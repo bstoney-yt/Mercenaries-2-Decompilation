@@ -1486,6 +1486,8 @@ pub struct Npc {
     /// speed they go as it builds, their turn's speed and the slide to a
     /// stop after a run.
     pub motion: m2_engine::on_foot::HumanMotion,
+    /// Where their limp body's fall started ([`m2_engine::on_foot::LimpFallWatch`]).
+    limp_fall: m2_engine::on_foot::LimpFallWatch,
     ground: Vec2,
     /// The speed they last moved at (m/s): what a stall is judged by.
     pushed: f32,
@@ -1846,6 +1848,7 @@ impl Npc {
             cover_claim: None,
             cover_retry: 0.0,
             motion: m2_engine::on_foot::HumanMotion::default(),
+            limp_fall: m2_engine::on_foot::LimpFallWatch::default(),
             ground: Vec2::ZERO,
             pushed: 0.0,
             dither: Default::default(),
@@ -6079,8 +6082,23 @@ impl People {
             match npc.ragdoll.filter(|_| npc.alive) {
                 Some(id) => {
                     npc.limp.step(limp_root(physics, id), dt);
+                    // A limp body's fall (0x82191560): from the top of its
+                    // arc, landed when touching something no faster than
+                    // 5 m/s down; its damage as any fall's (0x82205F20,
+                    // [`Npc::land`]: nobody's, the impact's clip skipped as
+                    // they are limp, `FULL`); a deadly one kills.
+                    if let (Some(touching), Some((at, v))) =
+                        (physics.ragdoll_touching(id), physics.ragdoll_root(id))
+                        && let Some(d) = npc.limp_fall.step(touching, at.y, v.y)
+                    {
+                        eprintln!("people: {:08x} limp falls {d:.1} m", npc.spawn.unwrap_or(0));
+                        npc.land(d);
+                    }
                 }
-                None => npc.limp = LimpTimers::default(),
+                None => {
+                    npc.limp = LimpTimers::default();
+                    npc.limp_fall = m2_engine::on_foot::LimpFallWatch::default();
+                }
             }
             // Up from a knockdown (or subdued): where the limp body lay,
             // on the ground under it.
