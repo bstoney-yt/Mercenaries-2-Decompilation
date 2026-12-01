@@ -1,0 +1,223 @@
+# Script events: how `Event.Create` callbacks are kept and fired
+
+What the 360 program does with the `Event` library the mission scripts use
+for everything they wait on: timers, deaths, proximity, seats, posted
+script messages and the GUI's updates. Addresses are in the Xbox 360
+program (base 0x82000000). Everything is described in our own words; no
+decompiler output is reproduced. Evidence labels are from
+[README.md](README.md). Names in `code font` are the names now given to
+these functions in the project's Ghidra database (2026-12-01).
+
+The port's version is `m2-game` `events.rs`.
+
+## Summary
+
+- One **event manager** (`PgScriptEventManager`, a 0xDC-byte object at
+  `*0x82F1337C`) holds every pending event. It is created when the
+  script system starts (`Script_InitEventMgr` 0x8230A058).
+- There are **44 event kinds**, listed in a table at 0x82B76898. Each
+  entry holds a name, a factory and a **channel** number from 0 to 17.
+  `Event.<Kind>` is the kind's **index** (0 to 43), not its name.
+- Each channel is one source of messages. Channel 7 is **polled**: its
+  events are tested once a frame. Channel 16 is the `Event.Post` queue.
+  The other channels are message buses the manager subscribes to.
+- Once a frame (`EvMgr_Update` 0x8234A7D0), each channel is processed in
+  a **fixed order**, and inside a channel the **newest event comes first**.
+  The polled channel goes last.
+- A one-shot event is deleted as it fires. Deleted event objects are kept
+  and reused for the same kind. They are destroyed 11 frames after they
+  were deleted.
+
+## The library (recovered code)
+
+The native table at 0x820B8270 binds four functions: `lua_Event_Create`
+0x823583C8, `lua_Event_CreatePersistent` 0x823583D0, `lua_Event_Delete`
+0x823583D8 and `lua_Event_Post` 0x82358470.
+
+**Create.** `Event_CreateCommon` 0x823582A0 takes
+`(kind, params, callback, data, flag)`:
+
+- `kind` must be a number.
+- The last argument is read as a boolean flag.
+- The callback and its data are stored as Lua references.
+
+It then calls `EvMgr_Create` 0x8234A610:
+
+1. It takes a recycled object of that kind from the channel's free list,
+   or makes a new one with the kind's factory.
+2. It sets the flags at +0x1C: 0x80 for persistent, 0x40 for the
+   caller's flag.
+3. It runs the kind's parse method, which reads `params`.
+4. If parsing fails, the object goes straight back to the free list and
+   `Event.Create` returns **nil**.
+5. If parsing succeeds, the event goes at the **head** of its channel's
+   list and gets an id: **channel << 16 | serial**. The serial is a
+   16-bit counter at manager+0xD8 that skips 0 and any id still in use.
+
+**Delete.** `lua_Event_Delete` finds the id in the list named by its top
+16 bits. `EvMgr_Delete` 0x8234B748 then:
+
+- releases its references and calls the kind's release method;
+- marks it deleted (flag 0x20);
+- stamps it with the manager's frame counter (byte at manager+0xDA).
+
+It returns whether there was such a live event.
+
+**Post.** `lua_Event_Post(name, data)` hashes `name`, keeps a reference
+to `data` and queues both on the post queue at 0x83650940
+(`EvPost_Queue` 0x823584F8). The queue holds **60 posts**; later posts
+in the same frame are dropped. The queued posts are read on the next
+`EvMgr_Update`, and their data references are released after that.
+
+## The kind object (recovered code)
+
+Every kind's factory (`EvKind_<Kind>_New`) allocates a small object.
+Each object holds:
+
+| Offset | What |
+|---|---|
+| +0x00 | vtable |
+| +0x08 | 7 |
+| +0x0C | next in list |
+| +0x10 | the callback and data references |
+| +0x18 | the serial |
+| +0x1A | the kind |
+| +0x1B | frame deleted |
+| +0x1C | flags |
+| +0x20 | the kind's own fields |
+
+The vtable has five slots:
+
+| Slot | Use |
+|---|---|
+| +0x00 | parse the parameter table (false: Create fails) |
+| +0x04 | release (on delete) |
+| +0x08 | test: does this message (or this frame, for channel 7) fire it |
+| +0x0C | on fire: push the values passed after the data |
+| +0x10 | destroy |
+
+`EvMgr_Fire` 0x8234B6B0 fires an event in three steps:
+
+1. It runs the event's +0x0C slot.
+2. It calls the callback with the data table's values and then those
+   pushed values.
+3. It deletes the event unless it is persistent.
+
+## The frame update (recovered code)
+
+`Script_Tick` 0x8230A1E8 runs from the frame update 0x8221E340. In order,
+it:
+
+1. Makes the pending script calls for `ResetSingleton`, `SaveComplete`,
+   `ClientRestorePreSaveCash` and `Autosave`.
+2. Runs 0x8230B2E0.
+3. Runs `EvMgr_Update`.
+
+`EvMgr_Update` 0x8234A7D0 goes through the channels in a fixed order:
+0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 17, then 16 (posts), then
+7 (polled). Channel 3 has no kind and no bus.
+
+For each bus channel, while the bus has unread messages:
+
+- It reads a batch of messages. The batch is up to 32, 56, 85, 102, 128,
+  170 or 256 messages, depending on the bus.
+- Each live event in the channel's list is tested against each message,
+  newest event first.
+- An event stops at the first message that fires it, unless it is
+  persistent. A persistent event fires once for every matching message.
+- On the post channel (16), every event stops at its first match,
+  persistent or not. So a persistent `ScriptEvent` hears at most one
+  matching post per batch.
+
+The polled channel (7) is last. Each event in it is tested once, with the
+frame time, and fires if its test passes.
+
+`EvMgr_Recycle` 0x8234B7D8 ends the update:
+
+- It adds 1 to the frame counter.
+- It moves deleted events to their kind's free list.
+- It destroys free objects that were deleted 11 or more frames ago.
+
+### Kinds and channels
+
+The kind table (0x82B76898, 12 bytes per entry: name, factory, channel):
+
+| Channel | Kinds |
+|---|---|
+| 0 (bus 0x8318C480) | ObjectHealthLessThan, GuiPlayerReceiveDamage |
+| 1 (event bus 0x835A7A10) | ObjectDelete |
+| 2 (bus 0x831B21C0) | ObjectDeath |
+| 4 (bus 0x831C2498) | ObjectInSeat, GuiVehicleNameUpdate |
+| 5 (bus 0x83207588) | GuiPauseStateChange, GuiSupportMenuEnter, GuiSeatMenuEnter, GuiGameStateChange, GameStateChange, Player |
+| 6 (bus 0x832266D0) | ContextAction |
+| 7 (polled) | ObjectHealth, ObjectProximity, Boundary, ObjectHibernation, ObjectIsReady, ObjectIsGrounded, ObjectIsVisible, GuiUpdate, GuiAmmoUpdate, GuiMinimapUpdate, GuiHealthUpdate, GuiVehicleHealthUpdate, GuiReticleUpdate, GuiAnimateUpdate, GuiWeaponEquippedUpdate, GuiVehicleDisguiseUpdate, GuiGameTimer, TimerRelative, Minigame, Button, Movie, HumanAnimationNearlyCompleted |
+| 8 (bus 0x8322CF20) | AirstrikeDeliveryReady |
+| 9 (bus 0x83232C58) | ObjectWinched |
+| 10 (bus 0x83232D10) | ObjectTowed |
+| 11 (bus 0x83209A20) | AnimationEvent |
+| 13 (bus 0x8323F3C8) | HumanActionComplete |
+| 14 (bus 0x83226AE8) | HumanStateTransition |
+| 15 (bus 0x8322DA60) | ObjectPhysicsEvent |
+| 16 (posts 0x83650940) | ScriptEvent |
+| 17 (bus 0x83269628) | WeaponEvent |
+
+Channel 12 (bus 0x832347E8) is read but no kind uses it.
+
+There is no `TimerAbsolute` or `ObjectDamage` kind. Neither name appears
+anywhere in the program, so on the 360, `Event.TimerAbsolute` and
+`Event.ObjectDamage` are nil. No `Event.Create` or `Event.CreatePersistent`
+call in vz.wad's scripts names either one directly (checked with
+`wad calls`, 205 sites).
+
+## TimerRelative (recovered code)
+
+- **Parameters:** `{ seconds, realTime }` (`EvTimerRelative_Parse`
+  0x82355408).
+- **Test (0x82355480):** adds the frame's time to the time counted, and
+  fires once that reaches `seconds`.
+  - With `realTime` true, it counts **real frame time** (0x82B7C730).
+  - Otherwise it counts **game time** (0x83133EF0).
+- **On fire (0x823554D0):** takes `seconds` off the time counted, so a
+  persistent timer keeps its rate.
+
+Both clocks come from `Frame_UpdateClock` 0x82217EB0 and 0x82258F98. The
+clock object at `*0x8313418C` holds them:
+
+- +0x20 is the real frame time, never scaled.
+- +0x1C is the game time. It is the real time times the time scale
+  (`*0x83134130` +0x3C), and 0 while the game is paused.
+
+## The port today
+
+| What | 360 | Rust (`m2-game` `events.rs`) |
+|---|---|---|
+| `Event.<Kind>` | the kind's index, 0 to 43 | the kind's name (a string) |
+| Kinds | 44 (table above) | 23 checked, plus `Gui*` and four fired by the game; also `TimerAbsolute` and `ObjectDamage`, which the 360 does not have |
+| Create with an unusable kind or parameters | returns nil | raises a script error |
+| Create's last boolean argument | kept as flag 0x40 | ignored |
+| Order callbacks run in a frame | by channel in the order above, newest first in each channel, polled kinds last | in creation order (oldest first); only `ObjectProximity` is sorted newest first (inferred from the scripts) |
+| `Event.Post` | 60 a frame, read the next update | no limit |
+| Persistent event and several messages in one frame | fires once for each (not `ScriptEvent`) | checks world state each frame instead of reading messages |
+| `TimerRelative` second parameter | true: counts real time | ignored |
+| Event ids | channel << 16 \| serial | 1, 2, 3, ... |
+
+Porting this means:
+
+- one update that walks the kinds in channel order, newest first;
+- integer kind constants;
+- nil from a failed Create;
+- the 60-post cap;
+- the real-time timer.
+
+The per-kind tests the port already reads from the 360 code stay as they
+are.
+
+## Still open
+
+- Which code reads the caller's flag (0x40, from Create's last boolean
+  argument).
+- What each bus is (only the event bus 0x835A7A10 is known), and the
+  message layouts the tests read.
+- The test and argument slots of the kinds the port does not yet cite.
+- What 0x8230B2E0 runs before the events each frame (likely the script
+  coroutines).

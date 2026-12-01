@@ -21,6 +21,7 @@ per-item exception only when the original data or code proves it.
 | [combat-mover.md](combat-mover.md) | The 360's combat mover: `HumanCombat`'s move block, its 18 states, transitions and constants |
 | [hibernation.md](hibernation.md) | The 360's hibernation: the cell grid, the wake test, the budgeted wake queue, attached objects |
 | [streaming.md](streaming.md) | The 360's resource manager: levels, read queues, read order and caps, and what the loading screen waits for |
+| [script-events.md](script-events.md) | The 360's `Event` library: the 44 event kinds, their channels, and the order events fire in each frame |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
 and the project's notes. It was done without the PC: nothing here was
