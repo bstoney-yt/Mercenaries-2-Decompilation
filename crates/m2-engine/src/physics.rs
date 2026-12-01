@@ -9,9 +9,8 @@
 //! People move with Rapier's kinematic character controller: a capsule that
 //! slides along walls, walks up slopes up to its slope limit
 //! ([`MAX_SLOPE`] unless its template gives one), has no step setting (a
-//! low step is walked up by the capsule's round bottom, [`CAPSULE_LIFT`]
-//! over the feet, as the 360's proxy does), and keeps to the ground going
-//! down. Gravity and jumping are integrated here, not by the
+//! low step is walked up by the capsule's round bottom, as the 360's proxy
+//! does), and keeps to the ground going down. Gravity and jumping are integrated here, not by the
 //! solver.
 //!
 //! # Provenance
@@ -49,10 +48,14 @@ pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_MASS, LINK_RADIUS, MI
 /// its slope limit, times pi / 180.
 pub const MAX_SLOPE: f32 = 60.0 * std::f32::consts::PI / 180.0;
 /// How far the character's capsule's bottom sits above its feet, metres:
-/// `HumanPhys_Ctor` puts every capsule's bottom sphere's centre at r + 0.1
-/// over the feet. The proxy has no step setting, so a step is walked up by
-/// the capsule's round bottom over this gap (inferred from Havok's proxy).
-pub const CAPSULE_LIFT: f32 = 0.1;
+/// none. The live 360 proxy capsule (Xenia, 2026-12-01: shape type 6,
+/// radius 0.4, its sphere centres 0.4 and 1.4 m over the person's origin,
+/// which is the model's root and the phantom's position to 0.0001 m)
+/// starts at the feet. The `r + 0.1` read at `HumanPhys_Ctor` 0x82176F38
+/// is not the shape the proxy uses (where the 0.1 goes is not traced).
+/// The proxy has no step setting, so a step is walked up by the capsule's
+/// round bottom alone.
+pub const CAPSULE_LIFT: f32 = 0.0;
 /// Downward acceleration, m/s², of what the Beta moves by its own sums
 /// rather than the physics world (characters without a template, the
 /// fight's rounds and lobs, falling crates): see [`WORLD_GRAVITY`] for the
@@ -8804,7 +8807,12 @@ impl Physics {
             (None, Some(n)) if short && flat.dot(n) < 0.0 => walls.push(n),
             _ => character.wall = None,
         }
-        let climbed = movement.grounded && moved.y > CLIMBED;
+        // Pressed into a wall that stands on the ground, the capsule's
+        // round bottom rides up its foot by a hair each tick: that is no
+        // step climbed (invented threshold, [`CLIMBED_PAST_WALL`]).
+        let climbed = movement.grounded
+            && moved.y > CLIMBED
+            && (walls.is_empty() || moved.y > CLIMBED_PAST_WALL);
         let along = if climbed || walls.is_empty() {
             Vec3::new(moved.x / dt, 0.0, moved.z / dt)
         } else {
@@ -8874,6 +8882,9 @@ pub fn top_up(change: Vec3, before: Vec3) -> Vec3 {
 const WALL_NORMAL_Y: f32 = 0.7;
 /// Risen at least this far in a grounded move, metres: a step climbed.
 const CLIMBED: f32 = 1e-3;
+/// With a wall met in the same move, risen at least this far, metres: a
+/// step climbed, not the capsule riding the wall's foot (invented).
+const CLIMBED_PAST_WALL: f32 = 0.01;
 /// A move this share of the walk or less fell short of it.
 const SHORT: f32 = 0.9;
 
@@ -8966,15 +8977,15 @@ mod tests {
 
     /// The steepest ramp walked up is the slope limit's (60 degrees:
     /// up 59, not 61), and with no step setting the highest ledge is what
-    /// the capsule's round bottom, 0.1 m over the feet, gets over (19 cm;
-    /// it was 47 with the alpha's 0.5 m step). A character given its
+    /// the capsule's round bottom gets over (it was 47 cm with the
+    /// alpha's 0.5 m step). A character given its
     /// template's 45 degrees stops short of a 50 degree ramp.
     #[test]
     fn the_steepest_ramp_and_highest_ledge_walked_up() {
         let (ramp, ledge) = limits();
         eprintln!("steepest ramp {ramp} deg, highest ledge {ledge} cm");
         assert_eq!(ramp, 59);
-        assert!((15..=25).contains(&ledge), "{ledge}");
+        assert!((5..=25).contains(&ledge), "{ledge}");
         let mut p = Physics::new();
         let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
         p.add_static(
