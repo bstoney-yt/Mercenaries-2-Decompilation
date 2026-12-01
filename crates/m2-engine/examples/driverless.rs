@@ -1,7 +1,7 @@
 //! `driverless`: a car and a helicopter after their driver gets out, as
 //! the alpha's physics carries them with the inputs the 360 leaves them
 //! (all cleared: message 0x6C5F1491, see `m2-alpha`'s
-//! `driverless_controls`), beside the alpha's former rule (`parked`).
+//! `driverless_controls`).
 //!
 //! ```text
 //! cargo run --release -p m2-engine --example driverless -- "<install dir>"
@@ -101,20 +101,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(m2_engine::tuning::Tyres::DEFAULT);
             let rolling = (tyres.rolling.0 + tyres.rolling.1) / 2.0;
             let cleared = coast(&spec, VehicleControls::default());
-            let parked = coast(
-                &spec,
-                VehicleControls {
-                    parked: true,
-                    ..VehicleControls::default()
-                },
-            );
             eprintln!(
                 "driverless: INFO {name}: speeds each second, inputs cleared: {}",
                 list(&cleared)
-            );
-            eprintln!(
-                "driverless: INFO {name}: speeds each second, the former parked rule: {}",
-                list(&parked)
             );
             let first = cleared[0] - cleared[1];
             let brake = (tyres.brake.0 + tyres.brake.1) / 2.0;
@@ -128,13 +117,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             eprintln!(
                 "driverless: INFO {name}: its tyres' rolling friction alone is {rolling:.2} m/s²; the rest of the {first:.2} is the alpha physics' own no-throttle drag (not traced here)"
-            );
-            line(
-                cleared[1] > parked[1] + 1.0,
-                format!(
-                    "{name}: it coasts, not brakes: {:.1} m/s after 1 s against the former rule's {:.1}",
-                    cleared[1], parked[1]
-                ),
             );
             line(
                 cleared.windows(2).all(|w| w[1] <= w[0] + 0.05),
