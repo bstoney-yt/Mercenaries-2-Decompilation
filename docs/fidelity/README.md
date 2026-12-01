@@ -20,6 +20,7 @@ per-item exception only when the original data or code proves it.
 | [physics-frame.md](physics-frame.md) | The 360's physics frame: 1-3 substeps of dt/n, actions before them, deferred impulses |
 | [combat-mover.md](combat-mover.md) | The 360's combat mover: `HumanCombat`'s move block, its 18 states, transitions and constants |
 | [hibernation.md](hibernation.md) | The 360's hibernation: the cell grid, the wake test, the budgeted wake queue, attached objects |
+| [streaming.md](streaming.md) | The 360's resource manager: levels, read queues, read order and caps, and what the loading screen waits for |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
 and the project's notes. It was done without the PC: nothing here was
