@@ -100,8 +100,9 @@ pub trait World {
     }
     /// Whether a physics event of `object` holds: `"gateFullyClosed"`
     /// while a gate the scripts shut (`Object.CloseGate`) stays shut,
-    /// `"gateStuck"` never (gates shut at once here, so none sticks);
-    /// `None` for one not known (`"VehicleSinking"`).
+    /// `"gateStuck"` never (gates shut at once here, so none sticks),
+    /// `"VehicleSinking"` once the vehicle has sunk; `None` for one not
+    /// known.
     fn physics_event(&self, _object: u32, _name: &str) -> Option<bool> {
         None
     }
@@ -614,17 +615,47 @@ impl Events {
         out
     }
 
+    /// The objects pending `ObjectDeath` events wait to die (PmcCon018's
+    /// spawned vehicles and barrels, each adding to its points when it
+    /// does), for the autoplay to know what the scripts score.
+    pub fn deaths_watched(&self, world: &dyn World) -> Vec<u32> {
+        let s = self.store.borrow();
+        let mut out: Vec<u32> = s
+            .pending
+            .iter()
+            .filter(|p| p.kind == "ObjectDeath")
+            .filter_map(|p| s.live(p))
+            .flat_map(|h| objects(&h.params, 1, world))
+            .filter(|&g| !world.died(g))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// The regions pending `Boundary` events wait for something to leave
     /// (mode `"exit"`: PmcCon034's `PMCCon034OutOfBounds`, which cancels
     /// the contract), for the autoplay to keep her within.
     pub fn exits_watched(&self, world: &dyn World) -> Vec<u32> {
+        self.boundaries_watched(world, "exit")
+    }
+
+    /// The regions pending `Boundary` events wait for something to come
+    /// into (mode `"enter"`): once she has left a region watched on
+    /// "exit", PmcCon018's scripts wait on "enter" instead while their
+    /// out-of-bounds timer runs (10 s, then the contract is cancelled).
+    pub fn entries_watched(&self, world: &dyn World) -> Vec<u32> {
+        self.boundaries_watched(world, "enter")
+    }
+
+    fn boundaries_watched(&self, world: &dyn World, mode: &str) -> Vec<u32> {
         let s = self.store.borrow();
         let mut out: Vec<u32> = s
             .pending
             .iter()
             .filter(|p| p.kind == "Boundary")
             .filter_map(|p| s.live(p))
-            .filter(|h| text(&h.params, 3).as_deref() == Some("exit"))
+            .filter(|h| text(&h.params, 3).as_deref() == Some(mode))
             .filter_map(|h| boundary_of(&h.params, world))
             .collect();
         out.sort_unstable();
@@ -1128,10 +1159,19 @@ fn as_id(v: &Value) -> Option<u32> {
     as_guid(v)
 }
 
+/// A number parameter, a numeric string too (`paratrooper`'s
+/// `ObjectHealth{ self, "<", "100" }`).
+///
+/// From the 360 code: the natives' number reader (0x823082B8) takes a
+/// number as it is and anything else through Lua's conversion
+/// (0x827DF1F0 / 0x827DF3C0 calling 0x827EB1F8, `luaV_tonumber`), which
+/// reads a string holding a number; `ObjectHealth`'s setup (0x82351050)
+/// reads its figure with it.
 fn number(t: &Table, i: i64) -> Option<f64> {
     match t.raw_get::<Value>(i).ok()? {
         Value::Integer(n) => Some(n as f64),
         Value::Number(n) => Some(n),
+        Value::String(s) => s.to_str().ok()?.trim().parse().ok(),
         _ => None,
     }
 }

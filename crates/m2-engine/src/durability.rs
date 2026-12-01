@@ -10,7 +10,7 @@
 //! Field keys without a known name are used as they are; the comments say
 //! what each holds, read off the values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use m2_assets::{Layer, name_hash};
 use m2_math::glam::Vec3;
@@ -102,6 +102,34 @@ const PUSH_BY_SIZE: [(f32, f32); 12] = [
 /// schema's default, 0x823EF9F0).
 pub const LEAST_PUSH: f32 = 0.3;
 
+/// A wrecked vehicle's launch, its speed along its random mostly-up way
+/// (m/s, 0x820BAEEC; the 360 adds `rand x [0x8380EB38]`, 0 in every
+/// Xenia read).
+pub const DEATH_LAUNCH: f32 = 10.0;
+/// The launch way's height before it is made a unit (its level part is
+/// random, each axis in [-1, 1): 0x820B7B6C).
+pub const DEATH_LAUNCH_UP: f32 = 4.0;
+/// A wrecked vehicle's sideways kick, level and square to the launch
+/// (m/s, 0x820C77A4; plus `rand x [0x8380EB3C]`, read 0).
+pub const DEATH_KICK: f32 = 2.0;
+
+/// The speed a vehicle's death adds to each of its bodies, as the 360's
+/// one-step death action gives it (0x8215D978, made by PgHavokManager's
+/// slot +0x18, 0x82155040, from the car death handler 0x82205BE0): along
+/// `(rx, 4, rz)` made a unit, [`DEATH_LAUNCH`]; and along that way crossed
+/// with up, made a unit (level, square to it), [`DEATH_KICK`]; both times
+/// `scale` (1 for a car, 0.5 for its other kind). `rx` and `rz` are its
+/// random level part, each in [-1, 1) (0x8215E160: `(u - 1.5) x 2`).
+/// Each is a linear impulse of that times the body's mass, no turn
+/// (0x8216DCC8), so a speed change of exactly this.
+pub fn death_launch(rx: f32, rz: f32, scale: f32) -> Vec3 {
+    let way = Vec3::new(rx, DEATH_LAUNCH_UP, rz).normalize();
+    // cross(way, up) = (-way.z, 0, way.x) as 0x8215D978 lays it out with
+    // up (0, 1, 0) (0x82B5E578): (up.y way.z, 0, -up.y way.x).
+    let side = Vec3::new(way.z, 0.0, -way.x).normalize_or_zero();
+    (way * DEATH_LAUNCH + side * DEATH_KICK) * scale
+}
+
 /// What a blast pushes broken pieces with: where it went off, its reach
 /// (`Radius`, metres) and its push (`MaxForce`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,6 +164,48 @@ impl BlastPush {
     /// hardest, tipping it away from the blast. The spin is that of a
     /// solid box (inferred: the 360 leaves it to its physics), about the
     /// level axis across the way it is pushed.
+    /// The five impulses it gives a moving rigid body (a vehicle, a
+    /// loose prop, debris) whose world box is `lo` to `hi`, each per kg of
+    /// the body's mass, and where each lands. `fudge` is the body's
+    /// `ExplosionFudge` (1 without one).
+    ///
+    /// From the 360 code (0x8215CBC8, read from its disassembly: VMX128
+    /// the decompiler can't follow), for each body not fixed (mass not
+    /// 0):
+    /// - Falloff: `max(1 - d / radius, LEAST_PUSH)`, `d` from the blast to
+    ///   the body (+0x228 radius, +0x230 least).
+    /// - Size share: [`PUSH_BY_SIZE`] for its box's volume, times
+    ///   `MaxForce` (+0x22C), the falloff, 0.004 (0x820F962C) and the fudge.
+    /// - Five impulses, `i` from 0 to 4, each `(1 + 0.25 i)` times that
+    ///   (0x820DABDC), times the body's mass (0x8262C120), along
+    ///   `(away.x, 1, away.z)`. `away` is the level unit from the blast to
+    ///   the body, or none if the blast is right under or over it.
+    /// - Each lands at the body's place across the ground, and at
+    ///   `0.5` (0x820D9EDC) of the box's height under it plus `0.25 i` of
+    ///   the height: bottom to top, the top pushed hardest, so it tips
+    ///   away (0x8216DD38, an impulse at a point).
+    ///
+    /// Inferred: the body's place is its box's middle.
+    pub fn rigid_pushes(&self, lo: Vec3, hi: Vec3, fudge: f32) -> [(Vec3, Vec3); 5] {
+        let centre = (lo + hi) * 0.5;
+        let d = self.at.clamp(lo, hi).distance(self.at);
+        let falloff = (1.0 - d / self.radius.max(0.01)).max(LEAST_PUSH);
+        let extent = hi - lo;
+        let size = extent.x * extent.y * extent.z;
+        let by_size = PUSH_BY_SIZE
+            .iter()
+            .find(|&&(most, _)| size < most)
+            .map_or(0.0, |&(_, k)| k);
+        let push = self.force * by_size * falloff * 0.004 * fudge;
+        let away = (centre - self.at).with_y(0.0).normalize_or_zero();
+        let bottom = centre.y - 0.5 * extent.y;
+        std::array::from_fn(|i| {
+            let step = 0.25 * i as f32;
+            let at = Vec3::new(centre.x, bottom + step * extent.y, centre.z);
+            ((away + Vec3::Y) * (push * (1.0 + step)), at)
+        })
+    }
+
     pub fn throw(&self, lo: Vec3, hi: Vec3, fudge: f32) -> (Vec3, Vec3) {
         let centre = (lo + hi) * 0.5;
         let d = self.at.clamp(lo, hi).distance(self.at);
@@ -491,6 +561,35 @@ pub fn fake_masses(db: &Layer<'_>) -> HashMap<u32, FakeMass> {
         .collect()
 }
 
+/// The template-database components that give an object a physics body:
+/// the kinds in the 360's physics-component creator table (0x820EABE0,
+/// each entry's name at its third word: `PropPhysics` 0x820EA774 through
+/// `BuildingPhysics` 0x820EA7E8), as the PC data names their tables.
+/// From the 360 code: an object's bodies are made only by one of these
+/// creators (0x82408C30, each calling 0x821831B0).
+pub const PHYSICS_COMPONENTS: [&str; 9] = [
+    "_PropPhysics",
+    "_DebrisPhysics",
+    "_BoatPhysics",
+    "_CarPhysicsV2",
+    "_TankPhysics",
+    "_HelicopterPhysics",
+    "_JetPhysics",
+    "_HumanPhysics",
+    "_BuildingPhysics",
+];
+
+/// The templates with any of the [`PHYSICS_COMPONENTS`], by id: those
+/// whose objects have a body. One with none (the paradrop plane
+/// `Support Vehicle (Paradrop_AL)`: a model, a script and a sound) has
+/// no collision on the 360.
+pub fn physical(db: &Layer<'_>) -> HashSet<u32> {
+    PHYSICS_COMPONENTS
+        .iter()
+        .flat_map(|name| Table::new(db, name).templates().collect::<Vec<_>>())
+        .collect()
+}
+
 /// Each template's `_PropPhysics`, by id.
 pub fn prop_physics(db: &Layer<'_>) -> HashMap<u32, PropPhysics> {
     let t = Table::new(db, "_PropPhysics");
@@ -564,6 +663,83 @@ pub fn modifier_keys(db: &Layer<'_>) -> HashMap<u32, u32> {
         .collect()
 }
 
+/// A template's `Buoyancy` record: how an object in the water floats,
+/// and how long it floats before it sinks.
+///
+/// From the 360 code: the water body an object gets (0x821A6878) reads
+/// the record's five floats; with none it takes 1, 1, 5, 2 and 1 (the
+/// constants at 0x820BAEE8, 0x820BAF84 and 0x820C77A4). Each tick
+/// (0x821A7608) that a quarter or more of its box is under the water
+/// (0x821A7ED0, against 0x820DABDC) its time in the water grows
+/// (0x821A7A90, never shrinking); once that reaches [`Self::sink_after`]
+/// its floats lose their lift, and a vehicle (an object of kind 2, 3, 4,
+/// 8 or 10: a car, a tank, a helicopter, a jet or a boat) sends its
+/// `VehicleSinking` physics event once (0x82161C80 on 0x8322DA60, kind
+/// 0, which the scripts' `ObjectPhysicsEvent` reads by that name,
+/// 0x82354D28).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Buoyancy {
+    /// Its lift (`Buoyancy`).
+    pub lift: f32,
+    /// Its drag in the water (`Drag`).
+    pub drag: f32,
+    /// Seconds in the water before it sinks (field `ecef5b40`, name
+    /// unknown).
+    pub sink_after: f32,
+    /// How fast its floats lose their lift once it sinks (field
+    /// `92848892`, name unknown).
+    pub sink_rate: f32,
+    /// Field `567bc21e` (name unknown; it slows the loss float by float).
+    pub unk_567bc21e: f32,
+}
+
+impl Default for Buoyancy {
+    fn default() -> Self {
+        Self {
+            lift: 1.0,
+            drag: 1.0,
+            sink_after: 5.0,
+            sink_rate: 2.0,
+            unk_567bc21e: 1.0,
+        }
+    }
+}
+
+/// The share of an object's box under the water from which its time in
+/// the water counts ([`Buoyancy`]; 0x820DABDC).
+pub const SINK_SHARE: f32 = 0.25;
+
+/// How much of a box from height `bottom` to `top` is under water at
+/// height `water`, 0 to 1 (0x821A7ED0's share).
+pub fn submerged_share(bottom: f32, top: f32, water: f32) -> f32 {
+    if top <= bottom {
+        return if water > bottom { 1.0 } else { 0.0 };
+    }
+    ((water - bottom) / (top - bottom)).clamp(0.0, 1.0)
+}
+
+/// Each template's `Buoyancy` record, by id.
+pub fn buoyancy(db: &Layer<'_>) -> HashMap<u32, Buoyancy> {
+    let t = Table::new(db, "Buoyancy");
+    let d = Buoyancy::default();
+    t.templates()
+        .filter_map(|id| {
+            let r = t.of_template(id).first()?;
+            let f = |field: u32, or: f32| t.float(r, field).unwrap_or(or);
+            Some((
+                id,
+                Buoyancy {
+                    lift: f(name_hash("Buoyancy"), d.lift),
+                    drag: f(name_hash("Drag"), d.drag),
+                    sink_after: f(0xecef_5b40, d.sink_after),
+                    sink_rate: f(0x9284_8892, d.sink_rate),
+                    unk_567bc21e: f(0x567b_c21e, d.unk_567bc21e),
+                },
+            ))
+        })
+        .collect()
+}
+
 /// How hard a vehicle of `mass` (kg) running into something at `speed`
 /// (m/s) hits it, before the damage table scales it by what it hits (its
 /// `ModifierKey` row) and the vehicle's kind of damage ([`RAM_KIND`]): a
@@ -632,7 +808,8 @@ pub const RAM_KIND: &str = "Car";
 /// event's amount is at least the float at 0x82DE887C, 2.0 in the image.
 /// The knockdown happens when the attacker is an object of kind 2, 3, 4,
 /// 8 or 10 (2 is `_CarPhysicsV2`, 10 the boats) and the person is not
-/// player-kind; it posts `KnockDown` (0x9C9F3F13) and sets the time down
+/// disguised (table 0x83657FA8, the disguise records) nor in a list at
+/// 0x82F13B80; it posts `KnockDown` (0x9C9F3F13) and sets the time down
 /// by 0x82423848 from 5.0 (the float at 0x820BAF84).
 ///
 /// **Inferred**: kinds 3, 4 and 8 read as the other vehicles (not
@@ -758,6 +935,54 @@ pub fn explosions(db: &Layer<'_>) -> HashMap<u32, Explosion> {
 mod tests {
     use super::*;
 
+    // A car's death launch: 10 m/s along (rx, 4, rz) made a unit, 2 m/s
+    // level and square to it; with no level part, straight up and no kick.
+    #[test]
+    fn a_wreck_is_launched_ten_up_its_way_and_kicked_two_aside() {
+        let v = death_launch(0.6, -0.8, 1.0);
+        let way = Vec3::new(0.6, 4.0, -0.8).normalize();
+        let along = v.dot(way);
+        assert!((along - 10.0).abs() < 1e-4, "{along}");
+        let side = v - way * along;
+        assert!((side.length() - 2.0).abs() < 1e-4, "{side}");
+        assert!(side.y.abs() < 1e-5);
+        assert!((v.length() - 104f32.sqrt()).abs() < 1e-4);
+        let up = death_launch(0.0, 0.0, 1.0);
+        assert!((up - Vec3::Y * 10.0).length() < 1e-5, "{up}");
+        let half = death_launch(0.6, -0.8, 0.5);
+        assert!((half - v * 0.5).length() < 1e-5);
+    }
+
+    // The rigid push: five impulses bottom to top, 1 to 2 times as hard,
+    // adding up to the broken piece's throw; a 10 m³ car at the heart of
+    // a 500 push gets 0.5 x 500 x 0.004 = 1 a kg at its bottom, 2 at its
+    // top, 7.5 m/s out and 7.5 up in all.
+    #[test]
+    fn a_blast_pushes_a_body_five_times_up_its_height() {
+        let blast = BlastPush {
+            at: Vec3::new(-3.0, 0.5, 0.0),
+            radius: 20.0,
+            force: 500.0,
+        };
+        let (lo, hi) = (Vec3::new(-2.0, 0.0, -1.0), Vec3::new(2.0, 1.25, 1.0));
+        let pushes = blast.rigid_pushes(lo, hi, 1.0);
+        let d = 1.0f32;
+        let falloff = 1.0 - d / 20.0;
+        let k = 0.5 * 500.0 * 0.004 * falloff;
+        assert!((pushes[0].0 - Vec3::new(k, k, 0.0)).length() < 1e-4);
+        assert!((pushes[4].0 - Vec3::new(2.0 * k, 2.0 * k, 0.0)).length() < 1e-4);
+        assert_eq!(pushes[0].1, Vec3::new(0.0, 0.0, 0.0));
+        assert_eq!(pushes[4].1, Vec3::new(0.0, 1.25, 0.0));
+        let sum: Vec3 = pushes.iter().map(|p| p.0).sum();
+        assert!((sum - blast.throw(lo, hi, 1.0).0).length() < 1e-4);
+        // Right under it: straight up.
+        let under = BlastPush {
+            at: Vec3::new(0.0, -0.5, 0.0),
+            ..blast
+        };
+        assert_eq!(under.rigid_pushes(lo, hi, 1.0)[0].0.x, 0.0);
+    }
+
     // A blast falls off with the distance to none at its edge, but never
     // under its least within reach (`fx_Explosion_HugeOil`'s 400, 95, 8 m).
     #[test]
@@ -789,6 +1014,20 @@ mod tests {
 
     // Each side takes a hundredth of the size times its cell, only once a
     // crash reaches 5 and only past 1 damage.
+    // A quarter of its box under the water is where its time counts.
+    #[test]
+    fn the_share_under_water_is_of_the_box_s_height() {
+        assert_eq!(submerged_share(0.0, 2.0, -1.0), 0.0);
+        assert_eq!(submerged_share(0.0, 2.0, 0.5), SINK_SHARE);
+        assert_eq!(submerged_share(0.0, 2.0, 5.0), 1.0);
+        assert_eq!(submerged_share(1.0, 1.0, 2.0), 1.0);
+        let d = Buoyancy::default();
+        assert_eq!(
+            (d.lift, d.drag, d.sink_after, d.sink_rate),
+            (1.0, 1.0, 5.0, 2.0)
+        );
+    }
+
     #[test]
     fn a_fake_prop_is_felt_as_at_most_its_share_of_the_real_body() {
         let fake = FakeMass {
