@@ -99,6 +99,10 @@ pub struct Object {
     pub position: [f32; 3],
     /// Radians about the vertical axis.
     pub yaw: f32,
+    /// Its whole turn (x, y, z, w) as its layer authored it, while it
+    /// stands where it was authored: a parked vehicle is placed so, tilt
+    /// and all. `None` once moved, or for one not from a layer.
+    pub rotation: Option<[f32; 4]>,
     pub health: f32,
     pub max_health: f32,
     pub alive: bool,
@@ -695,6 +699,11 @@ pub enum Command {
     /// A scene of the scripts' begins (true) or ends
     /// (`Player.SetCinematicMode`): on its end the camera is hers again.
     Cinematic(bool),
+    /// `Camera.SetPitch(camera, degrees)` on her camera, radians
+    /// (0x82316D10 posts `0xDD8FBBCF` with the degrees made radians): each
+    /// camera takes it its own way (the helicopter's sets its pitch, the
+    /// car's its pitch offset, on foot it is added to the 0..1).
+    CameraPitch(f32),
     /// The player's aiming is on or off (`Player.SetAimMode(player, on)`):
     /// the HQ turns it off as she goes in, with `Human.DisableWeapons`,
     /// and on again as she leaves; off, she has no reticle.
@@ -1068,6 +1077,9 @@ pub struct ScriptWorld {
     pub vo: crate::vo::Lines,
     /// The player has subtitles off (`Sys.SubtitlesEnabled`).
     pub subtitles_off: bool,
+    /// What `Sys.RequestAutosave` last said: the contract, time played
+    /// and percent done each save stamps into its record.
+    pub autosave_info: crate::save_record::AutosaveInfo,
     /// The player has the tutorial tips off (`Sys.TutorialsEnabled`).
     pub tutorials_off: bool,
     /// The developer's skip-to-mission switch (`Sys.GetSkipMission`, read
@@ -1298,6 +1310,9 @@ pub struct ScriptWorld {
     /// closing, so the `"gateFullyClosed"` physics event holds as soon as
     /// they are shut).
     pub shut: HashSet<u32>,
+    /// Vehicles that sank ([`crate::mission::Mission::vehicle_sinking`]):
+    /// their `"VehicleSinking"` physics event holds.
+    pub sunk: HashSet<u32>,
     /// Objects the scripts removed (`Object.Remove`) while alive: gone,
     /// not dead, so an `ObjectDeath` on them never fires (inferred:
     /// JetCon001's death events on its bunker busters outlive their
@@ -1880,6 +1895,7 @@ impl World for ScriptWorld {
         match name {
             "gatefullyclosed" => Some(self.shut.contains(&object)),
             "gatestuck" => Some(false),
+            "vehiclesinking" => Some(self.sunk.contains(&object)),
             _ => None,
         }
     }
@@ -1968,6 +1984,7 @@ pub fn arrived(world: &Shared, guid: u32, at: [f32; 3]) -> Vec<mlua::Error> {
         {
             if let Some(o) = w.objects.get_mut(&g) {
                 o.position = at;
+                o.rotation = None;
             }
         }
         for g in cargo {
@@ -3020,6 +3037,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             let position = [x, y, z];
             if let Some(o) = w.objects.get_mut(&guid) {
                 o.position = position;
+                o.rotation = None;
             }
             w.commands.push(Command::Move { guid, position });
         }
@@ -3081,6 +3099,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let (position, yaw) = (hardpoint.unwrap_or(to.0), to.1);
         if let Some(o) = w.objects.get_mut(&guid) {
             o.position = position;
+            o.rotation = None;
             o.yaw = yaw;
         }
         w.commands.push(Command::Move { guid, position });
@@ -4674,6 +4693,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 o.seated_instantly = false;
                 o.not_driving = false;
                 o.position = position;
+                o.rotation = None;
             }
             w.commands.push(Command::ExitVehicle(g));
             w.commands.push(Command::Move { guid: g, position });
@@ -5475,8 +5495,23 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&sys, "GetForceNewGame", |_, _, _| values([Value::Nil]))?;
     // `WifMissionFlow.Autosave` asks this after a contract (with whether
     // a mission is on, the last contract, the time played and the share
-    // of the game done): the game saves.
-    add(&sys, "RequestAutosave", |w, _, _| {
+    // of the game done): the game saves. From the 360 code (0x82345D70):
+    // the four are kept for every save after to stamp into its record
+    // ([`crate::save_record::AutosaveInfo`]).
+    add(&sys, "RequestAutosave", |w, _, a| {
+        let text = match a.get(1) {
+            Some(Value::String(s)) => Some(s.to_string_lossy()),
+            _ => None,
+        };
+        w.autosave_info = crate::save_record::AutosaveInfo::from_args(
+            match a.first() {
+                Some(Value::Boolean(b)) => Some(*b),
+                _ => None,
+            },
+            text.as_deref(),
+            num(a.get(2)),
+            num(a.get(3)),
+        );
         w.commands.push(Command::Save {
             slot: AUTOSAVE.into(),
         });
@@ -7695,6 +7730,7 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(events.exits_watched(&*world.borrow()), vec![70]);
+        assert_eq!(events.entries_watched(&*world.borrow()), vec![71]);
     }
 
     #[test]
@@ -8331,7 +8367,15 @@ mod tests {
         assert_eq!(world.borrow().physics_event(7, "gatestuck"), Some(false));
         host.lua().load("Object.OpenGate(7)").exec().unwrap();
         assert_eq!(closed(&world), Some(false));
-        assert_eq!(world.borrow().physics_event(7, "vehiclesinking"), None);
+        assert_eq!(
+            world.borrow().physics_event(7, "vehiclesinking"),
+            Some(false)
+        );
+        world.borrow_mut().sunk.insert(7);
+        assert_eq!(
+            world.borrow().physics_event(7, "vehiclesinking"),
+            Some(true)
+        );
     }
 
     #[test]
@@ -8357,6 +8401,16 @@ mod tests {
                     slot: AUTOSAVE.into()
                 }
             ]
+        );
+        // What the record will be stamped with (0x82345D70).
+        assert_eq!(
+            world.borrow().autosave_info,
+            crate::save_record::AutosaveInfo {
+                mission_on: true,
+                contract: "VzaCon001".into(),
+                played: 600.0,
+                percent: 100,
+            }
         );
     }
 
