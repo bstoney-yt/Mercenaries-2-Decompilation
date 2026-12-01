@@ -39,6 +39,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | Witness reports mapped ([reporters.md](fidelity/reporters.md)); 15 functions named | 17 | 2,929 (7.5%) |
 | 2026-12-01 | Witness reports: the `report` goal, the infraction kinds, `GetInfractions` order ([reporters.md](fidelity/reporters.md)); 2 functions named | 2 | 2,931 (7.5%) |
 | 2026-12-01 | On-foot locomotion mapped ([locomotion.md](fidelity/locomotion.md)): the Havok character's setup, the people's frame, stances, clip-driven actions; 27 functions named | 14 | 2,945 (7.6%) |
+| 2026-12-01 | HUD events mapped ([hud.md](fidelity/hud.md)): the 16 `Gui*` event kinds the engine fires to the scripts, when each fires and with what values; 37 functions named | 56 | 3,001 (7.7%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -65,13 +66,13 @@ row.
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,096 | 299 | Physics glue, Havok integration, vehicle dynamics |
-| 0x821B0000-0x821FFFFF | engine | 743 | 71 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 681 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,130 | Lua natives and the script event manager |
+| 0x821B0000-0x821FFFFF | engine | 743 | 72 | Renderer: post, sky, water, terrain, trees, effects |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 682 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,183 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 127 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 105 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 141 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 142 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 43 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 2 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 16 | Renderer: mesh shaders, device heaps |
@@ -119,9 +120,9 @@ code.
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
 | Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
 | World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,130 of 1,576 cited; events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md)); the mission logic itself is in the scripts |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,183 of 1,576 cited; events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md)); the mission logic itself is in the scripts |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
-| UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 |
+| UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) |
 | Saves and profile | ported | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |
 | Music and sound triggers | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 |
 | Renderer effects (sky, particles) | partial | atmosphere 0x821B5608; particles 0x821E3F38 |
