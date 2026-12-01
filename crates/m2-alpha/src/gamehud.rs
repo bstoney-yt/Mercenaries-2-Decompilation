@@ -2373,6 +2373,10 @@ struct Thread {
     /// Whether its script showed it, as last logged.
     pda_scripted: Option<bool>,
     pda_hid_logged: bool,
+    /// Seconds of play the HUD has stepped, and when the events it fired
+    /// are next written out ([`EVENTS_LOG_EVERY`]).
+    hud_time: f64,
+    events_due: f64,
     contract_in_pda: Option<Vec<(String, String)>>,
     /// The zones the radar's script holds, as last read.
     zones: Vec<Zone>,
@@ -2556,6 +2560,8 @@ impl Thread {
             since_toggle: u32::MAX,
             pda_scripted: None,
             pda_hid_logged: false,
+            hud_time: 0.0,
+            events_due: EVENTS_LOG_EVERY,
             contract_in_pda: None,
             zones: Vec::new(),
             roads: Vec::new(),
@@ -2683,6 +2689,15 @@ impl Thread {
             }
         }
         let dt = state.dt.min(MAX_STEP);
+        // The measurement log: each kind the HUD's scripts were told, how
+        // often, and what it passed first and last.
+        self.hud_time += dt;
+        if self.hud_time >= self.events_due {
+            self.events_due += EVENTS_LOG_EVERY;
+            for line in gui_runtime::fired_summary() {
+                eprintln!("hud events at {:.0}s: {line}", self.hud_time);
+            }
+        }
         if let Err(e) = self.feed_support(state, dt) {
             log.push(format!("support: {e}"));
         }
@@ -5061,6 +5076,10 @@ fn ammo(
     };
     ammo.map(i64::from)
 }
+
+/// How often, in seconds of play, the events the HUD was told are written
+/// to the log (`hud events at ..`), for comparing runs.
+const EVENTS_LOG_EVERY: f64 = 30.0;
 
 fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<()> {
     gui_runtime::fire(lua, event, args).map(|_| ())

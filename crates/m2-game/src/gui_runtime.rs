@@ -1958,9 +1958,86 @@ pub fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<usi
     else {
         return Ok(0);
     };
+    let shown = show_args(&args);
     let mut call = vec![Value::String(lua.create_string(event)?)];
     call.extend(args);
-    fire.call::<usize>(MultiValue::from_vec(call))
+    let heard = fire.call::<usize>(MultiValue::from_vec(call))?;
+    note_fired(event, shown, heard);
+    Ok(heard)
+}
+
+/// How often an engine event went to the scripts, how many handlers heard
+/// it in all, and what it passed the first and the last time: the HUD's
+/// measurement log ([`fired_summary`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FiredTally {
+    pub count: u64,
+    pub heard: u64,
+    pub first: String,
+    pub last: String,
+}
+
+thread_local! {
+    static FIRED: RefCell<BTreeMap<String, FiredTally>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Counts one firing of `event` ([`FiredTally`]); `shown` is its
+/// arguments as [`show_args`] words them.
+pub fn note_fired(event: &str, shown: String, heard: usize) {
+    FIRED.with(|f| {
+        let mut f = f.borrow_mut();
+        let t = f.entry(event.to_owned()).or_default();
+        if t.count == 0 {
+            t.first.clone_from(&shown);
+        }
+        t.count += 1;
+        t.heard += heard as u64;
+        t.last = shown;
+    });
+}
+
+/// The events fired on this thread so far, by name.
+pub fn fired_tallies() -> BTreeMap<String, FiredTally> {
+    FIRED.with(|f| f.borrow().clone())
+}
+
+/// One line per event fired so far: `name count/heard first=(..) last=(..)`.
+pub fn fired_summary() -> Vec<String> {
+    fired_tallies()
+        .into_iter()
+        .map(|(name, t)| {
+            format!(
+                "{name} {}/{} first=({}) last=({})",
+                t.count, t.heard, t.first, t.last
+            )
+        })
+        .collect()
+}
+
+/// An event's arguments in a line: tables one level deep, by sorted key.
+pub fn show_args(args: &MultiValue) -> String {
+    args.iter()
+        .map(|v| match v {
+            Value::Table(t) => {
+                let mut pairs: Vec<String> = t
+                    .clone()
+                    .pairs::<Value, Value>()
+                    .filter_map(Result::ok)
+                    .map(|(k, v)| {
+                        let k = match &k {
+                            Value::String(s) => s.to_string_lossy(),
+                            other => show_arg(other),
+                        };
+                        format!("{k}={}", show_arg(&v))
+                    })
+                    .collect();
+                pairs.sort();
+                format!("{{{}}}", pairs.join(" "))
+            }
+            other => show_arg(other),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What `SendFlashInput` asks done with a key. From the 360 code

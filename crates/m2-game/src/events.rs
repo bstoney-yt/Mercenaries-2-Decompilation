@@ -2032,7 +2032,11 @@ fn check(
         }
         // { }: every update, passing the seconds since it last fired
         // (`SupportTimer._EventCallback(self, dt)` adds them up).
-        "GuiUpdate" | "GuiGameTimer" => Check::Fire(vec![Value::Number(now - p.last)]),
+        "GuiUpdate" | "GuiGameTimer" => {
+            let step = now - p.last;
+            crate::gui_runtime::note_fired(p.kind.as_str(), format!("{step:.4}"), 1);
+            Check::Fire(vec![Value::Number(step)])
+        }
         // The game's own (the GUI's): fired by `Event.__m2_fire`.
         kind if kind.starts_with("Gui") || ENGINE_FIRED.contains(&kind) => no,
         // Not simulated yet: never fires, and is reported.
