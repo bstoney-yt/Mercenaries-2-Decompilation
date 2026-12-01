@@ -7,9 +7,11 @@
 //! them on the main thread is quick.
 //!
 //! People move with Rapier's kinematic character controller: a capsule that
-//! slides along walls, climbs steps up to [`STEP_HEIGHT`] (loose pieces
-//! lying about too) and slopes up to [`MAX_SLOPE`], and keeps to the
-//! ground going down. Gravity and jumping are integrated here, not by the
+//! slides along walls, walks up slopes up to its slope limit
+//! ([`MAX_SLOPE`] unless its template gives one), has no step setting (a
+//! low step is walked up by the capsule's round bottom, [`CAPSULE_LIFT`]
+//! over the feet, as the 360's proxy does), and keeps to the ground going
+//! down. Gravity and jumping are integrated here, not by the
 //! solver.
 //!
 //! # Provenance
@@ -27,8 +29,7 @@ use m2_assets::physics::{Body, Physics as Phy2};
 use m2_assets::vertex::DeclUsage;
 use m2_math::glam::{Mat3, Mat4, Quat, Vec3};
 use rapier3d::control::{
-    CharacterAutostep, CharacterLength, DynamicRayCastVehicleController,
-    KinematicCharacterController, WheelTuning,
+    CharacterLength, DynamicRayCastVehicleController, KinematicCharacterController, WheelTuning,
 };
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
@@ -42,10 +43,16 @@ use rapier3d::prelude as r;
 mod winch_cable;
 pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_MASS, LINK_RADIUS, MIN_LINKS_TO_HOOK};
 
-/// Highest step a character walks up without jumping, metres.
-pub const STEP_HEIGHT: f32 = 0.5;
-/// Steepest slope a character walks up, radians (50 degrees).
-pub const MAX_SLOPE: f32 = 50.0 * std::f32::consts::PI / 180.0;
+/// Steepest slope a character walks up, radians, when its template gives
+/// none: `ImpassableSlopeAngle`'s registered 60 degrees (0x823EAE98),
+/// which `HumanPhys_Ctor` (0x82176F38) hands Havok's character proxy as
+/// its slope limit, times pi / 180.
+pub const MAX_SLOPE: f32 = 60.0 * std::f32::consts::PI / 180.0;
+/// How far the character's capsule's bottom sits above its feet, metres:
+/// `HumanPhys_Ctor` puts every capsule's bottom sphere's centre at r + 0.1
+/// over the feet. The proxy has no step setting, so a step is walked up by
+/// the capsule's round bottom over this gap (inferred from Havok's proxy).
+pub const CAPSULE_LIFT: f32 = 0.1;
 /// Downward acceleration, m/s², of what the Beta moves by its own sums
 /// rather than the physics world (characters without a template, the
 /// fight's rounds and lobs, falling crates): see [`WORLD_GRAVITY`] for the
@@ -2402,6 +2409,9 @@ pub struct Character {
     /// for that one step, then clears it. Seconds of it left: the 360's
     /// step is its frame, 1/30 s ([`HOLD_STEP`]).
     pub hold: f32,
+    /// The steepest slope it walks up, radians: its template's
+    /// `ImpassableSlopeAngle` ([`MAX_SLOPE`] by default).
+    pub slope_limit: f32,
 }
 
 impl Character {
@@ -2416,15 +2426,18 @@ impl Character {
             gravity: GRAVITY,
             wall: None,
             hold: 0.0,
+            slope_limit: MAX_SLOPE,
         }
     }
 
+    /// The capsule's half length between its spheres' centres: it runs
+    /// from [`CAPSULE_LIFT`] over the feet to the full height.
     fn half_height(&self) -> f32 {
-        (self.height * 0.5 - self.radius).max(0.0)
+        ((self.height - CAPSULE_LIFT) * 0.5 - self.radius).max(0.0)
     }
 
     fn centre(&self) -> Vec3 {
-        self.position + Vec3::Y * (self.height * 0.5)
+        self.position + Vec3::Y * (CAPSULE_LIFT + (self.height - CAPSULE_LIFT) * 0.5)
     }
 }
 
@@ -3772,14 +3785,9 @@ impl Default for Physics {
 impl Physics {
     pub fn new() -> Self {
         let controller = KinematicCharacterController {
-            autostep: Some(CharacterAutostep {
-                max_height: CharacterLength::Absolute(STEP_HEIGHT),
-                min_width: CharacterLength::Absolute(0.2),
-                // Loose pieces lying about (a plank, a post knocked over)
-                // are stepped over as a static of their height is: else
-                // she can't climb a piece she can't push either.
-                include_dynamic_bodies: true,
-            }),
+            // The 360's proxy has no step height (`HkCharProxy_Ctor`
+            // 0x8268EE90's settings hold none).
+            autostep: None,
             max_slope_climb_angle: MAX_SLOPE,
             min_slope_slide_angle: MAX_SLOPE,
             snap_to_ground: Some(CharacterLength::Absolute(0.3)),
@@ -8746,7 +8754,12 @@ impl Physics {
         let desired = Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt);
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
         let mut hits: Vec<(r::ColliderHandle, Vec3, Vec3)> = Vec::new();
-        let movement = self.controller.move_shape(
+        let controller = KinematicCharacterController {
+            max_slope_climb_angle: character.slope_limit,
+            min_slope_slide_angle: character.slope_limit,
+            ..self.controller
+        };
+        let movement = controller.move_shape(
             dt,
             &self.world.query_pipeline_with_filter(solid()),
             &shape,
@@ -8884,6 +8897,110 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+
+    /// A ramp of `deg` degrees from x 0 (flat ground before it) and a
+    /// ledge of `h` m at x 3, and how far up each a person walking +x for
+    /// 4 s gets: the measure for the slope limit and stepping.
+    fn climb(physics_for: impl Fn() -> Physics, deg: f32, h: f32) -> (bool, bool) {
+        let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
+        // Up the ramp: rises 3 m.
+        let a = deg.to_radians();
+        let len = 3.0 / a.sin();
+        let ramp = CollisionShape::cuboid(Vec3::new(len * 0.5, 0.5, 5.0));
+        let mut p = physics_for();
+        p.add_static(
+            StaticKey::Cell(1),
+            &ground,
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        // Its top face from (0, 0) up to (cos, sin) x len.
+        let mid = Vec3::new(a.cos() * len * 0.5, a.sin() * len * 0.5, 0.0)
+            + Quat::from_rotation_z(a) * Vec3::new(0.0, -0.5, 0.0);
+        p.add_static(StaticKey::Cell(2), &ramp, mid, Quat::from_rotation_z(a));
+        p.step(1.0 / 60.0);
+        let mut c = Character::new(Vec3::new(-1.0, 0.0, 0.0));
+        let mut top: f32 = 0.0;
+        for _ in 0..240 {
+            p.move_character(&mut c, Vec3::X * 2.5, None, 1.0 / 60.0);
+            top = top.max(c.position.y);
+        }
+        let up_ramp = top > 2.5;
+        let mut q = physics_for();
+        q.add_static(
+            StaticKey::Cell(1),
+            &ground,
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        let ledge = CollisionShape::cuboid(Vec3::new(5.0, h * 0.5, 5.0));
+        q.add_static(
+            StaticKey::Cell(3),
+            &ledge,
+            Vec3::new(8.0, h * 0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        q.step(1.0 / 60.0);
+        let mut c = Character::new(Vec3::new(0.0, 0.0, 0.0));
+        for _ in 0..240 {
+            q.move_character(&mut c, Vec3::X * 2.5, None, 1.0 / 60.0);
+        }
+        // On it once past its edge (x 3) by more than a body's width.
+        let up_ledge = c.position.x > 3.5;
+        (up_ramp, up_ledge)
+    }
+
+    /// The steepest ramp (whole degrees) and the highest ledge (cm) a
+    /// person walks up.
+    fn limits() -> (u32, u32) {
+        let ramp = (5..=85)
+            .filter(|&d| climb(Physics::new, d as f32, 0.01).0)
+            .max()
+            .unwrap_or(0);
+        let ledge = (1..=100)
+            .filter(|&cm| climb(Physics::new, 10.0, cm as f32 / 100.0).1)
+            .max()
+            .unwrap_or(0);
+        (ramp, ledge)
+    }
+
+    /// The steepest ramp walked up is the slope limit's (60 degrees:
+    /// up 59, not 61), and with no step setting the highest ledge is what
+    /// the capsule's round bottom, 0.1 m over the feet, gets over (19 cm;
+    /// it was 47 with the alpha's 0.5 m step). A character given its
+    /// template's 45 degrees stops short of a 50 degree ramp.
+    #[test]
+    fn the_steepest_ramp_and_highest_ledge_walked_up() {
+        let (ramp, ledge) = limits();
+        eprintln!("steepest ramp {ramp} deg, highest ledge {ledge} cm");
+        assert_eq!(ramp, 59);
+        assert!((15..=25).contains(&ledge), "{ledge}");
+        let mut p = Physics::new();
+        let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
+        p.add_static(
+            StaticKey::Cell(1),
+            &ground,
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        let a = 50f32.to_radians();
+        let len = 3.0 / a.sin();
+        let ramp = CollisionShape::cuboid(Vec3::new(len * 0.5, 0.5, 5.0));
+        let mid = Vec3::new(a.cos() * len * 0.5, a.sin() * len * 0.5, 0.0)
+            + Quat::from_rotation_z(a) * Vec3::new(0.0, -0.5, 0.0);
+        p.add_static(StaticKey::Cell(2), &ramp, mid, Quat::from_rotation_z(a));
+        p.step(1.0 / 60.0);
+        let mut c = Character {
+            slope_limit: 45f32.to_radians(),
+            ..Character::new(Vec3::new(-1.0, 0.0, 0.0))
+        };
+        let mut top: f32 = 0.0;
+        for _ in 0..240 {
+            p.move_character(&mut c, Vec3::X * 2.5, None, 1.0 / 60.0);
+            top = top.max(c.position.y);
+        }
+        assert!(top < 1.0, "45 degrees held off 50: up {top}");
+    }
     use super::*;
 
     // A prop that is a body of its own from the start: put down asleep it
@@ -10476,8 +10593,10 @@ mod tests {
     #[test]
     fn climbs_a_step_but_not_a_wall() {
         let mut p = ready();
-        // A 0.4 m step from z = 5, and a 1.5 m wall from x = 5.
-        floor(&mut p, 2, 0.0, 15.0, 0.4, 10.0);
+        // A 0.15 m step from z = 5 (the 360's proxy has no step setting:
+        // its capsule's round bottom, 0.1 m up, walks a low one), and a
+        // 1.5 m wall from x = 5.
+        floor(&mut p, 2, 0.0, 15.0, 0.15, 10.0);
         let wall = CollisionShape::mesh(
             &[
                 Vec3::new(0.0, 0.0, -5.0),
@@ -10508,7 +10627,7 @@ mod tests {
         assert!(stopped <= 10, "stood {stopped} ticks");
         assert!(c.position.z > 8.0, "stopped at {}", c.position);
         assert!(
-            (c.position.y - 0.4).abs() < 0.1,
+            (c.position.y - 0.15).abs() < 0.12,
             "on the step: {}",
             c.position
         );
@@ -10773,10 +10892,11 @@ mod tests {
     #[test]
     fn steps_over_a_loose_piece_lying_in_the_way() {
         let mut p = ready();
-        // A plank 0.25 m thick knocked down across her way at z = 3, as
-        // a static of its height is stepped over.
-        let plank = LoosePiece::block(None, Vec3::ZERO, Vec3::new(2.0, 0.125, 0.15), 30.0);
-        let at = Mat4::from_translation(Vec3::new(0.0, 0.13, 3.0));
+        // A board 0.1 m thick knocked down across her way at z = 3, as
+        // a static of its height is stepped over (the capsule's round
+        // bottom, 0.1 m up).
+        let plank = LoosePiece::block(None, Vec3::ZERO, Vec3::new(2.0, 0.05, 0.15), 30.0);
+        let at = Mat4::from_translation(Vec3::new(0.0, 0.06, 3.0));
         let id = p.add_debris(&plank, at, Vec3::ZERO, Vec3::ZERO);
         for _ in 0..60 {
             p.step(DT);
