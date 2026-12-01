@@ -168,24 +168,17 @@ The text buffer is 0x18000 bytes (96 KiB) before compression.
 
 | What | 360 | Rust (`m2-game`) |
 |---|---|---|
-| `coroutine`, `assert`, `dofile`, `loadfile` | nil | present (`script.rs` wraps `coroutine.resume` and `wrap`) |
-| Number format in the save text | `%f` (six decimals) | `%.17g` (exact) |
-| Strings in the save text | in quotes, not escaped | `%q` (escaped) |
-| Guids in the save text | `Sys.StringToGuid( '0x%p' )` | `Sys.StringToGuid("0x...")` |
-| Boolean keys in the save text | left out | written |
-| Layout | one entry per line, `[k] = v,` | one line, `[k]=v,` |
+| `coroutine`, `assert`, `dofile`, `loadfile` | nil | nil (`script.rs` `sandbox`) |
+| Number format in the save text | `%f` (six decimals) | `%f` |
+| Strings in the save text | in quotes, not escaped | in quotes, not escaped |
+| Guids in the save text | `Sys.StringToGuid( '0x%p' )` | `Sys.StringToGuid( '0x%08X' )` (`%p`'s form inferred) |
+| Boolean keys in the save text | left out | left out |
+| Layout | one entry per line, `[k] = v,` | one entry per line, `[k] = v,` |
 | GC pacing | step 25 + 75 x growth while the counter is set | mlua's default |
 
-Reading a save back gives the same values either way, apart from two
-differences:
-
-- **Number precision.** A script value with more than six decimals
-  comes back rounded on the 360 and exact in the port.
-- **Boolean keys.** They are dropped on the 360 and kept in the port.
-
-To match the 360, the save writer would use `%f` and the 360's key rules.
-The globals the 360 removes would be set to nil once the port's own
-helpers stop needing them.
+The port's writer also leaves out a table met again on the way down (a
+cycle), which the 360's is not seen to guard against (invented), and does
+not keep the 96 KiB limit. GC pacing is still mlua's.
 
 ## Still open
 
