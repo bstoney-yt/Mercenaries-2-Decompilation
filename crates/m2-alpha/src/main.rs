@@ -59,10 +59,12 @@ mod boarding;
 mod breakables;
 mod cache;
 mod camera;
+mod camera_check;
 mod cheats;
 mod combat;
 mod config;
 mod coop;
+mod cover;
 mod death;
 mod destruct;
 mod disguise;
@@ -71,6 +73,7 @@ mod drop_zones;
 mod drops;
 mod entrance_marker;
 mod errlog;
+mod flicker;
 mod flights;
 mod flow;
 mod frametimes;
@@ -98,10 +101,12 @@ mod multiply;
 mod npc;
 mod pad;
 mod padtable;
+mod paradrop_check;
 mod particles;
 mod path_hints;
 mod paths;
 mod pause;
+mod photo;
 mod pickup_marker;
 mod placed;
 mod player;
@@ -128,6 +133,7 @@ mod support;
 mod touch;
 mod traffic;
 mod ui;
+mod warmup;
 mod winches;
 
 use crate::hero::Hero;
@@ -158,6 +164,16 @@ use scene::Scene;
 
 /// Simulation rate; rendering runs as fast as presentation allows.
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60);
+/// How long `--newgame-cover-check` waits for the intro (invented).
+const COVER_CHECK_LIMIT: Duration = Duration::from_secs(240);
+/// How long `--launch-check` waits for play to start (invented).
+const LAUNCH_CHECK_LIMIT: Duration = Duration::from_secs(240);
+/// Seconds of play before `--save-check` saves (invented: the island and
+/// the scripts' first steps are in by then).
+const SAVE_CHECK_AFTER: f32 = 20.0;
+/// How near a start `--load-check` wants her (or the saved place for
+/// it to count as restored), metres (invented).
+const WORLD_CHECK_METRES: f32 = 10.0;
 /// Longest real time a single frame may advance the simulation by, so a
 /// stall (dragging the window, a breakpoint) doesn't fast-forward the game.
 const MAX_FRAME: Duration = Duration::from_millis(250);
@@ -248,12 +264,41 @@ struct Options {
     plough: Option<String>,
     /// With `--drive`: wreck it at speed at the end and watch it stop.
     wreck: bool,
+    /// `--wreck-rider-check`: her car (a Ridgeline and a semi too, where
+    /// loaded) wrecked under her, her throw and landing checked against
+    /// the 360's (`wreck-rider-check:` lines, [`wreck_rider_check`]).
+    wreck_rider_check: bool,
+    /// `--exit-land-check`: she gets out of the car she drives and must
+    /// land at once, whatever streams ([`exit_land_check`]).
+    exit_land_check: bool,
+    /// `--no-blast-check`: a chain cannon's round (no blast) fired at a
+    /// soldier ([`no_blast_check`]).
+    no_blast_check: bool,
+    /// `--pipelines-check`: with `--screenshot`, the first frame drawn
+    /// must log the pipelines it made ([`pipelines_check`]).
+    pipelines_check: bool,
+    /// `--pipeline-warm-check`: with `--screenshot`, no pipeline may be
+    /// built by a draw once play has begun ([`warmup::verdict`]).
+    pipeline_warm_check: bool,
+    /// `--pipeline-cache-dir`: where the pipelines' list and the driver's
+    /// cache are kept, instead of the settings' folder ([`warmup`]).
+    pipeline_cache_dir: Option<PathBuf>,
     /// With `--drive` and `--wreck` or `--shoot-up`: get out of the wreck,
     /// walk to the fuel can it left and take it (testing).
     fuel_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
+    /// `--camera-check <kind>`: the pad's cameras driven by a scripted
+    /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
+    camera_check: Option<String>,
+    /// `--wreck-blast-check`: the car she drives is wrecked with her
+    /// 5.9 m off, and its flight and her health are logged against the
+    /// 360's (`wreck-blast-check:` lines, [`wreck_blast_check`]).
+    wreck_blast_check: bool,
+    /// `--wreck-blast-at <m>`: how far from the car's middle
+    /// `--wreck-blast-check` stands her.
+    wreck_blast_at: Option<f32>,
     /// `--survival-check`: her health clamp and survival mode on the
     /// game's own code, offscreen ([`combat::survival_check`]); then exit.
     survival_check: bool,
@@ -261,7 +306,8 @@ struct Options {
     log_check: bool,
     /// With `--drive`: stop and put this many rifle rounds into its parts.
     shoot_up: Option<u32>,
-    /// With `--drive`: fire from the next seat with a weapon.
+    /// With `--drive`: fire from the next seat with a weapon (put there
+    /// directly: no key moves her in play).
     gunner: bool,
     /// With `--drive`: a vehicle whose name holds this.
     vehicle: Option<String>,
@@ -297,6 +343,10 @@ struct Options {
     /// With `--screenshot` on foot: take the picture close up from behind
     /// her, to see what hangs on her back.
     behind: bool,
+    /// `--flicker-check`: with `--screenshot` on foot, pan past the
+    /// nearest tree and measure flicker ([`flicker::check`]); exits 0 on a
+    /// PASS, 1 on a FAIL.
+    flicker_check: bool,
     /// With `--screenshot` on foot: give her this weapon in the
     /// launcher's place without taking it up (`--slung gl`: the crate's
     /// grenade launcher on her back while the carbine is up).
@@ -311,10 +361,30 @@ struct Options {
     take: bool,
     /// With `--aim` (or `--drive --look`): fire just before the picture.
     fire: bool,
+    /// `--fire-rounds N`: after the `--fire` shot, she holds the main gun's
+    /// trigger long enough for N more shells, then the coax's for 3 s,
+    /// and every vehicle round is logged (`vfire round:`).
+    fire_rounds: Option<u32>,
     /// `--homing-check`: her vehicle is seen by every homing weapon.
     homing_check: bool,
+    /// `--paradrop-check`: with `--mission`, the Allied paradrop plane is
+    /// put 100 m over her and its drop followed to PASS or FAIL.
+    paradrop_check: bool,
     /// `--gravity-check`: measure the physics world's gravity ([`gravity_check`]).
     gravity_check: bool,
+    /// `--vehicle-gravity-check`: her vehicle's fall in the air by its
+    /// template's gravity scale ([`vehicle_gravity_check`]).
+    vehicle_gravity_check: bool,
+    /// `--toss-check crash|exit`: (turns on --drive) her vehicle into a
+    /// wall, or left at 17.5 m/s, against the 360's toss ([`toss_check`]).
+    toss_check: Option<String>,
+    /// `--runover-check`: (turns on --drive) her vehicle driven into her
+    /// on foot at set speeds, against the 360's proxy contact damage
+    /// ([`runover_check`]).
+    runover_check: bool,
+    /// `--ditch-check`: (turns on --drive) out of her car at 18 m/s and
+    /// what she plays on foot after ([`ditch_check`]).
+    ditch_check: bool,
     /// `--stagger-check`: her stagger's exemptions ([`stagger_check`]).
     stagger_check: bool,
     /// `--disguise-check`: her vehicle disguise and a run-over
@@ -462,6 +532,9 @@ struct Options {
     /// the scripts, each part's `DestroyMsg` through its state machine
     /// ([`mission::PartDestroyCheck`]).
     part_destroy_check: bool,
+    /// `--sat-blip-check`: the satellite bomb's radar square on and off by
+    /// the game's own scripts ([`mission::SatBlipCheck`]).
+    sat_blip_check: bool,
     /// `--check-shots <s>,<s>...` with `--screenshot` on foot: the scene
     /// is pictured at those seconds in too (`<out>-at<s>.ppm`).
     check_shots: Vec<f32>,
@@ -484,6 +557,37 @@ struct Options {
     /// Escape would, this many seconds after play begins. For testing what
     /// pausing asks of the sound (the pause music).
     pause_at: Option<f32>,
+    /// `--newgame-cover-check`: in the window, New Game is started as
+    /// soon as the front end is up; each frame logs the cover's state, and
+    /// the run ends at the intro movie with PASS or FAIL ([`cover::Check`]).
+    newgame_cover_check: bool,
+    /// `--new-game` or `--load-slot <n>` (the launcher's Play): what the
+    /// front end does as soon as it is up, as its own New Game or Load
+    /// Game would.
+    start: Option<flow::Start>,
+    /// `--launch-check`: with `--new-game` or `--load-slot`, the run ends
+    /// once play has started from it, PASS if it started as asked (the
+    /// save read and its hero up, or a new game as the `--hero`), FAIL on
+    /// anything else or after [`LAUNCH_CHECK_LIMIT`].
+    launch_check: bool,
+    /// `--save-check <slot>`: with `--screenshot --mission`, once the
+    /// scripts have run [`SAVE_CHECK_AFTER`] seconds the game is saved to
+    /// that pause-menu slot in the 360's record layout, read back and its
+    /// fields compared with what was saved; PASS or FAIL, and the run ends.
+    save_check: Option<u32>,
+    /// `--load-check` (`--save-check-no-world` still names it): with
+    /// `--load <save> --screenshot --mission`, [`SAVE_CHECK_AFTER`] seconds
+    /// into the load her place, health, rifle rounds and the scripts' clock
+    /// are compared with run A's note ([`CheckNote`]); PASS when she is
+    /// back at a start, at full health and ammo, the story data back.
+    load_check: bool,
+    /// `--save-check-move`: with `--save-check`, she is first sent over
+    /// [`MOVE_CHECK_METRES`] from where play began, hurt and re-armed
+    /// ([`move_check`]); what was saved and the start are kept beside the
+    /// save ([`CheckNote`]) for `--load-check`.
+    save_check_move: bool,
+    /// The file `--load` read.
+    load_path: Option<PathBuf>,
     /// With `--screenshot` on foot and `--gait`: put the nearest soldier
     /// this many metres ahead of her at the start, at the water's height
     /// there, and log each second whether he swims (`npc-swim:` lines).
@@ -533,6 +637,39 @@ struct Options {
     /// swim her forward walking, at her pace and sprinting, logging how
     /// fast she goes (`swim-check:` lines).
     swim_check: bool,
+    /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
+    /// ([`cargo_check`]): each crate's shift, phase by phase.
+    cargo_check: bool,
+    /// `--cargo-settle-check`: the contract's loaded truck left parked
+    /// ([`cargo_settle_check`]).
+    cargo_settle_check: bool,
+    /// `--parked-car-sleeps-check`: the parked cars and tanks the layers
+    /// put out at the mission's start go to sleep and stay put
+    /// ([`ParkedSleep`]).
+    parked_car_sleeps_check: bool,
+    /// `--prop-bodies-check`: props that come loose whole as bodies of
+    /// their own from the start (gap P7, [`prop_bodies_check`]).
+    prop_bodies_check: bool,
+    /// `--parked-settle-check`: the layers' parked vehicles, placed as
+    /// authored, keep to their authored pose ([`parked_settle_check`]).
+    parked_settle_check: bool,
+    /// With `--parked-settle-check`: at least this many of the scripts'
+    /// vehicles placed where they said must be judged, or it fails
+    /// (`--settle-given <n>`).
+    settle_given: usize,
+    /// With `--parked-settle-check`: at least this many vehicles must be
+    /// judged here, or it fails (`--settle-least <n>`).
+    settle_least: usize,
+    /// `--prop-limits-check`: what blasts throw, kept in check by the
+    /// disposer, and hulls meeting loose pieces ([`prop_limits_check`]).
+    prop_limits_check: bool,
+    /// `--sink-check`: a parked car is put in deep water with her in it,
+    /// then a helicopter set down on the sea, each held past its
+    /// `Buoyancy` delay; PASS when each sinks and she is put out.
+    sink_check: bool,
+    /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
+    /// 100): the car's put-out must leave her at the health clamp's floor.
+    sink_jennifer: bool,
     /// `--mine-check`: in the mission, the nearest placed mine is blasted
     /// by an RPG and, should it stand, run into by a jeep; logs
     /// `mine-check:` lines ([`mines::MineCheck`]).
@@ -607,6 +744,9 @@ struct Options {
     /// With `--mission --screenshot`: her health drops to this eight
     /// seconds in, to see the scripts' healing and survival rescue.
     hurt: Option<f32>,
+    /// `--pickup-event-check`: a crate's contents laid at her feet and
+    /// taken, its `WeaponEvent` "pickup" logged ([`PickupEventCheck`]).
+    pickup_event_check: bool,
     /// `--death-check`: lethal damage dealt her until she dies, then her
     /// death through the scripts to their revive logged (`death-check:`
     /// lines, [`DeathCheck`]).
@@ -621,6 +761,12 @@ struct Options {
     /// Switch the smarter enemy soldiers on (the settings'
     /// `[enhanced.smarter_ai] enabled`).
     smarter_ai: bool,
+    /// Photo mode on F10 (the settings' `[enhanced] photo_mode`; invented,
+    /// [`photo`]).
+    photo_mode: bool,
+    /// `--photo-check`: with `--screenshot` on foot, photo mode entered,
+    /// flown and pictured, and left ([`photo::check`]); PASS/FAIL.
+    photo_check: bool,
     /// With `--screenshot`: bring down the mission's gates as the bomb
     /// does, logging where their pieces go ([`gates_for_screenshot`]).
     gates: bool,
@@ -827,8 +973,38 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--plough" => o.plough = Some(value()?.to_ascii_lowercase()),
             "--wreck" => o.wreck = true,
+            "--wreck-rider-check" => {
+                o.wreck_rider_check = true;
+                o.drive = true;
+            }
+            "--exit-land-check" => {
+                o.exit_land_check = true;
+                o.drive = true;
+            }
+            "--pipelines-check" => o.pipelines_check = true,
+            "--pipeline-warm-check" => o.pipeline_warm_check = true,
+            "--pipeline-cache-dir" => o.pipeline_cache_dir = Some(value()?.into()),
+            "--no-blast-check" => {
+                o.no_blast_check = true;
+                o.drive = true;
+            }
             "--fuel-check" => o.fuel_check = true,
             "--binocular-check" => o.binocular_check = true,
+            "--wreck-blast-check" => {
+                o.wreck_blast_check = true;
+                o.drive = true;
+                // Xenia's phys3-6 bands are a Phoenix's (q728 ran a Semi
+                // and was judged against them); `--vehicle` still picks.
+                o.vehicle
+                    .get_or_insert_with(|| WRECK_BLAST_VEHICLE.to_owned());
+            }
+            "--wreck-blast-at" => {
+                o.wreck_blast_at = Some(
+                    value()?
+                        .parse()
+                        .context("--wreck-blast-at expects metres")?,
+                )
+            }
             "--survival-check" => o.survival_check = true,
             "--log-check" => o.log_check = true,
             "--shoot-up" => {
@@ -929,6 +1105,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                         .map_err(|_| anyhow::anyhow!("--props-area expects x0,z0,x1,z1"))?,
                 );
             }
+            "--camera-check" => o.camera_check = Some(value()?),
             "--seated" => o.seated = true,
             "--board" => o.board = true,
             // Needs no `--drive`: it runs where `--board` does.
@@ -940,6 +1117,45 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.vehicle.get_or_insert_with(|| "m151".to_owned());
             }
             "--swim-check" => o.swim_check = true,
+            "--cargo-check" => {
+                o.cargo_check = true;
+                o.mission = true;
+            }
+            "--cargo-settle-check" => {
+                o.cargo_settle_check = true;
+                o.mission = true;
+            }
+            "--parked-car-sleeps-check" => {
+                o.parked_car_sleeps_check = true;
+                o.mission = true;
+            }
+            "--prop-bodies-check" => {
+                o.prop_bodies_check = true;
+                o.drive = true;
+            }
+            "--settle-least" => {
+                o.settle_least = value()?.parse().context("--settle-least expects a count")?;
+            }
+            "--parked-settle-check" => {
+                o.parked_settle_check = true;
+                o.drive = true;
+            }
+            "--settle-given" => {
+                o.settle_given = value()?.parse().context("--settle-given expects a count")?;
+            }
+            "--prop-limits-check" => {
+                o.prop_limits_check = true;
+                o.drive = true;
+            }
+            "--sink-check" => {
+                o.sink_check = true;
+                o.drive = true;
+            }
+            "--sink-jennifer" => {
+                o.sink_check = true;
+                o.sink_jennifer = true;
+                o.drive = true;
+            }
             "--mine-check" => {
                 o.mine_check = true;
                 o.mission = true;
@@ -967,7 +1183,11 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                         .unwrap_or_else(|_| m2_assets::name_hash(&v)),
                 );
             }
-            "--load" => o.load = Some(save::SaveGame::read(&PathBuf::from(value()?))?),
+            "--load" => {
+                let path = PathBuf::from(value()?);
+                o.load = Some(save::SaveGame::read(&path)?);
+                o.load_path = Some(path);
+            }
             "--save-to" => o.save_to = Some(value()?.into()),
             "--load-at" => o.load_at = Some(value()?.parse().context("--load-at expects seconds")?),
             "--mission-driver" => {
@@ -1052,6 +1272,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--switch" => o.switch = true,
             "--pickup" => o.pickup = true,
             "--closeup" => o.closeup = true,
+            "--flicker-check" => o.flicker_check = true,
             "--pda" => o.pda = true,
             "--pda-zoom" => {
                 o.pda_zoom = value()?.parse().context("--pda-zoom expects a number")?;
@@ -1106,9 +1327,30 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--riders" => o.riders = true,
             "--take" => o.take = true,
             "--fire" => o.fire = true,
+            "--fire-rounds" => {
+                o.fire = true;
+                o.fire_rounds = Some(value()?.parse().context("--fire-rounds expects a count")?)
+            }
             "--homing-check" => o.homing_check = true,
+            "--paradrop-check" => o.paradrop_check = true,
+            "--ditch-check" => {
+                o.ditch_check = true;
+                o.drive = true;
+            }
             "--gravity-check" => {
                 o.gravity_check = true;
+                o.drive = true;
+            }
+            "--vehicle-gravity-check" => {
+                o.vehicle_gravity_check = true;
+                o.drive = true;
+            }
+            "--toss-check" => {
+                o.toss_check = Some(value()?.to_ascii_lowercase());
+                o.drive = true;
+            }
+            "--runover-check" => {
+                o.runover_check = true;
                 o.drive = true;
             }
             "--stagger-check" => o.stagger_check = true,
@@ -1125,7 +1367,13 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--autoplay" => o.autoplay = true,
             "--smarter-ai" => o.smarter_ai = true,
+            "--photo-mode" => o.photo_mode = true,
+            "--photo-check" => o.photo_check = true,
             "--hurt" => o.hurt = Some(value()?.parse().context("--hurt expects health")?),
+            "--pickup-event-check" => {
+                o.pickup_event_check = true;
+                o.mission = true;
+            }
             "--death-check" => {
                 o.death_check = true;
                 o.mission = true;
@@ -1138,6 +1386,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
                 o.part_destroy_check = true;
+                o.mission = true;
+            }
+            "--sat-blip-check" => {
+                o.sat_blip_check = true;
                 o.mission = true;
             }
             "--check-building-damage" => {
@@ -1183,6 +1435,34 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.face_test = Some(value()?.parse().context("--face-test expects seconds")?)
             }
             "--pause-at" => o.pause_at = Some(value()?.parse()?),
+            "--new-game" => o.start = Some(flow::Start::NewGame),
+            "--launch-check" => o.launch_check = true,
+            "--load-check" | "--save-check-no-world" => o.load_check = true,
+            "--save-check-move" => o.save_check_move = true,
+            "--save-check" => {
+                let n: u32 = value()?
+                    .parse()
+                    .context("--save-check expects a slot number")?;
+                anyhow::ensure!(
+                    n <= PAUSE_SLOTS,
+                    "--save-check: slot {n}: the slots go 0 to {PAUSE_SLOTS}"
+                );
+                o.save_check = Some(n);
+            }
+            "--load-slot" => {
+                let n: u32 = value()?
+                    .parse()
+                    .context("--load-slot expects a slot number")?;
+                anyhow::ensure!(
+                    n <= PAUSE_SLOTS,
+                    "--load-slot {n}: slots go to {PAUSE_SLOTS}"
+                );
+                o.start = Some(flow::Start::Slot(n));
+            }
+            "--newgame-cover-check" => {
+                o.newgame_cover_check = true;
+                o.alpha = true;
+            }
             "--contracts" => {
                 o.contracts = value()?.parse().context("--contracts expects a count")?
             }
@@ -1206,7 +1486,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 18] = [
+    const PLAIN: [&str; 23] = [
         "--install",
         "--config",
         "--size",
@@ -1217,10 +1497,16 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
         "--no-boot",
         "--to-front-end",
         "--smarter-ai",
+        "--photo-mode",
         "--dev",
         "--skip-mode-off",
         "--skip-mode-on",
         "--script-join",
+        // The launcher's Play.
+        "--new-game",
+        "--load-slot",
+        "--hero",
+        "--launch-check",
         // Co-op plays the whole game too.
         "--host",
         "--join",
@@ -1268,6 +1554,9 @@ const SCREENSHOT_ONLY: &[&str] = &[
     "--movies",
     "--sound",
     "--mission-shots",
+    "--pipelines-check",
+    "--pipeline-warm-check",
+    "--flicker-check",
 ];
 
 /// Those of [`SCREENSHOT_ONLY`] given without `--screenshot`, in the order
@@ -1320,6 +1609,226 @@ fn keep_crash_reports() {
 /// When `--hurt` takes her health: after the start's fade, which keeps her
 /// from harm.
 const HURT_AT: f32 = 8.0;
+
+/// The pickups `--pickup-event-check` lays at her feet, one after the
+/// other, as a crate's contents would lie: cash, then fuel (both taken
+/// by walking onto them), then a munitions laptop (#660: its script's
+/// `PickupMunitions` calls the HUD's PDA, `UpdateSupport`).
+const PICKUP_CHECK_ITEMS: [&str; 3] = ["Cash (Small)", "Fuel Pickup (Large)", "Munitions (Laptop)"];
+
+/// The least a `--pickup-event-check` run plays, seconds: its 10 s, the
+/// three items 4 s apart and 20 s to take them, with time to spare for her to
+/// come down on foot.
+const PICKUP_CHECK_SECONDS: f32 = 90.0;
+
+/// `--pickup-event-check`: from 10 s in (if she is seated then, as the
+/// mission's start seats her in its speed boat, she is put on foot at the
+/// default spawn, logged), once she is on foot and down,
+/// each of [`PICKUP_CHECK_ITEMS`] is laid at her feet as a crate's
+/// contents lie (no object of its own here, `flights::Pickup` from a
+/// crate 0xC4EC0001 of the check's own), 4 s apart, for her to take as
+/// she would. Each taken logs `mission: she picks up <name> (<guid>,
+/// loose: WeaponEvent pickup)` (the mission's). Ends `pickup-event-check:
+/// PASS N of N taken` once all are gone from the ground, else `FAIL`
+/// after 20 s; a run that ends before then says `FAIL` and the step it
+/// was on ([`finish`](Self::finish)). The run plays at least
+/// [`PICKUP_CHECK_SECONDS`].
+#[derive(Debug, Default)]
+struct PickupEventCheck {
+    t: f32,
+    /// She was taken out of the vehicle the mission seated her in.
+    put_ashore: bool,
+    /// No pickup carries her rifle's rounds (the full-rifle case can't be
+    /// laid).
+    ammo_none: bool,
+    laid: usize,
+    next: f32,
+    done: bool,
+    /// The last of the scripts' HUD calls looked at, and whether one was
+    /// the PDA's `UpdateSupport` (the laptop's `PickupMunitions`).
+    seen: u64,
+    support: bool,
+}
+
+/// The crate the check's pickups say they came from (not one of the
+/// scripts': its own, so no placed pickup's).
+const PICKUP_CHECK_CRATE: u32 = 0xc4ec_0001;
+
+impl PickupEventCheck {
+    /// The run ended: `FAIL` and where the check stood, unless it is done.
+    fn finish(&self, game: &Game) {
+        if self.done {
+            return;
+        }
+        let p = game.scene.player.as_ref();
+        let step = if self.t < 10.0 {
+            format!("waiting for 10 s in (the run ended at {:.1} s)", self.t)
+        } else if self.laid == 0 {
+            format!(
+                "waiting for her on foot and down (landed {}, driving {})",
+                p.is_some_and(|p| p.landed),
+                p.is_some_and(|p| p.driving.is_some())
+            )
+        } else {
+            let lying = game
+                .scene
+                .flights
+                .pickups()
+                .iter()
+                .filter(|p| p.from == PICKUP_CHECK_CRATE)
+                .count();
+            format!(
+                "{} of {} laid, {lying} still lying",
+                self.laid,
+                PICKUP_CHECK_ITEMS.len() + 1
+            )
+        };
+        eprintln!(
+            "pickup-event-check: FAIL the run ended {:.1} s in: {step}",
+            self.t
+        );
+    }
+
+    fn tick(&mut self, game: &mut Game, link: &mission::MissionLink, dt: f32) {
+        if self.done {
+            return;
+        }
+        self.t += dt;
+        for c in link.hud_calls_after(self.seen) {
+            if c.seq <= self.seen {
+                continue;
+            }
+            self.seen = c.seq;
+            if c.group == "PdaWidget" && c.method == "UpdateSupport" {
+                self.support = true;
+                eprintln!("pickup-event-check: pda call UpdateSupport {:?}", c.data);
+            }
+        }
+        // Seated (the mission's start has her in its speed boat): she is
+        // put on foot on land at the default spawn, once, for the check.
+        if self.t >= 10.0
+            && !self.put_ashore
+            && let Some(p) = game.scene.player.as_mut()
+            && p.driving.is_some()
+        {
+            self.put_ashore = true;
+            p.driving = None;
+            let (x, z) = crate::scene::DEFAULT_SPAWN;
+            p.drop_at(m2_math::glam::Vec3::new(x, 400.0, z));
+            game.ride = None;
+            game.on_foot = true;
+            eprintln!("pickup-event-check: she was seated; put on foot at ({x:.0}, {z:.0})");
+        }
+        let ready = game
+            .scene
+            .player
+            .as_ref()
+            .is_some_and(|p| p.landed && p.driving.is_none());
+        if self.t < 10.0 || !ready {
+            return;
+        }
+        let lying = |game: &Game| {
+            game.scene
+                .flights
+                .pickups()
+                .iter()
+                .filter(|p| p.from == PICKUP_CHECK_CRATE)
+                .count()
+        };
+        if self.laid < PICKUP_CHECK_ITEMS.len() && self.t >= self.next {
+            let name = PICKUP_CHECK_ITEMS[self.laid];
+            let Some(world) = game.scene.world.as_ref() else {
+                return;
+            };
+            let db = &world.index.template_db;
+            let what = db.id(name).and_then(|id| mission::pickup(db, id));
+            let at = game.focus();
+            match what {
+                Some(what) => {
+                    eprintln!("pickup-event-check: {name} laid at her feet at {at:.1}");
+                    game.scene.flights.leave(flights::Pickup {
+                        from: PICKUP_CHECK_CRATE,
+                        what,
+                        at,
+                        yaw: 0.0,
+                    });
+                }
+                None => eprintln!("pickup-event-check: no pickup template {name}"),
+            }
+            self.laid += 1;
+            self.next = self.t + 4.0;
+            return;
+        }
+        // Then ammunition for her rifle, her rifle full: walked over, it is
+        // taken all the same (the 360 takes ammunition whenever a weapon of
+        // hers matches, 0x8228F5E8 -> 0x82285C98).
+        if self.laid == PICKUP_CHECK_ITEMS.len() && self.t >= self.next {
+            self.laid += 1;
+            self.next = self.t + 4.0;
+            let Some(world) = game.scene.world.as_ref() else {
+                return;
+            };
+            let db = &world.index.template_db;
+            let mut ids: Vec<u32> = db.leavings.pickups.keys().copied().collect();
+            ids.sort_unstable();
+            let pick = ids.into_iter().find_map(|id| {
+                let what = mission::pickup(db, id)?;
+                let rifle = mission::refill(db, &game.combat, &what).rifle;
+                (rifle > 0
+                    && what.weapon.is_none()
+                    && !what.is_money()
+                    && mission::offer(db, &game.combat, &what) == mission::Offer::Walk)
+                    .then_some((id, what))
+            });
+            let Some((id, what)) = pick else {
+                eprintln!("pickup-event-check: no walked-over pickup carries her rifle's rounds");
+                self.ammo_none = true;
+                return;
+            };
+            let full = game.combat.rifle.spare;
+            game.combat.rifle_rounds.stored = full;
+            let at = game.focus();
+            eprintln!(
+                "pickup-event-check: {} ({id:#x}) laid at her feet at {at:.1}, her {} full ({full} spare)",
+                db.names.get(&id).map_or("?", String::as_str),
+                game.combat.rifle.name
+            );
+            game.scene.flights.leave(flights::Pickup {
+                from: PICKUP_CHECK_CRATE,
+                what,
+                at,
+                yaw: 0.0,
+            });
+            return;
+        }
+        if self.laid > PICKUP_CHECK_ITEMS.len() && self.t >= self.next {
+            let left = lying(game);
+            // All taken, and the laptop's script has called the PDA.
+            if left == 0 && self.support {
+                self.done = true;
+                eprintln!(
+                    "pickup-event-check: PASS {n} of {n} taken (each with its WeaponEvent line), the last ammunition for her full rifle,                      and the laptop's script called the PDA's UpdateSupport",
+                    n = PICKUP_CHECK_ITEMS.len() + 1
+                );
+            } else if self.ammo_none {
+                self.done = true;
+                eprintln!(
+                    "pickup-event-check: FAIL no walked-over pickup carries her rifle's rounds"
+                );
+            } else if self.t >= self.next + 20.0 {
+                self.done = true;
+                if left > 0 {
+                    eprintln!("pickup-event-check: FAIL {left} still lying after 20 s");
+                } else {
+                    eprintln!(
+                        "pickup-event-check: FAIL all taken, but no pda call UpdateSupport in 20 s \
+                         (the laptop's PickupMunitions never ran)"
+                    );
+                }
+            }
+        }
+    }
+}
 
 /// `--death-check`: from [`HURT_AT`] on, lethal damage is dealt her each
 /// [`DEATH_HIT_EVERY`] s until she dies (the scripts' health clamp turns
@@ -1480,6 +1989,12 @@ fn run(
         .clone()
         .unwrap_or_else(Config::default_path);
     let mut config = Config::load(&config_path)?;
+    warmup::set_dir(options.pipeline_cache_dir.clone().unwrap_or_else(|| {
+        config_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
+    }));
     if let Some(hero) = options.hero {
         config.hero = hero;
     }
@@ -1506,6 +2021,7 @@ fn run(
         config.world.sea_level = sea;
     }
     config.enhanced.smarter_ai.enabled |= options.smarter_ai;
+    config.enhanced.photo_mode |= options.photo_mode;
     if options.write_config {
         print!("{}", config.to_toml());
         return Ok(());
@@ -1529,6 +2045,13 @@ fn run(
             }
         },
     };
+    if let Some(kind) = &options.camera_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--camera-check needs the game (--install)");
+        };
+        let pass = camera_check::run(install, kind)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
     // No models named: the island (or, without an install, Jennifer's
     // grid, which shows only the ground).
     let gait = options.gait.unwrap_or(Gait::Idle);
@@ -1575,7 +2098,22 @@ fn run(
         return screenshot(&config, Some(install), &mode, &options, &out);
     }
     if let Some(out) = &options.screenshot {
-        return screenshot(&config, install.as_ref(), &mode, &options, out);
+        let shot = screenshot(&config, install.as_ref(), &mode, &options, out);
+        if options.pipeline_warm_check {
+            if let Err(e) = &shot {
+                eprintln!("pipeline-warm-check: the run failed: {e:#}");
+            }
+            let (ok, line) = warmup::verdict();
+            eprintln!("pipeline-warm-check: {line}");
+            errlog::exit(if ok && shot.is_ok() { 0 } else { 1 });
+        }
+        if options.pipelines_check {
+            if let Err(e) = &shot {
+                eprintln!("pipelines-check: the run failed: {e:#}");
+            }
+            pipelines_check();
+        }
+        return shot;
     }
 
     let event_loop = event_loop()?;
@@ -1606,6 +2144,9 @@ fn run(
         load: options.load.clone(),
         load_at: options.load_at,
         pause_at: options.pause_at,
+        newgame_cover_check: options.newgame_cover_check,
+        start: options.start,
+        launch_check: options.launch_check,
         successor: None,
         state: None,
         error: None,
@@ -1661,6 +2202,7 @@ pub struct Showcase {
 /// Frames timed before a screenshot.
 const FRAMES_TIMED: u32 = 60;
 
+#[allow(clippy::too_many_arguments)]
 fn build_scene(
     backend: &mut dyn RenderBackend,
     install: Option<&Install>,
@@ -1669,11 +2211,13 @@ fn build_scene(
     sea_level: f32,
     mission: bool,
     hero: Hero,
+    park: bool,
 ) -> anyhow::Result<Game> {
     let mut scene = Scene::new(backend)?;
     scene.hero = hero;
-    // The catalogue's vehicles are no mission's.
-    scene.park = !mission;
+    // The catalogue's vehicles are no mission's, nor a check's of the
+    // game's own placings (`park`).
+    scene.park = park && !mission;
     if double_sided {
         scene.materials.set_double_sided(backend, true)?;
     }
@@ -1846,12 +2390,7 @@ const PAUSE_SLOTS: u32 = 20;
 /// loads), by when its file was written.
 fn newest_save() -> Option<u32> {
     (0..=PAUSE_SLOTS)
-        .filter_map(|n| {
-            let when = std::fs::metadata(pause_save_path(n))
-                .and_then(|m| m.modified())
-                .ok()?;
-            Some((when, n))
-        })
+        .filter_map(|n| Some((save::SaveGame::modified(&pause_save_path(n))?, n)))
         .max()
         .map(|(_, n)| n)
 }
@@ -1871,11 +2410,17 @@ fn pause_saves(hero: Hero) -> Vec<pause::SaveEntry> {
     (0..=PAUSE_SLOTS)
         .filter_map(|n| {
             let path = pause_save_path(n);
-            let when = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+            let when = save::SaveGame::modified(&path)?;
             let s = save::SaveGame::read(&path).ok()?;
-            let secs = when
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+            // The record's own stamp (from the 360 code: `addSaveGame`'s
+            // fields, 0x8237E2F0); the file's time for an old TOML save.
+            let secs = match s.info.saved_at {
+                0 => when
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+                t => t,
+            };
+            let legacy = s.info.saved_at == 0;
             let pmc = s.pmc.unwrap_or_default();
             Some(pause::SaveEntry {
                 number: n,
@@ -1887,10 +2432,14 @@ fn pause_saves(hero: Hero) -> Vec<pause::SaveEntry> {
                 },
                 money: pmc.cash,
                 fuel: pmc.fuel,
-                played: String::new(),
-                last_contract: String::new(),
-                auto: n == 0,
-                percent: 0.0,
+                played: if legacy {
+                    String::new()
+                } else {
+                    m2_game::save_record::played_text(s.info.played)
+                },
+                last_contract: s.info.contract,
+                auto: n == 0 || s.info.autosave,
+                percent: f64::from(s.info.percent),
             })
         })
         .collect()
@@ -1903,13 +2452,26 @@ fn write_save(game: &Game, mission: Option<&mission::MissionLink>, path: &std::p
     };
     s.pmc = mission.and_then(mission::MissionLink::pmc_save);
     s.scripts = mission.and_then(mission::MissionLink::script_save);
+    // The record's stamp (from the 360 code, 0x8230C4A8): what the
+    // scripts' last `Sys.RequestAutosave` said, and whether this is their
+    // autosave's slot (0x8239ACB0).
+    let said = mission
+        .and_then(mission::MissionLink::autosave_info)
+        .unwrap_or_default();
+    s.info.played = said.played.max(0.0) as u32;
+    s.info.contract = said.contract;
+    s.info.percent = said.percent;
+    s.info.autosave = path.file_stem().is_some_and(|n| n == "m2-alpha-autosave");
     match s.write(path) {
         Ok(()) => {
             eprintln!(
-                "game saved to {} (cash {}, scripts' data {} bytes)",
+                "game saved to {} (cash {}, scripts' data {} bytes, played {}, last contract {:?}, {}% done)",
                 path.display(),
                 s.pmc.as_ref().map_or(0.0, |p| p.cash),
-                s.scripts.as_ref().map_or(0, String::len)
+                s.scripts.as_ref().map_or(0, String::len),
+                m2_game::save_record::played_text(s.info.played),
+                s.info.contract,
+                s.info.percent
             );
             if let Some(c) = mission.and_then(mission::MissionLink::contracts) {
                 eprintln!("game saved with {c}");
@@ -1923,14 +2485,455 @@ fn write_save(game: &Game, mission: Option<&mission::MissionLink>, path: &std::p
     }
 }
 
+/// Where a load left her (`--load-check`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadVerdict {
+    /// Within [`WORLD_CHECK_METRES`] of where she was saved.
+    Restored,
+    /// Within it of a start (where run A's play began, or this run's), not
+    /// of the saved place: the 360's load, which leaves her place to the
+    /// scripts' start.
+    ResetToStart,
+    /// Near neither.
+    Elsewhere,
+}
+
+impl LoadVerdict {
+    /// From her distances to the saved place and to the starts known.
+    fn from_gaps(saved: f32, starts: &[f32]) -> Self {
+        if saved <= WORLD_CHECK_METRES {
+            Self::Restored
+        } else if starts.iter().any(|&d| d <= WORLD_CHECK_METRES) {
+            Self::ResetToStart
+        } else {
+            Self::Elsewhere
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Restored => "RESTORED",
+            Self::ResetToStart => "RESET_TO_START",
+            Self::Elsewhere => "ELSEWHERE",
+        }
+    }
+}
+
+/// Her state as the load checks compare it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CheckState {
+    position: [f32; 3],
+    hp: f32,
+    max_hp: f32,
+    /// The rifle's rounds in its clip and stored, and a full clip.
+    rifle: [u32; 2],
+    rifle_full: u32,
+    grenades: u32,
+    weapon: String,
+}
+
+impl CheckState {
+    fn of(game: &Game) -> Option<Self> {
+        let p = game.scene.player.as_ref()?;
+        let c = &game.combat;
+        Some(Self {
+            position: p.character.position.to_array(),
+            hp: c.hp,
+            max_hp: c.max_hp,
+            rifle: [c.rifle_rounds.clip, c.rifle_rounds.stored],
+            rifle_full: c.rifle.clip,
+            grenades: c.grenades,
+            weapon: format!("{:?}", c.weapon),
+        })
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "{:?}, health {:.0} of {:.0}, {} up, rifle {:?} (full clip {}), grenades {}",
+            self.position,
+            self.hp,
+            self.max_hp,
+            self.weapon,
+            self.rifle,
+            self.rifle_full,
+            self.grenades
+        )
+    }
+}
+
+/// What run A (`--save-check-move`) keeps beside the save for run B
+/// (`m2-alpha-save<n>.check.txt`; invented, for the checks only): where
+/// play began, her state as saved, and the seconds played the record has.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CheckNote {
+    start: [f32; 3],
+    saved: CheckState,
+    played: u32,
+}
+
+impl CheckNote {
+    fn path(save: &std::path::Path) -> std::path::PathBuf {
+        let name = save
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let stem = name.split('.').next().unwrap_or("save").to_owned();
+        save.with_file_name(format!("{stem}.check.txt"))
+    }
+
+    fn to_text(&self) -> String {
+        let [x, y, z] = self.start;
+        let [a, b, c] = self.saved.position;
+        format!(
+            "start {x} {y} {z}\nsaved {a} {b} {c}\nhp {} {}\nrifle {} {} {}\ngrenades {}\nplayed {}\n",
+            self.saved.hp,
+            self.saved.max_hp,
+            self.saved.rifle[0],
+            self.saved.rifle[1],
+            self.saved.rifle_full,
+            self.saved.grenades,
+            self.played
+        )
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        let mut n = Self::default();
+        for line in text.lines() {
+            let mut w = line.split_whitespace();
+            let key = w.next()?;
+            let v: Vec<f32> = w.filter_map(|x| x.parse().ok()).collect();
+            match (key, v.as_slice()) {
+                ("start", [x, y, z]) => n.start = [*x, *y, *z],
+                ("saved", [x, y, z]) => n.saved.position = [*x, *y, *z],
+                ("hp", [h, m]) => (n.saved.hp, n.saved.max_hp) = (*h, *m),
+                ("rifle", [c, s, f]) => {
+                    n.saved.rifle = [*c as u32, *s as u32];
+                    n.saved.rifle_full = *f as u32;
+                }
+                ("grenades", [g]) => n.saved.grenades = *g as u32,
+                ("played", [p]) => n.played = *p as u32,
+                _ => return None,
+            }
+        }
+        Some(n)
+    }
+}
+
+/// `--load-check` (or `--save-check-no-world`): where she is after a load
+/// (now always the 360's way: the record and the scripts' `LoadSingleton`),
+/// against run A's note ([`CheckNote`]) and where this run began
+/// (`own_start`): place, health, rifle rounds, and the scripts' own clock
+/// (whether their save data came back). PASS when the load did what the
+/// 360's does: she is at a start ([`LoadVerdict::ResetToStart`]), at full
+/// health with a full rifle clip, and the scripts' clock carried on from
+/// the record's play time.
+fn load_check(
+    game: &Game,
+    link: &mut mission::MissionLink,
+    note: Option<&CheckNote>,
+    own_start: Option<[f32; 3]>,
+) -> bool {
+    use m2_math::glam::Vec3;
+    let Some(note) = note else {
+        eprintln!(
+            "load-check: FAIL: no check note beside the save (run A with --save-check-move first)"
+        );
+        return false;
+    };
+    let Some(now) = CheckState::of(game) else {
+        eprintln!("load-check: FAIL: she is not on the island");
+        return false;
+    };
+    let here = Vec3::from(now.position);
+    let gap = |to: [f32; 3]| here.distance(Vec3::from(to));
+    let level = |to: [f32; 3]| (here - Vec3::from(to)).with_y(0.0).length();
+    eprintln!("load-check: now: {}", now.summary());
+    eprintln!("load-check: saved: {}", note.saved.summary());
+    let mut starts = Vec::new();
+    for (what, at, start) in [
+        ("the saved place", Some(note.saved.position), false),
+        ("run A's start", Some(note.start), true),
+        ("this run's start", own_start, true),
+    ] {
+        match at {
+            Some(at) => {
+                eprintln!(
+                    "load-check: place vs {what} {at:?}: {:.1} m apart ({:.1} m level)",
+                    gap(at),
+                    level(at)
+                );
+                if start {
+                    starts.push(gap(at));
+                }
+            }
+            None => eprintln!("load-check: place vs {what}: not known"),
+        }
+    }
+    let verdict = LoadVerdict::from_gaps(gap(note.saved.position), &starts);
+    let full_health = (now.hp - now.max_hp).abs() < 0.5;
+    let full_clip = now.rifle[0] == now.rifle_full;
+    let clock = link.stamp_pause().map_or(0, |s| s.played.max(0.0) as u32);
+    let story = clock >= note.played;
+    let mut ok = verdict == LoadVerdict::ResetToStart;
+    for (what, good, said) in [
+        (
+            "health full",
+            full_health,
+            format!(
+                "{:.0} of {:.0} (saved {:.0})",
+                now.hp, now.max_hp, note.saved.hp
+            ),
+        ),
+        (
+            "rifle clip full",
+            full_clip,
+            format!("{:?} (saved {:?})", now.rifle, note.saved.rifle),
+        ),
+        (
+            "story data restored",
+            story,
+            format!(
+                "the scripts' clock {clock} s, the record's {} s",
+                note.played
+            ),
+        ),
+    ] {
+        eprintln!(
+            "load-check: {} {what}: {said}",
+            if good { "ok  " } else { "BAD " }
+        );
+        ok &= good;
+    }
+    eprintln!(
+        "load-check: {} ({:.1} m from the saved place; {WORLD_CHECK_METRES} m counts)",
+        verdict.name(),
+        gap(note.saved.position)
+    );
+    eprintln!("load-check: {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
+/// `--save-check-move`'s preparation for run A: where play began, when
+/// she was sent away.
+#[derive(Debug, Default)]
+struct MoveCheck {
+    start: Option<[f32; 3]>,
+    sent_at: Option<f32>,
+}
+
+/// When `--save-check-move` sends her away, seconds into play; how long
+/// she has to land there; how long after landing she is changed and
+/// saved (invented).
+const MOVE_CHECK_AT: f32 = 10.0;
+const MOVE_CHECK_LAND_LIMIT: f32 = 90.0;
+const MOVE_CHECK_SETTLE: f32 = 3.0;
+/// How far she must be from the start for run A to count.
+const MOVE_CHECK_METRES: f32 = 100.0;
+
+/// `--save-check-move`, a tick at `t` seconds: sends her to the first
+/// town ([`scene::DEFAULT_SPAWN`], land; from the boat start about 4.6
+/// km), and once she has landed there hurts her to half health, spends
+/// rifle rounds and a grenade and puts her second weapon up. `Some`
+/// when it is time to save (whether the preparation held), with the note
+/// for run B (its played time filled in once saved), else `None`.
+fn move_check(game: &mut Game, check: &mut MoveCheck, t: f32) -> Option<(bool, CheckNote)> {
+    use m2_math::glam::Vec3;
+    if t < MOVE_CHECK_AT {
+        return None;
+    }
+    let Some(sent) = check.sent_at else {
+        let p = game.scene.player.as_mut()?;
+        let start = p.character.position.to_array();
+        check.start = Some(start);
+        p.driving = None;
+        let (x, z) = scene::DEFAULT_SPAWN;
+        p.drop_at(Vec3::new(x, 400.0, z));
+        game.ride = None;
+        game.on_foot = true;
+        check.sent_at = Some(t);
+        eprintln!("save-check-move: play began at {start:?}; sent to ({x:.0}, {z:.0}) on foot");
+        return None;
+    };
+    let landed = game
+        .scene
+        .player
+        .as_ref()
+        .is_some_and(|p| p.landed && p.driving.is_none());
+    if !landed {
+        if t - sent > MOVE_CHECK_LAND_LIMIT {
+            eprintln!("save-check-move: FAIL: she had not landed {MOVE_CHECK_LAND_LIMIT} s after");
+            return Some((false, CheckNote::default()));
+        }
+        return None;
+    }
+    if t - sent < MOVE_CHECK_SETTLE {
+        return None;
+    }
+    let before = CheckState::of(game)?;
+    let c = &mut game.combat;
+    c.hp = (c.max_hp * 0.5).round().max(1.0);
+    c.rifle_rounds.clip = c.rifle_rounds.clip.saturating_sub(7);
+    c.grenades = c.grenades.saturating_sub(1);
+    if let Some(w) = c.second {
+        c.weapon = w;
+    }
+    let after = CheckState::of(game)?;
+    let start = check.start.unwrap_or_default();
+    let away = Vec3::from(after.position).distance(Vec3::from(start));
+    eprintln!("save-check-move: before: {}", before.summary());
+    eprintln!(
+        "save-check-move: saving: {} ({away:.0} m from the start)",
+        after.summary()
+    );
+    let moved = away > MOVE_CHECK_METRES;
+    let hurt = (after.hp - before.hp).abs() >= 0.5;
+    let armed = after.rifle != before.rifle
+        || after.grenades != before.grenades
+        || after.weapon != before.weapon;
+    for (what, ok) in [
+        ("moved over 100 m", moved),
+        ("health changed", hurt),
+        ("weapons or rounds changed", armed),
+    ] {
+        eprintln!(
+            "save-check-move: {} {what}",
+            if ok { "ok  " } else { "BAD " }
+        );
+    }
+    Some((
+        moved && hurt && armed,
+        CheckNote {
+            start,
+            saved: after,
+            played: 0,
+        },
+    ))
+}
+
+/// `--save-check`: saves the game to pause-menu slot `slot`, reads the
+/// file back and compares it with what was saved: the 360's record
+/// length and header, the character, cash and fuel, the scripts' save
+/// text, and the time played, contract and percent the pause screen
+/// stamped as it opened. Each line logged; whether all held.
+fn save_check(game: &Game, link: &mission::MissionLink, slot: u32) -> bool {
+    let path = pause_save_path(slot);
+    eprintln!("save-check: saving to slot {slot} ({})", path.display());
+    if !write_save(game, Some(link), &path) {
+        eprintln!("save-check: FAIL: nothing was saved");
+        return false;
+    }
+    let mut ok = true;
+    let mut check = |what: &str, good: bool, said: String| {
+        eprintln!(
+            "save-check: {} {what}: {said}",
+            if good { "ok  " } else { "BAD " }
+        );
+        ok &= good;
+    };
+    let bytes = std::fs::read(&path).unwrap_or_default();
+    check(
+        "record length",
+        bytes.len() == m2_game::save_record::FILE_LEN,
+        format!("{:#x} bytes", bytes.len()),
+    );
+    let header = bytes.get(..8).map(|b| {
+        (
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+        )
+    });
+    check(
+        "record header",
+        header
+            == Some((
+                m2_game::profile::RECORD_VERSION,
+                m2_game::profile::RECORD_SIZE,
+            )),
+        format!("version and size {header:x?}"),
+    );
+    let back = match save::SaveGame::read(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("save-check: FAIL: it does not read back: {e:#}");
+            return false;
+        }
+    };
+    check(
+        "character",
+        back.hero == Some(game.scene.hero),
+        format!("{:?} for {}", back.hero, game.scene.hero),
+    );
+    let pmc = link.pmc_save().unwrap_or_default();
+    let got = back.pmc.clone().unwrap_or_default();
+    check(
+        "cash and fuel",
+        (got.cash, got.fuel) == (pmc.cash.max(0.0).round(), pmc.fuel.round()),
+        format!(
+            "{} and {} (held {} and {})",
+            got.cash, got.fuel, pmc.cash, pmc.fuel
+        ),
+    );
+    let text = link.script_save();
+    check(
+        "scripts' save text",
+        back.scripts.is_some() && back.scripts == text,
+        format!(
+            "{} bytes back, {} held",
+            back.scripts.as_ref().map_or(0, String::len),
+            text.as_ref().map_or(0, String::len)
+        ),
+    );
+    let said = link.autosave_info().unwrap_or_default();
+    check(
+        "time played, contract, percent",
+        (
+            back.info.played,
+            back.info.contract.as_str(),
+            back.info.percent,
+        ) == (
+            said.played.max(0.0) as u32,
+            said.contract.as_str(),
+            said.percent,
+        ),
+        format!(
+            "{} {:?} {}%",
+            m2_game::save_record::played_text(back.info.played),
+            back.info.contract,
+            back.info.percent
+        ),
+    );
+    let now = save::now_secs();
+    check(
+        "time stamp",
+        back.info.saved_at <= now && now - back.info.saved_at < 60,
+        format!(
+            "{} ({} s ago)",
+            back.info.saved_at,
+            now.saturating_sub(back.info.saved_at)
+        ),
+    );
+    let world = path.with_extension(save::STALE_WORLD_EXT);
+    check(
+        "the record alone (no world file)",
+        !world.exists(),
+        format!(
+            "{} {}",
+            world.display(),
+            if world.exists() { "there" } else { "absent" }
+        ),
+    );
+    eprintln!("save-check: {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
 /// The launch's arguments `args` with `--load save` in place of any
 /// `--load` they had, and without `--load-at` (which would load again).
 fn args_loading(args: impl IntoIterator<Item = String>, save: &std::path::Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut args = args.into_iter();
     while let Some(a) = args.next() {
-        if a == "--load" || a == "--load-at" {
+        if a == "--load" || a == "--load-at" || a == "--load-slot" {
             args.next();
+        } else if a == "--new-game" {
         } else {
             out.push(a);
         }
@@ -1946,10 +2949,10 @@ fn args_front_end(args: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut args = args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--load" => {
+            "--load" | "--load-slot" => {
                 args.next();
             }
-            "--to-front-end" => {}
+            "--to-front-end" | "--new-game" => {}
             _ => out.push(a),
         }
     }
@@ -2043,6 +3046,80 @@ fn log_gpu_memory(backend: &WgpuBackend, game: &Game) {
     );
 }
 
+/// What the frames have made of pipelines, for `--pipelines-check`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PipelineFrames {
+    /// Frames noted, and the first one's pipelines made (and ms).
+    frames: u64,
+    first: Option<(u32, f32)>,
+    /// Frames that made any, and the most one made (and ms).
+    making: u64,
+    most: (u32, f32),
+}
+
+impl PipelineFrames {
+    /// A frame made `made` pipelines in `ms`.
+    fn note(&mut self, made: u32, ms: f32) {
+        self.frames += 1;
+        self.first.get_or_insert((made, ms));
+        if made > 0 {
+            self.making += 1;
+            if ms > self.most.1 {
+                self.most = (made, ms);
+            }
+        }
+    }
+
+    /// `--pipelines-check`'s verdict: the first frame drawn must have
+    /// made pipelines (the scene's kinds of draw, met for the first time),
+    /// and say so.
+    fn verdict(&self) -> (bool, String) {
+        let summary = format!(
+            "{} frames, {} made pipelines, the most +{} in {:.0} ms",
+            self.frames, self.making, self.most.0, self.most.1
+        );
+        match self.first {
+            Some((made, ms)) if made > 0 => (
+                true,
+                format!("PASS the first frame made +{made} in {ms:.0} ms; {summary}"),
+            ),
+            Some(_) => (false, format!("FAIL the first frame made none; {summary}")),
+            None => (false, "FAIL no frame was drawn".to_owned()),
+        }
+    }
+}
+
+thread_local! {
+    static PIPELINE_FRAMES: std::cell::Cell<PipelineFrames> =
+        const { std::cell::Cell::new(PipelineFrames { frames: 0, first: None, making: 0, most: (0, 0.0) }) };
+}
+
+/// The pipelines the backend made for this frame's draws: their time is
+/// the `draw: pipelines` span (inside `draw`), and a frame that made any
+/// logs `pipelines: +N (total M) in X ms`.
+fn note_pipelines(backend: &mut WgpuBackend) {
+    let work = backend.take_pipeline_work();
+    let ms = work.took.as_secs_f32() * 1000.0;
+    PIPELINE_FRAMES.with(|p| {
+        let mut f = p.get();
+        f.note(work.made, ms);
+        p.set(f);
+    });
+    if let Some(line) = work.line() {
+        spans::add("draw: pipelines", work.took);
+        eprintln!("{line}");
+    }
+    warmup::drew(backend, work.made);
+}
+
+/// `--pipelines-check`: prints the verdict of the run's frames
+/// ([`PipelineFrames::verdict`]) and exits 1 on a FAIL, 0 on a PASS.
+fn pipelines_check() -> ! {
+    let (ok, line) = PIPELINE_FRAMES.with(|p| p.get().verdict());
+    eprintln!("pipelines-check: {line}");
+    errlog::exit(if ok { 0 } else { 1 });
+}
+
 /// Streams around the player (or camera) and draws a frame.
 fn render(
     backend: &mut WgpuBackend,
@@ -2051,21 +3128,39 @@ fn render(
     aspect: f32,
     hud: Option<&mut ui::Hud>,
 ) -> anyhow::Result<()> {
+    render_frame(backend, game, fov, aspect, hud, true)
+}
+
+/// As [`render`]; `world` false streams but draws no world (the new
+/// game's cover, [`cover`], before she is placed): the frame is the HUD's
+/// alone.
+fn render_frame(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    hud: Option<&mut ui::Hud>,
+    world: bool,
+) -> anyhow::Result<()> {
     game.lens = (fov, aspect);
     let mut view = game.view(fov, aspect);
     if game.scene.world.is_some() {
         view.lighting.fog_density = 0.00025;
     }
     let focus = game.focus();
+    warmup::step(backend);
     spans::time("stream", || game.scene.update(backend, focus))?;
     log_gpu_memory(backend, game);
     let mut queue = DrawQueue::new();
     spans::time("draw", || -> anyhow::Result<()> {
         backend.begin_frame(&view)?;
-        game.scene.draw(backend, &mut queue, &view, &game.combat)?;
+        if world {
+            game.scene.draw(backend, &mut queue, &view, &game.combat)?;
+        }
         spans::drawn(queue.flush(&view, backend)?.draws);
         Ok(())
     })?;
+    note_pipelines(backend);
     spans::time("present", || match hud {
         Some(hud) => backend.end_frame_with(&mut |t| hud.paint(t)),
         None => backend.end_frame(),
@@ -2230,6 +3325,51 @@ fn traffic_for_screenshot(
     let mut next_log = 0.0;
     // What lives near her, every 2 s.
     game.census.get_or_insert((2.0, 0.0, 2.0));
+    // Out of every road spawner's reach (q770, e763fcb9: "no traffic car
+    // came out" in 30 s at the start), she is stood by the nearest one
+    // that sends a car along a road: check set-up, not the game's.
+    for _ in 0..(2.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+    }
+    let focus = game.focus();
+    let people = &game.scene.people;
+    let (road, rejects) = game.traffic.nearest_road(focus, |l| people.layer_in(l));
+    eprintln!(
+        "traffic: road spawners turned away: {} standing (no route), {} with nothing listed, {} with their layer not in",
+        rejects.standing, rejects.nothing_listed, rejects.layer_out
+    );
+    match road {
+        Some((e, name, at, forward, reach)) => {
+            let off = flat_distance(at, focus);
+            if off > reach * TRAFFIC_STAND {
+                let side = forward.cross(m2_math::glam::Vec3::Y).normalize_or_zero();
+                let stand = at + side * TRAFFIC_ASIDE;
+                if let Some(p) = game.scene.player.as_mut() {
+                    p.drop_at(stand);
+                }
+                eprintln!(
+                    "traffic: she is put {TRAFFIC_ASIDE} m beside spawner {e:#x} ({name}, reach {reach:.0} m), {off:.0} m from where she was"
+                );
+                let waited = Instant::now();
+                while !game.scene.player.as_ref().is_some_and(|p| p.landed)
+                    && waited.elapsed() < Duration::from_secs(60)
+                {
+                    game.step(Intent::default(), tick);
+                    render(backend, game, fov, aspect, None)?;
+                }
+            } else {
+                eprintln!(
+                    "traffic: spawner {e:#x} ({name}) is {off:.0} m off, within its reach {reach:.0} m"
+                );
+            }
+        }
+        None => eprintln!(
+            "traffic: no road spawner with its layer in to stand her by (see the counts above)"
+        ),
+    }
+    // Each traffic car seen: where first seen and the farthest from there.
+    let mut seen: std::collections::HashMap<u32, (m2_math::glam::Vec3, f32)> =
+        std::collections::HashMap::new();
     while t <= seconds {
         if t >= next_log {
             next_log += 5.0;
@@ -2253,6 +3393,82 @@ fn traffic_for_screenshot(
         game.step(Intent::default(), tick);
         render(backend, game, fov, aspect, None)?;
         t += tick;
+        if let Some(world) = &game.scene.world {
+            for v in &game.scene.vehicles {
+                let (Some((e, _, _)), Some(id)) = (v.spot, v.id) else {
+                    continue;
+                };
+                if !game.traffic.is_traffic(e) {
+                    continue;
+                }
+                let Some(m) = world.physics.vehicle_transform(id) else {
+                    continue;
+                };
+                let at = m.w_axis.truncate();
+                let entry = seen.entry(e).or_insert((at, 0.0));
+                entry.1 = entry.1.max(at.distance(entry.0));
+            }
+        }
+    }
+    let upside_down: Vec<String> = game.scene.world.as_ref().map_or(Vec::new(), |world| {
+        game.scene
+            .vehicles
+            .iter()
+            .filter(|v| v.spot.is_some_and(|(e, _, _)| game.traffic.is_traffic(e)))
+            .filter_map(|v| {
+                let m = world.physics.vehicle_transform(v.id?)?;
+                (m.transform_vector3(m2_math::glam::Vec3::Y)
+                    .normalize_or_zero()
+                    .y
+                    < 0.0)
+                    .then(|| v.spec.label.clone())
+            })
+            .collect()
+    });
+    let moved = seen
+        .values()
+        .filter(|(_, far)| *far >= TRAFFIC_MOVED)
+        .count();
+    eprintln!(
+        "traffic: {} traffic cars seen in {seconds:.0} s, {moved} went at least {TRAFFIC_MOVED} m, {} upside down",
+        seen.len(),
+        upside_down.len()
+    );
+    match traffic_verdict(seen.len(), moved, &upside_down) {
+        Ok(()) => eprintln!("traffic: PASS"),
+        Err(why) => eprintln!("traffic: FAIL {why}"),
+    }
+    Ok(())
+}
+
+/// How far a traffic car must get from where it was first seen to count
+/// as going, metres (`--traffic`).
+const TRAFFIC_MOVED: f32 = 10.0;
+
+/// `--traffic` stands her by the nearest road spawner when she is farther
+/// from it than this share of its reach, this many metres to the side of
+/// where its car starts (check set-up; invented).
+const TRAFFIC_STAND: f32 = 0.5;
+const TRAFFIC_ASIDE: f32 = 15.0;
+
+/// Level distance between two points, metres.
+fn flat_distance(a: m2_math::glam::Vec3, b: m2_math::glam::Vec3) -> f32 {
+    a.with_y(0.0).distance(b.with_y(0.0))
+}
+
+/// `--traffic`'s verdict: at least one traffic car seen, at least one
+/// going ([`TRAFFIC_MOVED`]), none upside down.
+fn traffic_verdict(seen: usize, moved: usize, upside_down: &[String]) -> Result<(), String> {
+    if seen == 0 {
+        return Err("no traffic car came out".to_owned());
+    }
+    if moved == 0 {
+        return Err(format!(
+            "none of {seen} traffic cars went {TRAFFIC_MOVED} m"
+        ));
+    }
+    if !upside_down.is_empty() {
+        return Err(format!("upside down: {}", upside_down.join(", ")));
     }
     Ok(())
 }
@@ -2267,6 +3483,7 @@ fn screenshot(
     let (w, h) = (config.window.width, config.window.height);
     let mut backend = WgpuBackend::headless(w, h)?;
     eprintln!("adapter: {:?}", backend.adapter_summary());
+    warmup::start(&mut backend, true);
     let mut game = build_scene(
         &mut backend,
         install,
@@ -2275,6 +3492,9 @@ fn screenshot(
         config.world.sea_level,
         options.mission,
         config.hero,
+        // Not by a check of how the layers' vehicles stand: the
+        // catalogue's are the port's own (q769h: two landed on trailers).
+        !options.parked_settle_check,
     )?;
     start_startup(
         &mut game,
@@ -2525,9 +3745,10 @@ fn screenshot(
             aspect,
             out,
         )?);
-    } else if let Some(s) = &options.load {
-        // Without the scripts only the world's part loads.
-        game.load(s.clone());
+    } else if options.load.is_some() {
+        // Without the scripts only the world's reset of the 360's load
+        // (0x8230C740) is done: the rest is the scripts'.
+        game.reset_for_load();
     }
     if let Some(path) = &options.save_to {
         write_save(&game, link.as_ref(), path);
@@ -2557,6 +3778,8 @@ fn screenshot(
         stagger_check(&mut game);
     } else if options.disguise_check {
         disguise_check();
+    } else if options.photo_check && game.on_foot && game.scene.player.is_some() {
+        photo::check(&mut backend, &mut game, fov, aspect, out);
     } else if options.shuffle_test && game.on_foot && game.scene.player.is_some() {
         shuffle_test(&mut game);
     } else if options.fight && game.on_foot && game.scene.player.is_some() {
@@ -2963,6 +4186,10 @@ fn screenshot(
             eprintln!("behind: {line}");
         }
     }
+    if options.flicker_check {
+        let ok = flicker::check(&mut backend, &mut game, fov, aspect, out)?;
+        errlog::exit(if ok { 0 } else { 1 });
+    }
     if let (Some(reach), Some(link)) = (options.mission_look, &link) {
         look_at_marker(&mut backend, &mut game, link, reach, fov, aspect)?;
     }
@@ -3245,6 +4472,7 @@ fn run_bench(
         game.scene.draw(backend, &mut queue, &view, &game.combat)?;
         part(2, &mut lap, &mut cpu);
         let drawn = queue.flush(&view, backend)?.draws as u64;
+        note_pipelines(backend);
         part(3, &mut lap, &mut cpu);
         backend.end_frame()?;
         part(4, &mut lap, &mut cpu);
@@ -4259,6 +5487,7 @@ fn front_end_offscreen(
         config.world.sea_level,
         false,
         config.hero,
+        true,
     )?;
     let mut hud = ui::Hud::new();
     let mut shell = gamehud::GameHud::start_shell(install);
@@ -4656,6 +5885,9 @@ fn mission_for_screenshot(
     out: &std::path::Path,
 ) -> anyhow::Result<mission::MissionLink> {
     let tick = TICK.as_secs_f32();
+    if options.load_check && options.load.is_none() {
+        eprintln!("load-check: FAIL needs --load <save>");
+    }
     let mut link = mission::MissionLink::start(install, options.mission_drivers.clone())
         .with_save(options.load.clone())
         .with_support(options.support.clone())
@@ -4665,11 +5897,15 @@ fn mission_for_screenshot(
         .with_skip_to(options.skip_to.clone())
         .with_job_near(options.job_near)
         .with_mine_check(options.mine_check)
-        .with_object_sound_check(options.object_sound_check);
+        .with_object_sound_check(options.object_sound_check)
+        .with_paradrop_check(options.paradrop_check);
     link.check_node_damage = options.check_node_damage;
     link.check_building_damage = options.check_building_damage;
     if options.part_destroy_check {
         link.part_destroy_check = Some(mission::PartDestroyCheck::default());
+    }
+    if options.sat_blip_check {
+        link.sat_blip_check = Some(mission::SatBlipCheck::default());
     }
     let started = Instant::now();
     while !link.running() && started.elapsed() < Duration::from_secs(300) {
@@ -4702,6 +5938,13 @@ fn mission_for_screenshot(
         options.mission_seconds
     } else {
         10.0
+    };
+    // `--pickup-event-check` needs its 10 s, two items 4 s apart and
+    // 20 s to take them: a run long enough for all of it.
+    let seconds = if options.pickup_event_check {
+        seconds.max(PICKUP_CHECK_SECONDS)
+    } else {
+        seconds
     };
     let mut auto = options.autoplay.then(autoplay::Autoplay::default);
     // How long the scripts' transit map has been up.
@@ -4807,9 +6050,13 @@ fn mission_for_screenshot(
     let (mut hijack_running, mut hijack_shots) = (0.0f32, 0u32);
     let mut action_since: Option<u32> = None;
     let mut placed_tried = std::collections::HashSet::new();
+    let mut pickup_check = options.pickup_event_check.then(PickupEventCheck::default);
     let mut death_check = options.death_check.then(DeathCheck::default);
     // Seconds she has been where --props-check hits the props.
     let mut props_ready = 0.0;
+    let mut cargo_wait =
+        (options.cargo_check || options.cargo_settle_check).then(CargoWait::default);
+    let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
     let mut context = ContextCheck::default();
@@ -4839,6 +6086,8 @@ fn mission_for_screenshot(
     // `--mission-shots` pictured so far (they are kept sorted).
     let mut mission_shots_taken = 0;
     let mut support_denials = 0u32;
+    let mut move_prep = MoveCheck::default();
+    let mut own_start: Option<[f32; 3]> = None;
     for i in 0..(seconds / tick).round() as u32 {
         lap.mark("loop: pictures and checks");
         let intent = match auto.as_mut().filter(|_| play_done.is_none()) {
@@ -4924,11 +6173,30 @@ fn mission_for_screenshot(
                     a.support_denied = true;
                 }
                 support_denials = denials;
-                let keep = link.kept_within();
+                let deaths = link.deaths_watched(game);
+                if deaths.len() != a.death_watched.len() {
+                    eprintln!(
+                        "autoplay: the scripts wait for {} object(s) to die",
+                        deaths.len()
+                    );
+                }
+                a.death_watched = deaths;
+                // The boundaries she is kept within, and one she has left
+                // while the scripts wait for her to come back into it (an
+                // out-of-bounds timer running: PmcCon018 cancels 10 s on).
+                let mut keep = link.kept_within();
+                a.boundaries.extend(keep.iter().map(|k| k.guid));
+                let kept: Vec<u32> = keep.iter().map(|k| k.guid).collect();
+                keep.extend(
+                    link.entries_watched()
+                        .into_iter()
+                        .filter(|k| a.boundaries.contains(&k.guid) && !kept.contains(&k.guid)),
+                );
                 if keep.len() != a.keep.len() {
                     eprintln!(
-                        "autoplay: kept within {} region(s) the scripts watch her leave",
-                        keep.len()
+                        "autoplay: kept within {} region(s) the scripts watch her leave: {:x?}",
+                        keep.len(),
+                        keep.iter().map(|k| k.guid).collect::<Vec<_>>()
                     );
                 }
                 a.keep = keep;
@@ -4945,6 +6213,9 @@ fn mission_for_screenshot(
             None => Intent::default(),
         };
         lap.mark("loop: autoplay and what it reads");
+        if let Some(c) = &mut pickup_check {
+            c.tick(game, &link, tick);
+        }
         if let Some(hp) = options.hurt
             && i == (HURT_AT / tick).round() as u32
         {
@@ -5376,6 +6647,49 @@ fn mission_for_screenshot(
                 game.save_icon = game::SAVE_ICON_SECONDS;
             }
         }
+        // `--save-check-move`: she is sent away, hurt and re-armed first;
+        // the save waits for it.
+        let prepared = match (options.save_check, options.save_check_move) {
+            (Some(_), true) => move_check(game, &mut move_prep, i as f32 * tick),
+            (Some(_), false) => {
+                (i as f32 * tick >= SAVE_CHECK_AFTER).then(|| (true, CheckNote::default()))
+            }
+            _ => None,
+        };
+        if let (Some(slot), Some((ready, mut note))) = (options.save_check, prepared) {
+            // Saved from the pause menu, as the 360 saves: the pause
+            // screen opening stamps the progress first.
+            link.stamp_pause();
+            let saved = save_check(game, &link, slot);
+            if options.save_check_move {
+                // For run B: what was saved, and where play began.
+                let path = pause_save_path(slot);
+                note.played = save::SaveGame::read(&path).map_or(0, |s| s.info.played);
+                if let Err(e) = std::fs::write(CheckNote::path(&path), note.to_text()) {
+                    eprintln!("save-check-move: could not keep the check note: {e}");
+                }
+            }
+            errlog::exit(if ready && saved { 0 } else { 1 });
+        }
+        if options.load_check && own_start.is_none() {
+            own_start = game
+                .scene
+                .player
+                .as_ref()
+                .map(|p| p.character.position.to_array());
+        }
+        if options.load_check && i as f32 * tick >= SAVE_CHECK_AFTER {
+            let note = options
+                .load_path
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(CheckNote::path(p)).ok())
+                .and_then(|t| CheckNote::from_text(&t));
+            errlog::exit(if load_check(game, &mut link, note.as_ref(), own_start) {
+                0
+            } else {
+                1
+            });
+        }
         // With --placed-check, what the layers have put out is tried
         // every few seconds ([`placed::check`]).
         // Not before she is ashore: the first contract's boat ride is
@@ -5390,6 +6704,32 @@ fn mission_for_screenshot(
             && game.scene.player.as_ref().is_some_and(|p| p.landed)
         {
             placed::check(game, &mut placed_tried, tick);
+        }
+        // With --cargo-check, once the contract has put out a vehicle with
+        // cargo aboard (she is put by it so it streams in), it is driven
+        // ([`cargo_check`]); then the run ends.
+        if let Some(w) = &mut cargo_wait
+            && i % (1.0 / tick).round() as u32 == 0
+            && w.tick(
+                game,
+                link.place_named(CARGO_TRUCK),
+                &link.marked_places(),
+                1.0,
+            )
+        {
+            if options.cargo_settle_check {
+                cargo_settle_check(game, tick);
+            } else {
+                cargo_check(game, tick);
+            }
+            break;
+        }
+        // With --parked-car-sleeps-check, the layers' parked cars and tanks
+        // are watched from when each is placed; then the run ends.
+        if let Some(w) = &mut parked_sleep
+            && w.tick(game, tick)
+        {
+            break;
         }
         // With --props-check, every placed prop is hit once she has been
         // ashore (and in --props-area, if given) a while, for the
@@ -5566,6 +6906,7 @@ fn mission_for_screenshot(
             for step in screen_cycle.update(wanted, tick, false) {
                 eprintln!("loading screen: {step:?} at {:.1} s", i as f32 * tick);
             }
+            warmup::screen(screen_cycle.up());
         }
         // `--shop-key`: the shop key pressed, by the clock, as in play,
         // with cash given her as the contract ends (as if picked up) for
@@ -5930,7 +7271,7 @@ fn mission_for_screenshot(
             eprintln!(
                 "after contract tally {:.0} s: {}; {}; {}",
                 i as f32 * tick,
-                game.combat.tally.line(game.combat.fired.rifle),
+                game.combat.tally.line(game.combat.fired.total()),
                 game.scene.people.idle.line(),
                 game.scene.people.fight_summary()
             );
@@ -6293,6 +7634,9 @@ fn mission_for_screenshot(
             break;
         }
     }
+    if let Some(c) = &pickup_check {
+        c.finish(game);
+    }
     if let Some(sc) = &shop_check {
         for line in sc.summary() {
             eprintln!("{line}");
@@ -6320,6 +7664,9 @@ fn mission_for_screenshot(
     // A `--part-destroy-check` that never passed or failed fails here,
     // naming the step it was waiting on.
     if let Some(c) = link.part_destroy_check.as_mut() {
+        c.finish();
+    }
+    if let Some(c) = link.sat_blip_check.as_mut() {
         c.finish();
     }
     if auto.is_some() {
@@ -7602,6 +8949,37 @@ fn homing_check(game: &mut Game, tick: f32) {
     eprintln!("homing-check: FAIL {why} in {HOMING_CHECK_SECONDS} s");
 }
 
+/// How far `--drive`'s 4 s at full throttle must take her vehicle,
+/// metres (the "hardly moved" line's own 8 m).
+const DRIVE_MOVED: f32 = 8.0;
+
+/// `--drive`'s verdict: she still drives (`moved` is how far it went,
+/// `None` when she doesn't), it went [`DRIVE_MOVED`] or more, it stands
+/// upright (`up`, its up axis's height, over 0.5) and isn't wrecked.
+/// Ploughing (let go to settle) asks only that it is upright and whole.
+fn drive_verdict(
+    moved: Option<f32>,
+    up: Option<f32>,
+    wrecked: bool,
+    ploughing: bool,
+) -> Result<(), String> {
+    let Some(moved) = moved else {
+        return Err("she drives nothing at the end".to_owned());
+    };
+    if wrecked {
+        return Err("her vehicle is wrecked".to_owned());
+    }
+    match up {
+        Some(u) if u > 0.5 => {}
+        Some(u) => return Err(format!("not upright (up {u:.2})")),
+        None => return Err("her vehicle has no body".to_owned()),
+    }
+    if !ploughing && moved < DRIVE_MOVED {
+        return Err(format!("it went {moved:.1} m, not {DRIVE_MOVED}"));
+    }
+    Ok(())
+}
+
 fn drive_for_screenshot(
     backend: &mut WgpuBackend,
     game: &mut Game,
@@ -7611,6 +8989,17 @@ fn drive_for_screenshot(
     install: Option<&Install>,
 ) -> anyhow::Result<()> {
     game.combat.homing_check = options.homing_check;
+    if (options.prop_bodies_check || options.prop_limits_check)
+        && let Some(w) = game.scene.world.as_mut()
+    {
+        // The island's placed objects that come loose whole are bodies
+        // from stream-in (`World::bodies_on`); any standing already now.
+        let made = w.make_bodies();
+        eprintln!(
+            "prop-bodies-check: she is at {:.0}; {made} placed objects standing became bodies",
+            game.focus()
+        );
+    }
     let tick = TICK.as_secs_f32();
     let started = Instant::now();
     loop {
@@ -7635,13 +9024,18 @@ fn drive_for_screenshot(
     for _ in 0..90 {
         game.step(Intent::default(), tick);
     }
+    if options.vehicle_gravity_check {
+        return vehicle_gravity_check(backend, game, fov, aspect, tick, options.vehicle.as_deref());
+    }
     // A vehicle asked for that isn't parked here: one is parked. With
     // `--seat-check` it must have a gunner's own entrance (the island's
     // own M151 Softtop has none), so the start position doesn't matter.
+    let only_model = wreck_blast_model(game, options);
     if let Some(want) = &options.vehicle {
         let fits = |v: &crate::scene::ParkedVehicle| {
             v.id.is_some()
                 && v.spec.label.to_ascii_lowercase().contains(want.as_str())
+                && only_model.is_none_or(|m| v.spec.model == m)
                 && (!options.seat_check
                     || v.spec
                         .seating
@@ -7659,6 +9053,7 @@ fn drive_for_screenshot(
                     c.vehicles
                         .iter()
                         .filter(|e| e.label.to_ascii_lowercase().contains(want.as_str()))
+                        .filter(|e| only_model.is_none_or(|m| e.model == m))
                         .cloned()
                         .collect()
                 })
@@ -7736,8 +9131,29 @@ fn drive_for_screenshot(
         }
         return board_for_check(game, options, tick);
     }
+    if options.prop_bodies_check {
+        return prop_bodies_check(backend, game, fov, aspect, tick);
+    }
+    if options.parked_settle_check {
+        return parked_settle_check(
+            backend,
+            game,
+            fov,
+            aspect,
+            tick,
+            options.settle_given,
+            options.settle_least,
+        );
+    }
+    if options.prop_limits_check {
+        return prop_limits_check(backend, game, fov, aspect, tick);
+    }
     if options.swim_check {
         swim_check(game, tick);
+        return Ok(());
+    }
+    if options.sink_check {
+        sink_check(game, tick, options.sink_jennifer);
         return Ok(());
     }
     if options.impact_check {
@@ -7758,6 +9174,7 @@ fn drive_for_screenshot(
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| v.spec.label.to_ascii_lowercase().contains(want.as_str()))
+                .filter(|(_, v)| only_model.is_none_or(|m| v.spec.model == m))
                 .filter_map(|(i, v)| {
                     let at = world?
                         .physics
@@ -7785,6 +9202,24 @@ fn drive_for_screenshot(
     }
     if options.gravity_check {
         gravity_check(game);
+        return Ok(());
+    }
+    if let Some(mode) = options.toss_check.as_deref() {
+        toss_check(game, tick, mode);
+        return Ok(());
+    }
+    if options.runover_check {
+        let ok = runover_check(game, tick);
+        errlog::exit(if ok { 0 } else { 1 });
+    }
+    if options.ditch_check {
+        ditch_check(game, tick);
+        return Ok(());
+    }
+    // No drive: the car is put at Xenia's wreck spot as it stands
+    // (q728m, q728n: the drive left it upside down on the coast).
+    if options.wreck_blast_check {
+        wreck_blast_check(game, tick, options.wreck_blast_at);
         return Ok(());
     }
     let label = game
@@ -7932,6 +9367,31 @@ fn drive_for_screenshot(
                     break;
                 }
             }
+        }
+    }
+    {
+        let driven_now = game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .map(|i| &game.scene.vehicles[i]);
+        let up = driven_now
+            .and_then(|v| game.scene.world.as_ref()?.physics.vehicle_transform(v.id?))
+            .map(|m| {
+                m.transform_vector3(m2_math::glam::Vec3::Y)
+                    .normalize_or_zero()
+                    .y
+            });
+        let verdict = drive_verdict(
+            from.zip(game.driving()).map(|(a, (b, _))| (b - a).length()),
+            up,
+            driven_now.is_some_and(|v| v.wrecked),
+            ploughing,
+        );
+        match verdict {
+            Ok(()) => eprintln!("drive: PASS"),
+            Err(why) => eprintln!("drive: FAIL {why}"),
         }
     }
     if let (Some(from), Some((to, speed))) = (from, game.driving()) {
@@ -8095,6 +9555,18 @@ fn drive_for_screenshot(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    if options.wreck_rider_check {
+        wreck_rider_check(game, tick);
+        return Ok(());
+    }
+    if options.exit_land_check {
+        exit_land_check(game, tick);
+        return Ok(());
+    }
+    if options.no_blast_check {
+        no_blast_check(game, tick);
+        return Ok(());
+    }
     if options.wreck {
         wreck_at_speed(game, tick);
     }
@@ -8105,6 +9577,7 @@ fn drive_for_screenshot(
         fuel_check(game, tick);
     }
     if options.look != 0.0 || options.fire {
+        game.combat.log_rounds = options.fire_rounds.is_some();
         // Stop, then swing the camera and watch the turret follow.
         let brake = Intent {
             hold_jump: true,
@@ -8128,10 +9601,13 @@ fn drive_for_screenshot(
             } else {
                 m2_math::glam::Vec2::ZERO
             };
+            // `--gunner`: put at the vehicle's next armed seat first (a
+            // test's shortcut: no key moves her there in play).
+            if options.gunner && i == 0 {
+                game.combat.seat = 1;
+            }
             let trigger = combat::Trigger {
                 fire: options.fire && i == 89,
-                // `--gunner`: to the gunner's seat first.
-                seat: options.gunner && i == 0,
                 ..combat::Trigger::default()
             };
             game.step(
@@ -8180,6 +9656,21 @@ fn drive_for_screenshot(
                     );
                 }
             }
+        }
+        if let Some(n) = options.fire_rounds {
+            // Long enough for N shells at the slowest cannon read (45 a
+            // minute), then the coax held.
+            let shells = (n as f32 * 60.0 / 45.0 / tick).ceil() as usize + 30;
+            let coax = (3.0 / tick).ceil() as usize;
+            for k in 0..shells + coax {
+                let trigger = combat::Trigger {
+                    fire: k < shells,
+                    aim: k >= shells,
+                    ..combat::Trigger::default()
+                };
+                game.step(Intent { trigger, ..brake }, tick);
+            }
+            eprintln!("vfire: {n} shells' time and 3 s of the coax held");
         }
         if options.fire {
             describe_vehicle_fire(game);
@@ -8856,6 +10347,1270 @@ fn shoot_up(game: &mut Game, rounds: u32, tick: f32) {
 /// `--swim-check`: she is put in the nearest water over 4 m deep (looked
 /// for in rings out to 600 m) and swims forward for 4 s walking, at her
 /// pace and sprinting, through the game's tick; logs her speed each time.
+/// `--cargo-check`: Xenia's El Grande profile (`elgrande-crates.md`) on
+/// the first vehicle with cargo aboard (OilCon020's El Grande and its
+/// crates), her at the wheel: standing 3 s, full throttle straight 6 s
+/// (held to 11 m/s), a hard left turn at speed 2 s, hard braking (reverse
+/// throttle) until it stops or 4 s, then standing 3 s. Each crate's shift
+/// in the truck's frame from where it started is logged 4 times a
+/// second, and at each phase's end the median and most shift of those
+/// still aboard and how many have come off, as `cargo-check: <phase>:
+/// median <m> m, max <m> m, <n> of <k> off`.
+/// How long `--cargo-check` waits for a vehicle with cargo aboard after
+/// she is put by one that might carry some, seconds.
+const CARGO_WAIT: f32 = 60.0;
+
+/// OilCon020's El Grande with the gun crates: its layer entity's name
+/// (`vz_state_oilcon020`, guid 0xFA056, at about [2756, -34, -423]).
+/// From samples. The q680g run went to the scripts' first marker instead,
+/// [2632, -14, -998], 590 m from the truck, and it never streamed in.
+const CARGO_TRUCK: &str = "GunPickup";
+
+/// `--cargo-check`'s wait in the mission for a vehicle with cargo aboard
+/// (the contract's layers put out OilCon020's El Grande and its crates):
+/// each second, once a vehicle carries cargo it is time; before that,
+/// she is put 8 m from an El Grande that is out, else from the contract's
+/// truck where its layer has it ([`CARGO_TRUCK`]), else from the place the
+/// scripts mark first, else from
+/// the first vehicle, so the truck and its crates stream in; [`CARGO_WAIT`] s after, a `FAIL` with what was there.
+#[derive(Debug, Default)]
+struct CargoWait {
+    t: f32,
+    put_at: Option<f32>,
+    /// When she was put at [`CARGO_APPROACH`] from the contract's truck.
+    near_at: Option<f32>,
+    done: bool,
+}
+
+/// How far from the contract's truck she is first put, metres: within its
+/// `HibernationControl` reach (1.2 x 250 = 300 m: it comes out and its
+/// springs settle it) but beyond its crates' (1.2 x 100 and 1.2 x 65), as
+/// she comes up to it in Xenia cargo1 (the truck out with her 240 m away,
+/// asleep 2.6 s after; the crates out at 120 and 78 m, 18 and 22 s later).
+/// Once it sleeps she is put by it.
+const CARGO_APPROACH: f32 = 200.0;
+
+impl CargoWait {
+    fn tick(
+        &mut self,
+        game: &mut Game,
+        truck: Option<m2_math::glam::Vec3>,
+        marks: &[m2_math::glam::Vec3],
+        dt: f32,
+    ) -> bool {
+        use m2_math::glam::Vec3;
+        if self.done {
+            return false;
+        }
+        self.t += dt;
+        let vehicles = &game.scene.vehicles;
+        if (0..vehicles.len()).any(|i| {
+            vehicles[i].id.is_some() && !vehicles[i].wrecked && game.scene.props.carrying(i)
+        }) {
+            self.done = true;
+            eprintln!(
+                "cargo-check: a vehicle has cargo aboard after {:.0} s",
+                self.t
+            );
+            return true;
+        }
+        // Not before the contract's layers have had a moment.
+        if self.put_at.is_none() && self.t >= 10.0 {
+            // The El Grande if it is out; else the contract's truck where
+            // its layer has it (so it and its crates stream in there);
+            // else the place the scripts mark first; else the first
+            // vehicle.
+            let grande = vehicles
+                .iter()
+                .position(|v| v.id.is_some() && !v.wrecked && v.spec.label.contains("El Grande"));
+            if grande.is_none()
+                && self.near_at.is_none()
+                && let Some(at) = truck
+            {
+                eprintln!(
+                    "cargo-check: she is put {CARGO_APPROACH:.0} m from the contract's truck {CARGO_TRUCK} at {at:.0}"
+                );
+                if let Some(p) = game.scene.player.as_mut() {
+                    p.driving = None;
+                    p.drop_at(at + Vec3::X * CARGO_APPROACH + Vec3::Y * 2.0);
+                }
+                game.ride = None;
+                game.on_foot = true;
+                self.near_at = Some(self.t);
+                return false;
+            }
+            // Come up to it: once it is out and asleep (or after
+            // [`CARGO_WAIT`] s), she is put by it.
+            if self.near_at.is_some_and(|t| self.t - t <= CARGO_WAIT)
+                && !grande.is_some_and(|i| {
+                    vehicles[i]
+                        .id
+                        .zip(game.scene.world.as_ref())
+                        .is_some_and(|(id, w)| w.physics.vehicle_asleep(id))
+                })
+            {
+                return false;
+            }
+            let to_mark = grande.is_none().then(|| marks.first().copied()).flatten();
+            if let Some(at) = to_mark {
+                eprintln!("cargo-check: she is put 8 m from the scripts' marker at {at:.0}");
+                if let Some(p) = game.scene.player.as_mut() {
+                    p.driving = None;
+                    p.drop_at(at + Vec3::X * 8.0 + Vec3::Y * 2.0);
+                }
+                game.ride = None;
+                game.on_foot = true;
+                self.put_at = Some(self.t);
+                return false;
+            }
+            let pick =
+                grande.or_else(|| vehicles.iter().position(|v| v.id.is_some() && !v.wrecked));
+            let at = pick.and_then(|i| {
+                let id = vehicles[i].id?;
+                let m = game.scene.world.as_ref()?.physics.vehicle_transform(id)?;
+                Some((i, m.w_axis.truncate(), m.x_axis.truncate()))
+            });
+            match at {
+                Some((i, at, side)) => {
+                    eprintln!(
+                        "cargo-check: she is put 8 m from the {} at {at:.0}",
+                        vehicles[i].spec.label
+                    );
+                    if let Some(p) = game.scene.player.as_mut() {
+                        p.driving = None;
+                        p.drop_at(at + side.normalize_or(Vec3::X) * 8.0 + Vec3::Y);
+                    }
+                    game.ride = None;
+                    game.on_foot = true;
+                }
+                None => eprintln!("cargo-check: no vehicle out yet at {:.0} s", self.t),
+            }
+            self.put_at = Some(self.t);
+        }
+        if self.put_at.is_some_and(|t| self.t - t > CARGO_WAIT) {
+            self.done = true;
+            let props = &game.scene.props;
+            eprintln!(
+                "cargo-check: FAIL no vehicle with cargo aboard {CARGO_WAIT} s after she was put by one ({} vehicles, {} props loaded on any, {} shown)",
+                game.scene.vehicles.len(),
+                props.cargo_places().len(),
+                props.shown().count()
+            );
+        }
+        false
+    }
+}
+
+fn cargo_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::{Vec2, Vec3};
+    let vehicles = &game.scene.vehicles;
+    let Some(i) = (0..vehicles.len()).find(|&i| {
+        vehicles[i].id.is_some() && !vehicles[i].wrecked && game.scene.props.carrying(i)
+    }) else {
+        eprintln!("cargo-check: FAIL no vehicle with cargo aboard");
+        return;
+    };
+    let Some(id) = game.scene.vehicles[i].id else {
+        return;
+    };
+    let label = game.scene.vehicles[i].spec.label.clone();
+    if let Some(p) = game.scene.player.as_mut() {
+        p.driving = Some(i);
+        p.landed = true;
+    }
+    // A clear, level straight to drive (q680h drove its parked heading
+    // into a tall rock 25 m on): its heading if that is clear, else the
+    // first of seven others, the truck and its cargo turned to it where
+    // it stands.
+    if !cargo_clear_straight(game, i, id, &label) {
+        return;
+    }
+    let local = |game: &Game| -> Vec<(u32, Vec3, bool)> {
+        let Some(world) = game.scene.world.as_ref() else {
+            return Vec::new();
+        };
+        let Some(at) = world.physics.vehicle_transform(id) else {
+            return Vec::new();
+        };
+        let inv = at.inverse();
+        // From the crates' bodies, not where they were last shown: the
+        // first reading is taken right after the rigid move, before the
+        // props follow (q680, 3d99c9b7: judged against the old place,
+        // standing measured 39.85 m).
+        game.scene
+            .props
+            .cargo_riding_now(&world.physics)
+            .into_iter()
+            .filter(|c| c.1 == i)
+            .map(|(e, _, centre, aboard)| (e, inv.transform_point3(centre), aboard))
+            .collect()
+    };
+    // Crates already off the truck when the check starts (q680 1555b736:
+    // 0x11d39d fell off 17 s before, as the El Grande, now placed as
+    // authored on its 10-degree slope, rose and settled where it was
+    // parked) are not the check's to judge: logged, and left out of every
+    // phase.
+    let (start, before) = cargo_split_start(local(game));
+    for e in &before {
+        eprintln!(
+            "cargo-check: {e:#x} was already off the {label} before the check began (while it stood where it was parked): not counted"
+        );
+    }
+    let local = |game: &Game| -> Vec<(u32, Vec3, bool)> {
+        local(game)
+            .into_iter()
+            .filter(|c| !before.contains(&c.0))
+            .collect()
+    };
+    eprintln!(
+        "cargo-check: the {label}, {} crates aboard ({} already off, not counted)",
+        start.len(),
+        before.len()
+    );
+    if !cargo_ground_slope(game, i, id, &label) {
+        return;
+    }
+    // Each phase's fastest speed, its most turn from where it began and
+    // its longest run with no wheel down (after the first second).
+    let mut sane: Vec<Result<(), String>> = Vec::new();
+    let yaw = |game: &Game| {
+        game.scene
+            .world
+            .as_ref()
+            .and_then(|w| w.physics.vehicle_transform(id))
+            .map_or(0.0, |m| {
+                let f = m.transform_vector3(Vec3::Z);
+                f.x.atan2(f.z).to_degrees()
+            })
+    };
+    let speed = |game: &Game| {
+        game.scene
+            .world
+            .as_ref()
+            .map_or(0.0, |w| w.physics.vehicle_speed(id))
+    };
+    let mut table = Vec::new();
+    // Each phase's median and most shift of those aboard, how many off,
+    // and how many in all: for the verdict.
+    let mut ends: Vec<(&str, f32, f32, usize, usize)> = Vec::new();
+    let every = ((0.25 / tick) as u32).max(1);
+    for (phase, seconds) in [
+        ("standing", 3.0f32),
+        ("straight", 6.0),
+        ("hard turn", 2.0),
+        ("braking", 4.0),
+        ("standing after", 3.0),
+    ] {
+        let ticks = (seconds / tick) as u32;
+        let yaw0 = yaw(game);
+        let (mut fastest, mut turned, mut air, mut longest) = (0.0f32, 0.0f32, 0u32, 0u32);
+        for t in 0..ticks {
+            let v = speed(game);
+            let movement = match phase {
+                "straight" => Vec2::new(0.0, if v < 11.0 { 1.0 } else { 0.0 }),
+                "hard turn" => Vec2::new(-1.0, if v < 11.0 { 1.0 } else { 0.0 }),
+                "braking" => Vec2::new(0.0, if v > 0.5 { -1.0 } else { 0.0 }),
+                _ => Vec2::ZERO,
+            };
+            game.step(
+                crate::player::Intent {
+                    movement,
+                    ..Default::default()
+                },
+                tick,
+            );
+            // Log only: the first steps after the move, each with its
+            // speed and what the truck's body and wheels touch (q680
+            // ee4254c5: it drifted at -2.0 m/s while standing).
+            if phase == "standing" && t < CARGO_FIRST_STEPS {
+                cargo_step_log(game, i, id, t + 1);
+            }
+            fastest = fastest.max(speed(game).abs());
+            turned = turned.max(((yaw(game) - yaw0 + 540.0).rem_euclid(360.0) - 180.0).abs());
+            let down = game
+                .scene
+                .world
+                .as_ref()
+                .map_or(0, |w| w.physics.vehicle_contacts(id).0);
+            let settling = phase == "standing" && (t as f32) * tick < 1.0;
+            air = if down == 0 && !settling { air + 1 } else { 0 };
+            longest = longest.max(air);
+            if t % every == 0 {
+                let now = local(game);
+                let shifts: Vec<String> = now
+                    .iter()
+                    .filter_map(|(e, p, aboard)| {
+                        let s = start.iter().find(|s| s.0 == *e)?;
+                        let d = *p - s.1;
+                        Some(format!(
+                            "{e:#x} {:+.2},{:+.2},{:+.2}{}",
+                            d.x,
+                            d.y,
+                            d.z,
+                            if *aboard { "" } else { " off" }
+                        ))
+                    })
+                    .collect();
+                eprintln!(
+                    "cargo-check: {phase} {:.2} s, {:.1} m/s, yaw {:.0}, truck at {:.2}: {}",
+                    t as f32 * tick,
+                    speed(game),
+                    yaw(game),
+                    game.scene
+                        .world
+                        .as_ref()
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map_or(Vec3::NAN, |m| m.transform_point3(Vec3::ZERO)),
+                    shifts.join("; ")
+                );
+            }
+            if phase == "braking" && speed(game) < 0.5 && t as f32 * tick > 0.5 {
+                break;
+            }
+        }
+        let now = local(game);
+        let mut aboard: Vec<f32> = now
+            .iter()
+            .filter(|c| c.2)
+            .filter_map(|(e, p, _)| Some((*p - start.iter().find(|s| s.0 == *e)?.1).length()))
+            .collect();
+        let off = now.iter().filter(|c| !c.2).count();
+        let (median, most) = median_and_most(&mut aboard);
+        let line = format!(
+            "{phase}: median {median:.2} m, max {most:.2} m, {off} of {} off (yaw {:.0} -> {:.0}, {:.1} m/s)",
+            now.len(),
+            yaw0,
+            yaw(game),
+            speed(game)
+        );
+        eprintln!("cargo-check: {line}");
+        table.push(line);
+        ends.push((phase, median, most, off, now.len()));
+        sane.push(cargo_sane(phase, fastest, turned, longest as f32 * tick));
+    }
+    eprintln!("cargo-check: TABLE (shift from start in the truck's frame, of those still aboard)");
+    for l in table {
+        eprintln!("cargo-check:   {l}");
+    }
+    let verdict = sane.into_iter().find(Result::is_err).map_or_else(
+        || cargo_verdict(&ends),
+        |e| e.map_err(|why| format!("not a drive on its wheels: {why}")),
+    );
+    match verdict {
+        Ok(()) => eprintln!(
+            "cargo-check: PASS the crates kept still standing, stayed aboard driving straight, and slid as they went"
+        ),
+        Err(why) => eprintln!("cargo-check: FAIL {why}"),
+    }
+}
+
+/// `--cargo-check`'s crates at its start split into those aboard (its
+/// judged set) and the ids of those already off (fallen before the check
+/// began, while the truck stood where it was parked).
+fn cargo_split_start(
+    crates: Vec<(u32, m2_math::glam::Vec3, bool)>,
+) -> (Vec<(u32, m2_math::glam::Vec3, bool)>, Vec<u32>) {
+    let (aboard, off): (Vec<_>, Vec<_>) = crates.into_iter().partition(|c| c.2);
+    (aboard, off.into_iter().map(|c| c.0).collect())
+}
+
+/// How long `--cargo-settle-check` watches the parked truck, seconds:
+/// Xenia settle3's window (20 s from the truck's first record).
+const CARGO_SETTLE_WATCH: f32 = 20.0;
+/// The most a crate may have moved on the bed from where it was loaded,
+/// in the truck's frame, metres, judged by its place (its origin, as
+/// Xenia settle3 read each crate's record position): settle3's 21 crates
+/// moved 0.24 to 0.50 m (load-time depenetration, 0x11D3A0 the most).
+const CARGO_SETTLE_MOST: f32 = 0.50;
+
+/// `--cargo-settle-check` (it turns on `--mission`; start it with
+/// `--skip-to OilCon020`): once the contract's truck has its cargo aboard
+/// (as `--cargo-check` waits for it), the truck is left where it was
+/// parked, nobody driving, for [`CARGO_SETTLE_WATCH`] s more. Logs each
+/// crate's move on the bed from where it was loaded (the truck's frame)
+/// and whether it is aboard, each second the truck's place, and at the
+/// end each crate's line. `PASS` when every crate is aboard, none came off
+/// before the watch began, and none moved more than
+/// [`CARGO_SETTLE_MOST`] (Xenia settle3: none off, 0.24-0.50 m); else
+/// `FAIL` with which.
+fn cargo_settle_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::Vec3;
+    let vehicles = &game.scene.vehicles;
+    let Some(i) = (0..vehicles.len()).find(|&i| {
+        vehicles[i].id.is_some() && !vehicles[i].wrecked && game.scene.props.carrying(i)
+    }) else {
+        eprintln!("cargo-settle-check: FAIL no vehicle with cargo aboard");
+        return;
+    };
+    let Some(id) = game.scene.vehicles[i].id else {
+        return;
+    };
+    let label = game.scene.vehicles[i].spec.label.clone();
+    let read = |game: &Game| {
+        game.scene
+            .world
+            .as_ref()
+            .map(|w| game.scene.props.cargo_from_loaded(&w.physics, i, id))
+            .unwrap_or_default()
+    };
+    let start = read(game);
+    let before = start.iter().filter(|c| !c.2).count();
+    eprintln!(
+        "cargo-settle-check: the {label} parked with {} crates loaded, {before} already off",
+        start.len()
+    );
+    let mut most: Vec<(u32, f32)> = start.iter().map(|c| (c.0, c.1)).collect();
+    let steps = (CARGO_SETTLE_WATCH / tick) as u32;
+    let every = (1.0 / tick).round().max(1.0) as u32;
+    for k in 1..=steps {
+        game.step(crate::player::Intent::default(), tick);
+        for (e, d, _) in read(game) {
+            if let Some(m) = most.iter_mut().find(|m| m.0 == e) {
+                m.1 = m.1.max(d);
+            }
+        }
+        if k % every == 0 {
+            let at = game
+                .scene
+                .world
+                .as_ref()
+                .and_then(|w| w.physics.vehicle_transform(id))
+                .map_or(Vec3::NAN, |m| m.w_axis.truncate());
+            let off = read(game).iter().filter(|c| !c.2).count();
+            eprintln!(
+                "cargo-settle-check: {:.0} s: the {label} at {at:.2}, {off} off",
+                k as f32 * tick
+            );
+            // Log only: whether the truck and each crate are asleep, and
+            // each crate's offset from where it was loaded (the truck's
+            // frame): what wakes the load.
+            if let Some(w) = game.scene.world.as_ref() {
+                let states: Vec<String> = game
+                    .scene
+                    .props
+                    .cargo_states(&w.physics, i, id)
+                    .into_iter()
+                    .map(|(e, d, asleep)| {
+                        let z = match asleep {
+                            Some(true) => "asleep",
+                            Some(false) => "awake",
+                            None => "gone",
+                        };
+                        format!("{e:#x} {z} {:+.3},{:+.3},{:+.3}", d.x, d.y, d.z)
+                    })
+                    .collect();
+                eprintln!(
+                    "cargo-settle-check: {:.0} s: the {label} {}; on its bed: {}",
+                    k as f32 * tick,
+                    if w.physics.vehicle_asleep(id) {
+                        "asleep"
+                    } else {
+                        "awake"
+                    },
+                    states.join("; ")
+                );
+            }
+        }
+    }
+    let end = read(game);
+    for (e, d, aboard) in &end {
+        let m = most.iter().find(|m| m.0 == *e).map_or(*d, |m| m.1);
+        eprintln!(
+            "cargo-settle-check: {e:#x} moved {d:.2} m on the bed from where it was loaded (most {m:.2}){}",
+            if *aboard { "" } else { ", OFF" }
+        );
+    }
+    match cargo_settle_verdict(&end, &most, before) {
+        Ok(()) => eprintln!(
+            "cargo-settle-check: PASS all {} crates aboard the parked {label} for {CARGO_SETTLE_WATCH} s, none off before, most moved {:.2} m",
+            end.len(),
+            most.iter().map(|m| m.1).fold(0.0f32, f32::max)
+        ),
+        Err(why) => eprintln!("cargo-settle-check: FAIL {why}"),
+    }
+}
+
+/// `--cargo-settle-check`'s verdict: every crate aboard at the end
+/// (`end`), none off before the watch began (`before`), and none moved
+/// more than [`CARGO_SETTLE_MOST`] from where it was loaded (`most`).
+fn cargo_settle_verdict(
+    end: &[(u32, f32, bool)],
+    most: &[(u32, f32)],
+    before: usize,
+) -> Result<(), String> {
+    if end.is_empty() {
+        return Err("no crates loaded".into());
+    }
+    if before > 0 {
+        return Err(format!("{before} already off before the watch began"));
+    }
+    let off: Vec<String> = end
+        .iter()
+        .filter(|c| !c.2)
+        .map(|c| format!("{:#x}", c.0))
+        .collect();
+    if !off.is_empty() {
+        return Err(format!(
+            "{} came off the parked truck: {}",
+            off.len(),
+            off.join(", ")
+        ));
+    }
+    let far: Vec<String> = most
+        .iter()
+        .filter(|m| m.1 > CARGO_SETTLE_MOST)
+        .map(|m| format!("{:#x} {:.2} m", m.0, m.1))
+        .collect();
+    if !far.is_empty() {
+        return Err(format!(
+            "moved more than {CARGO_SETTLE_MOST} m on the bed: {}",
+            far.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// How long after it is placed `--parked-car-sleeps-check` gives a parked
+/// car or tank to be asleep, seconds: the 360's time to sleep for a body
+/// that keeps still, 6 checks 0.2 s apart (0x824CE9C8; the world's
+/// `highFrequencyDeactivationPeriod`, 0x820AA278) and one period more for
+/// the first check (1.4 s), plus a second for one dropped onto its wheels
+/// to settle (invented). A layer's car is added asleep, at 0 s.
+const PARKED_SLEEP_BY: f32 = 2.4;
+/// The most a parked car or tank may move from where it fell asleep while
+/// `--parked-car-sleeps-check` watches it, metres: the 360's reference
+/// distance (0.02 m, 0x820AA278) plus 3 cm for its springs (invented).
+const PARKED_SLEEP_MOVE: f32 = 0.05;
+/// How long `--parked-car-sleeps-check` watches, seconds from the first
+/// parked vehicle placed.
+const PARKED_SLEEP_WATCH: f32 = 20.0;
+/// The most parked vehicles it watches (the first placed).
+const PARKED_SLEEP_MOST: usize = 12;
+
+/// One parked vehicle `--parked-car-sleeps-check` watches: when it was
+/// placed (s), when and where it first fell asleep, and the most it has
+/// moved from there.
+#[derive(Clone, Debug)]
+struct ParkedWatch {
+    index: usize,
+    label: String,
+    placed: f32,
+    asleep: Option<(f32, m2_math::glam::Vec3)>,
+    moved: f32,
+    awake_after: bool,
+}
+
+/// `--parked-car-sleeps-check` (it turns on `--mission`): every parked car
+/// and tank a layer put out (one with a layer guid, no crew, not a boat or
+/// a helicopter, nobody driving it), up to [`PARKED_SLEEP_MOST`], is
+/// watched from when it is placed for [`PARKED_SLEEP_WATCH`] s from the
+/// first. `PASS` when each was asleep within [`PARKED_SLEEP_BY`] s of being
+/// placed and moved no more than [`PARKED_SLEEP_MOVE`] from where it fell
+/// asleep; else `FAIL` with which.
+#[derive(Default)]
+struct ParkedSleep {
+    t: f32,
+    first: Option<f32>,
+    watched: Vec<ParkedWatch>,
+}
+
+impl ParkedSleep {
+    /// One step: true once it has judged.
+    fn tick(&mut self, game: &Game, dt: f32) -> bool {
+        self.t += dt;
+        let Some(physics) = game.scene.world.as_ref().map(|w| &w.physics) else {
+            return false;
+        };
+        let driven = game.scene.player.as_ref().and_then(|p| p.driving);
+        for (i, v) in game.scene.vehicles.iter().enumerate() {
+            let Some(id) = v.id else { continue };
+            if self.watched.len() >= PARKED_SLEEP_MOST
+                || self.watched.iter().any(|w| w.index == i)
+                || v.wrecked
+                || v.guid.is_none()
+                || !v.crew.is_empty()
+                || v.spec.is_boat()
+                || v.spec.is_helicopter()
+                || driven == Some(i)
+                || physics.vehicle_transform(id).is_none()
+            {
+                continue;
+            }
+            eprintln!(
+                "parked-car-sleeps-check: the {} ({:#x}) placed at {:.2} s",
+                v.spec.label,
+                v.guid.unwrap_or(0),
+                self.t
+            );
+            self.first.get_or_insert(self.t);
+            self.watched.push(ParkedWatch {
+                index: i,
+                label: v.spec.label.clone(),
+                placed: self.t,
+                asleep: None,
+                moved: 0.0,
+                awake_after: false,
+            });
+        }
+        for w in &mut self.watched {
+            let Some(id) = game.scene.vehicles.get(w.index).and_then(|v| v.id) else {
+                continue;
+            };
+            let Some(at) = physics.vehicle_transform(id).map(|m| m.w_axis.truncate()) else {
+                continue;
+            };
+            let asleep = physics.vehicle_asleep(id);
+            match w.asleep {
+                None if asleep => {
+                    eprintln!(
+                        "parked-car-sleeps-check: the {} asleep {:.2} s after it was placed",
+                        w.label,
+                        self.t - w.placed
+                    );
+                    w.asleep = Some((self.t, at));
+                }
+                Some((_, from)) => {
+                    w.moved = w.moved.max(at.distance(from));
+                    if !asleep && !w.awake_after {
+                        w.awake_after = true;
+                        eprintln!(
+                            "parked-car-sleeps-check: the {} woke at {:.2} s",
+                            w.label, self.t
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        let Some(first) = self.first else {
+            if self.t > 60.0 {
+                eprintln!("parked-car-sleeps-check: FAIL no parked car or tank placed in 60 s");
+                return true;
+            }
+            return false;
+        };
+        if self.t - first < PARKED_SLEEP_WATCH {
+            return false;
+        }
+        for w in &self.watched {
+            eprintln!(
+                "parked-car-sleeps-check: the {}: {}, moved {:.3} m{}",
+                w.label,
+                w.asleep
+                    .map_or("never asleep".to_string(), |(t, _)| format!(
+                        "asleep {:.2} s after placed",
+                        t - w.placed
+                    )),
+                w.moved,
+                if w.awake_after { ", woke again" } else { "" }
+            );
+        }
+        match parked_sleep_verdict(&self.watched) {
+            Ok(()) => eprintln!(
+                "parked-car-sleeps-check: PASS all {} asleep within {PARKED_SLEEP_BY} s and within {PARKED_SLEEP_MOVE} m for {PARKED_SLEEP_WATCH} s",
+                self.watched.len()
+            ),
+            Err(why) => eprintln!("parked-car-sleeps-check: FAIL {why}"),
+        }
+        true
+    }
+}
+
+/// `--parked-car-sleeps-check`'s verdict on what it watched.
+fn parked_sleep_verdict(watched: &[ParkedWatch]) -> Result<(), String> {
+    if watched.is_empty() {
+        return Err("no parked car or tank watched".into());
+    }
+    let mut bad = Vec::new();
+    for w in watched {
+        match w.asleep {
+            None => bad.push(format!("the {} never slept", w.label)),
+            Some((t, _)) if t - w.placed > PARKED_SLEEP_BY => bad.push(format!(
+                "the {} slept {:.2} s after placed",
+                w.label,
+                t - w.placed
+            )),
+            Some(_) if w.moved > PARKED_SLEEP_MOVE => {
+                bad.push(format!("the {} moved {:.3} m", w.label, w.moved));
+            }
+            Some(_) => {}
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join(", "))
+    }
+}
+
+/// How many steps after the move `--cargo-check` logs one by one.
+const CARGO_FIRST_STEPS: u32 = 10;
+
+/// Logs `--cargo-check`'s truck `id` (vehicle `i`) after standing step
+/// `n`: its speed and spin, its wheels down, each spring's squeeze, what
+/// its body touches, and the speed of each crate still aboard. Log only.
+fn cargo_step_log(game: &Game, i: usize, id: m2_engine::VehicleId, n: u32) {
+    let Some(world) = game.scene.world.as_ref() else {
+        return;
+    };
+    let physics = &world.physics;
+    let (down, wheels) = physics.vehicle_contacts(id);
+    let squeeze: Vec<String> = physics
+        .vehicle_suspension(id)
+        .iter()
+        .map(|s| format!("{s:.3}"))
+        .collect();
+    let touching: Vec<String> = physics
+        .vehicle_touching(id)
+        .iter()
+        .map(|(k, at, _)| format!("{k:?} at {at:.2}"))
+        .collect();
+    let crates: Vec<String> = game
+        .scene
+        .props
+        .cargo_pieces(i)
+        .into_iter()
+        .filter_map(|d| Some(format!("{:.2}", physics.debris_velocity(d)?.0)))
+        .collect();
+    eprintln!(
+        "cargo-check: step {n}: v {:.3}, spin {:.3}, wheels down {down} of {wheels}, springs squeezed [{}] m, touching [{}], crates [{}]",
+        physics.vehicle_velocity(id),
+        physics.vehicle_spin(id),
+        squeeze.join(", "),
+        touching.join("; "),
+        crates.join("; ")
+    );
+}
+
+/// Logs the ground under `--cargo-check`'s truck `id` (vehicle `i`) where
+/// it now stands: the height under each corner of its hull's footprint,
+/// and the ground's slope along it and across it, degrees. Log only.
+fn cargo_ground_slope(game: &Game, i: usize, id: m2_engine::VehicleId, label: &str) -> bool {
+    use m2_math::glam::Vec3;
+    let Some(world) = game.scene.world.as_ref() else {
+        return false;
+    };
+    let physics = &world.physics;
+    let Some(m) = physics.vehicle_transform(id) else {
+        return false;
+    };
+    let (lo, hi) = game.scene.vehicles[i].spec.hull;
+    // Front left, front right, back left, back right (model +Z ahead).
+    let corners = [(lo.x, hi.z), (hi.x, hi.z), (lo.x, lo.z), (hi.x, lo.z)]
+        .map(|(x, z)| m.transform_point3(Vec3::new(x, lo.y, z)));
+    let ground = corners.map(|c| {
+        physics
+            .cast_ray_fixed(c + Vec3::Y * 20.0, Vec3::NEG_Y, 60.0)
+            .map(|(d, _)| c.y + 20.0 - d)
+    });
+    let [Some(fl), Some(fr), Some(bl), Some(br)] = ground else {
+        eprintln!(
+            "cargo-check: FAIL ground under the {label}'s corners: {ground:.2?} (one or more with none)"
+        );
+        return false;
+    };
+    let length = corners[0].with_y(0.0).distance(corners[2].with_y(0.0));
+    let width = corners[0].with_y(0.0).distance(corners[1].with_y(0.0));
+    let along = (((fl + fr) - (bl + br)) * 0.5).atan2(length).to_degrees();
+    let across = (((fr + br) - (fl + bl)) * 0.5).atan2(width).to_degrees();
+    eprintln!(
+        "cargo-check: ground under the {label}'s corners (front left, front right, back left, back right) {fl:.2}, {fr:.2}, {bl:.2}, {br:.2}: slope {along:+.1} deg along it (up ahead +), {across:+.1} deg across it (up to the right +); hull bottom corners at {:.2}, {:.2}, {:.2}, {:.2}",
+        corners[0].y, corners[1].y, corners[2].y, corners[3].y
+    );
+    let under: Vec<f32> = corners
+        .iter()
+        .zip([fl, fr, bl, br])
+        .map(|(c, g)| c.y - g)
+        .collect();
+    if let Err(why) = cargo_hull_over_ground(&under) {
+        eprintln!("cargo-check: FAIL the {label} {why}");
+        return false;
+    }
+    true
+}
+
+/// How far a hull's bottom corner may sit under the ground it reads,
+/// metres, before `--cargo-check` fails: its tyres' squeeze and a little
+/// more.
+const CARGO_HULL_UNDER: f32 = 0.3;
+
+/// Whether the hull's bottom corners, each so far over the ground under
+/// it (`over`, metres, under is negative), stand on it: none more than
+/// [`CARGO_HULL_UNDER`] under.
+fn cargo_hull_over_ground(over: &[f32]) -> Result<(), String> {
+    match over.iter().copied().reduce(f32::min) {
+        Some(least) if least < -CARGO_HULL_UNDER => Err(format!(
+            "stands in the ground: its hull's bottom corners {over:.2?} m over the ground under them"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The sane range of `--cargo-check`'s drive: never faster than this,
+/// m/s (its straight is held to 11), nor turned more than this on its
+/// straight or standing, degrees, nor without a wheel on the ground more
+/// than this many seconds running after the first second.
+const CARGO_SANE_SPEED: f32 = 14.0;
+const CARGO_SANE_YAW: f32 = 20.0;
+const CARGO_SANE_AIRBORNE: f32 = 0.5;
+
+/// Whether a phase of `--cargo-check`'s drive was a drive on its wheels:
+/// its fastest speed (either way), how far it turned from where it began
+/// (degrees; only a standing or straight phase is held to it), and its
+/// longest run with no wheel down, seconds (q680 6d991f6e: no wheel down
+/// any step, -24.6 and -84.4 m/s, turned 93 degrees on its straight).
+fn cargo_sane(phase: &str, fastest: f32, turned: f32, airborne: f32) -> Result<(), String> {
+    if fastest > CARGO_SANE_SPEED {
+        return Err(format!(
+            "{phase}: {fastest:.1} m/s, over {CARGO_SANE_SPEED}"
+        ));
+    }
+    if matches!(phase, "standing" | "straight" | "standing after") && turned > CARGO_SANE_YAW {
+        return Err(format!(
+            "{phase}: turned {turned:.0} degrees, over {CARGO_SANE_YAW}"
+        ));
+    }
+    if airborne > CARGO_SANE_AIRBORNE {
+        return Err(format!(
+            "{phase}: no wheel down for {airborne:.2} s running, over {CARGO_SANE_AIRBORNE}"
+        ));
+    }
+    Ok(())
+}
+
+/// Where `--cargo-check` puts its truck: at `at`'s level place, upright
+/// (no tilt or roll: what it stood on before doesn't come with it), its
+/// origin `ride` over the ground at `ground` (its wheels on it, its
+/// springs as its model has them: their rest, #766), heading `yaw`
+/// (radians, from +z towards +x) turned `k` eighths.
+fn cargo_upright(
+    at: m2_math::glam::Vec3,
+    ground: f32,
+    ride: f32,
+    yaw: f32,
+    k: i32,
+) -> m2_math::glam::Mat4 {
+    use m2_math::glam::{Mat4, Quat, Vec3};
+    Mat4::from_rotation_translation(
+        Quat::from_rotation_y(yaw + k as f32 * std::f32::consts::FRAC_PI_4),
+        Vec3::new(at.x, ground + ride, at.z),
+    )
+}
+
+/// How long `--cargo-check`'s straight must be, level and open, metres:
+/// its 6 s held to 11 m/s.
+const CARGO_STRAIGHT: f32 = 40.0;
+
+/// Finds `--cargo-check` a clear, level [`CARGO_STRAIGHT`] for vehicle
+/// `i` (`id`): its own heading if clear, else the first clear one of the
+/// seven others 45 degrees apart, to which the truck and what rides on it
+/// are turned where they stand. A heading is clear when the ground under
+/// a sample every 4 m stays within 1.5 m of the truck's and a 3.2 m wide,
+/// 2.1 m tall box over each is free of every placed object and building
+/// (as `--prop-limits-check`'s lane). False, with `cargo-check: FAIL no
+/// clear straight`, if none is.
+fn cargo_clear_straight(game: &mut Game, i: usize, id: m2_engine::VehicleId, label: &str) -> bool {
+    use m2_math::glam::{Quat, Vec3};
+    let Some(world) = game.scene.world.as_mut() else {
+        return false;
+    };
+    let Some(m) = world.physics.vehicle_transform(id) else {
+        return false;
+    };
+    let here = m.w_axis.truncate();
+    let ahead = m
+        .transform_vector3(Vec3::Z)
+        .with_y(0.0)
+        .normalize_or(Vec3::Z);
+    // Snapped to the nearest of eight world headings, so the search is the
+    // same from run to run (q680: eb5b8507 and the run before moved the
+    // truck to different places from headings a few degrees apart).
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (ahead.x.atan2(ahead.z) / step).round() * step;
+    let ahead = Vec3::new(snapped.sin(), 0.0, snapped.cos());
+    let physics = &world.physics;
+    // The truck's and its crates' footprint corners (model space of the
+    // truck): every one must have ground under it where it is moved to.
+    let (lo, hi) = game.scene.vehicles[i].spec.hull;
+    let ride = game.scene.vehicles[i].spec.ride_height();
+    let snapped_yaw = snapped;
+    let inv = m.inverse();
+    let mut corners: Vec<Vec3> = [(lo.x, lo.z), (hi.x, lo.z), (lo.x, hi.z), (hi.x, hi.z)]
+        .iter()
+        .map(|&(x, z)| Vec3::new(x, lo.y, z))
+        .collect();
+    for d in game.scene.props.cargo_pieces(i) {
+        if let Some(at) = physics.debris_place(d) {
+            corners.push(inv.transform_point3(at.w_axis.truncate()));
+        }
+    }
+    // What stands fixed only: from above, a plain ray met the truck's own
+    // bed and crates 2 m up, and the truck was moved 2 m into the ground
+    // (q680 6d991f6e: its hull 2.1-2.4 m under the ground it read).
+    let ground = |x: f32, z: f32, near: f32| {
+        physics
+            .cast_ray_fixed(Vec3::new(x, near + 20.0, z), Vec3::NEG_Y, 60.0)
+            .map(|(d, _)| near + 20.0 - d)
+    };
+    let Some(floor) = ground(here.x, here.z, here.y) else {
+        eprintln!("cargo-check: FAIL no clear straight (no ground under the {label})");
+        return false;
+    };
+    // A clear, level straight from `from` (on the ground at `base`) along
+    // `way`: the ground loaded and within 1.5 m of `base` every 4 m, and a
+    // 3.2 m wide box over each free of placed objects and buildings.
+    let clear = |from: Vec3, base: f32, way: Vec3| {
+        (0..=((CARGO_STRAIGHT / 4.0) as i32)).all(|k| {
+            let c = from + way * (5.0 + 4.0 * k as f32);
+            let Some(y) = ground(c.x, c.z, base).filter(|y| (y - base).abs() <= 1.5) else {
+                return false;
+            };
+            let c = Vec3::new(c.x, y, c.z);
+            physics.box_clear(
+                c + Vec3::new(-1.6, 0.4, -1.6),
+                c + Vec3::new(1.6, 2.5, 1.6),
+                |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
+            )
+        })
+    };
+    let turned = |k: i32| Quat::from_rotation_y(k as f32 * std::f32::consts::FRAC_PI_4) * ahead;
+    if let Some(k) = (0..8).find(|&k| clear(here, floor, turned(k))) {
+        if k == 0 {
+            eprintln!("cargo-check: the {label}'s own heading is clear for {CARGO_STRAIGHT} m");
+            return true;
+        }
+        // Turned where it stands, upright on its wheels, its cargo with it.
+        let target = cargo_upright(here, floor, ride, snapped_yaw, k);
+        let turn = target * inv;
+        {
+            let (_, r, t) = target.to_scale_rotation_translation();
+            world.physics.place_vehicle(id, t, r);
+        }
+        for d in game.scene.props.cargo_pieces(i) {
+            if let Some(at) = world.physics.debris_place(d) {
+                world.physics.move_debris(d, turn * at);
+            }
+        }
+        eprintln!(
+            "cargo-check: the {label} is turned {} degrees where it stands: its own heading is blocked, that one is clear for {CARGO_STRAIGHT} m",
+            k * 45
+        );
+        return true;
+    }
+    // None here (q680 at a6fcbef0: on the waterfront): the nearest clear,
+    // level straight on ground already loaded within 200 m, rings 20 m
+    // apart, 16 places a ring, eight headings each; the place itself must
+    // have ground under it and room for the truck. Truck and cargo are
+    // moved there by one rigid move, as high over the ground as here.
+    let mut found = None;
+    // Places clear and level but with a truck or crate corner over no
+    // ground (or ground not loaded yet).
+    let mut ungrounded = 0;
+    'rings: for r in (1..=10).map(|n| n as f32 * 20.0) {
+        for a in 0..16 {
+            let turn = Quat::from_rotation_y(a as f32 * std::f32::consts::TAU / 16.0);
+            let at = here + turn * Vec3::Z * r;
+            let Some(base) = ground(at.x, at.z, here.y) else {
+                continue;
+            };
+            let spot = Vec3::new(at.x, base, at.z);
+            if !physics.box_clear(
+                spot + Vec3::new(-2.0, 0.4, -2.0),
+                spot + Vec3::new(2.0, 3.0, 2.0),
+                |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
+            ) {
+                continue;
+            }
+            if let Some(k) = (0..8).find(|&k| clear(spot, base, turned(k))) {
+                // Ground under every truck and crate corner there.
+                let target = cargo_upright(spot, base, ride, snapped_yaw, k);
+                let bare = corners
+                    .iter()
+                    .map(|&c| target.transform_point3(c))
+                    .filter(|c| ground(c.x, c.z, c.y).is_none_or(|y| (y - c.y).abs() > 3.0))
+                    .count();
+                if bare > 0 {
+                    ungrounded += 1;
+                    continue;
+                }
+                found = Some((spot, base, k));
+                break 'rings;
+            }
+        }
+    }
+    let Some((spot, base, k)) = found else {
+        if ungrounded > 0 {
+            eprintln!(
+                "cargo-check: FAIL no ground under the move target: {ungrounded} clear, level places within 200 m had a truck or crate corner over no ground"
+            );
+            return false;
+        }
+        eprintln!(
+            "cargo-check: FAIL no clear straight within 200 m: none of eight headings at the {label} ({here:.0}) or at any loaded place round it has {CARGO_STRAIGHT} m of level, open ground"
+        );
+        return false;
+    };
+    // Upright on its wheels on the ground there, heading as cleared: not
+    // the tilt it stood with where it was (q680 5e4483a5: moved keeping it,
+    // its hull's bottom corners read -0.10, 0.36, -0.33 and 0.13 m over
+    // ground level within 0.03 m).
+    let target = cargo_upright(spot, base, ride, snapped_yaw, k);
+    let to = target.w_axis.truncate();
+    let moved = target * inv;
+    // Ground under every corner of the truck and under every crate where
+    // they are moved to (q680 eb5b8507: moved onto no ground, the truck
+    // fell 33 m in 2.75 s).
+    let missing: Vec<Vec3> = corners
+        .iter()
+        .map(|&c| target.transform_point3(c))
+        .filter(|c| ground(c.x, c.z, c.y).is_none_or(|y| (y - c.y).abs() > 3.0))
+        .collect();
+    if !missing.is_empty() {
+        eprintln!(
+            "cargo-check: FAIL no ground under the move target {to:.0}: {} of {} truck and crate corners have none within 3 m ({:.0?})",
+            missing.len(),
+            corners.len(),
+            missing
+        );
+        return false;
+    }
+    {
+        let (_, r, t) = target.to_scale_rotation_translation();
+        world.physics.place_vehicle(id, t, r);
+    }
+    for d in game.scene.props.cargo_pieces(i) {
+        if let Some(at) = world.physics.debris_place(d) {
+            world.physics.move_debris(d, moved * at);
+        }
+    }
+    eprintln!(
+        "cargo-check: the {label} and its cargo are moved {:.0} m to {to:.0}, turned {} degrees from its own heading (now {:.0} degrees, from +z towards +x): a clear, level {CARGO_STRAIGHT} m straight",
+        to.with_y(0.0).distance(here.with_y(0.0)),
+        k * 45,
+        (snapped_yaw + k as f32 * std::f32::consts::FRAC_PI_4).to_degrees()
+    );
+    true
+}
+
+/// `--cargo-check`'s verdict on its phases' ends (phase, median and most
+/// shift of those aboard, how many off so far, how many in all), against
+/// Xenia's crate runs (eg2, and block 2, `crates-hold.md`: 19 crates on
+/// the El Grande, each a plain dynamic body under its gravity scaler, no
+/// attach link). There they shift as physics starts and slide in the bed
+/// from the first pull-away, so how far they move is **not** gated. What
+/// is gated: none comes off standing, on a gentle straight or in a hard
+/// brake; a hard turn may shed a few (Xenia: 4 of 19), but most stay (no
+/// more than half off by the end).
+fn cargo_verdict(ends: &[(&str, f32, f32, usize, usize)]) -> Result<(), String> {
+    let at = |name: &str| ends.iter().find(|e| e.0 == name).copied();
+    let (Some(still), Some(straight), Some(turn), Some(brake), Some(last)) = (
+        at("standing"),
+        at("straight"),
+        at("hard turn"),
+        at("braking"),
+        at("standing after"),
+    ) else {
+        return Err("the drive ended before all its phases".into());
+    };
+    if still.4 == 0 {
+        return Err("no crates aboard".into());
+    }
+    if still.3 > 0 {
+        return Err(format!("{} came off standing", still.3));
+    }
+    if straight.3 > still.3 {
+        return Err(format!(
+            "{} came off driving straight",
+            straight.3 - still.3
+        ));
+    }
+    if brake.3 > turn.3 {
+        return Err(format!("{} came off braking", brake.3 - turn.3));
+    }
+    if last.3 * 2 > last.4 {
+        return Err(format!(
+            "{} of {} came off: most should stay",
+            last.3, last.4
+        ));
+    }
+    Ok(())
+}
+
+/// The median and the most of `shifts` (0 for none), as the Xenia
+/// table gives them: the upper middle of an even count.
+fn median_and_most(shifts: &mut [f32]) -> (f32, f32) {
+    shifts.sort_by(f32::total_cmp);
+    (
+        shifts.get(shifts.len() / 2).copied().unwrap_or(0.0),
+        shifts.last().copied().unwrap_or(0.0),
+    )
+}
+
+/// `--sink-check`: the first car loaded (no boat, no helicopter; parked
+/// or, with nowhere to park by her, not) is put on water more than 6 m
+/// deep near her with her at the wheel, and held
+/// its `Buoyancy` delay (5 s without one) and 10 s more, its time under
+/// the water logged each second; then the first helicopter likewise
+/// (its delay 0), held 3 s, if one is loaded (else skipped, said so).
+/// Each passes when it has sunk and she is no
+/// longer in it while it stays whole (not wrecked), logging what she
+/// lost. The car passes only near Xenia's ([`SINK_XENIA`], within
+/// [`SINK_SLACK`]): put out 5.8 s after it went in, 100.4 lost, the car
+/// alive. One line `sink-check: PASS` or `FAIL ...` at the end.
+/// Xenia's car sinking with her at the wheel (`sinking.md`, run sink1:
+/// Mattias 120 of 120, the Phoenix): put out 5.8 s after it went in,
+/// 100.4 of her health lost.
+const SINK_XENIA: (f32, f32) = (5.8, 100.4);
+/// How near Xenia's the car's put-out must come: seconds, health.
+const SINK_SLACK: (f32, f32) = (0.6, 1.0);
+
+fn sink_check(game: &mut Game, tick: f32, jennifer: bool) {
+    use m2_math::glam::Vec3;
+    let mut fails: Vec<String> = Vec::new();
+    let mut passed: Vec<String> = Vec::new();
+    for (kind, heli, extra) in [("car", false, 10.0f32), ("helicopter", true, 3.0)] {
+        let Some(world) = game.scene.world.as_ref() else {
+            fails.push("no island".into());
+            break;
+        };
+        let here = game.focus();
+        // Any loaded vehicle of the kind, parked or not (with nowhere to
+        // park by her, the loaded ones wait unplaced): the check places
+        // it itself.
+        let pick = game
+            .scene
+            .vehicles
+            .iter()
+            .position(|v| !v.wrecked && !v.spec.is_boat() && v.spec.is_helicopter() == heli);
+        let Some(i) = pick else {
+            if heli {
+                eprintln!("sink-check: no helicopter model loaded here: its part is skipped");
+            } else {
+                fails.push(format!("no {kind} model loaded"));
+            }
+            continue;
+        };
+        let physics = &world.physics;
+        let ground = |x: f32, z: f32| {
+            let top = 600.0;
+            physics
+                .cast_ray(Vec3::new(x, top, z), Vec3::NEG_Y, 1200.0)
+                .map(|(d, _)| top - d)
+        };
+        let Some(at) = crate::game::deep_spot(here, ground, |x, z| physics.water_at(x, z), 6.0)
+        else {
+            fails.push(format!("no water 6 m deep within 600 m of {here:.0}"));
+            break;
+        };
+        let label = game.scene.vehicles[i].spec.label.clone();
+        let after = world.index.template_db.buoyancy_for(&label).sink_after;
+        eprintln!("sink-check: the {label} ({kind}) put in at {at:.1}, its delay {after} s");
+        // On the water, at rest, her at the wheel.
+        let world = game.scene.world.as_mut().expect("an island");
+        let v = &mut game.scene.vehicles[i];
+        if let Some(id) = v.id.take() {
+            world.physics.remove_vehicle(id);
+        }
+        v.id = Some(world.physics.add_vehicle(&v.spec, at + Vec3::Y * 0.5, 0.0));
+        if let Some(p) = game.scene.player.as_mut() {
+            p.driving = Some(i);
+            p.landed = true;
+        }
+        let ticks = ((after + extra) / tick) as u32;
+        let every = ((1.0 / tick) as u32).max(1);
+        let mut sunk_at = None;
+        // As Xenia's run (Mattias, 120 of 120): her whole health 120, so
+        // the loss isn't cut by a lower whole; with `--sink-jennifer` as
+        // Jennifer's (100 of 100), where the clamp stops it.
+        let whole = if jennifer { 100.0 } else { 120.0 };
+        game.combat.max_hp = whole;
+        game.combat.hp = whole;
+        // As the scripts have it in play (`Player.SetHealthClamp`: Xenia's
+        // Jennifer run was in a mission); this check runs no scripts.
+        if jennifer {
+            game.combat.health_clamp = true;
+        }
+        let mut lost = 0.0;
+        let mut left = whole;
+        // Her least health from going in to 2 s after she is out: her
+        // health comes back after (the q760 run read 1.42: 1 and 0.42 of
+        // it).
+        let mut least = whole;
+        let mut out_at = None;
+        for t in 0..ticks {
+            game.step(Intent::default(), tick);
+            if out_at.is_none_or(|o| t < o + (2.0 / tick) as u32) {
+                least = least.min(game.combat.hp);
+            }
+            if out_at.is_none()
+                && game
+                    .scene
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.driving != Some(i))
+            {
+                out_at = Some(t);
+            }
+            if t % every == 0 {
+                eprintln!(
+                    "sink-check: {:.0} s: {:.1} s a quarter under, sunk {}",
+                    t as f32 * tick,
+                    game.in_water(i),
+                    game.sunk(i)
+                );
+            }
+            if game.sunk(i) && sunk_at.is_none() {
+                sunk_at = Some(t as f32 * tick);
+                lost = whole - game.combat.hp;
+                left = if jennifer { least } else { game.combat.hp };
+                eprintln!(
+                    "sink-check: {kind} put her out: {whole:.0} -> {left:.2} (clamp {})",
+                    game.combat.health_clamp
+                );
+            }
+        }
+        let out = game
+            .scene
+            .player
+            .as_ref()
+            .is_none_or(|p| p.driving != Some(i));
+        match sunk_at {
+            Some(s) if out && game.scene.vehicles[i].wrecked => fails.push(format!(
+                "{kind} sank at {s:.1} s but was wrecked (the 360's stays whole)"
+            )),
+            // Jennifer (Xenia: 100 -> 3.00): the clamp's floor, 3.
+            Some(s) if out && !heli && jennifer && (left - 3.0).abs() > 0.01 => {
+                fails.push(format!(
+                    "{kind} sank at {s:.1} s, she is out at {left:.2} health (Xenia's Jennifer 3.00)"
+                ))
+            }
+            Some(s) if out && !heli && !jennifer && (lost - SINK_XENIA.1).abs() > SINK_SLACK.1 => {
+                fails.push(format!(
+                    "{kind} sank at {s:.1} s, she is out but lost {lost:.1} (Xenia {})",
+                    SINK_XENIA.1
+                ))
+            }
+            Some(s) if out && !heli && (s - SINK_XENIA.0).abs() > SINK_SLACK.0 => fails.push(
+                format!("{kind} put her out at {s:.1} s (Xenia {} s)", SINK_XENIA.0),
+            ),
+            Some(s) if out => passed.push(format!(
+                "{kind} sank at {s:.1} s whole, she is out, {lost:.1} of her health lost"
+            )),
+            Some(s) => fails.push(format!("{kind} sank at {s:.1} s but she is still in it")),
+            None => fails.push(format!("{kind} did not sink in {:.0} s", after + extra)),
+        }
+    }
+    if fails.is_empty() {
+        eprintln!("sink-check: PASS {}", passed.join("; "));
+    } else {
+        eprintln!(
+            "sink-check: FAIL {} (passed: {})",
+            fails.join("; "),
+            passed.join("; ")
+        );
+    }
+}
+
 /// `--impact-check`: rounds fired straight down at the ground every 4 m
 /// over 200 m round her (and at the water where there is any), each
 /// struck as one of hers strikes the world ([`Combat::impact_probe`]):
@@ -9304,8 +12059,992 @@ fn fuel_check(game: &mut Game, tick: f32) {
     }
 }
 
+/// `--wreck-rider-check` (it turns on `--drive`): she is seated in the
+/// car she drives, then in a Ridgeline and a semi if their models are
+/// loaded (each put where she is, whole). Each is wrecked through the
+/// vehicles' own damage ([`combat::Combat::kill_vehicle`]) at full
+/// health and her death exit watched until she is up (12 s at most,
+/// [`combat::DeathExit`]). Each passes if her health is unchanged, her
+/// ragdoll went live within two of the 360's frames, its launch was 10
+/// m/s level away from the vehicle ([`game::death_launch`]), and she got
+/// up; how high and far she went and when she rose are printed against
+/// Xenia's (+2.81 m, 8.75 m, 2.7 s), not gated. One
+/// `wreck-rider-check: PASS` or `FAIL ...` line.
+fn wreck_rider_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::Vec3;
+    let Some(first) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("wreck-rider-check: FAIL she drives nothing");
+        return;
+    };
+    let mut picks = vec![first];
+    for name in ["Ridgeline", "Semi"] {
+        if let Some(i) = game
+            .scene
+            .vehicles
+            .iter()
+            .position(|v| !v.wrecked && v.spec.label.contains(name))
+            .filter(|i| !picks.contains(i))
+        {
+            picks.push(i);
+        }
+    }
+    let (mut passed, mut fails) = (Vec::new(), Vec::new());
+    for i in picks {
+        let label = game.scene.vehicles[i].spec.label.clone();
+        // Put where she is (on the ground), whole, her at the wheel.
+        let here = game.focus();
+        if let Some(world) = game.scene.world.as_mut() {
+            let v = &mut game.scene.vehicles[i];
+            if v.wrecked {
+                fails.push(format!("the {label} is already a wreck"));
+                continue;
+            }
+            if i != first || v.id.is_none() {
+                if let Some(id) = v.id.take() {
+                    world.physics.remove_vehicle(id);
+                }
+                v.id = Some(
+                    world
+                        .physics
+                        .add_vehicle(&v.spec, here + Vec3::Y * 0.5, 0.0),
+                );
+            }
+        }
+        if let Some(p) = game.scene.player.as_mut() {
+            p.driving = Some(i);
+            p.landed = true;
+        }
+        game.ride = None;
+        for _ in 0..(1.5 / tick) as u32 {
+            game.step(Intent::default(), tick);
+        }
+        game.combat.death_exit_done = None;
+        let hp = game.combat.hp;
+        game.on_foot = true;
+        if let Some(world) = game.scene.world.as_mut() {
+            let v = &mut game.scene.vehicles[i];
+            game.combat.kill_vehicle(&mut world.physics, v, i);
+        }
+        eprintln!("wreck-rider-check: the {label} wrecked under her at {hp:.1} health");
+        let mut done = None;
+        let every = ((0.1 / tick).round() as u32).max(1);
+        let half = ((0.5 / tick).round() as u32).max(1);
+        let mut last_root: Option<Vec3> = None;
+        for k in 0..(12.0 / tick) as u32 {
+            game.step(Intent::default(), tick);
+            // Each half second her limp body is down: where its root is,
+            // how far it moved in that half second, how far it lies from
+            // the wreck's hull, and what each limb touches (v vehicle, o
+            // her own limb, g ground, w other fixed collision, d a loose
+            // body: debris, prop body, goods or pickup, r another ragdoll).
+            if k % half == 0
+                && let (Some(p), Some(w)) = (game.scene.player.as_ref(), game.scene.world.as_ref())
+                && let Some(doll) = p.ragdoll
+                && let Some(root) = crate::npc::limp_root(&w.physics, doll)
+            {
+                let hull = game.scene.vehicles[i]
+                    .id
+                    .and_then(|id| w.physics.vehicle_body_box(id))
+                    .map_or(f32::NAN, |(lo, hi)| root.clamp(lo, hi).distance(root));
+                let moved = last_root.replace(root).map_or(0.0, |q| q.distance(root));
+                let limbs: Vec<String> = w
+                    .physics
+                    .ragdoll_limb_contacts(doll)
+                    .iter()
+                    .filter(|l| !l.2.is_empty() || l.1 >= 0.2)
+                    .map(|l| format!("{}:{:.2}{}", l.0, l.1, l.2))
+                    .collect();
+                eprintln!(
+                    "wreck-rider-check: {:.1} s: her limp root at {root:.2}, moved {moved:.2} m in 0.5 s, {hull:.2} m from the wreck's hull; limbs (index:speed m/s, touching) {}",
+                    k as f32 * tick,
+                    limbs.join(" ")
+                );
+            }
+            // Her limp body's root each tenth of a second.
+            if k % every == 0
+                && let Some(p) = game.scene.player.as_ref()
+            {
+                let root = p
+                    .ragdoll
+                    .zip(game.scene.world.as_ref())
+                    .and_then(|(id, w)| crate::npc::limp_root(&w.physics, id));
+                eprintln!(
+                    "wreck-rider-check: {:.1} s: she is at {:.2}, her limp body's root at {}, down {}",
+                    k as f32 * tick,
+                    p.character.position,
+                    root.map_or("-".to_owned(), |r| format!("{r:.2}")),
+                    p.down
+                );
+            }
+            if let Some(d) = game.combat.death_exit_done.take() {
+                done = Some(d);
+                break;
+            }
+        }
+        // Two of the 360's frames.
+        const LIVE_BY: f32 = 2.0 / 30.0;
+        match done {
+            None => fails.push(format!("the {label}: no death exit seen in 12 s")),
+            Some(d) => {
+                let level = d.launch.with_y(0.0);
+                let away = (d.out - d.vehicle).with_y(0.0).normalize_or_zero();
+                let (out, up) = (
+                    crate::game::DEATH_EXIT_LAUNCH * crate::game::DEATH_EXIT_ANGLE.cos(),
+                    crate::game::DEATH_EXIT_LAUNCH * crate::game::DEATH_EXIT_ANGLE.sin(),
+                );
+                let by_rule = (level.length() - out).abs() <= 0.01
+                    && (d.launch.y - up).abs() <= 0.01
+                    && level.normalize_or_zero().dot(away) > 0.999;
+                let line = format!(
+                    "the {label}: launch {:.2} ({}), ragdoll live {}, peak +{:.2} m at {:.2} s, {:.2} m out, up {} (Xenia: +2.81 m at 0.6 s, 8.75 m, up 2.7 s; recorded, not gated), health {:.1} -> {:.1}",
+                    d.launch,
+                    if by_rule {
+                        "by the rule"
+                    } else {
+                        "NOT by the rule"
+                    },
+                    d.live_at
+                        .map_or("never".to_owned(), |t| format!("at {t:.3} s")),
+                    d.peak,
+                    d.peak_at,
+                    d.lay,
+                    d.up_at
+                        .map_or("not in 10 s".to_owned(), |t| format!("at {t:.2} s")),
+                    d.hp,
+                    d.hp_up
+                );
+                let ok = (d.hp_up - d.hp).abs() < 0.01
+                    && d.live_at.is_some_and(|t| t <= LIVE_BY + 1e-4)
+                    && by_rule
+                    && d.up_at.is_some();
+                if ok {
+                    passed.push(line);
+                } else {
+                    fails.push(line);
+                }
+            }
+        }
+        // Back on her feet for the next.
+        for _ in 0..(1.0 / tick) as u32 {
+            game.step(Intent::default(), tick);
+        }
+    }
+    if fails.is_empty() {
+        eprintln!("wreck-rider-check: PASS {}", passed.join("; "));
+    } else {
+        eprintln!(
+            "wreck-rider-check: FAIL {} (passed: {})",
+            fails.join("; "),
+            passed.join("; ")
+        );
+    }
+}
+
+/// The 360's car wreck in Xenia (a Phoenix shot dead, GodMode off, the
+/// hero 5.9 m from its middle): the car rose 5.3 m at 1.1 s, landed
+/// 16.4-16.6 m off (its last samples; landed 11.0-15.6, see
+/// [`XENIA_WRECK_LANDS`]); she lost 74.6 and slid 1.7 m. Its speed is
+/// phys8a's the step after the explosions ([`XENIA_NEXT_SPEED`]; the
+/// differenced 17-18 m/s is not a body speed).
+const XENIA_WRECK: (f32, f32, f32, f32) = (5.3, 16.5, XENIA_NEXT_SPEED, 74.6);
+
+/// The vehicle `--wreck-blast-check` wrecks unless `--vehicle` names
+/// another: Xenia's phys3-6 runs, whose bands it is judged by, wrecked a
+/// Phoenix.
+const WRECK_BLAST_VEHICLE: &str = "phoenix";
+
+/// The template whose car `--wreck-blast-check` wrecks: Xenia's
+/// phys3-6 Phoenix, 2500 kg. Its model is `global_veh_phoenix_body`; the
+/// catalogue's `civ_veh_car_phoenix` is "Phoenix (crappy)"'s, 2000 kg
+/// (q728k drove that one, the first catalogue label with "phoenix").
+const WRECK_BLAST_TEMPLATE: &str = "Phoenix";
+
+/// The model `--wreck-blast-check` must wreck when it picks its own
+/// vehicle ([`WRECK_BLAST_TEMPLATE`]'s), else none asked.
+fn wreck_blast_model(game: &Game, options: &Options) -> Option<u32> {
+    if !options.wreck_blast_check || options.vehicle.as_deref() != Some(WRECK_BLAST_VEHICLE) {
+        return None;
+    }
+    game.scene
+        .world
+        .as_ref()?
+        .index
+        .template_db
+        .get(WRECK_BLAST_TEMPLATE)?
+        .model
+}
+
+/// Where `--wreck-blast-check` wrecks its car, level (x, z): where
+/// Xenia's phys3-8 wrecked theirs, the Phoenix parked at the OilCon020
+/// start (phys8a: body at (2653.789, -13.786, -996.733) as it stood).
+/// Run with `--spawn 2654,-997` so the world round it is loaded.
+const WRECK_SPOT: (f32, f32) = (2653.8, -996.7);
+
+/// How Xenia's Phoenix stood there, its turn (x, y, z, w): facing -137.5
+/// degrees (from +z towards +x). Its wrecks always landed along that,
+/// bearing -126 to -153 degrees, whichever side she stood
+/// (car-blast-source.md, "Wreck landing spread": yaw quat (~0, -0.932,
+/// ~0, 0.362)).
+const WRECK_TURN: (f32, f32, f32, f32) = (0.0, -0.932, 0.0, 0.362);
+
+/// How far out `--wreck-blast-check` logs the ground and what stands
+/// round its spot, metres: Xenia's wrecks land 11-15.6 m out.
+const WRECK_PATH: f32 = 16.0;
+
+/// Puts vehicle `id` (which she drives) at [`WRECK_SPOT`] for
+/// `--wreck-blast-check`: upright on its wheels on the ground there, its
+/// heading kept, still; then holds it still until the world has no loads
+/// pending (at least 1 s, at most 10 s). Logs, along eight headings, the
+/// ground 4, 8, 12 and 16 m out against the car's, and each placed object
+/// or building of 1 m or more within [`WRECK_PATH`] (log only: the flight
+/// is judged by its own numbers). False, with `wreck-blast-check: FAIL`,
+/// when there is no ground at the spot.
+fn wreck_at_spot(game: &mut Game, id: m2_engine::VehicleId, label: &str, tick: f32) -> bool {
+    use m2_math::glam::{Quat, Vec3};
+    let Some(i) = game.scene.vehicles.iter().position(|v| v.id == Some(id)) else {
+        return false;
+    };
+    let ride = game.scene.vehicles[i].spec.ride_height();
+    let (x, z) = WRECK_SPOT;
+    let ground_at = |game: &Game, x: f32, z: f32| {
+        let physics = &game.scene.world.as_ref()?.physics;
+        physics
+            .cast_ray(Vec3::new(x, 400.0, z), Vec3::NEG_Y, 800.0)
+            .map(|(d, _)| 400.0 - d)
+    };
+    let Some(base) = ground_at(game, x, z) else {
+        eprintln!(
+            "wreck-blast-check: FAIL no ground at the wreck spot ({x}, {z}): run with --spawn 2654,-997"
+        );
+        return false;
+    };
+    let Some(world) = game.scene.world.as_mut() else {
+        return false;
+    };
+    let to = Vec3::new(x, base + ride + 0.05, z);
+    let (qx, qy, qz, qw) = WRECK_TURN;
+    world
+        .physics
+        .place_vehicle(id, to, Quat::from_xyzw(qx, qy, qz, qw).normalize());
+    eprintln!(
+        "wreck-blast-check: the {label} put upright at Xenia's wreck spot {to:.2} (ground {base:.2}), facing {:.1} deg as Xenia's",
+        2.0 * qy.atan2(qw).to_degrees()
+    );
+    let waited = Instant::now();
+    let mut k = 0u32;
+    loop {
+        if let Some(w) = game.scene.world.as_mut() {
+            w.physics.set_vehicle_velocity(id, Vec3::ZERO);
+            w.physics.set_vehicle_spin(id, Vec3::ZERO);
+        }
+        game.step(Intent::default(), tick);
+        k += 1;
+        let pending = game.scene.world.as_ref().map_or(0, |w| w.stats().pending);
+        if (k as f32 * tick >= 1.0 && pending == 0) || waited.elapsed() > Duration::from_secs(10) {
+            eprintln!(
+                "wreck-blast-check: waited {:.1} s at the spot, {pending} loads pending",
+                k as f32 * tick
+            );
+            break;
+        }
+    }
+    // The ground as read before the car stood there (a ray at the spot
+    // now meets its roof: q728p read the paths 1.5 m below it).
+    for h in 0..8 {
+        let way = Quat::from_rotation_y(h as f32 * std::f32::consts::FRAC_PI_4) * Vec3::Z;
+        let heights: Vec<String> = [4.0, 8.0, 12.0, 16.0]
+            .iter()
+            .map(|&d| {
+                let c = Vec3::new(x, 0.0, z) + way * d;
+                ground_at(game, c.x, c.z).map_or("none".to_owned(), |y| format!("{:+.2}", y - base))
+            })
+            .collect();
+        eprintln!(
+            "wreck-blast-check: path {:>3} deg (from +z towards +x): ground 4/8/12/16 m out {}",
+            h * 45,
+            heights.join(" ")
+        );
+    }
+    if let Some(world) = game.scene.world.as_ref() {
+        let r = WRECK_PATH;
+        let mut near: Vec<(f32, f32, Vec3)> = world
+            .physics
+            .fixed_near(
+                Vec3::new(x - r, base + 0.3, z - r),
+                Vec3::new(x + r, base + 4.0, z + r),
+            )
+            .into_iter()
+            .filter(|&(_, size)| size >= 1.0)
+            .map(|(c, size)| (c.with_y(0.0).distance(Vec3::new(x, 0.0, z)) - size, size, c))
+            .filter(|&(gap, _, _)| gap < r)
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        eprintln!(
+            "wreck-blast-check: {} placed objects of 1 m or more within {r} m (0.3-4 m up): {}",
+            near.len(),
+            near.iter()
+                .take(8)
+                .map(|(gap, size, c)| format!("{gap:.1} m off (size {size:.1}, at {c:.1})"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    true
+}
+
+/// Xenia's car death launch (phys8a, Phoenix 0x40005ED5, counter c69):
+/// the rebuilt body's change of speed, applied at once in the death
+/// frame, `10 x normalize(rx, 4, rz)` plus 2 square to it: |10.198| =
+/// sqrt(10² + 2²). The rebuilt body takes the old one's speed first
+/// (0.036 there), so its speed after differs from that by no more than
+/// what it had.
+const XENIA_LAUNCH: f32 = 10.198;
+/// How near its speed as launched must come to that: the speed it had
+/// before (held still, under 0.1 m/s) plus a little.
+const LAUNCH_SLACK: f32 = 0.12;
+/// How many steps from the wreck on `--wreck-blast-check` logs, with
+/// their dt and speed.
+const WRECK_STEPS_LOGGED: usize = 8;
+
+/// The fall it flies under after (0.30 m/s a 1/30 s step, phys6).
+const XENIA_WRECK_G: f32 = 9.0;
+/// How near that a fitted fall must be.
+const WRECK_G_SLACK: f32 = 0.5;
+/// How near where it stood a wreck must have come back down to count as
+/// landed, metres: Xenia's band's own measure (car-blast-source.md: the
+/// first sample after the peak within 0.6 m of its rest height).
+const WRECK_LAND_HEIGHT: f32 = 0.6;
+/// Its speed on the step after its explosions, all of it (phys8a, c70:
+/// launch (-2.623, 9.707, 1.583) and the explosions' (-2.416, 0, -5.610),
+/// |(-5.04, 9.71, -4.03)| = 11.66; gravity's 0.15 over the step aside),
+/// and how near it must come: 1.5 m/s, the level part of a launch being
+/// random per wreck (its direction from rx and rz, `death_launch`), so
+/// the port's draw and phys8a's single one add to the explosions'
+/// differently. One sample: phys8b/c can narrow it. Replaces the 17-18
+/// m/s "top speed in the first 0.5 s" (blast-launch.md), differenced from
+/// 15-20 Hz positions on uneven wall time (gren2's step 5: |15.2| on a
+/// 23.7 ms gap), which no body speed in phys8a reaches.
+const XENIA_NEXT_SPEED: f32 = 11.66;
+const NEXT_SPEED_SLACK: f32 = 1.5;
+/// Its highest rise and where it lands, metres (phys3-6). The rise's top
+/// holds Xenia's own launch (changed 2026-11-25): its up speed 9.813 m/s
+/// at the 360's gravity of 9 rises 9.813² / (2 x 9) = 5.3497 m, which
+/// Xenia prints rounded as "5.3"; 5.35, inclusive, is the least two-place
+/// value that holds it (was 5.3).
+const XENIA_WRECK_PEAK: (f32, f32) = (4.9, 5.35);
+const XENIA_WRECK_LANDS: (f32, f32) = (11.0, 15.6);
+/// The step after: its blasts' change, level only (up topped away, as
+/// 0x8215BF38 tops it; phys8a: they land a frame after the launch, as
+/// deferred pushes flushed after that frame's step), its level change
+/// at least the least. Its up change is that step's gravity plus what
+/// the ground still under it takes off: at most this much more than
+/// gravity's alone, or this little less (phys8a: the contact solve took
+/// 0.193, then 0.156, 0.035 and 0.116 a substep while the rebuilt car
+/// still touched the ground).
+const WRECK_NEXT_UP_SLACK: f32 = 0.15;
+const WRECK_NEXT_CONTACT: f32 = 0.4;
+const WRECK_NEXT_LEAST_LEVEL: f32 = 1.0;
+
+/// Her health lost to a car's wreck in Xenia, by her distance from its
+/// middle (metres, health; full health, GodMode off): runs carblast24,
+/// dmg3b, dmg6b, carblast3n, carblast6m and the 2.9 m read.
+const XENIA_WRECK_HITS: [(f32, f32); 6] = [
+    (2.9, 88.7),
+    (3.21, 85.1),
+    (3.8, 86.4),
+    (5.8, 73.2),
+    (5.9, 74.6),
+    (6.42, 69.2),
+];
+
+/// How near Xenia's her loss must come for `--wreck-blast-check` to
+/// pass, of it.
+const WRECK_HIT_SLACK: f32 = 0.06;
+
+/// The blasts a car's wreck must set off for `--wreck-blast-check` to
+/// pass: `fx_Explosion_Large` and its `PhysicalLink`'d `Explosion (RPG
+/// Frag)`, the two area-damage objects Xenia saw on the death frame.
+const WRECK_BLASTS: [u32; 2] = [0x8000_5695, 0x8000_a27b];
+
+/// `--wreck-blast-check` (it turns on `--drive`): she gets out of the
+/// car she drives and stands 5.9 m from its middle; it is wrecked
+/// ([`combat::Combat::wreck_now`]: its blast goes off at the next step)
+/// and watched 6 s. Logs its blast, its highest rise and when, how far
+/// off it came down, its top speed in the first 0.5 s, and her health
+/// lost and how far she moved, each beside Xenia's
+/// ([`XENIA_WRECK`]). `--wreck-blast-at <m>` stands her that far from
+/// its middle instead (2.9, 3.21, 3.8, 5.8, 5.9 or 6.42: Xenia's,
+/// [`XENIA_WRECK_HITS`]). Ends `wreck-blast-check: PASS` when it flew
+/// as Xenia's ([`wreck_flight_verdict`]: its death step, the level-only
+/// step after, its fall, rise and landing), the wreck set off both of
+/// [`WRECK_BLASTS`] and her loss is within [`WRECK_HIT_SLACK`] of Xenia's
+/// at that distance, else `FAIL` with why.
+fn wreck_blast_check(game: &mut Game, tick: f32, at: Option<f32>) {
+    use m2_math::glam::Vec3;
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("wreck-blast-check: FAIL she drives nothing");
+        return;
+    };
+    let Some(id) = game.scene.vehicles[i].id else {
+        eprintln!("wreck-blast-check: FAIL her vehicle has no body");
+        return;
+    };
+    // Judged by a Phoenix's bands: another vehicle can't pass.
+    let label = game.scene.vehicles[i].spec.label.clone();
+    if !label.to_ascii_lowercase().contains(WRECK_BLAST_VEHICLE) {
+        eprintln!(
+            "wreck-blast-check: FAIL she drives the {label}, not a {WRECK_BLAST_VEHICLE} (Xenia's bands are a Phoenix's)"
+        );
+        return;
+    }
+    let phoenix = game
+        .scene
+        .world
+        .as_ref()
+        .and_then(|w| w.index.template_db.get(WRECK_BLAST_TEMPLATE))
+        .and_then(|t| t.model);
+    if phoenix.is_some_and(|m| game.scene.vehicles[i].spec.model != m) {
+        eprintln!(
+            "wreck-blast-check: FAIL she drives the {label} (model {:08x}), not the template {WRECK_BLAST_TEMPLATE:?}'s model {:08x?} (Xenia's 2500 kg Phoenix)",
+            game.scene.vehicles[i].spec.model, phoenix
+        );
+        return;
+    }
+    eprintln!(
+        "wreck-blast-check: the {label}: spec {:.0} kg, body {:.0?} kg ({WRECK_BLAST_TEMPLATE:?} is 2500, as Xenia's)",
+        game.scene.vehicles[i].spec.mass,
+        game.scene
+            .world
+            .as_ref()
+            .and_then(|w| w.physics.vehicle_chassis_mass(id))
+    );
+    if !wreck_at_spot(game, id, &label, tick) {
+        return;
+    }
+    // Stopped, a while, then her out and 5.9 m off its middle. The car
+    // is held still all the while (driverless it would roll on, and her
+    // distance from it with it: the q728 runs' blasts went off 1 to 5 m
+    // from where she was measured from).
+    let still = |game: &mut Game| {
+        if let Some(w) = game.scene.world.as_mut() {
+            w.physics.set_vehicle_velocity(id, Vec3::ZERO);
+            w.physics.set_vehicle_spin(id, Vec3::ZERO);
+        }
+    };
+    for _ in 0..(1.0 / tick) as u32 {
+        still(game);
+        game.step(Intent::default(), tick);
+    }
+    let place = |game: &Game| {
+        let physics = &game.scene.world.as_ref()?.physics;
+        let (lo, hi) = game.scene.vehicles[i].spec.bounds;
+        let m = physics.vehicle_transform(id)?;
+        Some((
+            m.transform_point3((lo + hi) * 0.5),
+            physics.vehicle_velocity(id),
+        ))
+    };
+    let Some((start, _)) = place(game) else {
+        return;
+    };
+    if let (Some(world), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut()) {
+        game::get_out(&world.physics, &game.scene.vehicles[i], None, p);
+    }
+    let side = game.scene.world.as_ref().map_or(Vec3::X, |world| {
+        game.scene.vehicles[i]
+            .id
+            .and_then(|id| world.physics.vehicle_transform(id))
+            .map_or(Vec3::X, |m| m.x_axis.truncate().normalize_or(Vec3::X))
+    });
+    game.ride = None;
+    // On foot: only then is she stepped, and lands where she was put
+    // (the q728c runs: never set, she hung where she was dropped).
+    game.on_foot = true;
+    // Put down at its side, then, if she doesn't come down there (the
+    // q728d runs at 2.9 and 3.8 m), at the other side: the distance from
+    // its middle is what Xenia's are, not the side. Each waits 1 s, then
+    // up to 5 s more for her to land.
+    let mut down = false;
+    for (k, way) in [side, -side].into_iter().enumerate() {
+        // Beside the car she just left: the ground is in, she lands at
+        // once ([`crate::player::Player::step_out_at`]; q728d: put down by
+        // `drop_at`, she waited on the whole world's streaming, which
+        // never stopped).
+        if let Some(p) = game.scene.player.as_mut() {
+            p.step_out_at(start + way * at.unwrap_or(5.9));
+        }
+        for _ in 0..(6.0 / tick) as u32 {
+            if game.scene.player.as_ref().is_some_and(|p| p.landed) {
+                break;
+            }
+            still(game);
+            game.step(Intent::default(), tick);
+        }
+        if game.scene.player.as_ref().is_some_and(|p| p.landed) {
+            down = true;
+            break;
+        }
+        eprintln!(
+            "wreck-blast-check: side {k}: she did not come down: {}",
+            game.scene
+                .player
+                .as_ref()
+                .map_or("no player".to_owned(), |p| p.landing_state())
+        );
+    }
+    for _ in 0..(1.0 / tick) as u32 {
+        still(game);
+        game.step(Intent::default(), tick);
+    }
+    if !down || !game.scene.player.as_ref().is_some_and(|p| p.landed) {
+        eprintln!("wreck-blast-check: FAIL she never came down where she was put (either side)");
+        return;
+    }
+    still(game);
+    // As Xenia's runs (Mattias, 120 of 120): so a near blast's loss is not
+    // cut by a lower whole health or her clamp.
+    game.combat.max_hp = 120.0;
+    game.combat.hp = 120.0;
+    let her = |game: &Game| game.scene.player.as_ref().map(|p| p.character.position);
+    let (hp, her_from) = (game.combat.hp, her(game));
+    // Where the car is now, as it is wrecked: her distance from its
+    // middle is what Xenia's are.
+    let start = place(game).map_or(start, |(m, _)| m);
+    let off = her_from.map_or(0.0, |h| h.with_y(0.0).distance(start.with_y(0.0)));
+    eprintln!(
+        "wreck-blast-check: the {} at {start:.1}, she {off:.1} m off with {hp:.1} health",
+        game.scene.vehicles[i].spec.label,
+    );
+    if (off - at.unwrap_or(5.9)).abs() > 0.3 {
+        eprintln!(
+            "wreck-blast-check: FAIL she stands {off:.1} m from the car's middle, not {:.2}",
+            at.unwrap_or(5.9)
+        );
+        return;
+    }
+    game.combat.wreck_now(i);
+    // Its speed each step from the one it is wrecked in (the death step),
+    // and the time then.
+    let mut flight: Vec<(f32, Vec3)> = Vec::new();
+    let (mut top, mut top_at, mut fastest, mut landed) = (0.0f32, 0.0, 0.0f32, None);
+    let mut falling = false;
+    // Her least health in the watch: the blasts' loss, before her health
+    // comes back (4 s on, at 25 a second: by 6 s some 50 of it).
+    let mut least = game.combat.hp;
+    // Log only: each step's dt and speed from the wreck on (the port
+    // steps at 1/60 s, Xenia's counters are 1/30 s), and where it first
+    // touches anything after it has left the ground, apart from where it
+    // comes to rest.
+    let (mut logged, mut airborne, mut first_touch) = (0, false, None);
+    // Landed as Xenia's band measures it (car-blast-source.md, "Wreck
+    // landing spread"): the first sample after its peak within
+    // [`WRECK_LAND_HEIGHT`] of where it stood, its distance level from
+    // there.
+    let mut came_down: Option<(f32, f32)> = None;
+    for k in 0..(6.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+        least = least.min(game.combat.hp);
+        let t = (k + 1) as f32 * tick;
+        let Some((at, v)) = place(game) else {
+            break;
+        };
+        if game.scene.vehicles[i].wrecked && landed.is_none() {
+            flight.push((t, v));
+            if logged < WRECK_STEPS_LOGGED {
+                logged += 1;
+                eprintln!(
+                    "wreck-blast-check: step {logged} at {t:.4} s, dt {tick:.4} s: v {v:.3}, |v| {:.2}",
+                    v.length()
+                );
+            }
+            let touching = game
+                .scene
+                .world
+                .as_ref()
+                .is_some_and(|w| !w.physics.vehicle_touching(id).is_empty());
+            if !touching {
+                airborne = true;
+            } else if airborne && first_touch.is_none() {
+                let d = at.with_y(0.0).distance(start.with_y(0.0));
+                eprintln!(
+                    "wreck-blast-check: first touch after leaving the ground at {t:.2} s, {d:.1} m off, v {v:.2}"
+                );
+                first_touch = Some(d);
+            }
+        }
+        let rise = at.y - start.y;
+        if rise > top {
+            (top, top_at) = (rise, t);
+        }
+        if came_down.is_none() && top > 0.5 && t > top_at && rise <= WRECK_LAND_HEIGHT {
+            came_down = Some((at.with_y(0.0).distance(start.with_y(0.0)), t));
+        }
+        if t <= 0.5 {
+            fastest = fastest.max(v.length());
+        }
+        // Down again: falling after its height, then its fall stopped (a
+        // wreck at rest on its side or roof keeps its middle higher than
+        // it began: the q728c runs never saw it within 0.3 m).
+        if v.y < -2.0 && t > top_at {
+            falling = true;
+        }
+        if landed.is_none() && top > 0.5 && falling && v.y > -0.5 {
+            landed = Some(at.with_y(0.0).distance(start.with_y(0.0)));
+        }
+    }
+    let (rise, off, speed, lost) = XENIA_WRECK;
+    eprintln!(
+        "wreck-blast-check: came down (first step after its peak within {WRECK_LAND_HEIGHT} m of where it stood, as Xenia's band) {} m off at {} s; first touch {} m off, at rest {} m off (360 lands {:?})",
+        came_down.map_or("never".to_owned(), |(d, _)| format!("{d:.1}")),
+        came_down.map_or("never".to_owned(), |(_, t)| format!("{t:.2}")),
+        first_touch.map_or("never".to_owned(), |d| format!("{d:.1}")),
+        landed.map_or("never".to_owned(), |d| format!("{d:.1}")),
+        XENIA_WRECK_LANDS
+    );
+    eprintln!(
+        "wreck-blast-check: rose {top:.1} m at {top_at:.2} s (360 {rise}), landed {} m off (360 {off}), top speed in 0.5 s {fastest:.1} m/s (360 the step after its explosions {speed}); she lost {:.1} (360 {lost}) and moved {:.1} m",
+        landed.map_or("never".to_owned(), |d| format!("{d:.1}")),
+        hp - least,
+        her(game)
+            .zip(her_from)
+            .map_or(0.0, |(a, b)| a.with_y(0.0).distance(b.with_y(0.0)))
+    );
+    // Judged per frame (the port's frame is one step, `tick`), its gravity
+    // undone over the frame: the 360's death frame is its launch, then its
+    // explosions' level-only pushes, then the frame's substeps of gravity
+    // (docs/fidelity/physics-frame.md).
+    eprintln!(
+        "wreck-blast-check: judged per frame of {tick:.4} s; launched {:.3}",
+        game.combat.launched.unwrap_or(Vec3::NAN)
+    );
+    let flew = wreck_flight_verdict(
+        &flight,
+        top,
+        came_down.map(|(d, _)| d),
+        game.combat.launched,
+    );
+    for line in &flew.lines {
+        eprintln!("wreck-blast-check: {line}");
+    }
+    let away = at.unwrap_or(5.9);
+    let lost = hp - least;
+    let fired = &game.combat.part_blasts_fired;
+    let missing: Vec<String> = WRECK_BLASTS
+        .iter()
+        .filter(|t| !fired.contains(t))
+        .map(|t| format!("{t:08x}"))
+        .collect();
+    let want = XENIA_WRECK_HITS
+        .iter()
+        .find(|(d, _)| (d - away).abs() < 0.01)
+        .map(|&(_, h)| h);
+    match want {
+        _ if !flew.fails.is_empty() => eprintln!(
+            "wreck-blast-check: FAIL its flight: {}",
+            flew.fails.join("; ")
+        ),
+        _ if !missing.is_empty() => eprintln!(
+            "wreck-blast-check: FAIL the {} set off {fired:08x?}, not {}",
+            game.scene.vehicles[i].spec.label,
+            missing.join(", ")
+        ),
+        None => eprintln!(
+            "wreck-blast-check: FAIL {away} m is none of Xenia's distances (2.9, 3.21, 3.8, 5.8, 5.9, 6.42)"
+        ),
+        Some(h) if (lost - h).abs() <= h * WRECK_HIT_SLACK => {
+            eprintln!(
+                "wreck-blast-check: PASS it flew as Xenia's and she lost {lost:.1} at {away} m (Xenia {h})"
+            )
+        }
+        Some(h) => eprintln!(
+            "wreck-blast-check: FAIL she lost {lost:.1} at {away} m, Xenia {h} (within {:.0}% asked)",
+            WRECK_HIT_SLACK * 100.0
+        ),
+    }
+}
+
+/// What `--wreck-blast-check` makes of a wreck's flight: its lines and
+/// why it fails, if it does.
+struct FlightVerdict {
+    lines: Vec<String>,
+    fails: Vec<String>,
+}
+
+/// Judges a wreck's flight against Xenia's (phys3-6, phys8a): `flight`
+/// is its speed each step from the death step on, `(time, velocity)`;
+/// `top` its highest rise, `landed` how far off it came down and
+/// `launch` its speed as launched. The port's frame steps physics first,
+/// then the actions, so its death sample is the launch alone and the
+/// next carries that step's gravity, ground contact and its explosions.
+/// The launch's change within [`LAUNCH_SLACK`] of [`XENIA_LAUNCH`] (its
+/// speed before is under 0.1 m/s while it stands); the next step's
+/// change level only (its up change gravity's alone, less
+/// [`WRECK_NEXT_CONTACT`] to more by [`WRECK_NEXT_UP_SLACK`], its level
+/// change at least [`WRECK_NEXT_LEAST_LEVEL`], its whole speed within
+/// [`NEXT_SPEED_SLACK`] of [`XENIA_NEXT_SPEED`]); `landed` as Xenia's
+/// band measures it ([`WRECK_LAND_HEIGHT`]); after that a fall fitted within
+/// [`WRECK_G_SLACK`] of [`XENIA_WRECK_G`] while it rises; its rise within
+/// [`XENIA_WRECK_PEAK`] and its landing within [`XENIA_WRECK_LANDS`].
+fn wreck_flight_verdict(
+    flight: &[(f32, m2_math::glam::Vec3)],
+    top: f32,
+    landed: Option<f32>,
+    launch: Option<m2_math::glam::Vec3>,
+) -> FlightVerdict {
+    let mut lines = Vec::new();
+    let mut fails = Vec::new();
+    let within = |x: f32, (lo, hi): (f32, f32)| (lo..=hi).contains(&x);
+    let Some(&(_, death)) = flight.first() else {
+        fails.push("it never was wrecked".to_owned());
+        return FlightVerdict { lines, fails };
+    };
+    // Its launch, all at once in the death frame (phys8a): the death
+    // sample is it, gravity not yet (the port's frame steps physics, then
+    // runs the launch). Its change: the speed it had (held still, under
+    // 0.1 m/s) taken off by no more than that.
+    let launched = launch.unwrap_or(death);
+    lines.push(format!(
+        "death step {death:.3}, launched {launched:.3} |{:.3}| (360's change |{XENIA_LAUNCH}|)",
+        launched.length()
+    ));
+    if (launched.length() - XENIA_LAUNCH).abs() > LAUNCH_SLACK {
+        fails.push(format!(
+            "death step launched |{:.3}|, not |{XENIA_LAUNCH}| (10 + 2 square to it)",
+            launched.length()
+        ));
+    }
+    match launch {
+        // The death step carries the launch alone (q728p: the explosions
+        // landed in it too, z 1.94 -> 7.50).
+        Some(l) if (death - l).length() > 0.05 => fails.push(format!(
+            "death step {death:.3} carries more than its launch {l:.3}: the explosions landed in it, not the step after"
+        )),
+        Some(_) => {}
+        None => fails.push("no launch logged".to_owned()),
+    }
+    // Its explosions, the step after (phys8a: the frame after the death
+    // frame, deferred): level only, beside that step's gravity and what
+    // the ground under it takes.
+    match flight.get(1) {
+        Some(&(t1, next)) => {
+            let dt = t1 - flight[0].0;
+            let change = next - death;
+            let level = change.with_y(0.0).length();
+            let gravity = -XENIA_WRECK_G * dt;
+            let up = change.y;
+            lines.push(format!(
+                "next step's explosions: change {change:.3}, level {level:.2}, up {up:.3} (gravity alone {gravity:.3}); |v| {:.2} (360 {XENIA_NEXT_SPEED} +/- {NEXT_SPEED_SLACK})",
+                next.length()
+            ));
+            if (next.length() - XENIA_NEXT_SPEED).abs() > NEXT_SPEED_SLACK {
+                fails.push(format!(
+                    "|v| {:.2} the step after its explosions, not {XENIA_NEXT_SPEED} +/- {NEXT_SPEED_SLACK}",
+                    next.length()
+                ));
+            }
+            if up > gravity + WRECK_NEXT_UP_SLACK
+                || up < gravity - WRECK_NEXT_CONTACT
+                || level < WRECK_NEXT_LEAST_LEVEL
+            {
+                fails.push(format!(
+                    "the next step's explosions not level only (level {level:.2}, up {up:.3} against gravity's {gravity:.3})"
+                ));
+            }
+        }
+        None => fails.push("no step after the death step".to_owned()),
+    }
+    // The fall while it rises, from the frame after the death frame.
+    let rising: Vec<(f32, f32)> = flight
+        .iter()
+        .skip(1)
+        .take_while(|(_, v)| v.y > 0.0)
+        .map(|&(t, v)| (t, v.y))
+        .collect();
+    match (rising.first(), rising.last()) {
+        (Some(&(t0, a)), Some(&(t1, b))) if t1 > t0 => {
+            let g = (a - b) / (t1 - t0);
+            lines.push(format!(
+                "falls at {g:.2} m/s/s while rising (360 {XENIA_WRECK_G})"
+            ));
+            if (g - XENIA_WRECK_G).abs() > WRECK_G_SLACK {
+                fails.push(format!("falls at {g:.2}, not {XENIA_WRECK_G}"));
+            }
+        }
+        _ => fails.push("no rise to fit its fall to".to_owned()),
+    }
+    lines.push(format!(
+        "rose {top:.2} m (360 {:?}), landed {} m off (360 {:?})",
+        XENIA_WRECK_PEAK,
+        landed.map_or("never".to_owned(), |d| format!("{d:.1}")),
+        XENIA_WRECK_LANDS
+    ));
+    if !within(top, XENIA_WRECK_PEAK) {
+        fails.push(format!("rose {top:.2}, not {:?}", XENIA_WRECK_PEAK));
+    }
+    if !landed.is_some_and(|d| within(d, XENIA_WRECK_LANDS)) {
+        fails.push(format!(
+            "landed {} off, not {:?}",
+            landed.map_or("never".to_owned(), |d| format!("{d:.1}")),
+            XENIA_WRECK_LANDS
+        ));
+    }
+    FlightVerdict { lines, fails }
+}
+
 /// Wrecks the vehicle she drives, as it goes, and logs how it comes to
 /// rest: how fast it went, how far it slid, and how much lower it sits.
+/// `--exit-land-check` (it turns on `--drive`): the car she drives is
+/// stopped, she gets out as the game gets her out ([`game::get_out`]) and
+/// is played on foot; logs each step's world loads pending and whether
+/// she has landed. `PASS` when she lands within 0.5 s, else `FAIL` with
+/// her landing state at 2 s (q728d, q673j: put out while the world still
+/// streamed, she hung where she got out).
+fn exit_land_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::Vec3;
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("exit-land-check: FAIL she drives nothing");
+        return;
+    };
+    let Some(id) = game.scene.vehicles[i].id else {
+        eprintln!("exit-land-check: FAIL her vehicle has no body");
+        return;
+    };
+    for _ in 0..(1.0 / tick) as u32 {
+        if let Some(w) = game.scene.world.as_mut() {
+            w.physics.set_vehicle_velocity(id, Vec3::ZERO);
+        }
+        game.step(Intent::default(), tick);
+    }
+    if let (Some(world), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut()) {
+        game::get_out(&world.physics, &game.scene.vehicles[i], None, p);
+    }
+    game.ride = None;
+    game.on_foot = true;
+    let mut landed_at = None;
+    let mut pending_max = 0;
+    for k in 0..(2.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+        let pending = game.scene.world.as_ref().map_or(0, |w| w.stats().pending);
+        pending_max = pending_max.max(pending);
+        if landed_at.is_none() && game.scene.player.as_ref().is_some_and(|p| p.landed) {
+            landed_at = Some(k as f32 * tick);
+        }
+    }
+    eprintln!(
+        "exit-land-check: landed {} s after getting out; the world's loads pending up to {pending_max}",
+        landed_at.map_or("never".to_owned(), |t| format!("{t:.2}"))
+    );
+    match landed_at {
+        Some(t) if t <= 0.5 => eprintln!("exit-land-check: PASS"),
+        _ => eprintln!(
+            "exit-land-check: FAIL {}",
+            game.scene
+                .player
+                .as_ref()
+                .map_or("no player".to_owned(), |p| p.landing_state())
+        ),
+    }
+}
+
+/// `--no-blast-check` (it turns on `--drive`): the `Mounted Chain
+/// Cannon`'s round (`Minigun Bullet`: no `Explosive` reached from it, so
+/// no area damage on the 360) is fired from 10 m at the soldier nearest
+/// her, and 1 s is watched. `PASS` when the soldier struck lost health,
+/// every other person within 6 m of him lost none and was not pushed
+/// (speed changed by under 0.5 m/s), and she lost none; else `FAIL` with
+/// why. Logs each bystander's distance, health and speed before and
+/// after.
+fn no_blast_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::Vec3;
+    let ammo = game
+        .scene
+        .arms()
+        .and_then(|a| a.named("Mounted Chain Cannon"))
+        .map(|w| w.ammo);
+    let Some(ammo) = ammo else {
+        eprintln!("no-blast-check: FAIL no Mounted Chain Cannon template");
+        return;
+    };
+    if ammo.burst().is_some() {
+        eprintln!(
+            "no-blast-check: FAIL its round has a blast ({:?})",
+            ammo.burst()
+        );
+        return;
+    }
+    let her = game.focus();
+    let people = &game.scene.people.npcs;
+    let Some(t) = (0..people.len())
+        .filter(|&j| people[j].alive)
+        .min_by(|&a, &b| {
+            people[a]
+                .chest()
+                .distance(her)
+                .total_cmp(&people[b].chest().distance(her))
+        })
+    else {
+        eprintln!("no-blast-check: FAIL no one about");
+        return;
+    };
+    let chest = people[t].chest();
+    let near: Vec<usize> = (0..people.len())
+        .filter(|&j| j != t && people[j].alive && people[j].chest().distance(chest) < 6.0)
+        .collect();
+    let before: Vec<(f32, f32)> = near
+        .iter()
+        .map(|&j| (people[j].hp, people[j].character.velocity.length()))
+        .collect();
+    let (target_hp, her_hp) = (people[t].hp, game.combat.hp);
+    // From 10 m off, level, from the side away from her.
+    let away = (chest - her).with_y(0.0).normalize_or(Vec3::X);
+    let from = chest + away * 10.0;
+    eprintln!(
+        "no-blast-check: Mounted Chain Cannon ({:.0} damage, key {:08x}) fired at a soldier {:.1} m from her, {} within 6 m of him",
+        ammo.damage,
+        ammo.key.unwrap_or(0),
+        chest.distance(her),
+        near.len()
+    );
+    game.combat.fire_round(from, chest, &ammo);
+    let mut most_push = 0.0f32;
+    for _ in 0..(1.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+        let people = &game.scene.people.npcs;
+        for (k, &j) in near.iter().enumerate() {
+            if let Some(n) = people.get(j) {
+                most_push = most_push.max((n.character.velocity.length() - before[k].1).abs());
+            }
+        }
+    }
+    let people = &game.scene.people.npcs;
+    let struck = people.get(t).map_or(0.0, |n| target_hp - n.hp);
+    let mut hurt = Vec::new();
+    for (k, &j) in near.iter().enumerate() {
+        let Some(n) = people.get(j) else { continue };
+        eprintln!(
+            "no-blast-check: bystander {j} {:.1} m off: health {:.1} -> {:.1}",
+            n.chest().distance(chest),
+            before[k].0,
+            n.hp
+        );
+        if n.hp < before[k].0 {
+            hurt.push(j);
+        }
+    }
+    let her_lost = her_hp - game.combat.hp;
+    eprintln!(
+        "no-blast-check: the soldier struck lost {struck:.1}; bystanders hurt {hurt:?}, most speed change {most_push:.2} m/s; she lost {her_lost:.1}"
+    );
+    if struck > 0.0 && hurt.is_empty() && most_push < 0.5 && her_lost <= 0.0 {
+        eprintln!("no-blast-check: PASS");
+    } else {
+        eprintln!(
+            "no-blast-check: FAIL struck {struck:.1}, bystanders hurt {}, pushed {most_push:.2} m/s, she lost {her_lost:.1}",
+            hurt.len()
+        );
+    }
+}
+
 fn wreck_at_speed(game: &mut Game, tick: f32) {
     let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
         return;
@@ -10501,6 +14240,23 @@ struct Running {
     /// When to open the pause menu as Escape does (`--pause-at`): a test of
     /// pausing in play (the pause music).
     pause_at: Option<Instant>,
+    /// `--newgame-cover-check`'s frames, and when it gives up.
+    cover_check: Option<(cover::Check, Instant)>,
+    /// The new game was started for the check.
+    cover_check_started: bool,
+    /// `--new-game` or `--load-slot`, not yet done.
+    start: Option<flow::Start>,
+    /// `--launch-check`: what was asked, the hero play should start as
+    /// once known (the save's, read as it loads), and when it gives up.
+    launch_check: Option<LaunchCheck>,
+}
+
+/// `--launch-check`'s state.
+#[derive(Debug)]
+struct LaunchCheck {
+    start: flow::Start,
+    want: Option<Hero>,
+    limit: Instant,
 }
 
 struct App {
@@ -10552,6 +14308,12 @@ struct App {
     /// Seconds into play to load the player's own save (`--load-at`).
     load_at: Option<f32>,
     pause_at: Option<f32>,
+    /// `--newgame-cover-check`.
+    newgame_cover_check: bool,
+    /// `--new-game` or `--load-slot`.
+    start: Option<flow::Start>,
+    /// `--launch-check`.
+    launch_check: bool,
     /// The alpha started again (the pause menu's Quit, loading a save),
     /// which this one waits for once its window is closed.
     successor: Option<std::process::Child>,
@@ -10590,6 +14352,7 @@ impl App {
             WgpuBackend::for_window(window.clone(), size.width, size.height, w.vsync)?;
         let adapter = backend.adapter_summary();
         eprintln!("adapter: {adapter:?}");
+        warmup::start(&mut backend, false);
         backend.set_render_scale(w.render_scale);
         backend.set_light_shadows(cfg!(target_os = "android"));
         if w.render_scale < 1.0 {
@@ -10606,6 +14369,7 @@ impl App {
             self.config.world.sea_level,
             self.mission,
             self.config.hero,
+            true,
         )?;
         start_startup(
             &mut game,
@@ -10724,6 +14488,46 @@ impl App {
             pause_at: self
                 .pause_at
                 .map(|s| Instant::now() + Duration::from_secs_f32(s)),
+            cover_check: self.newgame_cover_check.then(|| {
+                eprintln!(
+                    "newgame-cover-check: New Game once the front end is up; PASS needs no world                      frame before the intro and her placed and standing when the cover drops"
+                );
+                let decoder = movie::ffmpeg();
+                eprintln!(
+                    "newgame-cover-check: movie decoder {}",
+                    decoder
+                        .as_ref()
+                        .map_or("none (a skipped intro passes, noted)".to_owned(), |p| {
+                            format!("{} (the intro must present a frame)", p.display())
+                        })
+                );
+                (
+                    cover::Check {
+                        decoder: decoder.is_some(),
+                        ..cover::Check::default()
+                    },
+                    Instant::now() + COVER_CHECK_LIMIT,
+                )
+            }),
+            cover_check_started: false,
+            launch_check: match (self.launch_check, self.start) {
+                (true, Some(start)) => {
+                    eprintln!(
+                        "launch-check: {start:?} once the front end is up; PASS needs play started from it as the hero asked"
+                    );
+                    Some(LaunchCheck {
+                        start,
+                        want: matches!(start, flow::Start::NewGame).then_some(self.config.hero),
+                        limit: Instant::now() + LAUNCH_CHECK_LIMIT,
+                    })
+                }
+                (true, None) => {
+                    eprintln!("launch-check: FAIL needs --new-game or --load-slot");
+                    errlog::exit(1);
+                }
+                _ => None,
+            },
+            start: self.start.take(),
         };
         running.apply_options(&self.config);
         Ok(running)
@@ -10800,6 +14604,43 @@ impl Running {
     /// is captured: egui shows it again whenever its own pointer icon
     /// changes, as it does on the window's first frames and each time the
     /// pointer comes back in.
+    /// Photo mode's picture asked for: the frame about to be drawn is
+    /// copied as it is shown ([`photo`]).
+    fn photo_request(&mut self) {
+        if let Some(p) = &mut self.game.photo
+            && p.shot_pending
+            && !self.backend.request_capture()
+        {
+            p.shot_pending = false;
+            eprintln!("photo mode: this window's frames can't be copied: no picture");
+        }
+    }
+
+    /// Photo mode's picture, once its frame is copied: saved as a PNG under
+    /// the user's data folder ([`photo::screenshot_dir`]).
+    fn photo_save(&mut self) {
+        let Some(p) = self.game.photo.as_mut().filter(|p| p.shot_pending) else {
+            return;
+        };
+        let Some((w, h, rgba)) = self.backend.take_capture() else {
+            return;
+        };
+        p.shot_pending = false;
+        p.shots += 1;
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path =
+            photo::screenshot_dir(|k| std::env::var(k).ok()).join(photo::shot_name(unix, p.shots));
+        match photo::write_png(&path, w, h, &rgba) {
+            Ok(()) => {
+                eprintln!("photo mode: saved {} ({w}x{h})", path.display());
+                p.saved = Some((path, 0.0));
+            }
+            Err(e) => eprintln!("photo mode: {e:#}"),
+        }
+    }
+
     fn platform_output(&mut self, mut output: egui::PlatformOutput) {
         if self.mouse_look {
             output.cursor_icon = egui::CursorIcon::None;
@@ -10827,10 +14668,79 @@ impl Running {
             self.lag -= TICK;
             spans::time("ticks", || self.tick(config, event_loop));
         }
+        // The new game's cover is updated once a frame, as the 360's
+        // Loading and WaitForStreaming count their updates ([`cover`]).
+        if let Some(flow) = self.flow.as_mut().filter(|f| f.cover.covered()) {
+            let inputs = cover::Inputs {
+                busy: self.game.streaming_busy(),
+                scripts: self
+                    .mission
+                    .as_ref()
+                    .is_some_and(mission::MissionLink::running),
+                standing: self.game.standing(),
+                placements: self.game.placements,
+                pipelines_left: warmup::pending(),
+            };
+            if let Some(line) = flow.cover.tick(inputs, dt as f32) {
+                eprintln!("{line}");
+            }
+        }
+        if let Some(check) = &self.launch_check {
+            let playing = self
+                .flow
+                .as_ref()
+                .is_some_and(|f| f.stage == flow::Stage::Game);
+            let hero = self.game.scene.hero;
+            match check.want {
+                Some(want) if playing && hero == want => {
+                    eprintln!(
+                        "launch-check: PASS {:?}: play started as {hero}",
+                        check.start
+                    );
+                    errlog::exit(0);
+                }
+                Some(want) if playing => {
+                    eprintln!(
+                        "launch-check: FAIL {:?}: play started as {hero}, not {want}",
+                        check.start
+                    );
+                    errlog::exit(1);
+                }
+                _ if now >= check.limit => {
+                    eprintln!(
+                        "launch-check: FAIL {:?}: play had not started from it after {} s",
+                        check.start,
+                        LAUNCH_CHECK_LIMIT.as_secs()
+                    );
+                    errlog::exit(1);
+                }
+                _ => {}
+            }
+        }
+        if let Some((check, limit)) = &self.cover_check
+            && (check.done() || now >= *limit)
+        {
+            let (ok, line) = check.verdict();
+            eprintln!("newgame-cover-check: {line}");
+            errlog::exit(if ok { 0 } else { 1 });
+        }
         self.keep_mouse();
         let vsync = config.window.vsync;
         let input = self.egui.take_egui_input(&self.window);
+        let frame_dt = dt as f32;
         if let Some(flow) = self.flow.as_mut().filter(|f| f.covers()) {
+            flow.cover.frame(frame_dt);
+            if let (Some((check, _)), true) = (&mut self.cover_check, self.cover_check_started) {
+                // The flow's own screen (black, the movie) is opaque.
+                let line = check.frame(
+                    &flow.cover,
+                    true,
+                    false,
+                    flow.cover.placed,
+                    self.game.standing(),
+                );
+                eprintln!("{line}");
+            }
             let output = self.hud.build_screen(input, |ui| flow.paint(ui));
             self.platform_output(output);
             let (w, h) = self.backend.size();
@@ -10842,6 +14752,32 @@ impl Running {
                 Some(&mut self.hud),
             );
         }
+        // Photo mode with the game's HUD hidden: its help alone over the
+        // world (none in a picture being taken).
+        if let Some(lines) = self
+            .game
+            .photo
+            .as_ref()
+            .filter(|p| p.hide_hud)
+            .map(photo::PhotoMode::overlay_lines)
+        {
+            let output = self
+                .hud
+                .build_screen(input, |ui| photo::paint_overlay(ui, &lines));
+            self.platform_output(output);
+            self.photo_request();
+            let (w, h) = self.backend.size();
+            render(
+                &mut self.backend,
+                &mut self.game,
+                config.camera.fov,
+                view_aspect(&config.window, w, h),
+                Some(&mut self.hud),
+            )?;
+            self.photo_save();
+            return Ok(());
+        }
+        self.photo_request();
         let (w, h) = self.backend.size();
         let mut info = hud_info(
             &self.game,
@@ -10904,6 +14840,16 @@ impl Running {
         if self.pad.touch.used {
             info.touch = Some(self.pad.touch.picture());
         }
+        // The new game's cover: black and the loading screen, from the
+        // first frame after New Game ([`cover`]).
+        let (covered, placed) = self
+            .flow
+            .as_ref()
+            .map_or((false, false), |f| (f.cover.covered(), f.cover.placed));
+        if covered {
+            info.loading = true;
+        }
+        self.hud.blackout = covered;
         let (action, output) = spans::time("hud", || self.hud.build(input, &info, config));
         self.platform_output(output);
         if let Some(news) = self
@@ -10987,13 +14933,30 @@ impl Running {
             None => {}
         }
         let (w, h) = self.backend.size();
-        render(
+        // Under the cover the world is drawn only once she is placed (so
+        // its pipelines are built under the cover), never shown.
+        let world = !covered || placed;
+        render_frame(
             &mut self.backend,
             &mut self.game,
             config.camera.fov,
             view_aspect(&config.window, w, h),
             Some(&mut self.hud),
+            world,
         )?;
+        self.photo_save();
+        if let (Some((check, _)), true) = (&mut self.cover_check, self.cover_check_started)
+            && let Some(flow) = &self.flow
+        {
+            let line = check.frame(
+                &flow.cover,
+                world,
+                world && !covered,
+                flow.cover.placed,
+                self.game.standing(),
+            );
+            eprintln!("{line}");
+        }
         self.fps.1 += 1;
         let elapsed = now - self.fps.0;
         if elapsed >= Duration::from_secs(1) {
@@ -11071,8 +15034,9 @@ impl Running {
                     pad::Mode::of_vehicle(v.spec.is_helicopter(), v.spec.tracked)
                 }),
         };
-        let rumble = std::mem::take(&mut self.game.rumble);
-        self.pad.rumble(rumble);
+        for seconds in std::mem::take(&mut self.game.rumble) {
+            self.pad.rumble(seconds);
+        }
         // A dialog box the scripts put up has the pad: its stick and
         // buttons step and take the box, not move her (playtest: at
         // Fiona's contract menu the stick walked her about). So does the
@@ -11105,10 +15069,80 @@ impl Running {
         self.pad.pda = (self.game.support.pda || store) && !self.hud.menu;
         // Aiming in, the camera turns by its aimed presets.
         self.pad.aiming = self.game.scene.player.as_ref().is_some_and(|p| p.aiming);
+        // A helicopter's pilot camera, while she flies one.
+        let heli = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.game.scene.vehicles.get(i)?.spec.tuning.heli_camera);
+        if heli != self.pad.heli_tuning {
+            self.pad.heli_camera = Default::default();
+        }
+        self.pad.heli_tuning = heli;
+        // An emplaced gun's turret camera while she mans one (its limits
+        // about its facing), else the turret camera of the seat she rides
+        // in, if it has one (a gunner's, the M113 AA driver's; its limits
+        // about the vehicle's heading, inferred).
+        let manned = self.game.combat.manned.as_ref().and_then(|m| {
+            let w = self.game.scene.world.as_ref()?;
+            Some((
+                *w.index.template_db.turret_cameras.get(&m.template)?,
+                m.facing,
+            ))
+        });
+        let driven = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| {
+                let v = self.game.scene.vehicles.get(i)?;
+                let seat = self.game.ride.filter(|r| r.0 == i).map(|r| r.1);
+                let c = crate::ride::seat_camera(crate::ride::Ride::of(v), seat)?;
+                let at = self
+                    .game
+                    .scene
+                    .world
+                    .as_ref()?
+                    .physics
+                    .vehicle_transform(v.id?)?;
+                let f = at.transform_vector3(m2_math::glam::Vec3::Z);
+                Some((
+                    m2_engine::pad_camera::TurretLookTuning::from(&c),
+                    f.x.atan2(f.z),
+                ))
+            });
+        self.pad.turret_base = manned
+            .map(|(_, facing)| facing)
+            .or(driven.map(|(_, heading)| heading));
+        let driven = driven.map(|(t, _)| t);
+        let turret = manned.map(|(t, _)| t).or(driven);
+        if turret != self.pad.turret_tuning {
+            self.pad.turret_camera = Default::default();
+        }
+        self.pad.turret_tuning = turret;
+        // A tank's seat camera's look tuning, while she drives one.
+        let tank = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.game.scene.vehicles.get(i)?.spec.tuning.camera?.look);
+        if tank != self.pad.tank_tuning {
+            self.pad.tank_camera = Default::default();
+        }
+        self.pad.tank_tuning = tank;
         // Her pitch, and the held item's camera row (its template's
         // `HumanCameraModifier`; none known: row 0).
         if let Some(p) = self.game.scene.player.as_ref() {
-            self.pad.pitch = p.pitch;
+            // Without a helicopter's nose lift: its stick pitch is the
+            // camera's own ([`m2_engine::pad_camera::HeliFollow`]).
+            self.pad.pitch = p.pitch - p.heli_lift;
+            self.pad.yaw = p.yaw;
         }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),
@@ -11216,6 +15250,12 @@ impl Running {
     }
 
     fn open_menu(&mut self) {
+        // As the 360's pause screen opens it hands the engine the time
+        // played, last contract and percent its saves are stamped with
+        // (`_GuiInternal.SetFlashPauseMenu`, 0x82322D50).
+        if let Some(m) = &mut self.mission {
+            m.stamp_pause();
+        }
         self.hud.menu = true;
         self.keep_mouse();
         self.input.clear();
@@ -11467,6 +15507,10 @@ impl Running {
             }
         };
         let hero = s.hero.unwrap_or(config.hero);
+        if let Some(check) = &mut self.launch_check {
+            eprintln!("launch-check: the save is read ({})", path.display());
+            check.want = Some(hero);
+        }
         config.hero = hero;
         if hero != self.game.scene.hero {
             eprintln!("hero: playing as {hero}");
@@ -11556,7 +15600,7 @@ impl Running {
             }
             Ok(mut s) => {
                 let pmc = s.pmc.take();
-                self.game.load(s);
+                self.game.reset_for_load();
                 if let (Some(pmc), Some(m)) = (pmc, &mut self.mission) {
                     m.restore(&pmc);
                 }
@@ -11652,6 +15696,32 @@ impl Running {
             if let Ok(mut mixer) = self.audio.out.mixer.lock() {
                 flow.tick(self.mission.as_mut(), &mut mixer);
             }
+            // `--newgame-cover-check`: New Game as soon as the front end
+            // is up (past the boot movies).
+            if self.cover_check.is_some() && !self.cover_check_started && flow.at_front_end() {
+                self.cover_check_started = true;
+                if let Ok(mut mixer) = self.audio.out.mixer.lock() {
+                    flow.start_new_game(&mut mixer);
+                }
+            }
+            // The launcher's Play: New Game or Load Game as soon as the
+            // front end is up.
+            if flow.at_front_end()
+                && let Some(start) = self.start.take()
+                && let Ok(mut mixer) = self.audio.out.mixer.lock()
+            {
+                flow.start(start, &mut mixer);
+            }
+            if let Some(how) = flow.take_intro_started()
+                && let Some((check, _)) = &mut self.cover_check
+            {
+                check.intro(how);
+            }
+            if flow.cover.covered() {
+                // The cover stands in for the arrival screen of the
+                // scripts' first move of her.
+                self.game.arrival = None;
+            }
             let news = flow.take_news();
             // The hero picked in the front end, before the scripts start;
             // the pause menu offers them as the settings' hero.
@@ -11703,10 +15773,12 @@ impl Running {
         if (self.input.take_pressed(Action::Cheats) || typed) && !self.hud.menu {
             self.show_cheats();
         }
-        if self.hud.menu != self.sound_held {
-            // Paused, the world's sounds, the dialogue and the music playing
-            // wait with the world; the menu's own sounds and music play.
-            self.sound_held = self.hud.menu;
+        let hold = self.hud.menu || self.game.photo.is_some();
+        if hold != self.sound_held {
+            // Paused (or in photo mode), the world's sounds, the dialogue
+            // and the music playing wait with the world; the menu's own
+            // sounds and music play.
+            self.sound_held = hold;
             self.audio.out.with(|m| {
                 if self.sound_held {
                     use m2_engine::Category::{Chatter, Music, Vo, World};
@@ -11718,6 +15790,40 @@ impl Running {
         }
         if self.hud.menu {
             // Paused: the world waits.
+            let (ear, facing) = self.game.listener();
+            self.audio.update(ear, facing);
+            return;
+        }
+        // Photo mode ([`photo`]; invented, off unless the settings'
+        // `[enhanced] photo_mode` or `--photo-mode` turn it on): F10 in
+        // and out. While it is on the world waits as for the pause menu:
+        // nothing below ticks.
+        if self.input.take_pressed(Action::PhotoMode) && config.enhanced.photo_mode {
+            if self.game.photo.take().is_some() {
+                self.game.scene.hide_player = false;
+                eprintln!("photo mode: off, back to play");
+            } else {
+                let (w, h) = self.backend.size();
+                let view = self
+                    .game
+                    .view(config.camera.fov, view_aspect(&config.window, w, h));
+                self.game.photo = Some(photo::PhotoMode::enter(&view, config.camera.fov));
+                eprintln!(
+                    "photo mode: on at {:.1}; pictures go to {}",
+                    view.eye(),
+                    photo::screenshot_dir(|k| std::env::var(k).ok()).display()
+                );
+            }
+        }
+        if let Some(p) = &mut self.game.photo {
+            let c = photo::Controls::read(
+                &mut self.input,
+                config.camera.mouse_sensitivity,
+                config.camera.invert_y,
+                self.mouse_look,
+            );
+            p.step(&mut self.input, c, TICK.as_secs_f32());
+            self.game.scene.hide_player = p.hide_player;
             let (ear, facing) = self.game.listener();
             self.audio.update(ear, facing);
             return;
@@ -12287,7 +16393,335 @@ impl ApplicationHandler for App {
 
 #[cfg(test)]
 mod tests {
+    // The dock's trailers are judged by how far back along their own
+    // length they rest against Xenia sub1's (0.50 m for the Fuel Trailer),
+    // whichever way they face.
+    #[test]
+    fn a_dock_trailer_is_judged_by_its_ease_back() {
+        use m2_math::glam::{Quat, Vec3};
+        let turn = Quat::from_rotation_y(1.62);
+        let authored = Vec3::new(1269.755, -27.547, 381.730);
+        let back = turn * Vec3::NEG_Z;
+        let at = |d: f32| authored + back * d + Vec3::NEG_Y * 0.07;
+        assert!(trailer_settled(at(0.42), authored, turn, 0.50, 0.7, 1.0, 0.0).is_ok());
+        assert!(trailer_settled(at(0.78), authored, turn, 0.50, 0.7, 1.0, 0.0).is_err());
+        assert!(trailer_settled(at(0.00), authored, turn, 0.50, 0.7, 1.0, 0.0).is_err());
+        // Forward instead of back.
+        assert!(trailer_settled(at(-0.50), authored, turn, 0.50, 0.7, 1.0, 0.0).is_err());
+        // Moving, or turned past 5 degrees.
+        assert!(trailer_settled(at(0.50), authored, turn, 0.50, 0.7, 1.0, 0.2).is_err());
+        assert!(trailer_settled(at(0.50), authored, turn, 0.50, 9.0, 1.0, 0.0).is_err());
+    }
+
+    // The dock-side Dinghy is judged by its 360 rest on the bank: its drop,
+    // its tilt and the way it tilts, and where it rests level.
+    #[test]
+    fn the_dinghy_is_judged_by_its_360_rest() {
+        use m2_math::glam::Vec3;
+        let authored = Vec3::new(2719.971, -33.299, -399.1224);
+        let rest = Vec3::new(2719.989, -34.3372, -399.1161);
+        let up = Vec3::from(super::DINGHY_UP).normalize();
+        assert!(super::dinghy_settled(rest, up, authored, 0.0).is_ok());
+        // Level, as a floating boat would rest: fails the tilt.
+        assert!(super::dinghy_settled(rest, Vec3::Y, authored, 0.0).is_err());
+        // Tilted the other way: fails the up's direction.
+        let other = Vec3::new(-up.x, up.y, up.z);
+        assert!(super::dinghy_settled(rest, other, authored, 0.0).is_err());
+        // 6 cm off the 360's rest level, or not dropped: fails.
+        assert!(super::dinghy_settled(rest + Vec3::X * 0.06, up, authored, 0.0).is_err());
+        assert!(super::dinghy_settled(authored, up, authored, 0.0).is_err());
+        // Still moving: fails.
+        assert!(super::dinghy_settled(rest, up, authored, 0.2).is_err());
+    }
+
     use super::*;
+
+    /// `--save-check-no-world`'s verdict: the saved place first, then
+    /// any start.
+    #[test]
+    fn the_load_check_names_where_she_landed() {
+        assert_eq!(
+            LoadVerdict::from_gaps(0.0, &[4600.0]),
+            LoadVerdict::Restored
+        );
+        assert_eq!(
+            LoadVerdict::from_gaps(4600.0, &[3.0, 80.0]),
+            LoadVerdict::ResetToStart
+        );
+        assert_eq!(
+            LoadVerdict::from_gaps(4600.0, &[80.0]),
+            LoadVerdict::Elsewhere
+        );
+        assert_eq!(LoadVerdict::from_gaps(50.0, &[]).name(), "ELSEWHERE");
+        assert_eq!(
+            CheckNote::path(std::path::Path::new("d/m2-alpha-save20.sav")),
+            std::path::Path::new("d/m2-alpha-save20.check.txt")
+        );
+        let note = CheckNote {
+            start: [-1728.8, -36.2, 2070.3],
+            saved: CheckState {
+                position: [450.0, 12.5, -1950.0],
+                hp: 50.0,
+                max_hp: 100.0,
+                rifle: [23, 90],
+                rifle_full: 30,
+                grenades: 3,
+                weapon: String::new(),
+            },
+            played: 41,
+        };
+        assert_eq!(CheckNote::from_text(&note.to_text()), Some(note));
+        assert_eq!(CheckNote::from_text("start 1 2\n"), None);
+    }
+
+    // A flight like Xenia's phys8a passes: launched (-2.623, 9.707,
+    // 1.583) at once, |10.20|; the next step its explosions push it level
+    // only, beside gravity and the ground's 0.19; then it falls at 9. A
+    // launch without the +2 (|10.0|) fails, as do explosions that lift it
+    // or none at all.
+    #[test]
+    fn a_wreck_flight_like_xenias_passes_and_an_unfallen_one_fails() {
+        use m2_math::glam::Vec3;
+        let dt = 1.0 / 60.0;
+        let launched = Vec3::new(-2.6233, 9.7074, 1.5834);
+        let next = launched + Vec3::new(-2.416, -9.0 * dt - 0.19, -5.610);
+        let mut flight = vec![(dt, launched), (2.0 * dt, next)];
+        let mut v = next;
+        for k in 3..40 {
+            v.y -= 9.0 * dt;
+            flight.push((k as f32 * dt, v));
+        }
+        let ok = wreck_flight_verdict(&flight, 5.1, Some(13.0), Some(launched));
+        assert!(ok.fails.is_empty(), "{:?}", ok.fails);
+        let short = launched.normalize() * 10.0;
+        let mut plain = flight.clone();
+        plain[0].1 = short;
+        let bad = wreck_flight_verdict(&plain, 5.1, Some(13.0), Some(short));
+        assert!(
+            bad.fails.iter().any(|f| f.starts_with("death step")),
+            "{:?}",
+            bad.fails
+        );
+        let mut lifted = flight.clone();
+        lifted[1].1.y += 1.0;
+        let lift = wreck_flight_verdict(&lifted, 5.1, Some(13.0), Some(launched));
+        assert!(
+            lift.fails.iter().any(|f| f.contains("not level only")),
+            "{:?}",
+            lift.fails
+        );
+        // A speed the step after its explosions far from phys8a's 11.66
+        // (the differenced 17.5 the old band took).
+        let mut fast = flight.clone();
+        fast[1].1 += Vec3::new(-3.0, 0.0, -3.5);
+        let quick = wreck_flight_verdict(&fast, 5.1, Some(13.0), Some(launched));
+        assert!(
+            quick
+                .fails
+                .iter()
+                .any(|f| f.contains("the step after its explosions")),
+            "{:?}",
+            quick.fails
+        );
+        // The explosions in the death step with the launch (q728p).
+        let mut early = flight.clone();
+        early[0].1 += Vec3::new(0.0, 0.0, 5.563);
+        let same = wreck_flight_verdict(&early, 5.1, Some(13.0), Some(launched));
+        assert!(
+            same.fails
+                .iter()
+                .any(|f| f.contains("carries more than its launch")),
+            "{:?}",
+            same.fails
+        );
+        let mut still = flight.clone();
+        still[1].1 = launched - Vec3::Y * 9.0 * dt;
+        let none = wreck_flight_verdict(&still, 5.1, Some(13.0), Some(launched));
+        assert!(
+            none.fails.iter().any(|f| f.contains("not level only")),
+            "{:?}",
+            none.fails
+        );
+        assert!(!wreck_flight_verdict(&[], 0.0, None, None).fails.is_empty());
+    }
+
+    // A parked car passes asleep within its time to sleep and still; one
+    // never asleep, asleep late or moving fails, as does none watched.
+    #[test]
+    fn the_parked_car_sleep_check_wants_each_asleep_soon_and_still() {
+        use m2_math::glam::Vec3;
+        let w = |asleep: Option<f32>, moved: f32| ParkedWatch {
+            index: 0,
+            label: "Phoenix".into(),
+            placed: 1.0,
+            asleep: asleep.map(|t| (t, Vec3::ZERO)),
+            moved,
+            awake_after: false,
+        };
+        assert!(parked_sleep_verdict(&[w(Some(1.0), 0.0), w(Some(3.3), 0.04)]).is_ok());
+        assert!(parked_sleep_verdict(&[w(None, 0.0)]).is_err());
+        assert!(parked_sleep_verdict(&[w(Some(3.5), 0.0)]).is_err());
+        assert!(parked_sleep_verdict(&[w(Some(1.0), 0.06)]).is_err());
+        assert!(parked_sleep_verdict(&[]).is_err());
+    }
+
+    // The wreck's rise band holds the rise of Xenia's own launch (up
+    // 9.813 m/s at the 360's gravity of 9), and no more than to two places.
+    #[test]
+    fn the_wreck_rise_band_holds_xenias_own_launch() {
+        let rise = 9.813_f32 * 9.813 / (2.0 * 9.0);
+        assert!(rise > 5.3 && rise <= XENIA_WRECK_PEAK.1, "{rise}");
+        assert!(XENIA_WRECK_PEAK.1 - rise < 0.01);
+    }
+
+    // The parked truck's crates pass when all stay aboard, none fell
+    // before, and none moved past Xenia's 0.50 m.
+    #[test]
+    fn the_parked_cargo_check_passes_only_when_all_stay_near_where_loaded() {
+        let end = [(1, 0.3, true), (2, 0.5, true)];
+        let most = [(1, 0.31), (2, 0.5)];
+        assert!(cargo_settle_verdict(&end, &[(1, 0.31), (2, 0.52)], 0).is_err());
+        assert!(cargo_settle_verdict(&end, &most, 0).is_ok());
+        assert!(cargo_settle_verdict(&end, &most, 1).is_err());
+        assert!(cargo_settle_verdict(&[(1, 1.4, false)], &[(1, 1.4)], 0).is_err());
+        assert!(cargo_settle_verdict(&end, &[(1, 0.31), (2, 0.8)], 0).is_err());
+        assert!(cargo_settle_verdict(&[], &[], 0).is_err());
+    }
+
+    // Crates off before the check began are not judged: only those aboard
+    // at its start (q680 1555b736: 0x11d39d fell 17 s before, as the truck
+    // settled where it was parked, and was counted as off standing).
+    #[test]
+    fn crates_off_before_the_cargo_check_are_not_judged() {
+        use m2_math::glam::Vec3;
+        let crates = vec![
+            (0x11d39d, Vec3::new(-1.3, -0.4, 0.4), false),
+            (0x11d39e, Vec3::ZERO, true),
+            (0x11d397, Vec3::X, true),
+        ];
+        let (aboard, before) = cargo_split_start(crates);
+        assert_eq!(before, vec![0x11d39d]);
+        assert_eq!(aboard.len(), 2);
+        assert!(aboard.iter().all(|c| c.2));
+    }
+
+    // The truck is put upright where it is moved, whatever tilt it stood
+    // with: its hull's bottom corners level over level ground (q680
+    // 5e4483a5: kept, a 10-degree roll read -0.10..0.36 m), its origin its
+    // ride height over the ground, its heading the cleared one.
+    #[test]
+    fn a_moved_cargo_truck_stands_upright_on_its_wheels() {
+        use m2_math::glam::{Mat4, Quat, Vec3};
+        let tilted = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(0.3) * Quat::from_rotation_z(0.18),
+            Vec3::new(5.0, 2.0, 5.0),
+        );
+        let target = cargo_upright(
+            Vec3::new(40.0, 9.0, -20.0),
+            -31.34,
+            0.47,
+            -std::f32::consts::FRAC_PI_4,
+            1,
+        );
+        assert!((target.y_axis.truncate() - Vec3::Y).length() < 1e-5);
+        assert!((target.w_axis.y - (-31.34 + 0.47)).abs() < 1e-5);
+        let f = target.transform_vector3(Vec3::Z);
+        assert!(f.x.atan2(f.z).abs() < 1e-5, "heading {}", f.x.atan2(f.z));
+        let (lo, hi) = (Vec3::new(-1.2, 0.1, -3.0), Vec3::new(1.2, 2.5, 3.0));
+        let ys: Vec<f32> = [(lo.x, lo.z), (hi.x, lo.z), (lo.x, hi.z), (hi.x, hi.z)]
+            .iter()
+            .map(|&(x, z)| target.transform_point3(Vec3::new(x, lo.y, z)).y)
+            .collect();
+        assert!(ys.iter().all(|y| (y - ys[0]).abs() < 1e-4), "{ys:?}");
+        // What the old move did: its tilt carried over.
+        let kept = (Mat4::from_translation(Vec3::new(40.0, 0.0, -20.0)) * tilted)
+            .transform_point3(Vec3::new(lo.x, lo.y, lo.z))
+            .y
+            - (Mat4::from_translation(Vec3::new(40.0, 0.0, -20.0)) * tilted)
+                .transform_point3(Vec3::new(hi.x, lo.y, lo.z))
+                .y;
+        assert!(kept.abs() > 0.3, "{kept}");
+    }
+
+    // q680 6d991f6e's drive fails as not on its wheels: no wheel down,
+    // -24.6 m/s standing, 93 degrees on its straight; its hull 2.1-2.4 m
+    // under the ground it read. A real drive's numbers pass.
+    #[test]
+    fn a_cargo_drive_off_its_wheels_or_in_the_ground_fails() {
+        assert!(cargo_sane("standing", 24.6, 3.0, 0.0).is_err());
+        assert!(cargo_sane("straight", 11.0, 93.0, 0.0).is_err());
+        assert!(cargo_sane("standing", 0.1, 3.0, 2.9).is_err());
+        assert!(cargo_sane("straight", 11.2, 4.0, 0.0).is_ok());
+        assert!(cargo_sane("hard turn", 9.0, 120.0, 0.1).is_ok());
+        assert!(cargo_hull_over_ground(&[-2.12, -1.66, -2.38, -1.91]).is_err());
+        assert!(cargo_hull_over_ground(&[0.35, 0.38, 0.31, 0.33]).is_ok());
+        assert!(cargo_hull_over_ground(&[-0.1, 0.2, 0.0, 0.1]).is_ok());
+    }
+
+    // A boat may drop and tilt as it settles (the 360's moored boats
+    // dropped up to 2.33 m, boat1) but not move level more than a few
+    // centimetres, nor capsize.
+    #[test]
+    fn a_boat_settles_where_it_was_authored_however_far_it_drops() {
+        use m2_math::glam::Vec3;
+        let authored = Vec3::new(10.0, -31.713, 5.0);
+        let dropped = Vec3::new(10.01, -34.045, 5.0);
+        assert!(boat_settled(dropped, authored, 0.99,).is_ok());
+        // Tilted 7 degrees: still fine.
+        assert!(boat_settled(dropped, authored, 7f32.to_radians().cos()).is_ok());
+        assert!(boat_settled(dropped, authored, 0.2).is_err());
+        assert!(boat_settled(Vec3::new(10.3, -34.0, 5.0), authored, 0.99).is_err());
+    }
+
+    // The M1A2 with its turret and gun each a hundredth of its 32,000 kg
+    // chassis (0x82273E48): 18 + 9 x 32000/32640 = 26.82, Xenia tank3b's
+    // 26.83 (all three bodies, -0.4471 a 1/60 s step); with its records'
+    // 14,132 kg it was 24.25.
+    #[test]
+    fn an_m1a2_falls_as_xenia_measured_with_its_hinged_parts_sized() {
+        let fall = joined_tank_fall(2.0, 2.0, 32_000.0, 640.0);
+        assert!((fall - XENIA_M1A2_FALL).abs() < 0.05, "{fall}");
+        assert!((joined_tank_fall(2.0, 2.0, 32_000.0, 14_132.0) - 24.25).abs() < 0.05);
+    }
+
+    // A scaled tank's airborne fall by the code: 18 for all its bodies,
+    // plus the tracks' 9 on its chassis shared over all its mass; 27 with
+    // no turret, less with one.
+    #[test]
+    fn a_joined_tank_falls_at_18_plus_its_chassis_share_of_9() {
+        assert!((joined_tank_fall(2.0, 2.0, 50_000.0, 0.0) - 27.0).abs() < 1e-4);
+        assert!((joined_tank_fall(2.0, 2.0, 30_000.0, 10_000.0) - 24.75).abs() < 1e-3);
+        assert!((joined_tank_fall(1.0, 1.0, 30_000.0, 10_000.0) - 9.0).abs() < 1e-4);
+    }
+
+    // `--drive`: it went 8 m or more, upright and whole, with her in it;
+    // ploughing asks only upright and whole.
+    #[test]
+    fn drive_passes_only_driven_upright_whole_and_far_enough() {
+        assert!(drive_verdict(Some(20.0), Some(0.99), false, false).is_ok());
+        assert!(drive_verdict(Some(3.0), Some(0.99), false, false).is_err());
+        assert!(drive_verdict(Some(3.0), Some(0.99), false, true).is_ok());
+        assert!(drive_verdict(Some(20.0), Some(0.2), false, false).is_err());
+        assert!(drive_verdict(Some(20.0), Some(0.99), true, false).is_err());
+        assert!(drive_verdict(None, Some(0.99), false, false).is_err());
+        assert!(drive_verdict(Some(20.0), None, false, false).is_err());
+    }
+
+    // `--traffic`: some came out, some went, none upside down.
+    #[test]
+    fn traffic_passes_only_when_some_go_and_none_are_upside_down() {
+        assert!(traffic_verdict(4, 2, &[]).is_ok());
+        assert!(traffic_verdict(0, 0, &[]).is_err());
+        assert!(traffic_verdict(4, 0, &[]).is_err());
+        assert!(traffic_verdict(4, 2, &["Taxi".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn the_cargo_check_tables_the_median_and_most_shift() {
+        assert_eq!(median_and_most(&mut [0.5, 0.1, 2.0]), (0.5, 2.0));
+        assert_eq!(median_and_most(&mut [0.3, 0.1]), (0.3, 0.3));
+        assert_eq!(median_and_most(&mut []), (0.0, 0.0));
+    }
 
     #[test]
     fn autoplay_retries_a_failed_contract_only_with_a_retry_save_and_not_forever() {
@@ -12314,6 +16748,20 @@ mod tests {
     }
 
     #[test]
+    fn the_flicker_check_is_an_offscreen_flag() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(
+            parse_args(&args(&["--flicker-check"]))
+                .unwrap()
+                .flicker_check
+        );
+        assert_eq!(
+            screenshot_only_ignored(&args(&["--flicker-check"])),
+            ["--flicker-check"]
+        );
+    }
+
+    #[test]
     fn mission_shots_are_seconds_of_play() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let o = parse_args(&args(&["--mission-shots", "12.5,5, 30"])).unwrap();
@@ -12322,6 +16770,45 @@ mod tests {
         assert_eq!(
             screenshot_only_ignored(&args(&["--mission", "--mission-shots", "5"])),
             ["--mission-shots"]
+        );
+    }
+
+    #[test]
+    fn the_pipelines_check_passes_only_when_the_first_frame_made_some() {
+        // No frame drawn: FAIL.
+        assert!(!PipelineFrames::default().verdict().0);
+        // The first frame made none (a warm cache would): FAIL, even if a
+        // later frame made some.
+        let mut f = PipelineFrames::default();
+        f.note(0, 0.0);
+        f.note(3, 40.0);
+        let (ok, line) = f.verdict();
+        assert!(!ok);
+        assert!(line.starts_with("FAIL the first frame made none"), "{line}");
+        // The first frame made some: PASS, and the costliest frame named.
+        let mut f = PipelineFrames::default();
+        f.note(12, 3400.0);
+        f.note(0, 0.0);
+        f.note(2, 4000.0);
+        let (ok, line) = f.verdict();
+        assert!(ok);
+        assert_eq!(
+            line,
+            "PASS the first frame made +12 in 3400 ms; 3 frames, 2 made pipelines, the most +2 in 4000 ms"
+        );
+    }
+
+    #[test]
+    fn the_pipelines_check_is_read_offscreen_only() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(
+            parse_args(&args(&["--pipelines-check"]))
+                .unwrap()
+                .pipelines_check
+        );
+        assert_eq!(
+            screenshot_only_ignored(&args(&["--mission", "--pipelines-check"])),
+            ["--pipelines-check"]
         );
     }
 
@@ -12415,6 +16902,17 @@ mod tests {
             args_front_end(args),
             ["--size", "1280x720", "--to-front-end"]
         );
+        // The launcher's Play is done once: Quit doesn't load it again.
+        let args = ["--load-slot", "3", "--new-game", "--size", "1280x720"].map(String::from);
+        assert_eq!(
+            args_front_end(args),
+            ["--size", "1280x720", "--to-front-end"]
+        );
+        let args = ["--alpha", "--load-slot", "3", "--new-game"].map(String::from);
+        assert_eq!(
+            args_loading(args, std::path::Path::new("new.toml")),
+            ["--alpha", "--load", "new.toml"]
+        );
         assert_eq!(args_front_end(Vec::new()), ["--to-front-end"]);
     }
 
@@ -12452,6 +16950,679 @@ mod tests {
 /// 20 m, the vehicle she is in driven off a 10 m ledge, and a parked boat
 /// (if one is near) left to settle on still water. Prints a line each and
 /// PASS or FAIL.
+/// The 360's bail-out at 18 m/s, as the Xenia capture of a car exit has
+/// it (knockdown-time.md, the per-frame read): no knockdown and no
+/// damage; put 0.5 m over the car's origin, she plays `Jump`
+/// (0x6FBE1165) for 0.44 s, then `JumpLandStationary` (0xC9592BE4) for
+/// 0.49 s, then stands.
+const DITCH_SPEED: f32 = 18.0;
+const DITCH_JUMP: (u32, f32) = (0x6fbe_1165, 0.44);
+const DITCH_LAND: (u32, f32) = (0xc959_2be4, 0.49);
+/// How far off Xenia's times an action may run, seconds (two frames at
+/// 30 fps, and the capture's own frame).
+const DITCH_SLACK: f32 = 0.1;
+
+/// `--ditch-check`: her car, on the ground where she got in, set going at
+/// [`DITCH_SPEED`] along its heading; the use key pressed as a player
+/// presses it (the game's own exit path); then 3 s on foot, logging each
+/// action she plays and for how long, her root's highest rise over where
+/// she stood, her health and any knockdown. Prints `ditch-check:` lines
+/// and PASS or FAIL against Xenia's [`DITCH_JUMP`] and [`DITCH_LAND`].
+fn ditch_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::Vec3;
+    let verdict = |ok: bool| if ok { "PASS" } else { "FAIL" };
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("ditch-check: FAIL not in a vehicle");
+        return;
+    };
+    let label = game.scene.vehicles[i].spec.label.clone();
+    let Some(world) = game.scene.world.as_mut() else {
+        eprintln!("ditch-check: FAIL no world");
+        return;
+    };
+    let Some(id) = game.scene.vehicles[i].id else {
+        eprintln!("ditch-check: FAIL the {label} has no body");
+        return;
+    };
+    let Some(at) = world.physics.vehicle_transform(id) else {
+        eprintln!("ditch-check: FAIL the {label} has no place");
+        return;
+    };
+    let ahead = at
+        .transform_vector3(Vec3::Z)
+        .with_y(0.0)
+        .normalize_or(Vec3::Z);
+    world.physics.set_vehicle_velocity(id, ahead * DITCH_SPEED);
+    let hp = game.combat.hp;
+    let mut input = input::Input::default();
+    input.button(input::Action::Use, true);
+    // From the tick she gets out on: the press, the release, then 3 s.
+    let mut actions: Vec<(u32, f32)> = Vec::new();
+    let mut rise = 0.0f32;
+    let mut knocked = false;
+    let mut base = None;
+    let mut sample = |game: &Game| {
+        let Some(p) = game.scene.player.as_ref() else {
+            return;
+        };
+        if p.driving.is_some() {
+            return;
+        }
+        let y0 = *base.get_or_insert(p.character.position.y);
+        knocked |= p.down || p.ragdoll.is_some();
+        rise = rise.max(p.character.position.y - y0);
+        let a = p
+            .model
+            .as_ref()
+            .and_then(|(_, r)| r.animator.action())
+            .unwrap_or(0);
+        match actions.last_mut() {
+            Some((last, d)) if *last == a => *d += tick,
+            _ => actions.push((a, tick)),
+        }
+    };
+    game.tick(&mut input, &config::CameraConfig::default(), false, tick);
+    sample(game);
+    let mut input = input::Input::default();
+    input.button(input::Action::Use, false);
+    game.tick(&mut input, &config::CameraConfig::default(), false, tick);
+    sample(game);
+    let on_foot = game
+        .scene
+        .player
+        .as_ref()
+        .is_some_and(|p| p.driving.is_none());
+    let mut t = 0.0;
+    while t < 3.0 {
+        game.step(Intent::default(), tick);
+        t += tick;
+        sample(game);
+    }
+    let line: Vec<String> = actions
+        .iter()
+        .map(|(a, d)| format!("{a:08x} {d:.2} s"))
+        .collect();
+    eprintln!(
+        "ditch-check: out of the {label} at {DITCH_SPEED} m/s: on foot {on_foot}; actions {}",
+        line.join(", ")
+    );
+    let find = |want: u32| actions.iter().position(|&(a, _)| a == want);
+    let (jump, land) = (find(DITCH_JUMP.0), find(DITCH_LAND.0));
+    let near =
+        |k: Option<usize>, want: f32| k.is_some_and(|k| (actions[k].1 - want).abs() <= DITCH_SLACK);
+    let ok_order = matches!((jump, land), (Some(j), Some(l)) if j < l);
+    let ok = on_foot && ok_order && near(jump, DITCH_JUMP.1) && near(land, DITCH_LAND.1);
+    eprintln!(
+        "ditch-check: Jump {:.2} s (Xenia {}), JumpLandStationary {:.2} s (Xenia {}), in that order: {}",
+        jump.map_or(0.0, |k| actions[k].1),
+        DITCH_JUMP.1,
+        land.map_or(0.0, |k| actions[k].1),
+        DITCH_LAND.1,
+        verdict(ok)
+    );
+    let ok2 = !knocked && game.combat.hp >= hp;
+    eprintln!(
+        "ditch-check: root rose {rise:.2} m over where she was put (Xenia 0.05 at 30 Hz), health {hp:.0} -> {:.0}, knocked down {knocked}: {}",
+        game.combat.hp,
+        verdict(ok2)
+    );
+    eprintln!("ditch-check: {}", verdict(ok && ok2));
+}
+
+/// How near `--vehicle-gravity-check` asks a scaled tank's airborne fall
+/// to come to [`joined_tank_fall`]'s, m/s².
+const SCALED_TANK_SLACK: f32 = 0.5;
+
+/// The M1A2's airborne fall in Xenia tank3b, m/s²: all three of its bodies
+/// (chassis, turret, gun) -0.4471 m/s a 1/60 s step.
+const XENIA_M1A2_FALL: f32 = 26.83;
+
+/// A scaled tank's airborne fall, m/s², by the 360 code (measured: Xenia
+/// tank3b's M1A2, [`XENIA_M1A2_FALL`], with its turret and gun sized as
+/// the code sizes them, `Physics`' `hinge_body`): every one of its object's moving bodies,
+/// chassis, turret and gun, is pulled at `scale` x the world's 9.0 by
+/// its gravity action (0x821831B0 gives each one, 0x82180778); and every
+/// step, with no gate on being airborne, `_TankPhysics`' step
+/// (0x821A49E8) calls 0x821A4F10, which counts its six track points in
+/// contact (bytes +0x80 .. +0x300 of the tracks, stride 0x80) and pulls
+/// the **chassis** (its own mass, 0x8262C120 of the body at +0x18) down
+/// by (GravityFactor - 1) x (6 - those) x mass x 1.5 (0x820D2F6C) through
+/// its motion (vfunc +0x58 with the step's dt, taken as a force over it:
+/// unverified). The turret and gun ride on the chassis by their hinges,
+/// so the whole takes the chassis's pull over all its mass: `scale x 9 +
+/// (GravityFactor - 1) x 6 x 1.5 x chassis / (chassis + turret and
+/// gun)`. For the M1A2 (scale 2, factor 2): 18 + 9 x its chassis share.
+fn joined_tank_fall(scale: f32, gravity_factor: f32, chassis: f32, others: f32) -> f32 {
+    let share = chassis / (chassis + others).max(1e-3);
+    m2_engine::physics::WORLD_GRAVITY * scale + (gravity_factor - 1.0) * 6.0 * 1.5 * share
+}
+
+/// `--vehicle-gravity-check` (it turns on `--drive`): a tank whose
+/// template carries a `PhysicsPropertyGravityScaler` of 2 (one whose label
+/// holds `--vehicle`'s name first, an M1A2 asked), from those loaded, or,
+/// with none, the island's tanks parked for it and waited for (up to
+/// 90 s). Its spec, alone in an empty physics world 500 m up, is let fall
+/// 0.5 s; its fall (m/s², from its speed) is logged beside the world's
+/// gravity times its scale. Nothing is seated: q771 (ace782f1, ffe269f7)
+/// asked her into an M1A2 and got `drive: no vehicle to get in`, and no
+/// verdict. `PASS` when it falls within [`SCALED_TANK_SLACK`] of [`joined_tank_fall`]; else `FAIL`
+/// with why, no scaled tank among them included.
+fn vehicle_gravity_check(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    tick: f32,
+    want: Option<&str>,
+) -> anyhow::Result<()> {
+    use m2_engine::Physics;
+    use m2_engine::physics::{WORLD_GRAVITY, vehicle_gravity_scale};
+    use m2_math::glam::{Quat, Vec3};
+    const DT: f32 = 1.0 / 60.0;
+    let pick = |game: &Game| -> Option<usize> {
+        let scaled = |v: &crate::scene::ParkedVehicle| v.spec.tuning.gravity_scale == Some(2.0);
+        let named = |v: &crate::scene::ParkedVehicle| {
+            want.is_some_and(|w| v.spec.label.to_ascii_lowercase().contains(w))
+        };
+        let vs = &game.scene.vehicles;
+        (0..vs.len())
+            .find(|&i| scaled(&vs[i]) && named(&vs[i]))
+            .or_else(|| (0..vs.len()).find(|&i| scaled(&vs[i])))
+    };
+    if pick(game).is_none() {
+        let tanks: Vec<m2_engine::CatalogueEntry> = game
+            .scene
+            .catalogue
+            .as_ref()
+            .map(|c| {
+                let mut t: Vec<_> = c
+                    .vehicles
+                    .iter()
+                    .filter(|e| e.kind == "tank")
+                    .cloned()
+                    .collect();
+                // The asked one first.
+                t.sort_by_key(|e| !want.is_some_and(|w| e.label.to_ascii_lowercase().contains(w)));
+                t
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "vehicle-gravity-check: no scaled tank loaded; parking the island's {} tanks",
+            tanks.len()
+        );
+        if !tanks.is_empty() {
+            game.park_more(tanks);
+            let waited = Instant::now();
+            while pick(game).is_none() && waited.elapsed() < Duration::from_secs(90) {
+                game.step(Intent::default(), tick);
+                render(backend, game, fov, aspect, None)?;
+            }
+        }
+    }
+    let Some(i) = pick(game) else {
+        let loaded: Vec<String> = game
+            .scene
+            .vehicles
+            .iter()
+            .map(|v| format!("{} {:?}", v.spec.label, v.spec.tuning.gravity_scale))
+            .collect();
+        eprintln!(
+            "vehicle-gravity-check: FAIL no tank with a gravity scale of 2 loaded or parked in 90 s (loaded: {})",
+            loaded.join(", ")
+        );
+        return Ok(());
+    };
+    let spec = &game.scene.vehicles[i].spec;
+    let scale = spec.tuning.gravity_scale;
+    let mut p = Physics::new();
+    let id = p.add_vehicle_turned(spec, Vec3::new(0.0, 500.0, 0.0), Quat::IDENTITY);
+    let steps = 30;
+    for _ in 0..steps {
+        p.step(DT);
+    }
+    let fall = -p.vehicle_velocity(id).y / (steps as f32 * DT);
+    // Each term that pulls a chassis down in the air, as the port has
+    // them (log only): the world's gravity times its scale (the gravity
+    // action, 0x82180778); a tracked vehicle's pull on each track point
+    // off the ground, (GravityFactor - 1) x 1.5 m/s² a point
+    // (`drive_tracks`, 0x821A4F10); a car's GravityFactor pull
+    // (x GRAVITY_360) applies only with most wheels down, so none here.
+    let points = spec.wheels.len();
+    let track = spec.tuning.tank.map(|t| {
+        (
+            t.gravity_factor,
+            (t.gravity_factor - 1.0) * points as f32 * 1.5,
+        )
+    });
+    let car = spec.tuning.springs.map(|s| s.gravity_factor);
+    eprintln!(
+        "vehicle-gravity-check: terms: world {WORLD_GRAVITY} x scale {} = {:.2}; tracks {} ({points} points off the ground, GravityFactor {:?}) = {:.2}; car GravityFactor {car:?} (wheels down only: 0 in the air); sum {:.2}, measured {fall:.2}",
+        vehicle_gravity_scale(scale),
+        WORLD_GRAVITY * vehicle_gravity_scale(scale),
+        if track.is_some() { "pull" } else { "none" },
+        track.map(|t| t.0),
+        track.map_or(0.0, |t| t.1),
+        WORLD_GRAVITY * vehicle_gravity_scale(scale) + track.map_or(0.0, |t| t.1),
+    );
+    let (chassis, others) = p.vehicle_body_masses(id).unwrap_or((spec.mass, 0.0));
+    let gravity_factor = spec.tuning.tank.map_or(1.0, |t| t.gravity_factor);
+    let want_fall = joined_tank_fall(
+        vehicle_gravity_scale(scale),
+        gravity_factor,
+        chassis,
+        others,
+    );
+    let slack = SCALED_TANK_SLACK;
+    eprintln!(
+        "vehicle-gravity-check: bodies: chassis {chassis:.0} kg, turret and gun {others:.0} kg; GravityFactor {gravity_factor}; the 360's joined fall {want_fall:.2}"
+    );
+    eprintln!(
+        "vehicle-gravity-check: the {} (scale {scale:?}) falls at {fall:.2} m/s/s in the air; the world's {WORLD_GRAVITY} x {} = {:.2}; a scaled tank's {want_fall} with its six track points' pull (code-derived, not yet measured)",
+        spec.label,
+        vehicle_gravity_scale(scale),
+        WORLD_GRAVITY * vehicle_gravity_scale(scale)
+    );
+    // The M1A2 against Xenia's own measure too (tank3b).
+    let m1a2 = spec.label.starts_with("M1A2");
+    if m1a2 {
+        eprintln!(
+            "vehicle-gravity-check: Xenia tank3b's M1A2 fell at {XENIA_M1A2_FALL} (all three bodies); this one {fall:.2}"
+        );
+    }
+    let xenia_ok = !m1a2 || (fall - XENIA_M1A2_FALL).abs() <= slack;
+    if (fall - want_fall).abs() <= slack && xenia_ok {
+        eprintln!("vehicle-gravity-check: PASS");
+    } else if !xenia_ok {
+        eprintln!(
+            "vehicle-gravity-check: FAIL it falls at {fall:.2}, not Xenia's {XENIA_M1A2_FALL} +- {slack}"
+        );
+    } else {
+        eprintln!("vehicle-gravity-check: FAIL it falls at {fall:.2}, not {want_fall} +- {slack}");
+    }
+    Ok(())
+}
+
+/// `--toss-check crash|exit`, against the 360's toss (0x822A2B60,
+/// 0x8218A138) and Xenia's runs (knockdown-time.md).
+///
+/// - `crash`: a wall stood 15 m ahead of her vehicle, which is set going
+///   at 20 m/s into it. On a seat with a `TossSpeedChange` (a bike: the
+///   Chopper's 15) she is thrown off on the update it lurches past it,
+///   knocked down, and up again within 4 s, losing no health (Xenia:
+///   |dv| 18.34 and 21.08 m/s, limp 1.70 and 2.44 s, get-up 0.95 s,
+///   health 100 -> 100). On a seat without one (a car) she stays in
+///   (Xenia: a Phoenix at |dv| 28.58 m/s).
+/// - `exit`: her vehicle at a steady 17.5 m/s and the use key pressed:
+///   a ditch, not a toss, and no knockdown (Xenia: the Chopper at 17.5).
+///
+/// Prints `toss-check:` lines and PASS or FAIL.
+fn toss_check(game: &mut Game, tick: f32, mode: &str) {
+    use m2_engine::{CollisionShape, StaticKey};
+    use m2_math::glam::{Quat, Vec3};
+    let verdict = |ok: bool| if ok { "PASS" } else { "FAIL" };
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        println!("toss-check: FAIL not in a vehicle");
+        return;
+    };
+    let label = game.scene.vehicles[i].spec.label.clone();
+    let toss = game.scene.vehicles[i]
+        .spec
+        .seating
+        .as_deref()
+        .and_then(|s| s.driver().map(|d| s.seats[d].toss_speed))
+        .unwrap_or(-1.0);
+    let Some(id) = game.scene.vehicles[i].id else {
+        println!("toss-check: FAIL the {label} has no body");
+        return;
+    };
+    let Some(world) = game.scene.world.as_mut() else {
+        println!("toss-check: FAIL no world");
+        return;
+    };
+    let Some(at) = world.physics.vehicle_transform(id) else {
+        println!("toss-check: FAIL the {label} has no place");
+        return;
+    };
+    let ahead = at
+        .transform_vector3(Vec3::Z)
+        .with_y(0.0)
+        .normalize_or(Vec3::Z);
+    let origin = at.transform_point3(Vec3::ZERO);
+    let hp = game.combat.hp;
+    let has_toss = toss > 0.0;
+    match mode {
+        "crash" => {
+            let wall = CollisionShape::cuboid(Vec3::new(15.0, 4.0, 1.0));
+            let facing = Quat::from_rotation_y(ahead.x.atan2(ahead.z));
+            world.physics.add_static(
+                StaticKey::Cell(0xffff_fff0),
+                &wall,
+                origin + ahead * 16.0 + Vec3::Y * 3.0,
+                facing,
+            );
+            world.physics.set_vehicle_velocity(id, ahead * 20.0);
+            let (mut thrown, mut knocked, mut up, mut most) = (None, None, None, 0.0f32);
+            // After the toss: her body's (its root's) height over the bike
+            // and gap to it, against Xenia's (knockdown-time.md): thrown
+            // 2.6-2.8 m over the bike, out to about 4.8 m at +1.0 s, the
+            // gap never back under about 3 m while limp.
+            let (mut top, mut far, mut far_at, mut near_after) =
+                (f32::MIN, 0.0f32, 0.0f32, f32::MAX);
+            let mut trace: Vec<String> = Vec::new();
+            let mut last_root: Option<Vec3> = None;
+            let mut t = 0.0;
+            while t < 20.0 && up.is_none() {
+                // The run-up: held at 20 m/s along her heading each update
+                // until its middle is 13 m along (the bike's drag would bleed
+                // it off in the 16 m), then let go the last 2 m to the wall's
+                // face so the crash's drop counts as the jolt; the toss is
+                // the head-on crash.
+                if thrown.is_none()
+                    && let Some(w) = game.scene.world.as_mut()
+                {
+                    let along = w.physics.vehicle_transform(id).map_or(0.0, |m| {
+                        (m.transform_point3(Vec3::ZERO) - origin).dot(ahead)
+                    });
+                    if along < 13.0 {
+                        let v = w.physics.vehicle_velocity(id);
+                        w.physics
+                            .hold_vehicle_velocity(id, ahead * 20.0 + Vec3::Y * v.y);
+                    }
+                }
+                if let Some(w) = game.scene.world.as_ref() {
+                    most = most.max(w.physics.vehicle_jolt(id));
+                    if thrown.is_none() && ((t * 4.0f32).round() - t * 4.0).abs() < tick * 2.0 {
+                        let p = w
+                            .physics
+                            .vehicle_transform(id)
+                            .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO));
+                        println!(
+                            "toss-check: before: {t:.2} s: the {label} {:.2} m along, {:.2} m/s, held {}, wall at 16",
+                            (p - origin).dot(ahead),
+                            w.physics.vehicle_velocity(id).length(),
+                            w.physics.vehicle_held(id)
+                        );
+                    }
+                }
+                game.step(
+                    Intent {
+                        movement: m2_math::glam::Vec2::new(0.0, 1.0),
+                        ..Intent::default()
+                    },
+                    tick,
+                );
+                t += tick;
+                let out = game
+                    .scene
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.driving.is_none());
+                if out && thrown.is_none() {
+                    thrown = Some(t);
+                }
+                if game.combat.knocked.is_some() && knocked.is_none() {
+                    knocked = Some(t);
+                }
+                if knocked.is_some() && game.combat.knocked.is_none() && up.is_none() {
+                    up = Some(t);
+                }
+                if let (Some(t0), Some(w), Some(p)) = (
+                    thrown,
+                    game.scene.world.as_ref(),
+                    game.scene.player.as_ref(),
+                ) {
+                    let her = p
+                        .ragdoll
+                        .and_then(|r| w.physics.ragdoll_nodes(r))
+                        .and_then(|n| n.first().map(|m| m.w_axis.truncate()))
+                        .unwrap_or(p.character.position);
+                    let speed = p
+                        .ragdoll
+                        .and_then(|r| w.physics.ragdoll_speed(r))
+                        .unwrap_or(0.0);
+                    if let Some(bike) = w.physics.vehicle_transform(id) {
+                        let b = bike.transform_point3(Vec3::ZERO);
+                        let gap = (her - b).with_y(0.0).length();
+                        let dt = t - t0;
+                        top = top.max(her.y - b.y);
+                        if gap > far {
+                            far = gap;
+                            far_at = dt;
+                        }
+                        if dt > 1.0 && knocked.is_some() && up.is_none() {
+                            near_after = near_after.min(gap);
+                        }
+                        if trace.len() < 400 && ((dt * 10.0).round() - dt * 10.0).abs() < tick * 5.0
+                        {
+                            let limbs = p
+                                .ragdoll
+                                .map(|r| w.physics.ragdoll_limb_speeds(r))
+                                .unwrap_or_default();
+                            let moved_from = last_root.replace(her);
+                            let moving: Vec<String> = limbs
+                                .iter()
+                                .filter(|l| l.1 >= 0.2)
+                                .map(|l| format!("{}:{:.2}{}", l.0, l.1, l.2))
+                                .collect();
+                            trace.push(format!(
+                                "toss-check: +{dt:.1} s: her root {:.2} m over the bike, gap {gap:.2} m, body speed {speed:.2} m/s, root moved {:.2} m in 0.1 s; limbs over 0.2 m/s (index:speed, touching v vehicle s itself g ground); bike {:.2} m/s [{}] of {}",
+                                her.y - b.y,
+                                moved_from.map_or(0.0, |q: Vec3| q.distance(her)),
+                                w.physics.vehicle_velocity(id).length(),
+                                moving.join(" "),
+                                limbs.len()
+                            ));
+                        }
+                    }
+                }
+            }
+            println!(
+                "toss-check: the {label} (TossSpeedChange {toss}) into a wall at 20 m/s: \
+                 most |dv| in an update {most:.1} m/s; thrown at {thrown:?} s, knocked down at \
+                 {knocked:?} s, up at {up:?} s; health {hp:.0} -> {:.0}",
+                game.combat.hp
+            );
+            for l in &trace {
+                println!("{l}");
+            }
+            if thrown.is_some() {
+                println!(
+                    "toss-check: after the toss: highest {top:.2} m over the bike (Xenia 2.6-2.8), \
+                     farthest {far:.2} m at +{far_at:.1} s (Xenia ~4.8 m at +1.0 s), nearest while \
+                     limp after +1 s {near_after:.2} m (Xenia no closer than ~3 m)"
+                );
+            }
+            // The throw, against Xenia's (knockdown-time.md): at least 2 m
+            // over the bike, out at least 3.5 m, no nearer than 2.5 m while
+            // limp after +1 s.
+            // The launch, from the code (0x82428658): out min(L, 15), up
+            // 0.4 of it. The run-out against a flat wall is for the record.
+            let last = game.scene.player.as_ref().and_then(|p| p.last_toss);
+            let thrown_far = last.is_some_and(|(carried, launch)| {
+                let level = carried.with_y(0.0).length();
+                let out = launch.with_y(0.0).length();
+                println!(
+                    "toss-check: launch: level {level:.2} m/s before the jolt -> out {out:.2} m/s, up {:.2} m/s",
+                    launch.y
+                );
+                (out - level.min(15.0)).abs() < 0.05 && (launch.y - 0.4 * out).abs() < 0.05
+            });
+            if has_toss {
+                println!(
+                    "toss-check: the launch (out min(L, 15), up 0.4 of it; 0x82428658): {}",
+                    verdict(thrown_far)
+                );
+            }
+            let ok = if has_toss {
+                thrown.is_some()
+                    && knocked.is_some()
+                    && thrown_far
+                    && up.zip(knocked).is_some_and(|(u, k)| u - k < 4.0)
+                    && game.combat.hp >= hp
+            } else {
+                thrown.is_none() && knocked.is_none()
+            };
+            println!(
+                "toss-check: {}: {}",
+                if has_toss {
+                    "thrown off, knocked down and up again within 4 s, no health lost"
+                } else {
+                    "no TossSpeedChange: she stays in"
+                },
+                verdict(ok)
+            );
+            println!("toss-check: {}", verdict(ok));
+        }
+        "exit" => {
+            world.physics.set_vehicle_velocity(id, ahead * 17.5);
+            let mut input = input::Input::default();
+            input.button(input::Action::Use, true);
+            game.tick(&mut input, &config::CameraConfig::default(), false, tick);
+            let mut input = input::Input::default();
+            input.button(input::Action::Use, false);
+            game.tick(&mut input, &config::CameraConfig::default(), false, tick);
+            let out = game
+                .scene
+                .player
+                .as_ref()
+                .is_some_and(|p| p.driving.is_none());
+            let mut knocked = false;
+            let mut t = 0.0;
+            while t < 3.0 {
+                game.step(Intent::default(), tick);
+                t += tick;
+                knocked |= game.combat.knocked.is_some();
+            }
+            let ok = out && !knocked && game.combat.hp >= hp;
+            println!(
+                "toss-check: out of the {label} (TossSpeedChange {toss}) at a steady 17.5 m/s: \
+                 out {out}, knocked down {knocked}, health {hp:.0} -> {:.0}: {}",
+                game.combat.hp,
+                verdict(ok)
+            );
+            println!("toss-check: {}", verdict(ok));
+        }
+        _ => println!("toss-check: FAIL unknown mode {mode:?} (crash or exit)"),
+    }
+}
+
+/// `--runover-check`: she gets out of her vehicle, stands 7 m ahead of
+/// it, and it is driven straight at her for 3 s at 0, 4, 8 and 12 m/s,
+/// against the 360's proxy contact damage ([`m2_engine::run_over`]). The
+/// per-update `run over: contact:` lines (stderr) give the closing, the
+/// event size and the damage.
+///
+/// Pass: at 0 m/s she loses nothing (the 360: a driverless bike lying by
+/// her); at 8 m/s she loses health; at 12 m/s more than at 8. The 4 m/s
+/// push is printed, not gated: the 360's code gives nothing there for
+/// her standing still (closing under 6 m/s), while Xenia saw 2.1-2.6 a
+/// frame on slow pushes with her walking about the lane.
+fn runover_check(game: &mut Game, tick: f32) -> bool {
+    use m2_math::glam::Vec3;
+    let verdict = |ok: bool| if ok { "PASS" } else { "FAIL" };
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        println!("runover-check: FAIL not in a vehicle");
+        return false;
+    };
+    let label = game.scene.vehicles[i].spec.label.clone();
+    let mass = game.scene.vehicles[i].spec.mass;
+    let Some(id) = game.scene.vehicles[i].id else {
+        println!("runover-check: FAIL the {label} has no body");
+        return false;
+    };
+    let mut input = input::Input::default();
+    input.button(input::Action::Use, true);
+    game.tick(&mut input, &config::CameraConfig::default(), false, tick);
+    let mut input = input::Input::default();
+    input.button(input::Action::Use, false);
+    game.tick(&mut input, &config::CameraConfig::default(), false, tick);
+    let mut t = 0.0;
+    while t < 2.0 {
+        game.step(Intent::default(), tick);
+        t += tick;
+    }
+    if game
+        .scene
+        .player
+        .as_ref()
+        .is_none_or(|p| p.driving.is_some())
+    {
+        println!("runover-check: FAIL she did not get out of the {label}");
+        return false;
+    }
+    let Some(start) = game
+        .scene
+        .world
+        .as_ref()
+        .and_then(|w| w.physics.vehicle_transform(id))
+    else {
+        println!("runover-check: FAIL the {label} has no place");
+        return false;
+    };
+    let (_, facing, home) = start.to_scale_rotation_translation();
+    let ahead = start
+        .transform_vector3(Vec3::Z)
+        .with_y(0.0)
+        .normalize_or(Vec3::Z);
+    let mut lost = Vec::new();
+    for speed in [0.0f32, 4.0, 8.0, 12.0] {
+        // Each run from where she parked it, her 7 m ahead.
+        if let Some(w) = game.scene.world.as_mut() {
+            w.physics.place_vehicle(id, home + Vec3::Y * 0.2, facing);
+        }
+        let spot = home + ahead * 7.0;
+        let ground = game
+            .scene
+            .world
+            .as_ref()
+            .and_then(|w| w.physics.cast_ray(spot + Vec3::Y * 3.0, -Vec3::Y, 10.0))
+            .map_or(spot.y, |(d, _)| spot.y + 3.0 - d);
+        game.combat.hp = 100.0;
+        game.combat.down = 0.0;
+        let before = game.combat.run_overs;
+        if let Some(p) = game.scene.player.as_mut() {
+            p.character.position = Vec3::new(spot.x, ground, spot.z);
+            p.character.velocity = Vec3::ZERO;
+        }
+        let mut t = 0.0;
+        while t < 3.0 {
+            if let Some(w) = game.scene.world.as_mut() {
+                let v = w.physics.vehicle_velocity(id);
+                w.physics
+                    .set_vehicle_velocity(id, ahead * speed + Vec3::Y * v.y.min(0.0));
+            }
+            game.step(Intent::default(), tick);
+            // Kept alive (her health back to full each update) so every
+            // contact update is counted: a heavy vehicle would kill her
+            // and the dead take no more (each update's damage is logged).
+            game.combat.hp = game.combat.max_hp;
+            t += tick;
+        }
+        let hits = game.combat.run_overs.0 - before.0;
+        let health = game.combat.run_overs.1 - before.1; // kept alive: the damage done
+        println!(
+            "runover-check: the {label} ({mass:.0} kg) at {speed:.0} m/s into her standing:              {hits} damaging contact updates, {health:.1} health lost"
+        );
+        lost.push(health);
+    }
+    let still = lost[0] == 0.0;
+    let fast = lost[2] > 0.0;
+    let faster = lost[3] > lost[2];
+    println!("runover-check: at rest it does nothing: {}", verdict(still));
+    println!("runover-check: at 8 m/s it hurts her: {}", verdict(fast));
+    println!(
+        "runover-check: at 12 m/s more than at 8: {}",
+        verdict(faster)
+    );
+    println!(
+        "runover-check: slow push at 4 m/s: {:.1} lost (360 code: none for her standing;          Xenia: 2.1-2.6 a frame with her walking): not gated",
+        lost[1]
+    );
+    let ok = still && fast && faster;
+    println!("runover-check: {}", verdict(ok));
+    ok
+}
+
 fn gravity_check(game: &Game) {
     use m2_engine::physics::{WORLD_GRAVITY, float_depth};
     use m2_engine::{CollisionShape, Physics, StaticKey, VehicleControls};
@@ -12617,6 +17788,926 @@ mod gravity_check_tests {
     }
 }
 
+/// `--prop-bodies-check` (it turns on `--drive`, with props that come
+/// loose whole as bodies of their own from the start: gap P7): 10 s at
+/// rest where she spawns (a town: `--spawn`), then the car she drives is
+/// put 12 m short of the nearest such prop, facing it, and driven at it
+/// for 4 s. Logs how many props are bodies, how many of their bodies are
+/// awake after the rest, the physics step's median and worst
+/// milliseconds, and how far the prop moved and how fast the car went
+/// on. `prop-bodies-check: PASS` when there are some, none is awake at
+/// rest and the car moved the prop, else `FAIL`. The world is drawn as
+/// it goes (props stream in only so), and if she is at no wheel (the
+/// check runs before `--drive` seats her) she takes the nearest land
+/// vehicle standing, logged.
+/// How long `--parked-settle-check` watches, seconds, and how long after
+/// its placing each vehicle is judged.
+const SETTLE_WATCH: f32 = 45.0;
+const SETTLE_AFTER: f32 = 5.0;
+/// What `--parked-settle-check` allows a vehicle placed as authored, 5 s
+/// on: metres from its authored place, degrees from its authored turn,
+/// and m/s. From Xenia: the 360's El Grande, placed at its layer
+/// transform, settled on its suspension 0.18 m up and 0.20 m sideways
+/// (0.27 m in all) with its roll 0.75 degrees off; 0.35 m is that with
+/// about a third more for other vehicles' suspension, and 5 degrees is
+/// well over its tilt.
+const SETTLE_MOST: (f32, f32, f32) = (0.35, 5.0, 0.05);
+/// Over how long before it is judged `--parked-settle-check` measures how
+/// fast a vehicle is moving, seconds.
+const SETTLE_STILL_OVER: f32 = 0.5;
+
+/// How long `--parked-settle-check` notes what each vehicle touches after
+/// it is placed, seconds, and the one whose every touch is logged as it
+/// goes (q766 B's Phoenix, flipped 152 deg): log lines only.
+const SETTLE_TOUCH_WATCH: f32 = 1.0;
+const SETTLE_TOUCH_WATCHED: u32 = 0x0010_d5d8;
+
+/// What a vehicle touches, named for `--parked-settle-check`'s log: a
+/// terrain cell, a static layer's placed object (its entity guid and
+/// template's name), a state layer's entity, or a moving body.
+fn settle_touch_name(world: &m2_engine::World, key: Option<m2_engine::StaticKey>) -> String {
+    use m2_engine::StaticKey;
+    let object = |i: usize| {
+        world
+            .index
+            .objects
+            .get(i)
+            .map_or(format!("object #{i}"), |o| {
+                let name = world
+                    .index
+                    .template_db
+                    .by_id(o.template)
+                    .map_or(format!("model {:08x}", o.model), |(n, _)| n.to_owned());
+                format!("{:#x} {name} (a static layer's)", o.entity)
+            })
+    };
+    match key {
+        Some(StaticKey::Cell(h)) => format!("terrain cell {h:08x}"),
+        Some(StaticKey::Object(i)) => object(i),
+        Some(StaticKey::Member(i, k)) => format!("building {k} of {}", object(i)),
+        Some(StaticKey::Entity(g)) => format!("{g:#x} (a state layer's)"),
+        None => "a moving body (a vehicle, prop body or debris)".to_owned(),
+    }
+}
+
+/// What `--parked-settle-check` allows a boat: metres it may move level
+/// from its authored place, and the least up (its up axis's height: not
+/// capsized). From Xenia's boat1 (OilCon020, 2026-11-25): the 360's moored
+/// boats appear at their authored transforms and drop and settle within
+/// about 7 s, then stay put. GunningBoat 0xFA47B dropped 0.906 m and
+/// drifted 2.2 cm in its last 20 s; the fishing boats 0xD5FC6, 0xD5FC4 and
+/// 0xD5FC7 dropped 0.765, 2.332 and 0.673 m, tilted 6-7 degrees, and moved
+/// under 1 cm level. So any drop and any tilt short of capsizing are
+/// allowed; level movement must stay within a few centimetres.
+const BOAT_SETTLE: (f32, f32) = (0.05, 0.5);
+
+/// Where `--parked-settle-check` expects the dock's trailers to rest, by
+/// entity: metres back along their own length from their authored place,
+/// as Xenia sub1 measured (2026-11-26): the Fuel Trailer 0xF0309 0.50 m
+/// (1269.259, 381.708 from 1269.755, 381.730), the Box Trailer 0x10001EA5
+/// 0.25 m (1272.022, 397.758 from 1272.254, 397.668); each one's twin
+/// likewise. Their kick pitches them and they ease back as they land.
+const TRAILER_SETTLE: [(u32, f32); 4] = [
+    (0x000f_0309, 0.50),
+    (0x000f_030b, 0.50),
+    (0x1000_1ea5, 0.25),
+    (0x1000_1ea6, 0.25),
+];
+/// How far from [`TRAILER_SETTLE`]'s target a trailer may rest, metres.
+/// Invented.
+const TRAILER_SETTLE_WIDTH: f32 = 0.20;
+
+/// A dock trailer judged by [`TRAILER_SETTLE`]: at `now`, authored at
+/// `authored` turned `turn`; `back` its target. Its offset back along its
+/// own length (its authored -z) must be within [`TRAILER_SETTLE_WIDTH`] of
+/// it; it may not be turned past 5 degrees, on its side, or moving. Returns
+/// its offset back.
+fn trailer_settled(
+    now: m2_math::glam::Vec3,
+    authored: m2_math::glam::Vec3,
+    turn: m2_math::glam::Quat,
+    back: f32,
+    turned: f32,
+    up: f32,
+    speed: f32,
+) -> Result<f32, String> {
+    let along = -(now - authored).dot(turn * m2_math::glam::Vec3::Z);
+    let off = (along - back).abs();
+    if off > TRAILER_SETTLE_WIDTH || turned > SETTLE_MOST.1 || up <= 0.5 || speed >= SETTLE_MOST.2 {
+        return Err(format!(
+            "{along:.2} m back along its length (Xenia sub1 {back:.2} +-{TRAILER_SETTLE_WIDTH:.2}), {turned:.1} deg turned, up {up:.2}, {speed:.3} m/s"
+        ));
+    }
+    Ok(along)
+}
+
+/// The dock-side Dinghy 0xD5FBF's rest on the 360 (Xenia dinghy1,
+/// 2026-11-26): it falls from its authored pose onto the bank, not into
+/// the water, and lands rigidly: dropped 1.038 m, moved (0.0179, 0.0063)
+/// level, its up (0.1333, 0.99106, 0.00596), 7.7 degrees off vertical.
+const DINGHY: u32 = 0x000d_5fbf;
+const DINGHY_DROP: f32 = 1.038;
+const DINGHY_LEVEL_MOVE: (f32, f32) = (0.0179, 0.0063);
+const DINGHY_UP: [f32; 3] = [0.1333, 0.99106, 0.00596];
+/// How far the Dinghy may rest from [`DINGHY`]'s 360 rest: metres of
+/// drop, degrees of tilt, degrees between the two ups, metres level from
+/// the 360's rest place. INVENTED.
+const DINGHY_WITHIN: (f32, f32, f32, f32) = (0.05, 2.0, 3.0, 0.05);
+
+/// The Dinghy judged by its 360 rest ([`DINGHY`]): at `now`, up `up`
+/// (unit), authored at `authored`, moving at `speed`. Its drop, tilt and
+/// up error as a line, `Err` when it fails.
+fn dinghy_settled(
+    now: m2_math::glam::Vec3,
+    up: m2_math::glam::Vec3,
+    authored: m2_math::glam::Vec3,
+    speed: f32,
+) -> Result<String, String> {
+    use m2_math::glam::Vec3;
+    let (drop_within, tilt_within, up_within, level_within) = DINGHY_WITHIN;
+    let target_up = Vec3::from(DINGHY_UP).normalize();
+    let drop = authored.y - now.y;
+    let tilt = up.y.clamp(-1.0, 1.0).acos().to_degrees();
+    let target_tilt = target_up.y.acos().to_degrees();
+    let up_off = up.angle_between(target_up).to_degrees();
+    let rest = authored + Vec3::new(DINGHY_LEVEL_MOVE.0, 0.0, DINGHY_LEVEL_MOVE.1);
+    let level = now.with_y(0.0).distance(rest.with_y(0.0));
+    let off = (now - rest).with_y(0.0);
+    let line = format!(
+        "dropped {drop:.3} m (360 {DINGHY_DROP:.3}), tilted {tilt:.1} deg (360 {target_tilt:.1}), up {up:.3} {up_off:.1} deg off the 360's, {level:.3} m level from the 360's rest, {speed:.3} m/s; at {now:.4}, off the 360's rest by {off:.4}"
+    );
+    let ok = (drop - DINGHY_DROP).abs() <= drop_within
+        && (tilt - target_tilt).abs() <= tilt_within
+        && up_off <= up_within
+        && level <= level_within
+        && speed < SETTLE_MOST.2;
+    if ok { Ok(line) } else { Err(line) }
+}
+
+/// A boat judged by [`BOAT_SETTLE`]: at `now`, authored at `authored`,
+/// `up` its up axis's height. It may drop and tilt as it settles; it must
+/// stay where it was authored, level, and not capsize.
+fn boat_settled(
+    now: m2_math::glam::Vec3,
+    authored: m2_math::glam::Vec3,
+    up: f32,
+) -> Result<(), String> {
+    let (level, least_up) = BOAT_SETTLE;
+    let off = now.with_y(0.0).distance(authored.with_y(0.0));
+    let drop = authored.y - now.y;
+    if up < least_up {
+        return Err(format!(
+            "capsized (up {up:.2}); dropped {drop:+.2} m, {off:.3} m level"
+        ));
+    }
+    if off > level {
+        return Err(format!(
+            "{off:.3} m level from its authored place (dropped {drop:+.2} m)"
+        ));
+    }
+    Ok(())
+}
+
+/// `--parked-settle-check` (it turns on `--drive`; give a `--spawn`): for
+/// [`SETTLE_WATCH`] s the game runs as played, the layers' parked vehicles
+/// coming in as she stands there, each placed as authored ([`game::place`]).
+/// Each is judged [`SETTLE_AFTER`] s after it was placed against its
+/// authored pose, structures included: within [`SETTLE_MOST`] of its place
+/// and turn, not on its side or roof, and still. A failing one is named
+/// with how far, how turned, how fast, and what is under it now (the
+/// terrain, something else, or nothing within 3 m), as its likely cause.
+/// One `parked-settle-check: PASS` or `FAIL ...` line.
+fn parked_settle_check(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    tick: f32,
+    given_least: usize,
+    least: usize,
+) -> anyhow::Result<()> {
+    use m2_math::glam::{Quat, Vec3};
+    use std::collections::HashMap;
+    // Entity -> (authored place, authored turn, seconds since placed).
+    // Entity -> (authored place, authored turn, seconds since placed,
+    // label, what it touched in its first second).
+    #[allow(clippy::type_complexity)]
+    let mut watched: HashMap<
+        u32,
+        (
+            Vec3,
+            Quat,
+            f32,
+            String,
+            std::collections::BTreeSet<String>,
+            Option<Vec3>,
+        ),
+    > = HashMap::new();
+    let (mut passed, mut failed) = (0usize, Vec::new());
+    let mut judged = std::collections::HashSet::new();
+    // The scripts' vehicles placed where they said, judged.
+    let mut given_judged = 0usize;
+    let mut t = 0.0f32;
+    while t < SETTLE_WATCH {
+        game.step(Intent::default(), tick);
+        render(backend, game, fov, aspect, None)?;
+        t += tick;
+        let Some(world) = game.scene.world.as_ref() else {
+            continue;
+        };
+        for v in &game.scene.vehicles {
+            if v.id.is_none() {
+                continue;
+            }
+            // A layer's parked vehicle (by entity) or a mission's (by its
+            // guid, its layer entity's `Transform`).
+            let authored = match (v.spot, v.guid) {
+                (Some((entity, at, _)), _) => game.authored_turn(entity).map(|t| (entity, at, t)),
+                (None, Some(g)) => game
+                    .authored_guids
+                    .get(&g)
+                    .or_else(|| game.given_guids.get(&g))
+                    .map(|&(at, t)| (g, at, t)),
+                _ => None,
+            };
+            let Some((key, at, turn)) = authored else {
+                continue;
+            };
+            if judged.contains(&key) || watched.contains_key(&key) {
+                continue;
+            }
+            let given =
+                v.spot.is_none() && v.guid.is_some_and(|g| game.given_guids.contains_key(&g));
+            let label = if given {
+                format!("{} (where the scripts said)", v.spec.label)
+            } else {
+                v.spec.label.clone()
+            };
+            // As it is placed: how far each corner of its hull's bottom is
+            // over what is under it (past its own bodies; negative: in it),
+            // to tell a hull put into the ground (q766 B: the Phoenix
+            // 0x10d5d8 flipped 178 deg touching only the terrain). Log only.
+            if let Some(m) =
+                v.id.and_then(|id| world.physics.vehicle_transform(id).zip(Some(id)))
+            {
+                let (m, id) = m;
+                let (lo, hi) = v.spec.hull;
+                let gaps: Vec<String> = [(lo.x, lo.z), (hi.x, lo.z), (lo.x, hi.z), (hi.x, hi.z)]
+                    .iter()
+                    .map(|&(x, z)| {
+                        let corner = m.transform_point3(Vec3::new(x, lo.y, z));
+                        world
+                            .physics
+                            .cast_ray_past(corner + Vec3::Y * 2.0, Vec3::NEG_Y, 6.0, id)
+                            .map_or("none".to_owned(), |(d, _)| format!("{:+.2}", d - 2.0))
+                    })
+                    .collect();
+                eprintln!(
+                    "parked-settle-check: {key:#x} {} placed: its hull's bottom corners over the ground [{}] m",
+                    v.spec.label,
+                    gaps.join(", ")
+                );
+            }
+            watched.insert(
+                key,
+                (
+                    at,
+                    turn,
+                    0.0,
+                    label,
+                    std::collections::BTreeSet::new(),
+                    None,
+                ),
+            );
+        }
+        let mut done = Vec::new();
+        for (&entity, (at, turn, since, label, touched, mark)) in &mut watched {
+            *since += tick;
+            // What it touches as it is placed and over its first second
+            // (log lines only; q766 B's Phoenix 0x10d5d8 flipped 152 deg
+            // from a pose authored on the terrain).
+            if *since <= SETTLE_TOUCH_WATCH + tick
+                && let Some(id) = game
+                    .scene
+                    .vehicles
+                    .iter()
+                    .find(|v| v.spot.is_some_and(|s| s.0 == entity) || v.guid == Some(entity))
+                    .and_then(|v| v.id)
+            {
+                let now: Vec<String> = world
+                    .physics
+                    .vehicle_touching(id)
+                    .into_iter()
+                    .map(|(key, _, _)| settle_touch_name(world, key))
+                    .collect();
+                if entity == SETTLE_TOUCH_WATCHED {
+                    eprintln!(
+                        "parked-settle-check: {entity:#x} {label} at {:.2} s touches [{}]",
+                        *since,
+                        now.join("; ")
+                    );
+                }
+                touched.extend(now);
+            }
+            // Where it is half a second before it is judged: it is still
+            // if it has moved under SETTLE_MOST.2 m/s since.
+            if mark.is_none()
+                && *since >= SETTLE_AFTER - SETTLE_STILL_OVER
+                && let Some(id) = game
+                    .scene
+                    .vehicles
+                    .iter()
+                    .find(|v| v.spot.is_some_and(|s| s.0 == entity) || v.guid == Some(entity))
+                    .and_then(|v| v.id)
+                && let Some(m) = world.physics.vehicle_transform(id)
+            {
+                *mark = Some(m.w_axis.truncate());
+            }
+            if *since < SETTLE_AFTER {
+                continue;
+            }
+            done.push(entity);
+            if label.ends_with("(where the scripts said)") {
+                given_judged += 1;
+            }
+            let Some(v) = game
+                .scene
+                .vehicles
+                .iter()
+                .find(|v| v.spot.is_some_and(|s| s.0 == entity) || v.guid == Some(entity))
+            else {
+                continue;
+            };
+            let Some(id) = v.id else {
+                continue;
+            };
+            let Some(m) = world.physics.vehicle_transform(id) else {
+                continue;
+            };
+            let (_, now_turn, now_at) = m.to_scale_rotation_translation();
+            let moved = now_at.distance(*at);
+            let turned = now_turn.angle_between(*turn).to_degrees();
+            let up = m.transform_vector3(Vec3::Y).normalize_or_zero().y;
+            // Its whole speed: `vehicle_speed` is the signed speed along
+            // its heading, so one rolling back at 0.6 m/s passed as still
+            // (q769: two Fuel Trailers judged at -0.68 and -0.58 m/s).
+            let speed = world.physics.vehicle_velocity(id).length();
+            // Every vehicle in the scene that is this entity, the layers' or
+            // the scripts' (#766: one per entity), so a run shows it is one.
+            // Log only.
+            let copies: Vec<String> = game
+                .scene
+                .vehicles
+                .iter()
+                .filter(|c| c.spot.is_some_and(|(e, _, _)| e == entity) || c.guid == Some(entity))
+                .map(|c| {
+                    let whose = if c.guid.is_some() {
+                        "the scripts'"
+                    } else {
+                        "the layers'"
+                    };
+                    let at =
+                        c.id.and_then(|i| world.physics.vehicle_transform(i))
+                            .map_or("unplaced".to_owned(), |m| {
+                                format!("{:.2}", m.w_axis.truncate())
+                            });
+                    format!("{whose} {:?} at {at}", c.id)
+                })
+                .collect();
+            eprintln!(
+                "parked-settle-check: {entity:#x} {label}: {} copies of this entity in the scene [{}]",
+                copies.len(),
+                copies.join("; ")
+            );
+            // A trailer (q769: Fuel Trailers 0.4-0.5 m off): its wheels as
+            // its spec has them and its pitch now, 5 s on. Log only.
+            if v.spec.label.to_ascii_lowercase().contains("trailer") {
+                let ahead = m.transform_vector3(Vec3::Z).normalize_or_zero();
+                let pitch = ahead.y.clamp(-1.0, 1.0).asin().to_degrees();
+                let wheels: Vec<String> = v
+                    .spec
+                    .wheels
+                    .iter()
+                    .map(|w| format!("{:.2}", w.centre))
+                    .collect();
+                eprintln!(
+                    "parked-settle-check: {entity:#x} {label}: pitch {pitch:+.1} deg at {SETTLE_AFTER} s; {} wheels at [{}] (model space)",
+                    wheels.len(),
+                    wheels.join(", ")
+                );
+            }
+            // A boat floats where the water puts it (`game::place`: level,
+            // at its float depth), not at its authored height or tilt: it
+            // is judged by its own rule.
+            // The dock-side Dinghy by its 360 rest on the bank ([`DINGHY`]).
+            if entity == DINGHY {
+                let still = mark.map_or(speed, |p| now_at.distance(p) / SETTLE_STILL_OVER);
+                let up_axis = m.transform_vector3(Vec3::Y).normalize_or_zero();
+                // And that offset in its own frame (log only).
+                let rest = *at + Vec3::new(DINGHY_LEVEL_MOVE.0, 0.0, DINGHY_LEVEL_MOVE.1);
+                let off = (now_at - rest).with_y(0.0);
+                let ahead = m.transform_vector3(Vec3::Z).with_y(0.0).normalize_or_zero();
+                let side = m.transform_vector3(Vec3::X).with_y(0.0).normalize_or_zero();
+                eprintln!(
+                    "parked-settle-check: {entity:#x} {label}: off the 360's rest {:+.3} m along its hull, {:+.3} m across",
+                    off.dot(ahead),
+                    off.dot(side)
+                );
+                match dinghy_settled(now_at, up_axis, *at, still) {
+                    Ok(line) => {
+                        eprintln!(
+                            "parked-settle-check: {entity:#x} {label} (by its 360 rest): {line}: kept"
+                        );
+                        passed += 1;
+                    }
+                    Err(line) => {
+                        let line = format!("{entity:#x} {label} (by its 360 rest): {line}");
+                        eprintln!("parked-settle-check: off: {line}");
+                        failed.push(line);
+                    }
+                }
+                continue;
+            }
+            if v.spec.is_boat() {
+                // Its offset split, level and down (boat1: the 360's drops
+                // were 0.67-2.33 m, its level movement under 1 cm).
+                eprintln!(
+                    "parked-settle-check: {entity:#x} {label} (a boat): {:.3} m level, dropped {:+.3} m, up {up:.2}",
+                    now_at.with_y(0.0).distance(at.with_y(0.0)),
+                    at.y - now_at.y
+                );
+                match boat_settled(now_at, *at, up) {
+                    Ok(()) => passed += 1,
+                    Err(why) => {
+                        let line = format!(
+                            "{entity:#x} {label} (a boat): {why}; touched in its first second: [{}]",
+                            touched.iter().cloned().collect::<Vec<_>>().join("; ")
+                        );
+                        eprintln!("parked-settle-check: off: {line}");
+                        failed.push(line);
+                    }
+                }
+                continue;
+            }
+            // How fast it moved over the last half second (q766: one
+            // step's velocity read 0.06 m/s on every vehicle at rest).
+            let instant = speed;
+            let speed = mark.map_or(instant, |p| now_at.distance(p) / SETTLE_STILL_OVER);
+            // The dock's trailers by Xenia sub1's rest ([`TRAILER_SETTLE`]).
+            if let Some(&(_, back)) = TRAILER_SETTLE.iter().find(|(e, _)| *e == entity) {
+                match trailer_settled(now_at, *at, *turn, back, turned, up, speed) {
+                    Ok(along) => {
+                        eprintln!(
+                            "parked-settle-check: {entity:#x} {label}: {along:.2} m back along its length (Xenia sub1 {back:.2} +-{TRAILER_SETTLE_WIDTH:.2}): kept"
+                        );
+                        passed += 1;
+                    }
+                    Err(why) => {
+                        let line = format!("{entity:#x} {label}: {why}");
+                        eprintln!("parked-settle-check: off: {line}");
+                        failed.push(line);
+                    }
+                }
+                continue;
+            }
+            let ok = moved <= SETTLE_MOST.0
+                && turned <= SETTLE_MOST.1
+                && up > 0.5
+                && speed < SETTLE_MOST.2;
+            if ok {
+                passed += 1;
+            } else {
+                // Past its own bodies (q769: a Fuel Trailer's tank, taller
+                // than the probe's 2 m start, met the probe at once).
+                let from = *at + Vec3::Y * 2.0;
+                let under = world
+                    .physics
+                    .cast_ray_past(from, Vec3::NEG_Y, 5.0, id)
+                    .map_or(
+                        "nothing within 3 m under its authored place (past its own bodies)"
+                            .to_owned(),
+                        |(d, _)| {
+                            format!(
+                                "something {:+.2} m under its authored place (past its own bodies)",
+                                d - 2.0
+                            )
+                        },
+                    );
+                let line = format!(
+                    "{entity:#x} {label}: {moved:.2} m from its authored place, {turned:.1} deg turned, up {up:.2}, {speed:.3} m/s over the last {SETTLE_STILL_OVER} s ({instant:.2} m/s this step); {under}; touched in its first second: [{}]",
+                    touched.iter().cloned().collect::<Vec<_>>().join("; ")
+                );
+                eprintln!("parked-settle-check: off: {line}");
+                failed.push(line);
+            }
+        }
+        for e in done {
+            watched.remove(&e);
+            judged.insert(e);
+        }
+    }
+    eprintln!(
+        "parked-settle-check: {} judged ({passed} kept their authored pose), {} still settling at the end",
+        judged.len(),
+        watched.len()
+    );
+    eprintln!(
+        "parked-settle-check: {given_judged} of them the scripts' placed where they said (at least {given_least} asked)"
+    );
+    if judged.is_empty() {
+        eprintln!("parked-settle-check: FAIL no parked vehicle placed as authored here");
+    } else if given_judged < given_least {
+        eprintln!(
+            "parked-settle-check: FAIL {given_judged} of the scripts' vehicles placed where they said were judged, not at least {given_least}"
+        );
+    } else if judged.len() < least {
+        eprintln!(
+            "parked-settle-check: FAIL {} judged here, not at least {least}",
+            judged.len()
+        );
+    } else if failed.is_empty() {
+        eprintln!("parked-settle-check: PASS {passed} parked vehicles kept their authored pose");
+    } else {
+        eprintln!(
+            "parked-settle-check: FAIL {} of {} left their authored pose: {}",
+            failed.len(),
+            judged.len(),
+            failed.join("; ")
+        );
+    }
+    Ok(())
+}
+
+fn prop_bodies_check(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    tick: f32,
+) -> anyhow::Result<()> {
+    use m2_math::glam::{Vec2, Vec3};
+    let mut ms = Vec::new();
+    // Steps with loads still coming in (models, tiles: bodies and
+    // collision going up), to leave out of the settled median.
+    let mut loading = Vec::new();
+    let mut last = None;
+    for _ in 0..(10.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+        render(backend, game, fov, aspect, None)?;
+        if let Some(w) = game.scene.world.as_ref() {
+            ms.push(w.physics.last_step_ms);
+            // What the world has in: anything arriving (a tile, a cell, a
+            // model, a body) or still asked for changes it (q764: a pending
+            // count alone read empty at once, before models came in).
+            let st = w.stats();
+            let now = (
+                st.tiles,
+                st.cells,
+                st.models,
+                w.as_bodies().count(),
+                game.scene.props.as_bodies().count(),
+                w.loads_pending(),
+            );
+            loading.push(last != Some(now) || now.5 > 0);
+            // What the gate sees, each half second of the first 3 s and at
+            // any change after (the evidence for where it settled).
+            let k = ms.len();
+            if (k as f32 * tick <= 3.0 && k % ((0.5 / tick).round().max(1.0) as usize) == 0)
+                || (last.is_some() && last != Some(now))
+            {
+                eprintln!(
+                    "prop-bodies-check: world at {:.2} s: tiles {}, cells {}, models {}, bodies {} + {}, loads pending {}; step {:.2} ms",
+                    k as f32 * tick,
+                    now.0,
+                    now.1,
+                    now.2,
+                    now.3,
+                    now.4,
+                    now.5,
+                    w.physics.last_step_ms
+                );
+            }
+            last = Some(now);
+        }
+    }
+    // The step cost once streaming has settled: the steps after the last
+    // one with anything arriving or pending. Steps while loads come in also time the
+    // bodies and collision being put up and the loader threads' share of
+    // the machine; the cost of the bodies standing is what is measured
+    // (q764: whole-watch medians 1.47, 2.77, 1.30 ms from one start, run
+    // b's slow steps all 0.48-1.42 s in, while models came in).
+    let settled_from = loading.iter().rposition(|&l| l).map_or(0, |k| k + 1);
+    let mut settled: Vec<f32> = ms[settled_from.min(ms.len())..].to_vec();
+    settled.sort_by(f32::total_cmp);
+    match settled.get(settled.len() / 2) {
+        Some(m) if settled.len() as f32 * tick >= 2.0 => eprintln!(
+            "prop-bodies-check: streaming settled {:.2} s in: physics step median {m:.2} ms, worst {:.2} ms over the {} steps after",
+            settled_from as f32 * tick,
+            settled.last().copied().unwrap_or(0.0),
+            settled.len()
+        ),
+        _ => eprintln!(
+            "prop-bodies-check: FAIL streaming never settled for 2 s of the watch (last load {:.2} s in)",
+            settled_from as f32 * tick
+        ),
+    }
+    if game
+        .scene
+        .player
+        .as_ref()
+        .is_some_and(|p| p.driving.is_none())
+    {
+        let here = game.focus();
+        let pick = game.scene.world.as_ref().and_then(|world| {
+            (game.scene.vehicles.iter().enumerate())
+                .filter(|(_, v)| !v.wrecked && !v.spec.is_boat())
+                .filter_map(|(i, v)| {
+                    let at = world.physics.vehicle_transform(v.id?)?.w_axis.truncate();
+                    Some((i, at.distance(here)))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        });
+        if let (Some(i), Some(p)) = (pick, game.scene.player.as_mut()) {
+            p.driving = Some(i);
+            p.landed = true;
+            game.take_from_driver(i);
+            eprintln!(
+                "prop-bodies-check: she takes the {} (not at a wheel)",
+                game.scene.vehicles[i].spec.label
+            );
+        }
+    }
+    // The slowest steps of the watch, and when (q740e: one of 149 ms
+    // against a median of 3).
+    let mut slowest: Vec<(usize, f32)> = ms.iter().copied().enumerate().collect();
+    slowest.sort_by(|a, b| b.1.total_cmp(&a.1));
+    eprintln!(
+        "prop-bodies-check: slowest physics steps of the watch: {}",
+        slowest
+            .iter()
+            .take(3)
+            .map(|&(k, t)| format!("{t:.1} ms at step {k} ({:.2} s in)", k as f32 * tick))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    ms.sort_by(f32::total_cmp);
+    let Some(world) = game.scene.world.as_ref() else {
+        eprintln!("prop-bodies-check: FAIL no island");
+        return Ok(());
+    };
+    let physics = &world.physics;
+    // A state layer's props and the island's placed objects alike (the
+    // latter by object index, marked with the top bit).
+    let mut bodies: Vec<(u32, Vec<m2_engine::DebrisId>)> = game
+        .scene
+        .props
+        .as_bodies()
+        .map(|(e, ids)| (e, ids.to_vec()))
+        .collect();
+    let props_bodies = bodies.len();
+    bodies.extend(
+        world
+            .as_bodies()
+            .map(|(i, ids)| (i as u32 | 0x8000_0000, ids.to_vec())),
+    );
+    let pieces: usize = bodies.iter().map(|b| b.1.len()).sum();
+    // Each body by a key that is the same every run (a placed object's
+    // layer entity id, a prop's own entity), and the order its bodies were
+    // made in (their handles): one hash for all, the same run to run if
+    // the bodies were made in the same order.
+    let stable = |e: u32| -> u32 {
+        if e & 0x8000_0000 != 0 {
+            world
+                .index
+                .objects
+                .get((e & 0x7fff_ffff) as usize)
+                .map_or(e, |o| o.entity)
+        } else {
+            e
+        }
+    };
+    let mut keyed: Vec<(u32, String)> = bodies
+        .iter()
+        .map(|(e, ids)| (stable(*e), format!("{ids:?}")))
+        .collect();
+    keyed.sort();
+    let order = keyed.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, (k, ids)| {
+        format!("{k:x}:{ids};")
+            .bytes()
+            .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    });
+    eprintln!(
+        "prop-bodies-check: body order {order:016x} over {} bodies by layer entity",
+        keyed.len()
+    );
+    eprintln!(
+        "prop-bodies-check: at {:.0}: {} props shown, {props_bodies} of them bodies; {} placed \
+         objects bodies",
+        game.focus(),
+        game.scene.props.shown().count(),
+        bodies.len() - props_bodies
+    );
+    let awake = physics.debris_awake();
+    // Which (q753d: 4 awake at rest): whose, where, how fast, how far from
+    // her.
+    for (id, at, speed) in physics.debris_awake_list().into_iter().take(10) {
+        let whose = bodies
+            .iter()
+            .find(|(_, ids)| ids.contains(&id))
+            .map_or("none of the bodies".to_owned(), |(e, _)| format!("{e:#x}"));
+        eprintln!(
+            "prop-bodies-check: awake at rest: piece {id:?} of {whose} at {at:.1}, {speed:.2} m/s, {:.1} m from her",
+            at.distance(game.focus())
+        );
+    }
+    let (median, worst) = (
+        ms.get(ms.len() / 2).copied().unwrap_or(0.0),
+        ms.last().copied().unwrap_or(0.0),
+    );
+    eprintln!(
+        "prop-bodies-check: {} props are bodies ({pieces} bodies); after 10 s at rest {awake} \
+         awake; physics step median {median:.2} ms, worst {worst:.2} ms",
+        bodies.len()
+    );
+    // The car at the nearest one.
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("prop-bodies-check: FAIL she drives nothing");
+        return Ok(());
+    };
+    let Some(car) = game.scene.vehicles[i].id else {
+        eprintln!("prop-bodies-check: FAIL her vehicle has no body");
+        return Ok(());
+    };
+    let here = physics
+        .vehicle_transform(car)
+        .map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+    // The nearest with a clear run at it: 12 m of open ground short of it
+    // (the q740c run put the car among a town's walls and it never moved),
+    // from any of eight sides.
+    let mut near: Vec<(u32, m2_engine::DebrisId, Vec3)> = bodies
+        .iter()
+        .filter_map(|(e, ids)| Some((*e, *ids.first()?)))
+        .filter_map(|(e, id)| Some((e, id, physics.debris_place(id)?.w_axis.truncate())))
+        .collect();
+    // Nearest first by where each was placed (a placed object's layer
+    // place, a prop's shown place), not where its body has settled, and
+    // by id between equals: objects placed together (q764: three at
+    // [2952.6, -35.5, -991.9]) settle a little differently as the frame
+    // their model came in differs, which picked a different one each run.
+    let placed = |e: u32, body: Vec3| {
+        if e & 0x8000_0000 != 0 {
+            world
+                .index
+                .objects
+                .get((e & 0x7fff_ffff) as usize)
+                .map_or(body, |o| o.position)
+        } else {
+            game.scene.props.place_of(e).unwrap_or(body)
+        }
+    };
+    near.sort_by(|a, b| {
+        placed(a.0, a.2)
+            .distance(here)
+            .total_cmp(&placed(b.0, b.2).distance(here))
+            .then(a.0.cmp(&b.0))
+    });
+    let ground = |x: f32, z: f32, from: f32| {
+        physics
+            .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
+            .map(|(d, _)| from + 20.0 - d)
+    };
+    let run = near.iter().take(60).find_map(|&(e, id, at)| {
+        (0..8).find_map(|k| {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            let way = Vec3::new(a.sin(), 0.0, a.cos());
+            let start = at - way * 12.0;
+            let floor = ground(start.x, start.z, at.y)?;
+            // Level enough, and nothing in the way at bonnet height until
+            // the prop itself.
+            if (floor - at.y).abs() > 1.5 {
+                return None;
+            }
+            let from = Vec3::new(start.x, floor + 0.8, start.z);
+            let to = Vec3::new(at.x, floor + 0.8, at.z);
+            let gap = physics
+                .cast_ray(from, (to - from).normalize_or(way), 14.0)
+                .map_or(f32::MAX, |(d, _)| d);
+            // And the lane itself free of any placed object or building,
+            // from where the car stands to 2 m short of the prop: a ray
+            // from inside a wall doesn't see it (q740d: the car was put
+            // inside a building's member and held at full throttle).
+            let lane = (0..=10).all(|k| {
+                let c = Vec3::new(start.x, floor, start.z) + way * (k as f32);
+                physics.box_clear(
+                    c + Vec3::new(-1.3, 0.4, -1.3),
+                    c + Vec3::new(1.3, 1.8, 1.3),
+                    |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
+                )
+            });
+            (gap >= 10.5 && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
+        })
+    });
+    let Some((e, id, at, way, start)) = run else {
+        eprintln!(
+            "prop-bodies-check: FAIL no body here has 12 m of open ground before it ({} looked at)",
+            near.len().min(60)
+        );
+        return Ok(());
+    };
+    let prop_entity = stable(e);
+    eprintln!("prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} at {at:.1}");
+    let yaw = way.x.atan2(way.z);
+    if let Some(world) = game.scene.world.as_mut() {
+        let v = &mut game.scene.vehicles[i];
+        if let Some(old) = v.id.take() {
+            world.physics.remove_vehicle(old);
+        }
+        v.id = Some(
+            world
+                .physics
+                .add_vehicle(&v.spec, start + Vec3::Y * 0.5, yaw),
+        );
+    }
+    let Some(car) = game.scene.vehicles[i].id else {
+        return Ok(());
+    };
+    let ticks = (4.0 / tick) as u32;
+    let each = (1.0 / tick).round().max(1.0) as u32;
+    for k in 0..ticks {
+        let speed = game
+            .scene
+            .world
+            .as_ref()
+            .map_or(0.0, |w| w.physics.vehicle_speed(car));
+        let throttle = if speed < 12.0 { 1.0 } else { 0.0 };
+        let intent = Intent {
+            movement: Vec2::new(0.0, throttle),
+            ..Intent::default()
+        };
+        // Each quarter second: where it is and what its body touches
+        // (q740f: 4.3 then 1.5 m/s, stopped short of the prop, which the
+        // a18f368d run from the same spot reached).
+        if k % (each / 4).max(1) == 0
+            && let Some(w) = game.scene.world.as_ref()
+        {
+            let at = w
+                .physics
+                .vehicle_transform(car)
+                .map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+            let touching: Vec<String> = w
+                .physics
+                .vehicle_touching(car)
+                .into_iter()
+                .map(|(key, point, _)| format!("{key:?} at {point:.2}"))
+                .collect();
+            eprintln!(
+                "prop-bodies-check: t {:.2} s: the car at {at:.2}, {:.1} m/s, touching [{}]",
+                k as f32 * tick,
+                w.physics.vehicle_speed(car),
+                touching.join("; ")
+            );
+        }
+        // Each second: the throttle asked, and how fast it goes.
+        if k % each == 0 {
+            eprintln!(
+                "prop-bodies-check: t {:.0} s: throttle {throttle:.1}, {speed:.1} m/s, driving {:?}",
+                k as f32 * tick,
+                game.scene.player.as_ref().and_then(|p| p.driving)
+            );
+        }
+        game.step(intent, tick);
+        render(backend, game, fov, aspect, None)?;
+    }
+    let Some(world) = game.scene.world.as_ref() else {
+        return Ok(());
+    };
+    let moved = world
+        .physics
+        .debris_place(id)
+        .map_or(0.0, |m| m.w_axis.truncate().distance(at));
+    let speed = world.physics.vehicle_speed(car);
+    eprintln!(
+        "prop-bodies-check: the {} driven at prop {e:#x} (layer entity {prop_entity:#x}): the prop moved {moved:.1} m, the car \
+         at {speed:.1} m/s after",
+        game.scene.vehicles[i].spec.label
+    );
+    let (met, broke) = game.destruction.bodies_met;
+    eprintln!(
+        "prop-bodies-check: the crash rules took {met} meetings of vehicles and prop bodies, {broke} broke"
+    );
+    if !bodies.is_empty() && awake == 0 && moved > 0.5 && met > 0 {
+        eprintln!("prop-bodies-check: PASS");
+    } else {
+        eprintln!(
+            "prop-bodies-check: FAIL {} props as bodies, {awake} awake at rest, the prop moved \
+             {moved:.1} m",
+            bodies.len()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod disguise_check_tests {
     /// The `--disguise-check` cases pass on the game's own code.
@@ -12624,4 +18715,347 @@ mod disguise_check_tests {
     fn the_disguise_check_passes() {
         assert!(super::disguise_check());
     }
+}
+
+#[cfg(test)]
+mod cargo_verdict_tests {
+    use super::cargo_verdict;
+
+    // Xenia's run eg2 passes; crates that never move, or fall off driving
+    // straight, fail.
+    #[test]
+    fn xenias_crates_pass_and_frozen_or_spilled_ones_fail() {
+        let xenia = [
+            ("standing", 0.0, 0.01, 0, 19),
+            ("straight", 0.33, 0.52, 0, 19),
+            ("hard turn", 0.54, 1.80, 3, 19),
+            ("braking", 0.70, 2.36, 3, 19),
+            ("standing after", 0.68, 2.68, 3, 19),
+        ];
+        assert_eq!(cargo_verdict(&xenia), Ok(()));
+        // Block 2: they settle as physics starts (up to 0.47 m in the
+        // truck's frame) and slide from the first pull-away, 4 of 19 off
+        // in the hard turn: passes, however far they slid.
+        let block2 = [
+            ("standing", 0.3, 0.47, 0, 19),
+            ("straight", 0.4, 0.9, 0, 19),
+            ("hard turn", 0.6, 2.0, 4, 19),
+            ("braking", 0.7, 2.2, 4, 19),
+            ("standing after", 0.7, 2.2, 4, 19),
+        ];
+        assert_eq!(cargo_verdict(&block2), Ok(()));
+        let mut spilled = xenia;
+        spilled[1] = ("straight", 0.3, 0.5, 2, 19);
+        assert!(cargo_verdict(&spilled).is_err());
+        let mut braked = block2;
+        braked[3] = ("braking", 0.7, 2.2, 6, 19);
+        assert!(cargo_verdict(&braked).is_err());
+        let mut emptied = block2;
+        emptied[4] = ("standing after", 0.7, 2.2, 12, 19);
+        assert!(cargo_verdict(&emptied).is_err());
+    }
+}
+
+/// `--prop-limits-check` (it turns on `--drive`; a town: `--spawn`): 5 s
+/// at rest, then a blast every half second for 20 s, each 8 m from the
+/// last round her in rings 15 to 60 m out, throwing what loose props are
+/// there (the disposer takes each, [`m2_engine::disposer`]). Logs how many
+/// the blasts threw, the most the disposer held at once and how many it
+/// took away, and the physics step's median and worst milliseconds. Then
+/// the car she drives is put 12 m short of the nearest piece still lying
+/// knocked loose, facing it, and driven at it for 4 s (hulls meet loose
+/// pieces now): how far the piece moved. `prop-limits-check: PASS` when
+/// over 40 were thrown, the disposer never held over 40, it took away at
+/// least one, and the car moved the piece over half a metre; else `FAIL`.
+fn prop_limits_check(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    tick: f32,
+) -> anyhow::Result<()> {
+    use m2_math::glam::{Vec2, Vec3};
+    let mut ms = Vec::new();
+    let mut step = |game: &mut Game, intent: Intent, ms: &mut Vec<f32>| -> anyhow::Result<()> {
+        game.step(intent, tick);
+        render(backend, game, fov, aspect, None)?;
+        if let Some(w) = game.scene.world.as_ref() {
+            ms.push(w.physics.last_step_ms);
+        }
+        Ok(())
+    };
+    for _ in 0..(5.0 / tick) as u32 {
+        step(game, Intent::default(), &mut ms)?;
+    }
+    ms.clear();
+    // At no wheel (the check runs before `--drive` seats her): she takes
+    // the nearest land vehicle standing, for the drive at the end.
+    if game
+        .scene
+        .player
+        .as_ref()
+        .is_some_and(|p| p.driving.is_none())
+    {
+        let here = game.focus();
+        let pick = game.scene.world.as_ref().and_then(|world| {
+            (game.scene.vehicles.iter().enumerate())
+                .filter(|(_, v)| !v.wrecked && !v.spec.is_boat())
+                .filter_map(|(i, v)| {
+                    let at = world.physics.vehicle_transform(v.id?)?.w_axis.truncate();
+                    Some((i, at.distance(here)))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        });
+        if let (Some(i), Some(p)) = (pick, game.scene.player.as_mut()) {
+            p.driving = Some(i);
+            p.landed = true;
+            game.take_from_driver(i);
+            eprintln!(
+                "prop-limits-check: she takes the {} (not at a wheel)",
+                game.scene.vehicles[i].spec.label
+            );
+        }
+    }
+    let centre = game.focus();
+    // `fx_Explosion_Large`'s blast and its `PhysicalLink`'d frag
+    // (`Explosion (RPG Frag)`), 7 m and 15 m, as the template database
+    // has them, both at the blast's point.
+    let blasts: Vec<(Vec3, m2_engine::weapons::Blast)> = game
+        .scene
+        .world
+        .as_ref()
+        .map(|w| {
+            let db = &w.index.template_db;
+            [0x8000_5695u32, 0x8000_a27b]
+                .into_iter()
+                .filter_map(|t| {
+                    let e = db.explosions.get(&t)?;
+                    Some((
+                        Vec3::ZERO,
+                        m2_engine::weapons::Blast {
+                            template: t,
+                            radius: e.radius,
+                            damage: e.damage,
+                            min_damage: e.least,
+                            max_force: e.force,
+                            key: (e.kind != 0).then_some(e.kind),
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    eprintln!(
+        "prop-limits-check: each blast is {:08x?}",
+        blasts.iter().map(|(_, b)| b.template).collect::<Vec<_>>()
+    );
+    let (mut most, mut disposed) = (0, 0);
+    let every = (0.5 / tick).round().max(1.0) as u32;
+    // Where the blasts go: at the bodies of their own nearest her (the
+    // island's placed objects that came loose whole), so each throws
+    // some (q744e: blasts on rings 15 to 60 m out threw 16 in all, short
+    // of the pool's 40); the rings where there are too few.
+    let targets: Vec<Vec3> = game.scene.world.as_ref().map_or(Vec::new(), |w| {
+        let mut at: Vec<Vec3> = w
+            .as_bodies()
+            .filter_map(|(_, ids)| Some(w.physics.debris_place(*ids.first()?)?.w_axis.truncate()))
+            .collect();
+        at.sort_by(|a, b| a.distance(centre).total_cmp(&b.distance(centre)));
+        // One blast for each spread of bodies: none closer than 6 m to the
+        // last chosen.
+        let mut picked: Vec<Vec3> = Vec::new();
+        // The nearest, whatever the distance (q744f: none within 120 m of
+        // her), at most the 40 blasts' worth.
+        for p in at {
+            if picked.len() < 40 && picked.iter().all(|q| q.distance(p) > 6.0) {
+                picked.push(p);
+            }
+        }
+        picked
+    });
+    eprintln!(
+        "prop-limits-check: {} blast points at bodies near her",
+        targets.len()
+    );
+    for i in 0..(20.0 / tick) as u32 {
+        if i % every == 0 {
+            // Rings 15, 30, 45 and 60 m out, 8 m between blasts.
+            let n = i / every;
+            let ring = 15.0 * (1 + n % 4) as f32;
+            let turn = n as f32 * 8.0 / ring;
+            let at = targets
+                .get(n as usize)
+                .copied()
+                .unwrap_or(centre + Vec3::new(turn.cos(), 0.0, turn.sin()) * ring);
+            let ground = game.scene.world.as_ref().and_then(|w| {
+                let top = at + Vec3::Y * 200.0;
+                w.physics
+                    .cast_ray(top, Vec3::NEG_Y, 400.0)
+                    .map(|(t, _)| top - Vec3::Y * t)
+            });
+            // A car's death blasts, as the game has them (q744d: the
+            // alpha's old blast, `None`, pushes nothing, so what it
+            // knocked loose lay where it stood and the disposer dropped
+            // it unseen, and it never reached the island's bodies).
+            let at = ground.unwrap_or(at);
+            if blasts.is_empty() {
+                game.combat.set_off(at, None);
+            }
+            for &(offset, b) in &blasts {
+                game.combat.set_off(at + offset, Some(b));
+            }
+        }
+        step(game, Intent::default(), &mut ms)?;
+        most = most.max(game.scene.props.disposer_held());
+        disposed += game.scene.props.take_disposed().len();
+    }
+    ms.sort_by(f32::total_cmp);
+    let thrown = game.scene.props.blast_thrown_count();
+    let (median, worst) = (
+        ms.get(ms.len() / 2).copied().unwrap_or(0.0),
+        ms.last().copied().unwrap_or(0.0),
+    );
+    eprintln!(
+        "prop-limits-check: 40 blasts threw {thrown} props; the disposer held at most {most}, \
+         took {disposed} away; physics step median {median:.2} ms, worst {worst:.2} ms"
+    );
+    // The car at the nearest piece lying loose.
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("prop-limits-check: FAIL she drives nothing");
+        return Ok(());
+    };
+    let Some(world) = game.scene.world.as_ref() else {
+        eprintln!("prop-limits-check: FAIL no island");
+        return Ok(());
+    };
+    let here = game.scene.vehicles[i]
+        .id
+        .and_then(|c| world.physics.vehicle_transform(c))
+        .map_or(centre, |m| m.w_axis.truncate());
+    // A piece lying loose (a prop's, or an island object's body), the
+    // nearest with 12 m of level, open ground before it from any of eight
+    // sides: the car is put on the ground there (the q744c run's car,
+    // put among walls, never moved).
+    let mut near: Vec<(m2_engine::DebrisId, Vec3)> = game
+        .scene
+        .props
+        .knocked_pieces()
+        .into_iter()
+        .chain(
+            world
+                .as_bodies()
+                .filter_map(|(_, ids)| ids.first().copied()),
+        )
+        .filter_map(|id| Some((id, world.physics.debris_place(id)?.w_axis.truncate())))
+        .collect();
+    near.sort_by(|a, b| a.1.distance(here).total_cmp(&b.1.distance(here)));
+    let physics = &world.physics;
+    let ground = |x: f32, z: f32, from: f32| {
+        physics
+            .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
+            .map(|(d, _)| from + 20.0 - d)
+    };
+    let run = near.iter().take(60).find_map(|&(id, at)| {
+        (0..8).find_map(|k| {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            let way = Vec3::new(a.sin(), 0.0, a.cos());
+            let start = at - way * 12.0;
+            let floor = ground(start.x, start.z, at.y)?;
+            if (floor - at.y).abs() > 1.5 {
+                return None;
+            }
+            let from = Vec3::new(start.x, floor + 0.8, start.z);
+            let to = Vec3::new(at.x, floor + 0.8, at.z);
+            let gap = physics
+                .cast_ray(from, (to - from).normalize_or(way), 14.0)
+                .map_or(f32::MAX, |(d, _)| d);
+            // And the lane free of every placed object and building (a
+            // ray from inside a wall doesn't see it: #740's q740d).
+            let lane = (0..=10).all(|k| {
+                let c = Vec3::new(start.x, floor, start.z) + way * (k as f32);
+                physics.box_clear(
+                    c + Vec3::new(-1.3, 0.4, -1.3),
+                    c + Vec3::new(1.3, 1.8, 1.3),
+                    |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
+                )
+            });
+            (gap >= 10.5 && lane).then_some((id, at, way, Vec3::new(start.x, floor, start.z)))
+        })
+    });
+    let Some((id, at, way, start)) = run else {
+        eprintln!(
+            "prop-limits-check: FAIL no piece lying loose has 12 m of open ground before it ({} looked at)",
+            near.len().min(60)
+        );
+        return Ok(());
+    };
+    eprintln!("prop-limits-check: the car is put at {start:.1}, 12 m short of a piece at {at:.1}");
+    let yaw = way.x.atan2(way.z);
+    if let Some(world) = game.scene.world.as_mut() {
+        let v = &mut game.scene.vehicles[i];
+        if let Some(old) = v.id.take() {
+            world.physics.remove_vehicle(old);
+        }
+        v.id = Some(
+            world
+                .physics
+                .add_vehicle(&v.spec, start + Vec3::Y * 0.5, yaw),
+        );
+    }
+    let Some(car) = game.scene.vehicles[i].id else {
+        return Ok(());
+    };
+    for _ in 0..(4.0 / tick) as u32 {
+        let speed = game
+            .scene
+            .world
+            .as_ref()
+            .map_or(0.0, |w| w.physics.vehicle_speed(car));
+        let intent = Intent {
+            movement: Vec2::new(0.0, if speed < 12.0 { 1.0 } else { 0.0 }),
+            ..Intent::default()
+        };
+        // Where the car is, how fast, and what its body touches (q744f:
+        // the piece moved 0.0 m).
+        if let Some(w) = game.scene.world.as_ref() {
+            let t = ms.len();
+            if t % 15 == 0 {
+                let at = w
+                    .physics
+                    .vehicle_transform(car)
+                    .map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+                let touching: Vec<String> = w
+                    .physics
+                    .vehicle_touching(car)
+                    .into_iter()
+                    .map(|(key, point, _)| format!("{key:?} at {point:.2}"))
+                    .collect();
+                eprintln!(
+                    "prop-limits-check: the car at {at:.2}, {speed:.1} m/s, touching [{}]",
+                    touching.join("; ")
+                );
+            }
+        }
+        step(game, intent, &mut ms)?;
+    }
+    let moved = game
+        .scene
+        .world
+        .as_ref()
+        .and_then(|w| w.physics.debris_place(id))
+        .map_or(0.0, |m| m.w_axis.truncate().distance(at));
+    eprintln!(
+        "prop-limits-check: the {} driven at a piece lying loose: it moved {moved:.1} m",
+        game.scene.vehicles[i].spec.label
+    );
+    if thrown > 40 && most <= 40 && disposed > 0 && moved > 0.5 {
+        eprintln!("prop-limits-check: PASS");
+    } else {
+        eprintln!(
+            "prop-limits-check: FAIL thrown {thrown}, held at most {most}, took away {disposed}, \
+             the piece moved {moved:.1} m"
+        );
+    }
+    Ok(())
 }
