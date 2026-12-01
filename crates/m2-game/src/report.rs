@@ -35,11 +35,15 @@
 //!   0x822DD4D8) is scaled by the faction's multiplier
 //!   (`Ai.SetInfractionMultiplier`); the tally is not.
 //!
-//! **Invented:** a reporter gets through [`GET_THROUGH_AFTER`] seconds
-//! after he starts (the 360's report goal moves him somewhere first; that
-//! is not traced: the time is his call-in line's, 3.7 s). The port's
-//! agents have no goal priorities (each counts as 0), and its
-//! `Ai_CanReport` is "alive with a guid". **Not ported:** agent flags
+//! - Getting through: goal 0x25 (`report`) runs action state 0xC, whose
+//!   begin (`AiState_Report_Begin` 0x822C5078) calls back state 1, with
+//!   no travel: the reporter turns to the player and plays the call-in
+//!   animation [`CALL_IN_ANIMATION`], then idles.
+//!
+//! **Inferred:** state 1 comes on the update after state 0 (the planner
+//! pass after the goal is given; the pass itself was not read).
+//! **Invented:** the port's agents have no goal priorities (each counts
+//! as 0), and its `Ai_CanReport` is "alive with a guid". **Not ported:** agent flags
 //! 0x17DC bit 0 and 0x1367 bit 7, byte 0xC6C, and the player state that
 //! allows 90 m.
 
@@ -89,8 +93,9 @@ pub const BETWEEN_REPORTS: f32 = 120.0;
 pub const DEFAULT_DELAY: f32 = 15.0;
 /// The most slots (factions) at once.
 pub const SLOTS: usize = 16;
-/// Seconds from a reporter starting to his getting through (invented).
-pub const GET_THROUGH_AFTER: f32 = 4.0;
+/// The call-in animation a reporter plays as he gets through, facing the
+/// player (name hash; `AiState_Report_Begin` 0x822C5078).
+pub const CALL_IN_ANIMATION: u32 = 0x7F12_4A6E;
 
 /// One agent's tally against the player: (amount, count) by kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -223,11 +228,11 @@ impl Reports {
                 }
             }
         }
-        // Getting through (invented wait).
+        // Getting through: the report action begins on the planner pass
+        // after the goal is given, so the update after the start.
         for s in &mut self.slots {
-            if let (Some(r), Some(t)) = (s.reporter, s.started)
+            if let (Some(r), Some(_)) = (s.reporter, s.started)
                 && !s.through
-                && t >= GET_THROUGH_AFTER
             {
                 s.through = true;
                 calls.push((r, 1));
@@ -439,9 +444,9 @@ mod tests {
             agent(10, "Allied", [5.0, 0.0, 0.0]),
         ];
         assert_eq!(r.update(0.1, &agents, &her), [(7, 0)]);
-        // Busy: no one else starts; then he gets through.
-        assert!(r.update(1.0, &agents, &her).is_empty());
-        assert_eq!(r.update(3.0, &agents, &her), [(7, 1)]);
+        // He gets through on the next update; busy, no one else starts.
+        assert_eq!(r.update(0.1, &agents, &her), [(7, 1)]);
+        assert!(r.update(3.8, &agents, &her).is_empty());
         // Completed: OC forgets its tallies; the slot's timer runs on.
         r.end(7, true);
         assert_eq!(r.take_ended(), [(7, true)]);
@@ -449,7 +454,7 @@ mod tests {
         r.witnessed(8, "OC", 0, 1.0);
         r.witnessed(8, "OC", 0, 1.0);
         assert!(r.update(100.0, &agents, &her).is_empty());
-        assert_eq!(r.update(16.0, &agents, &her), [(8, 0)]);
+        assert_eq!(r.update(17.0, &agents, &her), [(8, 0)]);
     }
 
     #[test]

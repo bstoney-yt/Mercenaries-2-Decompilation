@@ -1636,7 +1636,10 @@ impl Mission {
         };
         for &(g, state) in &calls {
             if let Err(e) = crate::report::tell(&self.world, g, state) {
-                self.world.borrow_mut().printed.push(format!("report: {e}"));
+                self.world
+                    .borrow_mut()
+                    .printed
+                    .push(format!("report callback failed: {e}"));
             }
         }
         calls
@@ -5315,7 +5318,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.update_reports(0.1, &[agent(7)], &her), [(7, 0)]);
-        assert_eq!(m.update_reports(5.0, &[agent(7)], &her), [(7, 1)]);
+        assert_eq!(m.update_reports(1.0 / 60.0, &[agent(7)], &her), [(7, 1)]);
         m.run("__finish()", "finish").unwrap();
         assert_eq!(m.take_report_ends(), vec![(7, true)]);
         let g = m.lua().globals();

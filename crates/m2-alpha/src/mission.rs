@@ -3043,6 +3043,29 @@ impl MissionLink {
                 _ => "was stopped before he reported",
             };
             eprintln!("mission: reporter {g:#x} {what}");
+            // Getting through, he turns to her and plays the call-in
+            // ([`m2_game::report::CALL_IN_ANIMATION`]), then carries on.
+            if state == 1 {
+                if let (Some(at), Some(n)) = (
+                    her,
+                    game.scene
+                        .people
+                        .npcs
+                        .iter_mut()
+                        .find(|n| n.spawn == Some(g)),
+                ) {
+                    let to = at - n.character.position;
+                    n.facing = to.x.atan2(to.z);
+                }
+                if let Err(why) = game.raw.start_hash(
+                    &mut game.scene,
+                    g,
+                    m2_game::report::CALL_IN_ANIMATION,
+                    true,
+                ) {
+                    eprintln!("mission: reporter {g:#x} cannot play his call-in: {why}");
+                }
+            }
         }
         for (g, done) in mission.take_report_ends() {
             eprintln!(
