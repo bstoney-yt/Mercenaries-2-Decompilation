@@ -1276,7 +1276,13 @@ impl Player {
         let forward = Vec3::new(s, 0.0, c);
         // Right-handed, +y up: right is forward turned clockwise from above.
         let right = Vec3::new(-c, 0.0, s);
-        let walking = intent.walking();
+        // The wanted move goes back to zero after every control message
+        // unless her action allows moving (its first word `TRUE` or
+        // `MOVEONLY`, 0x82178630): a `FALSE` action holds her still.
+        let walking = match self.moves.states.as_deref() {
+            Some(t) if !self.human.allows_move(t) => Vec2::ZERO,
+            _ => intent.walking(),
+        };
         let direction = forward * walking.y + right * walking.x;
 
         // Walking, sprinting or neither: the same of her speeds on foot
