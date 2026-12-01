@@ -1,0 +1,124 @@
+# Helping map the 360 program
+
+The Beta is rebuilt from what the original game's Xbox 360 program does.
+About 7% of that program's functions are mapped so far, and most of the
+gameplay is still to find. This page explains where help is most useful and
+how to send in a finding.
+
+You don't need to write Rust to help. A good finding is an address, what the
+function does, and how you know.
+
+## Ground rules
+
+These are not negotiable. A submission that breaks one is closed and removed.
+
+- **Never post decompiler or disassembler output.** No pasted pseudo-C, no
+  listings, no screenshots of either. Describe the behavior in your own words.
+- **Never post game files, extracted assets or executable bytes**, whether
+  encrypted, decrypted or patched. Don't link to them either.
+- **Use only your own legally obtained copy** of the game. Don't ask others for
+  files, and don't share yours.
+- **Never copy code, shaders or assets from other projects.**
+- Install paths are written as `<install dir>`. Leave personal details out of
+  logs.
+
+What you may send: addresses, names you propose, signatures, structure offsets
+and sizes, constants, call relationships, and a plain description of what the
+code does, with the evidence for it.
+
+## What a finding looks like
+
+Open a [function finding](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/issues/new?template=function-finding.yml)
+issue. Include:
+
+| Field | Example |
+|---|---|
+| Address | `0x82152E20` (Xbox 360 retail build, image base 0x82000000) |
+| Proposed name | `PhysicsWorld::Step` |
+| Signature | `void (PhysicsWorld *this, float dt)` |
+| Behavior | Takes `n = trunc(dt × 59.999996 + 0.99)` substeps, clamped to 1..3, each of `dt / n`. Runs the actions before them. |
+| Evidence | Where the constant is loaded and what it is compared against, the callers that show what it is for (for example, called once a frame from the game loop at 0x8xxxxxxx), and Xenia memory reads if you made any |
+| Confidence | Verified, traced or guessed (see below) |
+| System | One of the rows in the table below |
+
+The confidence levels match the project's provenance tags:
+
+- **Verified:** checked against the running game, such as an emulator memory
+  read or a measurement matching footage.
+- **Traced:** read from the code: the value's load, its transform and where it
+  is used were followed.
+- **Guessed:** a likely reading from names, strings or call shape. This is
+  still useful, so say that it's a guess.
+
+Accepted findings go into the code's module docs and the `symbols/*.toml`
+tables (format in [symbols/README.md](../symbols/README.md)) with credit in
+the pull request.
+
+## Where help is most useful
+
+The program has 38,832 functions. About 26,000 of them are libraries the port
+replaces rather than translates: Havok (replaced by Rapier), Scaleform,
+the Lua VM, the D3D runtime, EA's online SDK and Bink. **The 12,581
+functions in the gameplay, engine and audio ranges are what matter.** Full
+counts and method: [coverage.md](coverage.md).
+
+| Range | Contents | Functions | Mapped |
+|---|---|---|---|
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 288 |
+| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 67 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 657 |
+| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,056 |
+| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 127 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 105 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 140 |
+| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 27 |
+| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 34 |
+
+The ranges were named from the strings, class names and Lua natives their
+functions use. Their edges are rounded to 64 KB, so they're approximate.
+
+## Systems and what's still open
+
+**Ported** means the 360's algorithm is in Rust. **Partial** means it runs,
+but some parts are invented or still unknown. **Missing** means there's no
+360-based code yet. Known entry points are the places to start reading.
+
+| System | Status | Known entry points | Most wanted |
+|---|---|---|---|
+| Physics frame and substeps | ported | step 0x82152E20; deferred impulses 0x82644F18; activate 0x8261EEB0 | The frame order of game logic, physics and animation |
+| Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 | Contact listeners 0x8263B1D8 and 0x82641738; an empty car's brakes |
+| Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | How cargo hangs from the winch |
+| Hijack | ported | 0x82332370, 0x82332750 | |
+| On-foot movement | partial | setup 0x82176F38, 0x8217A2D0 | Start and stop speeds, air control, swimming |
+| Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
+| Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
+| Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
+| Weapons and homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458 | The rocket's hit radius, the line of sight for locks |
+| Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 | The impulse on a vehicle wrecked by a blast |
+| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 | The combat mover (being ported), grenade throws |
+| Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 | |
+| Traffic and civilians | ported | 0x822639A0, 0x82266090 | |
+| Hibernation and world streaming | missing | wake 0x8225A6F0, grid loop 0x8225AE18 | How far out objects wake and sleep |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF; mission flow 0x824B8208, 0x822782D8 | The 520 natives not yet cited |
+| Economy, shops, support, strikes | ported | run by the scripts through the natives | |
+| UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 | Gradients, filters and blend modes in the Flash renderer |
+| Animation | partial | animation graph 0x82800000-0x8280FFFF | Transition blend times, the clip-rate limits, the upper and lower body mask |
+| Music and sound | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 | The Pal mixer's voice levels |
+| Renderer effects | partial | atmosphere 0x821B5608; particles 0x821E3F38 | |
+| Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF | |
+
+The open questions for each system are written up in
+[fidelity/GAPS.md](fidelity/GAPS.md). The values that are still invented are
+listed in that file's "Still invented" section. Each one is a good target,
+because a finding replaces a guess.
+
+## Other ways to help
+
+- **Footage.** Side-by-side measurements of the original (speeds, distances,
+  timings) settle many questions. Describe what you measured. Don't upload
+  footage of the game.
+- **Playtesting.** The pinned
+  [known bugs list](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/issues/698)
+  says what is waiting for a playtest.
+- **Code.** Rust pull requests follow [conventions.md](conventions.md) and the
+  Contributing section of the [README](../README.md#contributing).
