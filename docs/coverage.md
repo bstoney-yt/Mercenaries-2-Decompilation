@@ -45,6 +45,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | AI minds mapped ([ai-minds.md](fidelity/ai-minds.md)): the manager's time budget, one mind's update, percepts and attitude bands, the ten percept handlers, the goal list (post, rank, decay, idle), the AI's calls to each other, lines of fire; 49 functions named | 29 | 3,078 (7.9%) |
 | 2026-12-01 | AI planner mapped ([ai-planner.md](fidelity/ai-planner.md)): the 57-task table with weights and callbacks (on foot, car, tank, turret, heli, boat), plan building and the forced chain, the step runtime (status 2/3/4), abort tests and plan end, how tasks drive the mover, cover and close combat; 126 functions named | 71 | 3,149 (8.1%) |
 | 2026-12-01 | Contracts mapped ([contracts.md](fidelity/contracts.md)): contract start and end natives (session name only), the mission-state poll (lock check, 3 s re-read, 64 slots), mission-gated chatter (table, gates, weighted pick, play); 11 functions named | 11 | 3,160 (8.1%) |
+| 2026-12-01 | AI driving gaps mapped ([ai-driving.md](fidelity/ai-driving.md)): the `CarDriveRoads` task around the traffic driver, lane choice and lane changes, the seven reactions to a car close ahead, the AI control queue; 13 functions named | 13 | 3,173 (8.2%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -72,7 +73,7 @@ row.
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,096 | 303 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 72 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 824 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 837 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,183 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 128 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 114 | Runtime object and component types and their parameters |
