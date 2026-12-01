@@ -1,7 +1,9 @@
-//! Where a patrol's walk leaves the floor: the 360 walks a path entity's
+//! Where a patrol's walk crosses a drop: the 360 walks a path entity's
 //! nodes in straight lines (0x822C1390 into 0x822E53C0; the curve walk of
-//! 0x822E55A0 is for `Road` entities only), so a straight leg that crosses
-//! a drop of over 2 m here is a hole in our collision, not in the route.
+//! 0x822E55A0 is for `Road` entities only), so this lists each straight leg
+//! that passes over more than 2 m of fall. Those found so far are real
+//! openings in the models, not holes in our collision (the visible mesh
+//! has them too); how the 360's walker gets along them is `patrolway`'s.
 //!
 //! Every 0.5 m along each leg a ray from 2 m up finds the floor. Covers
 //! routes whose every node stands within 1 m of a static's floor (terrain
