@@ -869,6 +869,33 @@ pub enum Trigger {
     Off,
 }
 
+/// The node a headshot is judged by (name hash; its name is not known).
+/// The 360's headshot test (`Hit_IsHeadshot` 0x8228BB90) looks it up on
+/// the struck person; it is the sixth of the aim pose's upper-body bones
+/// ([`crate::aim_sweep::UPPER_BODY`]) and [`crate::death::UPPER_NODE`].
+pub const HEAD_NODE: u32 = 0x705c_4508;
+
+/// What a headshot multiplies a round's damage by (`Hit_Apply`
+/// 0x8228BFA8). From the 360 code.
+pub const HEADSHOT_MULTIPLIER: f32 = 1000.0;
+
+/// Whether the player's round, striking a person at `at` going `dir`,
+/// is a headshot, the person's [`HEAD_NODE`] being at `head`. From the
+/// 360 code (`Hit_IsHeadshot` 0x8228BB90): the line from the hit point to
+/// the node, `d` metres long, is within the round's line by a cosine of at
+/// least `d / sqrt(d^2 + 0.025)`, about 0.16 m off it at the node. Only
+/// the player's rounds are tested (their flag 0x80000).
+pub fn is_headshot(at: Vec3, dir: Vec3, head: Vec3) -> bool {
+    let to = head - at;
+    let d2 = to.length_squared();
+    if d2 < 1e-8 {
+        return true;
+    }
+    let d = d2.sqrt();
+    let cos = to.dot(dir.normalize_or_zero()) / d;
+    cos >= d / (d2 + 0.025).sqrt()
+}
+
 /// An AI gunner's fire cycle (its mind's +0x84 and +0x88, as `HeliAttack`
 /// keeps them, 0x822B0578): each time the cycle runs out a new one
 /// starts, its burst [`FireHint::cycle`]'s length, the next after the
@@ -2180,6 +2207,29 @@ mod tests {
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
         assert_eq!(a.human_speed(), 300.0);
+    }
+
+    // A round whose line passes the head node within the cone of
+    // tangent 0.158 / d (about 0.16 m off at a node 1 m on; closer in,
+    // the hit point itself must be near the line to it).
+    #[test]
+    fn a_headshot_is_a_line_past_the_head_node() {
+        assert_eq!(HEAD_NODE, crate::death::UPPER_NODE);
+        let at = Vec3::new(0.0, 1.6, 0.0);
+        let dir = Vec3::Z;
+        for (off, depth, yes) in [
+            (0.0, 0.1, true),
+            (0.08, 0.1, true),
+            (0.15, 0.1, false),
+            (0.15, 1.0, true),
+            (0.17, 1.0, false),
+            (0.0, -0.1, false),
+        ] {
+            let head = at + Vec3::new(off, 0.0, depth);
+            assert_eq!(is_headshot(at, dir, head), yes, "{off} {depth}");
+        }
+        // A chest hit: the head 0.5 m above.
+        assert!(!is_headshot(at, dir, at + Vec3::new(0.0, 0.5, 0.1)));
     }
 
     // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45.

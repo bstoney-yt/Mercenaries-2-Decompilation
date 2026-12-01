@@ -2008,6 +2008,19 @@ impl Npc {
         true
     }
 
+    /// Where node `hash` of their posed rig is in the world, if their
+    /// skeleton has it.
+    pub fn node_world(&self, hash: u32) -> Option<Vec3> {
+        let i = self
+            .rig
+            .skeleton
+            .name_hashes
+            .iter()
+            .position(|&h| h == hash)?;
+        let (nodes, _) = self.rig.posed();
+        Some((self.model_matrix() * *nodes.get(i)?).w_axis.truncate())
+    }
+
     /// The direction a hit that kills them makes them die in and its clip
     /// on their rig ([`m2_engine::death::damage_direction`],
     /// [`DEATH_CLIPS`]): `None` with no hit known or no such clip.
