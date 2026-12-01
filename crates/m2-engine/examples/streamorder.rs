@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use m2_engine::Install;
-use m2_engine::read_order::{Caps, ReadKey, ReadOrder, keys};
+use m2_engine::read_order::{Caps, ReadKey, ReadOrder, Tie, keys};
 use m2_engine::stream::{Request, WorldSettings, first_requests};
 use m2_engine::world::WorldIndex;
 use m2_math::glam::Vec3;
@@ -67,20 +67,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     // Nearest first: the order as asked.
     let nearest: Vec<(ReadKey, Request)> = requests.iter().map(|&(_, r)| (key(r), r)).collect();
-    // The 360's: frame by frame, every read finishing within its frame.
-    let mut pending = nearest.clone();
-    let mut order = ReadOrder::default();
-    let mut archive = Vec::new();
-    while !pending.is_empty() {
-        let started = order.start(&mut pending, 0, 0, Caps::default());
-        if started.is_empty() {
-            break;
+    // Frame by frame, every read finishing within its frame.
+    let run = |tie: Tie| {
+        let mut pending = nearest.clone();
+        let mut order = ReadOrder::default();
+        let mut list = Vec::new();
+        while !pending.is_empty() {
+            let started = order.start(&mut pending, 0, 0, Caps::default(), tie);
+            if started.is_empty() {
+                break;
+            }
+            list.extend(started);
         }
-        archive.extend(started);
-    }
+        list
+    };
+    let (archive, priority) = (run(Tie::Archive), run(Tie::Listed));
     for (name, list) in [
-        ("nearest first", &nearest),
+        ("nearest first (before)", &nearest),
         ("360 (P, then archive)", &archive),
+        ("P, then nearest (default)", &priority),
     ] {
         let mut bytes = 0u64;
         let mut left = near_set.len();

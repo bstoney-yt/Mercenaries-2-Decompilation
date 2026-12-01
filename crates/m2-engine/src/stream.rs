@@ -358,21 +358,27 @@ pub struct WorldSettings {
 /// The order streaming reads start in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadOrderKind {
-    /// The 360's ([`crate::read_order`]): the blocks' authored priority,
-    /// then forward through the archive.
+    /// The blocks' authored priority first (the 360's), then nearest
+    /// first (the port's; invented). The default: the 360's own tie,
+    /// forward through the archive, made her surroundings the last of
+    /// ~400 reads with the port's wanted set (`streamorder`; which code
+    /// asks for what, and how far out, is not traced).
+    Priority,
+    /// The 360's whole rule ([`crate::read_order`]): priority, then
+    /// forward through the archive (`M2_STREAM_ORDER=archive`).
     Archive,
-    /// The port's before it: nearest first (kept to measure against,
-    /// `M2_STREAM_ORDER=nearest`).
+    /// The port's before: nearest first only (`M2_STREAM_ORDER=nearest`).
     Nearest,
 }
 
 impl ReadOrderKind {
-    /// `M2_STREAM_ORDER=nearest` picks [`Self::Nearest`]; else
-    /// [`Self::Archive`].
+    /// From `M2_STREAM_ORDER` (`archive`, `nearest`); else
+    /// [`Self::Priority`].
     pub fn from_env() -> Self {
-        match std::env::var("M2_STREAM_ORDER") {
-            Ok(v) if v.eq_ignore_ascii_case("nearest") => Self::Nearest,
-            _ => Self::Archive,
+        match std::env::var("M2_STREAM_ORDER").map(|v| v.to_ascii_lowercase()) {
+            Ok(v) if v == "nearest" => Self::Nearest,
+            Ok(v) if v == "archive" => Self::Archive,
+            _ => Self::Priority,
         }
     }
 }
@@ -1373,14 +1379,19 @@ impl World {
                 .take(caps.reads.saturating_sub(self.in_flight.len()))
                 .map(|(_, r)| (self.read_key(r), r))
                 .collect(),
-            ReadOrderKind::Archive => {
+            kind => {
+                let tie = if kind == ReadOrderKind::Archive {
+                    crate::read_order::Tie::Archive
+                } else {
+                    crate::read_order::Tie::Listed
+                };
                 let mut pending: Vec<_> = requests
                     .into_iter()
                     .map(|(_, r)| (self.read_key(r), r))
                     .collect();
                 let bytes = self.flight_bytes.values().sum();
                 self.read_order
-                    .start(&mut pending, self.in_flight.len(), bytes, caps)
+                    .start(&mut pending, self.in_flight.len(), bytes, caps, tie)
             }
         };
         for (key, r) in started {

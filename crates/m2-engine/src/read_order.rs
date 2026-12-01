@@ -97,6 +97,15 @@ pub fn keys(index: &WadIndex) -> HashMap<(u32, u32), ReadKey> {
     out
 }
 
+/// How a tie in priority is broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tie {
+    /// Forward through the archive from the last read started (the 360).
+    Archive,
+    /// The first in the pending list's own order.
+    Listed,
+}
+
 /// The order reads start in, across frames.
 #[derive(Clone, Debug, Default)]
 pub struct ReadOrder {
@@ -106,13 +115,17 @@ pub struct ReadOrder {
 
 impl ReadOrder {
     /// Takes the reads to start this frame out of `pending`, in order,
-    /// with `in_flight` reads of `in_flight_bytes` already going.
+    /// with `in_flight` reads of `in_flight_bytes` already going. With
+    /// [`Tie::Archive`] a tie in priority goes forward through the
+    /// archive, as the 360's; with [`Tie::Listed`], to the first in
+    /// `pending`'s own order (invented: the port lists them nearest first).
     pub fn start<T>(
         &mut self,
         pending: &mut Vec<(ReadKey, T)>,
         mut in_flight: usize,
         mut in_flight_bytes: u64,
         caps: Caps,
+        tie: Tie,
     ) -> Vec<(ReadKey, T)> {
         let mut started = Vec::new();
         while in_flight < caps.reads && in_flight_bytes < caps.bytes && !pending.is_empty() {
@@ -128,14 +141,19 @@ impl ReadOrder {
                     .min_by_key(|(_, (k, _))| k.block)
                     .map(|(i, _)| i)
             };
-            let Some(i) = pick(after).or_else(|| pick(0)) else {
+            let listed = || pending.iter().position(|(k, _)| k.priority == best);
+            let found = match tie {
+                Tie::Archive => pick(after).or_else(|| pick(0)),
+                Tie::Listed => listed(),
+            };
+            let Some(i) = found else {
                 break;
             };
             let bytes = pending[i].0.bytes;
             if in_flight > 0 && bytes > (caps.bytes - in_flight_bytes) / 2 {
                 break;
             }
-            let (key, item) = pending.swap_remove(i);
+            let (key, item) = pending.remove(i);
             self.last_block = Some(key.block);
             in_flight += 1;
             in_flight_bytes += bytes;
@@ -175,7 +193,7 @@ mod tests {
             reads: 10,
             bytes: 1 << 20,
         };
-        let s = order.start(&mut pending, 0, 0, caps);
+        let s = order.start(&mut pending, 0, 0, caps, Tie::Archive);
         assert_eq!(names(&s), ["coarse a", "coarse b", "q2", "fine near"]);
     }
 
@@ -187,12 +205,21 @@ mod tests {
             bytes: 1 << 20,
         };
         let mut pending = vec![(key(0, 40, 1), "forty")];
-        assert_eq!(names(&order.start(&mut pending, 0, 0, caps)), ["forty"]);
+        assert_eq!(
+            names(&order.start(&mut pending, 0, 0, caps, Tie::Archive)),
+            ["forty"]
+        );
         let mut pending = vec![(key(0, 10, 1), "ten"), (key(0, 60, 1), "sixty")];
         // Forward from 40: 60 before 10.
-        assert_eq!(names(&order.start(&mut pending, 0, 0, caps)), ["sixty"]);
+        assert_eq!(
+            names(&order.start(&mut pending, 0, 0, caps, Tie::Archive)),
+            ["sixty"]
+        );
         // Nothing after 60: back to the start.
-        assert_eq!(names(&order.start(&mut pending, 0, 0, caps)), ["ten"]);
+        assert_eq!(
+            names(&order.start(&mut pending, 0, 0, caps, Tie::Archive)),
+            ["ten"]
+        );
     }
 
     #[test]
@@ -207,15 +234,46 @@ mod tests {
             (key(0, 2, 10), "b"),
             (key(0, 3, 10), "c"),
         ];
-        assert_eq!(names(&order.start(&mut pending, 0, 0, caps)), ["a", "b"]);
+        assert_eq!(
+            names(&order.start(&mut pending, 0, 0, caps, Tie::Archive)),
+            ["a", "b"]
+        );
         assert_eq!(pending.len(), 1);
         // 40 left of the budget: a read over 20 waits behind one in flight.
         let mut pending = vec![(key(0, 4, 30), "big")];
-        assert!(order.start(&mut pending, 1, 60, caps).is_empty());
+        assert!(
+            order
+                .start(&mut pending, 1, 60, caps, Tie::Archive)
+                .is_empty()
+        );
         // Alone, it goes.
-        assert_eq!(names(&order.start(&mut pending, 0, 60, caps)), ["big"]);
+        assert_eq!(
+            names(&order.start(&mut pending, 0, 60, caps, Tie::Archive)),
+            ["big"]
+        );
         // Over the byte budget: nothing more.
         let mut pending = vec![(key(0, 5, 1), "small")];
-        assert!(order.start(&mut pending, 1, 100, caps).is_empty());
+        assert!(
+            order
+                .start(&mut pending, 1, 100, caps, Tie::Archive)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn listed_ties_keep_the_lists_order_within_a_priority() {
+        let mut order = ReadOrder::default();
+        let caps = Caps {
+            reads: 10,
+            bytes: 1 << 20,
+        };
+        // Nearest first as listed; the coarse tier still goes first.
+        let mut pending = vec![
+            (key(3, 1, 1), "fine near"),
+            (key(0, 90, 1), "coarse near"),
+            (key(0, 10, 1), "coarse far"),
+        ];
+        let s = order.start(&mut pending, 0, 0, caps, Tie::Listed);
+        assert_eq!(names(&s), ["coarse near", "coarse far", "fine near"]);
     }
 }
