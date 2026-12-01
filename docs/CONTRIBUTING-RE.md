@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 288 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 71 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 679 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 681 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,130 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 127 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 105 |
@@ -103,7 +103,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Script events (`Event.Create`) | mapped, not ported ([fidelity/script-events.md](fidelity/script-events.md)) | manager update 0x8234A7D0; create 0x8234A610; kind table 0x82B76898 | What the 16 message buses are and the messages they carry |
 | Script host (modules, imports, save text) | mapped, not ported ([fidelity/script-host.md](fidelity/script-host.md)) | open libraries 0x8230B3B0; imports 0x8230A838; save text 0x8230BF60 | Which standard libraries are opened; who sets the GC counter 0x8313438C |
 | Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (the mission logic itself is in the scripts) | The 447 natives not yet cited |
-| Witness reports (`Report`) | mapped, not ported ([fidelity/reporters.md](fidelity/reporters.md)) | reporter update 0x822F7158; end 0x822F6E18; tally 0x822D1DB8 | What the report goal 0x25 makes the reporter do; which witnessed events count as which infraction (0x822DEF58) |
+| Witness reports (`Report`) | mapped, not ported ([fidelity/reporters.md](fidelity/reporters.md)) | reporter update 0x822F7158; end 0x822F6E18; tally 0x822D1DB8 | Which perception stimuli count as which infraction event (0x822DF388); the victim value store 0x83653DC4 |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives | |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 | Gradients, filters and blend modes in the Flash renderer |
 | Animation | partial | animation graph 0x82800000-0x8280FFFF | Transition blend times, the clip-rate limits, the upper and lower body mask |

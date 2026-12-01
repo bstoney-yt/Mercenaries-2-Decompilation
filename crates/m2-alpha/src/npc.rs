@@ -413,7 +413,13 @@ pub(crate) enum Brain {
     /// Standing at a post, facing `facing`.
     Post { facing: f32 },
     /// Walking a route: heading to point `next`, `step` +1 or -1 along it
-    /// (open routes are walked there and back).
+    /// (open routes are walked there and back). Straight from node to
+    /// node, as the 360 walks a path entity: MindPathMove's enter
+    /// (0x822B4908) sets the way up in 0x822C1390, which for an entity
+    /// without a `Road` (store 0x836541E8) has 0x822E53C0 put the path's
+    /// own nodes (its `Path`, store 0x83651224) in the mover's list. Only a
+    /// `Road` entity is walked as points on its curve (0x822E55A0, 15 m
+    /// apart, by the road follower).
     Patrol {
         route: Vec<Vec3>,
         next: usize,
