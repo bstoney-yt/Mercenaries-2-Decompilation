@@ -32,6 +32,7 @@ is the judgement of what is actually ported.
 |---|---|---|---|
 | 2026-12-01 | Hibernation mapped ([hibernation.md](fidelity/hibernation.md)); 43 functions named in Ghidra | 37 (all gameplay) | 2,779 (7.2%); gameplay 2,122 (23%) |
 | 2026-12-01 | Streaming's resource manager mapped ([streaming.md](fidelity/streaming.md)); 31 functions named | 26 | 2,805 (7.2%) |
+| 2026-12-01 | Streaming: read priority and quality levels ([streaming.md](fidelity/streaming.md)); 13 functions named | 13 | 2,818 (7.3%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -111,7 +112,7 @@ code.
 | Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
 | Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
-| World streaming | mapped in part, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8 |
+| World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8 |
 | Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,056 of 1,576 cited); mission flow 0x824B8208, 0x822782D8 |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 |
