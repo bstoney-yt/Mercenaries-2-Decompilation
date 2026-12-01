@@ -64,13 +64,13 @@ counts and method: [coverage.md](coverage.md).
 
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
-| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 288 |
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 299 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 71 |
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 681 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,130 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 127 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 105 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 140 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 141 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 27 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 38 |
 
@@ -89,7 +89,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 | Contact listeners 0x8263B1D8 and 0x82641738; an empty car's brakes |
 | Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | How cargo hangs from the winch |
 | Hijack | ported | 0x82332370, 0x82332750 | |
-| On-foot movement | partial | setup 0x82176F38, 0x8217A2D0 | Start and stop speeds, air control, swimming |
+| On-foot movement | mapped, partly ported ([fidelity/locomotion.md](fidelity/locomotion.md)) | setup 0x82176F38; step 0x8217A2D0; people's frame 0x8217B628; stance 0x82178110; clip-driven moves 0x82179F40 | What fills the push vector (+0x604, +0x7E4); who reads `MaxFallSpeed` and `JumpGraceSeconds` |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |

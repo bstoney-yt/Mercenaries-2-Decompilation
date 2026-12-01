@@ -38,6 +38,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | Streaming: who asks for which level, and the objects' quality band ([streaming.md](fidelity/streaming.md), [hibernation.md](fidelity/hibernation.md)); 21 functions named | 24 | 2,912 (7.5%) |
 | 2026-12-01 | Witness reports mapped ([reporters.md](fidelity/reporters.md)); 15 functions named | 17 | 2,929 (7.5%) |
 | 2026-12-01 | Witness reports: the `report` goal, the infraction kinds, `GetInfractions` order ([reporters.md](fidelity/reporters.md)); 2 functions named | 2 | 2,931 (7.5%) |
+| 2026-12-01 | On-foot locomotion mapped ([locomotion.md](fidelity/locomotion.md)): the Havok character's setup, the people's frame, stances, clip-driven actions; 27 functions named | 14 | 2,945 (7.6%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -63,14 +64,14 @@ row.
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
-| 0x82150000-0x821AFFFF | engine | 1,096 | 288 | Physics glue, Havok integration, vehicle dynamics |
+| 0x82150000-0x821AFFFF | engine | 1,096 | 299 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 71 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 681 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,130 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 127 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 105 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 140 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 141 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 43 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 2 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 16 | Renderer: mesh shaders, device heaps |
@@ -107,7 +108,7 @@ code.
 | Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 |
 | Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 |
 | Hijack | ported | 0x82332370, 0x82332750 |
-| On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0 |
+| On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0; people's frame 0x8217B628; clip-driven moves 0x82179F40 ([locomotion.md](fidelity/locomotion.md)) |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060 |
 | Melee | partial | 0x822D2348, 0x8222A828 |
 | Ragdoll and get-up | partial | crash toss 0x82428658; get-up not ported |
