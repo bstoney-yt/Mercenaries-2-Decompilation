@@ -249,6 +249,8 @@ m2-alpha [options]
                          stands hit (unseen walls, steps in the ground)
   --wreck                with --drive: wreck the vehicle at speed at the
                          end and log how it comes to rest
+  --ragdoll-check        offscreen, no world: the ragdoll (limp body) camera
+                         driven by a scripted look; ragdoll-check: PASS or
   --binocular-check      offscreen, no world: the binoculars' camera driven by
                          a scripted look and zoom; binocular-check: PASS or
                          FAIL lines and a RESULT line (exit 1 on a failure)
