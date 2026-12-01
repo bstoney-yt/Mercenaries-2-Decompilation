@@ -23,7 +23,7 @@ Addresses are in the Xbox 360 program (base 0x82000000). Everything is
 described in our own words; no decompiler output is reproduced. Evidence
 labels are from [README.md](README.md). Names in `code font` are the names
 now given to these functions in the project's Ghidra database
-(2026-12-01, tag `minds-2026-12-01`).
+(2026-12-01, tags `minds-2026-12-01` and `calls-2026-12-01`).
 
 ## Summary
 
@@ -71,8 +71,9 @@ units.
 - The average cost per mind (0x8345CA20) follows each frame's measured
   cost through a smoothing step.
 
-**Inferred:** the timer is in milliseconds, so the AI may take 4 ms of a
-frame. **Open:** the timer's units.
+The timer is the CPU clock since the frame's AI began, times 1000, over
+the clock's rate, capped at 50: **milliseconds**. So the AI may take
+**4 ms** of a frame. **Traced.**
 
 The loop also runs three one-shot gates. Each sets a bit in 0x831342B0
 once its time passes: bit 1 at **13 s**, bit 2 at **5 s**, bit 4 at
@@ -179,8 +180,8 @@ The handler table is at 0x82B77DE8. Entry n answers to mask bit `1 << n`.
 | 5 (0x20) | `PerceptHandler_DodgeVehicle` 0x822E02A0 | Dive from a vehicle on a collision course |
 | 6 (0x40) | `PerceptHandler_Kind10` 0x822E07A0 | Interest in a fast object by its speed |
 | 7 (0x80) | `PerceptHandler_Targets` 0x822E0D68 | Target bookkeeping, scanning, getting in a vehicle to chase |
-| 8 (0x100) | 0x822E1CE0 (no function made yet) | **Open** |
-| 9 (0x200) | `PerceptHandler_SquadTarget` 0x822E1DD0 | Raise an alarm (already ported in `alarm_goal.rs`) |
+| 8 (0x100) | `PerceptHandler_FireLines` 0x822E1CE0 | Lines of fire: keeps the 16 nearest people flagged 0x8000000 (see below) |
+| 9 (0x200) | `PerceptHandler_Alarm` 0x822E1DD0 | Raise an alarm (already ported in `alarm_goal.rs`) |
 
 On foot, all ten run (0x3FF). In a vehicle, only entries 0, 3, 4 and 5
 run (0x39, 0x822D7D50). **Traced.**
@@ -194,7 +195,7 @@ family (flags & 7 = 3) by kind. d is the event's distance (+0x5C).
 | Kind | Interest | Also | Handled again after |
 |---|---|---|---|
 | 11 (impact) | `32 / (d² + 16)`, unless the mind is one of the round's own | Fresher than 0.25 s: posts the reaction message `impact` (hash 0xA9FC5F87) at priority 200 | 0.6 s |
-| 19 (gunshot) | `200 / (d² + 100)` | Fresher than 0.25 s: posts `impact` at priority 50 for the shooter; the shooter's squad is told | 1 s |
+| 19 (gunshot) | `200 / (d² + 100)` | Fresher than 0.25 s: posts `impact` at priority 50 for the shooter. A player's shot drops the disguise of the players riding with them (0x824457F8, through the link table 0x83656008) | 1 s |
 | 27 | `400 / (d² + 400)` | | 5 s |
 | 35 (crash) | `16 / (d² + 16)`, times `0.1 + 0.01 x attitude` for others' crashes | The mind turns toward it (0x822DEFC0) | 1 s |
 | 43 (object event) | `192 / (d² + 256)` on foot | The mind looks toward it (0x822DAFD0) | 4 s |
@@ -213,15 +214,47 @@ events ask the minds that sense them to do something.
 | 0x08 | Goal `moveto` (0x20), priority 9 | Traced |
 | 0x18 | Attitude toward the source set to 0.9 | Traced |
 | 0x20 | Goal `attack` (0x15), priority 9, decay 0.99 | Traced |
-| 0x28 | Goal `takecover` (0x16), priority 8, decay 0.98; interest `300 / (d² + 400)` | Traced |
+| 0x28 | AI message 0x2E0D7E3F at 50 | Traced |
+| 0x30 | Goal `takecover` (0x16), priority 8, decay 0.98; interest `300 / (d² + 400)` | Traced |
+| 0x40 | Everyone out: a mind in the named vehicle takes goal `exit` (0x1D), priority 9.9999 | Traced |
 | 0x48 | Interest `75 / (d² + 100)` | Traced |
-| 0x50 | Goal `enter` (0x1C) the vehicle, priority `7 x 400 / (d² + 400)`, decay 0.98. Within 20 m only | Traced |
-| 0x58, 0x60, 0x28 | AI messages (hashes 0x2E0D7E3F, 0x5BB12A5A, 0xDC7060F2) at 50 | Traced |
-| Own vehicle | Goal `exit` (0x1D), priority 9.9999 | Traced |
+| 0x50 | Goal `enter` (0x1C) the named vehicle, priority `7 x 400 / (d² + 400)`, decay 0.98. Within 20 m only | Traced |
+| 0x58 | The caller's percept is marked as heard calling (+0xD0 = 5 s) | Traced |
+| 0x60, 0x68 | AI messages 0x5BB12A5A, 0xDC7060F2 at 50 | Traced |
 
-Each handled signal is handled again after **3 s**. **Open:** who sends
-these events. They are not made by the stimulus pump in
-[stimuli.md](stimuli.md).
+Each handled signal is handled again after **3 s**.
+
+**Who sends them.** A signal's kind is `sub-kind | 5`. **Traced.**
+
+- **An AI's call** (`Mind_Shout` 0x822D71A0, through `Ai_MakeCall`
+  0x822D4E98). It is placed 1.5 m above the caller. It is heard within
+  `40 x loudness` m and seen within 1.2 times that. Each call type has its
+  own slot: after a call, the slot waits for its stored pause, and the next
+  pause is **8 to 10 s**. An attacking mind (goal `attack`) calls sub-kind
+  0x58 at loudness 0.7 (heard within 28 m). Other calls come from 0x822DAA18,
+  0x822C95D8 and 0x822D8890. **Open:** which sub-kinds those send.
+- **`Ai.EveryoneOut(vehicle[, at])`** (0x82312340): sub-kind 0x40, heard
+  within 25 m, naming the vehicle.
+- **The player's character update** (0x8242E7A0):
+  - sub-kind 0x40, heard within 30 m and seen within 40 m, naming the
+    player's vehicle, on one of the player's actions;
+  - sub-kind 0x50, heard within 30 m and seen within 40 m, naming the
+    vehicle, when the player's disguise in it is dropped. Soldiers within
+    20 m then go to get in it.
+
+  **Open:** which player actions these are.
+
+### Lines of fire (entry 8)
+
+`PerceptHandler_FireLines` (0x822E1CE0). For each person percept
+(kind bits 2) flagged **0x8000000**, it keeps the nearest **16** in a list
+(+0x14E8, count +0x1528, cleared at each sense pass). When the list is
+full, the farthest one is replaced by a nearer one. `Mind_BuildFireLines` (0x822BF040, from the
+movers 0x822BED80 and 0x822BEA78) turns each into a segment: from the
+person to **3 m** along their facing. **Traced.**
+
+**Inferred:** these are other people's lines of fire, which the mover
+keeps out of. **Open:** what sets 0x8000000 on a stimulus.
 
 ### Vehicles (entries 4 and 5)
 
@@ -425,7 +458,13 @@ home radius, it takes `moveto` home at priority **0.8**, decay 0.999.
 | 0x822E02A0 | `PerceptHandler_DodgeVehicle` |
 | 0x822E07A0 | `PerceptHandler_Kind10` |
 | 0x822E0D68 | `PerceptHandler_Targets` |
-| 0x822E1DD0 | `PerceptHandler_SquadTarget` |
+| 0x822E1DD0 | `PerceptHandler_Alarm` |
+| 0x822E1CE0 | `PerceptHandler_FireLines` |
+| 0x822BF040 | `Mind_BuildFireLines` |
+| 0x822D71A0 | `Mind_Shout` |
+| 0x822D4E98 | `Ai_MakeCall` |
+| 0x82312340 | `lua_Ai_EveryoneOut` |
+| 0x822FB0E0 | `Ai_ElapsedMs` |
 | 0x822DDCF8 | `Mind_AddDanger` |
 | 0x822D6AD8 | `Mind_AddGlance` |
 | 0x822C05B0 | `Mind_AddSidestep` |
@@ -439,12 +478,10 @@ home radius, it takes `moveto` home at priority **0.8**, decay 0.999.
 
 ## Still open
 
-- Who sends the second-family signal events (entry 2). They may be squad
-  orders.
-- Handler entry 8 (0x822E1CE0, not yet made a function).
-- The manager's timer units, and what the 5 s and 7 s gates do.
+- Which call each of 0x822DAA18, 0x822C95D8 and 0x822D8890 makes, and
+  which player actions send sub-kind 0x40 (0x8242E7A0).
+- What sets flag 0x8000000 on a person's stimulus (entry 8).
+- What the 5 s and 7 s gates do.
 - Who reads the crowding value +0x808.
-- Squads: the squad lookup 0x83656008 (`0x821873E8`) and what a squad
-  does when one of its members is shot at (0x822DF388, kind 19).
 - The mind's sense and think helpers 0x822E2000, 0x822DADA0, 0x822D8890,
   0x822DDA20 and 0x822D9688.
