@@ -95,6 +95,10 @@ pub struct VehicleTuning {
     /// A car's or a boat's driver camera's preset (its
     /// `CameraCarPresetLink`'s `PresetTemplate`'s `CameraCarPreset`).
     pub car_camera: Option<crate::pad_camera::CarPreset>,
+    /// A helicopter's pilot camera's stick look (its `CameraHelicopter`'s
+    /// `PitchSpeed`, `MinPitch`/`MaxPitch`, `PitchLimitCushion` and pitch
+    /// inertias).
+    pub heli_camera: Option<crate::pad_camera::HeliLookTuning>,
 }
 
 /// How a tracked vehicle drives, from its `_TankPhysics` (names from the
@@ -1544,6 +1548,9 @@ pub struct TankCamera {
     /// `MaxPitch`).
     pub pitch: f32,
     pub pitch_range: (f32, f32),
+    /// How the right stick turns it ([`crate::pad_camera::TankLook`]):
+    /// `YawSpeed`, `PitchSpeed` and the input inertias.
+    pub look: Option<crate::pad_camera::TankLookTuning>,
 }
 
 /// A main gun: the weapon its `PhysicalLink` mounts, the ammunition that
@@ -1834,6 +1841,31 @@ pub fn human_animation_sets(db: &Layer<'_>) -> HashMap<u32, (u32, u32)> {
 /// pick its camera row ([`crate::pad_camera::camera_row`]). From samples:
 /// every weapon's category is 3, its yaw speed 0.35 (the RPG) to 1.5 (the
 /// pistols).
+/// Each template's turret camera, by id: its first `CameraTurret`
+/// record's speeds, limits and inertias (an emplaced gun's, a gunner
+/// seat's; [`crate::pad_camera::TurretLook`]).
+pub fn turret_cameras(db: &Layer<'_>) -> HashMap<u32, crate::pad_camera::TurretLookTuning> {
+    let table = Table::new(db, "CameraTurret");
+    table
+        .templates()
+        .filter_map(|t| Some((t, turret_look(&table, table.of_template(t).first()?)?)))
+        .collect()
+}
+
+/// A `CameraTurret` record's look ([`crate::pad_camera::TurretLookTuning`]).
+fn turret_look(table: &Table<'_>, r: &[u8]) -> Option<crate::pad_camera::TurretLookTuning> {
+    let f = |n: &str| table.float(r, name_hash(n));
+    let (yaw_in, pitch_in) = (f("YawInputInertia")?, f("PitchInputInertia")?);
+    Some(crate::pad_camera::TurretLookTuning {
+        yaw_speed: f("YawSpeed")?,
+        pitch_speed: f("PitchSpeed")?,
+        yaw: (f("YawMin")?, f("YawMax")?),
+        pitch: (f("PitchMin")?, f("PitchMax")?),
+        yaw_keep: [yaw_in, yaw_in, f("YawNoInputInertia")?],
+        pitch_keep: [pitch_in, pitch_in, f("PitchNoInputInertia")?],
+    })
+}
+
 pub fn camera_modifiers(db: &Layer<'_>) -> HashMap<u32, (u32, f32)> {
     let table = Table::new(db, "HumanCameraModifier");
     let (category, yaw) = (name_hash("RotationSpeed"), name_hash("YawSpeed"));
@@ -2094,6 +2126,18 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                             camera.float(r, name_hash("MinPitch"))?,
                             camera.float(r, name_hash("MaxPitch"))?,
                         ),
+                        look: (|| {
+                            let f = |n: &str| camera.float(r, name_hash(n));
+                            Some(crate::pad_camera::TankLookTuning {
+                                yaw_speed: f("YawSpeed")?,
+                                pitch_speed: f("PitchSpeed")?,
+                                keep: [
+                                    f("InputInertiaDefault")?,
+                                    f("InputInertiaDifferentSign")?,
+                                    f("InputInertiaNoInput")?,
+                                ],
+                            })
+                        })(),
                     })
                 })(),
                 // Its main gun: of the weapons it mounts, the slowest to
@@ -2394,6 +2438,27 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         heli_camera.float(r, CHASE_DISTANCE)?,
                         heli_camera.float(r, name_hash("DefaultPitch"))?,
                     ))
+                })(),
+                heli_camera: (|| {
+                    let records = heli_camera.of_template(id);
+                    let seat = name_hash("SeatName");
+                    let r = records
+                        .iter()
+                        .find(|r| heli_camera.word(r, seat) == Some(name_hash("seat_driver")))
+                        .or(records.first())?;
+                    let f = |n: &str| heli_camera.float(r, name_hash(n));
+                    let input = f("PitchInputInertia")?;
+                    Some(crate::pad_camera::HeliLookTuning {
+                        pitch_speed: f("PitchSpeed")?,
+                        pitch: (f("MinPitch")?, f("MaxPitch")?),
+                        cushion: f("PitchLimitCushion")?,
+                        keep: [input, input, f("PitchNoInputInertia")?],
+                        yaw_lag: f("YawLag")?,
+                        roll_amp: f("RollAmp")?,
+                        roll_lag: f("RollLag")?,
+                        pitch_amp: f("PitchAmp")?,
+                        pitch_lag: f("PitchLag")?,
+                    })
                 })(),
                 car_camera: (|| {
                     // The driver's seat's link, else its first; its

@@ -235,7 +235,7 @@ m2-alpha [options]
                          FAIL
   --pda                  with --screenshot: the picture with her PDA open
   --binoculars <zoom>    with --screenshot: the picture through her
-                         binoculars at zoom 1..7, their screen up
+                         binoculars at zoom 2..7, their screen up
   --pda-click <x,y>      a left click there (screen pixels) among the
                          --pda-keys typed into the pause menu
   --pause                with --screenshot: the picture with the game's
@@ -249,6 +249,16 @@ m2-alpha [options]
                          stands hit (unseen walls, steps in the ground)
   --wreck                with --drive: wreck the vehicle at speed at the
                          end and log how it comes to rest
+  --ragdoll-check        offscreen, no world: the ragdoll (limp body) camera
+                         driven by a scripted look; ragdoll-check: PASS or
+  --binocular-check      offscreen, no world: the binoculars' camera driven by
+                         a scripted look and zoom; binocular-check: PASS or
+                         FAIL lines and a RESULT line (exit 1 on a failure)
+  --camera-check <kind>  offscreen, no world: the pad's cameras driven by a
+                         scripted right stick against the game's records,
+                         camera-check: PASS/FAIL lines and a RESULT line
+                         (exit 1 on a failure); kinds: tank, turret, heli,
+                         heli-follow, turret-limits, gunner
   --seat-check           with --screenshot (no --drive needed): park a
                          --vehicle (default M151) with a gunner's own
                          entrance near her if none is (trying its models one

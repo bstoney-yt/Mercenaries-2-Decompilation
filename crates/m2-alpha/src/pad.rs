@@ -376,6 +376,22 @@ pub struct Pad {
     pub camera: m2_engine::pad_camera::LookCamera,
     /// A car's or a boat's chase camera's look ([`Mode::Car`]).
     pub car_camera: m2_engine::pad_camera::CarLook,
+    /// A tank's: its seat's look tuning (set while she drives one with a
+    /// `CameraTank`) and its state ([`Mode::Tank`]).
+    pub tank_tuning: Option<m2_engine::pad_camera::TankLookTuning>,
+    pub tank_camera: m2_engine::pad_camera::TankLook,
+    /// An emplaced gun's: its turret camera's tuning while she mans one
+    /// with a `CameraTurret`, and its state.
+    pub turret_tuning: Option<m2_engine::pad_camera::TurretLookTuning>,
+    pub turret_camera: m2_engine::pad_camera::TurretLook,
+    /// The gun's base heading while she mans one (its turret camera's
+    /// limits are about it), and her view's yaw now.
+    pub turret_base: Option<f32>,
+    pub yaw: f32,
+    /// A helicopter's: its pilot camera's tuning while she flies one with
+    /// a `CameraHelicopter`, and its state.
+    pub heli_tuning: Option<m2_engine::pad_camera::HeliLookTuning>,
+    pub heli_camera: m2_engine::pad_camera::HeliLook,
     /// She is aiming in: the camera's aimed presets.
     pub aiming: bool,
     /// The held item's camera row ([`m2_engine::pad_camera::camera_row`]),
@@ -601,9 +617,42 @@ impl Pad {
         }
         // Look. On foot as the 360's camera turns ([`look_on_foot`]);
         // elsewhere squared, so small pushes aim finely.
-        if mode == Mode::OnFoot {
+        if let Some(t) = self.turret_tuning {
+            // Manning a gun, or driving from a seat that aims one (the
+            // M113 AA's), as the 360's turret camera turns
+            // ([`m2_engine::pad_camera::TurretLook`]); at a limit, pushing
+            // on drops its eased value first.
+            use m2_engine::pad_camera as cam;
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = cam::stick(x, y);
+            if let Some(base) = self.turret_base {
+                let yaw_at = cam::turret_at(self.yaw, base, t.yaw);
+                let pitch_at = cam::turret_at(self.pitch, 0.0, t.pitch_up());
+                self.turret_camera.hold(stick, yaw_at, pitch_at);
+            }
+            let (yaw, pitch) = self.turret_camera.step(stick, &t, dt as f32);
+            input.pad_turn(f64::from(yaw), f64::from(pitch));
+        } else if mode == Mode::OnFoot {
             let (yaw, pitch) = self.look_on_foot(&s, dt as f32);
             input.pad_turn(yaw, pitch);
+        } else if let (Mode::Helicopter, Some(t)) = (mode, self.heli_tuning) {
+            // As the 360's helicopter camera: pitch only, slowed into its
+            // limits ([`m2_engine::pad_camera::HeliLook`]).
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = m2_engine::pad_camera::stick(x, y);
+            let pitch = self.heli_camera.step(stick, self.pitch, &t, dt as f32);
+            self.pitch += pitch;
+            input.pad_turn(0.0, f64::from(pitch));
+        } else if let (Mode::Tank, Some(t)) = (mode, self.tank_tuning) {
+            // As the 360's tank camera turns: its seat's speeds and
+            // inertia, linear ([`m2_engine::pad_camera::TankLook`]).
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = m2_engine::pad_camera::stick(x, y);
+            let (yaw, pitch) = self.tank_camera.step(stick, &t, dt as f32);
+            input.pad_turn(f64::from(yaw), f64::from(pitch));
         } else if mode == Mode::Car {
             // As the 360's car camera turns: the camera's own dead zone,
             // eased, linear ([`m2_engine::pad_camera::CarLook`]).

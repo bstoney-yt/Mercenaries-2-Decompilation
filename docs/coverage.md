@@ -1,0 +1,162 @@
+# 360 function coverage
+
+How much of the Xbox 360 program the port has mapped, measured on
+2026-12-01 against `main` at `6ad882ba`. Counts and addresses only.
+
+**What "covered" means here.** A function counts as covered when an
+address inside it is cited somewhere we keep: Rust code or comments under
+`crates/`, `docs/`, `symbols/`, other repo files, a pull request body, or a
+name a person gave it in the main Ghidra project. Covered is not the same
+as ported: a cited function may only be mentioned. The systems table below
+is the judgement of what is actually ported.
+
+## Measured
+
+| What | Count |
+|---|---|
+| Functions in the program (Ghidra, `.text` + `BINK`) | 38,832 |
+| Code bytes in those functions | 8.47 MB |
+| Functions with a name a person gave them in Ghidra | 957 (almost all are Lua natives, `lua_*`) |
+| Distinct 0x82/0x83 addresses cited in the repo and PR bodies | 2,967 (592 of them data, not code) |
+| Functions cited in Rust code and comments | 1,737 |
+| Functions cited in PR bodies | 2,034 |
+| Functions cited in `docs/` | 104 |
+| **Functions covered, all sources together** | **2,742 (7.1%)** |
+| Covered, repo and PR bodies only (no Ghidra names) | 2,203 |
+| Merged PRs, 2026-11-17 to 2026-12-01 | 156 |
+| Functions newly cited by those PRs | 379 (209 of them gameplay) |
+
+### Since the baseline
+
+| Date | Change | Functions newly cited | Covered after |
+|---|---|---|---|
+| 2026-12-01 | Hibernation mapped ([hibernation.md](fidelity/hibernation.md)); 43 functions named in Ghidra | 37 (all gameplay) | 2,779 (7.2%); gameplay 2,122 (23%) |
+| 2026-12-01 | Streaming's resource manager mapped ([streaming.md](fidelity/streaming.md)); 31 functions named | 26 | 2,805 (7.2%) |
+
+Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
+
+Havok RTTI survives (324 type descriptors, all `hk*`); the game's own
+classes have none, so the split below is by address range.
+
+## Split by area (estimated)
+
+The linker placed each library in one run of addresses. Each range was
+named from the source-file paths, class names and message text its
+functions reference, and from the Lua native names. Boundaries are rounded
+to 64 KB, so a few hundred functions near the edges may sit in the wrong
+row.
+
+| Group | Functions | Covered | Share |
+|---|---|---|---|
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 2,085 | 22% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,586 | 396 | 15% |
+| Audio (Pal sound engine) | 699 | 34 | 5% |
+| System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 40 | 2% |
+| Havok (physics, animation, MOPP, reflection) | 15,244 | 111 | 1% |
+| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 76 | 1% |
+
+| Range | Group | Functions | Covered | Contents |
+|---|---|---|---|---|
+| 0x82150000-0x821AFFFF | engine | 1,096 | 288 | Physics glue, Havok integration, vehicle dynamics |
+| 0x821B0000-0x821FFFFF | engine | 743 | 67 | Renderer: post, sky, water, terrain, trees, effects |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 657 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,056 | Lua natives |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 127 | Front end, profiles, leaderboards, PDA text |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 105 | Runtime object and component types and their parameters |
+| 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 140 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x824C0000-0x824CFFFF | havok | 167 | 43 | Havok versioning |
+| 0x824D0000-0x8255FFFF | middleware | 2,438 | 2 | EA online SDK |
+| 0x82560000-0x8257FFFF | engine | 405 | 14 | Renderer: mesh shaders, device heaps |
+| 0x82580000-0x825BFFFF | system | 712 | 8 | XAPI, D3D runtime, PIX, image loaders |
+| 0x825C0000-0x826AFFFF | havok | 2,882 | 65 | Havok animation, physics, serialization |
+| 0x826B0000-0x826CFFFF | middleware | 541 | 0 | EA DirtySDK networking |
+| 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
+| 0x82700000-0x827BFFFF | middleware | 2,935 | 13 | Scaleform GFx |
+| 0x827C0000-0x827FFFFF | middleware | 976 | 25 | Lua 5.1.2 |
+| 0x82800000-0x8280FFFF | engine | 342 | 27 | Animation graph (aim nodes, IK) |
+| 0x82810000-0x8282FFFF | middleware | 692 | 10 | zlib, FaceFX runtime |
+| 0x82830000-0x8284FFFF | audio | 699 | 34 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
+| 0x82850000-0x8285FFFF | system | 378 | 30 | Locale and session glue |
+| 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |
+| 0x828A0000-0x82A3DDFF | havok | 12,195 | 3 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
+| 0x82A3DE00-0x82A4FFFF | middleware | 118 | 0 | Bink |
+
+About 26,000 functions (Havok, middleware, system) are libraries the port
+replaces rather than translates: Rapier for Havok, wgpu for D3D, our own
+Flash renderer for Scaleform, `mlua` for the Lua VM. The part that has to be
+understood function by function is the 12,581 functions in the gameplay,
+engine and audio rows.
+
+## Gameplay systems
+
+Ratings follow [FEATURES.md](FEATURES.md) and
+[GAPS.md](fidelity/GAPS.md). **Ported**: the 360's algorithm is in Rust.
+**Partial**: runs, with parts invented or open. **Missing**: no 360-based
+code.
+
+| System | Rating | Main 360 entry points |
+|---|---|---|
+| Physics frame and substeps | ported | step 0x82152E20; deferred impulses 0x82644F18; activate 0x8261EEB0 |
+| Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 |
+| Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 |
+| Hijack | ported | 0x82332370, 0x82332750 |
+| On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0 |
+| Camera | partial | pad camera 0x8285A770, 0x8285A060 |
+| Melee | partial | 0x822D2348, 0x8222A828 |
+| Ragdoll and get-up | partial | crash toss 0x82428658; get-up not ported |
+| Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458 |
+| Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 |
+| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress |
+| Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 |
+| Traffic and civilians | ported | 0x822639A0, 0x82266090 |
+| Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
+| World streaming | mapped in part, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8 |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,056 of 1,576 cited); mission flow 0x824B8208, 0x822782D8 |
+| Economy, shops, support, strikes | ported | run by the scripts through the natives above |
+| UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 |
+| Saves and profile | ported | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |
+| Music and sound triggers | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 |
+| Renderer effects (sky, particles) | partial | atmosphere 0x821B5608; particles 0x821E3F38 |
+| Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF |
+
+## Pace
+
+| Week starting | Merged PRs | Functions newly cited in PR bodies | Gameplay |
+|---|---|---|---|
+| 2026-10-26 | 68 | 85 | 41 |
+| 2026-11-02 | 151 | 438 | 297 |
+| 2026-11-09 | 278 | 1,050 | 831 |
+| 2026-11-16 | 52 | 160 | 95 |
+| 2026-11-23 | 78 | 152 | 76 |
+| 2026-11-30 (two days) | 26 | 67 | 38 |
+
+## Estimate (not measured)
+
+From the pace table: the last two weeks added about 190 newly cited
+functions a week; the six weeks since 2026-10-26 averaged about 370.
+
+- **Every gameplay, engine and audio function cited** (about 10,100 left):
+  27 weeks at the six-week average, 53 weeks at the last two weeks' pace.
+  Range: 6 to 13 months.
+- **Every function in the program cited** (about 36,100 left): 2 to 4
+  years. Not a useful target, because most of it is Havok and middleware
+  the port replaces.
+- **Every single-player system above rated ported** (13 partial, 1
+  missing): a judgement, not a count. 3 to 6 months at three threads.
+
+What moves it: the thread limit (three at once); the Xenia check queue
+(many open PRs wait on in-game measurement); the size of the open
+systems (combat mover, locomotion, vehicle engine and gears, Flash
+renderer); and how much of the 2,508 runtime-type functions at
+0x823A0000-0x8240FFFF turns out to be parameter tables that the asset
+parsers already cover, which would shrink the count a lot.
+
+## How to repeat this
+
+The function list comes from a read-only headless Ghidra run on a copy of
+the 360 project, using a script that writes each function's entry, size,
+name source, call edges and string references to local files (not
+committed). A Python pass maps every 0x82/0x83 address from
+`git grep origin/main` and from the PR bodies to the function containing
+it, then counts by the ranges above.

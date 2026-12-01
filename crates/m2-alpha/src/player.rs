@@ -125,6 +125,9 @@ pub struct ChaseRig {
     /// A car's or a boat's 360 camera preset: its drift back behind it and
     /// its pitch, as the 360's ([`m2_engine::pad_camera::CarFollow`]).
     pub car: Option<m2_engine::pad_camera::CarPreset>,
+    /// A helicopter's 360 camera: its view follows it with lag and leans
+    /// with it ([`m2_engine::pad_camera::HeliFollow`]).
+    pub heli: Option<m2_engine::pad_camera::HeliLookTuning>,
 }
 
 /// How far above the middle of the screen a tank's crosshair sits,
@@ -150,10 +153,15 @@ impl ChaseRig {
                 pivot: Vec3::Y * (spec.bounds.1.y * 0.6),
                 distance,
                 pitch: Some(-pitch),
-                pitch_range: (-1.2, 0.9),
+                // Its camera's limits ([`m2_engine::pad_camera::HeliLook`]).
+                pitch_range: spec
+                    .tuning
+                    .heli_camera
+                    .map_or((-1.2, 0.9), |h| h.pitch_up()),
                 follows_aim: false,
                 aim_lift: 0.0,
                 car: None,
+                heli: spec.tuning.heli_camera,
             };
         }
         match spec.tuning.camera {
@@ -165,6 +173,7 @@ impl ChaseRig {
                 follows_aim: true,
                 aim_lift: TANK_AIM_LIFT,
                 car: None,
+                heli: None,
             },
             None => {
                 // A car or a boat with its 360 camera preset: its
@@ -184,6 +193,7 @@ impl ChaseRig {
                     follows_aim: spec.tracked,
                     aim_lift: 0.0,
                     car,
+                    heli: None,
                 }
             }
         }
@@ -347,6 +357,11 @@ pub struct Player {
     look_still: f32,
     /// A car camera's drift back behind it ([`ChaseRig::car`]).
     car_follow: m2_engine::pad_camera::CarFollow,
+    /// A helicopter camera's following of it ([`ChaseRig::heli`]), and
+    /// the pitch it adds and the roll it gives the view now.
+    heli_follow: m2_engine::pad_camera::HeliFollow,
+    pub heli_lift: f32,
+    pub camera_roll: f32,
     /// While driving: the point the chase camera turns about, and how far
     /// behind it the camera sits ([`ChaseRig`]).
     pub chase_target: Option<(Vec3, f32)>,
@@ -390,6 +405,9 @@ pub struct Player {
     pub driving: Option<usize>,
     /// Aiming: she faces the camera's way with the rifle shouldered.
     pub aiming: bool,
+    /// Her view's pitch limits while something else's hold it (an
+    /// emplaced gun's turret camera), radians up positive.
+    pub look_limits: Option<[f32; 2]>,
     /// Her lens' share of the field of view (her gun's, aiming:
     /// [`crate::game::Game`]'s `aim_lens`), 1 at rest.
     pub lens: f32,
@@ -495,6 +513,10 @@ pub struct Player {
     /// plain `Die` has no clip and makes a person a ragdoll at once
     /// ([`crate::combat::Combat`] makes it and takes it away).
     pub ragdoll: Option<m2_engine::RagdollId>,
+    /// While she lies limp: the 360's camera for it
+    /// ([`m2_engine::ragdoll_camera`]) and where it looks from and along.
+    pub limp_camera: Option<m2_engine::ragdoll_camera::RagdollCamera>,
+    pub limp_view: Option<(Vec3, Vec3)>,
     /// The expressions on her face ([`m2_engine::face_expression`]): she
     /// blinks from the start, as everyone does (0x8241F360), her mouth
     /// flaps while a line of hers plays, and a stagger shows `Angry`.
@@ -681,6 +703,9 @@ impl Player {
             aim_lift: 0.0,
             look_still: 0.0,
             car_follow: Default::default(),
+            heli_follow: Default::default(),
+            heli_lift: 0.0,
+            camera_roll: 0.0,
             landed: false,
             land_from: None,
             streaming: false,
@@ -695,6 +720,7 @@ impl Player {
             ladder_step: None,
             driving: None,
             aiming: false,
+            look_limits: None,
             lens: 1.0,
             scope: None,
             clips: FightClips::default(),
@@ -736,6 +762,8 @@ impl Player {
             fell: None,
             seated: false,
             ragdoll: None,
+            limp_camera: None,
+            limp_view: None,
             face: {
                 let mut face = m2_engine::face_expression::Face::default();
                 face.play(
@@ -1145,7 +1173,9 @@ impl Player {
     /// to +50.2 degrees standing, -33.2 to +50.7 aiming in.
     fn pitch_limits(&self) -> [f32; 2] {
         use m2_engine::pad_camera::{AIMING, pitch_at};
-        if self.aiming {
+        if let Some(limits) = self.look_limits {
+            limits
+        } else if self.aiming {
             [pitch_at(0.0, &AIMING), pitch_at(1.0, &AIMING)]
         } else {
             PITCH_RANGE
@@ -2175,6 +2205,9 @@ impl Player {
         let heading = f.x.atan2(f.z);
         if self.chase_target.is_none() {
             self.car_follow = Default::default();
+            self.heli_follow = Default::default();
+            self.heli_lift = 0.0;
+            self.camera_roll = 0.0;
             if let Some(pitch) = rig.pitch {
                 self.pitch = pitch;
             }
@@ -2193,7 +2226,22 @@ impl Player {
         } else {
             0.0
         };
-        if let Some(preset) = &rig.car {
+        if let Some(h) = &rig.heli {
+            // The 360's: the view's yaw is the helicopter's, lagged; its
+            // pitch its own plus the nose's; it rolls with it. Her own
+            // pitch is the stick's ([`m2_engine::pad_camera::HeliLook`]),
+            // the lift added on top.
+            let up = transform.transform_vector3(Vec3::X);
+            let nose = f.y.clamp(-1.0, 1.0).asin();
+            let roll = (-up.y).clamp(-1.0, 1.0).asin();
+            self.pitch -= self.heli_lift;
+            let (yaw, lift, rolled) = self.heli_follow.step(h, heading, nose, roll, dt);
+            self.yaw = yaw;
+            self.heli_lift = lift;
+            self.pitch =
+                (self.pitch + lift).clamp(rig.pitch_range.0 + lift, rig.pitch_range.1 + lift);
+            self.camera_roll = rolled;
+        } else if let Some(preset) = &rig.car {
             // The 360's drift back behind it: a turn of the stick's yaw
             // over its threshold holds the look (taken from the turn's
             // rate: over the car camera's 2 rad/s at the threshold).
@@ -2245,32 +2293,47 @@ impl Player {
         use m2_engine::projection::{FAR, NEAR, fov_y};
         // `fov_degrees` is the game's field of view (the picture's width
         // at 4:3); the picture's height follows from the screen's shape
-        // ([`m2_engine::projection`]). Scope and binoculars narrow that
-        // height, as before.
-        let tall = fov_y(fov_degrees.to_radians(), aspect).to_degrees();
+        // ([`m2_engine::projection`]). Scope and binoculars divide that
+        // field by their zoom (the 360's binocular camera, 0x824BF700).
         // Through her scope, from the camera's pivot as through her
         // binoculars, magnified.
         if let Some(z) = self.scope.filter(|_| self.driving.is_none()) {
             return View::perspective(
                 self.look_at(),
                 self.camera_forward(),
-                crate::binoculars::magnified(tall, z).to_radians(),
+                fov_y(
+                    crate::binoculars::magnified(fov_degrees.to_radians(), z),
+                    aspect,
+                ),
                 aspect,
                 NEAR,
                 FAR,
             );
         }
+        // Limp, the 360's ragdoll camera looks at her body.
+        if let Some((eye, forward)) = self.limp_view {
+            return View::perspective(
+                eye,
+                forward,
+                fov_y(fov_degrees.to_radians(), aspect),
+                aspect,
+                NEAR,
+                FAR,
+            );
+        }
+        // Through her binoculars, the 360's binocular camera's view: from
+        // 2 m above her feet, with its lens.
         if let Some(b) = self.binoculars.filter(|_| self.driving.is_none()) {
             return View::perspective(
-                self.look_at(),
-                self.camera_forward(),
-                b.fov(tall).to_radians(),
+                b.camera.eye(self.character.position, false),
+                b.camera.forward(),
+                fov_y(b.camera.fov(fov_degrees.to_radians()), aspect),
                 aspect,
                 NEAR,
                 FAR,
             );
         }
-        View::perspective(
+        let mut view = View::perspective(
             self.eye(),
             self.camera_forward(),
             fov_y(
@@ -2280,7 +2343,30 @@ impl Player {
             aspect,
             NEAR,
             FAR,
-        )
+        );
+        // A helicopter's lean ([`m2_engine::pad_camera::HeliFollow`]).
+        if self.camera_roll != 0.0 && self.chase_target.is_some() {
+            view.view = Mat4::from_rotation_z(self.camera_roll) * view.view;
+        }
+        view
+    }
+
+    /// `Camera.SetPitch`'s pitch message on her camera, `radians` (the
+    /// 360's `0xDD8FBBCF`): a helicopter's sets its pitch (positive down,
+    /// 0x824C2480), a car's its pitch offset (0x824C0DF0), and on foot it
+    /// is added to the camera's 0..1 (clamped, 0x824C5E18).
+    pub fn set_camera_pitch(&mut self, radians: f32) {
+        use m2_engine::pad_camera::{STANDING, pitch_at, t_at};
+        match (self.chase_target.is_some(), self.driving.is_some()) {
+            (true, _) if self.heli_follow != Default::default() => {
+                self.pitch = -radians + self.heli_lift;
+            }
+            (true, _) => self.pitch = radians,
+            _ => {
+                let t = (t_at(self.pitch, &STANDING) + radians).clamp(0.0, 1.0);
+                self.pitch = pitch_at(t, &STANDING);
+            }
+        }
     }
 
     /// Model to world for her model, turned so its forward is her facing;
@@ -2365,6 +2451,7 @@ mod tests {
             height: 1.4,
             pitch: -0.15,
             pitch_range: (-0.4, 0.45),
+            look: None,
         });
         let rig = ChaseRig::of(&spec);
         assert!(

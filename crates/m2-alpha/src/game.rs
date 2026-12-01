@@ -1009,7 +1009,7 @@ impl Game {
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
             let switch = input.take_pressed(Action::SwitchWeapon);
-            if self.binoculars(toggle, zoom, switch, &mut intent) {
+            if self.binoculars(toggle, zoom, switch, &mut intent, dt) {
                 self.step(intent, dt);
                 return;
             }
@@ -1074,7 +1074,14 @@ impl Game {
     /// when that changes or the support menu or PDA is asked for. While
     /// they are up she stands and only looks, slower by the zoom: `intent`
     /// is cut down to that, and true is returned.
-    fn binoculars(&mut self, toggle: bool, zoom: i32, switch: bool, intent: &mut Intent) -> bool {
+    fn binoculars(
+        &mut self,
+        toggle: bool,
+        zoom: i32,
+        switch: bool,
+        intent: &mut Intent,
+        dt: f32,
+    ) -> bool {
         let busy = self.support.busy() || self.support.pda;
         let Some(player) = self.scene.player.as_mut() else {
             return false;
@@ -1083,21 +1090,19 @@ impl Game {
         let wanted = intent.trigger.support || intent.trigger.pda;
         player.binoculars = match player.binoculars {
             Some(_) if toggle || !free || wanted => None,
-            None if toggle && free => Some(Binoculars::default()),
+            None if toggle && free => Some(Binoculars::up(player.yaw, player.pitch)),
             b => b,
         };
         let Some(b) = &mut player.binoculars else {
             return false;
         };
-        b.step(zoom);
-        if switch && zoom == 0 {
-            b.cycle();
-        }
-        let look = intent.look * b.look_scale();
-        *intent = Intent {
-            look,
-            ..Intent::default()
-        };
+        // The 360's binocular camera turns the view
+        // ([`m2_engine::binocular_camera`]); the movement's up-down zooms.
+        let _ = switch;
+        b.step([intent.look.x, intent.look.y], intent.movement.y, zoom, dt);
+        player.yaw = b.camera.yaw;
+        player.pitch = b.camera.pitch;
+        *intent = Intent::default();
         true
     }
 
@@ -1821,7 +1826,35 @@ impl Game {
                                 dt,
                             );
                         }
-                        player.chase(at, ChaseRig::of(&v.spec), intent.look, speed, dt);
+                        // In a seat with a turret camera (a gunner's, the
+                        // M113 AA driver's) the view turns as the gun's
+                        // camera does: no drift back behind the vehicle,
+                        // held to its limits about the vehicle's heading
+                        // (0x824C95F0; the base inferred).
+                        let seat = self
+                            .ride
+                            .filter(|r| Some(r.0) == player.driving)
+                            .map(|r| r.1);
+                        let camera = player.driving.and_then(|_| {
+                            crate::ride::seat_camera(crate::ride::Ride::of(v), seat)
+                                .map(|c| m2_engine::pad_camera::TurretLookTuning::from(&c))
+                        });
+                        let mut rig = ChaseRig::of(&v.spec);
+                        if let Some(t) = camera {
+                            rig.car = None;
+                            rig.heli = None;
+                            rig.pitch_range = t.pitch_up();
+                        }
+                        player.chase(at, rig, intent.look, speed, dt);
+                        if let Some(t) = camera {
+                            let f = at.transform_vector3(m2_math::glam::Vec3::Z);
+                            player.yaw = m2_engine::pad_camera::turret_clamp(
+                                player.yaw,
+                                f.x.atan2(f.z),
+                                t.yaw,
+                            )
+                            .0;
+                        }
                         player.keep_chase_clear(physics, Some(id));
                     }
                     None => {
@@ -1843,8 +1876,25 @@ impl Game {
                         // Seated on it by its seat's clip, she only looks;
                         // its turret turns after the view, at its own pace
                         // ([`crate::combat::MannedTurret`]).
+                        // Its turret camera's limits about the way it faces
+                        // ([`m2_engine::pad_camera::turret_clamp`]).
+                        let turret = self.combat.manned.as_ref().and_then(|m| {
+                            Some((
+                                m.facing,
+                                *world.index.template_db.turret_cameras.get(&m.template)?,
+                            ))
+                        });
+                        player.look_limits = turret.map(|(_, t)| {
+                            let (low, high) = t.pitch_up();
+                            [low, high]
+                        });
                         if self.combat.manned.is_some() && player.seated {
                             player.look(physics, intent, dt);
+                            if let Some((facing, t)) = turret {
+                                player.yaw =
+                                    m2_engine::pad_camera::turret_clamp(player.yaw, facing, t.yaw)
+                                        .0;
+                            }
                         } else {
                             player.update(physics, intent, dt);
                         }
@@ -2705,6 +2755,7 @@ impl Game {
                     intent.trigger
                 };
                 self.combat.step(&mut field, trigger, dt);
+                limp_camera(&mut field, intent.look, dt);
             });
             crate::spans::time("on foot: vehicles hit her", || {
                 self.combat.vehicles_hit_her(&mut field, dt);
@@ -3647,11 +3698,7 @@ impl Game {
                         at,
                         set,
                         speed: p.vehicle_speed(id),
-                        top: v.spec.tuning.max_speed.unwrap_or(if v.spec.tracked {
-                            14.0
-                        } else {
-                            32.0
-                        }),
+                        top: self.engine_top(v),
                         // As for her own engine ([`Game::engine`]).
                         revs: p.vehicle_gear(id).map(|(_, rpm)| (rpm / 8000.0).min(1.0)),
                         slide: p.vehicle_velocity(id).dot(place.x_axis.truncate()),
@@ -3666,6 +3713,23 @@ impl Game {
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         near.truncate(crate::sound::ENGINES_TRACKED);
         near.into_iter().map(|n| n.1).collect()
+    }
+
+    /// The speed a vehicle's engine cue measures its speed against: its
+    /// sound set's top gear's `MaxVelocity`, as the 360's engine
+    /// controllers divide by (0x823696E8, 0x82369518;
+    /// [`m2_engine::sound_gears`]); else (a set the table lacks, or no
+    /// world) its physics `MaxSpeed`, else 14 m/s tracked or 32 wheeled
+    /// (invented).
+    fn engine_top(&self, v: &crate::scene::ParkedVehicle) -> f32 {
+        self.scene
+            .world
+            .as_ref()
+            .and_then(|w| w.index.template_db.sound_gearbox_for_model(v.spec.model))
+            .and_then(|g| g.top_speed())
+            .filter(|&t| t > 0.0)
+            .or(v.spec.tuning.max_speed)
+            .unwrap_or(if v.spec.tracked { 14.0 } else { 32.0 })
     }
 
     /// The vehicle being driven's engine: its sound bank (the one its
@@ -3690,12 +3754,23 @@ impl Game {
             .and_then(|w| w.index.template_db.engine_set_for_model(v.spec.model))
             .unwrap_or(0);
         let physics = self.scene.world.as_ref().map(|w| &w.physics);
+        let gears = self
+            .scene
+            .world
+            .as_ref()
+            .and_then(|w| w.index.template_db.sound_gearbox_for_model(v.spec.model));
         let id = v.id;
         let (mut revs, mut slide, mut surface, mut braking) = (None, 0.0, 0.0, false);
         if let (Some(p), Some(id)) = (physics, id) {
-            // The top revs are its `GearMaxRPM` default of 8000 where the
-            // gearbox's own aren't to hand (360's divides by a record's).
-            revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / 8000.0).min(1.0));
+            // Over the sound gearbox's top revs (`UpExitRPM`, 0x823696E8),
+            // else its `GearMaxRPM` default of 8000. The rpm itself is the
+            // physics gearbox's, not the 360's sound-side simulation
+            // (0x82368080, not implemented).
+            let top_rpm = gears
+                .map(|g| g.max_rpm)
+                .filter(|&r| r > 0.0)
+                .unwrap_or(8000.0);
+            revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / top_rpm).min(1.0));
             braking = p.vehicle_braking(id);
             if let Some(at) = p.vehicle_transform(id) {
                 slide = p.vehicle_velocity(id).dot(at.x_axis.truncate());
@@ -3706,11 +3781,7 @@ impl Game {
             bank,
             set,
             speed,
-            top: v
-                .spec
-                .tuning
-                .max_speed
-                .unwrap_or(if v.spec.tracked { 14.0 } else { 32.0 }),
+            top: self.engine_top(v),
             throttle: self.throttle,
             horn: self.honking,
             heavy: heavy_horn(&v.spec.kind, &v.spec.label, v.spec.tracked),
@@ -3718,6 +3789,7 @@ impl Game {
             slide,
             surface,
             braking,
+            load_time: gears.map(|g| g.load_transition_time),
             gain: self
                 .scene
                 .world
@@ -7927,6 +7999,129 @@ fn vehicle_hint(t: &m2_engine::tuning::VehicleTuning) -> m2_engine::ai_target::H
 fn vehicle_threat(spec: &m2_engine::vehicle::VehicleSpec) -> f32 {
     let hints = spec.armed.iter().filter_map(|m| m.weapon.hint.as_ref());
     m2_engine::ai_target::threat(hints, m2_engine::ai_target::HUMAN, 0.0, true)
+}
+
+/// The look's turn a frame that counts as the stick pushed all the way, a
+/// second (Invented: the alpha's look is a turn, not the stick's push; a
+/// half turn a second is taken as full).
+const LIMP_LOOK_FULL: f32 = std::f32::consts::PI;
+
+/// Her look's turn this step (`dt` seconds) as the ragdoll camera's stick
+/// ([`LIMP_LOOK_FULL`] a second is full). The stick's +x turns the
+/// heading down; the look's +x turns it up.
+pub fn limp_stick(look: Vec2, dt: f32) -> [f32; 2] {
+    let full = (LIMP_LOOK_FULL * dt).max(1e-6);
+    [
+        (-look.x / full).clamp(-1.0, 1.0),
+        (look.y / full).clamp(-1.0, 1.0),
+    ]
+}
+
+/// `--ragdoll-check`: the ragdoll camera driven the way the game drives
+/// it ([`limp_stick`]) by a scripted look, offscreen and without a world,
+/// against #721's 360 numbers. Prints `ragdoll-check: PASS ...` or
+/// `FAIL ...` lines and `ragdoll-check: RESULT PASS` (or `FAIL`); whether
+/// all passed.
+pub fn ragdoll_check() -> bool {
+    use m2_engine::ragdoll_camera::{DISTANCE, RagdollCamera};
+    let dt = 1.0 / 60.0;
+    let mut ok = true;
+    let mut line = |pass: bool, what: String| {
+        ok &= pass;
+        eprintln!(
+            "ragdoll-check: {} {what}",
+            if pass { "PASS" } else { "FAIL" }
+        );
+    };
+    let run = |c: &mut RagdollCamera, look: Vec2, seconds: f32| {
+        for _ in 0..(seconds / dt).round() as usize {
+            c.look(limp_stick(look, dt));
+            c.step(dt);
+        }
+    };
+    let deg = |r: f32| r.to_degrees();
+    let mut c = RagdollCamera::start(0.0);
+    c.step(dt);
+    let (eye, _) = c.view(Vec3::ZERO);
+    let (yaw, pitch) = c.angles();
+    line(
+        (deg(pitch) - 45.0).abs() < 0.01 && yaw == 0.0,
+        format!(
+            "start: heading {:.2} deg, pitch {:.2} deg down (360: the camera before's heading, 45 down)",
+            deg(yaw),
+            deg(pitch)
+        ),
+    );
+    line(
+        (eye.length() - DISTANCE).abs() < 1e-4,
+        format!("start: {:.3} m from her body (360: 4)", eye.length()),
+    );
+    // The look turning right as fast as counts as full stick, 10 s.
+    let full = std::f32::consts::PI * dt;
+    run(&mut c, Vec2::new(-full, 0.0), 10.0);
+    line(
+        (deg(c.angles().0) + 25.0).abs() < 0.05,
+        format!(
+            "full right 10 s: heading {:.2} deg (360: -25)",
+            deg(c.angles().0)
+        ),
+    );
+    run(&mut c, Vec2::new(0.0, full), 10.0);
+    line(
+        (deg(c.angles().1) - 20.0).abs() < 0.05,
+        format!(
+            "full up 10 s: pitch {:.2} deg down (360: 45 - 25 = 20)",
+            deg(c.angles().1)
+        ),
+    );
+    run(&mut c, Vec2::ZERO, 10.0);
+    let (yaw, pitch) = c.angles();
+    line(
+        deg(yaw).abs() < 0.05 && (deg(pitch) - 45.0).abs() < 0.05,
+        format!(
+            "let go 10 s: heading {:.2}, pitch {:.2} deg down (360: back to 0, 45)",
+            deg(yaw),
+            deg(pitch)
+        ),
+    );
+    let mut low = RagdollCamera {
+        pitch: 82f32.to_radians(),
+        ..RagdollCamera::start(0.0)
+    };
+    run(&mut low, Vec2::new(0.0, -full), 10.0);
+    line(
+        (deg(low.angles().1) - 85.0).abs() < 0.01,
+        format!(
+            "from 82 down, full down 10 s: pitch {:.2} deg down (360: held at 85)",
+            deg(low.angles().1)
+        ),
+    );
+    eprintln!("ragdoll-check: RESULT {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
+/// While her body lies limp, the 360's ragdoll camera
+/// ([`m2_engine::ragdoll_camera`]) takes over from her chase camera,
+/// starting from its heading, and looks at her body's first node; once
+/// she is up, her chase camera is back.
+fn limp_camera(field: &mut Field<'_>, look: Vec2, dt: f32) {
+    let p = &mut *field.player;
+    let at = p
+        .ragdoll
+        .and_then(|id| field.physics.ragdoll_nodes(id))
+        .and_then(|n| n.first().map(|m| m.w_axis.truncate()));
+    let Some(at) = at else {
+        p.limp_camera = None;
+        p.limp_view = None;
+        return;
+    };
+    let heading = p.yaw;
+    let c = p
+        .limp_camera
+        .get_or_insert_with(|| m2_engine::ragdoll_camera::RagdollCamera::start(heading));
+    c.look(limp_stick(look, dt));
+    c.step(dt);
+    p.limp_view = Some(c.view(at));
 }
 
 /// What a vehicle nobody drives is asked: nothing.
