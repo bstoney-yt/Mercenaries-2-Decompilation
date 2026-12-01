@@ -1653,6 +1653,31 @@ const PARKED_FAST: f32 = 3.0;
 /// How far a ragdoll's limb may drift off its joint before it is put
 /// back, metres.
 const RAGDOLL_SLACK: f32 = 0.02;
+
+/// The ragdoll's joint motor (from the 360 code: the human ragdoll's
+/// builder 0x8218F980 makes one Havok position motor, 0x8262D0D8, that
+/// every joint shares, 0x826876C0): `tau` 0.8 (0x820B8034), damping 1.0
+/// (0x820BAEE8), proportional recovery velocity 1.0 rad/s per radian
+/// (0x820BAEE8), constant recovery velocity 0.5 rad/s (0x820D9EDC). Its
+/// force while on is [`crate::ragdoll_launch::motor_force`] (0x821914A0).
+const RAGDOLL_MOTOR_TAU: f32 = 0.8;
+const RAGDOLL_MOTOR_DAMPING: f32 = 1.0;
+const RAGDOLL_MOTOR_PROPORTIONAL: f32 = 1.0;
+const RAGDOLL_MOTOR_CONSTANT: f32 = 0.5;
+
+/// The speed, rad/s, a joint `angle` radians off its rest is driven back
+/// at over a step of `dt` (inferred from the Havok position motor's
+/// fields: recovering at the proportional rate times the angle plus the
+/// constant rate, never more than `tau` of the angle in the step).
+fn recovery_speed(angle: f32, dt: f32) -> f32 {
+    let off = angle.abs();
+    if off < 1e-5 {
+        return 0.0;
+    }
+    let speed = (RAGDOLL_MOTOR_PROPORTIONAL * off + RAGDOLL_MOTOR_CONSTANT)
+        .min(RAGDOLL_MOTOR_TAU * off / dt.max(1e-4));
+    -angle.signum() * speed
+}
 /// What the 360's body builder (0x8216A290) gives every body of a model's
 /// physics, the ragdoll's among them: angular damping at least 0.8
 /// (0x820B8034, over the record's +0x44), Havok's linear damping left at
@@ -3643,6 +3668,13 @@ struct Ragdoll {
     /// Seconds since it went limp, for its first heavier fall
     /// ([`crate::ragdoll_launch::heavy_gravity`], the game's ragdoll only).
     age: f32,
+    /// Seconds since its joint motors went on, while on
+    /// ([`Physics::power_ragdoll`]).
+    powered: Option<f32>,
+    /// Updates in a row it has touched something.
+    touches: u32,
+    /// Its pelvis node (0xFAEFB386), the tumble's pivot.
+    pelvis: Option<usize>,
 }
 
 /// The physics world.
@@ -3673,6 +3705,9 @@ pub struct Physics {
     controller: KinematicCharacterController,
     vehicles: Vec<Option<VehicleBody>>,
     ragdolls: Vec<Option<Ragdoll>>,
+    /// Whether [`hold_ragdolls_together`](Self::hold_ragdolls_together)
+    /// runs (on; off only to measure what it holds).
+    hold_ragdolls: bool,
     /// The game's human ragdoll ([`Physics::set_human_ragdoll`]): every
     /// person's bodies and joints, where loaded.
     human_ragdoll: Option<std::sync::Arc<m2_assets::ragdoll::HumanRagdoll>>,
@@ -3769,6 +3804,7 @@ impl Physics {
             controller,
             vehicles: Vec::new(),
             ragdolls: Vec::new(),
+            hold_ragdolls: true,
             human_ragdoll: None,
             debris: Vec::new(),
             prop_rest: HashMap::new(),
@@ -4142,6 +4178,7 @@ impl Physics {
         self.fly_helicopters(dt);
         self.cap_debris_speeds();
         self.weigh_down_ragdolls(dt);
+        self.drive_ragdolls(dt);
         self.world.step_with_events(
             &HavokFriction {
                 off_ragdoll: &self.off_ragdoll,
@@ -4149,7 +4186,9 @@ impl Physics {
             &(),
         );
         self.cap_ragdoll_speeds();
-        self.hold_ragdolls_together();
+        if self.hold_ragdolls {
+            self.hold_ragdolls_together();
+        }
         self.settle_debris();
     }
 
@@ -4901,9 +4940,157 @@ impl Physics {
         }
     }
 
+    /// Turns ragdoll `id`'s joint motors on or off (from the 360 code,
+    /// 0x82191118; [`crate::ragdoll_launch`]): on, each joint is driven to
+    /// its rest by [`motor_force`](crate::ragdoll_launch::motor_force) of
+    /// the seconds since. Only the game's ragdoll has motors.
+    pub fn power_ragdoll(&mut self, id: RagdollId, on: bool) {
+        let Some(doll) = self.ragdolls.get_mut(id.0).and_then(Option::as_mut) else {
+            return;
+        };
+        if doll.joint_handles.is_empty() || on == doll.powered.is_some() {
+            return;
+        }
+        doll.powered = on.then_some(0.0);
+        if !on {
+            let handles = doll.joint_handles.clone();
+            self.set_ragdoll_motors(&handles, None, 0.0);
+        }
+    }
+
+    /// Turns the invented joint hold ([`hold_ragdolls_together`](Self::hold_ragdolls_together))
+    /// on or off, to measure what it holds (on by default).
+    pub fn set_hold_ragdolls(&mut self, on: bool) {
+        self.hold_ragdolls = on;
+    }
+
+    /// Whether ragdoll `id`'s joint motors are on.
+    pub fn ragdoll_powered(&self, id: RagdollId) -> Option<bool> {
+        Some(self.ragdolls.get(id.0)?.as_ref()?.powered.is_some())
+    }
+
+    /// Aims every free angle of the joints `handles` at its rest with at
+    /// most `force` (none: motors off).
+    fn set_ragdoll_motors(
+        &mut self,
+        handles: &[r::ImpulseJointHandle],
+        force: Option<f32>,
+        dt: f32,
+    ) {
+        for &h in handles {
+            // How far the joint is off its rest, about each of its axes
+            // (the second body's frame against the first's).
+            let angles = self.world.impulse_joints.get(h).and_then(|j| {
+                let b1 = self.world.bodies.get(j.body1())?;
+                let b2 = self.world.bodies.get(j.body2())?;
+                let q = |p: &r::Pose| Quat::from_array(p.rotation.to_array());
+                let f1 = q(b1.position()) * q(&j.data.local_frame1);
+                let f2 = q(b2.position()) * q(&j.data.local_frame2);
+                Some((f1.inverse() * f2).to_scaled_axis())
+            });
+            let Some(j) = self.world.impulse_joints.get_mut(h, true) else {
+                continue;
+            };
+            for (k, axis) in [r::JointAxis::AngX, r::JointAxis::AngY, r::JointAxis::AngZ]
+                .into_iter()
+                .enumerate()
+            {
+                if j.data.locked_axes.contains(axis.into()) {
+                    continue;
+                }
+                match force {
+                    Some(f) => {
+                        let speed = recovery_speed(angles.map_or(0.0, |a| a[k]), dt);
+                        j.data
+                            .set_motor_model(axis, r::MotorModel::ForceBased)
+                            .set_motor_velocity(axis, speed, RAGDOLL_MOTOR_DAMPING / dt.max(1e-4))
+                            .set_motor_max_force(axis, f);
+                    }
+                    None => {
+                        j.data
+                            .set_motor_position(axis, 0.0, 0.0, 0.0)
+                            .set_motor_max_force(axis, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each update of the game's ragdolls, before the step (from the 360
+    /// code, the limp body's update 0x82190470; [`crate::ragdoll_launch`]):
+    /// touching something two updates in a row turns the motors off; while
+    /// on, their force builds; touching nothing, the body tumbles.
+    fn drive_ragdolls(&mut self, dt: f32) {
+        use crate::ragdoll_launch::{MOTOR_OFF_TOUCHES, motor_force, spin_axis, spin_push};
+        for i in 0..self.ragdolls.len() {
+            let id = RagdollId(i);
+            let Some(doll) = self.ragdolls[i].as_ref() else {
+                continue;
+            };
+            if doll.joint_handles.is_empty() {
+                continue;
+            }
+            let touching = self.ragdoll_touching(id).unwrap_or(false);
+            let doll = self.ragdolls[i].as_mut().expect("present");
+            doll.touches = if touching { doll.touches + 1 } else { 0 };
+            if doll.touches >= MOTOR_OFF_TOUCHES && doll.powered.is_some() {
+                self.power_ragdoll(id, false);
+            }
+            let doll = self.ragdolls[i].as_mut().expect("present");
+            if let Some(t) = &mut doll.powered {
+                *t += dt;
+                let force = motor_force(*t);
+                let handles = doll.joint_handles.clone();
+                self.set_ragdoll_motors(&handles, Some(force), dt);
+            }
+            if touching {
+                continue;
+            }
+            let doll = self.ragdolls[i].as_ref().expect("present");
+            let Some(pelvis) = doll.pelvis else {
+                continue;
+            };
+            let Some(root) = doll.bodies.iter().flatten().next().copied() else {
+                continue;
+            };
+            let Some(b) = self.world.bodies.get(root) else {
+                continue;
+            };
+            let (v, w) = (vec3(b.linvel()), vec3(b.angvel()));
+            let Some(nodes) = self.ragdoll_nodes(id) else {
+                continue;
+            };
+            let p = nodes[pelvis];
+            let fallback = p.x_axis.truncate() + p.z_axis.truncate();
+            let Some(axis) = spin_axis(v, w, fallback) else {
+                continue;
+            };
+            let pivot = p.w_axis.truncate();
+            let handles: Vec<r::RigidBodyHandle> = self.ragdolls[i]
+                .as_ref()
+                .expect("present")
+                .bodies
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            for h in handles {
+                if let Some(b) = self.world.bodies.get_mut(h) {
+                    let push = spin_push(axis, pivot, vec3(b.center_of_mass()), b.mass(), dt);
+                    b.apply_impulse(vector(push), true);
+                }
+            }
+        }
+    }
+
     /// Puts each limb back on its joint where the solver let it drift (a
     /// hard landing or a car can pull joints apart), and takes away the
     /// speed it was drifting off with.
+    ///
+    /// Invented, a workaround for rapier's solver: the 360 has no such
+    /// correction (its limp body's update, 0x82190470, moves no bone);
+    /// Havok's solver holds its joints alone. Without it rapier lets a
+    /// thrown body's joints drift apart by metres.
     fn hold_ragdolls_together(&mut self) {
         for doll in self.ragdolls.iter().flatten() {
             for &(limb, on, anchor) in &doll.joints {
@@ -7454,6 +7641,15 @@ impl Physics {
             joints,
             joint_handles,
             age: 0.0,
+            powered: None,
+            touches: 0,
+            // The character's pelvis node; a skeleton without one (the
+            // ragdoll asset's own) pivots on the ragdoll's root bone
+            // (inferred: the same bone).
+            pelvis: hashes[..n]
+                .iter()
+                .position(|&h| h == crate::death::PELVIS_NODE)
+                .or(Some(hips)),
         }));
         Some(RagdollId(self.ragdolls.len() - 1))
     }
@@ -7627,6 +7823,9 @@ impl Physics {
             joints,
             joint_handles: Vec::new(),
             age: 0.0,
+            powered: None,
+            touches: 0,
+            pelvis: None,
         }));
         RagdollId(self.ragdolls.len() - 1)
     }
@@ -8726,6 +8925,16 @@ mod tests {
         }
         assert!(body(&p, awake), "still for 6 checks: asleep");
         assert_eq!(p.debris_awake(), 0);
+    }
+
+    #[test]
+    fn a_joint_off_its_rest_is_driven_back_as_havoks_position_motor() {
+        // 0.5 rad off: 1.0 x 0.5 + 0.5 = 1 rad/s back (under tau's 24).
+        assert!((recovery_speed(0.5, 1.0 / 60.0) + 1.0).abs() < 1e-6);
+        // A hair off: tau's 0.8 of it in the step, not the constant 0.5.
+        let v = recovery_speed(-0.001, 1.0 / 60.0);
+        assert!((v - 0.8 * 0.001 * 60.0).abs() < 1e-5, "{v}");
+        assert_eq!(recovery_speed(0.0, 1.0 / 60.0), 0.0);
     }
 
     // On its handbrake a boat slides across with less of the water's drag
