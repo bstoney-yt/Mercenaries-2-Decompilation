@@ -504,6 +504,12 @@ struct Options {
     /// scene at those seconds of play (`<out>-t<s>.ppm`, zero-padded so
     /// they sort), for side-by-side comparisons with footage.
     mission_shots: Vec<f32>,
+    /// `--record <from>,<to>[,<fps>]` with `--mission --screenshot`: every
+    /// frame of play from `from` to `to` seconds at `fps` (default 30), as
+    /// numbered pictures in `<out>-rec/` (`000000.ppm`...), for trailers and
+    /// side-by-side clips. Offscreen and on the fixed tick, so a run records
+    /// the same frames each time.
+    record: Option<Record>,
     /// With `--screenshot` on foot and `--gait`: she goes on this long
     /// (seconds, default 3), logging where she is each second.
     walk_seconds: Option<f32>,
@@ -1082,6 +1088,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     .context("--mission-shots expects seconds")?;
                 o.mission_shots.sort_by(f32::total_cmp);
             }
+            "--record" => o.record = Some(Record::parse(&value()?)?),
             "--medevac" => o.medevac = Some(value()?.parse()?),
             "--visit-faction" => o.visit_faction = Some(value()?),
             "--call-extraction" => o.call_extraction = Some(value()?.parse()?),
@@ -1546,6 +1553,53 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     Ok(o)
 }
 
+/// `--record <from>,<to>[,<fps>]`: a stretch of play to write out frame by
+/// frame. Frame `k` shows play at `from + k / fps` seconds, up to and
+/// including `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Record {
+    from: f32,
+    to: f32,
+    fps: f32,
+}
+
+impl Record {
+    fn parse(s: &str) -> anyhow::Result<Self> {
+        let v = s
+            .split(',')
+            .map(|p| p.trim().parse::<f32>())
+            .collect::<Result<Vec<_>, _>>()
+            .context("--record expects <from>,<to>[,<fps>] in seconds")?;
+        let (from, to, fps) = match v[..] {
+            [from, to] => (from, to, 30.0),
+            [from, to, fps] => (from, to, fps),
+            _ => anyhow::bail!("--record expects <from>,<to>[,<fps>]"),
+        };
+        anyhow::ensure!(
+            from.is_finite() && to.is_finite() && from >= 0.0 && to > from,
+            "--record: <to> must come after <from>, both at or after 0 s"
+        );
+        anyhow::ensure!(
+            fps.is_finite() && fps > 0.0 && fps <= 120.0,
+            "--record: fps must be above 0 and at most 120"
+        );
+        Ok(Self { from, to, fps })
+    }
+
+    /// How many frames the stretch holds.
+    fn frames(&self) -> u32 {
+        ((self.to - self.from) * self.fps + 1e-3).floor() as u32 + 1
+    }
+
+    /// How many frames are due by `now` seconds of play.
+    fn due(&self, now: f32) -> u32 {
+        if now + 1e-4 < self.from {
+            return 0;
+        }
+        (((now - self.from) * self.fps + 1e-3).floor() as u32 + 1).min(self.frames())
+    }
+}
+
 /// The options only the offscreen run (`--screenshot`) reads: the window
 /// has no autoplay, mission clock or scripted hijack.
 const SCREENSHOT_ONLY: &[&str] = &[
@@ -1558,6 +1612,7 @@ const SCREENSHOT_ONLY: &[&str] = &[
     "--movies",
     "--sound",
     "--mission-shots",
+    "--record",
     "--pipelines-check",
     "--pipeline-warm-check",
     "--flicker-check",
@@ -6092,6 +6147,13 @@ fn mission_for_screenshot(
     let mut was_driving = false;
     // `--mission-shots` pictured so far (they are kept sorted).
     let mut mission_shots_taken = 0;
+    // `--record`: frames written so far, and whether the end was logged.
+    let (mut recorded, mut record_done) = (0u32, false);
+    let record_dir = out.with_file_name(format!("{stem}-rec"));
+    if options.record.is_some() {
+        std::fs::create_dir_all(&record_dir)
+            .with_context(|| format!("--record: {}", record_dir.display()))?;
+    }
     let mut support_denials = 0u32;
     let mut move_prep = MoveCheck::default();
     let mut own_start: Option<[f32; 3]> = None;
@@ -6953,6 +7015,26 @@ fn mission_for_screenshot(
             let path = out.with_file_name(format!("{stem}-t{s:05.1}.ppm"));
             write_ppm(backend, &path)?;
             eprintln!("mission-shot: {s} s: {}", path.display());
+        }
+        // `--record`: one picture per frame due by now (a frame rate above
+        // the tick's repeats the tick's picture, so the clip keeps time).
+        if let Some(rec) = options.record.filter(|_| !record_done) {
+            let due = rec.due(now);
+            if due > recorded {
+                render(backend, game, fov, aspect, None)?;
+                while recorded < due {
+                    write_ppm(backend, &record_dir.join(format!("{recorded:06}.ppm")))?;
+                    recorded += 1;
+                }
+            }
+            if recorded == rec.frames() {
+                record_done = true;
+                eprintln!(
+                    "record: done {recorded} frames at {} fps: {}",
+                    rec.fps,
+                    record_dir.display()
+                );
+            }
         }
         lap.mark("loop: late hud");
         // After the contract (--after-contract) the game's HUD runs too:
@@ -16777,6 +16859,36 @@ mod tests {
         assert_eq!(
             screenshot_only_ignored(&args(&["--mission", "--mission-shots", "5"])),
             ["--mission-shots"]
+        );
+    }
+
+    #[test]
+    fn record_takes_a_stretch_of_play_frame_by_frame() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_args(&args(&["--record", "10, 12"])).unwrap();
+        let r = o.record.unwrap();
+        assert_eq!((r.from, r.to, r.fps), (10.0, 12.0, 30.0));
+        // Both ends included: 2 s at 30 fps.
+        assert_eq!(r.frames(), 61);
+        assert_eq!(r.due(9.99), 0);
+        assert_eq!(r.due(10.0), 1);
+        // One 60 Hz tick past the start: still the first frame only.
+        assert_eq!(r.due(10.0 + 1.0 / 60.0), 1);
+        assert_eq!(r.due(10.0 + 2.0 / 60.0), 2);
+        assert_eq!(r.due(12.0), 61);
+        assert_eq!(r.due(500.0), 61);
+        // 60 fps on the 60 Hz tick: one frame each tick.
+        let r = Record::parse("0,1,60").unwrap();
+        assert_eq!(r.frames(), 61);
+        for k in 0..=60u32 {
+            assert_eq!(r.due(k as f32 / 60.0), k + 1);
+        }
+        for bad in ["5", "5,x", "12,10", "-1,2", "0,2,0", "0,2,500", "1,2,3,4"] {
+            assert!(Record::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            screenshot_only_ignored(&args(&["--mission", "--record", "0,1"])),
+            ["--record"]
         );
     }
 
