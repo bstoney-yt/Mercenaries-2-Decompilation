@@ -67,10 +67,32 @@ store 0x83651124 with hash 0x30E4A26F. That is the player's side
 - `AiInfractions_Total` 0x822D1EA8 sums the amounts of the kinds whose
   count is above 0.
 - What agents see. `AiPercept_RecordInfraction` 0x822DEFC0 handles a
-  hurtful event the agent perceived. It picks the kind through the jump
-  table at 0x822DEF58 and records the infraction. It also changes the
-  agent's feeling toward the player. It is called from the perception
-  handler 0x822DF388. Which events map to which kind is not traced yet.
+  hurtful event the agent perceived. It is called from the perception
+  handler 0x822DF388. It also changes the agent's feeling toward the
+  attacker. It records an infraction only when:
+  - the victim belongs to the agent's own faction (or is the agent);
+  - the attacker's faction is a different one;
+  - the amount is over 0.01.
+
+  The amount is the event's own amount (at least 0.1). It is multiplied
+  by the victim's value from store 0x83653DC4 when the victim has one.
+  For a victim without one, a check (0x822F0DE0) can make the event count
+  only for event 1, and then at x 0.2.
+
+  The jump table 0x822DEF58 picks the kind from the event and from whether
+  the victim is a person:
+
+  | Event | Person | Object |
+  |---|---|---|
+  | 0 | `DamagePerson` | `DamageObject` |
+  | 1 | `DestroyPerson` | `DestroyObject` |
+  | 2, 3 | `Hijack` | `Hijack` |
+  | 4 | `Trespassing` | `Trespassing` |
+  | 5 and up | `SpecialEvent` | `SpecialEvent` |
+
+  Reading event 0 as damage and event 1 as a kill follows from the kind
+  names (inferred). Which stimuli the perception handler sends as each
+  event is not traced.
 - **`Ai.AddInfraction(subject, faction, amount)`**
   (`AiMgr_AddInfractionToWitnesses` 0x822F6FB8; the amount defaults to
   1) works like this:
@@ -97,9 +119,11 @@ or 1 if the faction has no entry:
 | `SpecialEvent` | amount x 80 |
 
 `Report.GetInfractions(reporter)` returns the reporter's tally against the
-player. Each kind is a pair: the **count first, then the amount**. The
-two are packed in that order and handed to the table writer 0x82307FC0.
-That this makes them `[1]` and `[2]` is inferred.
+player, keyed by kind name. Each value is `{ count, amount }`. The
+writer 0x82307FC0 pushes the count and then the amount, and 0x82309A70
+stores the top value at `[2]` and the one below it at `[1]`. So the faction
+manager, which reads the second value, docks standing by the **amount**
+(the summed, weighted event amounts), not by the count.
 
 ## Picking a reporter (recovered code)
 
@@ -158,16 +182,25 @@ has a candidate, while a place is free:
 - The slot's timer is set to **120 s**, and the callback hears
   (reporter, **0**).
 
-**Getting through.** The agent state that the report goal runs has
-begin and end methods. These are in the table at 0x82B78018, entry 0xC:
+**Getting through.** Goal 0x25 is the goal named **`report`**: index 37
+of the goal-name table at 0x82B77E38, which runs from `none`, `aquire`
+and `follow` to `exercise`. It is carried out by agent action state 0xC.
+The action-state table at 0x82B77F18 has 20-byte entries: id, 0, begin,
+end, update. State 0xC works like this:
 
-- `AiState_Report_Begin` 0x822C5078 calls back (reporter, **1**). The
-  faction manager then starts its 10 s HUD timer.
-- `AiState_Report_End` 0x822C5110 calls back (reporter, **2**) unless
-  the report finished.
+- **Begin** (`AiState_Report_Begin` 0x822C5078) records the target's
+  position, sets the "reported" flag (0x80000) and calls back (reporter,
+  **1**) at once. The faction manager then starts its 10 s HUD timer.
+- **Update** (0x822C51A8) turns the agent toward the target and plays the
+  call-in animation (hash 0x7F124A6E). When that animation is done, it
+  drops back to the idle state. The agent doesn't walk anywhere.
+- **End** (`AiState_Report_End` 0x822C5110) calls back (reporter, **2**)
+  only if begin never set the flag.
 
-How the goal gets the agent to that state is not traced (for example,
-moving toward the player, or reaching a radio).
+So state 1 comes as soon as the planner starts the report action, which
+is the planner pass after the goal is given (inferred: the planner pass
+itself was not read). There is no travel and no fixed wait. An agent
+with byte 0xC6C set gets no goal and hears state 1 in the same frame.
 
 **The end.** `Report.Completed(reporter)` and `Report.Failed(reporter)`
 both go to `AiMgr_EndReport` 0x822F6E18:
@@ -189,29 +222,24 @@ Its default is 15 s.
 | Who reports | the best-scoring agent of the faction within 60 m of a player (20 m in height), with a goal priority under 10 and a tally over 1 | the nearest live member of the faction within 80 m of the deed, not the victim (`REPORT_WITNESS`, invented) |
 | When | in the frame the tally passes the threshold, one slot per faction, at most `SimultaneousReporters` at once | as the infraction happens |
 | Between reports by one faction | 120 s from the start of the last report | none |
-| Getting through | when the report goal's agent state begins (state 1) | after 4 s (`REPORT_CALL_IN`, invented) |
+| Getting through | as soon as the report action starts: no travel, the reporter faces her and plays the call-in animation (state 1) | after 4 s (`REPORT_CALL_IN`, invented) |
 | Giving up | when the reporter dies or can't report (state 2) | after 30 s (`REPORT_GIVE_UP`, invented) |
 | After `Report.Completed` | the whole faction's tallies are cleared | the reporter's own tally is taken |
 | `Report.SetDelay` | sets the slot's timer | ignored |
+| `GetInfractions` values | `{ count, amount }` | `{ 0, count x multiplier }` (`report.rs`) |
 | `Ai.AddInfraction` | `SpecialEvent` for every agent of the faction that sees the subject, plus a feeling penalty | a command to the game (`api.rs`), same arguments |
 
 To port it:
 
 1. Keep the per-agent tally.
 2. Run the three steps above each frame, with the 120 s slot timer.
-3. Call back 0, then 1 when the reporter's report state begins, and 2 if
-   it is lost.
-
-The movement the report goal makes is still open. Until it is traced, a
-fixed wait before state 1 stays invented.
+3. Call back 0, then 1 on the next planner pass (the reporter turns to
+   her and plays the call-in animation), and 2 if he is lost first.
+4. Answer `GetInfractions` with `{ count, amount }`.
 
 ## Still open
 
-- What the report goal 0x25 does (does the reporter move, and where?) and
-  what ends it.
-- The jump table 0x822DEF58: which witnessed events count as which kind,
-  and with what amount.
+- Which perception stimuli the handler 0x822DF388 sends as events 0 to 5.
+- What the victim value store 0x83653DC4 is (which template component).
 - The meaning of agent flag 0x1367 bit 7, byte 0xC6C, and the player
   state bits that allow 90 m.
-- Whether `GetInfractions` really puts the count in `[1]` and the amount
-  in `[2]`. If so, `report.rs`'s "{ _, count }" reading is reversed.
