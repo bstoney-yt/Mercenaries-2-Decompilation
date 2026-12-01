@@ -229,8 +229,8 @@ into the store 0x8365851C by 0x822F5BC8.
 
 ## Still open
 
-- How a mind walks the stimulus lists: which minds test which stimuli,
-  and when (0x822DBD60, 0x822DC468, 0x822DE528).
+- Which stimuli each mind's sense query picks up (0x822E89B0). What a mind
+  does with what it picks up is in [ai-minds.md](ai-minds.md).
 - What the object queue 0x831B21C0 carries (which object events make
   kind-43 stimuli).
 - The two buses 0x83220B28 and 0x83224D60.
