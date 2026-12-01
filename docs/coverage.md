@@ -26,6 +26,17 @@ is the judgement of what is actually ported.
 | Merged PRs, 2026-11-17 to 2026-12-01 | 156 |
 | Functions newly cited by those PRs | 379 (209 of them gameplay) |
 
+### Since the baseline
+
+| Date | Change | Functions newly cited | Covered after |
+|---|---|---|---|
+| 2026-12-01 | Hibernation mapped ([hibernation.md](fidelity/hibernation.md)); 43 functions named in Ghidra | 37 (all gameplay) | 2,779 (7.2%); gameplay 2,122 (23%) |
+| 2026-12-01 | Streaming's resource manager mapped ([streaming.md](fidelity/streaming.md)); 31 functions named | 26 | 2,805 (7.2%) |
+| 2026-12-01 | Streaming: read priority and quality levels ([streaming.md](fidelity/streaming.md)); 13 functions named | 13 | 2,818 (7.3%) |
+| 2026-12-01 | Script events mapped ([script-events.md](fidelity/script-events.md)); 59 functions named | 53 | 2,871 (7.4%) |
+
+Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
+
 Havok RTTI survives (324 type descriptors, all `hk*`); the game's own
 classes have none, so the split below is by address range.
 
@@ -51,7 +62,7 @@ row.
 | 0x82150000-0x821AFFFF | engine | 1,096 | 288 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 67 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 657 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,056 | Lua natives |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,108 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 127 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 105 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
@@ -67,7 +78,7 @@ row.
 | 0x827C0000-0x827FFFFF | middleware | 976 | 25 | Lua 5.1.2 |
 | 0x82800000-0x8280FFFF | engine | 342 | 27 | Animation graph (aim nodes, IK) |
 | 0x82810000-0x8282FFFF | middleware | 692 | 10 | zlib, FaceFX runtime |
-| 0x82830000-0x8284FFFF | audio | 699 | 34 | Pal sound engine |
+| 0x82830000-0x8284FFFF | audio | 699 | 34 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
 | 0x82850000-0x8285FFFF | system | 378 | 30 | Locale and session glue |
 | 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |
 | 0x828A0000-0x82A3DDFF | havok | 12,195 | 3 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
@@ -101,8 +112,9 @@ code.
 | Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress |
 | Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
-| Hibernation and world streaming | missing | wake 0x8225A6F0, grid loop 0x8225AE18 |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,056 of 1,576 cited); mission flow 0x824B8208, 0x822782D8 |
+| Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
+| World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8 |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,108 of 1,576 cited; events in [script-events.md](fidelity/script-events.md)); mission flow 0x824B8208, 0x822782D8 |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 |
 | Saves and profile | ported | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |
