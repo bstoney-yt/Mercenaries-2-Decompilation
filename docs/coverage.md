@@ -46,6 +46,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | AI planner mapped ([ai-planner.md](fidelity/ai-planner.md)): the 57-task table with weights and callbacks (on foot, car, tank, turret, heli, boat), plan building and the forced chain, the step runtime (status 2/3/4), abort tests and plan end, how tasks drive the mover, cover and close combat; 126 functions named | 71 | 3,149 (8.1%) |
 | 2026-12-01 | Contracts mapped ([contracts.md](fidelity/contracts.md)): contract start and end natives (session name only), the mission-state poll (lock check, 3 s re-read, 64 slots), mission-gated chatter (table, gates, weighted pick, play); 11 functions named | 11 | 3,160 (8.1%) |
 | 2026-12-01 | AI driving gaps mapped ([ai-driving.md](fidelity/ai-driving.md)): the `CarDriveRoads` task around the traffic driver, lane choice and lane changes, the seven reactions to a car close ahead, the AI control queue; 13 functions named | 13 | 3,173 (8.2%) |
+| 2026-12-01 | Animation graph mapped ([animation-graph.md](fidelity/animation-graph.md)): the per-person animation driver (table key, rebuild rule, `Complete` message), the graph's node kinds, blends, tracks and bone partitions, the seat-idle and drive-by sub-graphs; 22 functions named | 15 | 3,188 (8.2%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -87,9 +88,9 @@ row.
 | 0x826B0000-0x826CFFFF | middleware | 541 | 0 | EA DirtySDK networking |
 | 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
 | 0x82700000-0x827BFFFF | middleware | 2,935 | 13 | Scaleform GFx |
-| 0x827C0000-0x827FFFFF | middleware | 976 | 25 | Lua 5.1.2 |
-| 0x82800000-0x8280FFFF | engine | 342 | 27 | Animation graph (aim nodes, IK) |
-| 0x82810000-0x8282FFFF | middleware | 692 | 10 | zlib, FaceFX runtime |
+| 0x827C0000-0x827FFFFF | middleware | 976 | 33 | Lua 5.1.2 |
+| 0x82800000-0x8280FFFF | engine | 342 | 33 | Animation graph (aim nodes, IK) |
+| 0x82810000-0x8282FFFF | middleware | 692 | 11 | zlib, FaceFX runtime |
 | 0x82830000-0x8284FFFF | audio | 699 | 38 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
 | 0x82850000-0x8285FFFF | system | 378 | 30 | Locale and session glue |
 | 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |

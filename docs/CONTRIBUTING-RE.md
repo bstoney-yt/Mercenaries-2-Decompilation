@@ -71,7 +71,7 @@ counts and method: [coverage.md](coverage.md).
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 128 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 114 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 145 |
-| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 27 |
+| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 33 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 38 |
 
 The ranges were named from the strings, class names and Lua natives their
@@ -106,7 +106,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Witness reports (`Report`) | mapped, not ported ([fidelity/reporters.md](fidelity/reporters.md)) | reporter update 0x822F7158; end 0x822F6E18; tally 0x822D1DB8 | Which perception stimuli count as which infraction event (0x822DF388); the victim value store 0x83653DC4 |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives | |
 | UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); gradients, filters and blend modes in the Flash renderer |
-| Animation | partial | animation graph 0x82800000-0x8280FFFF | Transition blend times, the clip-rate limits, the upper and lower body mask |
+| Animation | partial; driver and graph mapped ([fidelity/animation-graph.md](fidelity/animation-graph.md)) | driver 0x82420A00; graph nodes 0x827FA2A8-0x828119B8 | What node kinds 6, 9, 0xC and 0x12 compute; the special handles' names; how the locomotion track's graph is built |
 | Music and sound | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 | The Pal mixer's voice levels |
 | Renderer effects | partial | atmosphere 0x821B5608; particles 0x821E3F38 | |
 | Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF | |
