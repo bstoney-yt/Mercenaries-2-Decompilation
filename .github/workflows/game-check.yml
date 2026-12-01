@@ -82,8 +82,9 @@ jobs:
           exit /b %CODE%
       # A cancelled or timed-out run can leave its game running: stop
       # m2-alpha processes started from this workflow's build only (never
-      # the nightly's, Xenia's or a hand-run one).
+      # the nightly's, Xenia's or a hand-run one). Finding none is not an
+      # error (Get-Process would leave the exit code at 1).
       - name: Stop a leftover game
         if: always()
         shell: cmd
-        run: powershell -NoProfile -Command "Get-Process m2-alpha -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ($env:CARGO_TARGET_DIR + '\*') } | ForEach-Object { 'stopping m2-alpha ' + $_.Id; Stop-Process -Id $_.Id -Force }"
+        run: powershell -NoProfile -Command "Get-Process m2-alpha -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ($env:CARGO_TARGET_DIR + '\*') } | ForEach-Object { 'stopping m2-alpha ' + $_.Id; Stop-Process -Id $_.Id -Force }; exit 0"
