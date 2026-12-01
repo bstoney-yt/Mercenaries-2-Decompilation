@@ -150,9 +150,78 @@ rule; no goal was traced that offers a cheaper route).
 
 `CarAttack` and `CarPursue` share their start and end: both set up and
 tear down the same driving-at-a-target state; only the think differs.
-Traced. The precondition and effect bits of the vehicle tasks are at the
-same offsets as the on-foot ones (+0x5C and +0xDC) but have not been
-decoded into named bits yet. Open.
+Traced. Their state bits are in the next section.
+
+## State bits of the vehicle tasks
+
+Each descriptor holds up to 16 preconditions from +0x5C and up to 16
+effects from +0xDC. An entry is 8 bytes: the bit number as a 32-bit word,
+then the wanted value in the top byte of the next word. A bit number of 0
+ends the list. Traced: decoding the on-foot descriptors this way gives
+exactly the lists already in `ai_plan.rs`.
+
+| Task | Preconditions | Effects |
+|---|---|---|
+| TurretAttack | 11, 44 | 35 |
+| TurretIdle | 11 | 54 |
+| TankMove | 8, 10 | 25, not 21, not 22, 23, not 24 |
+| TankAttack | 8, 10, 44 | 35 |
+| TankIdle | 8, 10 | 54 |
+| TankDriveRoads | 8, 10 | 53 |
+| ScanFromVehicle | 11 | 30 |
+| humanTriggerAlarm | 5, 1 | 29 |
+| RiderExit | 12 | 5 |
+| HeliMove | 6, 7, 10, 4 | 25, not 21, not 22, 23, not 24 |
+| HeliIdle | 6, 7, 10 | 54 |
+| HeliTakeoff | 7, 10, not 4 | 4 |
+| HeliLand | 7, 10, 4 | not 4, 21, not 22, not 23, not 24, 25 |
+| HeliDeliver | not 5, 6, 7, not 8, not 9, 10, 4 | 25, 41 |
+| HeliPickup | not 5, 6, 7, not 8, not 9, 10, 4 | 25, 38 |
+| HeliAttack | not 5, 6, 7, not 8, not 9, 10, 4, 44, 13 | 35 |
+| CarStop | not 5, 6, not 7, not 8, not 9, 10 | 21, not 22, not 23, not 24 |
+| CarDriveRoads | not 5, 6, not 7, not 8, not 9, 10 | 53 |
+| CarMove | not 5, 6, not 7, not 8, not 9, 10 | 25, 21, not 22, not 23, not 24 |
+| CarPassengerIdle | not 5, 6, 12 | 54 |
+| CarIdle | not 5, 6, not 7, not 8, not 9, 10 | 54 |
+| CarAttack | not 5, 6, not 7, not 8, not 9, 10, 44 | 35 |
+| CarPursue | not 5, 6, not 7, not 8, not 9, 10, 44, 58 | 35 |
+| BoatStop | 6, 9, 10 | 21, not 22, not 23, not 24 |
+| BoatMove | 6, 9, 10 | 25 |
+| BoatAttack | not 5, 6, not 7, not 8, 9, 10, 44 | 35 |
+| BoatIdle | not 5, 6, not 7, not 8, 9, 10 | 54 |
+
+A plain number means the bit must be (or becomes) true; "not" means
+false. The order is the program's. Traced.
+
+What the new bits mean, judged by which tasks use them (all Inferred; the
+on-foot names are those in `ai_plan.rs`):
+
+| Bit | Meaning | Why |
+|---|---|---|
+| 4 | Airborne | `HeliTakeoff` sets it, `HeliLand` clears it, `HumanExit` needs it false |
+| 6 | Seated in a vehicle | `HumanBoard` sets it, `HumanExit` clears it, every vehicle task but the turret and tank ones needs it |
+| 7 | The vehicle is a helicopter | heli tasks need it true, car tasks false |
+| 8 | The vehicle is a tank | tank tasks need it true, car and heli tasks false |
+| 9 | The vehicle is a boat | boat tasks need it true, car tasks false |
+| 10 | At the vehicle's controls | `HumanBoard` sets it; driving tasks need it, `CarPassengerIdle` does not |
+| 11 | On a mounted gun | turret tasks and `ScanFromVehicle` need it |
+| 12 | Riding as a passenger | `CarPassengerIdle` and `RiderExit` need it |
+| 29 | Alarm raised | `humanTriggerAlarm` sets it |
+| 38 | Picked up | `HeliPickup` sets it |
+| 41 | Delivered | `HeliDeliver` sets it |
+| 44 | Has a target | every attack task needs it |
+| 58 | Target is getting away | only `CarPursue` needs it, on top of `CarAttack`'s list |
+
+Bits 7, 8 and 9 all false means a car. Inferred.
+
+Two consequences for the port:
+
+- A car driver's "attack" goal (35) can be met by `CarAttack` (cost 6) or,
+  when bit 58 holds, `CarPursue` (cost 4). The planner picks the pursuit
+  whenever it is allowed. Traced (from the weights).
+- `TankMove` (cost 12) and `HeliMove` (cost 6) give the same move effects
+  as `HumanRun`, so a mounted person reaches a destination without
+  getting out. Traced (from the lists).
 
 ## How a plan is built
 
@@ -327,8 +396,9 @@ body (4.7 KB) is Open.
 ## Port checklist
 
 1. Add the vehicle, turret, heli and boat tasks to the task table with the
-   weights above (decode their bits first, item 2).
-2. Decode the precondition and effect bits of the 24 vehicle tasks.
+   weights above.
+2. Add their state bits from the vehicle table above (bits 4, 6 to 12,
+   29, 38, 41, 44, 58).
 3. Add the plan runtime: four callbacks per task, status codes 2/3/4,
    start on first think, end on 3 or 4, advance on 3.
 4. Run every remaining step's abort test before each think; any yes ends
@@ -370,7 +440,8 @@ Abort, Start, End>` (or `TaskShared_...` where tasks share one).
 
 ## Still open
 
-- The precondition and effect bits of the vehicle tasks.
+- Which code sets the vehicle bits (4, 6 to 12, 44, 58) in the mind's
+  current state; their meanings above are inferred from the tasks.
 - Which plan result sends the request to 0x822CF330, and what request
   kind 0x11 is.
 - What `Mind_Plan` does when no plan is found.
