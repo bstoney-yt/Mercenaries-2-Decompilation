@@ -490,6 +490,11 @@ pub struct FightClips {
     /// ([`FightClips::KNOCKED`]).
     pub knocked: Option<usize>,
     pub getup: Option<usize>,
+    /// The on-foot table's stand-in clip
+    /// ([`m2_assets::animation_table::NO_ANIMATION`]): what `Upright`
+    /// `KnockDown`, which has no row of its own, plays (82801650), its end
+    /// completing the fall into `KnockedDown` (82420A00).
+    pub stand_in: Option<usize>,
     /// Landing hard from a fall: the on-foot tables' `Upright`
     /// `FallImpactLight` (handle aaa7ed8d) and `FallImpactHeavy`
     /// (9504ae5e), the same clip for every class held (from samples).
@@ -869,6 +874,7 @@ impl FightClips {
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
             getup: find(Self::GETUP),
+            stand_in: find(m2_assets::animation_table::NO_ANIMATION),
             fall_light: find(Self::FALL_LIGHT),
             fall_heavy: find(Self::FALL_HEAVY),
             subdued: find(Self::SUBDUED),
@@ -1697,13 +1703,35 @@ pub fn limp_root(physics: &m2_engine::Physics, id: m2_engine::RagdollId) -> Opti
         .map(|m| m.w_axis.truncate())
 }
 
-/// Seconds a fall takes, someone lies knocked down, gets up, and is
-/// subdued (all invented). The time down the 360 sets counts from when
-/// they lie (`KnockedDown` `Idle`), after the fall.
-const FALL_SECONDS: f32 = 1.0;
+/// Seconds the fall into a knockdown takes (`Upright` `KnockDown`): the
+/// stand-in clip's length ([`FightClips::stand_in`]) when the rig has it,
+/// else this, its length (from samples: 0x9D886544 is 0.30 s; Xenia:
+/// `KnockedDown` 0.28 to 0.35 s after the body goes limp).
+pub const FALL_SECONDS: f32 = 0.30;
+/// Seconds someone lies knocked down when nothing gave a time down
+/// (invented). The time down the 360 sets counts from when they lie
+/// (`KnockedDown` `Idle`), after the fall.
 const KNOCKED_SECONDS: f32 = 10.0;
-const GETUP_SECONDS: f32 = 1.5;
+/// Seconds getting up takes (`KnockedDown` `Getup`, mode `NONE`): its
+/// clip's length ([`FightClips::getup`]) when the rig has it, else this,
+/// its length (from samples: 0xAEB6C9BD is 0.93 s; Xenia: the get-up
+/// action 0xA43386B8 held 0.94 to 0.98 s before `Upright` `Idle`).
+pub const GETUP_SECONDS: f32 = 0.93;
+/// Seconds being subdued takes (invented).
 const SUBDUE_SECONDS: f32 = 1.0;
+
+/// How long a person's knockdown lasts from going limp to standing in
+/// `Upright` `Idle`, as the 360's human states run it: the fall into
+/// `KnockedDown` (`fall`, the stand-in's length), then lying until both
+/// their time down (`down`, 0x8225CAE0 against the record's +0x38) is
+/// over and their limp body has `settled` (it lain still over 0.5 s, or
+/// been limp over 19 s: [`LimpTimers::settled`], counted from the limp
+/// itself), then the get-up clip (`getup`).
+#[cfg(test)]
+pub fn down_to_idle(fall: f32, down: f32, settled: f32, getup: f32) -> f32 {
+    let lying = down.max(settled - fall).max(0.0);
+    fall + lying + getup
+}
 
 impl Down {
     /// The human state (`Stance.Action`) it is.
@@ -2576,7 +2604,8 @@ impl Npc {
         if !self.alive || self.down.is_some() {
             return;
         }
-        self.down = Some(Down::Falling(FALL_SECONDS));
+        let fall = self.clip_seconds(self.clips.stand_in, FALL_SECONDS);
+        self.down = Some(Down::Falling(fall));
         // `Knockdown` is one of the actions the 360 shows `Angry` on.
         self.show(
             m2_engine::face_expression::ANGRY,
@@ -2622,6 +2651,14 @@ impl Npc {
         true
     }
 
+    /// Clip `clip`'s length in their rig, else `or`.
+    fn clip_seconds(&self, clip: Option<usize>, or: f32) -> f32 {
+        clip.and_then(|c| self.rig.clips.get(c))
+            .map(|c| c.clip.header.duration)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(or)
+    }
+
     /// A step of being down: the fall, lying, getting up, the subdue.
     fn update_down(&mut self, dt: f32) {
         let Some(d) = self.down else { return };
@@ -2650,7 +2687,9 @@ impl Npc {
                         .animator
                         .play_action(c, true, m2_engine::blend::action::GETUP);
                 }
-                Some(Down::GettingUp(GETUP_SECONDS))
+                Some(Down::GettingUp(
+                    self.clip_seconds(clips.getup, GETUP_SECONDS),
+                ))
             }
             Down::Knocked(t) => Some(Down::Knocked(t - dt)),
             Down::GettingUp(t) if t - dt <= 0.0 => None,
@@ -10180,6 +10219,50 @@ pub(crate) mod tests {
         s.soldier = true;
         s.hurt(200.0, Vec3::ZERO);
         assert!(s.down.is_none());
+    }
+
+    /// Knocked down for 0.5 s with no limp body (so settled at once):
+    /// the fall (0.30 s), the time down, the get-up (0.93 s) to `Upright`
+    /// `Idle`, measured by stepping as the game does.
+    #[test]
+    fn a_knockdown_takes_the_fall_the_time_down_and_the_getup() {
+        let mut n = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            None,
+        );
+        n.knock_down_for(0.5, Vec3::ZERO);
+        let dt = 1.0 / 60.0;
+        let mut t = 0.0;
+        while n.down.is_some() && t < 30.0 {
+            n.update_down(dt);
+            t += dt;
+        }
+        eprintln!("down to idle: {t:.2} s");
+        let want = down_to_idle(FALL_SECONDS, 0.5, 0.0, GETUP_SECONDS);
+        assert!((t - want).abs() < 2.5 * dt, "{t} against {want}");
+    }
+
+    /// The three Xenia ditches (getupa, b, c): the limp body let her up
+    /// 1.03, 1.76 and 2.36 s after `KnockedDown`, and she was in
+    /// `Upright` `Idle` 2.30, 3.05 and 3.64 s after going limp (average
+    /// 3.00). The chain gives each within a frame or two (the game's
+    /// state changes land on its 30 Hz think).
+    #[test]
+    fn the_xenia_knockdowns_take_as_long() {
+        let runs = [(1.03, 2.30), (1.76, 3.05), (2.36, 3.64)];
+        let mut sum = 0.0;
+        for (lain, seen) in runs {
+            // Her time down (0.4 to 0.6 s) is over by then: the body decides.
+            let t = down_to_idle(FALL_SECONDS, 0.6, FALL_SECONDS + lain, GETUP_SECONDS);
+            assert!((t - seen).abs() < 0.1, "{t} against {seen}");
+            sum += t;
+        }
+        let mean = sum / 3.0;
+        assert!((mean - 3.00).abs() < 0.08, "{mean}");
     }
 
     /// A light or heavy fall plays its impact clip for the armed, not the
