@@ -49,10 +49,12 @@ if ($svc -and $svc.Status -eq 'Running') {
 if (Get-Process Runner.Listener -ErrorAction SilentlyContinue) {
     throw 'a runner (Runner.Listener) is already running; nothing changed'
 }
+New-Item -ItemType Directory -Force (Join-Path $RunnerHome '_diag') | Out-Null
 
+# cmd /s /c strips the outer quotes only, keeping the inner pairs.
 $log = Join-Path $RunnerHome '_diag\run-interactive.log'
 $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" `
-    -Argument "/c `"$RunnerHome\run.cmd`" >> `"$log`" 2>&1" -WorkingDirectory $RunnerHome
+    -Argument "/d /s /c `"`"$RunnerHome\run.cmd`" >> `"$log`" 2>&1`"" -WorkingDirectory $RunnerHome
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
