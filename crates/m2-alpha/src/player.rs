@@ -95,6 +95,9 @@ pub const SWIM_STILL_RATE: f32 = 0.35;
 /// Where it sits and what it looks at on foot are the 360's
 /// ([`Player::foot_rig`]).
 const CAMERA_MIN: f32 = 0.6;
+/// Of the gap to her stance's camera offsets, kept each sixtieth of a
+/// second (0x824C3158: 0.85 at 0x820D2F64).
+const CAMERA_EASE_KEEP: f32 = 0.85;
 /// The on-foot camera's reach at its start, metres (standing, level;
 /// replaced by [`Player::foot_rig`]'s as soon as it updates).
 const CAMERA_DISTANCE: f32 = 3.0;
@@ -355,6 +358,10 @@ pub struct Player {
     pub pitch: f32,
     /// Distance from the look point to the camera this frame.
     camera_distance: f32,
+    /// The on-foot camera's offsets as they ease to her stance's
+    /// ([`Player::ease_camera`]), heights lowered as she aims; `None`
+    /// before the first step.
+    cam_rig: Option<m2_engine::pad_camera::Offsets>,
     /// Seconds since the mouse last turned the camera.
     look_still: f32,
     /// A car camera's drift back behind it ([`ChaseRig::car`]).
@@ -701,6 +708,7 @@ impl Player {
             yaw,
             pitch: -0.2,
             camera_distance: CAMERA_DISTANCE,
+            cam_rig: None,
             chase_target: None,
             aim_lift: 0.0,
             look_still: 0.0,
@@ -1185,6 +1193,7 @@ impl Player {
     }
 
     pub fn update(&mut self, physics: &Physics, intent: Intent, dt: f32) {
+        self.ease_camera(dt);
         // Her face goes on while she is up; down, it stays as it was.
         if !self.down {
             let seed = &mut self.face_seed;
@@ -2142,18 +2151,63 @@ impl Player {
     /// Not ported: the easing of the offsets as she changes stance (they
     /// switch at once here).
     pub fn foot_rig(&self) -> (Vec3, f32) {
-        use m2_engine::pad_camera::{AIM_DROP, AIMING, STANDING, rig, t_at};
-        let (offsets, drop) = if self.aiming {
-            (&AIMING, AIM_DROP)
-        } else {
-            (&STANDING, 0.0)
-        };
-        let (place, look) = rig(t_at(self.pitch, offsets), offsets);
+        use m2_engine::pad_camera::{AIMING, STANDING, rig, t_at};
+        let table = if self.aiming { &AIMING } else { &STANDING };
+        // The share by her stance's own table (the pad turns it so); the
+        // place by the offsets as they ease ([`Player::ease_camera`]).
+        let t = t_at(self.pitch, table);
+        let eased = self.cam_rig.unwrap_or_else(|| self.camera_target());
+        let (place, look) = rig(t, &eased);
         let back = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
         let at = self.character.position;
-        let focus = at + Vec3::Y * (look[0] - drop) + back * look[1];
-        let eye = at + Vec3::Y * (place[0] - drop) + back * place[1];
+        let focus = at + Vec3::Y * look[0] + back * look[1];
+        let eye = at + Vec3::Y * place[0] + back * place[1];
         (focus, eye.distance(focus))
+    }
+
+    /// The eased on-foot camera's place offset `i`'s height, metres (for
+    /// checks).
+    pub fn camera_place_height(&self, i: usize) -> f64 {
+        f64::from(self.cam_rig.unwrap_or_else(|| self.camera_target()).place[i][0])
+    }
+
+    /// Her stance's camera offsets, heights lowered as she aims
+    /// (0x824C3158).
+    fn camera_target(&self) -> m2_engine::pad_camera::Offsets {
+        use m2_engine::pad_camera::{AIM_DROP, AIMING, STANDING};
+        let (mut o, drop) = if self.aiming {
+            (AIMING, AIM_DROP)
+        } else {
+            (STANDING, 0.0)
+        };
+        for p in o.place.iter_mut().chain(o.look.iter_mut()) {
+            p[0] -= drop;
+        }
+        o
+    }
+
+    /// Eases the on-foot camera's offsets to her stance's for `dt`
+    /// seconds. From the 360 code: each frame the chase camera moves each
+    /// of its six points toward the stance's table keeping 0.85 of the
+    /// gap each sixtieth of a second (0x824C3158 calling 0x824C64B0, which
+    /// runs [`m2_engine::pad_camera::approach`] on each component with
+    /// 0.85 from 0x820D2F64). Inferred: the pitch keeps following her
+    /// stance's own table meanwhile (the pad's), so only the place eases.
+    pub fn ease_camera(&mut self, dt: f32) {
+        use m2_engine::pad_camera::approach;
+        let target = self.camera_target();
+        let mut now = self.cam_rig.unwrap_or(target);
+        let pairs = now
+            .place
+            .iter_mut()
+            .chain(now.look.iter_mut())
+            .zip(target.place.iter().chain(target.look.iter()));
+        for (cur, want) in pairs {
+            for k in 0..2 {
+                cur[k] = approach(cur[k], want[k], CAMERA_EASE_KEEP, dt);
+            }
+        }
+        self.cam_rig = Some(now);
     }
 
     /// The point the camera turns about: above her head on foot, above the
@@ -2426,6 +2480,27 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 0x824C3158: aiming in, the camera's offsets ease to the aiming rig,
+    // keeping 0.85 of the gap each sixtieth, not at once.
+    #[test]
+    fn her_camera_eases_to_the_aimed_rig() {
+        use m2_engine::pad_camera::{AIM_DROP, AIMING, STANDING};
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.ease_camera(1.0 / 60.0);
+        assert_eq!(p.cam_rig.unwrap(), STANDING);
+        p.aiming = true;
+        p.ease_camera(1.0 / 60.0);
+        let y = p.cam_rig.unwrap().place[1][0];
+        let want = AIMING.place[1][0] - AIM_DROP;
+        let from = STANDING.place[1][0];
+        // One sixtieth: 15% of the way.
+        assert!((y - (from + (want - from) * 0.15)).abs() < 1e-4, "{y}");
+        for _ in 0..120 {
+            p.ease_camera(1.0 / 60.0);
+        }
+        assert!((p.cam_rig.unwrap().place[1][0] - want).abs() < 1e-3);
+    }
 
     // The on-foot camera's eye and focus are the 360 rig's (0x824C3158):
     // level and standing it looks at 1.5 to 2 m up from about 2 to 3 m
