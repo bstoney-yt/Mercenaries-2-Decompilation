@@ -869,6 +869,28 @@ pub enum Trigger {
     Off,
 }
 
+/// How far past a hit on a vehicle a round is cast on to reach its riders,
+/// metres (`Hit_IntoVehicle` 0x8228BD70 casts from this far before the
+/// hit to this far after it). From the 360 code.
+pub const INTO_VEHICLE_REACH: f32 = 2.0;
+
+/// Whether a round of `DamageKey` `round` striking a vehicle whose
+/// `ModifierKey` is `row` goes on into it to hit who rides inside, as the
+/// 360's hit applies it (`Hit_Apply` 0x8228BFA8): a `Bullet` into a `Car`,
+/// a `BulletLarge` into a `Car` or an `Armor` target. From the 360 code.
+/// Not checked here: the 360 also needs the hit to be on no node or on
+/// nodes 0x1BAC1BC7 or 0x3E748631 (which parts those are is not known).
+pub fn goes_into_vehicle(round: u32, row: u32) -> bool {
+    let (car, armor) = (name_hash("Car"), name_hash("Armor"));
+    if round == name_hash("Bullet") {
+        row == car
+    } else if round == name_hash("BulletLarge") {
+        row == car || row == armor
+    } else {
+        false
+    }
+}
+
 /// An AI gunner's fire cycle (its mind's +0x84 and +0x88, as `HeliAttack`
 /// keeps them, 0x822B0578): each time the cycle runs out a new one
 /// starts, its burst [`FireHint::cycle`]'s length, the next after the
@@ -2180,6 +2202,20 @@ mod tests {
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
         assert_eq!(a.human_speed(), 300.0);
+    }
+
+    // Rifle rounds go on into cars; heavy rounds into cars and armour;
+    // rockets and anything into a tank's `Tank` row don't.
+    #[test]
+    fn rounds_go_on_into_cars() {
+        let k = name_hash;
+        assert!(goes_into_vehicle(k("Bullet"), k("Car")));
+        assert!(!goes_into_vehicle(k("Bullet"), k("Armor")));
+        assert!(goes_into_vehicle(k("BulletLarge"), k("Car")));
+        assert!(goes_into_vehicle(k("BulletLarge"), k("Armor")));
+        assert!(!goes_into_vehicle(k("Rocket"), k("Car")));
+        assert!(!goes_into_vehicle(k("Bullet"), k("Tank")));
+        assert_eq!(INTO_VEHICLE_REACH, 2.0);
     }
 
     // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45.
