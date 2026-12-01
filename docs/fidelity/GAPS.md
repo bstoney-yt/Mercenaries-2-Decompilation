@@ -276,7 +276,13 @@ The mapping of Havok's position motor onto rapier is inferred.
 **Root motion vs. code-driven movement** · Unknown pending investigation ·
 P2
 
-1. **Original:** *Unknown.* From recovered data, locomotion clips carry
+1. **Original:** *Recovered (2026-12-01,
+   [locomotion.md](locomotion.md)).* The stance and action table's
+   `Driven` column decides: `true` or `gravity` rows (hijacks, vehicle
+   entry and exit, ladders, pickups, vaults, dives, cover moves, long
+   staggers) move the body by the clip's root through the character,
+   capped at 30 m/s; every other row is moved by code. Earlier note:
+   from recovered data, locomotion clips carry
    their travel on the root track. We haven't established whether the
    game moves the character by the clip (root motion), by code, or each
    in different states such as hijacks, vaults, climb-outs and melee.
@@ -328,8 +334,11 @@ P2
 
 **Instant starts and stops, full air control** · Animation/movement · P1
 
-1. **Original:** *Unknown.* Footage would show whether the heroes ease
-   into and out of a run. Nothing has been measured, and footage would
+1. **Original:** *Mostly recovered.* The start, turn, run stop and air
+   control are ported (`on_foot.rs`); the character's slope limit (60°),
+   its 0.1 m capsule lift and the absence of a step height are in
+   [locomotion.md](locomotion.md) (2026-12-01). Earlier note: footage
+   would show whether the heroes ease into and out of a run. Nothing has been measured, and footage would
    show only the visible result, not the controller's internals.
 2. **Ours:** The wanted horizontal velocity is the direction times the
    gait speed (`crates/m2-alpha/src/player.rs:824` to `:840`).

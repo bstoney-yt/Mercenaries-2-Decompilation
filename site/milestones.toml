@@ -1,0 +1,87 @@
+# Milestones on the progress site (site/ -> GitHub Pages), newest is shown
+# first. Our own words only: no game text, no addresses, no names.
+# Add one when something a player would notice lands.
+
+[[milestone]]
+date = "2026-10-02"
+title = "First code: the archive reader and a backend-agnostic renderer"
+detail = "The game's .wad archives read at run time from your own install; drawing goes through one render-backend trait."
+pr = 4
+
+[[milestone]]
+date = "2026-10-03"
+title = "A native game: streamed world, physics, people, combat, HUD"
+detail = "The first playable build, rendering through wgpu."
+pr = 22
+
+[[milestone]]
+date = "2026-10-04"
+title = "The first contract plays through, from the game's own mission scripts"
+pr = 30
+
+[[milestone]]
+date = "2026-10-08"
+title = "From the first mission into free roam"
+pr = 42
+
+[[milestone]]
+date = "2026-10-30"
+title = "Fidelity audit: every known gap from the original written down"
+detail = "The gap tracker and the still-invented list start here."
+pr = 166
+
+[[milestone]]
+date = "2026-11-01"
+title = "Tanks drive as the 360 code does"
+pr = 228
+
+[[milestone]]
+date = "2026-11-02"
+title = "Helicopters fly as the 360 code does"
+pr = 243
+
+[[milestone]]
+date = "2026-11-04"
+title = "Soldiers plan with the original's goal planner"
+pr = 273
+
+[[milestone]]
+date = "2026-11-04"
+title = "Pursuit cars sent by road and driven by the original's AI"
+pr = 324
+
+[[milestone]]
+date = "2026-11-11"
+title = "Physics steps like the original: one to three equal steps a frame"
+pr = 396
+
+[[milestone]]
+date = "2026-11-11"
+title = "Soldiers choose targets and weapons as the original does"
+pr = 490
+
+[[milestone]]
+date = "2026-11-18"
+title = "Ragdolls built from the game's own ragdoll asset"
+pr = 703
+
+[[milestone]]
+date = "2026-11-25"
+title = "Launcher, and saves in the original's save record layout"
+pr = 781
+
+[[milestone]]
+date = "2026-11-25"
+title = "A nightly autoplay runner for every story contract"
+pr = 788
+
+[[milestone]]
+date = "2026-12-01"
+title = "In-game checks on every gameplay pull request"
+detail = "A labelled pull request runs the Beta on real hardware and posts PASS or FAIL."
+pr = 917
+
+[[milestone]]
+date = "2026-12-01"
+title = "First full measure of the program: 2,742 of 38,832 functions mapped"
+pr = 922

@@ -64,15 +64,15 @@ counts and method: [coverage.md](coverage.md).
 
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
-| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 288 |
-| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 67 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 657 |
-| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,056 |
-| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 127 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 105 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 140 |
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 299 |
+| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 72 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 719 |
+| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,183 |
+| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 128 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 114 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 143 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 27 |
-| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 34 |
+| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 38 |
 
 The ranges were named from the strings, class names and Lua natives their
 functions use. Their edges are rounded to 64 KB, so they're approximate.
@@ -89,19 +89,23 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 | Contact listeners 0x8263B1D8 and 0x82641738; an empty car's brakes |
 | Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | How cargo hangs from the winch |
 | Hijack | ported | 0x82332370, 0x82332750 | |
-| On-foot movement | partial | setup 0x82176F38, 0x8217A2D0 | Start and stop speeds, air control, swimming |
+| On-foot movement | mapped, partly ported ([fidelity/locomotion.md](fidelity/locomotion.md)) | setup 0x82176F38; step 0x8217A2D0; people's frame 0x8217B628; stance 0x82178110; clip-driven moves 0x82179F40 | What fills the push vector (+0x604, +0x7E4); who reads `MaxFallSpeed` and `JumpGraceSeconds` |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
-| Weapons and homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458 | The rocket's hit radius, the line of sight for locks |
+| Weapons and homing | mapped, partly ported ([fidelity/weapons.md](fidelity/weapons.md)) | fire 0x82284678; shot loop 0x82283A10; gun update 0x8227F958; round spawn 0x82297C00, launch 0x82298208, hit test 0x82296940, hit 0x8228BFA8; lock box test 0x822938C0, 0x82294318 | What ends a round's flight; who reads `Accel` and `MinVelocity`; the friendly-fire rule in 0x82287CF8 |
 | Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 | The impulse on a vehicle wrecked by a blast |
-| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 | The combat mover (being ported), grenade throws |
+| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8; stimuli ([fidelity/stimuli.md](fidelity/stimuli.md)) 0x822F38D8, 0x822F2F90, 0x822F4178 | The combat mover (being ported), grenade throws |
 | Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 | |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 | |
-| Hibernation and world streaming | missing | wake 0x8225A6F0, grid loop 0x8225AE18 | How far out objects wake and sleep |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF; mission flow 0x824B8208, 0x822782D8 | The 520 natives not yet cited |
+| Hibernation | mapped, not ported ([fidelity/hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; cell grid 0x82279920; grid job 0x8285B030 | What the viewer flag 0x83632230 tests; the component managers' wake and sleep methods |
+| World streaming | mapped ([fidelity/streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740; request 0x828477C0; request handle 0x82847968; object model levels 0x8226D6B0; quality band 0x8285B030; loading wait 0x8220FEC8 | What 0x821EC308 (one model at Q0) and 0x8224A0C8 (first asset at Q1) belong to; how terrain gets its fine blocks |
+| Script events (`Event.Create`) | mapped, not ported ([fidelity/script-events.md](fidelity/script-events.md)) | manager update 0x8234A7D0; create 0x8234A610; kind table 0x82B76898 | What the 16 message buses are and the messages they carry |
+| Script host (modules, imports, save text) | mapped, not ported ([fidelity/script-host.md](fidelity/script-host.md)) | open libraries 0x8230B3B0; imports 0x8230A838; save text 0x8230BF60 | Which standard libraries are opened; who sets the GC counter 0x8313438C |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (the mission logic itself is in the scripts) | The 393 natives not yet cited |
+| Witness reports (`Report`) | mapped, not ported ([fidelity/reporters.md](fidelity/reporters.md)) | reporter update 0x822F7158; end 0x822F6E18; tally 0x822D1DB8 | Which perception stimuli count as which infraction event (0x822DF388); the victim value store 0x83653DC4 |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives | |
-| UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 | Gradients, filters and blend modes in the Flash renderer |
+| UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); gradients, filters and blend modes in the Flash renderer |
 | Animation | partial | animation graph 0x82800000-0x8280FFFF | Transition blend times, the clip-rate limits, the upper and lower body mask |
 | Music and sound | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 | The Pal mixer's voice levels |
 | Renderer effects | partial | atmosphere 0x821B5608; particles 0x821E3F38 | |
@@ -111,6 +115,20 @@ The open questions for each system are written up in
 [fidelity/GAPS.md](fidelity/GAPS.md). The values that are still invented are
 listed in that file's "Still invented" section. Each one is a good target,
 because a finding replaces a guess.
+
+## Tips for reading the program
+
+- The game's own classes carry no type names and its asserts were stripped,
+  so work from callers, data references and parameter names: many components
+  register their fields by name (search for a field name such as
+  `HibernationControl` or `Distance`).
+- The Lua natives are registered by name, so they are a good way in to any
+  system the scripts use.
+- Small functions with hundreds of callers (store look-ups, locks) are worth
+  naming first; they make everything around them easier to read.
+- A finished system is written up in `docs/fidelity/`, for example
+  [hibernation.md](fidelity/hibernation.md): one section per stage, an
+  evidence label on each, and a list of what is still open.
 
 ## Other ways to help
 

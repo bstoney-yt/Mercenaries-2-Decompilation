@@ -1352,10 +1352,9 @@ mod tests {
     fn the_pitch_limits_are_the_offsets_angles() {
         assert!((pitch_at(0.0, &STANDING).to_degrees() + 46.975).abs() < 0.01);
         assert!((pitch_at(1.0, &STANDING).to_degrees() - 50.194).abs() < 0.01);
-        assert_eq!(
-            PITCH_RANGE,
-            [pitch_at(0.0, &STANDING), pitch_at(1.0, &STANDING)]
-        );
+        // Within a float's last digit: atan2 differs by platform.
+        assert!((PITCH_RANGE[0] - pitch_at(0.0, &STANDING)).abs() < 1e-6);
+        assert!((PITCH_RANGE[1] - pitch_at(1.0, &STANDING)).abs() < 1e-6);
         assert!((pitch_at(0.0, &AIMING).to_degrees() + 33.23).abs() < 0.01);
         assert!((pitch_at(1.0, &AIMING).to_degrees() - 50.71).abs() < 0.01);
         // Rising all the way, and t_at is its inverse.
