@@ -142,6 +142,22 @@ pub fn fall_impact(limits: &FallLimits, distance: f32) -> Option<Fell> {
     }
 }
 
+/// The bounds the program keeps a template's `PhysicsPropertyGravityScaler`
+/// `Scale` within: -10 and 10 (0x82DE8C30, 0x820BAEEC).
+pub const GRAVITY_SCALE_LIMITS: (f32, f32) = (-10.0, 10.0);
+
+/// The downward pull, m/s², on a person whose template scales gravity by
+/// `scale` (the paratroopers' 0.2) when it would otherwise be `gravity`.
+///
+/// From the 360 code: the object physics setup (0x821831B0) looks the
+/// object up in the `PhysicsPropertyGravityScaler` store (0x83651B64) and
+/// gives its rigid bodies an action (vtable 0x820C8284) holding the scale,
+/// clamped to [`GRAVITY_SCALE_LIMITS`]. That the walking capsule a person
+/// falls as (`InAir.Fall`) is among those bodies is inferred, not read.
+pub fn scaled_gravity(gravity: f32, scale: f32) -> f32 {
+    gravity * scale.clamp(GRAVITY_SCALE_LIMITS.0, GRAVITY_SCALE_LIMITS.1)
+}
+
 /// How far a person fell: the height they left the ground at less the
 /// height they came down at.
 ///
@@ -156,6 +172,52 @@ pub fn fall_impact(limits: &FallLimits, distance: f32) -> Option<Fell> {
 pub struct FallWatch {
     airborne: bool,
     left_at: f32,
+}
+
+/// How far a limp body fell: from the highest it reached in the air to
+/// where it came down.
+///
+/// From the 360 code (0x82191560, each update of a limp body from
+/// 0x82190470): touching nothing, it starts watching at its height then
+/// and raises that to the highest it reaches; touching something (its
+/// contact count this update) while its vertical speed is over
+/// [`LIMP_LANDING_SPEED`], it has landed: the highest less its height
+/// now is sent as a fall (kind 7, when over 0) and the watch ends.
+/// Touching while still going down faster, it keeps watching. So a body
+/// thrown up falls from the top of its arc, and one made in the air from
+/// where it was made.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct LimpFallWatch {
+    watching: bool,
+    highest: f32,
+}
+
+/// A limp body touching something has landed once its vertical speed is
+/// over this, m/s (0x82DE8960).
+pub const LIMP_LANDING_SPEED: f32 = -5.0;
+
+impl LimpFallWatch {
+    /// One update: `touching` something, at height `y`, going up at
+    /// `vy` m/s. Returns the distance fallen on the update it lands.
+    pub fn step(&mut self, touching: bool, y: f32, vy: f32) -> Option<f32> {
+        if !self.watching {
+            if !touching {
+                self.watching = true;
+                self.highest = y;
+            }
+            return None;
+        }
+        if touching {
+            if vy > LIMP_LANDING_SPEED {
+                self.watching = false;
+                let fell = self.highest - y;
+                return (fell > 0.0).then_some(fell);
+            }
+            return None;
+        }
+        self.highest = self.highest.max(y);
+        None
+    }
 }
 
 impl FallWatch {
@@ -706,6 +768,49 @@ mod tests {
         // The messages' names hash to the program's words.
         assert_eq!(m2_assets::name_hash(FallImpact::Light.name()), 0x9e1b_18f4);
         assert_eq!(m2_assets::name_hash(FallImpact::Heavy.name()), 0x5648_2a61);
+    }
+
+    #[test]
+    fn a_gravity_scale_is_kept_within_ten_either_way() {
+        // The paratroopers' 0.2 of the program's 9.8.
+        assert!((scaled_gravity(9.8, 0.2) - 1.96).abs() < 1e-5);
+        assert_eq!(scaled_gravity(9.8, 1.0), 9.8);
+        assert_eq!(scaled_gravity(1.0, 25.0), 10.0);
+        assert_eq!(scaled_gravity(1.0, -25.0), -10.0);
+    }
+
+    #[test]
+    fn a_paratrooper_dropped_high_takes_the_deadly_falls_damage() {
+        // Dropped 100 m over the ground (`paradroplocation` flies its plane
+        // that high), a soldier's limits make the fall deadly whatever the
+        // pull: the distance is the height left less the height landed.
+        let mut w = FallWatch::default();
+        assert_eq!(w.step(true, 140.0), None);
+        let fell = w.step(false, 40.0).unwrap();
+        assert_eq!(
+            fall_impact(&FallLimits::default(), fell).map(|f| f.damage),
+            Some(FALL_DEATH_DAMAGE)
+        );
+    }
+
+    #[test]
+    fn a_limp_body_falls_from_the_top_of_its_arc_once_slow_enough() {
+        let mut w = LimpFallWatch::default();
+        // Lying: nothing.
+        assert_eq!(w.step(true, 0.2, 0.0), None);
+        // Thrown: up from 1.0 to 4.6, down again.
+        assert_eq!(w.step(false, 1.0, 9.0), None);
+        assert_eq!(w.step(false, 4.6, 0.0), None);
+        assert_eq!(w.step(false, 2.0, -8.0), None);
+        // Touching while still falling fast: not yet.
+        assert_eq!(w.step(true, 0.4, -7.0), None);
+        // Slower: landed, from the top.
+        let d = w.step(true, 0.3, -2.0).unwrap();
+        assert!((d - 4.3).abs() < 1e-5, "{d}");
+        assert_eq!(w.step(true, 0.3, 0.0), None);
+        // A hop that comes down higher: no fall.
+        assert_eq!(w.step(false, 0.3, 1.0), None);
+        assert_eq!(w.step(true, 0.5, 0.0), None);
     }
 
     #[test]

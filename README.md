@@ -165,6 +165,7 @@ cargo run --release -p m2-assets --example gltf -- view dumps/jen.glb --world du
 | [`m2-hook`](crates/m2-hook) | Symbol tables and the per-function original/Rust switch |
 | [`m2-oracle`](crates/m2-oracle) | Differential tests against original functions (opt-in) |
 | [`m2-runsum`](crates/m2-runsum) | Summarizes an autoplay run from its log |
+| [`m2-nightly`](crates/m2-nightly) | Nightly autoplay of every contract: flags breaks, files issues ([docs](docs/nightly-autoplay.md)) |
 | [`m2-loader`](crates/m2-loader) | The original in-process DLL approach (parked) |
 
 [`symbols/`](symbols) tracks every identified function: name, address, signature and
@@ -189,4 +190,4 @@ translation status (see [symbols/README.md](symbols/README.md)).
 
 *Mercenaries 2: World in Flames* is a trademark of Electronic Arts Inc. This project is not affiliated with or endorsed by Electronic Arts or Pandemic Studios.
 
-<sub>Licensed under MIT or Apache-2.0, at your option. The license covers this repository's own code only.</sub>
+<sub>Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The license covers only this repository's original code. Game data and assets are not included and remain the property of their owners.</sub>

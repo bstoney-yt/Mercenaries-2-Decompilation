@@ -100,7 +100,8 @@ fn yaw_of(rotation: Quat) -> f32 {
 /// `PhysicalLink`'s hardpoint on its own model, placed as its prop stands
 /// (world), and its weapon model's `Muzzle` node from that model's origin.
 /// From samples: both nodes (PmcCon031's launchers' hardpoint stands over
-/// their sandbags, the muzzle out along the weapon's +z).
+/// their sandbags, the muzzle out along the weapon's +z). A weapon without
+/// a muzzle node gives a zero offset.
 pub fn barrel<R: std::io::Read + std::io::Seek>(
     source: Option<&mut m2_engine::AssetSource<R>>,
     props: &Props,
@@ -123,7 +124,13 @@ pub fn barrel<R: std::io::Read + std::io::Seek>(
          muzzle {muzzle:?}",
         m.entity, m.model, m.hardpoint, m.weapon.model
     );
-    Some((p.position + p.rotation * mount?, muzzle?))
+    // No weapon muzzle node (the M101A1 has no weapon model; its hardpoint
+    // is its own model's muzzle node): the round starts at the hardpoint,
+    // as the 360's shot origin (0x8227F698) takes the named node itself.
+    Some((
+        p.position + p.rotation * mount?,
+        muzzle.unwrap_or(Vec3::ZERO),
+    ))
 }
 
 /// Where she gets on an emplaced gun and where she mans it, from its
@@ -136,6 +143,8 @@ pub struct SeatPoints {
     pub entrance: Vec3,
     pub use_distance: f32,
     pub seat: Vec3,
+    /// The seat's name (its `SeatLink`'s, `3a7f35d1` on every emplaced gun).
+    pub seat_link: u32,
     pub turret: Option<m2_engine::seats::TurretRecord>,
 }
 
@@ -169,7 +178,44 @@ pub fn seat_points<R: std::io::Read + std::io::Seek>(
         entrance: node(entrance.hardpoint)?,
         use_distance: entrance.params.use_distance,
         seat: node(seat.hardpoint)?,
+        seat_link: seat.name,
         turret: s.turret_of(k).copied(),
+    })
+}
+
+/// The turret of emplaced gun `m` as `record` turns it on the gun's
+/// model ([`crate::combat::MannedTurret`]), straight ahead; `None` when
+/// the model can't be read or has neither of the record's bones.
+pub fn turret<R: std::io::Read + std::io::Seek>(
+    source: Option<&mut m2_engine::AssetSource<R>>,
+    props: &Props,
+    m: &Manned,
+    record: m2_engine::seats::TurretRecord,
+) -> Option<crate::combat::MannedTurret> {
+    let data = source?.model(m.model).ok()?;
+    let parsed = data.parse().ok()?;
+    let skeleton = m2_engine::Skeleton::from_nodes(&parsed.nodes);
+    let aimer = m2_engine::vehicle::Aimer::of_skeleton(record, &skeleton)?;
+    // Its weapon's hardpoint node, posed with the turret
+    // ([`crate::combat::MannedTurret::hardpoint`]).
+    let hardpoint = parsed
+        .nodes
+        .iter()
+        .position(|n| n.name_hash == m.hardpoint)
+        .zip(props.get(m.entity))
+        .map(|(i, (p, _))| (i, p.position, p.rotation));
+    eprintln!(
+        "placed: emplaced gun {:#x}: turret yaw bone {:x?} pitch bone {:x?}, hardpoint node {:?}",
+        m.entity,
+        record.bone_yaw,
+        record.bone_pitch,
+        hardpoint.map(|h| h.0)
+    );
+    Some(crate::combat::MannedTurret {
+        aimer,
+        rest: skeleton.model_matrices(&skeleton.rest_pose()),
+        aim: (0.0, 0.0),
+        hardpoint,
     })
 }
 
@@ -415,6 +461,8 @@ impl Placed {
             hardpoint,
             barrel: None,
             seat: None,
+            seat_link: None,
+            turret: None,
         })
     }
 
