@@ -22,6 +22,7 @@ per-item exception only when the original data or code proves it.
 | [hibernation.md](hibernation.md) | The 360's hibernation: the cell grid, the wake test, the budgeted wake queue, attached objects |
 | [streaming.md](streaming.md) | The 360's resource manager: levels, read queues, read order and caps, and what the loading screen waits for |
 | [script-events.md](script-events.md) | The 360's `Event` library: the 44 event kinds, their channels, and the order events fire in each frame |
+| [script-host.md](script-host.md) | The 360's script host: the globals the scripts see, modules, imports and asset requests, GC pacing, and how the save text is written |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
 and the project's notes. It was done without the PC: nothing here was
