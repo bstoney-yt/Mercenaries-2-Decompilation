@@ -16,10 +16,14 @@ Which objects are simulated near the player is a separate system,
   banks) is a **resource** in one resource manager, the object at
   `*0x82E7DDE8`. A resource is named by two hashes: its name and its type
   (a layer's type hash is 0xE6B81A54).
-- Code asks for a resource **at a level, 0 to 3**, and keeps a reference
-  count per level. The resource's level is the lowest level anyone holds.
-  Its archive blocks for that level and the levels above it are queued for
-  reading.
+- Levels are the archives' **quality tiers**: every block is tagged
+  `_Q3` (coarsest) to `_Q0` (finest), and an asset has up to one block per
+  tier. Code asks for a resource at a level and keeps a reference count per
+  level. The resource's level is the lowest level anyone holds, and the
+  blocks for that level and every coarser one are queued.
+- A read's **priority is authored in the archive**: each block's `P` value,
+  which is always 3 minus its tier (Q3 blocks are P0 and read first, Q0
+  blocks are P3 and read last).
 - Each frame the manager starts reads in **priority order**, under a cap on
   bytes in flight and a cap on reads in flight. It commits finished reads
   when the GPU heaps have room.
@@ -116,8 +120,124 @@ Read request fields used: +0x18 priority value, +0x1C level, +0x20
 reference weight, +0x3C archive id, +0x4C size, +0x50/+0x54 sizes, +0x58
 block id, +0x5A level index.
 
-Where the priority value comes from (distance to the player, level, or
-both) is not traced yet.
+## Priority and levels in the archives (recovered code, checked on the data)
+
+- The archive object (`Archive_OpenStep` 0x82848C40) reads the 0x48-byte
+  header, the INDX table (12 bytes a block) and the ASET table (16 bytes
+  an asset), and hashes the assets by name (`Archive_BuildAssetHash`
+  0x828489E0). These are the tables `m2-assets` `wad.rs` already parses.
+- An ASET record's four u16 block indices are the asset's blocks **for
+  levels 0, 1, 2 and 3**; the last one (the field `wad.rs` calls "block
+  index") is level 3, and 0xFFFF means the asset has no block at that
+  level. This replaces "further block indices, meaning unknown". Checked
+  on `vz.wad`: every one of its 30,645 assets has a level-3 block, and for
+  every slot that is filled (5,537 level 0, 8,449 level 1, 10,798 level 2)
+  the block's path ends in the matching `_Q0`, `_Q1` or `_Q2`.
+- `Archive_MakeReadReq` 0x828486B0 makes the read for an asset at level L
+  from the block of level max(L, the asset's finest level). `ReadReq_Init`
+  0x82849848 copies the block's fields into the request: the 4-bit
+  priority value goes to +0x18, the level to +0x5A, the block id to +0x58.
+- The priority value is a 4-bit field of the INDX record. On the PC's
+  `vz.wad` it is bits 8-11 of the u16 at +6 (the field `wad.rs` calls
+  "unknown"). For all 11,370 blocks it equals the `P` number in the
+  block's path (`..._P003_Q0.block`), and P = 3 - Q every time: 3,581
+  blocks are P0/Q3, 1,762 P1/Q2, 3,001 P2/Q1 and 3,026 P3/Q0. Which bits
+  the 360 reads in its own big-endian copy matched this; the PC location
+  was found by comparing with the paths.
+- So the read order is: coarse tiers first, and within a tier forward
+  through the archive (the tie rule above).
+- Who asks for which tier: see the next section.
+
+## Who asks for which level (recovered code)
+
+Every request goes through one of two doors:
+
+- `ResMgr_Request` 0x828477C0 (level as an argument) and `ResMgr_Release`
+  0x82846D48;
+- a 12-byte **request handle**: `ResReq_SetAsset` 0x828478A8,
+  `ResReq_SetLevel` 0x82847968, `ResReq_Submit` 0x82847810 and
+  `ResReq_Release` 0x828476C0. Byte +8 holds the level in bits 5-7, a
+  category in bits 2-4 and "submitted" in bit 1. A new handle starts at
+  level **3**. Changing the level of a submitted handle adds the new
+  level's reference before it drops the old one, so nothing unloads in
+  between.
+
+Both end in the resource type's vtable: **+0x30 adds a reference at a
+level, +0x34 drops one**. Those are the slots an earlier note called
+"0x820CC078 +0x20/+0x24"; that vtable starts 0x10 bytes earlier, at
+0x820CC068. Every resource type with levels points both slots at
+`Res_AddLevelRef` 0x82847D98 and `Res_DropLevelRef` 0x82847E50. Nothing
+else calls them.
+
+All 54 calls to `ResMgr_Request` were read. 51 pass level **3**. These
+include the layers, the scripts' imports, the renderer types and the sound
+banks. The other three are:
+
+- 0x821EC308, which reads a model (type 0x5B724250) at level **0** and
+  walks its contents once. What it builds is not traced.
+- 0x8224A0C8, which takes a shared resource's first asset at level **1**
+  and its other assets at level 3. Which system this is is not traced.
+
+Only four functions change a handle's level:
+
+1. **Object models, by distance** (`ObjModel_SetLevelTree` 0x8226D6B0,
+   from the frame update 0x8221E340). This is the main user of the fine
+   tiers. It is described below.
+2. **`Object.AddQualityRef`** (0x82333050), from the scripts.
+3. `ObjModel_RequestTree` 0x8226DC38, when a model is first requested.
+4. **Parts follow their owner** (`ResParts_SetLevel` 0x8256E970). When a
+   resource's level changes, the manager tells it through vtable +0x40.
+   Three resource types (vtables 0x820CB500, 0x820CA1D0, 0x820CB8E8) then
+   set the same level on the request handles of all their parts (0x170
+   or 0x210 bytes each, handles from part +0xA4). So a model's textures
+   and sub-meshes load at the model's tier.
+
+Everything else stays at Q3.
+
+### Object models: the quality band
+
+The hibernation grid (see [hibernation.md](hibernation.md)) keeps one byte
+per object. The low nibble holds the viewers that keep it awake. The high
+nibble holds a **quality band** from 0 to 4. The grid job
+`HibGrid_TestCellSlots` 0x8285B030 recomputes the band every frame, and
+each change is queued as (object, old byte, new byte).
+
+When the band changes, the frame update 0x8221E340 does one of three
+things:
+
+| Change | What it does |
+|---|---|
+| new band 0 | releases the model request (`ObjModel_ReleaseTree` 0x8226D968) |
+| old band 0 | creates the request at level 4 - band (`ObjModel_RequestTree`) |
+| otherwise | sets the level to **4 - band** (`ObjModel_SetLevelTree`) |
+
+All three also apply to every attached object (the five attach link
+stores). The model request is kept in store 0x836564C0. Its asset comes
+from store 0x836511A4 (type 0x5B724250), or else from store 0x83655EA4
+(type 0x7C569307).
+
+**The band.** The band is computed from the object's template
+`HibernationControl` (`Q2Distance`, `Q1Distance`, `Q0Distance`; defaults
+160, 60 and 20 m), its model's bounding radius R (model record +0x90) and
+d. d is the 3D distance to the nearest player viewer:
+
+| d | Band | Level |
+|---|---|---|
+| under Q0 + R | 4 | 0 (`_Q0`, finest) |
+| under Q1 + R | 3 | 1 |
+| under Q2 + R | 2 | 2 |
+| farther, but the object is awake | 1 | 3 (`_Q3`) |
+| the object is asleep | 0 | released |
+
+- Going to a coarser band waits until d is **7 m** past the edge (the
+  hysteresis 0x820D329C).
+- Only viewers flagged in 0x83632230 count for d. A viewer is flagged when
+  a second test on its player record passes (+0x24 set, +0x3C clear; what
+  that test means is not traced).
+- An object that only unflagged viewers keep awake gets band 1.
+
+With the defaults, a 2 m object is at Q0 within 22 m, Q1 within 62 m, Q2
+within 162 m, and Q3 out to its wake radius (1.2 x `Distance`).
 
 ## Scripts: layers and assets (recovered code)
 
@@ -167,7 +287,9 @@ After 10 quiet ticks the players are let go and the game pushes
 | What | 360 | Rust (`main`) |
 |---|---|---|
 | What is streamed | every resource, by level and priority | the island's tiles, vehicles, props and world pieces near her (`m2-alpha` `game.rs` `streaming_busy`) |
-| Read order | lowest priority value first, forward through the archive on ties | the port's own order |
+| Read order | P value from the archive (coarse tiers first), forward through the archive on ties | the port's own order |
+| Quality tiers | four per asset (Q3 coarse to Q0 fine), referenced per level | not used |
+| Who asks for fine tiers | object models by distance (band table above), `Object.AddQualityRef`, parts following their owner; everything else Q3 | everything within 1000 to 2000 m, nearest first (an invented stopgap, #935) |
 | Limits | bytes in flight, reads in flight, free GPU heap | none |
 | Loading wait | 10 quiet ticks (above), then `WaitForStreaming` | ported in `cover.rs`, with the port's own "quiet" test |
 
@@ -176,12 +298,30 @@ heap checks don't need porting as they are. The parts that change what the
 player sees are the levels (what is wanted at all, and how soon) and the
 priority order.
 
+## Porting it
+
+What the port needs is now known:
+
+1. Read each asset's four level blocks and each block's P value from the
+   archive tables (`wad.rs` has the bytes; it only needs to name them).
+2. Keep a reference count per level per resource. Load the blocks for the
+   lowest referenced level and every coarser one, and unload a level's
+   block when no one holds that level or a finer one.
+3. Order the reads by P, then forward through the archive.
+4. Ask for Q3 by default. Move each object's model to a finer level by
+   its band (the table above), with the 7 m hysteresis, and give its
+   parts the same level.
+
+The PC reads from disk with plenty of memory, so the byte and count caps
+and the GPU-heap check can stay generous (invented values, to be listed).
+
 ## Still open
 
-- How the priority value (request +0x18) is computed.
-- What each level 0 to 3 means for each resource type (layers are
-  requested at 3).
+- What 0x821EC308 (one model at Q0) and 0x8224A0C8 (first asset at Q1)
+  belong to.
+- What the viewer flag 0x83632230 tests on the player record.
 - The type handlers registered in the table at +0x408, one by one.
-- Terrain: which resources the terrain renderer asks for as the player
-  moves (`TerrainMeshRenderable`, 0x821F5270), and at what level.
+- Terrain: its renderer types ask for Q3 only, so its finer blocks
+  (`..._P003_Q0`) must come through an owner's level or an object's band.
+  Which one is not traced (`TerrainMeshRenderable`, 0x821F5270).
 - Where the player's streaming focus (+0x200) is set.
