@@ -79,6 +79,7 @@ pub mod population;
 pub mod projection;
 pub mod ragdoll_camera;
 pub mod ragdoll_launch;
+pub mod read_order;
 pub mod reverb;
 pub mod road_driver;
 pub mod road_graph;
