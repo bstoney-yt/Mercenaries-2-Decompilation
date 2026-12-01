@@ -5522,6 +5522,15 @@ impl MissionLink {
         };
         guids
             .into_iter()
+            // Not the static world's: its place names (`poi_*`) and
+            // atmosphere regions (`rgn_atmo_*`) are watched on "exit" by
+            // scripts that run whatever the contract, and keeping her in
+            // them held her in the town she started in (the nightlies of
+            // 11-28 to 12-01: ChiCon001-003 stood 600 s at the edge of
+            // `poi_cumanafortress`, 100 m across). A contract's own bounds
+            // are its state layer's (`vz_state_pmc`'s `LR_PMCOOB`,
+            // `vz_state_pmccon018`'s `PMCCon018OutOfBounds`).
+            .filter(|&g| !m.static_region(g))
             .filter_map(|g| {
                 let (r, o) = (w.regions.get(&g)?, w.objects.get(&g)?);
                 Some(crate::autoplay::Keep {
