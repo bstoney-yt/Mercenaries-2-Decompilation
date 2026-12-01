@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 299 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 72 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 748 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 819 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,183 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 128 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 114 |
@@ -95,7 +95,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
 | Weapons and homing | mapped, partly ported ([fidelity/weapons.md](fidelity/weapons.md)) | fire 0x82284678; shot loop 0x82283A10; gun update 0x8227F958; round spawn 0x82297C00, launch 0x82298208, hit test 0x82296940, hit 0x8228BFA8; lock box test 0x822938C0, 0x82294318 | What ends a round's flight; who reads `Accel` and `MinVelocity`; the friendly-fire rule in 0x82287CF8 |
 | Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 | The impulse on a vehicle wrecked by a blast |
-| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8; stimuli ([fidelity/stimuli.md](fidelity/stimuli.md)) 0x822F38D8, 0x822F2F90, 0x822F4178; minds and goals ([fidelity/ai-minds.md](fidelity/ai-minds.md)) 0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258 | The combat mover (being ported), grenade throws; which calls 0x822DAA18, 0x822C95D8 and 0x822D8890 make; what sets a person's line-of-fire flag 0x8000000 |
+| Soldier AI | partial | soldier step 0x822B3130; planner and tasks ([fidelity/ai-planner.md](fidelity/ai-planner.md)) 0x822D90D8, 0x822EA808, 0x822D94D8; stimuli ([fidelity/stimuli.md](fidelity/stimuli.md)) 0x822F38D8, 0x822F2F90, 0x822F4178; minds and goals ([fidelity/ai-minds.md](fidelity/ai-minds.md)) 0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258 | The combat mover (being ported), grenade throws; which calls 0x822DAA18, 0x822C95D8 and 0x822D8890 make; what sets a person's line-of-fire flag 0x8000000; the vehicle tasks' state bits; which goals carry a forced task chain |
 | Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 | |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 | |
 | Hibernation | mapped, not ported ([fidelity/hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; cell grid 0x82279920; grid job 0x8285B030 | What the viewer flag 0x83632230 tests; the component managers' wake and sleep methods |
