@@ -204,6 +204,11 @@ translation status (see [symbols/README.md](symbols/README.md)).
 
 ## Contributing
 
+**Help find the rest of the game's functions.** Most of the 360 program's gameplay is
+still unmapped. [docs/CONTRIBUTING-RE.md](docs/CONTRIBUTING-RE.md) lists each system's
+status and known entry points, and shows how to send in a finding (an address, what it
+does and your evidence) with the *Function finding* issue template. No Rust needed.
+
 - [docs/conventions.md](docs/conventions.md) is binding: `#[repr(C)]` for binary
   layouts, unknown fields named by offset, raw FFI only in `m2-sys`.
 - Each change targets one measurable result, measured before and after, with tests
