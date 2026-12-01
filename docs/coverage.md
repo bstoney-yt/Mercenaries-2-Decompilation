@@ -41,6 +41,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | On-foot locomotion mapped ([locomotion.md](fidelity/locomotion.md)): the Havok character's setup, the people's frame, stances, clip-driven actions; 27 functions named | 14 | 2,945 (7.6%) |
 | 2026-12-01 | HUD events mapped ([hud.md](fidelity/hud.md)): the 16 `Gui*` event kinds the engine fires to the scripts, when each fires and with what values; 37 functions named | 56 | 3,001 (7.7%) |
 | 2026-12-01 | Weapons mapped ([weapons.md](fidelity/weapons.md)): the fire cycle, the rounds' spawn, flight and hit test, the drop over range, headshots, hits into cars; 38 functions named | 26 | 3,027 (7.8%) |
+| 2026-12-01 | AI stimuli mapped ([stimuli.md](fidelity/stimuli.md)): what the world offers to be seen and heard, refresh tiers, event stimuli, noise classes; 22 functions named | 22 | 3,049 (7.9%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -68,7 +69,7 @@ row.
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,096 | 299 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 72 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 697 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 719 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,183 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 128 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 114 | Runtime object and component types and their parameters |
