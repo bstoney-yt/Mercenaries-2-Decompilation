@@ -325,32 +325,13 @@ impl Default for SmarterAi {
     }
 }
 
-/// The point `t` (0 to 1) of the way along `route` by length, and the
-/// index of the node its leg starts from: where a path spawner makes a
+/// The point `t` (0 to 1) of the way along `route`'s curve, and the
+/// index of the node its piece starts from: where a path spawner makes a
 /// person (0x822413A0 asks the path for its point at that fraction,
-/// 0x8223B8C8). A route of one point is that point.
+/// 0x8223B8C8, on the Hermite curve through its nodes,
+/// [`m2_engine::path_curve`]). A route of one point is that point.
 pub fn route_point(route: &[Vec3], t: f32) -> (Vec3, usize) {
-    let total: f32 = route.windows(2).map(|w| w[0].distance(w[1])).sum();
-    let Some(&first) = route.first() else {
-        return (Vec3::ZERO, 0);
-    };
-    if total <= 0.0 {
-        return (first, 0);
-    }
-    let mut left = t.clamp(0.0, 1.0) * total;
-    for (i, w) in route.windows(2).enumerate() {
-        let len = w[0].distance(w[1]);
-        if left <= len || i + 2 == route.len() {
-            let f = if len > 0.0 {
-                (left / len).min(1.0)
-            } else {
-                0.0
-            };
-            return (w[0].lerp(w[1], f), i);
-        }
-        left -= len;
-    }
-    (first, 0)
+    m2_engine::path_curve::PathCurve::new(route).point_at(t)
 }
 
 /// The clip a fall of `impact` plays (0x82205F20): `FallImpactLight`'s
@@ -10361,31 +10342,22 @@ pub(crate) mod tests {
         assert!(s.down.is_none());
     }
 
-    /// A path spawner's person starts at the point that fraction of its
-    /// route's length along (0x822413A0, 0x8223B8C8).
+    /// A path spawner's person starts on its route's curve: at the ends
+    /// for 0 and 1, and on a straight route on its line.
     #[test]
-    fn a_route_point_is_that_fraction_of_its_length_along() {
+    fn a_route_point_is_on_the_routes_curve() {
         let route = [
             Vec3::ZERO,
             Vec3::new(10.0, 0.0, 0.0),
-            Vec3::new(10.0, 0.0, 30.0),
+            Vec3::new(30.0, 0.0, 0.0),
         ];
-        let (p, i) = route_point(&route, 0.0);
-        assert_eq!((p, i), (Vec3::ZERO, 0));
-        let (p, i) = route_point(&route, 0.125);
-        assert!(
-            (p - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-4 && i == 0,
-            "{p} {i}"
-        );
-        let (p, i) = route_point(&route, 0.5);
-        assert!(
-            (p - Vec3::new(10.0, 0.0, 10.0)).length() < 1e-4 && i == 1,
-            "{p} {i}"
-        );
+        assert_eq!(route_point(&route, 0.0), (Vec3::ZERO, 0));
         let (p, i) = route_point(&route, 1.0);
+        assert!((p - route[2]).length() < 1e-4 && i == 1, "{p} {i}");
+        let (p, _) = route_point(&route, 0.5);
         assert!(
-            (p - Vec3::new(10.0, 0.0, 30.0)).length() < 1e-4 && i == 1,
-            "{p} {i}"
+            p.y.abs() < 1e-5 && p.z.abs() < 1e-5 && p.x > 0.0 && p.x < 30.0,
+            "{p}"
         );
     }
 

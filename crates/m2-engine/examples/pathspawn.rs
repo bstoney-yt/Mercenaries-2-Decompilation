@@ -5,7 +5,8 @@
 //! such spawner in the world whose own place stands more than 2 m above
 //! the floor while its path is on the floor, and checks the two fort
 //! walkway spawners of ChiCon001: every point of their paths must lie
-//! within 1 m of solid floor.
+//! within 1 m of solid floor. Points are on the path's Hermite curve
+//! ([`m2_engine::path_curve`]), as the 360 places them.
 //!
 //! `cargo run --release -p m2-engine --example pathspawn -- <install>`
 
@@ -136,17 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The point `t` of the way along `route` by length (as the spawner asks
+/// The point `t` of the way along `route`'s curve (as the spawner asks
 /// its path, 0x8223B8C8).
 fn m2_engine_route_point(route: &[Vec3], t: f32) -> Vec3 {
-    let total: f32 = route.windows(2).map(|w| w[0].distance(w[1])).sum();
-    let mut left = t * total;
-    for w in route.windows(2) {
-        let len = w[0].distance(w[1]);
-        if left <= len {
-            return w[0].lerp(w[1], if len > 0.0 { left / len } else { 0.0 });
-        }
-        left -= len;
-    }
-    *route.last().unwrap_or(&Vec3::ZERO)
+    m2_engine::path_curve::PathCurve::new(route).point_at(t).0
 }
