@@ -344,6 +344,8 @@ struct Store {
     trace: Vec<String>,
     /// Game time, seconds.
     now: f64,
+    /// The game is paused: `GuiGameTimer` passes 0 ([`Events::set_game_paused`]).
+    paused: bool,
     /// The Lua state, for the strings minigames answer with.
     lua: LuaRef,
     /// Kinds pending events were made of that [`check`] doesn't know
@@ -740,6 +742,13 @@ impl Events {
     /// Advances game time by `dt` seconds and fires every event whose
     /// condition holds. Callbacks run after the checks, so events they
     /// create wait for the next update. Returns the callbacks that failed.
+    /// Whether the game is paused: from the 360 code, `GuiGameTimer`
+    /// passes the game's frame time (0x83133EF0), which is 0 while paused,
+    /// where `GuiUpdate` and `GuiAnimateUpdate` pass the real one.
+    pub fn set_game_paused(&self, paused: bool) {
+        self.store.borrow_mut().paused = paused;
+    }
+
     pub fn update(&self, dt: f64, world: &dyn World) -> Vec<EventError> {
         let (accepted, mut errors) = self.filter_posts();
         let fired = self.due(dt, world, &accepted);
@@ -817,7 +826,7 @@ impl Events {
                 };
                 // The wildcard characters stand for her ([`with_wildcards`]).
                 with_wildcards(&mut h, &p, world);
-                let checked = check(&p, &h, now, &posted, accepted, world);
+                let checked = check(&p, &h, (now, s.paused), &posted, accepted, world);
                 let extra = match checked {
                     Check::Fire(extra) => Some(vec![extra]),
                     Check::FireWords(mut extra, words) => {
@@ -1502,7 +1511,7 @@ fn health_comparison(s: &str) -> Option<(bool, bool, bool)> {
 fn check(
     p: &Pending,
     h: &Live,
-    now: f64,
+    (now, paused): (f64, bool),
     posted: &[(String, Value)],
     accepted: &Accepted,
     world: &dyn World,
@@ -2031,9 +2040,16 @@ fn check(
             }
         }
         // { }: every update, passing the seconds since it last fired
-        // (`SupportTimer._EventCallback(self, dt)` adds them up).
-        "GuiUpdate" | "GuiGameTimer" => {
-            let step = now - p.last;
+        // (`SupportTimer._EventCallback(self, dt)` adds them up). From the
+        // 360 code: `GuiUpdate` (0x8234CCC8) and `GuiAnimateUpdate`
+        // (0x8234EE80) pass the real frame time, `GuiGameTimer`
+        // (0x8234CE10) the game's, 0 while paused.
+        "GuiUpdate" | "GuiAnimateUpdate" | "GuiGameTimer" => {
+            let step = if paused && p.kind == "GuiGameTimer" {
+                0.0
+            } else {
+                now - p.last
+            };
             crate::gui_runtime::note_fired(p.kind.as_str(), format!("{step:.4}"), 1);
             Check::Fire(vec![Value::Number(step)])
         }
@@ -2212,6 +2228,38 @@ mod tests {
         }
         let total: f64 = host.lua().globals().get("total").unwrap();
         assert!((total - 2.0).abs() < 1e-9, "{total}");
+    }
+
+    #[test]
+    fn the_game_timer_passes_0_while_paused_and_the_gui_ones_real_time() {
+        // From the 360 code: `GuiGameTimer` the game's frame time (0
+        // paused), `GuiUpdate` and `GuiAnimateUpdate` the real one.
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "game, gui, anim = 0, 0, 0 \
+                 Event.CreatePersistent(Event.GuiGameTimer, {}, function(dt) game = game + dt end) \
+                 Event.CreatePersistent(Event.GuiUpdate, {}, function(dt) gui = gui + dt end) \
+                 Event.CreatePersistent(Event.GuiAnimateUpdate, {}, function(dt) anim = anim + dt end)",
+            )
+            .exec()
+            .unwrap();
+        let world = TestWorld::default();
+        events.update(0.5, &world);
+        events.set_game_paused(true);
+        events.update(0.5, &world);
+        events.update(0.5, &world);
+        events.set_game_paused(false);
+        events.update(0.5, &world);
+        let g = host.lua().globals();
+        let (game, gui, anim): (f64, f64, f64) = (
+            g.get("game").unwrap(),
+            g.get("gui").unwrap(),
+            g.get("anim").unwrap(),
+        );
+        assert!((game - 1.0).abs() < 1e-9, "{game}");
+        assert!((gui - 2.0).abs() < 1e-9, "{gui}");
+        assert!((anim - 2.0).abs() < 1e-9, "{anim}");
     }
 
     #[test]

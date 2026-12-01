@@ -2912,6 +2912,30 @@ mod tests {
         spans.iter().map(|s| s.text.as_str()).collect()
     }
 
+    /// The measurement log keeps each event's count, handlers heard, and
+    /// its first and last arguments.
+    #[test]
+    fn fired_events_are_tallied_with_their_first_and_last_arguments() {
+        let lua = Lua::new();
+        let t = lua.create_table().unwrap();
+        t.raw_set("b", 2).unwrap();
+        t.raw_set("a", true).unwrap();
+        let args = (1.5, Value::Table(t)).into_lua_multi(&lua).unwrap();
+        note_fired("TestEventA", show_args(&args), 2);
+        let args = (Value::Nil,).into_lua_multi(&lua).unwrap();
+        note_fired("TestEventA", show_args(&args), 3);
+        let tally = fired_tallies()["TestEventA"].clone();
+        assert_eq!(
+            tally,
+            FiredTally {
+                count: 2,
+                heard: 5,
+                first: "1.50, {a=true b=2}".into(),
+                last: "nil".into(),
+            }
+        );
+    }
+
     #[test]
     fn wrapping_breaks_at_the_spaces_that_would_overflow() {
         let span = |t: &str, c: Option<[f32; 3]>| TextSpan {

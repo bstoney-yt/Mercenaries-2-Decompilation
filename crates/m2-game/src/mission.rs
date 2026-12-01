@@ -1312,6 +1312,12 @@ impl Mission {
         self.settle("player joined");
     }
 
+    /// Whether the game is paused, for the events that pass the game's
+    /// time ([`crate::events::Events::set_game_paused`]).
+    pub fn set_game_paused(&self, paused: bool) {
+        self.events.set_game_paused(paused);
+    }
+
     /// Advances game time by `dt` seconds: fires the events that are due
     /// and carries out what their callbacks asked for.
     pub fn tick(&mut self, dt: f64) {

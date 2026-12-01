@@ -1917,6 +1917,20 @@ impl ParkedVehicle {
     /// A template with no `Health` (3 of 779 with vehicle physics, all
     /// props: survey `runover`) is never wrecked: in the 360 damage is
     /// taken by the `Health` component, and it has none. Inferred.
+    /// Its health as its health record holds it, (current, most), in its
+    /// own units (`GuiHealthUpdate` in its seat). A vehicle without a
+    /// `Health` (most infinite) gives its share as (0..=100, 100).
+    pub fn health_record(&self) -> [f32; 2] {
+        let most = self.most_health();
+        if !most.is_finite() {
+            return [self.health(), 100.0];
+        }
+        if self.wrecked {
+            return [0.0, most];
+        }
+        [(most - self.damage).clamp(0.0, most), most]
+    }
+
     pub fn most_health(&self) -> f32 {
         self.spec
             .tuning

@@ -2009,6 +2009,9 @@ pub struct Thrown {
     pub settled: bool,
 }
 
+/// What `GuiReticleUpdate` multiplies the spread by (360 0x820F8C40).
+const RETICLE_SPREAD: f32 = 1.8;
+
 /// The fight's state.
 #[derive(Debug)]
 pub struct Combat {
@@ -3172,6 +3175,26 @@ impl Combat {
     }
 
     /// Her health as the health box shows it: of 100.
+    /// Her drawn weapon's spread as `GuiReticleUpdate` passes it: from the
+    /// 360 code (0x8234E060), the larger of the weapon's cone (its record's
+    /// +0x10, degrees) and its spread now (0x82282F98), in radians, times
+    /// 1.8. The rifle's cone as it stands ([`m2_engine::weapons::Feel::cone`]);
+    /// the launcher's at rest. The record's +0x10 taken as `ScatterMin`
+    /// (inferred), which the cone never falls below.
+    pub fn reticle_spread(&self) -> Option<f32> {
+        let cone = match self.weapon {
+            Weapon::Rifle => {
+                let feel = &self.rifle.feel;
+                feel.cone(self.bloom.added).max(feel.scatter_min())
+            }
+            Weapon::Rpg | Weapon::GrenadeLauncher => {
+                let feel = &self.launcher.feel;
+                feel.cone(0.0).max(feel.scatter_min())
+            }
+        };
+        Some(cone.to_radians() * RETICLE_SPREAD)
+    }
+
     pub fn hp_percent(&self) -> f32 {
         self.hp * 100.0 / self.max_hp.max(1.0)
     }
@@ -8783,6 +8806,24 @@ pub fn survival_check() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// From the 360 code (0x8234E060): the reticle's spread is the gun's
+    /// cone, made radians, times 1.8; the rifle's as its shots widen it.
+    #[test]
+    fn the_reticle_spread_is_the_cone_in_radians_times_1_8() {
+        use super::{Combat, Weapon};
+        let mut c = Combat::default();
+        c.rifle.feel.scatter = [0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 0.5];
+        let rest = c.reticle_spread().unwrap();
+        assert!((rest - 2f32.to_radians() * 1.8).abs() < 1e-6, "{rest}");
+        c.bloom.added = 1.0;
+        let wide = c.reticle_spread().unwrap();
+        assert!((wide - 3f32.to_radians() * 1.8).abs() < 1e-6, "{wide}");
+        c.weapon = Weapon::Rpg;
+        c.launcher.feel.scatter = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0];
+        let rpg = c.reticle_spread().unwrap();
+        assert!((rpg - 1f32.to_radians() * 1.8).abs() < 1e-6, "{rpg}");
+    }
+
     /// PmcCon032 hands her the grenade launcher alone: it goes up in the
     /// launcher's place, a clip in, so it lobs its bursting rounds; a gun
     /// that fires rounds still takes the rifle's place.
