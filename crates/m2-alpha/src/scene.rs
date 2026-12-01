@@ -123,8 +123,6 @@ pub struct Rig {
     /// noise of the crouched gait's weight over the aim
     /// ([`m2_engine::aim_sweep::layer_weight`]).
     pub aim_clock: f32,
-    /// The arm that carries the rifle low, found once.
-    pub(crate) arm: std::sync::OnceLock<Option<Arc<[bool]>>>,
     /// The clips' events met and not yet taken: (clip, event).
     pub cues: Vec<(usize, usize)>,
     /// A hero's: the name hashes of the clips of the hero's own group.
@@ -226,27 +224,18 @@ const GAIT_KEYS: [(Gait, u32); 5] = [
     (Gait::FullSprint, 0x50ab_fbf3),
 ];
 
-/// Below this a character stands, m/s. Not the 360's: its node stands
-/// at 0.01 m/s ([`m2_engine::blend::STILL`]), but the alpha's character
-/// controller leaves a person stopped at a wall, or setting off, moving
-/// 0.001 to 0.07 m/s from tick to tick, and at 0.01 the hero flipped
-/// between standing and walking 106 times in 6 s (round 10's island run).
-/// 0.3 m/s is the alpha's old threshold (invented).
-pub const STAND: f32 = 0.3;
-
 /// The gait the 360's locomotion node plays moving `moved` m/s with the
 /// `Upright` paces `paces` ([`m2_engine::blend::gait`]), as the alpha's
 /// gaits: its jog plays the alpha's run clip (`Upright_Jog_Forward`), its
 /// run the alpha's sprint (`Upright_Run_Forward`), and its sprint
 /// [`Gait::FullSprint`] (`Upright_Sprint_Forward`).
 ///
-/// Below [`STAND`] she stands, not below the 360's
-/// [`STILL`](m2_engine::blend::STILL): see there.
+/// She stands at the 360's [`STILL`](m2_engine::blend::STILL), 0.01 m/s
+/// of her controller's velocity, the walk its walls leave her
+/// ([`m2_engine::Physics::move_character`]), as the node reads its
+/// proxy's (0x828071A8 through 0x82175C10).
 pub fn loco_gait(paces: [f32; 4], moved: f32) -> Gait {
     use m2_engine::blend::LocoGait;
-    if moved < STAND {
-        return Gait::Idle;
-    }
     match m2_engine::blend::gait(paces, moved) {
         LocoGait::Still => Gait::Idle,
         LocoGait::Walk => Gait::Walk,
@@ -806,7 +795,6 @@ impl Rig {
             lip: None,
             shuffling: false,
             aim_clock: 0.0,
-            arm: Default::default(),
             skeleton: Arc::new(skeleton),
             clips: Arc::new(clips),
             locomotion: Some(Locomotion {
@@ -932,7 +920,6 @@ impl Rig {
             lip: None,
             shuffling: false,
             aim_clock: 0.0,
-            arm: Default::default(),
             skeleton: Arc::new(skeleton),
             clips: Arc::new(clips),
             locomotion,
@@ -1045,10 +1032,21 @@ impl Rig {
 
     /// Moves at `gait` holding a rifle as `carry` says. Aiming, it is
     /// shouldered: by the whole body standing, by the upper body over the
-    /// legs' gait when moving. Running, it is held low across the body in
-    /// both hands, and sprinting too (the player's [`npc::FightClips::sprint`]);
-    /// otherwise the plain gait carries it low in the right hand, standing
-    /// at the ready too. Falls back to the plain gait without the clips.
+    /// legs' gait when moving. Otherwise each gait's own clip holds it,
+    /// played whole: the on-foot table's clip of the gait for what she
+    /// holds (`Upright_Walk_Forward`... rows of her equipment class),
+    /// which has it in both hands, with nothing laid over the upper body.
+    ///
+    /// From the 360 code: not aiming (the human state's aim bits,
+    /// `+0x3C >> 14`, 0), the locomotion node's step (0x828071A8) fades in
+    /// its gait mix alone (weight +0x11A0, 0x8280B770, as its init
+    /// 0x82804AE8 starts it); its hand IK ([`m2_engine::hand_ik`]) is
+    /// wired in only aiming (bits 2, 0x8280AE60) and its other upper input
+    /// only at bits 1 (0x8280B530). There is no arm of the standing clip
+    /// over the gait: the alpha's own carry (the standing right arm over
+    /// the walk and the run, from before the gaits were the table's rifle
+    /// clips) left the rifle in the standing hand and the front hand where
+    /// the gait clip holds it, off the rifle (playtest 11-13, Chris).
     ///
     /// Standing at the ready used to loop the "ready" clip (178a5642), but
     /// that clip is an aim sweep: the on-foot table gives it under handle
@@ -1096,12 +1094,7 @@ impl Rig {
         if carry != Carry::Aim {
             self.aim = None;
         }
-        // Carried low on the move, the rifle arm hangs as it does standing
-        // while the rest of her runs (the game's carry).
-        let arm = (carry == Carry::Low && gait != Gait::Idle && whole.is_none())
-            .then(|| self.gait_clip(Gait::Idle).zip(self.carry_arm()))
-            .flatten();
-        self.animator.set_upper(upper.or(arm));
+        self.animator.set_upper(upper);
     }
 
     /// The pose turned to aim along [`Rig::aim`], when aiming.
@@ -1269,16 +1262,6 @@ impl Rig {
         *self.hands.get_or_init(|| crate::combat::aim_hands(self))
     }
 
-    /// The arm of the hand that carries the rifle low.
-    pub fn carry_arm(&self) -> Option<Arc<[bool]>> {
-        self.arm
-            .get_or_init(|| {
-                let (right, left) = crate::combat::hands(&self.skeleton)?;
-                self.skeleton.arm(right, left)
-            })
-            .clone()
-    }
-
     /// The hand that carries the rifle low: her right (the aim pose holds
     /// it in whichever hand is rear, [`Rig::aim_hands`]).
     pub fn rifle_hand(&self) -> Option<usize> {
@@ -1435,6 +1418,8 @@ const FACE_KEPT: u64 = 600;
 
 #[derive(Debug)]
 pub struct Scene {
+    /// Photo mode hides her body ([`crate::photo`]); nothing else reads it.
+    pub hide_player: bool,
     /// People's faces on the GPU, by the person's own number, with the
     /// frame each was last drawn in: freed once they have not been drawn
     /// for a while ([`FACE_KEPT`]).
@@ -1453,6 +1438,13 @@ pub struct Scene {
     /// guid ([`m2_game::mission::Mission::crew_of`]): an entity's own
     /// riders where its template has none.
     pub mission_crews: std::collections::HashMap<u32, Vec<(String, String)>>,
+    /// The entities whose vehicle the mission scripts have (made, or took
+    /// over from the layers): one vehicle per entity, so the layers don't
+    /// build these again ([`scripts_find`]).
+    pub script_owned: std::collections::HashSet<u32>,
+    /// The layers' vehicles still loading that the scripts asked for: each
+    /// is theirs as it loads ([`ParkedVehicle::take_for_scripts`]).
+    pub adopt_on_load: std::collections::HashSet<u32>,
     /// The layers' props with a crew aboard, as the scripts last had them
     /// ([`m2_game::mission::Mission::crews_aboard`]): each prop's guid and
     /// its riders' (seat, guid, template). The PMC HQ's interior
@@ -1546,6 +1538,45 @@ pub struct Scene {
     pub streamed: [Duration; 3],
 }
 
+/// What the scripts find for their object `g` (an entity of the layers
+/// too, for the vehicles a state layer parks): one vehicle per entity, as
+/// the 360's layer loader makes each entity once (0x823E6AB8 ->
+/// 0x82408C30), and the scripts' handle on it is that same object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptsFind {
+    /// The layers' vehicle, in [`Scene::vehicles`] at this index: theirs.
+    Layers(usize),
+    /// The layers have asked for it and it is still loading: theirs as it
+    /// loads ([`Scene::adopt_on_load`]).
+    LayersLoading,
+    /// None: the scripts load their own.
+    Nothing,
+}
+
+/// [`ScriptsFind`] for the scripts' object `g`, among `vehicles`, where
+/// `layers_asked` says whether the layers have asked for an entity's
+/// vehicle (placed or still loading).
+pub fn scripts_find(
+    vehicles: &[ParkedVehicle],
+    layers_asked: impl Fn(u32) -> bool,
+    g: u32,
+) -> ScriptsFind {
+    match vehicles
+        .iter()
+        .position(|v| v.spot.is_some_and(|(e, _, _)| e == g))
+    {
+        Some(i) => ScriptsFind::Layers(i),
+        None if layers_asked(g) => ScriptsFind::LayersLoading,
+        None => ScriptsFind::Nothing,
+    }
+}
+
+/// Whether the layers may build entity `entity`'s vehicle: not one the
+/// scripts have ([`Scene::script_owned`]).
+pub fn layers_may_build(script_owned: &std::collections::HashSet<u32>, entity: u32) -> bool {
+    !script_owned.contains(&entity)
+}
+
 /// A vehicle to drive: what it is, its model, and its body once placed.
 #[derive(Debug)]
 pub struct ParkedVehicle {
@@ -1602,6 +1633,24 @@ pub struct ParkedVehicle {
     /// Whether its wreck has thrown its chunks ([`Chunk`]); a vehicle
     /// loaded wrecked never does.
     pub debris_thrown: bool,
+}
+
+impl ParkedVehicle {
+    /// Makes the layers' vehicle the scripts' object `g`, as the scripts'
+    /// own would be ([`Loaded::MissionVehicle`]): their guid on it, their
+    /// crew in it where the scripts' layers seat one, and a ruin's wreck if
+    /// it hasn't come down yet. Where it stands, its body and everything
+    /// else stay.
+    pub fn take_for_scripts(&mut self, g: u32, crew: Option<&Vec<(String, String)>>, ruin: bool) {
+        self.guid = Some(g);
+        if let Some(own) = crew.filter(|c| !c.is_empty()) {
+            self.crew = own.clone();
+        }
+        if ruin && self.id.is_none() {
+            self.wrecked = true;
+            self.debris_thrown = true;
+        }
+    }
 }
 
 /// A part a vehicle threw off (a door, the hood): drawn from the
@@ -2273,11 +2322,14 @@ impl Scene {
         let ground = ground(backend, &mut materials)?;
         let effects = Effects::new(backend, &mut materials)?;
         Ok(Self {
+            hide_player: false,
             ruins: Default::default(),
             faces: HashMap::new(),
             hero_face: Default::default(),
             frame: 0,
             mission_crews: Default::default(),
+            script_owned: Default::default(),
+            adopt_on_load: Default::default(),
             prop_crews: Vec::new(),
             prop_rider_spots: Vec::new(),
             ground,
@@ -2465,6 +2517,7 @@ impl Scene {
         let y = world.index.rough_height(x, z) + 40.0;
         self.focus = (Vec3::new(x, y, z), Vec3::new(x, y - 20.0, z + 60.0));
         self.props.physics_props = world.index.template_db.prop_physics.clone();
+        self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
         self.world = Some(world);
 
@@ -2514,6 +2567,16 @@ impl Scene {
         self.world.as_ref()?.index.template_db.damage.clone()
     }
 
+    /// The game's particle table ([`m2_engine::tuning::KeyTable`]).
+    pub fn particle_table(&self) -> Option<m2_engine::tuning::KeyTable> {
+        self.world
+            .as_ref()?
+            .index
+            .template_db
+            .particle_table
+            .clone()
+    }
+
     /// The thrown weapons the hero's template's `EquipmentLink`s hand
     /// them (free roam), each with how many they carry.
     pub fn hero_explosives(&self) -> Vec<(String, u32)> {
@@ -2541,6 +2604,15 @@ impl Scene {
             explosion_large: scale("ExplosionLarge").unwrap_or(known.explosion_large),
             bullet_large: scale("BulletLarge").unwrap_or(known.bullet_large),
         }
+    }
+
+    /// The hero's `TossGetupSeconds`, from their template.
+    pub fn hero_toss_getup(&self) -> Option<f32> {
+        self.world
+            .as_ref()?
+            .index
+            .template_db
+            .toss_getup_seconds(self.hero.template())
     }
 
     /// The hero's `Health` when whole, from their template.
@@ -3119,7 +3191,11 @@ impl Scene {
             let has = |h: u32| spec.node_names.contains(&h);
             let found = driver.map(|p| (has(p.seat), p.door.map(has)));
             let seating = db.vehicle_seats_for(&spec.label, spec.model);
-            let spec = spec.with_driver_points(driver).with_seating(seating);
+            let wheels = db.car_wheels_for(&spec.label, spec.model);
+            let spec = spec
+                .with_driver_points(driver)
+                .with_seating(seating)
+                .with_car_wheels(wheels);
             eprintln!(
                 "driver: {}: seat {:?} door {:?} (seat data {driver:x?}, nodes found {found:?}; fixed markers {:?} {:?})",
                 spec.label, spec.seat, spec.door, markers.0, markers.1,
@@ -3221,6 +3297,20 @@ impl Scene {
                     loose: Vec::new(),
                     debris_thrown: self.ruins.contains(&entity),
                 };
+                let mut vehicle = vehicle;
+                // The scripts asked for it while it loaded: theirs now, not
+                // a second one.
+                if self.adopt_on_load.remove(&entity) {
+                    vehicle.take_for_scripts(
+                        entity,
+                        self.mission_crews.get(&entity),
+                        self.ruins.contains(&entity),
+                    );
+                    eprintln!(
+                        "island vehicle {entity:#x}: {} is the scripts' own (asked for as it loaded)",
+                        vehicle.spec.label
+                    );
+                }
                 match old {
                     Some(i) => self.vehicles[i] = vehicle,
                     None => self.vehicles.push(vehicle),
@@ -3657,8 +3747,15 @@ impl Scene {
                     v.gun,
                     &v.aims,
                 );
-                v.spec
-                    .lift_wheels(&mut nodes, &world.physics.vehicle_wheel_lift(id));
+                // Its drawn wheels lift with its springs only when they
+                // are the same wheels (a trailer's springs are at its legs
+                // and one axle, `VehicleSpec::spring_wheels`; its drawn
+                // wheels then stay at rest: the 360 turns them as fake
+                // wheels, `BoneCtrlFakeWheel`, not ported).
+                if v.spec.spring_wheels.is_none() {
+                    v.spec
+                        .lift_wheels(&mut nodes, &world.physics.vehicle_wheel_lift(id));
+                }
                 v.spec.spin_rotors(&mut nodes, v.rolled);
                 if !v.spec.tilts.is_empty() {
                     let speed = world.physics.vehicle_rolling(id);
@@ -3718,6 +3815,7 @@ impl Scene {
             v.model.draw_posed(backend, queue, at, &nodes, &[])?;
         }
         if let Some(player) = &self.player
+            && !self.hide_player
             && player.landed
             && (player.driving.is_none() || player.seated)
             && player.binoculars.is_none()
@@ -3964,6 +4062,7 @@ impl Scene {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,
             translucent: false,
@@ -4224,6 +4323,7 @@ impl Effects {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,
             translucent,
@@ -4308,8 +4408,8 @@ fn ground(
 
 /// The clips a rifle is held by at `gait` and `carry`: one played whole
 /// (held in both hands), and one over the upper body (the aim's arms).
-/// Neither: the gait's own clip, the rifle carried low in the right hand
-/// with the standing arm over it. `full_sprint` is the 360's sprint's
+/// Neither: the gait's own clip played whole, which holds it in both
+/// hands, nothing over it ([`Rig::hold_rifle`]). `full_sprint` is the 360's sprint's
 /// clip, where the rig has its own (`gait` comes as [`Gait::Sprint`]
 /// where it has not).
 fn rifle_clips(
@@ -4334,10 +4434,83 @@ fn rifle_clips(
 
 #[cfg(test)]
 mod tests {
+    fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {
+        super::ParkedVehicle {
+            spec: crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()),
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid,
+            spot: spot.map(|e| (e, m2_math::glam::Vec3::ZERO, 0.0)),
+            crew: vec![("Driver".to_owned(), "Soldier".to_owned())],
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+        }
+    }
+
+    // One vehicle per entity, whichever comes first (q766: B, C and E's
+    // cars each loaded twice, the layers' and the scripts', and shoved
+    // apart). The 360's layer loader makes each entity once (0x823E6AB8 ->
+    // 0x82408C30); the scripts' object is that one.
+    #[test]
+    fn the_scripts_and_the_layers_share_one_vehicle_per_entity() {
+        use super::{ScriptsFind, layers_may_build, scripts_find};
+        let van = 0x12_b8fc;
+        // The layers' first, placed (or loaded): the scripts take it over.
+        let vehicles = vec![parked(Some(0x99), None), parked(Some(van), None)];
+        assert_eq!(
+            scripts_find(&vehicles, |_| true, van),
+            ScriptsFind::Layers(1)
+        );
+        // The layers' asked for and still loading: theirs as it loads.
+        let loading = vec![parked(Some(0x99), None)];
+        assert_eq!(
+            scripts_find(&loading, |e| e == van, van),
+            ScriptsFind::LayersLoading
+        );
+        // Not the layers' at all: the scripts load their own ...
+        assert_eq!(scripts_find(&loading, |_| false, van), ScriptsFind::Nothing);
+        // ... and the layers don't build it after them.
+        let owned: std::collections::HashSet<u32> = [van].into();
+        assert!(!layers_may_build(&owned, van));
+        assert!(layers_may_build(&owned, 0x99));
+    }
+
+    // Taken over, the layers' vehicle is the scripts' as their own would
+    // be: their guid, their crew where they seat one, a ruin's wreck before
+    // it is placed; where it stands stays.
+    #[test]
+    fn a_taken_over_vehicle_carries_what_the_scripts_set() {
+        let van = 0x12_b8fc;
+        let mut v = parked(Some(van), None);
+        let crew = vec![("Gunner".to_owned(), "Mercenary".to_owned())];
+        v.take_for_scripts(van, Some(&crew), false);
+        assert_eq!(v.guid, Some(van));
+        assert_eq!(v.crew, crew);
+        assert_eq!(v.spot.map(|s| s.0), Some(van));
+        assert!(!v.wrecked);
+        // No crew of the scripts': its own stays.
+        let mut w = parked(Some(van), None);
+        w.take_for_scripts(van, Some(&Vec::new()), true);
+        assert_eq!(w.crew.len(), 1);
+        assert!(w.wrecked && w.debris_thrown);
+    }
+
     /// The 360's sprint with its own clip plays it whole, the rifle in
-    /// both hands; the walk and the alpha's sprint keep the carry (the
-    /// standing arm over the gait), the jog its low two-handed run, and
-    /// aiming the aim's arms.
+    /// both hands; the walk and the alpha's sprint (the 360's run) play
+    /// their own gait clips with nothing over them, the jog its low
+    /// two-handed run, and aiming the aim's arms.
     #[test]
     fn the_sprint_holds_the_rifle_in_both_hands() {
         let clips = npc::FightClips {
@@ -4625,6 +4798,17 @@ mod tests {
         assert_eq!(loco_gait(jen, 12.0), Gait::FullSprint);
         // No sprint past the run (people's): the run goes on.
         assert_eq!(loco_gait([1.2, 2.5, 5.0, -1.0], 9.0), Gait::Sprint);
+    }
+
+    /// She stands at the 360's 0.01 m/s and walks above it (0x828071A8),
+    /// where the alpha stood her below 0.3.
+    #[test]
+    fn she_stands_at_a_hundredth_of_a_metre_a_second() {
+        let jen = [2.0, 5.0, 7.0, 12.0];
+        assert_eq!(loco_gait(jen, 0.0), Gait::Idle);
+        assert_eq!(loco_gait(jen, 0.01), Gait::Idle);
+        assert_eq!(loco_gait(jen, 0.02), Gait::Walk);
+        assert_eq!(loco_gait(jen, 0.2), Gait::Walk);
     }
 
     #[test]

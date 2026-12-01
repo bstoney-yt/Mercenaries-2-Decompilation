@@ -70,10 +70,49 @@ pub struct DrawCall {
     /// Multiplies the surface's colour and alpha (`[1.0; 4]`: as it is):
     /// a marker model's colour, as the scripts give it.
     pub tint: [f32; 4],
+    /// Values of its material's put in place of the material's own for
+    /// this draw (a material animation's: a burning tree's leaves going
+    /// black and fading out). [`SurfaceOverride::NONE`] draws the material
+    /// as it is.
+    pub surface: SurfaceOverride,
     /// A beam material on it shines whatever the hour: the searchlights'
     /// beams follow the night ([`Lighting::beam_gain`]), and a race's ring,
     /// drawn with the same kind of material, must not.
     pub beams_lit: bool,
+}
+
+/// A draw's material values in place of its material's own (see
+/// [`DrawCall::surface`]): each `None` keeps the material's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceOverride {
+    /// The direct light's colour on the surface (`MaterialDesc::direct`).
+    pub direct: Option<[f32; 3]>,
+    /// The highlight's colour (`Specular::color`); nothing on a material
+    /// with no highlight.
+    pub specular: Option<[f32; 3]>,
+    /// The opacity the texture's alpha is scaled by (the alpha of
+    /// `MaterialDesc::color`).
+    pub opacity: Option<f32>,
+    /// The ambient light's colour on the surface (`MaterialDesc::ambient`).
+    pub ambient: Option<[f32; 3]>,
+    /// The colour it gives off (`Emissive::color`); nothing on a material
+    /// that gives off none.
+    pub emissive: Option<[f32; 3]>,
+    /// Its texture coordinates' transform, two rows: `u' = r0 . (u, v, 1)`,
+    /// `v' = r1 . (u, v, 1)`, before any scroll ([`DrawCall::uv_offset`]).
+    pub uv: Option<[[f32; 3]; 2]>,
+}
+
+impl SurfaceOverride {
+    /// The material as it is.
+    pub const NONE: Self = Self {
+        direct: None,
+        specular: None,
+        opacity: None,
+        ambient: None,
+        emissive: None,
+        uv: None,
+    };
 }
 
 /// How many [`PointLight`]s a frame draws (the game's shaders take 8).
@@ -213,6 +252,12 @@ pub struct Lighting {
     /// Scale on the alpha of searchlight beams ([`MaterialDesc::beam`]):
     /// 0 puts them out, 1 shows them as drawn.
     pub beam_gain: f32,
+    /// With the game's tone map: its motion blur's velocity multiplier
+    /// (the post pass's `MotionBlurVelocityScale.x`, the game's post
+    /// object +0x34): each pixel is blurred along this share of how far
+    /// it moved on screen since the last frame. 0 turns it off; the game
+    /// keeps 0.25 (see the post pass).
+    pub motion_blur: f32,
     /// Film grain over the finished frame: how far each speck (two
     /// pixels square, new each frame) moves a display value either way;
     /// 0 for none.
@@ -423,6 +468,7 @@ impl Default for Lighting {
             tone_map: None,
             monochrome: None,
             beam_gain: 1.0,
+            motion_blur: 0.0,
             grain: 0.0,
             gamma_light: false,
         }
@@ -618,6 +664,27 @@ pub trait RenderBackend {
 
     /// Closes the frame and presents it.
     fn end_frame(&mut self) -> Result<(), BackendError>;
+
+    /// Builds `spec`'s pipeline now, ahead of the draws that need it,
+    /// rather than at the first of them: true when it was built, false
+    /// when it was already (or this backend builds none).
+    ///
+    /// Port-side and invented (see [`crate::pipeline_spec`]): it changes
+    /// when a pipeline is built, never what it draws.
+    fn prepare_pipeline(&mut self, spec: &crate::PipelineSpec) -> Result<bool, BackendError> {
+        let _ = spec;
+        Ok(false)
+    }
+
+    /// [`prepare_pipeline`](Self::prepare_pipeline) for each of `specs`:
+    /// how many were built.
+    fn prepare_pipelines(&mut self, specs: &[crate::PipelineSpec]) -> Result<usize, BackendError> {
+        let mut built = 0;
+        for spec in specs {
+            built += usize::from(self.prepare_pipeline(spec)?);
+        }
+        Ok(built)
+    }
 }
 
 #[cfg(test)]

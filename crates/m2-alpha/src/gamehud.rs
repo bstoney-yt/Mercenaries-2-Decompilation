@@ -231,6 +231,20 @@ return true
 /// `MrxGuiDialogBox` (its widgets, fonts and pad handling), or taken down.
 /// The option picked goes into `__m2_hud_choices` with the call's number,
 /// for the mission's callback ([`GameHud::take_choices`]).
+/// A call the mission's scripts made on the PDA widget (their stand-in
+/// for it, group `PdaWidget`), made on the HUD's own: the munitions
+/// laptop's `UpdateSupport`. False when the HUD has no PDA or no such
+/// method.
+const PDA_CALL: &str = r##"
+local method, args = ...
+local g = rawget(_G, "MrxGui")
+if type(g) ~= "table" or type(g.GetWidgetByNameAndOwner) ~= "function" then return false end
+local w = g.GetWidgetByNameAndOwner("PDA", Sys.StringToGuid("0x1"))
+if w == nil or type(w[method]) ~= "function" then return false end
+w[method](w, unpack(args, 1, args.n or #args))
+return true
+"##;
+
 const DIALOG_CALL: &str = r##"
 local method, data, seq = ...
 __m2_dialog_boxes = __m2_dialog_boxes or {}
@@ -617,6 +631,19 @@ if not m then return end
 m.CustomData.nTime = time
 m.CustomData.nCost = cost
 m.CustomData.nCashPerSecond = 0
+"#;
+/// As the satellite's view closes: its overlay takes no more presses
+/// (`CustomData.bExiting`), as the timing wheel's own end leaves it
+/// (`MrxGuiSatellite._CompleteMinigame` sets it; `_OpenMinigame` clears
+/// it as the view next opens). The overlay's `_HandleInput` starts the
+/// wheel (`BeginMinigame`: its pop-up sound, then a beep each time the
+/// marker enters a wedge) on any confirm press it gets while the flag is
+/// clear. The play runs the wheel itself and never ended the overlay's,
+/// so a later confirm (the HQ's Accept box) started it again and it
+/// beeped on through Fiona's briefing (playtest of e8749a2a).
+const SATELLITE_DONE: &str = r#"
+local w = MrxGui.GetWidgetByNameAndOwner("Satellite overlay", Sys.StringToGuid("0x1"))
+if w and type(w.CustomData) == "table" then w.CustomData.bExiting = true end
 "#;
 /// The HUD's tutorial box (`MrxGuiTutorial`: the line typed out under its
 /// header, right of the middle) says this, or is put away (nil).
@@ -1274,6 +1301,8 @@ pub struct Prim {
     pub colour: [f32; 4],
     /// Multiplies what is under it (Flash's multiply blend mode).
     pub multiply: bool,
+    /// Its texture is clamped at the edges (Flash gradients), not tiled.
+    pub clamp: bool,
 }
 
 /// RGBA8 pixels.
@@ -1782,6 +1811,14 @@ impl GameHud {
     }
 
     fn upload(&mut self, ctx: &egui::Context) {
+        // Gradients' textures are clamped at their edges (the game's
+        // Scaleform pads them), the rest tile.
+        let clamped: HashSet<u32> = self
+            .prims
+            .iter()
+            .filter(|p| p.clamp)
+            .filter_map(|p| p.texture)
+            .collect();
         for (hash, image) in self.pending.drain(..) {
             if let Some(i) = &image {
                 self.pixels.insert(
@@ -1799,11 +1836,12 @@ impl GameHud {
                     &i.rgba,
                 );
                 // Tiled widgets repeat their texture.
-                ctx.load_texture(
-                    format!("hud {hash:08x}"),
-                    image,
-                    TextureOptions::LINEAR_REPEAT,
-                )
+                let options = if clamped.contains(&hash) {
+                    TextureOptions::LINEAR
+                } else {
+                    TextureOptions::LINEAR_REPEAT
+                };
+                ctx.load_texture(format!("hud {hash:08x}"), image, options)
             });
             self.textures.insert(hash, handle);
         }
@@ -3143,6 +3181,15 @@ impl Thread {
 
     /// Texture `hash` from the archive (or the language archive).
     fn decode(&mut self, hash: u32, log: &mut Vec<String>) -> Option<Image> {
+        // A gradient's texture is made, not read.
+        let made = MADE_GRADIENTS.with_borrow(|m| m.get(&hash).cloned());
+        if let Some((width, height, rgba)) = made.and_then(|n| flash::gradient::made_pixels(&n)) {
+            return Some(Image {
+                width,
+                height,
+                rgba,
+            });
+        }
         let found = self.assets.texture(hash, MAX_TEXTURE).or_else(|e| {
             self.language
                 .as_mut()
@@ -3779,6 +3826,18 @@ impl Thread {
                 Err(e) => format!("gui call {name}: {e}"),
             });
         }
+        for c in s.hud_calls.iter().filter(|c| c.group == "PdaWidget") {
+            let done = c.data.to_lua(lua).and_then(|args| {
+                lua.load(PDA_CALL)
+                    .set_name("=m2-pda call")
+                    .call::<bool>((c.method.as_str(), args))
+            });
+            log.push(match done {
+                Ok(true) => format!("pda call {}: {:?}", c.method, c.data),
+                Ok(false) => format!("pda call {}: the HUD's PDA has no such method", c.method),
+                Err(e) => format!("pda call {}: {e}", c.method),
+            });
+        }
         for c in s.hud_calls.iter().filter(|c| c.group == "DialogBox") {
             let done = c.data.to_lua(lua).and_then(|data| {
                 lua.load(DIALOG_CALL)
@@ -3937,7 +3996,7 @@ impl Thread {
                 eprintln!(
                     "hud text: no button picture matched for {}: on the PC, which of \
                      english_18's button page (pc\\common_18_buttons) glyphs {} (or past \
-                     U+E013) is each",
+                     U+E01B) is each",
                     keyed.join(", "),
                     gui_runtime::UNMATCHED_GLYPHS
                         .iter()
@@ -4512,6 +4571,11 @@ impl Thread {
         }
         if open != self.told.satellite {
             self.told.satellite = open;
+            if !open {
+                lua.load(SATELLITE_DONE)
+                    .set_name("=m2-hud satellite done")
+                    .exec()?;
+            }
             // As `MrxGuiManager.ToggleSatellite(player, open, "pmc")`
             // sends it: the minigame on, not the advanced view.
             let t = table(
@@ -5192,6 +5256,7 @@ fn quad(texture: Option<u32>, r: [f32; 4], uv: [f32; 4], colour: [f32; 4], degre
         ],
         colour,
         multiply: false,
+        clamp: false,
     }
 }
 
@@ -5554,6 +5619,13 @@ fn show_all(rect: [f32; 4], size: [f32; 2]) -> [f32; 4] {
     [x, y, x + sw, y + sh]
 }
 
+thread_local! {
+    /// Textures the HUD thread makes for Flash gradients, by name hash:
+    /// their names, which say how to make them
+    /// ([`flash::gradient::made_pixels`]).
+    static MADE_GRADIENTS: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
+}
+
 /// Triangles as prims (quads with the last corner doubled), asking for
 /// their textures.
 fn triangle_prims(triangles: &[flash::Triangle], out: &mut Vec<Prim>, want: &mut Vec<u32>) {
@@ -5562,6 +5634,9 @@ fn triangle_prims(triangles: &[flash::Triangle], out: &mut Vec<Prim>, want: &mut
         let texture = t.texture.as_deref().map(|name| {
             *textures.entry(name).or_insert_with(|| {
                 let hash = name_hash(name);
+                if name.starts_with(flash::gradient::MADE_PREFIX) {
+                    MADE_GRADIENTS.with_borrow_mut(|m| m.insert(hash, name.to_owned()));
+                }
                 want.push(hash);
                 hash
             })
@@ -5574,6 +5649,7 @@ fn triangle_prims(triangles: &[flash::Triangle], out: &mut Vec<Prim>, want: &mut
             uv: [ua, ub, uc, uc],
             colour: t.colour,
             multiply: t.multiply,
+            clamp: t.clamp,
         });
     }
 }
@@ -5757,6 +5833,7 @@ fn minimap(
             uv: [centre_uv, ua, ub, ub],
             colour: white,
             multiply: false,
+            clamp: false,
         });
     }
     road_strokes(view, roads, out, want);
@@ -5798,16 +5875,22 @@ fn minimap(
                 ));
             }
         }
-        let hash = name_hash(&b.icon);
-        want.push(hash);
-        let [w, h] = blip_half_size(b.size).map(|v| v * r / RADAR_RADIUS);
         let c = b.colour.map(|v| f32::from(v) / 255.0);
+        let scale = r / RADAR_RADIUS;
+        let turn = blip_turn(view, b);
+        let Some(icon) = &b.icon else {
+            out.extend(plain_blip([x, y], b.size, scale, c, turn));
+            continue;
+        };
+        let hash = name_hash(icon);
+        want.push(hash);
+        let [w, h] = blip_half_size(b.size).map(|v| v * scale);
         out.push(quad(
             Some(hash),
             [x - w, y - h, x + w, y + h],
             full,
             c,
-            blip_turn(view, b),
+            turn,
         ));
     }
     // Her: a white square, upright whichever way she faces (the map turns
@@ -5820,6 +5903,30 @@ fn minimap(
         white,
         0.0,
     ));
+}
+
+/// A blip with no texture, at `at` (screen), `scale` screen units to the
+/// radar's: from the 360 code (the icon's draw `0x823871F8`; the flag it
+/// tests is set by `0x82388580` when the blip has a texture), first an
+/// untextured opaque black quad 1 unit wider each way (its colour a
+/// static (0, 0, 0, 1)), then the blip's own quad untextured in its
+/// colour, both turned as the blip is.
+fn plain_blip(at: [f32; 2], size: [f32; 2], scale: f32, colour: [f32; 4], turn: f32) -> [Prim; 2] {
+    let [x, y] = at;
+    let [w, h] = blip_half_size(size);
+    let full = [0.0, 0.0, 1.0, 1.0];
+    let rect = |pad: f32| {
+        [
+            x - (w + pad) * scale,
+            y - (h + pad) * scale,
+            x + (w + pad) * scale,
+            y + (h + pad) * scale,
+        ]
+    };
+    [
+        quad(None, rect(1.0), full, [0.0, 0.0, 0.0, 1.0], turn),
+        quad(None, rect(0.0), full, colour, turn),
+    ]
 }
 
 /// The radar's radius in its own units (the [`BORDER`]'s minimap is 100
@@ -5947,6 +6054,7 @@ fn road_strokes(view: &MapView, roads: &[Road], out: &mut Vec<Prim>, want: &mut 
                     uv: [[u, 0.0], [u2, 0.0], [u2, 1.0], [u, 1.0]],
                     colour,
                     multiply: false,
+                    clamp: false,
                 });
             };
             if road.paved {
@@ -6196,6 +6304,7 @@ fn fan(poly: &[[f32; 2]], colour: [f32; 4], out: &mut Vec<Prim>) {
             uv: [[0.0; 2]; 4],
             colour,
             multiply: false,
+            clamp: false,
         });
     }
 }
@@ -6246,6 +6355,7 @@ fn stroke(a: [f32; 2], b: [f32; 2], width: f32, colour: [f32; 4]) -> Prim {
         uv: [[0.0; 2]; 4],
         colour,
         multiply: false,
+        clamp: false,
     }
 }
 
@@ -6315,6 +6425,7 @@ fn wedge(
                 uv: points.map(uv_at),
                 colour,
                 multiply: false,
+                clamp: false,
             }
         })
         .collect()
@@ -6421,6 +6532,36 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mission's call on the PDA is made on the HUD's own PDA, as the
+    /// scripts made it.
+    #[test]
+    fn a_pda_call_is_made_on_the_huds_pda() {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+            Sys = { StringToGuid = function() return 1 end }
+            local pda = { UpdateSupport = function(self, item, x, n) got = { item, x, n } end }
+            MrxGui = { GetWidgetByNameAndOwner = function(name) if name == "PDA" then return pda end end }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let args = Plain::Table(vec![
+            (Plain::Number(1.0), Plain::Text("artillery".into())),
+            (Plain::Number(3.0), Plain::Number(3.0)),
+            (Plain::Text("n".into()), Plain::Number(3.0)),
+        ]);
+        let call = |method: &str| {
+            lua.load(PDA_CALL)
+                .call::<bool>((method, args.to_lua(&lua).unwrap()))
+                .unwrap()
+        };
+        assert!(call("UpdateSupport"));
+        let (item, n): (String, f64) = lua.load("return got[1], got[3]").eval().unwrap();
+        assert_eq!((item.as_str(), n), ("artillery", 3.0));
+        assert!(!call("NoSuchMethod"));
+    }
     use crate::combat::RIFLE_CLIP;
 
     #[test]
@@ -6590,6 +6731,7 @@ mod tests {
             rifle,
             rockets,
             grenades,
+            ..Fired::default()
         };
         let none = Picked::default();
         // The rifle's rounds are the play's: a full clip and nine spare.
@@ -6818,6 +6960,28 @@ mod tests {
         );
     }
 
+    /// A blip with no texture: a black square a unit wider each way under
+    /// a plain square in its colour.
+    #[test]
+    fn a_blip_without_a_texture_is_a_square_outlined_in_black() {
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let [outline, own] = plain_blip([50.0, 40.0], [3.0, 3.0], 2.0, green, 0.0);
+        assert_eq!((outline.texture, own.texture), (None, None));
+        assert_eq!(outline.colour, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(own.colour, green);
+        let span = |p: &Prim| {
+            let xs = p.corners.map(|c| c[0]);
+            let ys = p.corners.map(|c| c[1]);
+            let lo = |v: [f32; 4]| v.into_iter().fold(f32::MAX, f32::min);
+            let hi = |v: [f32; 4]| v.into_iter().fold(f32::MIN, f32::max);
+            [lo(xs), lo(ys), hi(xs), hi(ys)]
+        };
+        // Half size 3 radar units, 2 screen units each: 6 each way; the
+        // outline 8.
+        assert_eq!(span(&own), [44.0, 34.0, 56.0, 46.0]);
+        assert_eq!(span(&outline), [42.0, 32.0, 58.0, 48.0]);
+    }
+
     #[test]
     fn pie_slices_keep_their_wedge() {
         // A quarter from straight up to the right: the top right quarter,
@@ -6954,6 +7118,95 @@ mod tests {
         assert!((x - 746.67).abs() < 0.01 && y == 480.0, "{x} {y}");
     }
 
+    /// With `M2_INSTALL` set: the game's own HUD scripts, the satellite's
+    /// view opened and closed as the play drives it, then a dialog box's
+    /// accept press (`BUTTON_PAD2_D`, as the HQ's Accept box gets it):
+    /// the overlay's timing wheel must not pop up or beep after the view
+    /// closed (playtest of e8749a2a: it beeped through Fiona's briefing).
+    /// CPU only (`cargo test -p m2-alpha satellite_overlay -- --ignored
+    /// --nocapture`).
+    #[test]
+    #[ignore = "needs the player's install"]
+    fn the_satellite_overlay_stays_quiet_once_closed() {
+        use std::time::Duration;
+        let root = std::env::var_os("M2_INSTALL").expect("M2_INSTALL");
+        let install = Install::find(std::path::Path::new(&root)).unwrap();
+        let mut hud = GameHud::start(&install, crate::hero::Hero::Chris, 100.0);
+        let ctx = egui::Context::default();
+        let base = HudState {
+            size: [1280.0, 720.0],
+            dt: 1.0 / 30.0,
+            hp: 100.0,
+            ..HudState::default()
+        };
+        let mut heard: Vec<(u32, String)> = Vec::new();
+        let frame =
+            |hud: &mut GameHud, heard: &mut Vec<(u32, String)>, n: u32, state: &HudState| {
+                hud.update_and_wait(&ctx, state.clone(), Duration::from_secs(5));
+                let news = hud.take_pause_news();
+                heard.extend(news.sounds.into_iter().map(|s| (n, s)));
+            };
+        for n in 0..300 {
+            if hud.ready() || hud.failed() {
+                break;
+            }
+            frame(&mut hud, &mut heard, n, &base);
+        }
+        assert!(hud.ready() && !hud.failed(), "the HUD's scripts ran");
+        let mut open = base.clone();
+        open.support.satellite = Some((Vec3::new(0.0, 0.0, 0.0), 1.0, 0.0));
+        for n in 0..60 {
+            frame(&mut hud, &mut heard, 1000 + n, &open);
+        }
+        for n in 0..30 {
+            frame(&mut hud, &mut heard, 2000 + n, &base);
+        }
+        let closed = heard.len();
+        let mut press = base.clone();
+        press.dialog_keys.push("BUTTON_PAD2_D");
+        frame(&mut hud, &mut heard, 3000, &press);
+        for n in 1..120 {
+            frame(&mut hud, &mut heard, 3000 + n, &base);
+        }
+        for (n, s) in &heard {
+            eprintln!("frame {n}: {s}");
+        }
+        let wheel: Vec<_> = heard[closed..]
+            .iter()
+            .filter(|(_, s)| s.starts_with("ui_SatDes_Circular"))
+            .collect();
+        assert!(wheel.is_empty(), "the closed overlay's wheel: {wheel:?}");
+    }
+
+    /// The satellite's view closed: its overlay is left exiting, so the
+    /// guard of its own `_HandleInput` (`bMinigameOn and not bExiting`)
+    /// turns a later confirm press away and the wheel doesn't start again.
+    #[test]
+    fn a_closed_satellite_view_takes_no_more_presses() {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+            overlay = { CustomData = { bMinigameOn = true, bExiting = false } }
+            Sys = { StringToGuid = function(s) return s end }
+            MrxGui = { GetWidgetByNameAndOwner = function(name, owner)
+                if name == "Satellite overlay" and owner == "0x1" then return overlay end
+            end }
+            function begins(w) return w.CustomData.bMinigameOn and not w.CustomData.bExiting end
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let begins = |lua: &Lua| lua.load("return begins(overlay)").eval::<bool>().unwrap();
+        assert!(begins(&lua), "open, a press starts the wheel");
+        lua.load(SATELLITE_DONE).exec().unwrap();
+        assert!(!begins(&lua), "closed, a press is turned away");
+        // No overlay (the HUD's layout not up): nothing to do, no error.
+        lua.load("MrxGui.GetWidgetByNameAndOwner = function() end")
+            .exec()
+            .unwrap();
+        lua.load(SATELLITE_DONE).exec().unwrap();
+    }
+
     /// A request to show every counter fires the event once, with no
     /// arguments, and not again until the next request.
     #[test]
@@ -6996,7 +7249,7 @@ mod tests {
         };
         let blip = |yaw: Option<f32>, rotate: bool, oriented: bool| RadarView {
             at: Vec3::ZERO,
-            icon: String::new(),
+            icon: None,
             colour: [255; 4],
             sticky: false,
             sort: 5,
