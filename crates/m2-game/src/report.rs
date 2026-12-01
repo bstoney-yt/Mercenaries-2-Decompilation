@@ -362,7 +362,7 @@ impl Reports {
             t.set(
                 *kind,
                 lua.create_sequence_from([
-                    Value::Integer(mlua::Integer::from(count)),
+                    Value::Integer(count as mlua::Integer),
                     Value::Number(f64::from(amount)),
                 ])?,
             )?;
