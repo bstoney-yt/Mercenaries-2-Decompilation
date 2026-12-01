@@ -99,7 +99,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 | |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 | |
 | Hibernation | mapped, not ported ([fidelity/hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; cell grid 0x82279920 | Who reads `Q0/Q1/Q2Distance`; the component managers' wake and sleep methods |
-| World streaming (terrain, sectors, the loading wait) | missing | reader state 0x8227CD38; frame update 0x8221E340; game state `WaitForStreaming` 0x7E289119 | How sectors are chosen and loaded; what the game waits for before play starts |
+| World streaming | mapped in part ([fidelity/streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740; start reads 0x82846768; request 0x828477C0; loading wait 0x8220FEC8 | How a read's priority value is computed; what levels 0-3 mean per resource type; what the terrain asks for as you move |
 | Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF; mission flow 0x824B8208, 0x822782D8 | The 520 natives not yet cited |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives | |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 | Gradients, filters and blend modes in the Flash renderer |
