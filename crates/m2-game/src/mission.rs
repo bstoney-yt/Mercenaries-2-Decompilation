@@ -5137,7 +5137,8 @@ mod tests {
         m.set_human_state(9, "Subdued.Idle");
         m.action_finished(PLAYER);
         m.tick(0.1);
-        assert_eq!(heard(&m), ["down", "up", "subdued", "photo"]);
+        // The action's channel (13) goes before the states' (14).
+        assert_eq!(heard(&m), ["down", "up", "photo", "subdued"]);
         // And carrying, as `Human.IsCarrying` reads it.
         m.set_carrying(PLAYER, Some(9));
         m.run(
