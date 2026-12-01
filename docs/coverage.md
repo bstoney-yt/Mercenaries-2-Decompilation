@@ -40,6 +40,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | Witness reports: the `report` goal, the infraction kinds, `GetInfractions` order ([reporters.md](fidelity/reporters.md)); 2 functions named | 2 | 2,931 (7.5%) |
 | 2026-12-01 | On-foot locomotion mapped ([locomotion.md](fidelity/locomotion.md)): the Havok character's setup, the people's frame, stances, clip-driven actions; 27 functions named | 14 | 2,945 (7.6%) |
 | 2026-12-01 | HUD events mapped ([hud.md](fidelity/hud.md)): the 16 `Gui*` event kinds the engine fires to the scripts, when each fires and with what values; 37 functions named | 56 | 3,001 (7.7%) |
+| 2026-12-01 | Weapons mapped ([weapons.md](fidelity/weapons.md)): the fire cycle, the rounds' spawn, flight and hit test, the drop over range, headshots, hits into cars; 38 functions named | 26 | 3,027 (7.8%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -67,12 +68,12 @@ row.
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,096 | 299 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 72 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 682 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 697 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,183 | Lua natives and the script event manager |
-| 0x82360000-0x8239FFFF | gameplay | 637 | 127 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 105 | Runtime object and component types and their parameters |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 128 | Front end, profiles, leaderboards, PDA text |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 114 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 142 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 143 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 43 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 2 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 16 | Renderer: mesh shaders, device heaps |
@@ -113,7 +114,7 @@ code.
 | Camera | partial | pad camera 0x8285A770, 0x8285A060 |
 | Melee | partial | 0x822D2348, 0x8222A828 |
 | Ragdoll and get-up | partial | crash toss 0x82428658; get-up not ported |
-| Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458 |
+| Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458; fire cycle, rounds and hits in [weapons.md](fidelity/weapons.md) (0x82284678, 0x82283A10, 0x82297C00, 0x82296940, 0x8228BFA8) |
 | Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 |
 | Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress |
 | Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 |
