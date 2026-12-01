@@ -71,6 +71,7 @@ pub mod osprey_mesh;
 pub mod pad_camera;
 pub mod part_runner;
 pub mod particles;
+pub mod path_curve;
 pub mod path_move;
 pub mod path_search;
 pub mod physics;

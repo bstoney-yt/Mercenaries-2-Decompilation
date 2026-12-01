@@ -271,6 +271,48 @@ const LAUNCHER_GAP: f32 = 4.0;
 /// see her together don't fire together (invented).
 const PAUSE_JITTER: f32 = 0.25;
 const PAUSE: (f32, f32) = (2.0, 6.0);
+
+/// Metres of path between the points a patrol walks to. Invented: the
+/// 360's step for a vehicle's follower is 15 m (0x822C1390 steps by 15
+/// times its fraction per metre, +0x20 = 1 / the path's length from
+/// 0x822B9A30; 0x820B7B44), but whether a person's follower is set up
+/// that way is not traced, and walking 15 m chords drops people off 16 of
+/// the 135 routes on built structures where the curve itself stays on
+/// the floor (`patrolfloor` example). 2 m keeps the walk on the curve.
+pub const PATROL_SAMPLE: f32 = 2.0;
+
+/// The points a patrol walks to along `route`: points on the route's
+/// Hermite curve ([`m2_engine::path_curve`]), [`PATROL_SAMPLE`] apart by
+/// its measured length, never fewer than 5 (0x822E55A0 takes a fifth of
+/// the way when the steps would be fewer), and the route's end.
+///
+/// From the 360 code: MindPathMove's enter (0x822B4908) has 0x822C1390
+/// set the way up; for a path entity with a path it samples the curve
+/// with 0x822E55A0 into the mover's point list, so a patrol walks the
+/// curve, not straight legs between nodes. Not established: the spacing
+/// for a person (above), the count's rounding (taken as down), and the
+/// end point (the 360 list stops a step short; ours keeps the end so the
+/// walk turns where the route ends). The sideways offset 0x822E55A0 puts
+/// each point at (half a metre and a lane's width) is not made.
+pub fn walked_route(route: &[Vec3]) -> Vec<Vec3> {
+    if route.len() < 2 {
+        return route.to_vec();
+    }
+    let curve = m2_engine::path_curve::PathCurve::new(route);
+    let length = curve.length.max(1e-3);
+    let mut step = PATROL_SAMPLE / length;
+    let mut n = (1.0 / step).floor() as usize;
+    if n < 5 {
+        n = 5;
+        step = 0.2;
+    }
+    let mut out: Vec<Vec3> = (0..n).map(|i| curve.point_at(i as f32 * step).0).collect();
+    let end = route[route.len() - 1];
+    if out.last().is_none_or(|p| p.distance(end) > 0.5) {
+        out.push(end);
+    }
+    out
+}
 /// A soldier lobs a grenade at where she hides once she has been out of
 /// his sight this long, seconds, within this reach, metres, and no
 /// sooner than this after his last (inferred).
@@ -7040,7 +7082,7 @@ impl People {
                 }
             } else if s.route.len() >= 2 && !self.moved.contains_key(&s.entity) {
                 Brain::Patrol {
-                    route: s.route.clone(),
+                    route: walked_route(&s.route),
                     next: 0,
                     step: 1,
                     wait: 0.0,
@@ -7365,6 +7407,35 @@ pub fn locking_launcher<'a>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A patrol walks points on its route's curve, at most
+    /// [`PATROL_SAMPLE`] apart and at least 5 of them, ending where the
+    /// route ends; a turn bows the walk off the straight legs.
+    #[test]
+    fn a_patrol_walks_its_routes_curve() {
+        let straight = [Vec3::ZERO, Vec3::new(60.0, 0.0, 0.0)];
+        let w = walked_route(&straight);
+        assert_eq!(w.first(), Some(&Vec3::ZERO));
+        assert_eq!(w.last(), Some(&straight[1]));
+        assert!(w.len() >= 5, "{w:?}");
+        for p in &w {
+            assert!(p.z.abs() < 1e-4, "{p}");
+        }
+        let gaps: Vec<f32> = w.windows(2).map(|p| p[0].distance(p[1])).collect();
+        assert!(gaps.iter().all(|&g| g <= PATROL_SAMPLE + 0.5), "{gaps:?}");
+        // A short route still gets 5 points and its end.
+        let short = walked_route(&[Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)]);
+        assert_eq!(short.len(), 6);
+        // An L: the points along the first leg sit off it, toward the
+        // outside of the turn.
+        let l = [
+            Vec3::ZERO,
+            Vec3::new(40.0, 0.0, 0.0),
+            Vec3::new(40.0, 0.0, 40.0),
+        ];
+        let w = walked_route(&l);
+        assert!(w.iter().any(|p| p.z < -1.0), "{w:?}");
+    }
 
     /// Up from lying: face down (the hips' forward pointing down) they
     /// face along the line from hips to chest; on their back, the other
