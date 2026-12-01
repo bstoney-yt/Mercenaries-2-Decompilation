@@ -43,8 +43,10 @@ state) is a separate system and is not covered here yet.
 | +0x5 bit 6 | `NoDelOnHibernateIfPreplaced` | bool | 0 |
 
 `Object.GetHibernationDistance` (0x82330DE0) returns `Distance`, or **-1**
-when the object has no record (recovered code). The Q distances are read by
-code not traced yet.
+when the object has no record (recovered code). The Q distances are copied
+into the object's grid slot when it is added (`HibGrid_AddObject`
+0x82278CD8), and they set its model's streaming level (see "The grid job"
+below and [streaming.md](streaming.md)).
 
 ## Radius (recovered code)
 
@@ -87,6 +89,39 @@ in 0x8226E3B0 and 0x82279480 (project notes, 2026-11-04):
   job** (lock-free ring 0x83133430).
 - The jobs write 16-byte changes (guid, old viewer bits, new viewer bits) to
   0x82DC2EF0; `HibGrid_NextChange` 0x8227A630 iterates them.
+
+## The grid job (recovered code)
+
+`HibGrid_CellJob` 0x8285B860 runs once per active cell. It first finds the
+cell's box distance to the nearest viewer (`HibGrid_CellViewerDistance`
+0x8285AEE8). Then `HibGrid_TestCellSlots` 0x8285B030 recomputes each
+slot's byte (cell +0x80):
+
+- An object whose radius r is smaller than the cell's distance minus 7 m
+  gets 0.
+- **Low nibble, the wake bits.** A viewer's bit is set when the 2D
+  distance is under r + **7 m**, and either under r or the object already
+  has a band. So an object wakes inside r and goes back to sleep only past
+  r + 7 m. The 7 m is the constant 0x820D329C. The radius scale 0x83632228
+  is 1.0.
+- **High nibble, the quality band (1 to 4).** It comes from the 3D
+  distance to the nearest flagged viewer, compared with Q0, Q1 and Q2
+  plus the bounding radius. It uses the same 7 m hysteresis. The table
+  is in [streaming.md](streaming.md#object-models-the-quality-band). An
+  object kept awake only by unflagged viewers gets band 1.
+
+A changed byte is queued with `HibGrid_PushChange` 0x82279F28. Changes in
+the low nibble wake or hibernate the object (next section). Changes in the
+high nibble move its model's streaming level.
+
+A slot (`HibGrid_AddSlot` 0x8227AEF8) holds:
+
+- the guid;
+- the quantised position;
+- the Q2, Q1 and Q0 bytes (+0x140);
+- the bounding radius (+0x1A0, from `Hib_GetBounds` 0x82278A50: model
+  record +0x34, centre +0x84, radius +0x90);
+- the byte above.
 
 ## The frame update (recovered code)
 
@@ -161,7 +196,8 @@ Five pairs of callbacks, one per link kind: `HibLink_OnAttach0..4`
 
 | What | 360 | Rust (`main`) |
 |---|---|---|
-| Wake radius, script objects (`m2-game` `update_hibernation`) | 1.2 x `Distance`, flat, per viewer | 155 m, plus 10 m before sleeping again (invented) |
+| Wake radius, script objects (`m2-game` `update_hibernation`) | 1.2 x `Distance`, flat, per viewer | 155 m (invented) |
+| Margin before sleeping again | 7 m (0x820D329C) | 10 m (`api.rs` `HIBERNATION_MARGIN`, invented) |
 | Wake radius, goods (`m2-alpha` `game.rs`) | 1.2 x `Distance` | 1.2 x `Distance` (ported) |
 | `Object.GetHibernationDistance` without a record | -1 | 155 |
 | Wake timing | queued, budgeted, waits for components to be ready | same frame |
@@ -176,7 +212,9 @@ systems (bodies built, models loaded).
 
 ## Still open
 
-- Which code reads `Q0/Q1/Q2Distance` and the `Flags` bit.
+- Which code reads the `Flags` bit.
+- What the viewer flag 0x83632230 tests (+0x24 set, +0x3C clear on the
+  player record).
 - The key 0x823F84D0 that orders new wakes, and when mode 0x8313418A is on.
 - Which component owns store 0x83655EA4 (the 10,000 m radius).
 - The component managers' vtable +0x0C/+0x10/+0x18/+0x1C methods, one by

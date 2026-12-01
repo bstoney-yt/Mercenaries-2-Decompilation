@@ -146,15 +146,98 @@ block id, +0x5A level index.
   was found by comparing with the paths.
 - So the read order is: coarse tiers first, and within a tier forward
   through the archive (the tie rule above).
-- Who asks for the finer tiers: most code requests level 3 (layers,
-  scripts' `SYS.DYNAMIC_IMPORT` 0x82305F88, several renderer types at
-  0x821F3258, 0x821F4F08, 0x821FAAC0, 0x821FE638). Finer levels are added
-  and dropped through `Res_AddLevelRef` 0x82847D98 and `Res_DropLevelRef`
-  0x82847E50, which a resource handle exposes as vtable 0x820CC078 slots
-  +0x20 and +0x24 (`ResHandle_AddLevelRef` 0x82202DB0,
-  `ResHandle_DropLevelRef` 0x82202DF8). Who calls those slots, and from
-  what distance, is not traced yet. Terrain is the likely user: its block
-  paths are quadtree cell names (`c30808-c20348-c10000-c00000_P003_Q0`).
+- Who asks for which tier: see the next section.
+
+## Who asks for which level (recovered code)
+
+Every request goes through one of two doors:
+
+- `ResMgr_Request` 0x828477C0 (level as an argument) and `ResMgr_Release`
+  0x82846D48;
+- a 12-byte **request handle**: `ResReq_SetAsset` 0x828478A8,
+  `ResReq_SetLevel` 0x82847968, `ResReq_Submit` 0x82847810 and
+  `ResReq_Release` 0x828476C0. Byte +8 holds the level in bits 5-7, a
+  category in bits 2-4 and "submitted" in bit 1. A new handle starts at
+  level **3**. Changing the level of a submitted handle adds the new
+  level's reference before it drops the old one, so nothing unloads in
+  between.
+
+Both end in the resource type's vtable: **+0x30 adds a reference at a
+level, +0x34 drops one**. Those are the slots an earlier note called
+"0x820CC078 +0x20/+0x24"; that vtable starts 0x10 bytes earlier, at
+0x820CC068. Every resource type with levels points both slots at
+`Res_AddLevelRef` 0x82847D98 and `Res_DropLevelRef` 0x82847E50. Nothing
+else calls them.
+
+All 54 calls to `ResMgr_Request` were read. 51 pass level **3**. These
+include the layers, the scripts' imports, the renderer types and the sound
+banks. The other three are:
+
+- 0x821EC308, which reads a model (type 0x5B724250) at level **0** and
+  walks its contents once. What it builds is not traced.
+- 0x8224A0C8, which takes a shared resource's first asset at level **1**
+  and its other assets at level 3. Which system this is is not traced.
+
+Only four functions change a handle's level:
+
+1. **Object models, by distance** (`ObjModel_SetLevelTree` 0x8226D6B0,
+   from the frame update 0x8221E340). This is the main user of the fine
+   tiers. It is described below.
+2. **`Object.AddQualityRef`** (0x82333050), from the scripts.
+3. `ObjModel_RequestTree` 0x8226DC38, when a model is first requested.
+4. **Parts follow their owner** (`ResParts_SetLevel` 0x8256E970). When a
+   resource's level changes, the manager tells it through vtable +0x40.
+   Three resource types (vtables 0x820CB500, 0x820CA1D0, 0x820CB8E8) then
+   set the same level on the request handles of all their parts (0x170
+   or 0x210 bytes each, handles from part +0xA4). So a model's textures
+   and sub-meshes load at the model's tier.
+
+Everything else stays at Q3.
+
+### Object models: the quality band
+
+The hibernation grid (see [hibernation.md](hibernation.md)) keeps one byte
+per object. The low nibble holds the viewers that keep it awake. The high
+nibble holds a **quality band** from 0 to 4. The grid job
+`HibGrid_TestCellSlots` 0x8285B030 recomputes the band every frame, and
+each change is queued as (object, old byte, new byte).
+
+When the band changes, the frame update 0x8221E340 does one of three
+things:
+
+| Change | What it does |
+|---|---|
+| new band 0 | releases the model request (`ObjModel_ReleaseTree` 0x8226D968) |
+| old band 0 | creates the request at level 4 - band (`ObjModel_RequestTree`) |
+| otherwise | sets the level to **4 - band** (`ObjModel_SetLevelTree`) |
+
+All three also apply to every attached object (the five attach link
+stores). The model request is kept in store 0x836564C0. Its asset comes
+from store 0x836511A4 (type 0x5B724250), or else from store 0x83655EA4
+(type 0x7C569307).
+
+**The band.** The band is computed from the object's template
+`HibernationControl` (`Q2Distance`, `Q1Distance`, `Q0Distance`; defaults
+160, 60 and 20 m), its model's bounding radius R (model record +0x90) and
+d. d is the 3D distance to the nearest player viewer:
+
+| d | Band | Level |
+|---|---|---|
+| under Q0 + R | 4 | 0 (`_Q0`, finest) |
+| under Q1 + R | 3 | 1 |
+| under Q2 + R | 2 | 2 |
+| farther, but the object is awake | 1 | 3 (`_Q3`) |
+| the object is asleep | 0 | released |
+
+- Going to a coarser band waits until d is **7 m** past the edge (the
+  hysteresis 0x820D329C).
+- Only viewers flagged in 0x83632230 count for d. A viewer is flagged when
+  a second test on its player record passes (+0x24 set, +0x3C clear; what
+  that test means is not traced).
+- An object that only unflagged viewers keep awake gets band 1.
+
+With the defaults, a 2 m object is at Q0 within 22 m, Q1 within 62 m, Q2
+within 162 m, and Q3 out to its wake radius (1.2 x `Distance`).
 
 ## Scripts: layers and assets (recovered code)
 
@@ -206,6 +289,7 @@ After 10 quiet ticks the players are let go and the game pushes
 | What is streamed | every resource, by level and priority | the island's tiles, vehicles, props and world pieces near her (`m2-alpha` `game.rs` `streaming_busy`) |
 | Read order | P value from the archive (coarse tiers first), forward through the archive on ties | the port's own order |
 | Quality tiers | four per asset (Q3 coarse to Q0 fine), referenced per level | not used |
+| Who asks for fine tiers | object models by distance (band table above), `Object.AddQualityRef`, parts following their owner; everything else Q3 | everything within 1000 to 2000 m, nearest first (an invented stopgap, #935) |
 | Limits | bytes in flight, reads in flight, free GPU heap | none |
 | Loading wait | 10 quiet ticks (above), then `WaitForStreaming` | ported in `cover.rs`, with the port's own "quiet" test |
 
@@ -224,15 +308,20 @@ What the port needs is now known:
    lowest referenced level and every coarser one, and unload a level's
    block when no one holds that level or a finer one.
 3. Order the reads by P, then forward through the archive.
+4. Ask for Q3 by default. Move each object's model to a finer level by
+   its band (the table above), with the 7 m hysteresis, and give its
+   parts the same level.
 
 The PC reads from disk with plenty of memory, so the byte and count caps
 and the GPU-heap check can stay generous (invented values, to be listed).
 
 ## Still open
 
-- Which code adds level 0-2 references (the vtable slots above), and at
-  what distance. This decides how far out fine terrain and models load.
+- What 0x821EC308 (one model at Q0) and 0x8224A0C8 (first asset at Q1)
+  belong to.
+- What the viewer flag 0x83632230 tests on the player record.
 - The type handlers registered in the table at +0x408, one by one.
-- Terrain: which resources the terrain renderer asks for as the player
-  moves (`TerrainMeshRenderable`, 0x821F5270), and at what level.
+- Terrain: its renderer types ask for Q3 only, so its finer blocks
+  (`..._P003_Q0`) must come through an owner's level or an object's band.
+  Which one is not traced (`TerrainMeshRenderable`, 0x821F5270).
 - Where the player's streaming focus (+0x200) is set.
