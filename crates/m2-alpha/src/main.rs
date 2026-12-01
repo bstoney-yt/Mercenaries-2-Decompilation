@@ -59,6 +59,7 @@ mod boarding;
 mod breakables;
 mod cache;
 mod camera;
+mod camera_check;
 mod cheats;
 mod combat;
 mod config;
@@ -285,6 +286,15 @@ struct Options {
     /// With `--drive` and `--wreck` or `--shoot-up`: get out of the wreck,
     /// walk to the fuel can it left and take it (testing).
     fuel_check: bool,
+    /// `--ragdoll-check`: the ragdoll camera driven by a scripted look,
+    /// offscreen, PASS/FAIL against the 360 ([`game::ragdoll_check`]).
+    ragdoll_check: bool,
+    /// `--binocular-check`: the binoculars driven by a scripted look and
+    /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
+    binocular_check: bool,
+    /// `--camera-check <kind>`: the pad's cameras driven by a scripted
+    /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
+    camera_check: Option<String>,
     /// `--wreck-blast-check`: the car she drives is wrecked with her
     /// 5.9 m off, and its flight and her health are logged against the
     /// 360's (`wreck-blast-check:` lines, [`wreck_blast_check`]).
@@ -299,7 +309,8 @@ struct Options {
     log_check: bool,
     /// With `--drive`: stop and put this many rifle rounds into its parts.
     shoot_up: Option<u32>,
-    /// With `--drive`: fire from the next seat with a weapon.
+    /// With `--drive`: fire from the next seat with a weapon (put there
+    /// directly: no key moves her in play).
     gunner: bool,
     /// With `--drive`: a vehicle whose name holds this.
     vehicle: Option<String>,
@@ -353,6 +364,10 @@ struct Options {
     take: bool,
     /// With `--aim` (or `--drive --look`): fire just before the picture.
     fire: bool,
+    /// `--fire-rounds N`: after the `--fire` shot, she holds the main gun's
+    /// trigger long enough for N more shells, then the coax's for 3 s,
+    /// and every vehicle round is logged (`vfire round:`).
+    fire_rounds: Option<u32>,
     /// `--homing-check`: her vehicle is seen by every homing weapon.
     homing_check: bool,
     /// `--paradrop-check`: with `--mission`, the Allied paradrop plane is
@@ -977,6 +992,8 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.drive = true;
             }
             "--fuel-check" => o.fuel_check = true,
+            "--ragdoll-check" => o.ragdoll_check = true,
+            "--binocular-check" => o.binocular_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
                 o.drive = true;
@@ -1092,6 +1109,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                         .map_err(|_| anyhow::anyhow!("--props-area expects x0,z0,x1,z1"))?,
                 );
             }
+            "--camera-check" => o.camera_check = Some(value()?),
             "--seated" => o.seated = true,
             "--board" => o.board = true,
             // Needs no `--drive`: it runs where `--board` does.
@@ -1313,6 +1331,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--riders" => o.riders = true,
             "--take" => o.take = true,
             "--fire" => o.fire = true,
+            "--fire-rounds" => {
+                o.fire = true;
+                o.fire_rounds = Some(value()?.parse().context("--fire-rounds expects a count")?)
+            }
             "--homing-check" => o.homing_check = true,
             "--paradrop-check" => o.paradrop_check = true,
             "--ditch-check" => {
@@ -2008,6 +2030,12 @@ fn run(
         print!("{}", config.to_toml());
         return Ok(());
     }
+    if options.ragdoll_check {
+        errlog::exit(if game::ragdoll_check() { 0 } else { 1 });
+    }
+    if options.binocular_check {
+        errlog::exit(if binoculars::check() { 0 } else { 1 });
+    }
     let install = match &config.install {
         Some(dir) => Some(Install::find(dir)?),
         None => match Install::detect().or_else(registry_install) {
@@ -2024,6 +2052,13 @@ fn run(
             }
         },
     };
+    if let Some(kind) = &options.camera_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--camera-check needs the game (--install)");
+        };
+        let pass = camera_check::run(install, kind)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
     // No models named: the island (or, without an install, Jennifer's
     // grid, which shows only the ground).
     let gait = options.gait.unwrap_or(Gait::Idle);
@@ -4189,8 +4224,8 @@ fn screenshot(
     if let Some(zoom) = options.binoculars
         && let Some(p) = game.scene.player.as_mut()
     {
-        let mut b = binoculars::Binoculars::default();
-        b.step(i32::from(zoom) - i32::from(b.zoom));
+        let mut b = binoculars::Binoculars::up(p.yaw, p.pitch);
+        b.camera.zoom = f32::from(zoom).clamp(b.camera.params.min, b.camera.params.max);
         p.binoculars = Some(b);
     }
     if options.pda {
@@ -9549,6 +9584,7 @@ fn drive_for_screenshot(
         fuel_check(game, tick);
     }
     if options.look != 0.0 || options.fire {
+        game.combat.log_rounds = options.fire_rounds.is_some();
         // Stop, then swing the camera and watch the turret follow.
         let brake = Intent {
             hold_jump: true,
@@ -9572,10 +9608,13 @@ fn drive_for_screenshot(
             } else {
                 m2_math::glam::Vec2::ZERO
             };
+            // `--gunner`: put at the vehicle's next armed seat first (a
+            // test's shortcut: no key moves her there in play).
+            if options.gunner && i == 0 {
+                game.combat.seat = 1;
+            }
             let trigger = combat::Trigger {
                 fire: options.fire && i == 89,
-                // `--gunner`: to the gunner's seat first.
-                seat: options.gunner && i == 0,
                 ..combat::Trigger::default()
             };
             game.step(
@@ -9624,6 +9663,21 @@ fn drive_for_screenshot(
                     );
                 }
             }
+        }
+        if let Some(n) = options.fire_rounds {
+            // Long enough for N shells at the slowest cannon read (45 a
+            // minute), then the coax held.
+            let shells = (n as f32 * 60.0 / 45.0 / tick).ceil() as usize + 30;
+            let coax = (3.0 / tick).ceil() as usize;
+            for k in 0..shells + coax {
+                let trigger = combat::Trigger {
+                    fire: k < shells,
+                    aim: k >= shells,
+                    ..combat::Trigger::default()
+                };
+                game.step(Intent { trigger, ..brake }, tick);
+            }
+            eprintln!("vfire: {n} shells' time and 3 s of the coax held");
         }
         if options.fire {
             describe_vehicle_fire(game);
@@ -14987,8 +15041,9 @@ impl Running {
                     pad::Mode::of_vehicle(v.spec.is_helicopter(), v.spec.tracked)
                 }),
         };
-        let rumble = std::mem::take(&mut self.game.rumble);
-        self.pad.rumble(rumble);
+        for seconds in std::mem::take(&mut self.game.rumble) {
+            self.pad.rumble(seconds);
+        }
         // A dialog box the scripts put up has the pad: its stick and
         // buttons step and take the box, not move her (playtest: at
         // Fiona's contract menu the stick walked her about). So does the
@@ -15021,10 +15076,80 @@ impl Running {
         self.pad.pda = (self.game.support.pda || store) && !self.hud.menu;
         // Aiming in, the camera turns by its aimed presets.
         self.pad.aiming = self.game.scene.player.as_ref().is_some_and(|p| p.aiming);
+        // A helicopter's pilot camera, while she flies one.
+        let heli = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.game.scene.vehicles.get(i)?.spec.tuning.heli_camera);
+        if heli != self.pad.heli_tuning {
+            self.pad.heli_camera = Default::default();
+        }
+        self.pad.heli_tuning = heli;
+        // An emplaced gun's turret camera while she mans one (its limits
+        // about its facing), else the turret camera of the seat she rides
+        // in, if it has one (a gunner's, the M113 AA driver's; its limits
+        // about the vehicle's heading, inferred).
+        let manned = self.game.combat.manned.as_ref().and_then(|m| {
+            let w = self.game.scene.world.as_ref()?;
+            Some((
+                *w.index.template_db.turret_cameras.get(&m.template)?,
+                m.facing,
+            ))
+        });
+        let driven = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| {
+                let v = self.game.scene.vehicles.get(i)?;
+                let seat = self.game.ride.filter(|r| r.0 == i).map(|r| r.1);
+                let c = crate::ride::seat_camera(crate::ride::Ride::of(v), seat)?;
+                let at = self
+                    .game
+                    .scene
+                    .world
+                    .as_ref()?
+                    .physics
+                    .vehicle_transform(v.id?)?;
+                let f = at.transform_vector3(m2_math::glam::Vec3::Z);
+                Some((
+                    m2_engine::pad_camera::TurretLookTuning::from(&c),
+                    f.x.atan2(f.z),
+                ))
+            });
+        self.pad.turret_base = manned
+            .map(|(_, facing)| facing)
+            .or(driven.map(|(_, heading)| heading));
+        let driven = driven.map(|(t, _)| t);
+        let turret = manned.map(|(t, _)| t).or(driven);
+        if turret != self.pad.turret_tuning {
+            self.pad.turret_camera = Default::default();
+        }
+        self.pad.turret_tuning = turret;
+        // A tank's seat camera's look tuning, while she drives one.
+        let tank = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.game.scene.vehicles.get(i)?.spec.tuning.camera?.look);
+        if tank != self.pad.tank_tuning {
+            self.pad.tank_camera = Default::default();
+        }
+        self.pad.tank_tuning = tank;
         // Her pitch, and the held item's camera row (its template's
         // `HumanCameraModifier`; none known: row 0).
         if let Some(p) = self.game.scene.player.as_ref() {
-            self.pad.pitch = p.pitch;
+            // Without a helicopter's nose lift: its stick pitch is the
+            // camera's own ([`m2_engine::pad_camera::HeliFollow`]).
+            self.pad.pitch = p.pitch - p.heli_lift;
+            self.pad.yaw = p.yaw;
         }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),

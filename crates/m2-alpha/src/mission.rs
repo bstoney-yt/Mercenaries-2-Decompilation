@@ -2897,6 +2897,50 @@ impl MissionLink {
             p.carrying = carrying;
         }
         lap.mark("scripts: actions");
+        // Civilians worn down to a casualty (0x822D9990): the faction
+        // manager's `ResolveCivCasualty(target, cause, killer)`, as the
+        // engine calls it; the script charges the player's casualties
+        // (`ChargeCivCasualty`: the collateral penalty, its cash, the
+        // `CollateralDamage` event, the tutorial and the heroes' lines).
+        // Inferred: the cause is nil and the killer her when she hurt
+        // them, as for `ObjectDeath`.
+        {
+            let civ = m2_assets::name_hash("Civ");
+            let w = mission.world().borrow();
+            for n in &mut game.scene.people.npcs {
+                if n.civ_label.is_none()
+                    && let Some(o) = n.spawn.and_then(|g| w.objects.get(&g))
+                {
+                    n.civ_label = Some(o.all_labels().contains(&civ));
+                }
+            }
+        }
+        let casualties: Vec<(u32, bool)> = game
+            .scene
+            .people
+            .npcs
+            .iter_mut()
+            .filter_map(|n| std::mem::take(&mut n.casualty).then_some((n.spawn?, n.hurt_by_her)))
+            .collect();
+        for (g, hers) in casualties {
+            let killer = if hers {
+                PLAYER.to_string()
+            } else {
+                "nil".to_owned()
+            };
+            let call = format!(
+                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty({g}, nil, {killer}) return true end return false"
+            );
+            match mission.lua().load(call).eval::<bool>() {
+                Ok(ran) => eprintln!(
+                    "scripts: civilian casualty {g:#x}: ResolveCivCasualty {}",
+                    if ran { "ran" } else { "not loaded" }
+                ),
+                Err(e) => {
+                    eprintln!("scripts: civilian casualty {g:#x}: ResolveCivCasualty failed: {e}")
+                }
+            }
+        }
         // The placed people's human states, as they change, for the
         // scripts' `HumanStateTransition` events.
         for n in &game.scene.people.npcs {
@@ -5478,6 +5522,15 @@ impl MissionLink {
         };
         guids
             .into_iter()
+            // Not the static world's: its place names (`poi_*`) and
+            // atmosphere regions (`rgn_atmo_*`) are watched on "exit" by
+            // scripts that run whatever the contract, and keeping her in
+            // them held her in the town she started in (the nightlies of
+            // 11-28 to 12-01: ChiCon001-003 stood 600 s at the edge of
+            // `poi_cumanafortress`, 100 m across). A contract's own bounds
+            // are its state layer's (`vz_state_pmc`'s `LR_PMCOOB`,
+            // `vz_state_pmccon018`'s `PMCCon018OutOfBounds`).
+            .filter(|&g| !m.static_region(g))
             .filter_map(|g| {
                 let (r, o) = (w.regions.get(&g)?, w.objects.get(&g)?);
                 Some(crate::autoplay::Keep {
@@ -8758,6 +8811,16 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 view: None,
                 unplaced_logged: false,
             });
+            return false;
+        }
+        // `Camera.SetPitch` on her camera, as the camera she has takes it
+        // (the 360's `0xDD8FBBCF` handlers: 0x824C2480, 0x824C0DF0,
+        // 0x824C5E18).
+        Command::CameraPitch(radians) => {
+            if let Some(p) = game.scene.player.as_mut() {
+                p.set_camera_pitch(*radians);
+                eprintln!("mission: her camera's pitch set by {radians:.3} rad");
+            }
             return false;
         }
         Command::AimMode(on) => {

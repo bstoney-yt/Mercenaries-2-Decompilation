@@ -200,10 +200,10 @@ const FLEE_TIME: f32 = 6.0;
 /// How far a runner who meets a wall looks along it each way, metres.
 const CLEAR: f32 = 6.0;
 /// A soldier fires within
-/// his gun's `FireRange` once facing within `FIRE_ARC` radians of them
-/// (`FIRE_RANGE` for one with no gun: the "Assault Rifle"'s).
+/// his gun's `FireRange` once facing within its arc of them
+/// ([`Npc::fire_arc`]; `FIRE_RANGE` for one with no gun: the "Assault
+/// Rifle"'s).
 const FIRE_RANGE: f32 = 70.0;
-const FIRE_ARC: f32 = 0.3;
 /// He aims (the aim pose, turned onto her) only while she is within this
 /// of the way he faces, radians (60 degrees; invented, playtest 8).
 const AIM_ARC: f32 = 1.05;
@@ -322,6 +322,26 @@ impl Default for SmarterAi {
             grenade_gap: 8.0,
             accuracy_scale: 1.5,
         }
+    }
+}
+
+/// The clip a fall of `impact` plays (0x82205F20): `FallImpactLight`'s
+/// or `FallImpactHeavy`'s, for the armed only (the stance table gives
+/// the unarmed none: handles aaa7ed8d, 9504ae5e), and none while `limp`
+/// (their action's mode `FULL`, where the message is skipped) or for a
+/// deadly fall (no message).
+pub fn fall_clip(
+    impact: Option<m2_engine::on_foot::FallImpact>,
+    clips: &FightClips,
+    armed: bool,
+    limp: bool,
+) -> Option<usize> {
+    if limp || !armed {
+        return None;
+    }
+    match impact? {
+        m2_engine::on_foot::FallImpact::Light => clips.fall_light,
+        m2_engine::on_foot::FallImpact::Heavy => clips.fall_heavy,
     }
 }
 
@@ -470,6 +490,11 @@ pub struct FightClips {
     /// ([`FightClips::KNOCKED`]).
     pub knocked: Option<usize>,
     pub getup: Option<usize>,
+    /// Landing hard from a fall: the on-foot tables' `Upright`
+    /// `FallImpactLight` (handle aaa7ed8d) and `FallImpactHeavy`
+    /// (9504ae5e), the same clip for every class held (from samples).
+    pub fall_light: Option<usize>,
+    pub fall_heavy: Option<usize>,
     pub subdued: Option<usize>,
 }
 
@@ -757,6 +782,9 @@ impl FightClips {
     /// (ade601a9) and `Subdued` `Idle` (dbd4f17d), from samples.
     pub const KNOCKED: u32 = 0xbe25_dc0c;
     pub const GETUP: u32 = 0xaeb6_c9bd;
+    /// `FallImpactLight`'s and `FallImpactHeavy`'s clips (from samples).
+    pub const FALL_LIGHT: u32 = 0x580a_a328;
+    pub const FALL_HEAVY: u32 = 0x1897_ecf1;
     pub const SUBDUED: u32 = 0xf550_757d;
     /// Jennifer's running take-offs (0.93 s, 3.6 m/s), then the
     /// resident's; standing (0.37 s).
@@ -841,6 +869,8 @@ impl FightClips {
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
             getup: find(Self::GETUP),
+            fall_light: find(Self::FALL_LIGHT),
+            fall_heavy: find(Self::FALL_HEAVY),
             subdued: find(Self::SUBDUED),
         }
     }
@@ -1288,6 +1318,11 @@ pub struct Npc {
     pub alert: bool,
     /// Set by a tick when a soldier fires; the fight takes the shot.
     pub fires: bool,
+    /// Where his aim has wandered off his target, and what his rounds
+    /// have widened his gun's cone by: as the 360's AI aims and fires
+    /// ([`m2_engine::weapons::AimWander`], [`m2_engine::weapons::Bloom`]).
+    pub aim_wander: m2_engine::weapons::AimWander,
+    pub bloom: m2_engine::weapons::Bloom,
     /// Seconds before a vehicle can hurt them again ([`RAM_GAP`]).
     pub rammed: f32,
     cooldown: f32,
@@ -1399,6 +1434,15 @@ pub struct Npc {
     pub uid: u64,
     /// The state of their face's own random numbers.
     face_seed: u64,
+    /// A civilian's casualty meter ([`CIV_METER`]): what hits take from
+    /// it, a knockdown once it runs low ([`Npc::hurt`]).
+    civ_meter: f32,
+    /// A civilian casualty for the scripts' faction manager, since last
+    /// taken ([`Npc::civilian_casualty`]).
+    pub casualty: bool,
+    /// Whether their object's labels hold `Civ` (0xDCC8B14D), once the
+    /// scripts' world has told (`None`: not known yet).
+    pub civ_label: Option<bool>,
     /// Scared while getting out of a vehicle's way: the seconds the
     /// `ThreatReaction` action has left ([`People::threat_seconds`]), or
     /// below 0 when its length isn't known (until they settle).
@@ -1451,6 +1495,8 @@ pub struct Npc {
     /// speed they go as it builds, their turn's speed and the slide to a
     /// stop after a run.
     pub motion: m2_engine::on_foot::HumanMotion,
+    /// Where their limp body's fall started ([`m2_engine::on_foot::LimpFallWatch`]).
+    limp_fall: m2_engine::on_foot::LimpFallWatch,
     ground: Vec2,
     /// The speed they last moved at (m/s): what a stall is judged by.
     pushed: f32,
@@ -1571,6 +1617,8 @@ pub fn empty_rig() -> Rig {
         time_scales: Default::default(),
     }
 }
+/// A civilian's casualty meter when whole (0x820D9F18, 0x822D7D50).
+pub const CIV_METER: f32 = 100.0;
 
 /// When someone knocked down stands up again. From the 360 code
 /// (0x8225CAE0, for a person in `KnockedDown` `Idle`): `Stand` is posted
@@ -1714,6 +1762,9 @@ impl Npc {
             },
             uid,
             face_seed: uid.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            civ_meter: CIV_METER,
+            casualty: false,
+            civ_label: None,
             scared: None,
             stagger: None,
             since_stagger: None,
@@ -1764,6 +1815,8 @@ impl Npc {
             alive: true,
             alert: false,
             fires: false,
+            aim_wander: Default::default(),
+            bloom: Default::default(),
             rammed: 0.0,
             cooldown: 0.0,
             ai: AiProfile::default(),
@@ -1809,6 +1862,7 @@ impl Npc {
             cover_claim: None,
             cover_retry: 0.0,
             motion: m2_engine::on_foot::HumanMotion::default(),
+            limp_fall: m2_engine::on_foot::LimpFallWatch::default(),
             ground: Vec2::ZERO,
             pushed: 0.0,
             dither: Default::default(),
@@ -1868,7 +1922,16 @@ impl Npc {
             return false;
         }
         match self.swim {
-            None if depth > crate::player::SWIM_START => {
+            // From the 360 code: in only where the water is half their
+            // standing capsule over their feet (0x82171330). Depth alone
+            // isn't enough: with no ground found under them (inside a
+            // slope, or standing on what the ray misses), the depth reads
+            // infinite on land, and a soldier 13 m over the sea was put
+            // into it and sank under the beach (rules-check, VzaCon001's
+            // vza_beachguard_3).
+            None if depth > crate::player::SWIM_START
+                && at.y + 0.5 * self.character.height <= water =>
+            {
                 eprintln!(
                     "people: {:08x} out of their depth ({depth:.1} m) at {at:.1}: swims",
                     self.spawn.unwrap_or(u32::MAX)
@@ -1987,14 +2050,29 @@ impl Npc {
     /// physics event of kind 7): the same rule for every person; the skip
     /// it makes by a record found through 0x82467B70 (+0x40 of 1 or 2) is
     /// the players' (its other callers are `Player.*` natives), so nobody
-    /// here is skipped. Not ported: the `FallImpactLight`/`Heavy` actions
-    /// on the people's rigs, and the camera message for each.
+    /// here is skipped. A light or heavy fall posts `FallImpactLight` or
+    /// `FallImpactHeavy` unless their action's mode is `FULL` (falling or
+    /// lying knocked down, or dead); the stance table gives its clip only
+    /// to the armed ([`fall_clip`]), played whole (mode `NONE`). Not
+    /// ported: the camera message for each.
     pub fn land(&mut self, distance: f32) -> bool {
         let Some(fell) = m2_engine::on_foot::fall_impact(&self.motion.falls, distance) else {
             return false;
         };
         if !self.alive {
             return false;
+        }
+        let limp = matches!(self.down, Some(Down::Falling(_) | Down::Knocked(_)))
+            || self.ragdoll.is_some();
+        if let (Some(c), Some(impact)) = (
+            fall_clip(fell.impact, &self.clips, self.gun.is_some(), limp),
+            fell.impact,
+        ) {
+            self.rig.animator.set_upper(None);
+            self.rig
+                .animator
+                .play_action(c, true, m2_assets::name_hash(impact.name()));
+            self.stagger = Some(c);
         }
         eprintln!(
             "people: {:08x} falls {distance:.1} m and takes {} damage",
@@ -2008,6 +2086,55 @@ impl Npc {
         self.killed_by_her = killed_by_her;
         self.alert = alert;
         killed
+    }
+
+    /// A civilian hit for `damage`: their casualty meter runs down, and
+    /// once it drops under 1 they count as a civilian casualty and are
+    /// knocked down for about 5 s (never halved).
+    ///
+    /// From the 360 code: an AI person whose labels hold `Civ` (0xDCC8B14D)
+    /// has its controller's +0x17DC bit 0 set (0x822D7D50) and +0x1754 set
+    /// to 100 (0x820D9F18). Each damage event (0x82289650 → 0x822D9990)
+    /// takes its amount from that meter while the person is not limp
+    /// (`FULL`), the meter is at least 1 and the controller's +0xFF4 is
+    /// clear. When it falls under 1 the engine calls the faction manager's
+    /// script (`MrxFactionManager`, hash 0xB2CEC5F5) `ResolveCivCasualty`
+    /// (0x823094F0, three arguments from the damage), and the
+    /// controller's update (0x822D9C10)
+    /// knocks them down (`KnockDown`, time down 0x82423848(5.0, not
+    /// disguised)) unless they are already limp.
+    /// The meter is theirs whose object's labels hold `Civ` as the 360
+    /// finds it (the object's labels, table 0x83653C4C; [`Npc::civ_label`]);
+    /// where the scripts' world has not told, the people of no faction
+    /// who are not soldiers (inferred). +0xFF4 is not modelled. The call
+    /// is made by the mission ([`Npc::casualty`]).
+    fn civilian_casualty(&mut self, damage: f32) {
+        let civ = self
+            .civ_label
+            .unwrap_or(!self.soldier && self.faction.is_none());
+        if !civ || self.down.is_some() || self.ragdoll.is_some() {
+            return;
+        }
+        if self.civ_meter < 1.0 {
+            return;
+        }
+        self.civ_meter -= damage;
+        if self.civ_meter >= 1.0 || self.hp <= 0.0 {
+            return;
+        }
+        let seed = &mut self.face_seed;
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        let r = (*seed >> 40) as f32 / (1u64 << 24) as f32;
+        let seconds =
+            m2_engine::melee::knockdown_seconds(m2_engine::durability::KNOCKDOWN_SECONDS, false, r);
+        eprintln!(
+            "people: {:08x} civilian casualty: down {seconds:.1} s",
+            self.spawn.unwrap_or(0)
+        );
+        self.knock_down_for(seconds, Vec3::ZERO);
+        self.casualty = true;
     }
 
     /// Takes `damage`; at no health left, falls: true if it killed.
@@ -2033,6 +2160,7 @@ impl Npc {
         self.hurt_by_her = true;
         self.alert = self.soldier;
         self.hit = true;
+        self.civilian_casualty(damage);
         if self.hp <= 0.0 {
             self.alive = false;
             self.died = true;
@@ -2539,6 +2667,12 @@ impl Npc {
         self.rig.advance(dt);
     }
 
+    /// Whether they are running from something ([`Self::panic`]).
+    #[cfg(test)]
+    pub fn flees(&self) -> bool {
+        self.flee.is_some()
+    }
+
     /// Runs from `danger` (those who don't fight, but story characters
     /// and armies' soldiers standing down).
     /// Someone already running, and not towards it, keeps going the way
@@ -2610,8 +2744,13 @@ impl Npc {
         let before = self.character.position;
         physics.move_character(&mut self.character, wanted, None, dt);
         let now = self.character.position;
-        // Off an edge and down again: the fall hurts as hers does.
-        if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
+        // Off an edge and down again: the fall hurts as hers does. Held
+        // or carried, the 360's human physics' skip flag (+0x224, set
+        // while grabbed, 0x8225BE88, or riding) sends no fall
+        // (0x8217C410): the watch starts afresh.
+        if self.held || matches!(self.down, Some(Down::Carried)) {
+            self.fall = m2_engine::on_foot::FallWatch::default();
+        } else if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
             self.land(d);
         }
         // In it deeper than a wade, or over ground that is (stepping off a
@@ -3261,7 +3400,7 @@ impl Npc {
         // pause since the last is out.
         if let Some(l) = self.launcher.filter(|_| self.weapon == Some(1)) {
             if seen
-                && off < FIRE_ARC
+                && off < self.fire_arc()
                 && self.launcher_wait <= 0.0
                 && distance < l.hint.range
                 && distance >= l.hint.min_range
@@ -3283,7 +3422,7 @@ impl Npc {
         } else if seen
             && self.weapon == Some(0)
             && self.cooldown <= 0.0
-            && off < FIRE_ARC
+            && off < self.fire_arc()
             && distance < hint.range
             && distance >= hint.min_range
         {
@@ -3390,6 +3529,13 @@ impl Npc {
     /// Rifle"'s ([`STAND_IN`]).
     fn fire_hint(&self) -> FireHint {
         self.gun.and_then(|g| g.hint).unwrap_or(STAND_IN)
+    }
+
+    /// How far off his facing he fires, radians: his gun's
+    /// `MaxAimAngleAi` as the 360 keeps it ([`m2_engine::weapons::ai_hand_arc`]),
+    /// its registered 15 degrees with no gun read.
+    fn fire_arc(&self) -> f32 {
+        m2_engine::weapons::ai_hand_arc(self.gun.map_or(15f32.to_radians(), |g| g.aim_ai))
     }
 
     /// His `Accuracy`, as the smarter soldiers have it when on.
@@ -3581,7 +3727,7 @@ impl Npc {
                 // Put out of a boat over deep water: into it, to swim
                 // (the next tick finds them out of their depth).
                 if let Some(w) = physics.water_at(p.x, p.z) {
-                    self.character.position.y = w - crate::player::SWIM_FLOAT;
+                    self.character.position.y = w - 0.5 * self.character.height - 0.01;
                     self.landed = true;
                 }
             }
@@ -3719,18 +3865,17 @@ impl Npc {
                 }
             }
             // From the 360 code (0x822B1BD0): the spot is kept when they
-            // first stand there; moved more than 1 m from it (squared, in
-            // 3D) and in the living world, they go back to it.
+            // first stand there; while more than 1 m from it (squared, in
+            // 3D) and in the living world, they walk back to it, and stop
+            // once within it again: the same test each think, no other
+            // arrival.
             Brain::Post { facing } => {
                 let spot = *self.post_at.get_or_insert(at);
                 let off = spot - at;
-                if self.living_world
-                    && off.length_squared() > LIVING_WORLD_SLACK * LIVING_WORLD_SLACK
-                {
-                    self.returning = true;
-                }
+                self.returning = self.living_world
+                    && off.length_squared() > LIVING_WORLD_SLACK * LIVING_WORLD_SLACK;
                 let flat = off.with_y(0.0);
-                if self.returning && flat.length() > LIVING_WORLD_BACK {
+                if self.returning && flat.length() > 0.0 {
                     wanted = flat.normalize() * speed;
                 } else {
                     self.returning = false;
@@ -4635,9 +4780,6 @@ pub const PMC: &str = "Pmc";
 /// How far a person at a post may be pushed from their spot before they
 /// walk back to it, metres (0x822B1BD0 against 1.0, 0x820BAEE8, squared).
 pub const LIVING_WORLD_SLACK: f32 = 1.0;
-/// How near the spot they stop once walking back (invented: the 360's
-/// move goal's own arrival isn't traced).
-pub const LIVING_WORLD_BACK: f32 = 0.25;
 
 /// Seconds the soldiers of a faction she provoked fight her: the first of
 /// the pursuit level times the faction manager sets
@@ -6004,8 +6146,23 @@ impl People {
             match npc.ragdoll.filter(|_| npc.alive) {
                 Some(id) => {
                     npc.limp.step(limp_root(physics, id), dt);
+                    // A limp body's fall (0x82191560): from the top of its
+                    // arc, landed when touching something no faster than
+                    // 5 m/s down; its damage as any fall's (0x82205F20,
+                    // [`Npc::land`]: nobody's, the impact's clip skipped as
+                    // they are limp, `FULL`); a deadly one kills.
+                    if let (Some(touching), Some((at, v))) =
+                        (physics.ragdoll_touching(id), physics.ragdoll_root(id))
+                        && let Some(d) = npc.limp_fall.step(touching, at.y, v.y)
+                    {
+                        eprintln!("people: {:08x} limp falls {d:.1} m", npc.spawn.unwrap_or(0));
+                        npc.land(d);
+                    }
                 }
-                None => npc.limp = LimpTimers::default(),
+                None => {
+                    npc.limp = LimpTimers::default();
+                    npc.limp_fall = m2_engine::on_foot::LimpFallWatch::default();
+                }
             }
             // Up from a knockdown (or subdued): where the limp body lay,
             // on the ground under it.
@@ -6066,6 +6223,9 @@ impl People {
                         &world,
                         push,
                     );
+                    // The living go down with their joint motors on, the
+                    // dead limp (0x82421E98: health over 0.01).
+                    physics.power_ragdoll(id, npc.alive && npc.hp > 0.01);
                     npc.ragdoll = Some(id);
                 }
             }
@@ -8097,6 +8257,7 @@ pub(crate) mod tests {
             damage_key: None,
             hint: None,
             pellets: 1,
+            aim_ai: 15f32.to_radians(),
         };
         people.add_kind(kind("Carmona", true));
         people.add_kind(PersonKind {
@@ -8456,6 +8617,7 @@ pub(crate) mod tests {
             damage_key: None,
             hint: None,
             pellets: 1,
+            aim_ai: 15f32.to_radians(),
         }
     }
 
@@ -9751,7 +9913,9 @@ pub(crate) mod tests {
                 .length()
         };
         let back = pushed(true);
-        assert!(back <= 1.0, "walked back: {back}");
+        // Back within the 1 m, and no nearer: 0x822B1BD0 stops at its own
+        // 1 m test, with no closer arrival.
+        assert!((0.6..=1.0).contains(&back), "walked back: {back}");
         let stays = pushed(false);
         assert!(stays > 2.5, "stays: {stays}");
     }
@@ -9985,10 +10149,88 @@ pub(crate) mod tests {
         assert!(p.y >= -1.0 - WET && p.z < 6.0, "{p}");
     }
 
+    /// A civilian's casualty meter (0x822D9990): hits that take it under
+    /// 1 of its 100 knock them down for about 5 s; a soldier has none.
+    #[test]
+    fn a_civilian_worn_down_is_knocked_down_and_a_soldier_is_not() {
+        let mut n = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(4),
+        );
+        n.hp = 1000.0;
+        n.soldier = false;
+        n.faction = None;
+        n.hurt(60.0, Vec3::ZERO);
+        assert!(n.down.is_none());
+        n.hurt(39.5, Vec3::ZERO);
+        assert!(n.down.is_some(), "{}", n.civ_meter);
+        let mut s = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(5),
+        );
+        s.hp = 1000.0;
+        s.soldier = true;
+        s.hurt(200.0, Vec3::ZERO);
+        assert!(s.down.is_none());
+    }
+
+    /// A light or heavy fall plays its impact clip for the armed, not the
+    /// unarmed, the limp, or after a deadly fall (0x82205F20).
+    #[test]
+    fn a_fall_plays_its_impact_clip_only_for_the_armed_and_upright() {
+        use m2_engine::on_foot::FallImpact::{Heavy, Light};
+        let clips = FightClips {
+            fall_light: Some(7),
+            fall_heavy: Some(8),
+            ..FightClips::default()
+        };
+        assert_eq!(fall_clip(Some(Light), &clips, true, false), Some(7));
+        assert_eq!(fall_clip(Some(Heavy), &clips, true, false), Some(8));
+        assert_eq!(fall_clip(Some(Light), &clips, false, false), None);
+        assert_eq!(fall_clip(Some(Heavy), &clips, true, true), None);
+        assert_eq!(fall_clip(None, &clips, true, false), None);
+    }
+
     // Soldiers walked the sea bed instead of swimming. Out of their depth
     // they float at the surface, fire nothing, make for the shore and
     // stand up where it shallows; one put out of a boat over deep water
     // swims too.
+    // Rules-check: a beach guard 13 m over the sea, no ground found under
+    // him, read an infinite depth and was put into the water under the
+    // beach. Swimming starts only with the water half his height over
+    // his feet (0x82171330).
+    #[test]
+    fn no_ground_under_him_high_over_the_sea_is_not_swimming() {
+        let mut physics = Physics::new();
+        physics.step(1.0 / 60.0);
+        physics.set_water(-35.4);
+        let mut rng = Rng::default();
+        let mut npc = Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.0, -21.8, 0.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        );
+        npc.landed = true;
+        npc.update(&physics, &mut rng, None, 1.0 / 60.0);
+        assert!(!npc.swimming());
+        assert!(
+            npc.character.position.y > -30.0,
+            "{}",
+            npc.character.position
+        );
+    }
+
     #[test]
     fn out_of_their_depth_they_swim_to_the_shore_and_stand_up() {
         // Dry ground at 0 for z < 5, a shelf 0.8 m under the sea to z 10,
@@ -10014,7 +10256,8 @@ pub(crate) mod tests {
         let mut npc = Npc::new(
             0,
             &rig(),
-            Vec3::new(0.0, -1.3, 25.0),
+            // Their feet 0.95 m under the surface: in at once.
+            Vec3::new(0.0, -1.95, 25.0),
             0.0,
             Brain::Post { facing: 0.0 },
             Some(1),

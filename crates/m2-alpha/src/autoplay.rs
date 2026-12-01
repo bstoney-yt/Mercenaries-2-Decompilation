@@ -4190,9 +4190,28 @@ impl Autoplay {
                     .cast_ray_keyed(from, dir, MUZZLE_CLEAR)
                     .map(|(t, _, key)| (key, from, dir, t))
             });
+            // And how the gun stands: the turret's yaw and pitch now and
+            // those the shot's way asks for (degrees), its hardpoint at rest
+            // and as turned, and its pivot, to tell a turret still turning
+            // (or posed wrong) from cover in the way.
+            let stance = game.combat.manned.as_ref().map(|m| {
+                let want = crate::combat::turret_angles(launch_dir(m, at), m.facing);
+                (
+                    m.turret
+                        .as_ref()
+                        .map(|t| (t.aim.0.to_degrees(), t.aim.1.to_degrees())),
+                    (want.0.to_degrees(), want.1.to_degrees()),
+                    m.barrel.map(|b| b.0),
+                    m.turret
+                        .as_ref()
+                        .and_then(crate::combat::MannedTurret::hardpoint),
+                    m.pivot,
+                )
+            });
             eprintln!(
                 "autoplay {:.1} s: something by the gun is in the way of {target:#x} ({what:?}): \
-                 another for {KEEP_PASS:.0} s",
+                 another for {KEEP_PASS:.0} s; gun (turret aim, wanted, hardpoint at rest, \
+                 turned, pivot) {stance:?}",
                 self.clock
             );
             self.passed.push((target, self.clock + KEEP_PASS));
@@ -4809,13 +4828,19 @@ impl Autoplay {
         let calling = self
             .stock_called
             .is_some_and(|t| self.clock - t < STOCK_CALL_WAIT);
-        let waiting = support.phase == Phase::Idle
-            && (support.inbound().is_some()
-                || calling
-                || strike_line(&support.entries()).is_none());
+        let inbound = support.inbound().is_some();
+        let has_line = strike_line(&support.entries()).is_some();
+        let waiting = support.phase == Phase::Idle && (inbound || calling || !has_line);
         if waiting || support.phase == Phase::Idle {
             if d < CALL_FROM.0 {
                 return self.walk(game, away, 2.0, dt);
+            }
+            // With no strike in her menu yet (the scripts' free bomb comes
+            // [`crate::support::FALLBACK_AFTER`] on), she goes into calling
+            // range meanwhile rather than wait where she is: #916's
+            // ChiCon001 check stood 92 s at her start, 914 m off.
+            if strike_wait(d, inbound, calling, has_line) == StrikeWait::Approach {
+                return self.walk(game, at, CALL_FROM.1 - 15.0, dt);
             }
             if waiting {
                 // Watching where it is to come down.
@@ -6151,6 +6176,27 @@ enum StrikeStep {
     Drive,
     OutOfWater,
     Call,
+}
+
+/// What she does, on foot and out of the water, while no strike is to be
+/// called yet: going into calling range, or watching where it is to come
+/// down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrikeWait {
+    Approach,
+    Watch,
+}
+
+/// [`StrikeWait`] at `d` metres (flat) from the target: with a strike on
+/// its way (`inbound`) or just called (`calling`) she watches; with none
+/// in her menu (`has_line` false) and beyond [`CALL_FROM`]'s far end she
+/// approaches, as she would with one.
+fn strike_wait(d: f32, inbound: bool, calling: bool, has_line: bool) -> StrikeWait {
+    if !inbound && !calling && !has_line && d > CALL_FROM.1 {
+        StrikeWait::Approach
+    } else {
+        StrikeWait::Watch
+    }
 }
 
 fn strike_step(driving: bool, swimming: bool) -> StrikeStep {
@@ -7816,6 +7862,23 @@ mod tests {
     // AllCon003 on #631's check: in the water by its third AA gun she
     // called the bunker buster from it again and again for 950 s.
     #[test]
+    fn with_no_strike_yet_she_goes_into_calling_range() {
+        // #916's ChiCon001 check: 914 m off, nothing in her menu for 92 s.
+        assert_eq!(
+            strike_wait(914.0, false, false, false),
+            StrikeWait::Approach
+        );
+        // In range already, she waits for the bomb there.
+        assert_eq!(
+            strike_wait(CALL_FROM.1 - 1.0, false, false, false),
+            StrikeWait::Watch
+        );
+        // One on its way or just called: she watches it come down.
+        assert_eq!(strike_wait(914.0, true, false, false), StrikeWait::Watch);
+        assert_eq!(strike_wait(914.0, false, true, true), StrikeWait::Watch);
+    }
+
+    #[test]
     fn a_strike_is_called_from_dry_ground() {
         assert_eq!(strike_step(false, true), StrikeStep::OutOfWater);
         assert_eq!(strike_step(false, false), StrikeStep::Call);
@@ -8362,6 +8425,29 @@ mod tests {
         assert!(!crest_ahead(3.0, 8.0));
         assert!(!crest_ahead(0.5, 25.5));
         assert!(!crest_ahead(-4.0, 25.5));
+    }
+
+    /// The 11-26 nightly's guns: a shot starts at the weapon's hardpoint
+    /// node, no offset added (the 360's 0x8227F698); without a hardpoint,
+    /// the pivot fallback.
+    #[test]
+    fn rounds_start_at_the_weapons_hardpoint() {
+        use crate::combat::MANNED_MUZZLE;
+        let aim = Vec3::new(-0.8, 0.0, -0.6);
+        let mut g = gun(100.0, 9.8);
+        g.pivot = Vec3::new(0.0, 1.1, 0.0);
+        // No hardpoint known: from the pivot, as before.
+        assert!(g.muzzle(aim).distance(g.pivot + aim * MANNED_MUZZLE) < 1e-4);
+        // PmcCon033's M101A1: its hardpoint is its muzzle node, no weapon
+        // model: the round starts there, whatever the aim.
+        let mount = Vec3::new(0.0, 1.28, 4.14);
+        g.barrel = Some((mount, Vec3::ZERO));
+        assert!(g.muzzle(aim).distance(mount) < 1e-4);
+        assert!(g.muzzle(Vec3::Z).distance(mount) < 1e-4);
+        // A weapon with a muzzle node: the node, turned with the aim.
+        let node = Vec3::new(0.0, 0.22, 1.35);
+        g.barrel = Some((mount, node));
+        assert!(g.muzzle(Vec3::Z).distance(mount + node) < 1e-4);
     }
 
     #[test]

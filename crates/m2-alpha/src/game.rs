@@ -380,9 +380,9 @@ pub struct Game {
     kicks: Vec<(m2_engine::VehicleId, String, f32, f32)>,
     /// Her vehicle disguise ([`crate::disguise`]).
     pub disguise: crate::disguise::Disguise,
-    /// Seconds the scripts asked her pad to shake (`Pg.Rumble`), for the
-    /// pad to take.
-    pub rumble: f64,
+    /// The shakes her pad is asked for (the rumble queue: `Pg.Rumble`, a
+    /// fall's impact), each its seconds, for the pad to take.
+    pub rumble: Vec<f64>,
     /// Scene vehicles that hit a person for at least
     /// [`crate::npc::VEHICLE_HIT_GIVES_AWAY`] since the mission last took
     /// them (her disguise).
@@ -502,6 +502,12 @@ fn own_explosives(combat: &mut Combat, explosives: Vec<(String, u32)>) {
         }
     }
 }
+
+/// A fall's shake of her pad, seconds: light, heavy and deadly (0.15 at
+/// 0x820BB49C, 0.5 at 0x820D9EDC, 1.0 at 0x820BAEE8; 0x82205F20 sends
+/// them to the rumble queue, whose reader takes them as the shake's
+/// length, 0x8226F070).
+pub const FALL_RUMBLE: [f64; 3] = [0.15, 0.5, 1.0];
 
 impl Game {
     pub fn new(scene: Scene, camera: FlyCamera) -> Self {
@@ -681,7 +687,7 @@ impl Game {
             kicks: Vec::new(),
             semi_gain: crate::config::SEMI_ENGINE_GAIN,
             disguise: crate::disguise::Disguise::default(),
-            rumble: 0.0,
+            rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
             scripts_seated: false,
@@ -1003,7 +1009,7 @@ impl Game {
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
             let switch = input.take_pressed(Action::SwitchWeapon);
-            if self.binoculars(toggle, zoom, switch, &mut intent) {
+            if self.binoculars(toggle, zoom, switch, &mut intent, dt) {
                 self.step(intent, dt);
                 return;
             }
@@ -1068,7 +1074,14 @@ impl Game {
     /// when that changes or the support menu or PDA is asked for. While
     /// they are up she stands and only looks, slower by the zoom: `intent`
     /// is cut down to that, and true is returned.
-    fn binoculars(&mut self, toggle: bool, zoom: i32, switch: bool, intent: &mut Intent) -> bool {
+    fn binoculars(
+        &mut self,
+        toggle: bool,
+        zoom: i32,
+        switch: bool,
+        intent: &mut Intent,
+        dt: f32,
+    ) -> bool {
         let busy = self.support.busy() || self.support.pda;
         let Some(player) = self.scene.player.as_mut() else {
             return false;
@@ -1077,21 +1090,19 @@ impl Game {
         let wanted = intent.trigger.support || intent.trigger.pda;
         player.binoculars = match player.binoculars {
             Some(_) if toggle || !free || wanted => None,
-            None if toggle && free => Some(Binoculars::default()),
+            None if toggle && free => Some(Binoculars::up(player.yaw, player.pitch)),
             b => b,
         };
         let Some(b) = &mut player.binoculars else {
             return false;
         };
-        b.step(zoom);
-        if switch && zoom == 0 {
-            b.cycle();
-        }
-        let look = intent.look * b.look_scale();
-        *intent = Intent {
-            look,
-            ..Intent::default()
-        };
+        // The 360's binocular camera turns the view
+        // ([`m2_engine::binocular_camera`]); the movement's up-down zooms.
+        let _ = switch;
+        b.step([intent.look.x, intent.look.y], intent.movement.y, zoom, dt);
+        player.yaw = b.camera.yaw;
+        player.pitch = b.camera.pitch;
+        *intent = Intent::default();
         true
     }
 
@@ -1342,34 +1353,6 @@ impl Game {
                 if self.ride.is_some_and(|(i, _)| player.driving != Some(i)) {
                     self.ride = None;
                 }
-                // The seat key: over her seat's link to a free one.
-                if intent.trigger.seat
-                    && let Some(i) = player.driving
-                    && let Some(v) = scene.vehicles.get(i)
-                    && v.spec.seating.is_some()
-                {
-                    let from = self.ride.map(|(_, s)| s);
-                    match crate::ride::transfer(crate::ride::Ride::of(v), from) {
-                        Some(to) => {
-                            // Over by the clip, from the seat she leaves.
-                            if v.spec.seating.is_some() {
-                                self.boarding =
-                                    Some(crate::boarding::Boarding::transfer(i, from, to));
-                            }
-                            self.ride = Some((i, to));
-                            self.combat.seat = crate::ride::armed_index(
-                                crate::ride::Ride::of(v),
-                                Some(to),
-                                &combat::armed_seats(v),
-                            );
-                            eprintln!(
-                                "seat: she moves over to {to:08x} ({:?})",
-                                crate::ride::Ride::of(v).role(Some(to))
-                            );
-                        }
-                        None => eprintln!("seat: no free seat linked to hers"),
-                    }
-                }
                 // On a ladder the climb takes the stick, and the use and
                 // jump keys let go.
                 let climbing = self.climb.is_some();
@@ -1446,7 +1429,18 @@ impl Game {
                             if let Some(t) = p.turret {
                                 m.yaw = t.yaw;
                                 m.pitch = t.pitch;
-                                m.turret = crate::placed::turret(scene.source.as_mut(), &m, t);
+                                m.turret = crate::placed::turret(
+                                    scene.source.as_mut(),
+                                    &scene.props,
+                                    &m,
+                                    t,
+                                );
+                                if m.turret.is_none() {
+                                    eprintln!(
+                                        "placed: emplaced gun {:#x}: its turret's bones are not on its model: it doesn't turn",
+                                        m.entity
+                                    );
+                                }
                             }
                             m.seat = Some(p.seat);
                             m.seat_link = Some(p.seat_link);
@@ -1749,20 +1743,14 @@ impl Game {
                 self.throttle = 0.0;
                 let was_honking = std::mem::take(&mut self.honking);
                 // In a gunner's or passenger's seat (any but the driver's
-                // armed seat 0) nobody drives: it stops.
+                // armed seat 0) nobody drives: its inputs are cleared, as
+                // the 360's are when its driver leaves
+                // ([`driverless_controls`]).
                 let gunner = self.combat.seat > 0;
-                if let Some((id, v)) = id
-                    && !v.wrecked
+                if let Some((id, _)) = id
                     && gunner
                 {
-                    physics.drive(
-                        id,
-                        VehicleControls {
-                            // A helicopter holds its height.
-                            parked: !v.spec.is_helicopter(),
-                            ..VehicleControls::default()
-                        },
-                    );
+                    physics.drive(id, driverless_controls());
                     physics.strafe(id, 0.0);
                     physics.fly(id, 0.0);
                 } else if let Some((id, v)) = id
@@ -1838,7 +1826,35 @@ impl Game {
                                 dt,
                             );
                         }
-                        player.chase(at, ChaseRig::of(&v.spec), intent.look, speed, dt);
+                        // In a seat with a turret camera (a gunner's, the
+                        // M113 AA driver's) the view turns as the gun's
+                        // camera does: no drift back behind the vehicle,
+                        // held to its limits about the vehicle's heading
+                        // (0x824C95F0; the base inferred).
+                        let seat = self
+                            .ride
+                            .filter(|r| Some(r.0) == player.driving)
+                            .map(|r| r.1);
+                        let camera = player.driving.and_then(|_| {
+                            crate::ride::seat_camera(crate::ride::Ride::of(v), seat)
+                                .map(|c| m2_engine::pad_camera::TurretLookTuning::from(&c))
+                        });
+                        let mut rig = ChaseRig::of(&v.spec);
+                        if let Some(t) = camera {
+                            rig.car = None;
+                            rig.heli = None;
+                            rig.pitch_range = t.pitch_up();
+                        }
+                        player.chase(at, rig, intent.look, speed, dt);
+                        if let Some(t) = camera {
+                            let f = at.transform_vector3(m2_math::glam::Vec3::Z);
+                            player.yaw = m2_engine::pad_camera::turret_clamp(
+                                player.yaw,
+                                f.x.atan2(f.z),
+                                t.yaw,
+                            )
+                            .0;
+                        }
                         player.keep_chase_clear(physics, Some(id));
                     }
                     None => {
@@ -1860,15 +1876,59 @@ impl Game {
                         // Seated on it by its seat's clip, she only looks;
                         // its turret turns after the view, at its own pace
                         // ([`crate::combat::MannedTurret`]).
+                        // Its turret camera's limits about the way it faces
+                        // ([`m2_engine::pad_camera::turret_clamp`]).
+                        let turret = self.combat.manned.as_ref().and_then(|m| {
+                            Some((
+                                m.facing,
+                                *world.index.template_db.turret_cameras.get(&m.template)?,
+                            ))
+                        });
+                        player.look_limits = turret.map(|(_, t)| {
+                            let (low, high) = t.pitch_up();
+                            [low, high]
+                        });
                         if self.combat.manned.is_some() && player.seated {
                             player.look(physics, intent, dt);
+                            if let Some((facing, t)) = turret {
+                                player.yaw =
+                                    m2_engine::pad_camera::turret_clamp(player.yaw, facing, t.yaw)
+                                        .0;
+                            }
                         } else {
                             player.update(physics, intent, dt);
                         }
+                        // A fall that hurt her shakes her pad: for 0.15 s
+                        // light, 0.5 s heavy, 1 s deadly (0x82205F20 sends
+                        // it to the rumble queue before the damage).
+                        if let Some(fell) = &player.fell {
+                            self.rumble.push(match fell.impact {
+                                Some(m2_engine::on_foot::FallImpact::Light) => FALL_RUMBLE[0],
+                                Some(m2_engine::on_foot::FallImpact::Heavy) => FALL_RUMBLE[1],
+                                None => FALL_RUMBLE[2],
+                            });
+                        }
+                        // Laid on what her crosshair is on, from the gun's
+                        // pivot, as a vehicle's turret is laid on it
+                        // (`aim_toward` with `Combat::aim_point`), not along
+                        // her camera's line: the M101A1's seat camera looks
+                        // down 0.5-0.85 rad, and turned with it the barrel
+                        // sat at its -10 degree limit while its shot asked
+                        // for +0.5..+0.9 (PmcCon033, the 11-27 diagnostic
+                        // run of #809: its 4 m barrel into the sandbags).
+                        let goal = self
+                            .combat
+                            .manned
+                            .as_ref()
+                            .filter(|m| m.turret.is_some())
+                            .map(|_| Combat::aim_point(physics, &scene.people, player, None));
                         if let Some(m) = &mut self.combat.manned
                             && let Some(t) = &mut m.turret
                         {
-                            let nodes = t.step(player.camera_forward(), m.facing, dt);
+                            let want = goal
+                                .map(|g| (g - m.pivot).normalize_or(player.camera_forward()))
+                                .unwrap_or_else(|| player.camera_forward());
+                            let nodes = t.step(want, m.facing, dt);
                             scene.props.set_turned(m.entity, Some(nodes));
                         }
                         if waiting && player.landed && std::mem::take(&mut player.floor_landed) {
@@ -2092,17 +2152,13 @@ impl Game {
                     // vehicle's tracks stand still (playtest 5).
                     v.rolled += world.physics.vehicle_rolling(id) * dt;
                 }
-                // Nobody at the wheel: it brakes to a stop and stays put,
-                // on a hill too (a wreck drags on its rims, driven by
-                // nobody).
+                // Nobody at the wheel: its inputs are cleared, as the
+                // 360's are when its driver leaves ([`driverless_controls`]):
+                // it rolls on, slowed by its tyres, and a helicopter's lift
+                // is let go.
                 if driven != Some(i) {
-                    world.physics.drive(
-                        id,
-                        VehicleControls {
-                            parked: true,
-                            ..VehicleControls::default()
-                        },
-                    );
+                    world.physics.drive(id, driverless_controls());
+                    world.physics.fly(id, 0.0);
                 }
             }
             // The armies' patrols with a foe leave their paths for it.
@@ -2693,17 +2749,13 @@ impl Game {
                     self.combat.ammo_shown += 1;
                 }
                 let manning = self.combat.manned.is_some() && !field.player.swimming();
-                let mut trigger = if field.player.weapons_away() && !manning {
+                let trigger = if field.player.weapons_away() && !manning {
                     intent.trigger.weapons_away()
                 } else {
                     intent.trigger
                 };
-                // The seat key moved her over her seat's links already.
-                let seated = field.player.driving.and_then(|i| field.vehicles.get(i));
-                if seated.is_some_and(|v| v.spec.seating.is_some()) {
-                    trigger.seat = false;
-                }
                 self.combat.step(&mut field, trigger, dt);
+                limp_camera(&mut field, intent.look, dt);
             });
             crate::spans::time("on foot: vehicles hit her", || {
                 self.combat.vehicles_hit_her(&mut field, dt);
@@ -3099,8 +3151,10 @@ impl Game {
             _ => None,
         };
         // The d-pad's up or down, whatever else it does here (the
-        // support's on foot, the seats in a vehicle), also asks all the
-        // HUD's counters up ([`crate::gamehud::SHOW_ALL_COUNTERS`]).
+        // support's on foot), also asks all the HUD's counters up
+        // ([`crate::gamehud::SHOW_ALL_COUNTERS`]); in a vehicle that is all
+        // it does (the 360's vehicle input 0x8242E7A0 sends
+        // `ShowAllCounters` on either and moves her to no other seat).
         if intent.trigger.support || intent.trigger.support_down || intent.trigger.seat {
             self.combat.counters_shown += 1;
         }
@@ -3228,7 +3282,10 @@ impl Game {
                 .iter()
                 .filter_map(|b| ordnance.blasts.get(b).map(|i| (*b, i)))
                 .unzip();
-            let blasts: Vec<(f32, f32)> = infos.iter().map(|b| (b.radius, b.damage)).collect();
+            let blasts: Vec<(f32, f32, f32)> = infos
+                .iter()
+                .map(|b| (b.radius, b.damage, b.min_damage))
+                .collect();
             // The strongest push of those going off together
             // ([`crate::destruct::together`]).
             let push = infos
@@ -3249,12 +3306,13 @@ impl Game {
             };
             // The first is the blast itself; the rest (its frag) reach
             // further with the same push.
-            if let Some(&(radius, damage)) = blasts.first() {
+            if let Some(&(radius, damage, least)) = blasts.first() {
                 self.combat
-                    .blast(&mut field, at, radius, damage, ids.first().copied());
+                    .blast(&mut field, at, radius, damage, least, ids.first().copied());
             }
-            for (&(radius, damage), &id) in blasts.iter().zip(&ids).skip(1) {
-                self.combat.harm_at(&mut field, at, radius, damage, id);
+            for (&(radius, damage, least), &id) in blasts.iter().zip(&ids).skip(1) {
+                self.combat
+                    .harm_at(&mut field, at, radius, damage, least, id);
             }
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
@@ -3640,11 +3698,7 @@ impl Game {
                         at,
                         set,
                         speed: p.vehicle_speed(id),
-                        top: v.spec.tuning.max_speed.unwrap_or(if v.spec.tracked {
-                            14.0
-                        } else {
-                            32.0
-                        }),
+                        top: self.engine_top(v),
                         // As for her own engine ([`Game::engine`]).
                         revs: p.vehicle_gear(id).map(|(_, rpm)| (rpm / 8000.0).min(1.0)),
                         slide: p.vehicle_velocity(id).dot(place.x_axis.truncate()),
@@ -3659,6 +3713,23 @@ impl Game {
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         near.truncate(crate::sound::ENGINES_TRACKED);
         near.into_iter().map(|n| n.1).collect()
+    }
+
+    /// The speed a vehicle's engine cue measures its speed against: its
+    /// sound set's top gear's `MaxVelocity`, as the 360's engine
+    /// controllers divide by (0x823696E8, 0x82369518;
+    /// [`m2_engine::sound_gears`]); else (a set the table lacks, or no
+    /// world) its physics `MaxSpeed`, else 14 m/s tracked or 32 wheeled
+    /// (invented).
+    fn engine_top(&self, v: &crate::scene::ParkedVehicle) -> f32 {
+        self.scene
+            .world
+            .as_ref()
+            .and_then(|w| w.index.template_db.sound_gearbox_for_model(v.spec.model))
+            .and_then(|g| g.top_speed())
+            .filter(|&t| t > 0.0)
+            .or(v.spec.tuning.max_speed)
+            .unwrap_or(if v.spec.tracked { 14.0 } else { 32.0 })
     }
 
     /// The vehicle being driven's engine: its sound bank (the one its
@@ -3683,12 +3754,23 @@ impl Game {
             .and_then(|w| w.index.template_db.engine_set_for_model(v.spec.model))
             .unwrap_or(0);
         let physics = self.scene.world.as_ref().map(|w| &w.physics);
+        let gears = self
+            .scene
+            .world
+            .as_ref()
+            .and_then(|w| w.index.template_db.sound_gearbox_for_model(v.spec.model));
         let id = v.id;
         let (mut revs, mut slide, mut surface, mut braking) = (None, 0.0, 0.0, false);
         if let (Some(p), Some(id)) = (physics, id) {
-            // The top revs are its `GearMaxRPM` default of 8000 where the
-            // gearbox's own aren't to hand (360's divides by a record's).
-            revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / 8000.0).min(1.0));
+            // Over the sound gearbox's top revs (`UpExitRPM`, 0x823696E8),
+            // else its `GearMaxRPM` default of 8000. The rpm itself is the
+            // physics gearbox's, not the 360's sound-side simulation
+            // (0x82368080, not implemented).
+            let top_rpm = gears
+                .map(|g| g.max_rpm)
+                .filter(|&r| r > 0.0)
+                .unwrap_or(8000.0);
+            revs = p.vehicle_gear(id).map(|(_, rpm)| (rpm / top_rpm).min(1.0));
             braking = p.vehicle_braking(id);
             if let Some(at) = p.vehicle_transform(id) {
                 slide = p.vehicle_velocity(id).dot(at.x_axis.truncate());
@@ -3699,11 +3781,7 @@ impl Game {
             bank,
             set,
             speed,
-            top: v
-                .spec
-                .tuning
-                .max_speed
-                .unwrap_or(if v.spec.tracked { 14.0 } else { 32.0 }),
+            top: self.engine_top(v),
             throttle: self.throttle,
             horn: self.honking,
             heavy: heavy_horn(&v.spec.kind, &v.spec.label, v.spec.tracked),
@@ -3711,6 +3789,7 @@ impl Game {
             slide,
             surface,
             braking,
+            load_time: gears.map(|g| g.load_transition_time),
             gain: self
                 .scene
                 .world
@@ -6695,8 +6774,9 @@ const WADE: f32 = 1.4;
 /// and where she lands, world space: the hardpoint of the seat's exit
 /// entrance at the hull's height (0x822A1B70 puts a ditching rider there;
 /// Invented for the animated exit, whose clip is not played), or beside
-/// the hull by the door when the way there is blocked (Invented stand-in
-/// for 0x822A13D0's clear point) or the hardpoint lies within the hull (a
+/// the vehicle at the clear point search's first place she fits when the
+/// way there is blocked ([`clear_point_indexed`], 0x822A13D0), or beside
+/// the hull by the door when the hardpoint lies within the hull (a
 /// boat's driver gets out at the seat itself).
 /// Her seat in `v` (its `SeatLink` name `her_seat`; `None`, the
 /// driver's), as [`exit_plan`] finds it.
@@ -6723,23 +6803,62 @@ fn exit_plan(
     let exit = seating.zip(index).and_then(|(s, i)| s.exit_of(i));
     let (place, blocked) = exit_way(physics, v, her_seat, at);
     let up_y = at.transform_vector3(Vec3::Y).normalize_or_zero().y;
-    // A helicopter's landed share is not modelled: it counts as landed
-    // (Invented; 0x822A2B60 ditches from one in the air).
+    // A helicopter (its physics kind 4) whose ground time is 0.5 s or
+    // less, its +0x140 object's +0x4C, ditches (0x822A2B60), the ground
+    // time as the pilot's mind reads it ([`Physics::helicopter_airborne`]).
     let jolt = v.id.map_or(0.0, |id| physics.vehicle_jolt(id));
+    let airborne =
+        v.id.and_then(|id| physics.helicopter_airborne(id))
+            .unwrap_or(false);
     let kind = seats::exit_kind(
         seat,
         exit.map(|e| &e.params),
         velocity.length(),
         jolt,
-        false,
+        airborne,
         up_y,
         blocked,
     );
     let place = match (kind, place) {
-        (ExitKind::Snap, _) | (_, None) => door_out(at, &v.spec),
+        // Her way out blocked: the clear point search's first place she
+        // fits (0x822A13D0 -> 0x8239F440); none, beside the hull by the
+        // door (the alpha's own).
+        (ExitKind::Snap, _) => clear_point(physics, v, at).unwrap_or_else(|| door_out(at, &v.spec)),
+        (_, None) => door_out(at, &v.spec),
         (_, Some(p)) => p,
     };
     (kind, place)
+}
+
+/// The clear point search (0x8239F440, from 0x822A13D0): the first of
+/// [`m2_engine::seats::clear_points`] round `v` (standing at `at`) where
+/// she fits, at the hull's height. From the 360 code but for the fit:
+/// here a clear ray from the vehicle's middle at 1.2 m to the place
+/// (inferred; the 360 tests her capsule there). The index it took with it.
+pub(crate) fn clear_point_indexed(
+    physics: &Physics,
+    v: &ParkedVehicle,
+    at: Mat4,
+) -> Option<(usize, Vec3)> {
+    let id = v.id?;
+    let (lo, hi) = v.spec.bounds;
+    let centre = at.transform_point3((lo + hi) * 0.5);
+    let base = at.transform_point3(Vec3::ZERO).y;
+    let ahead = at.transform_vector3(Vec3::Z);
+    let yaw = ahead.x.atan2(ahead.z);
+    let from = centre.with_y(base + 1.2);
+    m2_engine::seats::clear_points(centre, yaw, (hi - lo).length() * 0.5)
+        .into_iter()
+        .enumerate()
+        .find(|(_, q)| {
+            let way = q.with_y(from.y) - from;
+            physics.cast_ray_past(from, way, way.length(), id).is_none()
+        })
+        .map(|(k, q)| (k, q.with_y(base)))
+}
+
+fn clear_point(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<Vec3> {
+    clear_point_indexed(physics, v, at).map(|(_, q)| q)
 }
 
 /// Her way out of `v` (standing at `at`) from `her_seat` (else the
@@ -7880,4 +7999,147 @@ fn vehicle_hint(t: &m2_engine::tuning::VehicleTuning) -> m2_engine::ai_target::H
 fn vehicle_threat(spec: &m2_engine::vehicle::VehicleSpec) -> f32 {
     let hints = spec.armed.iter().filter_map(|m| m.weapon.hint.as_ref());
     m2_engine::ai_target::threat(hints, m2_engine::ai_target::HUMAN, 0.0, true)
+}
+
+/// The look's turn a frame that counts as the stick pushed all the way, a
+/// second (Invented: the alpha's look is a turn, not the stick's push; a
+/// half turn a second is taken as full).
+const LIMP_LOOK_FULL: f32 = std::f32::consts::PI;
+
+/// Her look's turn this step (`dt` seconds) as the ragdoll camera's stick
+/// ([`LIMP_LOOK_FULL`] a second is full). The stick's +x turns the
+/// heading down; the look's +x turns it up.
+pub fn limp_stick(look: Vec2, dt: f32) -> [f32; 2] {
+    let full = (LIMP_LOOK_FULL * dt).max(1e-6);
+    [
+        (-look.x / full).clamp(-1.0, 1.0),
+        (look.y / full).clamp(-1.0, 1.0),
+    ]
+}
+
+/// `--ragdoll-check`: the ragdoll camera driven the way the game drives
+/// it ([`limp_stick`]) by a scripted look, offscreen and without a world,
+/// against #721's 360 numbers. Prints `ragdoll-check: PASS ...` or
+/// `FAIL ...` lines and `ragdoll-check: RESULT PASS` (or `FAIL`); whether
+/// all passed.
+pub fn ragdoll_check() -> bool {
+    use m2_engine::ragdoll_camera::{DISTANCE, RagdollCamera};
+    let dt = 1.0 / 60.0;
+    let mut ok = true;
+    let mut line = |pass: bool, what: String| {
+        ok &= pass;
+        eprintln!(
+            "ragdoll-check: {} {what}",
+            if pass { "PASS" } else { "FAIL" }
+        );
+    };
+    let run = |c: &mut RagdollCamera, look: Vec2, seconds: f32| {
+        for _ in 0..(seconds / dt).round() as usize {
+            c.look(limp_stick(look, dt));
+            c.step(dt);
+        }
+    };
+    let deg = |r: f32| r.to_degrees();
+    let mut c = RagdollCamera::start(0.0);
+    c.step(dt);
+    let (eye, _) = c.view(Vec3::ZERO);
+    let (yaw, pitch) = c.angles();
+    line(
+        (deg(pitch) - 45.0).abs() < 0.01 && yaw == 0.0,
+        format!(
+            "start: heading {:.2} deg, pitch {:.2} deg down (360: the camera before's heading, 45 down)",
+            deg(yaw),
+            deg(pitch)
+        ),
+    );
+    line(
+        (eye.length() - DISTANCE).abs() < 1e-4,
+        format!("start: {:.3} m from her body (360: 4)", eye.length()),
+    );
+    // The look turning right as fast as counts as full stick, 10 s.
+    let full = std::f32::consts::PI * dt;
+    run(&mut c, Vec2::new(-full, 0.0), 10.0);
+    line(
+        (deg(c.angles().0) + 25.0).abs() < 0.05,
+        format!(
+            "full right 10 s: heading {:.2} deg (360: -25)",
+            deg(c.angles().0)
+        ),
+    );
+    run(&mut c, Vec2::new(0.0, full), 10.0);
+    line(
+        (deg(c.angles().1) - 20.0).abs() < 0.05,
+        format!(
+            "full up 10 s: pitch {:.2} deg down (360: 45 - 25 = 20)",
+            deg(c.angles().1)
+        ),
+    );
+    run(&mut c, Vec2::ZERO, 10.0);
+    let (yaw, pitch) = c.angles();
+    line(
+        deg(yaw).abs() < 0.05 && (deg(pitch) - 45.0).abs() < 0.05,
+        format!(
+            "let go 10 s: heading {:.2}, pitch {:.2} deg down (360: back to 0, 45)",
+            deg(yaw),
+            deg(pitch)
+        ),
+    );
+    let mut low = RagdollCamera {
+        pitch: 82f32.to_radians(),
+        ..RagdollCamera::start(0.0)
+    };
+    run(&mut low, Vec2::new(0.0, -full), 10.0);
+    line(
+        (deg(low.angles().1) - 85.0).abs() < 0.01,
+        format!(
+            "from 82 down, full down 10 s: pitch {:.2} deg down (360: held at 85)",
+            deg(low.angles().1)
+        ),
+    );
+    eprintln!("ragdoll-check: RESULT {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
+/// While her body lies limp, the 360's ragdoll camera
+/// ([`m2_engine::ragdoll_camera`]) takes over from her chase camera,
+/// starting from its heading, and looks at her body's first node; once
+/// she is up, her chase camera is back.
+fn limp_camera(field: &mut Field<'_>, look: Vec2, dt: f32) {
+    let p = &mut *field.player;
+    let at = p
+        .ragdoll
+        .and_then(|id| field.physics.ragdoll_nodes(id))
+        .and_then(|n| n.first().map(|m| m.w_axis.truncate()));
+    let Some(at) = at else {
+        p.limp_camera = None;
+        p.limp_view = None;
+        return;
+    };
+    let heading = p.yaw;
+    let c = p
+        .limp_camera
+        .get_or_insert_with(|| m2_engine::ragdoll_camera::RagdollCamera::start(heading));
+    c.look(limp_stick(look, dt));
+    c.step(dt);
+    p.limp_view = Some(c.view(at));
+}
+
+/// What a vehicle nobody drives is asked: nothing.
+///
+/// From the 360 code: when its rider gets out, moves seats or (an AI)
+/// leaves (0x8229EA68 from the exit 0x822A0F58, the seat move 0x822A7198
+/// and 0x822A2648; the `EnterSeat` and `Seated` states' exits
+/// 0x82443DE0, 0x82444270; the AI's 0x822D2E80), message 0x6C5F1491 goes
+/// to all three vehicle control queues (0x831B7420, 0x831B81D0,
+/// 0x831BA408). Each vehicle controller's handler zeroes every input it
+/// keeps on it: the car's steer, throttle, brake, handbrake and look
+/// (0x82189AC8: +0x28..+0x38 of its sim), and the others' (0x82188280,
+/// 0x8218C018, 0x82194298). No brake or handbrake is set. So it rolls on
+/// with no throttle, slowed by its tyres' rolling friction
+/// ([`m2_engine::tuning::Tyres::slowing`]), and a helicopter's lift is 0.
+///
+/// This replaces the alpha's invented rule (`parked`: brake hard to a stop
+/// and hold, even on a hill).
+pub fn driverless_controls() -> VehicleControls {
+    VehicleControls::default()
 }

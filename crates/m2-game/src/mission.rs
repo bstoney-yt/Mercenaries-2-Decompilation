@@ -717,6 +717,18 @@ fn yaw([x, y, z, w]: [f32; 4]) -> f32 {
     (2.0 * (w * y + x * z)).atan2(1.0 - 2.0 * (x * x + y * y))
 }
 
+/// The guids of the regions in the static world's layers
+/// ([`LayerState::is_static`]).
+fn static_regions(layers: &BTreeMap<String, Vec<Entity>>) -> HashSet<u32> {
+    layers
+        .iter()
+        .filter(|(name, _)| crate::layers::LayerState::is_static(name))
+        .flat_map(|(_, entities)| entities)
+        .filter(|e| e.region.is_some())
+        .map(|e| e.guid)
+        .collect()
+}
+
 /// A running mission session.
 #[derive(Debug)]
 pub struct Mission {
@@ -724,6 +736,10 @@ pub struct Mission {
     events: Events,
     world: Shared,
     layers: BTreeMap<String, Vec<Entity>>,
+    /// The regions of the static world (`layers_static`: the place names
+    /// `poi_*`, the atmosphere's `rgn_atmo_*`), as opposed to a state
+    /// layer's (`vz_state_pmc`'s `LR_PMCOOB`).
+    static_regions: HashSet<u32>,
     strings: StringTable,
     /// Modules loaded before play started.
     started: usize,
@@ -779,6 +795,7 @@ impl Mission {
             .flatten()
             .filter(|e| e.region.is_some())
             .count();
+        let static_regions = static_regions(&layers);
         let mut log = vec![format!(
             "{} scripts; {} layers; {shapes} region shapes; {regions} regions; {} landing zones; {} strings",
             library.scripts().len(),
@@ -931,6 +948,7 @@ impl Mission {
             events,
             world,
             layers,
+            static_regions,
             strings,
             started,
             now: 0.0,
@@ -946,6 +964,12 @@ impl Mission {
         };
         mission.settle("set-up");
         Ok(mission)
+    }
+
+    /// Whether region `guid` belongs to the static world
+    /// (`layers_static`), not to a state layer.
+    pub fn static_region(&self, guid: u32) -> bool {
+        self.static_regions.contains(&guid)
     }
 
     /// The first entity of any layer (loaded or not) whose object script
@@ -4797,6 +4821,39 @@ mod tests {
             alarm: false,
             association: None,
         }
+    }
+
+    #[test]
+    fn only_the_static_worlds_regions_count_as_static() {
+        let region = |guid: u32, name: &str| Entity {
+            guid,
+            name: name.into(),
+            region: Some(m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            }),
+            ..villa_tank()
+        };
+        // From the nightlies' layers: a place name and an atmosphere
+        // region in the static world, a contract's bounds in its state
+        // layer.
+        let layers = BTreeMap::from([
+            (
+                "layers_static".to_owned(),
+                vec![
+                    region(0xf9a21, "poi_cumanafortress"),
+                    region(0xa3bb6, "rgn_atmo_Caracas"),
+                    villa_tank(),
+                ],
+            ),
+            (
+                "vz_state_pmc".to_owned(),
+                vec![region(0x140139, "LR_PMCOOB")],
+            ),
+        ]);
+        let found = static_regions(&layers);
+        assert_eq!(found, HashSet::from([0xf9a21, 0xa3bb6]));
     }
 
     #[test]
