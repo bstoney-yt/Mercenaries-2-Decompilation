@@ -592,6 +592,29 @@ pub struct WorldStats {
 /// The streamed island.
 #[derive(Debug)]
 pub struct World {
+    /// Whether the island's placed objects that come loose whole are put
+    /// up as sleeping bodies of their own (gap P7; on unless turned off),
+    /// as the 360's props are
+    /// (a prop's physics object is made with its bodies: 0x821831B0,
+    /// 0x8216A290), instead of fixed collision until knocked.
+    pub bodies_on: bool,
+    /// Those that are ([`bodies_on`](Self::bodies_on)): their bodies are
+    /// their [`knocked`](Self::knocked) pieces.
+    as_body: std::collections::BTreeSet<usize>,
+    /// Placed objects whose models came in this update that are to be put
+    /// up as bodies of their own, made at the update's end in object
+    /// order ([`raise_bodies`](Self::raise_bodies)).
+    to_raise: Vec<usize>,
+    /// Each model asked for, by the order it was asked in, and the next
+    /// one to be taken in: models are taken in the order they were asked
+    /// for, not the order the loader threads finish them, so what is made
+    /// of them (bodies, and their physics handles) comes in the same order
+    /// every run (q764: the body order differed run to run).
+    model_asked: HashMap<u32, u64>,
+    models_asked: u64,
+    next_model: u64,
+    /// Models in from the loader before an earlier-asked one.
+    held_models: Vec<Loaded>,
     pub index: Arc<WorldIndex>,
     pub settings: WorldSettings,
     loader: Loader,
@@ -767,6 +790,7 @@ impl World {
         }
         let heights = water_heights(&mut source);
         let inland = inland_water(backend, heights.as_ref(), settings.sea_level)?;
+        let ragdoll = human_ragdoll(&mut source);
         drop(source);
         let loader = Loader::spawn(install, index.clone(), TextureLimits::default())?;
         let mut objects: FastMap<(i32, i32), Vec<usize>> = FastMap::default();
@@ -809,6 +833,13 @@ impl World {
             destroyed: HashSet::new(),
             loose: HashMap::new(),
             knocked: FastMap::default(),
+            bodies_on: true,
+            as_body: std::collections::BTreeSet::new(),
+            to_raise: Vec::new(),
+            model_asked: HashMap::new(),
+            models_asked: 0,
+            next_model: 0,
+            held_models: Vec::new(),
             taken: FastSet::default(),
             felled: HashSet::new(),
             member_of: HashMap::new(),
@@ -826,6 +857,10 @@ impl World {
         // rivers), as out of the sea's.
         if let Some(h) = heights {
             world.physics.set_inland(std::sync::Arc::new(h));
+        }
+        // Everyone goes limp on the game's own ragdoll.
+        if let Some(r) = ragdoll {
+            world.physics.set_human_ragdoll(std::sync::Arc::new(r));
         }
         // Every tile, so the whole island shows from the start.
         let mut tiles: Vec<u32> = world.index.tiles.keys().copied().collect();
@@ -873,9 +908,21 @@ impl World {
             .zip(loose.starts(placed))
             .map(|(piece, at)| self.physics.add_debris(piece, at, velocity, spin))
             .collect::<Vec<_>>();
+        let template = self.index.objects[i].template;
+        self.scale_gravity(&pieces, template);
         self.physics.group_debris(&pieces, placed);
         self.knocked.insert(i, pieces);
         true
+    }
+
+    /// Gives placed object bodies `pieces` their template's gravity scale
+    /// ([`crate::physics::Physics::set_debris_gravity`]).
+    fn scale_gravity(&mut self, pieces: &[crate::physics::DebrisId], template: u32) {
+        if let Some(&g) = self.index.template_db.gravity_scales.get(&template) {
+            for &d in pieces {
+                self.physics.set_debris_gravity(d, g);
+            }
+        }
     }
 
     /// The `_PropPhysics` of the first placed object of model `model`
@@ -894,9 +941,93 @@ impl World {
     /// one.
     pub fn knocked_loose(&self, i: usize) -> Option<bool> {
         let o = self.index.objects.get(i)?;
-        self.knocked
-            .contains_key(&i)
+        // A body of its own from the start was knocked by nothing.
+        (self.knocked.contains_key(&i) && !self.as_body.contains(&i))
             .then(|| self.loose.get(&o.model).is_some_and(|l| l.breaks))
+    }
+
+    /// Turns [`bodies_on`](Self::bodies_on) on: those already standing
+    /// as fixed collision that come loose whole are put up as sleeping
+    /// bodies of their own where they stand (those to come are as their
+    /// models load). Returns how many.
+    pub fn make_bodies(&mut self) -> usize {
+        self.bodies_on = true;
+        let models = self
+            .loose
+            .iter()
+            .filter(|(_, l)| !l.breaks && !l.pieces.is_empty())
+            .map(|(h, _)| h);
+        let standing: Vec<usize> = in_object_order(models, &self.by_model)
+            .into_iter()
+            .filter(|&i| self.physics.has_static(StaticKey::Object(i)))
+            .collect();
+        self.raise_bodies(standing)
+    }
+
+    /// Puts placed objects `objects` up as sleeping bodies of their own
+    /// where they stand, in the order given, their fixed collision (if
+    /// up) taken down: those not taken, destroyed or knocked loose whose
+    /// model comes loose whole. Returns how many.
+    ///
+    /// Port infrastructure, not the game's behaviour: the bodies are made
+    /// in object order so that their physics handles, and with them the
+    /// solver's order, are the same in every run from the same start
+    /// (the standing ones' order came from a `HashMap`'s per-process seed,
+    /// and those streamed in from the loader threads' timing: q740f and
+    /// q740g, the same start, shoved a prop 0.0 and 1.0 m).
+    fn raise_bodies(&mut self, objects: impl IntoIterator<Item = usize>) -> usize {
+        let mut made = 0;
+        for i in objects {
+            if self.taken.contains(&i)
+                || self.destroyed.contains(&i)
+                || self.knocked.contains_key(&i)
+            {
+                continue;
+            }
+            let o = self.index.objects[i];
+            let Some(l) = self
+                .loose
+                .get(&o.model)
+                .filter(|l| !l.breaks && !l.pieces.is_empty())
+                .cloned()
+            else {
+                continue;
+            };
+            let at = Mat4::from_rotation_translation(o.rotation, o.position);
+            if self.physics.has_static(StaticKey::Object(i)) {
+                self.remove_object_static(i);
+            }
+            let pieces: Vec<_> = l
+                .pieces
+                .iter()
+                .zip(l.starts(at))
+                .map(|(piece, start)| self.physics.add_prop_body(piece, start, true))
+                .collect();
+            self.scale_gravity(&pieces, o.template);
+            self.physics.group_debris(&pieces, at);
+            self.knocked.insert(i, pieces);
+            self.as_body.insert(i);
+            made += 1;
+        }
+        made
+    }
+
+    /// Takes placed object `i`, a body of its own, away: its bodies go and
+    /// it is no longer drawn (the disposer took it, [`crate::disposer`]).
+    pub fn dispose(&mut self, i: usize) {
+        for d in self.knocked.remove(&i).into_iter().flatten() {
+            self.physics.remove_debris(d);
+        }
+        self.as_body.remove(&i);
+        self.taken.insert(i);
+    }
+
+    /// The placed objects that are bodies of their own from the start
+    /// ([`bodies_on`](Self::bodies_on)): each object and its bodies.
+    pub fn as_bodies(&self) -> impl Iterator<Item = (usize, &[DebrisId])> + '_ {
+        self.as_body
+            .iter()
+            .filter_map(|i| Some((*i, self.knocked.get(i)?.as_slice())))
     }
 
     /// Placed objects standing that come loose with any of their model
@@ -998,6 +1129,12 @@ impl World {
             }
         }
         out
+    }
+
+    /// How many loads (tiles, models, textures, scatter) are asked for
+    /// and not yet taken in: 0 once streaming has settled here.
+    pub fn loads_pending(&self) -> usize {
+        self.in_flight.len() + self.pending.len()
     }
 
     /// How many placed objects have been knocked loose.
@@ -1147,7 +1284,11 @@ impl World {
             if self.in_flight.insert(r) {
                 match r {
                     Request::Cell(h) => drop(self.cells.insert(h, Slot::Loading)),
-                    Request::Model(h) => drop(self.models.insert(h, Slot::Loading)),
+                    Request::Model(h) => {
+                        self.models.insert(h, Slot::Loading);
+                        self.model_asked.insert(h, self.models_asked);
+                        self.models_asked += 1;
+                    }
                     Request::Tile(h) => drop(self.tiles.insert(h, Slot::Loading)),
                     Request::Scatter(h) => drop(self.scatter.insert(h, Slot::Loading)),
                 }
@@ -1204,8 +1345,41 @@ impl World {
         materials: &mut MaterialCache,
     ) -> Result<(), BackendError> {
         while let Some(l) = self.loader.try_recv() {
-            self.pending.push(l);
+            match l {
+                Loaded::Model(..) => self.held_models.push(l),
+                l => self.pending.push(l),
+            }
         }
+        // Models in the order they were asked for: each waits for those
+        // asked before it.
+        let mut held: Vec<(u64, Loaded)> = std::mem::take(&mut self.held_models)
+            .into_iter()
+            .map(|l| {
+                let n = match &l {
+                    Loaded::Model(h, _) => self.model_asked.get(h).copied().unwrap_or(u64::MAX),
+                    _ => u64::MAX,
+                };
+                (n, l)
+            })
+            .collect();
+        held.sort_by_key(|(n, _)| *n);
+        let mut next = self.next_model;
+        for (n, l) in held {
+            // One asked for that was never numbered (none should be) is
+            // taken as it comes.
+            if n == next || n == u64::MAX {
+                if n == next {
+                    next += 1;
+                }
+                if let Loaded::Model(h, _) = &l {
+                    self.model_asked.remove(h);
+                }
+                self.pending.push(l);
+            } else {
+                self.held_models.push(l);
+            }
+        }
+        self.next_model = next;
         let mut spent = 0;
         let mut taken = 0;
         for l in &self.pending {
@@ -1311,6 +1485,23 @@ impl World {
                             };
                             for &i in placed {
                                 let o = &self.index.objects[i];
+                                // One that comes loose whole is put up as
+                                // sleeping bodies of its own, not fixed
+                                // collision ([`World::bodies_on`]).
+                                if self.bodies_on
+                                    && !self.taken.contains(&i)
+                                    && !self.destroyed.contains(&i)
+                                    && !self.knocked.contains_key(&i)
+                                    && self
+                                        .loose
+                                        .get(&hash)
+                                        .is_some_and(|l| !l.breaks && !l.pieces.is_empty())
+                                {
+                                    // Made at the update's end, in object
+                                    // order ([`raise_bodies`](Self::raise_bodies)).
+                                    self.to_raise.push(i);
+                                    continue;
+                                }
                                 // A prop placed by name with no collision
                                 // of its own (a bush, a plant) has none:
                                 // vehicles and people go through it. Nor
@@ -1462,6 +1653,8 @@ impl World {
                 }
             }
         }
+        let raise = std::mem::take(&mut self.to_raise);
+        self.raise_bodies(raise);
         fn ready<T, S>(slots: &HashMap<u32, Slot<T>, S>) -> usize {
             slots
                 .values()
@@ -2269,6 +2462,41 @@ impl SeaConstants {
 }
 
 /// The game's water heights (its one `watr` asset), if it reads.
+/// The game's human ragdoll ([`m2_assets::ragdoll`]): its model asset's
+/// bones and joints, as the 360 builds every person's from it
+/// (0x8218F980); `None`, logged, where it does not read.
+fn human_ragdoll<R: std::io::Read + std::io::Seek>(
+    source: &mut crate::assets::AssetSource<R>,
+) -> Option<m2_assets::ragdoll::HumanRagdoll> {
+    use m2_assets::ragdoll::{HumanRagdoll, RAGDOLL};
+    let read = |data: &[u8]| -> Result<HumanRagdoll, String> {
+        let u = m2_assets::Ucfx::parse(data).map_err(|e| e.to_string())?;
+        let model = m2_assets::Model::parse(data).map_err(|e| e.to_string())?;
+        let phy2 = u.top_level(*b"PHY2").ok_or("no PHY2")?;
+        let p = m2_assets::Physics::parse(phy2).map_err(|e| e.to_string())?;
+        HumanRagdoll::from_model(&model, &p).map_err(|e| e.to_string())
+    };
+    match source
+        .asset(RAGDOLL, m2_assets::model::MODEL_TYPE)
+        .map_err(|e| e.to_string())
+        .and_then(|d| read(&d))
+    {
+        Ok(r) => {
+            eprintln!(
+                "ragdoll {RAGDOLL:08x}: {} bones, {:.1} kg, {} joints",
+                r.bones.len(),
+                r.mass(),
+                r.joints.len()
+            );
+            Some(r)
+        }
+        Err(e) => {
+            eprintln!("ragdoll {RAGDOLL:08x}: {e}; people go limp on their skeletons");
+            None
+        }
+    }
+}
+
 fn water_heights<R: std::io::Read + std::io::Seek>(
     source: &mut crate::assets::AssetSource<R>,
 ) -> Option<WaterHeights> {
@@ -2501,9 +2729,49 @@ impl Frustum {
     }
 }
 
+/// The placed objects of models `models` (by `by_model`), in object
+/// order whatever order the models come in: a `HashMap`'s iteration
+/// order changes from run to run (its seed is per process), object order
+/// doesn't.
+fn in_object_order<'a, S: std::hash::BuildHasher>(
+    models: impl Iterator<Item = &'a u32>,
+    by_model: &HashMap<u32, Vec<usize>, S>,
+) -> Vec<usize> {
+    let mut out: Vec<usize> = models
+        .flat_map(|h| by_model.get(h).into_iter().flatten().copied())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The standing objects are made bodies in the same order from two maps
+    // seeded differently (as two runs' are), so their physics handles are
+    // too.
+    #[test]
+    fn standing_objects_become_bodies_in_object_order_whatever_the_seed() {
+        use std::collections::hash_map::RandomState;
+        let fill = |seed: RandomState| {
+            let mut models: HashMap<u32, (), RandomState> = HashMap::with_hasher(seed);
+            let mut by_model: HashMap<u32, Vec<usize>> = HashMap::new();
+            for m in 0..200u32 {
+                models.insert(m * 7919, ());
+                by_model.insert(m * 7919, vec![(m as usize * 37) % 211, 400 + m as usize]);
+            }
+            (models, by_model)
+        };
+        let (a, by_a) = fill(RandomState::new());
+        let (b, by_b) = fill(RandomState::new());
+        let first = in_object_order(a.keys(), &by_a);
+        let second = in_object_order(b.keys(), &by_b);
+        assert_eq!(first, second);
+        assert!(first.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(first.len(), 400);
+    }
 
     #[test]
     fn the_frustum_sees_ahead_not_behind() {

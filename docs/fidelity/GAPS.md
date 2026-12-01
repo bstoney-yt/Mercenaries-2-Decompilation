@@ -2,6 +2,8 @@
 
 This is the tracker described in [README.md](README.md). It reflects
 `main` at `de7ea9d` (2026-10-26), and code references point to that commit.
+Records A6 and P3 and the "Still invented" list were refreshed on
+2026-12-01.
 
 **Audit limits.** This first pass is based only on the code and the
 project's notes. None of it has been checked against footage, the game's
@@ -42,6 +44,10 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A8](#a8) | Decoder residuals: wavelet seam steps on 14 clips, unknown header fields | Visual | P3 | Data, Ghidra |
 | [P5](#p5) | Collision materials: friction and restitution per surface not read | Behavioral | P3 | Data, Ghidra |
 | [P6](#p6) | Projectile guidance law, drag and range not established from code | Behavioral | P3 | Ghidra |
+| [P7](#p7) | Props as bodies: the fake-prop mass changer, prop-to-prop and prop-to-person contacts, crash rules on island objects' bodies | Behavioral | P2 | Ghidra, footage |
+| [P8](#p8) | Fast-mover sweep: the 360's per-body anti-tunnelling cast and plane limit vs. Rapier CCD on every body | Behavioral | P3 | Ghidra, footage |
+| [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
+| [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
 | [M4](#m4) | Swimming depths, float height, speed and stroke rate invented | Animation/movement | P3 | Footage, Ghidra |
 
@@ -256,6 +262,14 @@ Animation/movement · P2
    3 m. Report the maximum joint separation and the settle time per hero.
 8. **Risk:** Medium, because deaths are frequent. Guard it with the test
    scene across every rig.
+
+**Update 2026-12-01.** The blast launch is the 360's (#722, the random
+push point #725). Limp bodies now run the 360's own Havok joint motors and
+in-flight tumble (#737, #738), fall damage from the top of the arc (#730)
+and the limp-body camera (#721). Still invented: `hold_ragdolls_together`
+(0.02 m slack), a rapier workaround with no 360 counterpart; the motors
+shape the pose but do not hold the joints together (worst stretch 0.12 m).
+The mapping of Havok's position motor onto rapier is inferred.
 
 ### A7
 
@@ -538,6 +552,13 @@ P2
 8. **Risk:** Low to establish, but high to change, since every system
    steps on this tick. Re-run the full autoplay set before changing it.
 
+**Update 2026-12-01.** The physics frame is now established from the 360
+code (Verified for the step count): 1 to 3 substeps of dt/n with
+n = trunc(dt × 59.999996 + 0.99), actions before them and deferred impulses
+flushed at each substep's end. See [physics-frame.md](physics-frame.md).
+#773 pins Xenia's measured frames; the remaining frame-order gap is
+reported there.
+
 ### P4
 
 **Helicopters, boats and motorbikes** · Behavioral discrepancy · P2
@@ -594,8 +615,9 @@ P2
    which is also recovered data (`crates/m2-engine/src/surface.rs:1`). We
    haven't found where the runtime's friction and restitution per
    surface or per class come from.
+   Terrain cells' `PHY2` meshes carry a flags word of 10 on all 3,983,915 of their triangles (the 400 cells): no surface either.
 2. **Ours:** A model's shapes take the surface of most of its solid drawn
-   area (`surface.rs:7` to `:11`, inferred). That surface only picks
+   area (`surface.rs:7` to `:11`, inferred). Dinghy 0xD5FBF rests 0.053 m level from the 360's rest (limit 0.05): hull/terrain contact friction and restitution not read. A terrain cell collides by its own `PHY2` mesh (the 360's ground, Xenia sub2), and each `PHY2` triangle takes the material of its nearest drawn ground triangle: **invented**. That surface only picks
    impact effects and sounds. Friction is set per use: 0.6 for chassis
    and turret (`crates/m2-engine/src/physics.rs:1826`, `:1835`), 0.9 for
    wrecks (`WRECK_FRICTION`, `:952`) and dropped bodies (`:2711`), and
@@ -655,6 +677,68 @@ P2
    Report path error and time of flight.
 8. **Risk:** Medium. Autoplay's anti-vehicle and helicopter fights depend
    on hit rates, so re-run the contracts that use launchers.
+
+### P7
+
+**Props as physics bodies** · Behavioral discrepancy · P2
+
+1. **Original:** From the 360 code:
+   - A prop's physics object is made with its bodies when it is created (0x821831B0, each body by 0x8216A290 from the rigid-body defaults 0x82621820). It sleeps by the world's rule: checked every 0.2 s against 0.02 m, asleep after 6 still checks (0x820AA278, 0x824CE9C8).
+   - Its physics is rebuilt for the parts its state shows (0x82182CE8 -> 0x82152780).
+   - What a blast throws goes to the disposer (`PgDebrisManager`, 0x822085A8). The blast pool holds 40 and takes 16 per update; entries are weighed half by youth and half by on-screen size, and the lightest is disposed of (0x82246A08, 0x822470E0, 0x82246C08, 0x82247230, 0x822480A8).
+   - A vehicle's contact with a prop is a collision event: its closing speed and both masses give its size (0x82162BB8, 0x82163758), with a floor and a hundredth (0x8228B5F0) and each side's cell (0x82287CF8).
+   - A fake prop's contact with a real body goes through Havok's mass changer (0x821620F0, `FakeToRealMassRatio`).
+2. **Ours:**
+   - Props that come loose whole are sleeping bodies from stream-in (#740) and meet vehicles' hulls (#744).
+   - The disposer's blast pool is ported (#744), without the pools' other per-update rules and without the queue for objects still in view.
+   - The crash rules read the real contact (`Physics::vehicle_prop_hits` -> `Destruction::crash_body`, #753).
+   - A body prop that breaks gives up its bodies for its wreck where it lies, and goods that came in as bodies give them up to ride a load bed.
+   - Not ported:
+     - the mass changer: a body prop is felt at its full mass;
+     - prop body against prop body: knocked pieces still pass through each other and through body props;
+     - prop body against people;
+     - the crash rules on the island's placed objects' bodies: they are bodies of their own (#740, as the 360's base-layer `_PropPhysics` entities through 0x823E6AB8 -> 0x82408C30 -> 0x823FD338 -> 0x821831B0) and are pushed by vehicles and blasts, but `Destruction::crash_body` takes only props' bodies yet; #676's felt-mass and spin give-back still stand in `run_into` for island objects that are not bodies (those that break apart).
+3. **Difference:** Not measured in game yet. Expected: light fake props push a vehicle harder than on the 360 (full mass); piles of knocked pieces don't stack.
+4. **Likely cause:** The mass changer is a Havok contact modifier with no Rapier equivalent wired in. Island objects' bodies have no crash path of their own yet.
+5. **Evidence:** 360 code as listed. Bench: `propbench town` (#739/#740), 0 awake at rest, about 0.07 ms a step while still. Checks: `--prop-bodies-check`, `--prop-limits-check`.
+6. **Correction:** Add a contact-modification hook that scales the vehicle's side by `min(1, m_prop / m_vehicle x ratio)` for fake props. Let debris meet debris once pieces start apart. Give island objects' bodies the crash rules, then drop #676's corrections.
+7. **Verification:** `--prop-bodies-check` and `--prop-limits-check` in a town (`--spawn 2800,-1100`), `--cargo-check` at OilCon020 (goods that came in as bodies must ride), `--wreck-blast-check` (blasts push body props), and Xenia drives into café furniture against the port's speed loss.
+8. **Risk:** Medium. Every prop that comes loose is now a body: watch frame time in dense towns, and goods on load beds.
+
+### P8
+
+**Fast-mover sweep (anti-tunnelling)** · Behavioral discrepancy · P3
+
+1. **Original:** From the 360 code:
+   - Each object rebuild (0x821831B0) ends by building a sweep object per body (0x82183FC8 -> 0x821A0A78; vtable 0x820C9460). It has a filter on layers 2..7 (0x824CD1A0) and a size at +0x6C.
+   - Its update (0x821A0E90) runs on every third call (a counter 0, 1, 2).
+     - When the body's speed x dt x a factor (0x820F9644) exceeds the size, and it has moved less than a bound (0x820D9F18) since the last cast, it casts from its last place to its place (0x82167400).
+     - It keeps the hit plane and the collider, and the last place otherwise.
+   - Its step (0x821A0C00) intersects the body's next move with that plane (0x82198DD8) and, if it would cross, limits it (vector code, not decoded).
+2. **Ours:** Rapier's continuous collision (`ccd_enabled`) is on for every loose piece, gun, vehicle chassis, turret body and ragdoll body (`Physics::add_piece`, `add_gun`, `add_vehicle_turned`, `add_asset_ragdoll`, `add_ragdoll`). It applies Rapier's own sweep every step and its own speed rule; it has none of the 360's period, factor, size or plane limit.
+3. **Difference:** Not measured. Expected: the port sweeps more often and on different terms; a fast body's stop at a thin wall may differ.
+4. **Likely cause:** Rapier's CCD stands in; the 360's sweep was found only while tracing the trailers (#769).
+5. **Evidence:** 360 code as listed. The factor 0x820F9644, the bound 0x820D9F18, and the size each body's sweep is given are not read. The limit in 0x821A0C00 is vector code.
+6. **Correction:** Read the constants and the limit. Then either drive Rapier's CCD per body by the 360's rule (the size, the factor, every third step), or port the sweep and its plane limit and turn Rapier's CCD off.
+7. **Verification:** A thin-wall test: a body at the 360's threshold speed against a 0.1 m wall. Footage or Xenia of a flung wreck or debris against a fence (#728's wreck spot).
+8. **Risk:** Medium. It changes every fast body's collisions: wrecks, debris, ragdolls and vehicles at speed.
+
+### P9
+
+**A vehicle's first steps after it is added** · Behavioral discrepancy · P3
+
+1. **Original:** From the 360 code and Xenia:
+   - The wheel set-up (0x8219EF90) starts each spring's last length at Cmp / L, with its contact (+0x34) at 0. The first wheel step finds no ground (0x8219F62C) and sets it to L, and the next one kicks by c × (L − cur) (0x8219F510). Xenia sub1 shows this order in the add frame for the dock's trailers; axle1's "no −0.15 step" was a poll miss.
+   - The axle push (0x821A08D8, hand-decoded) opposes the point velocity v + ω × (P − CoM), with its coefficients from 0x8219FE80. An empty car's coefficients aren't read.
+   - The trailers ease back along their length after the kick: the Fuel Trailer by 0.50 m and the Box Trailer by 0.25 m (Xenia sub1).
+   - The spring push goes along the contact plane's normal at the spring's top (0x8219F510). The car step then takes its level part off by the footing, x and z × (1 − C+0x178) (0x8219C27C). 0x8219E020 works the footing out before the car step (0x8219ECE8). Inferred: from the last step's ground, since C+0x178's writer is not found; Xenia p769b's El Grande kick, about 3° off its up on a 9° pad, supports this.
+2. **Ours:** the same first-step path and kick, with the level part stripped by the last step's footing (none on the kick). An unoccupied wheeled vehicle's axles now take the 360's no-input slowing; the port's invented parked hold (`HANDBRAKE` / `HOLD`) is removed for them. Engine-only, the Fuel Trailer comes to 0.37 m and the Box Trailer to 0.14 m.
+3. **Difference:** the Fuel Trailer about 0.13 m short and the Box Trailer about 0.11 m short of the 360's ease-back.
+4. **Likely cause:** not established. Candidates are the axle coefficients the 360 passes for an empty car, the push point (sway) during a kick, and the 360's 2 substeps per 1/30 s frame.
+5. **Evidence:** 360 code as listed; Xenia sub1, wheels2 and axle1 logs. `springs:` log lines (per spring and per step) for the watched vehicles.
+6. **Correction:** read 0x8219FE80 / 0x8219FB08 for a car with nobody at the wheel, or have Xenia log 0x821A08D8's arguments on a trailer's kick frames.
+7. **Verification:** `--parked-settle-check` at the dock (`--spawn 1265,392`), against sub1's rest poses.
+8. **Risk:** Low. It changes how far parked vehicles ease after they are added.
 
 ## UI
 
@@ -865,6 +949,68 @@ P2
 8. **Risk:** Low to medium. Text metrics feed wrapping and line counts,
    so check every movie's screenshot at the five resolutions for changed
    line breaks.
+
+## AI
+
+### I1
+
+**Layer anchors** · Behavioral discrepancy · P2
+
+Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778) is not ported: AnchorDist, AnchorResetDist and the threat-release bits (bCanScriptDisable, bPercieveThreat, bEnemyShouts, bExplosion, bThreatWithinRange, ThreatRange) are not read. Only the script `Ai.Anchor` and the spawner anchor exist (m2_engine::ai_anchor).
+
+## Still invented (2026-12-01)
+
+One line per stand-in that is on `main` or in an open PR, with the PR that
+holds it. Remove a line when a PR replaces it with the 360's behavior.
+
+**Replaced today by the 360's behavior** (removed from this list):
+the parked brake-and-hold rule for empty vehicles (#742, inputs cleared);
+the Y seat switch and armed-seat cycle in vehicles (#716); the engine
+load's 3/s ease (#630); the fixed 0.6 rumble on both motors (#729); the
+binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
+
+**Ragdolls and falls**
+- `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
+- Spawned people snap to the ground instead of falling from where they
+  are created (#727, #729); #735 ports the 360's drop.
+- Collapse knockdown: tested against the building's oriented box, with
+  lines from the chest (#731).
+- Civilian casualty meter: +0xFF4 taken as 0, `ResolveCivCasualty`'s cause
+  passed as nil, the person's own random stream for the time down (#731).
+
+**Cameras**
+- Mouse look on the ragdoll and binocular cameras: a π rad/s turn counts
+  as a full stick push (#721, #724); a wheel notch is 0.25 s of zoom (#724).
+- Binoculars: no depth of field, scope sway or stepped zoom (#724).
+- Turret limits measured from the vehicle's heading and about level, not
+  from the turret base (#718); no limits on the M113 AA driver turret (#713).
+- Tank camera: the soft return inside the pitch limits and the line-up
+  reset are not ported (#700).
+
+**Vehicles**
+- `--gunner` puts her straight into the next armed seat (test shortcut, #716).
+- No hibernation; a still rotor on driverless helicopters.
+- Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
+- #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
+- Blast-wrecked vehicle impulse; `BLAST_PUSH` on people.
+- Crates hang rigidly from a delivery helicopter; #680 crate lift onto a
+  truck bed.
+
+**Weapons and combat**
+- Melee shove mass; rocket offset and hit radius; TOW crew ray.
+- Soldiers' fight loop (being replaced by the combat mover port, see
+  [combat-mover.md](combat-mover.md)).
+- #754 search cap; #758.
+
+**World, UI and tooling**
+- Heli exit height ray; 300 m far-teleport arrival screen.
+- #760 floor 1; #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
+  fade and first-frame wait; #816 30% bound.
+- Launcher stats file and faction names; achievement descriptions; the
+  release and update scheme.
+- Autoplay (test bot only): an outpost's delivery smoke goes to open
+  ground on rings of 15 to 50 m, thrown from 8 m (#919); game-check
+  defaults (#917).
 
 ## Closed
 

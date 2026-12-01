@@ -30,7 +30,7 @@
 //! zooms ([`Action::ZoomIn`], [`Action::ZoomOut`]) and Tab steps the zoom
 //! up and round, in place of switching weapons; the view switch is bound
 //! but does nothing yet (the alpha has one camera); the alpha's own keys (the
-//! seats Y, C4 X, the shop H, music M, the mouse's release F2, the
+//! counters Y in a vehicle, C4 X, the shop H, music M, the mouse's release F2, the
 //! developer's F3 to F9, among them the cheat menu's F7) sit on keys the
 //! table leaves free. The hijack's face buttons stay on I K J L beside the
 //! look (the PC game's are not known).
@@ -76,8 +76,10 @@ pub enum Action {
     Explosive,
     /// Set off the C4 she has placed.
     Detonate,
-    /// Move to the next seat of the vehicle she rides (the driver's, the
-    /// gunner's).
+    /// In a vehicle: show all the HUD's counters (the 360 pad's d-pad up
+    /// and down there, `ShowAllCounters`). It moves her to no other seat:
+    /// the 360 has no key for that (its vehicle input 0x8242E7A0 sends
+    /// only an exit on Y).
     Seat,
     /// A melee bash with what she holds (also the middle mouse button,
     /// once the mouse is captured): opens a supply crate.
@@ -135,6 +137,17 @@ pub enum Action {
     LookDown,
     LookLeft,
     LookRight,
+    /// Photo mode ([`crate::photo`], invented: the 360 has none): enter
+    /// or leave it, save a picture, roll the camera, show the game's HUD,
+    /// hide her, and the base flying speed up or down.
+    PhotoMode,
+    PhotoShot,
+    PhotoRollLeft,
+    PhotoRollRight,
+    PhotoHud,
+    PhotoHidePlayer,
+    PhotoFaster,
+    PhotoSlower,
 }
 
 /// How fast the look keys turn the view, mouse counts a second: as the
@@ -245,6 +258,16 @@ impl Default for Bindings {
             (PadX, vec![k(KeyR)]),
             (PadB, vec![k(KeyF)]),
             (SwitchWeapon, vec![k(Tab), m(WheelUp), m(WheelDown)]),
+            // Photo mode's (invented; shared keys only act while it is on,
+            // when play does not read them).
+            (PhotoMode, vec![k(F10)]),
+            (PhotoShot, vec![k(F12)]),
+            (PhotoRollLeft, vec![k(KeyQ)]),
+            (PhotoRollRight, vec![k(KeyE)]),
+            (PhotoHud, vec![k(KeyH)]),
+            (PhotoHidePlayer, vec![k(KeyP)]),
+            (PhotoFaster, vec![k(Equal)]),
+            (PhotoSlower, vec![k(Minus)]),
         ]))
     }
 }
@@ -414,6 +437,8 @@ pub struct Input {
     stick: [f32; 2],
     /// The right stick's turn since the last tick, in mouse counts.
     pad_look: (f64, f64),
+    /// The pad's on-foot camera turn, radians (yaw right, pitch up).
+    pad_turn: (f64, f64),
 }
 
 impl Input {
@@ -498,6 +523,18 @@ impl Input {
     }
 
     /// The right stick turned the view by this many mouse counts.
+    /// The pad's on-foot camera turned: yaw radians to the right, pitch
+    /// radians up ([`crate::pad::Pad`]).
+    pub fn pad_turn(&mut self, yaw: f64, pitch: f64) {
+        self.pad_turn.0 += yaw;
+        self.pad_turn.1 += pitch;
+    }
+
+    /// The pad's turn since the last call ([`pad_turn`](Self::pad_turn)).
+    pub fn take_pad_turn(&mut self) -> (f64, f64) {
+        std::mem::take(&mut self.pad_turn)
+    }
+
     pub fn pad_look(&mut self, dx: f64, dy: f64) {
         self.pad_look.0 += dx;
         self.pad_look.1 += dy;
@@ -541,12 +578,19 @@ impl Input {
         self.stick_pushes.clear();
         self.stick = [0.0; 2];
         self.pad_look = (0.0, 0.0);
+        self.pad_turn = (0.0, 0.0);
     }
 
     pub fn held(&self, action: Action) -> bool {
         self.held.contains(&action)
             || self.pad_holds.contains(&action)
             || self.stick_pushes.contains(&action)
+    }
+
+    /// Forgets every press not yet taken (photo mode: none is left over
+    /// for play when it ends).
+    pub fn clear_pressed(&mut self) {
+        self.pressed.clear();
     }
 
     /// True once per key press.
@@ -762,6 +806,14 @@ mod tests {
                             | Action::PadA
                             | Action::PadX
                             | Action::PadB
+                            // Photo mode's: read only while it is on, when
+                            // play reads no key.
+                            | Action::PhotoRollLeft
+                            | Action::PhotoRollRight
+                            | Action::PhotoHud
+                            | Action::PhotoHidePlayer
+                            | Action::PhotoFaster
+                            | Action::PhotoSlower
                     );
                 assert!(fine, "{action:?} on {c:?}, which the PC game gives {pc:?}");
             }

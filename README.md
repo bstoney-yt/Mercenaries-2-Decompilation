@@ -15,6 +15,7 @@ It reads your own installed copy of the PC game and brings none of the game's fi
 [What it is](#what-it-is) ·
 [Where it stands](#where-it-stands) ·
 [How we know what the game does](#how-we-know-what-the-game-does) ·
+[How it's tested](#how-its-tested) ·
 [Play it](#play-it) ·
 [Build it](#build-it) ·
 [Workspace](#workspace) ·
@@ -37,6 +38,8 @@ scratch in Rust and runs on its own engine:
   from your own install at runtime: models, textures, terrain, templates, Lua
   scripts, Flash menus, sounds and movies.
 - 🧩 **`m2-modapi`** holds data-driven definitions and hooks for mods.
+- 🚀 **`m2-launcher`** starts the game: save slots, stats, achievements and
+  updates, drawn with the game's own fonts and pictures from your install.
 
 The goal is the **actual game**, not a look-alike. Where the original behavior can
 be established, we reproduce it; where it can't yet, the code says so.
@@ -48,21 +51,27 @@ story playable from start to finish without skips.
 
 | Area | State |
 |---|---|
-| 🌎 World | The full island streamed from your install: terrain, buildings, props, scatter, roads, water, day and night |
-| 📜 Story and contracts | The game's own Lua mission scripts drive the story, contracts, jobs and faction moods; an autoplay play-through of the story is under way |
+| 🌎 World | The full island streamed from your install: terrain, buildings, props, foliage, roads and water. No day/night cycle, as in the original |
+| 📜 Story and contracts | The game's own Lua mission scripts drive the story, contracts, jobs and faction moods. A test bot plays every contract each night; few complete end to end yet (see [How it's tested](#how-its-tested)) |
 | 🖥️ Front end, HUD and menus | The game's own Flash movies: title screen, pause boxes, PDA and map, HUD, contract terms and the contacts' shops |
 | 🚶 On foot | Movement, jumping, swimming, cover, aiming (in the crouched stance) and melee from the 360 code's human physics and locomotion |
 | 🚙 Vehicles | Cars, tanks, bikes, boats and helicopters with collision from the game's own physics shapes; boat helm, drag and water springs, and helicopter controls, turbulence and AI pilots, all from the 360 code |
-| 🪖 AI | The 360 goal planner and its task table; cover, line of fire, close-quarters fights, patrol boats, and turret gunners with the game's aim cones |
+| 🪖 AI | The 360 goal planner and its task table; the 360's combat mover (approach, strafe, cover, give-up) being ported; line of fire, patrol boats, and turret gunners with the game's aim cones |
+| 🩻 Physics and damage | The 360 physics step and gravity scales, ragdolls, run-overs, wrecks, sinking vehicles, fall damage and blast pushes, each from the 360 code |
+| 💾 Saves | Save slots written as the 360's own profile record: play time, contract, percent, cash, fuel, hero and the scripts' story data. As on the 360, a load starts you at the scripted start with full health |
 | 💥 Effects | Particles, explosions, forces and lights from the effect templates, run by the 360 particle step |
 | 🔊 Sound and movies | The game's sound banks, music, voices and cut-scenes |
-| 🛠️ Extras | The scripts' own developer cheat menu, quick save and load, Xbox controller support, and an Android build ([`android/`](android)) |
+| 🚀 Launcher | Play and Saves tabs, per-save and total Stats, the game's 36 single-player Achievements, the contract tracker, Options, and updates from each `main` build ([docs/launcher.md](docs/launcher.md)) |
+| 🛠️ Extras | The scripts' own developer cheat menu, quick save and load, Xbox controller support, photo mode (an addition, off by default), and an Android build ([`android/`](android)) |
 | 👥 Co-op | Online co-op works for heroes moving together; the shared world is paused until after the Beta |
 
 The prioritized plan is in [docs/BETA_ROADMAP.md](docs/BETA_ROADMAP.md), with
-readiness in [docs/BETA_READINESS.md](docs/BETA_READINESS.md) and the test plan in
-[docs/BETA_TEST_PLAN.md](docs/BETA_TEST_PLAN.md). Known differences from the
-original are tracked in [docs/fidelity/GAPS.md](docs/fidelity/GAPS.md).
+readiness in [docs/BETA_READINESS.md](docs/BETA_READINESS.md), the test plan in
+[docs/BETA_TEST_PLAN.md](docs/BETA_TEST_PLAN.md), and a feature-by-feature
+checklist in [docs/FEATURES.md](docs/FEATURES.md). Known differences from the
+original are tracked in [docs/fidelity/GAPS.md](docs/fidelity/GAPS.md), and
+known bugs in the pinned issue
+[#698](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/issues/698).
 
 ## How we know what the game does
 
@@ -87,15 +96,34 @@ Invented behavior is removed as soon as the code can establish the real thing. T
 evidence levels and how each step is proven are explained in
 [docs/fidelity/README.md](docs/fidelity/README.md).
 
+## How it's tested
+
+- **Unit tests** pin each established behavior: over a thousand of them, run by CI on
+  every push and pull request (fmt, Clippy with warnings denied, tests, and the
+  32-bit Windows build).
+- **In-game checks.** A change to play is checked by running the game offscreen on
+  a dev machine with a written pass condition, stated in the pull request before
+  the run. Runs print PASS or FAIL.
+- **Nightly autoplay.** Every night a test bot ([`m2-nightly`](crates/m2-nightly),
+  [docs](docs/nightly-autoplay.md)) plays each story contract on the latest `main`
+  and opens one issue per break (`nightly-autoplay` label): stuck, cancelled,
+  crashed, too slow. Many of those breaks are the bot's own driving, not the
+  game. The [contract tracker](docs/contract-tracker.md) records which contracts
+  have a recorded run that completed.
+- **Side by side with the original.** Behavior is compared with the Xbox 360
+  version run in an emulator, and with footage.
+
 ## Play it
 
 You need your own installed copy of *Mercenaries 2: World in Flames* for PC.
 
-- **Download:** CI builds `m2-alpha.exe` (32-bit Windows) on every push to `main`
-  and keeps it as a downloadable artifact on the
-  [Actions](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/actions/workflows/ci.yml)
-  page. An early preview is on the
-  [Releases](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/releases) page.
+- **Download:** every merge to `main` is published as a pre-release
+  (`build-<date>-<sha7>`) on the
+  [Releases](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/releases)
+  page: `m2-alpha.exe`, `m2-launcher.exe` and their checksums. The launcher can
+  update itself from there.
+- **Start** `m2-launcher.exe` (keep it beside `m2-alpha.exe`) to pick a save or a
+  new game, or run `m2-alpha.exe` directly.
 - **Run it** with no options for the whole game: boot movies, the title screen, the
   first contract and on into free roam. The EA app install is found on its own;
   otherwise pass `--install "<install dir>"`.
@@ -119,6 +147,7 @@ also builds and tests on a 64-bit host.
 
 ```sh
 cargo run --release -p m2-alpha                                    # the whole game
+cargo run --release -p m2-launcher                                 # the launcher
 cargo run --release -p m2-alpha -- --install "<install dir>"       # point at your install
 cargo run --release -p m2-alpha -- --no-boot --dev                 # skip the boot movies, developer keys on
 cargo test --workspace
@@ -155,6 +184,8 @@ cargo run --release -p m2-assets --example gltf -- view dumps/jen.glb --world du
 | [`m2-render`](crates/m2-render) | Rendering behind `RenderBackend`, with a wgpu backend (Direct3D 12 / Vulkan) |
 | [`m2-assets`](crates/m2-assets) | Parsers for the files in your own install |
 | [`m2-modapi`](crates/m2-modapi) | Data-driven mod definitions and hooks |
+| [`m2-launcher`](crates/m2-launcher) | The launcher: saves, stats, achievements, contract tracker, updates ([docs](docs/launcher.md)) |
+| [`m2-tracker`](crates/m2-tracker) | Reads, checks and updates the contract tracker ([docs](docs/contract-tracker.md)) |
 | [`m2-engine`](crates/m2-engine) | Engine runtime: assets from the install, models on the GPU, and the systems built on them |
 | [`m2-game`](crates/m2-game) | Gameplay logic and the Lua script host |
 | [`m2-net`](crates/m2-net) | Online co-op: wire protocol, invites and the peer-to-peer session |
@@ -165,6 +196,7 @@ cargo run --release -p m2-assets --example gltf -- view dumps/jen.glb --world du
 | [`m2-hook`](crates/m2-hook) | Symbol tables and the per-function original/Rust switch |
 | [`m2-oracle`](crates/m2-oracle) | Differential tests against original functions (opt-in) |
 | [`m2-runsum`](crates/m2-runsum) | Summarizes an autoplay run from its log |
+| [`m2-nightly`](crates/m2-nightly) | Nightly autoplay of every contract: flags breaks, files issues ([docs](docs/nightly-autoplay.md)) |
 | [`m2-loader`](crates/m2-loader) | The original in-process DLL approach (parked) |
 
 [`symbols/`](symbols) tracks every identified function: name, address, signature and
