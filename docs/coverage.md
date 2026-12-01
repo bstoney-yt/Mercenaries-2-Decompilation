@@ -32,7 +32,7 @@ is the judgement of what is actually ported.
 |---|---|---|---|
 | 2026-12-01 | Hibernation mapped ([hibernation.md](fidelity/hibernation.md)); 43 functions named in Ghidra | 37 (all gameplay) | 2,779 (7.2%); gameplay 2,122 (23%) |
 
-Contributors can help: [help-wanted.md](help-wanted.md).
+Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
 Havok RTTI survives (324 type descriptors, all `hk*`); the game's own
 classes have none, so the split below is by address range.
