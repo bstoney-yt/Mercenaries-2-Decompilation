@@ -691,8 +691,12 @@ pub fn post(repo: &str, pr: u64, body_file: &Path) -> anyhow::Result<String> {
             .and_then(|c| c["id"].as_u64())
         {
             let p = format!("repos/{repo}/issues/comments/{id}");
-            gh(&["api", "-X", "PATCH", &p, "-F", &body_arg])?;
-            return Ok(format!("updated comment {id}"));
+            // Someone else's copy (posted by hand) can't be edited by the
+            // workflow's token: then a new comment is posted.
+            if gh(&["api", "-X", "PATCH", &p, "-F", &body_arg]).is_ok() {
+                return Ok(format!("updated comment {id}"));
+            }
+            break;
         }
         if list.len() < 100 {
             break;
