@@ -325,6 +325,34 @@ impl Default for SmarterAi {
     }
 }
 
+/// The point `t` (0 to 1) of the way along `route` by length, and the
+/// index of the node its leg starts from: where a path spawner makes a
+/// person (0x822413A0 asks the path for its point at that fraction,
+/// 0x8223B8C8). A route of one point is that point.
+pub fn route_point(route: &[Vec3], t: f32) -> (Vec3, usize) {
+    let total: f32 = route.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let Some(&first) = route.first() else {
+        return (Vec3::ZERO, 0);
+    };
+    if total <= 0.0 {
+        return (first, 0);
+    }
+    let mut left = t.clamp(0.0, 1.0) * total;
+    for (i, w) in route.windows(2).enumerate() {
+        let len = w[0].distance(w[1]);
+        if left <= len || i + 2 == route.len() {
+            let f = if len > 0.0 {
+                (left / len).min(1.0)
+            } else {
+                0.0
+            };
+            return (w[0].lerp(w[1], f), i);
+        }
+        left -= len;
+    }
+    (first, 0)
+}
+
 /// The clip a fall of `impact` plays (0x82205F20): `FallImpactLight`'s
 /// or `FallImpactHeavy`'s, for the armed only (the stance table gives
 /// the unarmed none: handles aaa7ed8d, 9504ae5e), and none while `limp`
@@ -7112,6 +7140,26 @@ impl People {
                 Who::Nobody => continue,
             };
             *room = room.saturating_sub(1);
+            // A path spawner's person is made on its path, at a random
+            // point along it, not at the spawner's own place (0x822413A0,
+            // [`m2_engine::population::Spawner::path_count`]); they walk
+            // on from there.
+            let on_path = s.path_count > 0
+                && s.route.len() >= 2
+                && !self.moved.contains_key(&s.entity)
+                && !sent;
+            let (at, first) = if on_path {
+                let t = self.rng.range(0.0, 1.0);
+                let (p, seg) = route_point(&s.route, t);
+                eprintln!(
+                    "people: {:08x} made on its spawner's path at {p:.1} ({:.0}% along)",
+                    s.entity,
+                    t * 100.0
+                );
+                (p, (seg + 1).min(s.route.len() - 1))
+            } else {
+                (at, 0)
+            };
             let forward = s.rotation * Vec3::Z;
             let facing = forward.x.atan2(forward.z);
             let brain = if let Some(&near) = self.following.get(&s.entity) {
@@ -7128,7 +7176,7 @@ impl People {
             } else if s.route.len() >= 2 && !self.moved.contains_key(&s.entity) {
                 Brain::Patrol {
                     route: s.route.clone(),
-                    next: 0,
+                    next: first,
                     step: 1,
                     wait: 0.0,
                 }
@@ -8739,6 +8787,7 @@ pub(crate) mod tests {
             gun: None,
             launcher: None,
             cycle: None,
+            path_count: 0,
         }
     }
 
@@ -10166,6 +10215,7 @@ pub(crate) mod tests {
                 gun: None,
                 launcher: None,
                 cycle: None,
+                path_count: 0,
             },
             Some(0.2),
         );
@@ -10309,6 +10359,34 @@ pub(crate) mod tests {
         s.soldier = true;
         s.hurt(200.0, Vec3::ZERO);
         assert!(s.down.is_none());
+    }
+
+    /// A path spawner's person starts at the point that fraction of its
+    /// route's length along (0x822413A0, 0x8223B8C8).
+    #[test]
+    fn a_route_point_is_that_fraction_of_its_length_along() {
+        let route = [
+            Vec3::ZERO,
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 30.0),
+        ];
+        let (p, i) = route_point(&route, 0.0);
+        assert_eq!((p, i), (Vec3::ZERO, 0));
+        let (p, i) = route_point(&route, 0.125);
+        assert!(
+            (p - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-4 && i == 0,
+            "{p} {i}"
+        );
+        let (p, i) = route_point(&route, 0.5);
+        assert!(
+            (p - Vec3::new(10.0, 0.0, 10.0)).length() < 1e-4 && i == 1,
+            "{p} {i}"
+        );
+        let (p, i) = route_point(&route, 1.0);
+        assert!(
+            (p - Vec3::new(10.0, 0.0, 30.0)).length() < 1e-4 && i == 1,
+            "{p} {i}"
+        );
     }
 
     /// A light or heavy fall plays its impact clip for the armed, not the

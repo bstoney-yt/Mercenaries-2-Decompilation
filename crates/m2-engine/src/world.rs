@@ -602,6 +602,7 @@ impl Templates {
             gun: self.rifle_of(id).map(|(_, g)| g),
             launcher: self.launcher_of(id),
             cycle: None,
+            path_count: 0,
         })
     }
 
@@ -1467,6 +1468,10 @@ pub struct SpawnPoint {
     /// For a spawner: its `SecondsPerCycle`, how long after its last one
     /// fell it sends another.
     pub cycle: Option<f32>,
+    /// For a spawner: its `PathCount`; over 0 with a route, it puts whom
+    /// it spawns on the route, not at its own place
+    /// ([`crate::population::Spawner::path_count`]).
+    pub path_count: u8,
 }
 
 /// Passers-by on the roads (`WorldIndex::add_walkers`) have entities
@@ -2240,6 +2245,10 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map(|s| s.seconds_per_cycle),
+                path_count: own_spawners
+                    .get(&id)
+                    .or_else(|| templates.population.spawners.get(&p.parent))
+                    .map_or(0, |s| s.path_count),
             }
         };
         for component in ["PopulationSimpleSpawner", "Ai", "AiPatrol"] {
@@ -2280,6 +2289,7 @@ impl WorldIndex {
                         entity,
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
+                        path_count: spawner.path_count,
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -2425,6 +2435,8 @@ impl WorldIndex {
                         * crate::population::HIBERNATION_WAKE,
                     kind: 0,
                     far: None,
+                    path_count: 0,
+                    path_spacing: 0.0,
                 },
                 vehicles: vec![(name.to_owned(), 1.0)],
                 route: Vec::new(),
@@ -4255,6 +4267,7 @@ impl WorldIndex {
                     gun: None,
                     launcher: None,
                     cycle: None,
+                    path_count: 0,
                 });
             }
         }
