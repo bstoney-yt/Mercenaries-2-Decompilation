@@ -25,10 +25,11 @@
 //!   (`0x8220FB70`) raises the GUI's loading flag (`0x82370180(gui, 1, 2)`)
 //!   and holds every live player (`0x8243A7E0(player, 1)`: a hold object
 //!   at player `+0x190`). Loading's update (`0x8220FEC8`) counts ticks in a
-//!   row with nothing changed (no player's streaming focus moved, the
-//!   pending-object queue `0x835A7A10` empty, the flag `0x82DC2EF4` clear,
-//!   and the resource manager's two queue counts, `+0x814` and `+0x824`,
-//!   both 0); any other tick sets the count back to 0. Once it reaches 10
+//!   row with nothing changed (no player's streaming focus moved, no
+//!   unread events for Loading on the event bus `0x835A7A10`, the
+//!   hibernation change count `0x82DC2EF4` 0, and the resource manager's
+//!   pending and in-flight read counts, `+0x814` and `+0x824`, both 0; see
+//!   `docs/fidelity/streaming.md`); any other tick sets the count back to 0. Once it reaches 10
 //!   ([`QUIET_TICKS`]) it lets the players go (`0x8243A7E0(player, 0)`)
 //!   and pushes WaitForStreaming (`0x7E289119`), whose update
 //!   (`0x8220F8B8`) counts its ticks and its time and pushes InGame
