@@ -43,8 +43,10 @@ pub const JENNIFER: HumanMotion = HumanMotion {
 };
 /// Seconds after take-off before touching the ground counts as landing.
 const MIN_AIR: f32 = 0.15;
-/// Seconds before a landing clip's end that the gait takes over again
-/// (and a bash's).
+/// Seconds before a bash's clip ends that the gait takes over again
+/// (invented). A landing plays to its clip's end: the state table's
+/// `Complete` on the clip's end takes `JumpLandStationary` to `Idle`
+/// (Xenia: 0.49 s, the clip's length).
 const LAND_FADE: f32 = 0.1;
 /// Speeds (m/s) above which she takes off and lands on the run.
 const RUNNING_JUMP: f32 = 1.0;
@@ -190,7 +192,7 @@ impl ChaseRig {
 
 /// Ticks the world must have been quiet before she lands: a building's
 /// collision can arrive a few frames after the ground under it.
-const SETTLED: u8 = 3;
+pub(crate) const SETTLED: u8 = 3;
 /// Ticks she waits for the world to stop coming in before she lands
 /// anyway (ten seconds; invented: models that never load hold no one up).
 const LAND_WAIT: u16 = 600;
@@ -371,6 +373,10 @@ pub struct Player {
     /// The floor under her was taken down ([`floor_went`](Self::floor_went)):
     /// she waits for the layers' models even with ground far below.
     floor_gone: bool,
+    /// She was put down out of a vehicle she was just in
+    /// ([`step_out_at`](Self::step_out_at)): the ground there is in, so
+    /// she lands without waiting on the world's streaming.
+    ground_known: bool,
     /// Set as she lands after her floor went (taken by the log of what
     /// stands there).
     pub floor_landed: bool,
@@ -440,6 +446,10 @@ pub struct Player {
     /// ([`m2_engine::human_state`]), and whether the air's loop plays.
     human: m2_engine::human_state::HumanState,
     air_looped: bool,
+    /// Seconds she has touched the ground while in the air's `Leap`: the
+    /// landing starts once she has for one 360 step
+    /// ([`m2_engine::physics::HOLD_STEP`]).
+    touchdown: f32,
     /// A stagger picked for her, to start on her rig this step (its clip
     /// and action), and the seconds since her last began
     /// ([`m2_engine::stagger`]).
@@ -459,8 +469,20 @@ pub struct Player {
     pub bashing: Option<Bash>,
     /// The launcher is up (not the rifle): it rides on her shoulder.
     pub launcher: bool,
-    /// Down (out of health): she lies where she fell.
+    /// Down (out of health, or knocked down): she lies where she fell.
     pub down: bool,
+    /// Thrown off a vehicle (exit 3, 0x822A1B70): to be knocked down.
+    pub tossed: bool,
+    /// Put out of a vehicle that died under her (exit 4, 0x822A2178): to
+    /// be knocked down for that many seconds, her ragdoll starting with
+    /// [`launch`](Self::launch).
+    pub knock_for: Option<f32>,
+    /// The launch her ragdoll starts with, from the exit message
+    /// ([`m2_engine::ragdoll_launch::exit_launch`]).
+    pub launch: Option<Vec3>,
+    /// The last toss: the vehicle's velocity it carried and the launch
+    /// made of it (for `--toss-check`).
+    pub last_toss: Option<(Vec3, Vec3)>,
     /// How far she falls, from leaving the ground to coming down
     /// ([`on_foot::FallWatch`]), and a fall that hurt her this step, for
     /// the fight to take from her health.
@@ -665,6 +687,7 @@ impl Player {
             settled: 0,
             waited: 0,
             floor_gone: false,
+            ground_known: false,
             floor_landed: false,
             models_coming: false,
             model,
@@ -696,6 +719,7 @@ impl Player {
             jump_queued: false,
             human: m2_engine::human_state::HumanState::default(),
             air_looped: false,
+            touchdown: 0.0,
             stagger_pending: None,
             since_stagger: None,
             carrying: false,
@@ -704,6 +728,10 @@ impl Player {
             bashing: None,
             launcher: false,
             down: false,
+            tossed: false,
+            knock_for: None,
+            launch: None,
+            last_toss: None,
             fall: on_foot::FallWatch::default(),
             fell: None,
             seated: false,
@@ -953,6 +981,28 @@ impl Player {
     /// to land on what is under it once the world there has loaded: the
     /// floor or ground nearest under the spot, not the top of whatever
     /// stands over it.
+    /// Where her landing stands, for a check that waits on it: landed,
+    /// settled ticks, ticks waited, the world still streaming, models
+    /// still coming, the spot she was put at, where she is, swimming, on a
+    /// ladder, down, driving.
+    pub fn landing_state(&self) -> String {
+        format!(
+            "landed {}, settled {}, waited {}, streaming {}, models coming {}, ground known {}, put at {:?}, at {:.2?}, swimming {}, ladder {}, down {}, driving {:?}",
+            self.landed,
+            self.settled,
+            self.waited,
+            self.streaming,
+            self.models_coming,
+            self.ground_known,
+            self.land_from.map(|v| v.to_array()),
+            self.character.position.to_array(),
+            self.swimming(),
+            self.ladder.is_some(),
+            self.down,
+            self.driving
+        )
+    }
+
     pub fn drop_at(&mut self, at: Vec3) {
         self.character.position = at;
         self.character.velocity = Vec3::ZERO;
@@ -962,6 +1012,41 @@ impl Player {
         self.land_from = Some(at);
         self.waited = 0;
         self.floor_gone = false;
+        self.ground_known = false;
+    }
+
+    /// Put down at `at` out of a vehicle she was just in (its door, where
+    /// her exit's clip ends): as [`drop_at`](Self::drop_at), but she lands
+    /// at once, not when the world has stopped streaming. The ground she
+    /// was riding over is in; waiting on streaming anywhere (`pending`
+    /// counts the whole world's) left her hanging where she got out for
+    /// as long as anything streamed (q728d, q673j: 6 s and more).
+    pub fn step_out_at(&mut self, at: Vec3) {
+        self.drop_at(at);
+        self.ground_known = true;
+    }
+
+    /// Out of a vehicle into the air (a ditch or toss, 0x822A1B70): at
+    /// `at` (0.5 m over her exit's place, [`m2_engine::seats::DITCH_RISE`])
+    /// going at `velocity` ([`m2_engine::seats::ditch_velocity`]), off the
+    /// ground in her `Jump` (`InAir`), to land as from a jump
+    /// (`JumpLandStationary` or `JumpLandMoving`). Unlike
+    /// [`drop_at`](Self::drop_at) she is not put down on what is under her
+    /// first: the world is already in under her.
+    pub fn launch(&mut self, at: Vec3, velocity: Vec3) {
+        self.character.position = at;
+        self.character.velocity = velocity;
+        self.character.grounded = false;
+        // Set outright: held one step as it is (0x82179ED0's +0x250).
+        self.character.hold = m2_engine::physics::HOLD_STEP;
+        self.ground = Vec2::ZERO;
+        self.run_stop = RunStop::default();
+        self.leap = Leap::Air(0.0);
+        self.air_looped = true;
+        if let (Some((_, rig)), Some(air)) = (&mut self.model, self.clips.jump) {
+            rig.animator
+                .play_action(air, false, m2_engine::blend::action::JUMP);
+        }
     }
 
     /// The floor she stands on was taken down (a state layer went): she
@@ -1109,7 +1194,7 @@ impl Player {
             let floor_coming = self.models_coming
                 && self.waited < LAND_WAIT
                 && (self.floor_gone || self.land_from.and_then(near).is_none());
-            self.settled = if self.streaming || floor_coming {
+            self.settled = if !self.ground_known && (self.streaming || floor_coming) {
                 0
             } else {
                 self.settled.saturating_add(1)
@@ -1139,6 +1224,7 @@ impl Player {
                 self.character.position.y = y + 0.05;
                 self.landed = true;
                 self.land_from = None;
+                self.ground_known = false;
                 self.settled = 0;
                 self.waited = 0;
                 self.floor_gone = false;
@@ -1479,9 +1565,19 @@ impl Player {
             } else {
                 let states = self.moves.states.clone();
                 let was_landing = matches!(self.leap, Leap::Land(..));
+                // The 360 lands her the step after the one she touches
+                // down on (Xenia: touching down at 0.40 s, `Jump` gives way
+                // at 0.44 s; inferred, the proxy's state reaches the
+                // animation driver a step later).
+                self.touchdown = if self.character.grounded {
+                    self.touchdown + dt
+                } else {
+                    0.0
+                };
+                let touched = self.touchdown >= m2_engine::physics::HOLD_STEP - 1e-4;
                 self.leap = match self.leap {
                     Leap::Windup(..) => self.leap,
-                    Leap::Air(t) if t > MIN_AIR && self.character.grounded => {
+                    Leap::Air(t) if t > MIN_AIR && self.character.grounded && touched => {
                         // The physics' message on touching down picks the
                         // landing by the state table; without it, by her
                         // speed as before.
@@ -1541,7 +1637,7 @@ impl Player {
                     }
                     // A standing landing gives way when she sets off.
                     Leap::Land(t, clip)
-                        if t + LAND_FADE < rig.clips[clip].info.duration
+                        if t < rig.clips[clip].info.duration
                             && !(Some(clip) == clips.land_still && moved > RUNNING_JUMP) =>
                     {
                         Leap::Land(t + dt, clip)
@@ -2252,6 +2348,7 @@ mod tests {
             damage: None,
             chassis: None,
             shapes: Default::default(),
+            spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
             turret_shapes: Default::default(),
@@ -2296,6 +2393,32 @@ mod tests {
     }
     use m2_engine::{CollisionShape, StaticKey};
     use m2_math::glam::Quat;
+
+    // Out of a vehicle she lands at once though the world still streams;
+    // put down elsewhere (a spawn, a teleport) she waits for it.
+    #[test]
+    fn stepping_out_lands_without_waiting_on_streaming() {
+        let physics = ground();
+        let run = |out: bool| {
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.streaming = true;
+            p.models_coming = true;
+            let at = Vec3::new(2.0, 1.0, 3.0);
+            if out {
+                p.step_out_at(at);
+            } else {
+                p.drop_at(at);
+            }
+            for _ in 0..30 {
+                p.streaming = true;
+                p.models_coming = true;
+                p.update(&physics, Intent::default(), 1.0 / 60.0);
+            }
+            p.landed
+        };
+        assert!(run(true), "out of a vehicle she lands");
+        assert!(!run(false), "put down while streaming she waits");
+    }
 
     fn ground() -> Physics {
         let mut p = Physics::new();

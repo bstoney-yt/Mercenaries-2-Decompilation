@@ -273,6 +273,9 @@ pub struct Entity {
     pub name: String,
     pub at: [f32; 3],
     pub yaw: f32,
+    /// Its whole authored turn (x, y, z, w), its `Transform`'s: a parked
+    /// vehicle stands as authored, tilt and all.
+    pub rotation: [f32; 4],
     /// The outline of a region entity (`LineRegion`).
     pub region: Option<Region>,
     /// Its labels' name hashes: its template's and its own (`Label`).
@@ -371,7 +374,7 @@ pub struct GameData {
     pub template_crushers: HashMap<String, f32>,
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
-    pub template_nodes: HashMap<String, Vec<m2_engine::node_health::NodeRecord>>,
+    pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
     /// Every template's name in the template database, in lower case:
     /// the names scripts look templates up by (`Pg.GetGuidByName("OC")`).
     pub template_names: std::collections::HashSet<String>,
@@ -555,6 +558,7 @@ impl GameData {
                             name: entity.to_owned(),
                             at: p.map_or([0.0; 3], |p| p.position),
                             yaw: p.map_or(0.0, |p| yaw(p.rotation)),
+                            rotation: p.map_or([0.0, 0.0, 0.0, 1.0], |p| p.rotation),
                             region: None,
                             labels: own.remove(&guid).unwrap_or_default(),
                             script: scripts.get(&guid).copied(),
@@ -942,6 +946,17 @@ impl Mission {
         };
         mission.settle("set-up");
         Ok(mission)
+    }
+
+    /// The first entity of any layer (loaded or not) whose object script
+    /// is `script`: its layer's name, its guid and where it stands.
+    pub fn entity_with_script(&self, script: u32) -> Option<(String, u32, [f32; 3])> {
+        self.layers.iter().find_map(|(layer, entities)| {
+            entities
+                .iter()
+                .find(|e| e.script == Some(script))
+                .map(|e| (layer.clone(), e.guid, e.at))
+        })
     }
 
     /// Puts the layers whose names contain `part` (any case) in the world
@@ -1760,6 +1775,7 @@ impl Mission {
         for g in [Some(PLAYER), vehicle].into_iter().flatten() {
             if let Some(o) = w.objects.get_mut(&g) {
                 o.position = at;
+                o.rotation = None;
             }
         }
     }
@@ -1825,6 +1841,13 @@ impl Mission {
             .map_or(&[], |e| e.path.as_slice())
     }
 
+    /// Vehicle `guid` sank: its `VehicleSinking` physics event holds
+    /// (the scripts' `ObjectPhysicsEvent`; the 360 sends it once,
+    /// [`m2_engine::durability::Buoyancy`]).
+    pub fn vehicle_sinking(&mut self, guid: u32) {
+        self.world.borrow_mut().sunk.insert(guid);
+    }
+
     /// She honked: the friendly faction gates hear it for
     /// [`api::HONK_HEARD`] seconds.
     pub fn honk(&mut self) {
@@ -1845,6 +1868,7 @@ impl Mission {
         if let Some(o) = w.objects.get_mut(&guid) {
             o.position = at;
             o.yaw = yaw;
+            o.rotation = None;
         } else if let Some(e) = w.entities.get_mut(&guid) {
             // A layer's entity no script has made an object of yet (a
             // truck's rum jugs riding on it): where the scripts' area
@@ -1921,6 +1945,18 @@ impl Mission {
 
     /// The scripts' own save data now, as Lua text
     /// ([`crate::savedata::generate`]).
+    /// What the pause screen tells the engine as it opens
+    /// (`_GuiInternal.SetFlashPauseMenu`, from the 360 code `0x82322D50`):
+    /// the progress the next save is stamped with, kept as
+    /// `Sys.RequestAutosave` keeps it ([`crate::save_record::pause_stamp`]).
+    /// The port's pause menu runs its movie on the HUD's thread, so the
+    /// mission's scripts are asked here for the same values.
+    pub fn stamp_pause(&mut self) -> Result<crate::save_record::AutosaveInfo, MissionError> {
+        let info = crate::save_record::pause_stamp(self.host.lua())?;
+        self.world.borrow_mut().autosave_info = info.clone();
+        Ok(info)
+    }
+
     pub fn save_data(&self) -> Result<String, MissionError> {
         Ok(crate::savedata::generate(self.host.lua(), BOOTSTRAP)?)
     }
@@ -2070,6 +2106,7 @@ impl Mission {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&guid) {
                 o.position = at;
+                o.rotation = None;
             }
             w.strikes.designators.get(&guid).copied()
         };
@@ -2118,9 +2155,19 @@ impl Mission {
         self.strike_callbacks(guid, at, true, "flyby arrived");
     }
 
-    /// Ordnance `guid` (an [`Command::Ordnance`]) went off at `at`.
+    /// Ordnance `guid` (an [`Command::Ordnance`]) went off at `at`: its
+    /// script's callbacks run, then it dies.
+    ///
+    /// From the scripts: `MrxSupport.BlipAircraft` (the satellite guided
+    /// bomb's red square on the radar) takes its blip off only on the
+    /// bomb's `ObjectDeath` or `ObjectHibernation` (its
+    /// `_RemoveBlipCallback`), so a bomb that went off and lived on kept
+    /// its square for good (playtest of e8749a2a). Inferred: that the
+    /// engine kills a projectile as it goes off (no other event takes
+    /// the blip away, and the 360 game's square goes).
     pub fn ordnance_burst(&mut self, guid: u32, at: [f32; 3]) {
         self.strike_callbacks(guid, at, false, "ordnance burst");
+        self.kill(guid);
     }
 
     fn strike_callbacks(&mut self, guid: u32, at: [f32; 3], arrival: bool, what: &str) {
@@ -2128,6 +2175,7 @@ impl Mission {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&guid) {
                 o.position = at;
+                o.rotation = None;
             }
             w.strikes.take(guid, arrival)
         };
@@ -2848,10 +2896,22 @@ end
         self.events.sight_watched(&*self.world.borrow())
     }
 
+    /// The objects the scripts wait to die
+    /// ([`crate::events::Events::deaths_watched`]).
+    pub fn deaths_watched(&self) -> Vec<u32> {
+        self.events.deaths_watched(&*self.world.borrow())
+    }
+
     /// The regions pending `Boundary` events wait for something to leave
     /// ([`crate::events::Events::exits_watched`]).
     pub fn exits_watched(&self) -> Vec<u32> {
         self.events.exits_watched(&*self.world.borrow())
+    }
+
+    /// The regions the scripts wait for her to come into
+    /// ([`crate::events::Events::entries_watched`]).
+    pub fn entries_watched(&self) -> Vec<u32> {
+        self.events.entries_watched(&*self.world.borrow())
     }
 
     /// The objects the game found behind something solid from the camera
@@ -3076,6 +3136,7 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
         if load {
             let mut o = Object::new(&e.name, e.at);
             o.yaw = e.yaw;
+            o.rotation = Some(e.rotation);
             o.label_hashes.clone_from(&e.labels);
             o.faction = e.faction;
             w.insert(e.guid, o);
@@ -3108,6 +3169,18 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             }
             if let Some(t) = &e.template {
                 w.placed_as.insert(e.guid, t.clone());
+                // Placed, an object with node health takes its template's
+                // `Health` (the 360's Health component, which placing
+                // fills: 0x8222D850), so the scripts and the checks read
+                // it from the start ([`crate::node_damage`]).
+                let most = w
+                    .template_nodes
+                    .get(&t.to_ascii_lowercase())
+                    .and_then(|n| n.health);
+                if let (Some(most), Some(o)) = (most, w.objects.get_mut(&e.guid)) {
+                    o.max_health = most;
+                    o.health = most;
+                }
             }
         } else {
             w.crews.remove(&e.guid);
@@ -3232,13 +3305,27 @@ fn seat_crew(
 /// (0xcd561a19): awake, its lights are on (`Vehicle.SetParts` of
 /// `LightFront`), and they go out when it dies.
 ///
+/// The paradrop chain: `paradroplocation` (the 20 placed `Paradrop
+/// Location (AL/CH)`, 0xc1349ba1), awake, flies its faction's paradrop
+/// plane 100 m over it from 50 m west and 300 m north at 40 m/s
+/// (`Airstrike.Flyby`) and removes itself; the plane's `paradrop`
+/// (0x6dea6fe8) shows a blip coloured by its faction's relation to the
+/// PMC and drops 16 men, one each 0.75 s from 6 s on, within 10 m of it
+/// (`Pg.Spawn` of the faction's `Paratrooper`); the man's `paratrooper`
+/// (0xee1b0a30), awake, waits for his health to drop below 100 (his
+/// landing's fall damage, or a round) and puts the faction's `Airborne`
+/// soldier in his place. The locations name their plane
+/// `"Support Vehicle (paradop_al)"` (sic), a template the data lacks, so
+/// the flyby is the program's fallback ([`crate::airstrike`]) and no men
+/// drop from it.
+///
 /// `C4` and `beacon` are the scripts of her stuck C4 and of the Beacon
 /// Designator's beacon light: they blink and, a second on, beep until
 /// they go ([`Mission::ammo_spawned`]).
 ///
 /// `mine` and `proximitymine` are the placed mines' and her planted
 /// mine's ([`Mission::placed_mines`]).
-pub const OBJECT_SCRIPTS: [(&str, u32); 26] = [
+pub const OBJECT_SCRIPTS: [(&str, u32); 31] = [
     ("FactionZone", 0x6726_7cc1),
     ("friendlygate", FRIENDLY_GATE),
     ("Munitions", MUNITIONS),
@@ -3253,6 +3340,9 @@ pub const OBJECT_SCRIPTS: [(&str, u32); 26] = [
     ("pmcgate", PMC_GATE),
     ("repairpad", REPAIR_PAD),
     ("pursuitcopter", PURSUIT_COPTER),
+    ("paradroplocation", PARADROP_LOCATION),
+    ("paradrop", PARADROP),
+    ("paratrooper", PARATROOPER),
     ("AntiAir", homing::ANTI_AIR),
     ("HomingMissile", homing::HOMING_MISSILE),
     ("C4", ammo::C4),
@@ -3265,6 +3355,8 @@ pub const OBJECT_SCRIPTS: [(&str, u32); 26] = [
     ("tree_396840f6", TREE_SCRIPTS[2]),
     ("tree_6d5311e5", TREE_SCRIPTS[3]),
     ("tree_bb6fc961", TREE_SCRIPTS[4]),
+    ("Laptop", LAPTOP),
+    ("islandfortress", ISLAND_FORTRESS),
 ];
 
 /// The trees' object scripts, unnamed in the archives (so named here
@@ -3284,10 +3376,30 @@ pub const TREE_SCRIPTS: [u32; 5] = [
     0xbb6f_c961,
 ];
 
+/// `paradroplocation`'s module hash.
+pub const PARADROP_LOCATION: u32 = 0xc134_9ba1;
+/// `paradrop`'s module hash (the paradrop plane's script).
+pub const PARADROP: u32 = 0x6dea_6fe8;
+/// `paratrooper`'s module hash.
+pub const PARATROOPER: u32 = 0xee1b_0a30;
 /// `autogunship`'s module hash: the script of `Support Vehicle
 /// (Autogunship)`, the gunship AllCon003 flies over her
 /// (`Airstrike.Flyby`). Its name is from the hash (`autogunship`).
 pub const AUTOGUNSHIP: u32 = 0x9ae4_b2ec;
+/// `Laptop`'s module hash: the munitions laptops (`Munitions (Laptop)`).
+/// From samples (its Lua): awake, a blip on the map and a wait for the
+/// hero to pick it up (`Event.WeaponEvent { "hero", "pickup", "Laptop" }`);
+/// then a `MunitionsPickup` post, a support item's stock up by one, the
+/// PDA's `UpdateSupport` and Fiona's line.
+pub const LAPTOP: u32 = 0x4068_2f05;
+
+/// `islandfortress`'s module hash: the script of the island fortress
+/// (`_island_bld_fortress01`'s `ObjectScript`). Its `OnStateChange` hears
+/// the part of node `cf37044a` go to state `694683eb` and brings the
+/// fortress down slice by slice (`KillNode`: `Object.GetNodeHealth`, then
+/// `ObjectState.SendDamage` of 1 and a timer for the slices next to it,
+/// [`crate::node_damage`]).
+pub const ISLAND_FORTRESS: u32 = 0x37b3_668c;
 
 /// `pursuitcopter`'s module hash.
 pub const PURSUIT_COPTER: u32 = 0x3e29_6216;
@@ -3423,8 +3535,11 @@ fn object_script(
     Some(
         lua.globals()
             .get::<mlua::Table>(*module)
-            .and_then(|m| m.get::<mlua::Function>(call))
-            .and_then(|f| f.call::<()>((crate::events::guid_value(guid), mlua::Value::Nil, data)))
+            .and_then(|m| m.get::<Option<mlua::Function>>(call))
+            .and_then(|f| match f {
+                Some(f) => f.call::<()>((crate::events::guid_value(guid), mlua::Value::Nil, data)),
+                None => Ok(()),
+            })
             .map_err(|err| format!("{module}.{call}: {}", first_lines(&err.to_string()))),
     )
 }
@@ -3549,6 +3664,47 @@ mod tests {
                 if guid == tree && name == "global_env_treepalm_anim")
         });
         assert!(played);
+    }
+
+    // Placed, an object with node health has its template's Health before
+    // anything asks for its table.
+    #[test]
+    fn a_placed_object_with_node_health_takes_its_templates_health() {
+        let mut data = GameData::default();
+        let mut e = villa_tank();
+        e.template = Some("_island_bld_fortress01".into());
+        let guid = e.guid;
+        data.layers.insert("test_layer".into(), vec![e]);
+        data.template_nodes.insert(
+            "_island_bld_fortress01".into(),
+            crate::node_damage::TemplateNodes {
+                records: Vec::new(),
+                health: Some(4000.0),
+            },
+        );
+        let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        m.preload("test_layer");
+        let w = m.world().borrow();
+        assert_eq!(
+            (w.objects[&guid].health, w.objects[&guid].max_health),
+            (4000.0, 4000.0)
+        );
+        assert!(w.node_tables.is_empty());
+    }
+
+    #[test]
+    fn an_entity_is_found_by_its_script_in_any_layer() {
+        let mut data = GameData::default();
+        let mut e = villa_tank();
+        e.script = Some(ISLAND_FORTRESS);
+        let (guid, at) = (e.guid, e.at);
+        data.layers.insert("vz_q3".into(), vec![e]);
+        let m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        assert_eq!(
+            m.entity_with_script(ISLAND_FORTRESS),
+            Some(("vz_q3".into(), guid, at))
+        );
+        assert_eq!(m.entity_with_script(0x1234), None);
     }
 
     #[test]
@@ -4021,6 +4177,66 @@ mod tests {
         assert_eq!(part, 0);
     }
 
+    // The paratrooper's own watch, its figure a string: the 360 reads it
+    // through Lua's conversion, so it holds below 100.
+    #[test]
+    fn a_health_watch_reads_a_figure_given_as_text() {
+        let mut m = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        let man = m.spawn("Allied Paratrooper", [0.0, 100.0, 0.0]).unwrap();
+        m.run(
+            &format!(
+                r#"
+                shed = 0
+                Event.Create(Event.ObjectHealth, {{ Sys.StringToGuid('{man:#x}'), "<", "100" }},
+                    function() shed = shed + 1 end)
+                "#
+            ),
+            "test",
+        )
+        .unwrap();
+        m.tick(0.1);
+        m.set_health(man, 120.0);
+        m.tick(0.1);
+        assert_eq!(m.lua().globals().raw_get::<i64>("shed").unwrap(), 0);
+        m.set_health(man, 90.0);
+        m.tick(0.1);
+        m.tick(0.1);
+        assert_eq!(m.lua().globals().raw_get::<i64>("shed").unwrap(), 1);
+    }
+
+    // The paradrop locations name a plane the data lacks ("paradop"): the
+    // flyby is of the program's fallback, `b52_ghost`; a plane it has
+    // flies as named.
+    #[test]
+    fn a_flyby_of_a_template_the_data_lacks_is_of_the_fallback() {
+        let mut m = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        m.world.borrow_mut().template_names.extend([
+            "b52_ghost".to_owned(),
+            "support vehicle (paradrop_al)".to_owned(),
+        ]);
+        m.take_commands();
+        m.run(
+            r#"
+            Airstrike.Flyby("Support Vehicle (paradop_al)", -50, 300, 0, 0, 100, 40)
+            Airstrike.Flyby("Support Vehicle (Paradrop_AL)", -50, 300, 0, 0, 100, 40)
+            "#,
+            "test",
+        )
+        .unwrap();
+        let flown: Vec<String> = m
+            .take_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                Command::Flyby { what, .. } => Some(what),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flown, ["b52_ghost", "Support Vehicle (Paradrop_AL)"]);
+        assert!(OBJECT_SCRIPTS.contains(&("paradroplocation", PARADROP_LOCATION)));
+        assert!(OBJECT_SCRIPTS.contains(&("paradrop", PARADROP)));
+        assert!(OBJECT_SCRIPTS.contains(&("paratrooper", PARATROOPER)));
+    }
+
     #[test]
     fn health_watches_fire_as_she_is_hurt() {
         let mut m = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
@@ -4341,6 +4557,43 @@ mod tests {
         assert_eq!(g.get::<u32>("states").unwrap(), 1);
     }
 
+    // The satellite bomb's square (`MrxSupport.BlipAircraft`): put on the
+    // bomb with a death event to take it off. The bomb going off kills
+    // it, and the square goes (playtest of e8749a2a: it stayed for good).
+    #[test]
+    fn a_bomb_that_goes_off_dies_and_its_radar_square_goes() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let bomb =
+            m.world
+                .borrow_mut()
+                .spawn("Smart Bomb Projectile".into(), [0.0, 80.0, 0.0], 0.0);
+        m.lua()
+            .load(
+                r#"
+                local bomb = ...
+                Hud.Radar:AddObjective({ sName = "1", nR = 255, nG = 0, nB = 0,
+                    nWidth = 3, nHeight = 3, uGuid = bomb, nSortOrder = 4 })
+                Event.Create(Event.ObjectDeath, { bomb }, function()
+                    Hud.Radar:RemoveObjective({ sName = "1" })
+                end, {})
+                "#,
+            )
+            .call::<()>(crate::events::guid_value(bomb))
+            .unwrap();
+        m.tick(0.1);
+        assert!(m.world.borrow().hud.radar.contains_key("1"), "blipped");
+        m.ordnance_burst(bomb, [0.0; 3]);
+        assert!(
+            !crate::events::World::is_alive(&*m.world.borrow(), bomb),
+            "it dies as it goes off"
+        );
+        m.tick(0.1);
+        assert!(
+            !m.world.borrow().hud.radar.contains_key("1"),
+            "its square comes off"
+        );
+    }
+
     #[test]
     fn a_supply_crates_blip_is_read_as_the_script_gives_it() {
         let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
@@ -4529,6 +4782,7 @@ mod tests {
             name: "PMC001_EntourageScorpion".into(),
             at: [5.0, 0.0, 5.0],
             yaw: 0.0,
+            rotation: [0.0, 0.0, 0.0, 1.0],
             region: None,
             labels: Vec::new(),
             script: None,

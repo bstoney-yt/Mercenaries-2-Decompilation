@@ -39,6 +39,7 @@ use crate::key::MaterialId;
 use crate::texture::{BlendMode, MaterialDesc, TextureDesc, TextureFormat, TextureHandle};
 
 pub use ::wgpu;
+pub use shadow::Schedule as ShadowSchedule;
 
 /// Bytes of a draw's uniforms: its world matrix, then the first palette
 /// matrix and the palette length, then the same for its instances, then
@@ -513,6 +514,28 @@ enum BlendKind {
     Additive,
 }
 
+impl From<BlendKind> for crate::PipelineBlend {
+    fn from(b: BlendKind) -> Self {
+        match b {
+            BlendKind::Opaque => Self::Opaque,
+            BlendKind::Masked => Self::Masked,
+            BlendKind::Translucent => Self::Translucent,
+            BlendKind::Additive => Self::Additive,
+        }
+    }
+}
+
+impl From<crate::PipelineBlend> for BlendKind {
+    fn from(b: crate::PipelineBlend) -> Self {
+        match b {
+            crate::PipelineBlend::Opaque => Self::Opaque,
+            crate::PipelineBlend::Masked => Self::Masked,
+            crate::PipelineBlend::Translucent => Self::Translucent,
+            crate::PipelineBlend::Additive => Self::Additive,
+        }
+    }
+}
+
 /// A vertex layout's number among the backend's ([`Layouts`]):
 /// pipeline keys hold it rather than the layout, so a draw's key is
 /// copied and hashed without the layout's list of elements (a heap copy
@@ -683,8 +706,67 @@ struct MaterialUniforms {
     tex: [u32; 4],
     /// Its ground layers' places.
     layer_tex: [u32; 4],
-    /// x: its base map's sampler (0: repeating, 1: clamped).
+    /// x: its base map's sampler ([`sampler_index`]), y: its base map's
+    /// mip LOD bias (f32 bits), z: the material's own `clamp`.
     samp: [u32; 4],
+}
+
+/// Samplers in the material maps' group: four filters, each with u and v
+/// repeating or clamped (see [`sampler_index`]).
+const SAMPLERS: usize = 16;
+/// Filters: linear with linear mips (the default), linear with the nearest
+/// mip, point with no mips, and linear with no mips.
+const SAMPLE_LINEAR: usize = 0;
+const SAMPLE_NEAREST_MIP: usize = 1;
+const SAMPLE_POINT: usize = 2;
+const SAMPLE_BASE_MAP: usize = 3;
+
+/// The sampler a material's base map takes, as the 360 sets it from the
+/// texture header's flags when it binds it (0x82203958): 0x01 point with
+/// no mips, else 0x80 linear with no mips (and anisotropic, which no
+/// texture asks for), else 0x40 the nearest mip, else linear mips; 0x02 and
+/// 0x04 clamp u and v. The material's own `clamp` (terrain) clamps both.
+fn sampler_index(desc: &MaterialDesc) -> u32 {
+    let f = desc.texture_flags;
+    let filter = if f & 0x01 != 0 {
+        SAMPLE_POINT
+    } else if f & 0x80 != 0 {
+        SAMPLE_BASE_MAP
+    } else if f & 0x40 != 0 {
+        SAMPLE_NEAREST_MIP
+    } else {
+        SAMPLE_LINEAR
+    };
+    let u = desc.clamp || f & 0x02 != 0;
+    let v = desc.clamp || f & 0x04 != 0;
+    (filter * 4 + usize::from(v) * 2 + usize::from(u)) as u32
+}
+
+/// The material maps' group layout: the texture array, then every sampler
+/// [`sampler_index`] can pick.
+fn maps_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [
+        wgpu::BindGroupLayoutEntry {
+            count: std::num::NonZeroU32::new(MAX_TEXTURES),
+            ..texture_entry(0)
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: std::num::NonZeroU32::new(SAMPLERS as u32),
+        },
+    ]
+}
+
+/// A material record as the GPU gets it: as built, or (`earlier`) naming
+/// the earlier samplers' repeating or clamped one and no LOD bias.
+fn sampled(mut r: MaterialUniforms, earlier: bool) -> MaterialUniforms {
+    if earlier {
+        r.samp[0] = if r.samp[2] != 0 { 3 } else { 0 };
+        r.samp[1] = 0.0f32.to_bits();
+    }
+    r
 }
 
 /// A 2D float texture binding visible to the fragment stage.
@@ -771,6 +853,10 @@ pub struct AdapterSummary {
 /// [`RenderBackend`] on wgpu.
 #[derive(Debug)]
 pub struct WgpuBackend {
+    /// A copy of the next window frame is asked for
+    /// ([`request_capture`](Self::request_capture)), and the last one taken.
+    capture_wanted: bool,
+    captured: Option<(u32, u32, Vec<u8>)>,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -781,9 +867,9 @@ pub struct WgpuBackend {
     /// it): the world and its post passes draw that much smaller and are
     /// stretched to the window ([`set_render_scale`](Self::set_render_scale)).
     scale: f32,
-    /// The shadow cascades redrawn on the phone's lighter schedule
-    /// ([`shadow::refreshes_lightly`]).
-    light_shadows: bool,
+    /// Which shadow cascades are drawn again each frame ([`ShadowSchedule`]):
+    /// all four, as the game, unless a phone's lighter schedule is set.
+    shadow_schedule: ShadowSchedule,
     depth: DepthTargets,
     scene_layout: wgpu::BindGroupLayout,
 
@@ -800,8 +886,12 @@ pub struct WgpuBackend {
     palette_buffer: wgpu::Buffer,
     slot_buffer: wgpu::Buffer,
     draw_group: wgpu::BindGroup,
-    /// Repeating, then clamping.
-    samplers: [wgpu::Sampler; 2],
+    /// By [`sampler_index`].
+    samplers: [wgpu::Sampler; SAMPLERS],
+    /// The renderer's sampling before the 360's, to compare against
+    /// ([`set_earlier_sampling`](Self::set_earlier_sampling)).
+    earlier_samplers: [wgpu::Sampler; SAMPLERS],
+    earlier_sampling: bool,
     white: wgpu::TextureView,
     /// Every material's record ([`Materials`]).
     material_records: Materials,
@@ -816,6 +906,13 @@ pub struct WgpuBackend {
     /// The glow layer's pipelines for additive and translucent keys.
     glow_pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
     shadow_pipelines: FastMap<ShadowKey, wgpu::RenderPipeline>,
+    /// The pipelines made on first use and the time that took
+    /// ([`take_pipeline_work`](Self::take_pipeline_work)).
+    pipeline_work: crate::PipelineWork,
+    /// The driver's pipeline cache, where the device keeps one (Vulkan):
+    /// every pipeline built goes through it, and its data is saved for
+    /// the next run ([`use_pipeline_cache`](Self::use_pipeline_cache)).
+    pipeline_cache: Option<wgpu::PipelineCache>,
     /// When the backend started, for animated surfaces.
     started: std::time::Instant,
     /// Bloom, exposure and grade after the world.
@@ -958,6 +1055,11 @@ impl WgpuBackend {
             .get_default_config(&adapter, width.max(1), height.max(1))
             .ok_or_else(|| BackendError::Device("surface not supported by the adapter".into()))?;
         let caps = surface.get_capabilities(&adapter);
+        // Copying a frame out (photo mode's pictures), where the surface
+        // allows it.
+        if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         if let Some(srgb) = caps.formats.iter().copied().find(|f| f.is_srgb()) {
             config.format = srgb;
         }
@@ -1115,18 +1217,7 @@ impl WgpuBackend {
         // Every material's textures, and the samplers (see `TextureSlots`).
         let maps_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material maps"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    count: std::num::NonZeroU32::new(MAX_TEXTURES),
-                    ..texture_entry(0)
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: std::num::NonZeroU32::new(2),
-                },
-            ],
+            entries: &maps_layout_entries(),
         });
         // Depth beneath and colour to mirror, for water: copies of the
         // depth buffer and the world's target made before the first water
@@ -1333,9 +1424,48 @@ impl WgpuBackend {
         } else {
             wgpu::AddressMode::Repeat
         };
-        let samplers = [repeat, wgpu::AddressMode::ClampToEdge].map(|mode| {
+        let samplers: [wgpu::Sampler; SAMPLERS] = std::array::from_fn(|i| {
+            let (filter, clamp_v, clamp_u) = (i / 4, i & 2 != 0, i & 1 != 0);
+            let mode = |clamp| {
+                if clamp {
+                    wgpu::AddressMode::ClampToEdge
+                } else {
+                    repeat
+                }
+            };
+            let (texel, mip) = match filter {
+                SAMPLE_POINT => (wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest),
+                SAMPLE_NEAREST_MIP => (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Nearest),
+                _ => (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear),
+            };
+            let base_only = matches!(filter, SAMPLE_POINT | SAMPLE_BASE_MAP);
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("base"),
+                address_mode_u: mode(clamp_u),
+                address_mode_v: mode(clamp_v),
+                address_mode_w: wgpu::AddressMode::Repeat,
+                mag_filter: texel,
+                min_filter: texel,
+                mipmap_filter: mip,
+                // The base map only, where the 360 asks for it.
+                lod_max_clamp: if base_only { 0.0 } else { 32.0 },
+                // The 360 filters with no anisotropy (0x82203958 asks for
+                // it only on header flag 0x80, which no texture sets).
+                anisotropy_clamp: 1,
+                ..Default::default()
+            })
+        });
+        // The renderer's sampling before the 360's (`set_earlier_sampling`):
+        // linear, 8x anisotropic, clamped only on a material's own `clamp`
+        // (its records then name 0 or 3).
+        let earlier_samplers: [wgpu::Sampler; SAMPLERS] = std::array::from_fn(|i| {
+            let mode = if i & 3 == 3 {
+                wgpu::AddressMode::ClampToEdge
+            } else {
+                repeat
+            };
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("base (earlier)"),
                 address_mode_u: mode,
                 address_mode_v: mode,
                 address_mode_w: mode,
@@ -1385,7 +1515,7 @@ impl WgpuBackend {
             width,
             height,
             scale: 1.0,
-            light_shadows: false,
+            shadow_schedule: ShadowSchedule::Every,
             depth,
             scene_layout,
             draw_layout,
@@ -1400,12 +1530,16 @@ impl WgpuBackend {
             slot_buffer,
             draw_group,
             samplers,
+            earlier_samplers,
+            earlier_sampling: false,
             white,
             shaders: HashMap::new(),
             layouts: Layouts::default(),
             pipelines: FastMap::default(),
             glow_pipelines: FastMap::default(),
             shadow_pipelines: FastMap::default(),
+            pipeline_work: crate::PipelineWork::default(),
+            pipeline_cache: None,
             cascades: std::cell::Cell::new(None),
             started: std::time::Instant::now(),
             post,
@@ -1420,6 +1554,8 @@ impl WgpuBackend {
             materials: FastMap::default(),
             frame: None,
             spare: None,
+            capture_wanted: false,
+            captured: None,
             frames: 0,
             timer,
             submitted: [None, None],
@@ -1637,7 +1773,12 @@ impl WgpuBackend {
             ],
             tex: [textures[0], textures[1], textures[2], textures[3]],
             layer_tex: [textures[4], textures[5], textures[6], textures[7]],
-            samp: [u32::from(desc.clamp), 0, 0, 0],
+            samp: [
+                sampler_index(desc),
+                desc.lod_bias.to_bits(),
+                u32::from(desc.clamp),
+                0,
+            ],
         }
     }
 
@@ -1686,13 +1827,14 @@ impl WgpuBackend {
         })
     }
 
-    /// Group 2: `views` by place, and the repeating and clamped samplers.
+    /// Group 2: `views` by place, and the samplers (see [`sampler_index`]).
     fn maps_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         views: &[&wgpu::TextureView],
-        samplers: &[wgpu::Sampler; 2],
+        samplers: &[wgpu::Sampler; SAMPLERS],
     ) -> wgpu::BindGroup {
+        let samplers: Vec<&wgpu::Sampler> = samplers.iter().collect();
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material maps"),
             layout,
@@ -1703,7 +1845,7 @@ impl WgpuBackend {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::SamplerArray(&[&samplers[0], &samplers[1]]),
+                    resource: wgpu::BindingResource::SamplerArray(&samplers),
                 },
             ],
         })
@@ -1712,6 +1854,7 @@ impl WgpuBackend {
     /// Writes material place `slot`'s record, growing the buffer if it
     /// has no room.
     fn write_material(&mut self, slot: u32, record: MaterialUniforms) {
+        let earlier = self.earlier_sampling;
         let m = &mut self.material_records;
         let slot = slot as usize;
         if slot >= m.records.len() {
@@ -1727,14 +1870,14 @@ impl WgpuBackend {
             for (i, r) in m.records.iter().enumerate() {
                 let at = i * m.stride as usize;
                 bytes[at..at + std::mem::size_of::<MaterialUniforms>()]
-                    .copy_from_slice(bytemuck::bytes_of(r));
+                    .copy_from_slice(bytemuck::bytes_of(&sampled(*r, earlier)));
             }
             self.queue.write_buffer(&m.buffer, 0, &bytes);
         } else {
             self.queue.write_buffer(
                 &m.buffer,
                 slot as u64 * m.stride,
-                bytemuck::bytes_of(&record),
+                bytemuck::bytes_of(&sampled(record, earlier)),
             );
         }
     }
@@ -1852,10 +1995,59 @@ impl WgpuBackend {
     }
 
     /// Redraws the far shadow cascades less often (`light`), as a phone
-    /// needs: under two shadow passes a frame for 2.75
+    /// needs: under two shadow passes a frame for the game's four
     /// ([`shadow::refreshes_lightly`]).
     pub fn set_light_shadows(&mut self, light: bool) {
-        self.light_shadows = light;
+        self.shadow_schedule = if light {
+            ShadowSchedule::Light
+        } else {
+            ShadowSchedule::Every
+        };
+    }
+
+    /// Which shadow cascades are drawn again each frame.
+    pub fn set_shadow_schedule(&mut self, schedule: ShadowSchedule) {
+        self.shadow_schedule = schedule;
+    }
+
+    /// Samples textures as the renderer did before the 360's sampler
+    /// state (8x anisotropic, no LOD bias, clamped only on a material's own
+    /// `clamp`) or as the 360 does (the default), to compare the two.
+    pub fn set_earlier_sampling(&mut self, on: bool) {
+        if on == self.earlier_sampling {
+            return;
+        }
+        self.earlier_sampling = on;
+        self.texture_slots.changed = true;
+        let m = &self.material_records;
+        let mut bytes = vec![0u8; m.records.len() * m.stride as usize];
+        for (i, r) in m.records.iter().enumerate() {
+            let at = i * m.stride as usize;
+            bytes[at..at + std::mem::size_of::<MaterialUniforms>()]
+                .copy_from_slice(bytemuck::bytes_of(&sampled(*r, on)));
+        }
+        self.queue.write_buffer(&m.buffer, 0, &bytes);
+    }
+
+    /// Whether textures are sampled the earlier way.
+    pub fn earlier_sampling(&self) -> bool {
+        self.earlier_sampling
+    }
+
+    /// Runs the 360's anti-aliasing pass or not (on by default, as the
+    /// game).
+    pub fn set_antialias(&mut self, on: bool) {
+        self.post.set_antialias(on);
+    }
+
+    /// Whether the anti-aliasing pass runs.
+    pub fn antialias(&self) -> bool {
+        self.post.antialias()
+    }
+
+    /// The shadow cascades' schedule now.
+    pub fn shadow_schedule(&self) -> ShadowSchedule {
+        self.shadow_schedule
     }
 
     /// The world's drawing size: the window's at the render scale.
@@ -1893,43 +2085,32 @@ impl WgpuBackend {
         let Target::Offscreen { texture, .. } = &self.target else {
             return Err(BackendError::Unsupported("reading back a window"));
         };
-        let row = self.width * 4;
-        let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: u64::from(padded_row * self.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: None,
-                },
-            },
-            texture.size(),
-        );
-        self.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
-            let _ = tx.send(r);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(device_error)?;
-        rx.recv().map_err(device_error)?.map_err(device_error)?;
-        let mapped = buffer.get_mapped_range(..).map_err(device_error)?;
-        let mut out = Vec::with_capacity((row * self.height) as usize);
-        for y in 0..self.height {
-            let start = (y * padded_row) as usize;
-            out.extend_from_slice(&mapped[start..start + row as usize]);
+        read_texture(&self.device, &self.queue, texture, self.width, self.height)
+    }
+
+    /// Asks for a copy of the next window frame as it is presented (offscreen,
+    /// [`read_pixels`](Self::read_pixels) reads any frame). False where the
+    /// window's surface can't be copied from.
+    pub fn request_capture(&mut self) -> bool {
+        let ok = match &self.target {
+            Target::Window { config, .. } => config.usage.contains(wgpu::TextureUsages::COPY_SRC),
+            Target::Offscreen { .. } => true,
+        };
+        self.capture_wanted = ok;
+        ok
+    }
+
+    /// The frame copied after [`request_capture`](Self::request_capture):
+    /// width, height and RGBA bytes, rows top down.
+    pub fn take_capture(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        if self.capture_wanted
+            && let Target::Offscreen { .. } = self.target
+            && let Ok(px) = self.read_pixels()
+        {
+            self.capture_wanted = false;
+            return Some((self.width, self.height, px));
         }
-        Ok(out)
+        self.captured.take()
     }
 
     /// The format an overlay draws in: the frame's without sRGB where the
@@ -1991,6 +2172,7 @@ impl WgpuBackend {
         if self.pipelines.contains_key(key) {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         // The world draws in floating point; the post pass brings it to
         // the frame.
         let color_format = post::HDR_FORMAT;
@@ -2017,6 +2199,7 @@ impl WgpuBackend {
             _ => None,
         };
         let topology = wgpu_topology(key.topology)?;
+        let cache = self.pipeline_cache.as_ref();
         let make = |entry: &str, blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
@@ -2068,7 +2251,7 @@ impl WgpuBackend {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         // The glow layer's (see `encode_glows`): a glow adds itself, by its
@@ -2095,10 +2278,12 @@ impl WgpuBackend {
         };
         debug_assert_eq!(glow.is_some(), in_glow_layer(key.blend));
         let pipeline = make("fs_main", blend);
+        let made = 1 + u32::from(glow.is_some());
         if let Some(glow) = glow {
             self.glow_pipelines.insert(*key, glow);
         }
         self.pipelines.insert(*key, pipeline);
+        self.pipeline_work.record(made, started.elapsed());
         Ok(())
     }
 
@@ -2169,6 +2354,7 @@ impl WgpuBackend {
         if self.shadow_pipelines.contains_key(key) {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let topology = wgpu_topology(key.topology)?;
         let layout = self.layouts.get(key.layout).clone();
         let attributes = vertex_attributes(&layout);
@@ -2216,9 +2402,10 @@ impl WgpuBackend {
                     targets: &[],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.pipeline_cache.as_ref(),
             });
         self.shadow_pipelines.insert(*key, pipeline);
+        self.pipeline_work.record(1, started.elapsed());
         Ok(())
     }
 
@@ -2550,18 +2737,13 @@ impl WgpuBackend {
             l.shadow_direction.unwrap_or(l.sun_direction),
             l.shadow_distance,
         );
-        // Far cascades are redrawn every few frames only, each keeping the
-        // matrix it was drawn with meanwhile: they cost as much as the near
-        // ones and change little.
+        // Every cascade is drawn again each frame, as the game's are; on
+        // a lighter schedule (a phone's) the far ones only every few
+        // frames, each keeping the matrix it was drawn with meanwhile.
         let mut refresh = [true; shadow::CASCADES];
         if let (Some(c), Some(old)) = (&mut cascades, self.cascades.get()) {
             for (i, fresh) in refresh.iter_mut().enumerate() {
-                let due = if self.light_shadows {
-                    shadow::refreshes_lightly(i, self.frames)
-                } else {
-                    shadow::refreshes(i, self.frames)
-                };
-                if !due {
+                if !self.shadow_schedule.due(i, self.frames) {
                     c.keep(&old, i);
                     *fresh = false;
                 }
@@ -2803,6 +2985,7 @@ impl WgpuBackend {
                 })
         };
         self.post.set_projection(&view.projection);
+        self.post.set_near_far(view.near, view.far);
         self.post.set_view_projection(view.projection * view.view);
         // The screen overlay: its texture, and the view it is laid out by.
         if let Some(o) = l.screen_overlay
@@ -2843,14 +3026,17 @@ async fn open(
             label: Some("m2"),
             // Timestamps for the frame timer, where the adapter has them;
             // arrays of textures for the materials' maps (`TextureSlots`).
-            required_features: (adapter.features() & timer::features()) | maps_features(),
+            // And the driver's pipeline cache, where it keeps one (Vulkan).
+            required_features: (adapter.features()
+                & (timer::features() | wgpu::Features::PIPELINE_CACHE))
+                | maps_features(),
             // Five groups: frame, draw, material, scene and the materials'
             // maps.
             required_limits: wgpu::Limits {
                 max_bind_groups: 5,
-                // The textures and the two samplers.
-                max_binding_array_elements_per_shader_stage: MAX_TEXTURES + 2,
-                max_binding_array_sampler_elements_per_shader_stage: 2,
+                // The textures and the samplers.
+                max_binding_array_elements_per_shader_stage: MAX_TEXTURES + SAMPLERS as u32,
+                max_binding_array_sampler_elements_per_shader_stage: SAMPLERS as u32,
                 ..wgpu::Limits::default()
             }
             .using_resolution(adapter.limits()),
@@ -2862,6 +3048,47 @@ async fn open(
 }
 
 impl RenderBackend for WgpuBackend {
+    fn prepare_pipeline(&mut self, spec: &crate::PipelineSpec) -> Result<bool, BackendError> {
+        let before = self.pipelines.len() + self.shadow_pipelines.len();
+        match spec {
+            crate::PipelineSpec::Draw {
+                layout,
+                topology,
+                strip_index,
+                blend,
+                double_sided,
+                depth_bias,
+            } => {
+                wgpu_topology(*topology)?;
+                let key = PipelineKey {
+                    layout: self.layouts.id(layout),
+                    topology: *topology,
+                    strip_index: *strip_index,
+                    blend: (*blend).into(),
+                    double_sided: *double_sided,
+                    depth_bias: *depth_bias,
+                };
+                self.ensure_pipeline(&key)?;
+            }
+            crate::PipelineSpec::Shadow {
+                layout,
+                topology,
+                strip_index,
+                masked,
+            } => {
+                wgpu_topology(*topology)?;
+                let key = ShadowKey {
+                    layout: self.layouts.id(layout),
+                    topology: *topology,
+                    strip_index: *strip_index,
+                    masked: *masked,
+                };
+                self.ensure_shadow_pipeline(&key)?;
+            }
+        }
+        Ok(self.pipelines.len() + self.shadow_pipelines.len() > before)
+    }
+
     fn create_vertex_buffer(
         &mut self,
         desc: &VertexBufferDesc,
@@ -3327,6 +3554,80 @@ impl WgpuBackend {
             materials: self.materials.len(),
         }
     }
+
+    /// The pipelines made on first use since last taken, the time they
+    /// took, and how many in all ([`crate::PipelineWork`]).
+    pub fn take_pipeline_work(&mut self) -> crate::PipelineWork {
+        self.pipeline_work.take()
+    }
+
+    /// Every pipeline built so far, described for the next run
+    /// ([`crate::PipelineSpec`]).
+    pub fn used_pipelines(&self) -> Vec<crate::PipelineSpec> {
+        let draws = self.pipelines.keys().map(|k| crate::PipelineSpec::Draw {
+            layout: self.layouts.get(k.layout).clone(),
+            topology: k.topology,
+            strip_index: k.strip_index,
+            blend: k.blend.into(),
+            double_sided: k.double_sided,
+            depth_bias: k.depth_bias,
+        });
+        let shadows = self
+            .shadow_pipelines
+            .keys()
+            .map(|k| crate::PipelineSpec::Shadow {
+                layout: self.layouts.get(k.layout).clone(),
+                topology: k.topology,
+                strip_index: k.strip_index,
+                masked: k.masked,
+            });
+        draws.chain(shadows).collect()
+    }
+
+    /// The name the driver's pipeline cache data is kept under: none
+    /// where this device keeps no such cache.
+    pub fn pipeline_cache_key(&self) -> Option<String> {
+        if !self
+            .device
+            .features()
+            .contains(wgpu::Features::PIPELINE_CACHE)
+        {
+            return None;
+        }
+        wgpu::util::pipeline_cache_key(&self.adapter.get_info())
+    }
+
+    /// Starts the driver's pipeline cache (where the device keeps one),
+    /// from `data` that a previous run's
+    /// [`pipeline_cache_data`](Self::pipeline_cache_data) gave under the
+    /// same [`pipeline_cache_key`](Self::pipeline_cache_key): whether
+    /// there is a cache now. Pipelines built before this are not in it.
+    pub fn use_pipeline_cache(&mut self, data: Option<&[u8]>) -> bool {
+        if self.pipeline_cache_key().is_none() {
+            return false;
+        }
+        // SAFETY: `data` is only ever bytes this backend's
+        // `pipeline_cache_data` returned on an earlier run, saved by the
+        // caller under this adapter's `pipeline_cache_key` with a length
+        // and checksum it verifies before passing them on (m2-alpha's
+        // `warmup`); wgpu checks the adapter and driver its header names
+        // and, with `fallback`, starts empty when they don't match.
+        let cache = unsafe {
+            self.device
+                .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("pipelines"),
+                    data,
+                    fallback: true,
+                })
+        };
+        self.pipeline_cache = Some(cache);
+        true
+    }
+
+    /// The driver's pipeline cache's data to save, where there is one.
+    pub fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        self.pipeline_cache.as_ref()?.get_data()
+    }
 }
 
 impl WgpuBackend {
@@ -3417,7 +3718,11 @@ impl WgpuBackend {
                 &self.device,
                 &self.maps_layout,
                 &self.texture_slots.views(),
-                &self.samplers,
+                if self.earlier_sampling {
+                    &self.earlier_samplers
+                } else {
+                    &self.samplers
+                },
             );
         }
         let size = self.size();
@@ -3473,6 +3778,18 @@ impl WgpuBackend {
                 let gamma = overlay_view(&frame.texture, format);
                 let overlay = over(&gamma, &mut overlay);
                 self.queue.submit(std::iter::once(commands).chain(overlay));
+                if self.capture_wanted {
+                    self.capture_wanted = false;
+                    let (w, h) = (frame.texture.width(), frame.texture.height());
+                    let mut px = read_texture(&self.device, &self.queue, &frame.texture, w, h)?;
+                    if matches!(
+                        config.format.remove_srgb_suffix(),
+                        wgpu::TextureFormat::Bgra8Unorm
+                    ) {
+                        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                    }
+                    self.captured = Some((w, h, px));
+                }
                 self.queue.present(frame);
                 if let Some(t) = &self.timer {
                     t.after_submit(&self.device);
@@ -3497,6 +3814,58 @@ impl WgpuBackend {
         palette.clear();
         self.spare = Some((draws, uniforms, slots, palette));
     }
+}
+
+/// Copies `texture` (4 bytes a texel, `width` x `height`) back to the CPU,
+/// rows top down, waiting for the GPU.
+fn read_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, BackendError> {
+    let row = width * 4;
+    let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: u64::from(padded_row * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+        let _ = tx.send(r);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(device_error)?;
+    rx.recv().map_err(device_error)?.map_err(device_error)?;
+    let mapped = buffer.get_mapped_range(..).map_err(device_error)?;
+    let mut out = Vec::with_capacity((row * height) as usize);
+    for y in 0..height {
+        let start = (y * padded_row) as usize;
+        out.extend_from_slice(&mapped[start..start + row as usize]);
+    }
+    Ok(out)
 }
 
 /// What the materials' texture array needs of the device
@@ -3663,17 +4032,61 @@ mod material_slot_tests {
     }
 
     #[test]
+    fn the_texture_header_flags_pick_the_sampler() {
+        let index = |texture_flags, clamp| {
+            sampler_index(&MaterialDesc {
+                texture_flags,
+                clamp,
+                ..MaterialDesc::default()
+            })
+        };
+        // 0x82203958: linear by default, u and v clamped by 0x02 and 0x04.
+        assert_eq!(index(0x00, false), 0);
+        assert_eq!(index(0x20, false), 0);
+        assert_eq!(index(0x02, false), 1);
+        assert_eq!(index(0x06, false), 3);
+        assert_eq!(index(0x0e, false), 3);
+        assert_eq!(index(0x00, true), 3);
+        // 0x40 the nearest mip, 0x01 point with no mips (over 0x40),
+        // 0x80 no mips.
+        assert_eq!(index(0x40, false), 4);
+        assert_eq!(index(0x47, false), 11);
+        assert_eq!(index(0x80, false), 12);
+        assert!((0..=0xff).all(|f| (index(f, false) as usize) < SAMPLERS));
+        // The layout holds every sampler the bind group is given.
+        let [_, samplers] = maps_layout_entries();
+        assert_eq!(samplers.count.map(|n| n.get() as usize), Some(SAMPLERS));
+    }
+
+    #[test]
     fn records_are_aligned_and_name_their_maps_and_sampler() {
         assert_eq!(material_stride(256) % 256, 0);
         assert!(material_stride(256) >= std::mem::size_of::<MaterialUniforms>() as u64);
         let desc = MaterialDesc {
             clamp: true,
+            lod_bias: -1.0,
             ..MaterialDesc::default()
         };
         let r = WgpuBackend::material_uniforms(&desc, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(r.tex, [1, 2, 3, 4]);
         assert_eq!(r.layer_tex, [5, 6, 7, 8]);
-        assert_eq!(r.samp[0], 1);
+        assert_eq!(r.samp[0], 3);
+        assert_eq!(f32::from_bits(r.samp[1]), -1.0);
+        // The earlier sampling: the clamped sampler, no bias.
+        let e = sampled(r, true);
+        assert_eq!((e.samp[0], f32::from_bits(e.samp[1])), (3, 0.0));
+        let flagged = WgpuBackend::material_uniforms(
+            &MaterialDesc {
+                texture_flags: 0x47,
+                lod_bias: 1.0,
+                ..MaterialDesc::default()
+            },
+            [0; 8],
+        );
+        assert_eq!(flagged.samp[0], 11);
+        let e = sampled(flagged, true);
+        assert_eq!((e.samp[0], f32::from_bits(e.samp[1])), (0, 0.0));
+        assert_eq!(sampled(flagged, false).samp, flagged.samp);
         let r = WgpuBackend::material_uniforms(&MaterialDesc::default(), [0; 8]);
         assert_eq!((r.tex, r.samp[0]), ([0; 4], 0));
     }
