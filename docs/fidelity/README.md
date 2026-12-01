@@ -23,6 +23,7 @@ per-item exception only when the original data or code proves it.
 | [streaming.md](streaming.md) | The 360's resource manager: levels, who asks for which level (objects' quality band by distance), read queues, read order and caps, and what the loading screen waits for |
 | [script-events.md](script-events.md) | The 360's `Event` library: the 44 event kinds, their channels, and the order events fire in each frame |
 | [script-host.md](script-host.md) | The 360's script host: the globals the scripts see, modules, imports and asset requests, GC pacing, and how the save text is written |
+| [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
