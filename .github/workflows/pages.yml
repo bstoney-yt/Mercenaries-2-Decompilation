@@ -47,11 +47,11 @@ jobs:
         run: |
           # Addresses may appear only on the contributor page, which renders
           # docs/CONTRIBUTING-RE.md (already public in the repo).
-          if grep -lE '0x8[23][0-9A-Fa-f]{6}' _site/index.html _site/systems.html _site/timeline.html _site/data.json; then
+          if grep -lE '0x8[23][0-9A-Fa-f]{6}' _site/index.html _site/systems.html _site/timeline.html _site/join.html _site/agents.md _site/data.json; then
             echo "program addresses found outside the contributor page" >&2
             exit 1
           fi
-          if find _site -type f ! -name '*.html' ! -name '*.css' ! -name '*.json' ! -name '.nojekyll' | grep .; then
+          if find _site -type f ! -name '*.html' ! -name '*.css' ! -name '*.json' ! -name 'agents.md' ! -name '.nojekyll' | grep .; then
             echo "unexpected file types in the site" >&2
             exit 1
           fi

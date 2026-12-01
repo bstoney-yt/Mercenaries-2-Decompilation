@@ -33,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SITE_SRC = ROOT / "site"
 DEFAULT_REPO_URL = "https://github.com/bstoney-yt/Mercenaries-2-Decompilation"
+DEFAULT_SITE_URL = "https://bstoney-yt.github.io/Mercenaries-2-Decompilation"
 
 ADDR_RE = r"0x8[23][0-9A-Fa-f]{6}"
 
@@ -548,7 +549,8 @@ NAV = [
     ("index.html", "Overview"),
     ("systems.html", "Systems"),
     ("timeline.html", "Timeline"),
-    ("contribute.html", "Contribute"),
+    ("join.html", "Join"),
+    ("contribute.html", "Map functions"),
 ]
 
 
@@ -853,6 +855,169 @@ def build_timeline(d: dict) -> str:
 """
 
 
+def build_join(d: dict) -> str:
+    repo = d["repo_url"]
+    site = d["site_url"]
+    prompt = (
+        f"Read {site}/agents.md and set yourself up to contribute to the "
+        "Mercenaries 2 Rust port."
+    )
+
+    def code(text: str, label: str) -> str:
+        return (
+            f'<div class="code"><div class="code-head"><span>{esc(label)}</span>'
+            f'<button type="button" class="copy" data-copy>Copy</button></div>'
+            f"<pre><code>{esc(text)}</code></pre></div>"
+        )
+
+    steps = [
+        ("You", "Paste the prompt", "Give your agent the line above, in the folder where you keep code."),
+        ("Agent", "Reads the rules", "It reads agents.md, asks what you have (the PC game, Ghidra, a GitHub account) and picks the path that fits."),
+        ("Agent", "Builds the Beta", "It clones the repository, runs the tests and starts the game against your own install."),
+        ("Agent", "Picks one gap", "A partial system, a still-invented value or an open issue, and says on the issue that it's taking it."),
+        ("Both", "Measure, change, measure", "One outcome per pull request, both numbers reported, and a provenance tag on everything. A maintainer reviews it and runs the in-game check."),
+    ]
+    step_html = "".join(
+        f'<li><span class="who who-{esc(w.lower())}">{esc(w)}</span><strong>{esc(t)}</strong><p>{esc(b)}</p></li>'
+        for w, t, b in steps
+    )
+    tools = [
+        ("cargo test -p &lt;crate&gt;", "Runs the tests that pin each established behavior. Over a thousand across the workspace."),
+        ("cargo clippy … -D warnings · cargo fmt --check", "The same lint and format gates CI runs on every pull request."),
+        ("cargo xtask symbols", "Validates the symbol tables in <code>symbols/</code> after a finding is added."),
+        ("m2-alpha --…-check flags", "Offscreen runs of the game that print PASS or FAIL, used as a pull request's pass condition."),
+        ("```game-check block", "The pass condition written in the pull-request body; a maintainer runs it on real hardware."),
+        ("Function finding issue", "An address, a proposed name, the behavior in your own words and the evidence. No Rust needed."),
+    ]
+    tool_html = "".join(f"<tr><td><code>{t}</code></td><td>{b}</td></tr>" for t, b in tools)
+    accept = [
+        ("Function finding (issue)", "Address, behavior in your own words, evidence, confidence", "A maintainer, then it lands in symbols and module docs with credit"),
+        ("Docs and tooling", "Accurate, sourced, no game content", "Review and CI"),
+        ("Rust that doesn't change play", "Tests, fmt, Clippy, provenance tags", "Review and CI"),
+        ("Rust that changes play", "All of the above, plus a written pass condition before the check runs", "Review, CI and an in-game check on a maintainer's machine"),
+    ]
+    accept_html = "".join(f"<tr><td><strong>{esc(a)}</strong></td><td>{esc(b)}</td><td>{esc(c)}</td></tr>" for a, b, c in accept)
+    do = [
+        "Trace what the original code does, then write it in your own Rust",
+        "Measure before and after, and report both",
+        "Tag every behavior: from the 360 code, from samples, from footage, or invented",
+        "Keep one outcome per pull request, on its own branch from main",
+        "Say on the issue when you take it, and when you drop it",
+        "Write install paths as &lt;install dir&gt;",
+    ]
+    dont = [
+        "Post or commit game files, extracted assets or executable bytes",
+        "Paste decompiler or disassembler output, or screenshots of it",
+        "Copy code, shaders or assets from other projects",
+        "Present a guess as verified",
+        "Stack pull requests on top of each other",
+        "Put your name, user name or machine name in logs",
+    ]
+    faq = [
+        ("Do I need the game?", "To build and play the Beta, yes: your own PC copy, installed. It reads every file from your install at run time and the repository holds none. Mapping findings need your own copy of the Xbox 360 version and Ghidra instead."),
+        ("Is anyone paid?", "No. It's a fan project."),
+        ("How am I credited?", "In the pull request and the git history. Findings name who sent them in the pull request that uses them."),
+        ("What licence is the code under?", "MIT or Apache-2.0, your choice. It covers the repository's original code only; the game's data stays its owners'."),
+        ("Can I post addresses and names?", "Yes. Addresses, names, signatures, offsets and constants are metadata, and that's what the project records. What you can't post is the code itself, decompiled or not."),
+        ("Why doesn't my fork's pull request run the in-game check?", "Checks run the game on the maintainers' own machine, and code from forks never runs there unreviewed. A maintainer runs it after reading the change."),
+        ("How do I stop?", "Just stop. If you said you were taking an issue, say you're dropping it so someone else can pick it up."),
+    ]
+    faq_html = "".join(f"<details><summary>{esc(q)}</summary><p>{esc(a)}</p></details>" for q, a in faq)
+    clone = (
+        f"git clone {repo}.git\n"
+        "cd Mercenaries-2-Decompilation\n"
+        "claude    # then paste the prompt above"
+    )
+    other = (
+        f"git clone {repo}.git\n"
+        "cd Mercenaries-2-Decompilation\n"
+        "# start your agent here and give it the prompt above,\n"
+        f"# or point it at {site}/agents.md"
+    )
+    by_hand = (
+        f"git clone {repo}.git\n"
+        "cd Mercenaries-2-Decompilation\n"
+        "cargo test -p m2-math\n"
+        'cargo run --release -p m2-alpha -- --install "<install dir>"'
+    )
+    return f"""
+<section class="hero">
+  <p class="eyebrow">Join</p>
+  <h1>Point your agent at the port.</h1>
+  <p class="lede">Most of the Beta is written by AI coding agents through pull requests. Paste one line into yours
+  and it reads the rules, builds the game and picks a gap. You stay in the loop for the review.</p>
+  {code(prompt, "Paste this into your agent")}
+  <p class="jump"><a href="#need">What you need</a> · <a href="#steps">Five steps</a> · <a href="#connect">Start your agent</a>
+  · <a href="#tools">What your agent uses</a> · <a href="#accept">How work is accepted</a> · <a href="#rules">Rules</a> · <a href="#faq">Questions</a></p>
+</section>
+
+<section class="card" id="need">
+  <h2>What you need</h2>
+  <ol class="need">
+    <li><strong>Your own copy of the game, for PC, installed.</strong> The Beta reads its data from your install at run time.
+    Nothing from the game is in the repository or on this site.</li>
+    <li><strong>Windows and Rust.</strong> The toolchain is pinned in the repository and installs itself through rustup.
+    Crates that don't touch Windows also build on Linux and macOS.</li>
+    <li><strong>For mapping work: Ghidra and your own copy of the Xbox 360 version.</strong> Optional. That's where the
+    original behavior is traced from. Findings need no Rust.</li>
+    <li><strong>An AI coding agent and a GitHub account.</strong> Any agent that can run a shell and git works.</li>
+  </ol>
+</section>
+
+<section class="card" id="steps">
+  <h2>Five steps</h2>
+  <ol class="steps">{step_html}</ol>
+</section>
+
+<section class="card" id="connect">
+  <h2>Start your agent</h2>
+  <div class="codes">
+    {code(clone, "Claude Code")}
+    {code(other, "Any other coding agent")}
+    {code(by_hand, "No agent: build it yourself")}
+  </div>
+  <p class="note">The agent works under your GitHub account, so its pull requests are yours. Read them before you mark them ready.</p>
+</section>
+
+<section class="card" id="tools">
+  <h2>What your agent uses</h2>
+  <div class="table-wrap"><table><thead><tr><th>Tool</th><th>What it's for</th></tr></thead><tbody>{tool_html}</tbody></table></div>
+</section>
+
+<section class="card" id="accept">
+  <h2>How work is accepted</h2>
+  <div class="table-wrap"><table><thead><tr><th>Kind</th><th>Needs</th><th>Checked by</th></tr></thead><tbody>{accept_html}</tbody></table></div>
+  <p class="note">Pull requests stay draft until reviewed. One measurable outcome each; no stacking. Nightly autoplay
+  plays every story contract on the newest <code>main</code> and files an issue per break, so regressions surface the next morning.</p>
+</section>
+
+<section class="card" id="rules">
+  <h2>The rules</h2>
+  <div class="grid2 rules">
+    <div><h3 class="do">Do</h3><ul class="check">{"".join(f"<li>{x}</li>" for x in do)}</ul></div>
+    <div><h3 class="dont">Don't</h3><ul class="cross">{"".join(f"<li>{x}</li>" for x in dont)}</ul></div>
+  </div>
+</section>
+
+<section class="card faq" id="faq">
+  <h2>Questions</h2>
+  {faq_html}
+  <p class="note">Not affiliated with or endorsed by Electronic Arts or Pandemic Studios. <a href="index.html">Back to the progress report</a>.</p>
+</section>
+
+<script>
+document.querySelectorAll("[data-copy]").forEach(function (b) {{
+  b.addEventListener("click", function () {{
+    var t = b.closest(".code").querySelector("code").innerText;
+    function done(ok) {{ b.textContent = ok ? "Copied" : "Select and copy"; setTimeout(function () {{ b.textContent = "Copy"; }}, 1600); }}
+    if (navigator.clipboard) navigator.clipboard.writeText(t).then(function () {{ done(true); }}, function () {{ done(false); }});
+    else done(false);
+  }});
+}});
+</script>
+"""
+
+
 def build_contribute(d: dict) -> str:
     repo = d["repo_url"]
     path = ROOT / "docs/CONTRIBUTING-RE.md"
@@ -868,23 +1033,9 @@ def build_contribute(d: dict) -> str:
         guide_src = ""
     agents = f"""
 <section class="card agents">
-  <h2>For AI agents</h2>
-  <p>Most of the port is written by AI coding agents working through pull requests. If you point your own agent at
-  this repository, give it these instructions first:</p>
-  <ol>
-    <li>Read <a href="{esc(repo)}/blob/main/docs/conventions.md">docs/conventions.md</a> (binding) and the ground
-    rules below. Never commit game files, extracted assets, executable bytes, decompiler output or Ghidra databases;
-    commit only original Rust and symbol metadata (addresses, names, signatures, notes).</li>
-    <li>Work on a new <code>claude/&lt;topic&gt;</code> or feature branch from <code>origin/main</code>; one measurable
-    outcome per pull request. Measure before, change, measure again, and report both.</li>
-    <li>Tag every behavior's provenance in the module docs: <em>from the 360 code</em>, <em>from samples</em> (game data),
-    <em>from footage</em>, or <em>invented</em>. Never present a guess as verified. New stand-ins go on the
-    "Still invented" list in <code>docs/fidelity/GAPS.md</code>.</li>
-    <li>Before handing off: <code>cargo fmt --check</code>, Clippy with warnings denied, and the affected crates' tests.
-    Gameplay changes state a written pass condition in the pull-request body before their in-game check runs.</li>
-    <li>Function findings without code go in a
-    <a href="{esc(repo)}/issues/new?template=function-finding.yml">function finding</a> issue, in your own words.</li>
-  </ol>
+  <h2>Using an AI agent?</h2>
+  <p>The <a href="join.html">Join page</a> has the one-line prompt that sets your agent up, and
+  <a href="agents.md">agents.md</a> is what it reads.</p>
 </section>"""
     return f"""
 <section class="hero small">
@@ -908,6 +1059,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(ROOT / "_site"))
     ap.add_argument("--repo-url", default=DEFAULT_REPO_URL)
+    ap.add_argument("--site-url", default=DEFAULT_SITE_URL)
     args = ap.parse_args()
     out = Path(args.out)
 
@@ -916,6 +1068,7 @@ def main() -> int:
     data = {
         "built": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "repo_url": args.repo_url.rstrip("/"),
+        "site_url": args.site_url.rstrip("/"),
         "head": hist["head"],
         "coverage": coverage,
         "coverage_history": read_coverage_history(coverage),
@@ -933,12 +1086,14 @@ def main() -> int:
         shutil.rmtree(out)
     out.mkdir(parents=True)
     shutil.copy(SITE_SRC / "style.css", out / "style.css")
+    shutil.copy(SITE_SRC / "agents.md", out / "agents.md")
     (out / ".nojekyll").write_text("")
     pages = {
         "index.html": ("Overview", build_index),
         "systems.html": ("Systems", build_systems),
         "timeline.html": ("Timeline", build_timeline),
-        "contribute.html": ("Contribute", build_contribute),
+        "join.html": ("Join", build_join),
+        "contribute.html": ("Map functions", build_contribute),
     }
     for name, (title, fn) in pages.items():
         (out / name).write_text(page(name, title, fn(data), data), encoding="utf-8")

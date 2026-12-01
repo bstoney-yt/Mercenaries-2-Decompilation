@@ -18,7 +18,8 @@ Python 3.11+, standard library only. Open `_site/index.html` in a browser.
 | Story contracts | `docs/contracts-status.toml` |
 | Merged PRs, commits, lines of Rust, recent work by crate | `git log` / `git grep` on `main` |
 | Milestones | `site/milestones.toml` |
-| Contribute page | `docs/CONTRIBUTING-RE.md`, rendered as is |
+| Join page | written in `build.py` (`build_join`); its prompt points agents at `site/agents.md`, published as `/agents.md` |
+| Map functions page | `docs/CONTRIBUTING-RE.md`, rendered as is |
 
 **After a coverage re-measure**, update `docs/coverage.md` and add a row to
 `site/coverage-history.csv` (date, functions, cited, gameplay cited).
