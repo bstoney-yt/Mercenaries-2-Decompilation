@@ -15,6 +15,11 @@
 //! `P` ([`m2_assets::wad::Block::priority`]), 3 minus its quality tier, so
 //! the coarse tiers are read first.
 //!
+//! **From the 360 code** (`HibGrid_TestCellSlots` 0x8285B030, the frame
+//! update 0x8221E340): every request starts at level 3. Only object
+//! models step finer, by a quality band from the 3D distance to the
+//! player ([`band`]), and their parts follow them.
+//!
 //! **Invented:** the caps' values (the PC reads from disk with far more
 //! memory than the 360's heaps; [`Caps::default`]), and going back to the
 //! archive's start when no read of the lowest priority lies after the last
@@ -62,19 +67,46 @@ impl Default for Caps {
     }
 }
 
-/// The read keys of every asset, by (name hash, type hash): for the block
-/// the port reads it from, the lowest-numbered block holding it
-/// ([`crate::assets::AssetSource::asset`]). Which level the 360 asks for
-/// beyond level 3 is not traced, so that choice is the port's.
+/// `HibernationControl`'s `Q0Distance`, `Q1Distance` and `Q2Distance`
+/// without a record, metres (from the 360 code: defaults 20, 60, 160).
+pub const Q_DISTANCES: [f32; 3] = [20.0, 60.0, 160.0];
+/// How far past a band's edge an object must be to go to a coarser band,
+/// metres (from the 360 code: 0x820D329C).
+pub const BAND_HYSTERESIS: f32 = 7.0;
+
+/// An awake object's quality band, 1 (Q3) to 4 (Q0): `d` the 3D distance
+/// to the player, `radius` its model's bounding radius, `q` its Q0-Q2
+/// distances, `previous` its band last frame (0 for none). A band is held
+/// till `d` is [`BAND_HYSTERESIS`] past its edge (0x8285B030).
+pub fn band(d: f32, radius: f32, q: [f32; 3], previous: u8) -> u8 {
+    for (b, edge) in [(4, q[0]), (3, q[1]), (2, q[2])] {
+        let edge = edge + radius + if previous >= b { BAND_HYSTERESIS } else { 0.0 };
+        if d < edge {
+            return b;
+        }
+    }
+    1
+}
+
+/// The level a band asks for: 4 - band (band 1 is level 3).
+pub fn band_level(band: u8) -> u8 {
+    4 - band.clamp(1, 4)
+}
+
+/// The read keys of every asset, by (name hash, type hash): its level 3
+/// block, where every request starts (from the 360 code: a new request
+/// handle is at level 3, 0x828478A8). An asset with no level 3 block
+/// keys on its lowest-numbered one.
 pub fn keys(index: &WadIndex) -> HashMap<(u32, u32), ReadKey> {
     let blocks = index.blocks();
     let mut out: HashMap<(u32, u32), ReadKey> = HashMap::new();
     for a in index.assets() {
         let ty = index.type_hash(a);
-        let Some((level, b)) = (0..4)
-            .filter_map(|l| a.level_block(l).map(|b| (l as u8, u32::from(b))))
-            .min_by_key(|&(_, b)| b)
-        else {
+        let Some((level, b)) = a.level_block(3).map(|b| (3u8, u32::from(b))).or_else(|| {
+            (0..4)
+                .filter_map(|l| a.level_block(l).map(|b| (l as u8, u32::from(b))))
+                .min_by_key(|&(_, b)| b)
+        }) else {
             continue;
         };
         let Some(block) = blocks.get(b as usize) else {
@@ -258,6 +290,25 @@ mod tests {
                 .start(&mut pending, 1, 100, caps, Tie::Archive)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_band_steps_finer_by_distance_and_back_7_m_past_the_edge() {
+        let q = Q_DISTANCES;
+        // A 2 m model: Q0 within 22 m, Q1 within 62, Q2 within 162.
+        assert_eq!(band(21.9, 2.0, q, 0), 4);
+        assert_eq!(band(22.0, 2.0, q, 0), 3);
+        assert_eq!(band(61.0, 2.0, q, 0), 3);
+        assert_eq!(band(100.0, 2.0, q, 0), 2);
+        assert_eq!(band(170.0, 2.0, q, 0), 1);
+        // Held 7 m past the edge, then coarser.
+        assert_eq!(band(28.9, 2.0, q, 4), 4);
+        assert_eq!(band(29.0, 2.0, q, 4), 3);
+        assert_eq!(band(168.0, 2.0, q, 2), 2);
+        assert_eq!(band(169.0, 2.0, q, 2), 1);
+        // Going finer has no margin.
+        assert_eq!(band(25.0, 2.0, q, 3), 3);
+        assert_eq!([1, 2, 3, 4].map(band_level), [3, 2, 1, 0]);
     }
 
     #[test]

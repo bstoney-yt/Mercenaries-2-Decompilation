@@ -700,6 +700,11 @@ pub struct World {
     /// Reads started since the last log line, by priority 0-3 and other;
     /// and when that line was.
     reads_started: [usize; 5],
+    /// Each model's quality band (1 to 4), the finest any of its objects
+    /// in range is in ([`crate::read_order::band`]): the level the 360
+    /// would hold it at. The port's loaders read only the base entries,
+    /// so it is counted, not read.
+    model_band: FastMap<u32, u8>,
     reads_total: usize,
     reads_logged: std::time::Instant,
     tiles: HashMap<u32, Slot<TerrainGpu>>,
@@ -900,6 +905,7 @@ impl World {
             read_order: crate::read_order::ReadOrder::default(),
             flight_bytes: HashMap::new(),
             reads_started: [0; 5],
+            model_band: FastMap::default(),
             reads_total: 0,
             reads_logged: std::time::Instant::now(),
             tiles: HashMap::new(),
@@ -1341,6 +1347,7 @@ impl World {
         // Models of placed objects in range; those loaded kept while one
         // of their objects is a little further.
         let now = std::time::Instant::now();
+        let mut bands: FastMap<u32, u8> = FastMap::default();
         let reach = self.settings.object_distance + MODEL_KEEP_MARGIN;
         let (b0, b1) = (
             bucket(eye.x - reach, eye.z - reach),
@@ -1352,6 +1359,25 @@ impl World {
                     let o = &self.index.objects[i];
                     let d = o.position.distance(eye);
                     let limit = self.settings.reach_limit(o);
+                    // Its band, from its model's radius once loaded (the
+                    // 360 reads it from the model's record; Q distances
+                    // at their defaults, the templates' not being read
+                    // here).
+                    if d <= limit {
+                        let radius = match self.models.get(&o.model) {
+                            Some(Slot::Ready(m)) => (m.bounds.1 - m.bounds.0).length() * 0.5,
+                            _ => 0.0,
+                        };
+                        let previous = self.model_band.get(&o.model).copied().unwrap_or(0);
+                        let b = crate::read_order::band(
+                            d,
+                            radius,
+                            crate::read_order::Q_DISTANCES,
+                            previous,
+                        );
+                        let e = bands.entry(o.model).or_insert(1);
+                        *e = (*e).max(b);
+                    }
                     if self.models.contains_key(&o.model) {
                         if d <= limit + MODEL_KEEP_MARGIN {
                             self.model_seen.insert(o.model, now);
@@ -1364,6 +1390,7 @@ impl World {
                 }
             }
         }
+        self.model_band = bands;
         self.free_unseen_models(backend, materials, now)?;
         requests.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut seen = HashSet::new();
@@ -1417,12 +1444,20 @@ impl World {
         {
             self.reads_logged = std::time::Instant::now();
             let [p0, p1, p2, p3, other] = std::mem::take(&mut self.reads_started);
+            let mut levels = [0usize; 4];
+            for &b in self.model_band.values() {
+                levels[usize::from(crate::read_order::band_level(b))] += 1;
+            }
             eprintln!(
-                "stream: reads started {} ({:?} order): P0 {p0}, P1 {p1}, P2 {p2}, P3 {p3}, other {other}; {} in flight, {:.1} MB",
+                "stream: reads started {} ({:?} order): P0 {p0}, P1 {p1}, P2 {p2}, P3 {p3}, other {other}; {} in flight, {:.1} MB; model bands Q0 {}, Q1 {}, Q2 {}, Q3 {}",
                 self.reads_total,
                 self.settings.read_order,
                 self.in_flight.len(),
                 self.flight_bytes.values().sum::<u64>() as f64 / f64::from(1 << 20),
+                levels[0],
+                levels[1],
+                levels[2],
+                levels[3],
             );
         }
         self.stats.pending = self.in_flight.len()
