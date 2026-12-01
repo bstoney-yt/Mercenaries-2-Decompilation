@@ -98,7 +98,8 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 | The combat mover (being ported), grenade throws |
 | Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 | |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 | |
-| Hibernation and world streaming | missing | wake 0x8225A6F0, grid loop 0x8225AE18 | How far out objects wake and sleep |
+| Hibernation | mapped, not ported ([fidelity/hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; cell grid 0x82279920 | Who reads `Q0/Q1/Q2Distance`; the component managers' wake and sleep methods |
+| World streaming (terrain, sectors, the loading wait) | missing | reader state 0x8227CD38; frame update 0x8221E340; game state `WaitForStreaming` 0x7E289119 | How sectors are chosen and loaded; what the game waits for before play starts |
 | Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF; mission flow 0x824B8208, 0x822782D8 | The 520 natives not yet cited |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives | |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 | Gradients, filters and blend modes in the Flash renderer |
@@ -111,6 +112,20 @@ The open questions for each system are written up in
 [fidelity/GAPS.md](fidelity/GAPS.md). The values that are still invented are
 listed in that file's "Still invented" section. Each one is a good target,
 because a finding replaces a guess.
+
+## Tips for reading the program
+
+- The game's own classes carry no type names and its asserts were stripped,
+  so work from callers, data references and parameter names: many components
+  register their fields by name (search for a field name such as
+  `HibernationControl` or `Distance`).
+- The Lua natives are registered by name, so they are a good way in to any
+  system the scripts use.
+- Small functions with hundreds of callers (store look-ups, locks) are worth
+  naming first; they make everything around them easier to read.
+- A finished system is written up in `docs/fidelity/`, for example
+  [hibernation.md](fidelity/hibernation.md): one section per stage, an
+  evidence label on each, and a list of what is still open.
 
 ## Other ways to help
 
