@@ -100,8 +100,8 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 | |
 | Hibernation | mapped, not ported ([fidelity/hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; cell grid 0x82279920 | Who reads `Q0/Q1/Q2Distance`; the component managers' wake and sleep methods |
 | World streaming | mapped in part ([fidelity/streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740; start reads 0x82846768; request 0x828477C0; loading wait 0x8220FEC8 | Which code adds the finer quality levels (resource handle vtable 0x820CC078 slots +0x20/+0x24), and at what distance |
-| Script events (`Event.Create`) | mapped, not ported ([fidelity/script-events.md](fidelity/script-events.md)) | manager update 0x8234A7D0; create 0x8234A610; kind table 0x82B76898 | What the 16 message buses are; who reads Create's last boolean (flag 0x40) |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF; mission flow 0x824B8208, 0x822782D8 | The 468 natives not yet cited |
+| Script events (`Event.Create`) | mapped, not ported ([fidelity/script-events.md](fidelity/script-events.md)) | manager update 0x8234A7D0; create 0x8234A610; kind table 0x82B76898 | What the 16 message buses are and the messages they carry |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF; mission flow 0x824B8208, 0x822782D8 | The 467 natives not yet cited |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives | |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 | Gradients, filters and blend modes in the Flash renderer |
 | Animation | partial | animation graph 0x82800000-0x8280FFFF | Transition blend times, the clip-rate limits, the upper and lower body mask |
