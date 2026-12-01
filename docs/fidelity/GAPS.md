@@ -989,7 +989,7 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
-- No hibernation; a still rotor on driverless helicopters.
+- A still rotor on driverless helicopters. (Hibernation is ported: [hibernation.rs](../../crates/m2-game/src/hibernation.rs); objects are always "ready" until the game reports parts not built, and spawned objects stay awake for their first update.)
 - Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - Blast-wrecked vehicle impulse; `BLAST_PUSH` on people.

@@ -55,10 +55,6 @@ pub const VISIBLE_RANGE: f32 = 400.0;
 /// The scripts put objects they don't want seen far under the island
 /// (about 40 km down): those below this height are hidden.
 const HIDDEN_BELOW: f32 = -1000.0;
-/// An awake object goes to sleep this far beyond its hibernation distance
-/// (metres), so one at the edge doesn't wake and sleep by turns
-/// (inferred).
-const HIBERNATION_MARGIN: f32 = 10.0;
 
 /// Where the player's camera looks from and how wide it sees: the game
 /// feeds it each tick, for `Event.ObjectIsVisible`.
@@ -124,10 +120,13 @@ pub struct Object {
     /// Simulated near the player rather than hibernating
     /// ([`ScriptWorld::update_hibernation`]).
     pub awake: bool,
-    /// Its own hibernation distance, whole metres, when a script set one
-    /// (`Object.SetHibernationDistance`); else [`HIBERNATION_DISTANCE`].
-    /// From the 360 code: the engine keeps it per object as a 16-bit
-    /// count, which `Object.GetHibernationDistance` reads back.
+    /// Its `HibernationControl` `Distance`, whole metres: its template's
+    /// (or its own layer record's), or what a script set
+    /// (`Object.SetHibernationDistance`). None without a record, which
+    /// wakes it within the default's radius
+    /// ([`crate::hibernation::radius`]). From the 360 code: the engine
+    /// keeps it per object as a 16-bit count, which
+    /// `Object.GetHibernationDistance` reads back (-1 without one).
     pub hibernation_distance: Option<u16>,
     /// Hidden by the scripts (`Object.SetVisible(o, false)`): not on
     /// screen.
@@ -186,13 +185,6 @@ impl Object {
             .map(|l| m2_assets::name_hash(l))
             .chain(self.label_hashes.iter().copied())
             .collect()
-    }
-
-    /// How near the player must come to wake it, metres: its own
-    /// distance, else [`HIBERNATION_DISTANCE`].
-    pub fn hibernation_distance(&self) -> f32 {
-        self.hibernation_distance
-            .map_or(HIBERNATION_DISTANCE as f32, f32::from)
     }
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
@@ -1008,6 +1000,17 @@ pub struct ScriptWorld {
     pub regions: HashMap<u32, m2_assets::Region>,
     /// The object link table ([`crate::links`]).
     pub links: crate::links::Links,
+    /// Objects waiting to wake ([`crate::hibernation::WakeQueue`]).
+    pub wake_queue: crate::hibernation::WakeQueue,
+    /// Objects the game says are not ready to wake yet (their parts not
+    /// built): the queue goes past them (`Hib_CanWake`).
+    pub not_ready: HashSet<u32>,
+    /// Each template's `HibernationControl` `Distance`, by its name in
+    /// lower case: what a spawned copy takes.
+    pub template_hibernation: HashMap<String, u16>,
+    /// Woken, hibernated and dropped by the watchdog since the game last
+    /// took the count ([`Self::take_hibernation_count`]).
+    hibernation_count: [usize; 3],
     /// The layers' data-authored links by parent entity: (link name hash,
     /// child entity), made into [`Self::links`] as the parent is placed.
     pub physical_links: HashMap<u32, Vec<(u32, u32)>>,
@@ -1524,6 +1527,7 @@ impl ScriptWorld {
         if let Some(l) = self.template_labels.get(&what.to_ascii_lowercase()) {
             object.label_hashes.clone_from(l);
         }
+        object.hibernation_distance = self.template_hibernation.get(&lower).copied();
         self.insert(guid, object);
         self.fresh.push(guid);
         self.note_script(guid, &lower);
@@ -1734,27 +1738,24 @@ impl ScriptWorld {
         }
     }
 
-    /// Wakes the objects the player has come within their hibernation
-    /// distance of (its own, [`Object::hibernation_distance`]; every
-    /// other object's [`HIBERNATION_DISTANCE`] until the templates' own
-    /// are read) and puts to sleep those she has left
-    /// [`HIBERNATION_MARGIN`] beyond it: what `Object.IsAwake` and
-    /// `Event.ObjectHibernation` read. The engine hibernates what is far
-    /// from the player (inferred from the scripts: PmcCon001's gate
-    /// opener waits for the villa's front door to sleep, then to wake as
-    /// she comes back). She, what she rides, templates and carried
-    /// weapons keep theirs. Objects of layers not loaded aren't in play
-    /// at all, and never awake.
+    /// Wakes and hibernates objects as the 360's hibernation does
+    /// ([`crate::hibernation`]): an object the player is no longer within
+    /// its radius of (1.2 x its `HibernationControl` `Distance`, flat) is
+    /// hibernated at once; one she has come within is queued, and the
+    /// queue wakes the ready ones first in, first out within the frame's
+    /// budget. Attached objects (riders, linked children, carried weapons)
+    /// follow what they are attached to. She and the templates keep
+    /// theirs. This is what `Object.IsAwake` and `Event.ObjectHibernation`
+    /// read.
     ///
     /// What the scripts spawned since the last update is left awake this
-    /// once: a spawn starts in play, and the supply drops wait for their
-    /// helicopter to be awake (`Event.ObjectHibernation`) before they hang
-    /// its cargo and send it off. The helicopters start at the contract's
-    /// spawn points, which can lie beyond the hibernation distance
-    /// (VzaCon001's weapon drop: about 190 m from where she lands, 172 m
-    /// from the drop zone); in the real game's recording that helicopter
-    /// comes 4 s after the objective is shown, so it isn't waiting for her
-    /// to come near (inferred from the scripts and the footage).
+    /// once (invented, kept from before the port): a spawn starts in play,
+    /// and the supply drops wait for their helicopter to be awake
+    /// (`Event.ObjectHibernation`) before they hang its cargo and send it
+    /// off. The helicopters start at the contract's spawn points, which can
+    /// lie beyond the radius (VzaCon001's weapon drop: about 190 m from
+    /// where she lands); in the real game's recording that helicopter
+    /// comes 4 s after the objective is shown.
     ///
     /// The same pass finds who rides something, for [`Self::riders`].
     pub fn update_hibernation(&mut self) {
@@ -1769,30 +1770,91 @@ impl ScriptWorld {
             );
             return;
         };
-        let (at, riding) = (Vec3::from(her.position), her.vehicle);
+        let at = her.position;
+        // Attached objects follow what they are attached to: riders their
+        // vehicle, linked children their parent, weapons their carrier.
+        let mut parent_of: HashMap<u32, u32> = HashMap::new();
+        for (&w, c) in &self.inventory.carried {
+            parent_of.insert(w, c.owner);
+        }
+        for (p, c) in self.links.pairs() {
+            parent_of.insert(c, p);
+        }
+        let mut slept = 0;
         for (g, o) in &mut self.objects {
-            if o.vehicle.is_some() {
+            if let Some(v) = o.vehicle {
                 self.riders.push(*g);
+                parent_of.insert(*g, v);
             }
-            // Whether it would sleep or wake, first: few do in a tick, and
-            // only those need the checks of who keeps theirs (look-ups in
-            // the carried weapons and the fresh spawns, which cost a 1440p
-            // story tick more than all the rest of the pass).
-            let wake = o.hibernation_distance();
-            let d = Vec3::from(o.position).distance(at);
-            let sleeps = o.awake && d > wake + HIBERNATION_MARGIN;
-            let wakes = !o.awake && d <= wake;
-            if !(sleeps || wakes)
-                || Some(*g) == self.player
-                || Some(*g) == riding
+            if Some(*g) == self.player
                 || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
-                || self.inventory.carried.contains_key(g)
-                || fresh.contains(g)
+                || parent_of.contains_key(g)
             {
                 continue;
             }
-            o.awake = wakes;
+            let near = crate::hibernation::within(o.position, at, o.hibernation_distance);
+            if o.awake && !near {
+                if fresh.contains(g) {
+                    continue;
+                }
+                o.awake = false;
+                slept += 1;
+                self.wake_queue.remove(*g);
+            } else if !o.awake && near {
+                self.wake_queue.push(*g);
+            } else if !o.awake && self.wake_queue.contains(*g) {
+                self.wake_queue.remove(*g);
+            }
         }
+        // The queue: first in, first out, the ready ones, within the
+        // frame's budget.
+        let start = std::time::Instant::now();
+        let (objects, not_ready) = (&mut self.objects, &self.not_ready);
+        let mut queue = std::mem::take(&mut self.wake_queue);
+        let frame = queue.run(
+            |g, force| force || !not_ready.contains(&g),
+            |g, awake| {
+                if let Some(o) = objects.get_mut(&g) {
+                    o.awake = awake;
+                }
+            },
+            || start.elapsed().as_secs_f32() * 1e6,
+        );
+        self.wake_queue = queue;
+        // Then the attached take their parent's state, through chains
+        // (a rider of a vehicle on a carrier).
+        for (&child, &parent) in &parent_of {
+            if Some(child) == self.player {
+                continue;
+            }
+            let mut root = parent;
+            for _ in 0..8 {
+                match parent_of.get(&root) {
+                    Some(&p) if p != child => root = p,
+                    _ => break,
+                }
+            }
+            let awake = Some(root) == self.player
+                || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(&root)
+                || self.objects.get(&root).is_none_or(|o| o.awake);
+            if let Some(o) = self.objects.get_mut(&child) {
+                o.awake = awake;
+            }
+            self.wake_queue.remove(child);
+        }
+        self.hibernation_count[0] += frame.woke;
+        self.hibernation_count[1] += slept + frame.dropped;
+        self.hibernation_count[2] += frame.dropped;
+    }
+
+    /// Woken, hibernated and dropped by the wake watchdog since the last
+    /// call, and how many wait in the queue and its budget: for the log.
+    pub fn take_hibernation_count(&mut self) -> ([usize; 3], usize, f32) {
+        (
+            std::mem::take(&mut self.hibernation_count),
+            self.wake_queue.len(),
+            self.wake_queue.budget,
+        )
     }
 }
 
@@ -2151,9 +2213,6 @@ pub const FACTIONS: [&str; 9] = [
 
 /// How many VO sequences the engine keeps (from the 360 code: 0x20).
 const VO_SEQUENCES: usize = 32;
-
-/// [`Object.GetHibernationDistance`]'s answer, metres.
-const HIBERNATION_DISTANCE: f64 = 155.0;
 
 /// A distance as `Object.SetHibernationDistance` keeps it: truncated to
 /// whole metres (the PowerPC's float-to-integer conversion), low 16 bits
@@ -3109,16 +3168,16 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Boolean(true)])
     })?;
     // How far off an object goes to sleep (metres). The deliveries place
-    // a helicopter's cargo by it, with 155 as their own fallback: that,
-    // until the templates' hibernation data is read.
+    // a helicopter's cargo by it, with 155 as their own fallback for -1.
     //
-    // From the 360 code (`Object.GetHibernationDistance`, 0x82330de0): an
-    // object without hibernation data answers -1. Here every object in
-    // play has some.
+    // From the 360 code (`Object.GetHibernationDistance`, 0x82330de0): its
+    // `HibernationControl` `Distance`, or -1 for an object without that
+    // record.
     add(&object, "GetHibernationDistance", |w, _, a| {
         let d = id(a.first())
             .and_then(|g| w.objects.get(&g))
-            .map_or(-1.0, |o| f64::from(o.hibernation_distance()));
+            .and_then(|o| o.hibernation_distance)
+            .map_or(-1.0, f64::from);
         values([Value::Number(d)])
     })?;
     // From the 360 code (`Object.SetHibernationDistance`, 0x82330ea0): the
@@ -6129,102 +6188,63 @@ mod tests {
         let mut w = world.borrow_mut();
         w.update_hibernation();
         assert!(w.is_awake(50));
-        let far = HIBERNATION_DISTANCE as f32 + 5.0;
-        // Just past the distance: still awake (the margin), then asleep.
-        w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
+        // The jeep has no record: 1.2 x 100 m, flat, no margin.
+        w.objects.get_mut(&1).unwrap().position = [119.9, 80.0, 0.0];
         w.update_hibernation();
-        assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [far + HIBERNATION_MARGIN, 0.0, 0.0];
+        assert!(w.is_awake(50), "flat distance under 120 m");
+        w.objects.get_mut(&1).unwrap().position = [120.1, 0.0, 0.0];
         w.update_hibernation();
-        assert!(!w.is_awake(50));
+        assert!(!w.is_awake(50), "asleep just past it, at once");
         // She keeps hers.
         assert!(w.is_awake(1));
-        w.objects.get_mut(&1).unwrap().position = [far - 10.0, 0.0, 0.0];
+        w.objects.get_mut(&1).unwrap().position = [119.0, 0.0, 0.0];
         w.update_hibernation();
-        assert!(w.is_awake(50));
-    }
-
-    /// The hibernation pass as it was before it tested the distance
-    /// first, over a copy of the objects, kept to check the new one
-    /// against.
-    fn hibernation_as_before(
-        w: &ScriptWorld,
-        objects: &mut HashMap<u32, Object>,
-        fresh: &[u32],
-    ) -> Vec<u32> {
-        let mut riders = Vec::new();
-        let her = w.player.and_then(|p| objects.get(&p)).unwrap();
-        let (at, riding) = (Vec3::from(her.position), her.vehicle);
-        for (g, o) in objects.iter_mut() {
-            let wake = o.hibernation_distance();
-            if o.vehicle.is_some() {
-                riders.push(*g);
-            }
-            if Some(*g) == w.player
-                || Some(*g) == riding
-                || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
-                || w.inventory.carried.contains_key(g)
-                || fresh.contains(g)
-            {
-                continue;
-            }
-            let d = Vec3::from(o.position).distance(at);
-            if o.awake && d > wake + HIBERNATION_MARGIN {
-                o.awake = false;
-            } else if !o.awake && d <= wake {
-                o.awake = true;
-            }
-        }
-        riders
+        assert!(w.is_awake(50), "queued and woken the same frame when ready");
     }
 
     #[test]
-    fn hibernation_wakes_and_sleeps_the_same_objects_as_before() {
+    fn an_object_not_ready_waits_in_the_queue_and_others_wake_past_it() {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
-        // Objects at every distance, awake or not, some riding, some
-        // templates, some just spawned, and her in a vehicle.
-        let mut seed = 12345u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            seed >> 8
-        };
-        for i in 0..3000u32 {
-            let g = match i % 7 {
-                0 => FIRST_TEMPLATE + i,
-                _ => 1000 + i,
-            };
-            let r = next() as f32 / (1 << 24) as f32;
-            let mut o = Object::new(
-                "thing",
-                [r * 600.0 - 300.0, 0.0, (next() % 600) as f32 - 300.0],
-            );
-            o.awake = next() % 2 == 0;
-            if next() % 11 == 0 {
-                o.vehicle = Some(50);
-            }
-            if next() % 13 == 0 {
-                o.hibernation_distance = Some((next() % 400) as u16);
-            }
-            w.objects.insert(g, o);
-        }
-        w.objects.get_mut(&1).unwrap().vehicle = Some(50);
-        for step in 0..5 {
-            w.fresh = (0..40).map(|i| 1000 + i * 37 + step).collect();
-            let mut before = w.objects.clone();
-            let fresh = w.fresh.clone();
-            let riders = hibernation_as_before(&w, &mut before, &fresh);
-            w.update_hibernation();
-            assert_eq!(riders, w.riders, "step {step}");
-            let changed = w
-                .objects
-                .iter()
-                .filter(|(g, o)| o.awake != before[*g].awake)
-                .count();
-            assert_eq!(changed, 0, "step {step}");
-            // Move her for the next round.
-            w.objects.get_mut(&1).unwrap().position[0] += 90.0;
-        }
+        let mut crate_ = Object::new("crate", [5.0, 0.0, 0.0]);
+        crate_.awake = false;
+        w.insert(60, crate_);
+        let mut jeep = w.objects[&50].clone();
+        jeep.awake = false;
+        w.insert(50, jeep);
+        w.not_ready.insert(50);
+        w.update_hibernation();
+        assert!(!w.is_awake(50), "not ready");
+        assert!(w.is_awake(60), "woken past it");
+        assert_eq!(w.take_hibernation_count().1, 1, "one waiting");
+        w.not_ready.clear();
+        w.update_hibernation();
+        assert!(w.is_awake(50));
+    }
+
+    #[test]
+    fn attached_objects_follow_what_they_are_attached_to() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        // A rider and a linked crate on the jeep, both placed far off.
+        let mut rider = Object::new("VZ Soldier", [900.0, 0.0, 0.0]);
+        rider.vehicle = Some(50);
+        w.insert(61, rider);
+        w.insert(62, Object::new("crate", [900.0, 0.0, 0.0]));
+        w.links.insert(crate::links::Link {
+            parent: 50,
+            hardpoint: 0,
+            key: 0,
+            child: 62,
+        });
+        w.update_hibernation();
+        assert!(w.is_awake(61) && w.is_awake(62), "the jeep is near her");
+        w.objects.get_mut(&50).unwrap().position = [900.0, 0.0, 0.0];
+        w.objects.get_mut(&61).unwrap().position = [0.0; 3];
+        w.objects.get_mut(&62).unwrap().position = [0.0; 3];
+        w.update_hibernation();
+        assert!(!w.is_awake(50));
+        assert!(!w.is_awake(61) && !w.is_awake(62), "asleep with the jeep");
     }
 
     #[test]
@@ -6243,11 +6263,12 @@ mod tests {
             )
             .eval()
             .unwrap();
-        assert_eq!(before, HIBERNATION_DISTANCE);
+        // No record: -1 (the 360's answer).
+        assert_eq!(before, -1.0);
         // Cut to whole metres, for that object alone.
         assert!(set);
         assert_eq!(after, 300.0);
-        assert_eq!(other, HIBERNATION_DISTANCE);
+        assert_eq!(other, -1.0);
         // No such object: nothing kept, and -1 for its distance.
         assert!(!missing);
         assert_eq!(unknown, -1.0);
@@ -6260,16 +6281,14 @@ mod tests {
     fn an_object_with_a_longer_hibernation_distance_stays_awake_further_off() {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
-        w.objects.get_mut(&50).unwrap().hibernation_distance = Some(300);
-        let gone = HIBERNATION_DISTANCE as f32 + HIBERNATION_MARGIN + 20.0;
-        w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
+        w.objects.get_mut(&50).unwrap().hibernation_distance = Some(250);
+        w.objects.get_mut(&1).unwrap().position = [200.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [300.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
+        w.objects.get_mut(&1).unwrap().position = [300.1, 0.0, 0.0];
         w.update_hibernation();
-        assert!(!w.is_awake(50));
-        // It wakes at its own distance, not the usual one.
-        w.objects.get_mut(&1).unwrap().position = [290.0, 0.0, 0.0];
+        assert!(!w.is_awake(50), "past 1.2 x 250");
+        w.objects.get_mut(&1).unwrap().position = [299.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
     }

@@ -86,6 +86,11 @@ impl Links {
         self.entries.retain(|l| l.parent != guid && l.child != guid);
     }
 
+    /// Every (parent, child) linked.
+    pub fn pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.entries.iter().map(|l| (l.parent, l.child))
+    }
+
     /// The parent's children, in the order they were linked.
     pub fn children(&self, parent: u32) -> impl Iterator<Item = u32> + '_ {
         self.entries
@@ -282,6 +287,7 @@ mod tests {
             crew: Vec::new(),
             alarm: false,
             association: None,
+            hibernation: None,
         };
         let snap = |n: &str| m2_assets::name_hash(n);
         let mut data = GameData::default();

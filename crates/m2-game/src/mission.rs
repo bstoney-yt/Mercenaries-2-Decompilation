@@ -311,6 +311,9 @@ pub struct Entity {
     /// the faction's template, `Allied`, `China`, `Guerilla`), when it
     /// says.
     pub association: Option<String>,
+    /// Its `HibernationControl` `Distance`, metres: its own record's,
+    /// else its template's; None without one ([`crate::hibernation`]).
+    pub hibernation: Option<u16>,
 }
 
 impl Entity {
@@ -378,6 +381,9 @@ pub struct GameData {
     /// Every template's name in the template database, in lower case:
     /// the names scripts look templates up by (`Pg.GetGuidByName("OC")`).
     pub template_names: std::collections::HashSet<String>,
+    /// Templates' `HibernationControl` `Distance` by name in lower case,
+    /// for objects the scripts spawn ([`crate::hibernation`]).
+    pub template_hibernation: HashMap<String, u16>,
     /// Who drives a template's vehicle as its `Rider` in `seat_driver`
     /// names them (`"AH1Z (Ewan)"`: `"Recruit Ewen Garret"`), by the
     /// template's name in lower case, for vehicles the scripts spawn.
@@ -452,6 +458,7 @@ impl GameData {
         let mut template_scripts: HashMap<u32, u32> = HashMap::new();
         let mut template_script_data: HashMap<u32, u32> = HashMap::new();
         let mut template_alarms: HashSet<u32> = HashSet::new();
+        let mut template_hibernation: HashMap<u32, u16> = HashMap::new();
         let mut template_associations: HashMap<u32, u32> = HashMap::new();
         // Faction zones' faction templates, and every template's name.
         let mut zone_factions: Vec<(String, usize, u32)> = Vec::new();
@@ -497,6 +504,7 @@ impl GameData {
                     template_scripts = db.hashes("ObjectScript");
                     template_script_data = script_data(&db);
                     template_alarms = carriers(&db, "Alarm");
+                    template_hibernation = hibernation_records(&db);
                     template_associations = db.hashes("Association");
                     template_riders = db.component("Rider").map(|c| riders(c)).unwrap_or_default();
                     (data.max_reserve, data.thrown) = crate::inventory::read(&db);
@@ -511,6 +519,10 @@ impl GameData {
                         .map(|n| n.to_ascii_lowercase())
                         .collect();
                     for (id, name) in db.names() {
+                        if let Some(&d) = template_hibernation.get(&id) {
+                            data.template_hibernation
+                                .insert(name.to_ascii_lowercase(), d);
+                        }
                         if let Some(l) = template_labels.get(&id) {
                             data.template_labels
                                 .insert(name.to_ascii_lowercase(), l.clone());
@@ -531,6 +543,7 @@ impl GameData {
                     let scripts = layer.hashes("ObjectScript");
                     let own_data = script_data(&layer);
                     let alarms = carriers(&layer, "Alarm");
+                    let own_hibernation = hibernation_records(&layer);
                     let zones = layer.hashes("FactionZone");
                     let path_of = layer.hashes("Path");
                     let mut rides = layer
@@ -569,6 +582,7 @@ impl GameData {
                             crew: Vec::new(),
                             alarm: alarms.contains(&guid),
                             association: None,
+                            hibernation: own_hibernation.get(&guid).copied(),
                         });
                         if let Some(r) = rides.remove(&guid) {
                             own_riders.push((name.clone(), list.len() - 1, r));
@@ -594,6 +608,12 @@ impl GameData {
                 e.script_data = template_script_data.get(template).copied();
             }
             e.alarm |= template_alarms.contains(template);
+            if e.hibernation.is_none() {
+                e.hibernation = template_hibernation
+                    .get(template)
+                    .or_else(|| template_hibernation.get(&(template | TEMPLATE_BIT)))
+                    .copied();
+            }
         }
         for (layer, i, template) in zone_factions {
             if let Some(n) = template_names.get(&template) {
@@ -747,6 +767,8 @@ pub struct Mission {
     now: f64,
     /// When the current `WaitFor...` game state was asked for.
     waiting_since: Option<f64>,
+    /// When the hibernation count was last logged.
+    hibernation_logged: f64,
     log: Vec<String>,
     outbox: Vec<Command>,
     /// The game flies deliveries ([`fly_deliveries`](Self::fly_deliveries)).
@@ -784,6 +806,7 @@ impl Mission {
             template_crushers,
             template_nodes,
             template_names,
+            template_hibernation,
             template_drivers,
             template_passengers,
             max_reserve,
@@ -818,6 +841,7 @@ impl Mission {
             w.template_crushers = template_crushers;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
+            w.template_hibernation = template_hibernation;
             w.template_drivers = template_drivers;
             w.template_passengers = template_passengers;
             w.inventory.max_reserve = max_reserve;
@@ -953,6 +977,7 @@ impl Mission {
             started,
             now: 0.0,
             waiting_since: None,
+            hibernation_logged: 0.0,
             log,
             outbox: Vec::new(),
             flown: false,
@@ -1363,6 +1388,16 @@ impl Mission {
         {
             let mut w = self.world.borrow_mut();
             w.update_hibernation();
+            // Every 10 s of play: what hibernation did (for the checks).
+            if now - self.hibernation_logged >= HIBERNATION_LOG_EVERY {
+                self.hibernation_logged = now;
+                let ([woke, slept, dropped], pending, budget) = w.take_hibernation_count();
+                let awake = w.objects.values().filter(|o| o.awake).count();
+                self.log.push(format!(
+                    "t={now:.1} hibernation: woke {woke}, hibernated {slept}, dropped {dropped}; {awake} awake of {}, {pending} waiting, budget {budget:.0}",
+                    w.objects.len()
+                ));
+            }
             w.tick_raw_clips(dt as f32);
             w.tick_fades(dt as f32);
             w.hud.step_radar(dt as f32);
@@ -3152,6 +3187,9 @@ end
 /// The player's guid.
 pub const PLAYER: u32 = 1;
 
+/// How often hibernation's count is logged, seconds of play.
+const HIBERNATION_LOG_EVERY: f64 = 10.0;
+
 /// Puts a layer's entities in the world as objects scripts can find by
 /// name, or takes them out.
 fn place(world: &Shared, entities: &[Entity], load: bool) {
@@ -3163,6 +3201,7 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             o.rotation = Some(e.rotation);
             o.label_hashes.clone_from(&e.labels);
             o.faction = e.faction;
+            o.hibernation_distance = e.hibernation;
             w.insert(e.guid, o);
             // Its data-authored links (`PhysicalLink`), made as it is
             // placed, as the 360's instancing (0x82408c30) makes them.
@@ -3443,6 +3482,18 @@ pub const SUPPLY_CRATE: u32 = 0x33ed_14de;
 pub const ALARM: u32 = 0xbe65_fdd0;
 
 /// The entities with a component, its own records.
+/// Each record's `HibernationControl` `Distance` (whole metres), by id
+/// ([`m2_engine::population::hibernation`]).
+fn hibernation_records(layer: &Layer) -> HashMap<u32, u16> {
+    layer
+        .component("HibernationControl")
+        .map(|c| m2_engine::population::hibernation(c))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, d)| (id, d as u16))
+        .collect()
+}
+
 fn carriers(layer: &Layer, component: &str) -> HashSet<u32> {
     layer
         .component(component)
@@ -4820,6 +4871,7 @@ mod tests {
             ],
             alarm: false,
             association: None,
+            hibernation: None,
         }
     }
 
