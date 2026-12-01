@@ -1720,6 +1720,14 @@ impl Down {
 }
 
 impl Npc {
+    /// Whether he senses her now: his record of her updated within
+    /// [`INFRACTION_SEEN_WITHIN`] (the 360's +0x8C below 0.5).
+    pub fn senses_her_now(&self) -> bool {
+        self.senses
+            .get(HER)
+            .is_some_and(|r| r.since_update < INFRACTION_SEEN_WITHIN)
+    }
+
     pub(crate) fn new(
         kind: usize,
         rig: &Rig,
@@ -4767,10 +4775,9 @@ pub fn faction_by_label(label: &str) -> Option<&'static str> {
     })
 }
 
-/// What one unit of an infraction (`Ai.AddInfraction`'s amount, kind 6)
-/// takes from an attitude to her, before the faction's multiplier: the
-/// 360's 80 (0x820BAF98, 0x822DD4D8).
-pub const INFRACTION_COST: f32 = 80.0;
+/// The tally kind `Ai.AddInfraction` adds (`SpecialEvent`, 6), whose
+/// feeling penalty is its amount x 80 ([`m2_game::report::feeling_penalty`]).
+pub const INFRACTION_KIND: usize = 6;
 /// How recently a person must have sensed her to note an infraction the
 /// scripts add, seconds (their record's +0x8C below 0.5: 0x820D9EDC,
 /// 0x822F6FB8).
@@ -5205,36 +5212,52 @@ impl People {
     /// 1 unless set), kept within -100..100 (0x822D52E0). How many noted
     /// it. AllCon003 turns China on her this way (100); a munitions
     /// pickup of another faction's crate, by 5 (`MrxMunitionsPickup`).
-    pub fn add_infraction(&mut self, faction: Option<&str>, amount: f32) -> usize {
-        let mut noted = 0;
+    pub fn add_infraction(
+        &mut self,
+        faction: Option<&str>,
+        amount: f32,
+        multiplier: impl Fn(&str) -> f32,
+    ) -> Vec<u32> {
+        let mut noted = Vec::new();
+        let mut count = 0;
         for i in 0..self.npcs.len() {
             let n = &self.npcs[i];
             let Some(side) = n.faction else { continue };
-            if !n.alive
-                || faction.is_some_and(|f| f != side)
-                || !n
-                    .senses
-                    .get(HER)
-                    .is_some_and(|r| r.since_update < INFRACTION_SEEN_WITHIN)
-            {
+            if !n.alive || faction.is_some_and(|f| f != side) || !n.senses_her_now() {
                 continue;
             }
             let start = m2_engine::ai_target::Attitude::new(self.relation(side, PMC));
+            let penalty = m2_game::report::feeling_penalty(INFRACTION_KIND, amount)
+                * multiplier(faction_label(side));
             let n = &mut self.npcs[i];
             let was = n.her_attitude.unwrap_or(start);
             n.her_attitude = Some(m2_engine::ai_target::Attitude(
-                (was.0 - amount * INFRACTION_COST).clamp(-100.0, 100.0),
+                (was.0 - penalty).clamp(-100.0, 100.0),
             ));
-            noted += 1;
+            noted.extend(n.spawn);
+            count += 1;
         }
-        if noted > 0 {
+        if count > 0 {
             eprintln!(
-                "people: an infraction of {amount} against her, noted by {noted} of {}",
+                "people: an infraction of {amount} against her, noted by {count} of {}",
                 faction.unwrap_or("every faction")
             );
             self.refresh_sides();
         }
         noted
+    }
+
+    /// Who of army `faction` witnessed a deed against one of theirs: the
+    /// victim, alive, and those of the army sensing her now (as
+    /// [`People::add_infraction`]'s; inferred: the 360's map from what an
+    /// agent perceived to a kind, 0x822DEF58, is not traced).
+    pub fn witnesses(&self, faction: &str, victim: Option<u32>) -> Vec<u32> {
+        self.npcs
+            .iter()
+            .filter(|n| n.alive && n.faction == Some(faction))
+            .filter(|n| n.spawn.is_some_and(|g| Some(g) == victim) || n.senses_her_now())
+            .filter_map(|n| n.spawn)
+            .collect()
     }
 
     /// Each person's attitudes follow their army's relations, `dt`
@@ -7866,9 +7889,25 @@ pub(crate) mod tests {
             n.senses.merge(HER, record);
         }
         // Another army's infraction: nobody.
-        assert_eq!(people.add_infraction(Some("Chi"), 5.0), 0);
-        // OC's (a munitions pickup's 5): only he who senses her.
-        assert_eq!(people.add_infraction(Some("Oil"), 5.0), 1);
+        assert!(people.add_infraction(Some("Chi"), 5.0, |_| 1.0).is_empty());
+        // OC's under a contract of theirs (0.2): 5 x 80 x 0.2 = 80 off,
+        // only he who senses her.
+        assert_eq!(
+            people.add_infraction(Some("Oil"), 5.0, |f| if f == "OC" { 0.2 } else { 1.0 }),
+            [5]
+        );
+        assert_eq!(
+            people
+                .npcs
+                .iter()
+                .find(|n| n.spawn == Some(5))
+                .and_then(|n| n.her_attitude)
+                .map(|a| a.0),
+            Some(-80.0)
+        );
+        assert_eq!(people.witnesses("Oil", Some(6)), [5, 6]);
+        // Full weight: down to the floor.
+        people.add_infraction(Some("Oil"), 5.0, |_| 1.0);
         let att = |p: &People| {
             p.npcs
                 .iter()

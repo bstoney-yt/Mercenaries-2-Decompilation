@@ -184,26 +184,29 @@ Its default is 15 s.
 
 ## The port today
 
-| What | 360 | Rust |
-|---|---|---|
-| Who reports | the best-scoring agent of the faction within 60 m of a player (20 m in height), with a goal priority under 10 and a tally over 1 | the nearest live member of the faction within 80 m of the deed, not the victim (`REPORT_WITNESS`, invented) |
-| When | in the frame the tally passes the threshold, one slot per faction, at most `SimultaneousReporters` at once | as the infraction happens |
-| Between reports by one faction | 120 s from the start of the last report | none |
-| Getting through | when the report goal's agent state begins (state 1) | after 4 s (`REPORT_CALL_IN`, invented) |
-| Giving up | when the reporter dies or can't report (state 2) | after 30 s (`REPORT_GIVE_UP`, invented) |
-| After `Report.Completed` | the whole faction's tallies are cleared | the reporter's own tally is taken |
-| `Report.SetDelay` | sets the slot's timer | ignored |
-| `Ai.AddInfraction` | `SpecialEvent` for every agent of the faction that sees the subject, plus a feeling penalty | a command to the game (`api.rs`), same arguments |
+`m2-game` `report.rs` ports the tally and the pick (`Reports::update`),
+run each frame by `m2-alpha` `mission.rs` over the armies' people:
 
-To port it:
+- each agent's tally, its total, and `GetInfractions` as `{ count, amount }`;
+- the three steps above: 60 m on the ground and 20 m in height, goal
+  priority under `GoalPriority`, total over `LossThreshold`, the score,
+  one slot per faction, 120 s between a faction's reports;
+- callbacks 0, 1 and 2; `Completed` clears the faction's tallies;
+  `SetDelay` sets the slot's timer;
+- `Ai.AddInfraction`'s feeling penalty (amount x 80) scaled by the
+  faction's multiplier, which no longer scales the tally.
 
-1. Keep the per-agent tally.
-2. Run the three steps above each frame, with the 120 s slot timer.
-3. Call back 0, then 1 when the reporter's report state begins, and 2 if
-   it is lost.
+Still different:
 
-The movement the report goal makes is still open. Until it is traced, a
-fixed wait before state 1 stays invented.
+- Invented: a reporter gets through 4 s after he starts (the report
+  goal's movement is not traced). The port's people have no goal
+  priorities (each counts as 0), and "can report" is "alive".
+- Inferred: who witnesses a deed is the victim, alive, and those of his
+  army sensing her now; each deed adds 1 (the jump table 0x822DEF58 is
+  not traced). Witnessed deeds don't change feelings yet; the port's
+  pursuit stands in.
+- Not ported: flags 0x17DC bit 0 and 0x1367 bit 7, byte 0xC6C, and the
+  90 m player state.
 
 ## Still open
 

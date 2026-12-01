@@ -3380,25 +3380,33 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
 
     // The witnesses' reports ([`crate::report`]).
     let report = lib("Report")?;
+    // `Report.Init { Callback, SimultaneousReporters, LossThreshold,
+    // GoalPriority }` (0x823405B8): those given replace the defaults.
     add(&report, "Init", |w, _, a| {
         if let Some(Value::Table(t)) = a.first() {
             w.reports.callback = t.get::<Option<Function>>("Callback").ok().flatten();
+            let st = &mut w.reports.settings;
+            if let Ok(Some(n)) = t.get::<Option<f64>>("SimultaneousReporters") {
+                st.simultaneous = n.max(0.0) as usize;
+            }
+            if let Ok(Some(n)) = t.get::<Option<f32>>("LossThreshold") {
+                st.loss_threshold = n;
+            }
+            if let Ok(Some(n)) = t.get::<Option<f32>>("GoalPriority") {
+                st.goal_priority = n;
+            }
         }
         values([])
     })?;
     add(&report, "Failed", |w, _, a| {
-        if let Some(g) = id(a.first())
-            && w.reports.reporting.remove(&g).is_some()
-        {
-            w.reports.ended.push((g, false));
+        if let Some(g) = id(a.first()) {
+            w.reports.end(g, false);
         }
         values([])
     })?;
     add(&report, "Completed", |w, _, a| {
-        if let Some(g) = id(a.first())
-            && w.reports.reporting.remove(&g).is_some()
-        {
-            w.reports.ended.push((g, true));
+        if let Some(g) = id(a.first()) {
+            w.reports.end(g, true);
         }
         values([])
     })?;
@@ -3406,9 +3414,15 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let g = id(a.first()).unwrap_or(0);
         values([Value::Table(w.reports.infractions(lua, g)?)])
     })?;
-    // (reporter, seconds): a reporter kept from reporting for a while (the
-    // faction manager delays a disabled one by 3 s); not used yet.
-    add(&report, "SetDelay", |_, _, _| values([]))?;
+    // (reporter, seconds): sets his slot's timer (0x82340918; 15 s when
+    // left out).
+    add(&report, "SetDelay", |w, _, a| {
+        if let Some(g) = id(a.first()) {
+            let seconds = num(a.get(1)).unwrap_or(crate::report::DEFAULT_DELAY);
+            w.reports.set_delay(g, seconds);
+        }
+        values([])
+    })?;
     // Weapons as objects: a loadout of templates, each weapon with its own
     // reserve of ammunition.
     crate::links::install(&lib, &add)?;
