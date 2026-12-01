@@ -1792,7 +1792,8 @@ impl ScriptWorld {
             {
                 continue;
             }
-            let near = crate::hibernation::within(o.position, at, o.hibernation_distance);
+            let held = o.awake || self.wake_queue.contains(*g);
+            let near = crate::hibernation::within(o.position, at, o.hibernation_distance, held);
             if o.awake && !near {
                 if fresh.contains(g) {
                     continue;
@@ -6188,15 +6189,19 @@ mod tests {
         let mut w = world.borrow_mut();
         w.update_hibernation();
         assert!(w.is_awake(50));
-        // The jeep has no record: 1.2 x 100 m, flat, no margin.
-        w.objects.get_mut(&1).unwrap().position = [119.9, 80.0, 0.0];
+        // The jeep has no record: 1.2 x 100 m, flat; asleep 7 m past it.
+        w.objects.get_mut(&1).unwrap().position = [126.9, 80.0, 0.0];
         w.update_hibernation();
-        assert!(w.is_awake(50), "flat distance under 120 m");
-        w.objects.get_mut(&1).unwrap().position = [120.1, 0.0, 0.0];
+        assert!(w.is_awake(50), "flat distance under 127 m, awake already");
+        w.objects.get_mut(&1).unwrap().position = [127.1, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(50), "asleep just past it, at once");
         // She keeps hers.
         assert!(w.is_awake(1));
+        // Asleep, it wakes only inside 120 m.
+        w.objects.get_mut(&1).unwrap().position = [121.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(50), "not woken between 120 and 127 m");
         w.objects.get_mut(&1).unwrap().position = [119.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50), "queued and woken the same frame when ready");
@@ -6285,9 +6290,9 @@ mod tests {
         w.objects.get_mut(&1).unwrap().position = [200.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [300.1, 0.0, 0.0];
+        w.objects.get_mut(&1).unwrap().position = [307.1, 0.0, 0.0];
         w.update_hibernation();
-        assert!(!w.is_awake(50), "past 1.2 x 250");
+        assert!(!w.is_awake(50), "7 m past 1.2 x 250");
         w.objects.get_mut(&1).unwrap().position = [299.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));

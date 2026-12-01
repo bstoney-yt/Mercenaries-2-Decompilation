@@ -196,11 +196,11 @@ Five pairs of callbacks, one per link kind: `HibLink_OnAttach0..4`
 
 | What | 360 | Rust (`main`) |
 |---|---|---|
-| Wake radius, script objects (`m2-game` `update_hibernation`) | 1.2 x `Distance`, flat, per viewer | 155 m (invented) |
-| Margin before sleeping again | 7 m (0x820D329C) | 10 m (`api.rs` `HIBERNATION_MARGIN`, invented) |
+| Wake radius, script objects (`m2-game` `update_hibernation`) | 1.2 x `Distance`, flat, per viewer | 1.2 x `Distance`, flat, the one player (`hibernation.rs`) |
+| Margin before sleeping again | 7 m (0x820D329C) | 7 m (`hibernation.rs` `RESLEEP_MARGIN`) |
 | Wake radius, goods (`m2-alpha` `game.rs`) | 1.2 x `Distance` | 1.2 x `Distance` (ported) |
-| `Object.GetHibernationDistance` without a record | -1 | 155 |
-| Wake timing | queued, budgeted, waits for components to be ready | same frame |
+| `Object.GetHibernationDistance` without a record | -1 | -1 |
+| Wake timing | queued, budgeted, waits for components to be ready | queued, budgeted, waits for the object to be ready (`WakeQueue`) |
 | Attached objects | follow the parent | rider, vehicle and carried weapons kept awake by special cases |
 | Template `Distance` for script objects | read per template | default only, until the templates are read |
 

@@ -6,8 +6,9 @@
 //! - An object is awake while the flat (x, z) distance from it to the
 //!   player is under its radius, 1.2 x its template's `HibernationControl`
 //!   `Distance` (default 100 m) in single player (`Hib_RadiusFor`
-//!   0x8227A4D8, scale 0x820C9BB8). There is no margin for going back to
-//!   sleep.
+//!   0x8227A4D8, scale 0x820C9BB8). It goes back to sleep only once
+//!   [`RESLEEP_MARGIN`] (7 m) past it (`HibGrid_TestCellSlots` 0x8285B030,
+//!   0x820D329C).
 //! - Objects the player has left are hibernated at once. Objects she has
 //!   come near are queued and woken first in, first out, each only once it
 //!   is ready (`Hib_UpdateFrame` 0x8225AE18, `Hib_CanWake` 0x8225A368),
@@ -46,16 +47,21 @@ pub const BUDGET_GROWTH: f32 = 300.0;
 pub const FORCE_AFTER: u32 = 8;
 pub const DROP_AFTER: u32 = 32;
 
+/// How far past its radius an awake (or queued) object must be to go
+/// back to sleep, metres (0x820D329C).
+pub const RESLEEP_MARGIN: f32 = 7.0;
+
 /// The radius an object is awake within, metres: 1.2 x its `Distance`.
 pub fn radius(distance: Option<u16>) -> f32 {
     distance.map_or(DEFAULT_DISTANCE, f32::from) * RADIUS_SCALE
 }
 
 /// Whether an object at `at` is within its radius of the player at
-/// `player`, flat.
-pub fn within(at: [f32; 3], player: [f32; 3], distance: Option<u16>) -> bool {
+/// `player`, flat; one `held` (awake or queued to wake) stays within till
+/// [`RESLEEP_MARGIN`] past it.
+pub fn within(at: [f32; 3], player: [f32; 3], distance: Option<u16>, held: bool) -> bool {
     let (dx, dz) = (at[0] - player[0], at[2] - player[2]);
-    let r = radius(distance);
+    let r = radius(distance) + if held { RESLEEP_MARGIN } else { 0.0 };
     dx * dx + dz * dz < r * r
 }
 
@@ -183,17 +189,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_radius_is_a_fifth_more_than_the_distance_flat_and_without_margin() {
+    fn the_radius_is_a_fifth_more_than_the_distance_flat_and_sleep_is_7_m_past_it() {
         // 1.2 as a float, as the 360 keeps it: 120.00001.
         assert!((radius(None) - 120.0).abs() < 1e-3);
         assert!((radius(Some(250)) - 300.0).abs() < 1e-3);
         let her = [0.0, 0.0, 0.0];
-        assert!(within([119.9, 0.0, 0.0], her, None));
-        assert!(!within([120.01, 0.0, 0.0], her, None));
+        assert!(within([119.9, 0.0, 0.0], her, None, false));
+        assert!(!within([120.01, 0.0, 0.0], her, None, false));
         // Flat: height doesn't count.
-        assert!(within([0.0, 500.0, 119.0], her, None));
-        assert!(within([70.0, 0.0, 70.0], her, Some(85)));
-        assert!(!within([70.0, 0.0, 70.0], her, Some(80)));
+        assert!(within([0.0, 500.0, 119.0], her, None, false));
+        assert!(within([70.0, 0.0, 70.0], her, Some(85), false));
+        assert!(!within([70.0, 0.0, 70.0], her, Some(80), false));
+        // Awake, it stays so till 127 m.
+        assert!(within([126.9, 0.0, 0.0], her, None, true));
+        assert!(!within([127.01, 0.0, 0.0], her, None, true));
     }
 
     /// A clock that costs `each` microseconds a wake.
