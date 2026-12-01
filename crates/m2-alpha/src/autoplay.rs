@@ -203,6 +203,12 @@ const RACE_STRAIGHT_FOR: f32 = 2.0;
 /// lower than she stands by more than this if she can (metres).
 const BLOCKED: f32 = 4.0;
 const VANTAGE_RINGS: [f32; 5] = [6.0, 10.0, 15.0, 20.0, 26.0];
+/// A spot to see her target from that she hasn't reached in this long,
+/// seconds, counts as tried, as one reached and no better does (OilCon052
+/// on #919's head: hopped beside her spot, she walked into what stood
+/// between it and her 2.9 m off, was shot down in 14 s, stood up there and
+/// walked into it again, eleven times in 450 s). Invented.
+const VANTAGE_FOR: f32 = 8.0;
 /// A soldier she fought back with no clear shot and nowhere better to see
 /// them from is left be this long, seconds, as are those within this of
 /// where they stood, metres (round 3 here: 600 s aiming at one 21 m down a
@@ -1138,6 +1144,8 @@ pub struct Autoplay {
     /// spot), and the spots that turned out no better.
     vantage: Option<(usize, Vec3)>,
     tried: Vec<Vec3>,
+    /// When the spot in `vantage` was chosen.
+    vantage_since: f32,
     /// Soldiers she had no clear shot at and nowhere better to see from:
     /// where they stood, and until when she leaves them be
     /// ([`LEAVE_UNSEEN`]).
@@ -3875,9 +3883,9 @@ impl Autoplay {
         // Aimed a while with a wall in the way: from where she can see
         // the target; another spot if that one was no better.
         if self.blocked > BLOCKED {
-            let at_spot = self
-                .vantage
-                .is_some_and(|(t, s)| t == i && s.with_y(0.0).distance(here.with_y(0.0)) < ARRIVE);
+            let at_spot = self.vantage.is_some_and(|(t, s)| {
+                t == i && vantage_spent(here, s, self.clock - self.vantage_since)
+            });
             if self.vantage.is_none_or(|(t, _)| t != i) || at_spot {
                 if let Some((_, s)) = self.vantage {
                     self.tried.push(s);
@@ -3892,6 +3900,7 @@ impl Autoplay {
                         vantage(&w.physics, target, here, &self.tried, &VANTAGE_RINGS, 1.0)
                     })
                     .map(|s| (i, s));
+                self.vantage_since = self.clock;
                 // Fighting back one she can't see from anywhere near, she
                 // leaves them be a while and goes on.
                 if self.vantage.is_none() && self.what.starts_with("fighting back") {
@@ -6081,6 +6090,12 @@ fn wanted(templates: &Templates, combat: &Combat, p: &crate::flights::Pickup) ->
 /// of the target, not within a few metres of one already `tried`; of the
 /// nearest ring with any, the one closest to `from`, preferring ground
 /// about as high as hers.
+/// Whether a spot to see from at `spot`, chosen `since` seconds ago, is
+/// done with: reached, or not reached in [`VANTAGE_FOR`].
+fn vantage_spent(here: Vec3, spot: Vec3, since: f32) -> bool {
+    spot.with_y(0.0).distance(here.with_y(0.0)) < ARRIVE || since > VANTAGE_FOR
+}
+
 fn vantage(
     physics: &Physics,
     target: Vec3,
@@ -7172,6 +7187,16 @@ mod tests {
     // The Piranha's driver's seat (from samples, `vehicleseats`): got in
     // by `5a5610d8` (no entrance of the boat's) or `004fa930`, got out of
     // by `bb7635ae` (its door marker). She goes to `004fa930`.
+    #[test]
+    fn a_spot_to_see_from_she_cannot_reach_is_given_up() {
+        let spot = Vec3::new(3061.4, -4.9, 1671.8);
+        // OilCon052: 2.9 m short of it, against what stood between.
+        let short = Vec3::new(3061.7, -4.9, 1668.9);
+        assert!(!vantage_spent(short, spot, 2.0), "still going to it");
+        assert!(vantage_spent(short, spot, VANTAGE_FOR + 0.1), "kept on it");
+        assert!(vantage_spent(spot + Vec3::X, spot, 0.5), "reached");
+    }
+
     #[test]
     fn she_goes_to_the_way_in_at_the_wheel_not_its_way_out() {
         use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
