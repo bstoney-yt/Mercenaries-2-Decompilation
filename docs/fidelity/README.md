@@ -28,6 +28,7 @@ per-item exception only when the original data or code proves it.
 | [weapons.md](weapons.md) | The 360's guns: the fire cycle and its carried cooldown, reloads, rounds that fly (no hitscan), the drop over range, headshots, hits into cars |
 | [stimuli.md](stimuli.md) | The 360's AI stimuli: what each person, vehicle and event offers to be seen and heard, the refresh tiers, the event radii and the noise classes |
 | [ai-minds.md](ai-minds.md) | The 360's AI minds: the manager's time budget, one mind's update, percepts and attitude, the ten percept handlers, and the goal list (priorities, decay, the 5 percent margin, the idle goal) |
+| [ai-planner.md](ai-planner.md) | The 360's AI planner: all 57 tasks with weights and callbacks, how a plan is built and run, abort tests and plan end, and how tasks drive the mover, cover and close combat |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`

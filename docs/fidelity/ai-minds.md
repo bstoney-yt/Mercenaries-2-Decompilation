@@ -14,7 +14,7 @@ The world's side (what offers itself to be seen and heard) is in
 
 - target choice is in `m2-engine` `ai_target.rs`;
 - sensing records are in `ai_sense.rs`;
-- the planner is in `ai_plan.rs`;
+- the planner is in `ai_plan.rs`, and its runtime in [ai-planner.md](ai-planner.md);
 - the alarm goal is in `alarm_goal.rs`;
 - the anchor is in `ai_anchor.rs`;
 - the report goal is in [reporters.md](reporters.md).
