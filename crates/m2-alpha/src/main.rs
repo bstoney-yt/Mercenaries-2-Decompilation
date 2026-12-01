@@ -289,6 +289,9 @@ struct Options {
     /// `--ragdoll-check`: the ragdoll camera driven by a scripted look,
     /// offscreen, PASS/FAIL against the 360 ([`game::ragdoll_check`]).
     ragdoll_check: bool,
+    /// `--binocular-check`: the binoculars driven by a scripted look and
+    /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
+    binocular_check: bool,
     /// `--camera-check <kind>`: the pad's cameras driven by a scripted
     /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
     camera_check: Option<String>,
@@ -990,6 +993,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
+            "--binocular-check" => o.binocular_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
                 o.drive = true;
@@ -2028,6 +2032,9 @@ fn run(
     }
     if options.ragdoll_check {
         errlog::exit(if game::ragdoll_check() { 0 } else { 1 });
+    }
+    if options.binocular_check {
+        errlog::exit(if binoculars::check() { 0 } else { 1 });
     }
     let install = match &config.install {
         Some(dir) => Some(Install::find(dir)?),
@@ -4217,8 +4224,8 @@ fn screenshot(
     if let Some(zoom) = options.binoculars
         && let Some(p) = game.scene.player.as_mut()
     {
-        let mut b = binoculars::Binoculars::default();
-        b.step(i32::from(zoom) - i32::from(b.zoom));
+        let mut b = binoculars::Binoculars::up(p.yaw, p.pitch);
+        b.camera.zoom = f32::from(zoom).clamp(b.camera.params.min, b.camera.params.max);
         p.binoculars = Some(b);
     }
     if options.pda {

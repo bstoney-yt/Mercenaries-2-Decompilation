@@ -30,6 +30,7 @@ pub mod assets;
 pub mod atmosphere;
 pub mod audio;
 pub mod bink;
+pub mod binocular_camera;
 pub mod blend;
 pub mod boat_attack;
 pub mod camera_blend;
