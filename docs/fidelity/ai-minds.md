@@ -185,9 +185,6 @@ The handler table is at 0x82B77DE8. Entry n answers to mask bit `1 << n`.
 On foot, all ten run (0x3FF). In a vehicle, only entries 0, 3, 4 and 5
 run (0x39, 0x822D7D50). **Traced.**
 
-`ai_sense.rs` calls 0x822DF988 "handler bit 2". It is entry 4 (bit 0x10)
-of the table.
-
 ### Heard events (entry 3)
 
 `PerceptHandler_Sounds` (0x822DF388) rates point events of the sound
