@@ -79,6 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let mut phys = Physics::new();
         let mut k = 0;
+        let mut names = Vec::new();
         for (model, pos, rot) in placed {
             if (pos.x - a.x).hypot(pos.z - a.z) > 200.0 {
                 continue;
@@ -87,11 +88,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(m) = Model::parse(&d.base) else {
                 continue;
             };
+            // A merged town batch stands as its buildings, as the streamer
+            // has it: each one's own model where it has one, else its
+            // triangles of the batch.
+            let members = m.tiny_members();
+            if !members.is_empty() {
+                for (i, entity) in members.into_iter().enumerate() {
+                    let own = world.members.get(&entity).and_then(|member| {
+                        member.models.iter().find_map(|&model| {
+                            let d = source.model(model).ok()?;
+                            let m = Model::parse(&d.base).ok()?;
+                            let phy2 = Ucfx::parse(&d.base)
+                                .ok()
+                                .and_then(|u| u.top_level(*b"PHY2").map(<[u8]>::to_vec));
+                            let shape = CollisionShape::for_model(&m, phy2.as_deref(), 0)?;
+                            Some((shape, member.position, member.rotation))
+                        })
+                    });
+                    let placed = own.or_else(|| {
+                        CollisionShape::for_sub_object(&m, i as u32, 0).map(|s| (s, pos, rot))
+                    });
+                    if let Some((shape, p, r)) = placed {
+                        phys.add_static(StaticKey::Entity(k), &shape, p, r);
+                        names.push((entity, p, shape.bounds()));
+                        k += 1;
+                    }
+                }
+                continue;
+            }
             let phy2 = Ucfx::parse(&d.base)
                 .ok()
                 .and_then(|u| u.top_level(*b"PHY2").map(<[u8]>::to_vec));
             if let Some(shape) = CollisionShape::for_model(&m, phy2.as_deref(), 0) {
                 phys.add_static(StaticKey::Entity(k), &shape, pos, rot);
+                names.push((model, pos, shape.bounds()));
                 k += 1;
             }
         }
@@ -125,10 +155,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{name}: straight {:.1} m, over 2 m up {:.1} m; probe {}",
             a.distance(b),
             drop(&[a, b]),
-            probe.map_or("meets nothing".to_string(), |o| format!(
-                "meets body {:#x} at {:.1} (ground {})",
-                o.id, o.point, o.ground
-            ))
+            probe.map_or("meets nothing".to_string(), |o| {
+                let what = match phys.obstacle_key(o.id) {
+                    Some(StaticKey::Entity(i)) => names.get(i as usize).map(|(m, p, (lo, hi))| {
+                        format!("{m:08x} at {p:.1}, {:.0} m across", (*hi - *lo).length())
+                    }),
+                    _ => None,
+                };
+                format!(
+                    "meets {} at {:.1} (ground {})",
+                    what.unwrap_or_else(|| format!("body {:#x}", o.id)),
+                    o.point,
+                    o.ground
+                )
+            })
         );
         if probe.is_some_and(|o| !o.ground) {
             let size = Size {
