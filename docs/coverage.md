@@ -37,6 +37,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | Script host mapped ([script-host.md](fidelity/script-host.md)); 18 functions named | 15 | 2,888 (7.4%) |
 | 2026-12-01 | Streaming: who asks for which level, and the objects' quality band ([streaming.md](fidelity/streaming.md), [hibernation.md](fidelity/hibernation.md)); 21 functions named | 24 | 2,912 (7.5%) |
 | 2026-12-01 | Witness reports mapped ([reporters.md](fidelity/reporters.md)); 15 functions named | 17 | 2,929 (7.5%) |
+| 2026-12-01 | Witness reports: the `report` goal, the infraction kinds, `GetInfractions` order ([reporters.md](fidelity/reporters.md)); 2 functions named | 2 | 2,931 (7.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -64,7 +65,7 @@ row.
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,096 | 288 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 71 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 679 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 681 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,130 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 127 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 105 | Runtime object and component types and their parameters |
