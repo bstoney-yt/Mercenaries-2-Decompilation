@@ -2,6 +2,8 @@
 
 This is the tracker described in [README.md](README.md). It reflects
 `main` at `de7ea9d` (2026-10-26), and code references point to that commit.
+Records A6 and P3 and the "Still invented" list were refreshed on
+2026-12-01.
 
 **Audit limits.** This first pass is based only on the code and the
 project's notes. None of it has been checked against footage, the game's
@@ -260,6 +262,14 @@ Animation/movement · P2
    3 m. Report the maximum joint separation and the settle time per hero.
 8. **Risk:** Medium, because deaths are frequent. Guard it with the test
    scene across every rig.
+
+**Update 2026-12-01.** The blast launch is the 360's (#722, the random
+push point #725). Limp bodies now run the 360's own Havok joint motors and
+in-flight tumble (#737, #738), fall damage from the top of the arc (#730)
+and the limp-body camera (#721). Still invented: `hold_ragdolls_together`
+(0.02 m slack), a rapier workaround with no 360 counterpart; the motors
+shape the pose but do not hold the joints together (worst stretch 0.12 m).
+The mapping of Havok's position motor onto rapier is inferred.
 
 ### A7
 
@@ -541,6 +551,13 @@ P2
    run at the original rate.
 8. **Risk:** Low to establish, but high to change, since every system
    steps on this tick. Re-run the full autoplay set before changing it.
+
+**Update 2026-12-01.** The physics frame is now established from the 360
+code (Verified for the step count): 1 to 3 substeps of dt/n with
+n = trunc(dt × 59.999996 + 0.99), actions before them and deferred impulses
+flushed at each substep's end. See [physics-frame.md](physics-frame.md).
+#773 pins Xenia's measured frames; the remaining frame-order gap is
+reported there.
 
 ### P4
 
@@ -940,6 +957,60 @@ P2
 **Layer anchors** · Behavioral discrepancy · P2
 
 Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778) is not ported: AnchorDist, AnchorResetDist and the threat-release bits (bCanScriptDisable, bPercieveThreat, bEnemyShouts, bExplosion, bThreatWithinRange, ThreatRange) are not read. Only the script `Ai.Anchor` and the spawner anchor exist (m2_engine::ai_anchor).
+
+## Still invented (2026-12-01)
+
+One line per stand-in that is on `main` or in an open PR, with the PR that
+holds it. Remove a line when a PR replaces it with the 360's behavior.
+
+**Replaced today by the 360's behavior** (removed from this list):
+the parked brake-and-hold rule for empty vehicles (#742, inputs cleared);
+the Y seat switch and armed-seat cycle in vehicles (#716); the engine
+load's 3/s ease (#630); the fixed 0.6 rumble on both motors (#729); the
+binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
+
+**Ragdolls and falls**
+- `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
+- Spawned people snap to the ground instead of falling from where they
+  are created (#727, #729); #735 ports the 360's drop.
+- Collapse knockdown: tested against the building's oriented box, with
+  lines from the chest (#731).
+- Civilian casualty meter: +0xFF4 taken as 0, `ResolveCivCasualty`'s cause
+  passed as nil, the person's own random stream for the time down (#731).
+
+**Cameras**
+- Mouse look on the ragdoll and binocular cameras: a π rad/s turn counts
+  as a full stick push (#721, #724); a wheel notch is 0.25 s of zoom (#724).
+- Binoculars: no depth of field, scope sway or stepped zoom (#724).
+- Turret limits measured from the vehicle's heading and about level, not
+  from the turret base (#718); no limits on the M113 AA driver turret (#713).
+- Tank camera: the soft return inside the pitch limits and the line-up
+  reset are not ported (#700).
+
+**Vehicles**
+- `--gunner` puts her straight into the next armed seat (test shortcut, #716).
+- No hibernation; a still rotor on driverless helicopters.
+- Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
+- #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
+- Blast-wrecked vehicle impulse; `BLAST_PUSH` on people.
+- Crates hang rigidly from a delivery helicopter; #680 crate lift onto a
+  truck bed.
+
+**Weapons and combat**
+- Melee shove mass; rocket offset and hit radius; TOW crew ray.
+- Soldiers' fight loop (being replaced by the combat mover port, see
+  [combat-mover.md](combat-mover.md)).
+- #754 search cap; #758.
+
+**World, UI and tooling**
+- Heli exit height ray; 300 m far-teleport arrival screen.
+- #760 floor 1; #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
+  fade and first-frame wait; #816 30% bound.
+- Launcher stats file and faction names; achievement descriptions; the
+  release and update scheme.
+- Autoplay (test bot only): an outpost's delivery smoke goes to open
+  ground on rings of 15 to 50 m, thrown from 8 m (#919); game-check
+  defaults (#917).
 
 ## Closed
 
