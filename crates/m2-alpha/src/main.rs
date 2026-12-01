@@ -6180,6 +6180,7 @@ fn mission_for_screenshot(
                     a.support_denied = true;
                 }
                 support_denials = denials;
+                a.drop_failed = link.drop_failed();
                 let deaths = link.deaths_watched(game);
                 if deaths.len() != a.death_watched.len() {
                     eprintln!(

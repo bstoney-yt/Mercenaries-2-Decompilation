@@ -637,6 +637,53 @@ const UNDER_FOR: f32 = 6.0;
 /// stands by while their soldiers take the point.
 const OUTPOST_NEAR: f32 = 20.0;
 const DELIVERY_AGAIN: f32 = 60.0;
+/// With a spot of open ground for an outpost's delivery, she throws its
+/// smoke from within this of it, metres (invented: inside a throw).
+const THROW_FROM: f32 = 8.0;
+/// Where she looks for that open ground: rings round the outpost's point,
+/// metres, eight ways round each (invented).
+const OPEN_RINGS: [f32; 4] = [15.0, 25.0, 35.0, 50.0];
+/// A spot's search is given at most this many thinks (it takes one a frame
+/// in the game; here it is run through at once).
+const OPEN_THINKS: usize = 20_000;
+
+/// Open ground near `point` where a drop zone test with `zone`'s sizes
+/// finds a spot, as the scripts' test searches ([`LandingSearch`]): from
+/// [`OPEN_RINGS`] round it, nearest first, not by a spot in `tried` (those
+/// that failed). The spot the search found, if any.
+fn open_drop_spot(
+    world: &mut dyn m2_engine::heli_pilot::PilotWorld,
+    point: Vec3,
+    zone: &m2_engine::heli_land::DropZone,
+    tried: &[Vec3],
+) -> Option<Vec3> {
+    use m2_engine::heli_land::{LandingSearch, Search};
+    for r in OPEN_RINGS {
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            let at = point + Vec3::new(a.sin(), 0.0, a.cos()) * r;
+            if tried
+                .iter()
+                .any(|t| t.with_y(0.0).distance(at.with_y(0.0)) < zone.inner_radius.max(1.0))
+            {
+                continue;
+            }
+            // Where the smoke would lie: the first thing down from above.
+            let Some(ground) = world.ground(at.with_y(1000.0), at.with_y(-1000.0)) else {
+                continue;
+            };
+            let mut search = LandingSearch::drop_zone(ground, zone);
+            for _ in 0..OPEN_THINKS {
+                match search.step(world) {
+                    Search::Looking => {}
+                    Search::Found(p) => return Some(p),
+                    Search::Failed => break,
+                }
+            }
+        }
+    }
+    None
+}
 /// She throws a delivery's designator once facing where it is to land
 /// within this, radians. Invented.
 const FACE_THROW: f32 = 0.15;
@@ -1045,6 +1092,10 @@ pub struct Autoplay {
     /// AA, which puts nothing in the message box); set by the game loop,
     /// taken each tick.
     pub support_denied: bool,
+    /// The scripts' last drop zone test that found no spot: where, its
+    /// sizes, seconds ago (set each tick:
+    /// [`crate::mission::MissionLink::drop_failed`]).
+    pub drop_failed: Option<(Vec3, m2_engine::heli_land::DropZone, f64)>,
     /// What she is not to call support on again: what a call was turned
     /// down for (AllCon003's Chinese AA, "medium": 21 bunker busters
     /// turned down in 2400 s on her first try at it).
@@ -1179,6 +1230,12 @@ pub struct Autoplay {
     /// Where the scripts' delivery she calls in is to land (a deliverable
     /// place): she faces it to throw the designator.
     deliver_at: std::cell::Cell<Option<Vec3>>,
+    /// Where she throws an outpost's soldier delivery's smoke instead,
+    /// once one thrown by the point found no drop zone: the outpost and
+    /// the spot ([`open_drop_spot`]).
+    outpost_drop: std::cell::Cell<Option<(u32, Vec3)>>,
+    /// The failed drop zone tests' spots already answered with a new one.
+    drop_tried: std::cell::RefCell<Vec<Vec3>>,
     /// Until when she hurries: a countdown of the scripts' ticked lately.
     hurry_until: f32,
     /// When the vehicles near her boat were last logged.
@@ -2405,11 +2462,60 @@ impl Autoplay {
             let again = self
                 .delivered
                 .is_none_or(|t| self.clock - t > DELIVERY_AGAIN);
-            if d < OUTPOST_NEAR
-                && driving.is_none()
-                && let Some(key) = held.filter(|_| again || game.support.phase != Phase::Idle)
+            // Her smoke by the point found no drop zone (OilCon052's
+            // OilJob005_CapturePt2: every test failed at its first check,
+            // the first thing down from above standing over the smoke, and
+            // no soldiers ever came): open ground near the outpost is
+            // found as the scripts' test would, and the smoke goes there.
+            if let Some((failed, zone, ago)) = self.drop_failed
+                && ago < f64::from(DELIVERY_AGAIN)
+                && failed.with_y(0.0).distance(m.at.with_y(0.0)) < OUTPOST_NEAR + zone.search_radius
+                && !self
+                    .drop_tried
+                    .borrow()
+                    .iter()
+                    .any(|t| t.distance(failed) < 1.0)
+                && let Some(w) = game.scene.world.as_ref()
             {
-                self.deliver_at.set(None);
+                self.drop_tried.borrow_mut().push(failed);
+                let tried = self.drop_tried.borrow().clone();
+                let spot = open_drop_spot(
+                    &mut crate::drop_zones::Ground {
+                        physics: &w.physics,
+                    },
+                    m.at,
+                    &zone,
+                    &tried,
+                );
+                eprintln!(
+                    "autoplay {:.1} s: the delivery's drop zone test failed at {failed:.1}: \
+                     its smoke goes {}",
+                    self.clock,
+                    spot.map_or(
+                        "by the point again (no open ground found)".to_owned(),
+                        |s| { format!("to open ground at {s:.1}") }
+                    )
+                );
+                self.outpost_drop.set(spot.map(|s| (m.target, s)));
+            }
+            let spot = self
+                .outpost_drop
+                .get()
+                .filter(|(t, _)| *t == m.target)
+                .map(|(_, s)| s);
+            let call_d = spot.map_or(d, |s| s.with_y(0.0).distance(here.with_y(0.0)));
+            let call_near = if spot.is_some() {
+                THROW_FROM
+            } else {
+                OUTPOST_NEAR
+            };
+            if call_d < call_near
+                && driving.is_none()
+                && let Some(key) = held
+                    .clone()
+                    .filter(|_| again || game.support.phase != Phase::Idle || game.combat.to_throw)
+            {
+                self.deliver_at.set(spot);
                 return Some((
                     Goal::Deliver(key.clone()),
                     format!(
@@ -2418,6 +2524,22 @@ impl Autoplay {
                     ),
                 ));
             }
+            if let Some(s) = spot
+                && held.is_some()
+                && again
+            {
+                return Some((
+                    Goal::Reach {
+                        target: m.target,
+                        at: s,
+                    },
+                    format!(
+                        "going to open ground at {s:.0} for the outpost {} ({:#x})'s delivery, {call_d:.0} m off",
+                        m.name, m.target
+                    ),
+                ));
+            }
+
             return Some((
                 Goal::Reach {
                     target: m.target,
@@ -7729,6 +7851,51 @@ mod tests {
 
     // AllCon003 on #631's check: in the water by its third AA gun she
     // called the bunker buster from it again and again for 950 s.
+    /// Level ground at 0, with a roof 6 m up over everything within
+    /// 12 m of the origin (OilJob005_CapturePt2's point under cover).
+    struct Roofed;
+
+    impl m2_engine::heli_pilot::PilotWorld for Roofed {
+        fn ground(&mut self, from: Vec3, to: Vec3) -> Option<Vec3> {
+            let h = if from.with_y(0.0).length() < 12.0 {
+                6.0
+            } else {
+                0.0
+            };
+            (from.y >= h && to.y <= h).then(|| from.with_y(h))
+        }
+        fn sweep(&mut self, _: Vec3, _: Quat, _: Vec3, _: Vec3, _: f32) -> f32 {
+            1.0
+        }
+    }
+
+    #[test]
+    fn an_outposts_smoke_goes_to_open_ground_when_its_drop_zone_fails() {
+        use m2_engine::heli_land::{DropZone, LandingSearch, Search};
+        let zone = DropZone {
+            search_radius: 4.0,
+            inner_radius: 3.0,
+            outer_radius: 6.0,
+            inner_height: 1.0,
+            outer_height: 2.5,
+            height_max: 20.0,
+            water: false,
+            no_height_restriction: false,
+        };
+        // The smoke by the point, under the roof: its test fails at once,
+        // the first thing down from above 6 m over the smoke.
+        let mut at_point = LandingSearch::drop_zone(Vec3::ZERO, &zone);
+        assert_eq!(at_point.step(&mut Roofed), Search::Failed);
+        // Open ground on the first ring, out from under it.
+        let spot = open_drop_spot(&mut Roofed, Vec3::ZERO, &zone, &[]).expect("a spot");
+        assert!(spot.with_y(0.0).length() >= 12.0, "{spot}");
+        assert!(spot.y.abs() < 0.01);
+        // Not where one failed before.
+        let again = open_drop_spot(&mut Roofed, Vec3::ZERO, &zone, &[Vec3::new(0.0, 0.0, 15.0)])
+            .expect("another spot");
+        assert!(again.distance(Vec3::new(0.0, 0.0, 15.0)) > 2.0, "{again}");
+    }
+
     #[test]
     fn with_no_strike_yet_she_goes_into_calling_range() {
         // #916's ChiCon001 check: 914 m off, nothing in her menu for 92 s.
