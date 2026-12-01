@@ -249,6 +249,10 @@ m2-alpha [options]
                          stands hit (unseen walls, steps in the ground)
   --wreck                with --drive: wreck the vehicle at speed at the
                          end and log how it comes to rest
+  --camera-check <kind>  offscreen, no world: the pad's cameras driven by a
+                         scripted right stick against the game's records,
+                         camera-check: PASS/FAIL lines and a RESULT line
+                         (exit 1 on a failure); kinds: tank
   --seat-check           with --screenshot (no --drive needed): park a
                          --vehicle (default M151) with a gunner's own
                          entrance near her if none is (trying its models one
