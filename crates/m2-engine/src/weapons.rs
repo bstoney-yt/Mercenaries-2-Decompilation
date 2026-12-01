@@ -352,14 +352,15 @@ pub struct Ammo {
     pub human_boost: f32,
     /// `GravityScale`: 0 flies straight, 1 falls as anything does.
     pub gravity: f32,
-    /// `Damage`, and `DamageMinimum` with the ranges it falls over.
+    /// `Damage`, and `DamageMinimum`; `falloff` is `DamageDropoffStart`
+    /// (metres flown before it falls) and `DamageDropoffStop` (the most
+    /// metres it falls over).
     pub damage: f32,
     pub damage_min: f32,
     pub falloff: (f32, f32),
-    /// `DamageDropoff`: the share of `Damage` lost over the falloff range
-    /// (the carbine round's 0.1, the shotgun's 0.5, the tank shells' 1;
-    /// 0 on the sniper and anti-material rifles' rounds and every
-    /// rocket).
+    /// `DamageDropoff`: the damage lost per metre past the start (the
+    /// carbine round's 0.1, the shotgun's 0.5, the tank shells' 1; 0 on
+    /// the sniper and anti-material rifles' rounds and every rocket).
     pub dropoff: f32,
     /// `HeroMultiplier`: what the hero's rounds of it do, times `Damage`
     /// (1 where the template gives none).
@@ -398,22 +399,21 @@ impl Ammo {
         self.blast.or(self.timer_blast)
     }
 
-    /// Its damage at `distance` metres: `Damage` up to
-    /// `DamageDropoffStart`, then falling straight by its `DamageDropoff`
-    /// share of `Damage` by `DamageDropoffStop`, never below
-    /// `DamageMinimum` (nor above `Damage`). Inferred from the names and
-    /// values (gap-list sweep): the carbine round's 6 falls to 5.4 at 50 m
-    /// (it fell to its minimum 3 before), the shotgun's 15 to 7.5, a tank
-    /// shell's 100 to its minimum 50 as before, and a sniper round (0)
-    /// keeps its 60 (it fell to 15 at 100 m before).
+    /// Its damage at `distance` metres flown. From the 360 code (the hit
+    /// test, `Projectile_HitTest` 0x82296940): `Damage` up to
+    /// `DamageDropoffStart`; past it, `DamageDropoff` less for every metre,
+    /// over no more than `DamageDropoffStop` metres, and never under
+    /// `DamageMinimum`. A round whose `DamageDropoff` is 0 keeps its
+    /// `Damage`. The carbine round's 6 is 4.5 at 30 m and its minimum 3
+    /// from 45 m (it was read before as a share of `Damage` lost by 50 m,
+    /// inferred: 5.74 at 30 m).
     pub fn damage_at(&self, distance: f32) -> f32 {
-        let (near, far) = self.falloff;
-        if far <= near || distance <= near {
+        let (start, stop) = self.falloff;
+        if self.dropoff == 0.0 || distance <= start {
             return self.damage;
         }
-        let t = ((distance - near) / (far - near)).clamp(0.0, 1.0);
-        let floor = self.damage_min.min(self.damage);
-        (self.damage * (1.0 - self.dropoff.clamp(0.0, 1.0) * t)).max(floor)
+        let metres = (distance - start).min(stop);
+        (self.damage - self.dropoff * metres).max(self.damage_min)
     }
 }
 
@@ -2150,9 +2150,10 @@ mod tests {
         assert_eq!(machine_gun(&[]), MachineGun::StandIn);
     }
 
-    // The carbine round: 6 out to 15 m, a tenth less by 50 m; 340 m/s
-    // from her hands, under its 300 m/s most. A round whose dropoff is
-    // whole falls to its minimum; one of 0 keeps its damage.
+    // The carbine round (360 code): 6 out to 15 m, 0.1 less a metre past
+    // it, 4.5 at 30 m and its minimum 3 from 45 m; 340 m/s from her
+    // hands, under its 300 m/s most. A round whose dropoff is 0 keeps its
+    // damage.
     #[test]
     fn a_round_falls_off_with_range_and_flies_at_its_human_speed() {
         assert_eq!(
@@ -2170,8 +2171,15 @@ mod tests {
             ..ammo(6.0, 3.0, (15.0, 50.0))
         };
         assert_eq!(a.damage_at(10.0), 6.0);
-        assert!((a.damage_at(32.5) - 5.7).abs() < 1e-4);
-        assert!((a.damage_at(80.0) - 5.4).abs() < 1e-4);
+        assert!((a.damage_at(30.0) - 4.5).abs() < 1e-4);
+        assert!((a.damage_at(40.0) - 3.5).abs() < 1e-4);
+        assert_eq!(a.damage_at(60.0), 3.0);
+        // The drop stops `DamageDropoffStop` metres past its start.
+        let long = Ammo {
+            dropoff: 0.1,
+            ..ammo(60.0, 0.0, (10.0, 50.0))
+        };
+        assert!((long.damage_at(100.0) - 55.0).abs() < 1e-4);
         let shell = ammo(100.0, 50.0, (25.0, 300.0));
         assert_eq!(shell.damage_at(300.0), 50.0);
         let sniper = Ammo {
