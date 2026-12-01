@@ -19,12 +19,14 @@
 //!
 //! INDX record, 12 bytes:
 //!       u32  first sector
-//!       u16  decoded size in sectors, u16 unknown
+//!       u16  decoded size in sectors, u16 bits 8-11 = read priority P
+//!            (= the `_P###` in the block's path; other bits unknown)
 //!       u16  stored size in sectors,  u16 flags (unknown; top byte 0x80..)
 //! ASET record, 16 bytes:
 //!       u32       asset name hash
-//!       [u16; 3]  further block indices, 0xFFFF = none (meaning unknown)
-//!       u16       block index
+//!       [u16; 3]  the asset's blocks for quality levels 0, 1, 2 (finest
+//!                 first), 0xFFFF = none
+//!       u16       block index: its level-3 (coarsest) block
 //!       u32       type index
 //! PTHS: one NUL-terminated ASCII path per block, in block order,
 //!       e.g. `blocks\Loading\loading_base_P000_Q3.block`.
@@ -219,9 +221,12 @@ impl Block {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Asset {
     pub name_hash: u32,
-    /// Extra block indices, [`NO_BLOCK`] when unused. Filled only in the
-    /// largest archive; possibly quality or streaming variants.
+    /// The asset's blocks for quality levels 0, 1 and 2 (finest first),
+    /// [`NO_BLOCK`] when it has none at that level. Filled only in the
+    /// largest archive (from the 360 code: the resource manager's levels;
+    /// from samples: each is the block whose path ends `_Q0`, `_Q1`, `_Q2`).
     pub alt_blocks: [u16; 3],
+    /// The asset's level-3 (coarsest) block, which every asset has.
     pub block: u16,
     /// Index into [`WadIndex::type_hashes`].
     pub type_index: u32,

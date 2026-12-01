@@ -1,0 +1,77 @@
+# The on-foot chase camera (360)
+
+What the 360 code shows of her chase camera on foot. The ports are noted
+where they landed. Everything here is research; no code or data from the
+program is committed.
+
+## The camera and its modes
+
+- Her `Human` player state (0x82443718) makes the chase camera (class
+  0x820F0290, built by 0x824C2ED0) and the limp-body camera (0x820EC978).
+- The player's modes are `PgPlayerHumanMode`, `PgPlayerEnterSeatMode`,
+  `PgPlayerSeatedMode`, `PgPlayerModeMinigame`, `PgPlayerBinocularsMode`
+  and `PgPlayerPDAMapMode`.
+- The human mode (0x82443AC8) answers the seat-entering message (kind 2,
+  unless the vehicle's flag 0x40000000 holds it) by switching to the
+  enter-seat mode (0x82443D00). That mode builds the seat's own camera from
+  the vehicle's records (0x8243EAC0: the seat's camera, table 0x83652FE8;
+  the car or tank preset, 0x83652EF0; the turret camera, 0x83652F6C). The
+  seated mode (0x824440B0) keeps the same camera. A hijack is an entering,
+  so its camera is the seat's from the start. The hijack script
+  (`MrxActionHijack`) only sets depth of field and field of view per
+  section. Ported: #923.
+
+## The rig
+
+- The update is 0x824C5520. The camera keeps a yaw (+0x608) and a 0..1
+  pitch share (+0x60C). Its place and its focus are each a quadratic blend
+  (de Casteljau, 0x824B95D0) of three of its six rig points (+0x708..+0x74C)
+  by the share, set at her place and turned by the yaw plus a half turn.
+- The points ease to their stance's table, keeping 0.85 of the gap each
+  sixtieth (0x824C3158 → 0x824C64B0 → 0x824BB050). Ported: #920 (place),
+  #924 (easing).
+- The tables are (up, back), place three then focus three:
+  - **Standing**, 0x82DE6D7C: (3.5, 1.4) (2.1, 3.0) (0.5, 1.25);
+    (2, 0) (1.5, 0) (2, 0).
+  - **Aimed in** (the camera's +0x7CD), 0x82DE6DC4: (2.8, 1.25)
+    (1.75, 3.0) (0.7, 0.9); (1.85, -0.2) (1.75, 0) (1.8, 0). Every height
+    is lowered 0.3, or 0.5 when table 0x83657B94's record names kind
+    0xC8886020.
+
+### Parked: the other rig sets
+
+0x824C3158 picks three more sets from the character's controller record
+(table 0x83657B94: the record whose +0x170 picks the swim speeds, 4 or 5
+for swimming, in 0x82179350). Which states these sets belong to is not
+established. The writers of +0x314 and of +0x414 = 3 were not found by
+direct stores, and the alpha's notes disagree on +0x414 (a sneak flag in
+`ai.rs`, crouched in `binocular_camera.rs`).
+
+- **A**: place (3.75, 1.5625) (1.25, 6.25) (-1.5, 2.75); look
+  (-1.25, -2.1875) (3.75, -1.5625) (3.75, -1.5625). Used when the record's
+  +0x314 byte is set and the linked record at +0x2F0 has +0x170 = 0, or
+  when +0x170 = 2 for more than 5 frames with +0x2F4 and +0x314 set.
+- **B**, 0x82DE6E0C: place (1.95, 1.5) (0.8, 3.75) (0.45, 1.5); look
+  (0.5, 0) (0.5, 0) (2.2, 0). Used when +0x414 = 3, or when a flag of
+  table 0x83657C10's record is set.
+- **C**: place (4, 4) (1, 8) (-2, 4); look (0, 0) (1, 0) (2, 0). Used
+  when she is in table 0x836540FC with its [1] = 0.
+
+## The stick
+
+See `crates/m2-engine/src/pad_camera.rs`: the dead zone, the curves, the
+inertia, the extra rate and the sensitivity presets (0x8285A770,
+0x824C5200, 0x824C2DD0, 0x824C2C18, 0x824C6270).
+
+## Auto-look
+
+- The target (0x824C42E0) is chosen among the other people. It must be one
+  whose point 0.875 m up is within the view (dot over 0.95), on screen
+  (0x824C4150) and with a clear line from the eye; the one nearest the
+  middle wins.
+- The lock (0x824C4B70) is taken as she aims in. Each axis's pull is held
+  to 1 less the stick's size on that axis. Past 2 m, with the pitch pull
+  over 0.5, the share is set so the view passes through the target
+  (0x824C2A38). Within 5 degrees, the yaw turns onto it by the yaw pull.
+- Ported: #926. Not ported: the aim-assist yaw correction (0x824C5098,
+  0x824BAB40) and the yaw pull's body test.
