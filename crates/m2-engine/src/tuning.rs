@@ -48,6 +48,10 @@ pub struct VehicleTuning {
     /// Health below which it burns down by itself (`TickDamage`'s field
     /// 9a6663a4: the AMX-30's 30).
     pub burns_below: Option<f32>,
+    /// Its `PhysicsPropertyGravityScaler` `Scale`: how many times the
+    /// world's gravity pulls its bodies (2 on the tanks, the AMX30 AA's 1;
+    /// none on cars, boats or helicopters).
+    pub gravity_scale: Option<f32>,
     /// What rounds do to it, of their damage, by its `ModifierKey` in the
     /// game's damage table (an M151's `Car`: a rifle round a fortieth).
     pub rounds: Option<RoundScale>,
@@ -878,6 +882,12 @@ pub struct Springs {
     pub extra: f32,
     /// Its weight on the ground, of its plain weight (`GravityFactor`).
     pub gravity_factor: f32,
+    /// Each axle's wheel radius, metres (`FrontWheelRadius`,
+    /// `RearWheelRadius`): what the 360's wheel ray is cast with
+    /// (0x8219EF90 keeps it at the wheel's +0x108, 0x8219F510 casts L + it),
+    /// not the model's wheel. 0 without one: the model's is used
+    /// (inferred).
+    pub radius: (f32, f32),
 }
 
 impl Springs {
@@ -889,6 +899,7 @@ impl Springs {
         squeeze: (0.2, 0.2),
         extra: 0.0,
         gravity_factor: 2.0,
+        radius: (0.0, 0.0),
     };
 
     /// One axle's (front, the steering one, or back) strength, damp,
@@ -908,6 +919,13 @@ impl Springs {
     /// An axle's spring's unloaded length, metres.
     pub fn length(&self, front: bool) -> f32 {
         self.axle(front).2
+    }
+
+    /// The radius an axle's wheel ray is cast with: the template's, else
+    /// `model`'s wheel.
+    pub fn wheel_radius(&self, front: bool, model: f32) -> f32 {
+        let r = if front { self.radius.0 } else { self.radius.1 };
+        if r > 0.0 { r } else { model }
     }
 }
 
@@ -1362,7 +1380,61 @@ impl KeyTable {
     pub fn either(&self, a: u32, b: u32) -> Option<u32> {
         self.get(a, b).or_else(|| self.get(b, a))
     }
+
+    /// Whether `key` is one of its rows' or columns' keys (not looked up
+    /// as the first).
+    pub fn has(&self, key: u32) -> bool {
+        self.rows.contains(&key) || self.columns.contains(&key)
+    }
+
+    /// Both words of cell `row` by `column` (keys missing find the first
+    /// row or column).
+    fn words(&self, row: u32, column: u32) -> (u32, u32) {
+        let r = self.rows.iter().position(|&k| k == row).unwrap_or(0);
+        let c = self.columns.iter().position(|&k| k == column).unwrap_or(0);
+        self.cells
+            .get(r * self.columns.len() + c)
+            .copied()
+            .unwrap_or((0, 0))
+    }
+
+    /// The sound table's cue for two things of `SoundKey`s `a` and `b`
+    /// meeting, `damaging` when the damage table's cell for the two is
+    /// over 0. From the 360 code (0x8235E850 -> 0x82398958): the cell
+    /// for `a`, `b`, else (both its words 0) for `b`, `a`; its first word
+    /// where the second is 0 or the meeting is damaging, else its second;
+    /// `None` where that is 0.
+    pub fn contact_cue(&self, a: u32, b: u32, damaging: bool) -> Option<u32> {
+        let (mut first, mut second) = self.words(a, b);
+        if first == 0 && second == 0 {
+            (first, second) = self.words(b, a);
+        }
+        let cue = if first != 0 && (second == 0 || damaging) {
+            first
+        } else {
+            second
+        };
+        (cue != 0).then_some(cue)
+    }
 }
+
+/// How loud a contact's cue plays (of its usual) for `closing` (m/s,
+/// the contact's closing speed): `closing / (closing + 5)`. From the 360
+/// code: 0x8235E798 plays a contact at 1 - 5 / (x + 5) (0x820BAEE8 1.0,
+/// 0x820BAF84 5.0), x the collision event's closing speed (its +0x38, the
+/// contacts' summed closing speed, 0x82162BB8).
+pub fn contact_level(closing: f32) -> f32 {
+    let x = closing.max(0.0);
+    x / (x + CONTACT_SOFTNESS)
+}
+
+/// The closing speed (m/s) at which a contact plays at half: 0x820BAF84.
+pub const CONTACT_SOFTNESS: f32 = 5.0;
+
+/// How many contacts are heard a frame: the 360's sound pump keeps the
+/// three of the most mass between them (0x82361CE8, three slots, the
+/// least replaced by one of more).
+pub const CONTACTS_HEARD: usize = 3;
 
 /// The damage table's asset type.
 pub const DAMAGE_TABLE_TYPE: u32 = 0xde98_2d61;
@@ -1402,6 +1474,28 @@ impl DamageTable {
         let r = self.rows.iter().position(|&k| k == target)?;
         let c = self.columns.iter().position(|&k| k == damage)?;
         self.cells.get(r * self.columns.len() + c).copied()
+    }
+
+    /// A table of `rows` (target keys) by `columns` (damage keys), its
+    /// `cells` row by row (for tests and tools).
+    pub fn from_cells(rows: Vec<u32>, columns: Vec<u32>, cells: Vec<f32>) -> Self {
+        Self {
+            rows,
+            columns,
+            cells,
+        }
+    }
+
+    /// As [`scale`](Self::scale), as the 360's area damage looks it up
+    /// (0x823987D0): a key the table lacks finds its first row or column
+    /// (0 for an empty table).
+    pub fn cell(&self, target: u32, damage: u32) -> f32 {
+        let r = self.rows.iter().position(|&k| k == target).unwrap_or(0);
+        let c = self.columns.iter().position(|&k| k == damage).unwrap_or(0);
+        self.cells
+            .get(r * self.columns.len() + c)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Its targets' keys (rows) and its damage kinds' keys (columns).
@@ -1667,6 +1761,23 @@ pub fn human_motion(db: &Layer<'_>) -> HashMap<u32, crate::on_foot::HumanMotion>
         .collect()
 }
 
+/// Every person template's `_HumanPhysics` `TossGetupSeconds` (+0x80; 3.0
+/// on every human template, PC data), by id: how long someone thrown off
+/// a vehicle lies before getting up (0x822A1B70's toss, through
+/// [`crate::melee::knockdown_seconds`]).
+pub fn toss_getup_seconds(db: &Layer<'_>) -> HashMap<u32, f32> {
+    let physics = Table::new(db, "_HumanPhysics");
+    let field = name_hash("TossGetupSeconds");
+    physics
+        .records
+        .keys()
+        .filter_map(|&id| {
+            let record = physics.of_template(id).first()?;
+            Some((id, physics.float(record, field)?))
+        })
+        .collect()
+}
+
 /// `_HumanPhysics`'s swimming speeds, m/s: `SwimWalkSpeed`,
 /// `SwimJogSpeed`, `SwimRunSpeed` and `SwimSprintSpeed` (field names from
 /// the exe's reflection registration of `_HumanPhysics`, 0x823EAE98,
@@ -1783,6 +1894,10 @@ pub struct HandGun {
     pub hint: Option<crate::weapons::FireHint>,
     /// Rounds a shot (`iBulletsPerShot`: the shotgun's 10, else 1).
     pub pellets: u32,
+    /// `MaxAimAngleAi`, radians (15 degrees when the record gives none):
+    /// how far off a soldier's facing he fires it
+    /// ([`crate::weapons::ai_hand_arc`]).
+    pub aim_ai: f32,
 }
 
 impl HandGun {
@@ -1799,6 +1914,7 @@ impl HandGun {
             damage_key: w.ammo.key,
             hint: w.hint,
             pellets: w.pellets,
+            aim_ai: w.aim_ai,
         }
     }
 }
@@ -1838,6 +1954,10 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
                         .word(r, name_hash("iBulletsPerShot"))
                         .map_or(1, |c| c & 0xff)
                         .max(1),
+                    aim_ai: weapon
+                        .float(r, name_hash("MaxAimAngleAi"))
+                        .unwrap_or(15.0)
+                        .to_radians(),
                 },
             ))
         })
@@ -1873,6 +1993,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
     let hint = Table::new(db, "ObjectHint");
     let stimulus = Table::new(db, "Stimulus");
     let fudge = Table::new(db, "ExplosionFudge");
+    let scaler = Table::new(db, "PhysicsPropertyGravityScaler");
     let tick = Table::new(db, "TickDamage");
     let modifier = Table::new(db, "ModifierKey");
     let heli = Table::new(db, "_HelicopterPhysics");
@@ -1926,6 +2047,11 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                 audibility: stimulus.get(id, "Audibility"),
                 blast_scale: fudge.number(id, BLAST_SCALE),
                 burns_below: tick.number(id, BURNS_BELOW),
+                gravity_scale: scaler
+                    .of_template(id)
+                    .first()
+                    .and_then(|r| scaler.float(r, name_hash("Scale")))
+                    .filter(|s| s.is_finite()),
                 // The whole vehicle's key: its record with no `Name` (the
                 // named ones are parts).
                 rounds: whole_key(&modifier, id).and_then(|key| damage?.rounds(key)),
@@ -2065,6 +2191,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         ),
                         extra: f("ExtraInvisibleSpringLength", d.extra).max(0.0),
                         gravity_factor: f("GravityFactor", d.gravity_factor),
+                        radius: length("FrontWheelRadius", "RearWheelRadius", d.radius),
                     })
                 })(),
                 tyres: (|| {
@@ -2402,6 +2529,58 @@ mod tests {
     }
 
     use super::*;
+
+    // The area damage's lookup (0x823987D0): a key the table lacks finds
+    // the first row or column.
+    #[test]
+    fn a_missing_key_finds_the_first_row_or_column() {
+        let t = DamageTable {
+            rows: vec![1, 2],
+            columns: vec![10, 20],
+            cells: vec![0.0, 0.5, 0.7, 0.25],
+        };
+        assert_eq!(t.cell(2, 20), 0.25);
+        assert_eq!(t.cell(2, 99), 0.7);
+        assert_eq!(t.cell(99, 20), 0.5);
+        assert_eq!(t.scale(2, 99), None);
+    }
+
+    /// A sound table of rows and columns keys 1 and 2: 1 x 2 has both
+    /// words (0xa, 0xb), 2 x 1 has only a second (0, 0xc), 2 x 2 only a
+    /// first (0xd, 0), 1 x 1 none.
+    fn contact_table() -> KeyTable {
+        let mut d = vec![0u8; 0x50];
+        d[0x48..0x4c].copy_from_slice(&2u32.to_le_bytes());
+        d[0x4c..0x50].copy_from_slice(&2u32.to_le_bytes());
+        for w in [1u32, 2, 1, 2, 0, 0, 0xa, 0xb, 0, 0xc, 0xd, 0] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        KeyTable::parse(&d).expect("a table")
+    }
+
+    #[test]
+    fn a_contact_is_heard_by_the_cells_first_word_if_damaging_else_its_second() {
+        let t = contact_table();
+        assert_eq!(t.contact_cue(1, 2, true), Some(0xa));
+        assert_eq!(t.contact_cue(1, 2, false), Some(0xb));
+        // Only a second word: it, damaging or not.
+        assert_eq!(t.contact_cue(2, 1, true), Some(0xc));
+        // Only a first word: it either way.
+        assert_eq!(t.contact_cue(2, 2, false), Some(0xd));
+        // An empty cell looks the other way round: 1 x 1 is its own
+        // other way, so none.
+        assert_eq!(t.contact_cue(1, 1, true), None);
+        // A key the table lacks finds the first row (1).
+        assert_eq!(t.contact_cue(9, 2, false), Some(0xb));
+    }
+
+    #[test]
+    fn a_contact_plays_louder_the_faster_it_closes() {
+        assert_eq!(contact_level(0.0), 0.0);
+        assert_eq!(contact_level(5.0), 0.5);
+        assert!((contact_level(15.0) - 0.75).abs() < 1e-6);
+        assert_eq!(contact_level(-1.0), 0.0);
+    }
 
     // The field names hash to the keys the AMX-30's components use.
     #[test]
@@ -2790,4 +2969,41 @@ mod tests {
         );
         close(b.slowing(false, 20.0, 0.0, 0.0, 1.0, 0.0), 1.5);
     }
+}
+
+/// One of a car's `_CarWheel` records: the node its wheel is at and whether
+/// it is on the back axle. The 360 code builds a car's wheels from these
+/// alone (0x8219B5A0 walks the object's wheel store 0x83651D2C, one wheel
+/// each through 0x8219EF90): the spring top is that node's place raised by
+/// its axle's squeeze length, and the record's +0x10 picks the axle (0 the
+/// front's fields, else the back's). A trailer's front "wheels" are its
+/// landing legs, its second axle no wheel at all (Xenia wheels2: the Fuel
+/// Trailer's two legs' springs at -0.28 m long at contact, its one axle's at
+/// 0.32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarWheel {
+    /// The node's name hash (field 0xF0AD2D6E, +0x0).
+    pub node: u32,
+    /// On the back axle (field 0xFA8F0BBF, +0x10, not 0).
+    pub back: bool,
+}
+
+/// Every template's `_CarWheel` records, by template id, in record order.
+pub fn car_wheels(db: &Layer<'_>) -> HashMap<u32, Vec<CarWheel>> {
+    let t = Table::new(db, "_CarWheel");
+    t.templates()
+        .map(|id| {
+            let wheels = t
+                .of_template(id)
+                .iter()
+                .filter_map(|r| {
+                    Some(CarWheel {
+                        node: t.word(r, 0xf0ad_2d6e)?,
+                        back: t.word(r, 0xfa8f_0bbf)? != 0,
+                    })
+                })
+                .collect();
+            (id, wheels)
+        })
+        .collect()
 }
