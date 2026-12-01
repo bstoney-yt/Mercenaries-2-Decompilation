@@ -1,0 +1,88 @@
+name: Function finding
+description: An address in the Xbox 360 program and what it does, with your evidence.
+title: "Finding: <address> <proposed name>"
+labels: ["function-finding"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping map the 360 program. Read [docs/CONTRIBUTING-RE.md](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/blob/main/docs/CONTRIBUTING-RE.md) first.
+
+        **Never paste decompiler or disassembler output, game files, extracted assets or executable bytes, or screenshots of any of them.** Describe the behavior in your own words. Issues that include them are removed.
+  - type: input
+    id: address
+    attributes:
+      label: Address
+      description: The entry address in the Xbox 360 retail program (image base 0x82000000).
+      placeholder: "0x82152E20"
+    validations:
+      required: true
+  - type: input
+    id: name
+    attributes:
+      label: Proposed name
+      placeholder: "PhysicsWorld::Step"
+  - type: input
+    id: signature
+    attributes:
+      label: Signature
+      placeholder: "void (PhysicsWorld *this, float dt)"
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Physics frame
+        - Vehicle drive
+        - Helicopters, deliveries, winch
+        - Hijack
+        - On-foot movement
+        - Camera
+        - Melee
+        - Ragdoll and get-up
+        - Weapons and homing
+        - Explosions and destruction
+        - Soldier AI
+        - Pursuits and faction standing
+        - Traffic and civilians
+        - Hibernation and world streaming
+        - Missions and Lua natives
+        - Economy, shops, support, strikes
+        - UI, HUD, PDA
+        - Animation
+        - Music and sound
+        - Renderer effects
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What it does
+      description: In your own words, including the constants, offsets and structure layouts it uses.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: How you know. Name the callers, the data it reads, where its values come from and go to, and any emulator memory reads or footage measurements. No pasted listings.
+    validations:
+      required: true
+  - type: dropdown
+    id: confidence
+    attributes:
+      label: Confidence
+      options:
+        - Verified (checked against the running game)
+        - Traced (followed in the code)
+        - Guessed (from names, strings or call shape)
+    validations:
+      required: true
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Ground rules
+      options:
+        - label: This contains no decompiler or disassembler output, game files, extracted assets or executable bytes, and I used my own legally obtained copy.
+          required: true
