@@ -1509,6 +1509,9 @@ pub struct Npc {
     /// How high above the ground they were placed, and the seconds since
     /// ([`SPAWN_WATCH`]); `None` until placed.
     placed: Option<(f32, f32)>,
+    /// A fall hurt them soon after being placed (counted once for
+    /// `--spawn-check`).
+    spawn_fell: bool,
     ground: Vec2,
     /// The speed they last moved at (m/s): what a stall is judged by.
     pushed: f32,
@@ -1876,6 +1879,7 @@ impl Npc {
             motion: m2_engine::on_foot::HumanMotion::default(),
             limp_fall: m2_engine::on_foot::LimpFallWatch::default(),
             placed: None,
+            spawn_fell: false,
             ground: Vec2::ZERO,
             pushed: 0.0,
             dither: Default::default(),
@@ -2092,7 +2096,10 @@ impl Npc {
             self.spawn.unwrap_or(0),
             fell.damage
         );
-        self.spawn_hurt(&format!("falls {distance:.1} m for {} damage", fell.damage));
+        self.spawn_hurt(
+            &format!("falls {distance:.1} m for {} damage", fell.damage),
+            true,
+        );
         let (by_her, killed_by_her, alert) = (self.hurt_by_her, self.killed_by_her, self.alert);
         self.last_hit = None;
         let killed = self.hurt(fell.damage, Vec3::ZERO);
@@ -3645,11 +3652,16 @@ impl Npc {
     /// Logs (`spawn-fall:`) a fall's hurt or a death within
     /// [`SPAWN_WATCH`] of being placed, with how high they were placed: a
     /// check that drops from the spawn point hurt nobody they shouldn't.
-    fn spawn_hurt(&mut self, what: &str) {
+    /// Counted (`fall`) once a person, for a fall only: a death from a
+    /// fall is that fall's, and one from gunfire is not the drop's.
+    fn spawn_hurt(&mut self, what: &str, fall: bool) {
         if let Some((above, t)) = self.placed
             && t < SPAWN_WATCH
         {
-            SPAWNS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if fall && !self.spawn_fell {
+                self.spawn_fell = true;
+                SPAWNS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             eprintln!(
                 "spawn-fall: {:08x} placed {above:.2} m above the ground {what} {t:.1} s after",
                 self.spawn.unwrap_or(0)
@@ -3793,7 +3805,11 @@ impl Npc {
         }
         if !self.alive {
             if self.dead_for == 0.0 {
-                self.spawn_hurt("dies");
+                if self.spawn_fell {
+                    self.spawn_hurt("dies of the fall", false);
+                } else {
+                    self.spawn_hurt("dies, not of a fall (not counted)", false);
+                }
             }
             self.dead_for += dt;
             self.rig.advance(dt);
@@ -4566,8 +4582,9 @@ pub const SPAWN_WATCH: f32 = 10.0;
 pub const SPAWN_DROP_LOG: f32 = 0.5;
 
 /// Over the run: everyone placed, those placed [`SPAWN_DROP_LOG`] or more
-/// up, the highest placed (cm), and those hurt by a fall or killed within
-/// [`SPAWN_WATCH`] of being placed. For `--spawn-check`.
+/// up, the highest placed (cm), and the people a fall hurt or killed
+/// within [`SPAWN_WATCH`] of being placed (each once; deaths by gunfire
+/// not counted). For `--spawn-check`.
 static SPAWNS: [std::sync::atomic::AtomicU32; 4] = [
     std::sync::atomic::AtomicU32::new(0),
     std::sync::atomic::AtomicU32::new(0),
@@ -4589,7 +4606,7 @@ pub fn spawn_check_line() -> String {
     let ok = placed > 0 && hurt <= SPAWN_CHECK_MOST_HURT;
     format!(
         "spawn-check: {placed} placed, {up} of them {SPAWN_DROP_LOG} m or more above the ground (highest {:.2} m), \
-         {hurt} hurt by a fall or killed within {SPAWN_WATCH} s: {}",
+         {hurt} hurt or killed by a fall within {SPAWN_WATCH} s: {}",
         highest as f32 / 100.0,
         if ok { "PASS" } else { "FAIL" }
     )
