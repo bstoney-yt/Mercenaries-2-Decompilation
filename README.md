@@ -216,6 +216,8 @@ does and your evidence) with the *Function finding* issue template. No Rust need
 - Commit original Rust code and symbol metadata only. **Never** commit game files,
   extracted assets, executable bytes, decompiler databases or raw decompiler output.
 - Never copy code, shaders or assets from other projects.
+- Want to help without writing Rust? [docs/help-wanted.md](docs/help-wanted.md) lists the
+  parts of the original game's code that still need mapping, and how to write them up.
 
 ## Legal Disclaimer & Anti-Piracy Notice
 

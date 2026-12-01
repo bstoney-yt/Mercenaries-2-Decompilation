@@ -26,6 +26,14 @@ is the judgement of what is actually ported.
 | Merged PRs, 2026-11-17 to 2026-12-01 | 156 |
 | Functions newly cited by those PRs | 379 (209 of them gameplay) |
 
+### Since the baseline
+
+| Date | Change | Functions newly cited | Covered after |
+|---|---|---|---|
+| 2026-12-01 | Hibernation mapped ([hibernation.md](fidelity/hibernation.md)); 43 functions named in Ghidra | 37 (all gameplay) | 2,779 (7.2%); gameplay 2,122 (23%) |
+
+Contributors can help: [help-wanted.md](help-wanted.md).
+
 Havok RTTI survives (324 type descriptors, all `hk*`); the game's own
 classes have none, so the split below is by address range.
 
@@ -101,7 +109,8 @@ code.
 | Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress |
 | Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
-| Hibernation and world streaming | missing | wake 0x8225A6F0, grid loop 0x8225AE18 |
+| Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
+| World streaming | missing | reader state 0x8227CD38 |
 | Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,056 of 1,576 cited); mission flow 0x824B8208, 0x822782D8 |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 |
