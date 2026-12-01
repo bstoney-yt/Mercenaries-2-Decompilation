@@ -1287,6 +1287,30 @@ impl Game {
         // landed on the mountain below and saw the hall overhead).
         let props = scene.props.counts();
         let models_coming = props.loading + props.waiting_near > 0;
+        // The camera's auto-look candidates as she aims in (0x824C42E0):
+        // the people's points 0.875 m up within the view's cone, with a
+        // clear line from the eye ([`Player::auto_look`]).
+        if let (Some(world), Some(p)) = (&scene.world, scene.player.as_mut()) {
+            let eye = p.eye();
+            let view = p.camera_forward();
+            p.look_targets = scene
+                .people
+                .npcs
+                .iter()
+                .filter(|n| n.alive && n.landed)
+                .map(|n| n.character.position + m2_math::glam::Vec3::Y * 0.875)
+                .filter(|&t| (t - eye).normalize_or_zero().dot(view) > 0.95)
+                .filter(|&t| {
+                    let d = t - eye;
+                    let far = d.length() - 0.5;
+                    far <= 0.0
+                        || world
+                            .physics
+                            .cast_ray(eye, d.normalize_or_zero(), far)
+                            .is_none()
+                })
+                .collect();
+        }
         if let Some(world) = &mut scene.world {
             let streaming = world.stats().pending > 0;
             let physics = &mut world.physics;
