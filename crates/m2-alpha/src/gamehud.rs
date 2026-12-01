@@ -2266,8 +2266,12 @@ fn run(
             }
         };
         if tx.send(out).is_err() {
-            return;
+            break;
         }
+    }
+    // The events log's last word as the HUD stops.
+    for line in gui_runtime::fired_summary() {
+        eprintln!("hud events at end: {line}");
     }
 }
 
