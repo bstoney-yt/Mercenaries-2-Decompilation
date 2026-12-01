@@ -1373,6 +1373,8 @@ pub struct Npc {
     hit: bool,
     /// His way to where he is going ([`Route`]).
     pub route: Route,
+    /// A patrol's look ahead for what is in its way ([`Walker`]).
+    walker: Walker,
     /// Rounds left in the burst he is firing, and seconds since his last.
     burst: u32,
     since_shot: f32,
@@ -1840,6 +1842,7 @@ impl Npc {
             cover: None,
             hit: false,
             route: Route::default(),
+            walker: Walker::default(),
             burst: 0,
             since_shot: f32::INFINITY,
             flee: None,
@@ -2980,6 +2983,54 @@ impl Npc {
         self.dither.mark_for(at, 10.0);
     }
 
+    /// A patrol's move along its leg to `node` at `speed` ([`Walker`]):
+    /// straight at the node, unless his sweep met something, then his
+    /// way past it.
+    fn walk_leg(
+        &mut self,
+        physics: &Physics,
+        rng: &mut Rng,
+        node: Vec3,
+        speed: f32,
+        dt: f32,
+    ) -> Vec3 {
+        let at = self.character.position;
+        self.walker.probe -= dt;
+        if self.walker.probe <= 0.0 {
+            let feet = physics.path_ground(at, None).map_or(at, |(g, _)| g);
+            let to = (node - at).with_y(0.0);
+            let ahead = m2_engine::path_search::lookahead(2.0 * self.character.radius, speed, dt)
+                .min(to.length());
+            let point = feet + to.normalize_or_zero() * ahead;
+            let up = Vec3::Y * (SEARCH_HEIGHT * 0.5 + 0.25);
+            let half = Vec3::new(2.0 * self.character.radius, SEARCH_HEIGHT - 0.25, 0.1) * 0.5;
+            match physics.sweep_obstacle(feet + up, point + up, half, None) {
+                Some(o) if !o.ground => {
+                    self.walker.probe = PROBE_BLOCKED;
+                    if self.walker.past.is_none() {
+                        let past = past_obstacle(&o, feet, node);
+                        self.walker.past = Some(past);
+                        eprintln!(
+                            "patrol-walk: {:08x} met something at {:.1} on its leg; finding a way past it to {past:.1}",
+                            self.spawn.unwrap_or(0),
+                            o.point
+                        );
+                    }
+                }
+                _ => self.walker.probe = PROBE_CLEAR + rng.range(0.0, 1.0),
+            }
+        }
+        match self.walker.past {
+            Some(past) if (past - at).with_y(0.0).length() > 0.6 => self.steer_to(past, speed, dt),
+            _ => {
+                if self.walker.past.take().is_some() {
+                    self.route = Route::default();
+                }
+                (node - at).with_y(0.0).normalize_or_zero() * speed
+            }
+        }
+    }
+
     /// The velocity his move toward `goal` at `speed` asks for this tick,
     /// as the 360's steer gives it (0x822D19C8): at his way's point ahead
     /// when he has a way ([`Route`]), else straight at the goal; flat;
@@ -3856,6 +3907,8 @@ impl Npc {
             self.post_at = None;
             self.returning = false;
         }
+        // The node a patrol walks to this tick, and at what speed.
+        let mut leg: Option<(Vec3, f32)> = None;
         match &mut self.brain {
             _ if self.flee.is_some() => {}
             _ if self.alarm.is_some() => {
@@ -3908,8 +3961,9 @@ impl Npc {
                         } else {
                             *next = n as usize;
                         }
+                        self.walker.leg_done();
                     } else {
-                        wanted = flat.normalize() * speed;
+                        leg = Some((route[*next], speed));
                     }
                 }
             }
@@ -3986,6 +4040,11 @@ impl Npc {
             };
             self.reached = true;
             self.ended = true;
+        }
+        if let Some((node, speed)) = leg {
+            wanted = self.walk_leg(physics, rng, node, speed, dt);
+        } else {
+            self.walker = Walker::default();
         }
         // Called over to a thing: to its seat's entrance, at a walk.
         if let Some(way) = self.walk_to_use(dt) {
@@ -4096,6 +4155,80 @@ pub struct Route {
     /// The search under way, stepped by the manager
     /// ([`People::serve_paths`]); meanwhile he heads straight at the goal.
     pending: Option<Box<m2_engine::path_search::Pending>>,
+}
+
+/// A patrol's look along its leg for what is in its way, as the 360's
+/// on-foot mover keeps it (0x822E2770 on the list 0x822C1390 made).
+///
+/// From the 360 code: the mover steers at a point ahead on its list
+/// (0x822D19C8). 0x822E2770 sweeps a box toward that point (0x82166880,
+/// the path layers 0x6008651E) again 0.5 s after it met something, else
+/// 0.5 to 1.5 s (at random) after. While it meets something, 0x822BED80
+/// asks for a way past it: to the point on the list 1.6 m beyond the
+/// furthest of what a 0.8 m wide, 1.5 m high box swept 8 m on along the
+/// list meets (0x822E2DF8, 0x822E38F0), by the path search
+/// (0x822E64A8), whose way 0x822BF1C0 splices into the list. Nothing in
+/// it keeps him off a drop; the search's ledge check does
+/// ([`m2_engine::path_search::Pending::begin_on_foot`]).
+///
+/// Stand-ins: the sweep's box is the search's (his width, 1.25 m high,
+/// 0x822E6FD8's), toward the point [`m2_engine::path_search::lookahead`]
+/// on along the leg; the goal past the obstacle is on the leg, at most
+/// its node (the 360's list goes on past it), measured from the met
+/// body's own box rather than a second 8 m box sweep; the way is
+/// followed with [`Npc::steer_to`] (no way found: straight at the goal,
+/// as there).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Walker {
+    /// Seconds to the next sweep.
+    probe: f32,
+    /// The point past what was in the way that he is finding his way to.
+    past: Option<Vec3>,
+}
+
+/// After a sweep that met something, the next is this soon, seconds
+/// (0x822E2770).
+pub const PROBE_BLOCKED: f32 = 0.5;
+/// After a clear sweep, the next is this soon plus up to a second more
+/// at random (0x822E2770).
+pub const PROBE_CLEAR: f32 = 0.5;
+/// How far beyond the far side of what is in the way the goal is, metres
+/// (0x822E2DF8's 1.6).
+pub const PAST_BEYOND: f32 = 1.6;
+
+impl Walker {
+    /// Reached the node: the next leg starts clear.
+    fn leg_done(&mut self) {
+        self.past = None;
+    }
+}
+
+/// The goal past `o` for someone at `from` walking toward `node`
+/// (0x822E2DF8): [`PAST_BEYOND`] beyond the furthest of `o`'s box corners
+/// along the leg, at most `node`; `node` when nothing of it lies ahead.
+pub fn past_obstacle(o: &m2_engine::path_search::Obstacle, from: Vec3, node: Vec3) -> Vec3 {
+    let leg = (node - from).with_y(0.0);
+    let len = leg.length();
+    if len < 1e-3 {
+        return node;
+    }
+    let dir = leg / len;
+    let (at, turn) = o.pose;
+    let far = (0..8)
+        .map(|i| {
+            let c = Vec3::new(
+                if i & 4 != 0 { o.max.x } else { o.min.x },
+                if i & 2 != 0 { o.max.y } else { o.min.y },
+                if i & 1 != 0 { o.max.z } else { o.min.z },
+            );
+            (at + turn * c - from).with_y(0.0).dot(dir)
+        })
+        .fold(f32::MIN, f32::max);
+    if far <= 0.0 {
+        return node;
+    }
+    let d = (far + PAST_BEYOND).min(len);
+    from + dir * d + Vec3::Y * (node.y - from.y) * (d / len)
 }
 
 /// Where the soldiers' fight time goes, by part, since last logged (the
@@ -4262,6 +4395,12 @@ impl m2_engine::path_search::PathWorld for OnFoot<'_> {
     }
     fn body(&mut self, id: u64) -> Option<m2_engine::path_search::Obstacle> {
         self.physics.obstacle(id)
+    }
+    fn under(&mut self, at: Vec3) -> Option<m2_engine::path_search::Obstacle> {
+        self.physics.path_under(at, None)
+    }
+    fn floor_at(&mut self, top: Vec3, len: f32) -> Option<f32> {
+        self.physics.path_floor(top, len, None)
     }
 }
 
@@ -4867,7 +5006,7 @@ impl People {
                 height: SEARCH_HEIGHT,
             };
             let mut world = OnFoot { physics, hints };
-            npc.route.pending = Some(Box::new(m2_engine::path_search::Pending::begin(
+            npc.route.pending = Some(Box::new(m2_engine::path_search::Pending::begin_on_foot(
                 &mut world,
                 size,
                 npc.character.position,
@@ -7639,6 +7778,87 @@ pub(crate) mod tests {
 
     pub(crate) fn rig() -> Rig {
         super::empty_rig()
+    }
+
+    /// A crate across a patrol's leg: his sweep meets it, he finds his
+    /// way past it (0x822E2770, 0x822E2DF8) and walks on to his node,
+    /// never through it.
+    #[test]
+    fn a_patrol_finds_his_way_round_a_crate() {
+        let mut physics = ground();
+        // 4 m wide, 1.5 m high, 1 m deep, across the leg at z 6.
+        let shape = CollisionShape::cuboid(Vec3::new(2.0, 0.75, 0.5));
+        physics.add_static(
+            StaticKey::Entity(5),
+            &shape,
+            Vec3::new(0.0, 0.75, 6.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let route = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 12.0)];
+        let brain = Brain::Patrol {
+            route,
+            next: 1,
+            step: 1,
+            wait: 0.0,
+        };
+        let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        let mut rng = Rng::default();
+        let dt = 1.0 / 60.0;
+        let (mut furthest, mut aside, mut searched): (f32, f32, bool) = (0.0, 0.0, false);
+        for _ in 0..60 * 30 {
+            npc.update(&physics, &mut rng, None, dt);
+            if npc.route.asked {
+                searched = true;
+                People::find_way(&physics, &|_| Vec::new(), &mut npc);
+            }
+            let p = npc.character.position;
+            furthest = furthest.max(p.z);
+            if (5.5..6.5).contains(&p.z) {
+                aside = aside.max(p.x.abs());
+            }
+        }
+        assert!(searched, "his sweep met the crate");
+        assert!(furthest > 11.0, "got past it to his node: {furthest}");
+        assert!(aside > 2.0, "round it, not through it: {aside}");
+    }
+
+    /// Nothing in his way: the sweep finds nothing and he asks no way.
+    #[test]
+    fn a_clear_patrol_leg_asks_no_way() {
+        let physics = ground();
+        let route = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 12.0)];
+        let brain = Brain::Patrol {
+            route,
+            next: 1,
+            step: 1,
+            wait: 0.0,
+        };
+        let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        let mut rng = Rng::default();
+        for _ in 0..60 * 5 {
+            npc.update(&physics, &mut rng, None, 1.0 / 60.0);
+            assert!(!npc.route.asked);
+        }
+    }
+
+    /// The goal past what is in the way: 1.6 m beyond its far side along
+    /// the leg (0x822E2DF8), at most the node.
+    #[test]
+    fn the_goal_past_a_crate_is_beyond_its_far_side() {
+        let o = m2_engine::path_search::Obstacle {
+            point: Vec3::ZERO,
+            id: 1,
+            ground: false,
+            ledge: false,
+            pose: (Vec3::new(0.0, 0.0, 6.0), Quat::IDENTITY),
+            min: Vec3::new(-2.0, 0.0, -0.5),
+            max: Vec3::new(2.0, 1.5, 0.5),
+        };
+        let g = past_obstacle(&o, Vec3::ZERO, Vec3::new(0.0, 0.0, 12.0));
+        assert!((g - Vec3::new(0.0, 0.0, 8.1)).length() < 1e-4, "{g}");
+        let g = past_obstacle(&o, Vec3::ZERO, Vec3::new(0.0, 0.0, 7.0));
+        assert_eq!(g, Vec3::new(0.0, 0.0, 7.0));
     }
 
     #[test]
