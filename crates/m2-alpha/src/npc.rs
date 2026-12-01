@@ -44,6 +44,7 @@
 use std::collections::{HashMap, HashSet};
 
 use m2_engine::ai_anchor::{ANCHORING_SPAWNER, Anchor, SPAWNER_RADIUS};
+use m2_engine::ai_mover::{Mover, PROBE, Sense, Side, State as MoverState, side_point};
 use m2_engine::population::SpawnerSlot;
 use m2_engine::stagger::{Direction, Stagger};
 use m2_engine::tuning::HandGun;
@@ -140,6 +141,19 @@ pub const VEHICLES: u32 = 0x4000_0000;
 /// ([`m2_engine::ai_target::Slot`]); the rest go by their
 /// [`Npc::shooter`] number.
 pub const HER: u32 = u32::MAX;
+/// Her horn's sound in a mind's records: the world object the 360 makes
+/// while she holds the horn ([`People::horn`]).
+pub const HORN: u32 = u32::MAX - 1;
+/// From how far her horn is heard and seen, metres, before a mind's
+/// `Hearing` and `Vision` scale them. From the 360 code: the player
+/// vehicle's update (0x8242E7A0) makes a world object of kind 0x55 at her
+/// as the horn goes down (0x822F1038), its +0x5C 30 (0x820BB1F8) and its
+/// +0x58 40 (0x820BAFA8), and moves it with her while it is held; the
+/// sense query (0x822E89B0) hears an object within its +0x5C and sees it
+/// within its +0x58. A plain object's record lasts 3 s
+/// ([`m2_engine::ai_sense::OBJECT_RECORD_LIFETIME`]).
+pub const HORN_HEARD_FROM: f32 = 30.0;
+pub const HORN_SEEN_FROM: f32 = 40.0;
 
 /// Soldiers come and go within these distances of the player, metres.
 /// Metres: one dropped from the air (a paratrooper) who falls below this
@@ -216,10 +230,10 @@ const HELD_SIGHT: f32 = 1.5;
 /// From how high he sees (his head), and how often he looks, seconds.
 const EYE: f32 = 1.6;
 const LOOK_EVERY: f32 = 0.2;
-/// Seconds a soldier hunts without sight of her before calming down, and
-/// how close to where he last saw her he goes (inferred).
+/// Seconds a soldier hunts without sight of her before calming down
+/// (invented: the 360's combat mover has no such timer; round (d) of the
+/// mover port replaces it).
 const GIVE_UP: f32 = 20.0;
-const CLOSE_ENOUGH: f32 = 2.0;
 /// A person's re-path (0x822BF7A8 -> 0x822BF5E0 -> 0x822BF400): a new way
 /// is searched for when the goal moved more than `REPATH_K` x his squared
 /// flat distance to it plus `REPATH_ADD` (squared, x/z) from the goal the
@@ -240,11 +254,9 @@ const SEARCH_HEIGHT: f32 = 1.5;
 /// nodes a frame between them, within `PATH_TIME`.
 const PATH_STEPS: u32 = 8;
 const PATH_TIME: std::time::Duration = std::time::Duration::from_micros(1500);
-/// Between steps about in a fight: seconds (at least, plus up to), how
-/// far a step goes, metres, and how close he pushes in to her (inferred).
-const STEP_GAP: (f32, f32) = (2.0, 3.0);
-const STEP: (f32, f32) = (3.0, 6.0);
-const PUSH_TO: f32 = 15.0;
+/// How near the combat mover's destination counts as there, metres: the
+/// attack step's 0.1 squared (0x822B3130 -> 0x822CB340, 0x820BB468).
+const MOVER_THERE: f32 = 0.316;
 /// They fire in bursts as their gun's `WeaponHint` has it
 /// ([`FireHint`]): rounds at its `RateOfFire` for `BurstOnLength`, then
 /// `BurstOffLength`'s pause (the close pair within [`FireHint::CLOSE`]),
@@ -598,11 +610,6 @@ pub const STAGGER_CLIPS: [(Stagger, Direction, [u32; 4]); 12] = {
         ),
     ]
 };
-
-/// Over this speed over the ground a person hit counts as on the move
-/// for the stagger picked, m/s (invented: the 360 reads a field of the
-/// movement record whose meaning is not established).
-const STAGGER_MOVING: f32 = 0.5;
 
 /// Someone using a thing by one of its seats ([`crate::social`]): where
 /// they get on, where and which way they sit, and how long a use of the
@@ -1329,6 +1336,10 @@ pub struct Npc {
     /// ([`m2_engine::weapons::AimWander`], [`m2_engine::weapons::Bloom`]).
     pub aim_wander: m2_engine::weapons::AimWander,
     pub bloom: m2_engine::weapons::Bloom,
+    /// The pace their walking picked this tick ([`m2_engine::on_foot::pace`]):
+    /// what the 360 keeps in bits 0x3800 of the character record's +0x3C
+    /// (0x8217A56C), which the stagger picker reads as on the move.
+    pace_now: m2_engine::on_foot::Pace,
     /// Seconds before a vehicle can hurt them again ([`RAM_GAP`]).
     pub rammed: f32,
     cooldown: f32,
@@ -1339,10 +1350,10 @@ pub struct Npc {
     unseen: f32,
     /// Seconds to the next look about.
     look: f32,
-    /// A step about in a fight: where to and for how much longer; and the
-    /// seconds to the next.
+    /// In a fight, the 360's combat mover ([`m2_engine::ai_mover`]); and
+    /// a side-step under way: where to and for how much longer.
+    mover: Option<Mover>,
     step: Option<(Vec3, f32)>,
-    step_wait: f32,
     /// Set by a tick when a soldier throws a grenade, at where; the
     /// fight lobs it.
     pub throws: Option<Vec3>,
@@ -1823,14 +1834,15 @@ impl Npc {
             fires: false,
             aim_wander: Default::default(),
             bloom: Default::default(),
+            pace_now: m2_engine::on_foot::Pace::Still,
             rammed: 0.0,
             cooldown: 0.0,
             ai: AiProfile::default(),
             last_seen: None,
             unseen: 0.0,
             look: 0.0,
+            mover: None,
             step: None,
-            step_wait: 0.0,
             throws: None,
             outfit: Vec::new(),
             grenade_wait: 0.0,
@@ -2250,14 +2262,13 @@ impl Npc {
         if self.down.is_some() || self.swim.is_some() || !self.landed {
             return;
         }
-        let v = self.character.velocity;
         let Some(pick) = stagger::pick(
             &Person {
                 facing: self.facing,
                 player: false,
                 immune: false,
                 crouched: false,
-                moving: Vec2::new(v.x, v.z).length() > STAGGER_MOVING,
+                moving: self.pace_now != m2_engine::on_foot::Pace::Still,
                 since: self.since_stagger,
                 cooldown: stagger::COOLDOWN,
                 reset: stagger::RESET,
@@ -2722,7 +2733,12 @@ impl Npc {
         };
         let asked = Vec2::new(wanted.x, wanted.z);
         let full = self.motion.full_speed().max(1e-4);
-        let (_, pace) = on_foot::pace(&self.motion, asked.length() / full, false, 1.0, false);
+        let (picked, pace) = on_foot::pace(&self.motion, asked.length() / full, false, 1.0, false);
+        self.pace_now = if pace > 0.0 {
+            picked
+        } else {
+            on_foot::Pace::Still
+        };
         let asked = asked.normalize_or_zero() * pace;
         self.ground = on_foot::steer(self.ground, asked, dt);
         if self.ground.length_squared() > 1e-8 {
@@ -3194,55 +3210,95 @@ impl Npc {
             None => false,
         };
         if hiding || covered {
+            self.mover = None;
             self.step = None;
-        } else if !seen || distance > self.fire_hint().range {
-            self.step = None;
-            // Where he last saw her, and she isn't there: on towards the
-            // fight, where she is (invented: he hears it). Along his way
-            // there ([`Npc::steer_to`]): the 360 has no way round of its
-            // own for a chase (the port's side-flipping detour is gone).
-            let dest = if (goal - at).with_y(0.0).length() <= CLOSE_ENOUGH {
-                threat
-            } else {
-                goal
-            };
-            if (dest - at).with_y(0.0).length() > CLOSE_ENOUGH {
-                wanted = self.steer_to(dest, self.push(self.ai.pursue_speed), dt);
-            }
         } else {
-            self.step_wait -= dt;
-            if self.step.is_none() && self.step_wait <= 0.0 {
-                self.step_wait = STEP_GAP.0 + rng.range(0.0, STEP_GAP.1);
-                let toward = to.with_y(0.0).normalize_or(Vec3::Z);
-                let side = Vec3::new(toward.z, 0.0, -toward.x) * rng.range(-1.0, 1.0).signum();
-                let push = distance > PUSH_TO && rng.range(0.0, 1.0) < self.ai.offensive;
-                let way = if push { toward } else { side };
-                let mut length = rng.range(STEP.0, STEP.1);
-                let mut target = at + way * length;
-                if smart.enabled && smart.flank {
-                    // His own side of her, by his spawn: five ways round
-                    // from where he stands, 0 and +-40, +-80 degrees.
-                    let lane = self.spawn.unwrap_or(0).wrapping_mul(2_654_435_761) % 5;
-                    let angle = (lane as f32 - 2.0) * 40f32.to_radians();
-                    let from_her = Quat::from_rotation_y(angle) * -toward;
-                    let post = threat.with_y(at.y) + from_her * smart.flank_distance;
-                    let flat = (post - at).with_y(0.0);
-                    if flat.length() > 1.0 {
-                        length = flat.length().min(STEP.1 * 1.5);
-                        target = at + flat.normalize() * length;
-                    }
+            // The 360's combat mover (`HumanCombat`'s move block,
+            // [`m2_engine::ai_mover`]): it decides to stand, crouch or lie
+            // and fight, side-steps now and then, and without a shot for
+            // 2 s walks to where he last knew her to be, at his
+            // `PursueSpeed`, inside his area only. The attack step moves
+            // him to its destination at its speed (0x822B3130).
+            let mover = self
+                .mover
+                .get_or_insert_with(|| Mover::start(at, self.ai.combat_speed));
+            let side_axis = to.with_y(0.0).normalize_or(Vec3::Z);
+            let probing = mover.probing();
+            let sides = probing.then(|| {
+                // Inferred: a ray from his chest for each of the 360's two
+                // swept probes (0x8215A770).
+                let from = self.chest();
+                [Side::Right, Side::Left].map(|side| {
+                    let way = side_point(at, side_axis, side) - at;
+                    physics
+                        .cast_ray(from, way.normalize_or_zero(), PROBE)
+                        .is_none()
+                })
+            });
+            let sense = Sense {
+                dt,
+                at,
+                target: Some(goal),
+                ground_distance: (goal - at).with_y(0.0).length(),
+                has_shot: seen && distance <= self.fire_hint().range,
+                out_of_area: self.anchor.is_some_and(|a| a.outside(goal)),
+                busy: self.striking > 0.0,
+                one_shot: self.step.is_some(),
+                // Not traced: the area's flags (+0xC bits 3, 4) and mind
+                // +0x70F bit 3 taken as clear.
+                may_crouch: true,
+                may_lie: true,
+                held: false,
+                combat_speed: self.ai.combat_speed,
+                pursue_speed: self.ai.pursue_speed,
+                sides,
+            };
+            let mut roll = || rng.range(0.0, 1.0);
+            let Some(mover) = self.mover.as_mut() else {
+                unreachable!("set above")
+            };
+            let out = mover.tick(&sense, &mut roll);
+            let (mut dest, speed) = (mover.dest, mover.speed);
+            let standing = matches!(mover.state(), MoverState::Stand | MoverState::Crouch);
+            if out.callout {
+                eprintln!(
+                    "people: {:08x} closes in ({:08x})",
+                    self.spawn.unwrap_or(u32::MAX),
+                    m2_engine::ai_mover::CALLOUT
+                );
+            }
+            if let Some(side) = out.side_step {
+                // Invented: the side-step action's clip is not wired, so he
+                // steps the probe's 2 m at his `CombatSpeed`.
+                let target = side_point(at, side_axis, side);
+                eprintln!(
+                    "people: {:08x} side-steps {side:?}",
+                    self.spawn.unwrap_or(u32::MAX)
+                );
+                let fast = self.push(self.ai.combat_speed).max(0.1);
+                self.step = Some((target, PROBE / fast + 0.5));
+            }
+            if smart.enabled && smart.flank && standing && seen && dest.distance(at) < 1e-3 {
+                // Smarter (the alpha's own): his own side of her, by his
+                // spawn: five ways round, 0 and +-40, +-80 degrees.
+                let lane = self.spawn.unwrap_or(0).wrapping_mul(2_654_435_761) % 5;
+                let angle = (lane as f32 - 2.0) * 40f32.to_radians();
+                let post = threat.with_y(at.y)
+                    + Quat::from_rotation_y(angle) * -side_axis * smart.flank_distance;
+                if (post - at).with_y(0.0).length() > 1.0 {
+                    dest = post;
                 }
-                self.step = Some((target, length / (self.push(self.ai.combat_speed))));
             }
             if let Some((target, left)) = &mut self.step {
                 *left -= dt;
                 let target = *target;
-                let flat = (target - at).with_y(0.0);
-                if *left <= 0.0 || flat.length() < 0.5 {
+                if *left <= 0.0 || (target - at).with_y(0.0).length() < 0.3 {
                     self.step = None;
                 } else {
                     wanted = self.steer_to(target, self.push(self.ai.combat_speed), dt);
                 }
+            } else if (dest - at).with_y(0.0).length() > MOVER_THERE {
+                wanted = self.steer_to(dest, self.push(speed), dt);
             }
         }
         // Within reach of her, with nothing between: the 360's
@@ -3308,7 +3364,7 @@ impl Npc {
             } else if covered {
                 "to cover"
             } else if self.step.is_some() {
-                "stepping"
+                "side-stepping"
             } else if seen && distance < reach {
                 "close in"
             } else {
@@ -3564,7 +3620,7 @@ impl Npc {
         } else if self.unseen > LOOK_EVERY * 1.5 {
             "chasing"
         } else if self.step.is_some() {
-            "stepping"
+            "side-stepping"
         } else {
             "shooting"
         })
@@ -3609,6 +3665,7 @@ impl Npc {
         self.alert = false;
         self.last_seen = None;
         self.unseen = 0.0;
+        self.mover = None;
         self.step = None;
         self.route = Route::default();
         self.cover = None;
@@ -3675,6 +3732,8 @@ impl Npc {
     }
 
     fn update(&mut self, physics: &Physics, rng: &mut Rng, threat: Option<Vec3>, dt: f32) {
+        // Not walking this tick unless their walk picks a pace.
+        self.pace_now = m2_engine::on_foot::Pace::Still;
         // Their face goes on while they live; a dead face stays as it
         // was.
         if self.alive {
@@ -4376,6 +4435,8 @@ pub struct People {
     /// From how far she can be heard, metres: her own `Audibility` as
     /// she moves, or her vehicle's.
     pub her_audibility: f32,
+    /// Where her horn sounds while she holds it ([`HORN`]).
+    pub horn: Option<Vec3>,
     /// From how far she can be seen, metres: her vehicle's `Visibility`
     /// while she drives one that has one.
     pub her_visibility: Option<f32>,
@@ -5386,6 +5447,7 @@ impl People {
         };
         self.her_last = threat;
         let her_lane = lane_of(her_speed);
+        let horn = self.horn;
         // Sight checks so far this frame, across all of them.
         let mut looks = 0usize;
         let bodies: Vec<_> = self.vehicle_subjects.iter().map(|v| v.vehicle).collect();
@@ -5563,6 +5625,23 @@ impl People {
                         HER,
                         m2_engine::ai_target::score(d, current, in_slot, worth, seen),
                     );
+                }
+            }
+            // Her horn, heard and seen as any world object is (0x822E89B0):
+            // a record of it in every mind in reach. What the 360's minds
+            // then do with it is not traced (see [`HORN`]).
+            if let Some(h) = horn {
+                let subject = m2_engine::ai_sense::Subject {
+                    position: h,
+                    visibility: HORN_SEEN_FROM,
+                    audibility: HORN_HEARD_FROM,
+                    person: false,
+                    object: true,
+                    forgotten: false,
+                };
+                if let Some(r) = m2_engine::ai_sense::sense(&block, &subject, false, true) {
+                    n.senses.merge(HORN, r);
+                    keep.push(HORN);
                 }
             }
             // Those his looks no longer find stay on record, ageing out
@@ -9005,6 +9084,34 @@ pub(crate) mod tests {
     // the 360 leaves the subject's own body out of the line check
     // (0x822E8DF8 puts its object in the request), so its hull 3 m out
     // does not hide it.
+    // 0x8242E7A0 / 0x822E89B0: her horn is a world object every mind
+    // within its 30 m (times their Hearing) keeps a record of.
+    #[test]
+    fn her_horn_is_heard_within_its_reach() {
+        let physics = ground();
+        let heard = |d: f32| {
+            let mut people = People::default();
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, post, Some(1));
+            n.faction = Some("Vza");
+            n.gun = Some(rifle());
+            n.landed = true;
+            people.npcs.push(n);
+            people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
+            // Behind him, so out of sight: heard or not.
+            people.horn = Some(Vec3::new(0.0, 1.0, -d));
+            for _ in 0..4 {
+                people.war(&physics, None, 0.25);
+            }
+            people.npcs[0]
+                .senses
+                .get(HORN)
+                .is_some_and(|r| r.hearing > 0.0)
+        };
+        assert!(heard(20.0), "within 30 m");
+        assert!(!heard(45.0), "beyond 30 m and out of sight");
+    }
+
     #[test]
     fn a_soldier_sees_a_tank_nose_on() {
         let mut physics = ground();
@@ -9112,12 +9219,30 @@ pub(crate) mod tests {
             calm.update(&physics, &mut rng, Some(Vec3::new(0.0, 1.2, 10.0)), dt);
         }
         assert!(!calm.alert);
-        // Gone past his sight: he runs (at his PursueSpeed) to where he
+        // Gone past his sight: the combat mover holds him 2 s without a
+        // shot (0x822C53F8), then he runs (at his PursueSpeed) to where he
         // last saw her, and doesn't fire.
         let far = Some(Vec3::new(0.0, 1.2, 90.0));
         soldier.fires = false;
-        let start = soldier.character.position;
         let mut shots = 0;
+        let held = soldier.character.position;
+        for _ in 0..115 {
+            soldier.update(&physics, &mut rng, far, dt);
+            shots += usize::from(std::mem::take(&mut soldier.fires));
+        }
+        assert_eq!(
+            soldier.mover.map(|m| m.state()),
+            Some(MoverState::Stand),
+            "fighting standing"
+        );
+        assert!(
+            (soldier.character.position - held).with_y(0.0).length() < 0.2,
+            "held before closing in"
+        );
+        for _ in 0..10 {
+            soldier.update(&physics, &mut rng, far, dt);
+        }
+        let start = soldier.character.position;
         for _ in 0..60 {
             soldier.update(&physics, &mut rng, far, dt);
             shots += usize::from(std::mem::take(&mut soldier.fires));
