@@ -1,16 +1,12 @@
-//! How much of each patrol's walk is over the floor's edge: the straight
-//! legs between its route's nodes against points on the route's Hermite
-//! curve ([`m2_engine::path_curve`]), as the 360's patrols walk it.
+//! Where a patrol's walk leaves the floor: the 360 walks a path entity's
+//! nodes in straight lines (0x822C1390 into 0x822E53C0; the curve walk of
+//! 0x822E55A0 is for `Road` entities only), so a straight leg that crosses
+//! a drop of over 2 m here is a hole in our collision, not in the route.
 //!
-//! The curve points mirror `m2-alpha`'s `npc::walked_route`: a spacing
-//! apart by the curve's measured length (2 m, `PATROL_SAMPLE`; 15 m is the
-//! vehicle follower's), at least 5, and the route's end. The walk
-//! between points is straight. Every 0.5 m along it a ray from 2 m up
-//! finds the floor; a stretch more than 2 m above it is a drop.
-//!
-//! Prints both fort walkway routes of ChiCon001 (#735) and, over every
-//! route whose nodes all stand on statics, how many have a drop walking
-//! straight legs, the curve at 15 m and the curve at 2 m.
+//! Every 0.5 m along each leg a ray from 2 m up finds the floor. Covers
+//! routes whose every node stands within 1 m of a static's floor (terrain
+//! is not loaded here). Prints the two fort walkway routes of ChiCon001
+//! (#735) and every route with a drop, with the leg it is on.
 //!
 //! `cargo run --release -p m2-engine --example patrolfloor -- <install>`
 
@@ -18,29 +14,12 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use m2_assets::{model::Model, ucfx::Ucfx};
-use m2_engine::path_curve::PathCurve;
 use m2_engine::world::WorldIndex;
 use m2_engine::{CollisionShape, Install, Physics, StaticKey};
 use m2_math::glam::Vec3;
 
 /// The fort walkway spawners whose people fell (#735).
 const FORT_WALKS: [u32; 2] = [0x000f_d9b9, 0x000f_d9b6];
-
-fn walked(route: &[Vec3], spacing: f32) -> Vec<Vec3> {
-    let curve = PathCurve::new(route);
-    let mut step = spacing / curve.length.max(1e-3);
-    let mut n = (1.0 / step).floor() as usize;
-    if n < 5 {
-        n = 5;
-        step = 0.2;
-    }
-    let mut out: Vec<Vec3> = (0..n).map(|i| curve.point_at(i as f32 * step).0).collect();
-    let end = route[route.len() - 1];
-    if out.last().is_none_or(|p| p.distance(end) > 0.5) {
-        out.push(end);
-    }
-    out
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::args()
@@ -112,40 +91,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Only routes whose every node stands within 1 m of a static's floor:
     // terrain is not loaded here, so a route on open ground reads as high.
-    let (mut routes, mut counts, mut metres) = (0, [0usize; 3], [0.0f32; 3]);
+    let (mut routes, mut dropping, mut metres) = (0, 0, 0.0);
     for s in &world.spawns {
         if s.route.len() < 2 || s.route.iter().any(|&p| over(p).abs() > 1.0) {
             continue;
         }
         routes += 1;
-        let walks = [
-            s.route.clone(),
-            walked(&s.route, 15.0),
-            walked(&s.route, 2.0),
-        ];
-        let drops: Vec<(f32, f32)> = walks.iter().map(|w| drop(w)).collect();
-        for k in 0..3 {
-            counts[k] += usize::from(drops[k].0 > 0.0);
-            metres[k] += drops[k].0;
-        }
+        let (high, total) = drop(&s.route);
         if FORT_WALKS.contains(&s.entity) {
             println!(
-                "FORT {:08x} {}: over 2 m up: straight legs {:.1} of {:.0} m; curve at 15 m ({} points) {:.1} of {:.0} m ; curve at 2 m {:.1} m -> {}",
-                s.entity,
-                s.name,
-                drops[0].0,
-                drops[0].1,
-                walks[1].len(),
-                drops[1].0,
-                drops[1].1,
-                drops[2].0,
-                if drops[2].0 == 0.0 { "PASS" } else { "FAIL" },
+                "FORT {:08x} {}: {high:.1} of {total:.0} m over 2 m up",
+                s.entity, s.name
             );
         }
+        if high > 0.0 {
+            dropping += 1;
+            metres += high;
+            for (i, w) in s.route.windows(2).enumerate() {
+                let (h, _) = drop(w);
+                if h > 0.0 {
+                    println!(
+                        "DROP {:08x} {:<36} leg {i}->{} {:.1} to {:.1}: {h:.1} m",
+                        s.entity,
+                        s.name,
+                        i + 1,
+                        w[0],
+                        w[1]
+                    );
+                }
+            }
+        }
     }
-    println!(
-        "{routes} routes on statics; with a stretch over 2 m above floor: straight legs {} ({:.0} m), curve at 15 m {} ({:.0} m), curve at 2 m {} ({:.0} m)",
-        counts[0], metres[0], counts[1], metres[1], counts[2], metres[2]
-    );
+    println!("{routes} routes on statics; {dropping} cross a drop over 2 m ({metres:.0} m)");
     Ok(())
 }
