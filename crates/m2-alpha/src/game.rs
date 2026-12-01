@@ -380,9 +380,9 @@ pub struct Game {
     kicks: Vec<(m2_engine::VehicleId, String, f32, f32)>,
     /// Her vehicle disguise ([`crate::disguise`]).
     pub disguise: crate::disguise::Disguise,
-    /// Seconds the scripts asked her pad to shake (`Pg.Rumble`), for the
-    /// pad to take.
-    pub rumble: f64,
+    /// The shakes her pad is asked for (the rumble queue: `Pg.Rumble`, a
+    /// fall's impact), each its seconds, for the pad to take.
+    pub rumble: Vec<f64>,
     /// Scene vehicles that hit a person for at least
     /// [`crate::npc::VEHICLE_HIT_GIVES_AWAY`] since the mission last took
     /// them (her disguise).
@@ -502,6 +502,12 @@ fn own_explosives(combat: &mut Combat, explosives: Vec<(String, u32)>) {
         }
     }
 }
+
+/// A fall's shake of her pad, seconds: light, heavy and deadly (0.15 at
+/// 0x820BB49C, 0.5 at 0x820D9EDC, 1.0 at 0x820BAEE8; 0x82205F20 sends
+/// them to the rumble queue, whose reader takes them as the shake's
+/// length, 0x8226F070).
+pub const FALL_RUMBLE: [f64; 3] = [0.15, 0.5, 1.0];
 
 impl Game {
     pub fn new(scene: Scene, camera: FlyCamera) -> Self {
@@ -681,7 +687,7 @@ impl Game {
             kicks: Vec::new(),
             semi_gain: crate::config::SEMI_ENGINE_GAIN,
             disguise: crate::disguise::Disguise::default(),
-            rumble: 0.0,
+            rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
             scripts_seated: false,
@@ -1886,6 +1892,16 @@ impl Game {
                             }
                         } else {
                             player.update(physics, intent, dt);
+                        }
+                        // A fall that hurt her shakes her pad: for 0.15 s
+                        // light, 0.5 s heavy, 1 s deadly (0x82205F20 sends
+                        // it to the rumble queue before the damage).
+                        if let Some(fell) = &player.fell {
+                            self.rumble.push(match fell.impact {
+                                Some(m2_engine::on_foot::FallImpact::Light) => FALL_RUMBLE[0],
+                                Some(m2_engine::on_foot::FallImpact::Heavy) => FALL_RUMBLE[1],
+                                None => FALL_RUMBLE[2],
+                            });
                         }
                         // Laid on what her crosshair is on, from the gun's
                         // pivot, as a vehicle's turret is laid on it
