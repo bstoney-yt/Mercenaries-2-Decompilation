@@ -1,0 +1,76 @@
+name: Progress site
+
+# Builds the public progress site (site/ + tools/progress-site/build.py) from
+# docs and git history on main, and publishes it to GitHub Pages. Figures
+# only: no game files, no decompiler output. GitHub-hosted runner only; this
+# never runs on the self-hosted machines.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "site/**"
+      - "tools/progress-site/**"
+      - ".github/workflows/pages.yml"
+  schedule:
+    # Daily, so the week-by-week charts roll over even on quiet days.
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "site/**"
+      - "tools/progress-site/**"
+      - ".github/workflows/pages.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: progress-site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The charts read the whole history.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: python tools/progress-site/build.py --out _site --repo-url "${{ github.server_url }}/${{ github.repository }}"
+      - name: Check the site holds figures only
+        run: |
+          # Addresses may appear only on the contributor page, which renders
+          # docs/CONTRIBUTING-RE.md (already public in the repo).
+          if grep -lE '0x8[23][0-9A-Fa-f]{6}' _site/index.html _site/systems.html _site/timeline.html _site/data.json; then
+            echo "program addresses found outside the contributor page" >&2
+            exit 1
+          fi
+          if find _site -type f ! -name '*.html' ! -name '*.css' ! -name '*.json' ! -name '.nojekyll' | grep .; then
+            echo "unexpected file types in the site" >&2
+            exit 1
+          fi
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with:
+          path: _site
+
+  deploy:
+    name: Publish to GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
