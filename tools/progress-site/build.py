@@ -244,6 +244,35 @@ def read_coverage_history(current: dict) -> list[dict]:
     return sorted(rows, key=lambda r: r["date"])
 
 
+def read_links() -> dict:
+    path = SITE_SRC / "links.toml"
+    if not path.exists():
+        return {}
+    return {k: v for k, v in tomllib.loads(path.read_text(encoding="utf-8")).items() if isinstance(v, str) and v}
+
+
+def read_github(repo_url: str) -> dict:
+    """Stars, watchers and forks from the GitHub API. Best effort: the site
+    builds without them (offline, or rate-limited)."""
+    import os
+    import urllib.request
+
+    m = re.match(r"https://github\.com/([^/]+/[^/]+)", repo_url)
+    if not m:
+        return {}
+    req = urllib.request.Request(f"https://api.github.com/repos/{m.group(1)}", headers={"Accept": "application/vnd.github+json", "User-Agent": "progress-site-build"})
+    tok = os.environ.get("GITHUB_TOKEN")
+    if tok:
+        req.add_header("Authorization", f"Bearer {tok}")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            j = json.load(r)
+        return {"stars": j.get("stargazers_count", 0), "watchers": j.get("subscribers_count", 0), "forks": j.get("forks_count", 0)}
+    except Exception as e:  # noqa: BLE001 - optional figure
+        print(f"GitHub counts skipped: {e}", file=sys.stderr)
+        return {}
+
+
 # --------------------------------------------------------------------------
 # data: git history
 
@@ -751,8 +780,41 @@ def build_index(d: dict) -> str:
   </article>
 </section>
 """
+        + follow_card(d)
     )
     return body
+
+
+def follow_card(d: dict) -> str:
+    gh, links, repo = d["github"], d["links"], d["repo_url"]
+    counts = ""
+    if gh:
+        counts = (
+            '<div class="follow-counts">'
+            + "".join(
+                f'<div><b>{fmt(v)}</b><span>{esc(k)}</span></div>'
+                for k, v in (("stars", gh["stars"]), ("watching", gh["watchers"]), ("forks", gh["forks"]))
+            )
+            + "</div>"
+        )
+    btns = [
+        (f"{repo}/subscription", "Watch on GitHub"),
+        (repo, "Star the repository"),
+        (f"{repo}/releases", "Play builds (needs your own copy)"),
+        ("join.html", "Help build it"),
+    ]
+    if links.get("trailer"):
+        btns.insert(0, (links["trailer"], "Watch the trailer"))
+    if links.get("youtube"):
+        btns.insert(1 if links.get("trailer") else 0, (links["youtube"], "YouTube channel"))
+    b = "".join(f'<a class="btn" href="{esc(u)}">{esc(t)}</a>' for u, t in btns)
+    return f"""
+<section class="card follow">
+  <h2>Follow along</h2>
+  {counts}
+  <div class="btns">{b}</div>
+</section>
+"""
 
 
 def build_systems(d: dict) -> str:
@@ -1076,6 +1138,8 @@ def main() -> int:
         "contracts": read_contracts(),
         "history": hist,
         "milestones": read_milestones(),
+        "links": read_links(),
+        "github": read_github(args.repo_url),
     }
 
     if not coverage["measured"].get("functions"):

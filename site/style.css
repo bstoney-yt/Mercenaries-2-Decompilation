@@ -208,3 +208,12 @@ pre { background: var(--bg); border: 1px solid var(--line); padding: 12px; overf
 .faq details { border-bottom: 1px solid var(--line); padding: 10px 0; }
 .faq summary { cursor: pointer; font-weight: 600; }
 .faq details p { margin: 8px 0 0; color: var(--muted); }
+
+/* follow */
+.follow-counts { display: flex; gap: 28px; flex-wrap: wrap; margin-bottom: 14px; }
+.follow-counts b { display: block; font: 700 26px ui-monospace, Consolas, monospace; color: var(--accent); }
+.follow-counts span { font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+.btns { display: flex; flex-wrap: wrap; gap: 8px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid var(--line); border-radius: 3px; color: var(--ink); text-decoration: none; font-weight: 600; font-size: 14px; background: var(--bg); }
+.btn:first-child { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+.btn:hover { border-color: var(--accent); }
