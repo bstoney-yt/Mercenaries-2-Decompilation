@@ -25,6 +25,7 @@ m2-net.workspace = true
 m2-render = { workspace = true, features = ["wgpu"] }
 m2-sys.workspace = true
 mlua.workspace = true
+png = "0.18"
 profiling = { version = "1", features = ["profile-with-tracy"], optional = true }
 serde.workspace = true
 toml.workspace = true
@@ -56,3 +57,7 @@ workspace = true
 # wgpu's and egui's own scopes to a Tracy profiler; see docs/profiling.md.
 [features]
 tracy = ["dep:tracy-client", "dep:profiling"]
+# The play builds: a windowed program (no console window opens with it);
+# the log goes to last-run.log. See src/main.rs and src/errlog.rs.
+windowed = []
+noop = ["m2-render/noop"]

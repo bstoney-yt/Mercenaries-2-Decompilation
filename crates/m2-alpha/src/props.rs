@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use m2_assets::model::ModelInfo;
 use m2_engine::durability::BlastPush;
+use m2_engine::gate::Gate;
 use m2_engine::model::MODEL_TEXTURE_WIDTH;
 use m2_engine::stream::PROP_SIZES;
 use m2_engine::world::ObjectPlacement;
@@ -33,10 +34,6 @@ use m2_render::{DrawQueue, RenderBackend};
 /// prop).
 const CARGO_KG: f32 = 50.0;
 
-/// How far over the bed's floor goods sunk in it start, metres (invented:
-/// a hair, for the solver).
-const BED_CLEAR: f32 = 0.02;
-
 /// A prop riding loose on a vehicle's load bed ([`Props::load`]).
 #[derive(Clone, Copy, Debug)]
 struct Riding {
@@ -49,6 +46,9 @@ struct Riding {
     bounds: (Vec3, Vec3),
     /// Still on the bed, as last seen ([`Props::carry`]).
     aboard: bool,
+    /// Where it was loaded, in the vehicle's frame (for
+    /// [`Props::cargo_from_loaded`]).
+    loaded: Option<Mat4>,
 }
 
 /// One shown.
@@ -81,15 +81,35 @@ struct PropModel {
     /// For a merged batch (a `TINY` model), the entities it is made of: it
     /// isn't drawn while any of them is shown on its own.
     members: Vec<u32>,
+    /// Its hinged leaves, a gate's ([`m2_engine::gate`]), and its
+    /// collision with them swung open.
+    gate: Option<GateModel>,
+}
+
+/// A gate's leaves, and its collision with them open: the 360's leaves
+/// are bodies of their own on their hinges, so where they stand they are
+/// in the way ([`CollisionShape::for_model_posed`]).
+#[derive(Debug)]
+struct GateModel {
+    gate: Gate,
+    open: Option<CollisionShape>,
+}
+
+/// A gate the scripts opened or shut ([`Props::open_gate`]): which way it
+/// is going and how far open it is (0 shut, 1 open).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Swing {
+    open: bool,
+    at: f32,
 }
 
 /// The state layers' models in play.
 #[derive(Debug, Default)]
 pub struct Props {
-    shown: HashMap<u32, Prop>,
+    shown: m2_render::fasthash::FastMap<u32, Prop>,
     /// By hash, once some shown prop wants it: `None` until it has loaded
     /// (and when it failed).
-    models: HashMap<u32, Option<PropModel>>,
+    models: m2_render::fasthash::FastMap<u32, Option<PropModel>>,
     /// Wanted, not yet asked of the loaders.
     waiting: HashSet<u32>,
     /// Asked of the loaders, not yet uploaded.
@@ -133,9 +153,48 @@ pub struct Props {
     heard: HashSet<u32>,
     /// Knocked loose since [`take_knocked`](Self::take_knocked).
     fresh_knocks: Vec<u32>,
+    /// Props that come loose whole are bodies of their own from the start
+    /// (gap P7, [`as_bodies`](Self::as_bodies)), as the 360's props are;
+    /// this keeps them fixed until knocked instead (the port's old way,
+    /// for comparing).
+    pub bodies_off: bool,
+    /// Those that are: put up as sleeping bodies, not knocked by anything.
+    as_body: std::collections::BTreeSet<u32>,
+    /// The material animations playing on them
+    /// ([`play_material_animation`](Self::play_material_animation)).
+    material_anims: HashMap<u32, m2_engine::material_anim::Playing>,
+    /// The part machines of those destroyed, running on
+    /// ([`destroy_parts`](Self::destroy_parts)).
+    part_runners: HashMap<u32, m2_engine::part_runner::Runner>,
+    /// Props whose parts take messages one at a time (a building's node
+    /// destroyed by the scripts): their runners are kept for the parts'
+    /// states, settled or not ([`send_part`](Self::send_part)).
+    kept_runners: HashSet<u32>,
+    /// Their changes since last asked: (entity, change).
+    part_changes: Vec<(u32, m2_engine::part_runner::Change)>,
+    /// The step [`apply_states`](Self::apply_states) is on (one a call,
+    /// a game step).
+    steps: u32,
+    /// Kept runners whose parts' states changed, to be applied the step
+    /// after: (entity, the step it changed on). The 360 queues an
+    /// object's change of state (0x83232DB0) and applies it a step on
+    /// (0x8222D2F0): its shown nodes rebuilt from its parts' states
+    /// (0x821C7648), its physics rebuilt for the parts shown
+    /// (0x82182CE8), the state's commands run (0x82231520).
+    due_states: Vec<(u32, u32)>,
+    /// The states a message put parts in ([`send_part`](Self::send_part)),
+    /// whose effects start as they are applied: (entity, state, step).
+    due_fx: Vec<(u32, u32, u32)>,
+    /// Applied since [`take_applied`](Self::take_applied).
+    applied: Vec<Applied>,
     /// Node matrices of those that move on their own, by entity
     /// ([`crate::moving`]).
     poses: HashMap<u32, Vec<Mat4>>,
+    /// Node matrices of the emplaced gun she mans, turned and tilted to
+    /// where its turret has got ([`set_turned`](Self::set_turned)).
+    turned: HashMap<u32, Vec<Mat4>>,
+    /// The gates opened or shut, by entity, until shut again.
+    swings: HashMap<u32, Swing>,
     /// Those only a support strike brings down (a mission's gates): no
     /// vehicle or common blast knocks them loose.
     pub sturdy: HashSet<u32>,
@@ -152,8 +211,24 @@ pub struct Props {
     /// The templates whose objects are physics props (`_PropPhysics`), by
     /// id: those whose model has no body that moves come loose as one.
     pub physics_props: HashMap<u32, m2_engine::durability::PropPhysics>,
-    /// Shown since their model came in, their collision not yet up.
-    unwalled: HashSet<u32>,
+    /// Each template's `PhysicsPropertyGravityScaler`, by id: its bodies
+    /// are pulled that many times the world's gravity
+    /// ([`Physics::set_debris_gravity`]).
+    pub gravity_scales: HashMap<u32, f32>,
+    /// Shown since their model came in, their collision (or body) not yet
+    /// up: built in order within the rebuild's budget each update
+    /// ([`BuildQueue`]).
+    unwalled: BuildQueue,
+    /// Put up by the scripts from a template with no physics component
+    /// ([`m2_engine::durability::physical`]): drawn, but with no
+    /// collision, as on the 360 (the paradrop plane, whose jumpers are
+    /// made inside it: q618g, 7 of 16 stood on it at 123 m).
+    bodiless: HashSet<u32>,
+    /// Goods standing on a scripts' vehicle's load bed, not loaded yet
+    /// ([`Props::hold_on_bed`]): no collision of their own until they are
+    /// (Xenia p769a: OilCon020's crates had no body until their first
+    /// physics, after the El Grande under them slept).
+    held: HashSet<u32>,
     /// Those a vehicle broke some parts of, a part at a time (a hedge's
     /// sections, a gate's leaf): which parts, and the nodes that hides.
     parts_down: HashMap<u32, PartsDown>,
@@ -167,7 +242,54 @@ pub struct Props {
     /// Wrecked since [`take_fallen`](Self::take_fallen): what falls with
     /// them is brought down too (`DestructionLink`).
     fallen: Vec<u32>,
+    /// What blasts threw, kept in check: past the 360's 40 the lightest
+    /// is taken away ([`m2_engine::disposer`]).
+    disposer: m2_engine::disposer::Disposer,
+    /// Seconds played ([`advance`](Self::advance)), and the eye's last
+    /// place ([`update`](Self::update)): what the disposer weighs by.
+    clock: f32,
+    eye: Vec3,
+    /// Taken away by the disposer since last asked.
+    disposed: Vec<u32>,
+    /// How many props blasts have thrown.
+    thrown: usize,
+    /// Vehicles (by index) and prop bodies in contact the step before
+    /// ([`met_bodies`](Self::met_bodies)).
+    bumping: HashSet<(usize, DebrisId)>,
+    /// The island's placed objects blasts threw, held by the disposer
+    /// too (keys with the top bit set: [`ISLAND`]): each one's first body
+    /// and half its box, for how big it looks.
+    island_thrown: HashMap<u32, (DebrisId, f32)>,
+    /// The island's placed objects the disposer took away, for the world
+    /// to remove ([`take_disposed_island`](Self::take_disposed_island)).
+    disposed_island: Vec<usize>,
 }
+
+/// A prop's parts' states applied ([`Props::apply_states`]): which nodes
+/// that showed and hid, by name hash, and the steps.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Applied {
+    pub entity: u32,
+    /// The step the states changed on (the message's), and the step they
+    /// were applied on.
+    pub sent: u32,
+    pub landed: u32,
+    /// Nodes shown that were hidden, and hidden that were shown.
+    pub shown: Vec<u32>,
+    pub hidden: Vec<u32>,
+    /// How many of its parts are down now.
+    pub down: usize,
+}
+
+/// A prop that is a body of its own near a blast ([`Props::bodies_near`]):
+/// its entity, its template, its bodies and its box as it now stands.
+pub type BodyNear = (u32, u32, Vec<DebrisId>, (Vec3, Vec3));
+
+/// The disposer's keys for the island's placed objects: the object's index
+/// with this bit set. A prop's entity may have it too (`0xA000D60D`): which
+/// a key is goes by [`Props`]'s island entries, not by the bit (q744e: a
+/// thrown prop was taken for an island object and dropped as gone).
+pub const ISLAND: u32 = 0x8000_0000;
 
 /// Which parts of a prop are broken ([`m2_engine::ModelParts`]), and the
 /// nodes hidden for it.
@@ -239,6 +361,54 @@ struct Near {
 /// How long uploading loaded models may take a frame (at least one is).
 const UPLOAD_BUDGET: Duration = Duration::from_millis(4);
 
+/// The rebuild's time each update ([`BuildQueue`]): from the 360 code, 0.01 s
+/// (0x820B7AE0, read in 0x82152780).
+const REBUILD_BUDGET: Duration = Duration::from_millis(10);
+
+/// The objects waiting for their collision or body, as the 360's object
+/// rebuild queue runs them (0x82152780, from the physics manager's update
+/// 0x82152B68):
+/// - in the order they were queued (first in, first built);
+/// - before each build the time since the loop began, by the time base
+///   (TBLr over 0x82E80668's rate), is checked against 0.01 s (0x820B7AE0),
+///   and once over it the loop stops (so at least one builds each update);
+/// - what is left stays queued, in order, for the next update.
+///
+/// The port measures with the wall clock ([`Instant`]). INFERRED: its build
+/// costs differ from the 360's, so where a batch splits differs.
+#[derive(Debug, Default)]
+pub(crate) struct BuildQueue {
+    order: std::collections::VecDeque<u32>,
+    queued: HashSet<u32>,
+}
+
+impl BuildQueue {
+    /// Queues `e` (once).
+    pub(crate) fn insert(&mut self, e: u32) -> bool {
+        let new = self.queued.insert(e);
+        if new {
+            self.order.push_back(e);
+        }
+        new
+    }
+
+    /// Whether `e` waits.
+    pub(crate) fn contains(&self, e: &u32) -> bool {
+        self.queued.contains(e)
+    }
+
+    /// The next to build, if `elapsed` since this update's loop began is
+    /// not over `budget` (checked before each build, 0x82152780).
+    pub(crate) fn next_within(&mut self, budget: Duration, elapsed: Duration) -> Option<u32> {
+        if elapsed > budget {
+            return None;
+        }
+        let e = self.order.pop_front()?;
+        self.queued.remove(&e);
+        Some(e)
+    }
+}
+
 /// Threads decoding models.
 const LOADERS: usize = 3;
 
@@ -254,7 +424,7 @@ const RENEAR: f32 = 50.0;
 
 /// A model decoded on a loading thread (and, for a merged batch, the
 /// entities it is made of), or why not.
-type Load = (u32, Result<(CpuModel, Vec<u32>), String>);
+type Load = (u32, Result<(CpuModel, Vec<u32>, Option<GateModel>), String>);
 
 /// The loading threads: models are asked by hash and come back decoded.
 #[derive(Debug)]
@@ -294,6 +464,12 @@ impl Props {
     /// has them ([`m2_engine::ModelParts`]) and it stands.
     pub fn model_parts(&self, entity: u32) -> Option<&Arc<m2_engine::ModelParts>> {
         let p = self.shown.get(&entity).filter(|p| !p.wrecked)?;
+        self.models.get(&p.model)?.as_ref()?.gpu.parts.as_ref()
+    }
+
+    /// `entity`'s model parts, wrecked or not.
+    fn any_model_parts(&self, entity: u32) -> Option<&Arc<m2_engine::ModelParts>> {
+        let p = self.shown.get(&entity)?;
         self.models.get(&p.model)?.as_ref()?.gpu.parts.as_ref()
     }
 
@@ -363,6 +539,11 @@ impl Props {
         std::mem::take(&mut self.fallen)
     }
 
+    /// The template of shown prop `entity`.
+    pub fn template_of(&self, entity: u32) -> Option<u32> {
+        self.shown.get(&entity).map(|p| p.template)
+    }
+
     /// The model of shown prop `entity`, and where it stands.
     pub fn placed(&self, entity: u32) -> Option<(u32, Vec3)> {
         self.shown.get(&entity).map(|p| (p.model, p.position))
@@ -372,6 +553,20 @@ impl Props {
     /// with, by entity (those left out stand in their rest pose).
     pub fn set_poses(&mut self, poses: HashMap<u32, Vec<Mat4>>) {
         self.poses = poses;
+    }
+
+    /// Draws `entity` with the node matrices `nodes` (an emplaced gun's
+    /// turret turned, [`m2_engine::vehicle::Aimer::pose`]), or in its rest
+    /// pose again with `None`.
+    pub fn set_turned(&mut self, entity: u32, nodes: Option<Vec<Mat4>>) {
+        match nodes {
+            Some(n) => {
+                self.turned.insert(entity, n);
+            }
+            None => {
+                self.turned.remove(&entity);
+            }
+        }
     }
 
     /// Puts up the models of those of `entities` the state layers place
@@ -401,12 +596,35 @@ impl Props {
 
     /// Puts up a prop the scripts make (`Pg.Spawn`), placed as `o` says,
     /// as a layer's would be ([`show`](Self::show)). False if it is up.
+    /// One whose template has no physics component gets no collision
+    /// ([`bodiless`](Self::bodiless)).
     pub fn show_spawned(&mut self, install: &Install, db: &Templates, o: &ObjectPlacement) -> bool {
+        self.note_bodiless(db, o);
         let up = self.put_up(db, o, false);
         if !self.waiting.is_empty() && self.loaders.is_none() {
             self.loaders = Some(Loaders::start(install));
         }
         up
+    }
+
+    /// Notes `o`, which the scripts made, as [`bodiless`](Self::bodiless)
+    /// if its template has no physics component.
+    fn note_bodiless(&mut self, db: &Templates, o: &ObjectPlacement) {
+        if !db.physical.contains(&o.template) {
+            self.bodiless.insert(o.entity);
+        }
+    }
+
+    /// Whether `e`, shown as `p`, has its collision up once its model is
+    /// in: not adopted by the destruction, wrecked, bodiless, knocked
+    /// loose or swinging open.
+    fn walled(&self, e: u32, p: &Prop) -> bool {
+        stands(e)
+            && !p.wrecked
+            && !self.bodiless.contains(&e)
+            && !self.held.contains(&e)
+            && !self.knocked.contains_key(&e)
+            && !self.swings.contains_key(&e)
     }
 
     /// Puts up `o` (as its entity), its model asked for. False if it is up.
@@ -510,12 +728,15 @@ impl Props {
     /// too).
     pub fn hide(&mut self, physics: &mut Physics, entities: impl IntoIterator<Item = u32>) {
         for e in entities {
+            self.as_body.remove(&e);
             if self.shown.remove(&e).is_some() {
                 physics.remove_static(StaticKey::Entity(e));
                 self.changed();
             }
             self.parts_down.remove(&e);
+            self.swings.remove(&e);
             self.sinking.remove(&e);
+            self.bodiless.remove(&e);
             let broken = self.broken.remove(&e).into_iter().flatten();
             let riding = self.cargo.remove(&e).map(|r| r.piece);
             for d in self
@@ -579,24 +800,47 @@ impl Props {
         mass.is_some() && self.fling(physics, entity, velocity, spin)
     }
 
+    /// Holds `entity`, standing on a scripts' vehicle's load bed, without
+    /// collision of its own until it is loaded ([`load`](Self::load)): the
+    /// vehicle settles and sleeps under it rather than against it. From
+    /// Xenia p769a: the El Grande slept at 265.6 s with its 20 crates
+    /// standing in its bed, and they had no body until their first
+    /// physics from 281.3 s. Whether a hibernating object has collision on
+    /// the 360 is otherwise not traced. True if newly held.
+    pub fn hold_on_bed(&mut self, physics: &mut Physics, entity: u32) -> bool {
+        if self.cargo.contains_key(&entity) || !self.held.insert(entity) {
+            return false;
+        }
+        physics.remove_static(StaticKey::Entity(entity));
+        true
+    }
+
     /// Puts `entity` loose on the load bed of vehicle `index` (placed as
     /// `id`) where it stands, moving with it: a body of its own, its
     /// model's collision box, that lies on the bed's own shapes
     /// ([`Physics::add_bed`]) and slides, tips and falls off as the
     /// vehicle turns, brakes and hits (as the game's goods do: OilCon020's
     /// guns are lost off a driven pickup). Its standing collision goes.
-    /// It starts clear of `bed` (the vehicle's own collision, its space),
-    /// lifted out of the floor where it stood sunk in it (a layer's goods
-    /// stand a little in the bed as the truck settles on its springs, and
-    /// would drop through it). False unless both are in play and it has a
-    /// collision box.
+    /// It starts at its authored place, asleep, as the 360's goods do
+    /// (Xenia p769a), even where that is in the bed (the truck settled
+    /// under its authored goods). False unless both are in play and it has
+    /// a collision box.
     pub fn load(
         &mut self,
         physics: &mut Physics,
         entity: u32,
         (index, id): (usize, m2_engine::VehicleId),
-        bed: Option<&CollisionShape>,
     ) -> bool {
+        // A body of its own from the start (the goods came in before the
+        // vehicle): its bodies give way to its ride.
+        if self.as_body.contains(&entity) {
+            self.drop_bodies(physics, entity);
+        }
+        // Not before the rebuild has built it ([`BuildQueue`]): the 360's
+        // goods are bodies only once their object is built (0x82182848).
+        if self.unwalled.contains(&entity) {
+            return false;
+        }
         let Some(p) = self.shown.get(&entity) else {
             return false;
         };
@@ -627,19 +871,33 @@ impl Props {
         if let Some(m) = collision.material {
             piece.material = m;
         }
-        let mut at = Mat4::from_rotation_translation(p.rotation, p.position);
-        if let (Some(bed), Some(place)) = (bed, physics.vehicle_transform(id)) {
-            let local = place.inverse() * at;
-            let (blo, bhi) = box_around(local, bounds);
-            let middle = (blo + bhi) * 0.5;
-            if let Some(floor) = bed.floor_under(middle.x, bhi.y, middle.z) {
-                let lift = (floor + BED_CLEAR - blo.y).max(0.0);
-                at = place * Mat4::from_translation(Vec3::Y * lift) * local;
-            }
+        // At its authored place and turn, as the 360 adds it: Xenia p769a,
+        // every one of OilCon020's 20 crates got its body exactly where it
+        // was authored (to 1e-4 m, at rest), though the El Grande under
+        // them had settled (-0.20, +0.18, +0.03) m from its own authored
+        // place first. They lie in the bed's collision so, asleep, until
+        // something awake touches them.
+        let at = Mat4::from_rotation_translation(p.rotation, p.position);
+        if let Some(place) = physics.vehicle_transform(id) {
+            let (lo, _) = box_around(place.inverse() * at, bounds);
+            eprintln!(
+                "cargo: {entity:#x} loaded at its authored place, its bottom {:.2} m up the vehicle (asleep {})",
+                lo.y,
+                physics.vehicle_asleep(id)
+            );
         }
-        let velocity = physics.vehicle_velocity(id);
+        let template = p.template;
+        self.held.remove(&entity);
         physics.remove_static(StaticKey::Entity(entity));
-        let piece = physics.add_cargo(&piece, at, velocity);
+        // Asleep, at rest, until something awake touches it
+        // ([`Physics::add_cargo`]).
+        let piece = physics.add_cargo(&piece, at);
+        if let Some(&g) = self.gravity_scales.get(&template) {
+            physics.set_debris_gravity(piece, g);
+        }
+        let loaded = physics
+            .vehicle_transform(id)
+            .map(|place| place.inverse() * at);
         self.cargo.insert(
             entity,
             Riding {
@@ -647,9 +905,72 @@ impl Props {
                 piece,
                 bounds,
                 aboard: true,
+                loaded,
             },
         );
         true
+    }
+
+    /// Each prop loaded on vehicle `index` (placed as `id`): how far its
+    /// place (its origin, what the 360's object record holds: Xenia
+    /// settle3 measured that) now is from where it was loaded, in the
+    /// vehicle's frame (metres), and whether it is still aboard.
+    pub fn cargo_from_loaded(
+        &self,
+        physics: &Physics,
+        index: usize,
+        id: m2_engine::VehicleId,
+    ) -> Vec<(u32, f32, bool)> {
+        let Some(place) = physics.vehicle_transform(id) else {
+            return Vec::new();
+        };
+        let inv = place.inverse();
+        let mut out: Vec<(u32, f32, bool)> = self
+            .cargo
+            .iter()
+            .filter(|(_, r)| r.vehicle == index)
+            .filter_map(|(&e, r)| {
+                let at = physics.debris_place(r.piece)?;
+                let now = (inv * at).w_axis.truncate();
+                let then = r.loaded?.w_axis.truncate();
+                Some((e, now.distance(then), r.aboard))
+            })
+            .collect();
+        out.sort_by_key(|c| c.0);
+        out
+    }
+
+    /// How many goods ride vehicles. Log only.
+    pub fn cargo_count(&self) -> usize {
+        self.cargo.len()
+    }
+
+    /// Each of vehicle `index`'s goods (vehicle `id`): its offset from
+    /// where it was loaded, in the vehicle's frame, and whether its body is
+    /// asleep (`None` without one). By entity. Log only.
+    pub fn cargo_states(
+        &self,
+        physics: &Physics,
+        index: usize,
+        id: m2_engine::VehicleId,
+    ) -> Vec<(u32, Vec3, Option<bool>)> {
+        let Some(place) = physics.vehicle_transform(id) else {
+            return Vec::new();
+        };
+        let inv = place.inverse();
+        let mut out: Vec<(u32, Vec3, Option<bool>)> = self
+            .cargo
+            .iter()
+            .filter(|(_, r)| r.vehicle == index)
+            .filter_map(|(&e, r)| {
+                let at = physics.debris_place(r.piece)?;
+                let now = (inv * at).w_axis.truncate();
+                let then = r.loaded?.w_axis.truncate();
+                Some((e, now - then, physics.debris_asleep(r.piece)))
+            })
+            .collect();
+        out.sort_by_key(|c| c.0);
+        out
     }
 
     /// Moves what is aboard vehicle `index` with it as it is put down
@@ -671,6 +992,35 @@ impl Props {
     /// Whether anything is still aboard vehicle `index`.
     pub fn carrying(&self, index: usize) -> bool {
         self.cargo.values().any(|r| r.vehicle == index && r.aboard)
+    }
+
+    /// What is loaded on vehicles: each prop, its vehicle's index, the
+    /// middle of its collision box (world) and whether it is still aboard.
+    /// Read from where its body is now, not where it was last shown: so
+    /// right after the bodies are moved (`--cargo-check`'s rigid move to
+    /// a clear straight), before the props follow ([`carry`](Self::carry)),
+    /// it is where they went.
+    pub fn cargo_riding_now(&self, physics: &Physics) -> Vec<(u32, usize, Vec3, bool)> {
+        self.cargo
+            .iter()
+            .filter_map(|(&e, r)| {
+                let at = physics.debris_place(r.piece)?;
+                let (lo, hi) = r.bounds;
+                Some((e, r.vehicle, at.transform_point3((lo + hi) * 0.5), r.aboard))
+            })
+            .collect()
+    }
+
+    /// The bodies of what rides aboard vehicle `vehicle` still.
+    pub fn cargo_pieces(&self, vehicle: usize) -> Vec<DebrisId> {
+        let mut out: Vec<(u32, DebrisId)> = self
+            .cargo
+            .iter()
+            .filter(|(_, r)| r.vehicle == vehicle && r.aboard)
+            .map(|(&e, r)| (e, r.piece))
+            .collect();
+        out.sort_by_key(|&(e, _)| e);
+        out.into_iter().map(|(_, d)| d).collect()
     }
 
     /// Whether `entity` was loaded on a vehicle ([`load`](Self::load)),
@@ -729,8 +1079,8 @@ impl Props {
     /// Whether `entity` was knocked loose (`None` if not): broken into
     /// its pieces, its model's [`Loose::breaks`], or gone as one.
     pub fn knocked_loose(&self, entity: u32) -> Option<bool> {
-        self.knocked
-            .contains_key(&entity)
+        // A body of its own from the start was knocked by nothing.
+        (!self.as_body.contains(&entity) && self.knocked.contains_key(&entity))
             .then(|| self.loose(entity).is_some_and(|l| l.breaks))
     }
 
@@ -886,6 +1236,156 @@ impl Props {
     }
 
     fn wreck_by(&mut self, physics: &mut Physics, entity: u32, hit: Hit) -> bool {
+        let broke = self.wreck_hit(physics, entity, hit);
+        if broke && matches!(hit, Hit::Blast(..)) {
+            self.blast_thrown(physics, entity);
+        }
+        broke
+    }
+
+    /// A blast threw `entity` (broke it apart, or knocked it loose): it
+    /// goes to the disposer as the 360's blast puts every object it
+    /// pushes there (0x82289F40 -> 0x82246A08, [`m2_engine::disposer`]).
+    /// One the disposer takes away to make room is hidden, its pieces
+    /// gone.
+    pub fn blast_thrown(&mut self, physics: &mut Physics, entity: u32) {
+        self.thrown += 1;
+        let seen = self.seen(physics, entity).unwrap_or(0.0);
+        self.dispose_for(physics, entity, seen);
+    }
+
+    /// A blast threw the island's placed object `i` (a body of its own):
+    /// the disposer holds it as it holds props (`first` its first body,
+    /// `half` half its box's diagonal).
+    pub fn island_thrown(&mut self, physics: &mut Physics, i: usize, first: DebrisId, half: f32) {
+        self.thrown += 1;
+        let key = i as u32 | ISLAND;
+        self.island_thrown.insert(key, (first, half));
+        let seen = self.seen(physics, key).unwrap_or(0.0);
+        self.dispose_for(physics, key, seen);
+    }
+
+    fn dispose_for(&mut self, physics: &mut Physics, key: u32, seen: f32) {
+        if let m2_engine::disposer::Admit::Disposing(old) =
+            self.disposer.admit(key, self.clock, seen)
+        {
+            eprintln!(
+                "props: the disposer takes {old:#x} away for {key:#x} ({} held)",
+                self.disposer.len()
+            );
+            if self.island_thrown.contains_key(&old) {
+                self.island_thrown.remove(&old);
+                self.disposed_island.push((old & !ISLAND) as usize);
+            } else {
+                self.hide(physics, [old]);
+            }
+            self.disposed.push(old);
+        }
+    }
+
+    /// The island's placed objects the disposer took away since last
+    /// asked: the world removes them.
+    pub fn take_disposed_island(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.disposed_island)
+    }
+
+    /// How big `entity` looks from the eye ([`m2_engine::disposer::seen_size`]):
+    /// its first loose piece's place (where it was, if none) and half its
+    /// model's box. `None` once it is gone.
+    fn seen(&self, physics: &Physics, entity: u32) -> Option<f32> {
+        if let Some(&(first, half)) = self.island_thrown.get(&entity) {
+            let at = physics.debris_place(first)?.w_axis.truncate();
+            return Some(m2_engine::disposer::seen_size(half, at.distance(self.eye)));
+        }
+        let p = self.shown.get(&entity)?;
+        let m = self.models.get(&p.model)?.as_ref()?;
+        let (lo, hi) = m.gpu.bounds;
+        let first = self
+            .knocked
+            .get(&entity)
+            .or_else(|| self.broken.get(&entity))
+            .and_then(|v| v.first().copied());
+        let at = first
+            .and_then(|d| physics.debris_place(d))
+            .map_or(p.position, |m| m.w_axis.truncate());
+        Some(m2_engine::disposer::seen_size(
+            (hi - lo).length() * 0.5,
+            at.distance(self.eye),
+        ))
+    }
+
+    /// Those the disposer took away since last asked.
+    pub fn take_disposed(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.disposed)
+    }
+
+    /// How many the disposer holds.
+    pub fn disposer_held(&self) -> usize {
+        self.disposer.len()
+    }
+
+    /// How many props blasts have thrown ([`blast_thrown`](Self::blast_thrown)).
+    pub fn blast_thrown_count(&self) -> usize {
+        self.thrown
+    }
+
+    /// The prop whose body from the start `d` is ([`make_body`](Self::make_body)).
+    pub fn body_entity(&self, d: DebrisId) -> Option<u32> {
+        self.as_body
+            .iter()
+            .find(|e| self.knocked.get(e).is_some_and(|v| v.contains(&d)))
+            .copied()
+    }
+
+    /// The vehicles (by index) and prop bodies in contact this step:
+    /// those that weren't the step before, a meeting each (the 360 sends
+    /// one collision event for each new contact).
+    pub fn met_bodies(&mut self, now: &[(usize, DebrisId)]) -> Vec<(usize, DebrisId)> {
+        let fresh: Vec<(usize, DebrisId)> = now
+            .iter()
+            .copied()
+            .filter(|p| !self.bumping.contains(p))
+            .collect();
+        self.bumping = now.iter().copied().collect();
+        fresh
+    }
+
+    /// The props that are bodies of their own from the start within
+    /// `reach` of `at` (their first body's place): each entity, its
+    /// template, its bodies and its box as it now stands.
+    pub fn bodies_near(&self, physics: &Physics, at: Vec3, reach: f32) -> Vec<BodyNear> {
+        self.as_body
+            .iter()
+            .filter_map(|&e| {
+                let ids = self.knocked.get(&e)?;
+                let place = physics.debris_place(*ids.first()?)?;
+                let p = self.shown.get(&e)?;
+                let m = self.models.get(&p.model)?.as_ref()?;
+                let (lo, hi) = m.gpu.bounds;
+                let centre = place.w_axis.truncate();
+                let half = (hi - lo) * 0.5;
+                (centre.distance(at) - half.length() <= reach)
+                    .then(|| (e, p.template, ids.clone(), (centre - half, centre + half)))
+            })
+            .collect()
+    }
+
+    /// Every piece lying knocked loose (not a body from the start).
+    pub fn knocked_pieces(&self) -> Vec<DebrisId> {
+        self.knocked
+            .iter()
+            .filter(|(e, _)| !self.as_body.contains(e))
+            .flat_map(|(_, v)| v.iter().copied())
+            .collect()
+    }
+
+    fn wreck_hit(&mut self, physics: &mut Physics, entity: u32, hit: Hit) -> bool {
+        // A body of its own from the start: already loose. With a wreck to
+        // show, its bodies go and the wreck comes where it now stands;
+        // without, it stays as its bodies (nothing more to break).
+        if self.as_body.contains(&entity) && !self.unbody(physics, entity) {
+            return false;
+        }
         // Its box in the world, for a blast's push on it whole.
         let whole = self
             .placed_bounds(entity)
@@ -985,10 +1485,140 @@ impl Props {
             .zip(loose.starts(placed))
             .map(|(piece, at)| physics.add_debris(piece, at, velocity, spin))
             .collect::<Vec<_>>();
+        if let Some(&g) = self.gravity_scales.get(&p.template) {
+            for &d in &pieces {
+                physics.set_debris_gravity(d, g);
+            }
+        }
         physics.group_debris(&pieces, placed);
         self.knocked.insert(entity, pieces);
         self.fresh_knocks.push(entity);
         true
+    }
+
+    /// `entity`, which comes loose whole, put up as sleeping bodies of its
+    /// own where it stands (its model's `PHY2` bodies that move, their
+    /// shapes and mass: [`m2_engine::physics::Loose`]), not as fixed
+    /// collision. From the 360 code: a prop's physics object is made with
+    /// its bodies (0x821831B0, each by 0x8216A290 from the rigid-body
+    /// defaults 0x82621820, its mass the record's +0x34), at rest until
+    /// something touches it, and sleeps by the world's rule
+    /// ([`Physics::add_prop_body`]). One that breaks apart keeps its fixed
+    /// intact body until it breaks (its pieces' bodies are made for the
+    /// parts its broken state shows: 0x82182CE8 -> 0x82152780).
+    fn make_body(&mut self, physics: &mut Physics, entity: u32) {
+        let (Some(p), Some(loose)) = (self.shown.get(&entity), self.loose(entity)) else {
+            return;
+        };
+        let placed = Mat4::from_rotation_translation(p.rotation, p.position);
+        let pieces = loose
+            .pieces
+            .iter()
+            .zip(loose.starts(placed))
+            .map(|(piece, at)| physics.add_prop_body(piece, at, true))
+            .collect::<Vec<_>>();
+        if let Some(&g) = self.gravity_scales.get(&p.template) {
+            for &d in &pieces {
+                physics.set_debris_gravity(d, g);
+            }
+        }
+        physics.group_debris(&pieces, placed);
+        self.knocked.insert(entity, pieces);
+        self.as_body.insert(entity);
+    }
+
+    /// `entity`, a body of its own from the start, is to be wrecked: if
+    /// its model has a wreck to show, its bodies go and the prop is put
+    /// where they had taken it (its first body's place, as it started
+    /// against the prop's), true; else false and it stays as it is.
+    fn unbody(&mut self, physics: &mut Physics, entity: u32) -> bool {
+        let has_wreck = self
+            .shown
+            .get(&entity)
+            .and_then(|p| self.models.get(&p.model)?.as_ref())
+            .is_some_and(|m| m.gpu.has_wreck());
+        if !has_wreck {
+            return false;
+        }
+        self.drop_bodies(physics, entity);
+        true
+    }
+
+    /// `entity`, a body of its own from the start, gives up its bodies:
+    /// the prop is put where they had taken it (its first body's place,
+    /// as it started against the prop's).
+    fn drop_bodies(&mut self, physics: &mut Physics, entity: u32) {
+        let ids = self.knocked.remove(&entity).unwrap_or_default();
+        let moved = (|| {
+            let p = self.shown.get(&entity)?;
+            let loose = self.loose(entity)?;
+            let placed = Mat4::from_rotation_translation(p.rotation, p.position);
+            let start = *loose.starts(placed).first()?;
+            let now = physics.debris_place(*ids.first()?)?;
+            Some(now * start.inverse() * placed)
+        })();
+        for d in ids {
+            physics.remove_debris(d);
+        }
+        self.as_body.remove(&entity);
+        if let (Some(m), Some(p)) = (moved, self.shown.get_mut(&entity)) {
+            let (_, rotation, position) = m.to_scale_rotation_translation();
+            p.rotation = rotation.normalize();
+            p.position = position;
+        }
+        self.changed();
+    }
+
+    /// The props that are bodies of their own from the start whose first
+    /// body lies within `reach` of `at`: goods a vehicle's layers put on
+    /// its load bed come in as such before the vehicle is placed.
+    pub fn bodies_standing_near(&self, physics: &Physics, at: Vec3, reach: f32) -> Vec<u32> {
+        self.as_body
+            .iter()
+            .filter(|e| {
+                self.knocked
+                    .get(e)
+                    .and_then(|v| physics.debris_place(*v.first()?))
+                    .is_some_and(|m| m.w_axis.truncate().distance(at) <= reach)
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Where the body of `entity` (a body of its own from the start) has
+    /// taken it, put on the prop ([`drop_bodies`](Self::drop_bodies)
+    /// keeps the bodies): for what asks where the prop is.
+    pub fn follow_body(&mut self, physics: &Physics, entity: u32) {
+        let moved = (|| {
+            let ids = self.knocked.get(&entity)?;
+            let p = self.shown.get(&entity)?;
+            let loose = self.loose(entity)?;
+            let placed = Mat4::from_rotation_translation(p.rotation, p.position);
+            let start = *loose.starts(placed).first()?;
+            let now = physics.debris_place(*ids.first()?)?;
+            Some((now * start.inverse() * placed, now, start))
+        })();
+        let Some((m, now, start)) = moved else {
+            return;
+        };
+        if now.w_axis.distance(start.w_axis) < 0.01 {
+            return;
+        }
+        // Its bodies' starts move with it: they are taken as from here on.
+        let (_, rotation, position) = m.to_scale_rotation_translation();
+        if let Some(p) = self.shown.get_mut(&entity) {
+            p.rotation = rotation.normalize();
+            p.position = position;
+        }
+    }
+
+    /// The props that are bodies of their own from the start
+    /// (unless [`bodies_off`](Self::bodies_off)): each entity and its
+    /// bodies.
+    pub fn as_bodies(&self) -> impl Iterator<Item = (u32, &[DebrisId])> + '_ {
+        self.as_body
+            .iter()
+            .filter_map(|e| Some((*e, self.knocked.get(e)?.as_slice())))
     }
 
     /// Whether `entity` broke apart (its pieces thrown).
@@ -1019,6 +1649,7 @@ impl Props {
             && let Some(shape) = &m.collision
             && !p.wrecked
             && stands(entity)
+            && !self.bodiless.contains(&entity)
         {
             physics.add_static_as(
                 StaticKey::Entity(entity),
@@ -1164,6 +1795,40 @@ impl Props {
         out.into_iter()
             .map(|(_, e, share, line)| (e, share, line))
             .collect()
+    }
+
+    /// `entity`'s model's box in the world, as the box round its eight
+    /// corners (least and most); `None` unless it is shown and its model
+    /// has loaded.
+    /// `entity`'s model's box: its model-to-world matrix and its least
+    /// and most corners in the model; `None` unless it is shown and its
+    /// model has loaded.
+    pub fn model_box(&self, entity: u32) -> Option<(Mat4, Vec3, Vec3)> {
+        let p = self.shown.get(&entity)?;
+        let m = self.models.get(&p.model)?.as_ref()?;
+        let (lo, hi) = m.gpu.bounds;
+        Some((
+            Mat4::from_rotation_translation(p.rotation, p.position),
+            lo,
+            hi,
+        ))
+    }
+
+    pub fn world_box(&self, entity: u32) -> Option<(Vec3, Vec3)> {
+        let p = self.shown.get(&entity)?;
+        let m = self.models.get(&p.model)?.as_ref()?;
+        let (lo, hi) = m.gpu.bounds;
+        let mut out = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for i in 0..8 {
+            let c = Vec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            );
+            let w = p.position + p.rotation * c;
+            out = (out.0.min(w), out.1.max(w));
+        }
+        Some(out)
     }
 
     /// The middle of `entity`'s model's box in the world; `None` unless it
@@ -1378,6 +2043,11 @@ impl Props {
         Some((p, self.models.get(&p.model).is_some_and(Option::is_some)))
     }
 
+    /// Where `entity` was shown (put up), if it is.
+    pub fn place_of(&self, entity: u32) -> Option<Vec3> {
+        self.shown.get(&entity).map(|p| p.position)
+    }
+
     /// Those shown, by entity.
     pub fn shown(&self) -> impl Iterator<Item = (u32, &Prop)> {
         self.shown.iter().map(|(&e, p)| (e, p))
@@ -1460,8 +2130,60 @@ impl Props {
         reach: f32,
     ) -> anyhow::Result<()> {
         self.reach = reach;
-        // Those shown since their model came in: their collision.
-        for e in std::mem::take(&mut self.unwalled) {
+        // The disposer weighs what it holds again.
+        self.eye = focus;
+        let seen: HashMap<u32, f32> = self
+            .disposer
+            .keys()
+            .filter_map(|e| Some((e, self.seen(physics, e)?)))
+            .collect();
+        for e in self.disposer.keys().filter(|e| !seen.contains_key(e)) {
+            eprintln!(
+                "props: the disposer drops {e:#x}: gone ({})",
+                if self.island_thrown.contains_key(&e) {
+                    "its body is gone"
+                } else if self.shown.contains_key(&e) {
+                    "its model is not in"
+                } else {
+                    "no longer shown"
+                }
+            );
+        }
+        self.disposer.update(self.clock, |e| seen.get(&e).copied());
+        // Gates swung open: their collision with their leaves open; one
+        // whose model came in without a hinge stops swinging.
+        let mut unhinged = Vec::new();
+        for (&e, s) in &self.swings {
+            let Some(p) = self.shown.get(&e) else {
+                continue;
+            };
+            let Some(Some(m)) = self.models.get(&p.model) else {
+                continue;
+            };
+            match &m.gate {
+                Some(g) if s.open && s.at >= 1.0 && !physics.has_static(StaticKey::Entity(e)) => {
+                    if let Some(shape) = &g.open {
+                        physics.add_static_as(
+                            StaticKey::Entity(e),
+                            shape,
+                            p.position,
+                            p.rotation,
+                            p.preset,
+                        );
+                    }
+                }
+                Some(_) => {}
+                None => unhinged.push(e),
+            }
+        }
+        for e in unhinged {
+            self.swings.remove(&e);
+            self.unwalled.insert(e);
+        }
+        // Those shown since their model came in: their collision, in the
+        // order they came, within the rebuild's budget ([`BuildQueue`]).
+        let started = Instant::now();
+        while let Some(e) = self.unwalled.next_within(REBUILD_BUDGET, started.elapsed()) {
             let Some(p) = self.shown.get(&e) else {
                 continue;
             };
@@ -1476,10 +2198,24 @@ impl Props {
                 Some(s) => s.as_ref(),
                 None => shape,
             };
-            if let Some(shape) = shape
+            let whole = self
+                .loose(e)
+                .is_some_and(|l| !l.breaks && !l.pieces.is_empty());
+            if !self.bodies_off
+                && whole
+                && !self.sturdy.contains(&e)
                 && stands(e)
                 && !p.wrecked
                 && !self.knocked.contains_key(&e)
+                && !self.swings.contains_key(&e)
+                && !self.cargo.contains_key(&e)
+                && !self.held.contains(&e)
+            {
+                self.make_body(physics, e);
+                continue;
+            }
+            if let Some(shape) = shape
+                && self.walled(e, p)
                 && !physics.has_static(StaticKey::Entity(e))
             {
                 physics.add_static_as(
@@ -1514,7 +2250,7 @@ impl Props {
         {
             let (hash, cpu) = self.decoded.swap_remove(i);
             self.asked.remove(&hash);
-            self.upload(backend, materials, source, physics, hash, cpu)?;
+            self.upload(backend, materials, source, hash, cpu)?;
             if started.elapsed() > UPLOAD_BUDGET {
                 break;
             }
@@ -1594,18 +2330,17 @@ impl Props {
         near
     }
 
-    /// Uploads model `hash`, loaded (or not), and gives the props using it
-    /// their collision.
+    /// Uploads model `hash`, loaded (or not), and queues the props using it
+    /// for their collision ([`BuildQueue`]).
     fn upload(
         &mut self,
         backend: &mut dyn RenderBackend,
         materials: &mut MaterialCache,
         source: &mut AssetSource<BufReader<File>>,
-        physics: &mut Physics,
         hash: u32,
-        cpu: Result<(CpuModel, Vec<u32>), String>,
+        cpu: Result<(CpuModel, Vec<u32>, Option<GateModel>), String>,
     ) -> anyhow::Result<()> {
-        let (mut cpu, members) = match cpu {
+        let (mut cpu, members, gate) = match cpu {
             Ok(cpu) => cpu,
             Err(e) => {
                 eprintln!("state layer model {hash:08x}: {e}");
@@ -1631,6 +2366,7 @@ impl Props {
         if reach.is_finite() {
             self.widest = self.widest.max(reach);
         }
+        let mut queued = Vec::new();
         if let Some(shape) = &cpu.collision {
             let mut through = Vec::new();
             for (&e, p) in self.shown.iter().filter(|(_, p)| p.model == hash) {
@@ -1640,14 +2376,14 @@ impl Props {
                 if through_on_island(p, shape) {
                     through.push(format!("{e:#x} (template {:08x})", p.template));
                 }
-                if !p.wrecked && !self.knocked.contains_key(&e) {
-                    physics.add_static_as(
-                        StaticKey::Entity(e),
-                        shape,
-                        p.position,
-                        p.rotation,
-                        p.preset,
-                    );
+                // As at every other place its collision goes up
+                // ([`walled`](Self::walled)): q618h, the paradrop plane's
+                // model coming in after it was shown put its collision up,
+                // bodiless or not. Queued for the rebuild ([`BuildQueue`]),
+                // as the 360 builds an object once its model's physics is
+                // in (0x82182848), not at once.
+                if self.walled(e, p) {
+                    queued.push(e);
                 }
             }
             if !through.is_empty() {
@@ -1686,13 +2422,83 @@ impl Props {
                 collision: cpu.collision,
                 breakup: cpu.breakup,
                 members,
+                gate,
             }),
         );
+        for e in queued {
+            self.unwalled.insert(e);
+        }
         Ok(())
+    }
+
+    /// Opens or shuts gate `entity` (`Object.OpenGate`, `CloseGate`): its
+    /// hinged leaves swing that way ([`m2_engine::gate`]). Swinging, it
+    /// stands in nobody's way; open, its collision is its leaves' open
+    /// one; shut again, its own ([`update`](Self::update)). Whether it
+    /// swings: `None` when it isn't shown, `Some(false)` when its model is
+    /// in and has no hinge (the 360's OpenGate then has no joint to drive
+    /// and does nothing), and when shutting one never opened. One whose
+    /// model isn't in yet is taken to swing.
+    pub fn open_gate(&mut self, physics: &mut Physics, entity: u32, open: bool) -> Option<bool> {
+        let p = self.shown.get(&entity)?;
+        let hinged = match self.models.get(&p.model) {
+            Some(Some(m)) => m.gate.is_some(),
+            _ => true,
+        };
+        if !hinged || (!open && !self.swings.contains_key(&entity)) {
+            return Some(false);
+        }
+        let s = self.swings.entry(entity).or_insert(Swing { open, at: 0.0 });
+        s.open = open;
+        physics.remove_static(StaticKey::Entity(entity));
+        Some(true)
+    }
+
+    /// How far gate `entity` is open (0 shut, 1 open), once the scripts
+    /// have opened it and until it is shut again.
+    pub fn gate_open(&self, entity: u32) -> Option<f32> {
+        self.swings.get(&entity).map(|s| s.at)
     }
 
     /// Moves on `dt` seconds: what breaks apart sinks.
     pub fn advance(&mut self, dt: f32) {
+        self.clock += dt;
+        for a in self.material_anims.values_mut() {
+            a.advance(dt);
+        }
+        for (e, r) in self.part_runners.iter_mut() {
+            r.advance(dt);
+            let changes = r.take_changes();
+            if !changes.is_empty() && self.kept_runners.contains(e) {
+                self.due_states.push((*e, self.steps));
+            }
+            self.part_changes
+                .extend(changes.into_iter().map(|c| (*e, c)));
+        }
+        let kept = &self.kept_runners;
+        self.part_runners
+            .retain(|e, r| !r.settled() || kept.contains(e));
+        // Gates swing on; a shut one stands in the way again
+        // ([`update`](Self::update) puts its collision back).
+        // Each at its widest leaf's pace, a quarter turn where its model
+        // isn't in (invented).
+        for (e, s) in self.swings.iter_mut() {
+            let to = if s.open { 1.0 } else { 0.0 };
+            let open = self
+                .shown
+                .get(e)
+                .and_then(|p| self.models.get(&p.model)?.as_ref()?.gate.as_ref())
+                .map_or(std::f32::consts::FRAC_PI_2, |g| g.gate.widest());
+            s.at = m2_engine::gate::swing(s.at, to, open, dt);
+        }
+        let shut: Vec<u32> = (self.swings.iter())
+            .filter(|(_, s)| !s.open && s.at <= 0.0)
+            .map(|(&e, _)| e)
+            .collect();
+        for e in shut {
+            self.swings.remove(&e);
+            self.unwalled.insert(e);
+        }
         for (e, s) in self.sinking.iter_mut() {
             s.time += dt;
             let bounds = self
@@ -1707,6 +2513,185 @@ impl Props {
                 }
             }
         }
+    }
+
+    /// `entity` was destroyed: its model's part machines take `message`
+    /// (`DestroyMsg`, or the fire-destroy message from an explosion) and
+    /// run on from there ([`m2_engine::part_runner`]). Nothing for a model
+    /// with no part states.
+    pub fn destroy_parts(&mut self, entity: u32, message: u32) {
+        let Some(states) = self
+            .shown
+            .get(&entity)
+            .and_then(|p| self.models.get(&p.model)?.as_ref())
+            .and_then(|m| m.gpu.part_states.clone())
+        else {
+            return;
+        };
+        let (machines, names) = &*states;
+        let name = |n: u16| names.get(usize::from(n)).copied().unwrap_or(0);
+        let mut runner = m2_engine::part_runner::Runner::new(machines, name, entity);
+        runner.deliver(message);
+        self.part_changes
+            .extend(runner.take_changes().into_iter().map(|c| (entity, c)));
+        if !runner.settled() {
+            self.part_runners.insert(entity, runner);
+        }
+    }
+
+    /// Part `machine` (its node's name hash) of `entity` takes `message`
+    /// (a node's `DestroyMsg` from the scripts) from the state it is in
+    /// now: the part machines are run as the 360 runs them on the object
+    /// (0x82289020 -> the part's state machine, [`m2_engine::part_runner`]),
+    /// each part keeping its state between messages. Returns the changes
+    /// it makes at once (later ones come with
+    /// [`take_part_changes`](Self::take_part_changes)); none for a model
+    /// with no part states or no such part.
+    pub fn send_part(
+        &mut self,
+        entity: u32,
+        machine: u32,
+        message: u32,
+    ) -> Vec<m2_engine::part_runner::Change> {
+        if !self.part_runners.contains_key(&entity) {
+            let Some(states) = self
+                .shown
+                .get(&entity)
+                .and_then(|p| self.models.get(&p.model)?.as_ref())
+                .and_then(|m| m.gpu.part_states.clone())
+            else {
+                return Vec::new();
+            };
+            let (machines, names) = &*states;
+            let name = |n: u16| names.get(usize::from(n)).copied().unwrap_or(0);
+            self.part_runners.insert(
+                entity,
+                m2_engine::part_runner::Runner::new(machines, name, entity),
+            );
+        }
+        self.kept_runners.insert(entity);
+        let Some(r) = self.part_runners.get_mut(&entity) else {
+            return Vec::new();
+        };
+        r.deliver_named(machine, message);
+        let changes = r.take_changes();
+        if !changes.is_empty() {
+            self.due_states.push((entity, self.steps));
+            self.due_fx
+                .extend(changes.iter().map(|c| (entity, c.state, self.steps)));
+        }
+        changes
+    }
+
+    /// Whether `entity`'s parts take messages one at a time
+    /// ([`send_part`](Self::send_part)): their states, not a part's wreck,
+    /// say what of it shows.
+    pub fn parts_by_state(&self, entity: u32) -> bool {
+        self.kept_runners.contains(&entity)
+    }
+
+    /// The parts' states changed before this step, applied: what of each
+    /// prop shows is rebuilt from the states its parts are in (each
+    /// state's own nodes shown and hidden, [`m2_engine::ModelParts::hidden_in_states`]),
+    /// the parts with nothing of their own left shown are down, and its
+    /// collision is rebuilt once for the rest. Returns the effects the
+    /// states a message entered start (as [`state_effects`](Self::state_effects));
+    /// those of states due later come with
+    /// [`take_part_changes`](Self::take_part_changes).
+    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<(u32, Vec3)> {
+        self.steps += 1;
+        let now = self.steps;
+        let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due_states)
+            .into_iter()
+            .partition(|&(_, step)| step < now);
+        self.due_states = wait;
+        let (fx, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due_fx)
+            .into_iter()
+            .partition(|&(_, _, step)| step < now);
+        self.due_fx = wait;
+        let mut done = HashSet::new();
+        for (e, sent) in ready {
+            if !done.insert(e) {
+                continue;
+            }
+            // Applied even once the object is wrecked: its death sends
+            // its nodes' messages in the same step (0x82289F40), and the
+            // 360 applies the queued states all the same.
+            let Some(parts) = self.any_model_parts(e).cloned() else {
+                continue;
+            };
+            let Some(states) = self.part_runners.get(&e).map(|r| r.states()) else {
+                continue;
+            };
+            let m2_engine::model::StatesApplied {
+                hidden,
+                wrecked,
+                shown,
+                gone,
+            } = parts.apply_states(
+                |k| states.get(k).copied().flatten(),
+                self.parts_down.get(&e).map(|d| d.hidden.as_slice()),
+            );
+            let collision_changed = self
+                .parts_down
+                .get(&e)
+                .map_or(wrecked.contains(&true), |d| d.wrecked != wrecked);
+            let down = wrecked.iter().filter(|&&w| w).count();
+            self.parts_down.insert(
+                e,
+                PartsDown {
+                    wrecked: wrecked.clone(),
+                    hidden,
+                },
+            );
+            self.changed();
+            // Its physics for the parts shown, once.
+            if collision_changed
+                && !parts.meshes.is_empty()
+                && let Some(p) = self.shown.get(&e)
+            {
+                physics.remove_static(StaticKey::Entity(e));
+                if let Some(shape) = parts.collision(&wrecked) {
+                    physics.add_static(StaticKey::Entity(e), &shape, p.position, p.rotation);
+                }
+            }
+            self.applied.push(Applied {
+                entity: e,
+                sent,
+                landed: now,
+                shown,
+                hidden: gone,
+                down,
+            });
+        }
+        fx.into_iter()
+            .flat_map(|(e, state, _)| self.state_effects(e, state))
+            .collect()
+    }
+
+    /// The parts' states applied since last asked
+    /// ([`apply_states`](Self::apply_states)).
+    pub fn take_applied(&mut self) -> Vec<Applied> {
+        std::mem::take(&mut self.applied)
+    }
+
+    /// The part machines' changes since last asked ([`destroy_parts`]).
+    ///
+    /// [`destroy_parts`]: Self::destroy_parts
+    pub fn take_part_changes(&mut self) -> Vec<(u32, m2_engine::part_runner::Change)> {
+        std::mem::take(&mut self.part_changes)
+    }
+
+    /// Plays material animation `anim` on `entity` (the scripts'
+    /// `Object.PlayMaterialAnimation`), in place of any it played.
+    pub fn play_material_animation(
+        &mut self,
+        entity: u32,
+        anim: m2_assets::material_animation::MaterialAnimation,
+        looped: bool,
+    ) {
+        self.material_anims
+            .insert(entity, m2_engine::material_anim::Playing::new(anim, looped));
     }
 
     /// `entity` was heard coming down as a building: its collapse's end
@@ -1745,6 +2730,16 @@ impl Props {
             // of their own would draw them whole a second time.
             if m.members.iter().any(|x| self.shown.contains_key(x)) {
                 continue;
+            }
+            // Its material animation's values, or its materials as they
+            // are (the model is shared by every prop of it).
+            if !self.material_anims.is_empty() {
+                let surfaces = self
+                    .material_anims
+                    .get(e)
+                    .map(m2_engine::material_anim::Playing::surfaces)
+                    .unwrap_or_default();
+                m.gpu.set_surfaces(&surfaces);
             }
             let moved = match (self.broken.get(e), self.knocked.get(e)) {
                 (Some(pieces), _) => Some((m.breakup.as_deref().map(|b| &b.pieces), pieces)),
@@ -1785,8 +2780,15 @@ impl Props {
                 continue;
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
+            // A gate the scripts opened or shut, as far open as it is.
+            let swung = (self.swings.get(e).zip(m.gate.as_ref()))
+                .filter(|_| !p.wrecked)
+                .map(|(s, g)| g.gate.nodes(s.at));
             match (
-                self.poses.get(e).filter(|_| !p.wrecked),
+                swung
+                    .as_ref()
+                    .or(self.turned.get(e).filter(|_| !p.wrecked))
+                    .or(self.poses.get(e).filter(|_| !p.wrecked)),
                 self.parts_down.get(e),
             ) {
                 (Some(nodes), _) => m.gpu.draw_moved(queue, at, nodes, false, &[]),
@@ -2098,7 +3100,28 @@ impl Loaders {
                                         cpu.collision = None;
                                         members = parsed.tiny_members();
                                     }
-                                    Ok((cpu, members))
+                                    // Its hinged leaves, from its
+                                    // `PHY2` constraints.
+                                    let ucfx = m2_assets::Ucfx::parse(&data.base).ok();
+                                    let phy2 = ucfx.as_ref().and_then(|u| u.top_level(*b"PHY2"));
+                                    let gate = phy2
+                                        .and_then(|d| m2_assets::physics::Physics::parse(d).ok())
+                                        .and_then(|p| {
+                                            let skeleton = m2_engine::anim::Skeleton::from_nodes(
+                                                &parsed.nodes,
+                                            );
+                                            Gate::of(&skeleton, &p)
+                                        })
+                                        .map(|gate| GateModel {
+                                            open: CollisionShape::for_model_posed(
+                                                &parsed,
+                                                phy2,
+                                                0,
+                                                &gate.nodes(1.0),
+                                            ),
+                                            gate,
+                                        });
+                                    Ok((cpu, members, gate))
                                 })
                                 .map_err(|e| e.to_string())
                         }))
@@ -2117,8 +3140,328 @@ impl Loaders {
 
 #[cfg(test)]
 mod tests {
+
+    /// A gate the scripts open swings open over its time and stands in
+    /// nobody's way meanwhile; shut, it swings back and stands in the way
+    /// again once shut. One not shown can't be opened; one never opened
+    /// isn't shut.
+    #[test]
+    fn a_gate_swings_open_and_shut_out_of_the_way() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        props.shown.insert(
+            1,
+            Prop {
+                model: 7,
+                position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        let shape = CollisionShape::cuboid(Vec3::ONE);
+        physics.add_static(StaticKey::Entity(1), &shape, Vec3::ZERO, Quat::IDENTITY);
+        assert_eq!(props.open_gate(&mut physics, 2, true), None);
+        // Shutting one never opened does nothing (the 360's CloseGate only
+        // sets its joints' targets).
+        assert_eq!(props.open_gate(&mut physics, 1, false), Some(false));
+        assert!(physics.has_static(StaticKey::Entity(1)));
+        assert_eq!(props.open_gate(&mut physics, 1, true), Some(true));
+        assert!(!physics.has_static(StaticKey::Entity(1)));
+        props.advance(1.0);
+        let at = props.gate_open(1).unwrap();
+        let quarter = std::f32::consts::FRAC_PI_2;
+        assert!((at - m2_engine::gate::swing(0.0, 1.0, quarter, 1.0)).abs() < 1e-6);
+        props.advance(5.0);
+        assert_eq!(props.gate_open(1), Some(1.0));
+        // Shut: back, then gone from the swings (its collision goes back
+        // up as the props update).
+        props.open_gate(&mut physics, 1, false);
+        props.advance(1.0);
+        assert!(props.gate_open(1).is_some_and(|a| a < 1.0));
+        props.advance(5.0);
+        assert_eq!(props.gate_open(1), None);
+        assert!(props.unwalled.contains(&1), "its collision goes back up");
+    }
     use super::*;
     use m2_engine::{CollisionShape, LoosePiece};
+
+    /// Goods standing on a scripts' vehicle's bed have no collision of
+    /// their own until loaded (Xenia p769a: the El Grande slept with its
+    /// crates standing in its bed, which had no bodies yet): held, their
+    /// standing collision goes and the rebuild doesn't put it back.
+    #[test]
+    fn goods_held_on_a_bed_have_no_collision_until_loaded() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let prop = Prop {
+            model: 7,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            wrecked: false,
+            template: 0,
+            named: false,
+            preset: Default::default(),
+        };
+        props.shown.insert(0x1225f9, prop);
+        let shape = CollisionShape::cuboid(Vec3::ONE);
+        physics.add_static(
+            StaticKey::Entity(0x1225f9),
+            &shape,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        assert!(props.walled(0x1225f9, &prop));
+        assert!(props.hold_on_bed(&mut physics, 0x1225f9));
+        assert!(!physics.has_static(StaticKey::Entity(0x1225f9)));
+        assert!(
+            !props.walled(0x1225f9, &prop),
+            "the rebuild would put it back"
+        );
+        // Held once.
+        assert!(!props.hold_on_bed(&mut physics, 0x1225f9));
+    }
+
+    // Goods are added asleep and at rest (the 360's add, activation 0,
+    // 0x82165958), and wake once something awake touches them: a moving
+    // truck's bed, here a body dropped onto them.
+    // The rebuild builds in the order queued, checking its 0.01 s before
+    // each build (0x82152780): a batch over the budget is split across
+    // updates, the rest kept in order for the next; one under it builds in
+    // one update; at least one builds each update.
+    #[test]
+    fn the_rebuild_builds_in_order_within_its_budget() {
+        let mut q = BuildQueue::default();
+        for e in [5, 3, 9, 3, 7] {
+            q.insert(e);
+        }
+        // Each build "costs" 4 ms of a 10 ms budget: three this update.
+        let mut spent = Duration::ZERO;
+        let mut first = Vec::new();
+        while let Some(e) = q.next_within(REBUILD_BUDGET, spent) {
+            first.push(e);
+            spent += Duration::from_millis(4);
+        }
+        assert_eq!(first, vec![5, 3, 9], "in order, split by the budget");
+        assert!(q.contains(&7));
+        // The next update: the leftovers, in order.
+        let mut spent = Duration::ZERO;
+        let mut second = Vec::new();
+        while let Some(e) = q.next_within(REBUILD_BUDGET, spent) {
+            second.push(e);
+            spent += Duration::from_millis(4);
+        }
+        assert_eq!(second, vec![7]);
+        // Under the budget: all in one update.
+        for e in [1, 2] {
+            q.insert(e);
+        }
+        let all: Vec<u32> =
+            std::iter::from_fn(|| q.next_within(REBUILD_BUDGET, Duration::ZERO)).collect();
+        assert_eq!(all, vec![1, 2]);
+        // Even a long first build: one each update.
+        q.insert(4);
+        q.insert(6);
+        assert_eq!(q.next_within(REBUILD_BUDGET, Duration::ZERO), Some(4));
+        assert_eq!(
+            q.next_within(REBUILD_BUDGET, Duration::from_millis(30)),
+            None
+        );
+        assert!(q.contains(&6));
+    }
+
+    // Goods loaded where their records overlap (0.3-0.5 m, as the El
+    // Grande's do) go back to sleep together after the step they were
+    // added at, at rest, and are not pushed apart (Xenia settle8: one
+    // island asleep throughout, velocity 0); within the batch, Rapier's
+    // wake of a body just added keeps none awake.
+    #[test]
+    fn overlapping_goods_loaded_together_stay_asleep_and_put() {
+        let mut physics = crate::npc::tests::ground();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.4), 50.0);
+        let places = [
+            Vec3::new(0.0, 0.41, 0.0),
+            Vec3::new(0.35, 0.41, 0.0),
+            Vec3::new(0.0, 0.41, 0.45),
+            Vec3::new(0.3, 0.61, 0.3),
+        ];
+        let crates: Vec<_> = places
+            .iter()
+            .map(|&p| physics.add_cargo(&piece, Mat4::from_translation(p)))
+            .collect();
+        for _ in 0..120 {
+            physics.step(1.0 / 60.0);
+        }
+        for (c, p) in crates.iter().zip(places) {
+            assert_eq!(physics.debris_asleep(*c), Some(true), "awake at {p}");
+            assert_eq!(physics.debris_velocity(*c).map(|v| v.0), Some(Vec3::ZERO));
+            let at = physics.debris_place(*c).unwrap().w_axis.truncate();
+            // At most the one step Rapier runs a body just added awake
+            // (a step of gravity, g dt² = 2.7 mm), not pushed apart.
+            assert!((at - p).length() < 5e-3, "pushed from {p} to {at}");
+        }
+    }
+
+    // The same goods built over several updates, as the rebuild's budget
+    // splits a batch (0x82152780; Xenia settle8: 7, then 3 a tenth of a
+    // second later): those already asleep are not woken and pushed apart by
+    // the new ones' first contacts.
+    #[test]
+    fn overlapping_goods_loaded_over_several_updates_stay_put() {
+        let mut physics = crate::npc::tests::ground();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.4), 50.0);
+        let places = [
+            Vec3::new(0.0, 0.41, 0.0),
+            Vec3::new(0.35, 0.41, 0.0),
+            Vec3::new(0.0, 0.41, 0.45),
+            Vec3::new(0.3, 0.61, 0.3),
+        ];
+        let mut crates = Vec::new();
+        for &p in &places {
+            crates.push(physics.add_cargo(&piece, Mat4::from_translation(p)));
+            // The next update's build comes 6 steps on.
+            for _ in 0..6 {
+                physics.step(1.0 / 60.0);
+            }
+        }
+        for _ in 0..120 {
+            physics.step(1.0 / 60.0);
+        }
+        for (c, p) in crates.iter().zip(places) {
+            assert_eq!(physics.debris_asleep(*c), Some(true), "awake at {p}");
+            let at = physics.debris_place(*c).unwrap().w_axis.truncate();
+            // Not pushed apart: across, as good as still; down, at most a
+            // step of gravity for each later add Rapier wakes it for (three
+            // here, 2.7 mm each).
+            assert!(
+                (at - p).with_y(0.0).length() < 1e-3,
+                "pushed from {p} to {at}"
+            );
+            assert!((at.y - p.y).abs() < 9e-3, "dropped from {p} to {at}");
+        }
+    }
+
+    #[test]
+    fn loaded_goods_start_asleep_and_wake_when_touched() {
+        let mut physics = crate::npc::tests::ground();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.3), 50.0);
+        let at = Mat4::from_translation(Vec3::new(0.0, 0.31, 0.0));
+        let crate_ = physics.add_cargo(&piece, at);
+        assert_eq!(physics.debris_asleep(crate_), Some(true));
+        assert_eq!(
+            physics.debris_velocity(crate_).map(|v| v.0),
+            Some(Vec3::ZERO)
+        );
+        for _ in 0..30 {
+            physics.step(1.0 / 60.0);
+        }
+        assert_eq!(
+            physics.debris_asleep(crate_),
+            Some(true),
+            "nothing touched it"
+        );
+        let place = physics.debris_place(crate_).unwrap().w_axis.truncate();
+        // Rapier steps a body whose collider was just added once before it
+        // sleeps again ([`Physics::add_cargo`]): a few millimetres at most.
+        assert!((place - at.w_axis.truncate()).length() < 0.01, "{place}");
+        // An awake body dropped on it wakes it.
+        let ball = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.2), 20.0);
+        let falling = physics.add_prop_body(
+            &ball,
+            Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+            false,
+        );
+        let mut woke = false;
+        for _ in 0..120 {
+            physics.step(1.0 / 60.0);
+            if physics.debris_asleep(crate_) == Some(false) {
+                woke = true;
+                break;
+            }
+        }
+        assert!(woke, "touched by an awake body, it wakes");
+        let _ = falling;
+    }
+
+    // What rides a truck is read from its body as it is now: moved 40 m
+    // (as `--cargo-check` moves the truck and its crates), the shown
+    // place is where it was until the props follow (q680, 3d99c9b7: the
+    // crates measured 39.85 m off the moved truck), the body's is where
+    // it went.
+    #[test]
+    fn cargo_is_read_from_its_body_where_it_went() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 50.0);
+        let at = Mat4::from_translation(Vec3::new(0.0, 100.0, 0.0));
+        let body = physics.add_cargo(&piece, at);
+        props.shown.insert(
+            9,
+            Prop {
+                model: 7,
+                position: Vec3::new(0.0, 100.0, 0.0),
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        let bounds = (Vec3::splat(-0.5), Vec3::splat(0.5));
+        props.cargo.insert(
+            9,
+            Riding {
+                vehicle: 3,
+                piece: body,
+                bounds,
+                aboard: true,
+                loaded: None,
+            },
+        );
+        let moved = Mat4::from_translation(Vec3::new(40.0, 0.0, 0.0));
+        physics.move_debris(body, moved * at);
+        let shown = props.shown[&9].position;
+        let now = props.cargo_riding_now(&physics)[0];
+        assert!(shown.distance(Vec3::new(0.0, 100.0, 0.0)) < 1e-3, "{shown}");
+        assert_eq!((now.0, now.1, now.3), (9, 3, true));
+        assert!(
+            now.2.distance(Vec3::new(40.0, 100.0, 0.0)) < 1e-3,
+            "{}",
+            now.2
+        );
+    }
+
+    // A prop the scripts make from a template with no physics component
+    // (the paradrop plane) is drawn but stands in nobody's way; one whose
+    // template has one (a `_PropPhysics` crate) is in the way as before.
+    #[test]
+    fn a_scripted_prop_without_physics_has_no_collision() {
+        let mut db = Templates::default();
+        db.physical.insert(2);
+        let mut props = Props::default();
+        let place = |entity, template| ObjectPlacement {
+            entity,
+            template,
+            model: 7,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+        };
+        for (e, t) in [(10, 1), (20, 2)] {
+            let o = place(e, t);
+            props.note_bodiless(&db, &o);
+            props.put_up(&db, &o, false);
+        }
+        assert!(!props.walled(10, &props.shown[&10]), "the plane");
+        assert!(props.walled(20, &props.shown[&20]), "the crate");
+        assert!(props.shown.contains_key(&10), "still drawn");
+        let mut physics = Physics::new();
+        props.hide(&mut physics, [10]);
+        assert!(!props.bodiless.contains(&10));
+    }
 
     #[test]
     fn on_top_of_a_box_is_not_beside_it() {

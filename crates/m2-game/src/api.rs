@@ -99,6 +99,10 @@ pub struct Object {
     pub position: [f32; 3],
     /// Radians about the vertical axis.
     pub yaw: f32,
+    /// Its whole turn (x, y, z, w) as its layer authored it, while it
+    /// stands where it was authored: a parked vehicle is placed so, tilt
+    /// and all. `None` once moved, or for one not from a layer.
+    pub rotation: Option<[f32; 4]>,
     pub health: f32,
     pub max_health: f32,
     pub alive: bool,
@@ -259,6 +263,22 @@ pub enum Command {
     Ported(crate::ported_player::PortedCommand),
     Remove(u32),
     Kill(u32),
+    /// `ObjectState.SendDamage` dealt `damage` to `guid`'s node `node`
+    /// (0: the whole object), leaving it `health` (`None` for the whole
+    /// object); the node takes `message`, if any, and the object's
+    /// `Health` took `pass_through` of the damage, leaving it
+    /// `object_health` ([`crate::node_damage`]). A node destroyed by its
+    /// object's death comes as one with no damage. The death itself
+    /// follows as [`Command::Kill`].
+    NodeDamage {
+        guid: u32,
+        node: u32,
+        damage: f32,
+        health: Option<u16>,
+        message: Option<u32>,
+        pass_through: f32,
+        object_health: f32,
+    },
     /// `Object.Revive(object, fraction)`: back in play, at that share of
     /// its most health.
     Revive {
@@ -585,6 +605,14 @@ pub enum Command {
     /// The player can't be killed while on (`Player.SetHealthClamp`): her
     /// health stops short of nothing, for the survival system to step in.
     HealthClamp(bool),
+    /// Her survival mode on or off (`Player.SetSurvivalMode`): while on, the
+    /// 360 cuts the damage others do her (0x822889F8). `beat`: the call's
+    /// third argument (true unless given false; 0x8233D030), whether the
+    /// screen beats in it (the player's +0x188, 0x8243AED8).
+    SurvivalMode {
+        on: bool,
+        beat: bool,
+    },
     /// A voice bank the scripts load (`true`) or let go (`false`) by its
     /// localised name (`vo_job_pmc.english`): `MrxSoundBanks.LoadTempBank`
     /// and `LoadSoundBank` for an HQ's briefings and a contract's lines,
@@ -671,6 +699,11 @@ pub enum Command {
     /// A scene of the scripts' begins (true) or ends
     /// (`Player.SetCinematicMode`): on its end the camera is hers again.
     Cinematic(bool),
+    /// `Camera.SetPitch(camera, degrees)` on her camera, radians
+    /// (0x82316D10 posts `0xDD8FBBCF` with the degrees made radians): each
+    /// camera takes it its own way (the helicopter's sets its pitch, the
+    /// car's its pitch offset, on foot it is added to the 0..1).
+    CameraPitch(f32),
     /// The player's aiming is on or off (`Player.SetAimMode(player, on)`):
     /// the HQ turns it off as she goes in, with `Human.DisableWeapons`,
     /// and on again as she leaves; off, she has no reticle.
@@ -978,6 +1011,9 @@ pub struct ScriptWorld {
     /// The layers' data-authored links by parent entity: (link name hash,
     /// child entity), made into [`Self::links`] as the parent is placed.
     pub physical_links: HashMap<u32, Vec<(u32, u32)>>,
+    /// The child templates spawned with a template, by its name in lower
+    /// case ([`crate::mission::GameData::template_children`]).
+    pub template_children: HashMap<String, Vec<(u32, String)>>,
     /// The sound engine's state the scripts set (`crate::script_sound`).
     pub sound: crate::script_sound::SoundSettings,
     /// The level and shell names and the post-processing values the
@@ -1041,6 +1077,9 @@ pub struct ScriptWorld {
     pub vo: crate::vo::Lines,
     /// The player has subtitles off (`Sys.SubtitlesEnabled`).
     pub subtitles_off: bool,
+    /// What `Sys.RequestAutosave` last said: the contract, time played
+    /// and percent done each save stamps into its record.
+    pub autosave_info: crate::save_record::AutosaveInfo,
     /// The player has the tutorial tips off (`Sys.TutorialsEnabled`).
     pub tutorials_off: bool,
     /// The developer's skip-to-mission switch (`Sys.GetSkipMission`, read
@@ -1095,6 +1134,18 @@ pub struct ScriptWorld {
     pub script_removals: Vec<(u32, u32)>,
     /// Templates' cash values by name in lower case ([`crate::cash`]).
     pub template_cash: HashMap<String, i32>,
+    /// Templates carrying `Crusher` ([`crate::crusher`]), by name in
+    /// lower case.
+    pub template_crushers: HashMap<String, f32>,
+    /// Templates' `NodeHealth` records by name in lower case, and the
+    /// node tables built from them, by object ([`crate::node_damage`]).
+    pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
+    pub node_tables: HashMap<u32, m2_engine::node_health::NodeTable>,
+    /// The nodes of objects' models the game has hidden (a building's
+    /// broken part and what hangs under it), by object, as name hashes: a
+    /// node there no longer keeps its object alive
+    /// ([`crate::node_damage`]).
+    pub hidden_nodes: HashMap<u32, std::collections::HashSet<u32>>,
     /// Every template the template database names, in lower case: the
     /// names `Pg.GetGuidByName` answers with a template's guid
     /// ([`ScriptWorld::is_template`]).
@@ -1259,6 +1310,9 @@ pub struct ScriptWorld {
     /// closing, so the `"gateFullyClosed"` physics event holds as soon as
     /// they are shut).
     pub shut: HashSet<u32>,
+    /// Vehicles that sank ([`crate::mission::Mission::vehicle_sinking`]):
+    /// their `"VehicleSinking"` physics event holds.
+    pub sunk: HashSet<u32>,
     /// Objects the scripts removed (`Object.Remove`) while alive: gone,
     /// not dead, so an `ObjectDeath` on them never fires (inferred:
     /// JetCon001's death events on its bunker busters outlive their
@@ -1717,11 +1771,19 @@ impl ScriptWorld {
         };
         let (at, riding) = (Vec3::from(her.position), her.vehicle);
         for (g, o) in &mut self.objects {
-            let wake = o.hibernation_distance();
             if o.vehicle.is_some() {
                 self.riders.push(*g);
             }
-            if Some(*g) == self.player
+            // Whether it would sleep or wake, first: few do in a tick, and
+            // only those need the checks of who keeps theirs (look-ups in
+            // the carried weapons and the fresh spawns, which cost a 1440p
+            // story tick more than all the rest of the pass).
+            let wake = o.hibernation_distance();
+            let d = Vec3::from(o.position).distance(at);
+            let sleeps = o.awake && d > wake + HIBERNATION_MARGIN;
+            let wakes = !o.awake && d <= wake;
+            if !(sleeps || wakes)
+                || Some(*g) == self.player
                 || Some(*g) == riding
                 || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
                 || self.inventory.carried.contains_key(g)
@@ -1729,12 +1791,7 @@ impl ScriptWorld {
             {
                 continue;
             }
-            let d = Vec3::from(o.position).distance(at);
-            if o.awake && d > wake + HIBERNATION_MARGIN {
-                o.awake = false;
-            } else if !o.awake && d <= wake {
-                o.awake = true;
-            }
+            o.awake = wakes;
         }
     }
 }
@@ -1838,6 +1895,7 @@ impl World for ScriptWorld {
         match name {
             "gatefullyclosed" => Some(self.shut.contains(&object)),
             "gatestuck" => Some(false),
+            "vehiclesinking" => Some(self.sunk.contains(&object)),
             _ => None,
         }
     }
@@ -1926,6 +1984,7 @@ pub fn arrived(world: &Shared, guid: u32, at: [f32; 3]) -> Vec<mlua::Error> {
         {
             if let Some(o) = w.objects.get_mut(&g) {
                 o.position = at;
+                o.rotation = None;
             }
         }
         for g in cargo {
@@ -2258,6 +2317,11 @@ fn install_ported(
         let health = (o.max_health * fraction).min(o.max_health).max(0.0);
         o.health = health;
         o.alive = true;
+        // From the 360 code (0x8222C9B8, which the native calls): every
+        // node's health back to its most.
+        if let Some(t) = w.node_tables.get_mut(&guid) {
+            t.restore();
+        }
         w.commands.push(Command::Revive { guid, health });
         values([Value::Boolean(true)])
     })?;
@@ -2517,6 +2581,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     crate::pda_map::install(&lib, &add)?;
     crate::ported_sys::install(&lib, &add)?;
     crate::cash::install(&lib, &add)?;
+    crate::node_damage::install(&lib, &add)?;
 
     // A string's hash, as the scripts key tables by name (their recruits'
     // states). The archive's name hash: the scripts only compare hashes
@@ -2972,6 +3037,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             let position = [x, y, z];
             if let Some(o) = w.objects.get_mut(&guid) {
                 o.position = position;
+                o.rotation = None;
             }
             w.commands.push(Command::Move { guid, position });
         }
@@ -3033,6 +3099,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let (position, yaw) = (hardpoint.unwrap_or(to.0), to.1);
         if let Some(o) = w.objects.get_mut(&guid) {
             o.position = position;
+            o.rotation = None;
             o.yaw = yaw;
         }
         w.commands.push(Command::Move { guid, position });
@@ -3909,7 +3976,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Boolean(true)])
     })?;
     add(&player, "SetSurvivalMode", |w, _, a| {
-        w.survival_mode = matches!(a.get(1), Some(Value::Boolean(true)));
+        let on = matches!(a.get(1), Some(Value::Boolean(true)));
+        let beat = !matches!(a.get(2), Some(Value::Boolean(false)));
+        w.survival_mode = on;
+        // Every call goes to the game: the engine also turns survival
+        // mode on by itself (a hit the clamp caught), so "off" from the
+        // scripts must reach it even when they never turned it on.
+        w.commands.push(Command::SurvivalMode { on, beat });
         // From the 360 code (0x8233d030): true.
         values([Value::Boolean(true)])
     })?;
@@ -3945,10 +4018,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         }
         values([])
     })?;
-    // 100 until the scripts set it: invented, the game's figure is not
-    // decoded.
+    // Until the scripts set it, the profile's default (from the 360 code:
+    // 300, `0x8239B028`; crate::profile).
     add(&player, "GetFuelCapacity", |w, _, _| {
-        values([Value::Number(f64::from(w.fuel_capacity.unwrap_or(100.0)))])
+        let default = crate::profile::ProfileOptions::default().fuel_capacity();
+        values([Value::Number(f64::from(
+            w.fuel_capacity.unwrap_or(default as f32),
+        ))])
     })?;
     add(&player, "SetFuelCapacity", |w, _, a| {
         if let Some(c) = num(a.first()) {
@@ -4617,6 +4693,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 o.seated_instantly = false;
                 o.not_driving = false;
                 o.position = position;
+                o.rotation = None;
             }
             w.commands.push(Command::ExitVehicle(g));
             w.commands.push(Command::Move { guid: g, position });
@@ -5418,8 +5495,23 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&sys, "GetForceNewGame", |_, _, _| values([Value::Nil]))?;
     // `WifMissionFlow.Autosave` asks this after a contract (with whether
     // a mission is on, the last contract, the time played and the share
-    // of the game done): the game saves.
-    add(&sys, "RequestAutosave", |w, _, _| {
+    // of the game done): the game saves. From the 360 code (0x82345D70):
+    // the four are kept for every save after to stamp into its record
+    // ([`crate::save_record::AutosaveInfo`]).
+    add(&sys, "RequestAutosave", |w, _, a| {
+        let text = match a.get(1) {
+            Some(Value::String(s)) => Some(s.to_string_lossy()),
+            _ => None,
+        };
+        w.autosave_info = crate::save_record::AutosaveInfo::from_args(
+            match a.first() {
+                Some(Value::Boolean(b)) => Some(*b),
+                _ => None,
+            },
+            text.as_deref(),
+            num(a.get(2)),
+            num(a.get(3)),
+        );
         w.commands.push(Command::Save {
             slot: AUTOSAVE.into(),
         });
@@ -6050,6 +6142,89 @@ mod tests {
         w.objects.get_mut(&1).unwrap().position = [far - 10.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
+    }
+
+    /// The hibernation pass as it was before it tested the distance
+    /// first, over a copy of the objects, kept to check the new one
+    /// against.
+    fn hibernation_as_before(
+        w: &ScriptWorld,
+        objects: &mut HashMap<u32, Object>,
+        fresh: &[u32],
+    ) -> Vec<u32> {
+        let mut riders = Vec::new();
+        let her = w.player.and_then(|p| objects.get(&p)).unwrap();
+        let (at, riding) = (Vec3::from(her.position), her.vehicle);
+        for (g, o) in objects.iter_mut() {
+            let wake = o.hibernation_distance();
+            if o.vehicle.is_some() {
+                riders.push(*g);
+            }
+            if Some(*g) == w.player
+                || Some(*g) == riding
+                || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
+                || w.inventory.carried.contains_key(g)
+                || fresh.contains(g)
+            {
+                continue;
+            }
+            let d = Vec3::from(o.position).distance(at);
+            if o.awake && d > wake + HIBERNATION_MARGIN {
+                o.awake = false;
+            } else if !o.awake && d <= wake {
+                o.awake = true;
+            }
+        }
+        riders
+    }
+
+    #[test]
+    fn hibernation_wakes_and_sleeps_the_same_objects_as_before() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        // Objects at every distance, awake or not, some riding, some
+        // templates, some just spawned, and her in a vehicle.
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 8
+        };
+        for i in 0..3000u32 {
+            let g = match i % 7 {
+                0 => FIRST_TEMPLATE + i,
+                _ => 1000 + i,
+            };
+            let r = next() as f32 / (1 << 24) as f32;
+            let mut o = Object::new(
+                "thing",
+                [r * 600.0 - 300.0, 0.0, (next() % 600) as f32 - 300.0],
+            );
+            o.awake = next() % 2 == 0;
+            if next() % 11 == 0 {
+                o.vehicle = Some(50);
+            }
+            if next() % 13 == 0 {
+                o.hibernation_distance = Some((next() % 400) as u16);
+            }
+            w.objects.insert(g, o);
+        }
+        w.objects.get_mut(&1).unwrap().vehicle = Some(50);
+        for step in 0..5 {
+            w.fresh = (0..40).map(|i| 1000 + i * 37 + step).collect();
+            let mut before = w.objects.clone();
+            let fresh = w.fresh.clone();
+            let riders = hibernation_as_before(&w, &mut before, &fresh);
+            w.update_hibernation();
+            assert_eq!(riders, w.riders, "step {step}");
+            let changed = w
+                .objects
+                .iter()
+                .filter(|(g, o)| o.awake != before[*g].awake)
+                .count();
+            assert_eq!(changed, 0, "step {step}");
+            // Move her for the next round.
+            w.objects.get_mut(&1).unwrap().position[0] += 90.0;
+        }
     }
 
     #[test]
@@ -7555,6 +7730,7 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(events.exits_watched(&*world.borrow()), vec![70]);
+        assert_eq!(events.entries_watched(&*world.borrow()), vec![71]);
     }
 
     #[test]
@@ -8191,7 +8367,15 @@ mod tests {
         assert_eq!(world.borrow().physics_event(7, "gatestuck"), Some(false));
         host.lua().load("Object.OpenGate(7)").exec().unwrap();
         assert_eq!(closed(&world), Some(false));
-        assert_eq!(world.borrow().physics_event(7, "vehiclesinking"), None);
+        assert_eq!(
+            world.borrow().physics_event(7, "vehiclesinking"),
+            Some(false)
+        );
+        world.borrow_mut().sunk.insert(7);
+        assert_eq!(
+            world.borrow().physics_event(7, "vehiclesinking"),
+            Some(true)
+        );
     }
 
     #[test]
@@ -8217,6 +8401,16 @@ mod tests {
                     slot: AUTOSAVE.into()
                 }
             ]
+        );
+        // What the record will be stamped with (0x82345D70).
+        assert_eq!(
+            world.borrow().autosave_info,
+            crate::save_record::AutosaveInfo {
+                mission_on: true,
+                contract: "VzaCon001".into(),
+                played: 600.0,
+                percent: 100,
+            }
         );
     }
 
@@ -9114,6 +9308,40 @@ mod tests {
             Value::Boolean(false)
         );
         assert!(ask("return Pg.SetPursuit(nil, 2)").is_nil());
+    }
+
+    /// Every `Player.SetSurvivalMode` reaches the game, off too: the
+    /// engine turns it on by itself when the clamp catches a hit.
+    #[test]
+    fn survival_mode_calls_reach_the_game() {
+        let (host, world) = setup();
+        let lua = host.lua();
+        lua.load("Player.SetSurvivalMode(1, false) Player.SetSurvivalMode(1, true) Player.SetSurvivalMode(1, true, false)")
+            .exec()
+            .unwrap();
+        let got: Vec<_> = world
+            .borrow_mut()
+            .commands
+            .drain(..)
+            .filter(|c| matches!(c, Command::SurvivalMode { .. }))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Command::SurvivalMode {
+                    on: false,
+                    beat: true
+                },
+                Command::SurvivalMode {
+                    on: true,
+                    beat: true
+                },
+                Command::SurvivalMode {
+                    on: true,
+                    beat: false
+                }
+            ]
+        );
     }
 
     #[test]
