@@ -492,6 +492,10 @@ struct Options {
     /// scripts is up, and each box is pictured a second and a half after
     /// it opens (`<out>-dialog<seq>.ppm`), for comparing the menus.
     dialog_shots: bool,
+    /// `--hud-play`: with `--mission`, the game's HUD runs every frame
+    /// from the start, as in play, not only after the contract: for the
+    /// HUD's events log (`hud events at ..`) over the route.
+    hud_play: bool,
     /// With `--mission --dialog-shots`: each Flash movie the scripts' HUD
     /// widgets start is pictured a second and a half after it starts
     /// (`<out>-flash-<movie>-<widget>.ppm`): the shop's `store`.
@@ -1073,6 +1077,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     .collect::<Result<_, _>>()?
             }
             "--dialog-shots" => o.dialog_shots = true,
+            "--hud-play" => o.hud_play = true,
             "--flash-shots" => o.flash_shots = true,
             "--late-shots" => {
                 o.late_shots = value()?
@@ -7040,7 +7045,7 @@ fn mission_for_screenshot(
         // After the contract (--after-contract) the game's HUD runs too:
         // the flow waits on its fanfare closing.
         let boxed_now = options.dialog_shots && (late_hud.is_some() || link.dialog_open());
-        if contract_done.is_some() || boxed_now {
+        if options.hud_play || contract_done.is_some() || boxed_now {
             let (hud, settings) = late_hud.get_or_insert_with(|| {
                 let mut hud = ui::Hud::new();
                 hud.game = game_hud(Some(install), &Mode::Island(None), false, game);
@@ -7057,6 +7062,7 @@ fn mission_for_screenshot(
             // close the contract's fanfare.
             if i % (4.0 / tick).round() as u32 == 0
                 && (options.store_keys.is_empty() || store_up == 0.0)
+                && (contract_done.is_some() || !options.hud_play)
             {
                 state.buttons.push("selection".into());
             }
@@ -7118,7 +7124,7 @@ fn mission_for_screenshot(
             let every = (4.0 / tick).round() as u32;
             // Not while `--store-keys` steps the store (Enter would buy).
             let storing = !options.store_keys.is_empty() && store_up > 0.0;
-            if i % every <= 1 && !storing {
+            if i % every <= 1 && !storing && (contract_done.is_some() || !options.hud_play) {
                 input.events.push(egui::Event::Key {
                     key: egui::Key::Enter,
                     physical_key: None,
