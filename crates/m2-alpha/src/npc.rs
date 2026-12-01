@@ -325,6 +325,26 @@ impl Default for SmarterAi {
     }
 }
 
+/// The clip a fall of `impact` plays (0x82205F20): `FallImpactLight`'s
+/// or `FallImpactHeavy`'s, for the armed only (the stance table gives
+/// the unarmed none: handles aaa7ed8d, 9504ae5e), and none while `limp`
+/// (their action's mode `FULL`, where the message is skipped) or for a
+/// deadly fall (no message).
+pub fn fall_clip(
+    impact: Option<m2_engine::on_foot::FallImpact>,
+    clips: &FightClips,
+    armed: bool,
+    limp: bool,
+) -> Option<usize> {
+    if limp || !armed {
+        return None;
+    }
+    match impact? {
+        m2_engine::on_foot::FallImpact::Light => clips.fall_light,
+        m2_engine::on_foot::FallImpact::Heavy => clips.fall_heavy,
+    }
+}
+
 /// People are drawn this close to the camera, metres.
 pub const DRAW_DISTANCE: f32 = 200.0;
 /// Seconds the dead take to topple when no fall clip fits their model.
@@ -470,6 +490,11 @@ pub struct FightClips {
     /// ([`FightClips::KNOCKED`]).
     pub knocked: Option<usize>,
     pub getup: Option<usize>,
+    /// Landing hard from a fall: the on-foot tables' `Upright`
+    /// `FallImpactLight` (handle aaa7ed8d) and `FallImpactHeavy`
+    /// (9504ae5e), the same clip for every class held (from samples).
+    pub fall_light: Option<usize>,
+    pub fall_heavy: Option<usize>,
     pub subdued: Option<usize>,
 }
 
@@ -757,6 +782,9 @@ impl FightClips {
     /// (ade601a9) and `Subdued` `Idle` (dbd4f17d), from samples.
     pub const KNOCKED: u32 = 0xbe25_dc0c;
     pub const GETUP: u32 = 0xaeb6_c9bd;
+    /// `FallImpactLight`'s and `FallImpactHeavy`'s clips (from samples).
+    pub const FALL_LIGHT: u32 = 0x580a_a328;
+    pub const FALL_HEAVY: u32 = 0x1897_ecf1;
     pub const SUBDUED: u32 = 0xf550_757d;
     /// Jennifer's running take-offs (0.93 s, 3.6 m/s), then the
     /// resident's; standing (0.37 s).
@@ -841,6 +869,8 @@ impl FightClips {
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
             getup: find(Self::GETUP),
+            fall_light: find(Self::FALL_LIGHT),
+            fall_heavy: find(Self::FALL_HEAVY),
             subdued: find(Self::SUBDUED),
         }
     }
@@ -2003,14 +2033,29 @@ impl Npc {
     /// physics event of kind 7): the same rule for every person; the skip
     /// it makes by a record found through 0x82467B70 (+0x40 of 1 or 2) is
     /// the players' (its other callers are `Player.*` natives), so nobody
-    /// here is skipped. Not ported: the `FallImpactLight`/`Heavy` actions
-    /// on the people's rigs, and the camera message for each.
+    /// here is skipped. A light or heavy fall posts `FallImpactLight` or
+    /// `FallImpactHeavy` unless their action's mode is `FULL` (falling or
+    /// lying knocked down, or dead); the stance table gives its clip only
+    /// to the armed ([`fall_clip`]), played whole (mode `NONE`). Not
+    /// ported: the camera message for each.
     pub fn land(&mut self, distance: f32) -> bool {
         let Some(fell) = m2_engine::on_foot::fall_impact(&self.motion.falls, distance) else {
             return false;
         };
         if !self.alive {
             return false;
+        }
+        let limp = matches!(self.down, Some(Down::Falling(_) | Down::Knocked(_)))
+            || self.ragdoll.is_some();
+        if let (Some(c), Some(impact)) = (
+            fall_clip(fell.impact, &self.clips, self.gun.is_some(), limp),
+            fell.impact,
+        ) {
+            self.rig.animator.set_upper(None);
+            self.rig
+                .animator
+                .play_action(c, true, m2_assets::name_hash(impact.name()));
+            self.stagger = Some(c);
         }
         eprintln!(
             "people: {:08x} falls {distance:.1} m and takes {} damage",
@@ -2632,8 +2677,13 @@ impl Npc {
         let before = self.character.position;
         physics.move_character(&mut self.character, wanted, None, dt);
         let now = self.character.position;
-        // Off an edge and down again: the fall hurts as hers does.
-        if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
+        // Off an edge and down again: the fall hurts as hers does. Held
+        // or carried, the 360's human physics' skip flag (+0x224, set
+        // while grabbed, 0x8225BE88, or riding) sends no fall
+        // (0x8217C410): the watch starts afresh.
+        if self.held || matches!(self.down, Some(Down::Carried)) {
+            self.fall = m2_engine::on_foot::FallWatch::default();
+        } else if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
             self.land(d);
         }
         // In it deeper than a wade, or over ground that is (stepping off a
@@ -10012,6 +10062,23 @@ pub(crate) mod tests {
         assert!(npc.landed);
         let p = npc.character.position;
         assert!(p.y >= -1.0 - WET && p.z < 6.0, "{p}");
+    }
+
+    /// A light or heavy fall plays its impact clip for the armed, not the
+    /// unarmed, the limp, or after a deadly fall (0x82205F20).
+    #[test]
+    fn a_fall_plays_its_impact_clip_only_for_the_armed_and_upright() {
+        use m2_engine::on_foot::FallImpact::{Heavy, Light};
+        let clips = FightClips {
+            fall_light: Some(7),
+            fall_heavy: Some(8),
+            ..FightClips::default()
+        };
+        assert_eq!(fall_clip(Some(Light), &clips, true, false), Some(7));
+        assert_eq!(fall_clip(Some(Heavy), &clips, true, false), Some(8));
+        assert_eq!(fall_clip(Some(Light), &clips, false, false), None);
+        assert_eq!(fall_clip(Some(Heavy), &clips, true, true), None);
+        assert_eq!(fall_clip(None, &clips, true, false), None);
     }
 
     // Soldiers walked the sea bed instead of swimming. Out of their depth
