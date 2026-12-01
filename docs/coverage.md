@@ -33,6 +33,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | Hibernation mapped ([hibernation.md](fidelity/hibernation.md)); 43 functions named in Ghidra | 37 (all gameplay) | 2,779 (7.2%); gameplay 2,122 (23%) |
 | 2026-12-01 | Streaming's resource manager mapped ([streaming.md](fidelity/streaming.md)); 31 functions named | 26 | 2,805 (7.2%) |
 | 2026-12-01 | Streaming: read priority and quality levels ([streaming.md](fidelity/streaming.md)); 13 functions named | 13 | 2,818 (7.3%) |
+| 2026-12-01 | Script events mapped ([script-events.md](fidelity/script-events.md)); 59 functions named | 53 | 2,871 (7.4%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -61,7 +62,7 @@ row.
 | 0x82150000-0x821AFFFF | engine | 1,096 | 288 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 67 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 657 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,056 | Lua natives |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,108 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 127 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 105 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
@@ -113,7 +114,7 @@ code.
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
 | Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
 | World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8 |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,056 of 1,576 cited); mission flow 0x824B8208, 0x822782D8 |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,108 of 1,576 cited; events in [script-events.md](fidelity/script-events.md)); mission flow 0x824B8208, 0x822782D8 |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448 |
 | Saves and profile | ported | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |
