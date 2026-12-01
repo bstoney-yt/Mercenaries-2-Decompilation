@@ -38,15 +38,16 @@ The native table at 0x820B8270 binds four functions: `lua_Event_Create`
 `(kind, params, callback, data, flag)`:
 
 - `kind` must be a number.
-- The last argument is read as a boolean flag.
+- The last argument is read as a boolean: **keep through a level load**
+  (flag 0x40, below).
 - The callback and its data are stored as Lua references.
 
 It then calls `EvMgr_Create` 0x8234A610:
 
 1. It takes a recycled object of that kind from the channel's free list,
    or makes a new one with the kind's factory.
-2. It sets the flags at +0x1C: 0x80 for persistent, 0x40 for the
-   caller's flag.
+2. It sets the flags at +0x1C: 0x80 for persistent, 0x40 for "keep
+   through a level load".
 3. It runs the kind's parse method, which reads `params`.
 4. If parsing fails, the object goes straight back to the free list and
    `Event.Create` returns **nil**.
@@ -132,6 +133,11 @@ For each bus channel, while the bus has unread messages:
 The polled channel (7) is last. Each event in it is tested once, with the
 frame time, and fires if its test passes.
 
+When a level is loaded (0x82212468, which unloads the level's
+`_preload` and `_base` layers and then calls the scripts' `LoadLevel`),
+`EvMgr_DropUnkept` 0x8230A5A8 deletes every live event without flag 0x40.
+Events made with the last argument true survive the load.
+
 `EvMgr_Recycle` 0x8234B7D8 ends the update:
 
 - It adds 1 to the frame counter.
@@ -194,7 +200,7 @@ clock object at `*0x8313418C` holds them:
 | `Event.<Kind>` | the kind's index, 0 to 43 | the kind's name (a string) |
 | Kinds | 44 (table above) | 23 checked, plus `Gui*` and four fired by the game; also `TimerAbsolute` and `ObjectDamage`, which the 360 does not have |
 | Create with an unusable kind or parameters | returns nil | raises a script error |
-| Create's last boolean argument | kept as flag 0x40 | ignored |
+| Create's last boolean argument | the event survives a level load (flag 0x40) | ignored |
 | Order callbacks run in a frame | by channel in the order above, newest first in each channel, polled kinds last | in creation order (oldest first); only `ObjectProximity` is sorted newest first (inferred from the scripts) |
 | `Event.Post` | 60 a frame, read the next update | no limit |
 | Persistent event and several messages in one frame | fires once for each (not `ScriptEvent`) | checks world state each frame instead of reading messages |
@@ -207,15 +213,14 @@ Porting this means:
 - integer kind constants;
 - nil from a failed Create;
 - the 60-post cap;
-- the real-time timer.
+- the real-time timer;
+- dropping events without the keep flag on a level load.
 
 The per-kind tests the port already reads from the 360 code stay as they
 are.
 
 ## Still open
 
-- Which code reads the caller's flag (0x40, from Create's last boolean
-  argument).
 - What each bus is (only the event bus 0x835A7A10 is known), and the
   message layouts the tests read.
 - The test and argument slots of the kinds the port does not yet cite.
