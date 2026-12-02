@@ -2677,6 +2677,11 @@ impl MissionLink {
         for (spawn, at) in game.scene.people.take_route_ends() {
             mission.arrived(spawn, at.to_array());
         }
+        // Vehicles the scripts sent along a path drove it to its end, or
+        // gave up past the goal's `Timeout` ([`crate::paths`]).
+        for (by, done) in game.paths.take_ended() {
+            mission.goal_ended(by, done);
+        }
         if let Some((to, at)) = self.vehicles.player_goal
             && game.scene.player.as_ref().is_some_and(|p| {
                 p.driving.is_none() && p.character.position.distance(at) < GOAL_REACH
@@ -9125,7 +9130,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         route[0],
                         route[route.len() - 1]
                     );
-                    game.paths.start(v, route, lap, order.mode, *haste);
+                    game.paths
+                        .start(v, *guid, route, lap, order.mode, *haste, order.timeout);
                 }
                 // A person on foot (the villa's wave soldiers, coming in
                 // through the garage and over the walls): they run it.
