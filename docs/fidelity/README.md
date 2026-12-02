@@ -37,6 +37,7 @@ per-item exception only when the original data or code proves it.
 | [animation-system.md](animation-system.md) | Which animated objects update each frame and the time budget, poses and the ragdoll's bone masks, sway joints, and the driving pad mapping |
 | [player-slot.md](player-slot.md) | The boat, tank and use pad handlers, the player's mode layers, the crosshair's target and aim point, binocular and satellite events, the co-op tether |
 | [animation-components.md](animation-components.md) | The FaceFX component, the look-at twist, bone movers, and the human state table lookups |
+| [road-routes.md](road-routes.md) | The road-graph route search (GPS route), the new-vehicle fade-in, the camera probes and spawn timers, dynamic roads and the road registry |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
