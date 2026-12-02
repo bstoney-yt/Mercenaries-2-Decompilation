@@ -80,7 +80,9 @@ Traced; event names confirmed by hashing:
   throw out the magazine (a `magazineA` part), one per round still in it
   for some weapons. Eject is skipped while a flag says the magazine is
   already out.
-- Two more events (0x822629D6 and 0x08E6C18E, names open) move the
+- Two more events, `weaponcreatemag` (0x822629D6) and `weapondestroymag`
+  (0x08E6C18E) (names confirmed by hashing the install's clip events,
+  [animation-events.md](animation-events.md)), move the
   weapon from the right-hand attach point (0xF450ED0D) to the left
   (0xFA761573) and back.
 
@@ -237,6 +239,6 @@ The `Pickup` schema (0x823F0388): `Type` (`PickupTypeEnum`), `Radius`
 
 - The two hand-swap event names and which items attach to the left hand.
 - Table 0x83657F28 (unlimited thrown items).
-- Events 0x8602E37D, 0x0798A42D, 0xC5D6BCB4.
+- Events 0x8602E37D, 0x0798A42D, 0xC5D6BCB4 (`launchflare`, a clip event).
 - Cash pickups: taken in 0x8228F5E8 (already cited) through `AddCashQty`;
   not re-traced here.

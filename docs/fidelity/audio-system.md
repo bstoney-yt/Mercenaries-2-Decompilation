@@ -215,7 +215,7 @@ events by handle hash (the names behind the hashes are not known):
 | `SoundEvt_PlayerItemStart` / `Stop` 0x8235D510, 0x8235D660 | the player's item changes (player modes 0x8242F958) | 0x6EB5104A, 0xAD41D244, 0x907432FE |
 | `SoundEvt_Kind9Start` / `Stop` 0x8235D7A8, 0x8235D8A0 | physics code 0x82161460 | 0x2E84F595, 0xD28B2BD5, 0xC9E4D13F |
 | `SoundEvt_OnToggleMessage` 0x8235DA68 | messages 0x09F74D09 / 0xA6261E63 | 0x1A1E4729 |
-| `SoundEvt_OnItemMessage` 0x8235DBA0 | item messages | 0x4DFAB0F8 |
+| `SoundEvt_OnItemMessage` 0x8235DBA0 | animation clip events of category `sound`, `sound_surface`, `sound_weapon` (`sound_chatter` goes to chatter; [animation-events.md](animation-events.md)) | 0x4DFAB0F8 |
 | `SoundEvt_OnPairMessage` 0x8235DEA8 | messages 0x614DB965 / 0x4BE8214B | 0x61D2DF79, 0xDE626C54, 0x3CB0298A |
 | `SoundEvt_OnStateChange` 0x82360EA0 | state 2, state 5 | 0x60FEBEA0, 0xC4DBFA5C |
 | `VehicleSound_OnGearChange` 0x823684A0 | a gear change | 0x54E788B1 |
