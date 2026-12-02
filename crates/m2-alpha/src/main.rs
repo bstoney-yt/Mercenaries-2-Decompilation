@@ -55,6 +55,7 @@ mod android;
 mod autoplay;
 mod bench;
 mod binoculars;
+mod blip;
 mod boarding;
 mod breakables;
 mod cache;

@@ -3644,11 +3644,16 @@ impl Game {
                         &w.index.template_db,
                         &self.scene,
                         (&self.hijack_only, &self.unusable),
-                        p.character.position,
+                        (
+                            p.character.position,
+                            crate::entrance_marker::reach(p.binoculars.is_some()),
+                        ),
                     )
                 }
                 _ => Vec::new(),
             },
+            her_at: player.map(|p| p.character.position),
+            binoculars: player.is_some_and(|p| p.binoculars.is_some()),
             ..HudInfo::default()
         }
     }
@@ -6617,9 +6622,9 @@ fn entrance_markers(
     db: &Templates,
     scene: &Scene,
     rules: (&HashSet<u32>, &HashSet<u32>),
-    her: Vec3,
+    (her, reach): (Vec3, f32),
 ) -> Vec<crate::entrance_marker::EntranceMarker> {
-    use crate::entrance_marker::{EntranceMarker, LIFT, NEAR_VEHICLE, REACH};
+    use crate::entrance_marker::{EntranceMarker, LIFT, NEAR_VEHICLE};
     let mut out = Vec::new();
     for (_, v) in usable(&scene.vehicles, rules) {
         let Some(at) = v.id.and_then(|id| physics.vehicle_transform(id)) else {
@@ -6633,7 +6638,7 @@ fn entrance_markers(
             let place = at.transform_point3(local);
             if e.params.use_distance <= 0.0
                 || !m2_engine::seats::offered(&e.params, true)
-                || place.distance_squared(her) >= REACH * REACH
+                || place.distance_squared(her) >= reach * reach
             {
                 continue;
             }

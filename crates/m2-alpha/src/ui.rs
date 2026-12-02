@@ -100,6 +100,14 @@ pub struct HudInfo {
     pub pickups: Vec<PickupMarker>,
     /// The markers over the vehicles' entrances near her, on foot.
     pub entrance_markers: Vec<crate::entrance_marker::EntranceMarker>,
+    /// Where she is: the blips nearest her are drawn of each group
+    /// ([`crate::blip::within_limit`]; the 360 measures from the player's
+    /// character, 0x82377B08).
+    pub her_at: Option<Vec3>,
+    /// Her binoculars are up: the HUD's second view of its settings
+    /// (pickups' and entrances' markers to 100 m; from the 360 code, the
+    /// binocular camera is kind 4, 0x820EC8D8).
+    pub binoculars: bool,
 }
 
 /// What the pause menu asked for.
@@ -772,11 +780,18 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
                 .mission
                 .as_ref()
                 .map_or_else(Default::default, |m| m.pickup_markers);
-            pickup_markers(&painter, screen, vp, &info.pickups, style, game);
-            entrance_markers(&painter, screen, vp, &info.entrance_markers, game);
+            let view = usize::from(info.binoculars);
+            pickup_markers(&painter, screen, vp, (&info.pickups, view), style, game);
+            entrance_markers(
+                &painter,
+                screen,
+                vp,
+                (&info.entrance_markers, info.binoculars),
+                game,
+            );
         }
         if let (Some(m), Some(vp)) = (&info.mission, info.view_proj) {
-            world_markers(&painter, screen, vp, m, game);
+            world_markers(&painter, screen, vp, (m, info.her_at), game);
         }
         game.paint(&painter);
         if std::env::var_os("M2_PAINT_TEST").is_some() {
@@ -1456,33 +1471,73 @@ fn mission<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
 }
 
 /// The scripts' markers (`Marker.AddBlip`) over the world, under the
-/// game's HUD: each its icon (the HUD's texture) tinted its colour,
-/// centred on its point, its alpha scaled by its fade from the camera
-/// ([`MarkerView::alpha_from`]; from the 360 code: the marker renderer
-/// measures from its view's camera position, the translation of the
-/// camera-to-world matrix the view keeps). Its size is taken as the HUD's
-/// 640x480 units (inferred: the call's units aren't known), and one off
-/// the screen isn't drawn (nor pinned to its edge).
+/// game's HUD: each its icon (the HUD's texture) tinted its colour, its
+/// alpha scaled by its fade from the camera ([`MarkerView::alpha_from`];
+/// from the 360 code: the marker renderer measures from its view's camera
+/// position). Placed, held on the screen's edge within its edge distance,
+/// limited per group, and ringed while it pulses as the 360's blip drawer
+/// does ([`crate::blip`]). Its size is taken as the HUD's 640x480 units
+/// (inferred: the call's units aren't known).
 ///
 /// [`MarkerView::alpha_from`]: crate::mission::MarkerView::alpha_from
 fn world_markers(
     painter: &egui::Painter,
     screen: egui::Rect,
     view_proj: Mat4,
-    m: &MissionView,
+    (m, her): (&MissionView, Option<Vec3>),
     game: &GameHud,
 ) {
     let unit = screen.height() / m2_game::gui::VIRTUAL_SIZE.1;
     let eye = camera_position(view_proj);
-    for marker in &m.markers {
+    let near_her: Vec<(Option<&str>, f32)> = m
+        .markers
+        .iter()
+        .map(|k| {
+            let d2 = her.map_or(0.0, |h| h.distance_squared(k.at));
+            (k.group.as_deref(), d2)
+        })
+        .collect();
+    let drawn = crate::blip::within_limit(&near_her, crate::blip::DEFAULT_LIMIT);
+    let (grow, ring_alpha) = crate::blip::pulse(painter.ctx().input(|i| i.time));
+    for (marker, drawn) in m.markers.iter().zip(drawn) {
+        if !drawn {
+            continue;
+        }
         let fade = eye.map_or(1.0, |e| marker.alpha_from(e));
+        let clip = view_proj * marker.at.extend(1.0);
+        if clip.w <= 0.01 {
+            continue;
+        }
+        let ndc = clip.truncate() / clip.w;
+        let ground2 = eye.map_or(f32::INFINITY, |e| {
+            let d = marker.at - e;
+            d.x * d.x + d.z * d.z
+        });
+        let half = marker.size * 0.5 * unit;
+        let Some(place) = crate::blip::place(
+            ndc,
+            ground2,
+            marker.edge,
+            half,
+            (screen.width(), screen.height()),
+        ) else {
+            continue;
+        };
+        let centre = screen.left_top() + vec2(place.x, place.y);
+        if let Some([r, g, b]) = marker.pulse {
+            let a = (ring_alpha * 255.0).round() as u8;
+            let rect = Rect::from_center_size(centre, vec2(half, half) * 2.0 * grow);
+            game.paint_texture(
+                painter,
+                &marker.icon,
+                rect,
+                Color32::from_rgba_unmultiplied(r, g, b, a),
+            );
+        }
         if fade <= 0.0 {
             continue;
         }
-        let Some(p) = project(view_proj, marker.at, screen) else {
-            continue;
-        };
-        let rect = Rect::from_center_size(p, vec2(marker.size, marker.size) * unit);
+        let rect = Rect::from_center_size(centre, vec2(half, half) * 2.0);
         let [r, g, b, a] = marker.colour;
         let a = (f32::from(a) * fade).round() as u8;
         let colour = Color32::from_rgba_unmultiplied(r, g, b, a);
@@ -1500,7 +1555,7 @@ fn pickup_markers(
     painter: &egui::Painter,
     screen: egui::Rect,
     view_proj: Mat4,
-    pickups: &[PickupMarker],
+    (pickups, view): (&[PickupMarker], usize),
     style: m2_game::hud::PickupMarkers,
     game: &GameHud,
 ) {
@@ -1511,14 +1566,14 @@ fn pickup_markers(
     let unit = screen.height() / 720.0;
     let backing = m2_assets::name_hash(crate::pickup_marker::BACKGROUND);
     for p in pickups {
-        let fade = p.alpha_from(eye, style.reach[0]);
+        let fade = p.alpha_from(eye, style.reach[view]);
         if fade <= 0.0 {
             continue;
         }
         let Some(at) = project(view_proj, p.at, screen).filter(|at| screen.contains(*at)) else {
             continue;
         };
-        let (under, over) = crate::pickup_marker::squares(at, style.size[0], unit);
+        let (under, over) = crate::pickup_marker::squares(at, style.size[view], unit);
         let colour = Color32::from_white_alpha((fade * 255.0).round() as u8);
         game.paint_texture_hash(painter, backing, under, colour);
         game.paint_texture_hash(painter, p.icon, over, colour);
@@ -1533,10 +1588,10 @@ fn entrance_markers(
     painter: &egui::Painter,
     screen: egui::Rect,
     view_proj: Mat4,
-    markers: &[crate::entrance_marker::EntranceMarker],
+    (markers, binoculars): (&[crate::entrance_marker::EntranceMarker], bool),
     game: &GameHud,
 ) {
-    use crate::entrance_marker::{REACH, square, texture};
+    use crate::entrance_marker::{reach, square, texture};
     let Some(eye) = camera_position(view_proj) else {
         return;
     };
@@ -1547,7 +1602,7 @@ fn entrance_markers(
             icon: 0,
             flat: false,
         }
-        .alpha_from(eye, REACH);
+        .alpha_from(eye, reach(binoculars));
         if fade <= 0.0 {
             continue;
         }
@@ -1935,6 +1990,9 @@ mod tests {
             far: 175.0,
             flat: false,
             size: 32.0,
+            edge: -1.0,
+            group: None,
+            pulse: None,
         };
         // 5 m from her: opaque from her, but the camera is ~11.4 m off.
         let her = Vec3::new(10.0, 2.0, 20.0);
@@ -1985,6 +2043,9 @@ mod tests {
                     far: 175.0,
                     flat: false,
                     size: 32.0,
+                    edge: -1.0,
+                    group: None,
+                    pulse: None,
                 }],
                 message: Some((false, "VzaCon001 objective 1".into())),
                 game_message: None,
