@@ -47,6 +47,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | Contracts mapped ([contracts.md](fidelity/contracts.md)): contract start and end natives (session name only), the mission-state poll (lock check, 3 s re-read, 64 slots), mission-gated chatter (table, gates, weighted pick, play); 11 functions named | 11 | 3,160 (8.1%) |
 | 2026-12-01 | AI driving gaps mapped ([ai-driving.md](fidelity/ai-driving.md)): the `CarDriveRoads` task around the traffic driver, lane choice and lane changes, the seven reactions to a car close ahead, the AI control queue; 13 functions named | 13 | 3,173 (8.2%) |
 | 2026-12-01 | Animation graph mapped ([animation-graph.md](fidelity/animation-graph.md)): the per-person animation driver (table key, rebuild rule, `Complete` message), the graph's node kinds, blends, tracks and bone partitions, the seat-idle and drive-by sub-graphs; 22 functions named | 15 | 3,188 (8.2%) |
+| 2026-12-02 | Factions mapped ([factions.md](fidelity/factions.md)): standing is script code (only natives write relations); the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes (hostile pairs within 100 m, 5 m formation grid, `moveto` orders); `SpawnPlaneNew` and `FindExitPoint`; 33 functions named | 33 | 3,221 (8.3%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -74,10 +75,10 @@ row.
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,096 | 303 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 72 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 837 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,183 | Lua natives and the script event manager |
-| 0x82360000-0x8239FFFF | gameplay | 637 | 128 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 114 | Runtime object and component types and their parameters |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 863 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,187 | Lua natives and the script event manager |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 130 | Front end, profiles, leaderboards, PDA text |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 115 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
 | 0x82420000-0x824BFFFF | gameplay | 1,760 | 145 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 43 | Havok versioning |
@@ -123,7 +124,7 @@ code.
 | Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458; fire cycle, rounds and hits in [weapons.md](fidelity/weapons.md) (0x82284678, 0x82283A10, 0x82297C00, 0x82296940, 0x8228BFA8) |
 | Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 |
 | Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress; minds, percepts and goals in [ai-minds.md](fidelity/ai-minds.md) (0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258, 0x822CFCB0) |
-| Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 |
+| Pursuits and faction standing | clock ported; adjustments and skirmishes mapped ([factions.md](fidelity/factions.md)) | 0x822371F8, 0x82239AD0, 0x82238020; skirmishes 0x8223CAE8 |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
 | Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
 | World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 |
