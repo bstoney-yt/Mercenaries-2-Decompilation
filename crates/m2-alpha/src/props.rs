@@ -444,6 +444,11 @@ fn on_top_of(local: Vec3, lo: Vec3, hi: Vec3, pad: f32) -> bool {
 }
 
 impl Props {
+    /// The state layers' models on the GPU.
+    pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
+        self.models.values().flatten().map(|m| &m.gpu)
+    }
+
     /// How many of `entity`'s `parts` (those its template's objects are
     /// broken in, one at a time, by vehicles: a hedge's sections) stand:
     /// none once it is wrecked or gone.

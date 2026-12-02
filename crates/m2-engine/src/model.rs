@@ -126,6 +126,12 @@ impl MaterialCache {
         self.uploaded(hash).map(|t| (t.handle, t.alpha))
     }
 
+    /// The textures model material `id` holds (none for a material not
+    /// made by [`material`](Self::material)).
+    pub fn material_textures_held(&self, id: MaterialId) -> &[u32] {
+        self.held.get(&id).map_or(&[], |h| &h.textures)
+    }
+
     /// The uploaded texture `hash`.
     pub fn uploaded(&self, hash: u32) -> Option<Uploaded> {
         self.textures.get(&hash).copied().flatten()
@@ -2480,6 +2486,11 @@ impl GpuModel {
             freed.extend(materials.release(backend, id)?);
         }
         Ok(freed)
+    }
+
+    /// The materials it draws with, one per material of its source.
+    pub fn material_ids(&self) -> &[MaterialId] {
+        &self.material_ids
     }
 
     pub fn draw_count(&self) -> usize {
