@@ -14,7 +14,7 @@
 //! full speed (+0x258), against which every pace is kept as a fraction
 //! (0x8217D608).
 
-use m2_math::glam::Vec2;
+use m2_math::glam::{Vec2, Vec3};
 
 /// A person template's `_HumanPhysics` fields that shape how they move.
 /// Defaults are the program's registered ones (0x823EAE98); Jennifer's
@@ -43,6 +43,156 @@ pub struct HumanMotion {
     pub capsule_height: f32,
     /// The falls that hurt ([`fall_impact`]).
     pub falls: FallLimits,
+}
+
+/// The fastest a clip moves a driven character, m/s
+/// (`HumanPhys_DrivenVelocity` 0x82179F40).
+pub const DRIVEN_MOST: f32 = 30.0;
+
+/// The velocity a driven action asks of the character proxy this step
+/// (`HumanPhys_DrivenVelocity` 0x82179F40): toward where the clip's root
+/// has taken it, `start` (its placement when the action began, +0x1E4)
+/// moved by the clip's `motion` so far (+0x204), over `dt` + 0.0001 s,
+/// cut to [`DRIVEN_MOST`]. For `falling` (the table's `gravity`) the up
+/// speed is instead `vertical` less `gravity` x `dt`, never upward. The
+/// proxy then moves the body as usual, so walls still stop it.
+pub fn driven_velocity(
+    start: Vec3,
+    motion: Vec3,
+    position: Vec3,
+    dt: f32,
+    falling: bool,
+    vertical: f32,
+    gravity: f32,
+) -> Vec3 {
+    let mut v = (start + motion - position) / (dt + 1e-4);
+    let speed = v.length();
+    if speed > DRIVEN_MOST {
+        v *= DRIVEN_MOST / speed;
+    }
+    if falling {
+        v.y = (vertical - gravity * dt).min(0.0);
+    }
+    v
+}
+
+/// The whole `_HumanPhysics` record as the program registers it
+/// (`HumanPhysics_RegisterFields` 0x823EAE98): every field's name, in
+/// record order (offset 4 x index), with its registered default. From the
+/// 360 code; what reads each is in `docs/fidelity/locomotion.md`.
+pub const HUMAN_PHYSICS: [(&str, f32); 33] = [
+    ("Mass", 100.0),
+    ("ProxyCapsuleRadius", 0.4),
+    ("ProxyCapsuleHeight", 1.8),
+    ("ProxyCapsuleCrouchHeight", 1.35),
+    ("StaticFriction", 0.0),
+    ("DynamicFriction", 1.0),
+    ("CharacterStrength", 2500.0),
+    ("JumpHeight", 1.5),
+    ("UprightWalkSpeed", 1.2),
+    ("UprightJogSpeed", 2.5),
+    ("UprightRunSpeed", 5.0),
+    ("UprightSprintSpeed", -1.0),
+    ("SwimWalkSpeed", 1.0),
+    ("SwimJogSpeed", 2.0),
+    ("SwimRunSpeed", 3.0),
+    ("SwimSprintSpeed", 5.0),
+    ("CarryWalkSpeed", 1.5),
+    ("CarryJogSpeed", 2.9),
+    ("CrouchWalkSpeed", 1.5),
+    ("MaxAirSpeed", 4.0),
+    ("MaxFallSpeed", 7.0),
+    ("MaxRotationSpeed", 180.0),
+    ("Gravity", 9.8),
+    ("ImpassableSlopeAngle", 60.0),
+    ("FallDistanceLight", 2.0),
+    ("FallDistanceHeavy", 3.0),
+    ("FallDistanceDeath", 4.0),
+    ("FallDamageLight", 10.0),
+    ("FallDamageHeavy", 50.0),
+    ("StaggerCooldown", 0.0),
+    ("StaggerResetSeconds", 1.0),
+    ("JumpGraceSeconds", 0.3),
+    ("TossGetupSeconds", 3.0),
+];
+
+/// A person template's whole `_HumanPhysics` record, every field by its
+/// name ([`HUMAN_PHYSICS`]), a field the record lacks at its default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HumanPhysics {
+    pub values: [f32; 33],
+}
+
+impl Default for HumanPhysics {
+    fn default() -> Self {
+        Self {
+            values: HUMAN_PHYSICS.map(|(_, v)| v),
+        }
+    }
+}
+
+impl HumanPhysics {
+    /// Field `name`'s value; None for a name the record doesn't have.
+    pub fn get(&self, name: &str) -> Option<f32> {
+        HUMAN_PHYSICS
+            .iter()
+            .position(|(n, _)| *n == name)
+            .map(|i| self.values[i])
+    }
+
+    /// Field `name`'s value, or its default if `name` is not one.
+    fn field(&self, name: &str) -> f32 {
+        self.get(name).unwrap_or(0.0)
+    }
+
+    /// `Mass`, kg: the proxy's.
+    pub fn mass(&self) -> f32 {
+        self.field("Mass")
+    }
+
+    /// `ProxyCapsuleCrouchHeight`, metres: the crouch capsule's top.
+    pub fn crouch_height(&self) -> f32 {
+        self.field("ProxyCapsuleCrouchHeight")
+    }
+
+    /// `StaticFriction` and `DynamicFriction`: the proxy's.
+    pub fn friction(&self) -> (f32, f32) {
+        (self.field("StaticFriction"), self.field("DynamicFriction"))
+    }
+
+    /// `CharacterStrength`: how hard the proxy pushes bodies.
+    pub fn strength(&self) -> f32 {
+        self.field("CharacterStrength")
+    }
+
+    /// `ImpassableSlopeAngle`, degrees: the proxy's slope limit.
+    pub fn slope_limit(&self) -> f32 {
+        self.field("ImpassableSlopeAngle")
+    }
+
+    /// `MaxFallSpeed`, m/s.
+    pub fn max_fall_speed(&self) -> f32 {
+        self.field("MaxFallSpeed")
+    }
+
+    /// `CarryWalkSpeed` and `CarryJogSpeed`, m/s.
+    pub fn carry_paces(&self) -> [f32; 2] {
+        [self.field("CarryWalkSpeed"), self.field("CarryJogSpeed")]
+    }
+
+    /// `StaggerCooldown`, `StaggerResetSeconds` and `JumpGraceSeconds`.
+    pub fn stagger_and_grace(&self) -> [f32; 3] {
+        [
+            self.field("StaggerCooldown"),
+            self.field("StaggerResetSeconds"),
+            self.field("JumpGraceSeconds"),
+        ]
+    }
+
+    /// The fields [`HumanMotion`] takes, as it takes them.
+    pub fn motion(&self) -> HumanMotion {
+        HumanMotion::from_fields(FIELDS.map(|n| self.field(n)))
+    }
 }
 
 /// A person template's `_HumanPhysics` fall fields: how far a fall is
@@ -172,6 +322,52 @@ pub fn scaled_gravity(gravity: f32, scale: f32) -> f32 {
 pub struct FallWatch {
     airborne: bool,
     left_at: f32,
+}
+
+/// How far a limp body fell: from the highest it reached in the air to
+/// where it came down.
+///
+/// From the 360 code (0x82191560, each update of a limp body from
+/// 0x82190470): touching nothing, it starts watching at its height then
+/// and raises that to the highest it reaches; touching something (its
+/// contact count this update) while its vertical speed is over
+/// [`LIMP_LANDING_SPEED`], it has landed: the highest less its height
+/// now is sent as a fall (kind 7, when over 0) and the watch ends.
+/// Touching while still going down faster, it keeps watching. So a body
+/// thrown up falls from the top of its arc, and one made in the air from
+/// where it was made.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct LimpFallWatch {
+    watching: bool,
+    highest: f32,
+}
+
+/// A limp body touching something has landed once its vertical speed is
+/// over this, m/s (0x82DE8960).
+pub const LIMP_LANDING_SPEED: f32 = -5.0;
+
+impl LimpFallWatch {
+    /// One update: `touching` something, at height `y`, going up at
+    /// `vy` m/s. Returns the distance fallen on the update it lands.
+    pub fn step(&mut self, touching: bool, y: f32, vy: f32) -> Option<f32> {
+        if !self.watching {
+            if !touching {
+                self.watching = true;
+                self.highest = y;
+            }
+            return None;
+        }
+        if touching {
+            if vy > LIMP_LANDING_SPEED {
+                self.watching = false;
+                let fell = self.highest - y;
+                return (fell > 0.0).then_some(fell);
+            }
+            return None;
+        }
+        self.highest = self.highest.max(y);
+        None
+    }
 }
 
 impl FallWatch {
@@ -692,6 +888,65 @@ mod tests {
         }
     }
 
+    /// A driven step heads for where the clip has taken her, no faster
+    /// than 30 m/s; a `gravity` one keeps falling and never rises
+    /// (0x82179F40).
+    #[test]
+    fn a_driven_step_goes_where_the_clip_took_her() {
+        let dt = 1.0 / 30.0;
+        let v = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(0.1, 0.0, 0.0),
+            Vec3::ZERO,
+            dt,
+            false,
+            0.0,
+            9.8,
+        );
+        assert!((v.x - 0.1 / (dt + 1e-4)).abs() < 1e-3 && v.y == 0.0, "{v}");
+        let fast = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::ZERO,
+            dt,
+            false,
+            0.0,
+            9.8,
+        );
+        assert!((fast.length() - DRIVEN_MOST).abs() < 1e-3, "{fast}");
+        let up = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(0.1, 0.5, 0.0),
+            Vec3::ZERO,
+            dt,
+            true,
+            0.0,
+            9.8,
+        );
+        assert!((up.y + 9.8 * dt).abs() < 1e-4, "{up}");
+        let rising = driven_velocity(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, dt, true, 3.0, 9.8);
+        assert_eq!(rising.y, 0.0);
+    }
+
+    /// The registered record: 33 fields, the ones [`HumanMotion`] reads
+    /// among them with the same defaults.
+    #[test]
+    fn the_whole_record_has_its_33_fields_and_defaults() {
+        assert_eq!(HUMAN_PHYSICS.len(), 33);
+        let mut names: Vec<&str> = HUMAN_PHYSICS.iter().map(|f| f.0).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 33);
+        let p = HumanPhysics::default();
+        assert_eq!(p.motion(), HumanMotion::default());
+        assert_eq!(p.slope_limit(), 60.0);
+        assert_eq!(p.crouch_height(), 1.35);
+        assert_eq!(p.get("TossGetupSeconds"), Some(3.0));
+        for name in FIELDS {
+            assert!(p.get(name).is_some(), "{name}");
+        }
+    }
+
     #[test]
     fn a_fall_hurts_by_how_far_it_was() {
         let hero = HERO_FALLS;
@@ -745,6 +1000,26 @@ mod tests {
             fall_impact(&FallLimits::default(), fell).map(|f| f.damage),
             Some(FALL_DEATH_DAMAGE)
         );
+    }
+
+    #[test]
+    fn a_limp_body_falls_from_the_top_of_its_arc_once_slow_enough() {
+        let mut w = LimpFallWatch::default();
+        // Lying: nothing.
+        assert_eq!(w.step(true, 0.2, 0.0), None);
+        // Thrown: up from 1.0 to 4.6, down again.
+        assert_eq!(w.step(false, 1.0, 9.0), None);
+        assert_eq!(w.step(false, 4.6, 0.0), None);
+        assert_eq!(w.step(false, 2.0, -8.0), None);
+        // Touching while still falling fast: not yet.
+        assert_eq!(w.step(true, 0.4, -7.0), None);
+        // Slower: landed, from the top.
+        let d = w.step(true, 0.3, -2.0).unwrap();
+        assert!((d - 4.3).abs() < 1e-5, "{d}");
+        assert_eq!(w.step(true, 0.3, 0.0), None);
+        // A hop that comes down higher: no fall.
+        assert_eq!(w.step(false, 0.3, 1.0), None);
+        assert_eq!(w.step(true, 0.5, 0.0), None);
     }
 
     #[test]
