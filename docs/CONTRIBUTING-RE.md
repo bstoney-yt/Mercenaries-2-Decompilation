@@ -70,7 +70,7 @@ counts and method: [coverage.md](coverage.md).
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 231 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 322 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 38 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
 
@@ -92,6 +92,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | On-foot movement | mapped, partly ported ([fidelity/locomotion.md](fidelity/locomotion.md)) | setup 0x82176F38; step 0x8217A2D0; people's frame 0x8217B628; stance 0x82178110; clip-driven moves 0x82179F40 | What fills the push vector (+0x604, +0x7E4); who reads `MaxFallSpeed` and `JumpGraceSeconds` |
 | Grappling hook | mapped, partly ported ([fidelity/grapple.md](fidelity/grapple.md)); the port's aim and pull are invented | messages 0x82171CE0; start 0x821721D8; rope 0x82174408; release 0x82172948; movement effects 0x8217D0A8; plant push 0x82177E00 | The reel speed and hand placement (VMX code at 0x82172D10, 0x821734D0); hashes 0x892CF579 and 0x7A313866 |
 | Physics glue (Havok layer) | mapped ([fidelity/physics-glue.md](fidelity/physics-glue.md)); Rapier replaces it in the port | actor add 0x8216DC00; part lookup 0x8216ED50; contact reporting 0x8216D108; error reporter 0x82169210 | The VMX functions (velocities, motor step); what body kind 0x13 is |
+| Animation system and driving pad | mapped ([fidelity/animation-system.md](fidelity/animation-system.md)); the port has no distance order, budget or sway joints | frame 0x8242C328; collect 0x8242AFF8; evaluate and apply jobs 0x8242C970, 0x8242CCC8; sway joint 0x82424BB8; driving pad 0x8242FCC0, stick remap 0x8242DED8 | The config values (0xBF7F49A0) and distance tables; which models sway |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
