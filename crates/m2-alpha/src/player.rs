@@ -373,6 +373,10 @@ pub struct Player {
     aim_lift: f32,
     /// False until there is ground under the spawn point to land on.
     pub landed: bool,
+    /// Riding a seat with `bIsRiderVulnerable` (its `SeatParameters` bit
+    /// 23), where it is: her body stays in the physics world while she
+    /// rides, so a blast finds her there ([`crate::combat`]'s blast harm).
+    pub seat_exposed: Option<Vec3>,
     /// The spot she was put down at ([`Player::drop_at`]), to land near
     /// while she is still over it; otherwise (a spawn's x and z alone, or
     /// moved since) she lands on the top of whatever is under her.
@@ -719,6 +723,7 @@ impl Player {
             heli_lift: 0.0,
             camera_roll: 0.0,
             landed: false,
+            seat_exposed: None,
             land_from: None,
             streaming: false,
             settled: 0,
