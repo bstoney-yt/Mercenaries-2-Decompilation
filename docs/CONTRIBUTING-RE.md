@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,117 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,145 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
@@ -109,6 +109,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | AI behaviour flags, actions | mapped ([fidelity/ai-behaviour-flags-and-actions.md](fidelity/ai-behaviour-flags-and-actions.md)); the port reads 10 of the 15 switches and has no danger sectors | flags 0x822D7800; remarks 0x822D2B20; sectors 0x822D6B60 | Bits 0x1 and 0x40; remark 0x939E5ED5 |
 | AI world state | mapped ([fidelity/ai-world-state.md](fidelity/ai-world-state.md)); the port has the bits but never builds the current state | world state 0x822E97F0; forced chain 0x822EB0E0; aim point 0x822ECB80 | Bits 2, 3, 14, 24, 45-47; system 0x831334B0 |
 | Road follower, mind set-up | mapped ([fidelity/road-follower-and-mind-setup.md](fidelity/road-follower-and-mind-setup.md)); the port lacks the player-in-way check and the crouched eye | player check 0x822B8AA8; arm scan 0x822B9828; mind ctor 0x822BD478 | Table 0x82B77EF4; the ctor's defaults |
+| Weapon mounts, inventory moves | mapped ([fidelity/weapon-mounts-and-inventory.md](fidelity/weapon-mounts-and-inventory.md)); the port posts no `Pickup` weapon event and keeps no stow mounts | stow 0x8228DBC0; equip 0x8228DCF8; attach 0x8228D998 | Weapon list flags 0x10, 0x20, 0x40; table 0x83652CB4 |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |

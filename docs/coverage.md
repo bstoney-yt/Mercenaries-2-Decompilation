@@ -103,6 +103,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | AI behaviour flags and actions ([ai-behaviour-flags-and-actions.md](fidelity/ai-behaviour-flags-and-actions.md)): the 15 `AiBehavior` bits (13 named), the mind's action posts and their network messages, remarks from stimuli, 8 danger sectors, 10 mind timers; 37 functions cited | 37 | 7,755 (20.0%) |
 | 2026-12-02 | AI world state ([ai-world-state.md](fidelity/ai-world-state.md)): the code that sets the planner's current state bits, the forced run-stop-board chain, plan nodes and the task registry, aim points on a target's parts, weapon rating; 36 functions cited | 36 | 7,791 (20.1%) |
 | 2026-12-02 | Road follower and mind set-up ([road-follower-and-mind-setup.md](fidelity/road-follower-and-mind-setup.md)): the road driver's player-in-the-way check, the junction arm scan, lane state and steering window, a 16-entry block memory, eye heights, the mind's constructor; 35 functions cited | 35 | 7,826 (20.2%) |
+| 2026-12-02 | Weapon mounts and inventory moves ([weapon-mounts-and-inventory.md](fidelity/weapon-mounts-and-inventory.md)): stow, equip, drop and pickup of a carried weapon, the mount it hangs on, the magazine clip events, contact reads by reader bit; also AiBehavior bit 0x40 named `NoHorn`; 28 functions cited | 28 | 7,854 (20.2%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -115,12 +116,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 7,826
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 7,854
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,429 | 69% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,457 | 69% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -131,7 +132,7 @@ functions).
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,095 | 651 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,617 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,645 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |
