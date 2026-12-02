@@ -209,7 +209,8 @@ no engine timer for support was found. Inferred (no engine code reads
 the support data).
 
 The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
-(the flyby path 0x82392AE8). Two more:
+(the flyby path 0x82392AE8; read in full in
+[support-strikes.md](support-strikes.md)). Two more:
 
 - **`Airstrike.SpawnPlaneNew`** (0x82315528, `Airstrike_SpawnPlane`
   0x82392940): spawns the given vehicle template (or a default one) at
