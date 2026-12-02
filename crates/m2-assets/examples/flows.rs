@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
 
-use m2_assets::layer::LAYER_TYPE;
+use m2_assets::layer::{LAYER_TYPE, TEMPLATE_DB_TYPE};
 use m2_assets::{BlockContents, Layer, WadArchive};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -33,6 +33,34 @@ fn main() -> Result<()> {
             continue;
         };
         for (entry, asset) in contents.iter() {
+            if entry.type_hash == TEMPLATE_DB_TYPE {
+                let Ok(db) = Layer::parse(asset) else {
+                    continue;
+                };
+                let names = db.names();
+                if let Some(c) = db.component("PopulationFlow") {
+                    let mut by: BTreeMap<Vec<u32>, Vec<&str>> = BTreeMap::new();
+                    for (t, rec) in c.records().unwrap_or_default() {
+                        let words = rec
+                            .chunks_exact(4)
+                            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .collect();
+                        by.entry(words)
+                            .or_default()
+                            .push(names.get(&t).copied().unwrap_or("?"));
+                    }
+                    for (words, ts) in by {
+                        let w: Vec<String> = words.iter().map(|w| format!("{w:#x}")).collect();
+                        println!(
+                            "template flow {} x{}: {}",
+                            w.join(" "),
+                            ts.len(),
+                            ts.join(", ")
+                        );
+                    }
+                }
+                continue;
+            }
             if entry.type_hash != LAYER_TYPE {
                 continue;
             }
