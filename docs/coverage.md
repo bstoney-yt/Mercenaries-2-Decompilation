@@ -115,6 +115,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Keyed component tables ([component-keyed-tables.md](fidelity/component-keyed-tables.md)): the add, replace and remove listener calls, removing all of an object's records or one link, the other 62 keyed destructors, 66 named-table builders; 442 functions newly cited | 442 | 8,669 (22.3%) |
 | 2026-12-02 | Keyed component tables, 0x823A ([component-keyed-tables.md](fidelity/component-keyed-tables.md)): 156 more keyed-table methods, `SceneObject` loading and insert, the timed-callback list, 19 table getters; 183 functions newly cited | 183 | 8,852 (22.8%) |
 | 2026-12-02 | Component store internals ([component-store-internals.md](fidelity/component-store-internals.md)): the open-addressed index (4/3 buckets, no tombstones), paged records, template look-up, the 32-iterator pool, registry lists and mask-index order, the object model table setters, the last typed inserts; 61 functions newly cited | 61 | 8,913 (23.0%) |
+| 2026-12-02 | Component schemas and manager destructors ([component-schema-and-managers.md](fidelity/component-schema-and-managers.md)): field reads by name with defaults and bit fields, enums, string pools, component start-up, 70 runtime-manager destructors, strap-on and tentacle bone controllers; 145 functions newly cited | 145 | 9,058 (23.3%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -127,12 +128,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 8,913
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 9,058
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 7,516 | 81% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 7,661 | 82% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -146,7 +147,7 @@ functions).
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,803 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 2,363 | Runtime object and component types and their parameters |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 2,508 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 82 | FaceFX |
 | 0x82420000-0x824BFFFF | gameplay | 1,760 | 489 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 47 | Havok versioning |
