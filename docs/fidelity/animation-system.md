@@ -10,7 +10,7 @@ that earlier pages ([animation-graph.md](animation-graph.md),
   ragdoll uses to hand bones between animation and physics;
 - **sway joints**: a spring on each joint of a swaying part, driven by
   the object's acceleration;
-- the **driving pad mapping**: how the player's sticks and triggers
+- the **driving pad mapping**: how the player's buttons and sticks
   become a vehicle's inputs.
 
 Addresses are in the Xbox 360 program (base 0x82000000). Everything is
@@ -39,9 +39,11 @@ now given to these functions in the project's Ghidra database
   times a gain times 0.033, clamped, drives it; its output is clamped to
   -1..1 and turned into a rotation about one axis or a slide
   (`SwayJoint_Step` 0x82424BB8, `SwayJoint_LocalTransform` 0x824249D8).
-- Traced: while driving, the right trigger is the throttle (0x7D3B632C)
-  and the left trigger the brake (0x0490757F), each its byte / 255; the
-  left stick gives steering (0x3483DBF1) and its other axis
+- Traced: while driving (Inferred: a car), the pad's byte 6 is the
+  throttle (0x7D3B632C) and byte 7 the brake (0x0490757F), each / 255,
+  and held bit 0x20000 the handbrake (Inferred from the game's button
+  numbers: A forward, X reverse, left trigger); the left stick gives
+  steering (0x3483DBF1) and its other axis
   (0x574220AC) through a **stick-to-circle remap** with a factor of
   √2, clamped to ±1 (`VehInputCtl_PostPadInput` 0x8242FCC0,
   `Pad_StickToCircle` 0x8242DED8). The helicopter mapping (0x824307C0)
@@ -146,17 +148,22 @@ MINF, TRCK and MANM; `AnimCurve_Sample` 0x82425698 interpolates a track.
 
 `VehInputCtl_PostPadInput` 0x8242FCC0 is the player controller's input
 step while driving (it overrides the on-foot update 0x8242E7A0 in the
-same class). When the vehicle is not under script control:
+same class). Buttons are the game's own numbers (1-4 d-pad, 5-8 Y A X
+B, 9-16 stick directions, 17 left trigger), as in the pause screen's
+layout (`pad.rs`); the controller keeps a pressure byte per button and a
+held bit per button. Inferred from that numbering: bit 0x40 and byte 6
+are A, bit 0x80 and byte 7 are X, bit 0x20000 is the left trigger. When
+the vehicle is not under script control:
 
 | Input | Control | Value |
 |---|---|---|
 | right stick, two axes | 0x4BD465C7, 0x574220AC on queue 0x831BAAE0 | x 0.5 (Inferred: the look) |
-| right trigger | 0x7D3B632C | byte / 255 |
-| left trigger | 0x0490757F | byte / 255 |
-| button 0x20000 held | 0x37086E0A (handbrake) | 1 or 0 |
+| button 6 (A) | 0x7D3B632C (throttle) | its byte / 255 |
+| button 7 (X) | 0x0490757F (brake, reverse) | its byte / 255 |
+| button 17 (left trigger) held | 0x37086E0A (handbrake) | 1 or 0 |
 | left stick across | 0x3483DBF1 (steering) | remapped, ±1 |
 | left stick along | 0x574220AC | remapped, ±1 |
-| right minus left trigger | 0x35924710 on queue 0x831BAAE0 | |
+| A minus X | 0x35924710 on queue 0x831BAAE0 | (Inferred: tells the camera which way she drives) |
 
 When the vehicle has a mounted weapon of kind 8 it also posts the
 weapon's aim at strength 0.5 (queue 0x8320BCF8).
@@ -179,14 +186,14 @@ weapon to move to: the next seat number above the current one (below
 | Who animates | the nearest N of up to 1,024, at most 191 a frame | every animated object, every frame |
 | Time budget | 1 ms evaluate, 5 ms with apply, when on | none |
 | Sway joints | damped spring per joint, gain x 0.033 | none found |
-| Stick shape while driving | remapped to reach ±1 on diagonals (√2) | scaled into a circle (`pad.rs`), about 0.71 each on a diagonal |
-| Throttle and brake | right and left triggers, byte / 255 | `intent.movement.y` (`game.rs`) |
+| Stick shape while driving a car | remapped to reach ±1 on diagonals (√2) | scaled into a circle (`pad.rs`), about 0.71 each on a diagonal |
+| Throttle and brake | A and X, byte / 255; left trigger handbrake | the same buttons (`pad.rs` layout) |
 
 ## Port checklist
 
-1. Drive with the triggers as the 360 does: throttle = right / 255,
-   brake = left / 255, and steer from the left stick through the
-   stick-to-circle remap (√2, clamped to ±1).
+1. Steer a car from the left stick through the stick-to-circle remap
+   (√2, clamped to ±1) instead of the circle scaling. The buttons
+   (A forward, X reverse, left trigger handbrake) already match.
 2. Add sway joints: per joint, drive = acceleration x gain x 0.033
    clamped to the limit, damped, output -1..1, as a rotation or slide.
 3. When the port has many animated people, update the nearest N fully
