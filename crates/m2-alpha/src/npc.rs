@@ -214,6 +214,8 @@ const FLEE_TIME: f32 = 6.0;
 /// How often a civilian's brain makes a choice, seconds (invented: the
 /// 360 brain's cadence isn't traced).
 const PANIC_CHOICE: f32 = 0.5;
+/// `Cower`'s and `PanicFrom`'s blocks, seconds (0x820CA19C).
+const COWER_BLOCK: f32 = 8.0;
 /// How far a runner who meets a wall looks along it each way, metres.
 const CLEAR: f32 = 6.0;
 /// A soldier fires within
@@ -438,6 +440,27 @@ struct PanicRun {
     age: f32,
     unseen: f32,
     seen: f32,
+    /// Seconds until `RunInPanic` and `Cower` may run again (their block
+    /// times less now), and the child running.
+    run_block: f32,
+    cower_block: f32,
+    child: PanicChild,
+}
+
+/// What a fleeing civilian does (the 360's `Flee` children, the highest
+/// want running: `RunInPanic` 3 once its block is past, 0x82300CA8;
+/// `RunInDir` 1 while its flag is set, 0x82300F90; `Cower` 1 once its
+/// block is past, 0x823009C8). Inferred: a tie between `RunInDir` and
+/// `Cower` goes to `RunInDir`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PanicChild {
+    /// Nothing wants to run: they stand.
+    Stand,
+    Run,
+    /// Sideways, seconds in.
+    Dir(f32),
+    /// Cowering, seconds in.
+    Cower(f32),
 }
 
 /// What a person is doing.
@@ -1428,6 +1451,14 @@ pub struct Npc {
     watching: Option<(Vec3, f32)>,
     /// Their health at the last update, for the damage alert.
     last_hp: f32,
+    /// `PanicFrom`'s way to run (0x82301710): sideways to a threat's
+    /// motion, away from it; `RunInDir` runs it while set.
+    panic_dir: Option<Vec3>,
+    /// Blocks `PanicFrom` set before any flee is running (seconds left).
+    panic_blocks: (f32, f32),
+    /// Knocked down as a civilian casualty: on getting up they panic
+    /// (`FakeDead`'s exit, 0x82301A88 -> 0x82301670).
+    casualty_down: bool,
     /// The point and radius they are held within, if any
     /// ([`m2_engine::ai_anchor`]): the scripts' (`Ai.Anchor`), or their
     /// spawner's.
@@ -1904,6 +1935,9 @@ impl Npc {
             panic_run: None,
             watching: None,
             last_hp: 0.0,
+            panic_dir: None,
+            panic_blocks: (0.0, 0.0),
+            casualty_down: false,
             anchor: None,
             alarm: None,
             put_out: false,
@@ -2202,6 +2236,7 @@ impl Npc {
         );
         self.knock_down_for(seconds, Vec3::ZERO);
         self.casualty = true;
+        self.casualty_down = true;
     }
 
     /// Takes `damage`; at no health left, falls: true if it killed.
@@ -2719,7 +2754,17 @@ impl Npc {
                 Some(Down::GettingUp(GETUP_SECONDS))
             }
             Down::Knocked(t) => Some(Down::Knocked(t - dt)),
-            Down::GettingUp(t) if t - dt <= 0.0 => None,
+            Down::GettingUp(t) if t - dt <= 0.0 => {
+                // Up again from a civilian casualty's fall: they panic
+                // (`FakeDead`'s exit -> 0x82301670: marked to flee, with
+                // `RunInPanic` free at once).
+                if std::mem::take(&mut self.casualty_down) && self.can_panic() {
+                    self.panic_flag = Some(self.character.position);
+                    self.panic_blocks.0 = 0.0;
+                    self.panic_dir = None;
+                }
+                None
+            }
             Down::GettingUp(t) => Some(Down::GettingUp(t - dt)),
             Down::Subduing(t) if t - dt <= 0.0 => {
                 if let Some(c) = clips.subdued {
@@ -2758,6 +2803,34 @@ impl Npc {
         self.alive && !self.soldier && !self.held && self.faction.is_none()
     }
 
+    /// `AIPed_PanicFrom` (0x82301710): a threat at `at` moving `motion`
+    /// (a fast car): they are marked to flee; `Cower` is blocked 8 s and
+    /// `RunInPanic` at least 8 s; `RunInDir` is set to run square to the
+    /// threat's motion, away from it.
+    pub fn panic_from(&mut self, at: Vec3, motion: Vec3) {
+        if !self.can_panic() {
+            return;
+        }
+        self.panic_flag = Some(at);
+        let mut dir = Vec3::new(-motion.z, 0.0, motion.x).normalize_or(Vec3::X);
+        if (at - self.character.position).dot(dir) > 0.0 {
+            dir = -dir;
+        }
+        self.panic_dir = Some(dir);
+        match &mut self.panic_run {
+            Some(run) => {
+                run.cower_block = run.cower_block.max(COWER_BLOCK);
+                run.run_block = run.run_block.max(COWER_BLOCK);
+            }
+            None => {
+                self.panic_blocks = (
+                    self.panic_blocks.0.max(COWER_BLOCK),
+                    self.panic_blocks.1.max(COWER_BLOCK),
+                );
+            }
+        }
+    }
+
     /// Their long flee starts (`Flee`'s enter, 0x823013D0, and
     /// `RunInPanic`'s, 0x82300CD8): `seconds` long, the first run
     /// [`civ_panic::RUN_FIRST`] away from `from`.
@@ -2767,11 +2840,15 @@ impl Npc {
         let at = self.character.position;
         let away = (at - from).with_y(0.0).normalize_or(Vec3::X);
         self.flee = Some((at + away * m2_engine::civ_panic::RUN_FIRST, seconds));
+        let (run_block, cower_block) = self.panic_blocks;
         self.panic_run = Some(PanicRun {
             from,
             age: 0.0,
             unseen: 0.0,
             seen: 0.0,
+            run_block,
+            cower_block,
+            child: PanicChild::Stand,
         });
         self.panic_flag = None;
         self.watching = None;
@@ -4018,7 +4095,25 @@ impl Npc {
         self.scared_step(dt);
         let mut speed = self.push(HUMAN_WALK);
         let run = self.push(HUMAN_RUN);
-        if let Some((target, left)) = &mut self.flee {
+        let holding = self
+            .panic_run
+            .is_some_and(|r| matches!(r.child, PanicChild::Stand | PanicChild::Cower(_)));
+        if let Some((target, left)) = &mut self.flee
+            && holding
+        {
+            // Standing or cowering in their flee: still, their time running.
+            *left -= dt;
+            *target = at;
+            if *left <= 0.0 {
+                self.flee = None;
+                self.panic_run = None;
+                self.brain = Brain::Wander {
+                    home: at,
+                    target: at,
+                    wait: rng.range(PAUSE.0, PAUSE.1),
+                };
+            }
+        } else if let Some((target, left)) = &mut self.flee {
             *left -= dt;
             let mut to = (*target - at).with_y(0.0);
             // In a long flee, a leg run with time left: another
@@ -4587,6 +4682,8 @@ pub struct People {
     /// share at the last update and seconds since its last cue.
     panic_block: f32,
     panic_choice: f32,
+    /// Seconds to the next fast-car scan.
+    car_scan: f32,
     crowd_share: f32,
     crowd_since: f32,
     /// Where the camera is and the way it looks, for how well she sees a
@@ -5571,6 +5668,39 @@ impl People {
         foes
     }
 
+    /// The fast-car scan (0x82304E68), every [`civ_panic::CAR_EVERY`]
+    /// seconds: each car at [`civ_panic::CAR_SPEED`] or more frightens a
+    /// civilian within [`civ_panic::CAR_NEAR`] of its next second's path
+    /// (from where it is along its velocity; 0x822EBD08 against 4, squared,
+    /// inferred) through `PanicFrom` ([`Npc::panic_from`]). `cars` as
+    /// [`Self::traffic`] takes them.
+    ///
+    /// [`civ_panic::CAR_EVERY`]: m2_engine::civ_panic::CAR_EVERY
+    /// [`civ_panic::CAR_SPEED`]: m2_engine::civ_panic::CAR_SPEED
+    /// [`civ_panic::CAR_NEAR`]: m2_engine::civ_panic::CAR_NEAR
+    pub fn cars_frighten(&mut self, cars: &[(Mat4, Vec3, (Vec3, Vec3), f32)], dt: f32) {
+        use m2_engine::civ_panic as cp;
+        self.car_scan -= dt;
+        if self.car_scan > 0.0 {
+            return;
+        }
+        self.car_scan = cp::CAR_EVERY;
+        for &(at, velocity, _, _) in cars {
+            let speed = velocity.length();
+            let from = at.w_axis.truncate();
+            for n in self.npcs.iter_mut().filter(|n| n.can_panic() && n.landed) {
+                let p = n.character.position;
+                let t = ((p - from).dot(velocity) / velocity.length_squared().max(1e-6))
+                    .clamp(0.0, 1.0);
+                let d = (from + velocity * t - p).with_y(0.0).length();
+                if cp::car_frightens(speed, d) {
+                    n.panic_from(from, velocity);
+                    eprintln!("people: civilian {} is frightened by a fast car", n.uid);
+                }
+            }
+        }
+    }
+
     /// Civilians within `reach` of `at` are flagged to panic (the 360's
     /// AIPed messages, 0x82305550, flagging by 0x82304DE8): `forced` for a
     /// shot or an impact, after which unforced alerts (damage, a panic
@@ -5630,6 +5760,9 @@ impl People {
         for (at, reach) in alerts {
             self.alert_civilians(at, reach, false);
         }
+        for n in &mut self.npcs {
+            n.panic_blocks = (n.panic_blocks.0 - dt, n.panic_blocks.1 - dt);
+        }
         // Brain choices.
         if self.panic_choice <= 0.0 {
             self.panic_choice = PANIC_CHOICE;
@@ -5666,6 +5799,61 @@ impl People {
             };
             running += 1;
             run.age += dt;
+            // Flee's step keeps `Cower` blocked (0x82301428); the blocks
+            // run out with time.
+            run.run_block -= dt;
+            run.cower_block = (run.cower_block - dt).max(COWER_BLOCK);
+            let at = n.character.position;
+            // Its children's wants: `RunInPanic` 3, then `RunInDir` or
+            // `Cower` 1 (ties to `RunInDir`, inferred).
+            let wanted = if run.run_block < 0.0 {
+                PanicChild::Run
+            } else if n.panic_dir.is_some() {
+                match run.child {
+                    PanicChild::Dir(t) => PanicChild::Dir(t),
+                    _ => PanicChild::Dir(0.0),
+                }
+            } else if run.cower_block < 0.0 {
+                match run.child {
+                    PanicChild::Cower(t) => PanicChild::Cower(t),
+                    _ => PanicChild::Cower(0.0),
+                }
+            } else {
+                PanicChild::Stand
+            };
+            let entering = std::mem::discriminant(&wanted) != std::mem::discriminant(&run.child);
+            run.child = match wanted {
+                // `RunInDir` (0x82300FB8, 0x823010C0): 10 m its way; past
+                // 2 s they settle.
+                PanicChild::Dir(t) => {
+                    if entering && let (Some(dir), Some((target, _))) = (n.panic_dir, &mut n.flee) {
+                        *target = at + dir * cp::DIR_RUN;
+                    }
+                    if t + dt > cp::DIR_SECONDS {
+                        n.panic_dir = None;
+                        if let Some((_, left)) = &mut n.flee {
+                            *left = 0.0;
+                        }
+                    }
+                    PanicChild::Dir(t + dt)
+                }
+                // `Cower` (0x823009F8, 0x82300AC8, 0x82300A48): 10 s, then
+                // blocked 8 s.
+                PanicChild::Cower(t) if t + dt >= cp::COWER_SECONDS => {
+                    run.cower_block = COWER_BLOCK;
+                    PanicChild::Stand
+                }
+                PanicChild::Cower(t) => PanicChild::Cower(t + dt),
+                // `RunInPanic`'s enter: 50 m on (0x82300CD8).
+                PanicChild::Run => {
+                    if entering && let Some((target, _)) = &mut n.flee {
+                        let away = (at - run.from).with_y(0.0).normalize_or(Vec3::X);
+                        *target = at + away * cp::RUN_FIRST;
+                    }
+                    PanicChild::Run
+                }
+                PanicChild::Stand => PanicChild::Stand,
+            };
             let to = n.character.position - eye;
             let d = to.length();
             let in_cone = d > 1e-3 && look != Vec3::ZERO && to.dot(look) / d >= cone;
@@ -10581,6 +10769,55 @@ pub(crate) mod tests {
             people.panic_step(eye, dt);
         }
         assert_eq!(people.npcs[0].flee.map(|f| f.1), Some(0.0));
+    }
+
+    // A fast car passing within 2 m frightens a civilian (0x82304E68):
+    // `PanicFrom` sets them running sideways to its motion, away from it,
+    // 10 m (`RunInDir`, `RunInPanic` blocked 8 s), and past 2 s they
+    // settle. A slow car doesn't.
+    #[test]
+    fn a_fast_car_sends_a_civilian_sideways() {
+        let mut people = People::default();
+        let stroll = Brain::Wander {
+            home: Vec3::ZERO,
+            target: Vec3::ZERO,
+            wait: 100.0,
+        };
+        let mut n = Npc::new(0, &rig(), Vec3::new(1.0, 0.0, 5.0), 0.0, stroll, None);
+        n.landed = true;
+        people.npcs.push(n);
+        let car = |speed: f32| {
+            (
+                Mat4::from_translation(Vec3::ZERO),
+                Vec3::new(0.0, 0.0, speed),
+                (Vec3::splat(-1.0), Vec3::splat(1.0)),
+                1000.0,
+            )
+        };
+        people.cars_frighten(&[car(8.0)], 0.6);
+        assert!(people.npcs[0].panic_flag.is_none(), "8 m/s: not fast");
+        people.cars_frighten(&[car(12.0)], 0.6);
+        assert!(people.npcs[0].panic_flag.is_some());
+        let dir = people.npcs[0].panic_dir.expect("a way to run");
+        assert!(dir.x > 0.99, "away from the car's line: {dir}");
+        // Fleeing, `RunInDir` runs first: 10 m its way.
+        people.npcs[0].start_panic_run(Vec3::ZERO, 30.0);
+        people.panic_step(Vec3::new(0.0, 0.0, -500.0), 0.1);
+        let run = people.npcs[0].panic_run.unwrap();
+        assert!(matches!(run.child, PanicChild::Dir(_)), "{:?}", run.child);
+        let (target, _) = people.npcs[0].flee.unwrap();
+        assert!(
+            (target - Vec3::new(11.0, 0.0, 5.0)).length() < 1e-3,
+            "{target}"
+        );
+        for _ in 0..20 {
+            people.panic_step(Vec3::new(0.0, 0.0, -500.0), 0.1);
+        }
+        assert_eq!(
+            people.npcs[0].flee.map(|f| f.1),
+            Some(0.0),
+            "settles after 2 s"
+        );
     }
 
     #[test]
