@@ -1504,6 +1504,8 @@ pub struct Scene {
     /// The game's own particle effects, once the island is loaded; the
     /// spheres stand in for fire and smoke without them.
     pub particles: Option<crate::particles::ParticleDraw>,
+    /// The decals' draw ([`crate::decal_draw`]).
+    pub decal_draw: Option<crate::decal_draw::DecalDraw>,
     /// Draw no fire or smoke at all (`--no-fx`, to measure what they cover).
     pub hide_fx: bool,
     vehicle_loads: Option<Receiver<Loaded>>,
@@ -2355,6 +2357,7 @@ impl Scene {
             strikes: crate::strikes::Strikes::default(),
             effects,
             particles: None,
+            decal_draw: None,
             hide_fx: false,
             vehicle_loads: None,
             catalogue: None,
@@ -2532,6 +2535,10 @@ impl Scene {
             ) {
                 Ok(p) => self.particles = Some(p),
                 Err(e) => eprintln!("particles: {e:#}; fire and smoke drawn as spheres"),
+            }
+            match crate::decal_draw::DecalDraw::load(backend, &mut self.materials, source) {
+                Ok(d) => self.decal_draw = Some(d),
+                Err(e) => eprintln!("decals: {e:#}; none drawn"),
             }
         }
         self.player = Some(Player::new(x, z, facing, None));
@@ -4006,6 +4013,9 @@ impl Scene {
         let hide = self.hide_fx;
         if let Some(p) = self.particles.as_mut().filter(|_| !hide) {
             p.draw(backend, queue, view)?;
+        }
+        if let Some(d) = self.decal_draw.as_mut() {
+            d.draw(backend, queue, &fight.decals)?;
         }
         for m in &self.marker_models {
             let Some(Some((model, nodes))) = self.marker_meshes.get_mut(&m.model) else {

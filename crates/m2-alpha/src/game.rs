@@ -4564,6 +4564,127 @@ fn park(physics: &mut Physics, vehicles: &mut [ParkedVehicle], player: &Player, 
 /// knock loose what comes loose and wear down what they reach
 /// ([`Destruction::blast`]); supply crates, delivered and placed, break
 /// open (a puff of dust off their boards).
+/// Cuts the decals of what the fight's rounds struck and the ground
+/// marks of its blasts ([`m2_engine::decals`]): each round's mark where
+/// it struck the world, its kind by its `DamageKey`, unless what it
+/// struck takes no decals (`DisableDecals`) or the frame has had its 2
+/// small ones; under each blast near the ground, its three ground marks.
+/// The surface's normal is the nearest gathered triangle's facing
+/// (inferred: the 360 has the hit's own normal). Not ported: the parts'
+/// own `DisableDecal`, `Disable3DDecal` and `DisableImpact` flags (their
+/// records are per part of a model; the parts aren't read here).
+fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
+    use m2_engine::decals::{self, Decal, GroundMark};
+    let templates = &world.index.template_db;
+    let template_of = |key: StaticKey| match key {
+        StaticKey::Object(i) => world.index.objects.get(i).map(|o| o.template),
+        StaticKey::Entity(e) => props.get(e).map(|(p, _)| p.template),
+        _ => None,
+    };
+    let triangles = |at: Vec3, reach: f32| -> Vec<(StaticKey, [Vec3; 3])> {
+        world.physics.static_triangles(
+            at - Vec3::splat(reach),
+            at + Vec3::splat(reach),
+            decals::PER_PART,
+        )
+    };
+    let struck: Vec<_> = combat.struck.clone();
+    for s in struck {
+        let Some(key) = s.key else { continue };
+        if s.round <= 0.0 {
+            continue;
+        }
+        if template_of(key).is_some_and(|t| templates.no_decals.contains(&t)) {
+            combat.decals.refused += 1;
+            continue;
+        }
+        let kind = decals::kind_of(s.kind);
+        if !combat.decals.may(kind) {
+            continue;
+        }
+        let size = if kind.large {
+            decals::LARGE_SIZE
+        } else {
+            decals::SMALL_SIZE
+        };
+        let found = triangles(s.at, size.max(kind.depth));
+        let Some(normal) = nearest_facing(&found, s.at) else {
+            continue;
+        };
+        let tris: Vec<[Vec3; 3]> = found.into_iter().map(|t| t.1).collect();
+        let vertices = decals::cut(&tris, s.at, normal, size, kind.depth);
+        combat.decals.keep(
+            kind,
+            Decal {
+                vertices,
+                strength: 1.0,
+                fade: None,
+            },
+        );
+    }
+    let made = combat.decals.made;
+    let explosion = decals::kind_of(m2_assets::name_hash("Explosion"));
+    for at in combat.went_off.clone() {
+        let size = rocket_blasts(templates, at)
+            .first()
+            .map_or(4.0, |b| b.radius);
+        let height = world
+            .physics
+            .cast_ray(at, Vec3::NEG_Y, size)
+            .map_or(f32::INFINITY, |h| h.0);
+        let Some(marks) = decals::ground_marks(height, size) else {
+            continue;
+        };
+        let ground = at - Vec3::Y * height;
+        for GroundMark {
+            strength,
+            seconds,
+            radius,
+        } in marks
+        {
+            let found = triangles(ground, radius);
+            let tris: Vec<[Vec3; 3]> = found.into_iter().map(|t| t.1).collect();
+            let vertices = decals::cut(&tris, ground, Vec3::Y, radius * 2.0, explosion.depth);
+            combat.decals.keep(
+                explosion,
+                Decal {
+                    vertices,
+                    strength,
+                    fade: Some((seconds, seconds)),
+                },
+            );
+        }
+    }
+    let now = combat.decals.made;
+    if now > made && (now.is_power_of_two() || now.is_multiple_of(100)) {
+        eprintln!(
+            "decals: {now} cut, {} refused; {} small and {} large kept",
+            combat.decals.refused,
+            combat.decals.small.len(),
+            combat.decals.large.len()
+        );
+    }
+}
+
+/// The facing of the gathered triangle nearest `at` (its plane's
+/// distance, `at` within its edges first).
+fn nearest_facing(found: &[(StaticKey, [Vec3; 3])], at: Vec3) -> Option<Vec3> {
+    found
+        .iter()
+        .filter_map(|(_, t)| {
+            let n = (t[1] - t[0]).cross(t[2] - t[0]).try_normalize()?;
+            let d = (at - t[0]).dot(n).abs();
+            let p = at - n * (at - t[0]).dot(n);
+            let inside = (0..3).all(|k| {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                (b - a).cross(p - a).dot(n) >= -1e-4
+            });
+            Some((n, d + if inside { 0.0 } else { 1000.0 }))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(n, _)| n)
+}
+
 fn hit_world(
     world: &mut World,
     props: &mut Props,
@@ -4573,6 +4694,7 @@ fn hit_world(
     destruction: &mut Destruction,
     combat: &mut Combat,
 ) {
+    make_decals(world, props, combat);
     // Rounds, blows and blasts wear down what they reach, each as the
     // damage table's row for it says (a café chair breaks to a clip; a
     // box or a wall takes nothing of a round); what still stands and

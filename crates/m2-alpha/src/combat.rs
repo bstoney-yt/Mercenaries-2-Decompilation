@@ -2228,6 +2228,9 @@ pub struct Combat {
     /// The game's damage table: what each kind of round and blast does to
     /// people and vehicles.
     pub damage_table: Option<DamageTable>,
+    /// Bullet marks and scorches cut into the world
+    /// ([`m2_engine::decals`]; made in [`crate::game`]'s `hit_world`).
+    pub decals: m2_engine::decals::Decals,
     /// The particle table: what a hit throws up by what it struck and
     /// how ([`m2_engine::tuning::KeyTable`]).
     pub particle_table: Option<m2_engine::tuning::KeyTable>,
@@ -2691,6 +2694,7 @@ impl Default for Combat {
             rpg: Rifle::launcher(Weapon::Rpg),
             gl: Rifle::launcher(Weapon::GrenadeLauncher),
             damage_table: None,
+            decals: Default::default(),
             particle_table: None,
             bumping: Default::default(),
             bumping_statics: Default::default(),
@@ -3791,6 +3795,7 @@ impl Combat {
     /// One fixed tick: her weapons, the soldiers' shots, projectiles,
     /// health and effects.
     pub fn step(&mut self, f: &mut Field<'_>, trigger: Trigger, dt: f32) {
+        self.decals.frame(dt);
         // Locked, the trigger does nothing (and a burst stops).
         let trigger = if self.fire_lock {
             Trigger {
