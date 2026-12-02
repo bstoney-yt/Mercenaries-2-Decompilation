@@ -2254,6 +2254,9 @@ pub struct Combat {
     /// Fire was held last tick (a one-shot-a-pull gun fires again only
     /// once it is let go).
     fire_held: bool,
+    /// Her headshots so far (the 360 counts them toward
+    /// `ACHIEVEMENT_SHOOTTHRILL`; the alpha has no achievements).
+    pub headshots: u32,
     /// Soldiers' rounds that went on into the car she drives and hit her.
     pub into_her_car: u32,
     /// A homing launcher's lock: on which vehicle, and for how long.
@@ -2707,6 +2710,7 @@ impl Default for Combat {
             scripted_mines: false,
             mine_guids: std::collections::HashMap::new(),
             fire_held: false,
+            headshots: 0,
             into_her_car: 0,
             lock: None,
             seat: 0,
@@ -4385,7 +4389,19 @@ impl Combat {
             // against their template's `Health`.
             if let Some((d, Some(i))) = hit {
                 let key = ammo.and_then(|a| a.key);
-                let hero = ammo.map_or(1.0, |a| a.hero);
+                let mut hero = ammo.map_or(1.0, |a| a.hero);
+                // Her round whose line passes the head node does 1000
+                // times (the 360's 0x8228BB90 and 0x8228BFA8).
+                let struck = eye + dir * d;
+                if f.people.npcs[i].alive
+                    && f.people.npcs[i]
+                        .node_world(m2_engine::weapons::HEAD_NODE)
+                        .is_some_and(|h| m2_engine::weapons::is_headshot(struck, dir, h))
+                {
+                    hero *= m2_engine::weapons::HEADSHOT_MULTIPLIER;
+                    self.headshots += 1;
+                    eprintln!("combat: headshot at {d:.1} m ({} so far)", self.headshots);
+                }
                 killed |= self.round_on_person(
                     f.people,
                     i,
