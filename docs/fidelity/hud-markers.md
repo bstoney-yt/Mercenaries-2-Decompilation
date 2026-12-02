@@ -145,9 +145,14 @@ at 1.
   - alpha 1 inside `near`, 0 beyond `far`, else
     (far² − d²) ÷ (far² − near²); flag 0x20000000 measures ground
     distance only;
-  - within the edge distance, an off-screen blip is held at ±0.85 with a
-    bobbing arrow, and its pixel y is kept within 0.075 h .. 0.925 h ±
-    size;
+  - within the edge distance, only the vertical is held: projected y is
+    clamped to ±0.85 (an up or down arrow when it was clamped) and the
+    pixel y kept within 0.075 h .. 0.925 h ± size. The x is never
+    clamped outside the PDA map, and a blip is drawn only when its
+    projected x and y are within −1..1 and its depth within 0..1, so a
+    blip beside or behind the camera is not drawn at all;
+  - on the PDA map camera both x and y are clamped to ±0.85 and both
+    pixel coordinates kept within 7.5–92.5 %;
   - flag 0x80000000 draws a pulse ring of size × (1 + t) at alpha 1 − t;
   - flag 0x40000000 draws corner brackets (0x82378330) when the target
     has a `Label` tag 0xE6124E8D and a body.
@@ -211,10 +216,11 @@ on the 360 too.
 
 ## Port checklist
 
-1. **Edge pinning.** In `ui.rs` `world_markers`, pin an off-screen blip
-   within its edge distance at ±0.85 with a bobbing arrow, y kept within
-   0.075 h .. 0.925 h ± size; skip it only beyond the edge distance or
-   with edge −1.
+1. **Edge pinning.** In `ui.rs` `world_markers`, within its edge
+   distance clamp a blip's projected y to ±0.85 (up/down arrow when
+   clamped), pixel y within 0.075 h .. 0.925 h ± size; never clamp x
+   outside the PDA map, and skip blips whose x is outside −1..1 or that
+   are behind the camera.
 2. **Fade.** Already as the 360's (`mission.rs` `alpha_from`: 1 inside
    near, 0 beyond far, (far² − d²) ÷ (far² − near²) between, ground-only
    with `flat`). Nothing to do.
@@ -236,11 +242,12 @@ on the 360 too.
 
 - at 100 m in view: alpha 1, drawn at its projected place;
 - at 250 m: alpha (90000 − 62500) ÷ (90000 − 40000) = 0.55;
-- at 40 m behind the camera: pinned at x ±0.85 with an arrow;
-- at 60 m behind: not drawn.
+- at 40 m in front, above the view: drawn at y +0.85 with an up arrow;
+- at 40 m behind or to the side: not drawn (x and depth are never
+  clamped outside the PDA map).
 
 Today `world_markers` gets the first two right (its fade already matches)
-and drops the last two.
+and does not yet clamp y for the third.
 
 ## Function index
 
