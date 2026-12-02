@@ -2746,6 +2746,7 @@ impl Game {
                 .scene
                 .people
                 .traffic(&cars, self.combat.damage_table.as_ref());
+            self.scene.people.cars_frighten(&cars, dt);
             // The cars that hit someone, as scene vehicles, for her
             // disguise ([`crate::npc::VEHICLE_HIT_GIVES_AWAY`]).
             let hits = std::mem::take(&mut self.scene.people.vehicle_hits);
