@@ -1498,6 +1498,15 @@ fn world_markers(
         })
         .collect();
     let drawn = crate::blip::within_limit(&near_her, crate::blip::DEFAULT_LIMIT);
+    // For the game check: the first time the group limit hides any.
+    static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let hidden = drawn.iter().filter(|d| !**d).count();
+    if hidden > 0 && !HIDDEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "hud: the group limit hides {hidden} of {} blips",
+            drawn.len()
+        );
+    }
     let (grow, ring_alpha) = crate::blip::pulse(painter.ctx().input(|i| i.time));
     for (marker, drawn) in m.markers.iter().zip(drawn) {
         if !drawn {
@@ -1523,6 +1532,24 @@ fn world_markers(
         ) else {
             continue;
         };
+        // For the game check: the first blip seen within its edge
+        // distance, where it is held.
+        static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if marker.edge > 0.0
+            && ground2 <= marker.edge * marker.edge
+            && !HELD.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!(
+                "hud: blip {} within its edge distance ({:.0} of {:.0} m): ndc y {:.2}, drawn at y {:.0} of {:.0}, arrow {}",
+                marker.icon,
+                ground2.sqrt(),
+                marker.edge,
+                ndc.y,
+                place.y,
+                screen.height(),
+                place.arrow
+            );
+        }
         let centre = screen.left_top() + vec2(place.x, place.y);
         if let Some([r, g, b]) = marker.pulse {
             let a = (ring_alpha * 255.0).round() as u8;
