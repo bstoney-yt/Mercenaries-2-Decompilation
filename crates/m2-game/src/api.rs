@@ -517,6 +517,13 @@ pub enum Command {
     /// Atmosphere changes from now on happen at once (true) or ease in
     /// over their records' time (false).
     AtmosphereImmediate(bool),
+    /// `Graphics.Atmosphere.End(t)`: a script's light to lay over the
+    /// light, with its block's `iPriority` for the gate
+    /// ([`m2_engine::atmosphere::AtmosphereMix::script_end`]).
+    AtmosphereEnd {
+        light: m2_engine::atmosphere::ScriptAtmosphere,
+        priority: i32,
+    },
     /// The loading screen up (true) or down (`Net.SetLoadingScreen`): the
     /// teleport helpers and state changes put it up before a move; the
     /// engine takes it down once the place has loaded.
@@ -1289,6 +1296,9 @@ pub struct ScriptWorld {
     /// mission flow turns them off for a new game and back on only once
     /// OilCon021 is done, so off until a script says otherwise.
     pub vehicle_disguise: bool,
+    /// `Graphics.Atmosphere`'s block natives: the light the game told, and
+    /// the block a script has open ([`crate::atmosphere_natives`]).
+    pub atmosphere: crate::atmosphere_natives::AtmosphereNatives,
     /// `Player.SetVehicleControlsLock`: her vehicle's controls locked.
     pub vehicle_controls_locked: bool,
     /// `Player.VehicleDisguise`'s `AutoRemove`.
@@ -4363,6 +4373,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         }
         values([])
     })?;
+    crate::atmosphere_natives::install(&atmosphere, &add)?;
     add(&atmosphere, "EnableImmediatelyChangeMode", |w, _, a| {
         if let Some(Value::Boolean(on)) = a.first() {
             w.commands.push(Command::AtmosphereImmediate(*on));

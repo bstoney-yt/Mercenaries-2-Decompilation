@@ -68,6 +68,7 @@ pub(crate) fn install(
     add(&player, "SetInPmc", set_in_pmc)?;
     add(&player, "GetLocalPlayerId", get_local_player_id)?;
     add(&lib("Pg")?, "AchievementAddCount", achievement_add_count)?;
+    add(&lib("Pg")?, "AchievementIsGranted", achievement_is_granted)?;
     add(&lib("Human")?, "StopGrappling", stop_grappling)?;
     let sound = lib("Sound")?;
     add(&sound, "SetSurvivalMode", set_survival_mode)?;
@@ -193,6 +194,23 @@ fn achievement_add_count(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Res
     one(Value::Boolean(false))
 }
 
+/// `Pg.AchievementIsGranted(name, counter, count)` (0x82338E50): true
+/// when a name is given, `counter` is 0 to 49, and that counter (the
+/// ones `Pg.AchievementAddCount` raises) has reached `count`
+/// (`MrxAchievements` passes its list position less 1 and its
+/// `nRequiredCount`).
+fn achievement_is_granted(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
+    let name = text(a.first()).filter(|n| !n.is_empty());
+    let counter = integer(a.get(1)).unwrap_or(-1);
+    let count = integer(a.get(2)).unwrap_or(0);
+    let granted = name.is_some()
+        && usize::try_from(counter)
+            .ok()
+            .filter(|&i| i < ACHIEVEMENT_COUNTERS)
+            .is_some_and(|i| w.sys.achievement_counts[i] >= count);
+    one(Value::Boolean(granted))
+}
+
 /// `Human.StopGrappling(character)` (0x82325258): tells it to let go;
 /// returns nothing, or nil without a guid.
 fn stop_grappling(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
@@ -292,6 +310,12 @@ mod tests {
         assert_eq!(world.borrow().sys.achievements, ["ACH_KILLS"]);
         got("Pg.AchievementAddCount('ACH_X', 50, 1, 0)");
         assert_eq!(world.borrow().sys.achievements.len(), 1);
+        // Granted: that counter at the count or past it.
+        let granted = |q: &str| got(&format!("Pg.AchievementIsGranted({q})"));
+        assert_eq!(granted("'ACH_KILLS', 7, 4"), Value::Boolean(true));
+        assert_eq!(granted("'ACH_KILLS', 7, 5"), Value::Boolean(false));
+        assert_eq!(granted("nil, 7, 1"), Value::Boolean(false));
+        assert_eq!(granted("'ACH_KILLS', 50, 0"), Value::Boolean(false));
         // Grappling, survival mix, music timers, flush.
         assert_eq!(n(&format!("Human.StopGrappling({me})")), 0);
         assert_eq!(world.borrow().sys.stop_grappling, [1]);

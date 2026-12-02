@@ -4078,6 +4078,46 @@ impl Game {
         }
     }
 
+    /// A mission script's `Graphics.Atmosphere.End(t)`: its light over the
+    /// light now, past the priority gate
+    /// ([`m2_engine::atmosphere::AtmosphereMix::script_end`]). Logged with
+    /// what it set, or that the gate kept it off.
+    pub fn atmosphere_end(&mut self, light: &ScriptAtmosphere, priority: i32) {
+        let Some(default) = self
+            .scene
+            .world
+            .as_ref()
+            .and_then(|w| w.index.atmosphere.as_ref())
+        else {
+            return;
+        };
+        let names: Vec<&str> = light.edits.iter().map(|(n, _)| n.as_str()).collect();
+        match self.sky.script_end(default, light, priority) {
+            Some(unused) => eprintln!(
+                "atmosphere: script End({}) sets {names:?} (restore {:?}; not drawn: {unused:?})",
+                light.interpolate, light.restore
+            ),
+            None => eprintln!(
+                "atmosphere: script End({}) kept off: a change of higher priority runs",
+                light.interpolate
+            ),
+        }
+    }
+
+    /// The light now and whether a change of it runs, for the mission
+    /// scripts' `Graphics.Atmosphere` getters and `IsInterpolating`.
+    pub fn atmosphere_now(&self) -> (Option<m2_engine::atmosphere::Atmosphere>, bool) {
+        let default = self
+            .scene
+            .world
+            .as_ref()
+            .and_then(|w| w.index.atmosphere.as_ref());
+        (
+            default.map(|d| self.sky.current(d)),
+            self.sky.is_interpolating(),
+        )
+    }
+
     /// Puts atmosphere region `region` (a script's guid for it) on its
     /// record named `setting`, as `ChangeLineRegionSetting` does.
     pub fn atmosphere_setting(&mut self, region: u32, setting: &str) {

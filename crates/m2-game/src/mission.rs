@@ -2829,6 +2829,18 @@ end
     /// How many hostile characters are aware of the player now, in the
     /// music's four groups ([`crate::music_machine::group`]): what the
     /// score's action level is worked out from.
+    /// The light now and whether a change of it is running, for
+    /// `Graphics.Atmosphere`'s natives ([`crate::atmosphere_natives`]).
+    pub fn set_atmosphere(
+        &mut self,
+        now: Option<m2_engine::atmosphere::Atmosphere>,
+        changing: bool,
+    ) {
+        let mut w = self.world.borrow_mut();
+        w.atmosphere.now = now;
+        w.atmosphere.changing = changing;
+    }
+
     pub fn set_hostile_aware(&mut self, counts: [u32; 4]) {
         self.world.borrow_mut().music.aware = counts;
     }
