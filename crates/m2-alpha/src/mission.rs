@@ -1141,6 +1141,9 @@ pub struct MissionLink {
     paradrop_check: Option<crate::paradrop_check::Check>,
     /// The scripts' drop zone tests being searched ([`crate::drop_zones`]).
     drop_zones: crate::drop_zones::DropZones,
+    /// The last drop zone test that found no spot: where, the test's
+    /// sizes, and the game time it failed ([`drop_failed`](Self::drop_failed)).
+    drop_failed: Option<(Vec3, m2_engine::heli_land::DropZone, f64)>,
     /// Seconds since the scripts said the contract was completed.
     completed: Option<f32>,
     /// How many times the scripts have said a contract was completed.
@@ -1360,6 +1363,7 @@ impl MissionLink {
             reinforcements: crate::reinforce::Reinforcements::default(),
             paradrop_check: None,
             drop_zones: crate::drop_zones::DropZones::default(),
+            drop_failed: None,
             completed: None,
             contracts: 0,
             cancelled: 0,
@@ -2607,6 +2611,9 @@ impl MissionLink {
                 },
             );
             for (id, found, at) in ended {
+                if !found && let Some((_, _, zone)) = tests.iter().find(|(t, _, _)| *t == id) {
+                    self.drop_failed = Some((Vec3::from_array(at), *zone, mission.now()));
+                }
                 eprintln!(
                     "drop zone: test {id} {} at ({:.1}, {:.1}, {:.1})",
                     if found { "found" } else { "failed" },
@@ -5493,6 +5500,17 @@ impl MissionLink {
                 Some((g, at))
             })
             .collect()
+    }
+
+    /// The last drop zone test of the scripts' that found no spot (a
+    /// delivery's smoke thrown where no helicopter can set down): where,
+    /// its sizes, and how many seconds ago.
+    pub fn drop_failed(&self) -> Option<(Vec3, m2_engine::heli_land::DropZone, f64)> {
+        let State::Running(m) = &self.state else {
+            return None;
+        };
+        self.drop_failed
+            .map(|(at, zone, when)| (at, zone, m.now() - when))
     }
 
     /// The regions she must not leave, as the scripts watch them
