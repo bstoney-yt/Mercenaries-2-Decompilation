@@ -254,15 +254,32 @@ impl Strikes {
                     );
                     s.at + dir * d
                 });
+            // Its fuse (from the 360 code, `Ordnance_FuseStep` 0x82391678).
             let off = match &s.fuse {
-                // Opens when what lies ahead is this near.
-                Fuse::Obstructed(near) => physics
-                    .cast_ray(s.at, dir, length + near)
-                    .map(|_| s.at)
-                    .or(hit),
+                // A ray ahead along its way, speed x dt x 2 + the value
+                // long, meeting something within the value; or, falling,
+                // the point the value ahead under the ground.
+                &Fuse::Obstructed(near) => {
+                    let ray = s.velocity.length() * dt * 2.0 + near;
+                    let met = physics.cast_ray(s.at, dir, ray).is_some_and(|(d, _)| d <= near);
+                    let under = s.velocity.y < 0.0 && {
+                        let ahead = s.at + dir * near;
+                        physics
+                            .cast_ray(ahead + Vec3::Y * GROUND_LOOK, Vec3::NEG_Y, GROUND_LOOK)
+                            .is_some_and(|(d, _)| d < GROUND_LOOK)
+                    };
+                    (met || under).then_some(s.at).or(hit)
+                }
                 Fuse::Distance(far) if s.travelled + length >= *far => {
                     Some(s.at + dir * (far - s.travelled).max(0.0))
                 }
+                &Fuse::Time(after) if s.age >= after => Some(s.at),
+                // Within the value of its target; without one, on impact.
+                &Fuse::Proximity(near) => s
+                    .target
+                    .filter(|t| t.distance(s.at) <= near)
+                    .map(|_| s.at)
+                    .or(hit),
                 _ => hit,
             }
             .or_else(|| s.timer.filter(|&t| s.age >= t).map(|_| s.at));
@@ -307,6 +324,10 @@ impl Strikes {
 
 /// Turns `velocity` towards `target` by at most `turn` degrees a second,
 /// if it lies within `cone` degrees of where it is heading.
+/// How far above the point ahead an obstructed fuse looks down for the
+/// ground (invented: the 360 asks the terrain for its height there).
+const GROUND_LOOK: f32 = 2000.0;
+
 fn home(velocity: &mut Vec3, at: Vec3, target: Vec3, cone: f32, turn: f32, dt: f32) {
     let speed = velocity.length();
     let (Some(now), Some(want)) = (velocity.try_normalize(), (target - at).try_normalize()) else {
