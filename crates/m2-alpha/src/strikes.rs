@@ -262,18 +262,24 @@ impl Strikes {
             // Its fuse (from the 360 code, `Ordnance_FuseStep` 0x82391678).
             let off = match &s.fuse {
                 // A ray ahead along its way, speed x dt x 2 + the value
-                // long, meeting something within the value; or, falling,
-                // the point the value ahead under the ground.
+                // long, meeting something within the value (the 360 casts
+                // it one frame and reads it the next, with its template's
+                // speed; here the ordnance's own, at once); or the
+                // water test below.
                 &Fuse::Obstructed(near) => {
                     let ray = s.velocity.length() * dt * 2.0 + near;
                     let met = physics
                         .cast_ray(s.at, dir, ray)
                         .is_some_and(|(d, _)| d <= near);
-                    let under = s.velocity.y < 0.0 && {
+                    // Heading down, the point the value ahead under the
+                    // sea's surface (0x821D15A0, the water's height with
+                    // its waves) and at or under 0: it opens over water.
+                    let under = dir.y < 0.0 && {
                         let ahead = s.at + dir * near;
-                        physics
-                            .cast_ray(ahead + Vec3::Y * GROUND_LOOK, Vec3::NEG_Y, GROUND_LOOK)
-                            .is_some_and(|(d, _)| d < GROUND_LOOK)
+                        ahead.y <= 0.0
+                            && physics
+                                .water_at(ahead.x, ahead.z)
+                                .is_some_and(|w| ahead.y <= w)
                     };
                     (met || under).then_some(s.at).or(hit)
                 }
@@ -331,9 +337,6 @@ impl Strikes {
 
 /// Turns `velocity` towards `target` by at most `turn` degrees a second,
 /// if it lies within `cone` degrees of where it is heading.
-/// How far above the point ahead an obstructed fuse looks down for the
-/// ground (invented: the 360 asks the terrain for its height there).
-const GROUND_LOOK: f32 = 2000.0;
 
 fn home(velocity: &mut Vec3, at: Vec3, target: Vec3, cone: f32, turn: f32, dt: f32) {
     let speed = velocity.length();
