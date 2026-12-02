@@ -1393,10 +1393,13 @@ impl Mission {
                 self.hibernation_logged = now;
                 let ([woke, slept, dropped], pending, budget) = w.take_hibernation_count();
                 let awake = w.objects.values().filter(|o| o.awake).count();
-                self.log.push(format!(
+                let line = format!(
                     "t={now:.1} hibernation: woke {woke}, hibernated {slept}, dropped {dropped}; {awake} awake of {}, {pending} waiting, budget {budget:.0}",
                     w.objects.len()
-                ));
+                );
+                // On stderr too, where the game checks read.
+                eprintln!("{line}");
+                self.log.push(line);
             }
             w.tick_raw_clips(dt as f32);
             w.tick_fades(dt as f32);
