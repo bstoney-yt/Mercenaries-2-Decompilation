@@ -1,9 +1,10 @@
-# Gravity scale forces, exit slides and seat helpers
+# Thrown items' fall, exit slides and seat helpers
 
 This page covers the uncited functions of 0x82298000-0x8229FFFF of the
 Xbox 360 program. It is a mixed block:
 
-- a per-frame **gravity scale force**;
+- the per-frame force that makes **thrown items** (grenades, C4) fall
+  harder;
 - the **impact queue**'s post;
 - the ticks for **exit slides** and a sibling table;
 - **seat helpers**: whether a seat can be taken, a turret check, a
@@ -20,18 +21,23 @@ now given to these functions in the project's Ghidra database
 
 ## Summary
 
-- Traced: **gravity scale force** (`GravityScale_ApplyForces`
+- Traced: **thrown items fall harder** (`GravityScale_ApplyForces`
   0x82299110).
-  - Each frame with a time step above 0, every object in table
-    0x83656428 with a physics body gets an upward force of
-    **mass × 9.8 × (1 − s)**, where s is the object's value in the
-    table. The mass comes from the body's virtual +0x60 and the force is
-    applied through virtual +8.
-  - Inferred: this is how `PhysicsPropertyGravityScaler` works (the
-    table's identity is not yet traced).
-  - If so, the force cancels 9.8 × (1 − s) of the pull, not a share of
-    the world's 9.0. A body would then fall at **9.8 s − 0.8** m/s²:
-    9.0 at s = 1, 4.1 at s = 0.5, and a slight rise (−0.8) at s = 0.
+  - Each frame with a time step above 0, every object in the
+    `RuntimeProjectileThrown` table (0x83656410, registered by
+    `Type_RuntimeProjectileThrown`) that has a physics body
+    gets an upward force of **mass × 9.8 × (1 − s)**. The mass comes
+    from the body's virtual +0x60, and the force is applied through
+    virtual +8.
+  - s is filled when a thrown weapon fires (`Weapon_Fire` 0x82284678, at
+    0x82284B20). It is the `WeaponThrown` record's `GravityScale`
+    (+0x2C, default **2.0**, [kit.md](kit.md)).
+  - With s = 2 the force points down: 9.8 m/s² on top of the world's
+    pull. A grenade with the default scale falls at about **18.8 m/s²**
+    (9.0 + 9.8, taking the world's 9.0 from
+    [physics-frame.md](physics-frame.md)).
+  - `PhysicsPropertyGravityScaler` on props is a different table and is
+    not this force.
 - Traced: **impact queue post** (`ImpactQueue_Post` 0x82299248). It
   copies a 0x5C-byte impact (`ImpactEvent_Copy`) into the queue at
   0x83175048, up to **1,024** entries, under a busy flag. Each entry
@@ -71,9 +77,8 @@ now given to these functions in the project's Ghidra database
 - Traced: `Controlled_ComparePriority` 0x8229F388 compares two
   objects' controlled records (store 0x83657FA8) by +0x20 and returns
   −1, 0 or 1.
-- The port: `props.rs` pulls a scaled body by `s ×` the world's
-  gravity (9.0 s). If the table above is the gravity scaler, the 360
-  gives 9.8 s − 0.8.
+- The port: a soldier's grenade throw (`combat.rs` `npc_throw`) aims
+  its lob with 9.81 m/s², not with the thrown item's 18.8.
 
 ## Helpers (recovered code)
 
@@ -93,16 +98,15 @@ now given to these functions in the project's Ghidra database
 
 | What | 360 | Rust |
 |---|---|---|
-| Gravity scale | upward force m × 9.8 × (1 − s) (Inferred: the scaler) | pull 9.0 × s |
+| Thrown items' fall | world pull + 9.8 × (s − 1); s = `GravityScale`, 2.0 by default | 9.81 |
 | Impact queue | 1,024 entries of 0x5C bytes | not checked |
 | Claim margin | another claimant needs 1.1 × the value | not checked |
 
 ## Port checklist
 
-1. Trace what fills table 0x83656428. If it is
-   `PhysicsPropertyGravityScaler`, change `set_debris_gravity` to
-   9.8 s − 0.8 (an upward force of m × 9.8 × (1 − s) on top of the
-   world's 9.0).
+1. Give a thrown item the world's pull plus 9.8 × (`GravityScale` − 1)
+   (18.8 m/s² at the default 2.0), in flight and in the lob a thrower
+   aims.
 2. Let a claimant take an object from its owner only with 1.1 × the
    owner's value.
 
@@ -112,12 +116,11 @@ Coverage: 25 functions newly cited (24 named, tag `gscale-2026-12-02`,
 and `Link_RecordOf_2`, named earlier): 7,909 to 7,934 of 38,832
 functions (20.37% to 20.43%).
 
-For the port: drop a prop with gravity scale 0.5 from 20 m and time its
-fall (360, if the table is the scaler: about 3.1 s at 4.1 m/s²; port
-today: about 3.0 s at 4.5 m/s²).
+For the port: drop a grenade from 20 m and time its fall (360: about
+1.46 s at 18.8 m/s²; at 9.81 m/s² it would take about 2.0 s).
 
 ## Still open
 
-- What fills table 0x83656428.
+- Whether thrown items take the world's 9.0 or another base pull.
 - Table 0x83656CD0 and its step 0x8229FDE8.
 - Game mode 3 and what 0x824675F0 asks of a driver.

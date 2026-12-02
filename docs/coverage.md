@@ -106,7 +106,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Weapon mounts and inventory moves ([weapon-mounts-and-inventory.md](fidelity/weapon-mounts-and-inventory.md)): stow, equip, drop and pickup of a carried weapon, the mount it hangs on, the magazine clip events, contact reads by reader bit; also AiBehavior bit 0x40 named `NoHorn`; 28 functions cited | 28 | 7,854 (20.2%) |
 | 2026-12-02 | A mind's path trail ([mind-path-trail.md](fidelity/mind-path-trail.md)): trail nodes 0.55 m apart, corner nodes, Hermite tangents scaled by 2(1 − k), the closest-point search, the 16 strongest percepts and a crowding factor, a three-ray probe; 29 functions cited | 29 | 7,883 (20.3%) |
 | 2026-12-02 | Round pool trim and homing seekers ([round-pool-and-seekers.md](fidelity/round-pool-and-seekers.md)): over 50 rounds, one older than 200 ticks is removed per tick; seeker threshold lists and the target switch timer; weapons put in the hand or thrown away; 26 functions cited | 26 | 7,909 (20.4%) |
-| 2026-12-02 | Gravity scale forces and seat helpers ([gravity-scale-and-seat-helpers.md](fidelity/gravity-scale-and-seat-helpers.md)): an upward force m × 9.8 × (1 − s) per frame, the impact queue post, exit slide ticks, whether a seat can be taken, a 1.1× claim margin; 25 functions cited | 25 | 7,934 (20.4%) |
+| 2026-12-02 | Gravity scale forces and seat helpers ([gravity-scale-and-seat-helpers.md](fidelity/gravity-scale-and-seat-helpers.md)): thrown items fall at the world pull plus 9.8 × (GravityScale − 1), the impact queue post, exit slide ticks, whether a seat can be taken, a 1.1× claim margin; 25 functions cited | 25 | 7,934 (20.4%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
