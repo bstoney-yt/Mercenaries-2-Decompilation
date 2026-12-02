@@ -266,6 +266,12 @@ const PATH_TIME: std::time::Duration = std::time::Duration::from_micros(1500);
 /// How near the combat mover's destination counts as there, metres: the
 /// attack step's 0.1 squared (0x822B3130 -> 0x822CB340, 0x820BB468).
 const MOVER_THERE: f32 = 0.316;
+/// `HumanTakeCover` fails once its mover has been stuck this long,
+/// seconds (0x822B3A70).
+const COVER_STUCK: f32 = 6.0;
+/// Nearer than this to the cover spot counts as progress, metres
+/// (inferred).
+const COVER_PROGRESS: f32 = 0.1;
 /// They fire in bursts as their gun's `WeaponHint` has it
 /// ([`FireHint`]): rounds at its `RateOfFire` for `BurstOnLength`, then
 /// `BurstOffLength`'s pause (the close pair within [`FireHint::CLOSE`]),
@@ -1520,6 +1526,10 @@ pub struct Npc {
     /// beyond his gun's reach ([`m2_engine::ai_mover::ASK_AGAIN`]).
     pub cover_ask: Option<Vec3>,
     pub cover_spot: Option<Vec3>,
+    /// Going to the cover spot: the nearest he has come, and the seconds
+    /// since he last came nearer (`HumanTakeCover`'s stuck time).
+    cover_best: f32,
+    cover_stuck: f32,
     pub cover_kind: u8,
     /// The cover object his spot is on and how long he has been heading
     /// there, for his claim ([`People::renew_cover_claims`]).
@@ -1903,6 +1913,8 @@ impl Npc {
             swim_speed: crate::player::SWIM_SPEED,
             cover_ask: None,
             cover_spot: None,
+            cover_best: f32::INFINITY,
+            cover_stuck: 0.0,
             cover_kind: 0,
             cover_claim: None,
             cover_retry: 0.0,
@@ -3218,15 +3230,45 @@ impl Npc {
             self.cover_retry = m2_engine::ai_mover::ASK_AGAIN;
         }
         let to_cover = self.push(self.ai.combat_speed);
+        // `HumanTakeCover` (0x822B3A70): there within the attack step's
+        // 0.1 squared of the spot (0x822CB340); it fails once the mover has
+        // been stuck for more than [`COVER_STUCK`] s. Inferred: stuck is
+        // coming no nearer the spot by [`COVER_PROGRESS`] (the mover's
+        // own stuck mode, 0xC, is not ported); the next ask waits its 5 s.
         let covered = match self.cover_spot.filter(|_| beyond && !hiding) {
             Some(spot) => {
-                let flat = (spot - at).with_y(0.0);
-                if flat.length() > 0.6 {
+                let d = (spot - at).with_y(0.0).length();
+                if d > MOVER_THERE {
                     wanted = self.steer_to(spot, to_cover, dt);
+                    if d < self.cover_best - COVER_PROGRESS {
+                        self.cover_best = d;
+                        self.cover_stuck = 0.0;
+                    } else {
+                        self.cover_stuck += dt;
+                    }
+                } else {
+                    self.cover_stuck = 0.0;
                 }
-                true
+                if self.cover_stuck > COVER_STUCK {
+                    eprintln!(
+                        "people: {:08x} gives up on a cover spot {d:.1} m off, stuck {:.1} s",
+                        self.spawn.unwrap_or(u32::MAX),
+                        self.cover_stuck
+                    );
+                    self.cover_spot = None;
+                    self.cover_best = f32::INFINITY;
+                    self.cover_stuck = 0.0;
+                    wanted = Vec3::ZERO;
+                    false
+                } else {
+                    true
+                }
             }
-            None => false,
+            None => {
+                self.cover_best = f32::INFINITY;
+                self.cover_stuck = 0.0;
+                false
+            }
         };
         if hiding || covered {
             self.mover = None;
@@ -9054,6 +9096,34 @@ pub(crate) mod tests {
             cycle: None,
             path_count: 0,
         }
+    }
+
+    // `HumanTakeCover` (0x822B3A70) fails once its mover has been stuck
+    // over 6 s: a soldier held where he stands (a wall in his way) gives
+    // the spot up after 6 s and asks again only after the 5 s wait. Before,
+    // he pressed on at it for ever.
+    #[test]
+    fn a_soldier_stuck_on_his_way_to_cover_gives_it_up_after_6_s() {
+        let physics = ground();
+        let mut rng = Rng::default();
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, post, Some(1));
+        n.alert = true;
+        n.cover_spot = Some(Vec3::new(0.0, 1.0, 10.0));
+        let threat = Vec3::new(150.0, 1.2, 0.0);
+        let mut held_for = 0.0;
+        for _ in 0..100 {
+            n.fight(&physics, threat, &mut rng, 0.1);
+            // Held where he is: no progress.
+            n.character.position = Vec3::new(0.0, 1.0, 0.0);
+            if n.cover_spot.is_none() {
+                break;
+            }
+            held_for += 0.1;
+        }
+        eprintln!("measure: stuck on the way to cover, gives up after {held_for:.1} s");
+        assert!(n.cover_spot.is_none(), "given up");
+        assert!((6.0..6.5).contains(&held_for), "{held_for}");
     }
 
     #[test]

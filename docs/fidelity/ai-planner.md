@@ -370,17 +370,22 @@ All aiming goes through the body controller at mind+0x27C:
 Traced, with the meaning of two fields Inferred:
 
 - The task fails at once if there is no target, if the target is not a
-  living person, or if the target's own value at +0x8C is above 0.5
-  (Inferred: the target is mostly off the ground or out of reach).
+  living person, or if the mind's record of the target is older than
+  0.5 s (the record's +0x8C is its age, see [ai-minds.md](ai-minds.md)).
 - It is done if the target is already down (state bit 0x20).
+- The distances below are compared squared: mind+0x2B8 holds the
+  target record's distance times itself (`Mind_MoverTick`, 0x822BE2BC).
+  So 4 is 2 m, 1 is 1 m and 0.25 is 0.5 m. Traced (2026-12-02); this
+  corrects the earlier reading of 4 m and 0.25 m. The port's
+  `ai_close.rs` already reads them squared.
 - A melee timer (mind+0x728) runs. When it is above 3.5, or the target is
-  more than 4 m away, the timer is set to 4.0 and the person closes in at
-  full step. Between 1 and 3 the step is scaled by distance.
+  more than 2 m away, the timer is set to 4.0 and the person closes in at
+  full step. Between 1 and 3 the step is `-1 / (d² + 1)` (backing off).
 - Within 1 m:
   - with the timer above 2, the person strikes: the body faces the target
     and plays the strike animation (hash 0x14B44807, blend 50), the timer
     resets to 0, and the task keeps running;
-  - within 0.25 m the person just stops and the task is done.
+  - within 0.5 m the person just stops and the task is done.
 - Otherwise the person steps towards the target, clamped to the mind's
   step limit (mind+0x9A8), and keeps facing it.
 
@@ -409,8 +414,9 @@ body (4.7 KB) is Open.
 7. Movement tasks: one path-target entry point; walk 0.4, run 1.0; arrive
    returns 3, refused move returns 4.
 8. `HumanStop` done under 1.45.
-9. Cover: 0.1 m arrival, 6 s stuck failure.
-10. Close combat: the 4 m, 3.5, 1 m, 2.0 and 0.25 m rules above.
+9. Cover: arrival within 0.1 squared (0.316 m), 6 s stuck failure.
+10. Close combat: the 2 m, 3.5, 1 m, 2.0 and 0.5 m rules above (all
+    compared squared).
 
 ## Function index
 
