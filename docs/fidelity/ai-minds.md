@@ -45,9 +45,10 @@ now given to these functions in the project's Ghidra database
   or 14 (`hiPri`), so a script's high priority beats anything a mind
   thinks of.
 - **Interest by distance.** Heard events are rated `a / (d² + b)`, with a
-  and b by kind: impacts 32/16, gunshots 200/100, crashes 16/16. A shot at
-  10 m matters 1.8 times as much as an impact at 2 m. Past about 20 m, a
-  shot is worth little.
+  and b by kind: impacts 32/16, gunshots 200/100, crashes 16/16. So a shot
+  at 10 m rates 1.0 and an impact at 2 m rates 1.6: the near impact matters
+  more (the shot is 0.625 of it). A shot rates 2.0 at point blank and 0.4
+  at 20 m.
 
 ## The AI manager's loop
 

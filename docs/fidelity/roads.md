@@ -1,0 +1,254 @@
+# Roads and junctions: how traffic finds its way
+
+How the 360 program reads the road network: the runtime junction record,
+how a car passes a junction (lights, queues, turn arms), the route graph,
+the road cursor that picks the next road and lane, the lane counters, and
+what happens when a road is destroyed. These are the readers of the
+`Road`, `RoadIntersection`, `LaneData`, `RtRoadIntersection` and
+`PopulationDynamicRoad` tables ([components.md](components.md)).
+Addresses are in the Xbox 360 program (base 0x82000000). Everything is
+described in our own words; no decompiler output is reproduced. Evidence
+labels are from [README.md](README.md). Names in `code font` are the names
+now given to these functions in the project's Ghidra database
+(2026-12-02). The traffic that drives these roads is ported in
+`crates/m2-alpha/src/roads.rs` and `crates/m2-engine/src/road_*.rs`; its
+spawning and driving are in [ai-driving.md](ai-driving.md).
+
+## Summary
+
+- A **junction** is an entity with a `RoadIntersection` record that lists
+  up to six roads (its arms) and an offset for each. When it is first
+  needed, the program builds a runtime record for it (`RtRoadIntersection`,
+  196 bytes): each arm's position, heading and road, which arms may
+  run together, and the arm count.
+- A car approaching a junction **registers** with it and then obeys one
+  of three control modes: **lights** (2), a **single-file queue** (3), or
+  **turn arms** (4, falls back to 3).
+- Light junctions run a 30 s four-phase cycle alternating odd and even
+  arms: 10 s go and 5 s amber for each pair (Traced timing; that signals
+  0 and 2 are go and amber is Inferred).
+- Routes are planned on a **graph** of roads with an open lane and the
+  junctions that join them; a road's cost is its type's weight.
+- A car at a road's end picks the next road through the junction (a 0.2
+  chance to turn when turning is allowed) and a lane there.
+- A **destroyed road** closes all its lanes and both end junctions are
+  rebuilt (Traced; Inferred: this is how blown bridges stop traffic).
+
+## The runtime junction (Traced, 0x8223D608)
+
+`RtJunction_Build` makes the record for a junction entity:
+
+- Every arm starts at the junction's own position, with no road.
+- For each of the six `RoadIntersection` slots that names a road, the arm
+  takes the slot's offset turned into world space, its heading (the
+  offset's direction), and the road. Slots are matched to fixed arm
+  positions through a table at 0x82DE8B00, so the arms keep their order.
+- The **hint** rows (`RoadIntersectionHint` 0x8365421C) say, for each arm,
+  which other arms are reachable (four flags per arm). From them each arm
+  gets a bit mask of the arms it may run with (+0x64). A junction with one
+  arm gets mask 1.
+- The arm count goes to +0x48 (at most 6).
+- For each object attached to the junction, `RtJunction_MarkLevelArms`
+  (0x8223D458) marks (+0x7C) the arms within 2.0 m of the highest arm's
+  height. If that object's value in table 0x83651338 is above 0, the
+  marks are cleared instead (Inferred: a junction on a slope or a bridge
+  ramp; what the attachment is, Open).
+- Last, `RtJunction_FindArmRoads` (0x8223DBA0) looks up the road found
+  at each arm's position (0x82233A30, already cited by the port) and stores
+  its id (+0x94).
+
+`RtJunction_Create` (0x82262C60) builds and stores one; it does nothing
+while byte 0x82DE698F is set. `RtJunction_ArmByTurn` (0x8223D2C8) gives
+the arm a turn leads to from an arm, skipping marked arms; -1 when none.
+
+`RtJunction_ArmBlocked` (0x8223DC58) returns true for a road whose type
+(resource kind 0xBCFE6314) is not 2 or 4. For the others it reads the
+lane kinds and which end of the road this junction is, and checks the
+road's lane links (0x822B8310). Inferred: it says whether the arm's road
+can't be driven into from here; the details of the lane test are Open.
+
+## Passing a junction (Traced, 0x82234778)
+
+Each car has a small junction-user record: back-off timer (+0), claimed
+road (+4), car (+8), state (+0x10), mode (+0x14), entry arm (+0x18), last
+signal (+0x1C) and a queue of up to nine cars ahead (+0x20..+0x40).
+
+`JunctionUser_Update` runs per car:
+
+| State | What happens |
+|---|---|
+| -1 | Count the back-off down; at 0 go to state 0. |
+| 0 | Find a junction (`JunctionUser_FindJunction` 0x82234D00) and enter it (`JunctionUser_Enter` 0x82235B88). On failure, back off for a time that grows by one each failure from 10 to 30 (frames, Inferred) and wraps back to 10. |
+| 1 | If the road under the car is no longer drivable (type 2 or 4), leave the junction (`JunctionUser_Leave` 0x822345B0) and go to state 0. Otherwise act by mode (below). |
+
+**Finding the junction.** Of the runtime junctions within 40 m (squared
+distance under 1,600), up to 16 are collected and the nearest is taken
+(0x82234FF0). If that junction has no runtime record yet, one is built.
+
+**Entering** by mode:
+
+- **Mode 1:** claim the road only (table 0x836576F8, car as key).
+- **Mode 2, lights** (`JunctionUser_EnterLights` 0x82235958): pick the
+  entry arm (`JunctionUser_PickEntryArm` 0x822354B0, the arm most in line
+  with the car's heading, better than -2.0), drop other claims on the
+  arms (0x82235750), claim the junction, and create its light record
+  (0x836577D8) or add one user to it.
+- **Mode 3, queue; mode 4, turn arms** (`JunctionUser_EnterQueue`
+  0x82235AB0): mode 4 first finds the left, straight and right arms
+  (`JunctionUser_PickArms` 0x822352A8) and falls back to mode 3 if any is
+  missing. Then the car claims every arm road of the junction.
+
+**Each frame in state 1:**
+
+- **Lights** (`JunctionUser_ReadLight` 0x82235128): the light's phase
+  (record +8, 0 to 3) and whether the car's entry arm is odd or even give
+  its signal. Odd arms: phase 0 gives signal 0, phase 1 gives 2, phases 2
+  and 3 give 1. Even arms: phase 2 gives 0, phase 3 gives 2, phases 0 and
+  1 give 1. When the signal changes, the driver gets message 0x6619CF60
+  with 0xB2CCCC51 (signal 0), 0xBD6303F1 (1) or 0x2D7ED520 (2).
+  Inferred: 0 is green, 2 amber, 1 red.
+- **Queue:** the first car in the queue is kept while
+  `JunctionUser_StillQueued` (0x82234688) holds: within 30 m, and either
+  within 10 m or the other car's facing points back toward us (its
+  forward dotted with the offset from us to it is 0 or less). Otherwise it is dropped and the queue
+  moves up.
+- **Turn arms:** the same test for the cars held for the left and
+  straight arms, each refilled from the next slot when it clears.
+
+**Leaving** (`JunctionUser_Leave`): drops the claims; for lights, takes
+one user off the light record and frees it at 0.
+
+### The light timer (Traced, `RtFlowCycleTimer`)
+
+The light record lives in the `RtFlowCycleTimer` table (0x836577C0,
+68-byte records). Fields: time (+0), cycle length (+4), current phase
+(+8), phase count (+0xC), users (+0x10), and the end time of each phase
+from +0x14. A junction's first light user creates one with cycle 30.0,
+4 phases ending at 10.0, 15.0, 25.0 and 30.0, and 1 user.
+
+The component update (0x8240ADF8, run every frame from the frame update
+0x8221E340 with the frame time in seconds) advances every timer:
+
+1. Add the frame time to the time.
+2. If the cycle length is not 0 and the time is past it, take the cycle
+   off (repeatedly) and go back to phase 0.
+3. While the time is past the current phase's end and phases remain,
+   step to the next phase.
+
+So a light cycles every **30 s**: phase 0 for the first 10 s, phase 1
+for 5 s, phase 2 for 10 s and phase 3 for 5 s. With the arm mapping
+above, the odd arms get 10 s of signal 0 and 5 s of signal 2, then 15 s
+of signal 1, while the even arms run the opposite half. The timer starts
+when the first car comes to the junction, not when the level loads.
+Each junction has its own timer, so two junctions are not in step.
+
+The same update then runs every junction user (`JunctionUser_Update`, on
+table 0x8365778C) with the frame time.
+
+## Junctions near the player (Traced, 0x822336C8)
+
+`Junction_UpdateActive` keeps two lists of junctions. A junction is near
+when a player position is inside its box: the junction type's box
+(+0x34..+0x40) widened by 100 m, or 200 m when its +0x45 flag is set
+(`Junction_IsNearPlayer` 0x822340B8, `Junction_BoxHasPlayer` 0x82234528).
+A junction coming near streams in its two objects (+0x2C, +0x30); one
+going away releases them (`Junction_ReleaseProps` 0x82233E48). When
+anything moved, the arm-road lookups of every runtime junction are
+refreshed, up to 10 per frame.
+
+## Routes (Traced, 0x8225E9A0)
+
+`RoadGraph_Build` makes the route graph:
+
+- **Edges:** every `Road` whose type resource loads and that has an open
+  lane (`Road_HasOpenLane` 0x8225F1B0: any of its four `LaneData` strips
+  of kind 0). The edge keeps the road, its two end junctions (record +8
+  and +0xC) and a cost from the road type (+0x38) in both directions.
+  The index goes to `SysPathRoadIndex` (0x83658208).
+- **Nodes:** every junction with at least one road with an open lane, with
+  its position and its four first road slots.
+- `RoadGraph_SetEdgeCost` (0x8225F9B8) gives an edge its type's cost, or,
+  for a link with no road, the distance between the two junctions.
+
+`Road_NearestPoint` (0x8225FC00) finds the point of a road's polyline
+nearest to a position, measured as |dx| + |dz|. `Road_AppendPoints`
+(0x8225FE90) adds the polyline points between two positions to a path,
+in either direction; with no road it adds the two positions.
+
+## The road cursor (Traced)
+
+A driving car keeps a cursor: road (+0), fraction along it (+4), lane
+(signed byte +0xC) and direction (signed byte +0xE).
+
+- `RoadCursor_Project` (0x822FF9E8): how far along its road a point is,
+  clamped to 0..1.
+- `RoadCursor_PickLane` (0x822FFBB8): first moves the fraction one lane
+  step (0.2 per direction unit). Then it tries up to 10 random lanes for one
+  of kind 0 or 1, with a random direction (even odds).
+- `RoadCursor_NextRoad` (0x822FF590): at the end of a road, finds the
+  junction there (building its runtime record if needed). When 0x822FF408
+  allows a turn, a 0.2 chance decides it; that and the side of the car's
+  lane choose one of two orders of three turns to try. A turn is taken
+  when it reaches an arm (`RtJunction_ArmByTurn`) whose road can be
+  entered (0x823059A0) and has a lane of kind 1, looked for first at the
+  car's own lane number, then lanes 3, 2, 1 and 0. The new direction
+  depends on which end of the new road the junction is; the fraction
+  starts at 0 or 1 to match. With no junction or no arm, the car turns
+  round on the same road.
+- `RtJunction_TurnPath` (0x822E4D48) lays out the points of a turn
+  through the junction, from the entry lane's offset to the exit lane's
+  (`Lane_Offset` 0x822E5308: half the strip's width plus its start). A
+  U-turn gets four points; a sharp turn two, through a point half way;
+  a gentle turn one corner point.
+
+## Lane counters and the road manager (Traced)
+
+The road manager (0x83453DF4) keeps, per active road, how many cars use
+each lane: `RoadMgr_AddCar` (0x82267148) and `RoadMgr_RemoveCar`
+(0x82267040) count by lane index (-3 to 3) and by lane kind (0 and 1).
+A road is on the active list while it has any lane not of kind 2 or 3
+(`RoadMgr_ActivateRoad` 0x82267848). An empty road leaves it
+(`RoadMgr_DeactivateRoad` 0x82267A20). Roads join and leave the manager
+as they load (`Road_OnLoad` 0x82401828) and unload (`Road_OnUnload`
+0x82401788).
+
+`RoadMgr_OnRoadAdded` (0x82267530) handles a new **dynamic** road
+(`PopulationDynamicRoad` kind 2). It builds runtime records for the road's
+end junctions, or makes the missing junctions from its hint (0x82268FF8,
+0x82269420, 0x82269718; Open in detail). `RoadMgr_MakeJunction`
+(0x82267CB8) creates a junction entity at a point for that.
+`Road_JunctionWith` (0x82267E00) tells which end of a road shares a
+junction with another road.
+
+`Road_Bounds` (0x82267358): a road's x/z box from its record's two
+corners (+0x10 and +0x1C), or 1 m round its position when it has none.
+
+## When a road is destroyed (Traced, 0x82263058)
+
+`RoadMgr_OnObjectGone` runs for objects being removed. For a road (a
+`PopulationDynamicRoad` row), it first updates the arm marks of the
+junction the road is attached to. It then sets all four lanes to kind 3
+(`Road_CloseLanes` 0x82267B38) and takes the road off the active list.
+Both end junctions close the lanes of all their roads and rebuild
+(`Junction_CloseArms` 0x82267BD0). **Inferred:** destroyed bridges and
+roads stop traffic this way; footage has not been checked.
+
+## Compared with the port
+
+The port drives its traffic along roads and picks turns at junctions
+(`crates/m2-alpha/src/roads.rs`). It notes as not ported: "junctions'
+stop lines and flow control". This page supplies that part: the junction
+user states, the three control modes, the 30 s light cycle and the queue
+distances (30 m, 10 m). The port also has no route graph costs, no lane
+counters and no closing of destroyed roads. All are in the port checklist
+sent with this page.
+
+## Open
+
+- What decides a junction's control mode (1 to 4) and where it is read.
+- What lane kinds 0 and 1 mean exactly. Open lanes for the route graph are
+  kind 0, while the cursor takes kind 1 at a junction and 0 or 1 when
+  changing lanes. The port drives kind 0.
+- What the attachment whose 0x83651338 value clears the level marks is.
+- The dynamic junction builders 0x82268FF8, 0x82269420 and 0x82269718.
+- The readers of `ModelName` (29 uncited), the next round.

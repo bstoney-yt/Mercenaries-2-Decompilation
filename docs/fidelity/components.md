@@ -644,6 +644,28 @@ how many of them no document cites yet (after this page):
 Across all tables, 518 readers (177 KB) are still uncited. The rider and
 seat links (who rides in or on what) are the largest group.
 
+The rider and seat links are now in [riders.md](riders.md), and the road
+tables in [roads.md](roads.md).
+
+### `ModelName` readers (Traced in outline, 2026-12-02)
+
+`ModelName` (0x836511A4) holds one hash per object: the name of its model
+resource (resource kind 0x5B724250). An object without a row reads the
+empty name at 0x83651220. The object's live model and render instances
+are in keyed table 0x83658140 (+0x30 model instance, +0x34 render
+instance). The readers fall into four groups:
+
+| Group | Functions | What they do |
+|---|---|---|
+| Model resource life | `Model_Request` 0x823FCB20, `Model_IsReady` 0x823FD258, `Model_ReleaseForObject` 0x823FC818, `Model_MakeInstance` 0x82295CC0, `Model_Unregister` 0x82398600, `Model_LoadForObject` 0x8218E3A0 | Request, test and release an object's model; make its 0x340-byte instance once loaded; on release, also drop its damage-state (scrub) data and render instance and reset the health-driven flag. |
+| Model queries | `Model_InstanceBounds` 0x82154E40, `Model_InstanceTransform` 0x822468A0, `Model_BoxAndTransform` 0x8239F140, `Model_RadiusScaled` 0x8220A760, `Model_PhysicsBodyForBone` 0x8223E808, `Object_StreamKind` 0x822440F8, `ObjectKey_Build` 0x8224A6A0 | Bounds and box of the model, its transform, a radius, the physics body of a bone's nearest bodied ancestor, whether an object streams as static or by its path or model kind, and the identity key an object is matched by. |
+| Things that carry other models | `SpawnOnDeath_RequestModels` 0x823FF748, `SpawnOnDeath_ReleaseModels` 0x823FF850, `DebrisEffect_RequestModels` 0x82403FA8, `DebrisEffect_ReleaseModels` 0x824040B0, `RtDebris_SetModel` 0x82405608, `Projectile_ModelsReady` 0x823F8BC8, `Projectile_RequestModels` 0x823F8CD0, `Projectile_Release` 0x823F98C8, `Weapon_ReleaseModel` 0x82288128, `ModelPart_Construct` 0x821A45A0 | Load and free, together with their owner, the models of what an object spawns on death, its debris pieces and its projectiles. A projectile of kind 3 also needs model 0x2EB74539. |
+| Gameplay uses | `Model_AttachScrub` 0x8222DF18, `LaserDesignator_Attach` 0x8228B160, `Massive_UpdateSubscribers` 0x8220F380, `TimedSpawner_Update` 0x82209468, `RoadMgr_RequestPath` 0x82269920 | Attach damage states to a model's parts; pin a laser-designated target to the bone it was hit on, then fire `OnDesignate`; give in-game ad (`MassiveComponent`) objects whose model has a known ad bone their subscriber; spawn parts at random times in a window from a seeded generator (Inferred: the keyed table 0x83656A14 is a timed emitter); request a dynamic road's path. |
+
+The ad subscriber list matches model bones against a table of names that
+start `bone_massive_1x1_a` (0x82B7CFE8). **Open:** which ad slots exist
+and whether the Beta shows them.
+
 ## Open
 
 - What reads the `CHDR` words.
