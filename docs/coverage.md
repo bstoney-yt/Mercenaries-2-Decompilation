@@ -48,6 +48,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | AI driving gaps mapped ([ai-driving.md](fidelity/ai-driving.md)): the `CarDriveRoads` task around the traffic driver, lane choice and lane changes, the seven reactions to a car close ahead, the AI control queue; 13 functions named | 13 | 3,173 (8.2%) |
 | 2026-12-01 | Animation graph mapped ([animation-graph.md](fidelity/animation-graph.md)): the per-person animation driver (table key, rebuild rule, `Complete` message), the graph's node kinds, blends, tracks and bone partitions, the seat-idle and drive-by sub-graphs; 22 functions named | 15 | 3,188 (8.2%) |
 | 2026-12-02 | Factions mapped ([factions.md](fidelity/factions.md)): standing is script code (only natives write relations); the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes (hostile pairs within 100 m, 5 m formation grid, `moveto` orders); `SpawnPlaneNew` and `FindExitPoint`; 33 functions named | 33 | 3,221 (8.3%) |
+| 2026-12-02 | Audio gameplay side mapped ([audio.md](fidelity/audio.md)): the sound frame, the `Sounds` table lookup and its scoring, contact and vehicle events, radios, and the Pal steps that change what is heard (start delay, level, stealing from the quietest); 25 functions named | 21 | 3,242 (8.3%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -76,8 +77,8 @@ row.
 | 0x82150000-0x821AFFFF | engine | 1,096 | 303 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 72 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 863 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,187 | Lua natives and the script event manager |
-| 0x82360000-0x8239FFFF | gameplay | 637 | 130 | Front end, profiles, leaderboards, PDA text |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,188 | Lua natives and the script event manager |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 140 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 115 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
 | 0x82420000-0x824BFFFF | gameplay | 1,760 | 145 | Player modes, networked gameplay, PMC, camera, movies |
@@ -92,7 +93,7 @@ row.
 | 0x827C0000-0x827FFFFF | middleware | 976 | 33 | Lua 5.1.2 |
 | 0x82800000-0x8280FFFF | engine | 342 | 33 | Animation graph (aim nodes, IK) |
 | 0x82810000-0x8282FFFF | middleware | 692 | 11 | zlib, FaceFX runtime |
-| 0x82830000-0x8284FFFF | audio | 699 | 38 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
+| 0x82830000-0x8284FFFF | audio | 699 | 48 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
 | 0x82850000-0x8285FFFF | system | 378 | 30 | Locale and session glue |
 | 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |
 | 0x828A0000-0x82A3DDFF | havok | 12,195 | 3 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
