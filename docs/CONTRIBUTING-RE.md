@@ -66,11 +66,11 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,082 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,626 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 322 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 438 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 38 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
 
@@ -93,6 +93,13 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Grappling hook | mapped, partly ported ([fidelity/grapple.md](fidelity/grapple.md)); the port's aim and pull are invented | messages 0x82171CE0; start 0x821721D8; rope 0x82174408; release 0x82172948; movement effects 0x8217D0A8; plant push 0x82177E00 | The reel speed and hand placement (VMX code at 0x82172D10, 0x821734D0); hashes 0x892CF579 and 0x7A313866 |
 | Physics glue (Havok layer) | mapped ([fidelity/physics-glue.md](fidelity/physics-glue.md)); Rapier replaces it in the port | actor add 0x8216DC00; part lookup 0x8216ED50; contact reporting 0x8216D108; error reporter 0x82169210 | The VMX functions (velocities, motor step); what body kind 0x13 is |
 | Animation system and driving pad | mapped ([fidelity/animation-system.md](fidelity/animation-system.md)); the port has no distance order, budget or sway joints | frame 0x8242C328; collect 0x8242AFF8; evaluate and apply jobs 0x8242C970, 0x8242CCC8; sway joint 0x82424BB8; driving pad 0x8242FCC0, stick remap 0x8242DED8 | The config values (0xBF7F49A0) and distance tables; which models sway |
+| Player slot, vehicle pads, aim target | mapped ([fidelity/player-slot.md](fidelity/player-slot.md)); the port's tank and boat steering and its target pick differ | boat pad 0x824301A0; tank pad 0x82430CD8; mode layers 0x824385F8; aim target 0x8243B890; aim point 0x8243C090; co-op tether 0x8243C620 | Which mode classes 0x820EC928 and 0x820EC978 are; the satellite map's limits |
+| FaceFX, look-at, bone movers | mapped ([fidelity/animation-components.md](fidelity/animation-components.md)); FaceFX is in the port, the look-at and bone movers are not | FaceFX component 0x8241C470, 0x8241C798; look-at 0x8241E9E8; bone mover 0x8241BB20 | The look-at's yaw limit; which objects use bone movers |
+| Road routes, new-vehicle fade, dynamic roads | mapped ([fidelity/road-routes.md](fidelity/road-routes.md)); the port has the spawn rings but not the road-graph routes, the fade-in or dynamic roads | route search 0x82260A68; fade 0x82261F28; probes 0x82265C58; dynamic roads 0x82268078 | What the faded second value is; the four population tunables |
+| Turrets, vehicle lamps, save dialog | mapped ([fidelity/turrets-and-lights.md](fidelity/turrets-and-lights.md)); the port turns turrets straight and lights reversing lamps from rolling back | turret turn 0x82275198, sweep 0x82274E10; lamps 0x82277020; save dialog 0x82270210 | Lamp kind 5's switch; material 0x2003 |
+| Boot, system wiring, frame tick | mapped ([fidelity/boot-and-frame.md](fidelity/boot-and-frame.md)); plumbing the port does its own way | wiring 0x82215FD8; level start 0x82216860; clock 0x82217B10 | The pads' two ready flags |
+| Chatter manager, frame pacing | mapped ([fidelity/chatter-manager.md](fidelity/chatter-manager.md)); the port has no chatter manager | flush 0x82253FC0; range 0x82253888; target words 0x82254450; pacing 0x82258780 | The unnamed target words; the shipped pacing preset |
+| AI state tree, interest | mapped ([fidelity/ai-state-tree.md](fidelity/ai-state-tree.md)); the port's brains are Rust state machines | update 0x822FC490; selectors 0x822FC168, 0x822FCE78, 0x822FD310; interest 0x822F2898 | Which detail level each period is for; who calls the interest pick |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
