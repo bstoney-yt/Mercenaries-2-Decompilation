@@ -126,9 +126,12 @@ macro_rules! task {
     };
 }
 
-/// The on-foot tasks of the 360's table (descriptors 0x82B78760 to
-/// 0x82B7AA40: preconditions at +0x5c, effects at +0xdc, weight at +0x11c).
-pub const TASKS: [Task; 30] = [
+/// The 360's task table (descriptors 0x82B78088 to 0x82B7BFC8:
+/// preconditions at +0x5c, effects at +0xdc, weight at +0x11c): the
+/// on-foot tasks, then those of turrets, tanks, helicopters, cars and
+/// boats, and the three on-foot ones the first port left out
+/// (`docs/fidelity/ai-planner.md`).
+pub const TASKS: [Task; 57] = [
     task!("HumanTake", 1.5, [5 = 1, 25 = 1, 21 = 1], [36 = 1]),
     task!(
         "HumanTakeWeapon",
@@ -189,7 +192,114 @@ pub const TASKS: [Task; 30] = [
         [5 = 1, 21 = 1, 33 = 1],
         [28 = 1, 32 = 0, 21 = 0, 22 = 0, 23 = 1, 24 = 0]
     ),
+    task!("ScanFromVehicle", 0.6, [11 = 1], [30 = 1]),
+    task!("humanTriggerAlarm", 1.5, [5 = 1, 1 = 1], [29 = 1]),
+    task!("RiderExit", 1.0, [12 = 1], [5 = 1]),
+    task!("TurretAttack", 3.0, [11 = 1, 44 = 1], [35 = 1]),
+    task!("TurretIdle", 0.5, [11 = 1], [54 = 1]),
+    task!(
+        "TankMove",
+        6.0,
+        [8 = 1, 10 = 1],
+        [25 = 1, 21 = 0, 22 = 0, 23 = 1, 24 = 0]
+    ),
+    task!("TankAttack", 3.0, [8 = 1, 10 = 1, 44 = 1], [35 = 1]),
+    task!("TankIdle", 0.5, [8 = 1, 10 = 1], [54 = 1]),
+    task!("TankDriveRoads", 0.1, [8 = 1, 10 = 1], [53 = 1]),
+    task!(
+        "HeliMove",
+        3.0,
+        [6 = 1, 7 = 1, 10 = 1, 4 = 1],
+        [25 = 1, 21 = 0, 22 = 0, 23 = 1, 24 = 0]
+    ),
+    task!("HeliIdle", 3.0, [6 = 1, 7 = 1, 10 = 1], [54 = 1]),
+    task!("HeliTakeoff", 1.0, [7 = 1, 10 = 1, 4 = 0], [4 = 1]),
+    task!(
+        "HeliLand",
+        30.0,
+        [7 = 1, 10 = 1, 4 = 1],
+        [4 = 0, 21 = 1, 22 = 0, 23 = 0, 24 = 0, 25 = 1]
+    ),
+    task!(
+        "HeliDeliver",
+        30.0,
+        [5 = 0, 6 = 1, 7 = 1, 8 = 0, 9 = 0, 10 = 1, 4 = 1],
+        [25 = 1, 41 = 1]
+    ),
+    task!(
+        "HeliPickup",
+        30.0,
+        [5 = 0, 6 = 1, 7 = 1, 8 = 0, 9 = 0, 10 = 1, 4 = 1],
+        [25 = 1, 38 = 1]
+    ),
+    task!(
+        "HeliAttack",
+        1.0,
+        [5 = 0, 6 = 1, 7 = 1, 8 = 0, 9 = 0, 10 = 1, 4 = 1, 44 = 1, 13 = 1],
+        [35 = 1]
+    ),
+    task!(
+        "CarStop",
+        0.5,
+        [5 = 0, 6 = 1, 7 = 0, 8 = 0, 9 = 0, 10 = 1],
+        [21 = 1, 22 = 0, 23 = 0, 24 = 0]
+    ),
+    task!(
+        "CarDriveRoads",
+        0.1,
+        [5 = 0, 6 = 1, 7 = 0, 8 = 0, 9 = 0, 10 = 1],
+        [53 = 1]
+    ),
+    task!(
+        "CarMove",
+        1.0,
+        [5 = 0, 6 = 1, 7 = 0, 8 = 0, 9 = 0, 10 = 1],
+        [25 = 1, 21 = 1, 22 = 0, 23 = 0, 24 = 0]
+    ),
+    task!("CarPassengerIdle", 0.5, [5 = 0, 6 = 1, 12 = 1], [54 = 1]),
+    task!(
+        "CarIdle",
+        0.5,
+        [5 = 0, 6 = 1, 7 = 0, 8 = 0, 9 = 0, 10 = 1],
+        [54 = 1]
+    ),
+    task!(
+        "CarAttack",
+        3.0,
+        [5 = 0, 6 = 1, 7 = 0, 8 = 0, 9 = 0, 10 = 1, 44 = 1],
+        [35 = 1]
+    ),
+    task!(
+        "CarPursue",
+        2.0,
+        [5 = 0, 6 = 1, 7 = 0, 8 = 0, 9 = 0, 10 = 1, 44 = 1, 58 = 1],
+        [35 = 1]
+    ),
+    task!(
+        "BoatStop",
+        1.0,
+        [6 = 1, 9 = 1, 10 = 1],
+        [21 = 1, 22 = 0, 23 = 0, 24 = 0]
+    ),
+    task!("BoatMove", 1.0, [6 = 1, 9 = 1, 10 = 1], [25 = 1]),
+    task!(
+        "BoatAttack",
+        3.0,
+        [5 = 0, 6 = 1, 7 = 0, 8 = 0, 9 = 1, 10 = 1, 44 = 1],
+        [35 = 1]
+    ),
+    task!(
+        "BoatIdle",
+        0.5,
+        [5 = 0, 6 = 1, 7 = 0, 8 = 0, 9 = 1, 10 = 1],
+        [54 = 1]
+    ),
 ];
+
+/// Finds a task by its name.
+pub fn task(name: &str) -> Option<&'static Task> {
+    TASKS.iter().find(|t| t.name == name)
+}
 
 /// The state bits a task must not set against what is wanted (0x5f0).
 const WHERE: u64 = 0x5f0;
