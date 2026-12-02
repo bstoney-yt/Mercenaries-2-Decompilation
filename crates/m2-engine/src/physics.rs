@@ -8912,7 +8912,7 @@ mod tests {
     /// A ramp of `deg` degrees from x 0 (flat ground before it) and a
     /// ledge of `h` m at x 3, and how far up each a person walking +x for
     /// 4 s gets: the measure for the slope limit and stepping.
-    fn climb(physics_for: impl Fn() -> Physics, deg: f32, h: f32) -> (bool, bool) {
+    fn climb(physics_for: impl Fn() -> Physics, deg: f32, h: f32, radius: f32) -> (bool, bool) {
         let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
         // Up the ramp: rises 3 m.
         let a = deg.to_radians();
@@ -8930,7 +8930,10 @@ mod tests {
             + Quat::from_rotation_z(a) * Vec3::new(0.0, -0.5, 0.0);
         p.add_static(StaticKey::Cell(2), &ramp, mid, Quat::from_rotation_z(a));
         p.step(1.0 / 60.0);
-        let mut c = Character::new(Vec3::new(-1.0, 0.0, 0.0));
+        let mut c = Character {
+            radius,
+            ..Character::new(Vec3::new(-1.0, 0.0, 0.0))
+        };
         let mut top: f32 = 0.0;
         for _ in 0..240 {
             p.move_character(&mut c, Vec3::X * 2.5, None, 1.0 / 60.0);
@@ -8952,7 +8955,10 @@ mod tests {
             Quat::IDENTITY,
         );
         q.step(1.0 / 60.0);
-        let mut c = Character::new(Vec3::new(0.0, 0.0, 0.0));
+        let mut c = Character {
+            radius,
+            ..Character::new(Vec3::new(0.0, 0.0, 0.0))
+        };
         for _ in 0..240 {
             q.move_character(&mut c, Vec3::X * 2.5, None, 1.0 / 60.0);
         }
@@ -8962,14 +8968,14 @@ mod tests {
     }
 
     /// The steepest ramp (whole degrees) and the highest ledge (cm) a
-    /// person walks up.
-    fn limits() -> (u32, u32) {
+    /// person of capsule `radius` walks up.
+    fn limits(radius: f32) -> (u32, u32) {
         let ramp = (5..=85)
-            .filter(|&d| climb(Physics::new, d as f32, 0.01).0)
+            .filter(|&d| climb(Physics::new, d as f32, 0.01, radius).0)
             .max()
             .unwrap_or(0);
         let ledge = (1..=100)
-            .filter(|&cm| climb(Physics::new, 10.0, cm as f32 / 100.0).1)
+            .filter(|&cm| climb(Physics::new, 10.0, cm as f32 / 100.0, radius).1)
             .max()
             .unwrap_or(0);
         (ramp, ledge)
@@ -8982,10 +8988,17 @@ mod tests {
     /// template's 45 degrees stops short of a 50 degree ramp.
     #[test]
     fn the_steepest_ramp_and_highest_ledge_walked_up() {
-        let (ramp, ledge) = limits();
+        let (ramp, ledge) = limits(0.35);
         eprintln!("steepest ramp {ramp} deg, highest ledge {ledge} cm");
         assert_eq!(ramp, 59);
         assert!((5..=25).contains(&ledge), "{ledge}");
+        // At a hero's own capsule (`ProxyCapsuleRadius` 0.4, which the
+        // player and people take from their templates), the edge rule: a
+        // ledge whose edge meets the round bottom within the slope limit,
+        // r (1 - cos 60) = 20 cm, and no higher.
+        let (_, hers) = limits(0.4);
+        eprintln!("radius 0.4: highest ledge {hers} cm");
+        assert!((18..=21).contains(&hers), "{hers}");
         let mut p = Physics::new();
         let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
         p.add_static(
