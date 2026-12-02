@@ -192,6 +192,10 @@ struct Options {
     /// With `--model`: degrees to turn the models (90 shows their side).
     turn: f32,
     spawn: Option<(f32, f32)>,
+    /// `--face-deg <d>` with `--screenshot` on foot: she starts facing
+    /// that way, degrees from +z towards +x (90 is +x), the camera behind
+    /// her, so a gait walks her that way.
+    face_deg: Option<f32>,
     /// Who to play (`--hero`), over the settings'.
     hero: Option<Hero>,
     /// Online co-op (`--host`, `--join <invite>`), with `--coop-local`
@@ -477,6 +481,10 @@ struct Options {
     /// With `--mission`: try every placed pickup, crate and emplaced gun
     /// as the layers put them out ([`placed::check`]), for testing.
     placed_check: bool,
+    /// Every minute of the run, and at its end, how many people were
+    /// placed in the air and how many a fall hurt or killed soon after
+    /// ([`npc::spawn_check_line`]), for testing.
+    spawn_check: bool,
     /// With `--mission`: once the scripts offer a context action whose
     /// prompt reads this (`exit`, `talk`), put her at its object and take
     /// it with the use key, logging where she is after
@@ -892,6 +900,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     format!("--hero expects mattias, jennifer or chris, not {v}")
                 })?);
             }
+            "--face-deg" => o.face_deg = Some(value()?.parse()?),
             "--spawn" => {
                 let v = value()?;
                 let (x, z) = v.split_once(',').context("--spawn expects X,Z")?;
@@ -1064,6 +1073,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--grapple" => o.grapple = true,
             "--placed-check" => o.placed_check = true,
+            "--spawn-check" => o.spawn_check = true,
             "--context" => o.context = Some(value()?),
             "--dialog-keys" => o.dialog_keys = Some(value()?),
             "--store-keys" => {
@@ -3899,6 +3909,13 @@ fn screenshot(
         let knock_tick = options
             .knock_nearest
             .map(|(s, how)| ((s * 60.0).round() as usize, how));
+        // `--face-deg`: the way she starts facing, the camera behind her.
+        if let (Some(d), Some(p)) = (options.face_deg, game.scene.player.as_mut()) {
+            let yaw = d.to_radians();
+            p.facing = yaw;
+            p.yaw = yaw;
+            eprintln!("face: she starts facing {d:.0} degrees from +z");
+        }
         // Where she was asked to start, and where she is.
         if let (Some((x, z)), Some(p)) = (options.spawn, game.scene.player.as_ref()) {
             let at = p.character.position;
@@ -6759,6 +6776,11 @@ fn mission_for_screenshot(
                 1
             });
         }
+        // With --spawn-check, the drops from where people are placed so
+        // far, every minute.
+        if options.spawn_check && i > 0 && i % (60.0 / tick).round() as u32 == 0 {
+            eprintln!("{}", npc::spawn_check_line());
+        }
         // With --placed-check, what the layers have put out is tried
         // every few seconds ([`placed::check`]).
         // Not before she is ashore: the first contract's boat ride is
@@ -7725,6 +7747,9 @@ fn mission_for_screenshot(
     }
     if let Some(c) = &pickup_check {
         c.finish(game);
+    }
+    if options.spawn_check {
+        eprintln!("{} (run's end)", npc::spawn_check_line());
     }
     if let Some(sc) = &shop_check {
         for line in sc.summary() {
@@ -13663,7 +13688,7 @@ fn satellite_for_screenshot(
     }
     eprintln!(
         "satellite: the bomb {}; her health {hp:.0} -> {:.0}, people standing {alive} -> {}, \
-         script light {}, shaking {:.2} s",
+         script light {}, a shake of {:.2} s",
         if landed { "landed" } else { "never landed" },
         game.combat.hp,
         game.scene.people.npcs.iter().filter(|n| n.alive).count(),
@@ -13672,7 +13697,11 @@ fn satellite_for_screenshot(
         } else {
             "gone"
         },
-        game.support.shake.1
+        game.support
+            .shake
+            .shakes
+            .first()
+            .map_or(0.0, |s| s.duration)
     );
     Ok(())
 }

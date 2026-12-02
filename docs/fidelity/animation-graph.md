@@ -116,10 +116,21 @@ running graph, even if other columns differ.
 
 ### Each update
 
-The driver steps the graph with the frame time. When the direction record
-asks for a time scale on a row whose action is 0xC915BF18, the clip's
-time is set to that share of its length instead. When the graph reports
-it has finished, the driver posts `Complete`. Traced.
+The driver steps the graph with the frame time, asking it to post its
+clips' events, and to loop when the row's `Looping` cell is `True`. When
+the direction record asks for a time scale on a row whose action is
+0xC915BF18, the clip's time is set to that share of its length instead.
+When the graph reports it has finished, the driver posts `Complete`.
+Traced. The events, the per-bone blend and the listeners for `Complete`
+are in [animation-events.md](animation-events.md).
+
+The row's cells, in the table's column order (from samples, with the
+offsets the driver reads, Traced): `Stance` +0, `Action` +4, `AimState`
++8, `Tandem` +0xC, `Seat` +0x10, `Target` +0x14, `ActionDirection` +0x18,
+`DamageDirection` +0x1C, `AnimationHandles` +0x20, `PartitionMask`
++0x24 (0x7AC501F8 sets a flag; when the graph is about to end, the
+driver then calls 0x82427828 once), `Looping` +0x28, `Driven` +0x2C, `ActionMask` +0x30,
+`LocomotionMask` +0x34.
 
 ## The graph
 
@@ -211,9 +222,10 @@ open.
 | Table lookup | 8-hash key, rebuild on row change | rows looked up (`animation_table.rs`) |
 | Crossfade time | 0x8241FCA8 | ported (`blend.rs`) |
 | Graph | nodes, blends, tracks, partitions | single clips crossfaded by speed (`anim.rs`) |
-| Upper/lower body layers | two tracks by `ActionMask` and `LocomotionMask` | missing |
+| Upper/lower body layers | two tracks by `ActionMask` and `LocomotionMask`, summed per bone ([animation-events.md](animation-events.md)) | missing |
 | Special handles | five sub-graphs | missing |
-| "Complete" message | posted when the graph finishes | missing |
+| "Complete" message | posted when the graph finishes; heard by Lua, the ladder and vehicle entry | Lua `HumanActionComplete` in `m2-game` `events.rs` |
+| Clip events | one queue, seven readers ([animation-events.md](animation-events.md)) | partial |
 
 ## Port checklist
 
@@ -262,4 +274,5 @@ open.
   offset actions.
 - How the locomotion track's own graph is built (0x8241F878, 0x82802B10;
   partly in `aim_sweep.rs`).
-- What listens for the `Complete` message.
+- (Answered in [animation-events.md](animation-events.md): the
+  listeners for `Complete`, the blend math and the partitions.)

@@ -1,0 +1,122 @@
+# The helicopter idle task and leaving a seat
+
+This page covers the uncited functions of 0x822A0000-0x822AFFFF of the
+Xbox 360 program:
+
+- the AI **`HeliIdle`** task: move, circle a point, hover with small
+  random inputs;
+- **leaving a seat**: the exit search and slide, and dropping to the
+  ground or falling after leaving an entrance;
+- the minigame player mode's set-up, percept kind tests, a full-brake
+  post and table plumbing.
+
+Addresses are in the Xbox 360 program (base 0x82000000). Everything is
+described in our own words; no decompiler output is reproduced. Evidence
+labels are from [README.md](README.md). Names in `code font` are the names
+now given to these functions in the project's Ghidra database
+(2026-12-02, tag `heliidle-2026-12-02`). The planner's task table (cost
+3.0 for `HeliIdle`) is in [ai-planner.md](ai-planner.md); exit slides in
+[save-slots.md](save-slots.md); helicopter flying in
+[ai-state-tree.md](ai-state-tree.md).
+
+## Summary
+
+- Traced: **`HeliIdle`** (`TaskHeliIdle_Update` 0x822AEDB8). It runs
+  only for a pilot (seat kind 3); for anyone else it ends at once (result
+  3, Open: done or failed). It
+  first gives way to obstacle avoidance (`Heli_AvoidBlocked`). Then it
+  works through three states, kept in the helicopter record (mind
+  +0x960, state at +0):
+
+  | State | Does | Moves on when |
+  |---|---|---|
+  | 0, move | `HeliIdle_MoveStep` 0x822AE970: flies towards its point (`Heli_FlyTo`), or holds and hovers there when close (`Heli_HoverAt`) | the mind has a target (+0x3B8) and a point (+0x80C): that point is kept and the state becomes 1 |
+  | 1, circle | `HeliIdle_CircleStep` 0x822AEB28: flies to the point on a circle round the target, radius from record +0x68, raised by +0x6C, along the line it is on now, and turns to face the centre | it is within **6 m** of the radius: the hover time (+0x90) is set from +0x70 and the state becomes 2 |
+  | 2, hover | `HeliIdle_HoverStep` 0x822AEC78: faces the point and holds height | the hover time runs out: back to 0 |
+
+  - While hovering, every **0.5 s** (timer +0x94) it posts two random
+    inputs on the helicopter input queue 0x831B7420: 0xE6FA6B1B with a
+    value from −0.5 to 0.5, and 0x11C78A3C with a value from −1 to 1.
+    Inferred: a small drift so a hovering helicopter is not frozen in
+    place. Open: the two input names.
+  - `TaskHeliIdle_Start` 0x822AF068 sets bit 0 of record +0xD0 when the
+    helicopter is airborne and record +4 is above 0.2.
+- Traced: **leaving a seat** (`Rider_BeginExit` 0x822A1A28).
+  - The rider is taken out of the seat (0x822A1280), and a player mode
+    of kind 1 is stopped.
+  - Then the exit search runs (`ExitSearch_GetOrCreate`,
+    `Vehicle_FindExitPoint`). With no exit point found, the rider is
+    placed at the exit at once (`Rider_PlaceAtExit`). Otherwise an exit
+    slide is made and added to table 0x83656D04, which
+    `ExitSlide_TickAll` steps
+    ([gravity-scale-and-seat-helpers.md](gravity-scale-and-seat-helpers.md)).
+- Traced: **after leaving an entrance** (`Rider_LeaveEntrance`
+  0x822A25A0, `Rider_SnapToGroundOrFall` 0x822A23F8).
+  - The ground is found under the person (0x822ED5D8, from 1,000 m
+    down), giving their height above it, d.
+  - d of **3 m** or more, or no ground found: the event 0x9E33AD21 is
+    posted on the animation bus. Inferred: a fall begins.
+  - 0.1 ≤ d < 3, or d below 0: the person is put on the ground.
+  - 0 ≤ d < 0.1: the person is left where they are.
+- Traced: `AiAct_FullBrake` 0x822ADDB8 posts brake (0x55B8E0A1) = 1.0
+  to the vehicle control queue ([ai-driving.md](ai-driving.md)).
+- Traced: `Rider_ParentIsHelicopterOnly` 0x822A6A00: the object a rider
+  is attached to (link store 0x83656100) has the tag `Helicopter`
+  (0x800DC82E, found by hashing) in table 0x83653C4C and not tag
+  0x6027D2E1 (Open).
+- The port: no `HeliIdle` task (AI helicopters do not circle or
+  drift). A rider leaving a seat is not dropped or made to fall by
+  height above ground.
+
+## Helpers (recovered code)
+
+- `PgPlayerModeMinigame_Init` 0x822A3BF0 registers the mode as a
+  listener on queue 0x831C2498 under the name `PgPlayerModeMinigame`.
+  Two deleting destructors: `PgMinigameBase_DeletingDtor` 0x822A2FC0
+  and `PgPlayerModeMinigame_DeletingDtor` 0x822A3028.
+- Percept kind tests (`PerceptKind_Is2` 0x822AA170, `PerceptKind_Is4_180`
+  0x822AA1B0, `PerceptKind_Is4_300` 0x822AA210, `PerceptKind_Is4_280`
+  0x822AE538, `PerceptKind_IsNot2Or4` 0x822AA270): the kind bits 1-4 and
+  7-9 of a percept.
+- `Mind_AtControls` 0x822AA318: seat kind not 0, 6 or 7 (the planner's
+  bit 10, [ai-world-state.md](ai-world-state.md)).
+  `Mind_VehicleOrBody` 0x822A7610: the vehicle (+0x39C) if any, else
+  the body (+0x27C). `Stimulus_SourceObject` 0x822A75C8: a stimulus's
+  second object, else +0x40.
+- `Segment_ParentSpeedOverLength` 0x822A42E8 and `Segment_ScaledLength`
+  0x822A4438: a segment's length (0x822A4510), and the speed of the
+  parent object over it. Open: what the segment is.
+- `Queue832347E8_Post` 0x822A4230 adds a 12-byte entry to a 256-entry
+  queue. Table add and remove: `CompTable[M-R]_*`,
+  `ExitSlideTable_AddReplicated` 0x822A2F08.
+
+## The port today
+
+| What | 360 | Rust |
+|---|---|---|
+| AI helicopter idling | move, circle within 6 m of a radius, hover with random inputs every 0.5 s | none |
+| Leaving an entrance | fall from 3 m up; snap to ground from 0.1 m | not checked |
+
+## Port checklist
+
+1. Give AI pilots the `HeliIdle` cycle: fly to a point, circle a target
+   until within 6 m of the radius, hover for a set time with two small
+   random inputs every 0.5 s, then start again.
+2. After leaving an entrance, put a person on the ground when 0.1 to
+   3 m above it; start a fall from 3 m or more.
+
+## Measurement
+
+Coverage: 30 functions newly cited (32 named, tag `heliidle-2026-12-02`;
+`Rider_BeginExit` and `TaskHeliIdle_Start` were already cited):
+7,932 to 7,962 of 38,832 functions (20.43% to 20.50%).
+
+For the port: leave an idle AI helicopter in view for 30 s and log its
+path (360: circles a point, then hovers with slight drift).
+
+## Still open
+
+- The helicopter inputs 0xE6FA6B1B and 0x11C78A3C, and event 0x9E33AD21.
+- The record fields +0x68, +0x6C, +0x70 (radius, height, hover time:
+  Inferred from use).
+- Tag 0x6027D2E1.
