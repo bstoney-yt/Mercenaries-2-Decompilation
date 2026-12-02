@@ -8050,6 +8050,23 @@ impl Physics {
             .map(|(d, n, _)| (d, n))
     }
 
+    /// Where a ray from `from` to `to` first meets something, as the
+    /// chase camera's clearance sees ([`crate::camera_clear`]): what a
+    /// path search's queries see, leaves included (the 360's camera query
+    /// sets no layer mask, 0x82168828; inferred to see everything).
+    pub fn strike_camera(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
+        let span = to - from;
+        let length = span.length();
+        if length < 1e-4 {
+            return None;
+        }
+        let ray = r::Ray::new(vector(from), vector(span / length));
+        self.world
+            .query_pipeline_with_filter(paths())
+            .cast_ray(&ray, length, true)
+            .map(|(_, t)| from + span * (t / length))
+    }
+
     /// [`cast_ray`](Self::cast_ray) that passes through vehicle `skip`:
     /// shots from its own gun. All of it: its hull, and a tank's turret
     /// and gun where they are bodies of their own ([`TurretHinge`]), which
@@ -14304,11 +14321,11 @@ mod tests {
     }
 
     // A bush: a trunk 0.4 m across and leaves 4 m across round it, 12 m
-    // ahead. A path sweep and an AI's sight line meet the leaves (layer 19
-    // in both masks); a shot's line, a wheel's look for the ground and the
+    // ahead. A path sweep, an AI's sight line and the camera's clearance
+    // meet the leaves (layer 19 in both masks; the camera's sees all); a shot's line, a wheel's look for the ground and the
     // car itself go through them.
     #[test]
-    fn leaves_stand_in_paths_and_sight_lines_alone() {
+    fn leaves_stand_in_paths_sight_lines_and_the_camera() {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         let mut bush = CollisionShape::cuboid(Vec3::new(0.2, 1.5, 0.2));
@@ -14329,6 +14346,9 @@ mod tests {
         );
         assert!(!p.sight_clear(a, b, None), "an AI doesn't see through them");
         assert!(p.line_clear(a, b, None), "a shot's line goes through them");
+        // The chase camera's clearance meets them, at their near side.
+        let at = p.strike_camera(a, b).expect("the camera meets the leaves");
+        assert!((at.z - 10.0).abs() < 0.01, "{at}");
         let ray = r::Ray::new(vector(Vec3::new(4.5, 5.0, 12.0)), vector(Vec3::NEG_Y));
         let (_, toi) = p
             .world

@@ -91,8 +91,8 @@ pub const SWIM_SPEED: f32 = SWIM_SPEEDS[1];
 /// The stroke's rate while she floats still (the `Swim` stance's `Idle`
 /// gives no clip of its own). Invented.
 pub const SWIM_STILL_RATE: f32 = 0.35;
-/// Camera: eye height looked at, distance behind, and closest it gets
-/// when something is in the way.
+/// Camera: eye height looked at, and distance behind on foot; the
+/// closest a vehicle's chase camera gets when something is in the way.
 const LOOK_HEIGHT: f32 = 1.6;
 const CAMERA_DISTANCE: f32 = 4.0;
 const CAMERA_MIN: f32 = 0.6;
@@ -103,15 +103,12 @@ const CAMERA_MIN: f32 = 0.6;
 const LOOK_LOCK_COS: f32 = 0.95;
 const LOOK_LOCK_NEAR: f32 = 2.0;
 const LOOK_LOCK_YAW: f32 = 5.0 * std::f32::consts::PI / 180.0;
-/// How far the eye keeps from what is between it and the point it turns
-/// about, metres: a ball this big is swept out from that point, so the
-/// near plane (0.1 m off, its corners about 0.13 m from the eye at the
-/// 60 degree camera) stays out of walls, pillars and doors a slanting ray
-/// passed beside. The game's camera keeps clear of them too (PC footage);
-/// its own margin isn't in the data (inferred).
+/// How far a vehicle's chase camera keeps from what is between it and
+/// the point it turns about, metres: a ball this big is swept out from
+/// that point, so the near plane stays out of walls a slanting ray passed
+/// beside (inferred; on foot the camera keeps clear as the 360's does,
+/// [`m2_engine::camera_clear`]).
 const CAMERA_RADIUS: f32 = 0.25;
-/// How far above the ground under it the chase camera keeps.
-const CAMERA_CLEARANCE: f32 = 0.4;
 /// How the chase camera follows a vehicle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChaseRig {
@@ -354,8 +351,13 @@ pub struct Player {
     /// Camera heading and pitch (radians, pitch up from the horizon).
     pub yaw: f32,
     pub pitch: f32,
-    /// Distance from the look point to the camera this frame.
-    camera_distance: f32,
+    /// How far the camera is pulled in from where its rig puts it, toward
+    /// the point its clearance sweeps from, metres
+    /// ([`m2_engine::camera_clear`]; the 360's +0x4CC).
+    camera_pull: f32,
+    /// The largest frustum width and height at 1 m the camera has had
+    /// (the 360's +0x4C4, +0x4C8): [`Self::keep_lens`].
+    frustum: (f32, f32),
     /// Seconds since the mouse last turned the camera.
     look_still: f32,
     /// A car camera's drift back behind it ([`ChaseRig::car`]).
@@ -710,7 +712,8 @@ impl Player {
             facing: yaw,
             yaw,
             pitch: -0.2,
-            camera_distance: CAMERA_DISTANCE,
+            camera_pull: 0.0,
+            frustum: (0.0, 0.0),
             chase_target: None,
             aim_lift: 0.0,
             look_still: 0.0,
@@ -1180,7 +1183,7 @@ impl Player {
         self.yaw += intent.look.x;
         self.pitch =
             (self.pitch + intent.look.y).clamp(self.pitch_limits()[0], self.pitch_limits()[1]);
-        self.camera(physics);
+        self.camera(physics, dt);
     }
 
     /// How far she looks down and up, radians: the camera's offsets'
@@ -1295,7 +1298,7 @@ impl Player {
 
         if let Some(l) = self.ladder {
             self.hang(l, dt);
-            self.camera(physics);
+            self.camera(physics, dt);
             return;
         }
 
@@ -1352,7 +1355,7 @@ impl Player {
                 self.waited = 0;
                 self.floor_gone = false;
             }
-            self.camera(physics);
+            self.camera(physics, dt);
             return;
         }
 
@@ -1361,7 +1364,7 @@ impl Player {
             if let Some((_, rig)) = &mut self.model {
                 rig.advance(dt);
             }
-            self.camera(physics);
+            self.camera(physics, dt);
             return;
         }
 
@@ -1394,7 +1397,7 @@ impl Player {
             // physics object that were not traced; a dive must not cost
             // her health when she walks out).
             self.fall = on_foot::FallWatch::default();
-            self.camera(physics);
+            self.camera(physics, dt);
             return;
         }
         if self.aiming && !self.was_aiming {
@@ -2034,7 +2037,7 @@ impl Player {
         if switched {
             self.switching = None;
         }
-        self.camera(physics);
+        self.camera(physics, dt);
     }
 
     /// One step of the jump's start, as the 360 runs it
@@ -2275,35 +2278,65 @@ impl Player {
         }
     }
 
-    /// Pulls the camera in in front of anything between it and her (a
-    /// ball of [`CAMERA_RADIUS`] swept back from her head, so the view
-    /// doesn't cut into a pillar, a door or a wall at a slant, as a ray
-    /// from her head let it: the owner's second play test), and until it
-    /// is clear of the ground beneath it: a ray from her head can graze a
-    /// slope rising behind her and miss it, which left the eye under the
-    /// bank at sea2, looking up through the ground's back faces.
-    fn camera(&mut self, physics: &Physics) {
-        let back = -self.camera_forward();
-        let head = self.look_at();
-        let mut distance = physics
-            .cast_sphere(head, back, CAMERA_DISTANCE, CAMERA_RADIUS, None)
-            .map_or(CAMERA_DISTANCE, |d| d.max(CAMERA_MIN));
-        // Ground (not a roof or a bridge high over it) from a little above
-        // the eye to a little below.
-        let below = |eye: Vec3| {
-            let top = eye.y + 1.5;
-            physics
-                .cast_ray(
-                    Vec3::new(eye.x, top, eye.z),
-                    -Vec3::Y,
-                    1.5 + CAMERA_CLEARANCE,
-                )
-                .is_some()
-        };
-        while distance > CAMERA_MIN && below(head + back * distance) {
-            distance = (distance - 0.25).max(CAMERA_MIN);
+    /// Keeps the largest frustum the camera has had, for its clearance's
+    /// corners (0x824BC878): the game's field of view `fov_degrees` on a
+    /// screen `aspect` wide for its height ([`m2_engine::projection`]).
+    pub fn keep_lens(&mut self, fov_degrees: f32, aspect: f32) {
+        use m2_engine::projection::{half_height, half_width};
+        let fov = fov_degrees.to_radians();
+        self.frustum = (
+            self.frustum.0.max(2.0 * half_width(fov, aspect)),
+            self.frustum.1.max(2.0 * half_height(fov, aspect)),
+        );
+    }
+
+    /// Where her camera's rig puts the eye, before its clearance.
+    fn rig_eye(&self) -> Vec3 {
+        self.look_at() - self.camera_forward() * CAMERA_DISTANCE
+    }
+
+    /// The point the camera's clearance sweeps from: 1.5 m over her feet
+    /// ([`m2_engine::camera_clear::POINT_STANDING`]).
+    fn clearance_point(&self) -> Vec3 {
+        self.character.position + Vec3::Y * m2_engine::camera_clear::POINT_STANDING
+    }
+
+    /// Pulls the camera in toward her in front of anything between it and
+    /// her, as the 360's camera clearance does
+    /// ([`m2_engine::camera_clear`], 0x824BDE40): nine rays from 1.5 m over
+    /// her feet to the eye and to the frustum's corners a metre in front
+    /// of it, leaves included, eased by sixtieths.
+    fn camera(&mut self, physics: &Physics, dt: f32) {
+        use m2_engine::camera_clear::{Axes, ease, sweep};
+        if self.frustum == (0.0, 0.0) {
+            self.keep_lens(m2_engine::projection::FOV.to_degrees(), 16.0 / 9.0);
         }
-        self.camera_distance = distance;
+        let point = self.clearance_point();
+        let eye = self.rig_eye();
+        let s = sweep(
+            point,
+            eye,
+            Axes::looking(self.camera_forward()),
+            self.frustum,
+            |from, to| physics.strike_camera(from, to),
+        );
+        let was = self.camera_pull;
+        self.camera_pull = ease(self.camera_pull, s.blocked(), s.pressed, dt);
+        // Each time it first pulls in half a metre, for the logs (at most
+        // twenty times a run).
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if was < 0.5
+            && self.camera_pull >= 0.5
+            && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+        {
+            eprintln!(
+                "camera clearance: pulled in {:.2} m of {:.2} toward {:.2} m{}",
+                self.camera_pull,
+                s.length,
+                s.blocked(),
+                if s.pressed { ", against her" } else { "" }
+            );
+        }
     }
 
     /// Chase camera for a vehicle at `transform` rigged as `rig`, rolling
@@ -2378,7 +2411,7 @@ impl Player {
 
     /// Pulls the chase camera of the vehicle she drives (`vehicle`, which
     /// it passes through) in in front of what is between it and the point
-    /// it turns about, as on foot ([`CAMERA_RADIUS`]): it went into walls
+    /// it turns about ([`CAMERA_RADIUS`]): it went into walls
     /// and buildings beside the road (the owner's second play test).
     pub fn keep_chase_clear(&mut self, physics: &Physics, vehicle: Option<VehicleId>) {
         let Some((at, distance)) = self.chase_target else {
@@ -2393,7 +2426,10 @@ impl Player {
     pub fn eye(&self) -> Vec3 {
         match self.chase_target {
             Some((at, distance)) => at - self.camera_forward() * distance,
-            None => self.look_at() - self.camera_forward() * self.camera_distance,
+            None => {
+                let eye = self.rig_eye();
+                eye + (self.clearance_point() - eye).normalize_or_zero() * self.camera_pull
+            }
         }
     }
 
@@ -2915,8 +2951,9 @@ mod tests {
     }
 
     // A pillar 2 m behind her, its side 0.1 m off the line from her head
-    // back to the eye: a ray passes it by, the camera's ball doesn't, and
-    // the eye stops in front of it, not inside it.
+    // back to the eye: a ray along that line passes it by, the clearance's
+    // rays to the frustum's corners don't (0x824BCDE8), and the eye stops
+    // at its face, not inside it.
     #[test]
     fn the_camera_stops_in_front_of_a_pillar_beside_its_line() {
         let mut physics = ground();
@@ -2937,7 +2974,8 @@ mod tests {
         }
         assert!(p.landed);
         p.pitch = 0.0;
-        p.camera(&physics);
+        // A second's easing: there.
+        p.camera(&physics, 1.0);
         let head = p.look_at();
         assert!(
             physics
@@ -2946,7 +2984,7 @@ mod tests {
             "the ray passes beside it"
         );
         let eye = p.eye();
-        assert!(eye.z > -1.7, "in front of it: {eye}");
+        assert!(eye.z > -1.71, "at its face: {eye}");
         assert!(eye.z < -1.0, "pulled in only to the pillar: {eye}");
     }
 
