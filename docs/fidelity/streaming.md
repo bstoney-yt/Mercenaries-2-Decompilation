@@ -253,7 +253,7 @@ and a 900-entry layer sync table (0x8245EF90, 0x8245F590) instead.
 
 ## The loading wait (recovered code)
 
-`State_Loading_Update` 0x8220FEC8 counts quiet ticks. A tick is quiet when:
+`State_Loading_Update` 0x8220FEC8 counts quiet ticks. (Correction 2026-12-02: the state list shows this is the update of state 0x6D19FA15, not of `Loading` 0x96FB0F27; see [game-flow.md](game-flow.md).) A tick is quiet when:
 
 - no live player's streaming focus moved (the player record at
   0x831345C8, 0x620 bytes each, +0x200 points at the focus; positions at

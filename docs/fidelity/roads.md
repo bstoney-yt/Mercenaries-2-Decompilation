@@ -21,9 +21,11 @@ spawning and driving are in [ai-driving.md](ai-driving.md).
   needed, the program builds a runtime record for it (`RtRoadIntersection`,
   196 bytes): each arm's position, heading and road, which arms may
   run together, and the arm count.
-- A car approaching a junction **registers** with it and then obeys one
-  of three control modes: **lights** (2), a **single-file queue** (3), or
-  **turn arms** (4, falls back to 3).
+- Each **traffic controller** entity (a stop sign, traffic light or yield
+  piece, from its `PopulationFlow` record) registers with the nearest
+  junction and runs one of four modes: **stop sign** (1, claims the
+  road), **lights** (2), a **single-file yield queue** (3), or **turn
+  arms** (4, falls back to 3). Cars obey the controller.
 - Light junctions run a 30 s four-phase cycle alternating odd and even
   arms: 10 s go and 5 s amber for each pair (Traced timing; that signals
   0 and 2 are go and amber is Inferred).
@@ -102,7 +104,7 @@ distance under 1,600), up to 16 are collected and the nearest is taken
 
 **Entering** by mode:
 
-- **Mode 1, StopSign:** claim the road only (table 0x836576F8, controller as key).
+- **Mode 1, StopSign:** claim the road only (table 0x836576F8, controller as key). Stop signs never take effect on the 360: the road they would claim is never set (found by the junction port, #992; not re-read here).
 - **Mode 2, TrafficLight** (`JunctionUser_EnterLights` 0x82235958): pick the
   entry arm (`JunctionUser_PickEntryArm` 0x822354B0, the arm most in line
   with the controller's heading, better than -2.0), drop other claims on the
@@ -154,8 +156,8 @@ So a light cycles every **30 s**: phase 0 for the first 10 s, phase 1
 for 5 s, phase 2 for 10 s and phase 3 for 5 s. With the arm mapping
 above, the odd arms get 10 s of signal 0 and 5 s of signal 2, then 15 s
 of signal 1, while the even arms run the opposite half. The timer starts
-when the junction's first light controller enters it (when that
-controller is created), not on a car's arrival.
+when the junction's first light controller registers with it (confirmed
+by the junction port, #992), not on a car's arrival.
 Each junction has its own timer, so two junctions are not in step.
 
 The same update then runs every junction controller (`JunctionUser_Update`, on
