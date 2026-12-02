@@ -19,7 +19,7 @@ now given to these functions in the project's Ghidra database
 | The scripts' death flow: contract cancelled, Retry, sickbay, $10,000 medevac | scripts (`MrxPlayer`, `MrxTaskContract`) | `death.rs`, `mission.rs` |
 | `Object.Revive`, `Object.SetHealth`, `Player.SetHealthClamp`, `Player.SetSurvivalMode` | 0x823300F8, 0x8232E6A8, 0x8233D110, 0x8233D030 | `m2-game` `api.rs` |
 | Retry save and load (`Pg.SaveGame("retry")`, `Pg.LoadIsRetry`) | 0x8230C880, 0x823389F8 | `mission.rs`, `save_record.rs` |
-| Boundary death, retry position | 0x8233D9A0, 0x8233F3D8 | `player_target.rs` |
+| Boundary death (`Player.IsBoundaryDeath`) | 0x8233D9A0 | `player_target.rs` |
 | Fall damage and fall death (`FallDistanceDeath`) | 0x82205F20, schema 0x823EAE98 | `m2-engine` `on_foot.rs` |
 | What a save holds (not position, health, weapons or the world) | 0x8239ACB0 | `save_record.rs` |
 
@@ -180,6 +180,8 @@ object-death event.
 
 ## Still open
 
+- `Player.GetRetryPosition` (0x8233F3D8) is not in the port. No shipped
+  script calls it ([lua-natives.md](lua-natives.md)).
 - What 0x821F0558 resets: vector code.
 - What fills the list at 0x82F12E18.
 - The other three in-game states in 0x824393F8.
