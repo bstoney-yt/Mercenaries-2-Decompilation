@@ -1,0 +1,337 @@
+# Particle effects: templates, emitters, attachment and life
+
+This page follows [vfx.md](vfx.md), which covers the effect pool, starting
+and releasing effects, range gating, decals and camera shake. Here:
+
+- what an effect is made of;
+- how many particles it gives off, where, and how fast;
+- how it follows an object, a hardpoint, a bone or the camera;
+- when it ends.
+
+Addresses are in the Xbox 360 program (base 0x82000000). Everything is
+described in our own words; no decompiler output is reproduced. Evidence
+labels are from [README.md](README.md). Names in `code font` are the names
+now given to these functions in the project's Ghidra database
+(2026-12-02, tag `fx-2026-12-02`).
+
+## What the port already has
+
+| What | 360 | Port (`m2-engine` `particles.rs`) |
+|---|---|---|
+| Effect format, atlas, template link | samples | yes |
+| Keyed settings on a 60-a-second clock | 0x821DF920 | yes (`FRAME`) |
+| Per-emitter 2,000 and world 15,000 particle caps | 0x821DBE70 | yes (the module header still calls the budgets invented) |
+| Cone of directions (tilt even in angle, turn even in 2π) | 0x821D7880 | yes |
+| A particle's life, keyed at the effect's age, never below 0 | 0x821DAE60 | yes |
+| Forces, sprite size | 0x827DD6A0, 0x821E3F38 | yes |
+| Ground about the camera (kind 7), terrain (kind 6), about the camera (kinds 2, 3) | 0x821D98B8 | yes |
+| Run time `Duration ± DurationVar` | 0x821D7B10 | partly: see the checklist |
+| Rate from the object's speed, strength, inherited velocity | 0x821DBE70, 0x821DEBE0 | no |
+| Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | no (only `hold` and `turn_from`) |
+| Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | no |
+| Keyed emitter transform | 0x821E0A88 | no (read once) |
+
+## What an effect is made of
+
+**The template** is a resource of type 0x5608BD5A, found by the effect
+name hash (`ResMgr_Find` in `Effect_Start` 0x821D7B10). Traced. Its
+fields:
+
+| Offset | What |
+|---|---|
+| +0x14 | kind, a short: 2 and 4 are particle effects (the only kinds the frame code runs) |
+| +0x80, +0x84 | emitter count and emitter blocks (0x210 bytes each) |
+| +0x88, +0x8C | force count and force blocks (0x140 bytes each) |
+| +0x94 | flags: 0x80 follow the owner's position only; 0x40 copied to the slot |
+
+Each emitter block holds keyed settings, each 16 bytes: rate (+0xC0),
+speed (+0xD4), spread (+0xE8), inherited velocity (+0xFC) and particle
+life (+0x110). +0x1F4 is the emitter's model name, +0x1FC its model and
++0x207 its face-the-camera flag, filled from the `EffectModel`
+component at start (`PType`, `Model`, `FaceCamera`; table 0x8365529C).
+Traced.
+
+**A keyed setting** (`EffectKey_Eval` 0x821DF920). Traced:
+
+- With no curve flag (0x20000000 in its third word), it is the constant
+  in its first word.
+- A curve: keys are (time, value) pairs, the time in frames, so the
+  clock is seconds × 60. Between keys the value is linear; before the
+  first and after the last it holds that key's value.
+- A table (flag 0x40000000 too): 100 samples, indexed by
+  trunc(t × 99). Inferred: t is a particle's life fraction.
+- Then every value gets + (0.5 − rand) × 2 × var, the fourth word.
+
+**The component** (`RedEffectComponent`, 0x38 bytes, table 0x8365513C).
+Its reader names every field. Traced:
+
+| Offset | Field | Used for |
+|---|---|---|
+| +0x00 | `Name` | the effect's name hash |
+| +0x04 | `ParticlesPerSecond` | not read by the effect code found |
+| +0x08 | `ParticlesPerMeter` | extra rate per metre a second of the effect's speed |
+| +0x0C | `VelocityScale` | not read by the effect code found |
+| +0x10, +0x14 | `Duration`, `DurationVar` | run time |
+| +0x18 | `AutoDelete` | run time only with this set |
+| +0x1C | `ParticlesPerSqMeter` | mesh-surface density |
+| +0x20 | `UseInvisibleNodes` | mesh surface includes hidden parts |
+| +0x24 | `EmissionShape` (`Mesh`, `BBox4Sides`, `BBox5Sides`) | kinds 1, 4, 5 |
+| +0x28 | `EmissionDuration` (`EmissionControlEnum`, value 1 `Continuous`) | mesh once or always |
+| +0x2C, +0x30 | `BoxLowerExtension`, `BoxUpperLimit` | box-side shapes |
+| +0x34 | `Priority` | the draw order byte |
+
+Related components. Traced (readers), consumers as stated:
+
+- `RedEffectTweak` (`ParticlesPerSqMeterScale`, default 1; table
+  0x836551D4) scales the mesh density per object (0x8222FA68).
+- `EffectAiOccluder` (table 0x83655250): an effect with one gets slot
+  flag 0x10. Inferred: its smoke blocks sight.
+- `EffectVelocityControl` (`EffectName`, `HardPointName`, `MinVelocity` 1,
+  `MaxVelocity` 10, `ShowOnlyInWater`; table 0x83655BE8). On activation
+  (0x82404D80) each record is copied to table 0x83658698 with both
+  speeds squared. Open: the reader (a function near 0x82404EA8).
+  Inferred: wakes and spray shown only between the two speeds.
+- `OSMParameter` (table 0x83655494) can swap the effect name an object
+  asks for. Traced (0x8222FA68, 0x82230030).
+
+## The slot
+
+Each live effect has a 0x810-byte slot (pool in [vfx.md](vfx.md)) and a
+0x20-byte record in the second table. Traced:
+
+| Offset | What |
+|---|---|
+| +0x10 | owner object |
+| +0x670 | per-emitter particles owed (floats) |
+| +0x6F0 | per-emitter count allowed this frame |
+| +0x770 | placement kind (table below) |
+| +0x774, +0x77C, +0x780 | mesh: model instance, object, hardpoint name |
+| +0x778 | mesh: `EmissionDuration`; kinds 6, 7: 1 |
+| +0x784 to +0x794 | the kind's numbers (radius, height, density, box) |
+| +0x7A5 | bit 0x80 `UseInvisibleNodes`; bit 0x40 mesh still to emit |
+| +0x7A8 | top two bits: which viewport (kinds 2, 3, 7) |
+| +0x7AC | transform: position, a change counter, a turn |
+| +0x7B8 | the effect's velocity, change of position ÷ dt |
+| +0x7E4 | template |
+| +0x7F0 | strength, 1 at start (range gating sets 0 or 1) |
+| +0x7F4 | `ParticlesPerMeter` |
+| +0x7F8 | age, seconds |
+| +0x7FC | run time |
+| +0x808 | flags: 0x80 emitting, 0x08 finished, 0x10 AI occluder, 0x40 |
+| second table +0x18 | cleared each update; Inferred: set while particles live |
+
+## Placement kinds
+
+| Kind | Set by | Where particles start |
+|---|---|---|
+| 0 | default | the emitter's own shape |
+| 1 | `EmissionShape` `Mesh` | over the owner's mesh |
+| 2 | `Graphics.Effect.AmbientTop` (0x821DA518) | about the camera, from above |
+| 3 | `Graphics.Effect.AmbientSides` (0x821DA8A8) | about the camera, at the sides |
+| 4, 5 | `BBox4Sides`, `BBox5Sides` | the mesh's box sides, with `BoxLowerExtension`, `BoxUpperLimit` |
+| 6 | `Graphics.Effect.Terrain` (0x821DA650), helicopter wash | the ground under the effect |
+| 7 | ambient ground (0x821DA768) | the ground about the camera |
+
+Traced. `AmbientEffects_Restart` (0x8224D650) removes up to five
+ambient effects and starts them again from a table at 0x82DBB1B0, each
+as kind 2 or kind 7. Traced. Kinds 6 and 7 each take one of 64 ground
+samples a frame (table 0x834058F4, 0x160 bytes each); beyond 64 an
+effect gives nothing that frame. Traced.
+
+**Helicopter rotor wash** (`HeliPhys_VtC4` 0x8218C508). Below 15 m, and
+with the value from its vtable +100 over 0.1, the helicopter starts a
+terrain effect (0xC78204C1 or 0xC05BD005, picked by a byte at +0x15C;
+Inferred: water or land). Its size is (height ÷ 15 × 0.6 + 0.4) × 30,
+so 12 m on the ground and 30 m at 15 m, with 0.04 as its second number.
+Traced.
+
+## How many particles
+
+Each frame, for each effect of kind 2 or 4, `Effects_EmitCounts`
+(0x821DBE70; the job version is 0x821DE7A0). Traced:
+
+1. The live particle count is summed over the emitter buffers (list
+   0x83133E80).
+2. Life rule (see "When an effect ends").
+3. The effect's transform is refreshed from its owner (see "Following").
+4. Per emitter: owed += (rate × strength + `ParticlesPerMeter` ×
+   |effect velocity|) × dt, rate held at 0 or more. dt is the average of
+   the last two frame times.
+5. The count allowed is at most 2,000, and at most 15,000 less the live
+   count, by kind (`Emit_CountForKind` 0x821D95F8):
+   - 0: trunc(owed);
+   - 2, 3, 7: trunc(owed), only with more than 1 owed (kind 7 also needs
+     its ground sample);
+   - 1, 4, 5: from the mesh (`MeshEmit_Count` 0x821E9B98) at density
+     (+0x78C) × strength, only while bit 0x40 is set;
+   - 6: from the ground (0x821E73A8) at density × strength.
+
+Particles come from a buffer per emitter (`ParticleBuf_ForEmitter`
+0x821DABF0, keyed by an FNV hash of the emitter's address). Traced.
+
+## Where and how fast
+
+`Effect_EmitParticles` (0x821D7E50; job version 0x821DEBE0). Traced:
+
+- **Where** (`Emit_PlaceForKind` 0x821D98B8). Kind 0 picks a triangle of
+  the emitter's shape by weight (0x821AD4D8), then a point at corner +
+  a × edge1 + b × edge2, with a = rand and b = rand × (1 − a). This is
+  not even over the triangle: points crowd the end of the second edge.
+  It then moves the point back by rand × a vector the caller passes.
+  Inferred: the effect's movement this frame, which spreads the
+  particles along the path. The point and the triangle's normal are
+  turned into the emitter's frame. Kinds 1, 4, 5 use
+  `MeshEmit_Place` (0x821E9CB8); kind 7's height is height ± variance.
+- **The emitter's frame** (`Emitter_KeyedTransform` 0x821E0A88): its
+  place, turn (degrees) and scale are keyed settings, read at the
+  effect's age. Traced.
+- **Direction**: a cone about the start point's normal, half-angle =
+  spread (keyed, degrees). Traced. (The port inferred this; it is now
+  confirmed.) A normal of almost no length is replaced by a fixed one;
+  Inferred: straight up.
+- **Velocity** = direction × speed (keyed) + effect velocity ×
+  inherited (keyed) × 0.01. Traced. Inferred: inherited is a percentage.
+- **Life** (`ParticleBuf_Alloc` 0x821DAE60): keyed at the effect's age,
+  never below 0; age 0; two random bytes. Traced.
+- **Owed**: what was given is taken off, never below 0.
+- A `Mesh` effect with `EmissionDuration` 0 clears bit 0x40 after the
+  first frame that gave anything, so it covers the mesh once. Traced.
+
+The particle jobs (`Effects_ParticleJobsSetup` 0x821DD6F0) also take the
+world's wind: the wind record (0x82EC5620 +0x134, +0x17C to +0x184) as a
+level direction and strength × 100. Traced.
+
+## Following an object, hardpoint or bone
+
+An effect is an object made from a template (`Template_Spawn`
+0x82409B38; name to template: `Template_FindByName` 0x82408B88). It
+follows what it is attached to through the general link table
+0x83656008, the same one riders and `Object.Attach` use
+([riders.md](riders.md)). Traced.
+
+- **Each frame** (0x821DBE70), an effect that is emitting reads its
+  owner's world transform (`Object_GetWorldTransform` 0x823F8370: the
+  model table 0x83658140 if the owner has one, else the packed physics
+  transform 0x8365808C, turn in shorts ÷ 32,767). It takes the whole
+  transform, or with template flag 0x80 only the position. Kinds 2, 3
+  and 7 take the camera's instead (`Effect_ViewTransform` 0x821DA498).
+- **On a hardpoint** (`Effect_StartOnHardpoint` 0x8222FA68, from
+  `ObjectState.StartEmitter` and range gating). Only with a slot free.
+  The hardpoint's world transform (0x8241E720) places the new effect, and
+  a link record (hardpoint name, effect) ties it to the object. With
+  `ParticlesPerSqMeter` × `RedEffectTweak` above 0 it becomes a mesh
+  effect: kind from `EmissionShape`, the box numbers, the object's model
+  (+0x34 of its 0x83658140 record). Traced.
+- **Stopping** (`Effect_StopOnObject` 0x8222FD78, from
+  `ObjectState.StopEmitter`): every linked child made from that template
+  is queued for removal (kind 2). Traced.
+- **Hardpoints** (`Hardpoint_FindInModel` 0x8241E538): the model's own
+  hardpoints first; else a skeleton bone of that name, its parents'
+  transforms joined in, then the object's. Traced.
+- **Animation events** (`AnimEvent_SpawnEffect` 0x82230030) start an
+  effect at a bone of the playing animation and link it. When the bone
+  is missing and its name hash is 0x15C02DA4, nothing starts. Traced.
+- **At a hit** (`Effect_SpawnAtPointNormal` 0x821DD438): a transform is
+  built from the normal and the effect is made there, unattached.
+  Traced.
+
+## When an effect ends
+
+At start (0x821D7B10) the run time is `Duration` + (0.5 − rand) × 2 ×
+`DurationVar` when `AutoDelete` is set, else 0. Traced. Each frame
+(0x821DBE70). Traced, except where marked:
+
+- **Run time 0, or age under it:** it keeps emitting while its age is
+  1 s or less, or while the keep byte is set. Otherwise it is finished.
+- **Past its run time:** with the keep byte set it stops emitting and
+  waits. Otherwise it is finished.
+- Inferred: the keep byte means particles are still alive. So an effect
+  without `AutoDelete` runs until its owner removes it.
+
+A finished effect is released by the frame step ([vfx.md](vfx.md)).
+
+## Port checklist
+
+1. **Run time:** `Duration` ± `DurationVar` only with `AutoDelete`, not
+   clamped to `Duration`; without `AutoDelete`, no end by time.
+2. **End:** finish after the run time once no particles live (or stop
+   emitting and wait); and finish after 1 s once no particles live.
+3. **Rate:** owed += (rate × strength + `ParticlesPerMeter` × speed) ×
+   dt; strength 1, or the range gate's 0 or 1; owed never below 0.
+4. **Inherited velocity:** add effect velocity × inherited × 0.01; keep
+   the effect's velocity as its change of position ÷ dt.
+5. **Spawn point (kind 0):** a = rand, b = rand × (1 − a), not the even
+   square-root pick.
+6. **Emitter transform:** evaluate `TRFM` place, turn and scale at the
+   effect's age.
+7. **Attachment:** link effects to objects, hardpoints and bones; follow
+   the whole transform each frame, or the position only with flag 0x80.
+   Use `ObjectState.StartEmitter` and `StopEmitter` and animation events.
+8. **Mesh effects (kinds 1, 4, 5):** particles over a model at
+   `ParticlesPerSqMeter` × `ParticlesPerSqMeterScale` × strength; once
+   only for `Mesh` with `EmissionDuration` 0.
+9. **Rotor wash:** start the terrain effect below 15 m at size
+   (h ÷ 15 × 0.6 + 0.4) × 30.
+10. Correct the module header: the 2,000 and 15,000 caps are the
+    game's.
+
+**Measure:** a test that runs one emitter for 1 s at 60 steps a second
+and counts particles. With `ParticlesPerMeter` 0 it must give
+trunc(rate); with `ParticlesPerMeter` 2 and the effect moving at 10 m/s, 20 more.
+With inherited 50 and the effect moving at (10, 0, 0), every particle's
+velocity must carry 5 m/s along x.
+
+## Doppler (from [audio-system.md](audio-system.md))
+
+Not settled. `PalListener_Set` (0x8282F6B8) only passes the listener's
+position, turn and velocity on to the sound back end's object (vtable
++0x14, behind 0x82835B58). The pitch side is inside the middleware.
+Open; it needs the back end's source update, which this round did not
+reach.
+
+## Function index
+
+| Address | Name | What it does |
+|---|---|---|
+| 0x821D7B10 | `Effect_Start` | Take a slot, read the component, run time |
+| 0x821DBE70 | `Effects_EmitCounts` | Life rule, follow, owed and counts |
+| 0x821DE7A0 | `Effects_EmitCountsJob` | The same, as a job |
+| 0x821D7E50 | `Effect_EmitParticles` | Place and launch new particles |
+| 0x821DEBE0 | `Effect_EmitParticlesJob` | The same, as a job |
+| 0x821DD6F0 | `Effects_ParticleJobsSetup` | Job lists, wind, camera |
+| 0x821D95F8 | `Emit_CountForKind` | Count by placement kind |
+| 0x821D98B8 | `Emit_PlaceForKind` | Start points by placement kind |
+| 0x821D7880 | `Emit_ConeDirection` | Random direction in a cone |
+| 0x821DF920 | `EffectKey_Eval` | Constant, curve or table, plus variance |
+| 0x821DAE60 | `ParticleBuf_Alloc` | New particles: life, draws |
+| 0x821DABF0 | `ParticleBuf_ForEmitter` | Find or make an emitter's buffer |
+| 0x821E0A88 | `Emitter_KeyedTransform` | Emitter place, turn, scale at an age |
+| 0x821D8F20 | `Effect_UpdateBounds` | Forces and the effect's box |
+| 0x821E9B98, 0x821E9CB8 | `MeshEmit_Count`, `MeshEmit_Place` | Mesh-surface emission |
+| 0x821DA498 | `Effect_ViewTransform` | The camera's transform for a viewport |
+| 0x821DA518 | `Effect_SpawnAmbientTop` | Kind 2 |
+| 0x821DA650 | `Effect_SpawnTerrain` | Kind 6 |
+| 0x821DA768 | `Effect_SpawnAmbientGround` | Kind 7 |
+| 0x8224D650 | `AmbientEffects_Restart` | Restart the five ambient effects |
+| 0x821DD438 | `Effect_SpawnAtPointNormal` | Unattached effect at a hit |
+| 0x82409B38 | `Template_Spawn` | Make an object from a template |
+| 0x82408B88 | `Template_FindByName` | Template by name hash |
+| 0x823F8370 | `Object_GetWorldTransform` | Model or physics transform |
+| 0x82187950 | `PackedTransform_Unpack` | Shorts to a turn |
+| 0x8241E3D0, 0x8241E720 | `Hardpoint_Find`, `Hardpoint_WorldTransform` | Hardpoint lookups |
+| 0x8241E538 | `Hardpoint_FindInModel` | Model hardpoint, else bone chain |
+| 0x8222FA68 | `Effect_StartOnHardpoint` | Linked effect, mesh set-up |
+| 0x8222FD78 | `Effect_StopOnObject` | Remove an object's effects of a template |
+| 0x8222FF58 | `Link_MovePendingChildren` | Move waiting link records to a new object |
+| 0x82230030 | `AnimEvent_SpawnEffect` | Effect at a bone from an animation event |
+| 0x82404D80 | `EffectVelocityControl_OnActivate` | Copy records, speeds squared |
+| 0x82855E08, 0x828559F0, 0x82855CC0 | `Xform_Copy`, `Xform_SetTurn`, `Xform_SetPosition` | Transform helpers |
+
+## Still open
+
+- Who reads `EffectVelocityControl` (table 0x83658698).
+- What sets the keep byte; inferred live particles.
+- The movement vector the kind 0 start point is pulled back along.
+- The helicopter's vtable +100 value and the byte that picks the wash.
+- `ParticlesPerSecond` and `VelocityScale`: no reader found.
+- Doppler pitch, inside the sound middleware.
