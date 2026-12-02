@@ -364,7 +364,6 @@ fn clear_height(physics: &Physics, to: Vec3, half: f32) -> f32 {
 
 /// Turns `velocity` towards `target` by at most `turn` degrees a second,
 /// if it lies within `cone` degrees of where it is heading.
-
 fn home(velocity: &mut Vec3, at: Vec3, target: Vec3, cone: f32, turn: f32, dt: f32) {
     let speed = velocity.length();
     let (Some(now), Some(want)) = (velocity.try_normalize(), (target - at).try_normalize()) else {
