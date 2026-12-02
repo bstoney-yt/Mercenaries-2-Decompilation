@@ -32,6 +32,7 @@ per-item exception only when the original data or code proves it.
 | [ai-planner.md](ai-planner.md) | The 360's AI planner: all 57 tasks with weights and callbacks, how a plan is built and run, abort tests and plan end, and how tasks drive the mover, cover and close combat |
 | [contracts.md](contracts.md) | The engine's side of contracts: what contract start and end do, the mission-state poll, and mission-gated chatter |
 | [ai-driving.md](ai-driving.md) | AI driving: what the port already has, the road task, lane choice and changes, and the seven reactions to a car close ahead |
+| [ai-vehicle-following.md](ai-vehicle-following.md) | AI vehicle driving, the rest: the whole picture against the port, the path follower's reach, point search, stuck time and forward ray, the `Follow` role, convoys and escorts |
 | [animation-graph.md](animation-graph.md) | The 360's animation graph: the per-person driver (key, rebuild, `Complete`), node kinds, blends and bone partitions, and the seat-idle and drive-by sub-graphs |
 | [animation-events.md](animation-events.md) | Clip events (the event queue, its seven readers, all 30 event names and what each does), per-bone blending and the five bone partitions, the action-over-locomotion layers, who hears `Complete`, and the port checklist |
 | [factions.md](factions.md) | Factions: standing lives in the scripts; the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes; the strike plane spawn and exit point |
