@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,965 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,009 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
@@ -105,6 +105,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Pursuit units, state machine instances | mapped ([fidelity/pursuit-units-and-sm-instances.md](fidelity/pursuit-units-and-sm-instances.md)); the port sends pursuit helicopters but has no leash or hunt order | leash 0x82236588; tick 0x82236F80; spawn points 0x82238CA8, 0x82238D98 | Five unnamed hashes; what feeds the heat grid |
 | Combat mover states, sight queue | mapped ([fidelity/combat-mover-states-and-sight-queue.md](fidelity/combat-mover-states-and-sight-queue.md)); the port has the states but no sight queue or obstacle detour | state table 0x82B77F1C; detour 0x822C2908; sight queue 0x822CBEC0; goals 0x822CF6A0 | State 13; the three sight request kinds |
 | Spawn list streaming | mapped ([fidelity/spawn-list-streaming.md](fidelity/spawn-list-streaming.md)); the port picks over the whole list with no rotation | rotation 0x8224AF20; start 0x8224AD00; pick 0x8224ADD8; release 0x82249EE0 | Which lists stream in shipped play; the object key's contents |
+| Weapon system, event queues | mapped ([fidelity/weapon-system-and-event-queues.md](fidelity/weapon-system-and-event-queues.md)); the port has no queues or owner spread | subscribe 0x822820D0; owner 0x822861C0; deferred contacts 0x82287C70 | Six queues' contents; the reload test 0x8227F600 |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |

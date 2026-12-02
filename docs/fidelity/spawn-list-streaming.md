@@ -130,7 +130,8 @@ and `IntPairs_Unique` 0x8224BB80 drop repeats from sorted arrays.
   (blend 1, time 0) and empties its two 64-entry tables: the region ids
   (0x82F0D158) and their settings (0x82F0D058). `AtmoMgr_Dtor`
   0x8224C2C0 empties them again; `AtmoMgr_DeletingDtor` 0x8224C270 and
-  `AtmoMgrBase_DeletingDtor` 0x8224BE60 free it.
+  `SystemBase_DeletingDtor` 0x8224BE60 free it (the second is the shared
+  base of several systems, vtable 0x820D2414; renamed in round 32).
 - `AtmoRecord_CopySettings` 0x8224D900 copies a record's fields
   (+0x10 to +0x190 and +0x23C to +0x2F0), leaving out +0x194 to +0x238.
   Inferred: those are the derived colours and ramps rebuilt at
