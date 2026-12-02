@@ -88,6 +88,9 @@ struct Look<'a> {
     ahead: f32,
     /// The `AiHintNode` points of what a search meets ([`crate::path_hints`]).
     hints: Hints<'a>,
+    /// The people in the world's queries ([`Pursuers::people`]): its look
+    /// ahead meets them ([`m2_engine::gunner_aim::people_in_sweep`]).
+    people: &'a [m2_engine::gunner_aim::PersonBody],
 }
 
 /// A path search's world: the alpha's physics, passing through the car
@@ -293,9 +296,20 @@ impl AttackWorld for Look<'_> {
         let end = if forward { self.nose } else { -self.tail };
         let face = m.transform_point3(Vec3::Z * end) + Vec3::Y * (self.size.height * 0.5 + lift);
         let half = Vec3::new(self.size.width * 0.5, self.size.height * 0.5, 0.01);
-        self.physics
+        let clear = self
+            .physics
             .sweep_obstacle(face, face + ahead * reach, half, Some(self.car))
-            .is_none()
+            .is_none();
+        // The look's mask has the people's layer: a person there takes the
+        // room as a wall does.
+        clear
+            && !m2_engine::gunner_aim::people_in_sweep(
+                face,
+                ahead,
+                reach,
+                (half.x, half.y),
+                self.people,
+            )
     }
 
     fn line_clear(&mut self, from: Vec3, to: Vec3) -> bool {
@@ -417,6 +431,8 @@ fn self_log(logged: &mut bool) -> bool {
 pub struct Assaults {
     out: std::collections::HashMap<usize, Assault>,
     rng: u32,
+    /// The people in the world's queries this frame ([`Pursuers::people`]).
+    pub people: Vec<m2_engine::gunner_aim::PersonBody>,
 }
 
 impl Assaults {
@@ -476,6 +492,7 @@ impl Assaults {
                 },
                 route: &mut a.route,
                 hints,
+                people: &self.people,
                 ahead: path_search::lookahead((hi - lo).max_element(), car.speed().abs(), dt),
             };
             if v.spec.kind == "tank" {
@@ -1029,6 +1046,7 @@ impl Pursuers {
                     },
                     route: &mut p.route,
                     hints,
+                    people: &self.people,
                     ahead: path_search::lookahead(
                         (v.spec.bounds.1 - v.spec.bounds.0).max_element(),
                         car.speed().abs(),
@@ -1087,6 +1105,7 @@ impl Pursuers {
                         },
                         route: &mut p.route,
                         hints,
+                        people: &self.people,
                         ahead: path_search::lookahead(
                             (v.spec.bounds.1 - v.spec.bounds.0).max_element(),
                             car.speed().abs(),
