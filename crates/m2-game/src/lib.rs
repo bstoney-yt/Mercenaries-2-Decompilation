@@ -13,6 +13,7 @@ pub mod gui;
 pub mod gui_anim;
 pub mod gui_runtime;
 pub mod heliwaves;
+pub mod hibernation;
 pub mod hijack;
 pub mod hud;
 pub mod inventory;

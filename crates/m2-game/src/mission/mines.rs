@@ -89,6 +89,7 @@ mod tests {
             crew: Vec::new(),
             alarm: false,
             association: None,
+            hibernation: None,
         }
     }
 
