@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,312 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,417 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
@@ -97,6 +97,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | FaceFX, look-at, bone movers | mapped ([fidelity/animation-components.md](fidelity/animation-components.md)); FaceFX is in the port, the look-at and bone movers are not | FaceFX component 0x8241C470, 0x8241C798; look-at 0x8241E9E8; bone mover 0x8241BB20 | The look-at's yaw limit; which objects use bone movers |
 | Road routes, new-vehicle fade, dynamic roads | mapped ([fidelity/road-routes.md](fidelity/road-routes.md)); the port has the spawn rings but not the road-graph routes, the fade-in or dynamic roads | route search 0x82260A68; fade 0x82261F28; probes 0x82265C58; dynamic roads 0x82268078 | What the faded second value is; the four population tunables |
 | Turrets, vehicle lamps, save dialog | mapped ([fidelity/turrets-and-lights.md](fidelity/turrets-and-lights.md)); the port turns turrets straight and lights reversing lamps from rolling back | turret turn 0x82275198, sweep 0x82274E10; lamps 0x82277020; save dialog 0x82270210 | Lamp kind 5's switch; material 0x2003 |
+| Boot, system wiring, frame tick | mapped ([fidelity/boot-and-frame.md](fidelity/boot-and-frame.md)); plumbing the port does its own way | wiring 0x82215FD8; level start 0x82216860; clock 0x82217B10 | The pads' two ready flags |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
