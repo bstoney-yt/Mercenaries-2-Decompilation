@@ -11,8 +11,8 @@
 //! CHDR  u32 x 2 (0x00380000, 2)
 //! enum  named enumerations shared by the schemas (layout not decoded)
 //! COMP/ one per component:
-//!       info  cstr name, u32 component hash, u32 unknown, u32 record count,
-//!             u32 unknown
+//!       info  cstr name, u32 component hash, u32 schema version,
+//!             u32 record count, u32 flags (bit 0: an extra u32 per record)
 //!       schm  u32 field count, u32 record size (unpacked), then 16 bytes
 //!             per field: u32 type, u32 name hash, u32 unknown,
 //!             u16 offset (unpacked), u8 bit shift, u8 bit width
@@ -114,9 +114,17 @@ pub struct Field {
 pub struct Component<'a> {
     pub name: &'a str,
     pub hash: u32,
-    pub unk_info_0x04: u32,
+    /// The schema version the table was written with. From the 360 code:
+    /// the layer reader (0x823E6AB8) compares it with the version the
+    /// engine registers for the component; on a match it reads each record
+    /// raw with the component's own loader, otherwise it reads the record
+    /// field by field through the schema.
+    pub version: u32,
     pub count: u32,
-    pub unk_info_0x0c: u32,
+    /// From the 360 code: bit 0 set means every record in `data` is
+    /// followed by one extra `u32`, which the reader hands to the
+    /// component's loader along with the record.
+    pub flags: u32,
     /// Unpacked record size from the schema.
     pub record_size: u32,
     pub fields: Vec<Field>,
@@ -250,8 +258,7 @@ impl<'a> Layer<'a> {
             let info = part(b"info", "COMP/info")?;
             let mut r = Reader::at(info, 0);
             let name = std::str::from_utf8(r.cstr()?).map_err(|_| LayerError::BadName(index))?;
-            let (hash, unk_info_0x04, count, unk_info_0x0c) =
-                (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+            let (hash, version, count, flags) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
 
             let schm = part(b"schm", "COMP/schm")?;
             let mut r = Reader::at(schm, 0);
@@ -280,9 +287,9 @@ impl<'a> Layer<'a> {
             components.push(Component {
                 name,
                 hash,
-                unk_info_0x04,
+                version,
                 count,
-                unk_info_0x0c,
+                flags,
                 record_size,
                 fields,
                 data: part(b"data", "COMP/data")?,
@@ -475,6 +482,37 @@ mod tests {
         // Strings make Name variable-size.
         assert!(l.component("Name").unwrap().records().is_none());
         assert!(l.hashes("Missing").is_empty());
+    }
+
+    // From the 360 code (layer reader 0x823E6AB8): `info`'s third word is
+    // the schema version and its fifth the flags (bit 0: an extra u32 per
+    // record). The shipped link components carry version 0x51, flag 1.
+    #[test]
+    fn reads_the_info_version_and_flags() {
+        let mut info = b"SeatLink\0".to_vec();
+        info.extend(le(&[0xecc4_a256, 0x51, 1, 1]));
+        let a = ucfx(&[
+            UcfxNode::Leaf(*b"CHDR", le(&[0x0038_0000, 2])),
+            UcfxNode::Leaf(*b"enum", le(&[0])),
+            UcfxNode::Container(
+                *b"COMP",
+                vec![
+                    UcfxNode::Leaf(*b"info", info),
+                    UcfxNode::Leaf(*b"schm", le(&[1, 8, 6, 0x1234, 0, 0])),
+                    UcfxNode::Leaf(*b"data", le(&[7, 9, 10])),
+                ],
+            ),
+        ]);
+        let l = Layer::parse(&a).unwrap();
+        let c = l.component("SeatLink").unwrap();
+        assert_eq!(
+            (c.hash, c.version, c.count, c.flags),
+            (0xecc4_a256, 0x51, 1, 1)
+        );
+        let b = layer();
+        let t = Layer::parse(&b).unwrap();
+        let tr = t.component("Transform").unwrap();
+        assert_eq!((tr.version, tr.flags), (1, 0));
     }
 
     // The template database: no flags, a `UNIQ` section, and templates
