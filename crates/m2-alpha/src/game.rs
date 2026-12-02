@@ -2290,10 +2290,12 @@ impl Game {
                     .npcs
                     .iter()
                     .filter(|n| n.alive && n.ragdoll.is_none())
-                    .map(|n| m2_engine::gunner_aim::PersonBody {
-                        feet: n.character.position,
-                        radius: n.character.radius,
-                        height: n.character.height,
+                    .map(|n| {
+                        m2_engine::gunner_aim::PersonBody::standing(
+                            n.character.position,
+                            n.character.radius,
+                            n.character.height,
+                        )
                     })
                     .chain(self.scene.riders.iter().filter_map(|r| {
                         let v = self
@@ -2303,16 +2305,11 @@ impl Game {
                             .filter(|_| r.prop.is_none())?;
                         let seats = v.spec.seating.as_ref()?;
                         let seat = &seats.seats[seats.seat(r.seat)?];
-                        // A person's default capsule (a rider has no
-                        // character of their own here).
-                        let body = m2_engine::physics::Character::new(Vec3::ZERO);
+                        // The seated phantom's capsule (from a Xenia
+                        // runtime read), in their seat clip's frame.
                         seat.flags
                             .rider_vulnerable
-                            .then(|| m2_engine::gunner_aim::PersonBody {
-                                feet: r.frame.transform_point3(Vec3::ZERO),
-                                radius: body.radius,
-                                height: body.height,
-                            })
+                            .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame))
                     }))
                     .collect();
                 let dropped = self.pursuers.drive(
