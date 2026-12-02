@@ -331,6 +331,9 @@ pub struct Blast {
     pub max_force: f32,
     /// Its `DamageKey` (`Explosion`, `ExplosionLarge`).
     pub key: Option<u32>,
+    /// Its `Explosive` `Detail`: how many rays it casts at a person before
+    /// hurting them ([`crate::blast_cover::mode`]); 0 when not read.
+    pub detail: u32,
 }
 
 impl Blast {
@@ -1426,6 +1429,7 @@ impl Parts<'_> {
             min_damage: f("MinDamage").unwrap_or(0.0),
             max_force: f("MaxForce").unwrap_or(0.0),
             key: self.damage_key(id),
+            detail: Self::first(&self.explosive, id, name_hash("Detail")).unwrap_or(0),
         })
     }
 
@@ -2135,6 +2139,7 @@ mod tests {
             min_damage: 0.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
         };
         let shell = Ammo {
             blast: Some(blast),

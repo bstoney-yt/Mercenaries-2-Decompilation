@@ -18988,6 +18988,7 @@ fn prop_limits_check(
                             min_damage: e.least,
                             max_force: e.force,
                             key: (e.kind != 0).then_some(e.kind),
+                            detail: 0,
                         },
                     ))
                 })

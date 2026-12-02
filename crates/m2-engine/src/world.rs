@@ -3667,6 +3667,7 @@ mod tests {
             min_damage: 0.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
         };
         crate::weapons::WeaponSpec {
             template,

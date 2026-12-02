@@ -2882,6 +2882,7 @@ pub fn left_blast(db: &m2_engine::Templates, t: u32) -> Option<Blast> {
         min_damage: e.least,
         max_force: e.force,
         key: (e.kind != 0).then_some(e.kind),
+        detail: 0,
     })
 }
 
@@ -7968,6 +7969,32 @@ impl Combat {
             _ => self.hero_damage.explosion,
         };
         let reach = b.radius.max(0.5);
+        // What stands between: the rays its `Detail` casts at each person
+        // before hurting them, the damage times the clear rays' share
+        // ([`m2_engine::blast_cover`], 0x82291B88 and 0x82292778). The
+        // 360 counts a target found when its box search (±reach) meets it,
+        // and hurts the step after; here the people in that box, at once.
+        let boxed = |p: Vec3| (p - at).abs().max_element() <= reach;
+        let targets = f
+            .people
+            .npcs
+            .iter()
+            .filter(|n| boxed(n.character.position))
+            .count()
+            + usize::from(boxed(f.player.character.position));
+        let mode = m2_engine::blast_cover::mode(b.detail, targets);
+        let physics: &Physics = f.physics;
+        let through = |feet: Vec3, facing: f32| {
+            let clear: Vec<bool> = m2_engine::blast_cover::rays(mode, at, feet, facing)
+                .into_iter()
+                .map(|(from, to)| {
+                    let way = to - from;
+                    let d = way.length();
+                    d < 1e-3 || physics.cast_ray(from, way / d, d).is_none()
+                })
+                .collect();
+            m2_engine::blast_cover::share(mode, &clear)
+        };
         let mut killed = false;
         for j in 0..f.people.npcs.len() {
             // Their own row of the damage table for its `DamageKey`; all
@@ -7976,13 +8003,21 @@ impl Combat {
                 Some(_) => self.on_person(&f.people.npcs[j], b.key),
                 None => 1.0,
             };
+            let cover = {
+                let n = &f.people.npcs[j];
+                if n.chest().distance(at) < reach {
+                    through(n.character.position, n.feet())
+                } else {
+                    1.0
+                }
+            };
             let n = &mut f.people.npcs[j];
             let d = n.chest().distance(at);
             if d < reach {
                 // No push of its own (0x8215C560 pushes only a ragdoll
                 // that runs): the launch throws them once limp.
-                killed |=
-                    n.hurt_by_blast(b.damage_at(d) * scale, Vec3::ZERO, b.key, at) && n.soldier;
+                killed |= n.hurt_by_blast(b.damage_at(d) * scale * cover, Vec3::ZERO, b.key, at)
+                    && n.soldier;
                 self.launch_person(&mut f.people.npcs, j, at, (b.radius, b.max_force));
                 f.people.npcs[j].panic(at);
             } else if d < reach * 3.0 {
@@ -8020,7 +8055,16 @@ impl Combat {
         if her_at.is_some() && d < reach && !self.spare_her {
             {
                 let before = self.hp;
-                let lost = self.hurt_player(f, b.damage_at(d) * hers, Some(at));
+                // Her feet: where she stands, or her open seat's place.
+                let feet = her_at.map_or(f.player.character.position, |p| p - Vec3::Y);
+                let cover = through(feet, f.player.facing);
+                if cover < 1.0 {
+                    eprintln!(
+                        "blast: {:08x}: {cover:.1} of it gets past what is between",
+                        b.template
+                    );
+                }
+                let lost = self.hurt_player(f, b.damage_at(d) * hers * cover, Some(at));
                 eprintln!("hurt: her health {before:.1} -> {:.1}", self.hp);
                 eprintln!(
                     "blast: {:08x} reaches her {d:.1} m off: {:.1} x {hers} = {lost:.1} lost",
@@ -8922,6 +8966,7 @@ mod tests {
             min_damage: 0.0,
             max_force: 300.0,
             key: Some(m2_assets::name_hash("Explosion")),
+            detail: 0,
         }
     }
 
@@ -8982,6 +9027,60 @@ mod tests {
         assert!((hi - Vec3::new(12.0, 2.5, 1.0)).length() < 1e-4);
     }
 
+    /// A wall between a blast and her stops what its rays can't get
+    /// past (0x82292778): with one ray (`Detail` 1) at her chest, all of
+    /// it; with none (`Detail` 2), nothing.
+    #[test]
+    fn a_wall_between_a_blast_and_her_stops_it() {
+        let lost = |detail: u32, wall: bool| {
+            let mut physics = crate::npc::tests::ground();
+            if wall {
+                physics.add_static(
+                    StaticKey::Entity(77),
+                    &m2_engine::CollisionShape::cuboid(Vec3::new(0.2, 3.0, 3.0)),
+                    Vec3::new(1.5, 0.0, 0.0),
+                    Quat::IDENTITY,
+                );
+                physics.step(1.0 / 60.0);
+            }
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            for _ in 0..usize::from(crate::player::SETTLED) {
+                player.update(&physics, crate::player::Intent::default(), 1.0 / 60.0);
+            }
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+            let mut combat = Combat {
+                hp: 120.0,
+                max_hp: 120.0,
+                ..Combat::default()
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            let at = field.player.character.position + Vec3::new(3.0, 1.0, 0.0);
+            let b = Blast {
+                template: 1,
+                radius: 7.0,
+                damage: 100.0,
+                min_damage: 0.0,
+                max_force: 0.0,
+                key: None,
+                detail,
+            };
+            combat.explode_keyed(&mut field, at, Some(b), None);
+            120.0 - combat.hp
+        };
+        assert!(lost(1, false) > 0.0);
+        assert_eq!(lost(1, true), 0.0);
+        assert!((lost(2, true) - lost(2, false)).abs() < 1e-3 && lost(2, true) > 0.0);
+    }
+
     // A car's wreck on her: `fx_Explosion_Large` (7 m, 160 to 150, her
     // `Explosion` cell 0.2) and its `Explosion (RPG Frag)` (15 m, 300 to
     // 40, her `Bullet` cell 0.25), each `max(least, damage x falloff)`
@@ -8997,6 +9096,7 @@ mod tests {
             min_damage,
             max_force,
             key: Some(m2_assets::name_hash(key)),
+            detail: 0,
         };
         let a = blast(0x8000_5695, 7.0, 160.0, 150.0, 300.0, "Explosion");
         let b = blast(0x8000_a27b, 15.0, 300.0, 40.0, 500.0, "Bullet");
@@ -10717,6 +10817,7 @@ mod tests {
                 min_damage: 95.0,
                 max_force: 450.0,
                 key: None,
+                detail: 0,
             }),
             damaged_at: Some(440.0),
             damaged: false,

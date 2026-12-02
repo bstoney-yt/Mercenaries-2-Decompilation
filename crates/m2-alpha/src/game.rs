@@ -544,6 +544,7 @@ impl Game {
                     min_damage: e.least,
                     max_force: e.force,
                     key: (e.kind != 0).then_some(e.kind),
+                    detail: 0,
                 })
             };
             combat.wreck_blasts = db
