@@ -240,14 +240,47 @@ pub fn sight_lines(eye: Vec3, at: Vec3, own: f32, far: f32) -> [(Vec3, Vec3); 3]
     ]
 }
 
-/// A person's body as a gunner's sight line meets it: a capsule standing
-/// on `feet`, `radius` round and `height` tall.
+/// A person's body as a gunner's sight line meets it: a capsule from `a`
+/// to `b`, `radius` round.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PersonBody {
-    pub feet: Vec3,
+    pub a: Vec3,
+    pub b: Vec3,
     pub radius: f32,
-    pub height: f32,
 }
+
+impl PersonBody {
+    /// A capsule standing on `feet`, `radius` round and `height` tall.
+    pub fn standing(feet: Vec3, radius: f32, height: f32) -> Self {
+        Self {
+            a: feet + Vec3::Y * radius,
+            b: feet + Vec3::Y * (height - radius).max(radius),
+            radius,
+        }
+    }
+
+    /// A seated rider's: [`SEATED_CAPSULE`] in their phantom's `frame`.
+    pub fn seated(frame: m2_math::glam::Mat4) -> Self {
+        let (a, b, radius) = SEATED_CAPSULE;
+        Self {
+            a: frame.transform_point3(a),
+            b: frame.transform_point3(b),
+            radius,
+        }
+    }
+}
+
+/// A seated rider's body: the capsule their `HumanPhys` phantom takes
+/// while seated, in the phantom's own frame (end, end, radius). From a
+/// Xenia runtime read (the riders research, round 4: the on-foot capsule,
+/// radius 0.4 from (0, 1.4, 0) to (0, 0.4, 0), is swapped for this one
+/// once seated). Not read: exactly when the swap happens, and the
+/// phantom's turn (taken as the seat clip's).
+pub const SEATED_CAPSULE: (Vec3, Vec3, f32) = (
+    Vec3::new(0.0159, 1.5453, -0.2428),
+    Vec3::new(0.0159, 1.0744, -0.2428),
+    0.4,
+);
 
 /// The collision layer of a person's proxy (`HumanPhys`).
 pub const PERSON_LAYER: u32 = 21;
@@ -260,16 +293,14 @@ pub const PERSON_LAYER: u32 = 21;
 /// rider's bodies are taken out of the physics world on sitting unless the
 /// seat is `bIsRiderVulnerable` (0x822A0958 deactivates; 0x821819E8 removes
 /// each body from the world), so only vulnerable seats' riders are in
-/// `people` (the caller's choice). Inferred: the proxy is the alpha's
-/// person capsule (its template's radius and height); a seated rider's
-/// body is the same capsule standing on their seat clip's origin.
+/// `people` (the caller's choice). Inferred: a person on foot is the
+/// alpha's person capsule (its template's radius and height). A seated
+/// rider is the seated phantom's capsule ([`SEATED_CAPSULE`], from a Xenia
+/// runtime read) in their seat clip's frame (the frame inferred).
 pub fn people_block(a: Vec3, b: Vec3, people: &[PersonBody]) -> bool {
-    people.iter().any(|p| {
-        let r = p.radius;
-        let lo = p.feet + Vec3::Y * r;
-        let hi = p.feet + Vec3::Y * (p.height - r).max(r);
-        segment_distance(a, b, lo, hi) < r
-    })
+    people
+        .iter()
+        .any(|p| segment_distance(a, b, p.a, p.b) < p.radius)
 }
 
 /// Whether a person stands in a vehicle's look just ahead: the face
@@ -301,8 +332,7 @@ pub fn people_in_sweep(
     };
     people.iter().any(|p| {
         let r = p.radius;
-        let lo = p.feet + Vec3::Y * r;
-        let hi = p.feet + Vec3::Y * (p.height - r).max(r);
+        let (lo, hi) = (p.a, p.b);
         // The distance to a convex box is convex along the segment: a
         // ternary search finds its least.
         let (mut a, mut b) = (0.0f32, 1.0f32);
@@ -490,22 +520,29 @@ mod tests {
             crate::collision_layers::SIGHT_MASK,
             PERSON_LAYER as _
         ));
-        let man = |x: f32| PersonBody {
-            feet: Vec3::new(x, 0.0, 10.0),
-            radius: 0.35,
-            height: 1.8,
-        };
+        let man = |x: f32| PersonBody::standing(Vec3::new(x, 0.0, 10.0), 0.35, 1.8);
         let (a, b) = (Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.0, 20.0));
         assert!(people_block(a, b, &[man(0.0)]));
         assert!(people_block(a, b, &[man(0.3)]));
         assert!(!people_block(a, b, &[man(1.0)]));
         assert!(!people_block(a, b, &[]));
         // Behind the far end: no block.
-        let far = PersonBody {
-            feet: Vec3::new(0.0, 0.0, 25.0),
-            ..man(0.0)
-        };
+        let far = PersonBody::standing(Vec3::new(0.0, 0.0, 25.0), 0.35, 1.8);
         assert!(!people_block(a, b, &[far]));
+        // A seated rider: the Xenia-read capsule, 1.07 to 1.55 m up.
+        let rider = PersonBody::seated(m2_math::glam::Mat4::from_translation(Vec3::new(
+            0.0, 0.0, 10.0,
+        )));
+        assert!(people_block(
+            Vec3::new(0.0, 1.3, 0.0),
+            Vec3::new(0.0, 1.3, 20.0),
+            &[rider]
+        ));
+        assert!(!people_block(
+            Vec3::new(0.0, 0.3, 0.0),
+            Vec3::new(0.0, 0.3, 20.0),
+            &[rider]
+        ));
     }
 
     // A man 3 m ahead of a car's nose takes its room (the look's mask has
@@ -516,11 +553,7 @@ mod tests {
             crate::collision_layers::NOSE_MASK,
             PERSON_LAYER as _
         ));
-        let man = |x: f32, z: f32| PersonBody {
-            feet: Vec3::new(x, 0.0, z),
-            radius: 0.35,
-            height: 1.8,
-        };
+        let man = |x: f32, z: f32| PersonBody::standing(Vec3::new(x, 0.0, z), 0.35, 1.8);
         let face = Vec3::new(0.0, 1.0, 2.0);
         let half = (1.0, 0.8);
         assert!(people_in_sweep(face, Vec3::Z, 5.0, half, &[man(0.0, 5.0)]));
