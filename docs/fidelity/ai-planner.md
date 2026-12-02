@@ -440,8 +440,8 @@ Abort, Start, End>` (or `TaskShared_...` where tasks share one).
 
 ## Still open
 
-- Which code sets the vehicle bits (4, 6 to 12, 44, 58) in the mind's
-  current state; their meanings above are inferred from the tasks.
+- Answered: `Mind_BuildWorldState` 0x822E97F0 sets the current state,
+  vehicle bits included; see [ai-world-state.md](ai-world-state.md).
 - Which plan result sends the request to 0x822CF330, and what request
   kind 0x11 is.
 - What `Mind_Plan` does when no plan is found.

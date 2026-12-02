@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,046 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,082 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
@@ -107,6 +107,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Spawn list streaming | mapped ([fidelity/spawn-list-streaming.md](fidelity/spawn-list-streaming.md)); the port picks over the whole list with no rotation | rotation 0x8224AF20; start 0x8224AD00; pick 0x8224ADD8; release 0x82249EE0 | Which lists stream in shipped play; the object key's contents |
 | Weapon system, event queues | mapped ([fidelity/weapon-system-and-event-queues.md](fidelity/weapon-system-and-event-queues.md)); the port has no queues or owner spread | subscribe 0x822820D0; owner 0x822861C0; deferred contacts 0x82287C70 | Six queues' contents; the reload test 0x8227F600 |
 | AI behaviour flags, actions | mapped ([fidelity/ai-behaviour-flags-and-actions.md](fidelity/ai-behaviour-flags-and-actions.md)); the port reads 10 of the 15 switches and has no danger sectors | flags 0x822D7800; remarks 0x822D2B20; sectors 0x822D6B60 | Bits 0x1 and 0x40; remark 0x939E5ED5 |
+| AI world state | mapped ([fidelity/ai-world-state.md](fidelity/ai-world-state.md)); the port has the bits but never builds the current state | world state 0x822E97F0; forced chain 0x822EB0E0; aim point 0x822ECB80 | Bits 2, 3, 14, 24, 45-47; system 0x831334B0 |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |

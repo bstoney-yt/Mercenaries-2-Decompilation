@@ -64,7 +64,7 @@ now given to these functions in the project's Ghidra database
   | Move kinds 3 and 4 | `AiMove_PostKind3Synced` 0x822D49B8, `AiMove_PostKind4Synced` 0x822D4AA8 | move queue 0x831BB988 | 8 |
   | Handbrake | `AiAct_Handbrake` 0x822D30F8 | vehicle control 0x37086E0A = 1 | |
 
-- Traced: **remarks from a stimulus** (`Chatter_FromContact` 0x822D2B20,
+- Traced: **remarks from a stimulus** (`Chatter_FromStimulus` 0x822D2B20,
   through `Chatter_Post`). By the stimulus's kind bits:
 
   | Stimulus | Remark | Range |
