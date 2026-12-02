@@ -69,7 +69,7 @@ counts and method: [coverage.md](coverage.md).
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,303 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 950 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 1,133 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 438 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 38 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
