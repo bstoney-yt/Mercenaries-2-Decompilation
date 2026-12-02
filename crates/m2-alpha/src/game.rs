@@ -1393,7 +1393,14 @@ impl Game {
                         c.climb.feet(&c.moves),
                         c.climb.floor_probe(),
                     );
-                    match c.tick(intent.movement.y, let_go, floor, dt) {
+                    // The stage clip's `Complete`, when her rig plays it.
+                    let clip = c.climb.clip();
+                    let complete = player.model.as_mut().and_then(|(_, rig)| {
+                        let has = rig.clips.iter().any(|k| k.hash == clip);
+                        let done = std::mem::take(&mut rig.completed);
+                        has.then_some(done)
+                    });
+                    match c.tick(intent.movement.y, let_go, floor, complete, dt) {
                         Some(off) => {
                             let (m2_engine::ladder::Off::Stepped(at)
                             | m2_engine::ladder::Off::LetGo(at)) = off;
