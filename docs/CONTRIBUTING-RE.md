@@ -69,7 +69,7 @@ counts and method: [coverage.md](coverage.md).
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,303 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 508 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 950 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 438 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 38 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
@@ -118,6 +118,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Scripted mind set-up, hearing | mapped ([fidelity/scripted-mind-setup-and-hearing.md](fidelity/scripted-mind-setup-and-hearing.md)); the port has no loudest-sound pick | template switches 0x822D97B8; apply 0x822DD6A0; loudest sound 0x822DAB78 | Switch 0x1's name |
 | Turret aim, junction turns | mapped ([fidelity/last-822-turret-aim-and-turns.md](fidelity/last-822-turret-aim-and-turns.md)); the port turns AI turrets at once | turret aim 0x822B7A10; facing 0x822B2728; turns 0x822B7DB8 | Anim event 0xAB3B572B |
 | Component table inserts, erases | mapped ([fidelity/component-table-inserts.md](fidelity/component-table-inserts.md)); the port keeps no per-table change count | inserts 0x823D39B0-; erases (25); keyed destructors 0x823D0138- | The 26 keyed tables known only by their global |
+| Keyed component tables | mapped ([fidelity/component-keyed-tables.md](fidelity/component-keyed-tables.md)); the port has no link-change listeners | store calls +0x58/+0x5C/+0x60; remove-all 0x823B0138; remove-link 0x823B0070 | Who adds listeners (+0x74) |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |

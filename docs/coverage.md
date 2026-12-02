@@ -112,6 +112,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | A person's mind: set-up and hearing ([scripted-mind-setup-and-hearing.md](fidelity/scripted-mind-setup-and-hearing.md)): `AiLimits` field order into the behaviour word, what `VIP` and switch 0x1 do, the loudest sound by 2, 5 and 10 m bands, passengers leave on a hostile boarder; 22 functions newly cited | 22 | 8,006 (20.6%) |
 | 2026-12-02 | The last of 0x8220-0x822F ([last-822-turret-aim-and-turns.md](fidelity/last-822-turret-aim-and-turns.md)): AI turret aim from the eye +1.3 m with an error check, the 45° facing dead zone, combat end, junction turn choices; every function of the range but zlib is now cited; 6 functions newly cited | 6 | 8,012 (20.6%) |
 | 2026-12-02 | Component table inserts and erases ([component-table-inserts.md](fidelity/component-table-inserts.md)): 149 typed inserts that count a change only when the store grows, 25 typed erases (mostly run-time tables), 40 keyed table destructors, the `Rope` table identified; 215 functions newly cited | 215 | 8,227 (21.2%) |
+| 2026-12-02 | Keyed component tables ([component-keyed-tables.md](fidelity/component-keyed-tables.md)): the add, replace and remove listener calls, removing all of an object's records or one link, the other 62 keyed destructors, 66 named-table builders; 442 functions newly cited | 442 | 8,669 (22.3%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -124,12 +125,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 8,227
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 8,669
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,830 | 73% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 7,272 | 78% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -143,7 +144,7 @@ functions).
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,803 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,677 | Runtime object and component types and their parameters |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 2,119 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 82 | FaceFX |
 | 0x82420000-0x824BFFFF | gameplay | 1,760 | 489 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 47 | Havok versioning |

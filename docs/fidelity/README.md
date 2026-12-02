@@ -60,6 +60,7 @@ per-item exception only when the original data or code proves it.
 | [scripted-mind-setup-and-hearing.md](scripted-mind-setup-and-hearing.md) | A person's mind: behaviour switches from the template, the loudest sound, passengers leaving |
 | [last-822-turret-aim-and-turns.md](last-822-turret-aim-and-turns.md) | AI turret aim, the 45° facing dead zone, combat end, junction turn choices |
 | [component-table-inserts.md](component-table-inserts.md) | Component tables' typed inserts and erases, keyed table destructors, the `Rope` table |
+| [component-keyed-tables.md](component-keyed-tables.md) | Keyed component tables: add, replace and remove listeners, removing links, builders |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
