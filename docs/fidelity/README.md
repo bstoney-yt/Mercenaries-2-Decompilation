@@ -31,6 +31,7 @@ per-item exception only when the original data or code proves it.
 | [ai-planner.md](ai-planner.md) | The 360's AI planner: all 57 tasks with weights and callbacks, how a plan is built and run, abort tests and plan end, and how tasks drive the mover, cover and close combat |
 | [contracts.md](contracts.md) | The engine's side of contracts: what contract start and end do, the mission-state poll, and mission-gated chatter |
 | [ai-driving.md](ai-driving.md) | AI driving: what the port already has, the road task, lane choice and changes, and the seven reactions to a car close ahead |
+| [animation-graph.md](animation-graph.md) | The 360's animation graph: the per-person driver (key, rebuild, `Complete`), node kinds, blends and bone partitions, and the seat-idle and drive-by sub-graphs |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
