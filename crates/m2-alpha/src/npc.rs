@@ -3019,8 +3019,12 @@ impl Npc {
                 .is_none();
         }
         // All the way to her: the 360's request runs to the subject
-        // (0x822E8DF8).
-        physics.cast_ray(eye, to / distance, distance).is_none()
+        // (0x822E8DF8). Its mask, 0xA008651A (layers 1, 3, 4, 8, 10, 13,
+        // 14, 19, 29, 31), has layer 19, which the alpha's leaves are on
+        // ([`m2_engine::CollisionShape::leaves`]): foliage stops his sight,
+        // as the gunners' ([`Physics::sight_clear`]). It has no layer 21:
+        // people never stop it (the alpha's people are no colliders).
+        physics.sight_clear(eye, target, None)
     }
 
     /// The 10 s mark a destination whose check failed leaves in his list
@@ -8992,6 +8996,35 @@ pub(crate) mod tests {
             cycle: None,
             path_count: 0,
         }
+    }
+
+    // 0x822E8DF8's mask 0xA008651A has layer 19, the leaves': a hedge
+    // between him and her stops his sight (before, he saw through it). Its
+    // mask has no layer 21: a person between stops nothing.
+    #[test]
+    fn a_soldier_does_not_see_through_leaves() {
+        let mut physics = ground();
+        let post = Brain::Post { facing: 0.0 };
+        let n = Npc::new(0, &rig(), Vec3::new(0.0, 0.0, 0.0), 0.0, post, Some(1));
+        let her = Vec3::new(0.0, 1.5, 20.0);
+        assert!(n.sees(&physics, her, false), "nothing between");
+        let wall = [
+            Vec3::new(-3.0, 0.0, 10.0),
+            Vec3::new(3.0, 0.0, 10.0),
+            Vec3::new(3.0, 4.0, 10.0),
+            Vec3::new(-3.0, 4.0, 10.0),
+        ];
+        let far = [
+            Vec3::new(100.0, 0.0, 100.0),
+            Vec3::new(101.0, 0.0, 100.0),
+            Vec3::new(101.0, 1.0, 100.0),
+        ];
+        let shape = CollisionShape::mesh(&far, &[[0, 1, 2]])
+            .unwrap()
+            .with_leaves(&CollisionShape::mesh(&wall, &[[0, 1, 2], [0, 2, 3]]).unwrap());
+        physics.add_static(StaticKey::Cell(9), &shape, Vec3::ZERO, Quat::IDENTITY);
+        physics.step(1.0 / 60.0);
+        assert!(!n.sees(&physics, her, false), "the hedge stops it");
     }
 
     #[test]

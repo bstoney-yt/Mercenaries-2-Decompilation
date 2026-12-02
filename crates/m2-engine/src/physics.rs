@@ -1083,6 +1083,13 @@ fn shape_box(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> 
 }
 
 impl CollisionShape {
+    /// This shape with `leaves`' mesh as its leaves
+    /// ([`CollisionShape::leaves`]).
+    pub fn with_leaves(mut self, leaves: &CollisionShape) -> Self {
+        self.leaves = Some(leaves.shape.clone());
+        self
+    }
+
     /// A box reaching `half` each way from its centre.
     pub fn cuboid(half: Vec3) -> Self {
         let half = half.max(Vec3::splat(0.01));
