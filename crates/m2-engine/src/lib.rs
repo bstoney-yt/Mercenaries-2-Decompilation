@@ -20,6 +20,7 @@ pub mod ai_cover;
 pub mod ai_dither;
 pub mod ai_mover;
 pub mod ai_plan;
+pub mod ai_plan_run;
 pub mod ai_sense;
 pub mod ai_target;
 pub mod aim_sweep;
