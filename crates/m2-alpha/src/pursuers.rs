@@ -586,6 +586,12 @@ pub struct Pursuers {
     rng: u32,
     /// What their gunners have seen of her motion ([`m2_engine::gunner_aim::Watch`]).
     watch: m2_engine::gunner_aim::Watch,
+    /// The people in the world's sight lines this frame: those on foot,
+    /// and the riders of vulnerable seats
+    /// ([`m2_engine::gunner_aim::people_block`]).
+    pub people: Vec<m2_engine::gunner_aim::PersonBody>,
+    /// Sight checks a person blocked, for the log.
+    pub blocked_by_people: u32,
 }
 
 impl Pursuers {
@@ -1147,13 +1153,26 @@ impl Pursuers {
                 let eye = at + Vec3::Y * ((lo.y + hi.y) * 0.5);
                 let aim_at = her + Vec3::Y;
                 let half = (hi.x - lo.x).min(hi.z - lo.z) * 0.5;
+                let mut by_people = false;
                 p.sees = m2_engine::gunner_aim::sight_lines(eye, aim_at, half, 0.25)
                     .iter()
                     .any(|&(a, b)| {
                         // Stopping 1 m short: she or her vehicle is no block.
                         let end = b - (b - a).normalize_or_zero();
-                        physics.sight_clear(a, end, Some(id))
+                        let clear = physics.sight_clear(a, end, Some(id));
+                        // People on the line stop it too (layer 21).
+                        let person =
+                            clear && m2_engine::gunner_aim::people_block(a, end, &self.people);
+                        by_people |= person;
+                        clear && !person
                     });
+                if !p.sees && by_people {
+                    self.blocked_by_people += 1;
+                    eprintln!(
+                        "pursuers: {}'s {} sight of her blocked by a person",
+                        p.faction, p.template
+                    );
+                }
             }
             if p.sees {
                 p.record.sensed(her, her_velocity);
