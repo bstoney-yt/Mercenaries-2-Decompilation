@@ -68,6 +68,16 @@ pub const GRAVITY: f32 = 9.81;
 /// (0, -9, 0); its broadphase from the two vectors after it (+-4096 across,
 /// +-1000 up).
 pub const WORLD_GRAVITY: f32 = 9.0;
+/// A thrown item's pull, m/s² downward, its `WeaponThrown` record's
+/// `GravityScale` `scale`: the world's ([`WORLD_GRAVITY`]) and the force
+/// `GravityScale_ApplyForces` (0x82299110) lays on every
+/// `RuntimeProjectileThrown` each frame, mass × 9.8 × (1 − scale) upward.
+/// At the default scale 2.0 ([`crate::weapons::DEFAULT_GRAVITY_SCALE`]),
+/// 18.8.
+pub fn thrown_gravity(scale: f32) -> f32 {
+    WORLD_GRAVITY + 9.8 * (scale - 1.0)
+}
+
 /// The gravity the 360 car code pulls with where it works its own, m/s²
 /// (the constant at 0x82DE8C30, -10, that the gravity factor's pull at
 /// 0x8219EE4C and 14 other physics routines read).
@@ -8908,6 +8918,15 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+
+    // GravityScale_ApplyForces (0x82299110): the world's 9.0 and
+    // 9.8 x (scale - 1); at the default 2.0, 18.8.
+    #[test]
+    fn thrown_items_fall_by_their_gravity_scale() {
+        assert!((thrown_gravity(2.0) - 18.8).abs() < 1e-4);
+        assert!((thrown_gravity(1.0) - WORLD_GRAVITY).abs() < 1e-6);
+        assert!((thrown_gravity(0.5) - 4.1).abs() < 1e-4);
+    }
 
     /// A ramp of `deg` degrees from x 0 (flat ground before it) and a
     /// ledge of `h` m at x 3, and how far up each a person walking +x for
