@@ -969,6 +969,93 @@ pub fn hardpoint(hardpoints: &[(u32, Mat4)], name: u32) -> Option<Mat4> {
     hardpoints.iter().find(|(h, _)| *h == name).map(|&(_, m)| m)
 }
 
+/// The triangles a mesh effect (kind 1, `Mesh`) covers on `model`, in
+/// model units, as the 360's `MeshEmit_Walk` (0x821EA888, its kind-1
+/// pass) picks them. From the 360 code:
+/// - a segment counts when its node is shown, or `use_invisible`
+///   (template `UseInvisibleNodes`, slot +0x7A5 bit 0x80) is set
+///   (`hidden` per node, slot table +0x218);
+/// - with a `hardpoint` (name hash, 0 for none), only segments whose node
+///   is that node or under it;
+/// - of those, only the level of detail that is the coarsest of their
+///   finest ones (each segment's lowest set LOD bit, the highest of those);
+/// - each draw range's strip read as triangles `i, i + 1, i + 2` for
+///   `i` over its primitive count, skipping any with a 0xFFFF index; the
+///   vertices as the stream holds them, no node transform.
+///
+/// Inferred: the 360's range list (+0xD8, 16-byte records: start +4,
+/// primitive count +8) is the PC `PRMT` draw ranges, whose layout it
+/// matches.
+pub fn mesh_triangles(
+    model: &Model<'_>,
+    hardpoint: u32,
+    use_invisible: bool,
+    hidden: Option<&[bool]>,
+) -> Vec<[Vec3; 3]> {
+    let under = |node: u16| {
+        let mut at = Some(node);
+        while let Some(n) = at {
+            let Some(rec) = model.nodes.get(usize::from(n)) else {
+                return false;
+            };
+            if rec.name_hash == hardpoint {
+                return true;
+            }
+            at = rec.parent;
+        }
+        false
+    };
+    let counts = |s: &m2_assets::model::Segment| {
+        (use_invisible
+            || !hidden.is_some_and(|h| h.get(usize::from(s.node)).copied().unwrap_or(false)))
+            && (hardpoint == 0 || under(s.node))
+    };
+    let Some(lod) = model
+        .segments
+        .iter()
+        .filter(|s| counts(s) && s.lod_mask != 0)
+        .map(|s| s.lod_mask.trailing_zeros())
+        .max()
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for s in model.segments.iter().filter(|s| counts(s) && s.in_lod(lod)) {
+        let Some(geometry) = model.geometry(s.slot) else {
+            continue;
+        };
+        for group in &geometry.groups {
+            let at: Vec<Vec3> = group
+                .decl
+                .find(DeclUsage::Position, 0)
+                .and_then(|e| group.vertices.read(e))
+                .unwrap_or_default()
+                .iter()
+                .map(|p| Vec3::new(p[0], p[1], p[2]))
+                .collect();
+            for r in &group.material_ranges {
+                let start = r.start_index as usize;
+                for i in start..start + usize::from(r.primitive_count) {
+                    let Some(t) = group.indices.get(i..i + 3) else {
+                        break;
+                    };
+                    if t.contains(&0xffff) {
+                        continue;
+                    }
+                    if let (Some(&a), Some(&b), Some(&c)) = (
+                        at.get(usize::from(t[0])),
+                        at.get(usize::from(t[1])),
+                        at.get(usize::from(t[2])),
+                    ) {
+                        out.push([a, b, c]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// How far a weight must move before a face is blended again.
 const MORPH_STEP: f32 = 1.0 / 256.0;
 

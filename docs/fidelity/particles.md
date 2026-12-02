@@ -310,8 +310,21 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    0x821EB2A8. 0x821EA888 skips hidden nodes unless `UseInvisibleNodes`,
    filters by the hardpoint's node, and for kinds 4 and 5 works on the
    nodes' boxes. Its per-triangle part is VMX128 code the decompiler
-   truncates, so the count per triangle needs the disassembly. Not
-   ported.
+   truncates; read from the instruction words (2026-12-02, kind-1
+   pass 0x821EAD54-0x821EAEB0): each strip triangle `i, i+1, i+2` with
+   no 0xFFFF index is unpacked from half floats (`vupkd3d128` type 5),
+   its cross product (c − b) × (a − b) taken with `vpermwi128` and
+   `vnmsubfp`, its length as 2^(0.5 × log2 |x|²) (`vlogefp128`,
+   `vexptefp128`, constant 0.5 at 0x820F93F0), times 0.5 (the same
+   constant): the triangle's area. density × area is added to the sum
+   when above 0 (f31 = 0.0 at 0x820BAF14); `MeshEmit_Count` truncates
+   the sum (`fctiwz`) and caps it at the limit. The level of detail is
+   the highest of the eligible segments' lowest LOD bits; the vertices
+   are taken untransformed. *Ported* as `particles::mesh_count` and
+   `model::mesh_triangles` (engine only). Still to do: placement
+   (`MeshEmit_Place` 0x821E9CB8 → 0x821EB2A8), kinds 4 and 5 (box
+   faces through 0x821E9C20, a fifth face for kind 5), and starting mesh
+   effects in the Beta.
 9. **Rotor wash:** start the terrain effect below 15 m at size
    (h ÷ 15 × 0.6 + 0.4) × 30.
 10. Correct the module header: the 2,000 and 15,000 caps are the
@@ -372,7 +385,7 @@ reach.
 | 0x823341F0 | `lua_ObjectState_StartEmitter` | (object, hardpoint, effect) → 0x8222FA68 |
 | 0x821E9B98 | `MeshEmit_Count` | Particles over a mesh, capped |
 | 0x821E9CB8 | `MeshEmit_Place` | Start points over a mesh |
-| 0x821EA888 | `MeshEmit_Walk` | Nodes and triangles of the mesh (VMX128) |
+| 0x821EA888 | `MeshEmit_Walk` | Nodes and triangles of the mesh; Σ density × area (VMX128) |
 | 0x82404D80 | `EffectVelocityControl_OnActivate` | Copy records, speeds squared |
 | 0x82855E08, 0x828559F0, 0x82855CC0 | `Xform_Copy`, `Xform_SetTurn`, `Xform_SetPosition` | Transform helpers |
 

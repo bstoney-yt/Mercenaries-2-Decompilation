@@ -157,6 +157,29 @@ pub struct EmitterSpec {
     pub colour: Vec<ColourKey>,
 }
 
+/// How many particles a mesh effect (kind 1, `Mesh`) gives off this step
+/// over `triangles` (as [`crate::model::mesh_triangles`] picks them):
+/// from the 360 code (`MeshEmit_Count` 0x821E9B98 with 0x821EA888, read
+/// from its VMX128 code), the sum over the triangles of `density` (slot
+/// +0x78C, `ParticlesPerSqMeter` x tweak, times strength) x area, each
+/// term added only when above 0, truncated, and at most `limit`. A
+/// triangle's area is half the length of (c - b) x (a - b).
+///
+/// The 360 takes that length as 2^(0.5 x log2 |x|^2) through the vector
+/// unit's estimate instructions (`vlogefp`, `vexptefp`); this takes the
+/// exact square root, which differs from it only by the estimates' error.
+pub fn mesh_count(triangles: &[[Vec3; 3]], density: f32, limit: usize) -> usize {
+    let mut sum = 0.0f32;
+    for [a, b, c] in triangles {
+        let area = 0.5 * (*c - *b).cross(*a - *b).length();
+        let v = density * area;
+        if v > 0.0 {
+            sum += v;
+        }
+    }
+    (sum as usize).min(limit)
+}
+
 impl EmitterSpec {
     fn read(e: &effect::Emitter, fx: &Effect, atlas: &Atlas) -> Self {
         let p = &e.particle;
@@ -2483,6 +2506,28 @@ mod tests {
         // An owner no longer known leaves it where it was.
         p.follow(&|_| None);
         assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn a_mesh_gives_density_times_area_capped() {
+        let quad = [
+            [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 0.0, 1.0)],
+            [Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0), Vec3::Z],
+        ];
+        // 1 m^2 at 3 a square metre.
+        assert_eq!(mesh_count(&quad, 3.0, 2000), 3);
+        // Truncated, not rounded: 2.5 m^2 x 1.
+        let big = [[
+            Vec3::ZERO,
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]];
+        assert_eq!(mesh_count(&big, 1.0, 2000), 2);
+        // Capped at the emitter's limit; nothing below zero.
+        assert_eq!(mesh_count(&quad, 3000.0, 2000), 2000);
+        assert_eq!(mesh_count(&quad, -3.0, 2000), 0);
+        // A degenerate triangle adds nothing.
+        assert_eq!(mesh_count(&[[Vec3::X, Vec3::X, Vec3::Y]], 100.0, 2000), 0);
     }
 
     #[test]
