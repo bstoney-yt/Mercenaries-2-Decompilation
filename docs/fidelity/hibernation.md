@@ -174,7 +174,8 @@ A slot (`HibGrid_AddSlot` 0x8227AEF8) holds:
   managers (two lists: 0x82F0D470 and 0x82F14EC8), hibernates attached
   objects, and releases its 0x83657D44 record (0x8225AAC0).
 - `Hib_RegisterComponentManager` 0x8225AC30 adds a manager (id at +8, under
-  0x200) to 0x82F0D470; the runtime type registry 0x82405920 registers them.
+  0x200) to 0x82F0D470; the runtime type registry 0x82405920 registers them
+  (each manager and its methods: [runtime-managers.md](runtime-managers.md)).
 - `Obj_RemoveHibernate` 0x8225ACB8 is the `Object.Remove` path: it marks the
   object (+0x1A bit 4) and hibernates it.
 

@@ -1519,6 +1519,16 @@ impl Game {
                     }
                     let manning = manning.filter(|_| man_it && may_enter);
                     let picked = picked.filter(|&(i, _)| i != EMPLACED && may_enter);
+                    // A blocked entrance: the use key does nothing there
+                    // (0x824333E0 asks 0x8229ADE8 before getting in).
+                    let picked = picked.filter(|&(i, e)| {
+                        let blocked =
+                            i < LADDER && entrance_blocked(physics, &scene.vehicles[i], e, her);
+                        if blocked {
+                            eprintln!("use: the entrance is blocked");
+                        }
+                        !blocked
+                    });
                     // Of a gun lying there (or else an emplaced gun) and a
                     // vehicle's entrance, the one she faces
                     // ([`crate::action_prompt::faced`], 0x82432CF0).
@@ -2608,6 +2618,23 @@ impl Game {
                 }),
             })
             .unwrap_or(0.0);
+        // Driving faster than 4 m/s sets her driving noise (3 s).
+        let driving_fast = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.scene.vehicles.get(i))
+            .and_then(|v| v.id)
+            .zip(self.scene.world.as_ref())
+            .map(|(id, w)| w.physics.vehicle_velocity(id))
+            .is_some_and(|v| v.length() > m2_engine::stimulus::DRIVING_NOISE);
+        if driving_fast {
+            self.scene
+                .people
+                .noise
+                .set(crate::npc::HER, m2_engine::stimulus::NoiseClass::Driving);
+        }
         self.scene.people.her_visibility =
             self.scene.player.as_ref().and_then(|p| match p.driving {
                 Some(i) => self
@@ -2808,6 +2835,17 @@ impl Game {
             crate::spans::time("on foot: cover", || {
                 serve_cover(world, &mut scene.people);
             });
+            // Rounds' impacts and crashes as the AI's event stimuli
+            // ([`m2_engine::stimulus`]).
+            for s in &self.combat.struck {
+                scene.people.stimuli.impact(s.at, None);
+            }
+            for (at, size) in self.combat.crashes.drain(..) {
+                scene
+                    .people
+                    .stimuli
+                    .crash(at, size, m2_engine::stimulus::CRASH_DIAGONAL, None);
+            }
             crate::spans::time("on foot: hit world", || {
                 hit_world(
                     world,
@@ -7067,6 +7105,50 @@ fn animated_exit(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Opt
     Some(index.and_then(|i| seating.exit_of(i)).map(|e| e.name))
 }
 
+/// Whether entrance `entrance` of `v` is blocked for her at `her`
+/// ([`m2_engine::seats::entrance_blocked`], 0x8229ADE8): a line from her
+/// to it, or from it to the seat it leads to, raised 1 m, meets
+/// something other than `v`. Inferred: the seat is the first with a
+/// `CanEnter` row for the entrance (the 360 takes the one she would get,
+/// 0x8229A1C8, else the one she would take from its rider, 0x8229A3C0),
+/// and she is raised as a person whose kind is not 0x614DB965. No
+/// entrance data, or no place for either point: not blocked.
+fn entrance_blocked(
+    physics: &Physics,
+    v: &ParkedVehicle,
+    entrance: Option<u32>,
+    her: Vec3,
+) -> bool {
+    use m2_engine::seats::{self, LineHit};
+    let (Some(e), Some(s)) = (entrance, v.spec.seating.as_deref()) else {
+        return false;
+    };
+    let Some(params) = s.entrance(e).map(|x| x.params) else {
+        return false;
+    };
+    let seat = s
+        .seats
+        .iter()
+        .find(|t| t.rows.iter().any(|r| r.can_enter && r.link_name == e))
+        .map(|t| t.name);
+    let (Some(door), Some((chair, _))) = (
+        entrance_place(physics, v, entrance),
+        seat_place(physics, v, seat),
+    ) else {
+        return false;
+    };
+    let line = |(from, to): (Vec3, Vec3)| {
+        let d = to - from;
+        match physics.cast_ray_vehicle(from, d, d.length(), None) {
+            None => LineHit::Nothing,
+            Some((_, hit)) if hit.is_some() && hit == v.id => LineHit::OwnVehicle,
+            Some(_) => LineHit::Other,
+        }
+    };
+    let [a, b] = seats::block_lines(her, door, chair, true);
+    seats::entrance_blocked(&params, [line(a), line(b)])
+}
+
 /// Where seat `seat` (`SeatLink` name) of `v` is, world space, and the
 /// way the vehicle faces (yaw): its `SeatLink` hardpoint node.
 fn seat_place(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Option<(Vec3, f32)> {
@@ -7939,7 +8021,7 @@ mod picture_tests {
 /// best spot among the cover hints of the objects within the search radius
 /// of him ([`m2_engine::ai_cover`]), from the threat he named, away from
 /// his fellow soldiers (at most 15); none found, he asks again after
-/// [`m2_engine::ai_cover::RETRY`]. Rays are the physics' (the program's
+/// [`m2_engine::ai_mover::ASK_AGAIN`]. Rays are the physics' (the program's
 /// own filters are not modelled); the threat's eye is taken 1.3 m over
 /// where she stands (inferred).
 fn serve_cover(world: &m2_engine::World, people: &mut crate::npc::People) {
@@ -7975,6 +8057,8 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
         let mut cands = Vec::new();
         // Each candidate's cover object, for its claim.
         let mut objects: Vec<u32> = Vec::new();
+        // And its hint's `CoverAnimation`, for the combat mover.
+        let mut kinds: Vec<u8> = Vec::new();
         for (o, _) in world.near(centre, ai_cover::SEARCH) {
             let p = &world.index.objects[o];
             let Some(hints) = world.index.template_db.cover_hints.get(&p.template) else {
@@ -7991,6 +8075,7 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
             for h in hints {
                 let c = ai_cover::candidates(&req, &placed, h);
                 objects.extend(std::iter::repeat_n(o as u32, c.len()));
+                kinds.extend(std::iter::repeat_n(h.animation, c.len()));
                 cands.extend(c);
             }
         }
@@ -8013,7 +8098,7 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
         let found = picked.and_then(|(at, k)| {
             let object = objects[k];
             if people.cover_claims.claim(i as u32, object, centre, at) {
-                Some((at, object))
+                Some((at, object, kinds[k]))
             } else {
                 eprintln!(
                     "people: {:08x} cover at {at:.1} refused: claimed by another",
@@ -8025,8 +8110,9 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
         });
         let n = &mut people.npcs[i];
         n.cover_ask = None;
-        n.cover_claim = found.map(|(_, object)| (object, 0.0));
-        let found = found.map(|(at, _)| at);
+        n.cover_claim = found.map(|(_, object, _)| (object, 0.0));
+        n.cover_kind = found.map_or(0, |(_, _, kind)| kind);
+        let found = found.map(|(at, _, _)| at);
         n.cover_spot = found;
         if let Some(at) = found {
             eprintln!(
