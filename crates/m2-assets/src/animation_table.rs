@@ -215,6 +215,30 @@ impl AnimationTable {
         })
     }
 
+    /// A table of `columns` (name, type code as `TYPE` writes it) and
+    /// `rows` of cells, with no lists: for building one in code (tests,
+    /// tools). Rows shorter or longer than the columns are cut or padded
+    /// with [`ANY`].
+    pub fn from_rows(columns: &[(&str, u16)], rows: &[&[u32]]) -> Self {
+        let n = columns.len();
+        let cells = rows
+            .iter()
+            .flat_map(|r| (0..n).map(|i| r.get(i).copied().unwrap_or(ANY)))
+            .collect();
+        Self {
+            columns: columns
+                .iter()
+                .map(|&(name, code)| Column {
+                    name: name.to_owned(),
+                    kind: ColumnKind::from(code),
+                })
+                .collect(),
+            rows: rows.len(),
+            cells,
+            lists: Vec::new(),
+        }
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -535,6 +559,49 @@ pub fn action_handle(actions: &AnimationTable, stance: &str, action: &str) -> Op
         ],
         "AnimationHandles",
     )
+}
+
+/// What moves a character while its action plays: the stance and action
+/// table's ([`ACTIONS`]) `Driven` column (record +0x2C).
+///
+/// From the 360 code: the animation driver (`AnimDriver_Update`
+/// 0x82420A00) starts the driven mode when the row says so
+/// (`AnimDriver_IsDriven` 0x824216D8): mode 1 for `true`, 2 for `gravity`.
+/// From samples: 654 rows `true`, 33 `gravity`, the rest none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driven {
+    /// Code moves the character.
+    No,
+    /// The clip's root moves it (`true`).
+    Clip,
+    /// The clip's root moves it across, and it can still fall (`gravity`).
+    ClipFalling,
+}
+
+/// The `Driven` column's `true` (the word's hash).
+pub const DRIVEN_TRUE: u32 = 0x1e52_08dd;
+/// The `Driven` column's `gravity`.
+pub const DRIVEN_GRAVITY: u32 = 0x14bd_1bbd;
+
+/// Whether a character in `stance` doing `action` is moved by its clip,
+/// as the stance and action table's row for it says ([`Driven`]).
+pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Driven {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(crate::name_hash(stance))),
+        ("Action", Some(crate::name_hash(action))),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", None),
+    ]);
+    let cell = row.and_then(|r| actions.cell(r, actions.column("Driven")?));
+    match cell {
+        Some(DRIVEN_TRUE) => Driven::Clip,
+        Some(DRIVEN_GRAVITY) => Driven::ClipFalling,
+        _ => Driven::No,
+    }
 }
 
 /// As [`handle_clip`], but a handle no row of the on-foot table gives

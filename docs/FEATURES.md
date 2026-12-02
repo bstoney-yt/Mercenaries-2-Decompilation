@@ -59,7 +59,7 @@ and a feature counts as done when the scripts get what they ask for.
 |---|---|---|
 | Rifles, launchers, grenades, C4, mines | done | `combat.rs`, `mines.rs` (#634) |
 | Ammunition pickups and munitions laptops | done | #660, #755 |
-| Homing missiles and locks | partial | Lock shape and proximity burst invented (#698) |
+| Homing missiles and locks | partial | The lock, its cone and score, soldiers' locks on her vehicle (an AI's named target and 60 degree cone), the missile's steering and the warnings are the 360's (`homing.rs`); the known-bugs note that soldiers never lock is out of date. The cone measures her vehicle to its box in #820. Still invented: which target point the distance is taken to, the line of sight, and the warning cues |
 | Mounted guns and vehicle gunner seats | partial | Seat cameras in open #705, #713, #718 |
 | Projectile flight (gravity, noise) | partial | Gravity merged (#714, #715); FlightNoise in open #719; guidance law: GAPS P6 |
 | Explosions: damage, push, rays | partial | Push on vehicles from the 360 (#728, #768); rays for all targets in open #758, #761 |
@@ -73,7 +73,7 @@ and a feature counts as done when the scripts get what they ask for.
 | Feature | Status | Evidence and what is left |
 |---|---|---|
 | Cars, trucks, jeeps: driving | partial | Tyres, springs, coast from the 360; engine, gears and parts of the response still on Rapier's controller with invented shapes: GAPS P1 |
-| Tanks | partial | Track drive and braking invented (`physics.rs`) |
+| Tanks | partial | Drive, tracks, steering and braking from the 360 (`_TankPhysics`, step 0x821A49E8, `drive_tracks`) for every shipped tank and tracked APC; the invented track model is only a fallback for a template without `_TankPhysics` (of the tank and APC models, only `AMX30_RUIN`, a wreck with no vehicle tuning at all, has none) |
 | Motorbikes | partial | Balance from the 360; fallback invented |
 | Boats | partial | Float and boat sim from the 360; wreck buoyancy invented |
 | Helicopters (player-flown) | partial | `_HelicopterPhysics` step from the 360; cameras in open #706, #711 |
