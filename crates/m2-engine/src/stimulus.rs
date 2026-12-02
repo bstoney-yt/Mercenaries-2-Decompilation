@@ -48,6 +48,9 @@ pub const SHOT_HEARD: f32 = 30.0;
 pub const SHOT_SEEN: f32 = 40.0;
 /// The loudest a contact is heard from, and its base and slope.
 pub const CRASH_HEARD_MAX: f32 = 50.0;
+/// The box diagonal a crash's body is taken to have, metres (invented: a
+/// car's; the bodies' own boxes are not passed).
+pub const CRASH_DIAGONAL: f32 = 5.0;
 /// An object event is heard from at least this far.
 pub const OBJECT_EVENT_HEARD: f32 = 40.0;
 /// Getting into a vehicle: how long, and how far above it.
