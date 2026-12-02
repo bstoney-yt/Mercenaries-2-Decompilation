@@ -85,7 +85,7 @@ frame:
 | 0x96FB0F27 | `Loading` | 0x820D1140 | 0x8220E828 | 0x8220E950 | 0x8220EAA0 | After 2 s shows the loading screen. Posts `CloseShell` once. Counts frames with the resource manager idle (pending +0x814 and in flight +0x824 both 0) and the scripts' imports idle. After 10, if the table at 0x836580DC holds fewer than 5 records, asks for `WaitForPlayer`. |
 | 0x05CE7A0C | `WaitForPlayer` | 0x820D115C | 0x8220EC98 | 0x8220ED98 | 0x8220EE30 | Asks for `WaitForStreaming` once 0x82467A38 reports a player (count above 0). |
 | 0x7E289119 | `WaitForStreaming` | 0x820D1178 | 0x8220EE80 | 0x8220EFD8 | 0x8220F0D0 | Counts frames and time. After 10 frames with four resource-manager counters (+0x4C370 block) at 0, a single-player game asks for `InGame` when the table at 0x836580DC is empty. A networked game posts the script event `SafeEnter` instead. After 30 s (0x82B7CBA4) it asks for `InGame` anyway. Its Enter and Exit set four per-pad values (1000 on enter, 850 on exit) and, in a networked game, post `SafeEnter` / `SafeExit`. |
-| 0x6D19FA15 | ? | 0x820D11CC | 0x8220FB70 | 0x8220FE38 | 0x8220FEC8 | Holds the players. Counts quiet ticks (see [streaming.md](streaming.md#the-loading-wait-recovered-code)), and at 10 lets them go and asks for `WaitForStreaming`. Who asks for this state is Open. |
+| 0x6D19FA15 | ? | 0x820D11CC | 0x8220FB70 | 0x8220FE38 | 0x8220FEC8 | Holds the players. Counts quiet ticks (see [streaming.md](streaming.md#the-loading-wait-recovered-code)), and at 10 lets them go and asks for `WaitForStreaming`. Only the Lua native `Sys.FlushAssets` (0x82345208) asks for it, and no shipped script calls that native. |
 | 0x53056C27 | ? | 0x820D1194 | 0x8220F730 | 0x8220F808 | 0x8220F8B8 | Asks for `InGame` after 10 frames or 30 s. |
 | 0x9B7AD367 | ? | 0x820D11B0 | 0x8220F948 | 0x8220FA08 | 0x8220FA90 | After 30 s, or when a network flag is set, posts `SafeExit` and asks for `InGame`. |
 | 0x7D0B162C | `Unloading` | 0x820D1204 | 0x822101F8 | 0x822102A0 | 0x82210480 | Shows the loading movie and unloads (Inferred from its Enter). |
@@ -216,10 +216,17 @@ The registry vtables run from 0x820D1B98 to 0x820D20A8, 0x24 bytes each.
   goes through `Loading` (a frame count with the resource manager and
   imports idle, no player hold) and `WaitForPlayer`, then
   `WaitForStreaming`. The quiet-tick wait that holds the players belongs
-  to a state whose name and caller are still Open. The port's constants
-  (10 ticks, 30 s) match both paths, so behaviour may not change. The
-  labels in `cover.rs` should be corrected, and whether the quiet-tick
-  state runs on a New Game should be checked (Open).
+  to state 0x6D19FA15, and it does not run on a New Game (Traced). The
+  only code that asks for that state is `Sys.FlushAssets` (0x82345208,
+  which queues the hash at 0x83207400). Only two instructions load the
+  hash: that native's and the pause check `GameFlow_CheckAutoPause`'s.
+  The hash also sits in a 20-entry table of state hashes at 0x82B7CCC8,
+  which the network code uses to turn a state into a 5-bit index
+  (0x824B2B28) and back (`Net_RideApply`). So at most a co-op client
+  would mirror a host that is already in it (Inferred). The Lua native audit counts 0 calls of
+  `Sys.FlushAssets` in the shipped scripts. The port's load cover should
+  therefore follow `Loading` and `WaitForStreaming`, not the quiet-tick
+  count, and the labels in `cover.rs` should be corrected.
 - **Registries.** The port keeps resources in Rust maps, keyed the same
   way (name hash and kind). Nothing to port beyond the kind hashes, which
   `m2-assets` already uses.
@@ -227,8 +234,9 @@ The registry vtables run from 0x820D1B98 to 0x820D20A8, 0x24 bytes each.
 ## Open
 
 - The names of states 0x9B7AD367, 0x53056C27, 0x6D19FA15 and
-  0x38929BF7, and who asks for them (most likely the scripts, through
-  `Sys.RequestGameState`).
+  0x38929BF7, and who asks for the first, second and fourth (most likely
+  the scripts, through `Sys.RequestGameState`). 0x6D19FA15 is asked for
+  only by `Sys.FlushAssets`.
 - What the table at 0x836580DC holds. `Loading` and `WaitForStreaming`
   wait on its count.
 - The pad check behind `GameFlow_CheckAutoPause` (0x82214FB0).

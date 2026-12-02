@@ -48,6 +48,7 @@ per-item exception only when the original data or code proves it.
 | [riders.md](riders.md) | Who rides in or on what: the seat and rider links, seat types, entrance scoring and seat claims, the hijack start, the blocked-entrance test, the rider's states and their enter, exit, seat-switch and hijack-abort handlers |
 | [roads.md](roads.md) | Roads and junctions: the runtime junction, its traffic controllers (stop sign, lights, yield queue, turn arms), the route graph, the road cursor, lane counters, destroyed roads |
 | [game-flow.md](game-flow.md) | Game flow and start-up: the 18 game-flow states and their handlers, the New Game chain, pause checks, the ini and wad start-up, and the 37 per-kind resource registries |
+| [vehicle-physics.md](vehicle-physics.md) | Physics actors (13 classes and their kinds), the shared actor interface, Havok actions and listeners, the `_CarPhysicsV2` record layout, fixed handling for AI-driven cars, upside-down and car-hit events, no damage-to-handling path |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`

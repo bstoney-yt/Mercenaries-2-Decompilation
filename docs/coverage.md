@@ -66,6 +66,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Roads and junctions mapped ([roads.md](fidelity/roads.md)): the runtime junction record, the junction user (lights, queue, turn arms), the 30 s light cycle (`RtFlowCycleTimer`), junctions near the player, the route graph, the road cursor, lane counters, destroyed roads; 45 functions named | 45 | 4,809 (12.4%) |
 | 2026-12-02 | `ModelName` readers mapped in outline ([components.md](fidelity/components.md#modelname-readers-traced-in-outline-2026-12-02)): model resource life, model queries, the models carried by spawners, debris and projectiles, and the gameplay readers (scrub, laser designator, in-game ads, timed spawner); 28 functions named | 28 | 4,837 (12.5%) |
 | 2026-12-02 | Game flow, start-up loading and resource registries mapped ([game-flow.md](fidelity/game-flow.md)): the 18 game-flow states (14 named by hash) with their handlers and the New Game chain, the request queue and pause checks, `first.ini`/`multiplayer.ini` and the wad open order, and the 37 per-kind resource registries (kind hashes, slot table, Find/FindOrCreate/Remove/Create); junction controllers corrected in [roads.md](fidelity/roads.md); 375 functions named | 304 | 5,143 (13.2%) |
+| 2026-12-02 | Vehicle physics actors mapped ([vehicle-physics.md](fidelity/vehicle-physics.md)): the 13 physics-actor classes and their kinds, the shared actor interface, the Havok actions and contact listeners, the `_CarPhysicsV2` record layout, the AI-driver handling swap (fixed handling for cars a player is not driving), upside-down and car-hit events, no damage-to-handling path, water splash queue; the quiet-tick state answered in [game-flow.md](fidelity/game-flow.md) (only `Sys.FlushAssets` asks for it); 117 functions named | 108 | 5,274 (13.6%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -92,7 +93,7 @@ functions).
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
-| 0x82150000-0x821AFFFF | engine | 1,095 | 313 | Physics glue, Havok integration, vehicle dynamics |
+| 0x82150000-0x821AFFFF | engine | 1,095 | 417 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 94 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 1,402 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,194 | Lua natives and the script event manager |
