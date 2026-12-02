@@ -2254,6 +2254,8 @@ pub struct Combat {
     /// Fire was held last tick (a one-shot-a-pull gun fires again only
     /// once it is let go).
     fire_held: bool,
+    /// Soldiers' rounds that went on into the car she drives and hit her.
+    pub into_her_car: u32,
     /// A homing launcher's lock: on which vehicle, and for how long.
     pub lock: Option<(VehicleId, f32)>,
     /// In a vehicle: which of its seats with weapons she rides in (0 the
@@ -2702,6 +2704,7 @@ impl Default for Combat {
             scripted_mines: false,
             mine_guids: std::collections::HashMap::new(),
             fire_held: false,
+            into_her_car: 0,
             lock: None,
             seat: 0,
             vehicle_gun: 0,
@@ -4808,6 +4811,26 @@ impl Combat {
             }
             if let Some((t, None)) = hit {
                 self.round_on_vehicle(f, (from, dir, t), npc_round_on_vehicle(gun), None);
+                if self.round_into_her_car(f, (from, dir, t), gun) {
+                    let damage = self.npc_round(gun);
+                    self.firing = gun.map_or(0, |g| g.template);
+                    let key = gun.and_then(|g| g.damage_key);
+                    self.hit_events.push(Hit {
+                        at: from + dir * t,
+                        round: self.firing,
+                        kind: key.unwrap_or(0),
+                        struck: Struck::Her,
+                        cell: Some(self.hero_scale(key)),
+                    });
+                    let lost = self.hurt_player(f, damage, Some(from));
+                    self.tally.taken_rounds += lost;
+                    self.tally.rounds_on_her += u32::from(lost > 0.0);
+                    self.into_her_car += 1;
+                    eprintln!(
+                        "combat: a round goes on into her car and hits her ({lost:.1} lost, {} so far)",
+                        self.into_her_car
+                    );
+                }
                 // What of the world it meets, it wears as her rounds do.
                 if let Some((_, _, Some(key))) = f.physics.cast_ray_keyed(from, dir, t + 0.05) {
                     let round = gun.map_or(NPC_DAMAGE, |g| g.damage);
@@ -4853,6 +4876,51 @@ impl Combat {
             explosives: &mut [],
         };
         self.npc_shoot(&mut f, 0, target);
+    }
+
+    /// Whether a soldier's round that struck the vehicle she drives `t`
+    /// along `dir` from `from` goes on into it and hits her, as the 360's
+    /// hit does (`Hit_Apply` 0x8228BFA8, `Hit_IntoVehicle` 0x8228BD70): a
+    /// round that goes into a vehicle of its row
+    /// ([`m2_engine::weapons::goes_into_vehicle`]; a gun of no key fires a
+    /// `Bullet`) is cast again from 2 m before the hit to 2 m after it, and
+    /// who it meets there takes the same hit. Her body in the seat is the
+    /// seated phantom's capsule ([`m2_engine::weapons::SEATED_CAPSULE`],
+    /// from a Xenia runtime read) at her place, turned as her vehicle is
+    /// (inferred).
+    fn round_into_her_car(
+        &self,
+        f: &Field<'_>,
+        (from, dir, t): (Vec3, Vec3, f32),
+        gun: Option<m2_engine::tuning::HandGun>,
+    ) -> bool {
+        use m2_engine::weapons::{INTO_VEHICLE_REACH, goes_into_vehicle};
+        let Some(v) = f.player.driving.and_then(|k| f.vehicles.get(k)) else {
+            return false;
+        };
+        let (Some(id), Some(row)) = (v.id, v.spec.tuning.key) else {
+            return false;
+        };
+        let round = gun
+            .and_then(|g| g.damage_key)
+            .unwrap_or_else(|| m2_assets::name_hash("Bullet"));
+        if !goes_into_vehicle(round, row) {
+            return false;
+        }
+        if !matches!(f.physics.cast_ray_vehicle(from, dir, t + 0.05, None), Some((_, Some(s))) if s == id)
+        {
+            return false;
+        }
+        let start = from + dir * (t - INTO_VEHICLE_REACH);
+        let turn = f
+            .physics
+            .vehicle_transform(id)
+            .map_or(Quat::IDENTITY, |m| m.to_scale_rotation_translation().1);
+        let (a, seg, r) = m2_engine::weapons::seated_capsule(Mat4::from_rotation_translation(
+            turn,
+            f.player.character.position,
+        ));
+        ray_capsule(start, dir, a, seg, r).is_some_and(|s| s <= 2.0 * INTO_VEHICLE_REACH)
     }
 
     /// Vehicles running into her on foot, as the 360's proxy contacts do
