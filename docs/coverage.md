@@ -86,6 +86,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Save slots, profile settings and the exit slide ([save-slots.md](fidelity/save-slots.md)): the 50-slot save manager, its requests and timed steps, the autosave checks and slot pick, the save list's time text, the 315 s title-settings throttle, the exit slide and exit-search memory; 42 functions named | 24 | 6,332 (16.3%) |
 | 2026-12-02 | Grappling hook, movement effects and the people's physics jobs ([grapple.md](fidelity/grapple.md)): the grapple queue, line-of-sight test, rope length and release; footstep effects from the particle table, the swim wake, plants bent by people; the job passes and small event queues; 100 functions named | 96 | 6,428 (16.6%) |
 | 2026-12-02 | Physics glue ([physics-glue.md](fidelity/physics-glue.md)): the physics actor (world add and remove, wake and suspend, part keys, attachments), shape helpers, which bodies report contacts, hit collectors, motors and Havok's error reporter; 110 functions named | 110 | 6,538 (16.8%) |
+| 2026-12-02 | Animation system, poses, sway joints and the driving pad ([animation-system.md](fidelity/animation-system.md)): which animated objects update each frame (nearest first, 1,024 collected, 191 prepared) and the 1 ms / 5 ms budget, skeletons, poses and the ragdoll's bone masks, sway-joint springs, and how the triggers and sticks become a vehicle's inputs; 91 functions named | 91 | 6,629 (17.1%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -98,12 +99,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 6,538
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 6,629
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 5,187 | 56% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 5,278 | 57% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -119,7 +120,7 @@ functions).
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 36 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 282 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 373 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 47 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 19 | Renderer: mesh shaders, device heaps |

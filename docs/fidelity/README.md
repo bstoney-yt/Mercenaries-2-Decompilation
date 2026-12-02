@@ -34,6 +34,7 @@ per-item exception only when the original data or code proves it.
 | [save-slots.md](save-slots.md) | The save manager's 50 slots, requests and timed steps, autosave checks, the save list's time text, console settings, and the rider's exit slide |
 | [grapple.md](grapple.md) | The grappling hook's queue, line-of-sight test, rope and release; footstep, wake and plant effects of moving people; the people's physics jobs |
 | [physics-glue.md](physics-glue.md) | The game's layer over Havok: the physics actor, part keys, shapes, contact reporting, hit collectors, motors and the error reporter |
+| [animation-system.md](animation-system.md) | Which animated objects update each frame and the time budget, poses and the ragdoll's bone masks, sway joints, and the driving pad mapping |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
