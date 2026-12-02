@@ -1612,13 +1612,16 @@ fn preloads(spec: &VehicleSpec, strength: impl Fn(bool) -> f32, mass_z: f32) -> 
 
 /// The parts of a car's `_CarPhysicsV2` record that the 360's
 /// `CarSim_ApplyHandling` (0x8219BCA8) puts on it: its top speeds, its
-/// steering and its tyres. The rest of the record stays as it was.
+/// steering and its tyres, then (its tail call, 0x821A0390, on the car's
+/// drive at +0x94) its engine and gearbox. The rest of the record stays as
+/// it was.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CarHandling {
     top: f32,
     reverse_top: f32,
     handling: Option<crate::tuning::Handling>,
     tyres: Option<Tyres>,
+    engine: Option<EngineTuning>,
 }
 
 /// What an AI-driven car drives on: its own record copied
@@ -1632,9 +1635,23 @@ struct CarHandling {
 /// - both axles' `Brake` 5, `EmergencyBrake` 1, `WheelFrictionFwd` 0.05
 ///   and `WheelFrictionSide` 2, and `HiSpeedGrip` 1.5.
 ///
-/// The copy's other fields that `CarSim_ApplyHandling` reads keep the
-/// car's own values. (Mass, torque, gears and suspension are replaced in
-/// the copy too, but that function does not read them.)
+/// and, for the engine 0x821A0390 sets up from the copy: `EngineTorque`
+/// 300, `GearRatioPrimary` 5, `GearRatioReverse` 1, `GearRatio1`..`5`
+/// 2, 1.4, 1, 0.6, 0.4, `GearMinRPM` 1,000, `GearOptRPM` 5,000,
+/// `GearMaxRPM` 8,000, `GearUpshiftRPM` 7,000, `GearDownshiftRPM` 3,000,
+/// `GearSlipRPM` 2,000, both `TorqueFactor`s 1 and `ClutchDelayTime` 0.5.
+///
+/// The copy's other fields that those two read keep the car's own values
+/// (the wheels' radii and `RearToFrontTorqueDistrib`, so its drive shares
+/// come out as before). Mass, suspension and the visual steer angle are
+/// replaced in the copy too, but nothing on this path reads them.
+///
+/// Each wheel's grip cap (+0x104, the largest of its four coefficients
+/// times its `Rev180FrictionMulti` and `HiSpeedGrip`, each at least 1) is
+/// set again too. It has no counterpart here: the wheel step (0x8219FB08)
+/// keeps its coefficients over the cap and multiplies them back by it, so
+/// the cap cancels out of the coefficients the port works out directly
+/// ([`Tyres`]).
 const AI_TOP: f32 = 200.0 / 3.6;
 const AI_REVERSE_TOP: f32 = 50.0 / 3.6;
 
@@ -1660,6 +1677,20 @@ impl CarHandling {
                 side: (2.0, 2.0),
                 high_speed_grip: 1.5,
                 ..tyres
+            }),
+            engine: self.engine.map(|e| EngineTuning {
+                torque: 300.0,
+                rpm: (1000.0, 5000.0, 8000.0),
+                upshift: 7000.0,
+                downshift: 3000.0,
+                clutch_delay: 0.5,
+                primary: 5.0,
+                gears: [2.0, 1.4, 1.0, 0.6, 0.4],
+                reverse: 1.0,
+                torque_at: (1.0, 1.0),
+                reverse_speed: AI_REVERSE_TOP,
+                slip: 2000.0,
+                ..e
             }),
         }
     }
@@ -5758,6 +5789,7 @@ impl Physics {
             },
             handling: spec.tuning.handling.filter(|_| !spec.tracked),
             tyres,
+            engine: (!spec.tracked).then(|| spec.tuning.engine.unwrap_or(EngineTuning::DEFAULT)),
         };
         let id = VehicleId(self.vehicles.len());
         self.vehicles.push(Some(VehicleBody {
@@ -5775,7 +5807,7 @@ impl Physics {
             bike: bike.map(|tuning| Bike { tuning, steer: 0.0 }),
             top: own.top,
             reverse_top: own.reverse_top,
-            engine: (!spec.tracked).then(|| spec.tuning.engine.unwrap_or(EngineTuning::DEFAULT)),
+            engine: own.engine,
             tank,
             gearbox: Gearbox::default(),
             drive: 0.0,
@@ -5789,7 +5821,7 @@ impl Physics {
             turret: (turret_colliders, spec.turret_mount()),
             hinge,
             held: false,
-            own_handling: (car_hull && bike.is_none()).then_some(own),
+            own_handling: car_hull.then_some(own),
             ai_handling: false,
             dampers,
             rest: (hull.is_none() && rotor.is_none()).then(Rest::default),
@@ -6430,9 +6462,9 @@ impl Physics {
     /// AI handling ([`AI_TOP`]); a player puts one that is on it back on
     /// its own `_CarPhysicsV2` record. `None` (an empty driver's seat)
     /// changes nothing, so a car an AI left stays on the AI handling until
-    /// a player drives it. Only cars: the bike's class isn't traced (it is
-    /// left on its own record), and boats, tanks and helicopters have no
-    /// `_CarPhysicsV2`. Returns whether it changed.
+    /// a player drives it. Cars and motorbikes (one physics class, vtable
+    /// 0x820C8560, whose +0xD0 slot this is); boats, tanks and helicopters
+    /// have no `_CarPhysicsV2`. Returns whether it changed.
     pub fn set_driver(&mut self, id: VehicleId, driver: Option<Driver>) -> bool {
         let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) else {
             return false;
@@ -6450,6 +6482,15 @@ impl Physics {
         v.reverse_top = on.reverse_top;
         v.handling = on.handling;
         v.tyres = on.tyres;
+        v.engine = on.engine;
+        // 0x821A0390 also starts its gearbox over: first gear, free to
+        // change, the engine at its idle rpm (the drive's +0x4, +0x0 and
+        // +0xC, as the engine step 0x821A0528 reads them).
+        if let Some(e) = on.engine {
+            v.gearbox.gear = 1;
+            v.gearbox.clutch = 0.0;
+            v.gearbox.rpm = e.rpm.0;
+        }
         true
     }
 
@@ -13255,8 +13296,22 @@ mod tests {
                 sway: 0.7,
                 ..Tyres::DEFAULT
             }),
+            engine: Some(EngineTuning {
+                radius: 0.39,
+                split: 0.6,
+                ..EngineTuning::DEFAULT
+            }),
         };
         let ai = own.ai();
+        let e = ai.engine.expect("set");
+        assert_eq!(e.torque, 300.0);
+        assert_eq!(e.rpm, (1000.0, 5000.0, 8000.0));
+        assert_eq!((e.upshift, e.downshift, e.slip), (7000.0, 3000.0, 2000.0));
+        assert_eq!((e.clutch_delay, e.primary, e.reverse), (0.5, 5.0, 1.0));
+        assert_eq!(e.gears, [2.0, 1.4, 1.0, 0.6, 0.4]);
+        assert_eq!(e.torque_at, (1.0, 1.0));
+        // Not set by the AI copy: the wheels' radii and the drive split.
+        assert_eq!((e.radius, e.split), (0.39, 0.6));
         assert_eq!(ai.top, 200.0 / 3.6);
         assert_eq!(ai.reverse_top, 50.0 / 3.6);
         let h = ai.handling.expect("set");
@@ -13299,6 +13354,36 @@ mod tests {
         assert!(p.set_driver(id, Some(Driver::Player)));
         assert!(!p.ai_handling(id));
         assert_eq!(own(&p), before);
+    }
+
+    // 0x821A0390: each swap sets the engine from the record applied and
+    // starts the gearbox over (first gear, the clutch free, idle rpm).
+    #[test]
+    fn a_swap_sets_the_engine_and_starts_the_gearbox_over() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let own_engine = p.vehicles[id.0].as_ref().expect("car").engine;
+        {
+            let v = p.vehicles[id.0].as_mut().expect("car");
+            v.gearbox.gear = 3;
+            v.gearbox.clutch = 0.4;
+            v.gearbox.rpm = 6000.0;
+        }
+        assert!(p.set_driver(id, Some(Driver::Ai)));
+        let v = p.vehicles[id.0].as_ref().expect("car");
+        assert_eq!(v.engine.expect("engine").torque, 300.0);
+        assert_eq!(
+            (v.gearbox.gear, v.gearbox.clutch, v.gearbox.rpm),
+            (1, 0.0, 1000.0)
+        );
+        let v = p.vehicles[id.0].as_mut().expect("car");
+        v.gearbox.gear = 4;
+        assert!(p.set_driver(id, Some(Driver::Player)));
+        let v = p.vehicles[id.0].as_ref().expect("car");
+        assert_eq!(v.engine, own_engine);
+        let idle = own_engine.expect("engine").rpm.0;
+        assert_eq!((v.gearbox.gear, v.gearbox.rpm), (1, idle));
     }
 
     // A car whose template gives its brakes and lock slows as the 360
