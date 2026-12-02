@@ -88,6 +88,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Physics glue ([physics-glue.md](fidelity/physics-glue.md)): the physics actor (world add and remove, wake and suspend, part keys, attachments), shape helpers, which bodies report contacts, hit collectors, motors and Havok's error reporter; 110 functions named | 110 | 6,538 (16.8%) |
 | 2026-12-02 | Animation system, poses, sway joints and the driving pad ([animation-system.md](fidelity/animation-system.md)): which animated objects update each frame (nearest first, 1,024 collected, 191 prepared) and the 1 ms / 5 ms budget, skeletons, poses and the ragdoll's bone masks, sway-joint springs, and how the triggers and sticks become a vehicle's inputs; 91 functions named | 91 | 6,629 (17.1%) |
 | 2026-12-02 | The player slot ([player-slot.md](fidelity/player-slot.md)): the boat, tank and use pad handlers, the slot's mode layers, the crosshair's target pick and aim point, binocular and satellite events, the controller-input event, the co-op tether, and the start of the network block; 98 functions named | 98 | 6,727 (17.3%) |
+| 2026-12-02 | Animation components ([animation-components.md](fidelity/animation-components.md)): the FaceFX component, the look-at twist, six-channel bone movers, the animation driver's teardown and message handlers, and the human state table lookups; 64 functions named | 64 | 6,791 (17.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -100,17 +101,17 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 6,727
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 6,791
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 5,376 | 58% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 5,394 | 58% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
 | Havok (physics, animation, MOPP, reflection) | 15,244 | 202 | 1% |
-| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 151 | 2% |
+| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 197 | 2% |
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
@@ -120,8 +121,8 @@ functions).
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |
-| 0x82410000-0x8241FFFF | middleware | 134 | 36 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 471 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82410000-0x8241FFFF | middleware | 134 | 82 | FaceFX |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 489 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 47 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 19 | Renderer: mesh shaders, device heaps |
