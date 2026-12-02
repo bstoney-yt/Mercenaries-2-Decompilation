@@ -137,9 +137,9 @@ requests are in [ai-state-tree.md](ai-state-tree.md).
 
 ## Measurement
 
-Coverage: 29 functions newly cited (28 named, tag `pathspline-2026-12-02`,
-and `PerceptHandler_FireLines`, named earlier): 7,854 to 7,883 of 38,832
-functions (20.23% to 20.30%).
+Coverage: 28 functions newly cited and named (tag `pathspline-2026-12-02`;
+`PerceptHandler_FireLines` was already named and cited): 7,854 to 7,882
+of 38,832 functions (20.23% to 20.30%).
 
 For the port: send a soldier along a path that doubles back and compare
 the trail's node count and the corner (360: a corner node where the path

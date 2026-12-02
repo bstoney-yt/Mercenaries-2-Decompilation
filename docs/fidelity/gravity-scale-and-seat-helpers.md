@@ -112,9 +112,10 @@ now given to these functions in the project's Ghidra database
 
 ## Measurement
 
-Coverage: 25 functions newly cited (24 named, tag `gscale-2026-12-02`,
-and `Link_RecordOf_2`, named earlier): 7,909 to 7,934 of 38,832
-functions (20.37% to 20.43%).
+Coverage: 24 functions newly cited (tag `gscale-2026-12-02`; 24 newly
+named, `ExitSlide_TickAll` among them, which was already cited, and
+`Link_RecordOf_2`, named earlier): 7,908 to 7,932 of 38,832 functions
+(20.36% to 20.43%).
 
 For the port: drop a grenade from 20 m and time its fall (360: about
 1.46 s at 18.8 m/s²; at 9.81 m/s² it would take about 2.0 s).

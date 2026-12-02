@@ -135,7 +135,7 @@ now given to these functions in the project's Ghidra database
 ## Measurement
 
 Coverage: 26 functions newly cited (all named, tag `rndpool-2026-12-02`):
-7,883 to 7,909 of 38,832 functions (20.30% to 20.37%).
+7,882 to 7,908 of 38,832 functions (20.30% to 20.36%).
 
 For the port: fire a minigun for 10 s and count the rounds alive each
 second (360: never more than 50 for long once rounds pass 200 ticks).
