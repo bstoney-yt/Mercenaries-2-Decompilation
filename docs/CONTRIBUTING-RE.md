@@ -65,11 +65,11 @@ counts and method: [coverage.md](coverage.md).
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 419 |
-| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 102 |
+| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 975 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,328 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 309 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 187 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 193 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 230 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 38 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
@@ -108,7 +108,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Riders and seats | mapped ([fidelity/riders.md](fidelity/riders.md)); script side ported | entrance pick 0x8229D388; seat claim 0x8229C058; hijack start 0x822A3098; blocked entrance 0x8229ADE8; rider states 0x8229BB20; enter 0x822A0958, exit 0x822A2648, seat switch 0x822A7198, hijack abort 0x822A3758 | The names of states 5 to 15; what listeners of rider events 1 to 11 do |
 | Object component tables | mapped ([fidelity/components.md](fidelity/components.md)); `m2-assets` reads the layers | registry 0x823DBFF0; layer reader 0x823E6AB8; store insert 0x823D9E10; loaders 0x823A0328-0x823A5710 | The 518 uncited readers of the tables (rider and seat links first); what reads the `CHDR` words; what each link's extra word holds |
 | Hibernation | mapped, not ported ([fidelity/hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; cell grid 0x82279920; grid job 0x8285B030 | What the viewer flag 0x83632230 tests; the component managers' wake and sleep methods |
-| World streaming | mapped ([fidelity/streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740; request 0x828477C0; request handle 0x82847968; object model levels 0x8226D6B0; quality band 0x8285B030; loading wait 0x8220FEC8 | What 0x821EC308 (one model at Q0) and 0x8224A0C8 (first asset at Q1) belong to; how terrain gets its fine blocks |
+| World streaming | mapped ([fidelity/streaming.md](fidelity/streaming.md)); level of detail mapped ([fidelity/lod.md](fidelity/lod.md)) | resource manager pump 0x82847740; request 0x828477C0; request handle 0x82847968; object model levels 0x8226D6B0; quality band 0x8285B030; loading wait 0x8220FEC8; model LOD 0x821C7D68 / 0x821C2048; `GenericLOD` 0x821DF2C8; terrain object 0x82402200; low-res map 0x821F3050 | What 0x821EC308 (one model at Q0) and 0x8224A0C8 (first asset at Q1) belong to; how terrain gets its fine blocks; what writes the view LOD scale |
 | Game flow and start-up | mapped ([fidelity/game-flow.md](fidelity/game-flow.md)); the port has its own flow | flow update 0x82216BA0; request 0x822134F0; state list 0x82216750; wad steps 0x82215898; first.ini 0x82218070; resource registries 0x820D1B98..0x820D20A8 | Names of states 0x9B7AD367, 0x53056C27, 0x6D19FA15, 0x38929BF7 (hashes not yet matched) and who requests them |
 | Script events (`Event.Create`) | mapped, not ported ([fidelity/script-events.md](fidelity/script-events.md)) | manager update 0x8234A7D0; create 0x8234A610; kind table 0x82B76898 | What the 16 message buses are and the messages they carry |
 | Script host (modules, imports, save text) | mapped, not ported ([fidelity/script-host.md](fidelity/script-host.md)) | open libraries 0x8230B3B0; imports 0x8230A838; save text 0x8230BF60 | Which standard libraries are opened; who sets the GC counter 0x8313438C |

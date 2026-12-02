@@ -21,6 +21,7 @@ per-item exception only when the original data or code proves it.
 | [combat-mover.md](combat-mover.md) | The 360's combat mover: `HumanCombat`'s move block, its 18 states, transitions and constants |
 | [hibernation.md](hibernation.md) | The 360's hibernation: the cell grid, the wake test and its 7 m margin, the quality band, the budgeted wake queue, attached objects |
 | [streaming.md](streaming.md) | The 360's resource manager: levels, who asks for which level (objects' quality band by distance), read queues, read order and caps, and what the loading screen waits for |
+| [lod.md](lod.md) | Level of detail: which model LOD each view draws and the crossfade, `GenericLOD` stand-in objects, terrain fade and the low-resolution terrain, and damage kept through hibernation |
 | [script-events.md](script-events.md) | The 360's `Event` library: the 44 event kinds, their channels, and the order events fire in each frame |
 | [script-host.md](script-host.md) | The 360's script host: the globals the scripts see, modules, imports and asset requests, GC pacing, and how the save text is written |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
