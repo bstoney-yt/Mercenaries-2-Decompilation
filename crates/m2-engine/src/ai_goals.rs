@@ -578,6 +578,6 @@ mod tests {
             }
         }
         b.end();
-        assert!(ran <= 4 && ran >= 1, "{ran}");
+        assert!((1..=4).contains(&ran), "{ran}");
     }
 }
