@@ -11,6 +11,8 @@ It reads your own installed copy of the PC game and brings none of the game's fi
 ![Language: Rust](https://img.shields.io/badge/language-Rust-B7410E)
 ![Renderer: wgpu (D3D12 / Vulkan)](https://img.shields.io/badge/renderer-wgpu%20(D3D12%20%2F%20Vulkan)-5C2D91)
 ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
+[![Progress site](https://img.shields.io/badge/progress-site-ec8a3a)](https://bstoney-yt.github.io/Mercenaries-2-Decompilation/)
+[![YouTube: World in Rust](https://img.shields.io/badge/YouTube-%40WorldInRust-FF0000)](https://www.youtube.com/@WorldInRust)
 
 [What it is](#what-it-is) ·
 [Where it stands](#where-it-stands) ·

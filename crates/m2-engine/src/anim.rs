@@ -431,6 +431,23 @@ impl BoundClip {
 
     /// The pose at `time` (clamped); nodes no track drives keep their rest
     /// pose.
+    /// How far the clip's root has moved by `time` from where it was on
+    /// its first frame, in the character's own space: what a driven
+    /// action moves the character by (+0x204, read by
+    /// `HumanPhys_DrivenVelocity` 0x82179F40). Inferred: that the motion is
+    /// the root node's translation (the graph's writes to +0x204 were not
+    /// found as plain stores).
+    pub fn root_motion(&self, skeleton: &Skeleton, time: f32) -> Vec3 {
+        let root = skeleton.root();
+        let at = |t: f32| {
+            self.sample(skeleton, t.clamp(0.0, self.info.duration))
+                .0
+                .get(root)
+                .map_or(Vec3::ZERO, |l| l.translation)
+        };
+        at(time) - at(0.0)
+    }
+
     pub fn sample(&self, skeleton: &Skeleton, time: f32) -> Pose {
         let tracks = self.clip.sample(time);
         Pose(
