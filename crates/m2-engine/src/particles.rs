@@ -1058,6 +1058,23 @@ impl Particles {
         }
     }
 
+    /// Stops the effects attached to `owner` that `effect` picks: they
+    /// give off no more particles, and those living run out. From the 360
+    /// code: `StopEmitter` (0x8222FD78) queues every effect linked to the
+    /// object and made from the template for removal (kind 2, 0x822567D0);
+    /// that its live particles run out rather than vanish is inferred.
+    pub fn stop_owned(&mut self, owner: u64, effect: &dyn Fn(u32) -> bool) -> usize {
+        let mut stopped = 0;
+        for i in &mut self.instances {
+            if i.owner.is_some_and(|(o, _, _)| o == owner) && effect(i.effect) {
+                i.until = i.until.min(i.age);
+                i.key = None;
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
     /// Moves every attached effect to its owner's transform, where
     /// `place` gives it (world place and turn); one whose owner `place`
     /// doesn't know stays where it was.
@@ -2466,5 +2483,21 @@ mod tests {
         // An owner no longer known leaves it where it was.
         p.follow(&|_| None);
         assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn stopping_an_owners_effect_ends_its_emission_only() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        p.spawn(&lib, 7, Vec3::ZERO, 100.0, 1.0);
+        p.attach(0, 4, (Vec3::ZERO, Quat::IDENTITY));
+        p.spawn(&lib, 7, Vec3::ZERO, 100.0, 1.0);
+        p.attach(1, 5, (Vec3::ZERO, Quat::IDENTITY));
+        p.instances[0].age = 3.0;
+        // Another owner's, or another effect, is left alone.
+        assert_eq!(p.stop_owned(4, &|e| e == 8), 0);
+        assert_eq!(p.stop_owned(4, &|e| e == 7), 1);
+        assert_eq!(p.instances[0].until, 3.0);
+        assert_eq!(p.instances[1].until, 100.0);
     }
 }

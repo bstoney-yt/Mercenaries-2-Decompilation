@@ -317,12 +317,15 @@ pub enum Command {
     },
     /// `Camera.SetYaw`: the camera turned to this yaw (radians).
     CameraYaw(f32),
-    /// `ObjectState.StartEmitter` / `StopEmitter`: an emitter of an
-    /// object's state, by the two name hashes the scripts give.
+    /// `ObjectState.StartEmitter` / `StopEmitter` (0x823341F0,
+    /// 0x82334298): an effect template started on the object's hardpoint,
+    /// or stopped, by the two name hashes the scripts give. From the 360
+    /// code: the second argument is the hardpoint `Effect_StartOnHardpoint`
+    /// (0x8222FA68) places it on, the third the template it spawns.
     Emitter {
         guid: u32,
-        state: u32,
-        emitter: u32,
+        hardpoint: u32,
+        effect: u32,
         on: bool,
     },
     /// `Object.PlayMaterialAnimation(object, name, loop)`.
@@ -2468,15 +2471,15 @@ fn install_ported(
             Some(Value::Integer(i)) => Some(*i as u32),
             _ => None,
         };
-        let (Some(guid), Some(state), Some(emitter)) =
+        let (Some(guid), Some(hardpoint), Some(effect)) =
             (id(a.first()), hash(a.get(1)), hash(a.get(2)))
         else {
             return values([Value::Nil]);
         };
         w.commands.push(Command::Emitter {
             guid,
-            state,
-            emitter,
+            hardpoint,
+            effect,
             on,
         });
         values([])

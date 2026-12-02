@@ -1528,6 +1528,12 @@ pub struct GameFx {
     pub owner: Option<(u64, Vec3, Quat)>,
 }
 
+/// The owner key of prop `guid` (an effect a script started on its
+/// hardpoint), for [`GameFx::owner`].
+pub const fn prop_owner(guid: u32) -> u64 {
+    (2 << 40) | guid as u64
+}
+
 /// The owner key of vehicle `i` (index into the scene's vehicles), for
 /// [`GameFx::owner`].
 pub const fn vehicle_owner(i: usize) -> u64 {

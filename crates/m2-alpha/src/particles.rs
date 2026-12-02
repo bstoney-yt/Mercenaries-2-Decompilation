@@ -73,6 +73,9 @@ pub struct ParticleDraw {
     ids: HashMap<String, Option<u32>>,
     /// Template ids by their names' hashes, once one is asked for so.
     by_hash: Option<HashMap<u32, u32>>,
+    /// The effects started on owners, by (owner, template name hash), for
+    /// `StopEmitter` ([`Self::stop`]).
+    owned: HashMap<(u64, u32), Vec<u32>>,
     /// Per template asked for (its name, or its id in hex).
     pub resolved: HashMap<String, Resolved>,
     /// The lights the effects lit ([`m2_engine::lights`]).
@@ -193,6 +196,7 @@ impl ParticleDraw {
             vertices: Vec::new(),
             ids: HashMap::new(),
             by_hash: None,
+            owned: HashMap::new(),
             resolved: HashMap::new(),
             flashes: Vec::new(),
             clock: 0.0,
@@ -289,6 +293,12 @@ impl ParticleDraw {
                     (None, None) => self.sim.spawn(&self.lib, h, fx.at, 0.0, 1.0),
                 };
                 if let Some((owner, at, turn)) = fx.owner {
+                    if let FxTemplate::Hash(t) = fx.template {
+                        let list = self.owned.entry((owner, t)).or_default();
+                        if !list.contains(&h) {
+                            list.push(h);
+                        }
+                    }
                     if first && k == 0 {
                         eprintln!(
                             "particles: {label} rides on object {owner:#x} at {:.2?}",
@@ -329,6 +339,12 @@ impl ParticleDraw {
                         };
                         // A child rides at its offset from its parent.
                         if let Some((owner, local, turn)) = fx.owner {
+                            if let FxTemplate::Hash(t) = fx.template {
+                                let list = self.owned.entry((owner, t)).or_default();
+                                if !list.contains(&h) {
+                                    list.push(h);
+                                }
+                            }
                             self.sim
                                 .attach(before, owner, (local + turn * offset, turn));
                         }
@@ -456,6 +472,15 @@ impl ParticleDraw {
             );
         }
         self.sim.update_terrain(ground);
+    }
+
+    /// Stops the effects of template `template` (name hash) started on
+    /// `owner` (`ObjectState.StopEmitter`): how many were running.
+    pub fn stop(&mut self, owner: u64, template: u32) -> usize {
+        let Some(effects) = self.owned.get(&(owner, template)) else {
+            return 0;
+        };
+        self.sim.stop_owned(owner, &|e| effects.contains(&e))
     }
 
     /// Moves the effects riding on objects to where `place` says their

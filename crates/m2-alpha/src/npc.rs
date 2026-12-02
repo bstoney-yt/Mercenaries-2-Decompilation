@@ -7927,6 +7927,7 @@ pub(crate) mod tests {
             breakup: None,
             parts: None,
             state_fx: Default::default(),
+            hardpoints: Default::default(),
             part_states: None,
             state_messages: Default::default(),
             looks: None,

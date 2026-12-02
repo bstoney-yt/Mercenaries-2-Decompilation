@@ -946,6 +946,29 @@ impl MorphedFace {
     }
 }
 
+/// A model's hardpoints, as the 360 finds one by name: from the 360
+/// code, `Hardpoint_FindInModel`'s model lookup (0x82426B00 through
+/// 0x82429658) hashes the name into the model's own node table and takes
+/// that node's transform, so a hardpoint is a node of the model. Each
+/// node's name hash and model-space transform, in node order.
+pub fn hardpoints(model: &Model<'_>) -> Vec<(u32, Mat4)> {
+    (0..model.nodes.len())
+        .filter_map(|n| {
+            let n = u16::try_from(n).ok()?;
+            Some((
+                model.nodes[usize::from(n)].name_hash,
+                model.node_to_model(n)?,
+            ))
+        })
+        .collect()
+}
+
+/// The model-space transform of the hardpoint named `name` (a name
+/// hash) among `hardpoints`: the first node of that name.
+pub fn hardpoint(hardpoints: &[(u32, Mat4)], name: u32) -> Option<Mat4> {
+    hardpoints.iter().find(|(h, _)| *h == name).map(|&(_, m)| m)
+}
+
 /// How far a weight must move before a face is blended again.
 const MORPH_STEP: f32 = 1.0 / 256.0;
 
@@ -1074,6 +1097,9 @@ pub struct CpuModel {
     /// The effects its part states start (`StartEmitter`), by state
     /// ([`StateFx`]).
     pub state_fx: std::sync::Arc<Vec<StateFx>>,
+    /// Its hardpoints: each node's name hash and model-space transform,
+    /// in node order ([`hardpoints`]).
+    pub hardpoints: std::sync::Arc<Vec<(u32, Mat4)>>,
     /// Its part state machines and its nodes' name hashes, for running
     /// them once its object is destroyed ([`crate::part_runner`]).
     pub part_states: Option<std::sync::Arc<(m2_assets::model::PartStates, Vec<u32>)>>,
@@ -1575,6 +1601,7 @@ impl CpuModel {
             breakup: None,
             parts,
             state_fx: std::sync::Arc::new(StateFx::of(model)),
+            hardpoints: std::sync::Arc::new(hardpoints(model)),
             part_states: model.states.as_ref().map(|st| {
                 std::sync::Arc::new((
                     st.clone(),
@@ -1739,6 +1766,7 @@ pub struct GpuModel {
     /// Per node, hidden whatever the state ([`hide`](Self::hide)).
     forced: Vec<bool>,
     /// The effects its part states start ([`CpuModel::state_fx`]).
+    pub hardpoints: std::sync::Arc<Vec<(u32, Mat4)>>,
     pub state_fx: std::sync::Arc<Vec<StateFx>>,
     /// Its part state machines and its nodes' name hashes, for running
     /// them once its object is destroyed ([`crate::part_runner`]).
@@ -2006,6 +2034,7 @@ impl GpuModel {
             track_travel: 0.0,
             parts: cpu.parts.clone(),
             state_fx: cpu.state_fx.clone(),
+            hardpoints: cpu.hardpoints.clone(),
             part_states: cpu.part_states.clone(),
             state_messages: cpu.state_messages.clone(),
             parts_hidden: None,
@@ -3001,5 +3030,18 @@ mod complete_mips_tests {
         let mut empty = texture(16, 16, 0);
         complete_mips(&mut empty);
         assert!(empty.mips.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hardpoint_tests {
+    use super::*;
+
+    #[test]
+    fn a_hardpoint_is_the_first_node_of_its_name() {
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
+        let nodes = [(1, at(1.0)), (0x15c0_2da4, at(2.0)), (0x15c0_2da4, at(3.0))];
+        assert_eq!(hardpoint(&nodes, 0x15c0_2da4), Some(at(2.0)));
+        assert_eq!(hardpoint(&nodes, 9), None);
     }
 }

@@ -225,9 +225,19 @@ follows what it is attached to through the general link table
 - **Stopping** (`Effect_StopOnObject` 0x8222FD78, from
   `ObjectState.StopEmitter`): every linked child made from that template
   is queued for removal (kind 2). Traced.
-- **Hardpoints** (`Hardpoint_FindInModel` 0x8241E538): the model's own
-  hardpoints first; else a skeleton bone of that name, its parents'
-  transforms joined in, then the object's. Traced.
+- **Hardpoints** (`Hardpoint_FindInModel` 0x8241E538, and 0x8241E7C8
+  behind 0x8241E720): the model's own hardpoints first; else a skeleton
+  bone of that name, its parents' transforms joined in, then the
+  object's. Traced. The model lookup (0x82426B00) hashes the name into
+  the model's node table (0x82429658: hashes at +0x20, count +0x14,
+  index map +0x1C) and takes that node's transform, so a hardpoint is a
+  node of the model. With neither, 0x8241E720 returns 0 and
+  `Effect_StartOnHardpoint` starts nothing.
+- **`ObjectState.StartEmitter(object, hardpoint, effect)`** (0x823341F0)
+  calls 0x8222FA68 with the hardpoint's and the effect's name hashes;
+  the template may first be swapped by a per-object table (0x83655494,
+  not ported). `StopEmitter` (0x82334298 → 0x8222FD78) queues every
+  linked child of that template for removal.
 - **Animation events** (`AnimEvent_SpawnEffect` 0x82230030) start an
   effect at a bone of the playing animation and link it. When the bone
   is missing and its name hash is 0x15C02DA4, nothing starts. Traced.
@@ -271,9 +281,15 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    *Partly done:* `Particles::attach` and `Particles::follow` in
    `m2-engine`; the Beta's vehicle part effects (wreck smoke and fire)
    and exhaust ride on their vehicle and log `particles: <name> rides on
-   object ...`. Flag 0x80 is not read from the PC effect data, so every
-   attached effect takes the whole transform (open, below). Hardpoints
-   by name, bones and animation events are still to do.
+   object ...`. Hardpoints by name: `m2_engine::model::hardpoints` (each
+   node's name hash and transform); the scripts' `StartEmitter` starts
+   the effect on a prop's hardpoint and links it (`emitter: ... starts`),
+   `StopEmitter` stops it (`Particles::stop_owned`), and a part state's
+   or a script's effect on a hardpoint the model lacks starts nothing
+   (before, the Beta put it at the prop's origin). Flag 0x80 is not read
+   from the PC effect data, so every attached effect takes the whole
+   transform (open, below). Script effects on vehicles and people,
+   skeleton bones and animation events are still to do.
 8. **Mesh effects (kinds 1, 4, 5):** particles over a model at
    `ParticlesPerSqMeter` × `ParticlesPerSqMeterScale` × strength; once
    only for `Mesh` with `EmissionDuration` 0.
@@ -342,5 +358,8 @@ reach.
 - The helicopter's vtable +100 value and the byte that picks the wash.
 - `ParticlesPerSecond` and `VelocityScale`: no reader found.
 - Doppler pitch, inside the sound middleware.
+- What removal kind 2 does to an effect's live particles; the Beta lets
+  them run out (inferred).
+- The per-object template swap table 0x83655494: who fills it.
 - Where template flag 0x80 (follow the owner's position only) comes from
   in the PC data; until then attached effects take the whole transform.
