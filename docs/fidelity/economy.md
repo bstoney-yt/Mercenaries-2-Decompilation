@@ -146,7 +146,7 @@ first time one of its zones is seen, tests the player's x and z (her
 vehicle's when she rides) against each outline (even-odd) and calls the
 callback with (her, entered, the faction's guid) for each changed bit,
 lowest first. Each crossing is logged as `trespass: entered faction zone
-<guid>` or `left`. Inferred: zones get their bits in guid order, where
+<guid>, callback called` (or `left`, or `(no callback set)`). Inferred: zones get their bits in guid order, where
 the 360 gives them in the order they wake; the bit order only decides
 which of two crossings in one frame is told first. Not ported: the
 percept bit below, and the second local player.

@@ -1412,7 +1412,7 @@ impl Mission {
                 t.faction,
                 match (&t.error, t.told) {
                     (Some(e), _) => format!(", callback failed: {}", first_lines(&e.to_string())),
-                    (None, true) => String::new(),
+                    (None, true) => ", callback called".to_owned(),
                     (None, false) => " (no callback set)".to_owned(),
                 }
             ));
