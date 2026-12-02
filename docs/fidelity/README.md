@@ -25,6 +25,7 @@ per-item exception only when the original data or code proves it.
 | [script-host.md](script-host.md) | The 360's script host: the globals the scripts see, modules, imports and asset requests, GC pacing, and how the save text is written |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
+| [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
 | [weapons.md](weapons.md) | The 360's guns: the fire cycle and its carried cooldown, reloads, rounds that fly (no hitscan), the drop over range, headshots, hits into cars |
 | [stimuli.md](stimuli.md) | The 360's AI stimuli: what each person, vehicle and event offers to be seen and heard, the refresh tiers, the event radii and the noise classes |
 | [ai-minds.md](ai-minds.md) | The 360's AI minds: the manager's time budget, one mind's update, percepts and attitude, the ten percept handlers, and the goal list (priorities, decay, the 5 percent margin, the idle goal) |
