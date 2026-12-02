@@ -303,6 +303,52 @@ pub fn people_block(a: Vec3, b: Vec3, people: &[PersonBody]) -> bool {
         .any(|p| segment_distance(a, b, p.a, p.b) < p.radius)
 }
 
+/// Whether a person stands in a vehicle's look just ahead: the face
+/// `face` (its middle), `half` its half width and half height, swept
+/// `reach` m along the flat way `ahead`.
+///
+/// From the 360 code: the look (0x822C8CB8, and 0x822C8770's own sweep)
+/// is a box cast with mask [`crate::collision_layers::NOSE_MASK`], which
+/// has [`PERSON_LAYER`]: a person's proxy in it takes the room away, as a
+/// wall does. As for sight lines, only riders of `bIsRiderVulnerable`
+/// seats are in the world (the caller's choice). Inferred: the person is
+/// the alpha's capsule ([`people_block`]).
+pub fn people_in_sweep(
+    face: Vec3,
+    ahead: Vec3,
+    reach: f32,
+    half: (f32, f32),
+    people: &[PersonBody],
+) -> bool {
+    let z = ahead.with_y(0.0).normalize_or(Vec3::Z);
+    let x = Vec3::Y.cross(z);
+    let centre = face + z * (reach * 0.5);
+    let ext = Vec3::new(half.0, half.1, reach * 0.5 + 0.01);
+    // Distance from a point to the box (in its frame).
+    let to_box = |p: Vec3| {
+        let d = p - centre;
+        let local = Vec3::new(d.dot(x), d.y, d.dot(z));
+        (local.abs() - ext).max(Vec3::ZERO).length()
+    };
+    people.iter().any(|p| {
+        let r = p.radius;
+        let (lo, hi) = (p.a, p.b);
+        // The distance to a convex box is convex along the segment: a
+        // ternary search finds its least.
+        let (mut a, mut b) = (0.0f32, 1.0f32);
+        for _ in 0..40 {
+            let m1 = a + (b - a) / 3.0;
+            let m2 = b - (b - a) / 3.0;
+            if to_box(lo.lerp(hi, m1)) <= to_box(lo.lerp(hi, m2)) {
+                b = m2;
+            } else {
+                a = m1;
+            }
+        }
+        to_box(lo.lerp(hi, (a + b) * 0.5)) < r
+    })
+}
+
 /// The least distance between segments `p0..p1` and `q0..q1`.
 fn segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> f32 {
     let d1 = p1 - p0;
@@ -497,5 +543,26 @@ mod tests {
             Vec3::new(0.0, 0.3, 20.0),
             &[rider]
         ));
+    }
+
+    // A man 3 m ahead of a car's nose takes its room (the look's mask has
+    // the people's layer); one 3 m to the side, or past the reach, doesn't.
+    #[test]
+    fn a_person_ahead_takes_a_vehicles_room() {
+        assert!(crate::collision_layers::seen_by(
+            crate::collision_layers::NOSE_MASK,
+            PERSON_LAYER as _
+        ));
+        let man = |x: f32, z: f32| PersonBody::standing(Vec3::new(x, 0.0, z), 0.35, 1.8);
+        let face = Vec3::new(0.0, 1.0, 2.0);
+        let half = (1.0, 0.8);
+        assert!(people_in_sweep(face, Vec3::Z, 5.0, half, &[man(0.0, 5.0)]));
+        assert!(people_in_sweep(face, Vec3::Z, 5.0, half, &[man(1.2, 5.0)]));
+        assert!(!people_in_sweep(face, Vec3::Z, 5.0, half, &[man(3.0, 5.0)]));
+        assert!(!people_in_sweep(face, Vec3::Z, 5.0, half, &[man(0.0, 8.0)]));
+        assert!(
+            !people_in_sweep(face, Vec3::Z, 5.0, half, &[man(0.0, 0.0)]),
+            "behind the face"
+        );
     }
 }

@@ -2235,6 +2235,8 @@ impl Game {
                     _ => None,
                 })
             };
+            self.assaults.people =
+                query_people(&self.scene.people, &self.scene.riders, &self.scene.vehicles);
             self.assaults.drive(
                 &mut world.physics,
                 &mut self.scene.vehicles,
@@ -2291,37 +2293,8 @@ impl Game {
                     vehicle: hers.and_then(|v| v.id),
                     swimming: p.swimming(),
                 };
-                // The people in the sight lines: those on foot, upright
-                // (not limp), and the riders of seats that keep their
-                // bodies in the world (`bIsRiderVulnerable`).
-                self.pursuers.people = self
-                    .scene
-                    .people
-                    .npcs
-                    .iter()
-                    .filter(|n| n.alive && n.ragdoll.is_none())
-                    .map(|n| {
-                        m2_engine::gunner_aim::PersonBody::standing(
-                            n.character.position,
-                            n.character.radius,
-                            n.character.height,
-                        )
-                    })
-                    .chain(self.scene.riders.iter().filter_map(|r| {
-                        let v = self
-                            .scene
-                            .vehicles
-                            .get(r.vehicle)
-                            .filter(|_| r.prop.is_none())?;
-                        let seats = v.spec.seating.as_ref()?;
-                        let seat = &seats.seats[seats.seat(r.seat)?];
-                        // The seated phantom's capsule (from a Xenia
-                        // runtime read), in their seat clip's frame.
-                        seat.flags
-                            .rider_vulnerable
-                            .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame))
-                    }))
-                    .collect();
+                self.pursuers.people =
+                    query_people(&self.scene.people, &self.scene.riders, &self.scene.vehicles);
                 let dropped = self.pursuers.drive(
                     &mut world.physics,
                     &mut self.scene.vehicles,
@@ -8315,4 +8288,37 @@ fn limp_camera(field: &mut Field<'_>, look: Vec2, dt: f32) {
 /// and hold, even on a hill).
 pub fn driverless_controls() -> VehicleControls {
     VehicleControls::default()
+}
+
+/// The people in the world's queries this frame: those on foot,
+/// upright (not limp), and the riders of seats that keep their bodies
+/// in the world (`bIsRiderVulnerable`); gunners' sight lines and
+/// vehicles' looks ahead meet them ([`m2_engine::gunner_aim`]).
+fn query_people(
+    people: &crate::npc::People,
+    riders: &[crate::hijack::Rider],
+    vehicles: &[crate::scene::ParkedVehicle],
+) -> Vec<m2_engine::gunner_aim::PersonBody> {
+    people
+        .npcs
+        .iter()
+        .filter(|n| n.alive && n.ragdoll.is_none())
+        .map(|n| {
+            m2_engine::gunner_aim::PersonBody::standing(
+                n.character.position,
+                n.character.radius,
+                n.character.height,
+            )
+        })
+        .chain(riders.iter().filter_map(|r| {
+            let v = vehicles.get(r.vehicle).filter(|_| r.prop.is_none())?;
+            let seats = v.spec.seating.as_ref()?;
+            let seat = &seats.seats[seats.seat(r.seat)?];
+            // The seated phantom's capsule (from a Xenia runtime
+            // read), in their seat clip's frame.
+            seat.flags
+                .rider_vulnerable
+                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame))
+        }))
+        .collect()
 }
