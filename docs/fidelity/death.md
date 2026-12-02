@@ -116,7 +116,8 @@ and from the co-op session step 0x8245F668. Traced, except where marked:
 9. `World_ClearRemovalList` (0x822975E0) sends every object in the list
    at 0x82F12E18 (16-byte entries, 0x500 bytes, so at most 80) to the
    removal queue. It clears their flag 0x1000000 at +0x9C and empties
-   the list. Open: what fills the list.
+   the list. The list is the round pool
+   ([round-pool-and-seekers.md](round-pool-and-seekers.md)).
 10. The effects library is reset through its slot 9 (0x83133E7C).
     Inferred: running effects are dropped.
 
