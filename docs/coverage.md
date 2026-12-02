@@ -57,6 +57,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Progression mapped ([progression.md](fidelity/progression.md)): unlocks, shop and PDA confirmed script-side; the engine's own achievement grants (cash on save, kill tags, Eat the Heat, Hail and Kill, Shoot to Thrill, co-op) and the online queue; 12 functions named | 12 | 3,415 (8.8%) |
 | 2026-12-02 | Visual effects mapped ([vfx.md](fidelity/vfx.md)): the effect pool and its budgets, component effects, decal projection and kinds, explosion ground marks, and the camera shake system (kicks, timed shakes, springs, limits); 40 functions named | 40 | 3,455 (8.9%) |
 | 2026-12-02 | Player death and recovery mapped ([death.md](fidelity/death.md)): no engine regen (scripts), no engine downed state or checkpoints, co-op revive events and placement, and the world reset a load or retry runs; 13 functions named | 13 | 3,468 (8.9%) |
+| 2026-12-02 | Lua natives audited ([lua-natives.md](fidelity/lua-natives.md)): the 1,020 natives in 30 libraries from the registration table, each marked against the port (721 written, 59 empty on the 360 too, 15 through aliases, 225 not answered) and ranked by script call sites; 41 called gaps, 222 of their 259 sites in `Graphics.Atmosphere`; all 957 addresses were already cited | 0 | 3,468 (8.9%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -137,7 +138,7 @@ code.
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
 | Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
 | World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,183 of 1,576 cited; events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md)); the mission logic itself is in the scripts |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,183 of 1,576 cited; events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) |
 | Saves and profile | ported | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |

@@ -295,5 +295,6 @@ The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
 - The second index of the custom pursuit's lists; where the send reads
   the restrictions.
 - The skirmish template row's two extra numbers; the two extra person
-  tests; whether the shipped scripts use skirmishes.
+  tests. (No shipped script calls the skirmish natives:
+  [lua-natives.md](lua-natives.md).)
 - `FindExitPoint` past the part test; `SpawnPlaneNew`'s argument order.
