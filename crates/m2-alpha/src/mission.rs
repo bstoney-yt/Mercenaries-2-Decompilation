@@ -284,18 +284,33 @@ pub struct Trespass {
 
 /// The radios ([`m2_engine::music_source`]): within a radio's reach (one
 /// whose layer is in and whose playlist the scripts filled) its playlist
-/// plays over the score, a song per visit in the playlist's order; out of
-/// reach the score comes back. Invented: the song per visit (the engine's
-/// own playlist order and its blend are not read) and the cut from the
-/// score to it.
+/// plays over the score, a song per visit; out of reach the score comes
+/// back. The song is a random one of the playlist, never the one just
+/// played (audio research, docs/fidelity/audio-system.md). Invented: how
+/// the draw skips the last song (here one draw over the others), the song
+/// per visit, and the cut from the score to it.
 #[derive(Debug, Default)]
 struct Radio {
     /// The score's cue as the scripts last set it.
     score: Option<String>,
     /// The radio playing over it (its entity, cue, place and reach).
     playing: Option<(u32, String, Vec3, f32)>,
-    /// How many radio songs started.
-    turn: usize,
+    /// The random numbers the song draw takes (the engine's generator).
+    seed: u32,
+    /// The song last started, which the next draw leaves out.
+    last: Option<String>,
+}
+
+/// Song `k` of `len` drawn by `random`, never `last` (when there is
+/// another).
+fn draw_song(len: usize, last: Option<usize>, random: u32) -> usize {
+    match last.filter(|&l| l < len && len > 1) {
+        Some(l) => {
+            let k = random as usize % (len - 1);
+            if k >= l { k + 1 } else { k }
+        }
+        None => random as usize % len.max(1),
+    }
 }
 
 impl Radio {
@@ -319,8 +334,16 @@ impl Radio {
                 if list.is_empty() {
                     return None;
                 }
-                let cue = list[self.turn % list.len()].clone();
-                self.turn += 1;
+                self.seed = self
+                    .seed
+                    .wrapping_mul(0x0019_660d)
+                    .wrapping_add(0x3c6e_f35f);
+                let last = self
+                    .last
+                    .as_ref()
+                    .and_then(|l| list.iter().position(|c| c == l));
+                let cue = list[draw_song(list.len(), last, self.seed >> 16)].clone();
+                self.last = Some(cue.clone());
                 eprintln!(
                     "mission: radio {:#x} at {:.0} plays {cue} ({} in its playlist)",
                     s.entity,
@@ -10301,6 +10324,20 @@ fn send_pursuit_car(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_radio_never_plays_its_last_song_twice() {
+        let mut last = None;
+        let mut seen = [0usize; 3];
+        for r in 0..300u32 {
+            let k = super::draw_song(3, last, r.wrapping_mul(2654435761) >> 7);
+            assert_ne!(Some(k), last);
+            seen[k] += 1;
+            last = Some(k);
+        }
+        assert!(seen.iter().all(|&n| n > 50), "{seen:?}");
+        assert_eq!(super::draw_song(1, Some(0), 7), 0, "one song repeats");
+    }
+
     #[test]
     fn a_cinematic_line_moves_only_its_face_animation() {
         assert!(super::line_flaps(false));
