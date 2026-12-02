@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,253 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,297 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
@@ -114,6 +114,8 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Round pool, homing seekers | mapped ([fidelity/round-pool-and-seekers.md](fidelity/round-pool-and-seekers.md)); the port has no round pool trim or seeker switch timer | trim 0x822979A8; seekers 0x82294878; in hand 0x82291020 | The seeker record's fields; the zones at 0x83632240 |
 | Gravity scale force, seat helpers | mapped ([fidelity/gravity-scale-and-seat-helpers.md](fidelity/gravity-scale-and-seat-helpers.md)); the port throws grenades at 9.81, not 18.8 | force 0x82299110; seat 0x8229CD70; claim 0x8229EB00 | Table 0x83656CD0 |
 | Helicopter idle, leaving a seat | mapped ([fidelity/heli-idle-and-rider-exit.md](fidelity/heli-idle-and-rider-exit.md)); the port has no `HeliIdle` cycle | idle task 0x822AEDB8; exit 0x822A1A28; ground or fall 0x822A23F8 | Inputs 0xE6FA6B1B, 0x11C78A3C; event 0x9E33AD21 |
+| Debris pool weight, small sets | mapped ([fidelity/debris-pool-weight-and-sets.md](fidelity/debris-pool-weight-and-sets.md)); the port uses fixed lifetimes | weight 0x82247080; clear 0x82247FE0 | The weight's inputs per caller |
+| Scripted mind set-up, hearing | mapped ([fidelity/scripted-mind-setup-and-hearing.md](fidelity/scripted-mind-setup-and-hearing.md)); the port has no loudest-sound pick | template switches 0x822D97B8; apply 0x822DD6A0; loudest sound 0x822DAB78 | Switch 0x1's name |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |

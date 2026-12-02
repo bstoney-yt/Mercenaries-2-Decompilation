@@ -108,6 +108,8 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Round pool trim and homing seekers ([round-pool-and-seekers.md](fidelity/round-pool-and-seekers.md)): over 50 rounds, one older than 200 ticks is removed per tick; seeker threshold lists and the target switch timer; weapons put in the hand or thrown away; 26 functions cited | 26 | 7,908 (20.4%) |
 | 2026-12-02 | Gravity scale forces and seat helpers ([gravity-scale-and-seat-helpers.md](fidelity/gravity-scale-and-seat-helpers.md)): thrown items fall at the world pull plus 9.8 × (GravityScale − 1), the impact queue post, exit slide ticks, whether a seat can be taken, a 1.1× claim margin; 24 functions newly cited | 24 | 7,932 (20.4%) |
 | 2026-12-02 | The helicopter idle task and leaving a seat ([heli-idle-and-rider-exit.md](fidelity/heli-idle-and-rider-exit.md)): `HeliIdle` move, circle and hover with random inputs every 0.5 s; exit search and slide; snap to ground from 0.1 m, fall from 3 m; 30 functions newly cited | 30 | 7,962 (20.5%) |
+| 2026-12-02 | Debris pool weight and small sets ([debris-pool-weight-and-sets.md](fidelity/debris-pool-weight-and-sets.md)): a slot's weight 0.5 × (1 − age/5) + 0.5 × importance, the pool clear, eight-slot overrides; 22 functions newly cited | 22 | 7,984 (20.6%) |
+| 2026-12-02 | A person's mind: set-up and hearing ([scripted-mind-setup-and-hearing.md](fidelity/scripted-mind-setup-and-hearing.md)): `AiLimits` field order into the behaviour word, what `VIP` and switch 0x1 do, the loudest sound by 2, 5 and 10 m bands, passengers leave on a hostile boarder; 22 functions newly cited | 22 | 8,006 (20.6%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -120,12 +122,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 7,962
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 8,006
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,565 | 71% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,609 | 71% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -136,7 +138,7 @@ functions).
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,095 | 651 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,753 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,797 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |

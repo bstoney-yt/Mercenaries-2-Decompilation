@@ -49,6 +49,9 @@ now given to these functions in the project's Ghidra database
   | 0x4000 | 0x528A268C | `NoExitVehicle` |
 
   An unknown hash changes nothing.
+  The template sets twelve of the bits from its `AiLimits` record;
+  `VIP`, `NoCover` and bit 0x1 come only from scripts
+  ([scripted-mind-setup-and-hearing.md](scripted-mind-setup-and-hearing.md)).
 - Traced: the **action posts** (`AiAct_*`). Each acts on the person's
   weapon or the move bus (0x83238F90), then, in a networked game with
   more than one player, sends a message of its own kind to the host:
