@@ -14134,9 +14134,11 @@ fn demolish_for_screenshot(
             game.destruction.damage(i)
         );
     }
-    // No rocket left her (she hasn't landed where she stands): blasts at
-    // its middle as a rocket's would be, to see it come down all the same.
-    if game.combat.last_launch.is_none()
+    // No rocket left her (she hasn't landed where she stands), or none
+    // did it any harm (at the Cumana bridge they burst 3 m from her, short
+    // of it): blasts at its middle as a rocket's would be, to see it come
+    // down all the same.
+    if (game.combat.last_launch.is_none() || game.destruction.damage(i) <= 0.0)
         && let (Some(world), Some(install)) =
             (game.scene.world.as_mut(), game.scene.install.as_ref())
     {
@@ -14149,7 +14151,7 @@ fn demolish_for_screenshot(
                     .blast(world, &mut game.scene.props, Some(install), blast);
             }
             eprintln!(
-                "demolish: no rocket left her; direct blast {} at {at:.1}: damage {:.0}",
+                "demolish: no rocket reached it; direct blast {} at {at:.1}: damage {:.0}",
                 k + 1,
                 game.destruction.damage(i)
             );

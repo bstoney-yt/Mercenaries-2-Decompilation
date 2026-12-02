@@ -338,6 +338,11 @@ pub struct Templates {
     pub vehicle_classes: HashMap<u32, u8>,
     /// Each template's exhausts, by id ([`crate::vehicle_parts`]).
     pub exhausts: HashMap<u32, Vec<crate::vehicle_parts::Exhaust>>,
+    /// Each template's junction flow control, by id
+    /// ([`crate::flow_control`]).
+    pub flow_controls: HashMap<u32, crate::flow_control::Kind>,
+    /// The dynamic-road templates, by id ([`crate::dynamic_road`]).
+    pub dynamic_roads: HashMap<u32, crate::dynamic_road::Template>,
     /// Each template's `Winch`, by id ([`crate::winch`]).
     pub winches: HashMap<u32, crate::winch::WinchParams>,
     /// Each template's `ConnectPoint`s, by id ([`crate::winch`]).
@@ -1247,6 +1252,10 @@ impl Templates {
             sound_gears,
             vehicle_classes: crate::vehicle_class::read(&db),
             exhausts: crate::vehicle_parts::read(&db),
+            flow_controls: crate::flow_control::read(&db),
+            dynamic_roads: crate::dynamic_road::read(&db, |m| {
+                crate::dynamic_road::model_nodes(source, m)
+            }),
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),
             car_wheels: crate::tuning::car_wheels(&db),
@@ -1597,6 +1606,12 @@ pub struct WorldIndex {
     pub roads: Vec<Road>,
     /// Where roads meet (`RoadIntersection`).
     pub junctions: Vec<Junction>,
+    /// The junctions' flow controls: the road pieces and the light and
+    /// stop-sign props with a `PopulationFlow` ([`crate::flow_control`]).
+    pub flow_controls: Vec<crate::flow_control::Spot>,
+    /// The bridge and elevated-freeway pieces whose roads close when they
+    /// go ([`crate::dynamic_road`]).
+    pub dynamic_roads: Vec<crate::dynamic_road::Piece>,
     /// The areas' traffic and passers-by (`PopulationDensity`).
     pub zones: Vec<crate::population::DensityZone>,
 }
@@ -1892,6 +1907,14 @@ impl WorldIndex {
                     }
                 }
                 world.add_junctions(&layer);
+                world.flow_controls.extend(crate::flow_control::placed(
+                    &layer,
+                    &assets.templates.flow_controls,
+                ));
+                world.dynamic_roads.extend(crate::dynamic_road::placed(
+                    &layer,
+                    &assets.templates.dynamic_roads,
+                ));
                 world.zones.extend(crate::population::read_zones(
                     &layer,
                     e.name_hash,
