@@ -14,6 +14,9 @@ the port already has. It covers:
 The low-level mixing (XAudio voices, the mixer) is replaced in the port
 and is only named here.
 
+Banks, the music player's crossfades, the frame's hand-off to Pal and
+the one-shot pools are in [audio-system.md](audio-system.md).
+
 Addresses are in the Xbox 360 program (base 0x82000000). Everything is
 described in our own words; no decompiler output is reproduced. Evidence
 labels are from [README.md](README.md). Names in `code font` are the names

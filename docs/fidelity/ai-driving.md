@@ -10,6 +10,10 @@ maps what the port does not have yet:
 - how a road driver reacts to a car close ahead: creeping, swerving,
   braking, spinning out.
 
+The path follower's reach and point search, giving up when stuck, the
+`Follow` role and how convoys and escorts are built are on
+[ai-vehicle-following.md](ai-vehicle-following.md).
+
 Addresses are in the Xbox 360 program (base 0x82000000). Everything is
 described in our own words; no decompiler output is reproduced. Evidence
 labels are from [README.md](README.md). Names in `code font` are the names
@@ -225,4 +229,5 @@ do. Inferred.
 - What the three driver animations show.
 - The mind's +0x528 and the road's +0x20 scale.
 - The junction flow control (stop lines), already noted open in
-  `road_driver.rs`.
+  `road_driver.rs`; the 360's side is now mapped in
+  [roads.md](roads.md#passing-a-junction-traced-0x82234778).

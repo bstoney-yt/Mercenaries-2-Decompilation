@@ -15,6 +15,7 @@
 
 pub mod ai;
 pub mod ai_anchor;
+pub mod ai_board;
 pub mod ai_close;
 pub mod ai_cover;
 pub mod ai_dither;
@@ -36,6 +37,7 @@ pub mod blend;
 pub mod boat_attack;
 pub mod camera_blend;
 pub mod camera_focus;
+pub mod camera_shake;
 pub mod car_attack;
 pub mod car_driver;
 pub mod collision_layers;
@@ -97,6 +99,7 @@ pub mod spawn_sound;
 pub mod stagger;
 pub mod stand_idle;
 pub mod standin;
+pub mod stimulus;
 pub mod stream;
 pub mod surface;
 pub mod tank_attack;

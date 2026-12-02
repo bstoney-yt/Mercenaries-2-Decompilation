@@ -20,7 +20,7 @@ found by hashing guesses; the others are given by value.
 |---|---|---|
 | A civilian's casualty meter (100, knocked down under 1) | 0x822D7D50, 0x822D9990 | `npc.rs` |
 | Areas' traffic and passers-by (`PopulationDensity` regions, lists, priority) | read from the data only | `population.rs` |
-| Spawners (`PopulationSimpleSpawner`), path spawners | 0x82242048, 0x822413A0 | `population.rs`, `npc.rs` |
+| Spawners (`PopulationSimpleSpawner`), path spawners; the engine in [spawners.md](spawners.md) | 0x82242048, 0x822413A0 | `population.rs`, `npc.rs` |
 | Melee bash (who is struck, `MeleeBash` cells) | 0x8222A828, 0x8222AFE8, 0x8222B2E8 and others | `m2-engine` `melee.rs`, `combat.rs` |
 | Swimming (in at half standing height, gaits `SwimWalkSpeed`...) | 0x82171330, 0x821715F8, 0x82177830, schema 0x823EAE98 | `player.rs`, `npc.rs`, `hero_action.rs` |
 | Ladders | see [usables.md](usables.md) | `ladder.rs` |
@@ -88,6 +88,8 @@ cone, which also sets the brain's in-view flag. The cone is built from
 60° × 0.6 through a sine table. Inferred: a half-angle of 36°.
 
 ### Walking the sidewalks
+
+How the route is built and followed: [pedestrian-movement.md](pedestrian-movement.md).
 
 - `JustWalk` follows the sidewalk route (a record in table 0x8365739C,
   re-planned when the path runs out). Traced.

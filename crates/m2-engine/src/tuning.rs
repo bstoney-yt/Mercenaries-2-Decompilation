@@ -1768,6 +1768,28 @@ pub fn human_motion(db: &Layer<'_>) -> HashMap<u32, crate::on_foot::HumanMotion>
         .collect()
 }
 
+/// Every person template's whole `_HumanPhysics` record
+/// ([`crate::on_foot::HumanPhysics`], all 33 fields), by id; a field the
+/// record lacks keeps the program's default.
+pub fn human_physics(db: &Layer<'_>) -> HashMap<u32, crate::on_foot::HumanPhysics> {
+    use crate::on_foot::{HUMAN_PHYSICS, HumanPhysics};
+    let physics = Table::new(db, "_HumanPhysics");
+    physics
+        .records
+        .keys()
+        .filter_map(|&id| {
+            let record = physics.of_template(id).first()?;
+            let mut p = HumanPhysics::default();
+            for (v, (name, _)) in p.values.iter_mut().zip(HUMAN_PHYSICS) {
+                if let Some(x) = physics.float(record, name_hash(name)) {
+                    *v = x;
+                }
+            }
+            Some((id, p))
+        })
+        .collect()
+}
+
 /// Every person template's `_HumanPhysics` `TossGetupSeconds` (+0x80; 3.0
 /// on every human template, PC data), by id: how long someone thrown off
 /// a vehicle lies before getting up (0x822A1B70's toss, through

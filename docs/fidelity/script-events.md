@@ -8,7 +8,8 @@ decompiler output is reproduced. Evidence labels are from
 [README.md](README.md). Names in `code font` are the names now given to
 these functions in the project's Ghidra database (2026-12-01).
 
-The port's version is `m2-game` `events.rs`.
+The port's version is `m2-game` `events.rs`. What each kind reads, tests
+and passes is in [script-event-kinds.md](script-event-kinds.md).
 
 ## Summary
 
