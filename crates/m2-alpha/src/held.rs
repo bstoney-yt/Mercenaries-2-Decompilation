@@ -107,6 +107,10 @@ pub struct Held {
     /// [`m2_engine::stagger::Direction`]: the `Upright` `StaggerShort`,
     /// `StaggerInPlace` and `StaggerLong` rows of each `DamageDirection`.
     pub staggers: [[Option<usize>; 4]; 3],
+    /// Whether each stagger's row is `Driven` (its clip moving her): the
+    /// `StaggerLong` rows are, `gravity`
+    /// ([`m2_assets::animation_table::action_driven_hurt`]).
+    pub staggers_driven: [[table::Driven; 4]; 3],
 }
 
 /// The upright locomotion node's second idle: entry 12 of its handle
@@ -165,6 +169,12 @@ pub struct Moves {
     /// Carrying someone: standing, walking and running, the `Carrying`
     /// locomotion node's gaits ([`hero_action::CARRY_GAITS`]).
     pub carrying: [Option<usize>; 3],
+    /// `Carrying` `Pickup` and `Drop`: lifting someone onto her shoulder
+    /// and putting them down. Both rows are `Driven` `true`
+    /// ([`m2_assets::animation_table::action_driven`]): the clip's root
+    /// moves her ([`crate::player::Player::start_driven`]).
+    pub carry_pickup: Option<usize>,
+    pub carry_drop: Option<usize>,
     /// The human state table, if the archive has it: which stance and
     /// action each message leads to ([`m2_engine::human_state`]).
     pub states: Option<std::sync::Arc<m2_assets::human_states::HumanStates>>,
@@ -472,9 +482,14 @@ pub fn resolve(
                 index(p.clip)
             })
         });
+        let staggers_driven = m2_engine::stagger::Stagger::ALL.map(|s| {
+            m2_engine::stagger::Direction::ALL
+                .map(|d| table::action_driven_hurt(actions, "Upright", s.name(), Some(d.hash())))
+        });
         held.push(Held {
             windup,
             staggers,
+            staggers_driven,
             settled: by_handle(SETTLED_HANDLE),
             fidget: by_handle(m2_assets::name_hash(FIDGET_HANDLE)),
             sweeps,
@@ -506,6 +521,12 @@ pub fn resolve(
             let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
             index(p.clip)
         }),
+        carry_pickup: table::action_handle(actions, "Carrying", "Pickup")
+            .and_then(|h| table::handle_clip(t, h, who, table::RIFLE, fits))
+            .and_then(|p| index(p.clip)),
+        carry_drop: table::action_handle(actions, "Carrying", "Drop")
+            .and_then(|h| table::handle_clip(t, h, who, table::RIFLE, fits))
+            .and_then(|p| index(p.clip)),
         states: None,
     }
 }
@@ -554,6 +575,8 @@ mod tests {
             run_stop: None,
             knockdown: None,
             carrying: [Some(20), Some(21), Some(22)],
+            carry_pickup: None,
+            carry_drop: None,
             states: None,
         }
     }
