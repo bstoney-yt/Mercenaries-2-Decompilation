@@ -54,6 +54,7 @@ per-item exception only when the original data or code proves it.
 | [weapon-mounts-and-inventory.md](weapon-mounts-and-inventory.md) | Stow, equip, drop and pickup of a carried weapon, weapon mounts, magazine clip events |
 | [mind-path-trail.md](mind-path-trail.md) | A mind's path trail: nodes, corners, Hermite pieces, closest point; strongest percepts |
 | [round-pool-and-seekers.md](round-pool-and-seekers.md) | The round pool's trim, homing seekers' targets, weapons put in the hand or thrown away |
+| [gravity-scale-and-seat-helpers.md](gravity-scale-and-seat-helpers.md) | Gravity scale forces, impact queue post, exit slide ticks, seat and claim helpers |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
