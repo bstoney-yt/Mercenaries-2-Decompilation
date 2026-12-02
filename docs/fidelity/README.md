@@ -44,6 +44,7 @@ per-item exception only when the original data or code proves it.
 | [ai-state-tree.md](ai-state-tree.md) | The AI state tree and its selectors, interest scoring, the stimulus pool |
 | [melee-and-state-machine-plumbing.md](melee-and-state-machine-plumbing.md) | Melee events, model state machine resources and their script machine, queue plumbing |
 | [ui-renderer-and-event-readers.md](ui-renderer-and-event-readers.md) | The Flash UI draw layer, kill volumes, event queues with several readers |
+| [pursuit-units-and-sm-instances.md](pursuit-units-and-sm-instances.md) | Pursuit units' leash, hunt order and spawn points; state machine instances; the heat grid |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
