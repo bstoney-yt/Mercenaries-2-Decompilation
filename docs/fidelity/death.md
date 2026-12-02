@@ -183,5 +183,4 @@ object-death event.
 - `Player.GetRetryPosition` (0x8233F3D8) is not in the port. No shipped
   script calls it ([lua-natives.md](lua-natives.md)).
 - What 0x821F0558 resets: vector code.
-- What fills the list at 0x82F12E18.
 - The other three in-game states in 0x824393F8.
