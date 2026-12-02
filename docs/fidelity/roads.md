@@ -21,9 +21,11 @@ spawning and driving are in [ai-driving.md](ai-driving.md).
   needed, the program builds a runtime record for it (`RtRoadIntersection`,
   196 bytes): each arm's position, heading and road, which arms may
   run together, and the arm count.
-- A car approaching a junction **registers** with it and then obeys one
-  of three control modes: **lights** (2), a **single-file queue** (3), or
-  **turn arms** (4, falls back to 3).
+- Each **traffic controller** entity (a stop sign, traffic light or yield
+  piece, from its `PopulationFlow` record) registers with the nearest
+  junction and runs one of four modes: **stop sign** (1, claims the
+  road), **lights** (2), a **single-file yield queue** (3), or **turn
+  arms** (4, falls back to 3). Cars obey the controller.
 - Light junctions run a 30 s four-phase cycle alternating odd and even
   arms: 10 s go and 5 s amber for each pair (Traced timing; that signals
   0 and 2 are go and amber is Inferred).
@@ -69,17 +71,32 @@ can't be driven into from here; the details of the lane test are Open.
 
 ## Passing a junction (Traced, 0x82234778)
 
-Each car has a small junction-user record: back-off timer (+0), claimed
-road (+4), car (+8), state (+0x10), mode (+0x14), entry arm (+0x18), last
-signal (+0x1C) and a queue of up to nine cars ahead (+0x20..+0x40).
+The junction user is a **traffic controller**, not a car (corrected
+2026-12-02 from the junction port). `JunctionUser_Add` (0x823FFF88) makes
+one 0x5C-byte record (`RtFlowControl`, table 0x83657774, keyed 0x8365778C)
+for each entity whose `PopulationFlow` component (0x83654608) has a
+non-zero `FlowControlTypeEnum`, copying that value in as the mode (+0x14).
+`JunctionUser_Remove` (0x82400028) leaves the junction and deletes the
+record. The enum and the modes below line up: None 0 (no record),
+StopSign 1, TrafficLight 2, Yield 3, YieldT 4. In `vz.wad` (From samples)
+the 46 cross pieces are Yield, the 41 T pieces YieldT, 4 traffic-light
+props TrafficLight, 3 stop-sign props StopSign, and the 12 layer records
+None.
 
-`JunctionUser_Update` runs per car:
+Record fields: back-off timer (+0), claimed road (+4), controller entity
+(+8), state (+0x10), mode (+0x14), entry arm (+0x18), last signal (+0x1C)
+and a queue of up to nine cars waiting (+0x20..+0x40). The 40 m search
+below uses the controller entity's position. Drivers find a controller
+through the road-claim table (0x822B81A0) and obey it in 0x822B9210
+(Traced by the porting thread; not re-read here).
+
+`JunctionUser_Update` runs per controller:
 
 | State | What happens |
 |---|---|
 | -1 | Count the back-off down; at 0 go to state 0. |
 | 0 | Find a junction (`JunctionUser_FindJunction` 0x82234D00) and enter it (`JunctionUser_Enter` 0x82235B88). On failure, back off for a time that grows by one each failure from 10 to 30 (frames, Inferred) and wraps back to 10. |
-| 1 | If the road under the car is no longer drivable (type 2 or 4), leave the junction (`JunctionUser_Leave` 0x822345B0) and go to state 0. Otherwise act by mode (below). |
+| 1 | If the road under the controller is no longer drivable (type 2 or 4), leave the junction (`JunctionUser_Leave` 0x822345B0) and go to state 0. Otherwise act by mode (below). |
 
 **Finding the junction.** Of the runtime junctions within 40 m (squared
 distance under 1,600), up to 16 are collected and the nearest is taken
@@ -87,30 +104,30 @@ distance under 1,600), up to 16 are collected and the nearest is taken
 
 **Entering** by mode:
 
-- **Mode 1:** claim the road only (table 0x836576F8, car as key).
-- **Mode 2, lights** (`JunctionUser_EnterLights` 0x82235958): pick the
+- **Mode 1, StopSign:** claim the road only (table 0x836576F8, controller as key). Stop signs never take effect on the 360: the road they would claim is never set (found by the junction port, #992; not re-read here).
+- **Mode 2, TrafficLight** (`JunctionUser_EnterLights` 0x82235958): pick the
   entry arm (`JunctionUser_PickEntryArm` 0x822354B0, the arm most in line
-  with the car's heading, better than -2.0), drop other claims on the
+  with the controller's heading, better than -2.0), drop other claims on the
   arms (0x82235750), claim the junction, and create its light record
   (0x836577D8) or add one user to it.
-- **Mode 3, queue; mode 4, turn arms** (`JunctionUser_EnterQueue`
+- **Mode 3, Yield (queue); mode 4, YieldT (turn arms)** (`JunctionUser_EnterQueue`
   0x82235AB0): mode 4 first finds the left, straight and right arms
   (`JunctionUser_PickArms` 0x822352A8) and falls back to mode 3 if any is
-  missing. Then the car claims every arm road of the junction.
+  missing. Then the controller claims every arm road of the junction.
 
 **Each frame in state 1:**
 
 - **Lights** (`JunctionUser_ReadLight` 0x82235128): the light's phase
-  (record +8, 0 to 3) and whether the car's entry arm is odd or even give
+  (record +8, 0 to 3) and whether the controller's entry arm is odd or even give
   its signal. Odd arms: phase 0 gives signal 0, phase 1 gives 2, phases 2
   and 3 give 1. Even arms: phase 2 gives 0, phase 3 gives 2, phases 0 and
-  1 give 1. When the signal changes, the driver gets message 0x6619CF60
+  1 give 1. When the signal changes, the controller entity gets message 0x6619CF60
   with 0xB2CCCC51 (signal 0), 0xBD6303F1 (1) or 0x2D7ED520 (2).
   Inferred: 0 is green, 2 amber, 1 red.
 - **Queue:** the first car in the queue is kept while
   `JunctionUser_StillQueued` (0x82234688) holds: within 30 m, and either
-  within 10 m or the other car's facing points back toward us (its
-  forward dotted with the offset from us to it is 0 or less). Otherwise it is dropped and the queue
+  within 10 m or that car's facing points back toward the controller (its
+  forward dotted with the offset from the controller to it is 0 or less). Otherwise it is dropped and the queue
   moves up.
 - **Turn arms:** the same test for the cars held for the left and
   straight arms, each refilled from the next slot when it clears.
@@ -123,7 +140,7 @@ one user off the light record and frees it at 0.
 The light record lives in the `RtFlowCycleTimer` table (0x836577C0,
 68-byte records). Fields: time (+0), cycle length (+4), current phase
 (+8), phase count (+0xC), users (+0x10), and the end time of each phase
-from +0x14. A junction's first light user creates one with cycle 30.0,
+from +0x14. A junction's first light controller creates one with cycle 30.0,
 4 phases ending at 10.0, 15.0, 25.0 and 30.0, and 1 user.
 
 The component update (0x8240ADF8, run every frame from the frame update
@@ -139,10 +156,11 @@ So a light cycles every **30 s**: phase 0 for the first 10 s, phase 1
 for 5 s, phase 2 for 10 s and phase 3 for 5 s. With the arm mapping
 above, the odd arms get 10 s of signal 0 and 5 s of signal 2, then 15 s
 of signal 1, while the even arms run the opposite half. The timer starts
-when the first car comes to the junction, not when the level loads.
+when the junction's first light controller registers with it (confirmed
+by the junction port, #992), not on a car's arrival.
 Each junction has its own timer, so two junctions are not in step.
 
-The same update then runs every junction user (`JunctionUser_Update`, on
+The same update then runs every junction controller (`JunctionUser_Update`, on
 table 0x8365778C) with the frame time.
 
 ## Junctions near the player (Traced, 0x822336C8)
@@ -277,8 +295,8 @@ the road or neighbour at each end.
 The port drives its traffic along roads and picks turns at junctions
 (`crates/m2-alpha/src/roads.rs`). It notes as not ported: "junctions'
 stop lines and flow control". This page supplies that part: the junction
-user states, the three control modes, the 30 s light cycle and the queue
-distances (30 m, 10 m). The port also has no route graph costs, no lane
+controller states, the four control modes, the 30 s light cycle and the queue
+distances (30 m, 10 m). The port also has no route graph costs and no lane
 counters. All are in the port checklist sent with this page. Dynamic
 roads are ported in `crates/m2-engine/src/dynamic_road.rs`: each piece's
 two ends are built as above, the roads its build closes are closed at
@@ -288,7 +306,8 @@ layer's prop wrecked) closes its road and the roads at its ends
 
 ## Open
 
-- ~~What decides a junction's control mode~~ Settled: see "Who controls a junction" below.
+- Answered 2026-12-02: the control mode is the controller entity's
+  `PopulationFlow` `FlowControlTypeEnum` (see Passing a junction).
 - What lane kinds 0 and 1 mean exactly. Open lanes for the route graph are
   kind 0, while the cursor takes kind 1 at a junction and 0 or 1 when
   changing lanes. The port drives kind 0.
@@ -298,7 +317,7 @@ layer's prop wrecked) closes its road and the roads at its ends
 - Whether a building brought down through the death queue (0x831AD128)
   also posts the object event; the port takes any destroyed object as
   one.
-- The readers of `ModelName` (29 uncited), the next round.
+- The `ModelName` readers are mapped in [components.md](components.md).
 
 ## Who controls a junction (Traced, 2026-12-02)
 
