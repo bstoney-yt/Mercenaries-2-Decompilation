@@ -3026,6 +3026,7 @@ impl Npc {
     ///   crash) is scanned toward (`aimedscan`, 0x822E0D68's scan for what
     ///   he may scan but not attack); the dive's roll is even; `attack`
     ///   decays 0.99 and `react` 0.98 an update (invented for `react`).
+    #[allow(clippy::too_many_arguments)]
     fn think_goals(
         &mut self,
         events: &[m2_engine::stimulus::Event],
