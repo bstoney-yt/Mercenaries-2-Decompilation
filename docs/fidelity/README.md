@@ -43,6 +43,7 @@ per-item exception only when the original data or code proves it.
 | [flight.md](flight.md) | Helicopters and boats checked (no damage spin), strike planes' flight: curve, bank, drops, lead-in, leaving at the map edge |
 | [progression.md](progression.md) | Unlocks, shop, PDA (script-side), the engine's achievement grants and leaderboard |
 | [vfx.md](vfx.md) | Particle effect pool and budgets, decals, camera shake; screen effects |
+| [particles.md](particles.md) | Particle effects in depth: template and component fields, keyed settings, how many particles and where, following objects, hardpoints and bones, when an effect ends, and the port checklist |
 | [death.md](death.md) | Health and regen, downed versus dead, co-op revive, retry and the load reset |
 | [lua-natives.md](lua-natives.md) | Every native the 360 registers, what the port answers, and the gaps ranked by script calls |
 | [lua-native-calls.md](lua-native-calls.md) | Each native's handler and the engine functions it calls past the binding layer ([full table](lua-native-calls.tsv)); the binding helpers; the used gaps with their callees |

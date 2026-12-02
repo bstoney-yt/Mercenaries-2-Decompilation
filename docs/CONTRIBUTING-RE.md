@@ -65,14 +65,14 @@ counts and method: [coverage.md](coverage.md).
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 418 |
-| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 94 |
+| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 102 |
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 967 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,327 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 288 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 184 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 185 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 223 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 34 |
-| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 61 |
+| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
 
 The ranges were named from the strings, class names and Lua natives their
 functions use. Their edges are rounded to 64 KB, so they're approximate.
@@ -99,7 +99,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Civilians (passers-by, panic) | mapped ([fidelity/civilians.md](fidelity/civilians.md)) | brain 0x823041C8; panic causes 0x82305550; fast cars 0x82304E68; flee 0x82301428 | Where `PopulationDensity`'s counts are read |
 | Helicopters, boats, strike planes | mapped ([fidelity/flight.md](fidelity/flight.md)); handling already ported | plane step 0x823927D8; curve 0x82393FC0; straight and drops 0x82394890 | What the plane's run-in state 3 looks for |
 | Progression, achievements | mapped ([fidelity/progression.md](fidelity/progression.md)); unlocks and shop are script | kill grants 0x82448490; cash grants 0x8239E570; online queue 0x822136D0 | The weapon tags of the kill achievements |
-| Particles, decals, camera shake | mapped ([fidelity/vfx.md](fidelity/vfx.md)); damage view is the HUD movie's | effects frame 0x821DB500; decals 0x821E59A8; shake 0x824BE280, 0x824B8FA8 | Decal caps and lifetime; tyre marks |
+| Particles, decals, camera shake | mapped ([fidelity/vfx.md](fidelity/vfx.md), emitters and attachment in [fidelity/particles.md](fidelity/particles.md)); damage view is the HUD movie's | effects frame 0x821DB500; emit counts 0x821DBE70; emit 0x821D7E50; hardpoint effects 0x8222FA68; decals 0x821E59A8; shake 0x824BE280, 0x824B8FA8 | Decal caps and lifetime; tyre marks; who reads `EffectVelocityControl` |
 | Death and recovery | mapped ([fidelity/death.md](fidelity/death.md)); regen, sickbay and retry are script | load reset 0x8230C740; player slots 0x82439D88 | What 0x821F0558 resets |
 | Explosions and destruction | partial; fire and damage stages mapped ([fidelity/damage.md](fidelity/damage.md)) | rigid push 0x8215CBC8; part damage 0x82399040; fire area 0x8220D160; vehicle stages 0x82252150; `BuildingDestruction` unread | The impulse on a vehicle wrecked by a blast; the damage chatter event names |
 | Soldier AI | partial | soldier step 0x822B3130; planner and tasks ([fidelity/ai-planner.md](fidelity/ai-planner.md)) 0x822D90D8, 0x822EA808, 0x822D94D8; stimuli ([fidelity/stimuli.md](fidelity/stimuli.md)) 0x822F38D8, 0x822F2F90, 0x822F4178; minds and goals ([fidelity/ai-minds.md](fidelity/ai-minds.md)) 0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258 | The combat mover (being ported), grenade throws; which calls 0x822DAA18, 0x822C95D8 and 0x822D8890 make; what sets a person's line-of-fire flag 0x8000000; what sets the vehicle state bits (4, 6 to 12, 44, 58); which goals carry a forced task chain |
