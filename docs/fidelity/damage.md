@@ -205,9 +205,10 @@ reader. Traced:
 
 **`BuildingDestruction` is loaded but never read.** Its only references
 are its registration, its schema reader and the level-wide table clear
-(0x8221BA10). Traced (a search for every address that builds the
-table's base). Open: whether something reaches it indirectly; nothing
-was found. So a building's collapse in the shipped game does not use
+(0x8221BA10). Inferred: the search matches the usual two-instruction
+way the program builds an address and can miss other forms; the
+table's own registration and reader were both found by it. Open:
+whether something reaches it another way; nothing was found. So a building's collapse in the shipped game does not use
 `DestructionRadius`, `DestructionDelay` or `CollapseTemplate`; the
 collapse the port already has (`destruct.rs`) comes from the death
 path. `ArmorHintEnum` on the type hint is an AI hint, not a damage
