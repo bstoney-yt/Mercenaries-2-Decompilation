@@ -4905,8 +4905,10 @@ impl Combat {
     /// round that goes into a vehicle of its row
     /// ([`m2_engine::weapons::goes_into_vehicle`]; a gun of no key fires a
     /// `Bullet`) is cast again from 2 m before the hit to 2 m after it, and
-    /// who it meets there takes the same hit. Inferred: her body in the
-    /// seat is a person's capsule standing 1 m up from her seat's origin.
+    /// who it meets there takes the same hit. Her body in the seat is the
+    /// seated phantom's capsule ([`m2_engine::weapons::SEATED_CAPSULE`],
+    /// from a Xenia runtime read) at her place, turned as her vehicle is
+    /// (inferred).
     fn round_into_her_car(
         &self,
         f: &Field<'_>,
@@ -4931,14 +4933,15 @@ impl Combat {
             return false;
         }
         let start = from + dir * (t - INTO_VEHICLE_REACH);
-        ray_capsule(
-            start,
-            dir,
+        let turn = f
+            .physics
+            .vehicle_transform(id)
+            .map_or(Quat::IDENTITY, |m| m.to_scale_rotation_translation().1);
+        let (a, seg, r) = m2_engine::weapons::seated_capsule(Mat4::from_rotation_translation(
+            turn,
             f.player.character.position,
-            Vec3::Y * 1.0,
-            BODY_RADIUS,
-        )
-        .is_some_and(|s| s <= 2.0 * INTO_VEHICLE_REACH)
+        ));
+        ray_capsule(start, dir, a, seg, r).is_some_and(|s| s <= 2.0 * INTO_VEHICLE_REACH)
     }
 
     /// Her round that struck an AI vehicle `t` along `dir` from `from`

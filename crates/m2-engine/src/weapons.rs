@@ -874,6 +874,30 @@ pub enum Trigger {
 /// hit to this far after it). From the 360 code.
 pub const INTO_VEHICLE_REACH: f32 = 2.0;
 
+/// A seated rider's body as a round into the vehicle meets it: the
+/// capsule their `HumanPhys` phantom takes while seated, in the phantom's
+/// own frame (end `A`, end `B`, radius). From a Xenia runtime read (the
+/// riders research, round 4: the on-foot capsule, radius 0.4 from
+/// (0, 1.4, 0) to (0, 0.4, 0), is swapped for this one from the moment she
+/// gets in); 0x8216E330 casts the round's segment against this shape
+/// (body+0x34, +0x10). Not read: exactly when the swap happens, and the
+/// phantom's turn (taken as the vehicle's).
+pub const SEATED_CAPSULE: (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) = (
+    m2_math::glam::Vec3::new(0.0159, 1.5453, -0.2428),
+    m2_math::glam::Vec3::new(0.0159, 1.0744, -0.2428),
+    0.4,
+);
+
+/// [`SEATED_CAPSULE`] in the world for a phantom at `frame` (its origin
+/// and turn): one end, the segment to the other, the radius.
+pub fn seated_capsule(
+    frame: m2_math::glam::Mat4,
+) -> (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) {
+    let (a, b, r) = SEATED_CAPSULE;
+    let a = frame.transform_point3(a);
+    (a, frame.transform_point3(b) - a, r)
+}
+
 /// Whether a round of `DamageKey` `round` striking a vehicle whose
 /// `ModifierKey` is `row` goes on into it to hit who rides inside, as the
 /// 360's hit applies it (`Hit_Apply` 0x8228BFA8): a `Bullet` into a `Car`,
