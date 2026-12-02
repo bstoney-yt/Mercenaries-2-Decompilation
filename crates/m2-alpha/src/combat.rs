@@ -7995,6 +7995,14 @@ impl Combat {
                 .collect();
             m2_engine::blast_cover::share(mode, &clear)
         };
+        // Found by its box search: a person whose body (their capsule's
+        // box) meets the box ±reach about it, past the reach too in its
+        // corners, where the falloff leaves the template's least
+        // ([`m2_engine::blast_cover::found_damage`], 0x82291640).
+        let body =
+            |feet: Vec3, r: f32, h: f32| (feet - Vec3::new(r, 0.0, r), feet + Vec3::new(r, h, r));
+        let hit_by =
+            |d: f32| m2_engine::blast_cover::found_damage(b.damage, b.min_damage, reach, d);
         let mut killed = false;
         for j in 0..f.people.npcs.len() {
             // Their own row of the damage table for its `DamageKey`; all
@@ -8003,22 +8011,30 @@ impl Combat {
                 Some(_) => self.on_person(&f.people.npcs[j], b.key),
                 None => 1.0,
             };
-            let cover = {
+            let (is_found, cover) = {
                 let n = &f.people.npcs[j];
-                if n.chest().distance(at) < reach {
-                    through(n.character.position, n.feet())
-                } else {
-                    1.0
-                }
+                let c = &n.character;
+                let (lo, hi) = body(c.position, c.radius, c.height);
+                let is_found = m2_engine::blast_cover::found(at, reach, lo, hi);
+                (
+                    is_found,
+                    if is_found {
+                        through(c.position, n.feet())
+                    } else {
+                        1.0
+                    },
+                )
             };
             let n = &mut f.people.npcs[j];
             let d = n.chest().distance(at);
-            if d < reach {
+            if is_found {
                 // No push of its own (0x8215C560 pushes only a ragdoll
                 // that runs): the launch throws them once limp.
-                killed |= n.hurt_by_blast(b.damage_at(d) * scale * cover, Vec3::ZERO, b.key, at)
-                    && n.soldier;
-                self.launch_person(&mut f.people.npcs, j, at, (b.radius, b.max_force));
+                killed |=
+                    n.hurt_by_blast(hit_by(d) * scale * cover, Vec3::ZERO, b.key, at) && n.soldier;
+                if d < reach {
+                    self.launch_person(&mut f.people.npcs, j, at, (b.radius, b.max_force));
+                }
                 f.people.npcs[j].panic(at);
             } else if d < reach * 3.0 {
                 n.panic(at);
@@ -8035,7 +8051,12 @@ impl Combat {
         let d = her_at
             .unwrap_or(f.player.character.position + Vec3::Y)
             .distance(at);
-        if d < reach * 2.0 && !(her_at.is_some() && d < reach && !self.spare_her) {
+        let her_found = her_at.is_some_and(|p| {
+            let c = &f.player.character;
+            let (lo, hi) = body(p - Vec3::Y, c.radius, c.height);
+            m2_engine::blast_cover::found(at, reach, lo, hi)
+        });
+        if d < reach * 2.0 && !(her_found && !self.spare_her) {
             eprintln!(
                 "blast: {:08x} {d:.1} m off spares her: {}",
                 b.template,
@@ -8052,7 +8073,7 @@ impl Combat {
         // damage has no grounded test (0x82291B88's target filter is the
         // body's type, an angle and a player's group). A seated rider is
         // among its targets only in an exposed seat (above).
-        if her_at.is_some() && d < reach && !self.spare_her {
+        if her_found && !self.spare_her {
             {
                 let before = self.hp;
                 // Her feet: where she stands, or her open seat's place.
@@ -8064,12 +8085,12 @@ impl Combat {
                         b.template
                     );
                 }
-                let lost = self.hurt_player(f, b.damage_at(d) * hers * cover, Some(at));
+                let lost = self.hurt_player(f, hit_by(d) * hers * cover, Some(at));
                 eprintln!("hurt: her health {before:.1} -> {:.1}", self.hp);
                 eprintln!(
                     "blast: {:08x} reaches her {d:.1} m off: {:.1} x {hers} = {lost:.1} lost",
                     b.template,
-                    b.damage_at(d)
+                    hit_by(d)
                 );
                 self.tally.taken_blasts += lost;
                 self.blast_staggers_her(f, at, b.key);
@@ -8084,10 +8105,33 @@ impl Combat {
             let centre = body.transform_point3((lo + hi) * 0.5);
             let d = (centre.distance(at) - (hi - lo).max_element() * 0.25).max(0.0);
             if d < reach && !v.wrecked {
+                // What stands between it and the blast: rays at its box
+                // (0x82291B88), clear when they meet nothing or it.
+                let (lo, hi) = world_box(body, v.spec.bounds);
+                let clear: Vec<bool> = m2_engine::blast_cover::box_rays(mode, at, lo, hi)
+                    .into_iter()
+                    .map(|(from, to)| {
+                        let way = to - from;
+                        let len = way.length();
+                        len < 1e-3
+                            || match f.physics.cast_ray_vehicle(from, way / len, len, None) {
+                                None => true,
+                                Some((_, hit)) => hit == Some(id),
+                            }
+                    })
+                    .collect();
+                let cover = m2_engine::blast_cover::share(mode, &clear);
                 let weak = self.weak_point(v, body, at, key);
                 if weak != 1.0 {
                     eprintln!("weak point: {} takes {weak:.1}x of the blast", v.spec.label);
                 }
+                if cover < 1.0 {
+                    eprintln!(
+                        "blast: {:.1} of it gets past what is between to {}",
+                        cover, v.spec.label
+                    );
+                }
+                let weak = weak * cover;
                 let damage =
                     b.damage_at(d) * blast_cell(self.damage_table.as_ref(), v, b.key) * weak;
                 let cell = blast_cell(self.damage_table.as_ref(), v, b.key) * weak;

@@ -86,9 +86,69 @@ pub fn share(mode: Rays, clear: &[bool]) -> f32 {
     }
 }
 
+/// The rays (from, to) at a body that is not a person (a vehicle) whose
+/// world box is `lo`..`hi` (0x82291B88, the actor's box at +0x94): one
+/// ray to the box's middle; two, from the blast to a quarter of its height
+/// under the middle and from [`SECOND_RAY_LIFT`] over the blast to a
+/// quarter over it.
+pub fn box_rays(mode: Rays, blast: Vec3, lo: Vec3, hi: Vec3) -> Vec<(Vec3, Vec3)> {
+    let mid = (lo + hi) * 0.5;
+    let quarter = Vec3::Y * ((hi.y - lo.y) * 0.25);
+    match mode {
+        Rays::None => Vec::new(),
+        Rays::One => vec![(blast, mid)],
+        Rays::Two => vec![
+            (blast, mid - quarter),
+            (blast + Vec3::Y * SECOND_RAY_LIFT, mid + quarter),
+        ],
+    }
+}
+
+/// Whether a blast at `at` reaching `radius` finds a body whose world box
+/// is `lo`..`hi` (0x82291B88's search, 0x82153988: the box ±`radius`
+/// about it overlaps the body's).
+pub fn found(at: Vec3, radius: f32, lo: Vec3, hi: Vec3) -> bool {
+    let (a, b) = (at - Vec3::splat(radius), at + Vec3::splat(radius));
+    lo.cmple(b).all() && hi.cmpge(a).all()
+}
+
+/// The damage a blast does a body it found `d` metres off (0x82291640):
+/// `max(least, damage x clamp(1 - d / radius, 0, 1))`. Found past
+/// `radius` (in the search box's corners), it does `least`.
+pub fn found_damage(damage: f32, least: f32, radius: f32, d: f32) -> f32 {
+    let falloff = (1.0 - d / radius.max(0.01)).clamp(0.0, 1.0);
+    (damage * falloff).max(least)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vehicle_is_aimed_at_its_middle_or_a_quarter_under_and_over() {
+        let (lo, hi) = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 2.0, 2.0));
+        assert_eq!(
+            box_rays(Rays::One, Vec3::X * 9.0, lo, hi),
+            vec![(Vec3::X * 9.0, Vec3::Y)]
+        );
+        let two = box_rays(Rays::Two, Vec3::ZERO, lo, hi);
+        assert_eq!(two[0], (Vec3::ZERO, Vec3::Y * 0.5));
+        assert_eq!(two[1], (Vec3::Y * 0.5, Vec3::Y * 1.5));
+    }
+
+    /// The search is a box: a body past the radius but inside the box's
+    /// corner is found, and takes the template's least.
+    #[test]
+    fn the_search_box_corners_take_the_least() {
+        let body = |c: Vec3| (c - Vec3::splat(0.4), c + Vec3::splat(0.4));
+        let corner = Vec3::new(6.0, 0.0, 6.0);
+        let (lo, hi) = body(corner);
+        assert!(found(Vec3::ZERO, 7.0, lo, hi));
+        let (lo, hi) = body(Vec3::new(9.0, 0.0, 0.0));
+        assert!(!found(Vec3::ZERO, 7.0, lo, hi));
+        assert_eq!(found_damage(160.0, 150.0, 7.0, corner.length()), 150.0);
+        assert_eq!(found_damage(100.0, 0.0, 10.0, 5.0), 50.0);
+    }
 
     #[test]
     fn detail_sets_the_rays_and_many_targets_cut_them() {
