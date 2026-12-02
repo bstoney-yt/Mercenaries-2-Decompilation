@@ -240,6 +240,76 @@ pub fn sight_lines(eye: Vec3, at: Vec3, own: f32, far: f32) -> [(Vec3, Vec3); 3]
     ]
 }
 
+/// A person's body as a gunner's sight line meets it: a capsule standing
+/// on `feet`, `radius` round and `height` tall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PersonBody {
+    pub feet: Vec3,
+    pub radius: f32,
+    pub height: f32,
+}
+
+/// The collision layer of a person's proxy (`HumanPhys`).
+pub const PERSON_LAYER: u32 = 21;
+
+/// Whether a person stands in the sight line from `a` to `b`.
+///
+/// From the 360 code: a gunner's sight rays (0x822C95D8, batch cast
+/// 0x82166510) see [`crate::collision_layers::SIGHT_MASK`], which has
+/// [`PERSON_LAYER`], so a person's proxy on the line stops it. A seated
+/// rider's bodies are taken out of the physics world on sitting unless the
+/// seat is `bIsRiderVulnerable` (0x822A0958 deactivates; 0x821819E8 removes
+/// each body from the world), so only vulnerable seats' riders are in
+/// `people` (the caller's choice). Inferred: the proxy is the alpha's
+/// person capsule (its template's radius and height); a seated rider's
+/// body is the same capsule standing on their seat clip's origin.
+pub fn people_block(a: Vec3, b: Vec3, people: &[PersonBody]) -> bool {
+    people.iter().any(|p| {
+        let r = p.radius;
+        let lo = p.feet + Vec3::Y * r;
+        let hi = p.feet + Vec3::Y * (p.height - r).max(r);
+        segment_distance(a, b, lo, hi) < r
+    })
+}
+
+/// The least distance between segments `p0..p1` and `q0..q1`.
+fn segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> f32 {
+    let d1 = p1 - p0;
+    let d2 = q1 - q0;
+    let r = p0 - q0;
+    let a = d1.length_squared();
+    let e = d2.length_squared();
+    let f = d2.dot(r);
+    let (s, t) = if a <= 1e-9 && e <= 1e-9 {
+        (0.0, 0.0)
+    } else if a <= 1e-9 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-9 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > 1e-9 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    ((p0 + d1 * s) - (q0 + d2 * t)).length()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +433,31 @@ mod tests {
         assert_eq!(a.1.x, -0.25);
         assert_eq!(c.0.x, -1.0);
         assert_eq!(c.1.x, 0.25);
+    }
+
+    // A soldier standing on the line stops a gunner's sight of her; one
+    // beside it doesn't. People are on the sight lines' layer 21.
+    #[test]
+    fn a_person_on_the_line_blocks_a_gunners_sight() {
+        assert!(crate::collision_layers::seen_by(
+            crate::collision_layers::SIGHT_MASK,
+            PERSON_LAYER as _
+        ));
+        let man = |x: f32| PersonBody {
+            feet: Vec3::new(x, 0.0, 10.0),
+            radius: 0.35,
+            height: 1.8,
+        };
+        let (a, b) = (Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.0, 20.0));
+        assert!(people_block(a, b, &[man(0.0)]));
+        assert!(people_block(a, b, &[man(0.3)]));
+        assert!(!people_block(a, b, &[man(1.0)]));
+        assert!(!people_block(a, b, &[]));
+        // Behind the far end: no block.
+        let far = PersonBody {
+            feet: Vec3::new(0.0, 0.0, 25.0),
+            ..man(0.0)
+        };
+        assert!(!people_block(a, b, &[far]));
     }
 }
