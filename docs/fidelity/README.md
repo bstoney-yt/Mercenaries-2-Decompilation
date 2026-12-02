@@ -25,6 +25,7 @@ per-item exception only when the original data or code proves it.
 | [script-host.md](script-host.md) | The 360's script host: the globals the scripts see, modules, imports and asset requests, GC pacing, and how the save text is written |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
+| [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
 | [weapons.md](weapons.md) | The 360's guns: the fire cycle and its carried cooldown, reloads, rounds that fly (no hitscan), the drop over range, headshots, hits into cars |
 | [stimuli.md](stimuli.md) | The 360's AI stimuli: what each person, vehicle and event offers to be seen and heard, the refresh tiers, the event radii and the noise classes |
 | [ai-minds.md](ai-minds.md) | The 360's AI minds: the manager's time budget, one mind's update, percepts and attitude, the ten percept handlers, and the goal list (priorities, decay, the 5 percent margin, the idle goal) |
@@ -41,8 +42,10 @@ per-item exception only when the original data or code proves it.
 | [usables.md](usables.md) | Mounted guns (limits, couplings), paired doors, usable components; no overheating; outposts run by scripts |
 | [civilians.md](civilians.md) | Passers-by: brains, sidewalks and chats, panic causes, flee, cower, fake dead; no vault; melee and swimming already ported |
 | [flight.md](flight.md) | Helicopters and boats checked (no damage spin), strike planes' flight: curve, bank, drops, lead-in, leaving at the map edge |
+| [support-strikes.md](support-strikes.md) | Support and air strikes: designators (smoke, laser), ordnance launch and fuses, cone and carpet patterns, the flyby path, helicopter delivery and pickup, costs, and the port checklist |
 | [progression.md](progression.md) | Unlocks, shop, PDA (script-side), the engine's achievement grants and leaderboard |
 | [vfx.md](vfx.md) | Particle effect pool and budgets, decals, camera shake; screen effects |
+| [particles.md](particles.md) | Particle effects in depth: template and component fields, keyed settings, how many particles and where, following objects, hardpoints and bones, when an effect ends, and the port checklist |
 | [death.md](death.md) | Health and regen, downed versus dead, co-op revive, retry and the load reset |
 | [lua-natives.md](lua-natives.md) | Every native the 360 registers, what the port answers, and the gaps ranked by script calls |
 | [lua-native-calls.md](lua-native-calls.md) | Each native's handler and the engine functions it calls past the binding layer ([full table](lua-native-calls.tsv)); the binding helpers; the used gaps with their callees |

@@ -70,6 +70,9 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Lua native call map ([lua-native-calls.md](fidelity/lua-native-calls.md), [table](fidelity/lua-native-calls.tsv)): every native's handler with the engine functions it reaches past the binding layer, the 382 handlers that only touch binding helpers, the 39 binding helpers named, and the 50 natives the shipped scripts call that the port lacks or stubs, with their callees; 39 functions named | 286 | 5,648 (14.5%) |
 | 2026-12-02 | Faction mood and economy mapped ([economy.md](fidelity/economy.md)): relations, cash and fuel, reporting, disguise and the faction-zone trespass detector on the engine side; attitude bands, bribes, the shop, rewards, collateral damage and supply drops in the 18 script modules (121 natives, all answered by the port); the trespass detector is the one engine gap; 21 functions named | 5 | 5,653 (14.6%) |
 | 2026-12-02 | Audio, part 2 ([audio-system.md](fidelity/audio-system.md)): the bank manager (65 slots, wanted and resident lists, the 20 s timeout, wave pools), the registry loaders for banks, markers and transitions, the music player's two decks and how a cue crossfades into the next at a marker (the port's gap), the frame's hand-off to Pal (listeners with velocity, categories), the one-shot pools, the three-per-object cue limit and the variation pick; the sound layer 0x8235C000-0x8236DFFF goes from 90 to 181 of 224 functions cited; 127 functions named | 128 | 5,781 (14.9%) |
+| 2026-12-02 | Particle effects in depth ([particles.md](fidelity/particles.md)): template and `RedEffectComponent` fields, keyed settings, the per-frame emission counts (rate × strength + `ParticlesPerMeter` × speed, the 2,000 and 15,000 caps), the eight placement kinds with mesh-surface emission, spawn points, cone directions and inherited velocity, following objects, hardpoints and bones through the link table, rotor wash, and when an effect ends; most functions were already cited by the port's code; 37 functions named | 11 | 5,792 (14.9%) |
+| 2026-12-02 | HUD world markers ([hud-markers.md](fidelity/hud-markers.md)): the marker records behind blips, icons, discs and tripwires, pulse, the HUD's two views of settings (normal and binoculars), the camera kinds of the binoculars and the PDA map, each frame's build (group blip limit, partner tags, waypoint distance, faction markers, entrances, pickups), the drawing rules (fade, edge pinning, pulse ring, brackets, tags), the waypoint set from the binoculars' aim with its `SetTargetMarker` event and co-op sync, the minimap's engine side and the GUI natives still missing; 32 functions named | 27 | 5,819 (15.0%) |
+| 2026-12-02 | Support and air strikes ([support-strikes.md](fidelity/support-strikes.md)): designators (equip, refill, the laser's mark and `OnDesignate`), ordnance launch and the five fuse kinds, the cone and carpet-line payloads (the port's `ConeSpawn` reads speed and count swapped), the flyby's path, and the helicopter delivery and pickup tasks that replace `flights.rs`'s invented flight; plus the music crossfade correction in audio-system.md (0.5 s, `MusicTransitions` lengths unused); most functions were already cited by the port's code; 16 functions named | 4 | 5,823 (15.0%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -82,28 +85,28 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 5,781
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 5,823
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 4,669 | 50% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 608 | 24% |
-| Audio (Pal sound engine) | 699 | 94 | 13% |
-| System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 51 | 2% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 4,700 | 51% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 614 | 24% |
+| Audio (Pal sound engine) | 699 | 95 | 14% |
+| System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
 | Havok (physics, animation, MOPP, reflection) | 15,244 | 202 | 1% |
-| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 147 | 2% |
+| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 149 | 2% |
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,095 | 441 | Physics glue, Havok integration, vehicle dynamics |
-| 0x821B0000-0x821FFFFF | engine | 743 | 112 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 1,467 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x821B0000-0x821FFFFF | engine | 743 | 118 | Renderer: post, sky, water, terrain, trees, effects |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 1,469 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,274 | Lua natives and the script event manager |
-| 0x82360000-0x8239FFFF | gameplay | 637 | 301 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,353 | Runtime object and component types and their parameters |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 322 | Front end, profiles, leaderboards, PDA text |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,354 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 35 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 274 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 281 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 47 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 19 | Renderer: mesh shaders, device heaps |
@@ -114,9 +117,9 @@ functions).
 | 0x82700000-0x827BFFFF | middleware | 2,935 | 16 | Scaleform GFx |
 | 0x827C0000-0x827FFFFF | middleware | 976 | 46 | Lua 5.1.2 |
 | 0x82800000-0x8280FFFF | engine | 342 | 36 | Animation graph (aim nodes, IK) |
-| 0x82810000-0x8282FFFF | middleware | 692 | 42 | zlib, FaceFX runtime; from about 0x8282E000 the Pal engine's music player and front end (see [audio-system.md](fidelity/audio-system.md)) |
-| 0x82830000-0x8284FFFF | audio | 699 | 94 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
-| 0x82850000-0x8285FFFF | system | 378 | 40 | Locale and session glue |
+| 0x82810000-0x8282FFFF | middleware | 692 | 44 | zlib, FaceFX runtime; from about 0x8282E000 the Pal engine's music player and front end (see [audio-system.md](fidelity/audio-system.md)) |
+| 0x82830000-0x8284FFFF | audio | 699 | 95 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
+| 0x82850000-0x8285FFFF | system | 378 | 42 | Locale and session glue |
 | 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |
 | 0x828A0000-0x82A3DDFF | havok | 12,195 | 76 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
 | 0x82A3DE00-0x82A4FFFF | middleware | 118 | 1 | Bink |
