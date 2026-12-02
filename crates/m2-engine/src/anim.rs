@@ -941,6 +941,18 @@ impl Animator {
         }
     }
 
+    /// Whether the clip playing ends within the next `dt` seconds: one
+    /// played once reaching its end (`AnimSampler_WillEnd` 0x8280F5D0).
+    /// The driver posts `Complete` then (0x82420A00); a looped clip never
+    /// completes. Ask before [`advance`](Self::advance) with the same `dt`.
+    pub fn completes_within(&self, dt: f32, clips: &[BoundClip]) -> bool {
+        self.current.is_some_and(|c| {
+            clips
+                .get(c.clip)
+                .is_some_and(|b| completes(c.once, c.time, b.info.duration, dt))
+        })
+    }
+
     pub fn advance(&mut self, dt: f32) {
         if let Some(u) = &mut self.upper {
             u.time += dt;
@@ -1024,6 +1036,12 @@ impl Animator {
     }
 }
 
+/// Whether a clip `duration` long, `time` in, ends in the next `dt`
+/// seconds: only one played `once`, and only the step that reaches its end.
+fn completes(once: bool, time: f32, duration: f32, dt: f32) -> bool {
+    once && time < duration && time + dt >= duration
+}
+
 /// The most events a clip player posts in one step (0x8240EE60).
 pub const EVENTS_PER_STEP: usize = 16;
 
@@ -1083,6 +1101,14 @@ mod tests {
         );
         // Not looped: nothing past its end.
         assert!(collect_events(&e, 1.0, 1.2, 0.5, false).is_empty());
+    }
+
+    #[test]
+    fn a_clip_played_once_completes_at_its_end_and_a_looped_one_never() {
+        assert!(!completes(true, 0.0, 1.0, 0.5));
+        assert!(completes(true, 0.5, 1.0, 0.5));
+        assert!(!completes(true, 1.0, 1.0, 0.5), "once only");
+        assert!(!completes(false, 0.9, 1.0, 0.5), "a looped clip never");
     }
 
     use super::*;

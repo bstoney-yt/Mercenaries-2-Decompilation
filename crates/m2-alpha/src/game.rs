@@ -393,6 +393,8 @@ pub struct Game {
     /// verify photo `VerifyCamera`), each with its seconds left, ended for the
     /// scripts' `HumanActionComplete` ([`crate::mission`]).
     pub actions: Vec<(u32, String, f32)>,
+    /// Her clip for the keyed action under way, whose `Complete` ends it.
+    pub action_clip: Option<usize>,
 }
 
 /// A camera shot the scripts asked for (`Camera.SetShot`): the engine's
@@ -693,6 +695,7 @@ impl Game {
             rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
+            action_clip: None,
             scripts_seated: false,
         }
     }

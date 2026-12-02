@@ -604,6 +604,25 @@ pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Dr
     }
 }
 
+/// Whether the row for a character in `stance` doing `action` loops its
+/// clip: its `Looping` cell (+0x28) is `True` (the same word hash as
+/// [`DRIVEN_TRUE`]). From the 360 code: the driver (0x82420A00) steps the
+/// graph with the loop flag only then; `False` and the catch-all do not
+/// loop. From samples: `True` in 195 of 1,019 rows.
+pub fn action_looping(actions: &AnimationTable, stance: &str, action: &str) -> bool {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(crate::name_hash(stance))),
+        ("Action", Some(crate::name_hash(action))),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", None),
+    ]);
+    row.and_then(|r| actions.cell(r, actions.column("Looping")?)) == Some(DRIVEN_TRUE)
+}
+
 /// As [`handle_clip`], but a handle no row of the on-foot table gives
 /// plays the table's stand-in clip ([`NO_ANIMATION`]) where it `fits`.
 ///
