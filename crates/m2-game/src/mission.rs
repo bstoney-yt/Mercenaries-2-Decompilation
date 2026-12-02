@@ -1924,6 +1924,21 @@ impl Mission {
         self.settle(&format!("t={:.1}, delivered", self.now));
     }
 
+    /// Reports that `guid`'s `Follow` role ended for `reason`
+    /// ([`crate::follow_role`]): its callback runs ([`api::role_ended`]),
+    /// and what the scripts do about it is carried out at once.
+    pub fn role_ended(&mut self, guid: u32, reason: &str) {
+        self.log.push(format!(
+            "t={:.1} {guid:#x}'s follow role ends: {reason}",
+            self.now
+        ));
+        for e in api::role_ended(&self.world, self.host.lua(), guid, reason) {
+            self.log
+                .push(format!("  role callback: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, role ended", self.now));
+    }
+
     /// The support catalogue as the scripts hold it now, with her stock
     /// of each item ([`crate::support`]).
     pub fn support_items(&self) -> Vec<crate::support::SupportItem> {

@@ -51,6 +51,7 @@ use m2_engine::tuning::HandGun;
 use m2_engine::weapons::{FireHint, NpcLauncher};
 use m2_engine::world::{SpawnPoint, is_walker};
 use m2_engine::{AiProfile, BoundClip, Character, Gait, GpuModel, Physics, RagdollId};
+use m2_game::follow_role::{FollowRole, FollowStep, Leader};
 use m2_game::spawner_tweak::SpawnerRecord;
 use m2_math::glam::{Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -4548,6 +4549,8 @@ pub struct People {
     /// Those the scripts have following her, by spawn entity, and how near
     /// they keep ([`People::follow`]).
     following: HashMap<u32, f32>,
+    /// Their `Follow` roles ([`m2_game::follow_role`]), by spawn entity.
+    roles: HashMap<u32, FollowRole>,
     /// Followers riding her vehicle (`Vehicle.Enter` by `MrxFollow`): out
     /// of play until they get out ([`People::board`]).
     aboard: HashSet<u32>,
@@ -6786,13 +6789,30 @@ impl People {
     /// The scripts have the person of spawn `entity` follow her, keeping
     /// within `near` metres (`Ai.Role` `Follow`), or stop (`None`: another
     /// role). One not yet in play follows once they come.
-    pub fn follow(&mut self, entity: u32, near: Option<f32>) {
+    /// With `role`, what the role does each think ([`People::follow_steps`]).
+    pub fn follow(&mut self, entity: u32, near: Option<f32>, role: Option<FollowRole>) {
         match near {
             Some(near) => {
                 self.following.insert(entity, near);
             }
             None => {
                 self.following.remove(&entity);
+            }
+        }
+        match role.filter(|_| near.is_some()) {
+            Some(r) => {
+                eprintln!(
+                    "people: {entity:08x} follows her (role: move {:.1} m, max {:.1} m, priority \
+                     {:.2}{})",
+                    r.move_distance,
+                    r.max_distance,
+                    r.priority,
+                    if r.hard { ", hard" } else { "" }
+                );
+                self.roles.insert(entity, r);
+            }
+            None => {
+                self.roles.remove(&entity);
             }
         }
         for n in self.npcs.iter_mut().filter(|n| n.spawn == Some(entity)) {
@@ -6810,6 +6830,53 @@ impl People {
                 "stops following her"
             }
         );
+    }
+
+    /// One think of each `Follow` role (0x822D12A8), with her place and
+    /// whether she drives (`None`: she is gone): what each follower in
+    /// play or aboard does that is more than standing or walking after her
+    /// (those their [`Brain::Follow`] does). A role that ends is dropped
+    /// here. Inferred: her vehicle has a seat for them (seats aren't kept
+    /// for riders).
+    pub fn follow_steps(&mut self, her: Option<(Vec3, bool)>) -> Vec<(u32, FollowStep)> {
+        let mut steps = Vec::new();
+        for (&e, role) in &self.roles {
+            let aboard = self.aboard.contains(&e);
+            let leader = match her {
+                None => Leader::Gone,
+                Some((at, driving)) => {
+                    let from = if aboard {
+                        Some(at)
+                    } else {
+                        self.npcs
+                            .iter()
+                            .find(|n| n.spawn == Some(e) && n.alive)
+                            .map(|n| n.character.position)
+                    };
+                    let Some(from) = from else { continue };
+                    let distance = from.with_y(0.0).distance(at.with_y(0.0));
+                    if driving {
+                        Leader::InVehicle {
+                            distance,
+                            ours: aboard,
+                            seat: true,
+                        }
+                    } else {
+                        Leader::OnFoot { distance }
+                    }
+                }
+            };
+            match role.think(leader, aboard) {
+                FollowStep::Stay | FollowStep::MoveTo(_) => {}
+                step => steps.push((e, step)),
+            }
+        }
+        for (e, step) in &steps {
+            if let FollowStep::End(_) = step {
+                self.roles.remove(e);
+            }
+        }
+        steps
     }
 
     /// Those following her in play within `reach` metres (flat) of `at`,
@@ -10242,9 +10309,37 @@ pub(crate) mod tests {
         assert!(!people.routes.contains_key(&2));
 
         // Following her is a role, not a goal.
-        people.follow(1, Some(3.0));
+        people.follow(1, Some(3.0), None);
         assert!(!people.clear_goals(1));
         assert!(matches!(people.npcs[0].brain, Brain::Follow { .. }));
+
+        // With the role's settings (0x822D12A8): within its MaxDistance
+        // nothing more; she drives off: in after her; past it: given up.
+        let role = FollowRole {
+            target: 1,
+            min_distance: 10.0,
+            move_distance: 12.0,
+            max_distance: 50.0,
+            priority: 2.7,
+            idle_priority: -0.9,
+            hard: false,
+        };
+        people.follow(1, Some(12.0), Some(role));
+        let me = people.npcs[0].character.position;
+        let off = |d: f32| Some((me + Vec3::X * d, false));
+        assert!(people.follow_steps(off(40.0)).is_empty());
+        assert_eq!(
+            people.follow_steps(Some((me + Vec3::X * 5.0, true))),
+            [(1, FollowStep::GetIn)]
+        );
+        assert_eq!(
+            people.follow_steps(off(60.0)),
+            [(1, FollowStep::End(m2_game::follow_role::TARGET_TOO_FAR))]
+        );
+        assert!(
+            people.follow_steps(off(60.0)).is_empty(),
+            "the role is over"
+        );
     }
 
     // `Object.SetUnkillable`: hurt, never below 1 health (0x822889F8),
