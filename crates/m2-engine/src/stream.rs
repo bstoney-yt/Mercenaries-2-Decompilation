@@ -336,6 +336,12 @@ pub struct WorldSettings {
     pub upload_budget: usize,
     /// Requests the loader works on at once; fewer keeps priorities fresh.
     pub in_flight: usize,
+    /// Decoded bytes the loader works on at once, at most (the 360's byte
+    /// budget, `+0x4C350`; this value is invented,
+    /// [`crate::read_order::Caps`]).
+    pub read_bytes: u64,
+    /// The order reads start in ([`ReadOrderKind`]).
+    pub read_order: ReadOrderKind,
     /// Sea surface height. The game's water vertex shaders place the sea
     /// at -36 m (a constant in every one of them), where the layers' water
     /// mines and boats float too.
@@ -348,6 +354,70 @@ pub struct WorldSettings {
     /// further than [`PROP_SIZES`] times its size.
     pub prop_distance: f32,
 }
+
+/// The order streaming reads start in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOrderKind {
+    /// The blocks' authored priority first (the 360's), then nearest
+    /// first (the port's; invented). The default: the 360's own tie,
+    /// forward through the archive, made her surroundings the last of
+    /// ~400 reads with the port's wanted set (`streamorder`; which code
+    /// asks for what, and how far out, is not traced).
+    Priority,
+    /// The 360's whole rule ([`crate::read_order`]): priority, then
+    /// forward through the archive (`M2_STREAM_ORDER=archive`).
+    Archive,
+    /// The port's before: nearest first only (`M2_STREAM_ORDER=nearest`).
+    Nearest,
+}
+
+impl ReadOrderKind {
+    /// From `M2_STREAM_ORDER` (`archive`, `nearest`); else
+    /// [`Self::Priority`].
+    pub fn from_env() -> Self {
+        match std::env::var("M2_STREAM_ORDER").map(|v| v.to_ascii_lowercase()) {
+            Ok(v) if v == "nearest" => Self::Nearest,
+            Ok(v) if v == "archive" => Self::Archive,
+            _ => Self::Priority,
+        }
+    }
+}
+
+/// What [`World::update`] asks the loader for at `eye` with nothing yet
+/// loaded: the full-detail cells within the detail radius, their scatter
+/// within its distance, and the models of the placed objects within
+/// their reach, each with its distance (the scatter's 50 m later, as
+/// there). For measuring the read order offline.
+pub fn first_requests(
+    index: &WorldIndex,
+    settings: &WorldSettings,
+    eye: Vec3,
+) -> Vec<(f32, Request)> {
+    let mut out: Vec<(f32, Request)> = index
+        .cells_near(eye.x, eye.z, settings.detail_radius)
+        .into_iter()
+        .map(|(h, c)| (world::square_distance(c, eye.x, eye.z), Request::Cell(h)))
+        .collect();
+    out.extend(
+        index
+            .cells_near(eye.x, eye.z, settings.scatter_distance)
+            .into_iter()
+            .map(|(h, c)| {
+                (
+                    world::square_distance(c, eye.x, eye.z) + 50.0,
+                    Request::Scatter(h),
+                )
+            }),
+    );
+    out.extend(index.objects.iter().filter_map(|o| {
+        let d = o.position.distance(eye);
+        (d <= settings.reach_limit(o)).then_some((d, Request::Model(o.model)))
+    }));
+    out
+}
+
+/// Seconds between the streaming reads' log lines.
+const READ_LOG_EVERY: f32 = 5.0;
 
 /// A prop placed by name is drawn within this many times its size, so a
 /// 2 m rock stops at 160 m and a 10 m fence at 800 m.
@@ -391,6 +461,8 @@ impl Default for WorldSettings {
             object_distance: 2000.0,
             upload_budget: 24 << 20,
             in_flight: 6,
+            read_bytes: crate::read_order::Caps::default().bytes,
+            read_order: ReadOrderKind::from_env(),
             sea_level: -36.0,
             scatter_distance: 150.0,
             prop_distance: 800.0,
@@ -620,6 +692,21 @@ pub struct World {
     loader: Loader,
     pending: Vec<Loaded>,
     in_flight: HashSet<Request>,
+    /// Each archive asset's read key ([`crate::read_order::keys`]).
+    read_keys: HashMap<(u32, u32), crate::read_order::ReadKey>,
+    read_order: crate::read_order::ReadOrder,
+    /// The decoded bytes of each read in flight.
+    flight_bytes: HashMap<Request, u64>,
+    /// Reads started since the last log line, by priority 0-3 and other;
+    /// and when that line was.
+    reads_started: [usize; 5],
+    /// Each model's quality band (1 to 4), the finest any of its objects
+    /// in range is in ([`crate::read_order::band`]): the level the 360
+    /// would hold it at. The port's loaders read only the base entries,
+    /// so it is counted, not read.
+    model_band: FastMap<u32, u8>,
+    reads_total: usize,
+    reads_logged: std::time::Instant,
     tiles: HashMap<u32, Slot<TerrainGpu>>,
     cells: HashMap<u32, Slot<TerrainGpu>>,
     models: FastMap<u32, Slot<GpuModel>>,
@@ -740,6 +827,7 @@ impl World {
     ) -> Result<Self, AssetError> {
         let mut source = install.open_world()?;
         let index = Arc::new(WorldIndex::build(&mut source)?);
+        let read_keys = crate::read_order::keys(source.archive().index());
         // The sea's shore foam, the one texture the game's water shader
         // takes.
         let foam = m2_assets::name_hash("global_seafoam01");
@@ -813,6 +901,13 @@ impl World {
             loader,
             pending: Vec::new(),
             in_flight: HashSet::new(),
+            read_keys,
+            read_order: crate::read_order::ReadOrder::default(),
+            flight_bytes: HashMap::new(),
+            reads_started: [0; 5],
+            model_band: FastMap::default(),
+            reads_total: 0,
+            reads_logged: std::time::Instant::now(),
             tiles: HashMap::new(),
             cells: HashMap::new(),
             models: FastMap::default(),
@@ -1252,6 +1347,7 @@ impl World {
         // Models of placed objects in range; those loaded kept while one
         // of their objects is a little further.
         let now = std::time::Instant::now();
+        let mut bands: FastMap<u32, u8> = FastMap::default();
         let reach = self.settings.object_distance + MODEL_KEEP_MARGIN;
         let (b0, b1) = (
             bucket(eye.x - reach, eye.z - reach),
@@ -1263,6 +1359,25 @@ impl World {
                     let o = &self.index.objects[i];
                     let d = o.position.distance(eye);
                     let limit = self.settings.reach_limit(o);
+                    // Its band, from its model's radius once loaded (the
+                    // 360 reads it from the model's record; Q distances
+                    // at their defaults, the templates' not being read
+                    // here).
+                    if d <= limit {
+                        let radius = match self.models.get(&o.model) {
+                            Some(Slot::Ready(m)) => (m.bounds.1 - m.bounds.0).length() * 0.5,
+                            _ => 0.0,
+                        };
+                        let previous = self.model_band.get(&o.model).copied().unwrap_or(0);
+                        let b = crate::read_order::band(
+                            d,
+                            radius,
+                            crate::read_order::Q_DISTANCES,
+                            previous,
+                        );
+                        let e = bands.entry(o.model).or_insert(1);
+                        *e = (*e).max(b);
+                    }
                     if self.models.contains_key(&o.model) {
                         if d <= limit + MODEL_KEEP_MARGIN {
                             self.model_seen.insert(o.model, now);
@@ -1275,12 +1390,41 @@ impl World {
                 }
             }
         }
+        self.model_band = bands;
         self.free_unseen_models(backend, materials, now)?;
         requests.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, r) in requests {
-            if self.in_flight.len() >= self.settings.in_flight {
-                break;
+        let mut seen = HashSet::new();
+        requests.retain(|(_, r)| !self.in_flight.contains(r) && seen.insert(*r));
+        self.flight_bytes.retain(|r, _| self.in_flight.contains(r));
+        let caps = crate::read_order::Caps {
+            reads: self.settings.in_flight,
+            bytes: self.settings.read_bytes,
+        };
+        let started: Vec<(crate::read_order::ReadKey, Request)> = match self.settings.read_order {
+            ReadOrderKind::Nearest => requests
+                .into_iter()
+                .take(caps.reads.saturating_sub(self.in_flight.len()))
+                .map(|(_, r)| (self.read_key(r), r))
+                .collect(),
+            kind => {
+                let tie = if kind == ReadOrderKind::Archive {
+                    crate::read_order::Tie::Archive
+                } else {
+                    crate::read_order::Tie::Listed
+                };
+                let mut pending: Vec<_> = requests
+                    .into_iter()
+                    .map(|(_, r)| (self.read_key(r), r))
+                    .collect();
+                let bytes = self.flight_bytes.values().sum();
+                self.read_order
+                    .start(&mut pending, self.in_flight.len(), bytes, caps, tie)
             }
+        };
+        for (key, r) in started {
+            self.flight_bytes.insert(r, key.bytes);
+            self.reads_started[usize::from(key.priority.min(4))] += 1;
+            self.reads_total += 1;
             if self.in_flight.insert(r) {
                 match r {
                     Request::Cell(h) => drop(self.cells.insert(h, Slot::Loading)),
@@ -1295,6 +1439,27 @@ impl World {
                 self.loader.request(r);
             }
         }
+        if self.reads_started.iter().any(|&n| n > 0)
+            && self.reads_logged.elapsed().as_secs_f32() >= READ_LOG_EVERY
+        {
+            self.reads_logged = std::time::Instant::now();
+            let [p0, p1, p2, p3, other] = std::mem::take(&mut self.reads_started);
+            let mut levels = [0usize; 4];
+            for &b in self.model_band.values() {
+                levels[usize::from(crate::read_order::band_level(b))] += 1;
+            }
+            eprintln!(
+                "stream: reads started {} ({:?} order): P0 {p0}, P1 {p1}, P2 {p2}, P3 {p3}, other {other}; {} in flight, {:.1} MB; model bands Q0 {}, Q1 {}, Q2 {}, Q3 {}",
+                self.reads_total,
+                self.settings.read_order,
+                self.in_flight.len(),
+                self.flight_bytes.values().sum::<u64>() as f64 / f64::from(1 << 20),
+                levels[0],
+                levels[1],
+                levels[2],
+                levels[3],
+            );
+        }
         self.stats.pending = self.in_flight.len()
             + self.pending.len()
             + self
@@ -1303,6 +1468,20 @@ impl World {
                 .filter(|t| matches!(t, Slot::Loading))
                 .count();
         Ok(())
+    }
+
+    /// Request `r`'s read key: its asset's block in the archive tables
+    /// ([`crate::read_order::keys`]); a scatter read is its cell's.
+    fn read_key(&self, r: Request) -> crate::read_order::ReadKey {
+        let key = match r {
+            Request::Cell(h) | Request::Scatter(h) => (h, m2_assets::terrain::TERRAIN_TYPE),
+            Request::Tile(h) => (h, m2_assets::terrain::LOW_RES_TYPE),
+            Request::Model(h) => (h, MODEL_TYPE),
+        };
+        self.read_keys
+            .get(&key)
+            .copied()
+            .unwrap_or(crate::read_order::ReadKey::UNKNOWN)
     }
 
     /// Frees the loaded models no placed object has kept for longer than
