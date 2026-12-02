@@ -126,7 +126,7 @@ mod tests {
         fn think(&mut self, task: &Task) -> Status {
             self.thinks += 1;
             self.calls.push(format!("think {}", task.name));
-            if self.thinks % 2 == 0 {
+            if self.thinks.is_multiple_of(2) {
                 Status::Done
             } else {
                 Status::Running
