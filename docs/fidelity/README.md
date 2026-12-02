@@ -63,6 +63,7 @@ per-item exception only when the original data or code proves it.
 | [component-keyed-tables.md](component-keyed-tables.md) | Keyed component tables: add, replace and remove listeners, removing links, builders |
 | [component-store-internals.md](component-store-internals.md) | Component stores inside: hash index, paged records, iterators, registry lists, object model table setters |
 | [component-schema-and-managers.md](component-schema-and-managers.md) | Field reads by name, enums, string pools, component start-up, runtime-manager destructors, strap-on and tentacle bone controllers |
+| [front-end-gui-and-shell.md](front-end-gui-and-shell.md) | Flash movie events, the GUI Lua side, shell prompts, minimap and GPS line, partner tags, HUD text widgets, the alarm message, homing target markers |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
