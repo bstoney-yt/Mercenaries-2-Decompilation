@@ -1610,6 +1610,68 @@ fn preloads(spec: &VehicleSpec, strength: impl Fn(bool) -> f32, mass_z: f32) -> 
         .collect()
 }
 
+/// The parts of a car's `_CarPhysicsV2` record that the 360's
+/// `CarSim_ApplyHandling` (0x8219BCA8) puts on it: its top speeds, its
+/// steering and its tyres. The rest of the record stays as it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CarHandling {
+    top: f32,
+    reverse_top: f32,
+    handling: Option<crate::tuning::Handling>,
+    tyres: Option<Tyres>,
+}
+
+/// What an AI-driven car drives on: its own record copied
+/// (`CarPhysRecord_Copy` 0x8218A880) with these fields set by
+/// `CarPhysRecord_SetAiDefaults` (0x82188B08). From the 360 code; the
+/// values are the program's constants:
+///
+/// - `MaxSpeed` 200 km/h and `ReverseMaxSpeed` 50 km/h;
+/// - `SteerSpeed` 1, `SteeringInertia` -1, `HighSpeedSteerLoss` 0,
+///   `SteerMaxAngle` 1;
+/// - both axles' `Brake` 5, `EmergencyBrake` 1, `WheelFrictionFwd` 0.05
+///   and `WheelFrictionSide` 2, and `HiSpeedGrip` 1.5.
+///
+/// The copy's other fields that `CarSim_ApplyHandling` reads keep the
+/// car's own values. (Mass, torque, gears and suspension are replaced in
+/// the copy too, but that function does not read them.)
+const AI_TOP: f32 = 200.0 / 3.6;
+const AI_REVERSE_TOP: f32 = 50.0 / 3.6;
+
+impl CarHandling {
+    /// The AI copy of `self` ([`AI_TOP`]).
+    fn ai(self) -> CarHandling {
+        let handling = self.handling.unwrap_or(crate::tuning::Handling::DEFAULT);
+        let tyres = self.tyres.unwrap_or(Tyres::DEFAULT);
+        CarHandling {
+            top: AI_TOP,
+            reverse_top: AI_REVERSE_TOP,
+            handling: Some(crate::tuning::Handling {
+                steer_speed: 1.0,
+                inertia: -1.0,
+                high_speed_loss: 0.0,
+                steer_lock: 1.0,
+                ..handling
+            }),
+            tyres: Some(Tyres {
+                brake: (5.0, 5.0),
+                emergency: (1.0, 1.0),
+                rolling: (0.05, 0.05),
+                side: (2.0, 2.0),
+                high_speed_grip: 1.5,
+                ..tyres
+            }),
+        }
+    }
+}
+
+/// Who has a car's wheel, for [`Physics::set_driver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    Player,
+    Ai,
+}
+
 /// How a vehicle's hull slides on what it meets when driven: whether it
 /// is a car or motorbike (the game's `_CarPhysicsV2`, whose friction
 /// [`car_hull_friction`] sets each step), and its friction to start.
@@ -1880,6 +1942,12 @@ struct VehicleBody {
     hinge: Option<TurretHinge>,
     /// Held where it is ([`Physics::hold_vehicle`]): its body fixed.
     held: bool,
+    /// A car's own `_CarPhysicsV2` handling, kept while an AI driver has
+    /// it on [`AI_HANDLING`] ([`Physics::set_driver`]); `None` for
+    /// anything else.
+    own_handling: Option<CarHandling>,
+    /// On the AI handling (the 360's flag at the car's +0x15C).
+    ai_handling: bool,
     /// Each wheel's damper as the 360's wheel step runs it ([`Damper`]),
     /// in wheel order; empty for a tank.
     dampers: Vec<Damper>,
@@ -5682,6 +5750,15 @@ impl Physics {
                 }
             }
         }
+        let own = CarHandling {
+            top: spec.tuning.max_speed.unwrap_or(top),
+            reverse_top: match spec.tuning.engine {
+                Some(e) if !spec.tracked => e.reverse_speed,
+                _ => (spec.tuning.max_speed.unwrap_or(top) * 0.5).min(REVERSE_SPEED),
+            },
+            handling: spec.tuning.handling.filter(|_| !spec.tracked),
+            tyres,
+        };
         let id = VehicleId(self.vehicles.len());
         self.vehicles.push(Some(VehicleBody {
             controller,
@@ -5696,18 +5773,15 @@ impl Physics {
             gravity_factor,
             tracked: spec.tracked,
             bike: bike.map(|tuning| Bike { tuning, steer: 0.0 }),
-            top: spec.tuning.max_speed.unwrap_or(top),
-            reverse_top: match spec.tuning.engine {
-                Some(e) if !spec.tracked => e.reverse_speed,
-                _ => (spec.tuning.max_speed.unwrap_or(top) * 0.5).min(REVERSE_SPEED),
-            },
+            top: own.top,
+            reverse_top: own.reverse_top,
             engine: (!spec.tracked).then(|| spec.tuning.engine.unwrap_or(EngineTuning::DEFAULT)),
             tank,
             gearbox: Gearbox::default(),
             drive: 0.0,
             pulling: false,
             braking: false,
-            handling: spec.tuning.handling.filter(|_| !spec.tracked),
+            handling: own.handling,
             steering: 0.0,
             wreck: spec.wreck.clone(),
             wrecked: false,
@@ -5715,6 +5789,8 @@ impl Physics {
             turret: (turret_colliders, spec.turret_mount()),
             hinge,
             held: false,
+            own_handling: (car_hull && bike.is_none()).then_some(own),
+            ai_handling: false,
             dampers,
             rest: (hull.is_none() && rotor.is_none()).then(Rest::default),
             before: Vec3::ZERO,
@@ -5872,7 +5948,7 @@ impl Physics {
                     .get(v.controller.chassis)
                     .map_or(0.0, |b| driven_rpm(b, all, &v.steers, v.steering, &e));
                 let torque = e.step(gb, dt, open, wheels, reverse);
-                let top = if gb.gear == 0 { e.reverse_speed } else { v.top };
+                let top = if gb.gear == 0 { v.reverse_top } else { v.top };
                 let ease = ((top - speed.abs()) / (0.05 * top).max(1e-3)).clamp(0.0, 1.0);
                 if gb.clutch < 0.0 && !controls.brake {
                     v.drive = e.ratio(gb.gear).abs() * torque * ease;
@@ -6346,6 +6422,43 @@ impl Physics {
             .transform_vector3(Vec3::Y)
             .normalize_or_zero();
         Some(car && up.y < 0.5 && !self.vehicle_grounded(id, true)?)
+    }
+
+    /// Sets a car's handling by who drives it, as the 360's
+    /// `CarPhys_PostStep` (0x8218A6F0) does after every physics step
+    /// (from the 360 code): an AI driver puts a car not yet on it on the
+    /// AI handling ([`AI_TOP`]); a player puts one that is on it back on
+    /// its own `_CarPhysicsV2` record. `None` (an empty driver's seat)
+    /// changes nothing, so a car an AI left stays on the AI handling until
+    /// a player drives it. Only cars: the bike's class isn't traced (it is
+    /// left on its own record), and boats, tanks and helicopters have no
+    /// `_CarPhysicsV2`. Returns whether it changed.
+    pub fn set_driver(&mut self, id: VehicleId, driver: Option<Driver>) -> bool {
+        let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) else {
+            return false;
+        };
+        let Some(own) = v.own_handling else {
+            return false;
+        };
+        let on = match driver {
+            Some(Driver::Ai) if !v.ai_handling => own.ai(),
+            Some(Driver::Player) if v.ai_handling => own,
+            _ => return false,
+        };
+        v.ai_handling = driver == Some(Driver::Ai);
+        v.top = on.top;
+        v.reverse_top = on.reverse_top;
+        v.handling = on.handling;
+        v.tyres = on.tyres;
+        true
+    }
+
+    /// Whether a car is on the AI handling ([`Physics::set_driver`]).
+    pub fn ai_handling(&self, id: VehicleId) -> bool {
+        self.vehicles
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|v| v.ai_handling)
     }
 
     /// Hands a helicopter's stick to an AI (`true`) or back to the
@@ -13116,6 +13229,76 @@ mod tests {
         assert!(p.vehicle_speed(id).abs() < 0.5, "{}", p.vehicle_speed(id));
         p.remove_vehicle(id);
         assert!(p.vehicle_transform(id).is_none());
+    }
+
+    // The 360's AI copy (0x82188B08) sets these fields and keeps the
+    // record's others.
+    #[test]
+    fn the_ai_copy_sets_the_360s_constants() {
+        let own = CarHandling {
+            top: 120.0 / 3.6,
+            reverse_top: 30.0 / 3.6,
+            handling: Some(crate::tuning::Handling {
+                steer_lock: 0.6,
+                steer_speed: 3.0,
+                high_speed_loss: 0.3,
+                inertia: 0.5,
+                low_speed: 7.0,
+                ..crate::tuning::Handling::DEFAULT
+            }),
+            tyres: Some(Tyres {
+                brake: (7.0, 6.0),
+                emergency: (2.0, 2.0),
+                rolling: (0.4, 0.4),
+                side: (1.2, 1.3),
+                high_speed_grip: 0.8,
+                sway: 0.7,
+                ..Tyres::DEFAULT
+            }),
+        };
+        let ai = own.ai();
+        assert_eq!(ai.top, 200.0 / 3.6);
+        assert_eq!(ai.reverse_top, 50.0 / 3.6);
+        let h = ai.handling.expect("set");
+        assert_eq!(
+            (h.steer_speed, h.inertia, h.high_speed_loss, h.steer_lock),
+            (1.0, -1.0, 0.0, 1.0)
+        );
+        assert_eq!(h.low_speed, 7.0);
+        let t = ai.tyres.expect("set");
+        assert_eq!(t.brake, (5.0, 5.0));
+        assert_eq!(t.emergency, (1.0, 1.0));
+        assert_eq!(t.rolling, (0.05, 0.05));
+        assert_eq!(t.side, (2.0, 2.0));
+        assert_eq!(t.high_speed_grip, 1.5);
+        assert_eq!(t.sway, 0.7);
+    }
+
+    // As 0x8218A6F0: an AI driver puts a car on the AI handling once; an
+    // empty seat leaves it there; a player puts its own record back.
+    #[test]
+    fn a_player_taking_the_wheel_gets_the_cars_own_handling_back() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        let spec = car();
+        let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let own = |p: &Physics| {
+            let v = p.vehicles[id.0].as_ref().expect("car");
+            (v.top, v.reverse_top, v.handling, v.tyres)
+        };
+        let before = own(&p);
+        assert!(!p.set_driver(id, Some(Driver::Player)));
+        assert!(!p.set_driver(id, None));
+        assert!(p.set_driver(id, Some(Driver::Ai)));
+        assert!(p.ai_handling(id));
+        assert_eq!(own(&p).0, 200.0 / 3.6);
+        assert_eq!(own(&p).3.expect("tyres").side, (2.0, 2.0));
+        assert!(!p.set_driver(id, Some(Driver::Ai)));
+        assert!(!p.set_driver(id, None));
+        assert!(p.ai_handling(id));
+        assert!(p.set_driver(id, Some(Driver::Player)));
+        assert!(!p.ai_handling(id));
+        assert_eq!(own(&p), before);
     }
 
     // A car whose template gives its brakes and lock slows as the 360

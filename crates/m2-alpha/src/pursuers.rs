@@ -494,7 +494,8 @@ impl Assaults {
                 };
                 a.tank.feel(std::mem::take(&mut v.hit), dt);
                 let t = a.tank.think(&hull, &sight, &mut world, dt);
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: t.throttle,
@@ -556,7 +557,7 @@ impl Assaults {
             };
             let ahead = physics.vehicle_gear(id).is_none_or(|(g, _)| g != 0);
             a.held.take(&input, ahead);
-            physics.drive(id, a.held.controls());
+            crate::traffic::drive_ai(physics, id, a.held.controls());
         }
     }
 }
@@ -976,7 +977,8 @@ impl Pursuers {
                         car.at.distance(her)
                     );
                 }
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: b.throttle,
@@ -1040,7 +1042,8 @@ impl Pursuers {
                         car.at.distance(her)
                     );
                 }
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: t.throttle,
@@ -1133,7 +1136,7 @@ impl Pursuers {
                         if p.leaving { " (leaving)" } else { "" }
                     );
                 }
-                physics.drive(id, p.held.controls());
+                crate::traffic::drive_ai(physics, id, p.held.controls());
                 if p.leaving {
                     continue;
                 }

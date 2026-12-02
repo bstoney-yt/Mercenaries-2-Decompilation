@@ -300,16 +300,20 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
 
 ## Compared with the port
 
-- **AI handling (to port).** The port gives every car its own record. On
-  the 360 an AI-driven car uses the fixed values above, which matter most
-  for traffic and convoy cars:
-  - `MaxSpeed` 200;
-  - side friction 2 and forward friction 0.05;
-  - brakes 5;
-  - `HiSpeedGrip` 1.5;
-  - `SteerSpeed` 1, `SteerMaxAngle` 1, no high-speed steer loss.
-  
-  The switch back happens when a player takes the wheel.
+- **AI handling (ported, 2026-12-02).** `Physics::set_driver` follows
+  `CarPhys_PostStep`: an AI driver puts a car on the fixed values above
+  (`MaxSpeed` 200 km/h, `ReverseMaxSpeed` 50 km/h, side friction 2,
+  forward friction 0.05, brakes 5, handbrakes 1, `HiSpeedGrip` 1.5,
+  `SteerSpeed` 1, `SteerMaxAngle` 1, `SteeringInertia` -1, no high-speed
+  steer loss), keeping the rest of its own record. A player taking the
+  wheel puts its own record back; an empty driver's seat changes nothing.
+  The alpha calls it wherever an AI drives (traffic, road traffic, paths,
+  pursuers) and at the player's driver's seat. Not ported: each wheel's
+  grip cap (+0x104, the largest of its brake, handbrake and frictions
+  times its +0x11C and `HiSpeedGrip`) and the drive-share recompute
+  (0x821A0390), which the port has no counterpart for. Open: whether a
+  bike's class runs the same step (the port leaves bikes on their own
+  record).
 - **Upside-down events 5 and 6.** Check what the port's flipped-car logic
   posts (0x8322DA60 readers are Open).
 - **Car-on-car hit event 0x39D42118.** Not in the port.

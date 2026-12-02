@@ -711,7 +711,7 @@ impl RoadTraffic {
                 held.take(&input, ahead_gear);
                 held.controls()
             };
-            physics.drive(id, controls);
+            crate::traffic::drive_ai(physics, id, controls);
         }
     }
     /// At the end of its road: onto another road that meets the junction
