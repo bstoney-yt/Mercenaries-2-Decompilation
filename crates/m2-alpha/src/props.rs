@@ -1747,6 +1747,13 @@ impl Props {
         Some(((place, turn), (p.position, p.rotation)))
     }
 
+    /// Per node of shown prop `entity`'s model, whether it is hidden as
+    /// the prop stands now; `None` unless its model has loaded.
+    pub fn hidden_now(&self, entity: u32) -> Option<Vec<bool>> {
+        let p = self.shown.get(&entity)?;
+        Some(self.models.get(&p.model)?.as_ref()?.gpu.hidden_now())
+    }
+
     pub fn placed_bounds(&self, entity: u32) -> Option<(Mat4, (Vec3, Vec3))> {
         let p = self.shown.get(&entity)?;
         let m = self.models.get(&p.model)?.as_ref()?;

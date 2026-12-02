@@ -1274,6 +1274,7 @@ impl Destruction {
                 hold: None,
                 turn: None,
                 owner: None,
+                surface: None,
             });
         }
         for shows in self.alight.drain(..) {

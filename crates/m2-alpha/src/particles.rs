@@ -287,6 +287,38 @@ impl ParticleDraw {
                 // Each as long as its template says (`RedEffectComponent`).
                 let run = id.and_then(|id| self.lib.run(id, k));
                 let before = self.sim.running();
+                // Over its object's surface, when its template says so and
+                // it was started on an object (0x8222FA68): placed with the
+                // object, riding on it.
+                let mesh = run.and_then(|r| Some((r, r.mesh?))).and_then(|(r, m)| {
+                    let (surface, place) = fx.surface.as_ref()?;
+                    Some((r, surface.source(&m)?, *place))
+                });
+                if let Some((run, source, place)) = mesh {
+                    if first && k == 0 {
+                        eprintln!(
+                            "particles: {label} gives off over its object: {} {}",
+                            source.faces.len(),
+                            if source.boxed {
+                                "box sides"
+                            } else {
+                                "triangles"
+                            }
+                        );
+                    }
+                    self.sim
+                        .spawn_mesh(&self.lib, h, place, run, std::sync::Arc::new(source));
+                    if let Some((owner, _, _)) = fx.owner {
+                        self.sim.attach(before, owner, (Vec3::ZERO, Quat::IDENTITY));
+                        if let FxTemplate::Hash(t) = fx.template {
+                            let list = self.owned.entry((owner, t)).or_default();
+                            if !list.contains(&h) {
+                                list.push(h);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 match (fx.hold, run) {
                     (Some(key), _) => self.sim.hold(&self.lib, key, h, fx.at, 1.0),
                     (None, Some(run)) => self.sim.spawn_run(&self.lib, h, fx.at, run, 1.0),

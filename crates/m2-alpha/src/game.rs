@@ -2887,6 +2887,7 @@ impl Game {
                         hold: None,
                         turn: None,
                         owner: None,
+                        surface: None,
                     });
                 }
                 // Heard as its own sound set says it is taken (the ammo
@@ -4644,6 +4645,7 @@ fn hit_world(
                 hold: None,
                 turn: None,
                 owner: None,
+                surface: None,
             });
         }
     }
@@ -5729,6 +5731,7 @@ fn state_effects(world: &World, combat: &mut Combat) {
                 hold: None,
                 turn: None,
                 owner: None,
+                surface: None,
             });
         }
     }
@@ -5774,6 +5777,7 @@ fn exhaust_smoke(
                     let (_, turn, place) = rest.to_scale_rotation_translation();
                     (combat::vehicle_owner(i), place, turn)
                 }),
+                surface: None,
             });
         }
     }

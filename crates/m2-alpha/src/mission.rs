@@ -8643,6 +8643,15 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             } else if let Some(((local, turn), (place, rotation))) =
                 game.scene.props.hardpoint(*guid, *hardpoint)
             {
+                let scene = &mut game.scene;
+                let surface = scene.props.get(*guid).map(|(p, _)| p.model).and_then(|m| {
+                    let hidden = scene.props.hidden_now(*guid)?;
+                    let data = scene.source.as_mut()?.model(m).ok()?;
+                    let model = data.parse().ok()?;
+                    Some(std::sync::Arc::new(m2_engine::particles::Surface::of(
+                        &model, *hardpoint, &hidden,
+                    )))
+                });
                 eprintln!(
                     "emitter: {guid:#x} starts {effect:08x} on hardpoint {hardpoint:08x} at {:.2?}",
                     (place + rotation * local).to_array()
@@ -8653,6 +8662,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     hold: None,
                     turn: Some(rotation * turn),
                     owner: Some((owner, local, turn)),
+                    // Its prop's surface under the hardpoint, for a
+                    // template that gives off over it (0x8222FA68).
+                    surface: surface.map(|s| (s, (place, rotation))),
                 });
             } else {
                 eprintln!(

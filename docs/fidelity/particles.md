@@ -320,11 +320,36 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    when above 0 (f31 = 0.0 at 0x820BAF14); `MeshEmit_Count` truncates
    the sum (`fctiwz`) and caps it at the limit. The level of detail is
    the highest of the eligible segments' lowest LOD bits; the vertices
-   are taken untransformed. *Ported* as `particles::mesh_count` and
-   `model::mesh_triangles` (engine only). Still to do: placement
-   (`MeshEmit_Place` 0x821E9CB8 → 0x821EB2A8), kinds 4 and 5 (box
-   faces through 0x821E9C20, a fifth face for kind 5), and starting mesh
-   effects in the Beta.
+   are taken untransformed.
+   **Placement** (`MeshEmit_Place` 0x821E9CB8 → 0x821EB2A8, per triangle
+   0x821E9D68): the same walk; per triangle with more than 1e-5 of area,
+   trunc(density × area + rand) points at corner + e1·u + e2·v, with
+   (u, v) taken from 1 when they sum past 1; corner the strip's first
+   index, e1 and e2 to the other two, swapped on every other triangle
+   from the range start or the last 0xFFFF; normal normalise(e2 × e1);
+   points and edges turned by the node and object. The points fill the
+   n places from the first; past the last the filling starts again with
+   a step two longer. rand is the game's second LCG stream (0x8215E260
+   with 1: ×0x19660D + 0x3C6EF35F, a float in [0, 1)).
+   **Box sides** (kinds 4, 5): the eligible segments' geometry boxes,
+   each turned into object space by its node (0x821E99F8), joined; then
+   four sides (−Z, +Z, −X, +X), each from the bottom up
+   (max.y − min.y) × `BoxUpperLimit`, and for kind 5 the top at that
+   height; the whole lowered by `BoxLowerExtension` along the world's
+   up. The count adds density × area + rand per side (0x821E9C20); the
+   placement gives trunc(density × area + rand) points per side over
+   1e-5 (0x821EA008), even over the side.
+   *Ported:* `particles::MeshSource` (count and place), `Surface`,
+   `model::mesh_triangles` and `model::mesh_box`, `Particles::spawn_mesh`;
+   the template's `ParticlesPerSqMeter`, `EmissionShape`,
+   `UseInvisibleNodes`, `EmissionDuration`, `BoxLowerExtension` and
+   `BoxUpperLimit` are read. In the Beta a script's `StartEmitter` on a
+   prop starts its template's mesh effects over the prop's surface under
+   the hardpoint (`particles: ... gives off over its object`).
+   Inferred: the geometry box is its vertices' bounds. Not ported: the
+   object's `ParticlesPerSqMeterScale` (taken as 1), mesh effects on
+   vehicles and people, and the range gate (0x82257B70) that also
+   starts them.
 9. **Rotor wash:** start the terrain effect below 15 m at size
    (h ÷ 15 × 0.6 + 0.4) × 30.
 10. Correct the module header: the 2,000 and 15,000 caps are the
@@ -386,6 +411,11 @@ reach.
 | 0x821E9B98 | `MeshEmit_Count` | Particles over a mesh, capped |
 | 0x821E9CB8 | `MeshEmit_Place` | Start points over a mesh |
 | 0x821EA888 | `MeshEmit_Walk` | Nodes and triangles of the mesh; Σ density × area (VMX128) |
+| 0x821EB2A8 | `MeshEmit_PlaceWalk` | The same walk, placing points (VMX128) |
+| 0x821E9D68 | `MeshEmit_PlaceTriangle` | Points on one triangle |
+| 0x821E9C20 | `MeshEmit_CountSide` | Box side: density × area + rand |
+| 0x821EA008 | `MeshEmit_PlaceSide` | Points on one box side |
+| 0x8215E260 | `Rand_Float` | LCG float in [0, 1), two streams |
 | 0x82404D80 | `EffectVelocityControl_OnActivate` | Copy records, speeds squared |
 | 0x82855E08, 0x828559F0, 0x82855CC0 | `Xform_Copy`, `Xform_SetTurn`, `Xform_SetPosition` | Transform helpers |
 
