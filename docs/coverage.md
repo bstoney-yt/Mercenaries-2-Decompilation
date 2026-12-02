@@ -65,6 +65,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Riders and seats mapped ([riders.md](fidelity/riders.md)): the link tables and their helpers, seat types, the AI's entrance scoring and seat claims, the hijack start, the blocked-entrance test, the rider's state dispatch and its enter, exit, seat-switch and hijack-abort handlers, and 77 readers of `RiderLink` and `SeatLink`; 104 functions named | 84 | 4,764 (12.3%) |
 | 2026-12-02 | Roads and junctions mapped ([roads.md](fidelity/roads.md)): the runtime junction record, the junction user (lights, queue, turn arms), the 30 s light cycle (`RtFlowCycleTimer`), junctions near the player, the route graph, the road cursor, lane counters, destroyed roads; 45 functions named | 45 | 4,809 (12.4%) |
 | 2026-12-02 | `ModelName` readers mapped in outline ([components.md](fidelity/components.md#modelname-readers-traced-in-outline-2026-12-02)): model resource life, model queries, the models carried by spawners, debris and projectiles, and the gameplay readers (scrub, laser designator, in-game ads, timed spawner); 28 functions named | 28 | 4,837 (12.5%) |
+| 2026-12-02 | Game flow, start-up loading and resource registries mapped ([game-flow.md](fidelity/game-flow.md)): the 18 game-flow states (14 named by hash) with their handlers and the New Game chain, the request queue and pause checks, `first.ini`/`multiplayer.ini` and the wad open order, and the 37 per-kind resource registries (kind hashes, slot table, Find/FindOrCreate/Remove/Create); junction controllers corrected in [roads.md](fidelity/roads.md); 375 functions named | 304 | 5,143 (13.2%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -77,43 +78,44 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row.
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 5,143
+functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 2,085 | 22% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,586 | 396 | 15% |
-| Audio (Pal sound engine) | 699 | 34 | 5% |
-| System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 40 | 2% |
-| Havok (physics, animation, MOPP, reflection) | 15,244 | 111 | 1% |
-| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 76 | 1% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 4,286 | 46% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 455 | 18% |
+| Audio (Pal sound engine) | 699 | 76 | 11% |
+| System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 46 | 2% |
+| Havok (physics, animation, MOPP, reflection) | 15,244 | 191 | 1% |
+| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 89 | 1% |
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
-| 0x82150000-0x821AFFFF | engine | 1,096 | 305 | Physics glue, Havok integration, vehicle dynamics |
-| 0x821B0000-0x821FFFFF | engine | 743 | 86 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 909 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,251 | Lua natives and the script event manager |
-| 0x82360000-0x8239FFFF | gameplay | 637 | 152 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 175 | Runtime object and component types and their parameters |
+| 0x82150000-0x821AFFFF | engine | 1,095 | 313 | Physics glue, Havok integration, vehicle dynamics |
+| 0x821B0000-0x821FFFFF | engine | 743 | 94 | Renderer: post, sky, water, terrain, trees, effects |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 1,402 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,194 | Lua natives and the script event manager |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 159 | Front end, profiles, leaderboards, PDA text |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,312 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 26 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 173 | Player modes, networked gameplay, PMC, camera, movies |
-| 0x824C0000-0x824CFFFF | havok | 167 | 43 | Havok versioning |
-| 0x824D0000-0x8255FFFF | middleware | 2,438 | 2 | EA online SDK |
-| 0x82560000-0x8257FFFF | engine | 405 | 16 | Renderer: mesh shaders, device heaps |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 219 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x824C0000-0x824CFFFF | havok | 167 | 46 | Havok versioning |
+| 0x824D0000-0x8255FFFF | middleware | 2,438 | 1 | EA online SDK |
+| 0x82560000-0x8257FFFF | engine | 405 | 15 | Renderer: mesh shaders, device heaps |
 | 0x82580000-0x825BFFFF | system | 712 | 8 | XAPI, D3D runtime, PIX, image loaders |
-| 0x825C0000-0x826AFFFF | havok | 2,882 | 65 | Havok animation, physics, serialization |
+| 0x825C0000-0x826AFFFF | havok | 2,882 | 69 | Havok animation, physics, serialization |
 | 0x826B0000-0x826CFFFF | middleware | 541 | 0 | EA DirtySDK networking |
-| 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
+| 0x826D0000-0x826FFFFF | middleware | 961 | 0 | In-game ad SDK, md5 |
 | 0x82700000-0x827BFFFF | middleware | 2,935 | 13 | Scaleform GFx |
-| 0x827C0000-0x827FFFFF | middleware | 976 | 33 | Lua 5.1.2 |
+| 0x827C0000-0x827FFFFF | middleware | 976 | 37 | Lua 5.1.2 |
 | 0x82800000-0x8280FFFF | engine | 342 | 33 | Animation graph (aim nodes, IK) |
 | 0x82810000-0x8282FFFF | middleware | 692 | 11 | zlib, FaceFX runtime |
-| 0x82830000-0x8284FFFF | audio | 699 | 48 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
-| 0x82850000-0x8285FFFF | system | 378 | 30 | Locale and session glue |
+| 0x82830000-0x8284FFFF | audio | 699 | 76 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
+| 0x82850000-0x8285FFFF | system | 378 | 36 | Locale and session glue |
 | 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |
-| 0x828A0000-0x82A3DDFF | havok | 12,195 | 3 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
-| 0x82A3DE00-0x82A4FFFF | middleware | 118 | 0 | Bink |
+| 0x828A0000-0x82A3DDFF | havok | 12,195 | 76 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
+| 0x82A3DE00-0x82A4FFFF | middleware | 118 | 1 | Bink |
 
 About 26,000 functions (Havok, middleware, system) are libraries the port
 replaces rather than translates: Rapier for Havok, wgpu for D3D, our own
