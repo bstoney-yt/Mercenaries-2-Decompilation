@@ -7990,15 +7990,24 @@ impl Combat {
             }
         }
         self.blast_explosives(f.explosives, at, reach, |d| b.damage_at(d), b.key);
-        let d = (f.player.character.position + Vec3::Y).distance(at);
-        if d < reach * 2.0 && !(f.player.driving.is_none() && d < reach && !self.spare_her) {
+        // Where a blast finds her (0x82291B88's box search of the physics
+        // world): on foot, or seated in a `bIsRiderVulnerable` seat, whose
+        // rider's body stays in the world ([`Player::seat_exposed`]).
+        let her_at = match f.player.driving {
+            None => Some(f.player.character.position + Vec3::Y),
+            Some(_) => f.player.seat_exposed,
+        };
+        let d = her_at
+            .unwrap_or(f.player.character.position + Vec3::Y)
+            .distance(at);
+        if d < reach * 2.0 && !(her_at.is_some() && d < reach && !self.spare_her) {
             eprintln!(
                 "blast: {:08x} {d:.1} m off spares her: {}",
                 b.template,
                 if self.spare_her {
                     "the wreck she rode spares her"
-                } else if f.player.driving.is_some() {
-                    "she is in a vehicle"
+                } else if her_at.is_none() {
+                    "she is in a closed seat"
                 } else {
                     "past its reach"
                 }
@@ -8006,9 +8015,9 @@ impl Combat {
         }
         // Whoever is in its reach, on the ground or not: the 360's area
         // damage has no grounded test (0x82291B88's target filter is the
-        // body's type, an angle and a player's group). Not traced: whether
-        // a seated rider's body is among its targets (kept out here).
-        if f.player.driving.is_none() && d < reach && !self.spare_her {
+        // body's type, an angle and a player's group). A seated rider is
+        // among its targets only in an exposed seat (above).
+        if her_at.is_some() && d < reach && !self.spare_her {
             {
                 let before = self.hp;
                 let lost = self.hurt_player(f, b.damage_at(d) * hers, Some(at));
