@@ -241,6 +241,14 @@ follows what it is attached to through the general link table
 - **Animation events** (`AnimEvent_SpawnEffect` 0x82230030) start an
   effect at a bone of the playing animation and link it. When the bone
   is missing and its name hash is 0x15C02DA4, nothing starts. Traced.
+  It is reached through a table, not by a direct call, and reads five
+  values from an event stack (bone, alternative bone, template, a value
+  passed on, a flag). The PC clips' own events (`evnt`) carry no effect:
+  a survey of every clip in `vz.wad` (2026-12-02) found only the
+  categories none, `camera`, `magazinea`, `sound`, `sound_surface`,
+  `sound_suface`, `sound_weapon` and `vo`. So what feeds 0x82230030 is
+  still open; the uncategorised events (`createexplosiveprop`,
+  `launchflare`, `releasegrenade` and the like) are candidates.
 - **At a hit** (`Effect_SpawnAtPointNormal` 0x821DD438): a transform is
   built from the normal and the effect is made there, unattached.
   Traced.
@@ -292,7 +300,18 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    skeleton bones and animation events are still to do.
 8. **Mesh effects (kinds 1, 4, 5):** particles over a model at
    `ParticlesPerSqMeter` × `ParticlesPerSqMeterScale` × strength; once
-   only for `Mesh` with `EmissionDuration` 0.
+   only for `Mesh` with `EmissionDuration` 0. Traced so far (2026-12-02):
+   `Emit_CountForKind` calls `MeshEmit_Count` (0x821E9B98) only with
+   bit 0x40 set, more than 0 owed and a model; it passes density
+   (+0x1C) × strength, the box numbers (+0x20, +0x24) for kinds 4 and 5,
+   and bit 0x80 (`UseInvisibleNodes`). 0x821E9B98 walks the model with
+   0x821EA888 and callback 0x821E7CB0 and caps the count at the
+   emitter's limit; `MeshEmit_Place` (0x821E9CB8) walks it with
+   0x821EB2A8. 0x821EA888 skips hidden nodes unless `UseInvisibleNodes`,
+   filters by the hardpoint's node, and for kinds 4 and 5 works on the
+   nodes' boxes. Its per-triangle part is VMX128 code the decompiler
+   truncates, so the count per triangle needs the disassembly. Not
+   ported.
 9. **Rotor wash:** start the terrain effect below 15 m at size
    (h ÷ 15 × 0.6 + 0.4) × 30.
 10. Correct the module header: the 2,000 and 15,000 caps are the
@@ -347,6 +366,13 @@ reach.
 | 0x8222FD78 | `Effect_StopOnObject` | Remove an object's effects of a template |
 | 0x8222FF58 | `Link_MovePendingChildren` | Move waiting link records to a new object |
 | 0x82230030 | `AnimEvent_SpawnEffect` | Effect at a bone from an animation event |
+| 0x8241E720 | `Hardpoint_WorldTransform` | Object's model, then 0x8241E7C8; 0 if none |
+| 0x8241E7C8 | `Hardpoint_Find` | Model node by name, else skeleton bone, else 0 |
+| 0x82429658 | `Model_NodeByName` | Name hash to node index (−1 when absent) |
+| 0x823341F0 | `lua_ObjectState_StartEmitter` | (object, hardpoint, effect) → 0x8222FA68 |
+| 0x821E9B98 | `MeshEmit_Count` | Particles over a mesh, capped |
+| 0x821E9CB8 | `MeshEmit_Place` | Start points over a mesh |
+| 0x821EA888 | `MeshEmit_Walk` | Nodes and triangles of the mesh (VMX128) |
 | 0x82404D80 | `EffectVelocityControl_OnActivate` | Copy records, speeds squared |
 | 0x82855E08, 0x828559F0, 0x82855CC0 | `Xform_Copy`, `Xform_SetTurn`, `Xform_SetPosition` | Transform helpers |
 
