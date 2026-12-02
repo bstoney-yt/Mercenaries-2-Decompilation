@@ -766,6 +766,27 @@ impl Mixer {
         }
     }
 
+    /// Moves voice `id` to `seconds` into its buffer.
+    pub fn seek(&mut self, id: VoiceId, seconds: f32) {
+        if let Some(v) = self.voice_mut(id) {
+            let frames = v.play.buffer.frames() as f64;
+            let at = f64::from(seconds.max(0.0)) * f64::from(v.play.buffer.rate.max(1));
+            v.cursor = if frames > 0.0 {
+                at.min(frames - 1.0)
+            } else {
+                0.0
+            };
+        }
+    }
+
+    /// How far into its buffer voice `id` is, seconds.
+    pub fn play_position(&self, id: VoiceId) -> Option<f32> {
+        self.voices
+            .iter()
+            .find(|v| v.id == id)
+            .map(|v| (v.cursor / f64::from(v.play.buffer.rate.max(1))) as f32)
+    }
+
     pub fn set_gain(&mut self, id: VoiceId, gain: f32) {
         if let Some(v) = self.voice_mut(id) {
             v.play.gain = gain;
@@ -1797,6 +1818,9 @@ pub struct Streams {
     dir: PathBuf,
     pub music: StreamIndex,
     pub ambience: StreamIndex,
+    /// The music's entry and exit markers (`MusicMarkers`), for the decks'
+    /// crossfades ([`crate::music_decks`]).
+    pub markers: Option<m2_assets::music_markers::MusicMarkers>,
 }
 
 impl Streams {
@@ -1812,10 +1836,14 @@ impl Streams {
                 p.contains("music") || p.contains("sound_resident")
             })
             .collect();
-        let (mut music, mut ambience) = (None, None);
+        let (mut music, mut ambience, mut markers) = (None, None, None);
         for b in blocks {
             let decoded = source.block(b)?;
             for (e, data) in BlockContents::parse(&decoded)?.iter() {
+                if e.type_hash == m2_assets::music_markers::MUSIC_MARKERS_TYPE {
+                    markers = m2_assets::music_markers::MusicMarkers::parse(data);
+                    continue;
+                }
                 if e.type_hash != SOUND_BANK_TYPE {
                     continue;
                 }
@@ -1839,6 +1867,7 @@ impl Streams {
             dir: install.data.join("Audios"),
             music: music.ok_or_else(|| missing("music"))?,
             ambience: ambience.ok_or_else(|| missing("ambience"))?,
+            markers,
         })
     }
 

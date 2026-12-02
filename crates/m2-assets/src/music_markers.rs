@@ -114,7 +114,13 @@ mod tests {
         for w in [0xabcdu32, 2, 3, 0x14, 0x14 + 24] {
             d.extend_from_slice(&w.to_le_bytes());
         }
-        for (name, n, t) in [(1u32, 0u32, 0.0f32), (2, 1, 10.0), (3, 2, 0.0), (4, 3, 4.0), (5, 4, 9.0)] {
+        for (name, n, t) in [
+            (1u32, 0u32, 0.0f32),
+            (2, 1, 10.0),
+            (3, 2, 0.0),
+            (4, 3, 4.0),
+            (5, 4, 9.0),
+        ] {
             d.extend_from_slice(&name.to_le_bytes());
             d.extend_from_slice(&n.to_le_bytes());
             d.extend_from_slice(&t.to_le_bytes());

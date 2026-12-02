@@ -131,9 +131,15 @@ impl Decks {
     /// A random number as the entry pick takes it (0x8282ED68): two steps
     /// of the generator, the first's high half under the second's.
     fn random(&mut self) -> u32 {
-        self.seed = self.seed.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+        self.seed = self
+            .seed
+            .wrapping_mul(0x0019_660d)
+            .wrapping_add(0x3c6e_f35f);
         let low = self.seed >> 16;
-        self.seed = self.seed.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+        self.seed = self
+            .seed
+            .wrapping_mul(0x0019_660d)
+            .wrapping_add(0x3c6e_f35f);
         (self.seed & 0xffff_0000) | low
     }
 
@@ -195,10 +201,7 @@ impl Decks {
         d.level = 0.0;
         d.elapsed = 0.0;
         vec![
-            Action::Start {
-                deck,
-                at: d.entry,
-            },
+            Action::Start { deck, at: d.entry },
             Action::Level { deck, level: 0.0 },
         ]
     }
@@ -236,7 +239,10 @@ impl Decks {
                 State::FadingIn => {
                     d.elapsed += dt;
                     d.level = (d.elapsed / d.fade).min(1.0);
-                    actions.push(Action::Level { deck: k, level: d.level });
+                    actions.push(Action::Level {
+                        deck: k,
+                        level: d.level,
+                    });
                     if d.elapsed >= d.fade {
                         d.state = State::Playing;
                         d.elapsed = 0.0;
@@ -246,7 +252,10 @@ impl Decks {
                 State::FadingOut => {
                     d.elapsed += dt;
                     d.level = (1.0 - d.elapsed / d.fade).max(0.0);
-                    actions.push(Action::Level { deck: k, level: d.level });
+                    actions.push(Action::Level {
+                        deck: k,
+                        level: d.level,
+                    });
                     if d.elapsed >= d.fade {
                         // 0x8282E438: stopped, idle.
                         actions.push(Action::Stop { deck: k });
@@ -319,7 +328,10 @@ mod tests {
         d.update(0.1, [0.0, 0.0], [false, false]);
         assert_eq!(d.decks[1].fade, FADE);
         let a = d.switch(1, false, [0.0, 0.0], Some(&mk));
-        assert!(a.contains(&Action::Start { deck: 0, at: 0.0 }), "the first starts at once");
+        assert!(
+            a.contains(&Action::Start { deck: 0, at: 0.0 }),
+            "the first starts at once"
+        );
         for _ in 0..20 {
             d.update(0.1, [0.0, 0.0], [true, false]);
         }
