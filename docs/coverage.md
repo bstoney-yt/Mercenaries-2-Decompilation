@@ -49,6 +49,7 @@ is the judgement of what is actually ported.
 | 2026-12-01 | Animation graph mapped ([animation-graph.md](fidelity/animation-graph.md)): the per-person animation driver (table key, rebuild rule, `Complete` message), the graph's node kinds, blends, tracks and bone partitions, the seat-idle and drive-by sub-graphs; 22 functions named | 15 | 3,188 (8.2%) |
 | 2026-12-02 | Factions mapped ([factions.md](fidelity/factions.md)): standing is script code (only natives write relations); the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes (hostile pairs within 100 m, 5 m formation grid, `moveto` orders); `SpawnPlaneNew` and `FindExitPoint`; 33 functions named | 33 | 3,221 (8.3%) |
 | 2026-12-02 | Audio gameplay side mapped ([audio.md](fidelity/audio.md)): the sound frame, the `Sounds` table lookup and its scoring, contact and vehicle events, radios, and the Pal steps that change what is heard (start delay, level, stealing from the quietest); 25 functions named | 21 | 3,242 (8.3%) |
+| 2026-12-02 | Damage block mapped ([damage.md](fidelity/damage.md)): fire areas (`Ignitor`, what burns, damage by distance and the `Fire` key), invincible flags, a ridden vehicle's damage stages and their chatter, vehicle class by tag; `BuildingDestruction` found loaded but never read; 29 functions named | 29 | 3,271 (8.4%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -76,10 +77,10 @@ row.
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,096 | 303 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 72 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 863 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 875 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,188 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 140 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 115 | Runtime object and component types and their parameters |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 132 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
 | 0x82420000-0x824BFFFF | gameplay | 1,760 | 145 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 43 | Havok versioning |
