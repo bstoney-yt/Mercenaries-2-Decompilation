@@ -2897,6 +2897,50 @@ impl MissionLink {
             p.carrying = carrying;
         }
         lap.mark("scripts: actions");
+        // Civilians worn down to a casualty (0x822D9990): the faction
+        // manager's `ResolveCivCasualty(target, cause, killer)`, as the
+        // engine calls it; the script charges the player's casualties
+        // (`ChargeCivCasualty`: the collateral penalty, its cash, the
+        // `CollateralDamage` event, the tutorial and the heroes' lines).
+        // Inferred: the cause is nil and the killer her when she hurt
+        // them, as for `ObjectDeath`.
+        {
+            let civ = m2_assets::name_hash("Civ");
+            let w = mission.world().borrow();
+            for n in &mut game.scene.people.npcs {
+                if n.civ_label.is_none()
+                    && let Some(o) = n.spawn.and_then(|g| w.objects.get(&g))
+                {
+                    n.civ_label = Some(o.all_labels().contains(&civ));
+                }
+            }
+        }
+        let casualties: Vec<(u32, bool)> = game
+            .scene
+            .people
+            .npcs
+            .iter_mut()
+            .filter_map(|n| std::mem::take(&mut n.casualty).then_some((n.spawn?, n.hurt_by_her)))
+            .collect();
+        for (g, hers) in casualties {
+            let killer = if hers {
+                PLAYER.to_string()
+            } else {
+                "nil".to_owned()
+            };
+            let call = format!(
+                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty({g}, nil, {killer}) return true end return false"
+            );
+            match mission.lua().load(call).eval::<bool>() {
+                Ok(ran) => eprintln!(
+                    "scripts: civilian casualty {g:#x}: ResolveCivCasualty {}",
+                    if ran { "ran" } else { "not loaded" }
+                ),
+                Err(e) => {
+                    eprintln!("scripts: civilian casualty {g:#x}: ResolveCivCasualty failed: {e}")
+                }
+            }
+        }
         // The placed people's human states, as they change, for the
         // scripts' `HumanStateTransition` events.
         for n in &game.scene.people.npcs {
@@ -4283,7 +4327,7 @@ impl MissionLink {
                                     "mission: her gun is the {} ({} a clip)",
                                     rifle.name, rifle.clip
                                 );
-                                game.combat.scripted_rifle(rifle);
+                                game.combat.scripted_gun(rifle);
                             }
                             None => game.combat.carbine_only(),
                         }
@@ -4310,6 +4354,15 @@ impl MissionLink {
                         } else if weapon.eq_ignore_ascii_case(CARBINE) {
                             game.combat.rifle_rounds.stored =
                                 (*rounds * combat::RIFLE_CLIP).min(combat::RIFLE_SPARE);
+                        } else if game.combat.second.is_some()
+                            && weapon.eq_ignore_ascii_case(&game.combat.launcher.name)
+                        {
+                            // Clips of the launcher she was handed, as for
+                            // a gun in the rifle's place.
+                            let clip = game.combat.launcher.clip.max(1);
+                            if let Some(r) = game.combat.launcher_rounds.as_mut() {
+                                r.stored = *rounds * clip;
+                            }
                         }
                     }
                     // The scripts anchor someone (`Ai.Anchor`): to the
@@ -5412,19 +5465,76 @@ impl MissionLink {
             .collect()
     }
 
-    /// The regions she must not leave, as the scripts watch them
-    /// (`Event.Boundary` on "exit": PmcCon034's out-of-bounds, which
-    /// cancels it): each outline with where it is placed and its turn.
-    pub fn kept_within(&self) -> Vec<crate::autoplay::Keep> {
+    /// The objects the scripts wait to die, where each stands now: what
+    /// they score (PmcCon018's vehicles and barrels).
+    pub fn deaths_watched(&self, game: &crate::game::Game) -> Vec<(u32, Vec3)> {
         let State::Running(m) = &self.state else {
             return Vec::new();
         };
         let w = m.world().borrow();
-        m.exits_watched()
+        m.deaths_watched()
             .into_iter()
+            .filter_map(|g| {
+                let at = game
+                    .scene
+                    .vehicles
+                    .iter()
+                    .find(|v| v.guid == Some(g) && !v.wrecked)
+                    .and_then(|v| {
+                        let m = game
+                            .scene
+                            .world
+                            .as_ref()?
+                            .physics
+                            .vehicle_transform(v.id?)?;
+                        Some(m.w_axis.truncate())
+                    })
+                    .or_else(|| w.objects.get(&g).map(|o| Vec3::from(o.position)))?;
+                Some((g, at))
+            })
+            .collect()
+    }
+
+    /// The regions she must not leave, as the scripts watch them
+    /// (`Event.Boundary` on "exit": PmcCon034's out-of-bounds, which
+    /// cancels it): each outline with where it is placed and its turn.
+    pub fn kept_within(&self) -> Vec<crate::autoplay::Keep> {
+        self.regions_watched(true)
+    }
+
+    /// The regions the scripts wait for her to come into (`Event.Boundary`
+    /// on "enter"): a checkpoint's, or a boundary she has left while its
+    /// out-of-bounds timer runs (PmcCon018's), which the autoplay tells
+    /// apart by having kept her within it first.
+    pub fn entries_watched(&self) -> Vec<crate::autoplay::Keep> {
+        self.regions_watched(false)
+    }
+
+    fn regions_watched(&self, exits: bool) -> Vec<crate::autoplay::Keep> {
+        let State::Running(m) = &self.state else {
+            return Vec::new();
+        };
+        let w = m.world().borrow();
+        let guids = if exits {
+            m.exits_watched()
+        } else {
+            m.entries_watched()
+        };
+        guids
+            .into_iter()
+            // Not the static world's: its place names (`poi_*`) and
+            // atmosphere regions (`rgn_atmo_*`) are watched on "exit" by
+            // scripts that run whatever the contract, and keeping her in
+            // them held her in the town she started in (the nightlies of
+            // 11-28 to 12-01: ChiCon001-003 stood 600 s at the edge of
+            // `poi_cumanafortress`, 100 m across). A contract's own bounds
+            // are its state layer's (`vz_state_pmc`'s `LR_PMCOOB`,
+            // `vz_state_pmccon018`'s `PMCCon018OutOfBounds`).
+            .filter(|&g| !m.static_region(g))
             .filter_map(|g| {
                 let (r, o) = (w.regions.get(&g)?, w.objects.get(&g)?);
                 Some(crate::autoplay::Keep {
+                    guid: g,
                     region: r.clone(),
                     centre: [o.position[0], o.position[2]],
                     yaw: o.yaw,
@@ -8701,6 +8811,16 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 view: None,
                 unplaced_logged: false,
             });
+            return false;
+        }
+        // `Camera.SetPitch` on her camera, as the camera she has takes it
+        // (the 360's `0xDD8FBBCF` handlers: 0x824C2480, 0x824C0DF0,
+        // 0x824C5E18).
+        Command::CameraPitch(radians) => {
+            if let Some(p) = game.scene.player.as_mut() {
+                p.set_camera_pitch(*radians);
+                eprintln!("mission: her camera's pitch set by {radians:.3} rad");
+            }
             return false;
         }
         Command::AimMode(on) => {

@@ -59,6 +59,7 @@ mod boarding;
 mod breakables;
 mod cache;
 mod camera;
+mod camera_check;
 mod cheats;
 mod combat;
 mod config;
@@ -191,6 +192,10 @@ struct Options {
     /// With `--model`: degrees to turn the models (90 shows their side).
     turn: f32,
     spawn: Option<(f32, f32)>,
+    /// `--face-deg <d>` with `--screenshot` on foot: she starts facing
+    /// that way, degrees from +z towards +x (90 is +x), the camera behind
+    /// her, so a gait walks her that way.
+    face_deg: Option<f32>,
     /// Who to play (`--hero`), over the settings'.
     hero: Option<Hero>,
     /// Online co-op (`--host`, `--join <invite>`), with `--coop-local`
@@ -285,6 +290,15 @@ struct Options {
     /// With `--drive` and `--wreck` or `--shoot-up`: get out of the wreck,
     /// walk to the fuel can it left and take it (testing).
     fuel_check: bool,
+    /// `--ragdoll-check`: the ragdoll camera driven by a scripted look,
+    /// offscreen, PASS/FAIL against the 360 ([`game::ragdoll_check`]).
+    ragdoll_check: bool,
+    /// `--binocular-check`: the binoculars driven by a scripted look and
+    /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
+    binocular_check: bool,
+    /// `--camera-check <kind>`: the pad's cameras driven by a scripted
+    /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
+    camera_check: Option<String>,
     /// `--wreck-blast-check`: the car she drives is wrecked with her
     /// 5.9 m off, and its flight and her health are logged against the
     /// 360's (`wreck-blast-check:` lines, [`wreck_blast_check`]).
@@ -299,7 +313,8 @@ struct Options {
     log_check: bool,
     /// With `--drive`: stop and put this many rifle rounds into its parts.
     shoot_up: Option<u32>,
-    /// With `--drive`: fire from the next seat with a weapon.
+    /// With `--drive`: fire from the next seat with a weapon (put there
+    /// directly: no key moves her in play).
     gunner: bool,
     /// With `--drive`: a vehicle whose name holds this.
     vehicle: Option<String>,
@@ -353,6 +368,10 @@ struct Options {
     take: bool,
     /// With `--aim` (or `--drive --look`): fire just before the picture.
     fire: bool,
+    /// `--fire-rounds N`: after the `--fire` shot, she holds the main gun's
+    /// trigger long enough for N more shells, then the coax's for 3 s,
+    /// and every vehicle round is logged (`vfire round:`).
+    fire_rounds: Option<u32>,
     /// `--homing-check`: her vehicle is seen by every homing weapon.
     homing_check: bool,
     /// `--paradrop-check`: with `--mission`, the Allied paradrop plane is
@@ -462,6 +481,10 @@ struct Options {
     /// With `--mission`: try every placed pickup, crate and emplaced gun
     /// as the layers put them out ([`placed::check`]), for testing.
     placed_check: bool,
+    /// Every minute of the run, and at its end, how many people were
+    /// placed in the air and how many a fall hurt or killed soon after
+    /// ([`npc::spawn_check_line`]), for testing.
+    spawn_check: bool,
     /// With `--mission`: once the scripts offer a context action whose
     /// prompt reads this (`exit`, `talk`), put her at its object and take
     /// it with the use key, logging where she is after
@@ -489,6 +512,12 @@ struct Options {
     /// scene at those seconds of play (`<out>-t<s>.ppm`, zero-padded so
     /// they sort), for side-by-side comparisons with footage.
     mission_shots: Vec<f32>,
+    /// `--record <from>,<to>[,<fps>]` with `--mission --screenshot`: every
+    /// frame of play from `from` to `to` seconds at `fps` (default 30), as
+    /// numbered pictures in `<out>-rec/` (`000000.ppm`...), for trailers and
+    /// side-by-side clips. Offscreen and on the fixed tick, so a run records
+    /// the same frames each time.
+    record: Option<Record>,
     /// With `--screenshot` on foot and `--gait`: she goes on this long
     /// (seconds, default 3), logging where she is each second.
     walk_seconds: Option<f32>,
@@ -871,6 +900,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     format!("--hero expects mattias, jennifer or chris, not {v}")
                 })?);
             }
+            "--face-deg" => o.face_deg = Some(value()?.parse()?),
             "--spawn" => {
                 let v = value()?;
                 let (x, z) = v.split_once(',').context("--spawn expects X,Z")?;
@@ -977,6 +1007,8 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.drive = true;
             }
             "--fuel-check" => o.fuel_check = true,
+            "--ragdoll-check" => o.ragdoll_check = true,
+            "--binocular-check" => o.binocular_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
                 o.drive = true;
@@ -1041,6 +1073,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--grapple" => o.grapple = true,
             "--placed-check" => o.placed_check = true,
+            "--spawn-check" => o.spawn_check = true,
             "--context" => o.context = Some(value()?),
             "--dialog-keys" => o.dialog_keys = Some(value()?),
             "--store-keys" => {
@@ -1065,6 +1098,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     .context("--mission-shots expects seconds")?;
                 o.mission_shots.sort_by(f32::total_cmp);
             }
+            "--record" => o.record = Some(Record::parse(&value()?)?),
             "--medevac" => o.medevac = Some(value()?.parse()?),
             "--visit-faction" => o.visit_faction = Some(value()?),
             "--call-extraction" => o.call_extraction = Some(value()?.parse()?),
@@ -1092,6 +1126,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                         .map_err(|_| anyhow::anyhow!("--props-area expects x0,z0,x1,z1"))?,
                 );
             }
+            "--camera-check" => o.camera_check = Some(value()?),
             "--seated" => o.seated = true,
             "--board" => o.board = true,
             // Needs no `--drive`: it runs where `--board` does.
@@ -1313,6 +1348,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--riders" => o.riders = true,
             "--take" => o.take = true,
             "--fire" => o.fire = true,
+            "--fire-rounds" => {
+                o.fire = true;
+                o.fire_rounds = Some(value()?.parse().context("--fire-rounds expects a count")?)
+            }
             "--homing-check" => o.homing_check = true,
             "--paradrop-check" => o.paradrop_check = true,
             "--ditch-check" => {
@@ -1524,6 +1563,53 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     Ok(o)
 }
 
+/// `--record <from>,<to>[,<fps>]`: a stretch of play to write out frame by
+/// frame. Frame `k` shows play at `from + k / fps` seconds, up to and
+/// including `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Record {
+    from: f32,
+    to: f32,
+    fps: f32,
+}
+
+impl Record {
+    fn parse(s: &str) -> anyhow::Result<Self> {
+        let v = s
+            .split(',')
+            .map(|p| p.trim().parse::<f32>())
+            .collect::<Result<Vec<_>, _>>()
+            .context("--record expects <from>,<to>[,<fps>] in seconds")?;
+        let (from, to, fps) = match v[..] {
+            [from, to] => (from, to, 30.0),
+            [from, to, fps] => (from, to, fps),
+            _ => anyhow::bail!("--record expects <from>,<to>[,<fps>]"),
+        };
+        anyhow::ensure!(
+            from.is_finite() && to.is_finite() && from >= 0.0 && to > from,
+            "--record: <to> must come after <from>, both at or after 0 s"
+        );
+        anyhow::ensure!(
+            fps.is_finite() && fps > 0.0 && fps <= 120.0,
+            "--record: fps must be above 0 and at most 120"
+        );
+        Ok(Self { from, to, fps })
+    }
+
+    /// How many frames the stretch holds.
+    fn frames(&self) -> u32 {
+        ((self.to - self.from) * self.fps + 1e-3).floor() as u32 + 1
+    }
+
+    /// How many frames are due by `now` seconds of play.
+    fn due(&self, now: f32) -> u32 {
+        if now + 1e-4 < self.from {
+            return 0;
+        }
+        (((now - self.from) * self.fps + 1e-3).floor() as u32 + 1).min(self.frames())
+    }
+}
+
 /// The options only the offscreen run (`--screenshot`) reads: the window
 /// has no autoplay, mission clock or scripted hijack.
 const SCREENSHOT_ONLY: &[&str] = &[
@@ -1536,6 +1622,7 @@ const SCREENSHOT_ONLY: &[&str] = &[
     "--movies",
     "--sound",
     "--mission-shots",
+    "--record",
     "--pipelines-check",
     "--pipeline-warm-check",
     "--flicker-check",
@@ -2008,6 +2095,12 @@ fn run(
         print!("{}", config.to_toml());
         return Ok(());
     }
+    if options.ragdoll_check {
+        errlog::exit(if game::ragdoll_check() { 0 } else { 1 });
+    }
+    if options.binocular_check {
+        errlog::exit(if binoculars::check() { 0 } else { 1 });
+    }
     let install = match &config.install {
         Some(dir) => Some(Install::find(dir)?),
         None => match Install::detect().or_else(registry_install) {
@@ -2024,6 +2117,13 @@ fn run(
             }
         },
     };
+    if let Some(kind) = &options.camera_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--camera-check needs the game (--install)");
+        };
+        let pass = camera_check::run(install, kind)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
     // No models named: the island (or, without an install, Jennifer's
     // grid, which shows only the ground).
     let gait = options.gait.unwrap_or(Gait::Idle);
@@ -3809,6 +3909,13 @@ fn screenshot(
         let knock_tick = options
             .knock_nearest
             .map(|(s, how)| ((s * 60.0).round() as usize, how));
+        // `--face-deg`: the way she starts facing, the camera behind her.
+        if let (Some(d), Some(p)) = (options.face_deg, game.scene.player.as_mut()) {
+            let yaw = d.to_radians();
+            p.facing = yaw;
+            p.yaw = yaw;
+            eprintln!("face: she starts facing {d:.0} degrees from +z");
+        }
         // Where she was asked to start, and where she is.
         if let (Some((x, z)), Some(p)) = (options.spawn, game.scene.player.as_ref()) {
             let at = p.character.position;
@@ -4189,8 +4296,8 @@ fn screenshot(
     if let Some(zoom) = options.binoculars
         && let Some(p) = game.scene.player.as_mut()
     {
-        let mut b = binoculars::Binoculars::default();
-        b.step(i32::from(zoom) - i32::from(b.zoom));
+        let mut b = binoculars::Binoculars::up(p.yaw, p.pitch);
+        b.camera.zoom = f32::from(zoom).clamp(b.camera.params.min, b.camera.params.max);
         p.binoculars = Some(b);
     }
     if options.pda {
@@ -6057,6 +6164,13 @@ fn mission_for_screenshot(
     let mut was_driving = false;
     // `--mission-shots` pictured so far (they are kept sorted).
     let mut mission_shots_taken = 0;
+    // `--record`: frames written so far, and whether the end was logged.
+    let (mut recorded, mut record_done) = (0u32, false);
+    let record_dir = out.with_file_name(format!("{stem}-rec"));
+    if options.record.is_some() {
+        std::fs::create_dir_all(&record_dir)
+            .with_context(|| format!("--record: {}", record_dir.display()))?;
+    }
     let mut support_denials = 0u32;
     let mut move_prep = MoveCheck::default();
     let mut own_start: Option<[f32; 3]> = None;
@@ -6145,11 +6259,30 @@ fn mission_for_screenshot(
                     a.support_denied = true;
                 }
                 support_denials = denials;
-                let keep = link.kept_within();
+                let deaths = link.deaths_watched(game);
+                if deaths.len() != a.death_watched.len() {
+                    eprintln!(
+                        "autoplay: the scripts wait for {} object(s) to die",
+                        deaths.len()
+                    );
+                }
+                a.death_watched = deaths;
+                // The boundaries she is kept within, and one she has left
+                // while the scripts wait for her to come back into it (an
+                // out-of-bounds timer running: PmcCon018 cancels 10 s on).
+                let mut keep = link.kept_within();
+                a.boundaries.extend(keep.iter().map(|k| k.guid));
+                let kept: Vec<u32> = keep.iter().map(|k| k.guid).collect();
+                keep.extend(
+                    link.entries_watched()
+                        .into_iter()
+                        .filter(|k| a.boundaries.contains(&k.guid) && !kept.contains(&k.guid)),
+                );
                 if keep.len() != a.keep.len() {
                     eprintln!(
-                        "autoplay: kept within {} region(s) the scripts watch her leave",
-                        keep.len()
+                        "autoplay: kept within {} region(s) the scripts watch her leave: {:x?}",
+                        keep.len(),
+                        keep.iter().map(|k| k.guid).collect::<Vec<_>>()
                     );
                 }
                 a.keep = keep;
@@ -6643,6 +6776,11 @@ fn mission_for_screenshot(
                 1
             });
         }
+        // With --spawn-check, the drops from where people are placed so
+        // far, every minute.
+        if options.spawn_check && i > 0 && i % (60.0 / tick).round() as u32 == 0 {
+            eprintln!("{}", npc::spawn_check_line());
+        }
         // With --placed-check, what the layers have put out is tried
         // every few seconds ([`placed::check`]).
         // Not before she is ashore: the first contract's boat ride is
@@ -6899,6 +7037,26 @@ fn mission_for_screenshot(
             let path = out.with_file_name(format!("{stem}-t{s:05.1}.ppm"));
             write_ppm(backend, &path)?;
             eprintln!("mission-shot: {s} s: {}", path.display());
+        }
+        // `--record`: one picture per frame due by now (a frame rate above
+        // the tick's repeats the tick's picture, so the clip keeps time).
+        if let Some(rec) = options.record.filter(|_| !record_done) {
+            let due = rec.due(now);
+            if due > recorded {
+                render(backend, game, fov, aspect, None)?;
+                while recorded < due {
+                    write_ppm(backend, &record_dir.join(format!("{recorded:06}.ppm")))?;
+                    recorded += 1;
+                }
+            }
+            if recorded == rec.frames() {
+                record_done = true;
+                eprintln!(
+                    "record: done {recorded} frames at {} fps: {}",
+                    rec.fps,
+                    record_dir.display()
+                );
+            }
         }
         lap.mark("loop: late hud");
         // After the contract (--after-contract) the game's HUD runs too:
@@ -7224,7 +7382,7 @@ fn mission_for_screenshot(
             eprintln!(
                 "after contract tally {:.0} s: {}; {}; {}",
                 i as f32 * tick,
-                game.combat.tally.line(game.combat.fired.rifle),
+                game.combat.tally.line(game.combat.fired.total()),
                 game.scene.people.idle.line(),
                 game.scene.people.fight_summary()
             );
@@ -7589,6 +7747,9 @@ fn mission_for_screenshot(
     }
     if let Some(c) = &pickup_check {
         c.finish(game);
+    }
+    if options.spawn_check {
+        eprintln!("{} (run's end)", npc::spawn_check_line());
     }
     if let Some(sc) = &shop_check {
         for line in sc.summary() {
@@ -9530,6 +9691,7 @@ fn drive_for_screenshot(
         fuel_check(game, tick);
     }
     if options.look != 0.0 || options.fire {
+        game.combat.log_rounds = options.fire_rounds.is_some();
         // Stop, then swing the camera and watch the turret follow.
         let brake = Intent {
             hold_jump: true,
@@ -9553,10 +9715,13 @@ fn drive_for_screenshot(
             } else {
                 m2_math::glam::Vec2::ZERO
             };
+            // `--gunner`: put at the vehicle's next armed seat first (a
+            // test's shortcut: no key moves her there in play).
+            if options.gunner && i == 0 {
+                game.combat.seat = 1;
+            }
             let trigger = combat::Trigger {
                 fire: options.fire && i == 89,
-                // `--gunner`: to the gunner's seat first.
-                seat: options.gunner && i == 0,
                 ..combat::Trigger::default()
             };
             game.step(
@@ -9605,6 +9770,21 @@ fn drive_for_screenshot(
                     );
                 }
             }
+        }
+        if let Some(n) = options.fire_rounds {
+            // Long enough for N shells at the slowest cannon read (45 a
+            // minute), then the coax held.
+            let shells = (n as f32 * 60.0 / 45.0 / tick).ceil() as usize + 30;
+            let coax = (3.0 / tick).ceil() as usize;
+            for k in 0..shells + coax {
+                let trigger = combat::Trigger {
+                    fire: k < shells,
+                    aim: k >= shells,
+                    ..combat::Trigger::default()
+                };
+                game.step(Intent { trigger, ..brake }, tick);
+            }
+            eprintln!("vfire: {n} shells' time and 3 s of the coax held");
         }
         if options.fire {
             describe_vehicle_fire(game);
@@ -13508,7 +13688,7 @@ fn satellite_for_screenshot(
     }
     eprintln!(
         "satellite: the bomb {}; her health {hp:.0} -> {:.0}, people standing {alive} -> {}, \
-         script light {}, shaking {:.2} s",
+         script light {}, a shake of {:.2} s",
         if landed { "landed" } else { "never landed" },
         game.combat.hp,
         game.scene.people.npcs.iter().filter(|n| n.alive).count(),
@@ -13517,7 +13697,11 @@ fn satellite_for_screenshot(
         } else {
             "gone"
         },
-        game.support.shake.1
+        game.support
+            .shake
+            .shakes
+            .first()
+            .map_or(0.0, |s| s.duration)
     );
     Ok(())
 }
@@ -14968,8 +15152,9 @@ impl Running {
                     pad::Mode::of_vehicle(v.spec.is_helicopter(), v.spec.tracked)
                 }),
         };
-        let rumble = std::mem::take(&mut self.game.rumble);
-        self.pad.rumble(rumble);
+        for seconds in std::mem::take(&mut self.game.rumble) {
+            self.pad.rumble(seconds);
+        }
         // A dialog box the scripts put up has the pad: its stick and
         // buttons step and take the box, not move her (playtest: at
         // Fiona's contract menu the stick walked her about). So does the
@@ -15002,10 +15187,80 @@ impl Running {
         self.pad.pda = (self.game.support.pda || store) && !self.hud.menu;
         // Aiming in, the camera turns by its aimed presets.
         self.pad.aiming = self.game.scene.player.as_ref().is_some_and(|p| p.aiming);
+        // A helicopter's pilot camera, while she flies one.
+        let heli = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.game.scene.vehicles.get(i)?.spec.tuning.heli_camera);
+        if heli != self.pad.heli_tuning {
+            self.pad.heli_camera = Default::default();
+        }
+        self.pad.heli_tuning = heli;
+        // An emplaced gun's turret camera while she mans one (its limits
+        // about its facing), else the turret camera of the seat she rides
+        // in, if it has one (a gunner's, the M113 AA driver's; its limits
+        // about the vehicle's heading, inferred).
+        let manned = self.game.combat.manned.as_ref().and_then(|m| {
+            let w = self.game.scene.world.as_ref()?;
+            Some((
+                *w.index.template_db.turret_cameras.get(&m.template)?,
+                m.facing,
+            ))
+        });
+        let driven = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| {
+                let v = self.game.scene.vehicles.get(i)?;
+                let seat = self.game.ride.filter(|r| r.0 == i).map(|r| r.1);
+                let c = crate::ride::seat_camera(crate::ride::Ride::of(v), seat)?;
+                let at = self
+                    .game
+                    .scene
+                    .world
+                    .as_ref()?
+                    .physics
+                    .vehicle_transform(v.id?)?;
+                let f = at.transform_vector3(m2_math::glam::Vec3::Z);
+                Some((
+                    m2_engine::pad_camera::TurretLookTuning::from(&c),
+                    f.x.atan2(f.z),
+                ))
+            });
+        self.pad.turret_base = manned
+            .map(|(_, facing)| facing)
+            .or(driven.map(|(_, heading)| heading));
+        let driven = driven.map(|(t, _)| t);
+        let turret = manned.map(|(t, _)| t).or(driven);
+        if turret != self.pad.turret_tuning {
+            self.pad.turret_camera = Default::default();
+        }
+        self.pad.turret_tuning = turret;
+        // A tank's seat camera's look tuning, while she drives one.
+        let tank = self
+            .game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.game.scene.vehicles.get(i)?.spec.tuning.camera?.look);
+        if tank != self.pad.tank_tuning {
+            self.pad.tank_camera = Default::default();
+        }
+        self.pad.tank_tuning = tank;
         // Her pitch, and the held item's camera row (its template's
         // `HumanCameraModifier`; none known: row 0).
         if let Some(p) = self.game.scene.player.as_ref() {
-            self.pad.pitch = p.pitch;
+            // Without a helicopter's nose lift: its stick pitch is the
+            // camera's own ([`m2_engine::pad_camera::HeliFollow`]).
+            self.pad.pitch = p.pitch - p.heli_lift;
+            self.pad.yaw = p.yaw;
         }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),
@@ -16633,6 +16888,36 @@ mod tests {
         assert_eq!(
             screenshot_only_ignored(&args(&["--mission", "--mission-shots", "5"])),
             ["--mission-shots"]
+        );
+    }
+
+    #[test]
+    fn record_takes_a_stretch_of_play_frame_by_frame() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_args(&args(&["--record", "10, 12"])).unwrap();
+        let r = o.record.unwrap();
+        assert_eq!((r.from, r.to, r.fps), (10.0, 12.0, 30.0));
+        // Both ends included: 2 s at 30 fps.
+        assert_eq!(r.frames(), 61);
+        assert_eq!(r.due(9.99), 0);
+        assert_eq!(r.due(10.0), 1);
+        // One 60 Hz tick past the start: still the first frame only.
+        assert_eq!(r.due(10.0 + 1.0 / 60.0), 1);
+        assert_eq!(r.due(10.0 + 2.0 / 60.0), 2);
+        assert_eq!(r.due(12.0), 61);
+        assert_eq!(r.due(500.0), 61);
+        // 60 fps on the 60 Hz tick: one frame each tick.
+        let r = Record::parse("0,1,60").unwrap();
+        assert_eq!(r.frames(), 61);
+        for k in 0..=60u32 {
+            assert_eq!(r.due(k as f32 / 60.0), k + 1);
+        }
+        for bad in ["5", "5,x", "12,10", "-1,2", "0,2,0", "0,2,500", "1,2,3,4"] {
+            assert!(Record::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            screenshot_only_ignored(&args(&["--mission", "--record", "0,1"])),
+            ["--record"]
         );
     }
 

@@ -3721,6 +3721,9 @@ impl Scene {
         }
         if let Some(world) = &mut self.world {
             let frustum = Frustum::from_view_proj(view.projection * view.view);
+            // Who is in view steps every frame, the rest every third
+            // ([`npc::OffScreen`]).
+            self.people.view = Some(frustum);
             world.draw(backend, queue, eye, &frustum)?;
             self.props.draw(
                 queue,
