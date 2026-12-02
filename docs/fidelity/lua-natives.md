@@ -181,8 +181,9 @@ What the ranking says:
 
 1. **`Graphics.Atmosphere` is most of the gap.** It has 222 of the 259
    call sites, in at most 10 scripts. The pattern is `Begin`, many
-   `SetValue` and `SetColorValue` calls, then `End`. Inferred: these are
-   the scripts' lighting presets for regions and cinematics. The port
+   `SetValue` and `SetColorValue` calls, then `End`. They are the
+   airstrike blasts' flashes and the hijack's contrast change
+   ([atmosphere.md](atmosphere.md)). The port
    already writes `ChangeLineRegionSetting`, `IsInterpolating` and
    `EnableImmediatelyChangeMode`, but not the setting block itself.
    `SetTime` and `SetTimeSpeed` are called once each. That does not make
@@ -192,14 +193,34 @@ What the ranking says:
    `ApplyCachedFactionRelations` and `SendEvent_TeleportPlayerToHardPoint`
    have 17 sites. These are parked with co-op.
 3. **Radar objective animation.** The four `_GuiInternal.Minimap*Objective*`
-   animation natives have one call site each.
+   natives are called only by `MrxGuiBase`'s minimap widget, which the
+   HUD's interface reaches from `Hud.Radar`. The port answers one level up:
+   `hud.rs` writes `Hud.Radar:AnimateObjectiveSize`, `...Alpha`,
+   `...Sonar` and `:UnanimateObjective` over `radar_anim.rs`, which cites
+   these four natives. Nothing is left to port. See
+   [Front end and radar](#front-end-and-radar).
 4. **Front end.** `Gui.OnShellLoaded`, `Gui.FindGuiLocation`,
    `Sys.GetShellCode`, `Sys.StartSingleplayer`, `Pg.AchievementIsGranted`
-   and `Player.SetAvailableCostumes`.
+   and `Player.SetAvailableCostumes`; mapped in
+   [Front end and radar](#front-end-and-radar).
 5. **One-offs in play.** `Ai.DefaultGoal`, `Ai.GetState`, `Human.Scrub`,
    `Object.AddQualityRef`, `Pg.ResetSingletonDone`,
    `Graphics.GetShadowBaseDistance` and `Graphics.Monochrome.SetGradient`
    (the only called native whose sub-table is missing).
+
+## Front end and radar
+
+Traced unless marked. Who calls each native is from the scripts.
+
+| Native | Address | Caller | What it does | Port |
+|---|---|---|---|---|
+| `_GuiInternal.MinimapAnimateObjectiveSize`, `...Alpha`, `...Sonar`, `MinimapUnanimateObjective` | 0x82321168, 0x823213F0, 0x82321638, 0x823219D8 | `MrxGuiBase`'s minimap widget | A blip's animators (see `radar_anim.rs`) | served by `Hud.Radar` in `hud.rs` |
+| `Gui.OnShellLoaded()` | 0x8231C598 | `MrxGuiShell`, once the shell's Flash movie has loaded | The first time: queues shell event 8 (an 8-slot queue at 0x82F145B0). After that, when a profile step is pending (0x83134404 non-zero): sets it to 4 and runs the sign-in and profile step 0x8237B1F8 (sign-in prompt, the profile load `loadpreopnomu`, `disableSave`). Xbox sign-in; Inferred: nothing on the PC needs it | none |
+| `Gui.FindGuiLocation(owner, guid)` | 0x8231ABA8 | `MrxGuiSatellite`, `MrxGuiTutorial` | The object's place on screen in 640 by 480 units, or nothing when it is off the owner's view. The place is the object's position, raised 1 m for one kind of object (component 0xAD431BF0), else the middle of its bounding box. The view is the second player's when the owner's player slot is the second | none |
+| `Sys.GetShellCode()` | 0x82346310 | `MrxGuiShell` (build number box) | A hex code made from a checksum (0x82446968, seed 0x15F119BE, 0x12D bytes) folded to 16 bits, a profile byte (+0xCD) and a flag (0x82B7C952). The shell spaces its first characters out and shows them; with no answer it shows "3 9 2 1 4 0" | none; answering nothing gives the shell's own default |
+| `Sys.StartSingleplayer(level, script)` | 0x82344850 | `MrxGuiShell` new game | Starts a single-player game (0x8220D848): online, sends the two names as net message 8; else pushes the start state (0x822119E8) and posts event 0x20BC86EA | `m2-alpha` `shell.rs` stands in |
+| `Pg.AchievementIsGranted(name, index, count)` | 0x82338E50 | `MrxAchievements` | True when `name` is given, `index` is 0 to 49 and the profile's counter `index` (+0x348C, the one `AchievementAddCount` raises) is at least `count` | none; `ported_sys.rs` already keeps the counters |
+| `Player.SetAvailableCostumes(n)` | 0x8233FD00 | not found in the listings (the costume logic in `WifPmcInterior` keeps its own count and reads `Player.GetAvailableCostumes` only on a client) | Writes `n` to the profile's options byte +0x222, which `GetAvailableCostumes` reads | none |
 
 ## Port checklist
 
@@ -207,9 +228,10 @@ What the ranking says:
    `SetColorValue` and `GetValue` first (212 sites), then the ten
    one-site setters. Trace what the setting block writes, from
    0x82319248 and 0x82318E40.
-2. Port the four radar objective animations (0x823213F0, 0x82321168,
-   0x82321638, 0x823219D8).
-3. Port the front-end and one-off natives in the ranked list.
+2. The four radar objective animations need nothing: the port serves
+   them through `Hud.Radar` (`radar_anim.rs`).
+3. Port the front-end and one-off natives in the ranked list (front end:
+   see [Front end and radar](#front-end-and-radar)).
 4. Check the `ObjectFilter` stubs against method calls before you call
    them unused.
 5. Update `examples/natives.rs` to the 30 libraries above.

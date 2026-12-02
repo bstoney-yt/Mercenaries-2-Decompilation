@@ -159,10 +159,37 @@ Traced:
    - The length is the record's `InterpolateTime`, or 0 in immediate mode.
    - It remembers the region and setting.
 
-The scripts' changes and the regions' changes share one target. Inferred:
-when the player crosses into a new region while a script's light is
-showing, the region's record replaces it. The callers 0x8220E950 and
-0x8243D0C8 are not read yet.
+### Regions
+
+Traced:
+
+- **The list.** When the shell closes and play starts (0x8220E950), the
+  game collects the atmosphere line regions (0x8224D320):
+  - up to 64 of them, in layer order;
+  - only those whose shape is of kind 2 or 4;
+  - each one on its `Default` setting (0xBA71C11C).
+  It then chooses the "no region" light (0x900000CF, `Default`).
+- **Each frame, per player** (0x8243D0C8, from the player step 0x824386F0):
+  - The player's position is that of their object, or a fixed point
+    (0x82E806A0) without one.
+  - Each region is tested against it (0x8243CFF0, the shape test
+    0x821AEE90), and the result is kept in a bit per region beside last
+    frame's.
+  - **Entering** a region chooses that region's current setting
+    (0x8224D5F0, the per-region setting at 0x82F0D058), whatever its size.
+  - **Leaving** one chooses again every region the player is still in, in
+    list order, so the last one listed wins. In none, it chooses the "no
+    region" light.
+  - Every choice goes through 0x8224CD48. A change already running,
+    including a script's light, is frozen at its blend and eased to the
+    region's record.
+
+So a script's light ends when the player crosses into or out of a region,
+and the region's light comes in over its own `InterpolateTime`.
+
+The port picks the smallest region holding the player (Inferred in
+`atmosphere.rs`) and lays a script's light over the region's, so the
+script's light survives a crossing. Both differ from the 360.
 
 ## The scripts that use it
 
@@ -205,7 +232,11 @@ Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](
 8. `SetTime`, `SetTimeSpeed`, `SetLightIntensity`, the scatter setters,
    `SetAmbientColor` and `SetAmbientCube` can stay empty: only the non-VZ
    default calls them, and inside a block they do nothing on the 360 too.
-9. Decide the region-crossing case once 0x8220E950 and 0x8243D0C8 are read.
+9. Regions as the 360 picks them: the region last entered; on leaving,
+   the last listed of those still holding the player; none, the "no
+   region" light. Up to 64 regions, in layer order, shapes of kind 2 or 4.
+10. A crossing replaces a script's light: freeze the blend and ease to the
+    region's record over its `InterpolateTime`.
 
 ## Function index
 
@@ -229,3 +260,8 @@ Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](
 | 0x8224DD98 | `Atmo_LoadSetting` | A region setting's record |
 | 0x8224C060 | `Atmo_RenderParams` | Cloud and sky fields for the renderer |
 | 0x821CD200 | `Sky_BlendParams` | Blends those fields |
+| 0x8220E950 | `Shell_OnClose` | Starts play: collects the regions, "no region" light |
+| 0x8224D320 | `Atmo_CollectRegions` | Up to 64 atmosphere line regions |
+| 0x8224D5F0 | `Atmo_RegionSetting` | A region's chosen setting |
+| 0x8243D0C8 | `Player_StepAtmoRegions` | Enter and leave regions, choose the light |
+| 0x8243CFF0 | `Player_InAtmoRegion` | Point in a region's shape |
