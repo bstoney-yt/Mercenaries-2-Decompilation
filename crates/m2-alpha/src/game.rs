@@ -2608,6 +2608,23 @@ impl Game {
                 }),
             })
             .unwrap_or(0.0);
+        // Driving faster than 4 m/s sets her driving noise (3 s).
+        let driving_fast = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.scene.vehicles.get(i))
+            .and_then(|v| v.id)
+            .zip(self.scene.world.as_ref())
+            .map(|(id, w)| w.physics.vehicle_velocity(id))
+            .is_some_and(|v| v.length() > m2_engine::stimulus::DRIVING_NOISE);
+        if driving_fast {
+            self.scene
+                .people
+                .noise
+                .set(crate::npc::HER, m2_engine::stimulus::NoiseClass::Driving);
+        }
         self.scene.people.her_visibility =
             self.scene.player.as_ref().and_then(|p| match p.driving {
                 Some(i) => self
@@ -2808,6 +2825,17 @@ impl Game {
             crate::spans::time("on foot: cover", || {
                 serve_cover(world, &mut scene.people);
             });
+            // Rounds' impacts and crashes as the AI's event stimuli
+            // ([`m2_engine::stimulus`]).
+            for s in &self.combat.struck {
+                scene.people.stimuli.impact(s.at, None);
+            }
+            for (at, size) in self.combat.crashes.drain(..) {
+                scene
+                    .people
+                    .stimuli
+                    .crash(at, size, m2_engine::stimulus::CRASH_DIAGONAL, None);
+            }
             crate::spans::time("on foot: hit world", || {
                 hit_world(
                     world,
