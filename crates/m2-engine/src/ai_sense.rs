@@ -8,7 +8,7 @@
 //! one of at most [`RECORDS`] ([`SenseTable`]), which the mind rates at
 //! each think (0x822DDF50).
 //!
-//! One of those per-think steps (0x822DF988, handler bit 2 of the table at
+//! One of those per-think steps (0x822DF988, entry 4, mask bit 0x10, of the table at
 //! 0x82B77DE8) is where the disguise meter is fed: a mind fresh on a
 //! player in sight and within her range ([`feeds_disguise`]) offers itself
 //! to her watchers (0x82445EC8, ported in `vehicle_disguise`),

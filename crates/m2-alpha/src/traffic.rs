@@ -691,6 +691,8 @@ mod tests {
                 active_radius: 0.0,
                 kind: 0,
                 far: None,
+                path_count: 0,
+                path_spacing: 0.0,
             },
             vehicles: Vec::new(),
             route: vec![
@@ -728,6 +730,8 @@ mod tests {
                     active_radius: 120.0,
                     kind: 0,
                     far: None,
+                    path_count: 0,
+                    path_spacing: 0.0,
                 },
                 vehicles: if list {
                     vec![("Taxi".to_owned(), 1.0)]
@@ -855,6 +859,8 @@ mod tests {
                     active_radius: 120.0,
                     kind: 0,
                     far: None,
+                    path_count: 0,
+                    path_spacing: 0.0,
                 },
                 vehicles: vec![("MarkV (Full) (Allied)".into(), 1.0)],
                 route,

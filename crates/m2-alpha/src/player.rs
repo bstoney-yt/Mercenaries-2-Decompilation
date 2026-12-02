@@ -101,6 +101,13 @@ const CAMERA_EASE_KEEP: f32 = 0.85;
 /// The on-foot camera's reach at its start, metres (standing, level;
 /// replaced by [`Player::foot_rig`]'s as soon as it updates).
 const CAMERA_DISTANCE: f32 = 3.0;
+/// The auto-look's target: within this of the view (its dot,
+/// 0x82DE8C28), more than this far off for the pitch to follow it,
+/// metres (0x820C77A4), and the yaw turned on to it within this,
+/// radians (5 degrees, 0x82DE6D78 x 0x820BAF84).
+const LOOK_LOCK_COS: f32 = 0.95;
+const LOOK_LOCK_NEAR: f32 = 2.0;
+const LOOK_LOCK_YAW: f32 = 5.0 * std::f32::consts::PI / 180.0;
 /// How far the eye keeps from what is between it and the point it turns
 /// about, metres: a ball this big is swept out from that point, so the
 /// near plane (0.1 m off, its corners about 0.13 m from the eye at the
@@ -328,10 +335,6 @@ pub struct Bash {
 }
 
 /// Where she is in a jump.
-/// Over this speed over the ground she counts as on the move for the
-/// stagger picked, m/s (invented, as for the people: the 360 reads a
-/// field of the movement record whose meaning is not established).
-const STAGGER_MOVING: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Leap {
@@ -414,6 +417,15 @@ pub struct Player {
     pub driving: Option<usize>,
     /// Aiming: she faces the camera's way with the rifle shouldered.
     pub aiming: bool,
+    /// Where the camera may look as she aims in: the aim points (0.875 m
+    /// up) of the people in her view with a clear line to them, which
+    /// the game gathers each step ([`Player::auto_look`]).
+    pub look_targets: Vec<Vec3>,
+    /// The camera's lock on aiming in: the target's point, and how much
+    /// of its pull on yaw and pitch is left ([`Player::auto_look`]).
+    look_lock: Option<(Vec3, f32, f32)>,
+    /// Whether she was aimed in at the auto-look's last step.
+    look_was_aiming: bool,
     /// Her view's pitch limits while something else's hold it (an
     /// emplaced gun's turret camera), radians up positive.
     pub look_limits: Option<[f32; 2]>,
@@ -730,6 +742,9 @@ impl Player {
             ladder_step: None,
             driving: None,
             aiming: false,
+            look_targets: Vec::new(),
+            look_lock: None,
+            look_was_aiming: false,
             look_limits: None,
             lens: 1.0,
             scope: None,
@@ -1181,6 +1196,83 @@ impl Player {
     /// How far she looks down and up, radians: the camera's offsets'
     /// angles for her stance ([`m2_engine::pad_camera::pitch_at`]): -47.0
     /// to +50.2 degrees standing, -33.2 to +50.7 aiming in.
+    /// The camera's auto-look as she aims in, as the 360's chase camera
+    /// does it.
+    ///
+    /// From the 360 code:
+    /// - The target (0x824C42E0): of the people other than her, those
+    ///   whose point 0.875 m up is within the view (its dot with the view
+    ///   over 0.95, 0x82DE8C28), on screen and with a clear line from the
+    ///   eye; the one nearest the screen's middle.
+    /// - The lock (0x824C4B70): taken as she aims in (its stance flag
+    ///   changing), on that target's point; its pull on the pitch starts
+    ///   at 1, and each step either pull is held to 1 less the stick's
+    ///   size on its axis.
+    /// - While the pitch's pull is over 0.5 and the target is over 2 m off,
+    ///   the camera's pitch share is set so the view passes through it
+    ///   (0x824C2A38); within 5 degrees of the target's bearing the yaw is
+    ///   turned on to it by the yaw's pull (0x82DE6D78 x 5).
+    ///
+    /// Inferred: the yaw's pull at 1 (the 360 sets it by a test of the
+    /// target's body not traced); any stick on an axis lets that axis go
+    /// (the alpha has its turn, not the stick's size); the target nearest
+    /// the view's middle by its angle off the view (not by its place on
+    /// screen); the pitch set through the view's own angle (not the
+    /// share's bisection).
+    pub fn auto_look(&mut self, look: Vec2, dt: f32) {
+        let aiming = self.aiming && self.driving.is_none();
+        if aiming && !self.look_was_aiming {
+            let eye = self.eye();
+            let view = self.camera_forward();
+            self.look_lock = self
+                .look_targets
+                .iter()
+                .copied()
+                .map(|p| (p, (p - eye).normalize_or_zero().dot(view)))
+                .filter(|&(_, d)| d > LOOK_LOCK_COS)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(p, _)| (p, 1.0, 1.0));
+            if let Some((p, _, _)) = self.look_lock {
+                eprintln!("camera: aimed in, auto-look locks on {p:.1}");
+            }
+        }
+        self.look_was_aiming = aiming;
+        if !aiming {
+            self.look_lock = None;
+            return;
+        }
+        let Some((at, mut yaw_k, mut pitch_k)) = self.look_lock else {
+            return;
+        };
+        if look.x != 0.0 {
+            yaw_k = 0.0;
+        }
+        if look.y != 0.0 {
+            pitch_k = 0.0;
+        }
+        if dt > 0.01 {
+            let eye = self.eye();
+            let to = at - eye;
+            let flat = Vec2::new(to.x, to.z);
+            if flat.length() > LOOK_LOCK_NEAR && pitch_k > 0.5 {
+                let pitch = to.y.atan2(flat.length());
+                let [lo, hi] = self.pitch_limits();
+                self.pitch = pitch.clamp(lo, hi);
+            } else {
+                pitch_k = 0.0;
+            }
+            let bearing = to.x.atan2(to.z);
+            let mut turn = (bearing - self.yaw).rem_euclid(std::f32::consts::TAU);
+            if turn > std::f32::consts::PI {
+                turn -= std::f32::consts::TAU;
+            }
+            if turn.abs() < LOOK_LOCK_YAW {
+                self.yaw += yaw_k * turn;
+            }
+        }
+        self.look_lock = Some((at, yaw_k, pitch_k));
+    }
+
     fn pitch_limits(&self) -> [f32; 2] {
         use m2_engine::pad_camera::{AIMING, pitch_at};
         if let Some(limits) = self.look_limits {
@@ -1210,6 +1302,7 @@ impl Player {
         self.yaw += intent.look.x;
         self.pitch =
             (self.pitch + intent.look.y).clamp(self.pitch_limits()[0], self.pitch_limits()[1]);
+        self.auto_look(intent.look, dt);
 
         if let Some(l) = self.ladder {
             self.hang(l, dt);
@@ -1997,9 +2090,24 @@ impl Player {
                 None => launch = true,
             }
         } else if let Leap::Windup(t, clip, at) = self.leap {
-            if !self.character.grounded || bashing {
-                // The ground went from under her: no jump (invented; the
-                // 360's take-off then goes on `Falling` to `InAir` `Fall`).
+            if !self.character.grounded && !bashing {
+                // The ground went from under her: no jump. From the state
+                // table (samples): both take-offs go on `Falling` to
+                // `InAir` `Fall`, and that lands on `OnGround` or
+                // `MovingOnGround` as a jump does, so she falls from where
+                // she stood with no jump's speed, in the air loop
+                // (inferred: the alpha's air clip stands for `Fall`'s).
+                if let Some(t) = self.moves.states.clone() {
+                    self.human.post(&t, human_state::message::FALLING);
+                }
+                self.leap = Leap::Air(0.0);
+                self.air_looped = true;
+                if let (Some((_, rig)), Some(air)) = (&mut self.model, self.clips.jump) {
+                    rig.animator
+                        .play_action(air, false, m2_engine::blend::action::JUMP);
+                }
+            } else if bashing {
+                // A bash cuts the take-off short (inferred, as before).
                 self.leap = Leap::No;
                 self.human = HumanState::default();
             } else if t + dt >= at {
@@ -2076,14 +2184,16 @@ impl Player {
         if !matches!(self.leap, Leap::No | Leap::Land(..)) {
             return false;
         }
-        let v = self.character.velocity;
+        // On the move: her stick picked a pace this step, what the 360
+        // keeps in bits 0x3800 of her character record's +0x3C
+        // (0x8217A56C, from 0x82179350) for the picker to read.
         let Some(pick) = stagger::pick(
             &Person {
                 facing: self.facing,
                 player: true,
                 immune,
                 crouched: self.aiming,
-                moving: v.x.hypot(v.z) > STAGGER_MOVING,
+                moving: self.pace != Pace::Still,
                 since: self.since_stagger,
                 cooldown: stagger::COOLDOWN,
                 reset: stagger::RESET,
@@ -2521,6 +2631,37 @@ mod tests {
         let (aimed, _) = p.foot_rig();
         let (_, look) = rig(t_at(0.0, &AIMING), &AIMING);
         assert!((aimed.y - (look[0] - AIM_DROP)).abs() < 1e-5, "{aimed}");
+    }
+
+    // 0x824C42E0 / 0x824C4B70: aiming in, the camera locks on the person
+    // nearest the view's middle and turns and pitches on to them; the
+    // stick lets an axis go.
+    #[test]
+    fn aiming_in_the_camera_locks_on_the_nearest_target_in_view() {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.yaw = 0.0;
+        p.pitch = -0.1;
+        let eye = p.eye();
+        // 3 degrees to the side, a little up, 20 m off.
+        let off = 3f32.to_radians();
+        let target = eye + Vec3::new(off.sin(), 0.05, off.cos()) * 20.0;
+        let far_off = eye + Vec3::new(1.0, 0.0, 0.3) * 20.0;
+        p.look_targets = vec![far_off, target];
+        p.aiming = true;
+        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        assert!((p.yaw - off).abs() < 0.02, "{}", p.yaw);
+        let to = target - p.eye();
+        let want = to.y.atan2(Vec2::new(to.x, to.z).length());
+        assert!((p.pitch - want).abs() < 0.05, "{} {want}", p.pitch);
+        // The stick on yaw lets the yaw go.
+        p.yaw = 0.2;
+        p.auto_look(Vec2::new(0.01, 0.0), 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        assert!((p.yaw - 0.2).abs() < 1e-6);
+        // Not aimed in: no lock.
+        p.aiming = false;
+        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        assert!(p.look_lock.is_none());
     }
 
     #[test]
@@ -3045,24 +3186,33 @@ mod tests {
                 .collect(),
             ..Action::default()
         };
-        let rise = [["JumpInAir", "Upright", "Jump"]];
+        let rise = [
+            ["JumpInAir", "Upright", "Jump"],
+            ["Falling", "InAir", "Fall"],
+        ];
         let states = HumanStates {
             unk_0x00: 5,
-            stances: vec![Stance {
-                name: "Upright".to_owned(),
-                actions: vec![
-                    action(
-                        "Idle",
-                        &[
-                            ["JumpMoving", "Upright", "JumpTakeoffMoving"],
-                            ["JumpStationary", "Upright", "JumpTakeoffStationary"],
-                        ],
-                    ),
-                    action("JumpTakeoffMoving", &rise),
-                    action("JumpTakeoffStationary", &rise),
-                    action("Jump", &[]),
-                ],
-            }],
+            stances: vec![
+                Stance {
+                    name: "Upright".to_owned(),
+                    actions: vec![
+                        action(
+                            "Idle",
+                            &[
+                                ["JumpMoving", "Upright", "JumpTakeoffMoving"],
+                                ["JumpStationary", "Upright", "JumpTakeoffStationary"],
+                            ],
+                        ),
+                        action("JumpTakeoffMoving", &rise),
+                        action("JumpTakeoffStationary", &rise),
+                        action("Jump", &[]),
+                    ],
+                },
+                Stance {
+                    name: "InAir".to_owned(),
+                    actions: vec![action("Fall", &[])],
+                },
+            ],
         };
         Moves {
             held: vec![crate::held::Held {
@@ -3101,11 +3251,12 @@ mod tests {
         p.moves = jump_moves();
         assert_eq!(p.jump_step(true, false, 0.2, 0.02), (Some(7), false));
         assert!(p.human.is("Upright", "JumpTakeoffStationary"));
-        // The ground gone from under her in the take-off: no jump.
+        // The ground gone from under her in the take-off: no jump, she
+        // falls (the table's `Falling` to `InAir` `Fall`).
         p.character.grounded = false;
         assert_eq!(p.jump_step(false, false, 0.2, 0.02), (None, false));
-        assert_eq!(p.leap, Leap::No);
-        assert!(p.human.is("Upright", "Idle"));
+        assert_eq!(p.leap, Leap::Air(0.0));
+        assert!(p.human.is("InAir", "Fall"));
     }
 
     /// She blinks from the start, flaps while her line plays, and a
