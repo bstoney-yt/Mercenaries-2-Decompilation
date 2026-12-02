@@ -220,6 +220,9 @@ const HUMAN_WALK: f32 = 0.4;
 const HUMAN_RUN: f32 = 1.0;
 const FLEE: f32 = 5.0;
 const FLEE_TIME: f32 = 6.0;
+/// How often a civilian's brain makes a choice, seconds (invented: the
+/// 360 brain's cadence isn't traced).
+const PANIC_CHOICE: f32 = 0.5;
 /// How far a runner who meets a wall looks along it each way, metres.
 const CLEAR: f32 = 6.0;
 /// A soldier fires within
@@ -432,6 +435,15 @@ pub struct PersonKind {
     /// ([`m2_engine::on_foot::HumanMotion`]); `None` keeps the program's
     /// defaults.
     pub motion: Option<m2_engine::on_foot::HumanMotion>,
+}
+
+/// A civilian's long flee (the 360's `Flee` and `RunInPanic`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PanicRun {
+    from: Vec3,
+    age: f32,
+    unseen: f32,
+    seen: f32,
 }
 
 /// What a person is doing.
@@ -1417,6 +1429,18 @@ pub struct Npc {
     since_shot: f32,
     /// Running from gunfire: where to, and for how much longer.
     flee: Option<(Vec3, f32)>,
+    /// A civilian flagged to panic ([`m2_engine::civ_panic`]): what
+    /// frightened them; their brain's next choices may make them flee.
+    pub panic_flag: Option<Vec3>,
+    /// Their long flee (`Flee`, 0x823013D0): what they run from, seconds
+    /// in, and their view timers (0x82301500): seconds she has had them
+    /// out of view and in view without a break.
+    panic_run: Option<PanicRun>,
+    /// Watching another's panic (`WatchPanic`, 0x82304C30): where, and
+    /// for how much longer.
+    watching: Option<(Vec3, f32)>,
+    /// Their health at the last update, for the damage alert.
+    last_hp: f32,
     /// The point and radius they are held within, if any
     /// ([`m2_engine::ai_anchor`]): the scripts' (`Ai.Anchor`), or their
     /// spawner's.
@@ -1897,6 +1921,10 @@ impl Npc {
             burst: 0,
             since_shot: f32::INFINITY,
             flee: None,
+            panic_flag: None,
+            panic_run: None,
+            watching: None,
+            last_hp: 0.0,
             anchor: None,
             alarm: None,
             put_out: false,
@@ -2729,12 +2757,6 @@ impl Npc {
         self.rig.advance(dt);
     }
 
-    /// Whether they are running from something ([`Self::panic`]).
-    #[cfg(test)]
-    pub fn flees(&self) -> bool {
-        self.flee.is_some()
-    }
-
     /// Runs from `danger` (those who don't fight, but story characters
     /// and armies' soldiers standing down).
     /// Someone already running, and not towards it, keeps going the way
@@ -2753,6 +2775,30 @@ impl Npc {
             }
         }
         self.flee = Some((at + away * FLEE * FLEE_TIME, FLEE_TIME));
+    }
+
+    /// A civilian who can panic ([`Self::panic`]'s test).
+    fn can_panic(&self) -> bool {
+        self.alive && !self.soldier && !self.held && self.faction.is_none()
+    }
+
+    /// Their long flee starts (`Flee`'s enter, 0x823013D0, and
+    /// `RunInPanic`'s, 0x82300CD8): `seconds` long, the first run
+    /// [`civ_panic::RUN_FIRST`] away from `from`.
+    ///
+    /// [`civ_panic::RUN_FIRST`]: m2_engine::civ_panic::RUN_FIRST
+    fn start_panic_run(&mut self, from: Vec3, seconds: f32) {
+        let at = self.character.position;
+        let away = (at - from).with_y(0.0).normalize_or(Vec3::X);
+        self.flee = Some((at + away * m2_engine::civ_panic::RUN_FIRST, seconds));
+        self.panic_run = Some(PanicRun {
+            from,
+            age: 0.0,
+            unseen: 0.0,
+            seen: 0.0,
+        });
+        self.panic_flag = None;
+        self.watching = None;
     }
 
     /// Moves them at `wanted` (m/s) for `dt`, but not out into water (the
@@ -4048,8 +4094,20 @@ impl Npc {
         let run = self.push(HUMAN_RUN);
         if let Some((target, left)) = &mut self.flee {
             *left -= dt;
-            let to = (*target - at).with_y(0.0);
+            let mut to = (*target - at).with_y(0.0);
+            // In a long flee, a leg run with time left: another
+            // [`civ_panic::RUN_LEG`] on, away from what they run from
+            // (`RunInPanic`'s step, 0x82300E00).
+            if *left > 0.0
+                && to.length() < 1.0
+                && let Some(run) = &self.panic_run
+            {
+                let away = (at - run.from).with_y(0.0).normalize_or(Vec3::X);
+                *target = at + away * m2_engine::civ_panic::RUN_LEG;
+                to = (*target - at).with_y(0.0);
+            }
             if *left <= 0.0 || to.length() < 1.0 {
+                self.panic_run = None;
                 // Settle down where they ran to.
                 self.brain = Brain::Wander {
                     home: at,
@@ -4065,6 +4123,22 @@ impl Npc {
                 speed = self.push(HUMAN_RUN);
                 wanted = to.normalize() * speed;
             }
+        }
+        // Watching another's panic: they stand and face it.
+        let mut watched = None;
+        if self.flee.is_none()
+            && let Some((spot, left)) = &mut self.watching
+        {
+            *left -= dt;
+            let way = (*spot - at).with_y(0.0);
+            watched = Some(if way.length() > 0.1 {
+                way.x.atan2(way.z)
+            } else {
+                self.facing
+            });
+        }
+        if self.watching.is_some_and(|w| w.1 <= 0.0) {
+            self.watching = None;
         }
         let mut arrived = false;
         let mut glide = None;
@@ -4256,6 +4330,10 @@ impl Npc {
             }
         }
         fight_time::add(fight_time::WALK_STALL, stall_t0.elapsed());
+        if let Some(f) = watched {
+            wanted = Vec3::ZERO;
+            face = Some(f);
+        }
         if wanted.length_squared() > 0.01 {
             face = Some(wanted.x.atan2(wanted.z));
         }
@@ -4628,6 +4706,17 @@ pub struct People {
     /// people count, [`m2_engine::population::DensityZone`]).
     pub walker_cap: usize,
     rng: Rng,
+    /// Civilian panic ([`m2_engine::civ_panic`]): seconds left in which
+    /// unforced alerts are ignored, after a forced one (0x831342CC);
+    /// seconds to the civilians' next brain choice; the crowd's panic
+    /// share at the last update and seconds since its last cue.
+    panic_block: f32,
+    panic_choice: f32,
+    crowd_share: f32,
+    crowd_since: f32,
+    /// Where the camera is and the way it looks, for how well she sees a
+    /// fleeing civilian (set by the game each frame).
+    pub view: Option<(Vec3, Vec3)>,
     /// The enhanced, smarter soldiers' settings (off: the original's).
     pub smarter: SmarterAi,
     /// The armour class of what she is in, 1 to 4 (`ObjectHint`'s
@@ -5617,6 +5706,147 @@ impl People {
         foes
     }
 
+    /// Civilians within `reach` of `at` are flagged to panic (the 360's
+    /// AIPed messages, 0x82305550, flagging by 0x82304DE8): `forced` for a
+    /// shot or an impact, after which unforced alerts (damage, a panic
+    /// spreading) are ignored for [`civ_panic::FORCED_BLOCK`] seconds.
+    /// Those already in a long flee aren't flagged again.
+    ///
+    /// [`civ_panic::FORCED_BLOCK`]: m2_engine::civ_panic::FORCED_BLOCK
+    pub fn alert_civilians(&mut self, at: Vec3, reach: f32, forced: bool) {
+        if !forced && self.panic_block > 0.0 {
+            return;
+        }
+        for n in &mut self.npcs {
+            if n.can_panic() && n.panic_run.is_none() && n.character.position.distance(at) < reach {
+                n.panic_flag = Some(at);
+            }
+        }
+        if forced {
+            self.panic_block = m2_engine::civ_panic::FORCED_BLOCK;
+        }
+    }
+
+    /// The civilians' panic each update ([`m2_engine::civ_panic`]):
+    ///
+    /// - Damage over 5 to one of them alerts those within its reach
+    ///   (0x82304D28), unforced.
+    /// - At each brain choice (every [`PANIC_CHOICE`] seconds, invented:
+    ///   the brain's cadence isn't traced), one flagged flees with a 60%
+    ///   chance (0x82301360), for 25 to 35 s (0x823013D0).
+    /// - Each flee's step (0x82301428): panic spreads within 10 m,
+    ///   unforced; civilians within 30 m who aren't fleeing watch for 4
+    ///   to 6 s (0x82304C30); the flee's view timers (0x82301500): it ends
+    ///   once she has seen them without a break longer than 2, 5, 10 or 15
+    ///   s by how well she sees them, or once it has run longer than 10,
+    ///   10, 30 or 999 s. Inferred: which value of the 360's view flag
+    ///   means seen (0x82303F90 is not read), and that seen is inside the
+    ///   camera's cone. Not ported: at the two nearest levels, unseen over
+    ///   4 s, the 360 posts them to a queue (0x8357F9B8: taken away,
+    ///   inferred).
+    /// - The crowd's cue (0x82300838) as the share fleeing passes 0.2 or
+    ///   0.4, 2 s apart: logged (the scripts' queue isn't fed).
+    fn panic_step(&mut self, focus: Vec3, dt: f32) {
+        use m2_engine::civ_panic as cp;
+        self.panic_block -= dt;
+        self.panic_choice -= dt;
+        self.crowd_since += dt;
+        // Damage alerts.
+        let mut alerts = Vec::new();
+        for n in &mut self.npcs {
+            let lost = n.last_hp - n.hp;
+            n.last_hp = n.hp;
+            if (n.can_panic() || !n.alive)
+                && let Some(reach) = cp::damage_reach(lost)
+            {
+                alerts.push((n.character.position, reach));
+            }
+        }
+        for (at, reach) in alerts {
+            self.alert_civilians(at, reach, false);
+        }
+        // Brain choices.
+        if self.panic_choice <= 0.0 {
+            self.panic_choice = PANIC_CHOICE;
+            for i in 0..self.npcs.len() {
+                let Some(from) = self.npcs[i].panic_flag else {
+                    continue;
+                };
+                if !self.npcs[i].can_panic() || self.npcs[i].panic_run.is_some() {
+                    self.npcs[i].panic_flag = None;
+                    continue;
+                }
+                if self.rng.next() > 1.0 - cp::FLEE_CHANCE {
+                    let seconds = cp::flee_seconds(self.rng.next());
+                    self.npcs[i].start_panic_run(from, seconds);
+                    eprintln!(
+                        "people: civilian {} panics and flees for {seconds:.1} s",
+                        self.npcs[i].uid
+                    );
+                }
+            }
+        }
+        // Each flee's step.
+        let (eye, look) = self.view.unwrap_or((focus, Vec3::ZERO));
+        let cone = (cp::VIEW_CONE_DEGREES.to_radians() * 0.5).cos();
+        let mut spread = Vec::new();
+        let mut running = 0usize;
+        let mut civilians = 0usize;
+        for n in &mut self.npcs {
+            if n.can_panic() {
+                civilians += 1;
+            }
+            let Some(run) = &mut n.panic_run else {
+                continue;
+            };
+            running += 1;
+            run.age += dt;
+            let to = n.character.position - eye;
+            let d = to.length();
+            let in_cone = d > 1e-3 && look != Vec3::ZERO && to.dot(look) / d >= cone;
+            let level = cp::view_level(d, in_cone).min(3);
+            if in_cone {
+                run.seen += dt;
+                run.unseen = 0.0;
+            } else {
+                run.unseen += dt;
+                run.seen = 0.0;
+            }
+            if (run.seen > cp::SEEN_LIMIT[level] || run.age > cp::RUN_CAP[level])
+                && let Some((_, left)) = &mut n.flee
+            {
+                *left = 0.0;
+            }
+            spread.push(n.character.position);
+        }
+        for at in &spread {
+            self.alert_civilians(*at, cp::SPREAD, false);
+            for i in 0..self.npcs.len() {
+                let r = self.rng.next();
+                let n = &mut self.npcs[i];
+                let d = n.character.position.distance(*at);
+                if n.can_panic()
+                    && n.panic_run.is_none()
+                    && n.watching.is_none()
+                    && d < cp::WATCH_REACH
+                    && d > 0.01
+                {
+                    n.watching = Some((*at, cp::watch_seconds(r)));
+                }
+            }
+        }
+        let share = if civilians == 0 {
+            0.0
+        } else {
+            running as f32 / civilians as f32
+        };
+        if cp::crowd_cue(self.crowd_share, share, self.crowd_since) {
+            self.crowd_since = 0.0;
+            eprintln!("people: crowd panic cue at {share:.2} of the civilians fleeing");
+        }
+        self.crowd_share = share;
+    }
+
     /// Person `i` fired from `from`: those of armies at war with theirs who
     /// hear it (within `reach`, whatever their `Hearing`: the 360's shot
     /// message, 0x822FA410) perceive the shooter, as if they had seen them.
@@ -6436,6 +6666,7 @@ impl People {
         for n in &mut self.npcs {
             n.follow_to = focus;
         }
+        self.panic_step(focus, dt);
         let mut callouts = Vec::new();
         // Each person's row of the damage table, by number.
         let human = m2_assets::name_hash("Human");
@@ -10633,6 +10864,54 @@ pub(crate) mod tests {
     }
 
     // Shot below his full health he is reported; one never hurt is not.
+    // Flagged by gunfire, a civilian flees at their brain's choices with
+    // a 60% chance, for 25 to 35 s, 50 m away first; their panic spreads
+    // within 10 m once the forced block's 10 s are up, and others within
+    // 30 m stop to watch. Seen without a break past their level's limit,
+    // the flee ends (0x82301360, 0x823013D0, 0x82301428, 0x82301500).
+    #[test]
+    fn a_frightened_civilian_flees_and_others_watch() {
+        let mut people = People::default();
+        let stroll = Brain::Wander {
+            home: Vec3::ZERO,
+            target: Vec3::ZERO,
+            wait: 100.0,
+        };
+        for x in [0.0, 6.0, 25.0, 60.0] {
+            let mut n = Npc::new(0, &rig(), Vec3::new(x, 1.0, 0.0), 0.0, stroll.clone(), None);
+            n.landed = true;
+            n.last_hp = n.hp;
+            people.npcs.push(n);
+        }
+        people.alert_civilians(Vec3::new(-5.0, 0.0, 0.0), 20.0, true);
+        assert!(people.npcs[0].panic_flag.is_some() && people.npcs[1].panic_flag.is_some());
+        assert!(people.npcs[2].panic_flag.is_none());
+        // Spreading is unforced: ignored for 10 s after the shot.
+        people.alert_civilians(Vec3::new(25.0, 0.0, 0.0), 10.0, false);
+        assert!(people.npcs[2].panic_flag.is_none());
+        let dt = 0.1;
+        for _ in 0..40 {
+            people.panic_step(Vec3::new(0.0, 0.0, -500.0), dt);
+        }
+        let run = people.npcs[0]
+            .panic_run
+            .expect("flees within 4 s at 60% a choice");
+        let (target, left) = people.npcs[0].flee.unwrap();
+        assert!((25.0..=35.0).contains(&(left + run.age)), "{left}");
+        assert!((target - people.npcs[0].character.position).length() > 40.0);
+        // The one 25 m off watches.
+        assert!(people.npcs[2].watching.is_some());
+        assert!(people.npcs[3].watching.is_none(), "60 m: too far");
+        // Seen close up (level 3, in the camera's cone) for over 15 s
+        // without a break, the flee ends.
+        let eye = Vec3::new(0.0, 1.0, -5.0);
+        people.view = Some((eye, (people.npcs[0].character.position - eye).normalize()));
+        for _ in 0..160 {
+            people.panic_step(eye, dt);
+        }
+        assert_eq!(people.npcs[0].flee.map(|f| f.1), Some(0.0));
+    }
+
     #[test]
     fn the_scripts_hear_health_only_as_it_changes() {
         let mut people = People::default();

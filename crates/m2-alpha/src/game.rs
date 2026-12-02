@@ -2741,6 +2741,9 @@ impl Game {
                     _ => None,
                 })
             };
+            // Where the camera looks, for how well she sees a fleeing
+            // civilian ([`m2_engine::civ_panic`]).
+            self.scene.people.view = Some((self.camera.position, self.camera.forward()));
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,
