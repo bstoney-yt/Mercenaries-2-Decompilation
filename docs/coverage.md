@@ -76,6 +76,16 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Animation events and layering ([animation-events.md](fidelity/animation-events.md)): the clip-event step and queue, its seven readers and all 30 event names in the install with their handlers (sounds by set, VO, camera cuts, weapon, melee, doors, Lua `AnimationEvent`), the per-bone blend and its additive pass, the five bone partitions and how a row lays the action over the locomotion, the `Looping` column and the listeners for `Complete`; plus the HUD blip correction (only the vertical is held; blips beside or behind the camera are not drawn); 23 functions named | 13 | 5,836 (15.0%) |
 | 2026-12-02 | AI vehicle following ([ai-vehicle-following.md](fidelity/ai-vehicle-following.md)): the whole AI driving picture with where each part lives in the port, the path follower's reach (it grows with speed and the car's width), its point search and off-path shrink, the stuck time that fails `MindPathMove`, its forward ray, the `Ai.Role` parser and the `Follow` role (distances, priority curve, getting out, riding in the leader's vehicle, callbacks), and how the scripts build convoys and escorts; most functions were already cited by the port's code; 8 functions named | 3 | 5,839 (15.0%) |
 | 2026-12-02 | Level of detail ([lod.md](fidelity/lod.md)): the model `INFO` block as loaded (LOD count, LOD distance, crossfade scale, four tier masks), the per-view LOD choice (`floor(log2(depth ÷ (D × s))) + 1`, clamped to the streamed tier) and crossfade, `GenericLOD` stand-in objects by camera band, terrain patches and their `TerrainFade` distances, the low-resolution terrain hidden while its full patch exists, and why damage survives hibernation (`RuntimeHealth` is not a hibernation manager); 19 functions named | 18 | 5,857 (15.1%) |
+| 2026-12-02 | Spawners ([spawners.md](fidelity/spawners.md)): the engine behind `PopulationSimpleSpawner` records: the 256-record pool and its four kinds (free-standing, rise-in hardpoint, seat, path group) with their caps, start and stop as owners stream, the 0.1-3.1 s random re-check, start delay and start template, cycle, skip limits, `ChanceToDeactivate`, damage states, radius types (inside and outside), the leash the port reads as a reach, the eleven list pick modes (decks, by health), doors and the `OccupiedBuildingSpawnCallback` call; 50 functions named | 53 | 5,910 (15.2%) |
+| 2026-12-02 | Runtime component managers ([runtime-managers.md](fidelity/runtime-managers.md)): the 99 managers `RtManagers_RegisterAll` makes, their nine-slot method table (on create, is ready, activate, deactivate), how wake, sleep and destroy call them, the resource requests and the waiting set, and what each manager does (physics bodies by kind, animation sets, AI, regions, weapons, lights, sound, scripts' `OnActivate`/`OnDeactivate`, terrain); 117 functions named | 108 | 6,018 (15.5%) |
+| 2026-12-02 | Passers-by on the move ([pedestrian-movement.md](fidelity/pedestrian-movement.md)): the sidewalk route builder (63 points, 5 m apart, a random offset across the walkway), the path follower (3 m look-ahead, head look, 0.7 turn slow-down), stepping round neighbours (7 m search every 1-2 s, the 4 s / 1 m push, bump remarks) and when it moves to the next point; 11 functions named and 12 older state steps cited | 29 | 6,047 (15.6%) |
+| 2026-12-02 | Script event kinds ([script-event-kinds.md](fidelity/script-event-kinds.md)): what each of the 28 non-GUI `Event.<Kind>` kinds reads, tests and passes (proximity enter and leave, boundary crossings, seats with transfers, button and minigame input, movie states, deaths, physics events), the object-filter and pad helpers they share; 120 functions named | 104 | 6,151 (15.8%) |
+| 2026-12-02 | Script modules and Lua helpers ([script-modules.md](fidelity/script-modules.md)): the script module resource (`INFO`/`INVD`/`BINN`/`DEPS` chunks, six load states gated on dependencies, `Init` and `Deinit`), queued script calls, the callback format (function plus an args table unpacked first), the allocator that sets the GC counter, and the argument and table helpers every native uses; 91 functions named | 86 | 6,237 (16.1%) |
+| 2026-12-02 | Debris ([debris.md](fidelity/debris.md)): the debris manager, which `DebrisEffect` `Type` fires on impacts, object events and deaths, where pieces start (box surface facing the viewer; a 140 degree cone round a hit), the chunk-time window, the launch impulse, the 40-entry spawn queue, the five disposal pools, the hidden list and fades; 41 functions named | 35 | 6,272 (16.2%) |
+| 2026-12-02 | Interaction tables and the main loop ([interaction-tables.md](fidelity/interaction-tables.md)): the six two-key tables (damage, particles, sounds, an unknown fourth, two decal tables) and their index-0 fallback, the per-node `ModifierKey`/`ParticleKey` walk, the default `DamageKey`, `Game_Main` and a frame timed by the previous frame; 44 functions named | 36 | 6,308 (16.2%) |
+| 2026-12-02 | Save slots, profile settings and the exit slide ([save-slots.md](fidelity/save-slots.md)): the 50-slot save manager, its requests and timed steps, the autosave checks and slot pick, the save list's time text, the 315 s title-settings throttle, the exit slide and exit-search memory; 42 functions named | 24 | 6,332 (16.3%) |
+| 2026-12-02 | Grappling hook, movement effects and the people's physics jobs ([grapple.md](fidelity/grapple.md)): the grapple queue, line-of-sight test, rope length and release; footstep effects from the particle table, the swim wake, plants bent by people; the job passes and small event queues; 100 functions named | 96 | 6,428 (16.6%) |
+| 2026-12-02 | Physics glue ([physics-glue.md](fidelity/physics-glue.md)): the physics actor (world add and remove, wake and suspend, part keys, attachments), shape helpers, which bodies report contacts, hit collectors, motors and Havok's error reporter; 110 functions named | 110 | 6,538 (16.8%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -88,13 +98,13 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 5,857
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 6,538
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 4,715 | 51% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 631 | 24% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 5,187 | 56% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
 | Havok (physics, animation, MOPP, reflection) | 15,244 | 202 | 1% |
@@ -102,14 +112,14 @@ functions).
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
-| 0x82150000-0x821AFFFF | engine | 1,095 | 442 | Physics glue, Havok integration, vehicle dynamics |
+| 0x82150000-0x821AFFFF | engine | 1,095 | 651 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 1,475 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,275 | Lua natives and the script event manager |
-| 0x82360000-0x8239FFFF | gameplay | 637 | 322 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,362 | Runtime object and component types and their parameters |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 1,582 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 36 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 281 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 282 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 47 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 19 | Renderer: mesh shaders, device heaps |
@@ -160,7 +170,7 @@ code.
 | Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,256 of 1,576 cited; each native's engine callees in [lua-native-calls.md](fidelity/lua-native-calls.md); events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) |
-| Saves and profile | ported | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |
+| Saves and profile | ported; slots and steps mapped ([fidelity/save-slots.md](fidelity/save-slots.md)) | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |
 | Music and sound triggers | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 |
 | Renderer effects (sky, particles) | partial | atmosphere 0x821B5608; particles 0x821E3F38 |
 | Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF |
