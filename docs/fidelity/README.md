@@ -46,6 +46,11 @@ per-item exception only when the original data or code proves it.
 | [ui-renderer-and-event-readers.md](ui-renderer-and-event-readers.md) | The Flash UI draw layer, kill volumes, event queues with several readers |
 | [pursuit-units-and-sm-instances.md](pursuit-units-and-sm-instances.md) | Pursuit units' leash, hunt order and spawn points; state machine instances; the heat grid |
 | [combat-mover-states-and-sight-queue.md](combat-mover-states-and-sight-queue.md) | The combat mover's state table, obstacle detours, the sight queue, the goal list |
+| [spawn-list-streaming.md](spawn-list-streaming.md) | Spawn lists, their 4-template rotation, the debris pools' slot list, atmosphere regions |
+| [weapon-system-and-event-queues.md](weapon-system-and-event-queues.md) | The weapon system's queues, shot owners, buffered contacts, more event queues |
+| [ai-behaviour-flags-and-actions.md](ai-behaviour-flags-and-actions.md) | The `AiBehavior` bits, AI action posts, remarks from stimuli, danger sectors |
+| [ai-world-state.md](ai-world-state.md) | The planner's current state bits, plan nodes, aim points, weapon rating |
+| [road-follower-and-mind-setup.md](road-follower-and-mind-setup.md) | The road follower, the driver's player check, block memory, eye heights, the mind's constructor |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
