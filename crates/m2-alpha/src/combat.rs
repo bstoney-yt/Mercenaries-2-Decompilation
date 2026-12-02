@@ -2009,6 +2009,15 @@ pub struct Thrown {
     pub settled: bool,
 }
 
+/// A rider of an AI vehicle her rounds can strike ([`Combat::rider_spots`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RiderSpot {
+    pub vehicle: usize,
+    pub seat: u32,
+    pub at: Vec3,
+    pub hp: f32,
+}
+
 /// The fight's state.
 #[derive(Debug)]
 pub struct Combat {
@@ -2256,6 +2265,14 @@ pub struct Combat {
     fire_held: bool,
     /// Soldiers' rounds that went on into the car she drives and hit her.
     pub into_her_car: u32,
+    /// The riders seated in AI vehicles near her, as drawn
+    /// ([`crate::hijack::Rider`]): vehicle, seat (name hash), where their
+    /// seat clip's origin is (world), and the health they have left
+    /// (their template's `Health` to start). Kept by the hijacks' seating.
+    pub rider_spots: Vec<RiderSpot>,
+    /// Riders her rounds killed since the seating last read them: vehicle
+    /// and seat. Their seat empties ([`crate::hijack::Hijacks::seat`]).
+    pub rider_kills: Vec<(usize, u32)>,
     /// A homing launcher's lock: on which vehicle, and for how long.
     pub lock: Option<(VehicleId, f32)>,
     /// In a vehicle: which of its seats with weapons she rides in (0 the
@@ -2705,6 +2722,8 @@ impl Default for Combat {
             mine_guids: std::collections::HashMap::new(),
             fire_held: false,
             into_her_car: 0,
+            rider_spots: Vec::new(),
+            rider_kills: Vec::new(),
             lock: None,
             seat: 0,
             vehicle_gun: 0,
@@ -4364,6 +4383,8 @@ impl Combat {
             let on_props = RIFLE_DAMAGE * damage / CARBINE_ROUND;
             if let Some((t, None)) = hit {
                 self.round_on_vehicle(f, (eye, dir, t), (damage, round), None);
+                let (key, hero) = (ammo.and_then(|a| a.key), ammo.map_or(1.0, |a| a.hero));
+                self.round_into_riders(f, (eye, dir, t), damage * hero, key);
                 self.hit_explosives_in(f.explosives, eye + dir * t, on_props);
                 // What it hit, if the scene's (a crate takes the round),
                 // and the impact it throws up.
@@ -4918,6 +4939,76 @@ impl Combat {
             BODY_RADIUS,
         )
         .is_some_and(|s| s <= 2.0 * INTO_VEHICLE_REACH)
+    }
+
+    /// Her round that struck an AI vehicle `t` along `dir` from `from`
+    /// goes on into it and strikes a rider there, as the 360's hit does
+    /// (`Hit_Apply` 0x8228BFA8, `Hit_IntoVehicle` 0x8228BD70): a round
+    /// that goes into a vehicle of its row
+    /// ([`m2_engine::weapons::goes_into_vehicle`]; a round of no key is a
+    /// `Bullet`) is cast from 2 m before the hit to 2 m after it, and the
+    /// first rider it meets takes the same hit: `damage` (its `Damage` at
+    /// the distance, times her `HeroMultiplier`) times the damage table's
+    /// `Human` cell for its key. A rider brought to 0 is killed and their
+    /// seat empties. Inferred: a rider's body is a person's capsule
+    /// standing 1 m up from their seat clip's origin, and their row is
+    /// `Human` (their template's own `ModifierKey` isn't read here).
+    fn round_into_riders(
+        &mut self,
+        f: &mut Field<'_>,
+        (from, dir, t): (Vec3, Vec3, f32),
+        damage: f32,
+        key: Option<u32>,
+    ) {
+        use m2_engine::weapons::{INTO_VEHICLE_REACH, goes_into_vehicle};
+        let Some((_, Some(id))) = f.physics.cast_ray_vehicle(from, dir, t + 0.05, None) else {
+            return;
+        };
+        let Some(i) = f.vehicles.iter().position(|v| v.id == Some(id)) else {
+            return;
+        };
+        if Some(i) == f.player.driving {
+            return;
+        }
+        let Some(row) = f.vehicles[i].spec.tuning.key else {
+            return;
+        };
+        let round = key.unwrap_or_else(|| m2_assets::name_hash("Bullet"));
+        if !goes_into_vehicle(round, row) {
+            return;
+        }
+        let start = from + dir * (t - INTO_VEHICLE_REACH);
+        let struck = self
+            .rider_spots
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.vehicle == i && r.hp > 0.0)
+            .filter_map(|(k, r)| {
+                let s = ray_capsule(start, dir, r.at, Vec3::Y * 1.0, BODY_RADIUS)?;
+                (s <= 2.0 * INTO_VEHICLE_REACH).then_some((k, s))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((k, _)) = struck else {
+            return;
+        };
+        let cell = self
+            .damage_table
+            .as_ref()
+            .and_then(|tb| tb.scale(m2_assets::name_hash("Human"), round))
+            .unwrap_or(1.0);
+        let r = &mut self.rider_spots[k];
+        r.hp -= damage * cell;
+        self.hits += 1;
+        eprintln!(
+            "combat: her round goes on into vehicle {i} and hits its {:08x} rider ({:.1} left)",
+            r.seat,
+            r.hp.max(0.0)
+        );
+        if r.hp <= 0.0 {
+            self.rider_kills.push((i, r.seat));
+            self.tally.kills += 1;
+            self.remarks.push(Remark::Kill);
+        }
     }
 
     /// Vehicles running into her on foot, as the 360's proxy contacts do
@@ -11046,6 +11137,84 @@ mod tests {
             "{hit:?} eye {} chest {chest}",
             player.eye()
         );
+    }
+
+    // Her round that strikes a `Car` goes on 2 m into it and hits the
+    // rider seated there (the 360's 0x8228BFA8, 0x8228BD70); a rocket's
+    // doesn't, nor one into a vehicle of another row; two of 60 kill a
+    // rider of 100.
+    #[test]
+    fn her_rounds_go_on_into_a_car_and_kill_its_rider() {
+        use m2_engine::tuning::VehicleTuning;
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let spec = crate::npc::tests::tank(VehicleTuning {
+            key: Some(m2_assets::name_hash("Car")),
+            ..VehicleTuning::default()
+        });
+        let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        physics.step(dt);
+        let mut vehicles = vec![ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+        }];
+        let mut player = Player::new(0.0, 0.0, 30.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let seat = m2_assets::name_hash("seat_driver");
+        let from = Vec3::new(8.0, 1.0, 0.0);
+        let dir = Vec3::NEG_X;
+        let t = physics
+            .cast_ray_vehicle(from, dir, 20.0, None)
+            .map(|h| h.0)
+            .expect("the hull is struck");
+        // The rider sits just inside the side the round strikes.
+        combat.rider_spots.push(RiderSpot {
+            vehicle: 0,
+            seat,
+            at: Vec3::new(8.0 - t - 1.0, 0.3, 0.0),
+            hp: 100.0,
+        });
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        let rocket = Some(m2_assets::name_hash("Rocket"));
+        combat.round_into_riders(&mut field, (from, dir, t), 60.0, rocket);
+        assert_eq!(combat.rider_spots[0].hp, 100.0);
+        combat.round_into_riders(&mut field, (from, dir, t), 60.0, None);
+        assert_eq!(combat.rider_spots[0].hp, 40.0);
+        assert!(combat.rider_kills.is_empty());
+        combat.round_into_riders(&mut field, (from, dir, t), 60.0, None);
+        assert_eq!(combat.rider_kills, vec![(0, seat)]);
+        // Into an `Armor` row a `Bullet` doesn't go.
+        field.vehicles[0].spec.tuning.key = Some(m2_assets::name_hash("Armor"));
+        combat.rider_spots[0].hp = 100.0;
+        combat.round_into_riders(&mut field, (from, dir, t), 60.0, None);
+        assert_eq!(combat.rider_spots[0].hp, 100.0);
     }
 
     #[test]

@@ -1118,6 +1118,14 @@ impl Hijacks {
     /// crewman is out on foot). Their kinds load as people's do; until
     /// then they aren't drawn.
     fn seat_riders(&mut self, game: &mut Game, dt: f32) {
+        // Riders her rounds killed leave their seats
+        // ([`crate::combat::Combat::round_into_riders`]).
+        for (i, seat) in std::mem::take(&mut game.combat.rider_kills) {
+            if let Some(v) = game.scene.vehicles.get_mut(i) {
+                v.crew.retain(|(s, _)| seat_hash(s) != seat);
+                eprintln!("rider: vehicle {i}'s {seat:08x} rider is killed; the seat empties");
+            }
+        }
         let mut riders = std::mem::take(&mut game.scene.riders);
         let mut tally = RiderTally::default();
         let here = game.focus();
@@ -1257,6 +1265,40 @@ impl Hijacks {
         let vehicles = &game.scene.vehicles;
         self.rider_looks
             .retain(|&(i, model, _), _| vehicles.get(i).is_some_and(|v| v.spec.model == model));
+        // Where the riders sit, for her rounds, each keeping the health
+        // left to them (their template's `Health` when first seated).
+        let mut spots = Vec::new();
+        for r in riders.iter().filter(|r| r.prop.is_none()) {
+            let hp = game
+                .combat
+                .rider_spots
+                .iter()
+                .find(|s| s.vehicle == r.vehicle && s.seat == r.seat)
+                .map(|s| s.hp)
+                .unwrap_or_else(|| {
+                    let who = game.scene.vehicles.get(r.vehicle).and_then(|v| {
+                        v.crew
+                            .iter()
+                            .find(|(s, _)| seat_hash(s) == r.seat)
+                            .map(|c| c.1.clone())
+                    });
+                    game.scene
+                        .world
+                        .as_ref()
+                        .and_then(|w| {
+                            let db = &w.index.template_db;
+                            db.ai.get(&db.id(&who?)?).map(|a| a.health)
+                        })
+                        .unwrap_or(m2_engine::AiProfile::default().health)
+                });
+            spots.push(crate::combat::RiderSpot {
+                vehicle: r.vehicle,
+                seat: r.seat,
+                at: r.frame.w_axis.truncate(),
+                hp,
+            });
+        }
+        game.combat.rider_spots = spots;
         game.scene.riders = riders;
         self.riders = tally;
         if tally.drawn != self.told_riders.drawn {
