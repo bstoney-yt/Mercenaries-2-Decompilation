@@ -8232,6 +8232,10 @@ fn break_props(game: &mut Game, mission: &Mission) {
 /// (`landed`). It can't be flown in this game yet.
 fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Command) {
     match c {
+        Command::DeliverOnTheMove { guid } => {
+            eprintln!("delivery: {guid} drops on the move");
+            game.scene.flights.drop_on_the_move(*guid);
+        }
         // The munitions helicopter's `Pickup` of what she tagged
         // (`MrxMunitionsPickup`: Ewan's UH1, its goal's target the
         // munition): flown as a delivery with nothing on the winch, to

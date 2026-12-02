@@ -223,6 +223,8 @@ struct Flight {
     /// How low its load's underside comes over the drop point before it
     /// lets go, m (the order's value, 0.5 when none: 0x822DC468).
     drop: f32,
+    /// It drops its load on the move ([`Flights::drop_on_the_move`]).
+    moving: bool,
     /// A landing's search for its spot ([`HeliPilot::land_near`]), and
     /// whether, sent home from it, it has taken off again.
     search: Option<m2_engine::heli_land::LandingSearch>,
@@ -362,9 +364,18 @@ impl Flights {
             pilot_ai: None,
             turn: None,
             drop: DROP_DEFAULT,
+            moving: false,
             search: None,
             up: false,
         });
+    }
+
+    /// Pilot `pilot` drops its load on the move (the scripts'
+    /// `Ai.Deliver`'s sixth value; [`m2_engine::heli_pilot::moving_drop`]).
+    pub fn drop_on_the_move(&mut self, pilot: u32) {
+        for f in self.flights.iter_mut().filter(|f| f.pilot == pilot) {
+            f.moving = true;
+        }
     }
 
     /// How low pilot `pilot`'s load comes before it lets go, m (the
@@ -991,7 +1002,8 @@ impl Flights {
                 stick
             }
             _ => {
-                let (stick, gone) = pilot.deliver(f.to, f.drop, half_wide, size, &mut sight, dt);
+                let (stick, gone) =
+                    pilot.deliver(f.to, (f.drop, f.moving), half_wide, size, &mut sight, dt);
                 let late = f.clock > INBOUND_LONGEST && f.phase == Phase::Inbound;
                 if (gone || late) && !f.released {
                     if late {
