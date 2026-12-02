@@ -3269,6 +3269,41 @@ impl MissionLink {
             // and goes home; [`crate::reinforce`]).
             self.reinforcements
                 .keep(|g| mission.world().borrow().objects.contains_key(&g));
+            // The pursuit's leash (0x82236588): a helicopter more than
+            // 400 m from her is taken off the pursuit and removed, with
+            // whoever is still aboard.
+            for copter in self.reinforcements.copters() {
+                let (far, aboard) = {
+                    let w = mission.world().borrow();
+                    let far = w
+                        .objects
+                        .get(&copter)
+                        .map(|o| Vec3::from(o.position).distance(her));
+                    let mut aboard: Vec<u32> = w
+                        .objects
+                        .iter()
+                        .filter(|(_, o)| o.vehicle == Some(copter))
+                        .map(|(&g, _)| g)
+                        .collect();
+                    aboard.sort_unstable();
+                    (far, aboard)
+                };
+                let Some(d) = far.filter(|&d| {
+                    crate::reinforce::units::off_leash(crate::reinforce::units::Kind::Heli, d)
+                }) else {
+                    continue;
+                };
+                eprintln!(
+                    "reinforcements: helicopter {copter:#x} {d:.0} m from her, off its leash: removed with {} aboard",
+                    aboard.len()
+                );
+                self.reinforcements.drop_copter(copter);
+                for g in aboard.into_iter().chain([copter]) {
+                    if let Err(e) = mission.run(&format!("Object.Remove({g})"), "leash") {
+                        eprintln!("reinforcements: {g:#x} not taken away: {e}");
+                    }
+                }
+            }
             for copter in self.reinforcements.take_off() {
                 let aboard: Vec<u32> = {
                     let w = mission.world().borrow();

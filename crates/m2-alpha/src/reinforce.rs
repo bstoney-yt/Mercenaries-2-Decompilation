@@ -304,14 +304,31 @@ impl Reinforcements {
         }
     }
 
+    /// The helicopters out (not called off).
+    pub fn copters(&self) -> Vec<u32> {
+        self.sent
+            .iter()
+            .filter(|s| !s.called_off)
+            .map(|s| s.copter)
+            .collect()
+    }
+
+    /// Takes `copter` off the pursuit (its leash: [`units::off_leash`]).
+    pub fn drop_copter(&mut self, copter: u32) {
+        self.sent.retain(|s| s.copter != copter);
+    }
+
     /// The helicopters called off since the last look.
     pub fn take_off(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.off)
     }
 }
 
+pub use m2_engine::pursuit_units as units;
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn squads_of_two() -> HashMap<&'static str, Squad> {
