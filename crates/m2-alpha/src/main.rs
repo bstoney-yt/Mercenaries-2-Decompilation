@@ -13676,7 +13676,7 @@ fn satellite_for_screenshot(
     }
     eprintln!(
         "satellite: the bomb {}; her health {hp:.0} -> {:.0}, people standing {alive} -> {}, \
-         script light {}, shaking {:.2} s",
+         script light {}, a shake of {:.2} s",
         if landed { "landed" } else { "never landed" },
         game.combat.hp,
         game.scene.people.npcs.iter().filter(|n| n.alive).count(),
@@ -13685,7 +13685,11 @@ fn satellite_for_screenshot(
         } else {
             "gone"
         },
-        game.support.shake.1
+        game.support
+            .shake
+            .shakes
+            .first()
+            .map_or(0.0, |s| s.duration)
     );
     Ok(())
 }

@@ -237,6 +237,8 @@ pub struct Game {
     /// Her support: the items she holds and the call under way; her
     /// health when it last stepped (hurt, a call is called off).
     pub support: Support,
+    /// Her camera's shake this frame ([`Support::shake_step`]).
+    pub shake_view: m2_engine::camera_shake::ShakeView,
     support_hp: f32,
     /// Money she has picked up since the scripts last heard: cash and
     /// fuel ([`crate::mission::MissionLink`] gives them to the scripts).
@@ -642,6 +644,7 @@ impl Game {
             object_lights: Default::default(),
             moving: MovingProps::default(),
             support: Support::default(),
+            shake_view: Default::default(),
             earned: Vec::new(),
             drops: Drops::default(),
             dropped: 0,
@@ -3229,6 +3232,13 @@ impl Game {
             self.support.posts.push(support::PDA_CLOSE);
         }
         self.support.step(call, at, dt);
+        // Her camera's shake steps with the game (the 360's camera step,
+        // 0x824BC528), from where she sees.
+        if let Some(p) = self.scene.player.as_ref() {
+            self.shake_view = self
+                .support
+                .shake_step(dt, p.eye(), p.camera_forward(), 1.0);
+        }
         self.combat.designator = self.support.holding() || self.support.looking().is_some();
         if before || self.support.busy() {
             // At the menu, the designator in her hands or looking through
@@ -4096,11 +4106,20 @@ impl Game {
         {
             view = view.with_near_far(near, far);
         }
-        if let Some((a, b)) = self.support.shake_turn()
+        // The camera's shake ([`m2_engine::camera_shake`]): its turns about
+        // x, y and z, and its shift sideways and up, put on the view.
+        let shaken = self.shake_view;
+        if shaken != m2_engine::camera_shake::ShakeView::default()
             && self.support.looking().is_none()
             && self.photo.is_none()
         {
-            view.view = Mat4::from_rotation_x(a) * Mat4::from_rotation_y(b) * view.view;
+            let [x, y, z] = shaken.turn;
+            let [sx, sy] = shaken.shift;
+            view.view = Mat4::from_translation(Vec3::new(-sx, -sy, 0.0))
+                * Mat4::from_rotation_x(x)
+                * Mat4::from_rotation_y(y)
+                * Mat4::from_rotation_z(z)
+                * view.view;
         }
         // The island's own ambient light, sunlight strength, haze and
         // clouds.
