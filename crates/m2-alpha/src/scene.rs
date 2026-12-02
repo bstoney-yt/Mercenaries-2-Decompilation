@@ -2536,7 +2536,19 @@ impl Scene {
                 Ok(p) => self.particles = Some(p),
                 Err(e) => eprintln!("particles: {e:#}; fire and smoke drawn as spheres"),
             }
-            match crate::decal_draw::DecalDraw::load(backend, &mut self.materials, source) {
+            let textures: Vec<u32> = world
+                .index
+                .template_db
+                .decal_table
+                .as_ref()
+                .map(|t| t.records.iter().map(|r| r.textures[0]).collect())
+                .unwrap_or_default();
+            match crate::decal_draw::DecalDraw::load(
+                backend,
+                &mut self.materials,
+                source,
+                &textures,
+            ) {
                 Ok(d) => self.decal_draw = Some(d),
                 Err(e) => eprintln!("decals: {e:#}; none drawn"),
             }

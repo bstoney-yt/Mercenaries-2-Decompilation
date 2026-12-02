@@ -4659,20 +4659,20 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
         if !combat.decals.may(kind) {
             continue;
         }
-        let size = if kind.large {
-            decals::LARGE_SIZE
-        } else {
-            decals::SMALL_SIZE
-        };
-        let found = triangles(s.at, size.max(kind.depth));
+        let size = kind.depth * 2.0;
+        let found = triangles(s.at, kind.depth);
         let Some(normal) = nearest_facing(&found, s.at) else {
             continue;
         };
+        let Some(texture) = decal_texture(world, s.at, normal, s.kind) else {
+            continue;
+        };
         let tris: Vec<[Vec3; 3]> = found.into_iter().map(|t| t.1).collect();
-        let vertices = decals::cut(&tris, s.at, normal, size, kind.depth);
+        let vertices = decals::cut(&tris, s.at, normal, size, size);
         combat.decals.keep(
             kind,
             Decal {
+                texture,
                 vertices,
                 strength: 1.0,
                 fade: None,
@@ -4693,6 +4693,11 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
             continue;
         };
         let ground = at - Vec3::Y * height;
+        let Some(texture) =
+            decal_texture(world, ground, Vec3::Y, m2_assets::name_hash("Explosion"))
+        else {
+            continue;
+        };
         for GroundMark {
             strength,
             seconds,
@@ -4701,10 +4706,11 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
         {
             let found = triangles(ground, radius);
             let tris: Vec<[Vec3; 3]> = found.into_iter().map(|t| t.1).collect();
-            let vertices = decals::cut(&tris, ground, Vec3::Y, radius * 2.0, explosion.depth);
+            let vertices = decals::cut(&tris, ground, Vec3::Y, radius * 2.0, explosion.depth * 2.0);
             combat.decals.keep(
                 explosion,
                 Decal {
+                    texture,
                     vertices,
                     strength,
                     fade: Some((seconds, seconds)),
@@ -4721,6 +4727,28 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
             combat.decals.large.len()
         );
     }
+}
+
+/// The texture of the decal a `damage` hit at `at` on a surface facing
+/// `normal` leaves: the struck triangle's surface word by the damage key
+/// in the decal keys, through the decal table
+/// ([`m2_engine::decals::texture_for`]); `None` where the table gives no
+/// decal. Without the tables (not loaded), the game's generic marks.
+fn decal_texture(world: &World, at: Vec3, normal: Vec3, damage: u32) -> Option<u32> {
+    let db = &world.index.template_db;
+    let (Some(keys), Some(table)) = (&db.decal_keys, &db.decal_table) else {
+        let large = m2_engine::decals::kind_of(damage).large;
+        return Some(if large {
+            crate::decal_draw::LARGE_TEXTURE
+        } else {
+            crate::decal_draw::SMALL_TEXTURE
+        });
+    };
+    let surface = world
+        .physics
+        .cast_ray_surface(at + normal * 0.3, -normal, 0.6)
+        .map_or(0, |h| h.3);
+    m2_engine::decals::texture_for(keys, table, surface, damage)
 }
 
 /// The facing of the gathered triangle nearest `at` (its plane's
