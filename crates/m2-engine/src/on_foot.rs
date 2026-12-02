@@ -14,7 +14,7 @@
 //! full speed (+0x258), against which every pace is kept as a fraction
 //! (0x8217D608).
 
-use m2_math::glam::Vec2;
+use m2_math::glam::{Vec2, Vec3};
 
 /// A person template's `_HumanPhysics` fields that shape how they move.
 /// Defaults are the program's registered ones (0x823EAE98); Jennifer's
@@ -43,6 +43,37 @@ pub struct HumanMotion {
     pub capsule_height: f32,
     /// The falls that hurt ([`fall_impact`]).
     pub falls: FallLimits,
+}
+
+/// The fastest a clip moves a driven character, m/s
+/// (`HumanPhys_DrivenVelocity` 0x82179F40).
+pub const DRIVEN_MOST: f32 = 30.0;
+
+/// The velocity a driven action asks of the character proxy this step
+/// (`HumanPhys_DrivenVelocity` 0x82179F40): toward where the clip's root
+/// has taken it, `start` (its placement when the action began, +0x1E4)
+/// moved by the clip's `motion` so far (+0x204), over `dt` + 0.0001 s,
+/// cut to [`DRIVEN_MOST`]. For `falling` (the table's `gravity`) the up
+/// speed is instead `vertical` less `gravity` x `dt`, never upward. The
+/// proxy then moves the body as usual, so walls still stop it.
+pub fn driven_velocity(
+    start: Vec3,
+    motion: Vec3,
+    position: Vec3,
+    dt: f32,
+    falling: bool,
+    vertical: f32,
+    gravity: f32,
+) -> Vec3 {
+    let mut v = (start + motion - position) / (dt + 1e-4);
+    let speed = v.length();
+    if speed > DRIVEN_MOST {
+        v *= DRIVEN_MOST / speed;
+    }
+    if falling {
+        v.y = (vertical - gravity * dt).min(0.0);
+    }
+    v
 }
 
 /// The whole `_HumanPhysics` record as the program registers it
@@ -855,6 +886,46 @@ mod tests {
             capsule_height: 1.8,
             falls: HERO_FALLS,
         }
+    }
+
+    /// A driven step heads for where the clip has taken her, no faster
+    /// than 30 m/s; a `gravity` one keeps falling and never rises
+    /// (0x82179F40).
+    #[test]
+    fn a_driven_step_goes_where_the_clip_took_her() {
+        let dt = 1.0 / 30.0;
+        let v = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(0.1, 0.0, 0.0),
+            Vec3::ZERO,
+            dt,
+            false,
+            0.0,
+            9.8,
+        );
+        assert!((v.x - 0.1 / (dt + 1e-4)).abs() < 1e-3 && v.y == 0.0, "{v}");
+        let fast = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::ZERO,
+            dt,
+            false,
+            0.0,
+            9.8,
+        );
+        assert!((fast.length() - DRIVEN_MOST).abs() < 1e-3, "{fast}");
+        let up = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(0.1, 0.5, 0.0),
+            Vec3::ZERO,
+            dt,
+            true,
+            0.0,
+            9.8,
+        );
+        assert!((up.y + 9.8 * dt).abs() < 1e-4, "{up}");
+        let rising = driven_velocity(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, dt, true, 3.0, 9.8);
+        assert_eq!(rising.y, 0.0);
     }
 
     /// The registered record: 33 fields, the ones [`HumanMotion`] reads
