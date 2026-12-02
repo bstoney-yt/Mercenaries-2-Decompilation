@@ -2230,10 +2230,15 @@ fn to_string_l(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
 /// `fctiwz`, which saturates as Rust's `as` does). Not a number: none.
 fn whole(v: Option<&Value>) -> Option<i32> {
     match v? {
-        Value::Integer(i) => Some((*i).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32),
+        Value::Integer(i) => Some(saturate(*i)),
         Value::Number(n) => Some(*n as i32),
         _ => None,
     }
+}
+
+/// A Lua integer (64-bit, or 32-bit on 32-bit targets) held to 32 bits.
+fn saturate(i: impl Into<i64>) -> i32 {
+    i.into().clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// An optional flag argument, as the 360's `0x82308230` reads one: true
