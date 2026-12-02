@@ -64,15 +64,15 @@ counts and method: [coverage.md](coverage.md).
 
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
-| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 417 |
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 418 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 94 |
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 967 |
-| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,309 |
-| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 214 |
+| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,327 |
+| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 288 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 184 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 222 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 223 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 34 |
-| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 51 |
+| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 61 |
 
 The ranges were named from the strings, class names and Lua natives their
 functions use. Their edges are rounded to 64 KB, so they're approximate.
@@ -117,7 +117,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Economy, shops, support, strikes | ported; faction mood and economy mapped ([fidelity/economy.md](fidelity/economy.md)) | run by the scripts through the natives; relations 0x822F0440, 0x822F0600; faction-zone trespass (not ported) in `Player_RideSnapshot` 0x822F7B30; plane spawn 0x82392940, exit point 0x82391F48 ([fidelity/factions.md](fidelity/factions.md)) | `FindExitPoint` past its part test (bad instruction data at 0x82392268); who reads the percept trespass bit (0x400000 at +0xE8) |
 | UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); gradients, filters and blend modes in the Flash renderer |
 | Animation | partial; driver and graph mapped ([fidelity/animation-graph.md](fidelity/animation-graph.md)) | driver 0x82420A00; graph nodes 0x827FA2A8-0x828119B8 | What node kinds 6, 9, 0xC and 0x12 compute; the special handles' names; how the locomotion track's graph is built |
-| Music and sound | partial; gameplay side mapped ([fidelity/audio.md](fidelity/audio.md)) | music 0x823633E8; sound frame 0x8235CD20; event lookup 0x8236CD40; contacts 0x82360BA0; radios 0x82362E30; wave stealing 0x82837D90 | The contact and vehicle event names; the wave pool's size |
+| Music and sound | partial; gameplay side mapped ([fidelity/audio.md](fidelity/audio.md)); banks, music crossfades and the hand-off to Pal mapped ([fidelity/audio-system.md](fidelity/audio-system.md)) | music 0x823633E8; crossfade 0x8282F230; banks 0x82364828; sound frame 0x8235CD20; event lookup 0x8236CD40; contacts 0x82360BA0; radios 0x82362E30; wave stealing 0x82837D90 | The contact and vehicle event names; the wave pool's size; the `MusicMarkers` and `MusicTransitions` byte layout; whether Pal applies Doppler |
 | Renderer effects | partial; scripted atmosphere in [fidelity/atmosphere.md](fidelity/atmosphere.md) | atmosphere 0x821B5608, script changes 0x8224D1B8; particles 0x821E3F38 | What draws with `uiAmbientColor` (record +0x300); the region shape test 0x821AEE90 |
 | Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF | |
 
