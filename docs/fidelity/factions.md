@@ -11,6 +11,10 @@ menu, around what the port already has:
 - the support menu and strike delivery: what is script code and what the
   engine adds (the plane spawn and the exit point).
 
+The standing rules themselves (attitude bands, bribes, cash and fuel, the
+shop, rewards) and the faction-zone trespass detector are in
+[economy.md](economy.md).
+
 Addresses are in the Xbox 360 program (base 0x82000000). Everything is
 described in our own words; no decompiler output is reproduced. Evidence
 labels are from [README.md](README.md). Names in `code font` are the names

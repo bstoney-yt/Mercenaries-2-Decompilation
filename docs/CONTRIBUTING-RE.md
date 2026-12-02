@@ -66,10 +66,10 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 417 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 94 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 963 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 967 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,309 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 214 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 183 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 184 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 222 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 34 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 51 |
@@ -114,7 +114,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Script host (modules, imports, save text) | mapped, not ported ([fidelity/script-host.md](fidelity/script-host.md)) | open libraries 0x8230B3B0; imports 0x8230A838; save text 0x8230BF60 | Which standard libraries are opened; who sets the GC counter 0x8313438C |
 | Missions and Lua natives | partial ([fidelity/contracts.md](fidelity/contracts.md)); every native audited ([fidelity/lua-natives.md](fidelity/lua-natives.md)); each handler's engine callees ([fidelity/lua-native-calls.md](fidelity/lua-native-calls.md)) | natives 0x82300000-0x8235FFFF (the mission logic itself is in the scripts); mission states 0x82252A20, 0x82252BB8; chatter 0x821AC400, 0x82253B70 | The 50 called natives the port lacks or stubs, callees listed (`Graphics.Atmosphere` first); the 393 functions in the range not yet cited; the chatter table's asset type and keys; state hash 0x7B855F9D |
 | Witness reports (`Report`) | mapped, not ported ([fidelity/reporters.md](fidelity/reporters.md)) | reporter update 0x822F7158; end 0x822F6E18; tally 0x822D1DB8 | Which perception stimuli count as which infraction event (0x822DF388); the victim value store 0x83653DC4 |
-| Economy, shops, support, strikes | ported | run by the scripts through the natives; plane spawn 0x82392940, exit point 0x82391F48 ([fidelity/factions.md](fidelity/factions.md)) | `FindExitPoint` past its part test (bad instruction data at 0x82392268) |
+| Economy, shops, support, strikes | ported; faction mood and economy mapped ([fidelity/economy.md](fidelity/economy.md)) | run by the scripts through the natives; relations 0x822F0440, 0x822F0600; faction-zone trespass (not ported) in `Player_RideSnapshot` 0x822F7B30; plane spawn 0x82392940, exit point 0x82391F48 ([fidelity/factions.md](fidelity/factions.md)) | `FindExitPoint` past its part test (bad instruction data at 0x82392268); who reads the percept trespass bit (0x400000 at +0xE8) |
 | UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); gradients, filters and blend modes in the Flash renderer |
 | Animation | partial; driver and graph mapped ([fidelity/animation-graph.md](fidelity/animation-graph.md)) | driver 0x82420A00; graph nodes 0x827FA2A8-0x828119B8 | What node kinds 6, 9, 0xC and 0x12 compute; the special handles' names; how the locomotion track's graph is built |
 | Music and sound | partial; gameplay side mapped ([fidelity/audio.md](fidelity/audio.md)) | music 0x823633E8; sound frame 0x8235CD20; event lookup 0x8236CD40; contacts 0x82360BA0; radios 0x82362E30; wave stealing 0x82837D90 | The contact and vehicle event names; the wave pool's size |
