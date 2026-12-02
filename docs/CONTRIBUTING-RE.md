@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,534 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,626 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
@@ -99,6 +99,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Turrets, vehicle lamps, save dialog | mapped ([fidelity/turrets-and-lights.md](fidelity/turrets-and-lights.md)); the port turns turrets straight and lights reversing lamps from rolling back | turret turn 0x82275198, sweep 0x82274E10; lamps 0x82277020; save dialog 0x82270210 | Lamp kind 5's switch; material 0x2003 |
 | Boot, system wiring, frame tick | mapped ([fidelity/boot-and-frame.md](fidelity/boot-and-frame.md)); plumbing the port does its own way | wiring 0x82215FD8; level start 0x82216860; clock 0x82217B10 | The pads' two ready flags |
 | Chatter manager, frame pacing | mapped ([fidelity/chatter-manager.md](fidelity/chatter-manager.md)); the port has no chatter manager | flush 0x82253FC0; range 0x82253888; target words 0x82254450; pacing 0x82258780 | The unnamed target words; the shipped pacing preset |
+| AI state tree, interest | mapped ([fidelity/ai-state-tree.md](fidelity/ai-state-tree.md)); the port's brains are Rust state machines | update 0x822FC490; selectors 0x822FC168, 0x822FCE78, 0x822FD310; interest 0x822F2898 | Which detail level each period is for; who calls the interest pick |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
