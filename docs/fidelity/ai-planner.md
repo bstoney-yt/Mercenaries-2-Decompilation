@@ -235,9 +235,16 @@ when the previous plan ended. Traced.
    plan looks each hash up in the task registry (0x8363E328, 0x90 bytes
    per entry, the hash at +0x88, the count at 0x83647584). It then builds
    those steps first, last to first, so the plan must start with them.
-   Unknown hashes are skipped. Traced. Which goals carry such a list is
-   open; the scripted goals from [ai-minds.md](ai-minds.md) are the likely
-   source. Inferred.
+   Unknown hashes are skipped. Traced. Built back from the goal node, the
+   forced tasks are the **last** steps of the plan: the search starts from
+   the first forced task's node, whose state is that task's preconditions
+   (registry +0x28/+0x30, filled by `TaskRegistry_Add` 0x822E9C80 from the
+   descriptor's +0x5C list), so it plans from the current state up to that
+   task. Traced. Two goals carry a list (`Goals_Select` 0x822DC468):
+   `report` (0x25), on foot, forces `[HumanRadioIn]` (the list at
+   0x82DE8B24, hash 0xA8985FF0); `pathmove` (7) passes the list at its
+   goal's +0x1C, which its poster supplies. Traced; who posts `pathmove`
+   with a list is Open. Ported as `ai_plan::plan_forced`.
 3. Each step's cost is the task's weight times (its multiplier + 1) plus
    the cost of the step it leads to. The multiplier is 1.0, so a step adds
    twice its weight. Traced.
@@ -405,7 +412,8 @@ body (4.7 KB) is Open.
    the plan as a failure.
 5. On plan end, take the served request off the queue and plan again
    next think.
-6. Support forced chains: a goal's list of task hashes starts the plan.
+6. Support forced chains: a goal's list of task hashes ends the plan.
+   Done (`plan_forced`, `REPORT_CHAIN`).
 7. Movement tasks: one path-target entry point; walk 0.4, run 1.0; arrive
    returns 3, refused move returns 4.
 8. `HumanStop` done under 1.45.
@@ -445,7 +453,7 @@ Abort, Start, End>` (or `TaskShared_...` where tasks share one).
 - Which plan result sends the request to 0x822CF330, and what request
   kind 0x11 is.
 - What `Mind_Plan` does when no plan is found.
-- Which goals carry a forced chain, and where they come from.
+- Who posts `pathmove` with a task list at +0x1C.
 - What each abort test checks, in detail.
 - The three movers updated by `Mind_MoverTick`.
 - The `CarAttack` steering body and the heli, boat and tank thinks.
