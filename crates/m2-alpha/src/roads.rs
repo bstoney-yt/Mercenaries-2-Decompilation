@@ -47,6 +47,7 @@
 use std::collections::{HashMap, HashSet};
 
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
+use m2_engine::dynamic_road::Piece;
 use m2_engine::flow_control::{self, Arms, FlowControls, Spot};
 use m2_engine::physics::StaticKey;
 use m2_engine::population::{DensityZone, zone_at};
@@ -155,6 +156,10 @@ pub struct RoadTraffic {
     plans: HashMap<u32, Option<(usize, bool)>>,
     /// Whether a car held at a junction has been logged.
     held_logged: bool,
+    /// The bridge and elevated-freeway pieces whose going closes roads
+    /// ([`m2_engine::dynamic_road`]), by entity, and those gone.
+    dynamic: HashMap<u32, Piece>,
+    gone: HashSet<u32>,
 }
 
 /// A place for one to come out ([`RoadTraffic::places_on`]): the road,
@@ -168,7 +173,13 @@ impl RoadTraffic {
         v.spot.is_some_and(|(e, _, _)| self.cars.contains_key(&e))
     }
 
-    fn index(&mut self, roads: &[Road], junctions: &[Junction], controls: &[Spot]) {
+    fn index(
+        &mut self,
+        roads: &[Road],
+        junctions: &[Junction],
+        controls: &[Spot],
+        dynamic: &[Piece],
+    ) {
         if self.indexed {
             return;
         }
@@ -183,6 +194,21 @@ impl RoadTraffic {
             })
             .collect();
         self.road_ends = roads.iter().map(|r| (r.entity, r.ends)).collect();
+        // The dynamic roads' builds close the roads in their slots off
+        // the road's two ends (0x82268DB0).
+        self.dynamic = dynamic.iter().map(|p| (p.entity, p.clone())).collect();
+        let shut: Vec<u32> = dynamic
+            .iter()
+            .flat_map(|p| p.built.closed.iter().copied())
+            .collect();
+        for &r in &shut {
+            self.flow.close_road(r, &self.arms);
+        }
+        eprintln!(
+            "dynamic roads: {} pieces, {} roads closed by their builds",
+            dynamic.len(),
+            shut.len()
+        );
         let count = |k| controls.iter().filter(|c| c.kind == k).count();
         eprintln!(
             "flow controls: {} ({} lights, {} yields, {} T-junctions, {} stop signs)",
@@ -215,6 +241,34 @@ impl RoadTraffic {
             roads.len(),
             junctions.len()
         );
+    }
+
+    /// The dynamic-road pieces among `gone` (entities of objects that
+    /// died) close their roads, once each: the piece's own and the road or
+    /// piece each of its ends joins (`RoadMgr_OnObjectGone` 0x82263058).
+    /// Returns the roads closed.
+    pub fn objects_gone(&mut self, gone: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let mut closed = Vec::new();
+        for e in gone {
+            let Some(piece) = self.dynamic.get(&e) else {
+                continue;
+            };
+            if !self.gone.insert(e) {
+                continue;
+            }
+            let roads = piece.closes();
+            for &r in &roads {
+                self.flow.close_road(r, &self.arms);
+            }
+            eprintln!("dynamic road: {e:#x} gone, roads closed {roads:x?}");
+            closed.extend(roads);
+        }
+        closed
+    }
+
+    /// The dynamic-road pieces, by entity.
+    pub fn dynamic_pieces(&self) -> impl Iterator<Item = u32> + '_ {
+        self.dynamic.keys().copied()
     }
 
     /// What vehicle list `id` sends onto the roads: its entries that are
@@ -261,7 +315,12 @@ impl RoadTraffic {
             return;
         };
         let index = &world.index;
-        self.index(&index.roads, &index.junctions, &index.flow_controls);
+        self.index(
+            &index.roads,
+            &index.junctions,
+            &index.flow_controls,
+            &index.dynamic_roads,
+        );
         for t in self.loading.values_mut() {
             *t += dt;
         }
@@ -1186,7 +1245,7 @@ mod tests {
         r0.ends = [0, 0];
         let roads = [r0];
         let mut t = RoadTraffic::default();
-        t.index(&roads, &[], &[]);
+        t.index(&roads, &[], &[], &[]);
         let her = Vec3::new(0.0, 0.0, 20.0);
         let viewer = Viewer {
             at: her,
@@ -1384,7 +1443,7 @@ mod tests {
             ],
         }];
         let mut t = RoadTraffic::default();
-        t.index(&roads, &junctions, &[]);
+        t.index(&roads, &junctions, &[], &[]);
         let at_end = Car {
             road: 0,
             forward: true,
@@ -1419,5 +1478,56 @@ mod tests {
         };
         let back = t.turn_off(dead, &roads);
         assert_eq!((back.road, back.forward, back.next), (1, false, 0));
+    }
+
+    #[test]
+    fn a_bridge_going_closes_the_roads_its_ends_join() {
+        use m2_engine::dynamic_road::{Built, Piece};
+        let roads = [
+            road(10, &[(0.0, 0.0), (0.0, 100.0)]),
+            road(11, &[(0.0, 120.0), (0.0, 200.0)]),
+            road(12, &[(80.0, 110.0), (10.0, 110.0)]),
+        ];
+        let junctions = [Junction {
+            entity: 99,
+            position: Vec3::new(0.0, 0.0, 110.0),
+            ports: vec![
+                (10, Vec3::new(0.0, 0.0, 100.0)),
+                (11, Vec3::new(0.0, 0.0, 120.0)),
+                (12, Vec3::new(10.0, 0.0, 110.0)),
+            ],
+        }];
+        let piece = |entity, ends, closed| Piece {
+            entity,
+            at: Vec3::ZERO,
+            built: Built { ends, closed },
+        };
+        // A bridge joining road 11 and a neighbouring piece, and an on-off
+        // ramp whose build closed road 12.
+        let mut t = RoadTraffic::default();
+        t.index(
+            &roads,
+            &junctions,
+            &[],
+            &[piece(500, [11, 501], vec![]), piece(502, [0, 0], vec![12])],
+        );
+        assert!(t.flow.closed.contains(&12));
+        assert!(!t.flow.closed.contains(&11));
+        let at_end = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        // Neither the bridge nor road 12: straight on, or round.
+        assert!((0..20).all(|_| t.turn_off(at_end, &roads).road != 2));
+        // Something else dying closes nothing; the bridge closes itself,
+        // road 11 and its neighbour, once.
+        assert!(t.objects_gone([7]).is_empty());
+        assert_eq!(t.objects_gone([500, 500]), vec![500, 11, 501]);
+        assert!(t.objects_gone([500]).is_empty());
+        assert!(t.flow.closed.contains(&11));
+        let back = t.turn_off(at_end, &roads);
+        assert_eq!((back.road, back.forward, back.next), (0, false, 0));
     }
 }
