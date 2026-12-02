@@ -282,6 +282,7 @@ mod tests {
             crew: Vec::new(),
             alarm: false,
             association: None,
+            skirmish: None,
         };
         let snap = |n: &str| m2_assets::name_hash(n);
         let mut data = GameData::default();
