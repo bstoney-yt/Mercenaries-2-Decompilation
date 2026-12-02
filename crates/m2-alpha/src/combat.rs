@@ -3903,7 +3903,9 @@ impl Combat {
         // A clip changed starts her reload clip over her upper body, and
         // the rifle's change lasts as long as it (playtest 8: only the
         // reload's sound was heard).
-        if self.change_clip(trigger, on_foot, dt)
+        // Not while the scripts keep her weapons away (0x82284FA0: her
+        // flag 0x10, `Human.DisableWeapons`).
+        if self.change_clip(trigger, on_foot && !f.player.holstered, dt)
             && let Some(length) = f.player.start_reload()
             && self.changing.is_some()
         {
@@ -4178,7 +4180,17 @@ impl Combat {
                     self.rifle_rounds = Rounds::of(r.total(), self.rifle.clip);
                 }
             }
-            None if r.stored > 0 && r.clip < self.rifle.clip && (trigger.reload || r.clip == 0) => {
+            // From the 360 code (0x82284FA0): a gun's clip short of full,
+            // rounds to spare, its shot timer run out, and her hands free:
+            // nothing thrown in them, not mid-throw or blow.
+            None if r.stored > 0
+                && r.clip < self.rifle.clip
+                && (trigger.reload || r.clip == 0)
+                && self.reload <= 0.0
+                && self.throw_in.is_none()
+                && self.bash_in.is_none()
+                && !self.to_throw =>
+            {
                 self.changing = Some(RIFLE_RELOAD);
                 self.sounds.push(Sound::Reload {
                     set: self.rifle.feel.sound_set,
@@ -7299,11 +7311,14 @@ impl Combat {
         let Some(t) = self.throwables.get(self.explosive).cloned().flatten() else {
             return;
         };
-        // Its template's throw: faster the higher she aims (the grenade's
+        // Its template's throw: faster the higher it leaves (the grenade's
         // 9, 13 and 16 m/s at -45, 0 and 45 degrees), leaving `ThrowAngle`
         // above the aim.
-        let pitch = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
-        let up = (pitch + t.throw_angle).clamp(-80.0, 80.0).to_radians();
+        // From the 360 code (0x82432A78): the pitch it leaves at is her
+        // aim's plus `ThrowAngle`, held to +-90, and its speed is read at
+        // that pitch.
+        let pitch = t.launch_pitch(dir.y.clamp(-1.0, 1.0).asin().to_degrees());
+        let up = pitch.to_radians();
         let flat = dir.with_y(0.0).normalize_or(Vec3::Z);
         let velocity = (flat * up.cos() + Vec3::Y * up.sin()) * t.speed_at(pitch);
         let timer = t.ammo.timer.map(|(s, _)| s);
@@ -7335,6 +7350,15 @@ impl Combat {
                 army: false,
             });
         }
+    }
+
+    /// The scripts put her weapons away (`Human.DisableWeapons`): from
+    /// the 360 code (0x823252E0), her thrown choice is cleared (a
+    /// designator held to throw, a throw under way) along with the
+    /// weapons being stowed.
+    pub fn put_weapons_away(&mut self) {
+        self.to_throw = false;
+        self.throw_in = None;
     }
 
     /// How many of explosive `i` she has (0 grenades, 1 C4, 2 mines).
@@ -11051,6 +11075,15 @@ mod tests {
         // Not while driving.
         assert!(!combat.change_clip(ask, false, 0.1));
         assert!(combat.changing.is_none());
+        // Nor (360 code, 0x82284FA0) before its shot timer has run out,
+        // nor with a designator in her hand to throw.
+        combat.reload = 0.05;
+        assert!(!combat.change_clip(ask, true, 0.1));
+        combat.reload = 0.0;
+        combat.to_throw = true;
+        assert!(!combat.change_clip(ask, true, 0.1));
+        combat.put_weapons_away();
+        assert!(!combat.to_throw);
         // Started: her reload clip is played for it (playtest 8).
         assert!(combat.change_clip(ask, true, 0.1));
         assert!(combat.changing.is_some());

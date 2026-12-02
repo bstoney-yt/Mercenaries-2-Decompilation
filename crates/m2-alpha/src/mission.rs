@@ -9394,6 +9394,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 && p.holstered == *on
             {
                 p.holstered = !on;
+                if !*on {
+                    game.combat.put_weapons_away();
+                }
                 eprintln!(
                     "mission: her weapons {}",
                     if *on { "back in her hands" } else { "put away" }
@@ -9744,8 +9747,25 @@ pub(crate) fn offer(templates: &Templates, combat: &combat::Combat, what: &Leave
     }
     if what.weapon.is_some() {
         let is = |t: Option<u32>| t.is_some() && (t == what.gun || t == Some(what.template));
-        let carries =
-            is(combat.rifle.template) || (combat.second.is_some() && is(combat.launcher.template));
+        // From the 360 code (0x8228FC30): a weapon lying there is offered
+        // only while no weapon she carries uses any of its ammunition
+        // records; else it gives her that ammunition.
+        let records: Vec<u32> = templates
+            .leavings
+            .pickups
+            .get(&what.template)
+            .map(|p| p.gives.iter().map(|g| g.0).collect())
+            .unwrap_or_default();
+        let uses = |r: &combat::Rifle| {
+            let fires = r.ammo.map(|a| a.template);
+            records
+                .iter()
+                .any(|&a| takes(templates, r.template, fires, a))
+        };
+        let carries = is(combat.rifle.template)
+            || (combat.second.is_some() && is(combat.launcher.template))
+            || uses(&combat.rifle)
+            || (combat.second.is_some() && uses(&combat.launcher));
         return if carries {
             Offer::TakeAmmo
         } else {

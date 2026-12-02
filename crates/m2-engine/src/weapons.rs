@@ -1188,25 +1188,41 @@ pub struct Throwable {
 }
 
 impl Throwable {
-    /// Its throw speed with the reticle at `pitch` degrees.
+    /// Its throw speed leaving her hand at `pitch` degrees (her aim plus
+    /// `ThrowAngle`, held to +-90: [`Throwable::launch_pitch`]). From the
+    /// 360 code (0x82432A78): at or below the middle pitch, `t` is how far
+    /// the pitch is from the lowest to the middle, else from the middle to
+    /// the highest, held to 0..1; the speed eases between that part's two
+    /// speeds by `t^2 (3 - 2t)` (it was read as straight before,
+    /// inferred). A part under 0.0001 degrees wide gives its upper speed
+    /// below the middle, its lower one above.
     pub fn speed_at(&self, pitch: f32) -> f32 {
         let [p0, p1, p2] = self.pitches;
         let [s0, s1, s2] = self.speeds;
-        if pitch <= p1 {
-            let t = if p1 > p0 {
-                (pitch - p0) / (p1 - p0)
+        let (a, b, t) = if p1 < pitch {
+            let span = p2 - p1;
+            let t = if span > 1e-4 {
+                ((pitch - p1) / span).clamp(0.0, 1.0)
             } else {
-                1.0
+                0.0
             };
-            s0 + (s1 - s0) * t.clamp(0.0, 1.0)
+            (s1, s2, t)
         } else {
-            let t = if p2 > p1 {
-                (pitch - p1) / (p2 - p1)
+            let span = p1 - p0;
+            let t = if span > 1e-4 {
+                ((pitch - p0) / span).clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            s1 + (s2 - s1) * t.clamp(0.0, 1.0)
-        }
+            (s0, s1, t)
+        };
+        a + (b - a) * t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The pitch it leaves her hand at, degrees, aimed `aim` degrees up:
+    /// `aim` plus its `ThrowAngle`, held to +-90 (0x82432A78).
+    pub fn launch_pitch(&self, aim: f32) -> f32 {
+        (aim + self.throw_angle).clamp(-90.0, 90.0)
     }
 }
 
@@ -2182,7 +2198,9 @@ mod tests {
         assert_eq!(a.human_speed(), 300.0);
     }
 
-    // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45.
+    // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45,
+    // eased between (360 code: smoothstep; a quarter of the way up from
+    // level it is 13.47, where the straight line read before gave 13.75).
     #[test]
     fn a_throw_is_faster_the_higher_she_aims() {
         let t = Throwable {
@@ -2200,8 +2218,13 @@ mod tests {
         };
         assert_eq!(t.speed_at(-90.0), 9.0);
         assert_eq!(t.speed_at(0.0), 13.0);
+        assert!((t.speed_at(11.25) - (13.0 + 3.0 * 0.15625)).abs() < 1e-4);
         assert!((t.speed_at(22.5) - 14.5).abs() < 1e-4);
+        assert!((t.speed_at(-22.5) - 11.0).abs() < 1e-4);
         assert_eq!(t.speed_at(60.0), 16.0);
+        // Its pitch: the aim plus `ThrowAngle` (20), held to 90.
+        assert_eq!(t.launch_pitch(10.0), 30.0);
+        assert_eq!(t.launch_pitch(85.0), 90.0);
     }
 
     // `WeaponHint`'s names hash to the fields the database lists, in
