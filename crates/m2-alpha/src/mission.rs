@@ -4096,6 +4096,8 @@ impl MissionLink {
             }
             mission.set_hostile_aware(aware);
             homing_to_scripts(game, mission, &mut self.homing_rounds);
+            let (light, changing) = game.atmosphere_now();
+            mission.set_atmosphere(light, changing);
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
             // The scripts' own interface runs too: its animations finish
             // and their callbacks run (`MrxGuiCinematic.ShowMovie` plays
@@ -9421,6 +9423,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         Command::AtmosphereImmediate(on) => {
             game.sky.immediate = *on;
+            return false;
+        }
+        Command::AtmosphereEnd { light, priority } => {
+            game.atmosphere_end(light, *priority);
             return false;
         }
         // Up until the place has loaded (the engine's to take down).

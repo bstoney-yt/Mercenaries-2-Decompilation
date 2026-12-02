@@ -89,6 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match value {
                 EditValue::Float(v) => println!("    {name} = {v}"),
                 EditValue::Colour(w) => println!("    {name} = {w:08x}"),
+                EditValue::Int(n) => println!("    {name} = {n}"),
             }
         }
     }

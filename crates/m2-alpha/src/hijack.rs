@@ -697,6 +697,9 @@ impl Hijacks {
         self.lag += dt;
         while self.lag >= STEP {
             self.lag -= STEP;
+            // `ChangeAtmosphere` reads and lays over the game's light.
+            let (light, changing) = game.atmosphere_now();
+            l.mission.set_atmosphere(light, changing);
             l.mission.tick(f64::from(STEP));
             for line in l.mission.take_log() {
                 eprintln!("hijack: {line}");
@@ -2236,6 +2239,10 @@ fn follow(
             ));
             // The template the script spawns, its own effects.
             game.combat.show_fx(what, Vec3::from(*position));
+        }
+        if let Command::AtmosphereEnd { light, priority } = &c {
+            game.atmosphere_end(light, *priority);
+            continue;
         }
         let Command::Hijack(h) = c else {
             continue;

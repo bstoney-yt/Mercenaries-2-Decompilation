@@ -167,6 +167,20 @@ pub struct Atmosphere {
     pub ambient: [AmbientEffect; 5],
     /// `ScreenEffect0...`: the record's screen overlay ([`ScreenEffect`]).
     pub screen: ScreenEffect,
+    /// `AmbientColor` (+0x44) as its packed word, and
+    /// `AmbientColorMultiplier` (+0x48): from the 360 code they make the
+    /// derived ambient colour (+0x300, 0x8224E500), whose reader is not
+    /// traced; kept so a script's `uiAmbientColor` lands and reads back.
+    pub ambient_color: u32,
+    pub ambient_color_multiplier: f32,
+    /// `Gradient1_Color1` (+0xF4) as its packed word: the second segment's
+    /// first colour of the post pass's 256-texel ramp (0x8224BF40), which
+    /// the port doesn't build yet; kept so a script's value lands.
+    pub gradient1_color1: Option<u32>,
+    /// `Priority` (`iPriority`, +0xB84): from the 360 code, `End`
+    /// (0x82319288) lays a script's light over a change still running only
+    /// when the change's target has no higher priority than the script's.
+    pub priority: i32,
 }
 
 /// A record's screen overlay (`ScreenEffect0Speed`, `...Density`,
@@ -296,6 +310,8 @@ pub enum EditValue {
     Float(f32),
     /// `SetColorValue(name, r, g, b, a)`, as the word the game packs.
     Colour(u32),
+    /// `SetIntValue(name, n)` (`iPriority`).
+    Int(i32),
 }
 
 impl EditValue {
@@ -606,6 +622,10 @@ impl Atmosphere {
                     },
                 })
             })(),
+            ambient_color: field("AmbientColor").unwrap_or(0),
+            ambient_color_multiplier: float("AmbientColorMultiplier").unwrap_or(1.0),
+            gradient1_color1: field("Gradient1_Color1"),
+            priority: field("Priority").map_or(0, |v| v as i32),
             water_ramp: {
                 let stop = |name: &str| {
                     let v = field(name)?;
@@ -691,6 +711,114 @@ impl Atmosphere {
                 (Some(a), Some(b)) => Some(std::array::from_fn(|i| a[i].lerp(b[i], t))),
                 (_, b) => b,
             },
+            // From the 360 code (0x8224EB80): colour words are copied from
+            // the target, not blended; the multiplier blends as a float.
+            ambient_color: to.ambient_color,
+            ambient_color_multiplier: f(self.ambient_color_multiplier, to.ambient_color_multiplier),
+            gradient1_color1: to.gradient1_color1,
+            priority: to.priority,
+        }
+    }
+
+    /// A record of zeros (white light, no haze, a zero tone map): what a
+    /// script reads from a light before the game has told one.
+    pub fn blank() -> Self {
+        Self {
+            ambient_cube: [Vec3::ZERO; 6],
+            light_intensity: 0.0,
+            rim: Vec3::ZERO,
+            rim_threshold: 0.0,
+            multipliers: [1.0; 7],
+            inscattering: 0.0,
+            extinction: 0.0,
+            mie: 0.0,
+            ray: 0.0,
+            turbidity: 0.0,
+            hg_g: 0.0,
+            haze_layers: Some([0.0; 4]),
+            tone: Vec3::ONE,
+            cloud_darkness: 0.0,
+            bloom: [0.0; 4],
+            light_time: [0.0; 2],
+            coverage: 0.0,
+            cloud_scales: [1.0; 3],
+            wind: [0.0; 2],
+            light_color: Vec3::ONE,
+            sun_emissive: Vec3::ZERO,
+            interpolate_time: 0.0,
+            water_ramp: None,
+            tone_map: Some(ToneMap {
+                target: 0.0,
+                retention: 0.0,
+                speed: 0.0,
+                min: 0.0,
+                max: 0.0,
+                min_key: 0.0,
+                max_key: 0.0,
+                contrast_limit: 0.0,
+                contrast: 0.0,
+                log_average: false,
+                average_power: GAME_AVERAGE,
+            }),
+            monochrome: None,
+            night: 0.0,
+            ambient: [AmbientEffect::default(); 5],
+            screen: ScreenEffect::default(),
+            ambient_color: 0,
+            ambient_color_multiplier: 1.0,
+            gradient1_color1: None,
+            priority: 0,
+        }
+    }
+
+    /// What `Graphics.Atmosphere.GetValue(name)` reads of these settings:
+    /// the float field `name` names (`fBloomContastLimit`), as it was set,
+    /// for the fields the port keeps as they are; `None` for the rest.
+    pub fn value(&self, name: &str) -> Option<f32> {
+        let field = name.strip_prefix('f').unwrap_or(name);
+        let haze = [
+            "AtmosphereForce",
+            "AtmosphereLimit",
+            "HazeForce",
+            "HazeLimit",
+        ];
+        let bloom = [
+            "BloomAmount",
+            "BloomMultiplier",
+            "BloomThreshold",
+            "BloomBlurRadius",
+        ];
+        if let Some(i) = haze.iter().position(|n| *n == field) {
+            return self.haze_layers.map(|h| h[i]);
+        }
+        if let Some(i) = bloom.iter().position(|n| *n == field) {
+            return Some(self.bloom[i]);
+        }
+        match field {
+            "LightIntensity" => Some(self.light_intensity),
+            "InterpolateTime" => Some(self.interpolate_time),
+            "AmbientColorMultiplier" => Some(self.ambient_color_multiplier),
+            _ => {
+                let t = self.tone_map?;
+                match field {
+                    "BloomTargetLuminance" => Some(t.target),
+                    "BloomAdaptiveLuminancePercent" => Some(t.retention),
+                    "BloomAdaptiveLuminanceScale" => Some(t.speed),
+                    "BloomContastLimit" => Some(t.contrast_limit),
+                    "BloomContastMultiplier" => Some(t.contrast),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// What `GetColorValue(name)` reads: the packed word of the colours
+    /// the port keeps whole (`uiAmbientColor`, `uiGradient1_Color1`).
+    pub fn colour_value(&self, name: &str) -> Option<u32> {
+        match name.strip_prefix("ui").unwrap_or(name) {
+            "AmbientColor" => Some(self.ambient_color),
+            "Gradient1_Color1" => self.gradient1_color1,
+            _ => None,
         }
     }
 
@@ -710,6 +838,7 @@ impl Atmosphere {
             let field = name
                 .strip_prefix("ui")
                 .or_else(|| name.strip_prefix('f'))
+                .or_else(|| name.strip_prefix('i'))
                 .unwrap_or(name);
             let set = match (*value, field) {
                 (EditValue::Colour(w), f) if f.starts_with("AmbientCube") => {
@@ -728,11 +857,27 @@ impl Atmosphere {
                     a.rim_threshold = alpha;
                     true
                 }
+                (EditValue::Colour(w), "AmbientColor") => {
+                    a.ambient_color = w;
+                    true
+                }
+                (EditValue::Colour(w), "Gradient1_Color1") => {
+                    a.gradient1_color1 = Some(w);
+                    true
+                }
+                (EditValue::Int(v), "Priority") => {
+                    a.priority = v;
+                    true
+                }
                 (EditValue::Colour(w), "Gradient0_Color2") => {
                     a.monochrome = Some(Vec4::from_array(channels(w, Lit::Post)));
                     true
                 }
                 (EditValue::Float(v), f) => match f {
+                    "AmbientColorMultiplier" => {
+                        a.ambient_color_multiplier = v;
+                        true
+                    }
                     "LightIntensity" => {
                         a.light_intensity = v;
                         true
@@ -1140,6 +1285,10 @@ pub struct AtmosphereMix {
     length: f32,
     /// A script's light over the region's ([`ScriptAtmosphere`]).
     script: Option<ScriptLight>,
+    /// Which regions held the player last frame, by index, and the region
+    /// last picked ([`AtmosphereMix::update`]).
+    inside: Vec<bool>,
+    picked: Option<usize>,
 }
 
 /// A script's light as it eases in and back out: eased from, the script's,
@@ -1193,7 +1342,27 @@ impl AtmosphereMix {
         at: Vec3,
         dt: f32,
     ) -> Option<Option<(usize, usize)>> {
-        let key = self.over(regions, at);
+        // From the 360 code (0x8243D0C8, each frame per player): each
+        // region's in/out bit against last frame's, in list order. Entering
+        // one picks it, whatever its size; leaving one picks again among
+        // those still holding her, the last listed winning, else none
+        // (the island's default).
+        self.inside.resize(regions.len(), false);
+        let mut crossed = false;
+        for (i, r) in regions.iter().enumerate() {
+            let now = r.contains(at.x, at.z);
+            let before = std::mem::replace(&mut self.inside[i], now);
+            if now && !before {
+                self.picked = Some(i);
+                crossed = true;
+            } else if before && !now {
+                self.picked = (0..regions.len())
+                    .rev()
+                    .find(|&j| self.inside_now(j, i, regions, at));
+                crossed = true;
+            }
+        }
+        let key = self.picked.map(|i| (i, self.setting_of(&regions[i])));
         let target = key.map_or(*default, |(r, s)| regions[r].settings[s].1);
         self.t += dt;
         if let Some(s) = &mut self.script {
@@ -1203,9 +1372,13 @@ impl AtmosphereMix {
             }
         }
         match &self.to {
-            Some((k, _)) if *k == key => None,
+            Some((k, _)) if *k == key && !crossed => None,
             Some(_) => {
-                self.from = Some(self.region_light(default));
+                // From the 360 code (0x8224CD48): every pick freezes the
+                // light as it is, a script's included, and eases to the
+                // region's record, ending the script's light.
+                self.from = Some(self.current(default));
+                self.script = None;
                 self.length = if self.immediate {
                     0.0
                 } else {
@@ -1222,6 +1395,25 @@ impl AtmosphereMix {
                 Some(key)
             }
         }
+    }
+
+    /// Whether region `j` holds the player at `at` now: the bits already
+    /// updated this frame (up to `i`), else tested afresh.
+    fn inside_now(&self, j: usize, i: usize, regions: &[AtmosphereRegion], at: Vec3) -> bool {
+        if j <= i {
+            self.inside[j]
+        } else {
+            regions[j].contains(at.x, at.z)
+        }
+    }
+
+    /// The record a region is on: the one a script chose, else its own
+    /// default.
+    fn setting_of(&self, r: &AtmosphereRegion) -> usize {
+        self.chosen
+            .get(&r.entity)
+            .and_then(|n| r.settings.iter().position(|(s, _)| s == n))
+            .unwrap_or_else(|| r.default_setting())
     }
 
     /// Seconds into the latest change of region or record.
@@ -1242,6 +1434,69 @@ impl AtmosphereMix {
             restore: script.restore.filter(|r| *r >= 0.0),
         });
         unused
+    }
+
+    /// `Graphics.Atmosphere.IsInterpolating()`: from the 360 code
+    /// (0x823191E8), whether a change is running: a region's easing in, a
+    /// script's light easing in, or easing back over its `fTimeRestore`.
+    pub fn is_interpolating(&self) -> bool {
+        if let Some(s) = &self.script {
+            let restore = s.restore.unwrap_or(0.0);
+            if s.t < s.interpolate || (s.restore.is_some() && s.t < s.interpolate + restore) {
+                return true;
+            }
+        }
+        self.to.is_some() && self.from.is_some() && self.t < self.length
+    }
+
+    /// The priority of the light the running change is heading to: a
+    /// script's, else the region's record's.
+    fn target_priority(&self, default: &Atmosphere) -> i32 {
+        match &self.script {
+            Some(s) => s.to.priority,
+            None => self
+                .to
+                .as_ref()
+                .map_or(default.priority, |(_, a)| a.priority),
+        }
+    }
+
+    /// `Graphics.Atmosphere.End(t)` with the block's light: from the 360
+    /// code (0x82319288), laid over the light only when no change is
+    /// running or the running change's target has no higher `iPriority`
+    /// than `priority`; then it eases in from the light the running change
+    /// started from (its "from" record, 0x82DBA390, is left as it was), or
+    /// from the light now when none runs. `None` when the gate refuses it;
+    /// else the names that set nothing here.
+    pub fn script_end(
+        &mut self,
+        default: &Atmosphere,
+        script: &ScriptAtmosphere,
+        priority: i32,
+    ) -> Option<Vec<String>> {
+        let running = self.is_interpolating();
+        if running && self.target_priority(default) > priority {
+            return None;
+        }
+        let from = if running {
+            match &self.script {
+                Some(s) if s.t < s.interpolate => s.from,
+                Some(s) => s.to,
+                None => self.from.unwrap_or_else(|| self.region_light(default)),
+            }
+        } else {
+            self.current(default)
+        };
+        let (mut to, unused) = self.current(default).edited(&script.edits);
+        to.priority = priority;
+        self.script = Some(ScriptLight {
+            from,
+            to,
+            t: 0.0,
+            interpolate: script.interpolate.max(0.0),
+            restore: script.restore.filter(|r| *r >= 0.0),
+        });
+        Some(unused)
     }
 
     /// Whether a script's light is showing.
@@ -1417,6 +1672,58 @@ fn srgb_to_linear(c: f32) -> f32 {
 mod tests {
     use super::*;
 
+    /// From the 360 code (0x82319288): a script's `End` goes over a running
+    /// change only when its priority is at least the change's target's;
+    /// `IsInterpolating` holds while it eases in and back.
+    #[test]
+    fn end_is_gated_by_priority_while_a_change_runs() {
+        let day = plain(0.6, 0.0);
+        let mut mix = AtmosphereMix::default();
+        mix.update(&day, &[], Vec3::ZERO, 0.0);
+        assert!(!mix.is_interpolating());
+        let first = ScriptAtmosphere {
+            edits: vec![
+                ("fLightIntensity".into(), EditValue::Float(3.0)),
+                ("iPriority".into(), EditValue::Int(5)),
+            ],
+            interpolate: 0.45,
+            restore: None,
+        };
+        assert_eq!(mix.script_end(&day, &first, 5), Some(vec![]));
+        assert!(mix.is_interpolating());
+        let second = ScriptAtmosphere {
+            edits: vec![("fLightIntensity".into(), EditValue::Float(0.5))],
+            interpolate: 1.5,
+            restore: None,
+        };
+        // Lower than the running change's target: kept off.
+        assert_eq!(mix.script_end(&day, &second, 0), None);
+        mix.update(&day, &[], Vec3::ZERO, 0.5);
+        assert!(!mix.is_interpolating());
+        assert_eq!(mix.current(&day).light_intensity, 3.0);
+        // Settled: any priority goes over.
+        assert!(mix.script_end(&day, &second, 0).is_some());
+        mix.update(&day, &[], Vec3::ZERO, 0.75);
+        let half = mix.current(&day).light_intensity;
+        assert!((half - 1.75).abs() < 1e-5, "{half}");
+    }
+
+    /// `GetValue` reads back what `SetValue` set, and the two keys the
+    /// port used to drop now land.
+    #[test]
+    fn values_read_back_and_the_dropped_keys_land() {
+        let a = Atmosphere::blank();
+        let (b, unused) = a.edited(&[
+            ("fBloomContastLimit".into(), EditValue::Float(0.125)),
+            ("uiAmbientColor".into(), EditValue::colour(1, 2, 3, 4)),
+            ("uiGradient1_Color1".into(), EditValue::colour(5, 6, 7, 8)),
+        ]);
+        assert!(unused.is_empty());
+        assert_eq!(b.value("fBloomContastLimit"), Some(0.125));
+        assert_eq!(b.colour_value("uiAmbientColor"), Some(0x0403_0201));
+        assert_eq!(b.colour_value("uiGradient1_Color1"), Some(0x0807_0605));
+    }
+
     fn plain(light_time: f32, interpolate_time: f32) -> Atmosphere {
         Atmosphere {
             ambient_cube: [Vec3::splat(0.2); 6],
@@ -1447,6 +1754,10 @@ mod tests {
             night: 0.0,
             ambient: [AmbientEffect::default(); 5],
             screen: ScreenEffect::default(),
+            ambient_color: 0,
+            ambient_color_multiplier: 1.0,
+            gradient1_color1: None,
+            priority: 0,
         }
     }
 
@@ -1461,6 +1772,45 @@ mod tests {
             .map(|(a, b)| Vec2::new(x + a * half, z + b * half))
             .to_vec();
         AtmosphereRegion::new(entity, format!("r{entity}"), outline, settings)
+    }
+
+    /// From the 360 code (0x8243D0C8): entering a region picks it,
+    /// whatever its size; leaving one picks the last listed still holding
+    /// her, else the default; and a pick ends a script's light.
+    #[test]
+    fn regions_are_picked_as_entered_and_a_crossing_ends_a_script_light() {
+        let default = plain(0.9, 0.0);
+        let d = name_hash("Default");
+        // The small one listed first, the big one around it after.
+        let regions = vec![
+            square(1, 0.0, 0.0, 10.0, vec![(d, plain(0.1, 0.0))]),
+            square(2, 0.0, 0.0, 100.0, vec![(d, plain(0.5, 0.0))]),
+        ];
+        let mut mix = AtmosphereMix::default();
+        let lt = |mix: &AtmosphereMix| mix.current(&default).light_time[0];
+        mix.update(&default, &regions, Vec3::new(50.0, 0.0, 0.0), 0.1);
+        assert_eq!(lt(&mix), 0.5);
+        // Into the small one: picked.
+        mix.update(&default, &regions, Vec3::new(5.0, 0.0, 0.0), 0.1);
+        assert_eq!(lt(&mix), 0.1);
+        // A script's light, then out of the small one: the big one again,
+        // and the script's light is gone.
+        let script = ScriptAtmosphere {
+            edits: vec![("fLightIntensity".into(), EditValue::Float(3.0))],
+            interpolate: 0.0,
+            restore: None,
+        };
+        mix.script(&default, &script);
+        assert!(mix.scripted());
+        mix.update(&default, &regions, Vec3::new(50.0, 0.0, 0.0), 0.1);
+        assert!(!mix.scripted());
+        assert_eq!(lt(&mix), 0.5);
+        // Out of both: the default.
+        mix.update(&default, &regions, Vec3::new(500.0, 0.0, 0.0), 0.1);
+        assert_eq!(lt(&mix), 0.9);
+        // Into both at once: the last listed (the big one) wins.
+        mix.update(&default, &regions, Vec3::new(5.0, 0.0, 0.0), 0.1);
+        assert_eq!(lt(&mix), 0.5);
     }
 
     #[test]
@@ -1813,7 +2163,7 @@ mod tests {
         };
         let mut mix = AtmosphereMix::default();
         mix.update(&day, &[], Vec3::ZERO, 0.0);
-        assert_eq!(mix.script(&day, &script), vec!["uiAmbientColor".to_owned()]);
+        assert!(mix.script(&day, &script).is_empty());
         let now = mix.current(&day);
         assert_eq!(now.light_intensity, 3.75);
         assert!((now.ambient_cube[2] - Vec3::splat(2.0 * 128.0 / 255.0)).length() < 1e-6);
