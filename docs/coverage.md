@@ -74,6 +74,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | HUD world markers ([hud-markers.md](fidelity/hud-markers.md)): the marker records behind blips, icons, discs and tripwires, pulse, the HUD's two views of settings (normal and binoculars), the camera kinds of the binoculars and the PDA map, each frame's build (group blip limit, partner tags, waypoint distance, faction markers, entrances, pickups), the drawing rules (fade, edge pinning, pulse ring, brackets, tags), the waypoint set from the binoculars' aim with its `SetTargetMarker` event and co-op sync, the minimap's engine side and the GUI natives still missing; 32 functions named | 27 | 5,819 (15.0%) |
 | 2026-12-02 | Support and air strikes ([support-strikes.md](fidelity/support-strikes.md)): designators (equip, refill, the laser's mark and `OnDesignate`), ordnance launch and the five fuse kinds, the cone and carpet-line payloads (the port's `ConeSpawn` reads speed and count swapped), the flyby's path, and the helicopter delivery and pickup tasks that replace `flights.rs`'s invented flight; plus the music crossfade correction in audio-system.md (0.5 s, `MusicTransitions` lengths unused); most functions were already cited by the port's code; 16 functions named | 4 | 5,823 (15.0%) |
 | 2026-12-02 | Animation events and layering ([animation-events.md](fidelity/animation-events.md)): the clip-event step and queue, its seven readers and all 30 event names in the install with their handlers (sounds by set, VO, camera cuts, weapon, melee, doors, Lua `AnimationEvent`), the per-bone blend and its additive pass, the five bone partitions and how a row lays the action over the locomotion, the `Looping` column and the listeners for `Complete`; plus the HUD blip correction (only the vertical is held; blips beside or behind the camera are not drawn); 23 functions named | 13 | 5,836 (15.0%) |
+| 2026-12-02 | AI vehicle following ([ai-vehicle-following.md](fidelity/ai-vehicle-following.md)): the whole AI driving picture with where each part lives in the port, the path follower's reach (it grows with speed and the car's width), its point search and off-path shrink, the stuck time that fails `MindPathMove`, its forward ray, the `Ai.Role` parser and the `Follow` role (distances, priority curve, getting out, riding in the leader's vehicle, callbacks), and how the scripts build convoys and escorts; most functions were already cited by the port's code; 8 functions named | 3 | 5,839 (15.0%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -86,12 +87,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 5,836
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 5,839
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 4,706 | 51% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 4,709 | 51% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 619 | 24% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -102,8 +103,8 @@ functions).
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,095 | 442 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 118 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 1,473 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,274 | Lua natives and the script event manager |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 1,475 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,275 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 322 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,356 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 36 | FaceFX |
