@@ -223,6 +223,28 @@ impl Seats {
         true
     }
 
+    /// Moves `rider` over to `seat` as `Vehicle.TransferToSeat` does
+    /// (0x822A6FF0, [`m2_engine::seats::may_switch`]): refused when the
+    /// rider sits in no seat, or anyone sits in `seat` (the rider too).
+    /// Seating here is at once, so no rider is ever mid-move, and no
+    /// rider heads for a seat to block it.
+    pub fn transfer(
+        &mut self,
+        rider: u32,
+        seat: u32,
+    ) -> Result<(), m2_engine::seats::SwitchRefused> {
+        if self.get(seat).is_none() {
+            return Err(m2_engine::seats::SwitchRefused::Taken);
+        }
+        m2_engine::seats::may_switch(
+            self.seat_of(rider).is_some(),
+            self.rider_in(seat).is_some(),
+            false,
+        )?;
+        self.rider.insert(rider, seat);
+        Ok(())
+    }
+
     /// `rider` is out of its seat.
     pub fn leave(&mut self, rider: u32) {
         self.rider.remove(&rider);
@@ -410,7 +432,11 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
                     Some((vehicle, driver))
                         if w.objects.get(&r).and_then(|o| o.vehicle) == Some(vehicle) =>
                     {
-                        let moved = w.seats.move_to(r, s);
+                        let moved = w.seats.transfer(r, s);
+                        if let Err(why) = moved {
+                            eprintln!("vehicle: {r:#x}'s move to seat {s:#x} refused: {why:?}");
+                        }
+                        let moved = moved.is_ok();
                         if moved && let Some(o) = w.objects.get_mut(&r) {
                             o.not_driving = !driver;
                         }
@@ -589,5 +615,44 @@ mod tests {
             .unwrap();
         assert!(mine && free);
         assert_eq!(list_len, 2);
+        // Refused as the 360 refuses (0x822A6FF0): a seat she sits in
+        // already, and a rider seated nowhere.
+        world
+            .borrow_mut()
+            .insert(200, crate::api::Object::default());
+        lua.globals().set("walker", guid_value(200)).unwrap();
+        let (own, unseated): (bool, bool) = lua
+            .load(
+                "local d = Vehicle.GetSeatFromRider(rider)
+                 return Vehicle.TransferToSeat(rider, d, true), Vehicle.TransferToSeat(walker, Vehicle.GetSeatByType(jeep, 'g'), true)",
+            )
+            .eval()
+            .unwrap();
+        assert!(!own && !unseated);
+    }
+
+    /// The seat-switch checks in order: seated, then the seat free.
+    #[test]
+    fn a_transfer_is_refused_unseated_or_to_a_taken_seat() {
+        let mut s = Seats::default();
+        jeep(&mut s);
+        let d = s
+            .of(10)
+            .find(|(_, t)| t.params.driver)
+            .map(|(g, _)| g)
+            .unwrap();
+        let g = s
+            .of(10)
+            .find(|(_, t)| t.params.gunner && !t.params.driver)
+            .map(|(g, _)| g)
+            .unwrap();
+        use m2_engine::seats::SwitchRefused;
+        assert_eq!(s.transfer(1, d), Err(SwitchRefused::NotSeated));
+        assert!(s.move_to(1, g) && s.move_to(2, d));
+        assert_eq!(s.transfer(1, d), Err(SwitchRefused::Taken));
+        assert_eq!(s.transfer(1, g), Err(SwitchRefused::Taken));
+        s.leave(2);
+        assert_eq!(s.transfer(1, d), Ok(()));
+        assert_eq!(s.seat_of(1), Some(d));
     }
 }
