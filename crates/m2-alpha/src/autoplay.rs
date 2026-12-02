@@ -1194,6 +1194,13 @@ pub struct Autoplay {
     /// The road point she headed for proved out of reach (her hops went
     /// to and fro): the next one on is hers ([`Autoplay::hop`]).
     road_skip: bool,
+    /// Driving on her way by road: how far the road turns over the next
+    /// [`BEND_LOOK`] metres (radians), for slowing into the bend (0 off it).
+    road_bend: f32,
+    /// When she last logged how far off the road she drove (seconds).
+    road_logged: f32,
+    /// Whether she followed the road last tick (to log leaving it).
+    road_following: bool,
     /// Where she was when she last passed a road point over for want of
     /// headway (cleared by a hop).
     passed_at: Option<Vec3>,
@@ -3512,6 +3519,15 @@ impl Autoplay {
         if (!racing && d < SLOW_NEAR && speed > SLOW) || (angle.abs() > 0.8 && speed > SLOW) {
             throttle = throttle.min(0.2);
         }
+        // Into a bend of the road she follows: no faster than she can take
+        // it on the road ([`bend_speed`]); harder over, a touch of brake.
+        if !racing && speed > bend_speed(self.road_bend) {
+            throttle = if speed > bend_speed(self.road_bend) + BEND_BRAKE {
+                -0.5
+            } else {
+                throttle.min(0.0)
+            };
+        }
         // Goods riding on her truck (PirCon002's rum): no faster than a
         // careful driver goes, so a crash costs less of them.
         // So too in a frail vehicle (OilCon021's Devastator, a 50-health
@@ -5164,8 +5180,13 @@ impl Autoplay {
     /// Where to head for on her way by road to `at` from `pos`, once it is
     /// farther than [`ROAD_FROM`]: a road point [`ROAD_AHEAD`] on along
     /// the way, else `at` itself (no way by road, or near its end).
-    fn by_road(&mut self, game: &Game, pos: Vec3, at: Vec3) -> Vec3 {
+    /// Driving (`driving`: her speed, m/s) on the road itself, she heads
+    /// for the point on the road a short way on instead
+    /// ([`follow_road`]), so she keeps to its bends rather than cutting
+    /// across them.
+    fn by_road(&mut self, game: &Game, pos: Vec3, at: Vec3, driving: Option<f32>) -> Vec3 {
         let flat = |a: Vec3, b: Vec3| (a - b).with_y(0.0).length();
+        self.road_bend = 0.0;
         if !keeps_to_road(self.road_way.is_some(), flat(pos, at)) {
             self.road_way = None;
             self.road_skip = false;
@@ -5218,6 +5239,39 @@ impl Autoplay {
                 road.points.len(),
                 road.head.map_or(0, |i| i + 1)
             );
+        }
+        let follow = driving
+            .filter(|_| !skip)
+            .and_then(|speed| follow_road(&road.points, pos, speed).map(|f| (speed, f)));
+        // Leaving the road she followed, or wide of it: logged each time.
+        let was_following = std::mem::replace(&mut self.road_following, follow.is_some());
+        match &follow {
+            None if was_following && driving.is_some() => eprintln!(
+                "autoplay {:.1} s: left the road: over {FOLLOW_NEAR:.0} m off it",
+                self.clock
+            ),
+            Some((_, f)) if f.off > ROAD_WIDE && self.clock - self.road_logged >= 1.0 => {
+                eprintln!(
+                    "autoplay {:.1} s: left the road: {:.1} m off it",
+                    self.clock, f.off
+                );
+            }
+            _ => {}
+        }
+        if let Some((speed, f)) = follow {
+            self.road_bend = f.bend;
+            // Each second, how far off the road she is (trailer round 1:
+            // the measure of keeping to it).
+            if self.clock - self.road_logged >= 1.0 {
+                self.road_logged = self.clock;
+                eprintln!(
+                    "autoplay {:.1} s: following the road: {:.1} m off it at {speed:.1} m/s, bend {:.0} deg ahead",
+                    self.clock,
+                    f.off,
+                    f.bend.to_degrees()
+                );
+            }
+            return f.to;
         }
         road.head
             .and_then(|i| road.points.get(i))
@@ -5290,7 +5344,7 @@ impl Autoplay {
         let at = if boat || racing {
             at
         } else {
-            self.by_road(game, pos, at)
+            self.by_road(game, pos, at, driving.map(|_| speed))
         };
         let straight = (at - pos).with_y(0.0).length();
         if straight < PLAN_FROM {
@@ -6895,6 +6949,119 @@ fn next_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize 
     }
 }
 
+/// Driving on her way by road, she heads for the point on the road this
+/// far on from her own place on it, metres, plus this many seconds at her
+/// speed, at most this: under [`PLAN_FROM`], so the point is steered at
+/// directly, not planned round (invented, a pure-pursuit look-ahead).
+const FOLLOW_AHEAD: f32 = 10.0;
+const FOLLOW_SECONDS: f32 = 0.8;
+const FOLLOW_MOST: f32 = 24.0;
+/// She follows the road so only while within this of it, metres, flat;
+/// farther off she makes for it by its road points as before (invented:
+/// a road and its verges).
+const FOLLOW_NEAR: f32 = 20.0;
+/// Farther than this from the road's line, metres, she is off the
+/// asphalt (logged: trailer round 1's measure; invented, a two-lane road
+/// and a little verge).
+const ROAD_WIDE: f32 = 6.0;
+/// How far on the road's bend ahead is measured, metres (invented).
+const BEND_LOOK: f32 = 50.0;
+/// Into a bend, at most this fast, m/s ([`bend_speed`]): a straight road
+/// sets no limit; a bend of [`BEND_SHARP`] radians or more over
+/// [`BEND_LOOK`] metres, [`BEND_SLOWEST`] (invented: about what keeps a
+/// car on the asphalt on PmcCon001's hill road, trailer round 1).
+const BEND_EASY: f32 = 0.35;
+const BEND_SHARP: f32 = 1.6;
+const BEND_FASTEST: f32 = 30.0;
+const BEND_SLOWEST: f32 = 9.0;
+/// Over the bend's speed by this much, m/s, she brakes, not just coasts.
+const BEND_BRAKE: f32 = 4.0;
+
+/// Where to steer for, following the road `way` from `pos` at `speed`.
+#[derive(Debug, PartialEq)]
+struct Follow {
+    /// The point on the road to head for.
+    to: Vec3,
+    /// How far the road turns over the next [`BEND_LOOK`] metres, radians.
+    bend: f32,
+    /// How far she is from the road's line, metres, flat.
+    off: f32,
+}
+
+/// Following the road `way` (its points in order) from `pos` at `speed`
+/// (m/s): the point on it [`FOLLOW_AHEAD`] plus [`FOLLOW_SECONDS`] of her
+/// speed on (at most [`FOLLOW_MOST`]) from the nearest point on it, and
+/// how far it bends over the [`BEND_LOOK`] metres from there. None when
+/// she is farther than [`FOLLOW_NEAR`] from it, or it has under two
+/// points.
+fn follow_road(way: &[Vec3], pos: Vec3, speed: f32) -> Option<Follow> {
+    let flat = |v: Vec3| v.with_y(0.0);
+    let p = flat(pos);
+    // The nearest place on the road: its segment and how far along it.
+    let (seg, t, off) = way
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| {
+            let (a, b) = (flat(w[0]), flat(w[1]));
+            let ab = b - a;
+            let t = if ab.length_squared() > 1e-6 {
+                ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (i, t, (a + ab * t).distance(p))
+        })
+        .min_by(|x, y| x.2.total_cmp(&y.2))?;
+    if off > FOLLOW_NEAR {
+        return None;
+    }
+    let ahead = (FOLLOW_AHEAD + FOLLOW_SECONDS * speed.abs()).min(FOLLOW_MOST);
+    let to = along(way, seg, t, ahead);
+    // Its bend: the turns between its segments over the look ahead, the
+    // segment she is on first.
+    let mut bend = 0.0;
+    // How far on the next turn (the segment's end) lies.
+    let mut to_turn = (1.0 - t) * flat(way[seg + 1] - way[seg]).length();
+    let mut i = seg;
+    while i + 2 < way.len() && to_turn <= BEND_LOOK {
+        let d0 = flat(way[i + 1] - way[i]).normalize_or_zero();
+        let d1 = flat(way[i + 2] - way[i + 1]).normalize_or_zero();
+        bend += d0.angle_between(d1);
+        to_turn += flat(way[i + 2] - way[i + 1]).length();
+        i += 1;
+    }
+    Some(Follow { to, bend, off })
+}
+
+/// The point `dist` metres on along `way` from `t` of the way along its
+/// segment `seg` (the last point, past its end).
+fn along(way: &[Vec3], seg: usize, t: f32, dist: f32) -> Vec3 {
+    let mut at = way[seg].lerp(way[seg + 1], t);
+    let mut left = dist;
+    let mut i = seg + 1;
+    while i < way.len() {
+        let d = (way[i] - at).with_y(0.0).length();
+        if d >= left {
+            return at.lerp(way[i], left / d.max(1e-6));
+        }
+        left -= d;
+        at = way[i];
+        i += 1;
+    }
+    at
+}
+
+/// The fastest she takes a road bending `bend` radians over [`BEND_LOOK`]
+/// metres, m/s: no limit to [`BEND_EASY`], then down to [`BEND_SLOWEST`]
+/// at [`BEND_SHARP`] and over.
+fn bend_speed(bend: f32) -> f32 {
+    if bend <= BEND_EASY {
+        return f32::INFINITY;
+    }
+    let k = ((bend - BEND_EASY) / (BEND_SHARP - BEND_EASY)).clamp(0.0, 1.0);
+    BEND_FASTEST + (BEND_SLOWEST - BEND_FASTEST) * k
+}
+
 /// Whether a hop from `from` to `to` would undo the last one (`hops`:
 /// from, to): back within [`OSCILLATE_NEAR`] of where it started, from
 /// within that of where it ended. The two places, if so.
@@ -7045,6 +7212,44 @@ impl Delivery {
 
 #[cfg(test)]
 mod tests {
+    // Trailer round 1 (PmcCon001, 105-120 s): the muscle car cut a bend of
+    // the hill road across the grass. On the road she now steers for a
+    // point on the road just ahead, not the road point 120 m on.
+    #[test]
+    fn following_the_road_heads_for_a_point_on_it_just_ahead() {
+        // A road east 100 m, then north 100 m.
+        let way = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 100.0),
+        ];
+        // Standing at 20 m, 2 m off the road: 10 m + 0.8 s x 10 m/s on.
+        let f = follow_road(&way, Vec3::new(20.0, 0.0, 2.0), 10.0).unwrap();
+        assert!(f.to.distance(Vec3::new(38.0, 0.0, 0.0)) < 1e-3, "{f:?}");
+        // The corner lies 80 m on: past the 50 m looked at, no bend.
+        assert_eq!(f.bend, 0.0);
+        // 20 m short of the corner, fast: the point goes round it, and the
+        // right angle ahead is seen.
+        let f = follow_road(&way, Vec3::new(80.0, 0.0, 0.0), 30.0).unwrap();
+        assert!(f.to.distance(Vec3::new(100.0, 0.0, 4.0)) < 1e-3, "{f:?}");
+        assert!((f.bend - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
+        // Far off the road: not followed.
+        assert_eq!(follow_road(&way, Vec3::new(50.0, 0.0, 30.0), 10.0), None);
+        // Past its end: its last point.
+        let f = follow_road(&way, Vec3::new(100.0, 0.0, 95.0), 10.0).unwrap();
+        assert_eq!(f.to, Vec3::new(100.0, 0.0, 100.0));
+    }
+
+    #[test]
+    fn bends_set_how_fast_she_takes_them() {
+        assert_eq!(bend_speed(0.0), f32::INFINITY);
+        assert_eq!(bend_speed(BEND_EASY), f32::INFINITY);
+        assert_eq!(bend_speed(BEND_SHARP), BEND_SLOWEST);
+        assert_eq!(bend_speed(3.0), BEND_SLOWEST);
+        let mid = bend_speed((BEND_EASY + BEND_SHARP) / 2.0);
+        assert!(mid > BEND_SLOWEST && mid < BEND_FASTEST);
+    }
+
     use super::*;
 
     // The Piranha's driver's seat (from samples, `vehicleseats`): got in
