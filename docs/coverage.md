@@ -100,6 +100,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Combat mover states and the sight queue ([combat-mover-states-and-sight-queue.md](fidelity/combat-mover-states-and-sight-queue.md)): the combat mover's state table, obstacle detours, the take-cover callout, the 255-request sight queue, the 4-goal list; 75 functions cited | 75 | 7,629 (19.6%) |
 | 2026-12-02 | Spawn list streaming ([spawn-list-streaming.md](fidelity/spawn-list-streaming.md)): spawn lists keep 4 templates loaded and rotate them every 10, 15 and 30 s, picks only among loaded ones, 128 counted templates, the debris pools' 80-slot list, atmosphere regions added later; 45 functions cited | 45 | 7,674 (19.8%) |
 | 2026-12-02 | Weapon system and event queues ([weapon-system-and-event-queues.md](fidelity/weapon-system-and-event-queues.md)): the 14 queues the weapon system reads, the gun loop, shot owners and their spread to linked objects, buffered contacts (512), seven more event queues' read, remove and compact; 44 functions cited | 44 | 7,718 (19.9%) |
+| 2026-12-02 | AI behaviour flags and actions ([ai-behaviour-flags-and-actions.md](fidelity/ai-behaviour-flags-and-actions.md)): the 15 `AiBehavior` bits (13 named), the mind's action posts and their network messages, remarks from stimuli, 8 danger sectors, 10 mind timers; 37 functions cited | 37 | 7,755 (20.0%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -112,12 +113,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 7,718
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 7,755
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,321 | 68% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,358 | 68% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -128,7 +129,7 @@ functions).
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,095 | 651 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,509 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,546 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |
