@@ -94,6 +94,9 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Boot and the frame tick ([boot-and-frame.md](fidelity/boot-and-frame.md)): system wiring at boot, level start, the millisecond clock, frame tasks, queue limits and the game flow manager's set-up; 105 functions cited | 105 | 7,126 (18.4%) |
 | 2026-12-02 | The chatter manager ([chatter-manager.md](fidelity/chatter-manager.md)): bark range, one bark at a time by priority, line waits, target words, frame pacing presets, vehicle takeover and exit spots, removal past ±2,048 m; 117 functions cited | 117 | 7,243 (18.7%) |
 | 2026-12-02 | The AI state tree ([ai-state-tree.md](fidelity/ai-state-tree.md)): think and choose clocks by detail level, the four ways a state picks its children, interest scoring with the hostility factor, the stimulus pool limits and head height, the AI manager's start, watchers and percept fading; 92 functions cited | 92 | 7,335 (18.9%) |
+| 2026-12-02 | Melee events and model state machines ([melee-and-state-machine-plumbing.md](fidelity/melee-and-state-machine-plumbing.md)): the melee system's queues, the state machine resource chunks and its script stack machine, the chatter cooldown id table, event queue and array plumbing; 70 functions cited | 70 | 7,405 (19.1%) |
+| 2026-12-02 | The Flash UI renderer and event queue readers ([ui-renderer-and-event-readers.md](fidelity/ui-renderer-and-event-readers.md)): blend modes, stencil masks, the UI buffer cache, placeholder and solid textures, the kill volume, and queues with 32 or 8 readers; 74 functions cited | 74 | 7,479 (19.3%) |
+| 2026-12-02 | Pursuit units and state machine instances ([pursuit-units-and-sm-instances.md](fidelity/pursuit-units-and-sm-instances.md)): the pursuit's name tables, the 200 m / 400 m leash, clearing unseen pursuers, the hunt order at -100, fanned spawn points, state machine switches and object operations, the death queue's 1,024 limit, the heat grid; 75 functions cited | 75 | 7,554 (19.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -106,12 +109,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 7,335
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 7,554
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 5,938 | 64% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,157 | 66% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -122,7 +125,7 @@ functions).
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,095 | 651 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,126 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,345 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |
