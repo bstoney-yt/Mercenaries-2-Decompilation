@@ -67,12 +67,12 @@ counts and method: [coverage.md](coverage.md).
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 303 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 72 |
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 863 |
-| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,187 |
-| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 130 |
+| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,188 |
+| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 140 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 115 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 145 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 33 |
-| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 38 |
+| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 48 |
 
 The ranges were named from the strings, class names and Lua natives their
 functions use. Their edges are rounded to 64 KB, so they're approximate.
@@ -107,7 +107,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Economy, shops, support, strikes | ported | run by the scripts through the natives; plane spawn 0x82392940, exit point 0x82391F48 ([fidelity/factions.md](fidelity/factions.md)) | `FindExitPoint` past its part test (bad instruction data at 0x82392268) |
 | UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); gradients, filters and blend modes in the Flash renderer |
 | Animation | partial; driver and graph mapped ([fidelity/animation-graph.md](fidelity/animation-graph.md)) | driver 0x82420A00; graph nodes 0x827FA2A8-0x828119B8 | What node kinds 6, 9, 0xC and 0x12 compute; the special handles' names; how the locomotion track's graph is built |
-| Music and sound | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 | The Pal mixer's voice levels |
+| Music and sound | partial; gameplay side mapped ([fidelity/audio.md](fidelity/audio.md)) | music 0x823633E8; sound frame 0x8235CD20; event lookup 0x8236CD40; contacts 0x82360BA0; radios 0x82362E30; wave stealing 0x82837D90 | The contact and vehicle event names; the wave pool's size |
 | Renderer effects | partial | atmosphere 0x821B5608; particles 0x821E3F38 | |
 | Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF | |
 
