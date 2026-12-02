@@ -38,6 +38,7 @@ pub mod camera_blend;
 pub mod camera_focus;
 pub mod car_attack;
 pub mod car_driver;
+pub mod civ_panic;
 pub mod collision_layers;
 pub mod crush;
 pub mod death;
