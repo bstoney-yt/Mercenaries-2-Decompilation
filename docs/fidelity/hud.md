@@ -221,6 +221,11 @@ The factories: `GuiUpdate` 0x8234CD68, `GuiAmmoUpdate` 0x8234D718,
 `GuiPlayerReceiveDamage` 0x82350438, `GuiVehicleNameUpdate` 0x82350848,
 `GuiVehicleDisguiseUpdate` 0x82350B80, `GuiGameTimer` 0x8234CEB0.
 
+## See also
+
+[hud-markers.md](hud-markers.md): world markers, blips, the waypoint,
+the minimap's engine side and the port checklist for them.
+
 ## Still open
 
 - What 0x82457AE8 answers (the reticle's -90, 0 or 90).

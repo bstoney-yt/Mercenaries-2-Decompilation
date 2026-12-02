@@ -896,6 +896,52 @@ pub fn is_headshot(at: Vec3, dir: Vec3, head: Vec3) -> bool {
     cos >= d / (d2 + 0.025).sqrt()
 }
 
+/// How far past a hit on a vehicle a round is cast on to reach its riders,
+/// metres (`Hit_IntoVehicle` 0x8228BD70 casts from this far before the
+/// hit to this far after it). From the 360 code.
+pub const INTO_VEHICLE_REACH: f32 = 2.0;
+
+/// A seated rider's body as a round into the vehicle meets it: the
+/// capsule their `HumanPhys` phantom takes while seated, in the phantom's
+/// own frame (end `A`, end `B`, radius). From a Xenia runtime read (the
+/// riders research, round 4: the on-foot capsule, radius 0.4 from
+/// (0, 1.4, 0) to (0, 0.4, 0), is swapped for this one from the moment she
+/// gets in); 0x8216E330 casts the round's segment against this shape
+/// (body+0x34, +0x10). Not read: exactly when the swap happens, and the
+/// phantom's turn (taken as the vehicle's).
+pub const SEATED_CAPSULE: (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) = (
+    m2_math::glam::Vec3::new(0.0159, 1.5453, -0.2428),
+    m2_math::glam::Vec3::new(0.0159, 1.0744, -0.2428),
+    0.4,
+);
+
+/// [`SEATED_CAPSULE`] in the world for a phantom at `frame` (its origin
+/// and turn): one end, the segment to the other, the radius.
+pub fn seated_capsule(
+    frame: m2_math::glam::Mat4,
+) -> (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) {
+    let (a, b, r) = SEATED_CAPSULE;
+    let a = frame.transform_point3(a);
+    (a, frame.transform_point3(b) - a, r)
+}
+
+/// Whether a round of `DamageKey` `round` striking a vehicle whose
+/// `ModifierKey` is `row` goes on into it to hit who rides inside, as the
+/// 360's hit applies it (`Hit_Apply` 0x8228BFA8): a `Bullet` into a `Car`,
+/// a `BulletLarge` into a `Car` or an `Armor` target. From the 360 code.
+/// Not checked here: the 360 also needs the hit to be on no node or on
+/// nodes 0x1BAC1BC7 or 0x3E748631 (which parts those are is not known).
+pub fn goes_into_vehicle(round: u32, row: u32) -> bool {
+    let (car, armor) = (name_hash("Car"), name_hash("Armor"));
+    if round == name_hash("Bullet") {
+        row == car
+    } else if round == name_hash("BulletLarge") {
+        row == car || row == armor
+    } else {
+        false
+    }
+}
+
 /// An AI gunner's fire cycle (its mind's +0x84 and +0x88, as `HeliAttack`
 /// keeps them, 0x822B0578): each time the cycle runs out a new one
 /// starts, its burst [`FireHint::cycle`]'s length, the next after the
@@ -2230,6 +2276,20 @@ mod tests {
         }
         // A chest hit: the head 0.5 m above.
         assert!(!is_headshot(at, dir, at + Vec3::new(0.0, 0.5, 0.1)));
+    }
+
+    // Rifle rounds go on into cars; heavy rounds into cars and armour;
+    // rockets and anything into a tank's `Tank` row don't.
+    #[test]
+    fn rounds_go_on_into_cars() {
+        let k = name_hash;
+        assert!(goes_into_vehicle(k("Bullet"), k("Car")));
+        assert!(!goes_into_vehicle(k("Bullet"), k("Armor")));
+        assert!(goes_into_vehicle(k("BulletLarge"), k("Car")));
+        assert!(goes_into_vehicle(k("BulletLarge"), k("Armor")));
+        assert!(!goes_into_vehicle(k("Rocket"), k("Car")));
+        assert!(!goes_into_vehicle(k("Bullet"), k("Tank")));
+        assert_eq!(INTO_VEHICLE_REACH, 2.0);
     }
 
     // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45.

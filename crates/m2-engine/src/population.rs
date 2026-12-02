@@ -47,6 +47,17 @@ pub struct Spawner {
     /// spawners, whose `ActiveRadius` is 0. Taken as how near the player
     /// must be for those (unverified).
     pub far: Option<f32>,
+    /// `PathCount` (byte 99) and `PathSpacing` (64): over 0, the spawner
+    /// puts what it spawns on its path, not at its own place.
+    ///
+    /// From the 360 code: the spawner's set-up (0x82242048) keeps them
+    /// (+0x8D, +0x84, and the path at +0x38); its update (0x822413A0)
+    /// then makes `PathCount` people along the path from a random point
+    /// (0x8215E260), each `1 / PathCount` of its length on (or
+    /// `PathSpacing` metres, where that is the shorter), wrapping round
+    /// (0x8285ED38), each at the path's point there (0x8223B8C8).
+    pub path_count: u8,
+    pub path_spacing: f32,
 }
 
 impl Spawner {
@@ -389,6 +400,10 @@ const GROUP_AT: usize = 88;
 const STATE_AT: usize = 80;
 const CHANCE_NOT_ACTIVE_AT: usize = 95;
 const NAME_AT: usize = 32;
+/// `PathCount` (a byte) and `PathSpacing`, where the schema doesn't name
+/// them (read off the install, 2026-10-14/15).
+const PATH_COUNT_AT: usize = 99;
+const PATH_SPACING_AT: usize = 64;
 
 /// Every spawner record of a component, in the data's order, each with
 /// the entity carrying it: an entity may carry several (a guard tower's
@@ -411,6 +426,10 @@ pub fn spawner_records(c: &Component<'_>) -> Vec<(Spawner, SpawnerSlot)> {
     };
     let far = by_hash(FAR_HASH);
     let state = by_hash(STATE_HASH).unwrap_or(STATE_AT);
+    let (path_count, path_spacing) = (
+        at("PathCount", PATH_COUNT_AT),
+        at("PathSpacing", PATH_SPACING_AT),
+    );
     c.records()
         .unwrap_or_default()
         .into_iter()
@@ -422,6 +441,8 @@ pub fn spawner_records(c: &Component<'_>) -> Vec<(Spawner, SpawnerSlot)> {
                     active_radius: float(r, radius)?,
                     kind: word(r, kind)?,
                     far: far.and_then(|at| float(r, at)),
+                    path_count: r.get(path_count).copied().unwrap_or(0),
+                    path_spacing: float(r, path_spacing).unwrap_or(0.0),
                 },
                 SpawnerSlot {
                     owner: id,
@@ -469,6 +490,10 @@ pub fn spawners(c: &Component<'_>) -> HashMap<u32, Spawner> {
         .iter()
         .find(|f| f.name_hash == FAR_HASH)
         .map(|f| usize::from(f.offset));
+    let (path_count, path_spacing) = (
+        at("PathCount", PATH_COUNT_AT),
+        at("PathSpacing", PATH_SPACING_AT),
+    );
     c.records()
         .unwrap_or_default()
         .into_iter()
@@ -481,6 +506,8 @@ pub fn spawners(c: &Component<'_>) -> HashMap<u32, Spawner> {
                     active_radius: float(r, radius)?,
                     kind: word(r, kind)?,
                     far: far.and_then(|at| float(r, at)),
+                    path_count: r.get(path_count).copied().unwrap_or(0),
+                    path_spacing: float(r, path_spacing).unwrap_or(0.0),
                 },
             ))
         })
@@ -767,6 +794,8 @@ mod tests {
             active_radius: 100.0,
             kind: 0,
             far: None,
+            path_count: 0,
+            path_spacing: 0.0,
         };
         let slot = |owner, name, state| SpawnerSlot {
             owner,
@@ -826,6 +855,8 @@ mod tests {
             active_radius: 250.0,
             kind: 2,
             far: Some(1500.0),
+            path_count: 0,
+            path_spacing: 0.0,
         };
         assert_eq!(s.reach(), 250.0);
         s.active_radius = 0.0;
