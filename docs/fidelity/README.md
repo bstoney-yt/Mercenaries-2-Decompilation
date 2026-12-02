@@ -37,6 +37,7 @@ per-item exception only when the original data or code proves it.
 | [damage.md](damage.md) | Damage: fire areas and what burns, invincible flags, a ridden vehicle's damage stages and chatter, and the damage components (`BuildingDestruction` is never read) |
 | [kit.md](kit.md) | The player's kit: inventory records and slots, reload rules, grenades and C4 into the hand, the throw's speed curve, weapon offers and vehicle pickups |
 | [usables.md](usables.md) | Mounted guns (limits, couplings), paired doors, usable components; no overheating; outposts run by scripts |
+| [civilians.md](civilians.md) | Passers-by: brains, sidewalks and chats, panic causes, flee, cower, fake dead; no vault; melee and swimming already ported |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
