@@ -1972,11 +1972,16 @@ impl Game {
                     .driving
                     .and_then(|i| self.ride.filter(|r| r.0 == i).map(|r| r.1));
                 // A `bIsRiderVulnerable` seat keeps her body in the world
-                // (0x822A0958 leaves it on), where blasts find her.
+                // (0x822A0958 leaves it on), where blasts find her; and a
+                // seated player is hurt at all only in a
+                // `bIsPlayerVulnerable` one (0x822889F8).
                 player.seat_exposed = player
                     .driving
                     .and_then(|i| scene.vehicles.get(i))
-                    .filter(|v| her_seat_of(v, her_seat).is_some_and(|s| s.flags.rider_vulnerable))
+                    .filter(|v| {
+                        her_seat_of(v, her_seat)
+                            .is_some_and(|s| s.flags.rider_vulnerable && s.flags.player_vulnerable)
+                    })
                     .and_then(|v| {
                         let seat = her_seat.or_else(|| {
                             let s = v.spec.seating.as_deref()?;
