@@ -247,8 +247,14 @@ follows what it is attached to through the general link table
   a survey of every clip in `vz.wad` (2026-12-02) found only the
   categories none, `camera`, `magazinea`, `sound`, `sound_surface`,
   `sound_suface`, `sound_weapon` and `vo`. So what feeds 0x82230030 is
-  still open; the uncategorised events (`createexplosiveprop`,
-  `launchflare`, `releasegrenade` and the like) are candidates.
+  still open. The clip-event queue map (0x83209A20, seven readers,
+  `docs/fidelity/animation-events.md`, PR #1017) rules the clip events
+  out: no reader of that queue starts an effect. The uncategorised
+  events go to the person's driver (jump, doors) or
+  `WeaponUser_OnMessage` 0x82280930 (fire, reload, grenade, flare),
+  `meleebash` to 0x8222B1A0, and the rest to sound, VO, the cameras and
+  Lua `AnimationEvent`. The five-value event stack points at another
+  caller (the Lua or reflection event path is the next place to look).
 - **At a hit** (`Effect_SpawnAtPointNormal` 0x821DD438): a transform is
   built from the normal and the effect is made there, unattached.
   Traced.
