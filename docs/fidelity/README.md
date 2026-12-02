@@ -34,6 +34,31 @@ per-item exception only when the original data or code proves it.
 | [save-slots.md](save-slots.md) | The save manager's 50 slots, requests and timed steps, autosave checks, the save list's time text, console settings, and the rider's exit slide |
 | [grapple.md](grapple.md) | The grappling hook's queue, line-of-sight test, rope and release; footstep, wake and plant effects of moving people; the people's physics jobs |
 | [physics-glue.md](physics-glue.md) | The game's layer over Havok: the physics actor, part keys, shapes, contact reporting, hit collectors, motors and the error reporter |
+| [animation-system.md](animation-system.md) | Which animated objects update each frame and the time budget, poses and the ragdoll's bone masks, sway joints, and the driving pad mapping |
+| [player-slot.md](player-slot.md) | The boat, tank and use pad handlers, the player's mode layers, the crosshair's target and aim point, binocular and satellite events, the co-op tether |
+| [animation-components.md](animation-components.md) | The FaceFX component, the look-at twist, bone movers, and the human state table lookups |
+| [road-routes.md](road-routes.md) | The road-graph route search (GPS route), the new-vehicle fade-in, the camera probes and spawn timers, dynamic roads and the road registry |
+| [turrets-and-lights.md](turrets-and-lights.md) | How a turret picks the clear way round, vehicle brake and reversing lamps, the Xbox save dialog, hibernation's record pool |
+| [boot-and-frame.md](boot-and-frame.md) | System wiring at boot, level start, the millisecond clock and frame tasks |
+| [chatter-manager.md](chatter-manager.md) | Which barks are heard and when, chatter target words, frame pacing, vehicle takeover |
+| [ai-state-tree.md](ai-state-tree.md) | The AI state tree and its selectors, interest scoring, the stimulus pool |
+| [melee-and-state-machine-plumbing.md](melee-and-state-machine-plumbing.md) | Melee events, model state machine resources and their script machine, queue plumbing |
+| [ui-renderer-and-event-readers.md](ui-renderer-and-event-readers.md) | The Flash UI draw layer, kill volumes, event queues with several readers |
+| [pursuit-units-and-sm-instances.md](pursuit-units-and-sm-instances.md) | Pursuit units' leash, hunt order and spawn points; state machine instances; the heat grid |
+| [combat-mover-states-and-sight-queue.md](combat-mover-states-and-sight-queue.md) | The combat mover's state table, obstacle detours, the sight queue, the goal list |
+| [spawn-list-streaming.md](spawn-list-streaming.md) | Spawn lists, their 4-template rotation, the debris pools' slot list, atmosphere regions |
+| [weapon-system-and-event-queues.md](weapon-system-and-event-queues.md) | The weapon system's queues, shot owners, buffered contacts, more event queues |
+| [ai-behaviour-flags-and-actions.md](ai-behaviour-flags-and-actions.md) | The `AiBehavior` bits, AI action posts, remarks from stimuli, danger sectors |
+| [ai-world-state.md](ai-world-state.md) | The planner's current state bits, plan nodes, aim points, weapon rating |
+| [road-follower-and-mind-setup.md](road-follower-and-mind-setup.md) | The road follower, the driver's player check, block memory, eye heights, the mind's constructor |
+| [weapon-mounts-and-inventory.md](weapon-mounts-and-inventory.md) | Stow, equip, drop and pickup of a carried weapon, weapon mounts, magazine clip events |
+| [mind-path-trail.md](mind-path-trail.md) | A mind's path trail: nodes, corners, Hermite pieces, closest point; strongest percepts |
+| [round-pool-and-seekers.md](round-pool-and-seekers.md) | The round pool's trim, homing seekers' targets, weapons put in the hand or thrown away |
+| [gravity-scale-and-seat-helpers.md](gravity-scale-and-seat-helpers.md) | Thrown items' extra fall, impact queue post, exit slide ticks, seat and claim helpers |
+| [heli-idle-and-rider-exit.md](heli-idle-and-rider-exit.md) | The `HeliIdle` task, leaving a seat, snapping to ground or falling |
+| [debris-pool-weight-and-sets.md](debris-pool-weight-and-sets.md) | The debris pools' slot weight and clear, slot overrides, small sets |
+| [scripted-mind-setup-and-hearing.md](scripted-mind-setup-and-hearing.md) | A person's mind: behaviour switches from the template, the loudest sound, passengers leaving |
+| [last-822-turret-aim-and-turns.md](last-822-turret-aim-and-turns.md) | AI turret aim, the 45° facing dead zone, combat end, junction turn choices |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |

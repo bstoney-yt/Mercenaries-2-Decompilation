@@ -2355,6 +2355,9 @@ pub struct Combat {
     /// Every new meeting of a vehicle with another or with a static this
     /// tick, damaging or not, for its sound ([`Contact`]).
     pub contacts: Vec<Contact>,
+    /// Crashes this step, each where and its size
+    /// ([`m2_engine::durability::crash_size`]), for the AI's stimuli.
+    pub crashes: Vec<(Vec3, f32)>,
     /// Every round that struck something this tick, for its sound
     /// ([`Hit`]).
     pub hit_events: Vec<Hit>,
@@ -2745,6 +2748,7 @@ impl Default for Combat {
             impacts: (0, 0),
             table_impacts: 0,
             contacts: Vec::new(),
+            crashes: Vec::new(),
             hit_events: Vec::new(),
             firing: 0,
             vehicle_contacts_heard: 0,
@@ -4777,6 +4781,13 @@ impl Combat {
             self.effect(Effect::Tracer { from, to: end }, 0.07);
             if k == 0 {
                 f.people.heard_shot(i, from, ALERT_RANGE);
+                // The shot as a stimulus, one for his weapon, and his
+                // noise (`Bullet`, 1 s; inferred: soldiers' rifles fire
+                // `Bullet` rounds).
+                f.people.stimuli.shot(from, Some(shooter), shooter, None);
+                f.people
+                    .noise
+                    .set(shooter, m2_engine::stimulus::NoiseClass::Bullet);
                 self.gun_fired(feel, (from, case), dir, RIFLE_FLASH, Some(shooter));
                 f.people.npcs[i].rig.fired();
             }
@@ -6810,6 +6821,7 @@ impl Combat {
             if size < m2_engine::durability::CRASH_FLOOR {
                 continue;
             }
+            self.crashes.push((at, size));
             for (struck, other) in [(i, j), (j, i)] {
                 if vehicles[struck].wrecked {
                     continue;
@@ -6903,6 +6915,7 @@ impl Combat {
             if size < d::CRASH_FLOOR {
                 continue;
             }
+            self.crashes.push((at, size));
             let damage = d::crash_damage(size, cell);
             if damage > 0.0 {
                 let v = &mut vehicles[i];
@@ -8614,6 +8627,11 @@ fn farthest(way: Vec3, speed: f32) -> Vec3 {
 /// Gunfire or a blast at `at`: soldiers close by turn on the player,
 /// those close by who don't fight run (not story characters).
 fn alarm(people: &mut People, at: Vec3) {
+    // Her gunfire as a gunshot stimulus, one for her (her weapons are
+    // not told apart here).
+    people
+        .stimuli
+        .shot(at, Some(crate::npc::HER), crate::npc::HER, None);
     for n in &mut people.npcs {
         if !n.alive {
             continue;
