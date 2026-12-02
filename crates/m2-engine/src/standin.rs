@@ -142,6 +142,7 @@ pub fn bomb_blast(templates: &Templates) -> Option<Blast> {
         max_force: b.force,
         key: None,
         detail: 0,
+        arc: 0.0,
     })
 }
 

@@ -104,6 +104,25 @@ pub fn box_rays(mode: Rays, blast: Vec3, lo: Vec3, hi: Vec3) -> Vec<(Vec3, Vec3)
     }
 }
 
+/// The heading of `v` across the ground, radians, as the 360 takes it
+/// (0x82855048: `atan2(x, z)`).
+pub fn heading(v: Vec3) -> f32 {
+    v.x.atan2(v.z)
+}
+
+/// Whether a blast of `arc` degrees facing `facing` (a heading) reaches
+/// `to` from `at` (0x82291B88): `arc` 0 all round; else when the heading
+/// to it is within half the arc of its facing, wrapped (0x82854068). Its
+/// facing is its object's forward (+z) across the ground (0x82854E20).
+pub fn in_arc(arc: f32, facing: f32, at: Vec3, to: Vec3) -> bool {
+    if arc <= 0.0 {
+        return true;
+    }
+    let d = (facing - heading(to - at) + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    d.abs() <= arc.to_radians() * 0.5
+}
+
 /// Whether a blast at `at` reaching `radius` finds a body whose world box
 /// is `lo`..`hi` (0x82291B88's search, 0x82153988: the box ±`radius`
 /// about it overlaps the body's).
@@ -123,6 +142,22 @@ pub fn found_damage(damage: f32, least: f32, radius: f32, d: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tank's muzzle blast (180 degrees) reaches ahead of the barrel,
+    /// not behind it; 0 reaches all round.
+    #[test]
+    fn a_muzzle_blast_reaches_only_its_arc() {
+        let facing = heading(Vec3::Z);
+        assert!(in_arc(180.0, facing, Vec3::ZERO, Vec3::new(3.0, 0.0, 1.0)));
+        assert!(!in_arc(
+            180.0,
+            facing,
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, -2.0)
+        ));
+        assert!(!in_arc(120.0, facing, Vec3::ZERO, Vec3::new(3.0, 0.0, 1.0)));
+        assert!(in_arc(0.0, facing, Vec3::ZERO, Vec3::new(0.0, 0.0, -2.0)));
+    }
 
     #[test]
     fn a_vehicle_is_aimed_at_its_middle_or_a_quarter_under_and_over() {

@@ -51,6 +51,7 @@ pub fn explosion_blast(db: &m2_engine::Templates, what: &str) -> Option<Blast> {
         max_force: e.force,
         key: (e.kind != 0).then_some(e.kind),
         detail: 0,
+        arc: 0.0,
     })
 }
 

@@ -2157,6 +2157,12 @@ pub struct Combat {
     rider_of: Option<usize>,
     /// Set while the blasts of the wreck she was put out of go off.
     spare_her: bool,
+    /// The next blast's arc and facing (degrees, a heading), for one that
+    /// reaches only ahead of it: a muzzle blast ([`Feel::flash_blast`]).
+    blast_cone: Option<(f32, f32)>,
+    /// Muzzle blasts the shots set off, to go off on the next step: each
+    /// flash's blast, the muzzle and the shot's heading.
+    muzzle_blasts: Vec<(Blast, Vec3, f32)>,
     /// Where the last one went off, and what it pushes what it breaks
     /// with, where known.
     pub last_blast: Option<Vec3>,
@@ -2663,6 +2669,8 @@ impl Default for Combat {
             launched: None,
             rider_of: None,
             spare_her: false,
+            blast_cone: None,
+            muzzle_blasts: Vec::new(),
             last_blast: None,
             last_push: None,
             went_off: Vec::new(),
@@ -2883,6 +2891,7 @@ pub fn left_blast(db: &m2_engine::Templates, t: u32) -> Option<Blast> {
         max_force: e.force,
         key: (e.kind != 0).then_some(e.kind),
         detail: 0,
+        arc: 0.0,
     })
 }
 
@@ -3470,6 +3479,12 @@ impl Combat {
                 turn: None,
             });
         }
+        // A flash that is a blast of its own (a tank gun's, the
+        // artillery's): it goes off at the muzzle, ahead of the shot.
+        if let Some(b) = feel.and_then(|f| f.flash_blast) {
+            self.muzzle_blasts
+                .push((b, from, m2_engine::blast_cover::heading(dir)));
+        }
         match feel.and_then(|f| f.flash) {
             Some(flash) => {
                 self.flashes.0 += 1;
@@ -3792,6 +3807,14 @@ impl Combat {
     /// One fixed tick: her weapons, the soldiers' shots, projectiles,
     /// health and effects.
     pub fn step(&mut self, f: &mut Field<'_>, trigger: Trigger, dt: f32) {
+        // The guns' muzzle blasts (their flashes' own `Explosive`): each
+        // reaches only within its `Arc` of the shot's heading.
+        for (b, at, facing) in std::mem::take(&mut self.muzzle_blasts) {
+            eprintln!("blast: muzzle blast {:08x} ({} degrees)", b.template, b.arc);
+            self.blast_cone = Some((b.arc, facing));
+            self.explode_keyed(f, at, Some(b), b.key);
+            self.blast_cone = None;
+        }
         // Locked, the trigger does nothing (and a burst stops).
         let trigger = if self.fire_lock {
             Trigger {
@@ -6384,6 +6407,15 @@ impl Combat {
             );
             let speed = gun.map_or(SHELL_SPEED, |g| g.velocity.max(1.0));
             let burn = gun.and_then(|g| g.flash).unwrap_or(CANNON_FLASH_TIME);
+            // Its muzzle flash's own blast (a tank gun's: 150 within 8 m,
+            // ahead of the barrel), as the 360 spawns the flash.
+            if let Some(b) = gun
+                .and_then(|g| self.feels.get(&g.weapon))
+                .and_then(|feel| feel.flash_blast)
+            {
+                self.muzzle_blasts
+                    .push((b, from, m2_engine::blast_cover::heading(barrel)));
+            }
             // Its gun template's round's blast and kind (a tank shell's
             // explosion); without one, the alpha's own blast.
             let (blast, key, direct) = gun
@@ -7946,18 +7978,24 @@ impl Combat {
             self.show_fx(fx::GRENADE, at);
             return;
         };
-        // Fire and smoke the size of a grenade's at its 5 m reach.
-        self.burst(
-            at,
-            (b.radius / 5.0).clamp(0.4, 3.0),
-            Some(Blasted::Id(b.template)),
-        );
-        self.game_fx.push(GameFx {
-            template: FxTemplate::Id(b.template),
-            at,
-            hold: None,
-            turn: None,
-        });
+        // A blast with an arc reaches only what lies within it
+        // ([`m2_engine::blast_cover::in_arc`], 0x82291B88): a muzzle
+        // blast, whose flash the shot already shows.
+        let cone = self.blast_cone.take();
+        if cone.is_none() {
+            // Fire and smoke the size of a grenade's at its 5 m reach.
+            self.burst(
+                at,
+                (b.radius / 5.0).clamp(0.4, 3.0),
+                Some(Blasted::Id(b.template)),
+            );
+            self.game_fx.push(GameFx {
+                template: FxTemplate::Id(b.template),
+                at,
+                hold: None,
+                turn: None,
+            });
+        }
         // Her cell: the damage table's `Hero` row for the blast's own key,
         // a key the table lacks finding its first column (0x82291640 ->
         // 0x823987D0); without a table, the cells as read.
@@ -7969,6 +8007,9 @@ impl Combat {
             _ => self.hero_damage.explosion,
         };
         let reach = b.radius.max(0.5);
+        let in_cone = |p: Vec3| {
+            cone.is_none_or(|(arc, facing)| m2_engine::blast_cover::in_arc(arc, facing, at, p))
+        };
         // What stands between: the rays its `Detail` casts at each person
         // before hurting them, the damage times the clear rays' share
         // ([`m2_engine::blast_cover`], 0x82291B88 and 0x82292778). The
@@ -8015,7 +8056,8 @@ impl Combat {
                 let n = &f.people.npcs[j];
                 let c = &n.character;
                 let (lo, hi) = body(c.position, c.radius, c.height);
-                let is_found = m2_engine::blast_cover::found(at, reach, lo, hi);
+                let is_found =
+                    m2_engine::blast_cover::found(at, reach, lo, hi) && in_cone(c.position);
                 (
                     is_found,
                     if is_found {
@@ -8054,7 +8096,7 @@ impl Combat {
         let her_found = her_at.is_some_and(|p| {
             let c = &f.player.character;
             let (lo, hi) = body(p - Vec3::Y, c.radius, c.height);
-            m2_engine::blast_cover::found(at, reach, lo, hi)
+            m2_engine::blast_cover::found(at, reach, lo, hi) && in_cone(p)
         });
         if d < reach * 2.0 && !(her_found && !self.spare_her) {
             eprintln!(
@@ -8104,6 +8146,9 @@ impl Combat {
             let (lo, hi) = v.spec.bounds;
             let centre = body.transform_point3((lo + hi) * 0.5);
             let d = (centre.distance(at) - (hi - lo).max_element() * 0.25).max(0.0);
+            if !in_cone(centre) {
+                continue;
+            }
             if d < reach && !v.wrecked {
                 // What stands between it and the blast: rays at its box
                 // (0x82291B88), clear when they meet nothing or it.
@@ -9011,6 +9056,7 @@ mod tests {
             max_force: 300.0,
             key: Some(m2_assets::name_hash("Explosion")),
             detail: 0,
+            arc: 0.0,
         }
     }
 
@@ -9071,6 +9117,53 @@ mod tests {
         assert!((hi - Vec3::new(12.0, 2.5, 1.0)).length() < 1e-4);
     }
 
+    /// A tank gun's muzzle blast (its flash's `Explosive`, 180 degrees)
+    /// hurts her ahead of the muzzle, not behind it (0x82291B88's arc).
+    #[test]
+    fn a_muzzle_blast_hurts_only_ahead_of_the_gun() {
+        let lost = |ahead: bool| {
+            let mut physics = crate::npc::tests::ground();
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            for _ in 0..usize::from(crate::player::SETTLED) {
+                player.update(&physics, crate::player::Intent::default(), 1.0 / 60.0);
+            }
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+            let mut combat = Combat {
+                hp: 120.0,
+                max_hp: 120.0,
+                ..Combat::default()
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            let her = field.player.character.position;
+            let muzzle = her + Vec3::new(0.0, 1.0, if ahead { -3.0 } else { 3.0 });
+            let b = Blast {
+                template: 0x8000_8021,
+                radius: 8.0,
+                damage: 150.0,
+                min_damage: 0.0,
+                max_force: 0.0,
+                key: None,
+                detail: 2,
+                arc: 180.0,
+            };
+            // The gun points +z: she is ahead of it at -3, behind at +3.
+            combat.muzzle_blasts.push((b, muzzle, m2_engine::blast_cover::heading(Vec3::Z)));
+            combat.step(&mut field, Trigger::default(), 1.0 / 60.0);
+            120.0 - combat.hp
+        };
+        assert!(lost(true) > 0.0);
+        assert_eq!(lost(false), 0.0);
+    }
+
     /// A wall between a blast and her stops what its rays can't get
     /// past (0x82292778): with one ray (`Detail` 1) at her chest, all of
     /// it; with none (`Detail` 2), nothing.
@@ -9116,6 +9209,7 @@ mod tests {
                 max_force: 0.0,
                 key: None,
                 detail,
+                arc: 0.0,
             };
             combat.explode_keyed(&mut field, at, Some(b), None);
             120.0 - combat.hp
@@ -9141,6 +9235,7 @@ mod tests {
             max_force,
             key: Some(m2_assets::name_hash(key)),
             detail: 0,
+            arc: 0.0,
         };
         let a = blast(0x8000_5695, 7.0, 160.0, 150.0, 300.0, "Explosion");
         let b = blast(0x8000_a27b, 15.0, 300.0, 40.0, 500.0, "Bullet");
@@ -10862,6 +10957,7 @@ mod tests {
                 max_force: 450.0,
                 key: None,
                 detail: 0,
+                arc: 0.0,
             }),
             damaged_at: Some(440.0),
             damaged: false,
