@@ -66,7 +66,7 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,696 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 1,770 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,530 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 371 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 293 |
@@ -101,6 +101,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Chatter manager, frame pacing | mapped ([fidelity/chatter-manager.md](fidelity/chatter-manager.md)); the port has no chatter manager | flush 0x82253FC0; range 0x82253888; target words 0x82254450; pacing 0x82258780 | The unnamed target words; the shipped pacing preset |
 | AI state tree, interest | mapped ([fidelity/ai-state-tree.md](fidelity/ai-state-tree.md)); the port's brains are Rust state machines | update 0x822FC490; selectors 0x822FC168, 0x822FCE78, 0x822FD310; interest 0x822F2898 | Which detail level each period is for; who calls the interest pick |
 | Melee events, model state machines | mapped ([fidelity/melee-and-state-machine-plumbing.md](fidelity/melee-and-state-machine-plumbing.md)); the port's animation states are fixed in Rust | loader 0x8222CC90; script run 0x8222ED78; melee subscribe 0x8222A140 | The script operations and their hashes; the melee agent event |
+| Flash UI renderer, event queue readers | mapped ([fidelity/ui-renderer-and-event-readers.md](fidelity/ui-renderer-and-event-readers.md)); the port draws its UI with its own renderer | blend 0x82200948; masks 0x82201738; kill volume 0x82205468; queue read 0x822065B8 | The 15 blend modes' states; what queue 0x8322DA60 carries |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
