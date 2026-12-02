@@ -38,6 +38,7 @@ per-item exception only when the original data or code proves it.
 | [kit.md](kit.md) | The player's kit: inventory records and slots, reload rules, grenades and C4 into the hand, the throw's speed curve, weapon offers and vehicle pickups |
 | [usables.md](usables.md) | Mounted guns (limits, couplings), paired doors, usable components; no overheating; outposts run by scripts |
 | [civilians.md](civilians.md) | Passers-by: brains, sidewalks and chats, panic causes, flee, cower, fake dead; no vault; melee and swimming already ported |
+| [flight.md](flight.md) | Helicopters and boats checked (no damage spin), strike planes' flight: curve, bank, drops, lead-in, leaving at the map edge |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
