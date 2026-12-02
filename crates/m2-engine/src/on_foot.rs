@@ -76,6 +76,125 @@ pub fn driven_velocity(
     v
 }
 
+/// The whole `_HumanPhysics` record as the program registers it
+/// (`HumanPhysics_RegisterFields` 0x823EAE98): every field's name, in
+/// record order (offset 4 x index), with its registered default. From the
+/// 360 code; what reads each is in `docs/fidelity/locomotion.md`.
+pub const HUMAN_PHYSICS: [(&str, f32); 33] = [
+    ("Mass", 100.0),
+    ("ProxyCapsuleRadius", 0.4),
+    ("ProxyCapsuleHeight", 1.8),
+    ("ProxyCapsuleCrouchHeight", 1.35),
+    ("StaticFriction", 0.0),
+    ("DynamicFriction", 1.0),
+    ("CharacterStrength", 2500.0),
+    ("JumpHeight", 1.5),
+    ("UprightWalkSpeed", 1.2),
+    ("UprightJogSpeed", 2.5),
+    ("UprightRunSpeed", 5.0),
+    ("UprightSprintSpeed", -1.0),
+    ("SwimWalkSpeed", 1.0),
+    ("SwimJogSpeed", 2.0),
+    ("SwimRunSpeed", 3.0),
+    ("SwimSprintSpeed", 5.0),
+    ("CarryWalkSpeed", 1.5),
+    ("CarryJogSpeed", 2.9),
+    ("CrouchWalkSpeed", 1.5),
+    ("MaxAirSpeed", 4.0),
+    ("MaxFallSpeed", 7.0),
+    ("MaxRotationSpeed", 180.0),
+    ("Gravity", 9.8),
+    ("ImpassableSlopeAngle", 60.0),
+    ("FallDistanceLight", 2.0),
+    ("FallDistanceHeavy", 3.0),
+    ("FallDistanceDeath", 4.0),
+    ("FallDamageLight", 10.0),
+    ("FallDamageHeavy", 50.0),
+    ("StaggerCooldown", 0.0),
+    ("StaggerResetSeconds", 1.0),
+    ("JumpGraceSeconds", 0.3),
+    ("TossGetupSeconds", 3.0),
+];
+
+/// A person template's whole `_HumanPhysics` record, every field by its
+/// name ([`HUMAN_PHYSICS`]), a field the record lacks at its default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HumanPhysics {
+    pub values: [f32; 33],
+}
+
+impl Default for HumanPhysics {
+    fn default() -> Self {
+        Self {
+            values: HUMAN_PHYSICS.map(|(_, v)| v),
+        }
+    }
+}
+
+impl HumanPhysics {
+    /// Field `name`'s value; None for a name the record doesn't have.
+    pub fn get(&self, name: &str) -> Option<f32> {
+        HUMAN_PHYSICS
+            .iter()
+            .position(|(n, _)| *n == name)
+            .map(|i| self.values[i])
+    }
+
+    /// Field `name`'s value, or its default if `name` is not one.
+    fn field(&self, name: &str) -> f32 {
+        self.get(name).unwrap_or(0.0)
+    }
+
+    /// `Mass`, kg: the proxy's.
+    pub fn mass(&self) -> f32 {
+        self.field("Mass")
+    }
+
+    /// `ProxyCapsuleCrouchHeight`, metres: the crouch capsule's top.
+    pub fn crouch_height(&self) -> f32 {
+        self.field("ProxyCapsuleCrouchHeight")
+    }
+
+    /// `StaticFriction` and `DynamicFriction`: the proxy's.
+    pub fn friction(&self) -> (f32, f32) {
+        (self.field("StaticFriction"), self.field("DynamicFriction"))
+    }
+
+    /// `CharacterStrength`: how hard the proxy pushes bodies.
+    pub fn strength(&self) -> f32 {
+        self.field("CharacterStrength")
+    }
+
+    /// `ImpassableSlopeAngle`, degrees: the proxy's slope limit.
+    pub fn slope_limit(&self) -> f32 {
+        self.field("ImpassableSlopeAngle")
+    }
+
+    /// `MaxFallSpeed`, m/s.
+    pub fn max_fall_speed(&self) -> f32 {
+        self.field("MaxFallSpeed")
+    }
+
+    /// `CarryWalkSpeed` and `CarryJogSpeed`, m/s.
+    pub fn carry_paces(&self) -> [f32; 2] {
+        [self.field("CarryWalkSpeed"), self.field("CarryJogSpeed")]
+    }
+
+    /// `StaggerCooldown`, `StaggerResetSeconds` and `JumpGraceSeconds`.
+    pub fn stagger_and_grace(&self) -> [f32; 3] {
+        [
+            self.field("StaggerCooldown"),
+            self.field("StaggerResetSeconds"),
+            self.field("JumpGraceSeconds"),
+        ]
+    }
+
+    /// The fields [`HumanMotion`] takes, as it takes them.
+    pub fn motion(&self) -> HumanMotion {
+        HumanMotion::from_fields(FIELDS.map(|n| self.field(n)))
+    }
+}
+
 /// A person template's `_HumanPhysics` fall fields: how far a fall is
 /// light, heavy and deadly, metres (`FallDistanceLight`,
 /// `FallDistanceHeavy`, `FallDistanceDeath`, at +0x60, +0x64 and +0x68 of
@@ -807,6 +926,25 @@ mod tests {
         assert!((up.y + 9.8 * dt).abs() < 1e-4, "{up}");
         let rising = driven_velocity(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, dt, true, 3.0, 9.8);
         assert_eq!(rising.y, 0.0);
+    }
+
+    /// The registered record: 33 fields, the ones [`HumanMotion`] reads
+    /// among them with the same defaults.
+    #[test]
+    fn the_whole_record_has_its_33_fields_and_defaults() {
+        assert_eq!(HUMAN_PHYSICS.len(), 33);
+        let mut names: Vec<&str> = HUMAN_PHYSICS.iter().map(|f| f.0).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 33);
+        let p = HumanPhysics::default();
+        assert_eq!(p.motion(), HumanMotion::default());
+        assert_eq!(p.slope_limit(), 60.0);
+        assert_eq!(p.crouch_height(), 1.35);
+        assert_eq!(p.get("TossGetupSeconds"), Some(3.0));
+        for name in FIELDS {
+            assert!(p.get(name).is_some(), "{name}");
+        }
     }
 
     #[test]
