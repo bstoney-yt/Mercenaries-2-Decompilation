@@ -237,6 +237,8 @@ pub struct Game {
     /// Her support: the items she holds and the call under way; her
     /// health when it last stepped (hurt, a call is called off).
     pub support: Support,
+    /// Her camera's shake this frame ([`Support::shake_step`]).
+    pub shake_view: m2_engine::camera_shake::ShakeView,
     support_hp: f32,
     /// Money she has picked up since the scripts last heard: cash and
     /// fuel ([`crate::mission::MissionLink`] gives them to the scripts).
@@ -642,6 +644,7 @@ impl Game {
             object_lights: Default::default(),
             moving: MovingProps::default(),
             support: Support::default(),
+            shake_view: Default::default(),
             earned: Vec::new(),
             drops: Drops::default(),
             dropped: 0,
@@ -3229,6 +3232,13 @@ impl Game {
             self.support.posts.push(support::PDA_CLOSE);
         }
         self.support.step(call, at, dt);
+        // Her camera's shake steps with the game (the 360's camera step,
+        // 0x824BC528), from where she sees.
+        if let Some(p) = self.scene.player.as_ref() {
+            self.shake_view = self
+                .support
+                .shake_step(dt, p.eye(), p.camera_forward(), 1.0);
+        }
         self.combat.designator = self.support.holding() || self.support.looking().is_some();
         if before || self.support.busy() {
             // At the menu, the designator in her hands or looking through
@@ -4136,11 +4146,20 @@ impl Game {
         {
             view = view.with_near_far(near, far);
         }
-        if let Some((a, b)) = self.support.shake_turn()
+        // The camera's shake ([`m2_engine::camera_shake`]): its turns about
+        // x, y and z, and its shift sideways and up, put on the view.
+        let shaken = self.shake_view;
+        if shaken != m2_engine::camera_shake::ShakeView::default()
             && self.support.looking().is_none()
             && self.photo.is_none()
         {
-            view.view = Mat4::from_rotation_x(a) * Mat4::from_rotation_y(b) * view.view;
+            let [x, y, z] = shaken.turn;
+            let [sx, sy] = shaken.shift;
+            view.view = Mat4::from_translation(Vec3::new(-sx, -sy, 0.0))
+                * Mat4::from_rotation_x(x)
+                * Mat4::from_rotation_y(y)
+                * Mat4::from_rotation_z(z)
+                * view.view;
         }
         // The island's own ambient light, sunlight strength, haze and
         // clouds.
@@ -7960,7 +7979,7 @@ mod picture_tests {
 /// best spot among the cover hints of the objects within the search radius
 /// of him ([`m2_engine::ai_cover`]), from the threat he named, away from
 /// his fellow soldiers (at most 15); none found, he asks again after
-/// [`m2_engine::ai_cover::RETRY`]. Rays are the physics' (the program's
+/// [`m2_engine::ai_mover::ASK_AGAIN`]. Rays are the physics' (the program's
 /// own filters are not modelled); the threat's eye is taken 1.3 m over
 /// where she stands (inferred).
 fn serve_cover(world: &m2_engine::World, people: &mut crate::npc::People) {
@@ -7996,6 +8015,8 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
         let mut cands = Vec::new();
         // Each candidate's cover object, for its claim.
         let mut objects: Vec<u32> = Vec::new();
+        // And its hint's `CoverAnimation`, for the combat mover.
+        let mut kinds: Vec<u8> = Vec::new();
         for (o, _) in world.near(centre, ai_cover::SEARCH) {
             let p = &world.index.objects[o];
             let Some(hints) = world.index.template_db.cover_hints.get(&p.template) else {
@@ -8012,6 +8033,7 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
             for h in hints {
                 let c = ai_cover::candidates(&req, &placed, h);
                 objects.extend(std::iter::repeat_n(o as u32, c.len()));
+                kinds.extend(std::iter::repeat_n(h.animation, c.len()));
                 cands.extend(c);
             }
         }
@@ -8034,7 +8056,7 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
         let found = picked.and_then(|(at, k)| {
             let object = objects[k];
             if people.cover_claims.claim(i as u32, object, centre, at) {
-                Some((at, object))
+                Some((at, object, kinds[k]))
             } else {
                 eprintln!(
                     "people: {:08x} cover at {at:.1} refused: claimed by another",
@@ -8046,8 +8068,9 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
         });
         let n = &mut people.npcs[i];
         n.cover_ask = None;
-        n.cover_claim = found.map(|(_, object)| (object, 0.0));
-        let found = found.map(|(at, _)| at);
+        n.cover_claim = found.map(|(_, object, _)| (object, 0.0));
+        n.cover_kind = found.map_or(0, |(_, _, kind)| kind);
+        let found = found.map(|(at, _, _)| at);
         n.cover_spot = found;
         if let Some(at) = found {
             eprintln!(

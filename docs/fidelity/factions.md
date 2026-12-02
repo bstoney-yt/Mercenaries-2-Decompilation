@@ -11,6 +11,10 @@ menu, around what the port already has:
 - the support menu and strike delivery: what is script code and what the
   engine adds (the plane spawn and the exit point).
 
+The standing rules themselves (attitude bands, bribes, cash and fuel, the
+shop, rewards) and the faction-zone trespass detector are in
+[economy.md](economy.md).
+
 Addresses are in the Xbox 360 program (base 0x82000000). Everything is
 described in our own words; no decompiler output is reproduced. Evidence
 labels are from [README.md](README.md). Names in `code font` are the names
@@ -205,7 +209,8 @@ no engine timer for support was found. Inferred (no engine code reads
 the support data).
 
 The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
-(the flyby path 0x82392AE8). Two more:
+(the flyby path 0x82392AE8; read in full in
+[support-strikes.md](support-strikes.md)). Two more:
 
 - **`Airstrike.SpawnPlaneNew`** (0x82315528, `Airstrike_SpawnPlane`
   0x82392940): spawns the given vehicle template (or a default one) at
@@ -295,5 +300,6 @@ The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
 - The second index of the custom pursuit's lists; where the send reads
   the restrictions.
 - The skirmish template row's two extra numbers; the two extra person
-  tests; whether the shipped scripts use skirmishes.
+  tests. (No shipped script calls the skirmish natives:
+  [lua-natives.md](lua-natives.md).)
 - `FindExitPoint` past the part test; `SpawnPlaneNew`'s argument order.
