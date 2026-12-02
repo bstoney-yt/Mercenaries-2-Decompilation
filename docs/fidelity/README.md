@@ -32,6 +32,7 @@ per-item exception only when the original data or code proves it.
 | [contracts.md](contracts.md) | The engine's side of contracts: what contract start and end do, the mission-state poll, and mission-gated chatter |
 | [ai-driving.md](ai-driving.md) | AI driving: what the port already has, the road task, lane choice and changes, and the seven reactions to a car close ahead |
 | [animation-graph.md](animation-graph.md) | The 360's animation graph: the per-person driver (key, rebuild, `Complete`), node kinds, blends and bone partitions, and the seat-idle and drive-by sub-graphs |
+| [factions.md](factions.md) | Factions: standing lives in the scripts; the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes; the strike plane spawn and exit point |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`

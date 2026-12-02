@@ -66,10 +66,10 @@ counts and method: [coverage.md](coverage.md).
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 303 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 72 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 837 |
-| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,183 |
-| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 128 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 114 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 863 |
+| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,187 |
+| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 130 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 115 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 145 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 33 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 38 |
@@ -96,7 +96,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Weapons and homing | mapped, partly ported ([fidelity/weapons.md](fidelity/weapons.md)) | fire 0x82284678; shot loop 0x82283A10; gun update 0x8227F958; round spawn 0x82297C00, launch 0x82298208, hit test 0x82296940, hit 0x8228BFA8; lock box test 0x822938C0, 0x82294318 | What ends a round's flight; who reads `Accel` and `MinVelocity`; the friendly-fire rule in 0x82287CF8 |
 | Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 | The impulse on a vehicle wrecked by a blast |
 | Soldier AI | partial | soldier step 0x822B3130; planner and tasks ([fidelity/ai-planner.md](fidelity/ai-planner.md)) 0x822D90D8, 0x822EA808, 0x822D94D8; stimuli ([fidelity/stimuli.md](fidelity/stimuli.md)) 0x822F38D8, 0x822F2F90, 0x822F4178; minds and goals ([fidelity/ai-minds.md](fidelity/ai-minds.md)) 0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258 | The combat mover (being ported), grenade throws; which calls 0x822DAA18, 0x822C95D8 and 0x822D8890 make; what sets a person's line-of-fire flag 0x8000000; what sets the vehicle state bits (4, 6 to 12, 44, 58); which goals carry a forced task chain |
-| Pursuits and faction standing | ported | 0x822371F8, 0x82239AD0, 0x82238020 | |
+| Pursuits and faction standing | clock ported; adjustments and skirmishes mapped ([fidelity/factions.md](fidelity/factions.md)) | 0x822371F8, 0x82239AD0, 0x82238020; level and timer 0x82238320, 0x822381F8; custom 0x8223A4F8; skirmishes 0x8223CAE8, 0x8223CBB8 | Where the send reads the restrictions; the custom pursuit's second index; whether the shipped scripts use skirmishes |
 | Traffic and civilians | ported; lanes and reactions mapped ([fidelity/ai-driving.md](fidelity/ai-driving.md)) | 0x822639A0, 0x82266090; road task 0x822ABD60; lanes 0x822AA748; reactions 0x822AB820 | What sets the reaction gate (mind+0x70E bit 2); the junction stop lines |
 | Hibernation | mapped, not ported ([fidelity/hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; cell grid 0x82279920; grid job 0x8285B030 | What the viewer flag 0x83632230 tests; the component managers' wake and sleep methods |
 | World streaming | mapped ([fidelity/streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740; request 0x828477C0; request handle 0x82847968; object model levels 0x8226D6B0; quality band 0x8285B030; loading wait 0x8220FEC8 | What 0x821EC308 (one model at Q0) and 0x8224A0C8 (first asset at Q1) belong to; how terrain gets its fine blocks |
@@ -104,7 +104,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Script host (modules, imports, save text) | mapped, not ported ([fidelity/script-host.md](fidelity/script-host.md)) | open libraries 0x8230B3B0; imports 0x8230A838; save text 0x8230BF60 | Which standard libraries are opened; who sets the GC counter 0x8313438C |
 | Missions and Lua natives | partial ([fidelity/contracts.md](fidelity/contracts.md)) | natives 0x82300000-0x8235FFFF (the mission logic itself is in the scripts); mission states 0x82252A20, 0x82252BB8; chatter 0x821AC400, 0x82253B70 | The 393 natives not yet cited; the chatter table's asset type and keys; state hash 0x7B855F9D |
 | Witness reports (`Report`) | mapped, not ported ([fidelity/reporters.md](fidelity/reporters.md)) | reporter update 0x822F7158; end 0x822F6E18; tally 0x822D1DB8 | Which perception stimuli count as which infraction event (0x822DF388); the victim value store 0x83653DC4 |
-| Economy, shops, support, strikes | ported | run by the scripts through the natives | |
+| Economy, shops, support, strikes | ported | run by the scripts through the natives; plane spawn 0x82392940, exit point 0x82391F48 ([fidelity/factions.md](fidelity/factions.md)) | `FindExitPoint` past its part test (bad instruction data at 0x82392268) |
 | UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); gradients, filters and blend modes in the Flash renderer |
 | Animation | partial; driver and graph mapped ([fidelity/animation-graph.md](fidelity/animation-graph.md)) | driver 0x82420A00; graph nodes 0x827FA2A8-0x828119B8 | What node kinds 6, 9, 0xC and 0x12 compute; the special handles' names; how the locomotion track's graph is built |
 | Music and sound | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 | The Pal mixer's voice levels |
