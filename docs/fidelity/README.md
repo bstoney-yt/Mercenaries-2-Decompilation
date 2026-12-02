@@ -42,6 +42,7 @@ per-item exception only when the original data or code proves it.
 | [usables.md](usables.md) | Mounted guns (limits, couplings), paired doors, usable components; no overheating; outposts run by scripts |
 | [civilians.md](civilians.md) | Passers-by: brains, sidewalks and chats, panic causes, flee, cower, fake dead; no vault; melee and swimming already ported |
 | [flight.md](flight.md) | Helicopters and boats checked (no damage spin), strike planes' flight: curve, bank, drops, lead-in, leaving at the map edge |
+| [support-strikes.md](support-strikes.md) | Support and air strikes: designators (smoke, laser), ordnance launch and fuses, cone and carpet patterns, the flyby path, helicopter delivery and pickup, costs, and the port checklist |
 | [progression.md](progression.md) | Unlocks, shop, PDA (script-side), the engine's achievement grants and leaderboard |
 | [vfx.md](vfx.md) | Particle effect pool and budgets, decals, camera shake; screen effects |
 | [particles.md](particles.md) | Particle effects in depth: template and component fields, keyed settings, how many particles and where, following objects, hardpoints and bones, when an effect ends, and the port checklist |
