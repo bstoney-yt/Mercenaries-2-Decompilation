@@ -2184,6 +2184,65 @@ fn distance_from(p: [f32; 3], q: [f32; 3], flat: bool, squared: bool) -> f32 {
     if squared { d2 } else { d2.sqrt() }
 }
 
+/// `Sys.ToStringL` (0x82344170), from the 360 code: with no argument,
+/// `""`; for a value that is not a table (the last argument; the scripts
+/// pass one), what the global `_tostring` makes of it; for a table, one
+/// line `"<key> - <value>\n"` per pair (each through `_tostring`), each
+/// new line put in front of those before, in `next` order (the port's
+/// Lua's order; the 360's own Lua may walk a table in another), or
+/// `"(empty)"` when it has none.
+fn to_string_l(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    let Some(v) = args.into_iter().last() else {
+        return Ok(Value::String(lua.create_string("")?));
+    };
+    let plain: Function = lua.globals().get("_tostring")?;
+    let Value::Table(t) = v else {
+        return plain.call(v);
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut pairs = 0;
+    for pair in t.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        // Concatenated as Lua would: strings and numbers.
+        let text = |v: Value| -> mlua::Result<mlua::String> {
+            let made = plain.call::<Value>(v)?;
+            let name = made.type_name();
+            lua.coerce_string(made)?.ok_or_else(|| {
+                mlua::Error::runtime(format!("attempt to concatenate a {name} value"))
+            })
+        };
+        let mut line = text(k)?.as_bytes().to_vec();
+        line.extend_from_slice(b" - ");
+        line.extend_from_slice(&text(v)?.as_bytes());
+        line.push(b'\n');
+        line.extend_from_slice(&out);
+        out = line;
+        pairs += 1;
+    }
+    if pairs == 0 {
+        return Ok(Value::String(lua.create_string("(empty)")?));
+    }
+    Ok(Value::String(lua.create_string(out)?))
+}
+
+/// A whole-number argument, as the 360's `0x82308320` reads one: the
+/// number converted to a 32-bit integer, truncated toward zero (PowerPC
+/// `fctiwz`, which saturates as Rust's `as` does). Not a number: none.
+fn whole(v: Option<&Value>) -> Option<i32> {
+    match v? {
+        Value::Integer(i) => Some((*i).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32),
+        Value::Number(n) => Some(*n as i32),
+        _ => None,
+    }
+}
+
+/// An optional flag argument, as the 360's `0x82308230` reads one: true
+/// only for the boolean true; nil, false, a missing argument and any other
+/// type read as false.
+fn keep_flag(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::Boolean(true)))
+}
+
 fn num(v: Option<&Value>) -> Option<f32> {
     match v? {
         Value::Integer(i) => Some(*i as f32),
@@ -4013,13 +4072,21 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // more than she has leaves her with none. `MrxPmc` pays back a
     // client's reimbursement with it.
     add(&player, "AddCash", |w, _, a| {
-        if let Some(amount) = num(a.first()) {
-            w.cash = (w.cash + f64::from(amount).trunc()).max(0.0);
+        if let Some(amount) = whole(a.first()) {
+            w.cash = (w.cash + f64::from(amount)).max(0.0);
         }
         values([])
     })?;
+    // Player.SetCash(amount, keep): from the 360 code (0x8233F5C0) the
+    // amount is read as a whole number (truncated, `0x82308320`) into the
+    // profile's cash (+0x2C), unless the optional second argument is the
+    // boolean true (`0x82308230`: any other type counts as false), when
+    // nothing changes. Unlike `SetFuel` it does not mark the profile
+    // changed.
     add(&player, "SetCash", |w, _, a| {
-        if let Some(c) = num(a.first()) {
+        if let Some(c) = whole(a.first())
+            && !keep_flag(a.get(1))
+        {
             w.cash = f64::from(c);
         }
         values([])
@@ -4045,7 +4112,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // (`SetFuelCapacity` 0x8233F908 only stores it); any limit is the
     // scripts' own.
     add(&player, "AddFuel", |w, _, a| {
-        if let Some(n) = num(a.first()) {
+        // The amount is read as a whole number (`0x82308320`).
+        if let Some(n) = whole(a.first()).map(|n| n as f32) {
             if let Some(o) = w.player.and_then(|p| w.objects.get_mut(&p)) {
                 o.fuel += n;
             }
@@ -4089,11 +4157,16 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             .map_or(0.0, |o| o.fuel);
         values([Value::Number(f64::from(fuel))])
     })?;
+    // Player.SetFuel(amount, keep): as `SetCash`, into the profile's fuel
+    // (+0x30); from the 360 code (0x8233F760) a change also marks the
+    // profile changed since the last save (+0x10 bit 0), which the port's
+    // saves do not track.
     add(&player, "SetFuel", |w, _, a| {
-        if let (Some(p), Some(f)) = (w.player, num(a.first()))
+        if let (Some(p), Some(f)) = (w.player, whole(a.first()))
+            && !keep_flag(a.get(1))
             && let Some(o) = w.objects.get_mut(&p)
         {
-            o.fuel = f;
+            o.fuel = f as f32;
         }
         values([])
     })?;
@@ -5543,6 +5616,15 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
     // Scripts also call it bare.
     globals.raw_set("StringToGuid", sys.get::<Function>("StringToGuid")?)?;
+    // `Sys.ToStringL` (0x82344170), the scripts' `tostring`: the
+    // registration's Lua line keeps Lua's own as `_tostring` and puts this
+    // in its place. Kept once, so a second install does not wrap it.
+    if globals.raw_get::<Value>("_tostring")?.is_nil() {
+        globals.raw_set("_tostring", globals.raw_get::<Value>("tostring")?)?;
+    }
+    let to_string_l = lua.create_function(|lua, args: MultiValue| to_string_l(lua, args))?;
+    sys.raw_set("ToStringL", &to_string_l)?;
+    globals.raw_set("tostring", to_string_l)?;
     add(&sys, "GuidToString", |_, lua, a| {
         // From the 360 code (0x82344660): "0x%08X"; nil for a bad argument.
         let Some(g) = id(a.first()) else {
@@ -6420,6 +6502,65 @@ mod tests {
         // Three calls for the tower, each with its record so far; the
         // fourth named no group; the other object's is told as empty.
         assert_eq!(told, [(70, false), (70, false), (70, false), (71, true)]);
+    }
+
+    #[test]
+    fn tostring_is_to_string_l_and_lists_tables() {
+        let (host, _world) = setup();
+        let lua = host.lua();
+        let got = |code: &str| -> String { lua.load(code).eval().unwrap() };
+        assert_eq!(got("return Sys.ToStringL()"), "");
+        assert_eq!(got("return tostring(12)"), "12");
+        assert_eq!(got("return tostring(nil) .. tostring(true)"), "niltrue");
+        assert_eq!(got("return tostring({})"), "(empty)");
+        assert_eq!(got("return tostring({ 7 })"), "1 - 7\n");
+        // Each pair goes in front of those before it, in `next` order.
+        let want = got("T = { a = 1, b = { } } local s = '' \
+             for k, v in pairs(T) do s = _tostring(k) .. ' - ' .. _tostring(v) .. '\\n' .. s end \
+             return s");
+        assert_eq!(got("return tostring(T)"), want);
+        assert!(want.starts_with("a - 1\n") || want.starts_with("b - table: "));
+        // Installing again keeps Lua's own as `_tostring`.
+        install(lua, &_world).unwrap();
+        assert_eq!(got("return tostring({ 7 })"), "1 - 7\n");
+    }
+
+    #[test]
+    fn set_cash_and_set_fuel_keep_whole_numbers_and_skip_on_true() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(1, Object::new("Mattias", [0.0; 3]));
+            w.player = Some(1);
+        }
+        let (cash, fuel): (f64, f64) = host
+            .lua()
+            .load(
+                r#"
+                Player.SetCash(1500.9)
+                Player.SetCash(99, true)
+                Player.SetCash(98, false)
+                Player.SetCash(97, 1)
+                Player.SetFuel(120.7)
+                Player.SetFuel(5, true)
+                Player.AddFuel(2.9)
+                Player.AddCash(-0.5)
+                return Player.GetCash(), Player.GetFuel()
+                "#,
+            )
+            .eval()
+            .unwrap();
+        // Truncated; only the boolean true keeps the old value (a number
+        // reads as false).
+        assert_eq!(cash, 97.0);
+        assert_eq!(fuel, 122.0);
+        let (cash, fuel): (f64, f64) = host
+            .lua()
+            .load("Player.SetCash(-3.7) Player.SetFuel(-1.5) return Player.GetCash(), Player.GetFuel()")
+            .eval()
+            .unwrap();
+        // Toward zero; `SetCash` does not clamp (only `AddCash` does).
+        assert_eq!((cash, fuel), (-3.0, -1.0));
     }
 
     #[test]
