@@ -106,6 +106,12 @@ Deleting destructors: 0x82213A08, 0x82213A50, 0x82213A98, 0x82213AE0,
 
 ## Start-up loading (Traced)
 
+`Game_Main` 0x823984C0 reads the ini files below, registers the asset
+types and then runs `Game_Frame` 0x82398358 forever; each frame steps the
+clock with the previous frame's measured time
+([interaction-tables.md](interaction-tables.md)).
+
+
 - `Boot_ReadFirstIni` (0x82218070) reads `d:\first.ini`: the heap sizes
   (`Main`, `Network`, `Script`, `Sound`, `DeviceHeap`) and start-up
   switches. It also registers the game-flow states.

@@ -22,8 +22,18 @@ per-item exception only when the original data or code proves it.
 | [hibernation.md](hibernation.md) | The 360's hibernation: the cell grid, the wake test and its 7 m margin, the quality band, the budgeted wake queue, attached objects |
 | [streaming.md](streaming.md) | The 360's resource manager: levels, who asks for which level (objects' quality band by distance), read queues, read order and caps, and what the loading screen waits for |
 | [lod.md](lod.md) | Level of detail: which model LOD each view draws and the crossfade, `GenericLOD` stand-in objects, terrain fade and the low-resolution terrain, and damage kept through hibernation |
+| [spawners.md](spawners.md) | Spawners: the four kinds of live spawner and their caps, when one sends someone (re-check wait, start delay, cycle, skips, damage states, radius types, leash), the list pick modes, doors and the building callback |
+| [runtime-managers.md](runtime-managers.md) | Runtime component managers: what each component builds when its object wakes and takes down when it sleeps or is destroyed, the resource wait, and the manager method table |
+| [pedestrian-movement.md](pedestrian-movement.md) | Passers-by on the move: sidewalk routes, the path follower, stepping round people, cars and props |
 | [script-events.md](script-events.md) | The 360's `Event` library: the 44 event kinds, their channels, and the order events fire in each frame |
+| [script-event-kinds.md](script-event-kinds.md) | Each `Event.<Kind>` outside the GUI ones: what it reads, when it fires and what it passes (proximity, boundaries, seats, winch and tow, hibernation, readiness, grounded, visible, physics events, game state, player, context actions, airstrikes, animation and state events, minigames, buttons, movies, script posts, weapons) |
 | [script-host.md](script-host.md) | The 360's script host: the globals the scripts see, modules, imports and asset requests, GC pacing, and how the save text is written |
+| [script-modules.md](script-modules.md) | Script modules and the Lua binding helpers: module chunks and dependencies, the load states through `Init` and `Deinit`, queued calls, callbacks with their data, and the argument and table helpers natives use |
+| [debris.md](debris.md) | Debris: which `DebrisEffect` records fire on impacts, object events and deaths, where pieces start and how they are launched, the spawn queue, the disposal pools, hiding and fades |
+| [interaction-tables.md](interaction-tables.md) | The six two-key interaction tables (damage, particles, sounds, decals), how a hit finds its part's keys, and the main loop's frame timing |
+| [save-slots.md](save-slots.md) | The save manager's 50 slots, requests and timed steps, autosave checks, the save list's time text, console settings, and the rider's exit slide |
+| [grapple.md](grapple.md) | The grappling hook's queue, line-of-sight test, rope and release; footstep, wake and plant effects of moving people; the people's physics jobs |
+| [physics-glue.md](physics-glue.md) | The game's layer over Havok: the physics actor, part keys, shapes, contact reporting, hit collectors, motors and the error reporter |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
