@@ -986,14 +986,6 @@ fn choice_code(seq: u64, picked: i64) -> String {
 /// People this near a marker's target are listed with it, metres; story
 /// characters' spawns this near the player.
 const MARK_NEAR: f32 = 6.0;
-/// A witness this near what she did reports it, metres; he gets through
-/// this many seconds after he is offered (his call-in line, measured at
-/// 3.7 s for `OCSoldier01.Reporting.CallIn03`), and is given up on after
-/// this many if the faction manager hasn't finished with him (invented:
-/// the game's own choice of reporter and his call aren't read).
-const REPORT_WITNESS: f32 = 80.0;
-const REPORT_CALL_IN: f32 = 4.0;
-const REPORT_GIVE_UP: f32 = 30.0;
 const STORY_REACH: f32 = 450.0;
 /// The player's verify photo clips, by hero ([`Command::DoAction`]), and
 /// how long an action without a clip lasts (invented).
@@ -2963,40 +2955,16 @@ impl MissionLink {
             }
         }
         lap.mark("scripts: states");
-        // Her infractions against the factions, for their witnesses to
-        // report: the first one of a faction not already reporting, a
-        // witness of theirs near it (not the victim) is offered to the
-        // faction manager ([`m2_game::report`]).
+        // Her infractions against the factions: each witness of the
+        // victim's army notes it on his tally ([`m2_game::report`]; one a
+        // deed, invented: the 360's amounts per perceived event are not
+        // traced).
         let infractions = game.scene.people.take_infractions();
         let hurt_someone = !infractions.is_empty();
         for inf in infractions {
             let label = crate::npc::faction_label(inf.faction);
-            mission.record_infraction(label, inf.kind);
-            if inf.faction == "Vza" || game.reporters.iter().any(|r| r.1 == inf.faction) {
-                continue;
-            }
-            let witness = game
-                .scene
-                .people
-                .npcs
-                .iter()
-                .filter(|n| n.alive && n.faction == Some(inf.faction) && n.spawn != inf.victim)
-                .filter_map(|n| {
-                    let d = n.character.position.distance(inf.at);
-                    (d <= REPORT_WITNESS).then_some((d, n.spawn?))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, g)| g);
-            if let Some(g) = witness {
-                if mission.begin_report(g, label) {
-                    eprintln!(
-                        "mission: {g:#x} of {label} goes to report her ({})",
-                        inf.kind
-                    );
-                    game.reporters.push((g, inf.faction, 0.0));
-                } else {
-                    eprintln!("mission: {g:#x} of {label} was turned down as a reporter");
-                }
+            for g in game.scene.people.witnesses(inf.faction, inf.victim) {
+                mission.witnessed(g, label, inf.kind, 1.0);
             }
         }
         lap.mark("scripts: infractions");
@@ -3049,37 +3017,57 @@ impl MissionLink {
         );
         mission.world().borrow_mut().disguise = state;
         game.scene.people.set_disguise(game.disguise.holds());
-        // Reporters: each calls in, then gets through (state 1) and the
-        // faction manager's own timer finishes his report; one killed
-        // first, or that it never finishes with, is stopped (state 2).
-        let mut through = Vec::new();
-        let mut stopped = Vec::new();
-        for (g, _, t) in &mut game.reporters {
-            let before = *t;
-            *t += dt;
-            let alive = game
-                .scene
-                .people
-                .npcs
-                .iter()
-                .any(|n| n.spawn == Some(*g) && n.alive);
-            if !alive || *t >= REPORT_GIVE_UP {
-                stopped.push(*g);
-            } else if before < REPORT_CALL_IN && *t >= REPORT_CALL_IN {
-                through.push(*g);
+        // Reporters: the AI manager's pick each frame
+        // ([`m2_game::report::Reports::update`]) over the armies' people.
+        let agents: Vec<m2_game::report::Agent> = game
+            .scene
+            .people
+            .npcs
+            .iter()
+            .filter_map(|n| {
+                Some(m2_game::report::Agent {
+                    guid: n.spawn?,
+                    faction: crate::npc::faction_label(n.faction?).to_owned(),
+                    alive: n.alive,
+                    at: n.character.position.to_array(),
+                    goal_priority: 0.0,
+                    can_report: n.alive,
+                })
+            })
+            .collect();
+        let players: Vec<[f32; 3]> = her.map(|p| p.to_array()).into_iter().collect();
+        for (g, state) in mission.update_reports(dt, &agents, &players) {
+            let what = match state {
+                0 => "goes to report her",
+                1 => "got through",
+                _ => "was stopped before he reported",
+            };
+            eprintln!("mission: reporter {g:#x} {what}");
+            // Getting through, he turns to her and plays the call-in
+            // ([`m2_game::report::CALL_IN_ANIMATION`]), then carries on.
+            if state == 1 {
+                if let (Some(at), Some(n)) = (
+                    her,
+                    game.scene
+                        .people
+                        .npcs
+                        .iter_mut()
+                        .find(|n| n.spawn == Some(g)),
+                ) {
+                    let to = at - n.character.position;
+                    n.facing = to.x.atan2(to.z);
+                }
+                if let Err(why) = game.raw.start_hash(
+                    &mut game.scene,
+                    g,
+                    m2_game::report::CALL_IN_ANIMATION,
+                    true,
+                ) {
+                    eprintln!("mission: reporter {g:#x} cannot play his call-in: {why}");
+                }
             }
         }
-        for g in through {
-            eprintln!("mission: reporter {g:#x} got through");
-            mission.report_through(g);
-        }
-        for g in stopped {
-            eprintln!("mission: reporter {g:#x} was stopped before he reported");
-            mission.stop_report(g);
-            game.reporters.retain(|r| r.0 != g);
-        }
         for (g, done) in mission.take_report_ends() {
-            game.reporters.retain(|r| r.0 != g);
             eprintln!(
                 "mission: the faction manager is done with reporter {g:#x} (reported: {done})"
             );
@@ -9332,7 +9320,26 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     }
                 }
             };
-            game.scene.people.add_infraction(army, *amount);
+            let noted = {
+                let w = mission.world().borrow();
+                game.scene
+                    .people
+                    .add_infraction(army, *amount, |f| w.reports.multiplier(f))
+            };
+            // Each who noted it has it on his tally, as a `SpecialEvent`.
+            for g in noted {
+                let label = game
+                    .scene
+                    .people
+                    .npcs
+                    .iter()
+                    .find(|n| n.spawn == Some(g))
+                    .and_then(|n| n.faction)
+                    .map(crate::npc::faction_label);
+                if let Some(label) = label {
+                    mission.witnessed(g, label, "SpecialEvent", *amount);
+                }
+            }
             return false;
         }
         // The scripts' pursuit: that army's soldiers fight her for a while,

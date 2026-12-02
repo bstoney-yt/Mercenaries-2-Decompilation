@@ -357,9 +357,6 @@ pub struct Game {
     pub grapple_handoff: bool,
     /// Seconds before the factions' attitudes are asked of the scripts again.
     pub attitude_wait: f32,
-    /// Witnesses reporting her: guid, faction and seconds since they set
-    /// off ([`crate::mission`]).
-    pub reporters: Vec<(u32, &'static str, f32)>,
     /// Whether an army pursued her last frame.
     pub pursued: bool,
     /// The horn held this tick (driving), and its presses not yet taken
@@ -680,7 +677,6 @@ impl Game {
             grapple: crate::grapple::Grappler::default(),
             grapple_handoff: false,
             attitude_wait: 0.0,
-            reporters: Vec::new(),
             pursued: false,
             honking: false,
             honks: 0,

@@ -52,6 +52,8 @@ struct Play {
     events: Vec<(f32, String, bool)>,
     /// The next event not yet met.
     next: usize,
+    /// Let go once it has run this long (a one-off clip), else held.
+    until: Option<f32>,
 }
 
 impl Play {
@@ -106,8 +108,7 @@ fn rig_of(scene: &mut Scene, guid: u32) -> Option<&mut Rig> {
 /// The clip named `name` bound to `rig`'s skeleton: every track on a
 /// bone, else (the heroes' and the people's skeletons differ in a few)
 /// most of them.
-fn bind(scene: &mut Scene, skeleton: &Skeleton, name: &str) -> Result<BoundClip, String> {
-    let hash = m2_assets::name_hash(name);
+fn bind(scene: &mut Scene, skeleton: &Skeleton, hash: u32) -> Result<BoundClip, String> {
     let source = scene.source.as_mut().ok_or("no archive")?;
     let bytes = source
         .asset(hash, ANIMATION_TYPE)
@@ -133,12 +134,25 @@ impl RawClips {
     /// Plays clip `name` once on character `guid`, from its start; its
     /// length, or why not.
     pub fn start(&mut self, scene: &mut Scene, guid: u32, name: &str) -> Result<f32, String> {
+        self.start_hash(scene, guid, m2_assets::name_hash(name), false)
+    }
+
+    /// Plays the clip with name hash `hash` once on character `guid`; with
+    /// `once`, lets him go when it is done (back to what he was doing),
+    /// else holds him at its end.
+    pub fn start_hash(
+        &mut self,
+        scene: &mut Scene,
+        guid: u32,
+        hash: u32,
+        once: bool,
+    ) -> Result<f32, String> {
         let skeleton = Arc::clone(
             &rig_of(scene, guid)
                 .ok_or("no such character drawn")?
                 .skeleton,
         );
-        let bound = bind(scene, &skeleton, name)?;
+        let bound = bind(scene, &skeleton, hash)?;
         let length = bound.info.duration;
         let mut events: Vec<(f32, String, bool)> = bound
             .clip
@@ -156,6 +170,7 @@ impl RawClips {
             time: 0.0,
             events,
             next: 0,
+            until: once.then_some(length),
         });
         Ok(length)
     }
@@ -178,6 +193,10 @@ impl RawClips {
             *at = p.time;
             for met in p.due() {
                 self.met.push((p.guid, met));
+            }
+            if p.until.is_some_and(|end| p.time >= end) {
+                rig.scripted = None;
+                gone.push(p.guid);
             }
         }
         self.plays.retain(|p| !gone.contains(&p.guid));
@@ -220,6 +239,7 @@ mod tests {
                 (73.4, "CinematicEnd".into(), false),
             ],
             next: 0,
+            until: None,
         };
         p.time = 0.05;
         assert_eq!(p.due(), [Met::Event("CinematicStart".into())]);
