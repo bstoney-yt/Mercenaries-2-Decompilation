@@ -3412,7 +3412,11 @@ mod tests {
         assert!(p.stagger(&hit(Vec3::NEG_Z, true, true, None), false));
         assert_eq!(
             p.stagger_pending,
-            Some((11, m2_engine::blend::action::STAGGER_IN_PLACE))
+            Some((
+                11,
+                m2_engine::blend::action::STAGGER_IN_PLACE,
+                m2_assets::animation_table::Driven::No
+            ))
         );
         // A bash travelling -z from ahead: she is turned to face where
         // it came from, +z (heading 0).
