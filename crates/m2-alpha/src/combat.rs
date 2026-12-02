@@ -2014,7 +2014,9 @@ pub struct Thrown {
 pub struct RiderSpot {
     pub vehicle: usize,
     pub seat: u32,
-    pub at: Vec3,
+    /// Their seat clip's origin on the seat, with the vehicle's turn: taken
+    /// as their phantom's frame (inferred).
+    pub frame: Mat4,
     pub hp: f32,
 }
 
@@ -4953,9 +4955,11 @@ impl Combat {
     /// first rider it meets takes the same hit: `damage` (its `Damage` at
     /// the distance, times her `HeroMultiplier`) times the damage table's
     /// `Human` cell for its key. A rider brought to 0 is killed and their
-    /// seat empties. Inferred: a rider's body is a person's capsule
-    /// standing 1 m up from their seat clip's origin, and their row is
-    /// `Human` (their template's own `ModifierKey` isn't read here).
+    /// seat empties. A rider's body is the seated phantom's capsule
+    /// ([`m2_engine::weapons::SEATED_CAPSULE`], from a Xenia runtime read)
+    /// in their seat clip's frame (inferred as the phantom's). Inferred:
+    /// their row is `Human` (their template's own `ModifierKey` isn't read
+    /// here).
     fn round_into_riders(
         &mut self,
         f: &mut Field<'_>,
@@ -4987,7 +4991,8 @@ impl Combat {
             .enumerate()
             .filter(|(_, r)| r.vehicle == i && r.hp > 0.0)
             .filter_map(|(k, r)| {
-                let s = ray_capsule(start, dir, r.at, Vec3::Y * 1.0, BODY_RADIUS)?;
+                let (a, seg, radius) = m2_engine::weapons::seated_capsule(r.frame);
+                let s = ray_capsule(start, dir, a, seg, radius)?;
                 (s <= 2.0 * INTO_VEHICLE_REACH).then_some((k, s))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -11194,7 +11199,7 @@ mod tests {
         combat.rider_spots.push(RiderSpot {
             vehicle: 0,
             seat,
-            at: Vec3::new(8.0 - t - 1.0, 0.3, 0.0),
+            frame: Mat4::from_translation(Vec3::new(8.0 - t - 1.0, 0.0, 0.0)),
             hp: 100.0,
         });
         let mut field = Field {

@@ -1294,7 +1294,7 @@ impl Hijacks {
             spots.push(crate::combat::RiderSpot {
                 vehicle: r.vehicle,
                 seat: r.seat,
-                at: r.frame.w_axis.truncate(),
+                frame: r.frame,
                 hp,
             });
         }
