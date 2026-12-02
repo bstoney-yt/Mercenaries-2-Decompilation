@@ -20,6 +20,7 @@ use m2_assets::model::Node;
 use m2_assets::{BlockContents, Clip};
 use m2_math::glam::{Mat4, Quat, Vec2, Vec3};
 
+use crate::anim_partition::Layers;
 use crate::assets::{AssetError, AssetSource};
 use crate::blend;
 
@@ -678,13 +679,14 @@ impl Playing {
 }
 
 /// A clip the upper body plays over the rest (a rifle held while the legs
-/// run): which, how far in, which nodes it moves, and whether it plays
-/// once and holds its last frame (a throw) rather than looping.
+/// run): which, how far in, the two tracks' bone weights
+/// ([`crate::anim_partition::Layers`]), and whether it plays once and
+/// holds its last frame (a throw) rather than looping.
 #[derive(Clone, Debug)]
 struct Upper {
     clip: usize,
     time: f32,
-    mask: Arc<[bool]>,
+    layers: Layers,
     once: bool,
 }
 
@@ -867,16 +869,16 @@ impl Animator {
         self.upper.as_ref().map(|u| u.clip)
     }
 
-    /// Plays clip `index` looped on the nodes `mask` marks (the upper
-    /// body, [`Skeleton::upper_body`]) over whatever plays; `None` stops.
-    pub fn set_upper(&mut self, clip: Option<(usize, Arc<[bool]>)>) {
+    /// Plays clip `index` looped as the action track of a layered row
+    /// (`layers`) over whatever plays as the locomotion; `None` stops.
+    pub fn set_upper(&mut self, clip: Option<(usize, Layers)>) {
         match clip {
             Some((c, _)) if self.upper.as_ref().is_some_and(|u| u.clip == c && !u.once) => {}
-            Some((clip, mask)) => {
+            Some((clip, layers)) => {
                 self.upper = Some(Upper {
                     clip,
                     time: 0.0,
-                    mask,
+                    layers,
                     once: false,
                 })
             }
@@ -884,15 +886,15 @@ impl Animator {
         }
     }
 
-    /// Plays clip `clip` on the nodes `mask` marks over whatever plays,
-    /// `time` seconds in, holding its last frame past its end: a throw on
-    /// the run, timed by the one throwing (until the next
+    /// Plays clip `clip` as the action track of `layers` over whatever
+    /// plays, `time` seconds in, holding its last frame past its end: a
+    /// throw on the run, timed by the one throwing (until the next
     /// [`set_upper`](Self::set_upper)).
-    pub fn upper_at(&mut self, clip: usize, mask: Arc<[bool]>, time: f32) {
+    pub fn upper_at(&mut self, clip: usize, layers: Layers, time: f32) {
         self.upper = Some(Upper {
             clip,
             time,
-            mask,
+            layers,
             once: true,
         });
     }
@@ -926,10 +928,9 @@ impl Animator {
             let Some(c) = clips.get(clip) else {
                 return;
             };
-            for (i, e) in c.clip.events.iter().enumerate() {
-                if passes(e.time, c.info.duration, time, dt, looped) {
-                    out.push((clip, i));
-                }
+            let times: Vec<f32> = c.clip.events.iter().map(|e| e.time).collect();
+            for i in collect_events(&times, c.info.duration, time, dt, looped) {
+                out.push((clip, i));
             }
         };
         if let Some(c) = self.current {
@@ -981,11 +982,7 @@ impl Animator {
             } else {
                 c.sample_looped(skeleton, u.time)
             };
-            for ((local, mine), on) in pose.0.iter_mut().zip(over.0).zip(u.mask.iter()) {
-                if *on {
-                    *local = mine;
-                }
-            }
+            u.layers.mix(&mut pose, &over, &skeleton.rest_pose());
         }
         pose
     }
@@ -1027,6 +1024,31 @@ impl Animator {
     }
 }
 
+/// The most events a clip player posts in one step (0x8240EE60).
+pub const EVENTS_PER_STEP: usize = 16;
+
+/// The events (indices into `times`) a clip `duration` long posts in the
+/// `dt` seconds of play from `from` (`Anim_CollectEvents` 0x8240EE60):
+/// those with `from <= time < from + dt`, the window wrapped into a looped
+/// clip and running on into its next lap; a looped clip stepped a whole
+/// lap or more posts each event once. At most [`EVENTS_PER_STEP`].
+pub fn collect_events(
+    times: &[f32],
+    duration: f32,
+    from: f32,
+    dt: f32,
+    looped: bool,
+) -> Vec<usize> {
+    let all = looped && duration > 1e-3 && dt >= duration;
+    times
+        .iter()
+        .enumerate()
+        .filter(|&(_, &at)| dt > 0.0 && (all || passes(at, duration, from, dt, looped)))
+        .map(|(i, _)| i)
+        .take(EVENTS_PER_STEP)
+        .collect()
+}
+
 /// Whether an event `at` seconds into a clip `duration` long falls in the
 /// `dt` seconds of play from `from`: in any round of a looped clip.
 fn passes(at: f32, duration: f32, from: f32, dt: f32, looped: bool) -> bool {
@@ -1044,6 +1066,25 @@ fn passes(at: f32, duration: f32, from: f32, dt: f32, looped: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    // The handoff's measure: an event at 0.5 s of a 1 s looped clip fires
+    // in the step from 0.5 (not the one ending there), and again a lap on.
+    #[test]
+    fn an_event_fires_from_its_time_and_again_next_lap() {
+        let e = [0.5f32];
+        assert!(collect_events(&e, 1.0, 0.4, 0.1, true).is_empty());
+        assert_eq!(collect_events(&e, 1.0, 0.5, 0.1, true), [0]);
+        assert_eq!(collect_events(&e, 1.0, 1.5, 0.1, true), [0]);
+        // At most sixteen a step, each once for a whole lap.
+        let many: Vec<f32> = (0..20).map(|k| k as f32 * 0.04).collect();
+        assert_eq!(
+            collect_events(&many, 1.0, 0.0, 2.5, true).len(),
+            EVENTS_PER_STEP
+        );
+        // Not looped: nothing past its end.
+        assert!(collect_events(&e, 1.0, 1.2, 0.5, false).is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -1264,12 +1305,15 @@ mod tests {
         low[3] = -0.3;
         let b = skeleton(biped, &low);
         assert_eq!(upper(&b), vec![5, 6, 7, 8, 9, 14, 15]);
-        let mask = s.upper_body(7, 9).unwrap();
+        let layers = Layers {
+            action: vec![1.0; s.len()].into(),
+            locomotion: vec![0.0; s.len()].into(),
+        };
         let mut anim = Animator::default();
-        anim.set_upper(Some((3, mask.clone())));
+        anim.set_upper(Some((3, layers.clone())));
         anim.advance(0.5);
         // Setting the same clip again keeps its place.
-        anim.set_upper(Some((3, mask)));
+        anim.set_upper(Some((3, layers)));
         assert_eq!(anim.upper.as_ref().map(|u| u.time), Some(0.5));
         anim.set_upper(None);
         assert!(anim.upper.is_none());

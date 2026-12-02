@@ -86,8 +86,9 @@ pub struct Rig {
     pub locomotion: Option<Locomotion>,
     pub animator: Animator,
     pub gait: Gait,
-    /// The upper body's nodes, for clips laid over the legs.
-    pub upper: Option<Arc<[bool]>>,
+    /// The tracks of a clip laid over the legs
+    /// ([`crate::combat::upper_body`]).
+    pub upper: Option<m2_engine::anim_partition::Layers>,
     /// The pose holds a rifle in both hands (aiming, or at the ready).
     pub two_handed: bool,
     /// Where an aimed rifle should point, model space: the pose is turned
@@ -125,6 +126,10 @@ pub struct Rig {
     pub aim_clock: f32,
     /// The clips' events met and not yet taken: (clip, event).
     pub cues: Vec<(usize, usize)>,
+    /// The names of the clips' events met and not yet read by the weapon
+    /// and melee handlers (the 360's event queue 0x83209A20, at most
+    /// [`EVENTS_QUEUED`]; its readers match by name).
+    pub posted: Vec<String>,
     /// A hero's: the name hashes of the clips of the hero's own group.
     pub own: Arc<HashSet<u32>>,
     /// A hero's: the name hashes of the clips only in the other heroes'
@@ -155,6 +160,9 @@ pub struct Rig {
 /// Most clip events a rig keeps for the taking (older ones are dropped:
 /// nobody took them).
 const CUES_KEPT: usize = 16;
+/// The event queue's size (0x83209A20): more are dropped until it is
+/// read.
+const EVENTS_QUEUED: usize = 256;
 
 /// For `hero`: the name hashes of the clips in blocks everyone shares or
 /// in the hero's own group, and of those in the own group.
@@ -740,6 +748,7 @@ impl Rig {
                 skeleton: Arc::new(skeleton),
                 animator: Animator::default(),
                 cues: Vec::new(),
+                posted: Vec::new(),
                 ..self.clone()
             });
         }
@@ -810,6 +819,7 @@ impl Rig {
             scripted: None,
             gait: Gait::Idle,
             cues: Vec::new(),
+            posted: Vec::new(),
             time_scales: self.time_scales.clone(),
         })
     }
@@ -926,6 +936,7 @@ impl Rig {
             animator: Animator::default(),
             gait,
             cues: Vec::new(),
+            posted: Vec::new(),
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
@@ -960,6 +971,7 @@ impl Rig {
             aim_clock: 0.0,
             animator: Animator::default(),
             cues: Vec::new(),
+            posted: Vec::new(),
             ..self.clone()
         };
         rig.set_gait(Gait::Idle);
@@ -980,7 +992,15 @@ impl Rig {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        let met = self.cues.len();
         self.animator.events_ahead(dt, &self.clips, &mut self.cues);
+        for &(c, e) in &self.cues[met..] {
+            if self.posted.len() < EVENTS_QUEUED
+                && let Some(ev) = self.clips.get(c).and_then(|c| c.clip.events.get(e))
+            {
+                self.posted.push(ev.name.clone());
+            }
+        }
         let over = self.cues.len().saturating_sub(CUES_KEPT);
         self.cues.drain(..over);
         self.animator.advance(dt);
@@ -1236,13 +1256,7 @@ impl Rig {
             return true;
         }
         match self.upper.as_ref().filter(|_| moving) {
-            Some(mask) => {
-                for ((local, mine), on) in pose.0.iter_mut().zip(aimed.0).zip(mask.iter()) {
-                    if *on {
-                        *local = mine;
-                    }
-                }
-            }
+            Some(layers) => layers.mix(pose, &aimed, &self.skeleton.rest_pose()),
             None => *pose = aimed,
         }
         true
@@ -1325,8 +1339,15 @@ impl Rig {
             return;
         };
         let root = self.skeleton.root();
-        let waist = self.upper.as_ref().and_then(|mask| {
-            (0..mask.len()).find(|&n| mask[n] && self.skeleton.parents[n].is_none_or(|p| !mask[p]))
+        // The upper body's lowest bone: in the action track, its parent
+        // not.
+        let waist = self.upper.as_ref().and_then(|l| {
+            let on = |n: usize| {
+                l.action
+                    .get(n)
+                    .is_some_and(|w| *w > m2_engine::anim_partition::NONE)
+            };
+            (0..l.action.len()).find(|&n| on(n) && self.skeleton.parents[n].is_none_or(|p| !on(p)))
         });
         let turn_at = |pose: &mut Pose, node: usize, by: Quat| {
             // The node's turn in model space, made local to its parent.
@@ -3651,6 +3672,8 @@ impl Scene {
             let at = n.character.position + Vec3::Y;
             let heard = n.alive && at.distance(listener) <= reach;
             take(&mut n.rig, at, false, heard);
+            // No handler reads theirs yet.
+            n.rig.posted.clear();
         }
         out
     }
