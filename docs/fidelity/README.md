@@ -43,6 +43,7 @@ per-item exception only when the original data or code proves it.
 | [vfx.md](vfx.md) | Particle effect pool and budgets, decals, camera shake; screen effects |
 | [death.md](death.md) | Health and regen, downed versus dead, co-op revive, retry and the load reset |
 | [lua-natives.md](lua-natives.md) | Every native the 360 registers, what the port answers, and the gaps ranked by script calls |
+| [components.md](components.md) | The object component tables: the record store, the registry (loader, schema version, slow reader), how the layer reader fills them, and all 215 components with their loaders and tables |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
