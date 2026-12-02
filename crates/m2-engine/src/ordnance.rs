@@ -59,6 +59,9 @@ pub struct BlastInfo {
     pub damage: f32,
     pub min_damage: f32,
     pub force: f32,
+    /// `Detail`: the rays it casts at a person before hurting them
+    /// ([`crate::blast_cover::mode`]).
+    pub detail: u32,
     /// `CameraShake`: amplitude and seconds.
     pub shake: Option<(f32, f32)>,
     /// The templates it sets off with it (its frag, its light and effects
@@ -187,6 +190,7 @@ pub fn read(db: &Layer<'_>) -> Ordnance {
                     damage: f("Damage").unwrap_or(0.0),
                     min_damage: f("MinDamage").unwrap_or(0.0),
                     force: f("MaxForce").unwrap_or(0.0),
+                    detail: explosive.word(e, name_hash("Detail")).unwrap_or(0),
                     shake: shake.of_template(id).first().and_then(|r| {
                         Some((
                             shake.float(r, name_hash("Amplitude"))?,
