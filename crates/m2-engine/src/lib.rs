@@ -63,6 +63,7 @@ pub mod lip_sync;
 pub mod material_anim;
 pub mod melee;
 pub mod model;
+pub mod music_decks;
 pub mod motion;
 pub mod music_source;
 pub mod node_health;

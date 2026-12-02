@@ -75,6 +75,7 @@ pub mod material_animation;
 pub mod minimap;
 pub mod mixer;
 pub mod model;
+pub mod music_markers;
 pub mod path;
 pub mod physics;
 pub mod ragdoll;
