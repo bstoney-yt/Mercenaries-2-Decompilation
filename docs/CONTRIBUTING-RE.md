@@ -64,15 +64,15 @@ counts and method: [coverage.md](coverage.md).
 
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
-| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 409 |
-| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 86 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 909 |
-| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,251 |
-| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 152 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 175 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 173 |
-| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 33 |
-| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 48 |
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 417 |
+| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 94 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 963 |
+| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,309 |
+| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 214 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 183 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 222 |
+| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 34 |
+| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 51 |
 
 The ranges were named from the strings, class names and Lua natives their
 functions use. Their edges are rounded to 64 KB, so they're approximate.
@@ -112,7 +112,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Game flow and start-up | mapped ([fidelity/game-flow.md](fidelity/game-flow.md)); the port has its own flow | flow update 0x82216BA0; request 0x822134F0; state list 0x82216750; wad steps 0x82215898; first.ini 0x82218070; resource registries 0x820D1B98..0x820D20A8 | Names of states 0x9B7AD367, 0x53056C27, 0x6D19FA15, 0x38929BF7 (hashes not yet matched) and who requests them |
 | Script events (`Event.Create`) | mapped, not ported ([fidelity/script-events.md](fidelity/script-events.md)) | manager update 0x8234A7D0; create 0x8234A610; kind table 0x82B76898 | What the 16 message buses are and the messages they carry |
 | Script host (modules, imports, save text) | mapped, not ported ([fidelity/script-host.md](fidelity/script-host.md)) | open libraries 0x8230B3B0; imports 0x8230A838; save text 0x8230BF60 | Which standard libraries are opened; who sets the GC counter 0x8313438C |
-| Missions and Lua natives | partial ([fidelity/contracts.md](fidelity/contracts.md)); every native audited ([fidelity/lua-natives.md](fidelity/lua-natives.md)) | natives 0x82300000-0x8235FFFF (the mission logic itself is in the scripts); mission states 0x82252A20, 0x82252BB8; chatter 0x821AC400, 0x82253B70 | The 41 called natives the port lacks (`Graphics.Atmosphere` first); the 393 functions in the range not yet cited; the chatter table's asset type and keys; state hash 0x7B855F9D |
+| Missions and Lua natives | partial ([fidelity/contracts.md](fidelity/contracts.md)); every native audited ([fidelity/lua-natives.md](fidelity/lua-natives.md)); each handler's engine callees ([fidelity/lua-native-calls.md](fidelity/lua-native-calls.md)) | natives 0x82300000-0x8235FFFF (the mission logic itself is in the scripts); mission states 0x82252A20, 0x82252BB8; chatter 0x821AC400, 0x82253B70 | The 50 called natives the port lacks or stubs, callees listed (`Graphics.Atmosphere` first); the 393 functions in the range not yet cited; the chatter table's asset type and keys; state hash 0x7B855F9D |
 | Witness reports (`Report`) | mapped, not ported ([fidelity/reporters.md](fidelity/reporters.md)) | reporter update 0x822F7158; end 0x822F6E18; tally 0x822D1DB8 | Which perception stimuli count as which infraction event (0x822DF388); the victim value store 0x83653DC4 |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives; plane spawn 0x82392940, exit point 0x82391F48 ([fidelity/factions.md](fidelity/factions.md)) | `FindExitPoint` past its part test (bad instruction data at 0x82392268) |
 | UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); gradients, filters and blend modes in the Flash renderer |
