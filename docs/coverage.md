@@ -49,6 +49,14 @@ is the judgement of what is actually ported.
 | 2026-12-01 | Animation graph mapped ([animation-graph.md](fidelity/animation-graph.md)): the per-person animation driver (table key, rebuild rule, `Complete` message), the graph's node kinds, blends, tracks and bone partitions, the seat-idle and drive-by sub-graphs; 22 functions named | 15 | 3,188 (8.2%) |
 | 2026-12-02 | Factions mapped ([factions.md](fidelity/factions.md)): standing is script code (only natives write relations); the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes (hostile pairs within 100 m, 5 m formation grid, `moveto` orders); `SpawnPlaneNew` and `FindExitPoint`; 33 functions named | 33 | 3,221 (8.3%) |
 | 2026-12-02 | Audio gameplay side mapped ([audio.md](fidelity/audio.md)): the sound frame, the `Sounds` table lookup and its scoring, contact and vehicle events, radios, and the Pal steps that change what is heard (start delay, level, stealing from the quietest); 25 functions named | 21 | 3,242 (8.3%) |
+| 2026-12-02 | Damage block mapped ([damage.md](fidelity/damage.md)): fire areas (`Ignitor`, what burns, damage by distance and the `Fire` key), invincible flags, a ridden vehicle's damage stages and their chatter, vehicle class by tag; `BuildingDestruction` found loaded but never read; 29 functions named | 29 | 3,271 (8.4%) |
+| 2026-12-02 | Player's kit mapped ([kit.md](fidelity/kit.md)): who carries what (inventory records and slots), reload rules, thrown items drawn into the hand (one from the reserve, C4 registered), the throw's eased speed curve, weapon offers and vehicle repair pickups; 34 functions named | 34 | 3,305 (8.5%) |
+| 2026-12-02 | Usable objects mapped ([usables.md](fidelity/usables.md)): turret set-up (limits only under 360 degrees, couplings), the AI's turret chain, paired doors, usable components; no overheating found; outposts are script-run; 14 functions named | 14 | 3,319 (8.5%) |
+| 2026-12-02 | Civilians mapped ([civilians.md](fidelity/civilians.md)): pedestrian brains (512, view levels), sidewalk walking and chats, what makes them panic (impacts, shots, damage, fast cars, collapses), flee, cower, run, fake dead; no vault found; melee and swimming already ported; 71 functions named | 71 | 3,390 (8.7%) |
+| 2026-12-02 | Flight mapped ([flight.md](fidelity/flight.md)): helicopter and boat handling checked against the port (no damage spin; boats' highest-water grid), the strike plane's controller (Hermite curve at constant speed, bank, straight drops, lead-in kept in the map, flown off the map edge); 13 functions named | 13 | 3,403 (8.8%) |
+| 2026-12-02 | Progression mapped ([progression.md](fidelity/progression.md)): unlocks, shop and PDA confirmed script-side; the engine's own achievement grants (cash on save, kill tags, Eat the Heat, Hail and Kill, Shoot to Thrill, co-op) and the online queue; 12 functions named | 12 | 3,415 (8.8%) |
+| 2026-12-02 | Visual effects mapped ([vfx.md](fidelity/vfx.md)): the effect pool and its budgets, component effects, decal projection and kinds, explosion ground marks, and the camera shake system (kicks, timed shakes, springs, limits); 40 functions named | 40 | 3,455 (8.9%) |
+| 2026-12-02 | Player death and recovery mapped ([death.md](fidelity/death.md)): no engine regen (scripts), no engine downed state or checkpoints, co-op revive events and placement, and the world reset a load or retry runs; 13 functions named | 13 | 3,468 (8.9%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -74,14 +82,14 @@ row.
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
-| 0x82150000-0x821AFFFF | engine | 1,096 | 303 | Physics glue, Havok integration, vehicle dynamics |
-| 0x821B0000-0x821FFFFF | engine | 743 | 72 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 863 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,188 | Lua natives and the script event manager |
-| 0x82360000-0x8239FFFF | gameplay | 637 | 140 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 115 | Runtime object and component types and their parameters |
-| 0x82410000-0x8241FFFF | middleware | 134 | 25 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 145 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82150000-0x821AFFFF | engine | 1,096 | 305 | Physics glue, Havok integration, vehicle dynamics |
+| 0x821B0000-0x821FFFFF | engine | 743 | 86 | Renderer: post, sky, water, terrain, trees, effects |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 909 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,251 | Lua natives and the script event manager |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 152 | Front end, profiles, leaderboards, PDA text |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 175 | Runtime object and component types and their parameters |
+| 0x82410000-0x8241FFFF | middleware | 134 | 26 | FaceFX |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 173 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 43 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 2 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 16 | Renderer: mesh shaders, device heaps |

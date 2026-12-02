@@ -34,6 +34,14 @@ per-item exception only when the original data or code proves it.
 | [animation-graph.md](animation-graph.md) | The 360's animation graph: the per-person driver (key, rebuild, `Complete`), node kinds, blends and bone partitions, and the seat-idle and drive-by sub-graphs |
 | [factions.md](factions.md) | Factions: standing lives in the scripts; the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes; the strike plane spawn and exit point |
 | [audio.md](audio.md) | Audio's gameplay side: the sound frame, how an event becomes a cue (the `Sounds` table's scoring), contact and vehicle events, radios, and the Pal steps that change what is heard |
+| [damage.md](damage.md) | Damage: fire areas and what burns, invincible flags, a ridden vehicle's damage stages and chatter, and the damage components (`BuildingDestruction` is never read) |
+| [kit.md](kit.md) | The player's kit: inventory records and slots, reload rules, grenades and C4 into the hand, the throw's speed curve, weapon offers and vehicle pickups |
+| [usables.md](usables.md) | Mounted guns (limits, couplings), paired doors, usable components; no overheating; outposts run by scripts |
+| [civilians.md](civilians.md) | Passers-by: brains, sidewalks and chats, panic causes, flee, cower, fake dead; no vault; melee and swimming already ported |
+| [flight.md](flight.md) | Helicopters and boats checked (no damage spin), strike planes' flight: curve, bank, drops, lead-in, leaving at the map edge |
+| [progression.md](progression.md) | Unlocks, shop, PDA (script-side), the engine's achievement grants and leaderboard |
+| [vfx.md](vfx.md) | Particle effect pool and budgets, decals, camera shake; screen effects |
+| [death.md](death.md) | Health and regen, downed versus dead, co-op revive, retry and the load reset |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`

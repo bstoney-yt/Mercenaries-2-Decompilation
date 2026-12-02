@@ -64,13 +64,13 @@ counts and method: [coverage.md](coverage.md).
 
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
-| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 303 |
-| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 72 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 863 |
-| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,188 |
-| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 140 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 115 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 145 |
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 305 |
+| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 86 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 909 |
+| 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,251 |
+| 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 152 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 175 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 173 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 33 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 48 |
 
@@ -94,7 +94,14 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
 | Weapons and homing | mapped, partly ported ([fidelity/weapons.md](fidelity/weapons.md)) | fire 0x82284678; shot loop 0x82283A10; gun update 0x8227F958; round spawn 0x82297C00, launch 0x82298208, hit test 0x82296940, hit 0x8228BFA8; lock box test 0x822938C0, 0x82294318 | What ends a round's flight; who reads `Accel` and `MinVelocity`; the friendly-fire rule in 0x82287CF8 |
-| Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 | The impulse on a vehicle wrecked by a blast |
+| Inventory, thrown items, pickups | mapped, partly ported ([fidelity/kit.md](fidelity/kit.md)) | thrown into hand 0x8227F1C8; throw speed 0x82432A78; reload rule 0x82284FA0; weapon offer 0x8228FC30; vehicle pickups 0x82290430 | The hand-swap event names; the unlimited-thrown table 0x83657F28 |
+| Mounted guns, doors, outposts | mapped ([fidelity/usables.md](fidelity/usables.md)); outposts are script-run | turret set-up 0x82273428; door pairs 0x824180A0; AI turret chain 0x822EE8E8 | The door coupling's delay order; goal kind 0x11 |
+| Civilians (passers-by, panic) | mapped ([fidelity/civilians.md](fidelity/civilians.md)) | brain 0x823041C8; panic causes 0x82305550; fast cars 0x82304E68; flee 0x82301428 | Where `PopulationDensity`'s counts are read |
+| Helicopters, boats, strike planes | mapped ([fidelity/flight.md](fidelity/flight.md)); handling already ported | plane step 0x823927D8; curve 0x82393FC0; straight and drops 0x82394890 | What the plane's run-in state 3 looks for |
+| Progression, achievements | mapped ([fidelity/progression.md](fidelity/progression.md)); unlocks and shop are script | kill grants 0x82448490; cash grants 0x8239E570; online queue 0x822136D0 | The weapon tags of the kill achievements |
+| Particles, decals, camera shake | mapped ([fidelity/vfx.md](fidelity/vfx.md)); damage view is the HUD movie's | effects frame 0x821DB500; decals 0x821E59A8; shake 0x824BE280, 0x824B8FA8 | Decal caps and lifetime; tyre marks |
+| Death and recovery | mapped ([fidelity/death.md](fidelity/death.md)); regen, sickbay and retry are script | load reset 0x8230C740; player slots 0x82439D88 | What 0x821F0558 resets |
+| Explosions and destruction | partial; fire and damage stages mapped ([fidelity/damage.md](fidelity/damage.md)) | rigid push 0x8215CBC8; part damage 0x82399040; fire area 0x8220D160; vehicle stages 0x82252150; `BuildingDestruction` unread | The impulse on a vehicle wrecked by a blast; the damage chatter event names |
 | Soldier AI | partial | soldier step 0x822B3130; planner and tasks ([fidelity/ai-planner.md](fidelity/ai-planner.md)) 0x822D90D8, 0x822EA808, 0x822D94D8; stimuli ([fidelity/stimuli.md](fidelity/stimuli.md)) 0x822F38D8, 0x822F2F90, 0x822F4178; minds and goals ([fidelity/ai-minds.md](fidelity/ai-minds.md)) 0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258 | The combat mover (being ported), grenade throws; which calls 0x822DAA18, 0x822C95D8 and 0x822D8890 make; what sets a person's line-of-fire flag 0x8000000; what sets the vehicle state bits (4, 6 to 12, 44, 58); which goals carry a forced task chain |
 | Pursuits and faction standing | clock ported; adjustments and skirmishes mapped ([fidelity/factions.md](fidelity/factions.md)) | 0x822371F8, 0x82239AD0, 0x82238020; level and timer 0x82238320, 0x822381F8; custom 0x8223A4F8; skirmishes 0x8223CAE8, 0x8223CBB8 | Where the send reads the restrictions; the custom pursuit's second index; whether the shipped scripts use skirmishes |
 | Traffic and civilians | ported; lanes and reactions mapped ([fidelity/ai-driving.md](fidelity/ai-driving.md)) | 0x822639A0, 0x82266090; road task 0x822ABD60; lanes 0x822AA748; reactions 0x822AB820 | What sets the reaction gate (mind+0x70E bit 2); the junction stop lines |
