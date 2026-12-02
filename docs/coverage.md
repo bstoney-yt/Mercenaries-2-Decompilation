@@ -63,6 +63,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Object component tables mapped ([components.md](fidelity/components.md)): the record store, the registry's loader, version and slow-reader maps, the layer reader's fast and slow paths, and all 215 components with loader, slow reader and table; 722 functions named | 552 | 4,044 (10.4%) |
 | 2026-12-02 | Component table methods mapped ([components.md](fidelity/components.md)): the 20-slot table interface (get with template fallback, set, remove, record size, type info), the component mask, loaders confirmed as plain copies, and the readers of the most-used tables; 1,195 functions named (559 newly made) | 636 | 4,680 (12.1%) |
 | 2026-12-02 | Riders and seats mapped ([riders.md](fidelity/riders.md)): the link tables and their helpers, seat types, the AI's entrance scoring and seat claims, the hijack start, the blocked-entrance test, the rider's state dispatch and its enter, exit, seat-switch and hijack-abort handlers, and 77 readers of `RiderLink` and `SeatLink`; 104 functions named | 84 | 4,764 (12.3%) |
+| 2026-12-02 | Roads and junctions mapped ([roads.md](fidelity/roads.md)): the runtime junction record, the junction user (lights, queue, turn arms), the 30 s light cycle (`RtFlowCycleTimer`), junctions near the player, the route graph, the road cursor, lane counters, destroyed roads; 45 functions named | 45 | 4,809 (12.4%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 

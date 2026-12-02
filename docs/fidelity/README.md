@@ -45,7 +45,8 @@ per-item exception only when the original data or code proves it.
 | [lua-natives.md](lua-natives.md) | Every native the 360 registers, what the port answers, and the gaps ranked by script calls |
 | [atmosphere.md](atmosphere.md) | What `Graphics.Atmosphere` does: each script key, how changes blend and restore, and the port checklist |
 | [components.md](components.md) | The object component tables: the record store, the registry (loader, schema version, slow reader), how the layer reader fills them, and all 215 components with their loaders, tables and methods |
-| [riders.md](riders.md) | Who rides in or on what: the seat and rider links, seat types, entrance scoring and seat claims, the hijack start, the blocked-entrance test, the rider's states |
+| [riders.md](riders.md) | Who rides in or on what: the seat and rider links, seat types, entrance scoring and seat claims, the hijack start, the blocked-entrance test, the rider's states and their enter, exit, seat-switch and hijack-abort handlers |
+| [roads.md](roads.md) | Roads and junctions: the runtime junction, how a car passes one (lights, queue, turn arms), the route graph, the road cursor, lane counters, destroyed roads |
 | [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`

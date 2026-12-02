@@ -225,4 +225,5 @@ do. Inferred.
 - What the three driver animations show.
 - The mind's +0x528 and the road's +0x20 scale.
 - The junction flow control (stop lines), already noted open in
-  `road_driver.rs`.
+  `road_driver.rs`; the 360's side is now mapped in
+  [roads.md](roads.md#passing-a-junction-traced-0x82234778).
