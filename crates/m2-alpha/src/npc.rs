@@ -1537,7 +1537,11 @@ pub struct Npc {
     /// The close-quarters cycle, and seconds left of a blow's clip.
     close: m2_engine::ai_close::CloseQuarters,
     striking: f32,
-    /// He struck this tick (the melee hook: its damage is not traced yet).
+    /// A blow under way whose clip has not reached its `meleebash` yet.
+    bash_pending: bool,
+    /// His blow landed this tick: his bash clip's `meleebash` or
+    /// `MeleeBashLow` event came up (`Melee_OnBashEvent` 0x8222B1A0 reads
+    /// it off the event queue), or he struck without a bash clip.
     pub melee: bool,
     /// What blocks his line of fire at her, and whether the fight cleared
     /// it as worth shooting ([`Blocker`]); seconds to the next check.
@@ -1641,6 +1645,8 @@ pub fn empty_rig() -> Rig {
         aim_clock: 0.0,
         cues: Vec::new(),
         posted: Vec::new(),
+        stowed: false,
+        equipped: false,
         own: Default::default(),
         foreign: Default::default(),
         theirs: Default::default(),
@@ -1907,6 +1913,7 @@ impl Npc {
             dither: Default::default(),
             close: Default::default(),
             striking: 0.0,
+            bash_pending: false,
             melee: false,
             blocker: None,
             lof: 0.0,
@@ -3363,15 +3370,18 @@ impl Npc {
                 m2_engine::ai_close::Close::Stand => wanted = Vec3::ZERO,
                 m2_engine::ai_close::Close::Strike => {
                     wanted = Vec3::ZERO;
-                    // The blow: the melee message the player's button posts.
-                    // Its damage comes from the melee action's own events,
-                    // not yet traced: `melee` is the hook for it.
-                    self.melee = true;
-                    if let Some((clip, _)) = clips.bash {
-                        self.rig.animator.set_upper(None);
-                        self.rig.animator.play_once(clip);
-                        self.rig.animator.seek(0.0);
-                        self.striking = self.rig.clips[clip].info.duration;
+                    // The blow lands at his clip's bash event; without
+                    // the clip, at once.
+                    match clips.bash {
+                        Some((clip, _)) => {
+                            self.rig.animator.set_upper(None);
+                            self.rig.animator.play_once(clip);
+                            self.rig.animator.seek(0.0);
+                            self.striking = self.rig.clips[clip].info.duration;
+                            self.bash_pending = true;
+                            self.rig.posted.clear();
+                        }
+                        None => self.melee = true,
                     }
                     eprintln!(
                         "people: {:08x} strikes at {distance:.1} m",
@@ -3382,9 +3392,26 @@ impl Npc {
         } else if distance >= reach {
             self.close = Default::default();
         }
+        // His clips' events, read by name as the 360's melee check does.
+        let posted = std::mem::take(&mut self.rig.posted);
+        if self.bash_pending
+            && posted.iter().any(|p| {
+                p.eq_ignore_ascii_case("meleebash") || p.eq_ignore_ascii_case("MeleeBashLow")
+            })
+        {
+            self.bash_pending = false;
+            self.melee = true;
+            eprintln!(
+                "event: meleebash, {:08x}'s blow lands",
+                self.spawn.unwrap_or(u32::MAX)
+            );
+        }
         if self.striking > 0.0 {
             self.striking -= dt;
             wanted = Vec3::ZERO;
+            if self.striking <= 0.0 {
+                self.bash_pending = false;
+            }
         }
         fight_time::time(fight_time::MOVE, || self.move_dry(physics, wanted, dt));
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();

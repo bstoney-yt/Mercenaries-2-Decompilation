@@ -1975,10 +1975,24 @@ impl Player {
                     h(s.stow),
                     h(s.equip)
                 );
+                // Events from before the switch are not its own.
+                rig.stowed = false;
+                rig.equipped = false;
                 self.switching = Some(s);
             }
             if let Some(s) = &mut self.switching {
                 s.time += dt;
+                // The weapon goes to her back at the stow clip's
+                // `stowweaponright` / `stowweaponleft` (0x8228E250), the
+                // take-up's clips taking over; a stow clip without the
+                // event hands over at its end.
+                if std::mem::take(&mut rig.stowed) && self.shown != s.to {
+                    eprintln!("event: stowweapon, {:?} put away", s.from.side);
+                    swap = Some(s.to);
+                }
+                if std::mem::take(&mut rig.equipped) {
+                    eprintln!("event: equipweapon, {:?} taken up", s.to.side);
+                }
                 if s.swapped() && self.shown != s.to {
                     swap = Some(s.to);
                 }
