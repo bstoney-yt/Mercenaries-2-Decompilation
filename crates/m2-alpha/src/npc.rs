@@ -1351,6 +1351,9 @@ pub struct Npc {
     pace_now: m2_engine::on_foot::Pace,
     /// Seconds before a vehicle can hurt them again ([`RAM_GAP`]).
     pub rammed: f32,
+    /// Out of view: frames since their last step, and the time they
+    /// have to make up ([`OffScreen`]).
+    off_screen: OffScreen,
     cooldown: f32,
     /// How their template fights (a plain VZ soldier's when unknown).
     pub ai: AiProfile,
@@ -1851,6 +1854,7 @@ impl Npc {
             bloom: Default::default(),
             pace_now: m2_engine::on_foot::Pace::Still,
             rammed: 0.0,
+            off_screen: OffScreen::default(),
             cooldown: 0.0,
             ai: AiProfile::default(),
             last_seen: None,
@@ -4407,9 +4411,60 @@ impl m2_engine::path_search::PathWorld for OnFoot<'_> {
     }
 }
 
+/// How a person out of view is stepped, as the 360's frame has it.
+///
+/// From the 360 code: `Humans_FrameUpdate` (0x8217B628) first marks who
+/// is in view (`Humans_MarkVisible` 0x8217BA78: a 2 m sphere at each
+/// person against the view, flag +0x419). `HumanPhys_Step` (0x8217A2D0)
+/// then steps a person not in view only every third frame: the two
+/// frames between add their time to a store (+0x1D0), and the third
+/// steps with all three frames' time. People in view step every frame.
+///
+/// Stand-ins: the view is the last frame drawn (the 360 marks it before
+/// the step); the whole of their update waits, their thinking as well as
+/// their body (the 360's store is the physics step's).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OffScreen {
+    /// Frames out of view since the last step.
+    frames: u8,
+    /// The time those frames add up to, seconds.
+    held: f32,
+}
+
+/// The radius of the sphere at a person tested against the view, metres
+/// (`Humans_MarkVisible` 0x8217BA78).
+pub const VIEW_SPHERE: f32 = 2.0;
+/// Out of view, a person steps every this many frames.
+pub const OFF_SCREEN_EVERY: u8 = 3;
+
+impl OffScreen {
+    /// This frame of `dt` for someone `seen` or not: the time to step them
+    /// with, or `None` to hold this frame over.
+    pub fn frame(&mut self, seen: bool, dt: f32) -> Option<f32> {
+        if seen {
+            let t = dt + self.held;
+            *self = Self::default();
+            return Some(t);
+        }
+        self.frames += 1;
+        self.held += dt;
+        if self.frames >= OFF_SCREEN_EVERY {
+            let t = self.held;
+            *self = Self::default();
+            Some(t)
+        } else {
+            None
+        }
+    }
+}
+
 /// Everyone on the island but the player.
 #[derive(Debug, Default)]
 pub struct People {
+    /// The view last drawn: who is in it steps every frame, who isn't
+    /// every third ([`OffScreen`]). None (no view yet, or a check with
+    /// none) steps everyone every frame.
+    pub view: Option<m2_engine::Frustum>,
     /// The cover spots claimed ([`m2_engine::ai_cover::Claims`]).
     pub cover_claims: m2_engine::ai_cover::Claims,
     /// Whose search the manager steps first next tick, and its tally.
@@ -6324,9 +6379,14 @@ impl People {
                 .max(2.0 * npc.motion.capsule_radius);
             npc.rammed = (npc.rammed - dt).max(0.0);
             let facing = npc.facing;
-            crate::spans::time("people: each one's update", || {
-                npc.update(physics, &mut self.rng, threat, dt)
-            });
+            let seen = self
+                .view
+                .is_none_or(|v| v.sees(npc.character.position + Vec3::Y * 0.9, VIEW_SPHERE));
+            if let Some(step) = npc.off_screen.frame(seen, dt) {
+                crate::spans::time("people: each one's update", || {
+                    npc.update(physics, &mut self.rng, threat, step)
+                });
+            }
             fight_time::time(fight_time::CLAIMS, || {
                 Self::renew_cover_claim(&mut self.cover_claims, i as u32, npc, dt)
             });
@@ -7590,6 +7650,36 @@ pub(crate) mod tests {
     /// Up from lying: face down (the hips' forward pointing down) they
     /// face along the line from hips to chest; on their back, the other
     /// way (0x820F97A4).
+    /// Out of view a person steps every third frame with the three
+    /// frames' time; in view, every frame, with any time held over
+    /// (0x8217A2D0).
+    #[test]
+    fn people_out_of_view_step_every_third_frame() {
+        let mut o = OffScreen::default();
+        let dt = 1.0 / 60.0;
+        let steps: Vec<Option<f32>> = (0..6).map(|_| o.frame(false, dt)).collect();
+        assert_eq!(steps[0], None);
+        assert_eq!(steps[1], None);
+        assert!((steps[2].unwrap() - 3.0 * dt).abs() < 1e-6);
+        assert_eq!(steps[3], None);
+        assert!(steps[5].is_some());
+        assert_eq!(o.frame(false, dt), None);
+        let t = o.frame(true, dt).unwrap();
+        assert!((t - 2.0 * dt).abs() < 1e-6, "{t}");
+        assert!((o.frame(true, dt).unwrap() - dt).abs() < 1e-6);
+        // Over a second out of view: a third of the steps, all the time.
+        let mut o = OffScreen::default();
+        let (mut n, mut total) = (0, 0.0);
+        for _ in 0..60 {
+            if let Some(t) = o.frame(false, dt) {
+                n += 1;
+                total += t;
+            }
+        }
+        assert_eq!(n, 20);
+        assert!((total - 1.0).abs() < 1e-4);
+    }
+
     #[test]
     fn they_get_up_facing_along_where_the_body_lay() {
         use m2_assets::ragdoll::{CHEST, HIPS};
