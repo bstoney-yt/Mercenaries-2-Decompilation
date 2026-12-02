@@ -119,6 +119,24 @@ So there is **no step setting**. Small steps are climbed because the
 capsule's bottom is round and starts 0.1 m up (inferred from Havok's
 proxy, not traced further).
 
+**Too-steep faces** (`HkCharProxy_AddSlopePlane` 0x8268E3B0, from the
+360 code, read from the disassembly; called for each contact by the
+support checks 0x82690CD0 and 0x82691450). A contact whose normal's up
+part is above 0.01 (0x8200A72C) and below the proxy's slope cosine
+(+0xA4) gets a second plane: the same contact with its normal laid flat
+(the up part taken out, renormalised). The tilted plane is kept beside
+it. So a face steeper than the slope limit is a wall to walk into, while
+the solver can still slide along its tilt.
+
+Measured against Xenia step3 (headless replays of its exact starts and
+stick): at z 5.65 the port stops within 2-4 cm of the 360 and holds. At
+z 3.87 the port sticks in a crease between a vertical face and the rock
+0x92274's 72-degree lip (contact 0.27 m up), where the 360 rises about
+8 cm more and slides on. The rule above matches what the port's
+controller does with too-steep faces; the remaining difference lies in
+the proxy's solver (keep distance 0.05 m, simplex over the planes), which
+is VMX code not read further. Not ported.
+
 **States.** A state manager holds five states. The character context
 (`HkCharContext_Ctor` 0x8268D6C8, +0x2D8) switches them
 (`HkCharContext_SetState` 0x8268D7C0):
