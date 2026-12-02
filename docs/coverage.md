@@ -58,6 +58,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Visual effects mapped ([vfx.md](fidelity/vfx.md)): the effect pool and its budgets, component effects, decal projection and kinds, explosion ground marks, and the camera shake system (kicks, timed shakes, springs, limits); 40 functions named | 40 | 3,455 (8.9%) |
 | 2026-12-02 | Player death and recovery mapped ([death.md](fidelity/death.md)): no engine regen (scripts), no engine downed state or checkpoints, co-op revive events and placement, and the world reset a load or retry runs; 13 functions named | 13 | 3,468 (8.9%) |
 | 2026-12-02 | Lua natives audited ([lua-natives.md](fidelity/lua-natives.md)): the 1,020 natives in 30 libraries from the registration table, each marked against the port (721 written, 59 empty on the 360 too, 15 through aliases, 225 not answered) and ranked by script call sites; 41 called gaps, 222 of their 259 sites in `Graphics.Atmosphere`; all 957 addresses were already cited | 0 | 3,468 (8.9%) |
+| 2026-12-02 | Scripted atmosphere mapped ([atmosphere.md](fidelity/atmosphere.md)): every `Graphics.Atmosphere` native, the 23 keys the shipped scripts use matched to record fields, `Begin`/`End` snapshots, the priority gate, the per-frame ease and restore, the 256-texel gradient ramps; 16 functions named, 2 callers noted | 18 | 3,486 (9.0%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 

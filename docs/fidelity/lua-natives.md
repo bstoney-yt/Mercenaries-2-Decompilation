@@ -203,7 +203,7 @@ What the ranking says:
 
 ## Port checklist
 
-1. Port `Graphics.Atmosphere`: `Begin`, `End`, `SetValue`,
+1. Port `Graphics.Atmosphere` ([atmosphere.md](atmosphere.md) maps it): `Begin`, `End`, `SetValue`,
    `SetColorValue` and `GetValue` first (212 sites), then the ten
    one-site setters. Trace what the setting block writes, from
    0x82319248 and 0x82318E40.

@@ -115,7 +115,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); gradients, filters and blend modes in the Flash renderer |
 | Animation | partial; driver and graph mapped ([fidelity/animation-graph.md](fidelity/animation-graph.md)) | driver 0x82420A00; graph nodes 0x827FA2A8-0x828119B8 | What node kinds 6, 9, 0xC and 0x12 compute; the special handles' names; how the locomotion track's graph is built |
 | Music and sound | partial; gameplay side mapped ([fidelity/audio.md](fidelity/audio.md)) | music 0x823633E8; sound frame 0x8235CD20; event lookup 0x8236CD40; contacts 0x82360BA0; radios 0x82362E30; wave stealing 0x82837D90 | The contact and vehicle event names; the wave pool's size |
-| Renderer effects | partial | atmosphere 0x821B5608; particles 0x821E3F38 | |
+| Renderer effects | partial; scripted atmosphere in [fidelity/atmosphere.md](fidelity/atmosphere.md) | atmosphere 0x821B5608, script changes 0x8224D1B8; particles 0x821E3F38 | What draws with `uiAmbientColor` (record +0x300); the region-change callers 0x8220E950 and 0x8243D0C8 |
 | Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF | |
 
 The open questions for each system are written up in
