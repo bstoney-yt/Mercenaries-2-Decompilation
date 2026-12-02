@@ -2485,7 +2485,7 @@ impl Game {
             // `SoundKey`s, three a frame.
             let hits = std::mem::take(&mut self.combat.hit_events);
             let hero = self.scene.hero.template().to_owned();
-            for (at, cue) in hit_cues(
+            for (at, cue, cell) in hit_cues(
                 &world.index,
                 &self.scene.props,
                 &self.scene.vehicles,
@@ -2493,17 +2493,17 @@ impl Game {
                 &hero,
                 hits,
             ) {
-                self.combat.contact(at, cue, 1.0);
+                self.combat.contact(at, cue, 1.0, cell, true);
             }
             let contacts = std::mem::take(&mut self.combat.contacts);
-            for (at, cue, level, vehicle) in contact_cues(
+            for (at, cue, level, vehicle, mass) in contact_cues(
                 &world.index,
                 &world.physics,
                 &self.scene.props,
                 &self.scene.vehicles,
                 contacts,
             ) {
-                self.combat.contact(at, cue, level);
+                self.combat.contact(at, cue, level, mass, false);
                 self.combat.vehicle_contacts_heard += u32::from(vehicle);
             }
             // What came down (to a vehicle, the traffic's too, or a blast
@@ -4849,7 +4849,7 @@ pub(crate) fn hit_cues(
     people: &crate::npc::People,
     hero: &str,
     hits: Vec<combat::Hit>,
-) -> Vec<(Vec3, u32)> {
+) -> Vec<(Vec3, u32, f32)> {
     let db = &index.template_db;
     let Some(table) = db.sound_table.as_ref() else {
         return Vec::new();
@@ -4911,7 +4911,7 @@ pub(crate) fn hit_cues(
                      -> cue {cue:08x}",
                     h.struck, h.round
                 );
-                out.push((h.at, cue));
+                out.push((h.at, cue, cell));
             }
             None => eprintln!(
                 "hit: {:?} struck by round {:08x}: keys {struck:08x} x {round:08x}: no cue, silent",
@@ -4941,7 +4941,7 @@ pub(crate) fn contact_cues(
     props: &Props,
     vehicles: &[ParkedVehicle],
     contacts: Vec<combat::Contact>,
-) -> Vec<(Vec3, u32, f32, bool)> {
+) -> Vec<(Vec3, u32, f32, bool, f32)> {
     let db = &index.template_db;
     let Some(table) = db.sound_table.as_ref() else {
         return Vec::new();
@@ -4984,7 +4984,13 @@ pub(crate) fn contact_cues(
                         "not damaging"
                     }
                 );
-                out.push((c.at, cue, level, matches!(c.met, combat::Met::Vehicle(_))));
+                out.push((
+                    c.at,
+                    cue,
+                    level,
+                    matches!(c.met, combat::Met::Vehicle(_)),
+                    c.mass,
+                ));
             }
             None => eprintln!(
                 "contact: the {} met {:?}: keys {own:08x} x {other:08x}: no cue, silent",
