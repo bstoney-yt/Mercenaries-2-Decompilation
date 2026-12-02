@@ -18,6 +18,82 @@ per-item exception only when the original data or code proves it.
 | [ROADMAP.md](ROADMAP.md) | Subsystem inventory (what exists, what is known, evidence, gaps, validation, complexity, dependencies) and the recommended order |
 | [GAPS.md](GAPS.md) | The fidelity-gap tracker: one record per gap, prioritized |
 | [physics-frame.md](physics-frame.md) | The 360's physics frame: 1-3 substeps of dt/n, actions before them, deferred impulses |
+| [combat-mover.md](combat-mover.md) | The 360's combat mover: `HumanCombat`'s move block, its 18 states, transitions and constants |
+| [hibernation.md](hibernation.md) | The 360's hibernation: the cell grid, the wake test and its 7 m margin, the quality band, the budgeted wake queue, attached objects |
+| [streaming.md](streaming.md) | The 360's resource manager: levels, who asks for which level (objects' quality band by distance), read queues, read order and caps, and what the loading screen waits for |
+| [lod.md](lod.md) | Level of detail: which model LOD each view draws and the crossfade, `GenericLOD` stand-in objects, terrain fade and the low-resolution terrain, and damage kept through hibernation |
+| [spawners.md](spawners.md) | Spawners: the four kinds of live spawner and their caps, when one sends someone (re-check wait, start delay, cycle, skips, damage states, radius types, leash), the list pick modes, doors and the building callback |
+| [runtime-managers.md](runtime-managers.md) | Runtime component managers: what each component builds when its object wakes and takes down when it sleeps or is destroyed, the resource wait, and the manager method table |
+| [pedestrian-movement.md](pedestrian-movement.md) | Passers-by on the move: sidewalk routes, the path follower, stepping round people, cars and props |
+| [script-events.md](script-events.md) | The 360's `Event` library: the 44 event kinds, their channels, and the order events fire in each frame |
+| [script-event-kinds.md](script-event-kinds.md) | Each `Event.<Kind>` outside the GUI ones: what it reads, when it fires and what it passes (proximity, boundaries, seats, winch and tow, hibernation, readiness, grounded, visible, physics events, game state, player, context actions, airstrikes, animation and state events, minigames, buttons, movies, script posts, weapons) |
+| [script-host.md](script-host.md) | The 360's script host: the globals the scripts see, modules, imports and asset requests, GC pacing, and how the save text is written |
+| [script-modules.md](script-modules.md) | Script modules and the Lua binding helpers: module chunks and dependencies, the load states through `Init` and `Deinit`, queued calls, callbacks with their data, and the argument and table helpers natives use |
+| [debris.md](debris.md) | Debris: which `DebrisEffect` records fire on impacts, object events and deaths, where pieces start and how they are launched, the spawn queue, the disposal pools, hiding and fades |
+| [interaction-tables.md](interaction-tables.md) | The six two-key interaction tables (damage, particles, sounds, decals), how a hit finds its part's keys, and the main loop's frame timing |
+| [save-slots.md](save-slots.md) | The save manager's 50 slots, requests and timed steps, autosave checks, the save list's time text, console settings, and the rider's exit slide |
+| [grapple.md](grapple.md) | The grappling hook's queue, line-of-sight test, rope and release; footstep, wake and plant effects of moving people; the people's physics jobs |
+| [physics-glue.md](physics-glue.md) | The game's layer over Havok: the physics actor, part keys, shapes, contact reporting, hit collectors, motors and the error reporter |
+| [animation-system.md](animation-system.md) | Which animated objects update each frame and the time budget, poses and the ragdoll's bone masks, sway joints, and the driving pad mapping |
+| [player-slot.md](player-slot.md) | The boat, tank and use pad handlers, the player's mode layers, the crosshair's target and aim point, binocular and satellite events, the co-op tether |
+| [animation-components.md](animation-components.md) | The FaceFX component, the look-at twist, bone movers, and the human state table lookups |
+| [road-routes.md](road-routes.md) | The road-graph route search (GPS route), the new-vehicle fade-in, the camera probes and spawn timers, dynamic roads and the road registry |
+| [turrets-and-lights.md](turrets-and-lights.md) | How a turret picks the clear way round, vehicle brake and reversing lamps, the Xbox save dialog, hibernation's record pool |
+| [boot-and-frame.md](boot-and-frame.md) | System wiring at boot, level start, the millisecond clock and frame tasks |
+| [chatter-manager.md](chatter-manager.md) | Which barks are heard and when, chatter target words, frame pacing, vehicle takeover |
+| [ai-state-tree.md](ai-state-tree.md) | The AI state tree and its selectors, interest scoring, the stimulus pool |
+| [melee-and-state-machine-plumbing.md](melee-and-state-machine-plumbing.md) | Melee events, model state machine resources and their script machine, queue plumbing |
+| [ui-renderer-and-event-readers.md](ui-renderer-and-event-readers.md) | The Flash UI draw layer, kill volumes, event queues with several readers |
+| [pursuit-units-and-sm-instances.md](pursuit-units-and-sm-instances.md) | Pursuit units' leash, hunt order and spawn points; state machine instances; the heat grid |
+| [combat-mover-states-and-sight-queue.md](combat-mover-states-and-sight-queue.md) | The combat mover's state table, obstacle detours, the sight queue, the goal list |
+| [spawn-list-streaming.md](spawn-list-streaming.md) | Spawn lists, their 4-template rotation, the debris pools' slot list, atmosphere regions |
+| [weapon-system-and-event-queues.md](weapon-system-and-event-queues.md) | The weapon system's queues, shot owners, buffered contacts, more event queues |
+| [ai-behaviour-flags-and-actions.md](ai-behaviour-flags-and-actions.md) | The `AiBehavior` bits, AI action posts, remarks from stimuli, danger sectors |
+| [ai-world-state.md](ai-world-state.md) | The planner's current state bits, plan nodes, aim points, weapon rating |
+| [road-follower-and-mind-setup.md](road-follower-and-mind-setup.md) | The road follower, the driver's player check, block memory, eye heights, the mind's constructor |
+| [weapon-mounts-and-inventory.md](weapon-mounts-and-inventory.md) | Stow, equip, drop and pickup of a carried weapon, weapon mounts, magazine clip events |
+| [mind-path-trail.md](mind-path-trail.md) | A mind's path trail: nodes, corners, Hermite pieces, closest point; strongest percepts |
+| [round-pool-and-seekers.md](round-pool-and-seekers.md) | The round pool's trim, homing seekers' targets, weapons put in the hand or thrown away |
+| [gravity-scale-and-seat-helpers.md](gravity-scale-and-seat-helpers.md) | Thrown items' extra fall, impact queue post, exit slide ticks, seat and claim helpers |
+| [heli-idle-and-rider-exit.md](heli-idle-and-rider-exit.md) | The `HeliIdle` task, leaving a seat, snapping to ground or falling |
+| [debris-pool-weight-and-sets.md](debris-pool-weight-and-sets.md) | The debris pools' slot weight and clear, slot overrides, small sets |
+| [scripted-mind-setup-and-hearing.md](scripted-mind-setup-and-hearing.md) | A person's mind: behaviour switches from the template, the loudest sound, passengers leaving |
+| [last-822-turret-aim-and-turns.md](last-822-turret-aim-and-turns.md) | AI turret aim, the 45° facing dead zone, combat end, junction turn choices |
+| [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
+| [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
+| [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
+| [weapons.md](weapons.md) | The 360's guns: the fire cycle and its carried cooldown, reloads, rounds that fly (no hitscan), the drop over range, headshots, hits into cars |
+| [stimuli.md](stimuli.md) | The 360's AI stimuli: what each person, vehicle and event offers to be seen and heard, the refresh tiers, the event radii and the noise classes |
+| [ai-minds.md](ai-minds.md) | The 360's AI minds: the manager's time budget, one mind's update, percepts and attitude, the ten percept handlers, and the goal list (priorities, decay, the 5 percent margin, the idle goal) |
+| [ai-planner.md](ai-planner.md) | The 360's AI planner: all 57 tasks with weights and callbacks, how a plan is built and run, abort tests and plan end, and how tasks drive the mover, cover and close combat |
+| [contracts.md](contracts.md) | The engine's side of contracts: what contract start and end do, the mission-state poll, and mission-gated chatter |
+| [ai-driving.md](ai-driving.md) | AI driving: what the port already has, the road task, lane choice and changes, and the seven reactions to a car close ahead |
+| [ai-vehicle-following.md](ai-vehicle-following.md) | AI vehicle driving, the rest: the whole picture against the port, the path follower's reach, point search, stuck time and forward ray, the `Follow` role, convoys and escorts |
+| [animation-graph.md](animation-graph.md) | The 360's animation graph: the per-person driver (key, rebuild, `Complete`), node kinds, blends and bone partitions, and the seat-idle and drive-by sub-graphs |
+| [animation-events.md](animation-events.md) | Clip events (the event queue, its seven readers, all 30 event names and what each does), per-bone blending and the five bone partitions, the action-over-locomotion layers, who hears `Complete`, and the port checklist |
+| [factions.md](factions.md) | Factions: standing lives in the scripts; the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes; the strike plane spawn and exit point |
+| [economy.md](economy.md) | Faction mood and the economy: relations, cash and fuel, bribes, the shop, rewards, supply drops, and the faction-zone trespass detector the port lacks |
+| [audio.md](audio.md) | Audio's gameplay side: the sound frame, how an event becomes a cue (the `Sounds` table's scoring), contact and vehicle events, radios, and the Pal steps that change what is heard |
+| [audio-system.md](audio-system.md) | Audio, part 2: the bank manager, the music player's decks and crossfades at markers, the frame's hand-off to Pal, one-shot pools, the cue limit and variations |
+| [damage.md](damage.md) | Damage: fire areas and what burns, invincible flags, a ridden vehicle's damage stages and chatter, and the damage components (`BuildingDestruction` is never read) |
+| [kit.md](kit.md) | The player's kit: inventory records and slots, reload rules, grenades and C4 into the hand, the throw's speed curve, weapon offers and vehicle pickups |
+| [usables.md](usables.md) | Mounted guns (limits, couplings), paired doors, usable components; no overheating; outposts run by scripts |
+| [civilians.md](civilians.md) | Passers-by: brains, sidewalks and chats, panic causes, flee, cower, fake dead; no vault; melee and swimming already ported |
+| [flight.md](flight.md) | Helicopters and boats checked (no damage spin), strike planes' flight: curve, bank, drops, lead-in, leaving at the map edge |
+| [support-strikes.md](support-strikes.md) | Support and air strikes: designators (smoke, laser), ordnance launch and fuses, cone and carpet patterns, the flyby path, helicopter delivery and pickup, costs, and the port checklist |
+| [progression.md](progression.md) | Unlocks, shop, PDA (script-side), the engine's achievement grants and leaderboard |
+| [vfx.md](vfx.md) | Particle effect pool and budgets, decals, camera shake; screen effects |
+| [particles.md](particles.md) | Particle effects in depth: template and component fields, keyed settings, how many particles and where, following objects, hardpoints and bones, when an effect ends, and the port checklist |
+| [death.md](death.md) | Health and regen, downed versus dead, co-op revive, retry and the load reset |
+| [lua-natives.md](lua-natives.md) | Every native the 360 registers, what the port answers, and the gaps ranked by script calls |
+| [lua-native-calls.md](lua-native-calls.md) | Each native's handler and the engine functions it calls past the binding layer ([full table](lua-native-calls.tsv)); the binding helpers; the used gaps with their callees |
+| [atmosphere.md](atmosphere.md) | What `Graphics.Atmosphere` does: each script key, how changes blend and restore, and the port checklist |
+| [components.md](components.md) | The object component tables: the record store, the registry (loader, schema version, slow reader), how the layer reader fills them, and all 215 components with their loaders, tables and methods |
+| [riders.md](riders.md) | Who rides in or on what: the seat and rider links, seat types, entrance scoring and seat claims, the hijack start, the blocked-entrance test, the rider's states and their enter, exit, seat-switch and hijack-abort handlers |
+| [roads.md](roads.md) | Roads and junctions: the runtime junction, its traffic controllers (stop sign, lights, yield queue, turn arms), the route graph, the road cursor, lane counters, destroyed roads |
+| [game-flow.md](game-flow.md) | Game flow and start-up: the 18 game-flow states and their handlers, the New Game chain, pause checks, the ini and wad start-up, and the 37 per-kind resource registries |
+| [vehicle-physics.md](vehicle-physics.md) | Physics actors (13 classes and their kinds), the shared actor interface, Havok actions and listeners, the `_CarPhysicsV2` record layout, fixed handling for AI-driven cars, upside-down and car-hit events, no damage-to-handling path |
+| [reporters.md](reporters.md) | The 360's witness reports: infraction tallies, who reports the PMC and when, the `Report` callbacks |
 
 The audit behind both files was made from the code on `main` at `de7ea9d`
 and the project's notes. It was done without the PC: nothing here was

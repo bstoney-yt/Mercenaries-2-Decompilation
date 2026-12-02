@@ -47,9 +47,7 @@
 //! [`Action::Reset`], which stays on the keys).
 //! Invented where the alpha has a thing the layout doesn't: LT raises the
 //! weapon as well on foot ([`Action::Aim`], as crouch does on the keys);
-//! the d-pad's right sets off C4 on foot ([`Action::Detonate`]); the
-//! d-pad's up and down move to the next seat in a vehicle
-//! ([`Action::Seat`], as the helicopter's `Seat Menu`); L3 latches sprint
+//! the d-pad's right sets off C4 on foot ([`Action::Detonate`]); L3 latches sprint
 //! until the stick comes back to rest; the left stick under half way
 //! walks ([`Action::Walk`]); the right stick turns at up to [`LOOK_RATE`]
 //! mouse counts a second, squared for fine aim.
@@ -378,6 +376,22 @@ pub struct Pad {
     pub camera: m2_engine::pad_camera::LookCamera,
     /// A car's or a boat's chase camera's look ([`Mode::Car`]).
     pub car_camera: m2_engine::pad_camera::CarLook,
+    /// A tank's: its seat's look tuning (set while she drives one with a
+    /// `CameraTank`) and its state ([`Mode::Tank`]).
+    pub tank_tuning: Option<m2_engine::pad_camera::TankLookTuning>,
+    pub tank_camera: m2_engine::pad_camera::TankLook,
+    /// An emplaced gun's: its turret camera's tuning while she mans one
+    /// with a `CameraTurret`, and its state.
+    pub turret_tuning: Option<m2_engine::pad_camera::TurretLookTuning>,
+    pub turret_camera: m2_engine::pad_camera::TurretLook,
+    /// The gun's base heading while she mans one (its turret camera's
+    /// limits are about it), and her view's yaw now.
+    pub turret_base: Option<f32>,
+    pub yaw: f32,
+    /// A helicopter's: its pilot camera's tuning while she flies one with
+    /// a `CameraHelicopter`, and its state.
+    pub heli_tuning: Option<m2_engine::pad_camera::HeliLookTuning>,
+    pub heli_camera: m2_engine::pad_camera::HeliLook,
     /// She is aiming in: the camera's aimed presets.
     pub aiming: bool,
     /// The held item's camera row ([`m2_engine::pad_camera::camera_row`]),
@@ -392,8 +406,9 @@ pub struct Pad {
     /// The pause menu's Vibration (`gameRumbleVar`): off, [`Pad::rumble`]
     /// shakes nothing.
     pub rumble_on: bool,
-    /// Seconds of shaking left ([`Pad::rumble`]).
-    shaking: f64,
+    /// The shakes going: seconds since each began and its length
+    /// ([`Pad::rumble`]).
+    shakes: Vec<(f64, f64)>,
     /// The left stick's pushes up and down step a menu as the d-pad
     /// does ([`Pad::stick_steps`]): set while a dialog box is up.
     pub stick_menu: bool,
@@ -412,33 +427,38 @@ pub struct Pad {
     captured: Option<Button>,
 }
 
-/// How hard the motors run while the scripts shake the pad, left (heavy)
-/// and right (light), 0 to 1 (invented: `Pg.Rumble` names only who and
-/// for how long).
-pub const RUMBLE: [f32; 2] = [0.6, 0.6];
-
 impl Pad {
-    /// The scripts shake the player's pad for `seconds` (`Pg.Rumble`, the
-    /// hijack scripts' failed press: 0.3 s and 1 s); a longer shake
-    /// already going keeps going.
+    /// Shakes the player's pad for `seconds` (the rumble queue:
+    /// `Pg.Rumble`, the hijack scripts' failed press; a fall's impact).
     pub fn rumble(&mut self, seconds: f64) {
         if self.rumble_on && seconds > 0.0 {
-            self.shaking = self.shaking.max(seconds);
+            self.shakes.push((0.0, seconds));
         }
     }
 
-    /// The motors' speeds for the next `dt` seconds, and the shake's
-    /// count down: [`RUMBLE`] while shaking, else stopped.
+    /// The motors' speeds, left and right, for the next `dt` seconds.
+    ///
+    /// From the 360 code (the pad's rumble update 0x8226EB18, each shake
+    /// made by 0x8226F070): every shake runs while its time is no more
+    /// than its length, each motor by a curve of `t`, its time over its
+    /// length, held to 0..1, the strongest of the shakes going taken:
+    /// the left `t - t^2` (0 at either end, 0.25 halfway), the right
+    /// `1 - t + t^2` (1 at either end, 0.75 halfway).
     fn shake(&mut self, dt: f64) -> [f32; 2] {
         if !self.rumble_on {
-            self.shaking = 0.0;
+            self.shakes.clear();
         }
-        if self.shaking > 0.0 {
-            self.shaking = (self.shaking - dt).max(0.0);
-            RUMBLE
-        } else {
-            [0.0; 2]
+        let mut out = [0.0f32; 2];
+        for (at, length) in &self.shakes {
+            let t = (*at / *length) as f32;
+            out[0] = out[0].max((t - t * t).clamp(0.0, 1.0));
+            out[1] = out[1].max((1.0 - t + t * t).clamp(0.0, 1.0));
         }
+        for s in &mut self.shakes {
+            s.0 += dt;
+        }
+        self.shakes.retain(|s| s.0 <= s.1);
+        out
     }
     /// Reads the pad and feeds `input` (a no-op without one). `mode`
     /// picks the layout; `dt` is the seconds since the last read. Answers
@@ -597,9 +617,42 @@ impl Pad {
         }
         // Look. On foot as the 360's camera turns ([`look_on_foot`]);
         // elsewhere squared, so small pushes aim finely.
-        if mode == Mode::OnFoot {
+        if let Some(t) = self.turret_tuning {
+            // Manning a gun, or driving from a seat that aims one (the
+            // M113 AA's), as the 360's turret camera turns
+            // ([`m2_engine::pad_camera::TurretLook`]); at a limit, pushing
+            // on drops its eased value first.
+            use m2_engine::pad_camera as cam;
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = cam::stick(x, y);
+            if let Some(base) = self.turret_base {
+                let yaw_at = cam::turret_at(self.yaw, base, t.yaw);
+                let pitch_at = cam::turret_at(self.pitch, 0.0, t.pitch_up());
+                self.turret_camera.hold(stick, yaw_at, pitch_at);
+            }
+            let (yaw, pitch) = self.turret_camera.step(stick, &t, dt as f32);
+            input.pad_turn(f64::from(yaw), f64::from(pitch));
+        } else if mode == Mode::OnFoot {
             let (yaw, pitch) = self.look_on_foot(&s, dt as f32);
             input.pad_turn(yaw, pitch);
+        } else if let (Mode::Helicopter, Some(t)) = (mode, self.heli_tuning) {
+            // As the 360's helicopter camera: pitch only, slowed into its
+            // limits ([`m2_engine::pad_camera::HeliLook`]).
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = m2_engine::pad_camera::stick(x, y);
+            let pitch = self.heli_camera.step(stick, self.pitch, &t, dt as f32);
+            self.pitch += pitch;
+            input.pad_turn(0.0, f64::from(pitch));
+        } else if let (Mode::Tank, Some(t)) = (mode, self.tank_tuning) {
+            // As the 360's tank camera turns: its seat's speeds and
+            // inertia, linear ([`m2_engine::pad_camera::TankLook`]).
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = m2_engine::pad_camera::stick(x, y);
+            let (yaw, pitch) = self.tank_camera.step(stick, &t, dt as f32);
+            input.pad_turn(f64::from(yaw), f64::from(pitch));
         } else if mode == Mode::Car {
             // As the 360's car camera turns: the camera's own dead zone,
             // eased, linear ([`m2_engine::pad_camera::CarLook`]).
@@ -865,13 +918,19 @@ mod tests {
         p.rumble(1.0);
         assert_eq!(p.shake(0.1), [0.0; 2]);
         p.rumble_on = true;
-        p.rumble(0.3);
+        // A deadly fall's second: the left motor rises to a quarter
+        // halfway and falls off, the right runs full at the ends and
+        // three quarters halfway; then it is over.
         p.rumble(1.0);
-        p.rumble(0.3);
-        for _ in 0..4 {
-            assert_eq!(p.shake(0.25), RUMBLE);
-        }
-        assert_eq!(p.shake(0.25), [0.0; 2]);
+        assert_eq!(p.shake(0.5), [0.0, 1.0]);
+        assert_eq!(p.shake(0.5), [0.25, 0.75]);
+        assert_eq!(p.shake(0.5), [0.0, 1.0]);
+        assert_eq!(p.shake(0.5), [0.0; 2]);
+        // Two at once: the strongest of each.
+        p.rumble(1.0);
+        p.rumble(0.15);
+        assert_eq!(p.shake(0.5), [0.0, 1.0]);
+        assert_eq!(p.shake(0.1), [0.25, 0.75]);
         p.rumble(1.0);
         p.rumble_on = false;
         assert_eq!(p.shake(0.1), [0.0; 2]);
@@ -881,6 +940,25 @@ mod tests {
         PadState {
             buttons,
             ..PadState::default()
+        }
+    }
+
+    #[test]
+    fn in_a_vehicle_y_only_gets_out_and_the_d_pad_shows_the_counters() {
+        // The 360's vehicle input (0x8242E7A0): Y (the action button)
+        // sends an exit only; the d-pad's up and down send
+        // `ShowAllCounters`. No button moves her to another seat.
+        for layout in [DRIVING, TANK, HELICOPTER] {
+            let on = |b: Button| -> Vec<Action> {
+                layout
+                    .iter()
+                    .filter(|&&(x, _)| x == b)
+                    .map(|&(_, a)| a)
+                    .collect()
+            };
+            assert_eq!(on(Button::Y), [Action::Use]);
+            assert_eq!(on(Button::DpadUp), [Action::Seat]);
+            assert_eq!(on(Button::DpadDown), [Action::Seat]);
         }
     }
 

@@ -95,6 +95,10 @@ pub struct VehicleTuning {
     /// A car's or a boat's driver camera's preset (its
     /// `CameraCarPresetLink`'s `PresetTemplate`'s `CameraCarPreset`).
     pub car_camera: Option<crate::pad_camera::CarPreset>,
+    /// A helicopter's pilot camera's stick look (its `CameraHelicopter`'s
+    /// `PitchSpeed`, `MinPitch`/`MaxPitch`, `PitchLimitCushion` and pitch
+    /// inertias).
+    pub heli_camera: Option<crate::pad_camera::HeliLookTuning>,
 }
 
 /// How a tracked vehicle drives, from its `_TankPhysics` (names from the
@@ -675,8 +679,13 @@ pub struct EngineTuning {
     pub primary: f32,
     pub gears: [f32; 5],
     pub reverse: f32,
-    /// The rear wheels' radius, metres (`RearWheelRadius` 0.39).
+    /// The rear wheels' radius, metres (`RearWheelRadius` 0.39), and the
+    /// front's (`FrontWheelRadius`). The 360 code keeps each wheel's own
+    /// at its +0x108 (0x8219EF90) and both the engine's speed
+    /// (0x8219E678) and the drive's push (0x8219CAE8) go by it, not the
+    /// model's wheels; both default to 0.42 (0x823EB210).
     pub radius: f32,
+    pub front_radius: f32,
     /// Of its most torque, what it gives at idle and at its most rpm
     /// (`TorqueFactorAtMinRPM` 0.8 and `TorqueFactorAtMaxRPM` 1.0).
     pub torque_at: (f32, f32),
@@ -1133,11 +1142,23 @@ impl EngineTuning {
         gears: [3.0, 2.25, 1.5, 0.75, 0.4],
         reverse: 1.0,
         radius: 0.42,
+        front_radius: 0.42,
         torque_at: (1.0, 1.0),
         reverse_speed: 50.0 / 3.6,
         slip: 2000.0,
         split: 1.0,
     };
+
+    /// The template radius of a front (`true`) or rear wheel, metres,
+    /// as the engine and the drive see it (the 360 code's wheel +0x108).
+    pub fn wheel_radius(&self, front: bool) -> f32 {
+        if front {
+            self.front_radius
+        } else {
+            self.radius
+        }
+        .max(0.05)
+    }
 
     /// A gear's ratio, final drive included (0 reverse, backwards; a gear
     /// it hasn't, 0).
@@ -1527,6 +1548,9 @@ pub struct TankCamera {
     /// `MaxPitch`).
     pub pitch: f32,
     pub pitch_range: (f32, f32),
+    /// How the right stick turns it ([`crate::pad_camera::TankLook`]):
+    /// `YawSpeed`, `PitchSpeed` and the input inertias.
+    pub look: Option<crate::pad_camera::TankLookTuning>,
 }
 
 /// A main gun: the weapon its `PhysicalLink` mounts, the ammunition that
@@ -1744,6 +1768,28 @@ pub fn human_motion(db: &Layer<'_>) -> HashMap<u32, crate::on_foot::HumanMotion>
         .collect()
 }
 
+/// Every person template's whole `_HumanPhysics` record
+/// ([`crate::on_foot::HumanPhysics`], all 33 fields), by id; a field the
+/// record lacks keeps the program's default.
+pub fn human_physics(db: &Layer<'_>) -> HashMap<u32, crate::on_foot::HumanPhysics> {
+    use crate::on_foot::{HUMAN_PHYSICS, HumanPhysics};
+    let physics = Table::new(db, "_HumanPhysics");
+    physics
+        .records
+        .keys()
+        .filter_map(|&id| {
+            let record = physics.of_template(id).first()?;
+            let mut p = HumanPhysics::default();
+            for (v, (name, _)) in p.values.iter_mut().zip(HUMAN_PHYSICS) {
+                if let Some(x) = physics.float(record, name_hash(name)) {
+                    *v = x;
+                }
+            }
+            Some((id, p))
+        })
+        .collect()
+}
+
 /// Every person template's `_HumanPhysics` `TossGetupSeconds` (+0x80; 3.0
 /// on every human template, PC data), by id: how long someone thrown off
 /// a vehicle lies before getting up (0x822A1B70's toss, through
@@ -1817,6 +1863,31 @@ pub fn human_animation_sets(db: &Layer<'_>) -> HashMap<u32, (u32, u32)> {
 /// pick its camera row ([`crate::pad_camera::camera_row`]). From samples:
 /// every weapon's category is 3, its yaw speed 0.35 (the RPG) to 1.5 (the
 /// pistols).
+/// Each template's turret camera, by id: its first `CameraTurret`
+/// record's speeds, limits and inertias (an emplaced gun's, a gunner
+/// seat's; [`crate::pad_camera::TurretLook`]).
+pub fn turret_cameras(db: &Layer<'_>) -> HashMap<u32, crate::pad_camera::TurretLookTuning> {
+    let table = Table::new(db, "CameraTurret");
+    table
+        .templates()
+        .filter_map(|t| Some((t, turret_look(&table, table.of_template(t).first()?)?)))
+        .collect()
+}
+
+/// A `CameraTurret` record's look ([`crate::pad_camera::TurretLookTuning`]).
+fn turret_look(table: &Table<'_>, r: &[u8]) -> Option<crate::pad_camera::TurretLookTuning> {
+    let f = |n: &str| table.float(r, name_hash(n));
+    let (yaw_in, pitch_in) = (f("YawInputInertia")?, f("PitchInputInertia")?);
+    Some(crate::pad_camera::TurretLookTuning {
+        yaw_speed: f("YawSpeed")?,
+        pitch_speed: f("PitchSpeed")?,
+        yaw: (f("YawMin")?, f("YawMax")?),
+        pitch: (f("PitchMin")?, f("PitchMax")?),
+        yaw_keep: [yaw_in, yaw_in, f("YawNoInputInertia")?],
+        pitch_keep: [pitch_in, pitch_in, f("PitchNoInputInertia")?],
+    })
+}
+
 pub fn camera_modifiers(db: &Layer<'_>) -> HashMap<u32, (u32, f32)> {
     let table = Table::new(db, "HumanCameraModifier");
     let (category, yaw) = (name_hash("RotationSpeed"), name_hash("YawSpeed"));
@@ -1877,6 +1948,10 @@ pub struct HandGun {
     pub hint: Option<crate::weapons::FireHint>,
     /// Rounds a shot (`iBulletsPerShot`: the shotgun's 10, else 1).
     pub pellets: u32,
+    /// `MaxAimAngleAi`, radians (15 degrees when the record gives none):
+    /// how far off a soldier's facing he fires it
+    /// ([`crate::weapons::ai_hand_arc`]).
+    pub aim_ai: f32,
 }
 
 impl HandGun {
@@ -1893,6 +1968,7 @@ impl HandGun {
             damage_key: w.ammo.key,
             hint: w.hint,
             pellets: w.pellets,
+            aim_ai: w.aim_ai,
         }
     }
 }
@@ -1932,6 +2008,10 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
                         .word(r, name_hash("iBulletsPerShot"))
                         .map_or(1, |c| c & 0xff)
                         .max(1),
+                    aim_ai: weapon
+                        .float(r, name_hash("MaxAimAngleAi"))
+                        .unwrap_or(15.0)
+                        .to_radians(),
                 },
             ))
         })
@@ -2068,6 +2148,18 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                             camera.float(r, name_hash("MinPitch"))?,
                             camera.float(r, name_hash("MaxPitch"))?,
                         ),
+                        look: (|| {
+                            let f = |n: &str| camera.float(r, name_hash(n));
+                            Some(crate::pad_camera::TankLookTuning {
+                                yaw_speed: f("YawSpeed")?,
+                                pitch_speed: f("PitchSpeed")?,
+                                keep: [
+                                    f("InputInertiaDefault")?,
+                                    f("InputInertiaDifferentSign")?,
+                                    f("InputInertiaNoInput")?,
+                                ],
+                            })
+                        })(),
                     })
                 })(),
                 // Its main gun: of the weapons it mounts, the slowest to
@@ -2098,6 +2190,8 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         ],
                         reverse: f("GearRatioReverse")?,
                         radius: f("RearWheelRadius")?,
+                        front_radius: f("FrontWheelRadius")
+                            .unwrap_or(EngineTuning::DEFAULT.front_radius),
                         torque_at: (f("TorqueFactorAtMinRPM")?, f("TorqueFactorAtMaxRPM")?),
                         reverse_speed: f("ReverseMaxSpeed")? / 3.6,
                         slip: f("GearSlipRPM")
@@ -2110,6 +2204,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                     (e.torque > 0.0
                         && e.primary > 0.0
                         && e.radius > 0.05
+                        && e.front_radius > 0.05
                         && e.gears[0] > 0.0
                         && e.rpm.0 < e.rpm.1
                         && e.rpm.1 < e.rpm.2)
@@ -2365,6 +2460,27 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         heli_camera.float(r, CHASE_DISTANCE)?,
                         heli_camera.float(r, name_hash("DefaultPitch"))?,
                     ))
+                })(),
+                heli_camera: (|| {
+                    let records = heli_camera.of_template(id);
+                    let seat = name_hash("SeatName");
+                    let r = records
+                        .iter()
+                        .find(|r| heli_camera.word(r, seat) == Some(name_hash("seat_driver")))
+                        .or(records.first())?;
+                    let f = |n: &str| heli_camera.float(r, name_hash(n));
+                    let input = f("PitchInputInertia")?;
+                    Some(crate::pad_camera::HeliLookTuning {
+                        pitch_speed: f("PitchSpeed")?,
+                        pitch: (f("MinPitch")?, f("MaxPitch")?),
+                        cushion: f("PitchLimitCushion")?,
+                        keep: [input, input, f("PitchNoInputInertia")?],
+                        yaw_lag: f("YawLag")?,
+                        roll_amp: f("RollAmp")?,
+                        roll_lag: f("RollLag")?,
+                        pitch_amp: f("PitchAmp")?,
+                        pitch_lag: f("PitchLag")?,
+                    })
                 })(),
                 car_camera: (|| {
                     // The driver's seat's link, else its first; its
@@ -2688,6 +2804,7 @@ mod tests {
             gears: [4.0, 3.1, 2.4, 2.0, 1.5],
             reverse: 3.7,
             radius: 0.39,
+            front_radius: 0.39,
             torque_at: (0.8, 1.0),
             reverse_speed: 55.0 / 3.6,
             slip: 1000.0,
