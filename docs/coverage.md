@@ -103,6 +103,14 @@ is the judgement of what is actually ported.
 | 2026-12-02 | AI behaviour flags and actions ([ai-behaviour-flags-and-actions.md](fidelity/ai-behaviour-flags-and-actions.md)): the 15 `AiBehavior` bits (13 named), the mind's action posts and their network messages, remarks from stimuli, 8 danger sectors, 10 mind timers; 37 functions cited | 37 | 7,755 (20.0%) |
 | 2026-12-02 | AI world state ([ai-world-state.md](fidelity/ai-world-state.md)): the code that sets the planner's current state bits, the forced run-stop-board chain, plan nodes and the task registry, aim points on a target's parts, weapon rating; 36 functions cited | 36 | 7,791 (20.1%) |
 | 2026-12-02 | Road follower and mind set-up ([road-follower-and-mind-setup.md](fidelity/road-follower-and-mind-setup.md)): the road driver's player-in-the-way check, the junction arm scan, lane state and steering window, a 16-entry block memory, eye heights, the mind's constructor; 35 functions cited | 35 | 7,826 (20.2%) |
+| 2026-12-02 | Weapon mounts and inventory moves ([weapon-mounts-and-inventory.md](fidelity/weapon-mounts-and-inventory.md)): stow, equip, drop and pickup of a carried weapon, the mount it hangs on, the magazine clip events, contact reads by reader bit; also AiBehavior bit 0x40 named `NoHorn`; 28 functions cited | 28 | 7,854 (20.2%) |
+| 2026-12-02 | A mind's path trail ([mind-path-trail.md](fidelity/mind-path-trail.md)): trail nodes 0.55 m apart, corner nodes, Hermite tangents scaled by 2(1 − k), the closest-point search, the 16 strongest percepts and a crowding factor, a three-ray probe; 28 functions newly cited | 28 | 7,882 (20.3%) |
+| 2026-12-02 | Round pool trim and homing seekers ([round-pool-and-seekers.md](fidelity/round-pool-and-seekers.md)): over 50 rounds, one older than 200 ticks is removed per tick; seeker threshold lists and the target switch timer; weapons put in the hand or thrown away; 26 functions cited | 26 | 7,908 (20.4%) |
+| 2026-12-02 | Gravity scale forces and seat helpers ([gravity-scale-and-seat-helpers.md](fidelity/gravity-scale-and-seat-helpers.md)): thrown items fall at the world pull plus 9.8 × (GravityScale − 1), the impact queue post, exit slide ticks, whether a seat can be taken, a 1.1× claim margin; 24 functions newly cited | 24 | 7,932 (20.4%) |
+| 2026-12-02 | The helicopter idle task and leaving a seat ([heli-idle-and-rider-exit.md](fidelity/heli-idle-and-rider-exit.md)): `HeliIdle` move, circle and hover with random inputs every 0.5 s; exit search and slide; snap to ground from 0.1 m, fall from 3 m; 30 functions newly cited | 30 | 7,962 (20.5%) |
+| 2026-12-02 | Debris pool weight and small sets ([debris-pool-weight-and-sets.md](fidelity/debris-pool-weight-and-sets.md)): a slot's weight 0.5 × (1 − age/5) + 0.5 × importance, the pool clear, eight-slot overrides; 22 functions newly cited | 22 | 7,984 (20.6%) |
+| 2026-12-02 | A person's mind: set-up and hearing ([scripted-mind-setup-and-hearing.md](fidelity/scripted-mind-setup-and-hearing.md)): `AiLimits` field order into the behaviour word, what `VIP` and switch 0x1 do, the loudest sound by 2, 5 and 10 m bands, passengers leave on a hostile boarder; 22 functions newly cited | 22 | 8,006 (20.6%) |
+| 2026-12-02 | The last of 0x8220-0x822F ([last-822-turret-aim-and-turns.md](fidelity/last-822-turret-aim-and-turns.md)): AI turret aim from the eye +1.3 m with an error check, the 45° facing dead zone, combat end, junction turn choices; every function of the range but zlib is now cited; 6 functions newly cited | 6 | 8,012 (20.6%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -115,12 +123,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 7,826
+row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 8,012
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,429 | 69% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,615 | 71% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -131,7 +139,7 @@ functions).
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,095 | 651 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,617 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,803 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |

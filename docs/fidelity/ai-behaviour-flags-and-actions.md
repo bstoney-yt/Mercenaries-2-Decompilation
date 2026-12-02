@@ -4,7 +4,7 @@ This page covers the uncited functions of 0x822D0000-0x822D7FFF of the
 Xbox 360 program:
 
 - the **`AiBehavior` switches** as the code stores them: fifteen named
-  bits, thirteen of them now named;
+  bits, fourteen of them now named;
 - the **action posts** a mind makes for its person (aim, fire, use the
   second weapon, stop, handbrake), each also sent to the other machine
   in a networked game;
@@ -38,7 +38,7 @@ now given to these functions in the project's Ghidra database
   | 0x8 | 0x66FDB15E | `NoCrouch` |
   | 0x10 | 0x236D1336 | `NoProne` |
   | 0x20 | 0x26EB8797 | `NoAlarm` |
-  | 0x40 | 0xE944802F | Open |
+  | 0x40 | 0xE944802F | `NoHorn` (named in round 36, [weapon-mounts-and-inventory.md](weapon-mounts-and-inventory.md)) |
   | 0x80 | 0x1BD4FD36 | `NoCapture` |
   | 0x100 | 0x41C67E5E | `NoReport` |
   | 0x200 | 0x6A96B9B9 | `NoCover` |
@@ -49,6 +49,9 @@ now given to these functions in the project's Ghidra database
   | 0x4000 | 0x528A268C | `NoExitVehicle` |
 
   An unknown hash changes nothing.
+  The template sets twelve of the bits from its `AiLimits` record;
+  `VIP`, `NoCover` and bit 0x1 come only from scripts
+  ([scripted-mind-setup-and-hearing.md](scripted-mind-setup-and-hearing.md)).
 - Traced: the **action posts** (`AiAct_*`). Each acts on the person's
   weapon or the move bus (0x83238F90), then, in a networked game with
   more than one player, sends a message of its own kind to the host:
@@ -96,8 +99,8 @@ now given to these functions in the project's Ghidra database
   starts at 0 with a period of **8 to 10 s** at random (the second is
   halved, 4 to 5 s); `MindTimers_Tick` 0x822D7238 counts them down.
 - The port: `m2-engine/src/ai.rs` reads ten of the switches from the
-  template database; it lacks `VIP`, `NoReport` and `NoCover` and the
-  two unnamed bits. It has no danger sectors and does not mirror AI
+  template database; it lacks `VIP`, `NoReport`, `NoCover` and `NoHorn` and the
+  unnamed bit. It has no danger sectors and does not mirror AI
   actions over the network (co-op is parked).
 
 ## The mind (recovered code)
@@ -133,7 +136,7 @@ now given to these functions in the project's Ghidra database
 
 | What | 360 | Rust |
 |---|---|---|
-| Behaviour switches | 15 bits, 13 named | 10 read |
+| Behaviour switches | 15 bits, 14 named | 10 read |
 | Remarks from stimuli | `Spot`, `Damage`, `Destroy`, `Hijack` at 25 / 50 m | not checked |
 | Danger sectors | 8, fade 0.986, flee 50 m at 0.4 | none |
 | Mind timers | 10, 8 to 10 s | not checked |
@@ -160,6 +163,6 @@ For the port: count the templates whose `AiBehavior` sets `NoCover`,
 
 ## Still open
 
-- Bits 0x1 and 0x40, and remark 0x939E5ED5.
+- Bit 0x1 and remark 0x939E5ED5.
 - What the step of `DangerSectors_Decay` is (per frame or per think).
 - Move kinds 3 and 4 on queue 0x831BB988.

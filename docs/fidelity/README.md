@@ -51,6 +51,14 @@ per-item exception only when the original data or code proves it.
 | [ai-behaviour-flags-and-actions.md](ai-behaviour-flags-and-actions.md) | The `AiBehavior` bits, AI action posts, remarks from stimuli, danger sectors |
 | [ai-world-state.md](ai-world-state.md) | The planner's current state bits, plan nodes, aim points, weapon rating |
 | [road-follower-and-mind-setup.md](road-follower-and-mind-setup.md) | The road follower, the driver's player check, block memory, eye heights, the mind's constructor |
+| [weapon-mounts-and-inventory.md](weapon-mounts-and-inventory.md) | Stow, equip, drop and pickup of a carried weapon, weapon mounts, magazine clip events |
+| [mind-path-trail.md](mind-path-trail.md) | A mind's path trail: nodes, corners, Hermite pieces, closest point; strongest percepts |
+| [round-pool-and-seekers.md](round-pool-and-seekers.md) | The round pool's trim, homing seekers' targets, weapons put in the hand or thrown away |
+| [gravity-scale-and-seat-helpers.md](gravity-scale-and-seat-helpers.md) | Thrown items' extra fall, impact queue post, exit slide ticks, seat and claim helpers |
+| [heli-idle-and-rider-exit.md](heli-idle-and-rider-exit.md) | The `HeliIdle` task, leaving a seat, snapping to ground or falling |
+| [debris-pool-weight-and-sets.md](debris-pool-weight-and-sets.md) | The debris pools' slot weight and clear, slot overrides, small sets |
+| [scripted-mind-setup-and-hearing.md](scripted-mind-setup-and-hearing.md) | A person's mind: behaviour switches from the template, the loudest sound, passengers leaving |
+| [last-822-turret-aim-and-turns.md](last-822-turret-aim-and-turns.md) | AI turret aim, the 45° facing dead zone, combat end, junction turn choices |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |
