@@ -167,7 +167,12 @@ impl Strikes {
                 self.wanted.extend(model);
                 let speed = info.map_or(0.0, |i| i.speed);
                 let velocity = match launch {
-                    Launch::Velocity(v) => Vec3::from(*v),
+                    // The template's own speed, when it has one, along
+                    // the way given (0x82391B88).
+                    Launch::Velocity(v) if speed > 0.0 => {
+                        Vec3::from(*v).normalize_or(Vec3::NEG_Y) * speed
+                    }
+                    Launch::Velocity(v) | Launch::Exact(v) => Vec3::from(*v),
                     Launch::Along(d) => {
                         Vec3::from(*d).normalize_or(Vec3::NEG_Y)
                             * if speed > 0.0 { speed } else { FALL_SPEED }
@@ -261,7 +266,9 @@ impl Strikes {
                 // the point the value ahead under the ground.
                 &Fuse::Obstructed(near) => {
                     let ray = s.velocity.length() * dt * 2.0 + near;
-                    let met = physics.cast_ray(s.at, dir, ray).is_some_and(|(d, _)| d <= near);
+                    let met = physics
+                        .cast_ray(s.at, dir, ray)
+                        .is_some_and(|(d, _)| d <= near);
                     let under = s.velocity.y < 0.0 && {
                         let ahead = s.at + dir * near;
                         physics

@@ -86,8 +86,14 @@ impl Fuse {
 /// How ordnance sets off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Launch {
-    /// At this velocity (m/s), as the script gave it.
+    /// At this velocity (m/s), as the script gave it, its speed replaced
+    /// by the template's own when it has one (`Ordnance_Spawn`
+    /// 0x82391B88: the template's `ControllerVelocity` speed, when above
+    /// 0).
     Velocity([f32; 3]),
+    /// At exactly this velocity: a cone's bomblet
+    /// (`Ordnance_ConeSpawn` sets each one's speed itself).
+    Exact([f32; 3]),
     /// At its template's speed along this unit direction.
     Along([f32; 3]),
 }
@@ -381,7 +387,7 @@ fn cone_spawn(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiVa
             w,
             what.clone(),
             at,
-            Launch::Velocity(v),
+            Launch::Exact(v),
             Fuse::Impact,
             None,
             None,
