@@ -121,7 +121,7 @@ fn fly(j: &mut Jet, dt: f32) -> bool {
 
 impl Strikes {
     /// Starts what command `c` flies, if it is a strike's.
-    pub fn start(&mut self, c: &Command, templates: &Templates) {
+    pub fn start(&mut self, c: &Command, templates: &Templates, physics: Option<&Physics>) {
         match c {
             Command::Flyby {
                 guid,
@@ -130,7 +130,10 @@ impl Strikes {
                 to,
                 speed,
             } => {
-                let (from, to) = (Vec3::from(*from), Vec3::from(*to));
+                let (from, mut to) = (Vec3::from(*from), Vec3::from(*to));
+                if let Some(physics) = physics {
+                    to.y = clear_height(physics, to, PLANE_SIZE * 0.5);
+                }
                 let model = templates.get(what).and_then(|t| t.model);
                 let sound_set = templates
                     .id(what)
@@ -335,6 +338,30 @@ impl Strikes {
     }
 }
 
+/// A plane's size when its physics gives none, m (from the 360 code,
+/// 0x82392AE8: its physics record's +0x90, else 10). Which planes give
+/// one isn't read here, so every flyby takes this.
+const PLANE_SIZE: f32 = 10.0;
+
+/// How high a flyby passes over its mark `to` (from the 360 code,
+/// 0x82392AE8): its altitude, raised to clear what is there by `half`
+/// (half its size): the ground's height plus `half`, and the top of
+/// anything within `half` of the mark plus `half`. The ground and the
+/// tops are found by rays straight down at the mark and `half` from it
+/// each way (the 360 asks the ground and each object's box).
+fn clear_height(physics: &Physics, to: Vec3, half: f32) -> f32 {
+    const LOOK: f32 = 3000.0;
+    [Vec3::ZERO, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
+        .into_iter()
+        .filter_map(|o| {
+            let top = Vec3::new(to.x, LOOK * 0.5, to.z) + o * half;
+            physics
+                .cast_ray(top, Vec3::NEG_Y, LOOK)
+                .map(|(d, _)| top.y - d + half)
+        })
+        .fold(to.y, f32::max)
+}
+
 /// Turns `velocity` towards `target` by at most `turn` degrees a second,
 /// if it lies within `cone` degrees of where it is heading.
 
@@ -355,6 +382,24 @@ fn home(velocity: &mut Vec3, at: Vec3, target: Vec3, cone: f32, turn: f32, dt: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flyby over a 20 m tower passes 5 m over its top, and over open
+    /// ground keeps its altitude (0x82392AE8).
+    #[test]
+    fn a_flyby_clears_what_stands_at_its_mark() {
+        let mut physics = crate::npc::tests::ground();
+        physics.add_static(
+            m2_engine::StaticKey::Entity(5),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(2.0, 10.0, 2.0)),
+            Vec3::new(0.0, 10.0, 0.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let over = clear_height(&physics, Vec3::new(3.0, 12.0, 0.0), 5.0);
+        assert!((over - 25.0).abs() < 0.2, "{over}");
+        let open = clear_height(&physics, Vec3::new(200.0, 40.0, 0.0), 5.0);
+        assert_eq!(open, 40.0);
+    }
 
     #[test]
     fn homing_turns_no_faster_than_its_rate() {
@@ -385,6 +430,7 @@ mod tests {
                 owner: Some(1),
             },
             &Templates::default(),
+            None,
         );
         let physics = Physics::default();
         let (_, before, _) = s.ordnance().next().unwrap();
@@ -407,6 +453,7 @@ mod tests {
                 speed: 100.0,
             },
             &Templates::default(),
+            None,
         );
         let physics = Physics::default();
         for _ in 0..30 {
@@ -451,6 +498,7 @@ mod tests {
                 speed: 40.0,
             },
             &Templates::default(),
+            None,
         );
         let run_in = Vec3::new(50.0, 0.0, -300.0).length();
         let physics = Physics::default();

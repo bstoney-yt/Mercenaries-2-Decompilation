@@ -223,7 +223,8 @@ fn flyby(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> 
         what,
         from,
         to,
-        speed: n(6),
+        // 200 m/s when left out (from the 360 code, 0x823158D0).
+        speed: num(a.get(6)).unwrap_or(200.0),
     });
     if let Some(Value::Function(f)) = a.get(7) {
         let data = match a.get(8) {

@@ -7623,7 +7623,8 @@ fn strike(game: &mut Game, c: &Command) {
         .world
         .as_ref()
         .map_or(&none, |w| &w.index.template_db);
-    game.scene.strikes.start(c, templates);
+    let physics = game.scene.world.as_ref().map(|w| &w.physics);
+    game.scene.strikes.start(c, templates, physics);
     match c {
         // A smoke grenade, flare or beacon is thrown; the satellite and
         // laser designators are aimed ([`support::Aim`]).
