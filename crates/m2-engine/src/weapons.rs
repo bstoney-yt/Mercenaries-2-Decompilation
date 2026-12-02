@@ -121,6 +121,12 @@ pub struct Feel {
     /// Its muzzle flash's template (`MuzzleFlashTemplate`:
     /// `global_particle_muzzleflash_blue` for the carbine).
     pub flash: Option<u32>,
+    /// That template's own `Explosive`, if it has one: the 360 spawns the
+    /// flash as an object at the muzzle (Gun_ShotLoop 0x82283A10, flag
+    /// 0x40, through 0x82409B38), so it goes off as a blast, in its `Arc`
+    /// about the muzzle's facing. From samples: the tank guns', the
+    /// artillery's, the recoilless rifle's and a ship gun's.
+    pub flash_blast: Option<Blast>,
     /// The effect of a spent case thrown out (`ShellEjectTemplate`:
     /// `global_particle_shellsmall`), and the model node it flies from
     /// (`ShellEjectHardpoint`, see [`SHELL_HARDPOINT`]).
@@ -331,6 +337,13 @@ pub struct Blast {
     pub max_force: f32,
     /// Its `DamageKey` (`Explosion`, `ExplosionLarge`).
     pub key: Option<u32>,
+    /// Its `Explosive` `Detail`: how many rays it casts at a person before
+    /// hurting them ([`crate::blast_cover::mode`]); 0 when not read.
+    pub detail: u32,
+    /// Its `Explosive` `Arc`, degrees: above 0, it reaches only what lies
+    /// within half that of its facing ([`crate::blast_cover::in_arc`]); 0
+    /// all round.
+    pub arc: f32,
 }
 
 impl Blast {
@@ -1426,6 +1439,8 @@ impl Parts<'_> {
             min_damage: f("MinDamage").unwrap_or(0.0),
             max_force: f("MaxForce").unwrap_or(0.0),
             key: self.damage_key(id),
+            detail: Self::first(&self.explosive, id, name_hash("Detail")).unwrap_or(0),
+            arc: f("Arc").unwrap_or(0.0),
         })
     }
 
@@ -1611,6 +1626,9 @@ pub fn read(db: &Layer<'_>) -> Arms {
                             .filter(|&s| s != 0),
                         flash: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
                             .filter(|&f| f != 0),
+                        flash_blast: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
+                            .filter(|&f| f != 0)
+                            .and_then(|f| parts.own_blast(f)),
                         shell: Parts::first(&effects, id, SHELL).filter(|&s| s != 0),
                         shell_hardpoint: Parts::first(&effects, id, SHELL_HARDPOINT)
                             .filter(|&h| h != 0),
@@ -2135,6 +2153,8 @@ mod tests {
             min_damage: 0.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         let shell = Ammo {
             blast: Some(blast),

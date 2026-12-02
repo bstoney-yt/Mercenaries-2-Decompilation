@@ -8022,6 +8022,8 @@ mod tests {
             min_damage: 10.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         crate::combat::Manned {
             entity: 1,

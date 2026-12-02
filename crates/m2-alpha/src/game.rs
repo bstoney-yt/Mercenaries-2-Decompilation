@@ -544,6 +544,8 @@ impl Game {
                     min_damage: e.least,
                     max_force: e.force,
                     key: (e.kind != 0).then_some(e.kind),
+                    detail: 0,
+                    arc: 0.0,
                 })
             };
             combat.wreck_blasts = db
@@ -3352,6 +3354,7 @@ impl Game {
                 .iter()
                 .map(|b| (b.radius, b.damage, b.min_damage))
                 .collect();
+            let details: Vec<u32> = infos.iter().map(|b| b.detail).collect();
             // The strongest push of those going off together
             // ([`crate::destruct::together`]).
             let push = infos
@@ -3373,12 +3376,20 @@ impl Game {
             // The first is the blast itself; the rest (its frag) reach
             // further with the same push.
             if let Some(&(radius, damage, least)) = blasts.first() {
-                self.combat
-                    .blast(&mut field, at, radius, damage, least, ids.first().copied());
+                self.combat.blast(
+                    &mut field,
+                    at,
+                    radius,
+                    damage,
+                    least,
+                    (ids.first().copied(), details.first().copied()),
+                );
             }
-            for (&(radius, damage, least), &id) in blasts.iter().zip(&ids).skip(1) {
+            for ((&(radius, damage, least), &id), &detail) in
+                blasts.iter().zip(&ids).zip(&details).skip(1)
+            {
                 self.combat
-                    .harm_at(&mut field, at, radius, damage, least, id);
+                    .harm_at(&mut field, at, radius, damage, least, (id, Some(detail)));
             }
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);

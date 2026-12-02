@@ -184,6 +184,48 @@ the AI hears for a hit (see [stimuli.md](stimuli.md)). Traced:
 
 Open: which damage keys the five hashes are.
 
+## A blast on a person: stagger, never a knockdown
+
+Traced (2026-12-02), from the 360 code:
+
+- **The hit.** A blast's damage reaches a person as a hit record (built by
+  0x82157898, queued by 0x82287C70 in a ring of 512). The hit's attacker
+  (+0x18) is the object that carries the `RuntimeExplosion`, which is the
+  spawned explosion template's object.
+- **The damage event** (0x822889F8) applies health, the survival floor and
+  death. It drops any hit on a seated player whose seat lacks
+  `bIsPlayerVulnerable`. It chooses no reaction.
+- **The reaction** (the animation driver's handler 0x824203F0). It acts
+  only while the person's health is over 0.01:
+  - With damage of at least 2.0 it first tries the knockdown (0x82422480).
+  - Otherwise, or if the knockdown fails, it runs the stagger picker
+    (0x824220B0, ported as `m2_engine::stagger`). The two blast keys
+    0x16930AFE and 0xDC0A895F pick `StaggerLong`.
+- **Why a blast never knocks down.** The knockdown needs the attacker's
+  `PhysicsActor` (0x82184598) to be of kind 2, 3, 4, 8 or 10. No
+  explosion template has a physics component: over the data's 90
+  `Explosive` templates, the components are `CameraShake`, `DamageKey`,
+  `EffectModel`, `EffectTemplate`, `Explosive`, `GenericLOD`,
+  `HibernationControl`, `Label`, `MaterialMapping`, `ObjectScript`,
+  `PhysicalLink`, `RedEffectComponent`, `SoundEffect`, `Stimulus`,
+  `TimerResponse` and `TriggerOnTimer`. So a blast's attacker has no actor,
+  and a living person is staggered, never knocked down.
+- **The throw.** A blast throws only a person whose ragdoll already runs
+  (the explosion action's push, 0x8215C560; ported in #722): the dead,
+  and anyone already down.
+- **Knockdowns come from elsewhere:**
+  - a vehicle or other physics body striking a person (0x82422480 with a
+    vehicle attacker; 0x82179958 for objects, 3 s);
+  - a building collapse (0x823977C8, 5 s, ported as the collapse
+    knockdown);
+  - `Human.Knockdown`;
+  - the AI (0x822D9C10).
+
+The port already does this. `Npc::hurt_by_blast` staggers the living,
+`launch_person` throws the limp, and no blast calls a knockdown. Inferred:
+that a blast's spawned object has no `PhysicsActor` of its own, from the
+templates' components; the actor store's filling was not traced.
+
 ## Component tables
 
 Each table is registered by a small function and filled by a schema
