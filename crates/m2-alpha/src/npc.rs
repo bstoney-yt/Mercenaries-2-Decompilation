@@ -1406,6 +1406,9 @@ pub struct Npc {
     /// ([`m2_engine::ai_anchor`]): the scripts' (`Ai.Anchor`), or their
     /// spawner's.
     pub anchor: Option<Anchor>,
+    /// The fight's plan: the goal it was made for and its steps, run by
+    /// the 360's plan runtime ([`m2_engine::ai_plan_run`]).
+    plan: Option<(m2_engine::ai_plan::Request, m2_engine::ai_plan_run::PlanRun)>,
     /// Running to raise an alarm ([`People::raise_alarms`]).
     pub alarm: Option<AlarmRun>,
     /// Put out of a vehicle's seat ([`People::put_out`]): no spawn keeps
@@ -1879,6 +1882,7 @@ impl Npc {
             since_shot: f32::INFINITY,
             flee: None,
             anchor: None,
+            plan: None,
             alarm: None,
             put_out: false,
             down: None,
@@ -3189,7 +3193,7 @@ impl Npc {
         // cover service ([`CoverSearch`]), gone to at his `CombatSpeed`
         // (`HumanTakeCover`, 0x822B3970), held facing her. Within reach
         // again, the attack.
-        let beyond = distance > self.fire_hint().range;
+        let beyond = self.plan_fight(distance, seen) == Some("HumanTakeCover");
         if !beyond && self.mover.is_none() {
             // Back within reach from taking cover: the combat mover starts
             // afresh and asks for its own spots.
@@ -3636,6 +3640,54 @@ impl Npc {
 
     /// How he fires his gun: its `WeaponHint`, else the "Assault
     /// Rifle"'s ([`STAND_IN`]).
+    /// The fight's plan, made and run as the 360's mind does: its goal
+    /// from his gun's reach (`attack` within it, else `takecover`,
+    /// 0x822D8890, [`m2_engine::ai_plan::attack_or_cover`], his anchor's
+    /// radius stretching it); his state from him (`Mind_BuildWorldState`
+    /// 0x822E97F0); a new plan when the goal changes or the plan ends
+    /// (`Mind_Plan` 0x822D90D8, [`m2_engine::ai_plan::plan_for`]); then one
+    /// think of the plan ([`m2_engine::ai_plan_run::PlanRun::think`]).
+    /// The task now running, if any.
+    ///
+    /// Inferred: the fight's tasks (`HumanCombat`, `HumanTakeCover`) run
+    /// until the goal changes (their own done tests are not traced); the
+    /// step's work is the fight's existing attack and cover moves.
+    fn plan_fight(&mut self, distance: f32, seen: bool) -> Option<&'static str> {
+        use m2_engine::ai_plan::{self, Person};
+        use m2_engine::ai_plan_run::{Callbacks, PlanRun, Status};
+        struct Fight;
+        impl Callbacks for Fight {
+            fn think(&mut self, _task: &ai_plan::Task) -> Status {
+                Status::Running
+            }
+        }
+        let anchor = self.anchor.filter(Anchor::holds).map_or(0.0, |a| a.radius);
+        let request = ai_plan::attack_or_cover(distance, self.fire_hint().range, anchor);
+        if self.plan.as_ref().is_none_or(|(r, _)| *r != request) {
+            let person = Person {
+                speed: self.character.velocity.with_y(0.0).length(),
+                target: seen,
+                ..Person::default()
+            };
+            let now = ai_plan::world_state(&person);
+            self.plan = ai_plan::plan_for(now, request.goal(), &[]).map(|(steps, cost)| {
+                let names: Vec<_> = steps.iter().map(|t| t.name).collect();
+                eprintln!(
+                    "plan: {:08x} {request:?} at {distance:.0} m: {} (cost {cost})",
+                    self.spawn.unwrap_or(u32::MAX),
+                    names.join(" > ")
+                );
+                (request, PlanRun::new(steps))
+            });
+        }
+        let (_, run) = self.plan.as_mut()?;
+        let step = run.step().map(|t| t.name);
+        if run.think(&mut Fight).is_some() {
+            self.plan = None;
+        }
+        step
+    }
+
     fn fire_hint(&self) -> FireHint {
         self.gun.and_then(|g| g.hint).unwrap_or(STAND_IN)
     }
