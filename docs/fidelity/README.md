@@ -43,6 +43,7 @@ per-item exception only when the original data or code proves it.
 | [vfx.md](vfx.md) | Particle effect pool and budgets, decals, camera shake; screen effects |
 | [death.md](death.md) | Health and regen, downed versus dead, co-op revive, retry and the load reset |
 | [lua-natives.md](lua-natives.md) | Every native the 360 registers, what the port answers, and the gaps ranked by script calls |
+| [lua-native-calls.md](lua-native-calls.md) | Each native's handler and the engine functions it calls past the binding layer ([full table](lua-native-calls.tsv)); the binding helpers; the used gaps with their callees |
 | [atmosphere.md](atmosphere.md) | What `Graphics.Atmosphere` does: each script key, how changes blend and restore, and the port checklist |
 | [components.md](components.md) | The object component tables: the record store, the registry (loader, schema version, slow reader), how the layer reader fills them, and all 215 components with their loaders, tables and methods |
 | [riders.md](riders.md) | Who rides in or on what: the seat and rider links, seat types, entrance scoring and seat claims, the hijack start, the blocked-entrance test, the rider's states and their enter, exit, seat-switch and hijack-abort handlers |
