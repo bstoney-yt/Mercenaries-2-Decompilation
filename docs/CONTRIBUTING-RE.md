@@ -64,7 +64,7 @@ counts and method: [coverage.md](coverage.md).
 
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
-| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 305 |
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 409 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 86 |
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 909 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,251 |
@@ -86,7 +86,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | System | Status | Known entry points | Most wanted |
 |---|---|---|---|
 | Physics frame and substeps | ported | step 0x82152E20; deferred impulses 0x82644F18; activate 0x8261EEB0 | The frame order of game logic, physics and animation |
-| Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 | Contact listeners 0x8263B1D8 and 0x82641738; an empty car's brakes |
+| Vehicle drive (cars, tanks) | partial; physics actors and car handling mapped ([fidelity/vehicle-physics.md](fidelity/vehicle-physics.md)) | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8; actor classes 0x820C8118; AI handling 0x8218A6F0 | Contact listeners 0x8263B1D8 and 0x82641738; an empty car's brakes; the car's +0xC4 and wheel steps (vector code); event 0x39D42118's name |
 | Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | How cargo hangs from the winch |
 | Hijack | ported | 0x82332370, 0x82332750 | |
 | On-foot movement | mapped, partly ported ([fidelity/locomotion.md](fidelity/locomotion.md)) | setup 0x82176F38; step 0x8217A2D0; people's frame 0x8217B628; stance 0x82178110; clip-driven moves 0x82179F40 | What fills the push vector (+0x604, +0x7E4); who reads `MaxFallSpeed` and `JumpGraceSeconds` |
