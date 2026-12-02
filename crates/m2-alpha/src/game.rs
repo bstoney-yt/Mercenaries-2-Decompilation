@@ -2886,6 +2886,7 @@ impl Game {
                         at: p.at,
                         hold: None,
                         turn: None,
+                        owner: None,
                     });
                 }
                 // Heard as its own sound set says it is taken (the ammo
@@ -3053,6 +3054,18 @@ impl Game {
             physics
                 .cast_ray(top, Vec3::NEG_Y, GROUND_QUERY_TOP * 2.0)
                 .map(|(d, n)| (GROUND_QUERY_TOP - d, n))
+        });
+        // The effects on a vehicle take its transform this frame
+        // (0x83656008's link table).
+        let vehicles = &scene.vehicles;
+        p.follow(&|owner| {
+            let i = usize::try_from(owner ^ (1 << 40)).ok()?;
+            let at = vehicles
+                .get(i)?
+                .id
+                .and_then(|id| physics.vehicle_transform(id))?;
+            let (_, turn, place) = at.to_scale_rotation_translation();
+            Some((place, turn))
         });
         p.step(dt);
     }
@@ -4624,6 +4637,7 @@ fn hit_world(
                 at,
                 hold: None,
                 turn: None,
+                owner: None,
             });
         }
     }
@@ -5698,6 +5712,7 @@ fn state_effects(world: &World, combat: &mut Combat) {
                 at: fx.at.map_or(o.position, |at| placed.transform_point3(at)),
                 hold: None,
                 turn: None,
+                owner: None,
             });
         }
     }
@@ -5737,6 +5752,12 @@ fn exhaust_smoke(
                 at: (at * *rest).w_axis.truncate(),
                 hold: Some(0xe000_0000_0000_0000 | (i as u64) << 8 | k as u64),
                 turn: None,
+                // On its node (the link table, 0x83656008): it rides with
+                // the vehicle.
+                owner: Some({
+                    let (_, turn, place) = rest.to_scale_rotation_translation();
+                    (combat::vehicle_owner(i), place, turn)
+                }),
             });
         }
     }

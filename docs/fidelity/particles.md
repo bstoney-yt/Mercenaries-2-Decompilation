@@ -26,8 +26,8 @@ now given to these functions in the project's Ghidra database
 | Forces, sprite size | 0x827DD6A0, 0x821E3F38 | yes |
 | Ground about the camera (kind 7), terrain (kind 6), about the camera (kinds 2, 3) | 0x821D98B8 | yes |
 | Run time `Duration ± DurationVar` | 0x821D7B10 | partly: see the checklist |
-| Rate from the object's speed, strength, inherited velocity | 0x821DBE70, 0x821DEBE0 | no |
-| Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | no (only `hold` and `turn_from`) |
+| Rate from the object's speed, strength, inherited velocity | 0x821DBE70, 0x821DEBE0 | yes for speed and inherited velocity (`ParticlesPerMeter`, `INHERIT_VEL`); strength is always 1 |
+| Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | partly: `attach` and `follow` (whole transform). Vehicle part effects and exhaust ride on their vehicle; hardpoints by name, bones and animation events are not wired yet |
 | Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | no |
 | Keyed emitter transform | 0x821E0A88 | no (read once) |
 
@@ -258,8 +258,9 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    emitting and wait); and finish after 1 s once no particles live.
 3. **Rate:** owed += (rate × strength + `ParticlesPerMeter` × speed) ×
    dt; strength 1, or the range gate's 0 or 1; owed never below 0.
+   *Done* except the range gate's strength (always 1).
 4. **Inherited velocity:** add effect velocity × inherited × 0.01; keep
-   the effect's velocity as its change of position ÷ dt.
+   the effect's velocity as its change of position ÷ dt. *Done.*
 5. **Spawn point (kind 0):** a = rand, b = rand × (1 − a), not the even
    square-root pick.
 6. **Emitter transform:** evaluate `TRFM` place, turn and scale at the
@@ -267,6 +268,12 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
 7. **Attachment:** link effects to objects, hardpoints and bones; follow
    the whole transform each frame, or the position only with flag 0x80.
    Use `ObjectState.StartEmitter` and `StopEmitter` and animation events.
+   *Partly done:* `Particles::attach` and `Particles::follow` in
+   `m2-engine`; the Beta's vehicle part effects (wreck smoke and fire)
+   and exhaust ride on their vehicle and log `particles: <name> rides on
+   object ...`. Flag 0x80 is not read from the PC effect data, so every
+   attached effect takes the whole transform (open, below). Hardpoints
+   by name, bones and animation events are still to do.
 8. **Mesh effects (kinds 1, 4, 5):** particles over a model at
    `ParticlesPerSqMeter` × `ParticlesPerSqMeterScale` × strength; once
    only for `Mesh` with `EmissionDuration` 0.
@@ -335,3 +342,5 @@ reach.
 - The helicopter's vtable +100 value and the byte that picks the wash.
 - `ParticlesPerSecond` and `VelocityScale`: no reader found.
 - Doppler pitch, inside the sound middleware.
+- Where template flag 0x80 (follow the owner's position only) comes from
+  in the PC data; until then attached effects take the whole transform.

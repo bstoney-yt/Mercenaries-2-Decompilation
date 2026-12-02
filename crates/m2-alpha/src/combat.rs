@@ -1521,6 +1521,17 @@ pub struct GameFx {
     /// +Y up): a launcher's flash and back-blast along the barrel, a
     /// rocket's smoke out of its tail. None: the world's frame.
     pub turn: Option<Quat>,
+    /// What it is attached to, with its place and turn on it: its effects
+    /// take the owner's whole transform each frame
+    /// ([`m2_engine::particles::Particles::attach`]). None: placed by its
+    /// calls alone.
+    pub owner: Option<(u64, Vec3, Quat)>,
+}
+
+/// The owner key of vehicle `i` (index into the scene's vehicles), for
+/// [`GameFx::owner`].
+pub const fn vehicle_owner(i: usize) -> u64 {
+    (1 << 40) | i as u64
 }
 
 /// The frame an effect set off along `forward` is turned to: its +Z along
@@ -3467,6 +3478,7 @@ impl Combat {
                 at,
                 hold: None,
                 turn: None,
+                owner: None,
             });
         }
         match feel.and_then(|f| f.flash) {
@@ -3477,6 +3489,7 @@ impl Combat {
                     at: from,
                     hold: None,
                     turn: None,
+                    owner: None,
                 });
             }
             None => {
@@ -3613,6 +3626,7 @@ impl Combat {
                 at,
                 hold: None,
                 turn: None,
+                owner: None,
             });
             return key;
         }
@@ -3634,6 +3648,7 @@ impl Combat {
             at,
             hold: None,
             turn: None,
+            owner: None,
         });
     }
 
@@ -3645,6 +3660,7 @@ impl Combat {
             at,
             hold: Some(key),
             turn: None,
+            owner: None,
         });
     }
 
@@ -3658,6 +3674,7 @@ impl Combat {
                 at,
                 hold: None,
                 turn: None,
+                owner: None,
             });
         }
     }
@@ -5466,6 +5483,7 @@ impl Combat {
             at: from,
             hold: None,
             turn: fx_turn(velocity),
+            owner: None,
         });
         self.sounds.push(Sound::Launch {
             at: from,
@@ -7671,6 +7689,7 @@ impl Combat {
                 at,
                 hold: Some((2 << 32) | k as u64),
                 turn: fx_turn(velocity),
+                owner: None,
             });
         }
         for (from, to) in streaks {
@@ -7956,6 +7975,7 @@ impl Combat {
             at,
             hold: None,
             turn: None,
+            owner: None,
         });
         // Her cell: the damage table's `Hero` row for the blast's own key,
         // a key the table lacks finding its first column (0x82291640 ->
@@ -8342,15 +8362,18 @@ impl Combat {
             };
             for (k, (part, effect, at)) in fx.into_iter().enumerate() {
                 let key = (5 << 32) | ((i as u64) << 16) | ((part as u64) << 6) | (k as u64 & 63);
-                held.push((effect, body.transform_point3(at), key));
+                held.push((effect, body.transform_point3(at), key, i, at));
             }
         }
-        for (effect, at, key) in held {
+        for (effect, at, key, i, local) in held {
             self.game_fx.push(GameFx {
                 template: FxTemplate::Hash(effect),
                 at,
                 hold: Some(key),
                 turn: None,
+                // On the part's place on the body (the link table,
+                // 0x83656008): it rides with the wreck.
+                owner: Some((vehicle_owner(i), local, Quat::IDENTITY)),
             });
         }
         if self.part_fx_next <= 0.0 {

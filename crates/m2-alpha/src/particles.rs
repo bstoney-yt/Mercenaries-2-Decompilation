@@ -27,7 +27,7 @@ use m2_engine::AssetSource;
 use m2_engine::model::{MaterialCache, upload_texture};
 use m2_engine::particles::{HOLD, Library, Particles, Sprite};
 use m2_engine::world::Templates;
-use m2_math::glam::{Mat4, Vec3};
+use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
     BlendMode, BufferUsage, DrawCall, DrawQueue, Geometry, IndexBufferDesc, IndexBufferHandle,
     IndexFormat, Layer, MaterialDesc, MaterialId, PointLight, Primitive, RenderBackend, Topology,
@@ -282,11 +282,21 @@ impl ParticleDraw {
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
                 let run = id.and_then(|id| self.lib.run(id, k));
+                let before = self.sim.running();
                 match (fx.hold, run) {
                     (Some(key), _) => self.sim.hold(&self.lib, key, h, fx.at, 1.0),
                     (None, Some(run)) => self.sim.spawn_run(&self.lib, h, fx.at, run, 1.0),
                     (None, None) => self.sim.spawn(&self.lib, h, fx.at, 0.0, 1.0),
                 };
+                if let Some((owner, at, turn)) = fx.owner {
+                    if first && k == 0 {
+                        eprintln!(
+                            "particles: {label} rides on object {owner:#x} at {:.2?}",
+                            at.to_array()
+                        );
+                    }
+                    self.sim.attach(before, owner, (at, turn));
+                }
             }
             let Some(id) = id else { continue };
             // What it sets off with it ([`m2_engine::lights::links`]): each
@@ -312,10 +322,16 @@ impl ParticleDraw {
                 let at = fx.at + fx.turn.map_or(offset, |t| t * offset);
                 if k > 0 {
                     for &h in self.lib.of_template(child) {
+                        let before = self.sim.running();
                         match fx.hold {
                             Some(key) => self.sim.hold(&self.lib, key, h, at, 1.0),
                             None => self.sim.spawn(&self.lib, h, at, 0.0, 1.0),
                         };
+                        // A child rides at its offset from its parent.
+                        if let Some((owner, local, turn)) = fx.owner {
+                            self.sim
+                                .attach(before, owner, (local + turn * offset, turn));
+                        }
                     }
                 }
                 // A light: a flash that runs its envelope, or a held fire's
@@ -440,6 +456,12 @@ impl ParticleDraw {
             );
         }
         self.sim.update_terrain(ground);
+    }
+
+    /// Moves the effects riding on objects to where `place` says their
+    /// owners are now ([`Particles::follow`]).
+    pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
+        self.sim.follow(place);
     }
 
     pub fn step(&mut self, dt: f32) {

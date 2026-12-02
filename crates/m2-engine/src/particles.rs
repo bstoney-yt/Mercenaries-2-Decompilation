@@ -128,6 +128,11 @@ pub struct EmitterSpec {
     pub speed_var: f32,
     pub spread: Attr,
     pub spread_var: f32,
+    /// How much of its effect's velocity a particle takes on, in
+    /// hundredths (keyed; the emitter block's +0xFC). From the 360 code
+    /// (0x821D7E50): velocity + effect velocity x inherited x 0.01.
+    pub inherit: Attr,
+    pub inherit_var: f32,
     /// A particle's mass and how much each kind of force moves it
     /// (`forcegravity`, `forcedrag`, `forcewind`, and the two unnamed
     /// attractor and vortex scales), each with its spread; none keyed in
@@ -204,6 +209,8 @@ impl EmitterSpec {
             speed_var: num(setting::SPEED_VAR),
             spread: attr(setting::SPREAD),
             spread_var: num(setting::SPREAD_VAR),
+            inherit: attr(setting::INHERIT_VEL),
+            inherit_var: num(setting::INHERIT_VEL_VAR),
             mass: spread(setting::MASS, setting::MASS_VAR),
             gravity: spread(setting::FORCE_GRAVITY, setting::FORCE_GRAVITY_VAR),
             drag: spread(setting::FORCE_DRAG, setting::FORCE_DRAG_VAR),
@@ -615,16 +622,20 @@ pub struct EffectRun {
     pub duration: f32,
     pub var: f32,
     pub auto_delete: bool,
+    /// `ParticlesPerMeter`: particles a second more per metre a second of
+    /// the effect's speed (from the 360 code, 0x821DBE70).
+    pub per_metre: f32,
 }
 
 /// Each template's effects' runs, in [`template_effects`]' order.
 pub fn template_runs(db: &Layer<'_>) -> HashMap<u32, Vec<EffectRun>> {
     let t = Table::new(db, "RedEffectComponent");
-    let (name, duration, var, auto) = (
+    let (name, duration, var, auto, per_metre) = (
         name_hash("Name"),
         name_hash("Duration"),
         name_hash("DurationVar"),
         name_hash("AutoDelete"),
+        name_hash("ParticlesPerMeter"),
     );
     t.templates()
         .map(|id| {
@@ -636,6 +647,7 @@ pub fn template_runs(db: &Layer<'_>) -> HashMap<u32, Vec<EffectRun>> {
                     duration: t.float(r, duration).unwrap_or(0.0),
                     var: t.float(r, var).unwrap_or(0.0),
                     auto_delete: t.word(r, auto).is_some_and(|w| w != 0),
+                    per_metre: t.float(r, per_metre).unwrap_or(0.0),
                 })
                 .collect();
             (id, runs)
@@ -718,6 +730,16 @@ struct Instance {
     /// The ground under a terrain effect this frame
     /// ([`Particles::update_terrain`]).
     patch: Option<GroundPatch>,
+    /// What it is attached to, and its place and turn on it
+    /// ([`Particles::attach`]): each frame it takes the owner's transform
+    /// ([`Particles::follow`]).
+    owner: Option<(u64, Vec3, Quat)>,
+    /// Where it was last step, and its velocity: its change of place over
+    /// the step (the slot's +0x7B8).
+    last_at: Option<Vec3>,
+    velocity: Vec3,
+    /// Its `ParticlesPerMeter` ([`EffectRun::per_metre`]).
+    per_metre: f32,
 }
 
 /// Where an effect's particles start.
@@ -965,7 +987,13 @@ impl Particles {
         } else {
             run.duration
         };
-        self.start(lib, effect, at, until.max(0.0), scale)
+        if !self.start(lib, effect, at, until.max(0.0), scale) {
+            return false;
+        }
+        if let Some(i) = self.instances.last_mut() {
+            i.per_metre = run.per_metre;
+        }
+        true
     }
 
     fn start(&mut self, lib: &Library, effect: u32, at: Vec3, until: f32, scale: f32) -> bool {
@@ -985,6 +1013,10 @@ impl Particles {
             turn: Quat::IDENTITY,
             placement: Placement::Shape,
             patch: None,
+            owner: None,
+            last_at: None,
+            velocity: Vec3::ZERO,
+            per_metre: 0.0,
         });
         true
     }
@@ -1010,6 +1042,37 @@ impl Particles {
         }
     }
 
+    /// Attaches the effects started since index `first` ([`running`]) to
+    /// `owner`, at `local` (place and turn on it): from the next
+    /// [`follow`](Self::follow) on they take its whole transform, and a
+    /// held one's later calls no longer place it. From the 360 code: an
+    /// effect is linked to its object, hardpoint or bone (link table
+    /// 0x83656008, `Effect_StartOnHardpoint` 0x8222FA68) and each frame
+    /// takes its owner's world transform (0x821DBE70, 0x823F8370).
+    ///
+    /// [`running`]: Self::running
+    pub fn attach(&mut self, first: usize, owner: u64, local: (Vec3, Quat)) {
+        let (at, turn) = local;
+        for i in self.instances.iter_mut().skip(first) {
+            i.owner = Some((owner, at, turn));
+        }
+    }
+
+    /// Moves every attached effect to its owner's transform, where
+    /// `place` gives it (world place and turn); one whose owner `place`
+    /// doesn't know stays where it was.
+    pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
+        for i in &mut self.instances {
+            let Some((owner, at, turn)) = i.owner else {
+                continue;
+            };
+            if let Some((p, q)) = place(owner) {
+                i.at = p + q * at;
+                i.turn = q * turn;
+            }
+        }
+    }
+
     /// Keeps `effect` going at `at` for source `key` (a fire, a smoking
     /// wreck): started on the first call, moved to `at` and kept up for
     /// [`HOLD`] more seconds on each later one. A held effect's keyed
@@ -1020,7 +1083,10 @@ impl Particles {
             .iter_mut()
             .find(|i| i.key == Some(key) && i.effect == effect)
         {
-            i.at = at;
+            // An attached one is placed by its owner ([`Self::follow`]).
+            if i.owner.is_none() {
+                i.at = at;
+            }
             i.until = i.age + HOLD;
             return true;
         }
@@ -1194,6 +1260,13 @@ impl Particles {
                 continue;
             };
             inst.age += dt;
+            // Its velocity, its change of place since the last step
+            // (0x821DBE70; the 360 divides by the mean of its last two
+            // frame times).
+            if dt > 0.0 {
+                inst.velocity = inst.last_at.map_or(Vec3::ZERO, |l| (inst.at - l) / dt);
+            }
+            inst.last_at = Some(inst.at);
             // An effect kept about the camera moves with it (0x821DA498).
             if let (
                 Placement::AboutCamera { .. } | Placement::GroundAboutCamera { .. },
@@ -1232,8 +1305,12 @@ impl Particles {
                     (true, end) if end > 0.0 => frame % end,
                     _ => frame,
                 };
+                // owed += (rate x strength + ParticlesPerMeter x speed) x
+                // dt, never below 0 (0x821DBE70; strength 1, as no range
+                // gate is ported).
                 let rate = (e.rate.at(clock) + self.spread(e.rate_var)).max(0.0);
-                inst.owed[k] += rate * dt;
+                let rate = rate + inst.per_metre * inst.velocity.length();
+                inst.owed[k] = (inst.owed[k] + rate * dt).max(0.0);
                 // Over the ground (0x821D98B8, kind 6): only with more
                 // than one owed and a patch, at most the patch's count a
                 // frame, and what isn't given stays owed.
@@ -1262,6 +1339,7 @@ impl Particles {
                                 // ground's (see `onto_ground`).
                                 self.onto_ground(&mut p, e, at + Vec3::Y * inst.at.y, normal);
                             }
+                            self.inherit(&mut p, e, frame, inst.velocity);
                             inst.particles.push(p);
                         }
                         total += n;
@@ -1315,6 +1393,7 @@ impl Particles {
                             inst.placement,
                         );
                         self.onto_ground(&mut p, e, at + Vec3::Y * lift, normal);
+                        self.inherit(&mut p, e, frame, inst.velocity);
                         inst.particles.push(p);
                         total += 1;
                     }
@@ -1327,7 +1406,7 @@ impl Particles {
                         continue;
                     }
                     given += 1;
-                    let p = self.emit(
+                    let mut p = self.emit(
                         e,
                         k as u16,
                         (inst.at, inst.turn),
@@ -1335,6 +1414,7 @@ impl Particles {
                         frame,
                         inst.placement,
                     );
+                    self.inherit(&mut p, e, frame, inst.velocity);
                     inst.particles.push(p);
                     total += 1;
                 }
@@ -1420,6 +1500,18 @@ impl Particles {
             emitter,
             draw: (0.5 - (self.random() * 256.0).floor().min(255.0) / 255.0) * 2.0,
         }
+    }
+
+    /// Adds its effect's `velocity` times its emitter's inherited share
+    /// (keyed at the effect's age, hundredths) to a fresh particle's
+    /// velocity. From the 360 code (0x821D7E50). Inferred: the share is a
+    /// percentage (the 0.01).
+    fn inherit(&mut self, p: &mut Particle, e: &EmitterSpec, frame: f32, velocity: Vec3) {
+        if velocity == Vec3::ZERO {
+            return;
+        }
+        let share = e.inherit.at(frame) + self.spread(e.inherit_var);
+        p.velocity += velocity * share * 0.01;
     }
 
     /// Puts a fresh particle at `at` on a ground patch, flying out about
@@ -1676,6 +1768,8 @@ mod tests {
             speed_var: 0.0,
             spread: plain(0.0),
             spread_var: 0.0,
+            inherit: plain(0.0),
+            inherit_var: 0.0,
             mass: Spread {
                 value: 1.0,
                 var: 0.0,
@@ -2270,6 +2364,7 @@ mod tests {
             duration,
             var,
             auto_delete,
+            per_metre: 0.0,
         };
         lib.runs = HashMap::from([(0x8000_0001, vec![run(25.0, 10.0, true)])]);
         let mut p = Particles::default();
@@ -2292,5 +2387,84 @@ mod tests {
         let mut e = burst();
         e.frames.clear();
         assert!(sprite(&e, Vec3::ZERO, 0.5, 1.0, 0.0, 0.0).is_none());
+    }
+
+    // The handoff's measure: 1 s at 60 steps. ParticlesPerMeter 0 gives
+    // trunc(rate); 2 with the effect moving at 10 m/s gives 20 more;
+    // inherited 50 at (10, 0, 0) adds 5 m/s along x to every particle.
+    #[test]
+    fn speed_adds_to_the_rate_and_particles_inherit_the_effects_velocity() {
+        let mut e = burst();
+        e.rate = plain(30.0);
+        e.life = plain(5.0);
+        e.inherit = plain(50.0);
+        let lib = library(e);
+        let run = |per_metre| EffectRun {
+            duration: 10.0,
+            var: 0.0,
+            auto_delete: false,
+            per_metre,
+        };
+        let dt = 1.0 / 60.0;
+        let count = |per_metre: f32, speed: f32| {
+            let mut p = Particles::default();
+            assert!(p.spawn_run(&lib, 7, Vec3::ZERO, run(per_metre), 1.0));
+            p.attach(0, 1, (Vec3::ZERO, Quat::IDENTITY));
+            let mut x = 0.0;
+            // A first step to know where it was.
+            p.follow(&|_| Some((Vec3::X * x, Quat::IDENTITY)));
+            p.step(&lib, dt);
+            let before = p.live();
+            for _ in 0..60 {
+                x += speed * dt;
+                p.follow(&|_| Some((Vec3::X * x, Quat::IDENTITY)));
+                p.step(&lib, dt);
+            }
+            (p.live() - before, p)
+        };
+        let (still, _) = count(0.0, 0.0);
+        assert!((29..=30).contains(&still), "{still}");
+        let (moving_no_ppm, _) = count(0.0, 10.0);
+        assert!((29..=30).contains(&moving_no_ppm), "{moving_no_ppm}");
+        let (moving, p) = count(2.0, 10.0);
+        assert!((49..=50).contains(&moving), "{moving}");
+        // Speed 0 of their own: each one's velocity is the inherited 5 m/s.
+        let v: Vec<Vec3> = p.instances[0]
+            .particles
+            .iter()
+            .skip(1)
+            .map(|q| q.velocity)
+            .collect();
+        assert!(!v.is_empty());
+        assert!(
+            v.iter()
+                .all(|v| (v.x - 5.0).abs() < 1e-3 && v.y.abs() < 1e-3),
+            "{v:?}"
+        );
+    }
+
+    // An attached effect takes its owner's whole transform each frame:
+    // its place on the owner turned with it.
+    #[test]
+    fn an_attached_effect_takes_its_owners_transform() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        p.hold(&lib, 9, 7, Vec3::ZERO, 1.0);
+        p.attach(0, 4, (Vec3::Z, Quat::IDENTITY));
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        p.follow(&|o| (o == 4).then_some((Vec3::new(10.0, 0.0, 0.0), turn)));
+        let i = &p.instances[0];
+        assert!(
+            (i.at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5,
+            "{:?}",
+            i.at
+        );
+        assert!(i.turn.abs_diff_eq(turn, 1e-6));
+        // A later call of its source doesn't move it; its owner does.
+        p.hold(&lib, 9, 7, Vec3::splat(50.0), 1.0);
+        assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
+        // An owner no longer known leaves it where it was.
+        p.follow(&|_| None);
+        assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
     }
 }
