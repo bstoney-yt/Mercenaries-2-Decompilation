@@ -66,6 +66,7 @@ per-item exception only when the original data or code proves it.
 | [front-end-gui-and-shell.md](front-end-gui-and-shell.md) | Flash movie events, the GUI Lua side, shell prompts, minimap and GPS line, partner tags, HUD text widgets, the alarm message, homing target markers |
 | [lua-goals-event-queues-and-object-filters.md](lua-goals-event-queues-and-object-filters.md) | `Ai.Goal` readers by name and kind, script event manager queue readers, object filter syntax, panic points |
 | [physics-glue-queries-and-event-queues.md](physics-glue-queries-and-event-queues.md) | Deferred rays and shape casts (one frame late, 512/128 a frame), engine event queue readers, `PgHavokManager` life cycle, vector and box helpers |
+| [dlc-packages-and-online-queue.md](dlc-packages-and-online-queue.md) | DLC `package.cfg` keys and package mounting, the online event queue, network id lookup |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |

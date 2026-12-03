@@ -119,6 +119,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | The front end ([front-end-gui-and-shell.md](fidelity/front-end-gui-and-shell.md)): Flash movie events and the GUI's Lua side, the shell's save and profile prompts, the minimap movie and GPS line (256 points, 30 m), partner tags past 50 m, HUD text widgets, the alarm message, homing target markers, the 20-step trajectory test; 253 functions newly cited | 253 | 9,311 (24.0%) |
 | 2026-12-03 | Goals from Lua tables, event queues and object filters ([lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md)): 13 `Ai.Goal` readers by name and kind, the script event manager's queue readers, the object filter expression syntax, panic points within 30 m; 99 functions newly cited | 99 | 9,410 (24.2%) |
 | 2026-12-03 | Physics glue: deferred queries and event queues ([physics-glue-queries-and-event-queues.md](fidelity/physics-glue-queries-and-event-queues.md)): rays and shape casts answered one frame late (512 rays and 128 shape casts a frame), the reader functions of nine engine event queues, `PgHavokManager` life cycle, the node pool; 196 functions newly cited | 196 | 9,606 (24.7%) |
+| 2026-12-03 | DLC packages and the online event queue ([dlc-packages-and-online-queue.md](fidelity/dlc-packages-and-online-queue.md)): `package.cfg` keys (`datafile`, `description`, `valid`, `day`/`month`/`year`), mounting and checking each package, the online queue drained every frame; the other 294 functions of 0x8244A860-0x8245FFFF are co-op networking, left for later; 32 functions newly cited | 32 | 9,638 (24.8%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -131,12 +132,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 9,606
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 9,638
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,013 | 86% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,045 | 87% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 1,036 | 40% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -152,7 +153,7 @@ functions).
 | 0x82360000-0x8239FFFF | gameplay | 637 | 637 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 2,508 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 82 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 489 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 521 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 47 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 19 | Renderer: mesh shaders, device heaps |

@@ -70,7 +70,7 @@ counts and method: [coverage.md](coverage.md).
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,576 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 637 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 1,339 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 438 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 470 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 38 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
 
@@ -124,6 +124,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Front end, shell, minimap | mapped ([fidelity/front-end-gui-and-shell.md](fidelity/front-end-gui-and-shell.md)) | movie events 0x823729F0; shell 0x82378CC8; GPS line 0x82388798; partner tag 0x823772A0 | free-space unit; GPS map offset |
 | Lua goals, event queues, object filters | mapped ([fidelity/lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md)) | goal readers 0x8230DDA8-0x8230F610; filter parser 0x8235A378 | three goal hashes; squad layout |
 | Deferred physics queries, event queue readers | mapped ([fidelity/physics-glue-queries-and-event-queues.md](fidelity/physics-glue-queries-and-event-queues.md)) | submit 0x8215A1C0; frame step 0x82159220; frame end 0x82159DB8 | what six queues carry; attachments and tethers |
+| DLC packages, online event queue | mapped ([fidelity/dlc-packages-and-online-queue.md](fidelity/dlc-packages-and-online-queue.md)) | package.cfg reader 0x8244A608; loader 0x8244A338 | one `package.cfg` key; `.doh` files |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
