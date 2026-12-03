@@ -303,15 +303,48 @@ The readers of +0x27C and +0x280:
    while +0x27C is over 1e-4 (0x820B7A44).
 3. **The car action** (0x8219EBF0) passes +0x27C into a vector block.
 
-**Open:**
-- where +0x27C counts down; no scalar store but the handler's writes it,
-  so it is likely the vector code;
-- where +0x278 (the timer's length) comes from;
-- what the gains +0x20C and +0x210 are.
+**Round 69 answers.** Traced:
 
-**Inferred:** a car struck from in front or behind loses its push for a
-short time and has its axle gains swapped by which end was hit. Its
-grip then eases back over the cubic w.
+- **Timer length.** `CarDrive_Init` 0x8219B5A0 sets +0x278 to **1.0 s**
+  (and +0x27C, +0x270 and +0x274 to 0) when the car's drive is built.
+  The handler's reset therefore starts a 1 s timer.
+- **Countdown.** `CarAction_Step` 0x8219EBF0 sets +0x27C to
+  max(+0x27C − dt, 0) every physics step, before it calls the drive step
+  and the push. In the same block it also stores +0x174 (the level speed
+  × 0x820B7744) and +0x16C.
+- **The gains are the PIT manoeuvre's.** `CarDrive_Init` copies the
+  `_CarPhysicsV2` record's last four fields:
+
+  | Record offset | Field (schema 0x823EB210) | Default | Drive state |
+  |---|---|---|---|
+  | +0x17C | `PitAttack` | 1.0 | not copied; see below |
+  | +0x180 | `PitDefence` | 1.0 | +0x214 |
+  | +0x184 | `PitNearWheelFrictionMulit` | 0.0 | +0x20C |
+  | +0x188 | `PitFarWheelFrictionMulit` | 0.0 | +0x210 |
+
+- **How they apply.** In `CarDrive_Step`, each axle's friction force
+  (from 0x821A08D8, applied to the chassis through its vtable +0x4C) is
+  scaled by gain × w + (1 − w). Here w = 1 − (1 − t)³ and t is the time
+  left ÷ 1 s. Right after a hit the axle takes the full multiplier, which
+  is 0 by default, so it has **no grip**. The grip comes back along the
+  cubic over 1 s.
+- **Which axle gets which.** Hit in the front half: axle 0 takes `Far`
+  and axle 1 takes `Near`. Hit in the back half: the reverse.
+  **Inferred** from the names: axle 0 is the rear. The near wheels are
+  then the end that was hit.
+- **Who can PIT whom** (`CarContact_PostCarHit` 0x8219B2E8):
+  - The attacker's +0x18 (its attack value) and the target's drive
+    +0x214 (`PitDefence`, −1 when it has no drive state) must both be
+    0 or more.
+  - The attacker must move faster than √30.8642 m/s (20 km/h).
+  - With va and vb the two velocities, (attack × va − defence × vb) · va
+    must be over 1e-4.
+  - **Open:** where the attacker's +0x18 comes from. **Inferred:**
+    `PitAttack`.
+
+**Inferred:** a car struck from in front or behind loses the grip of one
+or both axles for a moment and has its push held at 0 while the 1 s
+timer runs. This is the PIT manoeuvre.
 
 The tank reads of +0x280 (0x821A4F10, 0x821A53E0) are a different
 structure: an array of 0x80-byte entries. They are not this flag.
@@ -363,7 +396,13 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
   The switch back happens when a player takes the wheel.
 - **Upside-down events 5 and 6.** Check what the port's flipped-car logic
   posts (0x8322DA60 readers are Open).
-- **Car-on-car hit event 0x39D42118.** Not in the port. Port the struck car's side: the front/back flag and the timer reset, the push factor held at 0 while the timer runs, and the axle-gain swap (round 68). Start with the push hold, which is fully traced. The countdown and the timer's length are Open.
+- **Car-on-car hit event 0x39D42118 (the PIT manoeuvre).** Not in the port. Port it as follows:
+  - the hit test, with `PitAttack`, `PitDefence` and 20 km/h;
+  - on the struck car, the front/back flag and a 1 s timer that counts down by dt;
+  - while the timer runs, hold the push factor at 0;
+  - scale each axle's friction by gain × w + (1 − w), with w = 1 − (1 − t)³ and the `PitNear`/`PitFar` multipliers (default 0) swapped by the flag.
+
+  Measure with a unit test: just after a hit, the far axle's friction is 0. After 0.5 s it is (1 − 0.5)³ = 0.125 of normal, and after 1 s it is back to normal.
 - **Record offsets.** The port reads fields by name hash, so the offsets
   above are for reference only.
 
