@@ -102,6 +102,9 @@ details are in the linked page.
 | 32 | Soldier and gunner bursts: burst and pause straight from the close values at `MinFireRange` to the far ones at `FireRange`; pause doubled while no player camera has the shooter in view; no jitter (round 80) | `FireCycle_BurstAndPause` 0x822F0098, `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` (burst), `combat.rs` `gunner_burst`; use `FireCycle` | Assault rifle at 35.5 m: bursts of 0.8 s, pauses of 5.25 s (10.5 s out of view), every time the same | **Invented**: close within 15 m (`FireHint::CLOSE`), ±25% jitter (`PAUSE_JITTER`) |
 | 33 | A person's reach is 1.1 × `FireRange` (80 m with no `WeaponHint`); he gives up after 2 s unseen (vehicles 5 s) (round 80) | `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` fire test | Assault rifle (`FireRange` 70): fires at 76 m, not at 78 m | `FireRange` exactly; stand-in 70 m |
 | 34 | Lift 5.0 sets the rotor to 0.95 at once; an idle AI helicopter sends -1 (rotor spins down) unless its goal says `MaintainRotorSpeed` or its hold entry's flag is set, then 5.0 (round 80) ([flight.md](flight.md)) | `HeliSim_SpinRotor` 0x821A2150, `TaskHeliIdle_Think` 0x822AF0E0 | `m2-engine` `physics.rs` `Rotor::spin`; the AI helicopter's idle | Idle with `MaintainRotorSpeed`: spin 0.95 in one step and no climb; without: spin falls | No 5.0 case |
+| 35 | Passers-by: keep the zone's people count (+0x28; 2 outside zones) out by the far ring (62 to 70 m, every 0.1 s) and the near ring (8 m, every 0.5 s), at most 10 a frame; kept within 50 m, taken past 100 m, between only when unseen (round 81) ([population-density.md](population-density.md)) | `Population_TopUp` 0x82266090, `SpawnTimer_Far` 0x8226A968, `SpawnTimer_Near` 0x8226AAD0, `Population_KeepTest` 0x82263318 | `m2-alpha` `npc.rs` walkers, `m2-engine` `world.rs` `add_walkers` | A zone of 6 people: 6 out within 70 m in about a second; walk 120 m away and they are gone, new ones ahead | **Invented**: fixed walkers along roads, `MAX_WALKERS` 24, 450/500 m |
+| 36 | During a pursuit: no new passers-by and no doubling of traffic (round 81) | `Population_TopUp` 0x82266090 | `m2-engine` `road_population.rs` `wanted`, `npc.rs` | Start a pursuit in a dense zone in a car: vehicles wanted = zone count, not twice; no new walkers | Doubles and keeps walkers |
+| 37 | Pursuers: leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m (round 81 re-check of the pursuit page) ([pursuit-units-and-sm-instances.md](pursuit-units-and-sm-instances.md)) | `Pursuer_CheckRange` 0x82236588, `PursuitWaiting_Prune` 0x82236D40 | `m2-alpha` `pursuers.rs`, `gunships.rs` `VANISH` | A pursuit car 210 m behind her is removed the next tick | **Invented**: `VANISH` 900 m |
 
 **Nothing to port** (traced, the port already matches or the scripts do
 it): faction mood never decays and bribes (economy.md); support fuel and
@@ -1041,6 +1044,7 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - Laser lock `LASE_TIME` 1.5 s (`support.rs`, queue 7).
 - Delivery helicopter flight in `flights.rs` (queue 8).
 - `STILL` 0.01 m/s standing test (`blend.rs`, queue 4; a misread, not a guess).
+- Passers-by at fixed points, `MAX_WALKERS` 24, `MAX_SOLDIERS` 48, 450/500 m (`npc.rs`, queue 35); pursuer `VANISH` 900 m (queue 37).
 - Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32).
 
 **Ragdolls and falls**
