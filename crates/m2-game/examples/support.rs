@@ -251,7 +251,7 @@ fn call_in(mission: &mut Mission, key: &str, buy: bool) {
                     guid, at, launch, ..
                 } => {
                     let v = match launch {
-                        Launch::Velocity(v) | Launch::Along(v) => v,
+                        Launch::Velocity(v) | Launch::Along(v) | Launch::Cone { way: v, .. } => v,
                     };
                     println!("world: ordnance {guid} heading {v:?}");
                     mission.ordnance_burst(guid, at);
