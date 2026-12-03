@@ -144,6 +144,15 @@ pub const HER: u32 = u32::MAX;
 /// Her horn's sound in a mind's records: the world object the 360 makes
 /// while she holds the horn ([`People::horn`]).
 pub const HORN: u32 = u32::MAX - 1;
+/// Event stimuli's numbers among a mind's records: this plus the event's
+/// id, wrapping within [`EVENT_SPAN`] (invented numbering).
+pub const EVENTS: u32 = u32::MAX - 0x0010_0000;
+pub const EVENT_SPAN: u32 = 0x000f_0000;
+
+/// The record number of event stimulus `id`.
+pub fn event_key(id: u32) -> u32 {
+    EVENTS + id % EVENT_SPAN
+}
 /// From how far her horn is heard and seen, metres, before a mind's
 /// `Hearing` and `Vision` scale them. From the 360 code: the player
 /// vehicle's update (0x8242E7A0) makes a world object of kind 0x55 at her
@@ -257,6 +266,12 @@ const PATH_TIME: std::time::Duration = std::time::Duration::from_micros(1500);
 /// How near the combat mover's destination counts as there, metres: the
 /// attack step's 0.1 squared (0x822B3130 -> 0x822CB340, 0x820BB468).
 const MOVER_THERE: f32 = 0.316;
+/// `HumanTakeCover` fails once its mover has been stuck this long,
+/// seconds (0x822B3A70).
+const COVER_STUCK: f32 = 6.0;
+/// Nearer than this to the cover spot counts as progress, metres
+/// (inferred).
+const COVER_PROGRESS: f32 = 0.1;
 /// They fire in bursts as their gun's `WeaponHint` has it
 /// ([`FireHint`]): rounds at its `RateOfFire` for `BurstOnLength`, then
 /// `BurstOffLength`'s pause (the close pair within [`FireHint::CLOSE`]),
@@ -1511,6 +1526,10 @@ pub struct Npc {
     /// beyond his gun's reach ([`m2_engine::ai_mover::ASK_AGAIN`]).
     pub cover_ask: Option<Vec3>,
     pub cover_spot: Option<Vec3>,
+    /// Going to the cover spot: the nearest he has come, and the seconds
+    /// since he last came nearer (`HumanTakeCover`'s stuck time).
+    cover_best: f32,
+    cover_stuck: f32,
     pub cover_kind: u8,
     /// The cover object his spot is on and how long he has been heading
     /// there, for his claim ([`People::renew_cover_claims`]).
@@ -1895,6 +1914,8 @@ impl Npc {
             swim_speed: crate::player::SWIM_SPEED,
             cover_ask: None,
             cover_spot: None,
+            cover_best: f32::INFINITY,
+            cover_stuck: 0.0,
             cover_kind: 0,
             cover_claim: None,
             cover_retry: 0.0,
@@ -3210,15 +3231,45 @@ impl Npc {
             self.cover_retry = m2_engine::ai_mover::ASK_AGAIN;
         }
         let to_cover = self.push(self.ai.combat_speed);
+        // `HumanTakeCover` (0x822B3A70): there within the attack step's
+        // 0.1 squared of the spot (0x822CB340); it fails once the mover has
+        // been stuck for more than [`COVER_STUCK`] s. Inferred: stuck is
+        // coming no nearer the spot by [`COVER_PROGRESS`] (the mover's
+        // own stuck mode, 0xC, is not ported); the next ask waits its 5 s.
         let covered = match self.cover_spot.filter(|_| beyond && !hiding) {
             Some(spot) => {
-                let flat = (spot - at).with_y(0.0);
-                if flat.length() > 0.6 {
+                let d = (spot - at).with_y(0.0).length();
+                if d > MOVER_THERE {
                     wanted = self.steer_to(spot, to_cover, dt);
+                    if d < self.cover_best - COVER_PROGRESS {
+                        self.cover_best = d;
+                        self.cover_stuck = 0.0;
+                    } else {
+                        self.cover_stuck += dt;
+                    }
+                } else {
+                    self.cover_stuck = 0.0;
                 }
-                true
+                if self.cover_stuck > COVER_STUCK {
+                    eprintln!(
+                        "people: {:08x} gives up on a cover spot {d:.1} m off, stuck {:.1} s",
+                        self.spawn.unwrap_or(u32::MAX),
+                        self.cover_stuck
+                    );
+                    self.cover_spot = None;
+                    self.cover_best = f32::INFINITY;
+                    self.cover_stuck = 0.0;
+                    wanted = Vec3::ZERO;
+                    false
+                } else {
+                    true
+                }
             }
-            None => false,
+            None => {
+                self.cover_best = f32::INFINITY;
+                self.cover_stuck = 0.0;
+                false
+            }
         };
         if hiding || covered {
             self.mover = None;
@@ -4589,6 +4640,16 @@ pub struct People {
     pub her_audibility: f32,
     /// Where her horn sounds while she holds it ([`HORN`]).
     pub horn: Option<Vec3>,
+    /// The event stimuli alive now, and the noise each one made
+    /// ([`m2_engine::stimulus`]).
+    pub stimuli: m2_engine::stimulus::Store,
+    pub noise: m2_engine::stimulus::Noise,
+    /// Soldiers who noticed an event stimulus, by its kind (each soldier
+    /// once an event), for the log and the measurement.
+    pub noticed: std::collections::HashMap<m2_engine::stimulus::EventKind, u32>,
+    /// Her faction record hides her (a disguise, flag 0x1000000): both her
+    /// radii are 0 ([`m2_engine::stimulus::hidden_radii`]).
+    pub her_hidden: bool,
     /// From how far she can be seen, metres: her vehicle's `Visibility`
     /// while she drives one that has one.
     pub her_visibility: Option<f32>,
@@ -5639,6 +5700,8 @@ impl People {
         self.her_last = threat;
         let her_lane = lane_of(her_speed);
         let horn = self.horn;
+        let events = self.stimuli.events.clone();
+        let mut noticed: Vec<(usize, m2_engine::stimulus::Event, f32)> = Vec::new();
         // Sight checks so far this frame, across all of them.
         let mut looks = 0usize;
         let bodies: Vec<_> = self.vehicle_subjects.iter().map(|v| v.vehicle).collect();
@@ -5835,6 +5898,31 @@ impl People {
                     keep.push(HORN);
                 }
             }
+            // The event stimuli (impacts, gunshots, crashes, vehicle
+            // entries) as world objects: each in reach of his `Hearing`
+            // or in sight within his `Vision` makes a record
+            // (0x822E89B0). What his mind then does with it is not traced
+            // (`docs/fidelity/ai-minds.md`).
+            for e in &events {
+                let subject = m2_engine::ai_sense::Subject {
+                    position: e.at,
+                    visibility: e.seen,
+                    audibility: e.heard,
+                    person: false,
+                    object: true,
+                    forgotten: false,
+                };
+                let key = event_key(e.id);
+                if let Some(r) = m2_engine::ai_sense::sense(&block, &subject, false, true)
+                    && r.perceived
+                {
+                    if !known.contains(&key) && n.senses.get(key).is_none() {
+                        noticed.push((i, *e, r.distance));
+                    }
+                    n.senses.merge(key, r);
+                    keep.push(key);
+                }
+            }
             // Those his looks no longer find stay on record, ageing out
             // over 30 s (0x822DE240), but are not rated as in sight.
             for w in known.iter().filter(|w| !keep.contains(w)) {
@@ -5877,6 +5965,14 @@ impl People {
                     n.foe_body = None;
                 }
             }
+        }
+        for (i, e, d) in noticed {
+            *self.noticed.entry(e.kind).or_default() += 1;
+            let side = self.npcs[i].faction.unwrap_or("no");
+            eprintln!(
+                "senses: a {side} soldier notices a {} at {d:.0} m",
+                e.kind.name()
+            );
         }
         // Minds gone or reset since the last update: their watchers are
         // dropped (0x822F8A10).
@@ -6248,6 +6344,9 @@ impl People {
         self.pursue(dt);
         lap.mark("people: pursuit");
         self.war(physics, threat, dt);
+        // The stimuli age, and the noise timers run down (0x822F38D8).
+        self.stimuli.age(dt);
+        self.noise.decay(dt);
         lap.mark("people: war");
         self.war_log -= dt;
         if self.war_log <= 0.0 {
@@ -6382,8 +6481,13 @@ impl People {
                 takes(Some(npc.gun.and_then(|g| g.damage_key).unwrap_or(bullet))),
                 takes(npc.launcher.and_then(|l| l.ammo.key)),
             ];
-            npc.her_visibility = self.her_visibility.unwrap_or(ON_FOOT_VISIBILITY);
-            npc.her_audibility = self.her_audibility;
+            // Her radii as the 360 keeps them: 0 while her disguise hides
+            // her (0x822F4178).
+            (npc.her_visibility, npc.her_audibility) = m2_engine::stimulus::hidden_radii(
+                self.her_hidden,
+                self.her_visibility.unwrap_or(ON_FOOT_VISIBILITY),
+                self.her_audibility,
+            );
             npc.swim_speed = self
                 .kinds
                 .get(npc.kind)
@@ -8995,6 +9099,34 @@ pub(crate) mod tests {
         }
     }
 
+    // `HumanTakeCover` (0x822B3A70) fails once its mover has been stuck
+    // over 6 s: a soldier held where he stands (a wall in his way) gives
+    // the spot up after 6 s and asks again only after the 5 s wait. Before,
+    // he pressed on at it for ever.
+    #[test]
+    fn a_soldier_stuck_on_his_way_to_cover_gives_it_up_after_6_s() {
+        let physics = ground();
+        let mut rng = Rng::default();
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, post, Some(1));
+        n.alert = true;
+        n.cover_spot = Some(Vec3::new(0.0, 1.0, 10.0));
+        let threat = Vec3::new(150.0, 1.2, 0.0);
+        let mut held_for = 0.0;
+        for _ in 0..100 {
+            n.fight(&physics, threat, &mut rng, 0.1);
+            // Held where he is: no progress.
+            n.character.position = Vec3::new(0.0, 1.0, 0.0);
+            if n.cover_spot.is_none() {
+                break;
+            }
+            held_for += 0.1;
+        }
+        eprintln!("measure: stuck on the way to cover, gives up after {held_for:.1} s");
+        assert!(n.cover_spot.is_none(), "given up");
+        assert!((6.0..6.5).contains(&held_for), "{held_for}");
+    }
+
     #[test]
     fn alert_soldiers_turn_and_fire_civilians_run() {
         let physics = ground();
@@ -9341,6 +9473,85 @@ pub(crate) mod tests {
     // does not hide it.
     // 0x8242E7A0 / 0x822E89B0: her horn is a world object every mind
     // within its 30 m (times their Hearing) keeps a record of.
+    // stimuli.md's measurement: four soldiers 25 m around a crash or a
+    // round's impact (north, east, south, west, all facing the same way):
+    // how many notice it. Before the store, none could (no path made
+    // event stimuli). Her, still or running 15 m behind one: whether he
+    // hears her, by the default `StimulusModifier` on the schema's
+    // `Audibility` of 40 (the hero's own is read from the data in game).
+    #[test]
+    fn soldiers_notice_crashes_and_impacts_25_m_away() {
+        use m2_engine::stimulus::EventKind;
+        let physics = ground();
+        let notices = |post: &dyn Fn(&mut People)| {
+            let mut people = People::default();
+            for (x, z) in [(0.0, 25.0), (25.0, 0.0), (0.0, -25.0), (-25.0, 0.0)] {
+                let mut n = Npc::new(
+                    0,
+                    &rig(),
+                    Vec3::new(x, 1.0, z),
+                    0.0,
+                    Brain::Post { facing: 0.0 },
+                    Some(1),
+                );
+                n.faction = Some("Vza");
+                n.gun = Some(rifle());
+                n.landed = true;
+                people.npcs.push(n);
+            }
+            people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
+            post(&mut people);
+            for _ in 0..4 {
+                people.war(&physics, None, 0.1);
+                people.stimuli.age(0.1);
+            }
+            people.noticed.clone()
+        };
+        let none = notices(&|_| {});
+        assert!(none.is_empty());
+        let size = m2_engine::durability::crash_size(1_500.0, 0.0, 10.0);
+        let crash = notices(&|p| {
+            p.stimuli
+                .crash(Vec3::Y, size, m2_engine::stimulus::CRASH_DIAGONAL, None);
+        });
+        let impact = notices(&|p| {
+            p.stimuli.impact(Vec3::Y, None);
+        });
+        let crashes = crash.get(&EventKind::Crash).copied().unwrap_or(0);
+        let impacts = impact.get(&EventKind::Impact).copied().unwrap_or(0);
+        eprintln!(
+            "measure: crash (size {size:.1}, heard from {:.0} m) at 25 m: {crashes} of 4 notice; impact at 25 m: {impacts} of 4",
+            m2_engine::stimulus::crash_radii(size, m2_engine::stimulus::CRASH_DIAGONAL).0
+        );
+        assert_eq!(crashes, 4, "a car crash is heard from 50 m");
+        assert_eq!(impacts, 4, "an impact is heard from 30 m");
+        // Her, 15 m behind a soldier.
+        let m = m2_engine::ai::StimulusModifier::default();
+        let hears = |motion| {
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                Vec3::ZERO,
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            );
+            n.her_audibility = 40.0 * m.audibility(motion, false);
+            n.hears(Vec3::new(0.0, 0.0, -15.0))
+        };
+        let (still, running) = (
+            hears(m2_engine::ai::Motion::Still),
+            hears(m2_engine::ai::Motion::Fast),
+        );
+        eprintln!("measure: her at 15 m behind: still heard {still}, running heard {running}");
+        assert!(!still && running);
+        // Hidden by her disguise, both radii are 0.
+        assert_eq!(
+            m2_engine::stimulus::hidden_radii(true, 60.0, 80.0),
+            (0.0, 0.0)
+        );
+    }
+
     #[test]
     fn her_horn_is_heard_within_its_reach() {
         let physics = ground();

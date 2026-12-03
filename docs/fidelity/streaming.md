@@ -9,6 +9,8 @@ functions in the project's Ghidra database (2026-12-01).
 
 Which objects are simulated near the player is a separate system,
 [hibernation.md](hibernation.md).
+What is drawn from what is loaded (model LODs, stand-in objects, terrain
+fade and the low-resolution terrain) is on [lod.md](lod.md).
 
 ## Summary
 

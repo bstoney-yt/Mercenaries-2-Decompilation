@@ -1519,6 +1519,16 @@ impl Game {
                     }
                     let manning = manning.filter(|_| man_it && may_enter);
                     let picked = picked.filter(|&(i, _)| i != EMPLACED && may_enter);
+                    // A blocked entrance: the use key does nothing there
+                    // (0x824333E0 asks 0x8229ADE8 before getting in).
+                    let picked = picked.filter(|&(i, e)| {
+                        let blocked =
+                            i < LADDER && entrance_blocked(physics, &scene.vehicles[i], e, her);
+                        if blocked {
+                            eprintln!("use: the entrance is blocked");
+                        }
+                        !blocked
+                    });
                     // Of a gun lying there (or else an emplaced gun) and a
                     // vehicle's entrance, the one she faces
                     // ([`crate::action_prompt::faced`], 0x82432CF0).
@@ -2281,6 +2291,37 @@ impl Game {
                     vehicle: hers.and_then(|v| v.id),
                     swimming: p.swimming(),
                 };
+                // The people in the sight lines: those on foot, upright
+                // (not limp), and the riders of seats that keep their
+                // bodies in the world (`bIsRiderVulnerable`).
+                self.pursuers.people = self
+                    .scene
+                    .people
+                    .npcs
+                    .iter()
+                    .filter(|n| n.alive && n.ragdoll.is_none())
+                    .map(|n| {
+                        m2_engine::gunner_aim::PersonBody::standing(
+                            n.character.position,
+                            n.character.radius,
+                            n.character.height,
+                        )
+                    })
+                    .chain(self.scene.riders.iter().filter_map(|r| {
+                        let v = self
+                            .scene
+                            .vehicles
+                            .get(r.vehicle)
+                            .filter(|_| r.prop.is_none())?;
+                        let seats = v.spec.seating.as_ref()?;
+                        let seat = &seats.seats[seats.seat(r.seat)?];
+                        // The seated phantom's capsule (from a Xenia
+                        // runtime read), in their seat clip's frame.
+                        seat.flags
+                            .rider_vulnerable
+                            .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame))
+                    }))
+                    .collect();
                 let dropped = self.pursuers.drive(
                     &mut world.physics,
                     &mut self.scene.vehicles,
@@ -2608,6 +2649,23 @@ impl Game {
                 }),
             })
             .unwrap_or(0.0);
+        // Driving faster than 4 m/s sets her driving noise (3 s).
+        let driving_fast = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| self.scene.vehicles.get(i))
+            .and_then(|v| v.id)
+            .zip(self.scene.world.as_ref())
+            .map(|(id, w)| w.physics.vehicle_velocity(id))
+            .is_some_and(|v| v.length() > m2_engine::stimulus::DRIVING_NOISE);
+        if driving_fast {
+            self.scene
+                .people
+                .noise
+                .set(crate::npc::HER, m2_engine::stimulus::NoiseClass::Driving);
+        }
         self.scene.people.her_visibility =
             self.scene.player.as_ref().and_then(|p| match p.driving {
                 Some(i) => self
@@ -2808,6 +2866,17 @@ impl Game {
             crate::spans::time("on foot: cover", || {
                 serve_cover(world, &mut scene.people);
             });
+            // Rounds' impacts and crashes as the AI's event stimuli
+            // ([`m2_engine::stimulus`]).
+            for s in &self.combat.struck {
+                scene.people.stimuli.impact(s.at, None);
+            }
+            for (at, size) in self.combat.crashes.drain(..) {
+                scene
+                    .people
+                    .stimuli
+                    .crash(at, size, m2_engine::stimulus::CRASH_DIAGONAL, None);
+            }
             crate::spans::time("on foot: hit world", || {
                 hit_world(
                     world,
@@ -7065,6 +7134,50 @@ fn animated_exit(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Opt
         .and_then(|n| seating.seat(n))
         .or_else(|| seating.driver());
     Some(index.and_then(|i| seating.exit_of(i)).map(|e| e.name))
+}
+
+/// Whether entrance `entrance` of `v` is blocked for her at `her`
+/// ([`m2_engine::seats::entrance_blocked`], 0x8229ADE8): a line from her
+/// to it, or from it to the seat it leads to, raised 1 m, meets
+/// something other than `v`. Inferred: the seat is the first with a
+/// `CanEnter` row for the entrance (the 360 takes the one she would get,
+/// 0x8229A1C8, else the one she would take from its rider, 0x8229A3C0),
+/// and she is raised as a person whose kind is not 0x614DB965. No
+/// entrance data, or no place for either point: not blocked.
+fn entrance_blocked(
+    physics: &Physics,
+    v: &ParkedVehicle,
+    entrance: Option<u32>,
+    her: Vec3,
+) -> bool {
+    use m2_engine::seats::{self, LineHit};
+    let (Some(e), Some(s)) = (entrance, v.spec.seating.as_deref()) else {
+        return false;
+    };
+    let Some(params) = s.entrance(e).map(|x| x.params) else {
+        return false;
+    };
+    let seat = s
+        .seats
+        .iter()
+        .find(|t| t.rows.iter().any(|r| r.can_enter && r.link_name == e))
+        .map(|t| t.name);
+    let (Some(door), Some((chair, _))) = (
+        entrance_place(physics, v, entrance),
+        seat_place(physics, v, seat),
+    ) else {
+        return false;
+    };
+    let line = |(from, to): (Vec3, Vec3)| {
+        let d = to - from;
+        match physics.cast_ray_vehicle(from, d, d.length(), None) {
+            None => LineHit::Nothing,
+            Some((_, hit)) if hit.is_some() && hit == v.id => LineHit::OwnVehicle,
+            Some(_) => LineHit::Other,
+        }
+    };
+    let [a, b] = seats::block_lines(her, door, chair, true);
+    seats::entrance_blocked(&params, [line(a), line(b)])
 }
 
 /// Where seat `seat` (`SeatLink` name) of `v` is, world space, and the

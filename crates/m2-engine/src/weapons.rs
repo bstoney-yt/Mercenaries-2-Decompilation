@@ -869,6 +869,95 @@ pub enum Trigger {
     Off,
 }
 
+/// A gun's cooldown over one frame, as the 360's gun update runs it
+/// (`Gun_Update` 0x8227F958, the weapon state's +0x2C, seconds): it loses
+/// `dt`, and while the trigger is up it stops at 0, so an idle gun saves
+/// up no shots. While the trigger is held it goes below 0, and that carries
+/// into the next shots ([`gun_shots`]). From the 360 code.
+pub fn gun_cool(left: f32, dt: f32, held: bool) -> f32 {
+    let left = left - dt;
+    if held { left } else { left.max(0.0) }
+}
+
+/// The shots a held gun fires this frame, as the 360's shot loop does
+/// (`Gun_ShotLoop` 0x82283A10), with its cooldown `left` ([`gun_cool`]),
+/// `gap` seconds between shots (60 / `RateOfFire`) and `rounds` in its
+/// clip. From the 360 code:
+///
+/// - The first shot of a pull (`first`) sets the cooldown to 0.
+/// - Each shot is `max(0, -left)` late (what it returns, a round started
+///   that much further along its flight), takes a round and adds `gap`.
+/// - An automatic gun goes on in the same frame while it is ready (a round
+///   in the clip and the cooldown at or under 0, `Gun_Ready` 0x8227F908);
+///   a semi-automatic one (`FireType` 1, `auto` false) fires one.
+///
+/// A fast gun thus keeps its full rate at any frame rate. Nothing is fired
+/// unless the gun is ready.
+pub fn gun_shots(left: &mut f32, gap: f32, rounds: u32, first: bool, auto: bool) -> Vec<f32> {
+    let mut late = Vec::new();
+    if rounds == 0 || *left > 0.0 {
+        return late;
+    }
+    if first {
+        *left = 0.0;
+    }
+    let gap = gap.max(1e-3);
+    while (late.len() as u32) < rounds && *left <= 0.0 {
+        late.push((-*left).max(0.0));
+        *left += gap;
+        if !auto {
+            break;
+        }
+    }
+    late
+}
+
+/// How far past a hit on a vehicle a round is cast on to reach its riders,
+/// metres (`Hit_IntoVehicle` 0x8228BD70 casts from this far before the
+/// hit to this far after it). From the 360 code.
+pub const INTO_VEHICLE_REACH: f32 = 2.0;
+
+/// A seated rider's body as a round into the vehicle meets it: the
+/// capsule their `HumanPhys` phantom takes while seated, in the phantom's
+/// own frame (end `A`, end `B`, radius). From a Xenia runtime read (the
+/// riders research, round 4: the on-foot capsule, radius 0.4 from
+/// (0, 1.4, 0) to (0, 0.4, 0), is swapped for this one from the moment she
+/// gets in); 0x8216E330 casts the round's segment against this shape
+/// (body+0x34, +0x10). Not read: exactly when the swap happens, and the
+/// phantom's turn (taken as the vehicle's).
+pub const SEATED_CAPSULE: (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) = (
+    m2_math::glam::Vec3::new(0.0159, 1.5453, -0.2428),
+    m2_math::glam::Vec3::new(0.0159, 1.0744, -0.2428),
+    0.4,
+);
+
+/// [`SEATED_CAPSULE`] in the world for a phantom at `frame` (its origin
+/// and turn): one end, the segment to the other, the radius.
+pub fn seated_capsule(
+    frame: m2_math::glam::Mat4,
+) -> (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) {
+    let (a, b, r) = SEATED_CAPSULE;
+    let a = frame.transform_point3(a);
+    (a, frame.transform_point3(b) - a, r)
+}
+
+/// Whether a round of `DamageKey` `round` striking a vehicle whose
+/// `ModifierKey` is `row` goes on into it to hit who rides inside, as the
+/// 360's hit applies it (`Hit_Apply` 0x8228BFA8): a `Bullet` into a `Car`,
+/// a `BulletLarge` into a `Car` or an `Armor` target. From the 360 code.
+/// Not checked here: the 360 also needs the hit to be on no node or on
+/// nodes 0x1BAC1BC7 or 0x3E748631 (which parts those are is not known).
+pub fn goes_into_vehicle(round: u32, row: u32) -> bool {
+    let (car, armor) = (name_hash("Car"), name_hash("Armor"));
+    if round == name_hash("Bullet") {
+        row == car
+    } else if round == name_hash("BulletLarge") {
+        row == car || row == armor
+    } else {
+        false
+    }
+}
+
 /// An AI gunner's fire cycle (its mind's +0x84 and +0x88, as `HeliAttack`
 /// keeps them, 0x822B0578): each time the cycle runs out a new one
 /// starts, its burst [`FireHint::cycle`]'s length, the next after the
@@ -2180,6 +2269,59 @@ mod tests {
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
         assert_eq!(a.human_speed(), 300.0);
+    }
+
+    // The 360's cooldown carries: a 600-a-minute gun (0.1 s) held at
+    // 30 fps fires its 100 rounds in 10 s, as at 60 fps, two in some
+    // frames; the frame cap of the old wait (a shot a frame at most, the
+    // wait set to the gap) gave it 75 at 30 fps.
+    #[test]
+    fn a_held_gun_keeps_its_rate_at_any_frame_rate() {
+        let count = |fps: f32, auto: bool| {
+            let (dt, mut left, mut n, mut first) = (1.0 / fps, 0.0f32, 0usize, true);
+            for _ in 0..(10.0 * fps) as usize {
+                left = gun_cool(left, dt, true);
+                let shots = gun_shots(&mut left, 0.1, 1000, first, auto);
+                if !shots.is_empty() {
+                    first = false;
+                }
+                n += shots.len();
+            }
+            n
+        };
+        assert_eq!(count(60.0, true), 100);
+        assert_eq!(count(30.0, true), 100);
+        assert_eq!(count(24.0, true), 100);
+        // A semi-automatic gun fires one a frame at most.
+        assert_eq!(count(5.0, false), 50);
+        // Late shots start further along.
+        let mut left = -0.25;
+        let late = gun_shots(&mut left, 0.1, 10, false, true);
+        assert_eq!(late.len(), 3);
+        assert!((late[0] - 0.25).abs() < 1e-6 && (late[2] - 0.05).abs() < 1e-6);
+        // A new pull starts from 0; the trigger up stops it at 0; the clip
+        // runs out.
+        let mut left = -0.25;
+        assert_eq!(gun_shots(&mut left, 0.1, 10, true, true), vec![0.0]);
+        assert_eq!(gun_cool(-0.3, 0.1, false), 0.0);
+        let mut left = -1.0;
+        assert_eq!(gun_shots(&mut left, 0.1, 2, false, true).len(), 2);
+        let mut left = 0.05;
+        assert!(gun_shots(&mut left, 0.1, 2, false, true).is_empty());
+    }
+
+    // Rifle rounds go on into cars; heavy rounds into cars and armour;
+    // rockets and anything into a tank's `Tank` row don't.
+    #[test]
+    fn rounds_go_on_into_cars() {
+        let k = name_hash;
+        assert!(goes_into_vehicle(k("Bullet"), k("Car")));
+        assert!(!goes_into_vehicle(k("Bullet"), k("Armor")));
+        assert!(goes_into_vehicle(k("BulletLarge"), k("Car")));
+        assert!(goes_into_vehicle(k("BulletLarge"), k("Armor")));
+        assert!(!goes_into_vehicle(k("Rocket"), k("Car")));
+        assert!(!goes_into_vehicle(k("Bullet"), k("Tank")));
+        assert_eq!(INTO_VEHICLE_REACH, 2.0);
     }
 
     // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45.
