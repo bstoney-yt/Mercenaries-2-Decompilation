@@ -90,6 +90,7 @@ pub mod road_population;
 pub mod road_ring;
 pub mod run_over;
 pub mod scatter;
+pub mod sea;
 pub mod seats;
 pub mod social_use;
 pub mod sound_gears;

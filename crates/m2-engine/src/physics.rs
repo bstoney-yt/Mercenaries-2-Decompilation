@@ -3841,6 +3841,11 @@ impl Physics {
         self.water
     }
 
+    /// How long it has run, seconds: the game's clock.
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
     /// Sets the game's water heights (rivers, pools, lakes above the sea).
     pub fn set_inland(&mut self, heights: std::sync::Arc<m2_assets::water::WaterHeights>) {
         self.inland = Some(heights);
