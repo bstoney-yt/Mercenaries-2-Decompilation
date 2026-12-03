@@ -175,9 +175,11 @@ work and playtests can check them.
   `FOREVER_FREE`, `DIRTY_DEEDS`, `ISLAND_DOMINATION`).
   `ChangeRelation` adds to the current value.
 - **Reports.** A finished report docks standing by the weighted
-  infractions, at most 60: damage person 3, kill person 50, damage
-  object 1, destroy object 25, trespassing 20, hijack 10, and special
-  events by their own amount. The faction's next report then waits twice
+  infractions: damage person 3, kill person 50, damage object 1,
+  destroy object 25, trespassing 20, hijack 10, and special events by
+  their own amount. The loss has no cap. The total is only floored at
+  -60, so special events with negative amounts can win back at most 60
+  (corrected in round 72; it was written as "at most 60" before). The faction's next report then waits twice
   its `nReportFrequency` (15 s, VZ 20 s), else 30 s. At -100 a report
   raises the pursuit one level instead of a Fiona line. This is already
   in `report.rs`.
@@ -254,6 +256,142 @@ deliveries are script modules over natives the port answers:
 drops it), `MrxSupportCopterDelivery`, `MrxSupportPickup`,
 `MrxSupportTransit` and `MrxBoatDelivery`.
 
+## Rounds 72 to 74: mood over time, what blows a disguise, fuel and money
+
+### Faction mood (round 72; From samples, the engine side Traced)
+
+- **No decay.** Nothing moves a relation on a timer. Only these write
+  it: the faction manager's setup (each faction 100 with itself, then
+  the starting values above), a finished report, a bribe, contract
+  rewards (`ChangeRelation` by the reward's mood), story beats
+  (`ChangeRelation` by -200 in two contracts, which pins a faction to
+  Hostile), and scripted attitude events. So a faction you hurt stays
+  angry until you pay, bribe or do work for it. The engine's
+  `Relation_Set` only clamps to -100..100 (Traced, above).
+- **Thresholds** are as in the table above: Hostile below -33, Friendly
+  from 33. Crossing a band posts `Attitude` with the old and new band.
+- **Reports** dock the weighted total with no upper limit. One report
+  that saw two kills costs 100 at once. When a report leaves the
+  relation at -100, the faction's pursuit goes up a level.
+- **Bribes** cost floor(20% of the cash you hold) and set the relation
+  straight to 66.5 (the middle of Friendly), whatever it was. Only
+  factions whose mood can move and that are below Friendly are offered.
+
+### What blows a vehicle disguise (round 73; Traced)
+
+There is **no disguise on foot.** `Object.IsDisguised` (0x823309B0)
+answers only from the vehicle disguise block (player flag 0x40, with
+disguises switched on).
+
+The gauge itself is as `vehicle_disguise.rs` has it: it starts at 0 when
+she gets into a vehicle with a `VehicleDisguiseScale`, fills to 100 over
+`GainTime` (10 s by default) while nobody close sees her, and she is
+disguised at 100. A watcher within `InvestigationDistance` (30 m)
+drains it over `LoseTime` (40 s).
+
+`VehDisguise_Drop` (0x824457F8) blows it at once. It sets the gauge to
+0, stops the filling, holds any refill off for 2 s, and clears the
+disguise. If she was disguised, or was filling it with no watcher under
+30, every mind looks at her afresh (`AiMgr_ResetSenseOfPlayer`). Its
+callers are the full list of what gives her away:
+
+| Cause | Where | Notes |
+|---|---|---|
+| Getting out, or a vehicle without disguise data | `VehDisguise_OnEnterExit` 0x82446568, `VehDisguise_UpdateCover` 0x824463F0 | |
+| Someone who is not a player rides in it | `VehDisguise_HasAiRider` 0x82446330 | any rider without a player record |
+| Pressing the button with input bit 0x100 while driving | player character update 0x8242E7A0 (call at 0x8242F010) | It plays the vehicle's sound event 0xFC703E23 first. Inferred: the horn. One press blows it outright |
+| The vehicle takes a hit of 1.0 damage or more | `AnimDriver_OnDamage` 0x824203F0 -> `VehDisguise_DropRidersOnHit` 0x82445938 | cars, tanks, helicopters, boats and physics kind 8; every rider |
+| A shot fired from the vehicle | `AiMgr_ReadGunshots` 0x822FA410 (event 0x2C49ADC9 from `Gun_ShotLoop`) | the shooter, or its owner, is looked up in store 0x83656058 and its driver loses the disguise. Inferred: that store is the vehicle's |
+| A player's gunshot heard by a soldier | `PerceptHandler_Sounds` 0x822DF5C0 | already in [ai-minds.md](ai-minds.md): players riding with the shooter |
+
+Running someone over is not on the list as its own cause. Inferred: it
+blows the disguise only through the vehicle taking a hit of 1.0 or
+more. Getting close is not on the list either: it only drains the gauge
+over 40 s.
+
+`AiMgr_ReadGunshots` also feeds hearing. Every mind hears a shot with
+strength 30 / (d + 30), d being the distance from 0x822EBDB8.
+Strengths of 0.2 or less count as 0. Each shooter's threat is added up
+per mind in two slots, capped at 20.
+
+`VehDisguise_PerceivedFaction` (0x82445778) is what
+`Player.GetVehicleDisguiseState` returns second: the vehicle's root
+faction while she is disguised, else her own (`Faction_Root`
+0x82251E68 walks the parent links to the top).
+
+### Fuel and money (round 74; Traced for pickups, From samples for support)
+
+**Spending.** A support call is allowed only when fuel is at least the
+item's `nFuelCost`, unless the item is `bUnrestrictedByFuel`
+(`MrxSupportManager`). When the sequence starts (`MrxSupport`
+`BeginSupportSequence`):
+
+- it takes min(cost, fuel held) of fuel;
+- for an item with a free-use count (`GetFreebieQty` answers a number,
+  0 included), it uses up one free use when at least one is held, else
+  it takes the cash cost;
+- for an item with no free-use count, it takes one from the stockpile
+  if there is one, and no cash.
+
+`RefundCosts` gives back the fuel, the stockpile item and the freebie,
+but not the cash. Only the helicopter delivery calls it, when its
+landing order fails.
+
+Airstrike prices (`MrxSupportData`):
+
+| Strike | Cash | Fuel |
+|---|---|---|
+| Artillery | 150,000 | 140 |
+| Bombing run | 75,000 | 140 |
+| Bunker buster | 200,000 | 300 |
+| Carpet bomb | 250,000 | 280 |
+| Cluster bomb | 75,000 | 220 |
+| Combat air patrol | 150,000 | 280 |
+| Cruise missile | 400,000 | 160 |
+| Daisy cutter | 250,000 | 300 |
+
+The other strikes fill their entries from shared values and are not
+listed here.
+
+**Refills.**
+
+- **Pickups walked over** (`Pickup_WalkOver` 0x8228F5E8). Records of
+  `Type` 5 call `MrxPmc.AddCashQty(amount, nil, "[Generic.Pickups]")`
+  and records of `Type` 6 call `MrxPmc.AddFuelQty(amount)`. The amount
+  is the record's `AmmoValue`. Both are always taken, with the pickup
+  effect, and the pickup is removed. `AddFuelQty` caps at the capacity.
+  A pickup with an equipment record (`Type` 2) is not walked over at all.
+- **Munitions crates** (`MrxMunitionsPickup`). A crate's stock number
+  picks its contents: 1 to 17 are support strikes (one into the
+  stockpile), 18 gives 50 fuel, 19 gives 500, 20 gives 5,000, and 21
+  gives 100,000 cash. Crates get a blip within 175 m. The first fuel
+  crate plays Fiona's line once.
+- **Contract rewards** add fuel by tier (table above). Fuel tanks at the
+  base raise the capacity, not the fuel.
+
+### Port checklist (rounds 72 to 74)
+
+1. **Report penalty:** no cap on the loss. Fix the "at most 60" note in
+   `m2-game` `report.rs` (the scripts already do the maths, so play is
+   right; only the comment is wrong).
+2. **Vehicle disguise:** the playing build (`m2-alpha` `disguise.rs`)
+   uses an invented model. It starts full, a honk costs 30, it leaks 12
+   a second within 12 m and comes back at 5 a second. Replace it with
+   `m2-engine` `vehicle_disguise.rs`, which is the traced model. Then:
+   - one horn press, a shot from the vehicle, or a hit of 1.0 or more
+     on it blows it to 0 with a 2 s hold before refilling;
+   - an AI rider blows it;
+   - after a blow it fills again from 0 over `GainTime` once nobody is
+     close.
+   Measure: the HUD gauge reads 0 one frame after a horn press, and
+   reaches 100 after 10 s with nobody within 30 m.
+3. **Support fuel:** nothing to port. The scripts charge and refund as
+   above. Check that a call with too little fuel is refused with the
+   fuel denial message.
+4. **Pickups:** `Type` 5 and 6 go through the scripts' `AddCashQty` and
+   `AddFuelQty` (stats reason `[Generic.Pickups]`), so the capacity cap
+   and the HUD follow.
+
 ## Port checklist
 
 1. **Trespass detector** (the gap):
@@ -300,6 +438,18 @@ drops it), `MrxSupportCopterDelivery`, `MrxSupportPickup`,
 | 0x824463F0 | `VehDisguise_UpdateCover` | Cover in a disguise vehicle |
 | 0x822F87C0 | `AiMgr_ResetSenseOfPlayer` | Minds forget her |
 | 0x822F8A10 | `AiMgr_ForgetWatcher` | An AI off both lists |
+| 0x824457F8 | `VehDisguise_Drop` | Blow the disguise |
+| 0x82445778 | `VehDisguise_PerceivedFaction` | Faction she passes for |
+| 0x82445938 | `VehDisguise_DropRidersOnHit` | A hit of 1.0 or more blows riders' disguises |
+| 0x82446568 | `VehDisguise_OnEnterExit` | Getting in or out |
+| 0x82446330 | `VehDisguise_HasAiRider` | A rider who is not a player |
+| 0x822FA410 | `AiMgr_ReadGunshots` | Shots heard; a shot from a vehicle blows its driver's disguise |
+| 0x824203F0 | `AnimDriver_OnDamage` | Damage message on a vehicle |
+| 0x82251E68 | `Faction_Root` | Top of a faction's parent links |
+| 0x82467B70 | `Player_FromCharacter` | Player record of a character |
+| 0x8228F5E8 | `Pickup_WalkOver` | Walked-over pickups, cash and fuel to the scripts |
+| 0x823309B0 | `lua_Object_IsDisguised` | Vehicle disguise flag only |
+| 0x8242E7A0 | player character update | Horn press blows the disguise |
 
 ## Still open
 

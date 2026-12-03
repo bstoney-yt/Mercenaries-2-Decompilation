@@ -139,6 +139,9 @@ is the judgement of what is actually ported.
 | 2026-12-03 | PIT manoeuvre ([vehicle-physics.md](fidelity/vehicle-physics.md)): the car-hit timer is 1.0 s (set by 0x8219B5A0, counted down by 0x8219EBF0); the swapped gains are `PitNearWheelFrictionMulit`/`PitFarWheelFrictionMulit` (default 0), blended back over (1 - t)^3 | 0 | 11,052 (28.5%) |
 | 2026-12-03 | On-foot pickups ([kit.md](fidelity/kit.md)): reach is 3D distance under max(Radius, 1 m), at most 16 a frame (0x82440CB8, misnamed before); the first weapon in store order is offered; with two of a slot the one in use is dropped and the new one keeps the ground one's rounds | 0 | 11,052 (28.5%) |
 | 2026-12-03 | Vehicle smoke, fire and burn-out ([damage.md](fidelity/damage.md)): the engine sends `DamageMsg` to the `TickDamage` node when burning starts (0x822889F8) and the model states start the fire; burn-out is ceil(h / Damage) x TickLength | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Faction mood over time ([economy.md](fidelity/economy.md)): nothing decays a relation; reports dock the weighted infractions with no cap (the -60 floor only limits a net gain); a bribe costs 20% of cash and sets 66.5 | 0 | 11,052 (28.5%) |
+| 2026-12-03 | What blows a vehicle disguise ([economy.md](fidelity/economy.md)): every caller of `VehDisguise_Drop` 0x824457F8: getting out, an AI rider, the horn button, a hit of 1.0+ on the vehicle (0x82445938), a shot from it (0x822FA410), a heard player gunshot; no on-foot disguise | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Fuel and money ([economy.md](fidelity/economy.md)): support takes min(cost, fuel); airstrike fuel 140-300; walked-over `Type` 5/6 pickups call `AddCashQty`/`AddFuelQty` (0x8228F5E8); munitions crates give 50/500/5,000 fuel or 100,000 cash | 0 | 11,052 (28.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
