@@ -132,6 +132,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Foliage-push sources ([animation-tables-and-bone-tracks.md](fidelity/animation-tables-and-bone-tracks.md)): the wind track's point list is the wind record's 10-slot pool, filled by moving people (5 m), helicopters (40 m) and blast pushes; two misnamed functions renamed; no new functions | 0 | 11,044 (28.4%) |
 | 2026-12-03 | Locomotion gait pick ([locomotion-node-gait-pick.md](fidelity/locomotion-node-gait-pick.md)): the picker 0x82807F70 takes the raw level speed of the physics proxy (no smoothing, no hysteresis); standing is speed² ≤ 0.01 (0.1 m/s); heading turns at 720°/s; forward/backward hysteresis; 4 functions newly cited | 4 | 11,048 (28.5%) |
 | 2026-12-03 | Laser designator ([support-strikes.md](fidelity/support-strikes.md#the-laser-designator-round-64)): a gun mode; the lock is 1.0 s of laser time, after which the designator's callback gets a homing-target object that follows the beam until release; the old `LaserDesignator_Attach` is the `Sticky` component's impact code; no new functions | 0 | 11,048 (28.5%) |
+| 2026-12-03 | Helicopter winch ([support-strikes.md](fidelity/support-strikes.md#the-winch-round-65)): the pickup task hovers with the cable out and lets the magnet hook; deploying is refused when a ray 1.0 m under the bone hits; hooking needs 7+ links and the nearest hardpoint; no lift force, the link chain carries the cargo; release sets body property 0x2006 = 120 on some cargo; 12 winch functions named, 3 Havok property helpers | 3 | 11,051 (28.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -144,7 +145,7 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,048
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,051
 functions).
 
 | Group | Functions | Covered | Share |
@@ -153,7 +154,7 @@ functions).
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,191 | 85% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
-| Havok (physics, animation, MOPP, reflection) | 15,244 | 254 | 2% |
+| Havok (physics, animation, MOPP, reflection) | 15,244 | 257 | 2% |
 | Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 249 | 3% |
 
 | Range | Group | Functions | Covered | Contents |
@@ -170,7 +171,7 @@ functions).
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 311 | Renderer: mesh shaders, device heaps |
 | 0x82580000-0x825BFFFF | system | 712 | 9 | XAPI, D3D runtime, PIX, image loaders |
-| 0x825C0000-0x826AFFFF | havok | 2,882 | 86 | Havok animation, physics, serialization |
+| 0x825C0000-0x826AFFFF | havok | 2,882 | 89 | Havok animation, physics, serialization |
 | 0x826B0000-0x826CFFFF | middleware | 541 | 3 | EA DirtySDK networking |
 | 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
 | 0x82700000-0x827BFFFF | middleware | 2,935 | 16 | Scaleform GFx |
