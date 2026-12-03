@@ -65,7 +65,7 @@ counts and method: [coverage.md](coverage.md).
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
 | 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 1,071 |
-| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
+| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 374 |
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,303 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,576 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 637 |
@@ -128,6 +128,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Physics actor parts, point chains, resource handlers | mapped ([fidelity/physics-actors-parts-and-resource-handlers.md](fidelity/physics-actors-parts-and-resource-handlers.md)) | chain step 0x82161D70; falling point 0x8218B8D0; chatter table 0x821AD250 | chain owners; seven resource types |
 | Camera class helpers, road path, movie player | mapped ([fidelity/camera-classes-and-movie-player.md](fidelity/camera-classes-and-movie-player.md)) | boundary effect 0x824BE8A0; road path 0x824B9EF8; movie player 0x824B6688 | boundary radius; road path use |
 | Ride requests, ride aim, network replicator | mapped ([fidelity/ride-requests-and-net-replication.md](fidelity/ride-requests-and-net-replication.md)) | ride request 0x82470730; ride aim 0x8246BF88; replicator 0x824729C8 | ride aim weapon hashes |
+| Renderer: models, post effects, effect systems | mapped ([fidelity/renderer-models-post-effects-and-fx.md](fidelity/renderer-models-post-effects-and-fx.md)) | renderer 0x821B6358; frame setup 0x821B9A10; LOD fade 0x821C0960; model load 0x821C14D0 |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |

@@ -123,6 +123,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Physics actors' parts, point chains and resource handlers ([physics-actors-parts-and-resource-handlers.md](fidelity/physics-actors-parts-and-resource-handlers.md)): a falling point (-9.0 dt), point chains (1-5 substeps at 30 per second), actor part helpers, contact filters, Havok memory hooks, resource-type handlers (chatter table, id table); 247 functions newly cited | 247 | 9,885 (25.5%) |
 | 2026-12-03 | Camera class helpers, road path and movie player ([camera-classes-and-movie-player.md](fidelity/camera-classes-and-movie-player.md)): the boundary effect amount, a road-following path with 200 m look-ahead, the camera event queue and double-buffered camera state, the XMV movie player; 110 functions newly cited | 110 | 9,995 (25.7%) |
 | 2026-12-03 | Ride requests, ride aim and the network replicator ([ride-requests-and-net-replication.md](fidelity/ride-requests-and-net-replication.md)): packed ride requests and seat takeovers (cancel the occupant's hijack, then Lua `EnterBestAvailableSeat`), ride aim clamps, bit packing, the replicator's message channels; 85 functions newly cited | 85 | 10,080 (26.0%) |
+| 2026-12-03 | Renderer: models, post effects and effect systems ([renderer-models-post-effects-and-fx.md](fidelity/renderer-models-post-effects-and-fx.md)): render-thread callbacks and render-list phases, the 256-slot light pool, post-pass shader parameter names, LOD fade (hard switch unless flagged), model loading and renderables, spatial-grid cell boxes; 260 functions newly cited | 260 | 10,340 (26.6%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -135,13 +136,13 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 10,080
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 10,340
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
 | Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,196 | 88% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 1,283 | 50% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 1,543 | 60% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
 | Havok (physics, animation, MOPP, reflection) | 15,244 | 246 | 2% |
@@ -150,7 +151,7 @@ functions).
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
 | 0x82150000-0x821AFFFF | engine | 1,095 | 1,094 | Physics glue, Havok integration, vehicle dynamics |
-| 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
+| 0x821B0000-0x821FFFFF | engine | 743 | 390 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,803 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,576 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 637 | Front end, profiles, leaderboards, PDA text |
