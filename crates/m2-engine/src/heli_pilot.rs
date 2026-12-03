@@ -94,7 +94,19 @@ pub struct Slung {
     /// It hangs under the helicopter: within 2 m of it across, and the
     /// hook within 4 m of where it should be (0x822BCDC8's flag 0x04).
     pub under: bool,
+    /// How fast it goes, m/s (its object's velocity, 0x822AFA18 through
+    /// the object's +0x4C).
+    pub velocity: Vec3,
 }
+
+/// A careless drop's aim, metres: this share of the way left across, at
+/// most this far ahead; within the near distance it hovers over the
+/// point (0x822AFA18: 0x820CAF1C, 0x820B7FB8, 0x820BAEEC).
+const CARELESS_SHARE: f32 = 0.75;
+const CARELESS_AHEAD: f32 = 50.0;
+const CARELESS_NEAR: f32 = 10.0;
+/// The fall the careless drop reckons with: 9 m/s² (0x820F99C4 is 2/9).
+const CARELESS_FALL: f32 = 9.0;
 
 /// `x` held to -1..1, as each controller holds its message.
 fn unit(x: f32) -> f32 {
@@ -407,11 +419,16 @@ impl HeliPilot {
     /// way it heads (0x822AF900). The task never ends of itself. Which
     /// of the facing and floor flags the 360 hands 0x822D43A8 and
     /// 0x822D39F0 here is not traced (taken as below).
+    ///
+    /// `careless` (the order's flag, `Ai.Deliver`'s sixth value, the
+    /// scripts' `bCareless`; 0x822DC468 sets the goal's +0x3C by it) drops
+    /// it on the move instead ([`deliver_careless`](Self::deliver_careless)).
     #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &mut self,
         target: Vec3,
         drop: f32,
+        careless: bool,
         half_wide: f32,
         size: (f32, f32),
         world: &mut dyn PilotWorld,
@@ -423,6 +440,9 @@ impl HeliPilot {
             let stick = self.fly_round_to(away, 1.0, true, true, size, world, dt);
             return (stick, false);
         };
+        if careless {
+            return self.deliver_careless(target, load, size, world, dt);
+        }
         let across = (target - load.at).with_y(0.0).length();
         if across > half_wide {
             self.face = self.heading;
@@ -434,6 +454,48 @@ impl HeliPilot {
             return (stick, true);
         }
         (self.fly_to(target, 1.0, false), false)
+    }
+
+    /// A careless delivery (0x822AFA18 with the goal's +0x3C set): it
+    /// flies at a point [`CARELESS_SHARE`] of the way left across ahead
+    /// of it, at most [`CARELESS_AHEAD`] m, at the point's height, or
+    /// within [`CARELESS_NEAR`] m hovers over the point; and it reckons
+    /// where its load would land, carried on at its velocity across for
+    /// its fall time, `sqrt(2 x its height over the point / 9)`. It lets
+    /// go (`true`) when it is near still (speed across under 1 m/s) with
+    /// its load within 5 m across of the point, or when it heads at the
+    /// point, its load under 20 m over it, the helicopter within 30 m
+    /// across and the landing within 15 m and already past the point
+    /// along its way.
+    fn deliver_careless(
+        &mut self,
+        target: Vec3,
+        load: Slung,
+        size: (f32, f32),
+        world: &mut dyn PilotWorld,
+        dt: f32,
+    ) -> (PilotStick, bool) {
+        let to = (target - self.at).with_y(0.0);
+        let left = to.length();
+        let stick = if left <= CARELESS_NEAR {
+            self.fly_to(target, 1.0, false)
+        } else {
+            let ahead = (left * CARELESS_SHARE).min(CARELESS_AHEAD);
+            let aim = self.at + to / left * ahead;
+            self.fly_round_to(aim.with_y(target.y), 1.0, true, false, size, world, dt)
+        };
+        let v = load.velocity.with_y(0.0);
+        let height = load.at.y - target.y;
+        let fall = (height * 2.0 / CARELESS_FALL).max(0.0).sqrt();
+        let lands = load.at + v * fall;
+        let still =
+            v.length_squared() < 1.0 && (load.at - target).with_y(0.0).length_squared() < 25.0;
+        let passing = to.dot(v) > 0.0
+            && (target - lands).with_y(0.0).dot(v) < 0.0
+            && height < 20.0
+            && to.length_squared() < 900.0
+            && (target - lands).with_y(0.0).length_squared() < 225.0;
+        (stick, still || passing)
     }
 
     /// Lands near `target` (the task `HeliLand`, 0x822AF3D8): asks for a
@@ -1003,6 +1065,7 @@ mod tests {
             at: Vec3::new(0.0, 0.3, 0.0),
             below: 5.0,
             under: true,
+            velocity: Vec3::ZERO,
         });
         p.sense(
             Vec3::new(0.0, 5.3, 0.0),
@@ -1011,7 +1074,7 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (_, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (_, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
         assert!(gone);
         // Too high yet: it comes down onto the point.
         p.sense(
@@ -1021,7 +1084,7 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (stick, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (stick, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
         assert!(!gone && stick.lift < 0.0, "{stick:?}");
         // Unladen: on ahead, the way it heads.
         p.load = None;
@@ -1032,8 +1095,50 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (stick, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (stick, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
         assert!(!gone && stick.ahead > 0.9, "{stick:?}");
+    }
+
+    // A careless delivery (0x822AFA18, the order's flag) lets go on the
+    // move: once the reckoned landing, carried on at its velocity for the
+    // fall, is past the point within 15 m, under 20 m up and within 30 m;
+    // or near still within 5 m.
+    #[test]
+    fn a_careless_delivery_lets_go_on_the_move() {
+        let target = Vec3::ZERO;
+        let at = |p: &mut HeliPilot, x: f32, y: f32, v: Vec3, below: f32| {
+            p.load = Some(Slung {
+                at: Vec3::new(x, y - below, 0.0),
+                below,
+                under: true,
+                velocity: v,
+            });
+            p.sense(
+                Vec3::new(x, y, 0.0),
+                Quat::IDENTITY,
+                v,
+                Some(0.0),
+                1.0 / 60.0,
+            );
+            p.deliver(target, 0.5, true, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0)
+        };
+        let mut p = pilot();
+        let v = Vec3::new(10.0, 0.0, 0.0);
+        // 25 m short at 10 m/s, its load 14 m up: the fall (1.76 s) carries
+        // it 17.6 m, landing 7.4 m short: not yet.
+        assert!(!at(&mut p, -25.0, 19.0, v, 5.0).1);
+        // 15 m short: it lands 2.6 m past: let go.
+        assert!(at(&mut p, -15.0, 19.0, v, 5.0).1);
+        // Too high (25 m): held.
+        assert!(!at(&mut p, -15.0, 30.0, v, 5.0).1);
+        // Going away from it: held.
+        assert!(!at(&mut p, 15.0, 19.0, v, 5.0).1);
+        // Near still within 5 m: let go.
+        assert!(at(&mut p, 3.0, 19.0, Vec3::new(0.5, 0.0, 0.0), 5.0).1);
+        // Far off, it makes for a point 50 m on (0.75 of 200 is more),
+        // at full tilt ahead.
+        let (stick, gone) = at(&mut p, -200.0, 40.0, Vec3::ZERO, 5.0);
+        assert!(!gone && stick.ahead > 0.0, "{stick:?}");
     }
 
     // Attacking, it circles a point `AttackRadius` out and `AttackHeight`

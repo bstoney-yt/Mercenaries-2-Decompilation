@@ -375,6 +375,11 @@ pub enum Command {
     /// Open a gate or door (`Object.OpenGate`): PmcCon001's villa doors
     /// as the player comes near them.
     OpenGate(u32),
+    /// The `Ai.Deliver` order just given to helicopter pilot `0` is
+    /// careless: its load is dropped on the move (the order's sixth
+    /// value, the scripts' `bCareless`; 0x82311C50 reads it as a bool,
+    /// 0x822DC468 sets the goal's +0x3C by it).
+    CarelessDelivery(u32),
     /// A road junction is opened to traffic or closed (`Pg.EnableIntersection(on,
     /// object)`): ChiCon002 closes the two segments of the Maracaibo
     /// bridge it is about to bring down.
@@ -5046,6 +5051,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             haste: num(a.get(4)),
             path: None,
         });
+        if location.is_some() && matches!(a.get(5), Some(Value::Boolean(true))) {
+            w.commands.push(Command::CarelessDelivery(guid));
+        }
         // From the 360 code (0x82311c50): false, once it has a place to go;
         // nothing without one.
         if location.is_none() {

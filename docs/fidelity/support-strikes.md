@@ -154,7 +154,10 @@ answers what `airstrike.rs` had as Inferred.
 
 **Traced.** `Ai.Deliver(heli, position, value, flag)` (0x82311C50) posts
 the helicopter's mind a goal of kind 0x1A at priority **5**, decay 1,
-with the drop point, `value` (+0x3C, default 0) and `flag`. The planner
+with the drop point, `value` (default 0) and `flag`. The goal's setup
+(0x822DC468, case 0x1A) stores `value` at +0xDC, or 0.5 when it is 0,
+and `flag != 0` at +0x3C; +0x3C picks the drop on the move. The scripts
+pass `bCareless` (or a variable) as `flag`. The planner
 runs `HeliDeliver` (think `TaskHeliDeliver_Think` 0x822AFA18). Each
 think, for a helicopter mind with a goal:
 
@@ -162,7 +165,7 @@ think, for a helicopter mind with a goal:
    sidesteps 10 m to the side at 0.8 speed.
 2. **Nothing on the cable** (winch flag 0x40 clear): it flies away 1000 m
    straight ahead (`Heli_FlyAway` 0x822AF900). The task is done.
-3. **Hover drop** (`value` 0):
+3. **Hover drop** (+0x3C clear):
    - farther than its arrival radius (+0x2C0) across the ground: fly to
      the point (`Heli_FlyTo` 0x822D43A8);
    - within 2 m, with the cable out (flag 4) and the load's hanging
@@ -170,7 +173,7 @@ think, for a helicopter mind with a goal:
      (`Heli_PressWinch` 0x822D3238, action 0xB422F25E) to let go, and
      settle at its cruise height (+0x58);
    - otherwise hover over the point (`Heli_HoverAt` 0x822D39F0).
-4. **Drop on the move** (`value` not 0):
+4. **Drop on the move** (+0x3C set, the careless drop):
    - aim at a point ahead: 0.75 × the distance left, at most **50 m**;
      within **10 m**, hover;
    - work out where the load would land: its fall time is
@@ -256,8 +259,8 @@ Already named: `TaskHeliDeliver_Think` 0x822AFA18, `TaskHeliPickup_Think`
 
 ## Still open
 
-- Who sends `Ai.Deliver`'s `value` other than 0, and what it means beyond
-  choosing a drop on the move.
+- Where +0xDC (`value`, 0.5 by default) is read; it is likely the drop
+  height, not traced.
 - `Heli_FlyTo`'s slowing curve (0x822D3CB0, 0x822D40E0).
 - `HeliLand` (0x822AF3D8): not read in this round.
 - The default flyby template's name (0x8307FF04 reads as empty).
