@@ -3,7 +3,8 @@
 This is the tracker described in [README.md](README.md). It reflects
 `main` at `de7ea9d` (2026-10-26), and code references point to that commit.
 Records A6 and P3 and the "Still invented" list were refreshed on
-2026-12-01.
+2026-12-01. The [port queue](#port-queue-from-the-360-deep-reads-rounds-56-to-77)
+was added on 2026-12-03.
 
 **Audit limits.** This first pass is based only on the code and the
 project's notes. None of it has been checked against footage, the game's
@@ -54,6 +55,51 @@ available, (6) Correction, (7) Verification and (8) Risk.
 Animation gaps A1 to A4 share one root cause. The game's animation tables
 hold transition, time-scale and layering data that our runtime does not
 read yet. Investigate them together (roadmap stage F1).
+
+## Port queue from the 360 deep reads (rounds 56 to 77)
+
+One ranked list of every port checklist item from rounds 56 to 77 that
+still needs work, added 2026-12-03. The most visible to a player comes
+first. Each row gives the 360 evidence, the port file to change and a
+one-line test that pins the 360's behavior. **Inv.** marks a row whose
+port code today is an invented stand-in (also in "Still invented"
+below); **Bug** marks port code that misreads traced behavior. The
+details are in the linked page.
+
+| # | What | 360 | Port file | Test | Today |
+|---|---|---|---|---|---|
+| 1 | Player healing: 7.5 s after the last hit (4 s in survival), each tick heals 3% of the missing health (at least 1, twice in a seat), next tick max(2.5 / amount, 0.3) s later ([death.md](death.md)) | hero script 0x51728909; no engine regen | `m2-alpha` `combat.rs` (`REGEN_AFTER`, `REGEN_RATE`) | From 10 health of 100, nothing before 7.5 s; the first tick adds 2.7 and the next comes 0.93 s later | **Inv.** 4 s, then 25 a second |
+| 2 | Vehicle disguise: a horn press, a shot from the vehicle, a hit of 1.0+ on it or an AI rider blows it to 0; refills over `GainTime` once nobody is close ([economy.md](economy.md)) | `VehDisguise_Drop` 0x824457F8 and its callers 0x8242F010, 0x82445938, 0x822FA410, 0x82446330 | swap `m2-alpha` `disguise.rs` for `m2-engine` `vehicle_disguise.rs` | Gauge reads 0 one frame after a horn press; 100 after 10 s with nobody within 30 m | **Inv.** honk costs 30, leaks 12/s within 12 m, recovers 5/s |
+| 3 | Sea: 20 waves, amplitude = wavelength/100, g = 9.18, all in one `Waves` constant; physics height = level + first wave ([renderer-water-trees-terrain-and-ui.md](renderer-water-trees-terrain-and-ui.md)) | 0x821D1B48, 0x821D7610, 0x821D1498 | `m2-render` `gpu/shader.rs` `WAVES`; `m2-engine` `physics.rs` sea height (PR #1062) | Wave 15's amplitude is 0.0204; buoyancy height equals level + wave 0 at three sample points | **Inv.** 8 waves |
+| 4 | Standing vs walking: stand when speed² ≤ 0.01 (0.1 m/s), fed the proxy's level velocity, not a position delta ([locomotion-node-gait-pick.md](locomotion-node-gait-pick.md)) | 0x82807F70 | `m2-engine` `blend.rs` (`STILL`), `m2-alpha` `player.rs` | `gait(paces, 0.09)` is `Still`; `gait(paces, 0.11)` is `Walk` | **Bug** `STILL` = 0.01 m/s compared to speed |
+| 5 | `ConeSpawn` reads speed, then count; bomblets go evenly round with jitter, tilt r × cone, speed × r, 2 m out ([support-strikes.md](support-strikes.md)) | `Ordnance_ConeSpawn` 0x823923B8 | `m2-game` `airstrike.rs` | Cone of 10 at 40 m/s, 30°: 10 bomblets at 34..46 m/s, tilt 25.5..34.5°, one per 36° ± 12° | **Bug** reads 40 bomblets at 10 m/s |
+| 6 | Carpet line centred on the point (i from -count/2) along the heading's side axis; defaults 16 bombs, 3 m, (0, -70, 0) | 0x823923B8 area, `SpawnCarpetBombLine` | `m2-game` `airstrike.rs` | Default line: 16 bombs, first at -24 m, last at +21 m sideways | Partly invented |
+| 7 | Laser designator locks after 1.0 s of laser time, then hands the script a target object that follows the beam until release | 0x8227F958, 0x823911F0, 0x82391090 | `m2-alpha` `support.rs` (`LASE_TIME`) | Lock fires on the 60th tick at 60 Hz, not the 90th | **Inv.** `LASE_TIME` = 1.5 s |
+| 8 | Helicopter delivery: hover drop within 2 m of the point, or the drop on the move; fly 1000 m ahead once empty | `TaskHeliDeliver_Think` 0x822AFA18, `Heli_FlyTo` 0x822D43A8, `Heli_HoverAt` 0x822D39F0, `Heli_FlyAway` 0x822AF900 | `m2-alpha` `flights.rs` | The crate is let go only within 2 m of the point; the helicopter ends 1000 m ahead | **Inv.** invented flight |
+| 9 | On-foot pickups: in reach under max(`Radius`, 1 m) in 3D (plus half the vehicle diagonal in a vehicle), at most 16, the first weapon in store order offered; a swap drops the gun in use and keeps the ground gun's rounds ([kit.md](kit.md)) | 0x82440CB8 | `m2-alpha` `flights.rs` `within_by` | A `Radius` 0.5 pickup 0.6 m out and 0.6 m up (0.85 m) is in reach; 0.8 m out and 0.8 m up (1.13 m) is not, though a flat test takes it | Flat distance, nearest first |
+| 10 | A player in a vehicle seat takes no direct damage unless bit 0x40000 of component 0x83653E8C is set ([death.md](death.md)) | damage clamp path, component 0x83653E8C | `m2-alpha` `combat.rs` | A rifle hit on her in a jeep seat leaves her health unchanged | Not ported |
+| 11 | PIT manoeuvre: a car hit front or back above 20 km/h with `PitAttack`/`PitDefence` starts a 1.0 s timer that swaps the axle gains (`PitNear`/`PitFarWheelFrictionMulit`, default 0), blended back over (1 - t)³ ([vehicle-physics.md](vehicle-physics.md)) | 0x82189F38, 0x8219B2E8, 0x8219B5A0, 0x8219EBF0 | `m2-engine` `vehicle.rs`, `tuning.rs` | Rear hit at 30 km/h: timer 1.0 s, rear friction scale 0 at t = 0, back to 1 at t = 1 s | Not ported |
+| 12 | Winch: ray from 0.1 m above the bone to 1.0 m below before paying out; hook needs 7+ links and the nearest hardpoint | `Winch_AddLinks` 0x821962B8, `Winch_AttachCargo` 0x82195E58, `Winch_TryAttach` 0x82195C30 | `m2-alpha` `winches.rs` | Ground 0.8 m under the bone: stays retracted; at 1.2 m it deploys | Deploys at any height |
+| 13 | Winch release: a car dropped from a helicopter gets property 0x2006, so its next collision event is 120 × as big, once | `Winch_ReleaseCargo` 0x82195FF8, `Contact_PostCollisionEvent` 0x82162BB8 | `m2-alpha` `winches.rs`, crash damage | The first landing's crash damage is 120 × the same drop without the flag; the second is not | Not ported |
+| 14 | Retry load: the engine's resets in order (AI, pursuit, heli waves, transients, camera modifiers, seats and survival, the 80-entry list, effects) ([death.md](death.md)) | see death.md | `m2-alpha` `mission.rs` | After a retry, no pursuer, effect or seated player survives from before | Not ported |
+| 15 | Ordnance fuses `time` and `proximity`, the obstructed fuse's ray, the lost-target fallback; flyby speed 200, path over objects, climbs away | `Ordnance_FuseStep` 0x82391678, `Airstrike_Flyby` 0x82392AE8 | `m2-game` `airstrike.rs` | A `time` 2 fuse bursts at 2.0 s in the air; a flyby passes at 200 m/s | Not ported |
+| 16 | Wind parts and the foliage push pool: one 10-slot source pool filled by moving people (5 m), helicopters (40 m) and blasts; strength (1 - d/r) × s ([animation-tables-and-bone-tracks.md](animation-tables-and-bone-tracks.md)) | wind track, wind record pool | plant bending in `m2-alpha` `scene.rs` | A helicopter 20 m from a palm adds strength 0.5 × its own | Not ported |
+| 17 | Fake wheels: each wheel bone follows its wheel actor's contact (position minus normal × radius) | `BoneCtrlFakeWheel` track | `m2-alpha` `scene.rs` | A wheel on a 0.2 m step shows its bone 0.2 m up | Not ported |
+| 18 | Model LODs switch without a cross-fade unless the model asks; the light pool stops at 256 ([renderer-models-post-effects-and-fx.md](renderer-models-post-effects-and-fx.md)) | render list phases, 256-slot pool | `m2-render` | The 257th light is refused | Check |
+| 19 | Trailer ease-back: the process-wide easing static (0.9, 0.5 if braking, 0 forever after the first falling coefficient), see [P9](#p9) | 0x8219FB08, static 0x8387C0F8 | `m2-engine` `tuning.rs` (Tyres) | `--parked-settle-check` trailers within 0.02 m of Xenia sub1 | Taken as 0 |
+| 20 | Soft contacts (0.003, 10.0) on bodies that report contacts ([contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md)) | 0x8263B1D8, 0x82641738 | `m2-engine` `physics.rs` | Record as a gap until the solver's soft rule is known | Gap |
+| 21 | Forward/backward gait hysteresis table, when backward gaits are ported | 0x82807F70 | `m2-engine` `blend.rs` | Table values round-trip | Later |
+| 22 | `TransitionTable` rows parsed (two hashes, value, mode, value, hash) | table loaders | `m2-assets` | Every row of the shipped tables parses | Later |
+| 23 | Report penalty: no cap on the loss (the -60 floor only limits a gain) | report script | `m2-game` `report.rs` comment | Comment only; play already right | Doc fix |
+| 24 | HUD pop-ups: read 0x82DE698C in single player in Xenia; close the Grapple fallback note | `SendEvent_ObjectiveMessage` | `m2-alpha` `gamehud.rs` | Xenia read | Open |
+
+**Nothing to port** (traced, the port already matches or the scripts do
+it): faction mood never decays and bribes (economy.md); support fuel and
+refunds; cash and fuel pickups through `AddCashQty`/`AddFuelQty`; outpost
+alarms and reinforcements (`alarm.rs`, the scripts); vehicle burn-out
+(`durability.rs`); HUD prompt timing; the contact dispatch loops; the
+allocator. Damage is **not** scaled by difficulty: the 360 reads the
+setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it.
 
 ---
 
@@ -977,6 +1023,14 @@ the parked brake-and-hold rule for empty vehicles (#742, inputs cleared);
 the Y seat switch and armed-seat cycle in vehicles (#716); the engine
 load's 3/s ease (#630); the fixed 0.6 rumble on both motors (#729); the
 binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
+
+**From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
+- Player healing 4 s / 25 a second (`combat.rs`, queue 1).
+- Vehicle disguise model in `disguise.rs` (queue 2).
+- Eight sea waves in `shader.rs` (queue 3; #1062 replaces it).
+- Laser lock `LASE_TIME` 1.5 s (`support.rs`, queue 7).
+- Delivery helicopter flight in `flights.rs` (queue 8).
+- `STILL` 0.01 m/s standing test (`blend.rs`, queue 4; a misread, not a guess).
 
 **Ragdolls and falls**
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
