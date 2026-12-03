@@ -18,7 +18,7 @@
 //!               callback, data) -> ordnance
 //! SpawnTargettedOrdnance(template, x, y, z, dx, dy, dz, target, fuse,
 //!               fuse value, owner, callback, data) -> ordnance
-//! ConeSpawn(template, x, y, z, dx, dy, dz, cone degrees, count, speed)
+//! ConeSpawn(template, x, y, z, dx, dy, dz, cone degrees, speed, count)
 //! SpawnCarpetBombLine(x, y, z, heading, owner, nil, count, spacing)
 //!               -> next x, next z
 //! SpawnDirectedObject(effect, x, y, z, dx, dy, dz) -> object
@@ -34,9 +34,7 @@
 //! What is inferred rather than read: a flyby starts at its altitude (the
 //! scripts give the start only as x and z); the daisy cutter puts a number
 //! before its fuse where the others put it after (the first string is
-//! taken as the fuse, and a number after it as its value); `ConeSpawn`'s
-//! count and speed are the two numbers after the cone (the cluster bomb
-//! passes 15 or 30 degrees, then a count, then 10 or 20); a carpet bomb
+//! taken as the fuse, and a number after it as its value); a carpet bomb
 //! line drops `count` "Carpet Bomb Projectile"s `spacing` metres apart
 //! along the heading and answers the point after the last.
 
@@ -81,6 +79,10 @@ pub enum Launch {
     Velocity([f32; 3]),
     /// At its template's speed along this unit direction.
     Along([f32; 3]),
+    /// A cone's bomblet ([`cone_spawn`]): along this unit way at its
+    /// template's projectile speed when it is a projectile, else at this
+    /// velocity.
+    Cone { way: [f32; 3], velocity: [f32; 3] },
 }
 
 /// What the game owes the strike scripts, and the designators out.
@@ -347,6 +349,24 @@ fn spawn_targetted(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<Mu
     values([guid_value(Some(guid))])
 }
 
+/// How far out along its way a bomblet starts, metres (0x820C77A4; the
+/// 360 takes 1.1 x its template's size instead when it has one, which the
+/// port does not read).
+const CONE_OUT: f32 = 2.0;
+
+/// `Airstrike.ConeSpawn` (0x82314FB0 into `Ordnance_ConeSpawn`
+/// 0x823923B8). From the 360 code: it reads the template, the place, the
+/// way, the cone in degrees, the speed (a number) and then the count (a
+/// whole number). Each bomblet `i` of `count` draws r = 0.85 + random x
+/// 0.3; its way is tilted r x cone off the given way and turned about it
+/// by (i - 1 + r) x 2 pi / count (so they go round evenly, each jittered
+/// within its share), about a frame built with up along +y; it starts
+/// [`CONE_OUT`] out along that way. A template that is no projectile is
+/// spawned as an object flagged 0x40 and set going at its way x
+/// [`CONE_OUT`] x speed x r; a projectile is launched by the projectile
+/// code ([`Launch::Cone`]). Inferred: that the projectile code sends it
+/// at its template's own speed (the cone's speed goes into a field of
+/// the spawn's launch record whose use is not traced).
 fn cone_spawn(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
     let Some(what) = template_name(w, a.first()) else {
         return values([]);
@@ -358,23 +378,18 @@ fn cone_spawn(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiVa
         return values([]);
     };
     let cone = num(a.get(7)).unwrap_or(0.0).to_radians();
-    let count = num(a.get(8)).unwrap_or(1.0).max(0.0) as u32;
-    let speed = num(a.get(9)).unwrap_or(0.0);
-    // Two directions square to `d` and each other.
-    let side = unit(cross(d, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
-    let up = cross(side, d);
-    for _ in 0..count {
-        // Spread evenly over the cone's cap.
-        let cos = 1.0 - w.strikes.random() * (1.0 - cone.cos());
-        let sin = (1.0 - cos * cos).max(0.0).sqrt();
-        let turn = w.strikes.random() * std::f32::consts::TAU;
-        let (s, c) = turn.sin_cos();
-        let dir: [f32; 3] = std::array::from_fn(|i| d[i] * cos + (side[i] * c + up[i] * s) * sin);
+    let speed = num(a.get(8)).unwrap_or(0.0);
+    let count = num(a.get(9)).unwrap_or(1.0).max(0.0) as u32;
+    for (r, way) in cone_ways(d, cone, count, || w.strikes.random()) {
+        let from: [f32; 3] = std::array::from_fn(|i| at[i] + way[i] * CONE_OUT);
         launch(
             w,
             what.clone(),
-            at,
-            Launch::Velocity(dir.map(|x| x * speed)),
+            from,
+            Launch::Cone {
+                way,
+                velocity: way.map(|x| x * CONE_OUT * speed * r),
+            },
             Fuse::Impact,
             None,
             None,
@@ -382,6 +397,30 @@ fn cone_spawn(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiVa
         );
     }
     values([])
+}
+
+/// Each bomblet's r and unit way for a cone of half angle `cone` about
+/// unit `d` ([`cone_spawn`]).
+fn cone_ways(
+    d: [f32; 3],
+    cone: f32,
+    count: u32,
+    mut random: impl FnMut() -> f32,
+) -> Vec<(f32, [f32; 3])> {
+    // Two directions square to `d` and each other, up along +y.
+    let side = unit(cross(d, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
+    let up = cross(side, d);
+    let share = std::f32::consts::TAU / count.max(1) as f32;
+    (0..count)
+        .map(|i| {
+            let r = 0.85 + random() * 0.3;
+            let turn = (i as f32 - 1.0) * share + r * share;
+            let (sin, cos) = (r * cone).sin_cos();
+            let (s, c) = turn.sin_cos();
+            let way = std::array::from_fn(|k| d[k] * cos + (side[k] * c + up[k] * s) * sin);
+            (r, way)
+        })
+        .collect()
 }
 
 fn carpet_line(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
@@ -510,6 +549,58 @@ fn values<I: IntoIterator<Item = Value>>(v: I) -> mlua::Result<MultiValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0x823923B8: a cone of 10 at speed 40 and 30 degrees is 10
+    /// bomblets (speed then count, not count then speed), each tilted
+    /// 25.5 to 34.5 degrees and going round evenly, one to each 36
+    /// degrees within its share; set going at 2 x 40 x r.
+    #[test]
+    fn a_cone_spawns_its_count_evenly_round() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let host = crate::script::ScriptHost::new().unwrap();
+        let world: crate::api::Shared = Rc::new(RefCell::new(ScriptWorld::default()));
+        crate::api::install(host.lua(), &world).unwrap();
+        host.lua()
+            .load(r#"Airstrike.ConeSpawn("Cluster Bomblet", 0, 100, 0, 0, -1, 0, 30, 40, 10)"#)
+            .exec()
+            .unwrap();
+        let w = world.borrow();
+        let shells: Vec<_> = w
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Ordnance { at, launch, .. } => Some((*at, *launch)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shells.len(), 10);
+        let mut turns = Vec::new();
+        for (at, launch) in shells {
+            let Launch::Cone { way, velocity } = launch else {
+                panic!("{launch:?}");
+            };
+            let tilt = (-way[1]).acos().to_degrees();
+            assert!((25.5..=34.5).contains(&tilt), "{tilt}");
+            let v = velocity.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!(
+                (2.0 * 40.0 * 0.85 - 1e-3..=2.0 * 40.0 * 1.15 + 1e-3).contains(&v),
+                "{v}"
+            );
+            // 2 m out along its way.
+            assert!((at[1] - (100.0 + 2.0 * way[1])).abs() < 1e-4);
+            turns.push(way[2].atan2(way[0]).to_degrees().rem_euclid(360.0));
+        }
+        // One in each 36 degrees of the turn (the shares start at -36 +
+        // 0.85 x 36 off the side axis).
+        let mut shares: Vec<i32> = turns
+            .iter()
+            .map(|t| ((t - (-36.0 + 0.85 * 36.0)).rem_euclid(360.0) / 36.0).floor() as i32)
+            .collect();
+        shares.sort_unstable();
+        shares.dedup();
+        assert_eq!(shares.len(), 10, "{turns:?}");
+    }
 
     /// What the scripts spawn or fly over is an object of its template:
     /// its object script is noted for the mission to run on it (and

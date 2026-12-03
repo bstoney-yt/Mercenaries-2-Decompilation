@@ -172,6 +172,10 @@ impl Strikes {
                         Vec3::from(*d).normalize_or(Vec3::NEG_Y)
                             * if speed > 0.0 { speed } else { FALL_SPEED }
                     }
+                    // A cone's bomblet: a projectile at its own speed,
+                    // anything else as the cone set it going.
+                    Launch::Cone { way, .. } if speed > 0.0 => Vec3::from(*way) * speed,
+                    Launch::Cone { velocity, .. } => Vec3::from(*velocity),
                 };
                 self.shells.push(Shell {
                     guid: *guid,
