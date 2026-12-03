@@ -23,11 +23,11 @@
 //!   and 7 where it is off its road's ends ([`base_speed`]), and it stops
 //!   within 10 m of an end that leads nowhere ([`DEAD_END`]).
 //!
-//! Not ported: the junctions' stop lines and slow-downs by their flow
-//! control (0x822B9210, 0x82234B38). They act only for a road linked to an
-//! `RtFlowControl` entity (0x822B81A0, store 0x8365778C, its record's +0x14
-//! the kind, +0x1C the sub-kind), and no layer the alpha reads holds one.
-//! Nor what 0x822AAAE8 does under a stop request: 0x822BB270 (from 0x822C0958) sets
+//! The junctions' stop lines and slow-downs by their flow control
+//! (0x822B9210, 0x82234B38) are [`crate::flow_control`]: the junction
+//! pieces and light props carry them (`PopulationFlow`).
+//!
+//! Not ported: what 0x822AAAE8 does under a stop request: 0x822BB270 (from 0x822C0958) sets
 //! the follower's +0x1B8 bit 3 and a 2 s timer (+0x1C0) that runs down;
 //! while it is set it brakes, its wheel jiggled at random. What asks it to
 //! stop so isn't traced.
