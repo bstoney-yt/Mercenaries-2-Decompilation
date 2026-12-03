@@ -15,7 +15,9 @@
 //! bank, [`m2_engine::pad_camera::HeliFollow`], with the helicopter's
 //! motion scripted), `turret-limits` (the turret camera's eased input
 //! dropped at a limit, and the M113 AA driver's turret camera), `gunner`
-//! (a gunner's seat's own turret camera: the M151's).
+//! (a gunner's seat's own turret camera: the M151's), `onfoot` (her
+//! on-foot camera's eye and focus at set pitches, against the 360 rig's
+//! own table numbers, [`crate::player::Player::foot_rig`]).
 
 use std::collections::HashMap;
 
@@ -181,11 +183,83 @@ pub fn run(install: &Install, kind: &str) -> anyhow::Result<bool> {
         "heli-follow" => heli_follow(&records, &mut t),
         "turret-limits" => turret_limits(&records, &mut t),
         "gunner" => gunner(&records, &mut t),
+        "onfoot" => onfoot(&mut t),
         other => anyhow::bail!(
-            "--camera-check: no kind {other:?} (tank, turret, heli, heli-follow, turret-limits, gunner)"
+            "--camera-check: no kind {other:?} (tank, turret, heli, heli-follow, turret-limits, gunner, onfoot)"
         ),
     }
     Ok(t.finish())
+}
+
+/// The 360's on-foot rig tables as the code holds them, (up, back): place
+/// then focus, three each. Standing 0x82DE6D7C; aimed in 0x82DE6DC4,
+/// every height less 0.3 (0x824C3158).
+const RIG_STANDING: [[f64; 2]; 6] = [
+    [3.5, 1.4],
+    [2.1, 3.0],
+    [0.5, 1.25],
+    [2.0, 0.0],
+    [1.5, 0.0],
+    [2.0, 0.0],
+];
+const RIG_AIMING: [[f64; 2]; 6] = [
+    [2.8, 1.25],
+    [1.75, 3.0],
+    [0.7, 0.9],
+    [1.85, -0.2],
+    [1.75, 0.0],
+    [1.8, 0.0],
+];
+
+/// Her on-foot camera at the pitch shares 0, 0.25, 0.5, 0.75 and 1,
+/// standing and aimed in: the eye's and the focus's height and how far
+/// back, against the 360 table's quadratic blend (0x824B95D0) at that
+/// share, within 1%.
+fn onfoot(t: &mut Tally) {
+    use m2_engine::pad_camera::{AIMING, STANDING, pitch_at};
+    use m2_math::glam::Vec3;
+    let blend = |k: &[[f64; 2]], s: f64, i: usize| {
+        let a = k[0][i] + (k[1][i] - k[0][i]) * s;
+        let b = k[1][i] + (k[2][i] - k[1][i]) * s;
+        a + (b - a) * s
+    };
+    for (stance, table, offsets, drop, aiming) in [
+        ("standing", &RIG_STANDING, &STANDING, 0.0, false),
+        ("aimed in", &RIG_AIMING, &AIMING, 0.3, true),
+    ] {
+        for share in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+            p.yaw = 0.0;
+            p.aiming = aiming;
+            p.pitch = pitch_at(share as f32, offsets);
+            let (focus, reach) = p.foot_rig();
+            let eye = focus - p.camera_forward() * reach;
+            let at = p.character.position;
+            let back = |v: Vec3| f64::from(at.z - v.z);
+            let up = |v: Vec3| f64::from(v.y - at.y);
+            let place = (
+                blend(&table[0..3], share, 0) - drop,
+                blend(&table[0..3], share, 1),
+            );
+            let look = (
+                blend(&table[3..6], share, 0) - drop,
+                blend(&table[3..6], share, 1),
+            );
+            let what = |part: &str| format!("onfoot {stance} at {share}: {part}");
+            near_abs(t, &what("eye up"), up(eye), place.0);
+            near_abs(t, &what("eye back"), back(eye), place.1);
+            near_abs(t, &what("focus up"), up(focus), look.0);
+            near_abs(t, &what("focus back"), back(focus), look.1);
+        }
+    }
+}
+
+/// `got` within a centimetre of `want`, metres.
+fn near_abs(t: &mut Tally, what: &str, got: f64, want: f64) {
+    t.line(
+        (got - want).abs() <= 0.01,
+        &format!("{what}: {got:.3} m (360: {want:.3} m)"),
+    );
 }
 
 /// #700's recipe: a LAV III at full stick 172 deg/s once eased, at 0.75
@@ -484,4 +558,19 @@ fn gunner(records: &Records, t: &mut Tally) {
         turret_at(1.25, 0.0, tuning.yaw) == Some(1.0),
         &format!("gunner {name}: at 1.25 rad the limit is flagged (0x824C9538)"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `--camera-check onfoot` passes on the port itself: her camera is the
+    // 360 table's at every share, standing and aimed in.
+    #[test]
+    fn the_onfoot_check_passes() {
+        let mut t = Tally::default();
+        onfoot(&mut t);
+        assert_eq!(t.failed, 0);
+        assert_eq!(t.passed, 40);
+    }
 }

@@ -5072,8 +5072,6 @@ impl Combat {
                 .take()
                 .unwrap_or(f.player.character.velocity),
         );
-        // Alive, she goes down with her joint motors on (0x82421E98).
-        f.physics.power_ragdoll(id, true);
         f.player.ragdoll = Some(id);
         f.player.down = true;
         f.player.aiming = false;
@@ -11442,9 +11440,12 @@ mod tests {
             fire: true,
             ..Trigger::default()
         };
-        // One round a pull (its `FireType`): the trigger pulled and let go.
+        // One round a pull (its `FireType`): the trigger pulled and let go,
+        // the crosshair kept on the mark (aimed in, the camera sits lower:
+        // [`Player::foot_rig`]).
         for k in 0..(60.0 * 30.0) as usize {
             let t = if k % 2 == 0 { fire } else { Trigger::default() };
+            player.aim_crosshair_at(mark);
             step(&mut combat, &mut player, t);
         }
         assert_eq!(combat.launcher_rounds, Some(Rounds::default()));
