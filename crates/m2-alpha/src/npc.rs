@@ -3552,6 +3552,25 @@ impl Npc {
         if (ahead || shuffling.is_some()) && self.striking <= 0.0 {
             self.rig.aim_along(self.feet(), Some(threat - self.chest()));
         }
+        // For play checks: a gait undone before its blend was through
+        // (A-B-A), with what the gait was picked from.
+        let bounces = self.rig.animator.take_bounces();
+        if bounces > 0 && BOUNCE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            let v = self.character.velocity;
+            eprintln!(
+                "anim bounce: fighter at [{:.1}, {:.1}, {:.1}] x{bounces}: gait {gait:?} at {moved:.3} m/s, velocity [{:.3}, {:.3}, {:.3}], wanted [{:.2}, {:.2}], ahead {ahead} ({off:.2} rad off), aim walk {:?}, clip {:?}",
+                self.character.position.x,
+                self.character.position.y,
+                self.character.position.z,
+                v.x,
+                v.y,
+                v.z,
+                wanted.x,
+                wanted.z,
+                self.rig.aim_walk,
+                self.rig.animator.current().map(|(c, _)| c),
+            );
+        }
         self.cooldown -= dt;
         self.launcher_wait -= dt;
         let hint = self.fire_hint();
@@ -4271,6 +4290,20 @@ impl Npc {
         } else {
             self.rig.set_gait(gait);
         }
+        let bounces = self.rig.animator.take_bounces();
+        if bounces > 0 && BOUNCE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            let v = self.character.velocity;
+            eprintln!(
+                "anim bounce: walker at [{:.1}, {:.1}, {:.1}] x{bounces}: gait {gait:?} at {moved:.3} m/s, velocity [{:.3}, {:.3}, {:.3}], clip {:?}",
+                self.character.position.x,
+                self.character.position.y,
+                self.character.position.z,
+                v.x,
+                v.y,
+                v.z,
+                self.rig.animator.current().map(|(c, _)| c),
+            );
+        }
         // His number stands in for the game's entity handle (invented).
         let rate = self.rig.play_rate(gait, moved, self.shooter);
         lap.mark("person: steer and gait");
@@ -4278,6 +4311,9 @@ impl Npc {
         lap.mark("person: animation");
     }
 }
+
+/// How many gait bounces the people have logged (at most 60 a run).
+static BOUNCE_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A follower keeps off a drop deeper than this (metres).
 const LEDGE: f32 = 3.0;

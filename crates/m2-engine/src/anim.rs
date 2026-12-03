@@ -705,6 +705,9 @@ pub struct Animator {
     /// How far through its stride the last gait was, 0 to 1: the next
     /// gait starts there (the node keeps it, 0x82808018).
     stride: f32,
+    /// Gait changes back to the clip it was still fading from (an A-B-A
+    /// loop), since [`take_bounces`](Animator::take_bounces) last asked.
+    bounces: u32,
 }
 
 impl Default for Animator {
@@ -718,6 +721,7 @@ impl Default for Animator {
             action: None,
             next_blend: None,
             stride: 0.0,
+            bounces: 0,
         }
     }
 }
@@ -784,6 +788,9 @@ impl Animator {
             }
             return;
         }
+        if self.fade < 1.0 && self.previous.is_some_and(|p| p.clip == index) {
+            self.bounces += 1;
+        }
         self.fade_time = blend::GAIT;
         // For play checks: gait changes, and the stride they carry over.
         eprintln!(
@@ -801,6 +808,13 @@ impl Animator {
             gait: Some(length),
         });
         self.fade = 0.0;
+    }
+
+    /// How many times the gait went back to the clip it was still fading
+    /// from since the last call: each is an A-B-A loop, a change undone
+    /// before its blend was through. For play checks.
+    pub fn take_bounces(&mut self) -> u32 {
+        std::mem::take(&mut self.bounces)
     }
 
     /// Makes the next clip change fade over `seconds` instead of the
@@ -1306,6 +1320,25 @@ mod tests {
         let (_, t) = anim.current().unwrap();
         // The jog stopped 0.51 s in, 0.6375 of its stride.
         assert!((t - 0.6375 * 1.2).abs() < 1e-4, "{t}");
+    }
+
+    #[test]
+    fn a_gait_change_undone_mid_blend_counts_as_a_bounce() {
+        let mut anim = Animator::default();
+        anim.play_gait(0, 1.0);
+        anim.play_gait(1, 1.0);
+        assert_eq!(anim.take_bounces(), 0);
+        // Back to the walk before the fade to the jog is through.
+        anim.advance(0.05);
+        anim.play_gait(0, 1.0);
+        anim.advance(0.05);
+        anim.play_gait(1, 1.0);
+        assert_eq!(anim.take_bounces(), 2);
+        assert_eq!(anim.take_bounces(), 0);
+        // Once the blend is through, going back is a change of its own.
+        anim.advance(1.0);
+        anim.play_gait(0, 1.0);
+        assert_eq!(anim.take_bounces(), 0);
     }
 
     #[test]
