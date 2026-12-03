@@ -1201,6 +1201,9 @@ pub struct Autoplay {
     road_logged: f32,
     /// Whether she followed the road last tick (to log leaving it).
     road_following: bool,
+    /// Whether she has been on the road (within [`ROAD_WIDE`]) since this
+    /// way by road was found: only then is being wide of it leaving it.
+    road_on: bool,
     /// Where she was when she last passed a road point over for want of
     /// headway (cleared by a hop).
     passed_at: Option<Vec3>,
@@ -5190,6 +5193,7 @@ impl Autoplay {
         if !keeps_to_road(self.road_way.is_some(), flat(pos, at)) {
             self.road_way = None;
             self.road_skip = false;
+            self.road_on = false;
             return at;
         }
         let Some(world) = game.scene.world.as_ref() else {
@@ -5218,6 +5222,7 @@ impl Autoplay {
                     format!("{} points, {length:.0} m", way.len())
                 }
             );
+            self.road_on = false;
             self.road_way = Some(RoadWay {
                 goal: at,
                 points: way,
@@ -5243,19 +5248,31 @@ impl Autoplay {
         let follow = driving
             .filter(|_| !skip)
             .and_then(|speed| follow_road(&road.points, pos, speed).map(|f| (speed, f)));
-        // Leaving the road she followed, or wide of it: logged each time.
+        // Leaving the road she was on, short of the way's end (getting on
+        // to it from off it, or off it at its end for the place, is not):
+        // logged each time, with how much road was left.
         let was_following = std::mem::replace(&mut self.road_following, follow.is_some());
+        let left = road_left(&road.points, pos);
         match &follow {
-            None if was_following && driving.is_some() => eprintln!(
-                "autoplay {:.1} s: left the road: over {FOLLOW_NEAR:.0} m off it",
-                self.clock
-            ),
-            Some((_, f)) if f.off > ROAD_WIDE && self.clock - self.road_logged >= 1.0 => {
+            Some((_, f)) if f.off <= ROAD_WIDE => self.road_on = true,
+            Some((_, f))
+                if self.road_on && left > ROAD_END && self.clock - self.road_logged >= 1.0 =>
+            {
                 eprintln!(
-                    "autoplay {:.1} s: left the road: {:.1} m off it",
+                    "autoplay {:.1} s: left the road mid-way: {:.1} m off it, {left:.0} m of road left",
                     self.clock, f.off
                 );
             }
+            None if was_following && self.road_on && driving.is_some() && left > ROAD_END => {
+                eprintln!(
+                    "autoplay {:.1} s: left the road mid-way: over {FOLLOW_NEAR:.0} m off it, {left:.0} m of road left",
+                    self.clock
+                );
+            }
+            None if was_following && driving.is_some() => eprintln!(
+                "autoplay {:.1} s: off the road for the place ({left:.0} m of road left)",
+                self.clock
+            ),
             _ => {}
         }
         if let Some((speed, f)) = follow {
@@ -6964,6 +6981,10 @@ const FOLLOW_NEAR: f32 = 20.0;
 /// asphalt (logged: trailer round 1's measure; invented, a two-lane road
 /// and a little verge).
 const ROAD_WIDE: f32 = 6.0;
+/// Within this of the way's end (metres along the road), going off the
+/// road is going for the place, not leaving the road (invented: about
+/// where the way by road gives the place back, [`ROAD_UNTIL`] aside).
+const ROAD_END: f32 = 60.0;
 /// How far on the road's bend ahead is measured, metres (invented).
 const BEND_LOOK: f32 = 50.0;
 /// Into a bend, at most this fast, m/s ([`bend_speed`]): a straight road
@@ -6996,22 +7017,7 @@ struct Follow {
 /// points.
 fn follow_road(way: &[Vec3], pos: Vec3, speed: f32) -> Option<Follow> {
     let flat = |v: Vec3| v.with_y(0.0);
-    let p = flat(pos);
-    // The nearest place on the road: its segment and how far along it.
-    let (seg, t, off) = way
-        .windows(2)
-        .enumerate()
-        .map(|(i, w)| {
-            let (a, b) = (flat(w[0]), flat(w[1]));
-            let ab = b - a;
-            let t = if ab.length_squared() > 1e-6 {
-                ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            (i, t, (a + ab * t).distance(p))
-        })
-        .min_by(|x, y| x.2.total_cmp(&y.2))?;
+    let (seg, t, off) = nearest_on(way, pos)?;
     if off > FOLLOW_NEAR {
         return None;
     }
@@ -7031,6 +7037,36 @@ fn follow_road(way: &[Vec3], pos: Vec3, speed: f32) -> Option<Follow> {
         i += 1;
     }
     Some(Follow { to, bend, off })
+}
+
+/// The nearest place on the road `way` to `pos`, flat: its segment, how
+/// far along it (0 to 1), and how far off. None under two points.
+fn nearest_on(way: &[Vec3], pos: Vec3) -> Option<(usize, f32, f32)> {
+    let flat = |v: Vec3| v.with_y(0.0);
+    let p = flat(pos);
+    way.windows(2)
+        .enumerate()
+        .map(|(i, w)| {
+            let (a, b) = (flat(w[0]), flat(w[1]));
+            let ab = b - a;
+            let t = if ab.length_squared() > 1e-6 {
+                ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (i, t, (a + ab * t).distance(p))
+        })
+        .min_by(|x, y| x.2.total_cmp(&y.2))
+}
+
+/// How much of the road `way` is left from the nearest place on it to
+/// `pos`, metres, flat (0 under two points).
+fn road_left(way: &[Vec3], pos: Vec3) -> f32 {
+    let Some((seg, t, _)) = nearest_on(way, pos) else {
+        return 0.0;
+    };
+    let len = |i: usize| (way[i + 1] - way[i]).with_y(0.0).length();
+    (1.0 - t) * len(seg) + (seg + 1..way.len() - 1).map(len).sum::<f32>()
 }
 
 /// The point `dist` metres on along `way` from `t` of the way along its
@@ -7235,6 +7271,9 @@ mod tests {
         assert!((f.bend - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
         // Far off the road: not followed.
         assert_eq!(follow_road(&way, Vec3::new(50.0, 0.0, 30.0), 10.0), None);
+        // How much road is left: from 20 m along, 80 m east and 100 m north.
+        assert!((road_left(&way, Vec3::new(20.0, 0.0, 2.0)) - 180.0).abs() < 1e-3);
+        assert_eq!(road_left(&way[..1], Vec3::ZERO), 0.0);
         // Past its end: its last point.
         let f = follow_road(&way, Vec3::new(100.0, 0.0, 95.0), 10.0).unwrap();
         assert_eq!(f.to, Vec3::new(100.0, 0.0, 100.0));
