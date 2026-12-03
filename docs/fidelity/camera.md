@@ -75,3 +75,15 @@ inertia, the extra rate and the sensitivity presets (0x8285A770,
   (0x824C2A38). Within 5 degrees, the yaw turns onto it by the yaw pull.
 - Ported: #926. Not ported: the aim-assist yaw correction (0x824C5098,
   0x824BAB40) and the yaw pull's body test.
+
+## Clearance
+
+0x824BDE40 keeps the camera clear of what lies between it and her: nine
+rays from 1.5 m over her feet to the eye and to the frustum's corners 1 m
+in front of it, and from those corners to the eye (0x824BCDE8). The
+camera is pulled toward that point by the blocked length, eased by
+sixtieths (0.875 kept pulling in, 0.95 letting out), never closer than
+0.2 m. Ported on foot: `crates/m2-engine/src/camera_clear.rs`, which lists
+what is not ported (the body's own rays, the hold on an obstacle struck
+before, and the value it sets from the clear length). A vehicle's chase
+camera still uses the port's sphere sweep.

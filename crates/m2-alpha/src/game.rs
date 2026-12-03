@@ -1206,6 +1206,9 @@ impl Game {
     /// One fixed tick with `intent` for the player (ignored while flying).
     pub fn step(&mut self, intent: Intent, dt: f32) {
         self.save_icon = (self.save_icon - dt).max(0.0);
+        if let Some(p) = self.scene.player.as_mut() {
+            p.keep_lens(self.lens.0, self.lens.1);
+        }
         if let Some((every, run, since)) = &mut self.census {
             *run += dt;
             *since += dt;
