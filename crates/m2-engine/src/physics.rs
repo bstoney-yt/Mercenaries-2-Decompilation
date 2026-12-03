@@ -284,11 +284,13 @@ pub struct CollisionShape {
     /// So an AI's path goes round a bush and its gunner doesn't see through
     /// one.
     ///
-    /// In the alpha they stand as a sensor that only those two kinds of query
-    /// meet (its `LEAVES` group): no body bumps into them, people walk through them,
-    /// shots pass. (The 360's filter has layer 19 meet a vehicle's layers 8, 9
-    /// and 11; what a vehicle then does in a bush isn't traced, and the alpha
-    /// keeps driving through it.) A loose prop's leaves would take layer 18
+    /// In the alpha they stand as a sensor that those two kinds of query,
+    /// the camera's clearance and people's steps meet (its `LEAVES` group):
+    /// no body bumps into them and shots pass, but people walk round them
+    /// ([`walkers`]: the 360's filter has layer 19 meet a person's proxy,
+    /// layer 21, both ways). (It has layer 19 meet a vehicle's layers 8, 9
+    /// and 11 too; what a vehicle then does in a bush isn't traced, and the
+    /// alpha keeps driving through it.) A loose prop's leaves would take layer 18
     /// (its preset has no seventh layer); they are left out.
     pub leaves: Option<r::SharedShape>,
 }
@@ -3637,6 +3639,16 @@ fn paths<'a>() -> r::QueryFilter<'a> {
             .difference(BED),
         r::InteractionTestMode::And,
     ))
+}
+
+/// What a person's steps meet ([`Physics::move_character`]): what
+/// [`solid`] does, and leaves. From the 360 code: the world's filter
+/// (0x82164A58, [`collision_layers::FILTER`]) has a person's proxy, layer
+/// 21, meet leaves, layer 19, and layer 19 meet 21, so a hedge or a bush
+/// stands in her way as a wall does.
+fn walkers<'a>() -> r::QueryFilter<'a> {
+    // The same groups as a path search's: leaves on top of what is solid.
+    paths()
 }
 
 /// Queries that see what a wheel stands on: everything but ragdolls,
@@ -8764,7 +8776,7 @@ impl Physics {
         };
         let movement = controller.move_shape(
             dt,
-            &self.world.query_pipeline_with_filter(solid()),
+            &self.world.query_pipeline_with_filter(walkers()),
             &shape,
             &pose(character.centre(), Quat::IDENTITY),
             vector(desired),
@@ -8785,7 +8797,7 @@ impl Physics {
                 let ray = r::Ray::new(vector(at + n * 0.05), vector(-n));
                 let (_, hit) = self
                     .world
-                    .query_pipeline_with_filter(solid().predicate(&only))
+                    .query_pipeline_with_filter(walkers().predicate(&only))
                     .cast_ray_and_get_normal(&ray, 0.1, true)?;
                 let face = vec3(hit.normal);
                 if face.y.abs() >= WALL_NORMAL_Y {
@@ -10659,6 +10671,29 @@ mod tests {
         let mut c = Character::new(Vec3::new(0.0, 0.0, -10.0));
         walk(&p, &mut c, Vec3::new(4.0, 0.0, 0.0), 3.0);
         assert!(c.position.x < 5.0, "through the wall: {}", c.position);
+    }
+
+    // A hedge: leaves 4 m across, 0.5 m to 2.5 m up, from z = 4, its
+    // trunk 1.5 m to one side of her way. From the 360 code: the world's
+    // filter has a person's proxy (layer 21) and leaves (layer 19) meet,
+    // so she stops at the leaves as at a wall.
+    #[test]
+    fn a_person_walks_into_leaves_not_through_them() {
+        assert!(collision_layers::meet(21, 19) && collision_layers::meet(19, 21));
+        let mut p = ready();
+        let mut hedge = CollisionShape::cuboid(Vec3::new(0.2, 1.5, 0.2));
+        hedge.leaves = Some(r::SharedShape::cuboid(2.0, 1.0, 2.0));
+        p.add_static(
+            StaticKey::Object(4),
+            &hedge,
+            Vec3::new(1.5, 1.5, 6.0),
+            Quat::IDENTITY,
+        );
+        p.step(DT);
+        let mut c = Character::new(Vec3::ZERO);
+        walk(&p, &mut c, Vec3::new(0.0, 0.0, 4.0), 3.0);
+        assert!(c.position.z < 4.0, "through the leaves: {}", c.position);
+        assert!(c.position.z > 3.0, "short of them: {}", c.position);
     }
 
     /// A car with a flat load bed 1 m up over its back half, a 40 kg
