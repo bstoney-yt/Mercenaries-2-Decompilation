@@ -6025,6 +6025,11 @@ fn mission_for_screenshot(
     } else {
         seconds
     };
+    // `--record`: on long enough for its last frame, at `to` itself (the
+    // loop's last tick is one short of `seconds`).
+    let seconds = options
+        .record
+        .map_or(seconds, |r| seconds.max(r.to + 2.0 * tick));
     let mut auto = options.autoplay.then(autoplay::Autoplay::default);
     // How long the scripts' transit map has been up.
     let mut transit_up = 0.0f32;
