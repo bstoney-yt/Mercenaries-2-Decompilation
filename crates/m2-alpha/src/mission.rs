@@ -8618,6 +8618,60 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             eprintln!("war: {guid:#x} is made a priority target");
             game.scene.people.priority.insert(*guid);
         }
+        // An effect the scripts start on a prop's hardpoint, or stop
+        // (`ObjectState.StartEmitter` / `StopEmitter`). From the 360 code:
+        // 0x8222FA68 finds the hardpoint on the object's model (0x8241E720:
+        // a node of that name, else a skeleton bone of it) and starts
+        // nothing when there is none; else it spawns the template there and
+        // links it to the object, which it then follows (0x83656008).
+        // 0x8222FD78 stops every one linked to the object from that
+        // template.
+        Command::Emitter {
+            guid,
+            hardpoint,
+            effect,
+            on,
+        } => {
+            let owner = crate::combat::prop_owner(*guid);
+            if !*on {
+                let stopped = game
+                    .scene
+                    .particles
+                    .as_mut()
+                    .map_or(0, |p| p.stop(owner, *effect));
+                eprintln!("emitter: {guid:#x} stops {effect:08x}: {stopped} running");
+            } else if let Some(((local, turn), (place, rotation))) =
+                game.scene.props.hardpoint(*guid, *hardpoint)
+            {
+                let scene = &mut game.scene;
+                let surface = scene.props.get(*guid).map(|(p, _)| p.model).and_then(|m| {
+                    let hidden = scene.props.hidden_now(*guid)?;
+                    let data = scene.source.as_mut()?.model(m).ok()?;
+                    let model = data.parse().ok()?;
+                    Some(std::sync::Arc::new(m2_engine::particles::Surface::of(
+                        &model, *hardpoint, &hidden,
+                    )))
+                });
+                eprintln!(
+                    "emitter: {guid:#x} starts {effect:08x} on hardpoint {hardpoint:08x} at {:.2?}",
+                    (place + rotation * local).to_array()
+                );
+                game.combat.game_fx.push(crate::combat::GameFx {
+                    template: crate::combat::FxTemplate::Hash(*effect),
+                    at: place + rotation * local,
+                    hold: None,
+                    turn: Some(rotation * turn),
+                    owner: Some((owner, local, turn)),
+                    // Its prop's surface under the hardpoint, for a
+                    // template that gives off over it (0x8222FA68).
+                    surface: surface.map(|s| (s, (place, rotation))),
+                });
+            } else {
+                eprintln!(
+                    "emitter: {guid:#x} has no hardpoint {hardpoint:08x}: {effect:08x} not started"
+                );
+            }
+        }
         Command::Remove(guid) => {
             game.scene.people.priority.remove(guid);
             game.scene
@@ -9394,6 +9448,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 && p.holstered == *on
             {
                 p.holstered = !on;
+                if !*on {
+                    game.combat.put_weapons_away();
+                }
                 eprintln!(
                     "mission: her weapons {}",
                     if *on { "back in her hands" } else { "put away" }
@@ -9744,8 +9801,25 @@ pub(crate) fn offer(templates: &Templates, combat: &combat::Combat, what: &Leave
     }
     if what.weapon.is_some() {
         let is = |t: Option<u32>| t.is_some() && (t == what.gun || t == Some(what.template));
-        let carries =
-            is(combat.rifle.template) || (combat.second.is_some() && is(combat.launcher.template));
+        // From the 360 code (0x8228FC30): a weapon lying there is offered
+        // only while no weapon she carries uses any of its ammunition
+        // records; else it gives her that ammunition.
+        let records: Vec<u32> = templates
+            .leavings
+            .pickups
+            .get(&what.template)
+            .map(|p| p.gives.iter().map(|g| g.0).collect())
+            .unwrap_or_default();
+        let uses = |r: &combat::Rifle| {
+            let fires = r.ammo.map(|a| a.template);
+            records
+                .iter()
+                .any(|&a| takes(templates, r.template, fires, a))
+        };
+        let carries = is(combat.rifle.template)
+            || (combat.second.is_some() && is(combat.launcher.template))
+            || uses(&combat.rifle)
+            || (combat.second.is_some() && uses(&combat.launcher));
         return if carries {
             Offer::TakeAmmo
         } else {

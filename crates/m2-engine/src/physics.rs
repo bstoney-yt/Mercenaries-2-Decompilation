@@ -284,11 +284,13 @@ pub struct CollisionShape {
     /// So an AI's path goes round a bush and its gunner doesn't see through
     /// one.
     ///
-    /// In the alpha they stand as a sensor that only those two kinds of query
-    /// meet (its `LEAVES` group): no body bumps into them, people walk through them,
-    /// shots pass. (The 360's filter has layer 19 meet a vehicle's layers 8, 9
-    /// and 11; what a vehicle then does in a bush isn't traced, and the alpha
-    /// keeps driving through it.) A loose prop's leaves would take layer 18
+    /// In the alpha they stand as a sensor that those two kinds of query,
+    /// the camera's clearance and people's steps meet (its `LEAVES` group):
+    /// no body bumps into them and shots pass, but people walk round them
+    /// ([`walkers`]: the 360's filter has layer 19 meet a person's proxy,
+    /// layer 21, both ways). (It has layer 19 meet a vehicle's layers 8, 9
+    /// and 11 too; what a vehicle then does in a bush isn't traced, and the
+    /// alpha keeps driving through it.) A loose prop's leaves would take layer 18
     /// (its preset has no seventh layer); they are left out.
     pub leaves: Option<r::SharedShape>,
 }
@@ -1610,6 +1612,99 @@ fn preloads(spec: &VehicleSpec, strength: impl Fn(bool) -> f32, mass_z: f32) -> 
         .collect()
 }
 
+/// The parts of a car's `_CarPhysicsV2` record that the 360's
+/// `CarSim_ApplyHandling` (0x8219BCA8) puts on it: its top speeds, its
+/// steering and its tyres, then (its tail call, 0x821A0390, on the car's
+/// drive at +0x94) its engine and gearbox. The rest of the record stays as
+/// it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CarHandling {
+    top: f32,
+    reverse_top: f32,
+    handling: Option<crate::tuning::Handling>,
+    tyres: Option<Tyres>,
+    engine: Option<EngineTuning>,
+}
+
+/// What an AI-driven car drives on: its own record copied
+/// (`CarPhysRecord_Copy` 0x8218A880) with these fields set by
+/// `CarPhysRecord_SetAiDefaults` (0x82188B08). From the 360 code; the
+/// values are the program's constants:
+///
+/// - `MaxSpeed` 200 km/h and `ReverseMaxSpeed` 50 km/h;
+/// - `SteerSpeed` 1, `SteeringInertia` -1, `HighSpeedSteerLoss` 0,
+///   `SteerMaxAngle` 1;
+/// - both axles' `Brake` 5, `EmergencyBrake` 1, `WheelFrictionFwd` 0.05
+///   and `WheelFrictionSide` 2, and `HiSpeedGrip` 1.5.
+///
+/// and, for the engine 0x821A0390 sets up from the copy: `EngineTorque`
+/// 300, `GearRatioPrimary` 5, `GearRatioReverse` 1, `GearRatio1`..`5`
+/// 2, 1.4, 1, 0.6, 0.4, `GearMinRPM` 1,000, `GearOptRPM` 5,000,
+/// `GearMaxRPM` 8,000, `GearUpshiftRPM` 7,000, `GearDownshiftRPM` 3,000,
+/// `GearSlipRPM` 2,000, both `TorqueFactor`s 1 and `ClutchDelayTime` 0.5.
+///
+/// The copy's other fields that those two read keep the car's own values
+/// (the wheels' radii and `RearToFrontTorqueDistrib`, so its drive shares
+/// come out as before). Mass, suspension and the visual steer angle are
+/// replaced in the copy too, but nothing on this path reads them.
+///
+/// Each wheel's grip cap (+0x104, the largest of its four coefficients
+/// times its `Rev180FrictionMulti` and `HiSpeedGrip`, each at least 1) is
+/// set again too. It has no counterpart here: the wheel step (0x8219FB08)
+/// keeps its coefficients over the cap and multiplies them back by it, so
+/// the cap cancels out of the coefficients the port works out directly
+/// ([`Tyres`]).
+const AI_TOP: f32 = 200.0 / 3.6;
+const AI_REVERSE_TOP: f32 = 50.0 / 3.6;
+
+impl CarHandling {
+    /// The AI copy of `self` ([`AI_TOP`]).
+    fn ai(self) -> CarHandling {
+        let handling = self.handling.unwrap_or(crate::tuning::Handling::DEFAULT);
+        let tyres = self.tyres.unwrap_or(Tyres::DEFAULT);
+        CarHandling {
+            top: AI_TOP,
+            reverse_top: AI_REVERSE_TOP,
+            handling: Some(crate::tuning::Handling {
+                steer_speed: 1.0,
+                inertia: -1.0,
+                high_speed_loss: 0.0,
+                steer_lock: 1.0,
+                ..handling
+            }),
+            tyres: Some(Tyres {
+                brake: (5.0, 5.0),
+                emergency: (1.0, 1.0),
+                rolling: (0.05, 0.05),
+                side: (2.0, 2.0),
+                high_speed_grip: 1.5,
+                ..tyres
+            }),
+            engine: self.engine.map(|e| EngineTuning {
+                torque: 300.0,
+                rpm: (1000.0, 5000.0, 8000.0),
+                upshift: 7000.0,
+                downshift: 3000.0,
+                clutch_delay: 0.5,
+                primary: 5.0,
+                gears: [2.0, 1.4, 1.0, 0.6, 0.4],
+                reverse: 1.0,
+                torque_at: (1.0, 1.0),
+                reverse_speed: AI_REVERSE_TOP,
+                slip: 2000.0,
+                ..e
+            }),
+        }
+    }
+}
+
+/// Who has a car's wheel, for [`Physics::set_driver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    Player,
+    Ai,
+}
+
 /// How a vehicle's hull slides on what it meets when driven: whether it
 /// is a car or motorbike (the game's `_CarPhysicsV2`, whose friction
 /// [`car_hull_friction`] sets each step), and its friction to start.
@@ -1663,31 +1758,6 @@ const PARKED_FAST: f32 = 3.0;
 /// How far a ragdoll's limb may drift off its joint before it is put
 /// back, metres.
 const RAGDOLL_SLACK: f32 = 0.02;
-
-/// The ragdoll's joint motor (from the 360 code: the human ragdoll's
-/// builder 0x8218F980 makes one Havok position motor, 0x8262D0D8, that
-/// every joint shares, 0x826876C0): `tau` 0.8 (0x820B8034), damping 1.0
-/// (0x820BAEE8), proportional recovery velocity 1.0 rad/s per radian
-/// (0x820BAEE8), constant recovery velocity 0.5 rad/s (0x820D9EDC). Its
-/// force while on is [`crate::ragdoll_launch::motor_force`] (0x821914A0).
-const RAGDOLL_MOTOR_TAU: f32 = 0.8;
-const RAGDOLL_MOTOR_DAMPING: f32 = 1.0;
-const RAGDOLL_MOTOR_PROPORTIONAL: f32 = 1.0;
-const RAGDOLL_MOTOR_CONSTANT: f32 = 0.5;
-
-/// The speed, rad/s, a joint `angle` radians off its rest is driven back
-/// at over a step of `dt` (inferred from the Havok position motor's
-/// fields: recovering at the proportional rate times the angle plus the
-/// constant rate, never more than `tau` of the angle in the step).
-fn recovery_speed(angle: f32, dt: f32) -> f32 {
-    let off = angle.abs();
-    if off < 1e-5 {
-        return 0.0;
-    }
-    let speed = (RAGDOLL_MOTOR_PROPORTIONAL * off + RAGDOLL_MOTOR_CONSTANT)
-        .min(RAGDOLL_MOTOR_TAU * off / dt.max(1e-4));
-    -angle.signum() * speed
-}
 /// What the 360's body builder (0x8216A290) gives every body of a model's
 /// physics, the ragdoll's among them: angular damping at least 0.8
 /// (0x820B8034, over the record's +0x44), Havok's linear damping left at
@@ -1880,6 +1950,12 @@ struct VehicleBody {
     hinge: Option<TurretHinge>,
     /// Held where it is ([`Physics::hold_vehicle`]): its body fixed.
     held: bool,
+    /// A car's own `_CarPhysicsV2` handling, kept while an AI driver has
+    /// it on [`AI_HANDLING`] ([`Physics::set_driver`]); `None` for
+    /// anything else.
+    own_handling: Option<CarHandling>,
+    /// On the AI handling (the 360's flag at the car's +0x15C).
+    ai_handling: bool,
     /// Each wheel's damper as the 360's wheel step runs it ([`Damper`]),
     /// in wheel order; empty for a tank.
     dampers: Vec<Damper>,
@@ -3639,6 +3715,16 @@ fn paths<'a>() -> r::QueryFilter<'a> {
     ))
 }
 
+/// What a person's steps meet ([`Physics::move_character`]): what
+/// [`solid`] does, and leaves. From the 360 code: the world's filter
+/// (0x82164A58, [`collision_layers::FILTER`]) has a person's proxy, layer
+/// 21, meet leaves, layer 19, and layer 19 meet 21, so a hedge or a bush
+/// stands in her way as a wall does.
+fn walkers<'a>() -> r::QueryFilter<'a> {
+    // The same groups as a path search's: leaves on top of what is solid.
+    paths()
+}
+
 /// Queries that see what a wheel stands on: everything but ragdolls,
 /// loose pieces, rubble, goods and beds.
 fn ground<'a>() -> r::QueryFilter<'a> {
@@ -3684,13 +3770,6 @@ struct Ragdoll {
     /// Seconds since it went limp, for its first heavier fall
     /// ([`crate::ragdoll_launch::heavy_gravity`], the game's ragdoll only).
     age: f32,
-    /// Seconds since its joint motors went on, while on
-    /// ([`Physics::power_ragdoll`]).
-    powered: Option<f32>,
-    /// Updates in a row it has touched something.
-    touches: u32,
-    /// Its pelvis node (0xFAEFB386), the tumble's pivot.
-    pelvis: Option<usize>,
 }
 
 /// The physics world.
@@ -3721,9 +3800,6 @@ pub struct Physics {
     controller: KinematicCharacterController,
     vehicles: Vec<Option<VehicleBody>>,
     ragdolls: Vec<Option<Ragdoll>>,
-    /// Whether [`hold_ragdolls_together`](Self::hold_ragdolls_together)
-    /// runs (on; off only to measure what it holds).
-    hold_ragdolls: bool,
     /// The game's human ragdoll ([`Physics::set_human_ragdoll`]): every
     /// person's bodies and joints, where loaded.
     human_ragdoll: Option<std::sync::Arc<m2_assets::ragdoll::HumanRagdoll>>,
@@ -3815,7 +3891,6 @@ impl Physics {
             controller,
             vehicles: Vec::new(),
             ragdolls: Vec::new(),
-            hold_ragdolls: true,
             human_ragdoll: None,
             debris: Vec::new(),
             prop_rest: HashMap::new(),
@@ -4189,7 +4264,6 @@ impl Physics {
         self.fly_helicopters(dt);
         self.cap_debris_speeds();
         self.weigh_down_ragdolls(dt);
-        self.drive_ragdolls(dt);
         self.world.step_with_events(
             &HavokFriction {
                 off_ragdoll: &self.off_ragdoll,
@@ -4197,9 +4271,7 @@ impl Physics {
             &(),
         );
         self.cap_ragdoll_speeds();
-        if self.hold_ragdolls {
-            self.hold_ragdolls_together();
-        }
+        self.hold_ragdolls_together();
         self.settle_debris();
     }
 
@@ -4951,157 +5023,9 @@ impl Physics {
         }
     }
 
-    /// Turns ragdoll `id`'s joint motors on or off (from the 360 code,
-    /// 0x82191118; [`crate::ragdoll_launch`]): on, each joint is driven to
-    /// its rest by [`motor_force`](crate::ragdoll_launch::motor_force) of
-    /// the seconds since. Only the game's ragdoll has motors.
-    pub fn power_ragdoll(&mut self, id: RagdollId, on: bool) {
-        let Some(doll) = self.ragdolls.get_mut(id.0).and_then(Option::as_mut) else {
-            return;
-        };
-        if doll.joint_handles.is_empty() || on == doll.powered.is_some() {
-            return;
-        }
-        doll.powered = on.then_some(0.0);
-        if !on {
-            let handles = doll.joint_handles.clone();
-            self.set_ragdoll_motors(&handles, None, 0.0);
-        }
-    }
-
-    /// Turns the invented joint hold ([`hold_ragdolls_together`](Self::hold_ragdolls_together))
-    /// on or off, to measure what it holds (on by default).
-    pub fn set_hold_ragdolls(&mut self, on: bool) {
-        self.hold_ragdolls = on;
-    }
-
-    /// Whether ragdoll `id`'s joint motors are on.
-    pub fn ragdoll_powered(&self, id: RagdollId) -> Option<bool> {
-        Some(self.ragdolls.get(id.0)?.as_ref()?.powered.is_some())
-    }
-
-    /// Aims every free angle of the joints `handles` at its rest with at
-    /// most `force` (none: motors off).
-    fn set_ragdoll_motors(
-        &mut self,
-        handles: &[r::ImpulseJointHandle],
-        force: Option<f32>,
-        dt: f32,
-    ) {
-        for &h in handles {
-            // How far the joint is off its rest, about each of its axes
-            // (the second body's frame against the first's).
-            let angles = self.world.impulse_joints.get(h).and_then(|j| {
-                let b1 = self.world.bodies.get(j.body1())?;
-                let b2 = self.world.bodies.get(j.body2())?;
-                let q = |p: &r::Pose| Quat::from_array(p.rotation.to_array());
-                let f1 = q(b1.position()) * q(&j.data.local_frame1);
-                let f2 = q(b2.position()) * q(&j.data.local_frame2);
-                Some((f1.inverse() * f2).to_scaled_axis())
-            });
-            let Some(j) = self.world.impulse_joints.get_mut(h, true) else {
-                continue;
-            };
-            for (k, axis) in [r::JointAxis::AngX, r::JointAxis::AngY, r::JointAxis::AngZ]
-                .into_iter()
-                .enumerate()
-            {
-                if j.data.locked_axes.contains(axis.into()) {
-                    continue;
-                }
-                match force {
-                    Some(f) => {
-                        let speed = recovery_speed(angles.map_or(0.0, |a| a[k]), dt);
-                        j.data
-                            .set_motor_model(axis, r::MotorModel::ForceBased)
-                            .set_motor_velocity(axis, speed, RAGDOLL_MOTOR_DAMPING / dt.max(1e-4))
-                            .set_motor_max_force(axis, f);
-                    }
-                    None => {
-                        j.data
-                            .set_motor_position(axis, 0.0, 0.0, 0.0)
-                            .set_motor_max_force(axis, 0.0);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Each update of the game's ragdolls, before the step (from the 360
-    /// code, the limp body's update 0x82190470; [`crate::ragdoll_launch`]):
-    /// touching something two updates in a row turns the motors off; while
-    /// on, their force builds; touching nothing, the body tumbles.
-    fn drive_ragdolls(&mut self, dt: f32) {
-        use crate::ragdoll_launch::{MOTOR_OFF_TOUCHES, motor_force, spin_axis, spin_push};
-        for i in 0..self.ragdolls.len() {
-            let id = RagdollId(i);
-            let Some(doll) = self.ragdolls[i].as_ref() else {
-                continue;
-            };
-            if doll.joint_handles.is_empty() {
-                continue;
-            }
-            let touching = self.ragdoll_touching(id).unwrap_or(false);
-            let doll = self.ragdolls[i].as_mut().expect("present");
-            doll.touches = if touching { doll.touches + 1 } else { 0 };
-            if doll.touches >= MOTOR_OFF_TOUCHES && doll.powered.is_some() {
-                self.power_ragdoll(id, false);
-            }
-            let doll = self.ragdolls[i].as_mut().expect("present");
-            if let Some(t) = &mut doll.powered {
-                *t += dt;
-                let force = motor_force(*t);
-                let handles = doll.joint_handles.clone();
-                self.set_ragdoll_motors(&handles, Some(force), dt);
-            }
-            if touching {
-                continue;
-            }
-            let doll = self.ragdolls[i].as_ref().expect("present");
-            let Some(pelvis) = doll.pelvis else {
-                continue;
-            };
-            let Some(root) = doll.bodies.iter().flatten().next().copied() else {
-                continue;
-            };
-            let Some(b) = self.world.bodies.get(root) else {
-                continue;
-            };
-            let (v, w) = (vec3(b.linvel()), vec3(b.angvel()));
-            let Some(nodes) = self.ragdoll_nodes(id) else {
-                continue;
-            };
-            let p = nodes[pelvis];
-            let fallback = p.x_axis.truncate() + p.z_axis.truncate();
-            let Some(axis) = spin_axis(v, w, fallback) else {
-                continue;
-            };
-            let pivot = p.w_axis.truncate();
-            let handles: Vec<r::RigidBodyHandle> = self.ragdolls[i]
-                .as_ref()
-                .expect("present")
-                .bodies
-                .iter()
-                .flatten()
-                .copied()
-                .collect();
-            for h in handles {
-                if let Some(b) = self.world.bodies.get_mut(h) {
-                    let push = spin_push(axis, pivot, vec3(b.center_of_mass()), b.mass(), dt);
-                    b.apply_impulse(vector(push), true);
-                }
-            }
-        }
-    }
-
     /// Puts each limb back on its joint where the solver let it drift (a
     /// hard landing or a car can pull joints apart), and takes away the
     /// speed it was drifting off with.
-    ///
-    /// Invented, a workaround for rapier's solver: the 360 has no such
-    /// correction (its limp body's update, 0x82190470, moves no bone);
-    /// Havok's solver holds its joints alone. Without it rapier lets a
-    /// thrown body's joints drift apart by metres.
     fn hold_ragdolls_together(&mut self) {
         for doll in self.ragdolls.iter().flatten() {
             for &(limb, on, anchor) in &doll.joints {
@@ -5682,6 +5606,16 @@ impl Physics {
                 }
             }
         }
+        let own = CarHandling {
+            top: spec.tuning.max_speed.unwrap_or(top),
+            reverse_top: match spec.tuning.engine {
+                Some(e) if !spec.tracked => e.reverse_speed,
+                _ => (spec.tuning.max_speed.unwrap_or(top) * 0.5).min(REVERSE_SPEED),
+            },
+            handling: spec.tuning.handling.filter(|_| !spec.tracked),
+            tyres,
+            engine: (!spec.tracked).then(|| spec.tuning.engine.unwrap_or(EngineTuning::DEFAULT)),
+        };
         let id = VehicleId(self.vehicles.len());
         self.vehicles.push(Some(VehicleBody {
             controller,
@@ -5696,18 +5630,15 @@ impl Physics {
             gravity_factor,
             tracked: spec.tracked,
             bike: bike.map(|tuning| Bike { tuning, steer: 0.0 }),
-            top: spec.tuning.max_speed.unwrap_or(top),
-            reverse_top: match spec.tuning.engine {
-                Some(e) if !spec.tracked => e.reverse_speed,
-                _ => (spec.tuning.max_speed.unwrap_or(top) * 0.5).min(REVERSE_SPEED),
-            },
-            engine: (!spec.tracked).then(|| spec.tuning.engine.unwrap_or(EngineTuning::DEFAULT)),
+            top: own.top,
+            reverse_top: own.reverse_top,
+            engine: own.engine,
             tank,
             gearbox: Gearbox::default(),
             drive: 0.0,
             pulling: false,
             braking: false,
-            handling: spec.tuning.handling.filter(|_| !spec.tracked),
+            handling: own.handling,
             steering: 0.0,
             wreck: spec.wreck.clone(),
             wrecked: false,
@@ -5715,6 +5646,8 @@ impl Physics {
             turret: (turret_colliders, spec.turret_mount()),
             hinge,
             held: false,
+            own_handling: car_hull.then_some(own),
+            ai_handling: false,
             dampers,
             rest: (hull.is_none() && rotor.is_none()).then(Rest::default),
             before: Vec3::ZERO,
@@ -5872,7 +5805,7 @@ impl Physics {
                     .get(v.controller.chassis)
                     .map_or(0.0, |b| driven_rpm(b, all, &v.steers, v.steering, &e));
                 let torque = e.step(gb, dt, open, wheels, reverse);
-                let top = if gb.gear == 0 { e.reverse_speed } else { v.top };
+                let top = if gb.gear == 0 { v.reverse_top } else { v.top };
                 let ease = ((top - speed.abs()) / (0.05 * top).max(1e-3)).clamp(0.0, 1.0);
                 if gb.clutch < 0.0 && !controls.brake {
                     v.drive = e.ratio(gb.gear).abs() * torque * ease;
@@ -6346,6 +6279,52 @@ impl Physics {
             .transform_vector3(Vec3::Y)
             .normalize_or_zero();
         Some(car && up.y < 0.5 && !self.vehicle_grounded(id, true)?)
+    }
+
+    /// Sets a car's handling by who drives it, as the 360's
+    /// `CarPhys_PostStep` (0x8218A6F0) does after every physics step
+    /// (from the 360 code): an AI driver puts a car not yet on it on the
+    /// AI handling ([`AI_TOP`]); a player puts one that is on it back on
+    /// its own `_CarPhysicsV2` record. `None` (an empty driver's seat)
+    /// changes nothing, so a car an AI left stays on the AI handling until
+    /// a player drives it. Cars and motorbikes (one physics class, vtable
+    /// 0x820C8560, whose +0xD0 slot this is); boats, tanks and helicopters
+    /// have no `_CarPhysicsV2`. Returns whether it changed.
+    pub fn set_driver(&mut self, id: VehicleId, driver: Option<Driver>) -> bool {
+        let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) else {
+            return false;
+        };
+        let Some(own) = v.own_handling else {
+            return false;
+        };
+        let on = match driver {
+            Some(Driver::Ai) if !v.ai_handling => own.ai(),
+            Some(Driver::Player) if v.ai_handling => own,
+            _ => return false,
+        };
+        v.ai_handling = driver == Some(Driver::Ai);
+        v.top = on.top;
+        v.reverse_top = on.reverse_top;
+        v.handling = on.handling;
+        v.tyres = on.tyres;
+        v.engine = on.engine;
+        // 0x821A0390 also starts its gearbox over: first gear, free to
+        // change, the engine at its idle rpm (the drive's +0x4, +0x0 and
+        // +0xC, as the engine step 0x821A0528 reads them).
+        if let Some(e) = on.engine {
+            v.gearbox.gear = 1;
+            v.gearbox.clutch = 0.0;
+            v.gearbox.rpm = e.rpm.0;
+        }
+        true
+    }
+
+    /// Whether a car is on the AI handling ([`Physics::set_driver`]).
+    pub fn ai_handling(&self, id: VehicleId) -> bool {
+        self.vehicles
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|v| v.ai_handling)
     }
 
     /// Hands a helicopter's stick to an AI (`true`) or back to the
@@ -7652,15 +7631,6 @@ impl Physics {
             joints,
             joint_handles,
             age: 0.0,
-            powered: None,
-            touches: 0,
-            // The character's pelvis node; a skeleton without one (the
-            // ragdoll asset's own) pivots on the ragdoll's root bone
-            // (inferred: the same bone).
-            pelvis: hashes[..n]
-                .iter()
-                .position(|&h| h == crate::death::PELVIS_NODE)
-                .or(Some(hips)),
         }));
         Some(RagdollId(self.ragdolls.len() - 1))
     }
@@ -7834,9 +7804,6 @@ impl Physics {
             joints,
             joint_handles: Vec::new(),
             age: 0.0,
-            powered: None,
-            touches: 0,
-            pelvis: None,
         }));
         RagdollId(self.ragdolls.len() - 1)
     }
@@ -8764,7 +8731,7 @@ impl Physics {
         };
         let movement = controller.move_shape(
             dt,
-            &self.world.query_pipeline_with_filter(solid()),
+            &self.world.query_pipeline_with_filter(walkers()),
             &shape,
             &pose(character.centre(), Quat::IDENTITY),
             vector(desired),
@@ -8785,7 +8752,7 @@ impl Physics {
                 let ray = r::Ray::new(vector(at + n * 0.05), vector(-n));
                 let (_, hit) = self
                     .world
-                    .query_pipeline_with_filter(solid().predicate(&only))
+                    .query_pipeline_with_filter(walkers().predicate(&only))
                     .cast_ray_and_get_normal(&ray, 0.1, true)?;
                 let face = vec3(hit.normal);
                 if face.y.abs() >= WALL_NORMAL_Y {
@@ -9066,16 +9033,6 @@ mod tests {
         }
         assert!(body(&p, awake), "still for 6 checks: asleep");
         assert_eq!(p.debris_awake(), 0);
-    }
-
-    #[test]
-    fn a_joint_off_its_rest_is_driven_back_as_havoks_position_motor() {
-        // 0.5 rad off: 1.0 x 0.5 + 0.5 = 1 rad/s back (under tau's 24).
-        assert!((recovery_speed(0.5, 1.0 / 60.0) + 1.0).abs() < 1e-6);
-        // A hair off: tau's 0.8 of it in the step, not the constant 0.5.
-        let v = recovery_speed(-0.001, 1.0 / 60.0);
-        assert!((v - 0.8 * 0.001 * 60.0).abs() < 1e-5, "{v}");
-        assert_eq!(recovery_speed(0.0, 1.0 / 60.0), 0.0);
     }
 
     // On its handbrake a boat slides across with less of the water's drag
@@ -10659,6 +10616,29 @@ mod tests {
         let mut c = Character::new(Vec3::new(0.0, 0.0, -10.0));
         walk(&p, &mut c, Vec3::new(4.0, 0.0, 0.0), 3.0);
         assert!(c.position.x < 5.0, "through the wall: {}", c.position);
+    }
+
+    // A hedge: leaves 4 m across, 0.5 m to 2.5 m up, from z = 4, its
+    // trunk 1.5 m to one side of her way. From the 360 code: the world's
+    // filter has a person's proxy (layer 21) and leaves (layer 19) meet,
+    // so she stops at the leaves as at a wall.
+    #[test]
+    fn a_person_walks_into_leaves_not_through_them() {
+        assert!(collision_layers::meet(21, 19) && collision_layers::meet(19, 21));
+        let mut p = ready();
+        let mut hedge = CollisionShape::cuboid(Vec3::new(0.2, 1.5, 0.2));
+        hedge.leaves = Some(r::SharedShape::cuboid(2.0, 1.0, 2.0));
+        p.add_static(
+            StaticKey::Object(4),
+            &hedge,
+            Vec3::new(1.5, 1.5, 6.0),
+            Quat::IDENTITY,
+        );
+        p.step(DT);
+        let mut c = Character::new(Vec3::ZERO);
+        walk(&p, &mut c, Vec3::new(0.0, 0.0, 4.0), 3.0);
+        assert!(c.position.z < 4.0, "through the leaves: {}", c.position);
+        assert!(c.position.z > 3.0, "short of them: {}", c.position);
     }
 
     /// A car with a flat load bed 1 m up over its back half, a 40 kg
@@ -13116,6 +13096,120 @@ mod tests {
         assert!(p.vehicle_speed(id).abs() < 0.5, "{}", p.vehicle_speed(id));
         p.remove_vehicle(id);
         assert!(p.vehicle_transform(id).is_none());
+    }
+
+    // The 360's AI copy (0x82188B08) sets these fields and keeps the
+    // record's others.
+    #[test]
+    fn the_ai_copy_sets_the_360s_constants() {
+        let own = CarHandling {
+            top: 120.0 / 3.6,
+            reverse_top: 30.0 / 3.6,
+            handling: Some(crate::tuning::Handling {
+                steer_lock: 0.6,
+                steer_speed: 3.0,
+                high_speed_loss: 0.3,
+                inertia: 0.5,
+                low_speed: 7.0,
+                ..crate::tuning::Handling::DEFAULT
+            }),
+            tyres: Some(Tyres {
+                brake: (7.0, 6.0),
+                emergency: (2.0, 2.0),
+                rolling: (0.4, 0.4),
+                side: (1.2, 1.3),
+                high_speed_grip: 0.8,
+                sway: 0.7,
+                ..Tyres::DEFAULT
+            }),
+            engine: Some(EngineTuning {
+                radius: 0.39,
+                split: 0.6,
+                ..EngineTuning::DEFAULT
+            }),
+        };
+        let ai = own.ai();
+        let e = ai.engine.expect("set");
+        assert_eq!(e.torque, 300.0);
+        assert_eq!(e.rpm, (1000.0, 5000.0, 8000.0));
+        assert_eq!((e.upshift, e.downshift, e.slip), (7000.0, 3000.0, 2000.0));
+        assert_eq!((e.clutch_delay, e.primary, e.reverse), (0.5, 5.0, 1.0));
+        assert_eq!(e.gears, [2.0, 1.4, 1.0, 0.6, 0.4]);
+        assert_eq!(e.torque_at, (1.0, 1.0));
+        // Not set by the AI copy: the wheels' radii and the drive split.
+        assert_eq!((e.radius, e.split), (0.39, 0.6));
+        assert_eq!(ai.top, 200.0 / 3.6);
+        assert_eq!(ai.reverse_top, 50.0 / 3.6);
+        let h = ai.handling.expect("set");
+        assert_eq!(
+            (h.steer_speed, h.inertia, h.high_speed_loss, h.steer_lock),
+            (1.0, -1.0, 0.0, 1.0)
+        );
+        assert_eq!(h.low_speed, 7.0);
+        let t = ai.tyres.expect("set");
+        assert_eq!(t.brake, (5.0, 5.0));
+        assert_eq!(t.emergency, (1.0, 1.0));
+        assert_eq!(t.rolling, (0.05, 0.05));
+        assert_eq!(t.side, (2.0, 2.0));
+        assert_eq!(t.high_speed_grip, 1.5);
+        assert_eq!(t.sway, 0.7);
+    }
+
+    // As 0x8218A6F0: an AI driver puts a car on the AI handling once; an
+    // empty seat leaves it there; a player puts its own record back.
+    #[test]
+    fn a_player_taking_the_wheel_gets_the_cars_own_handling_back() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        let spec = car();
+        let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let own = |p: &Physics| {
+            let v = p.vehicles[id.0].as_ref().expect("car");
+            (v.top, v.reverse_top, v.handling, v.tyres)
+        };
+        let before = own(&p);
+        assert!(!p.set_driver(id, Some(Driver::Player)));
+        assert!(!p.set_driver(id, None));
+        assert!(p.set_driver(id, Some(Driver::Ai)));
+        assert!(p.ai_handling(id));
+        assert_eq!(own(&p).0, 200.0 / 3.6);
+        assert_eq!(own(&p).3.expect("tyres").side, (2.0, 2.0));
+        assert!(!p.set_driver(id, Some(Driver::Ai)));
+        assert!(!p.set_driver(id, None));
+        assert!(p.ai_handling(id));
+        assert!(p.set_driver(id, Some(Driver::Player)));
+        assert!(!p.ai_handling(id));
+        assert_eq!(own(&p), before);
+    }
+
+    // 0x821A0390: each swap sets the engine from the record applied and
+    // starts the gearbox over (first gear, the clutch free, idle rpm).
+    #[test]
+    fn a_swap_sets_the_engine_and_starts_the_gearbox_over() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let own_engine = p.vehicles[id.0].as_ref().expect("car").engine;
+        {
+            let v = p.vehicles[id.0].as_mut().expect("car");
+            v.gearbox.gear = 3;
+            v.gearbox.clutch = 0.4;
+            v.gearbox.rpm = 6000.0;
+        }
+        assert!(p.set_driver(id, Some(Driver::Ai)));
+        let v = p.vehicles[id.0].as_ref().expect("car");
+        assert_eq!(v.engine.expect("engine").torque, 300.0);
+        assert_eq!(
+            (v.gearbox.gear, v.gearbox.clutch, v.gearbox.rpm),
+            (1, 0.0, 1000.0)
+        );
+        let v = p.vehicles[id.0].as_mut().expect("car");
+        v.gearbox.gear = 4;
+        assert!(p.set_driver(id, Some(Driver::Player)));
+        let v = p.vehicles[id.0].as_ref().expect("car");
+        assert_eq!(v.engine, own_engine);
+        let idle = own_engine.expect("engine").rpm.0;
+        assert_eq!((v.gearbox.gear, v.gearbox.rpm), (1, idle));
     }
 
     // A car whose template gives its brakes and lock slows as the 360

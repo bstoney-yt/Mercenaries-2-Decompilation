@@ -111,6 +111,47 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Debris pool weight and small sets ([debris-pool-weight-and-sets.md](fidelity/debris-pool-weight-and-sets.md)): a slot's weight 0.5 × (1 − age/5) + 0.5 × importance, the pool clear, eight-slot overrides; 22 functions newly cited | 22 | 7,984 (20.6%) |
 | 2026-12-02 | A person's mind: set-up and hearing ([scripted-mind-setup-and-hearing.md](fidelity/scripted-mind-setup-and-hearing.md)): `AiLimits` field order into the behaviour word, what `VIP` and switch 0x1 do, the loudest sound by 2, 5 and 10 m bands, passengers leave on a hostile boarder; 22 functions newly cited | 22 | 8,006 (20.6%) |
 | 2026-12-02 | The last of 0x8220-0x822F ([last-822-turret-aim-and-turns.md](fidelity/last-822-turret-aim-and-turns.md)): AI turret aim from the eye +1.3 m with an error check, the 45° facing dead zone, combat end, junction turn choices; every function of the range but zlib is now cited; 6 functions newly cited | 6 | 8,012 (20.6%) |
+| 2026-12-02 | Component table inserts and erases ([component-table-inserts.md](fidelity/component-table-inserts.md)): 149 typed inserts that count a change only when the store grows, 25 typed erases (mostly run-time tables), 40 keyed table destructors, the `Rope` table identified; 215 functions newly cited | 215 | 8,227 (21.2%) |
+| 2026-12-02 | Keyed component tables ([component-keyed-tables.md](fidelity/component-keyed-tables.md)): the add, replace and remove listener calls, removing all of an object's records or one link, the other 62 keyed destructors, 66 named-table builders; 442 functions newly cited | 442 | 8,669 (22.3%) |
+| 2026-12-02 | Keyed component tables, 0x823A ([component-keyed-tables.md](fidelity/component-keyed-tables.md)): 156 more keyed-table methods, `SceneObject` loading and insert, the timed-callback list, 19 table getters; 183 functions newly cited | 183 | 8,852 (22.8%) |
+| 2026-12-02 | Component store internals ([component-store-internals.md](fidelity/component-store-internals.md)): the open-addressed index (4/3 buckets, no tombstones), paged records, template look-up, the 32-iterator pool, registry lists and mask-index order, the object model table setters, the last typed inserts; 61 functions newly cited | 61 | 8,913 (23.0%) |
+| 2026-12-02 | Component schemas and manager destructors ([component-schema-and-managers.md](fidelity/component-schema-and-managers.md)): field reads by name with defaults and bit fields, enums, string pools, component start-up, 70 runtime-manager destructors, strap-on and tentacle bone controllers; 145 functions newly cited | 145 | 9,058 (23.3%) |
+| 2026-12-02 | The front end ([front-end-gui-and-shell.md](fidelity/front-end-gui-and-shell.md)): Flash movie events and the GUI's Lua side, the shell's save and profile prompts, the minimap movie and GPS line (256 points, 30 m), partner tags past 50 m, HUD text widgets, the alarm message, homing target markers, the 20-step trajectory test; 253 functions newly cited | 253 | 9,311 (24.0%) |
+| 2026-12-03 | Goals from Lua tables, event queues and object filters ([lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md)): 13 `Ai.Goal` readers by name and kind, the script event manager's queue readers, the object filter expression syntax, panic points within 30 m; 99 functions newly cited | 99 | 9,410 (24.2%) |
+| 2026-12-03 | Physics glue: deferred queries and event queues ([physics-glue-queries-and-event-queues.md](fidelity/physics-glue-queries-and-event-queues.md)): rays and shape casts answered one frame late (512 rays and 128 shape casts a frame), the reader functions of nine engine event queues, `PgHavokManager` life cycle, the node pool; 196 functions newly cited | 196 | 9,606 (24.7%) |
+| 2026-12-03 | DLC packages and the online event queue ([dlc-packages-and-online-queue.md](fidelity/dlc-packages-and-online-queue.md)): `package.cfg` keys (`datafile`, `description`, `valid`, `day`/`month`/`year`), mounting and checking each package, the online queue drained every frame; the other 294 functions of 0x8244A860-0x8245FFFF are co-op networking, left for later; 32 functions newly cited | 32 | 9,638 (24.8%) |
+| 2026-12-03 | Physics actors' parts, point chains and resource handlers ([physics-actors-parts-and-resource-handlers.md](fidelity/physics-actors-parts-and-resource-handlers.md)): a falling point (-9.0 dt), point chains (1-5 substeps at 30 per second), actor part helpers, contact filters, Havok memory hooks, resource-type handlers (chatter table, id table); 247 functions newly cited | 247 | 9,885 (25.5%) |
+| 2026-12-03 | Camera class helpers, road path and movie player ([camera-classes-and-movie-player.md](fidelity/camera-classes-and-movie-player.md)): the boundary effect amount, a road-following path with 200 m look-ahead, the camera event queue and double-buffered camera state, the XMV movie player; 110 functions newly cited | 110 | 9,995 (25.7%) |
+| 2026-12-03 | Ride requests, ride aim and the network replicator ([ride-requests-and-net-replication.md](fidelity/ride-requests-and-net-replication.md)): packed ride requests and seat takeovers (cancel the occupant's hijack, then Lua `EnterBestAvailableSeat`), ride aim clamps, bit packing, the replicator's message channels; 85 functions newly cited | 85 | 10,080 (26.0%) |
+| 2026-12-03 | Renderer: models, post effects and effect systems ([renderer-models-post-effects-and-fx.md](fidelity/renderer-models-post-effects-and-fx.md)): render-thread callbacks and render-list phases, the 256-slot light pool, post-pass shader parameter names, LOD fade (hard switch unless flagged), model loading and renderables, spatial-grid cell boxes; 260 functions newly cited | 260 | 10,340 (26.6%) |
+| 2026-12-03 | Renderer: water, effects, decals, trees, terrain, lights and UI drawing ([renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)): the sea's 20 fixed waves (g = 9.18) and its height test, half-float conversion, the shader inventory for water, trees, terrain, scrub, ribbons, roads and the UI; 352 functions newly cited | 352 | 10,692 (27.5%) |
+| 2026-12-03 | Engine core: memory, shaders, draw lists and the file cache ([engine-memory-shaders-and-file-cache.md](fidelity/engine-memory-shaders-and-file-cache.md)): the `Mem_Alloc`/`Mem_Free` pair and device heaps, the shader library and shared shader constants, the sorted primitive draw list, the DVD cache; 292 functions newly cited (94 EA SDK functions skipped) | 292 | 10,984 (28.3%) |
+| 2026-12-03 | Animation tables and bone-controller tracks ([animation-tables-and-bone-tracks.md](fidelity/animation-tables-and-bone-tracks.md)): the `SequenceTable`, `AnimationTable` and `TransitionTable` loaders, the per-component tracks (rotor, wind, look-at, local rotation/translation, rotation copy, fake wheel, physics actor, car and boat physics) and the building-collapse piece (block 0x8241 is not FaceFX); 52 functions newly cited | 52 | 11,036 (28.4%) |
+| 2026-12-03 | Sea waves to shader ([renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)): all 20 waves go to the water vertex shader's `Waves` constant (30 vec4: five groups of four waves, six rows each, phase precomputed on the CPU); wave 15's amplitude traced as 0.0204; the `PgWaterVP` static object; 1 function newly cited | 1 | 11,037 (28.4%) |
+| 2026-12-03 | Contact dispatch and soft contacts ([contact-dispatch-and-soft-contacts.md](fidelity/contact-dispatch-and-soft-contacts.md)): 0x8263B1D8 and 0x82641738 are the physics library's listener loops; contacts of bodies that report contacts are made soft (0.003, 10.0); the car listener only acts on physics-actor props; a lead for the trailers' ease-back (process-wide easing static 0x8387C0F8); 7 functions newly cited | 7 | 11,044 (28.4%) |
+| 2026-12-03 | Foliage-push sources ([animation-tables-and-bone-tracks.md](fidelity/animation-tables-and-bone-tracks.md)): the wind track's point list is the wind record's 10-slot pool, filled by moving people (5 m), helicopters (40 m) and blast pushes; two misnamed functions renamed; no new functions | 0 | 11,044 (28.4%) |
+| 2026-12-03 | Locomotion gait pick ([locomotion-node-gait-pick.md](fidelity/locomotion-node-gait-pick.md)): the picker 0x82807F70 takes the raw level speed of the physics proxy (no smoothing, no hysteresis); standing is speed² ≤ 0.01 (0.1 m/s); heading turns at 720°/s; forward/backward hysteresis; 4 functions newly cited | 4 | 11,048 (28.5%) |
+| 2026-12-03 | Laser designator ([support-strikes.md](fidelity/support-strikes.md#the-laser-designator-round-64)): a gun mode; the lock is 1.0 s of laser time, after which the designator's callback gets a homing-target object that follows the beam until release; the old `LaserDesignator_Attach` is the `Sticky` component's impact code; no new functions | 0 | 11,048 (28.5%) |
+| 2026-12-03 | Helicopter winch ([support-strikes.md](fidelity/support-strikes.md#the-winch-round-65)): the pickup task hovers with the cable out and lets the magnet hook; deploying is refused when a ray 1.0 m under the bone hits; hooking needs 7+ links and the nearest hardpoint; no lift force, the link chain carries the cargo; release sets body property 0x2006 = 120 on some cargo; 12 winch functions named, 3 Havok property helpers | 3 | 11,051 (28.5%) |
+| 2026-12-03 | HUD prompts and pop-ups ([hud.md](fidelity/hud.md#prompts-the-weapon-panel-and-objective-pop-ups-round-66)): the engine never times or fades a HUD item, the scripts do; the script-made context prompt is the nearest record in reach (sphere, or model bounds grown by a negative reach); the Grapple fallback is network-only; objective and show-message natives only send inside a network session (flag set by 0x82469508) | 0 | 11,051 (28.5%) |
+| 2026-12-03 | Winch release property ([support-strikes.md](fidelity/support-strikes.md)): Havok property 0x2006 multiplies a contact's collision event (effects and crash damage) once, then is removed; a dropped car's landing counts 120 x | 1 | 11,052 (28.5%) |
+| 2026-12-03 | Car-on-car hit reader ([vehicle-physics.md](fidelity/vehicle-physics.md)): the struck car's vtable +0xEC handler 0x82189F38 flags a front or back hit and restarts a timer that holds a push factor at 0 and swaps axle gains | 0 | 11,052 (28.5%) |
+| 2026-12-03 | PIT manoeuvre ([vehicle-physics.md](fidelity/vehicle-physics.md)): the car-hit timer is 1.0 s (set by 0x8219B5A0, counted down by 0x8219EBF0); the swapped gains are `PitNearWheelFrictionMulit`/`PitFarWheelFrictionMulit` (default 0), blended back over (1 - t)^3 | 0 | 11,052 (28.5%) |
+| 2026-12-03 | On-foot pickups ([kit.md](fidelity/kit.md)): reach is 3D distance under max(Radius, 1 m), at most 16 a frame (0x82440CB8, misnamed before); the first weapon in store order is offered; with two of a slot the one in use is dropped and the new one keeps the ground one's rounds | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Vehicle smoke, fire and burn-out ([damage.md](fidelity/damage.md)): the engine sends `DamageMsg` to the `TickDamage` node when burning starts (0x822889F8) and the model states start the fire; burn-out is ceil(h / Damage) x TickLength | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Faction mood over time ([economy.md](fidelity/economy.md)): nothing decays a relation; reports dock the weighted infractions with no cap (the -60 floor only limits a net gain); a bribe costs 20% of cash and sets 66.5 | 0 | 11,052 (28.5%) |
+| 2026-12-03 | What blows a vehicle disguise ([economy.md](fidelity/economy.md)): every caller of `VehDisguise_Drop` 0x824457F8: getting out, an AI rider, the horn button, a hit of 1.0+ on the vehicle (0x82445938), a shot from it (0x822FA410), a heard player gunshot; no on-foot disguise | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Fuel and money ([economy.md](fidelity/economy.md)): support takes min(cost, fuel); airstrike fuel 140-300; walked-over `Type` 5/6 pickups call `AddCashQty`/`AddFuelQty` (0x8228F5E8); munitions crates give 50/500/5,000 fuel or 100,000 cash | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Horn confirmed ([economy.md](fidelity/economy.md)): the disguise-blowing sound event 0xFC703E23 is `name_hash("honk")` | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Outpost alerts ([usables.md](fidelity/usables.md)): senses -> alarm tower within 50 m -> `Occupied` buildings within 100 m spawn; a damaged occupied building wakes on its own; random ones by rarity; pursuit only from reports | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Player health ([death.md](fidelity/death.md)): the hero script heals 3% of the missing health a tick after 7.5 s (4 s in survival), ticks max(2.5/amount, 0.3) s apart; survival below 10 with 3 s invincible; riders take no damage without bit 0x40000; difficulty is never read (0x8239CD40 only) | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Vehicle weapons ([vehicle-weapons.md](fidelity/vehicle-weapons.md)): turret yaw capped at `MaxYawSpeed` (0x82274530), pitch a critically damped spring with ω 8 (0x822749E8), defaults 20°/s; vehicle guns reload at once on the next pull (0x82285548); shells bend under g × `GravityScale` at constant speed, 0.08 s sub-steps (0x82295DF0) | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Helicopter and boat check ([flight.md](fidelity/flight.md)): the port matches both models; gaps: physics water height sums the first five waves (0x821D15A0), each boat float samples its own grid, a helicopter over a quarter in the water loses its rotor (0x821A2010); 12 step functions named | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Soldier fire control and rotor senders ([soldier-fire-control.md](fidelity/soldier-fire-control.md), [flight.md](fidelity/flight.md)): one fire control for soldiers and gunners (0x822C95D8); miss from `Accuracy`, `Honorable` and target facing, none from the shooter's movement; lead of a target seen within 0.1 s; a person's reach 1.1 × `FireRange`; burst and pause by distance, pause × 2 out of view (0x822F0098); rotor state 2 is never set; lift 5.0 comes only from an idle AI helicopter told `MaintainRotorSpeed` (0x822AF0E0); 18 functions named | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Population density and pursuit sends ([population-density.md](fidelity/population-density.md)): zone counts per viewer by priority, 2 and 2 outside (0x82233B88); passers-by from the far (62-70 m, 0.1 s) and near (8 m, 0.5 s) timers, kept within 50 m and taken past 100 m (0x82263318); none during a pursuit and no traffic doubling (0x82266090); pursuit sends by her state, one a type every 5 s (0x822371F8); 15 functions named | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Contract flow and HVT capture ([contract-flow-and-hvt-capture.md](fidelity/contract-flow-and-hvt-capture.md)): the contract's start, fee and bonuses, fail and retry are script; a kill pays half the bounty (script halving); the engine starts a subdue or carry from the taken prompt's text hash (0x8222A5A8), a paired `Subdue` from `KnockedDown` `Idle` (0x8225BE88) ending with the attacker's clip (0x8225C070), a carry with `PickUp` on both (0x8225C248); the player's `StowHvt` prompt at a free seat (0x82432F68, 0x822A6A90); 15 functions named, 3 earlier names corrected | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Player hijack and melee ([player-hijack-and-melee.md](fidelity/player-hijack-and-melee.md)): 26 hijack scripts on `MrxActionHijack`, four rule sets; press tests 0.5-1 s, a 35 s tug of war scored 1 − the seconds since the last tap against a driver every 1-1.2 s; wrong buttons fail (0x82356730); the bash press posts one bash a press (0x824333E0), refused only during a bash action (0x8222A828), no combos; disguise-drop direction corrected in economy.md | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Player weapons and aim assist ([player-weapons-aim-assist.md](fidelity/player-weapons-aim-assist.md)): no hitscan, per-metre drop and ×1000 headshots summed up from weapons.md; the `HumanCameraModifier` record (0x823F0EE0) picks one of three aim-assist sets (0x824C3E98, 0x824C6150), blended in (0x824C5520, 0x824C4038) and scaled by stick (0x824C5200, 0x824C5098); the pull is a sticky camera yaw pull, 5 m to 25 m, 0.25 s in and 0.5 s out (0x824BAB40); lock-on is the homing lock | 0 | 11,052 (28.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -123,43 +164,43 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 8,012
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,052
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 6,615 | 71% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,196 | 88% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,191 | 85% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
-| Havok (physics, animation, MOPP, reflection) | 15,244 | 202 | 1% |
-| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 197 | 2% |
+| Havok (physics, animation, MOPP, reflection) | 15,244 | 258 | 2% |
+| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 249 | 3% |
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
-| 0x82150000-0x821AFFFF | engine | 1,095 | 651 | Physics glue, Havok integration, vehicle dynamics |
-| 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
+| 0x82150000-0x821AFFFF | engine | 1,095 | 1,094 | Physics glue, Havok integration, vehicle dynamics |
+| 0x821B0000-0x821FFFFF | engine | 743 | 742 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,803 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
-| 0x82360000-0x8239FFFF | gameplay | 637 | 384 | Front end, profiles, leaderboards, PDA text |
-| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 1,462 | Runtime object and component types and their parameters |
-| 0x82410000-0x8241FFFF | middleware | 134 | 82 | FaceFX |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 489 | Player modes, networked gameplay, PMC, camera, movies |
-| 0x824C0000-0x824CFFFF | havok | 167 | 47 | Havok versioning |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,576 | Lua natives and the script event manager |
+| 0x82360000-0x8239FFFF | gameplay | 637 | 637 | Front end, profiles, leaderboards, PDA text |
+| 0x823A0000-0x8240FFFF | gameplay | 2,508 | 2,508 | Runtime object and component types and their parameters |
+| 0x82410000-0x8241FFFF | middleware | 134 | 134 | FaceFX glue, animation tables, bone-controller tracks |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 672 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x824C0000-0x824CFFFF | havok | 167 | 91 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
-| 0x82560000-0x8257FFFF | engine | 405 | 19 | Renderer: mesh shaders, device heaps |
+| 0x82560000-0x8257FFFF | engine | 405 | 311 | Renderer: mesh shaders, device heaps |
 | 0x82580000-0x825BFFFF | system | 712 | 9 | XAPI, D3D runtime, PIX, image loaders |
-| 0x825C0000-0x826AFFFF | havok | 2,882 | 79 | Havok animation, physics, serialization |
+| 0x825C0000-0x826AFFFF | havok | 2,882 | 90 | Havok animation, physics, serialization |
 | 0x826B0000-0x826CFFFF | middleware | 541 | 3 | EA DirtySDK networking |
 | 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
 | 0x82700000-0x827BFFFF | middleware | 2,935 | 16 | Scaleform GFx |
 | 0x827C0000-0x827FFFFF | middleware | 976 | 47 | Lua 5.1.2 |
-| 0x82800000-0x8280FFFF | engine | 342 | 40 | Animation graph (aim nodes, IK) |
+| 0x82800000-0x8280FFFF | engine | 342 | 44 | Animation graph (aim nodes, IK) |
 | 0x82810000-0x8282FFFF | middleware | 692 | 44 | zlib, FaceFX runtime; from about 0x8282E000 the Pal engine's music player and front end (see [audio-system.md](fidelity/audio-system.md)) |
 | 0x82830000-0x8284FFFF | audio | 699 | 95 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
 | 0x82850000-0x8285FFFF | system | 378 | 42 | Locale and session glue |
 | 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |
-| 0x828A0000-0x82A3DDFF | havok | 12,195 | 76 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
+| 0x828A0000-0x82A3DDFF | havok | 12,195 | 77 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
 | 0x82A3DE00-0x82A4FFFF | middleware | 118 | 1 | Bink |
 
 About 26,000 functions (Havok, middleware, system) are libraries the port
@@ -192,7 +233,7 @@ code.
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
 | Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
 | World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,256 of 1,576 cited; each native's engine callees in [lua-native-calls.md](fidelity/lua-native-calls.md); events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (all 1,576 cited, goal readers and filters in [lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md); each native's engine callees in [lua-native-calls.md](fidelity/lua-native-calls.md); events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) |
 | Saves and profile | ported; slots and steps mapped ([fidelity/save-slots.md](fidelity/save-slots.md)) | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |

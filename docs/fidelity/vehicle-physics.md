@@ -38,7 +38,10 @@ now given to these functions in the project's Ghidra database
   upright again. (Traced)
 - **Car-on-car hits post a physics event.** The car's contact listener
   posts event 0x39D42118 for the other car when a car hits it fast
-  enough. (Traced; the name of the hash is Open.)
+  enough. The struck car's own handler (vtable +0xEC,
+  `CarPhys_OnPhysicsEvent` 0x82189F38) remembers which half was hit and
+  restarts a timer that the drive step reads (round 68, below). (Traced;
+  the name of the hash is Open.)
 
 ## The physics-actor classes
 
@@ -189,9 +192,24 @@ only these fields (Traced):
 | Each wheel +0x114, +0x110, +0xFC, +0x100 | `*Brake`, `*EmergencyBrake`, `*WheelFrictionFwd`, `*WheelFrictionSide`; front wheels (wheel +0x120 set) take the front fields, the rest the rear |
 
 Then each wheel's grip cap (+0x104) is set to the largest of its brake,
-emergency brake and two frictions, times the larger of 1 and wheel +0x11C,
-times the larger of 1 and `HiSpeedGrip`. Last, the drive shares are
-worked out again (0x821A0390).
+emergency brake and two frictions (and its +0x118, -1 from the wheel's
+build), times the larger of 1 and wheel +0x11C (its axle's
+`*Rev180FrictionMulti`, set at the wheel's build 0x8219EF90), times the
+larger of 1 and `HiSpeedGrip`. The only reader is the wheel step
+(0x8219FB08): it multiplies the wheel's stored coefficients (+0x10,
++0x14) by the cap, works them out, and stores them divided by it again,
+so the cap cancels out of the coefficients. (Traced)
+
+Last, a tail call sets up the car's drive (+0x94) from the same record
+(0x821A0390, called with the drive, the record and the car; Traced). It
+reads `EngineTorque`, both `TorqueFactor`s, `RearToFrontTorqueDistrib`
+(each rear wheel's share 2 x it over the rear wheels' number, each front
+wheel's 2 x (1 - it) over theirs), `GearRatioPrimary`, `GearRatioReverse`
+(stored negated), `GearRatio1` to `5`, `GearUpshiftRPM`,
+`GearDownshiftRPM`, `GearMinRPM`, `GearOptRPM`, `GearMaxRPM`,
+`GearSlipRPM` and `ClutchDelayTime`. It also starts the gearbox over: the
+clutch timer (+0x0) at 0, first gear (+0x4) and the engine at
+`GearMinRPM` (+0xC), as the engine step 0x821A0528 reads them.
 
 ### Who drives decides the handling
 
@@ -222,13 +240,17 @@ reads (Traced; values from the program's constants):
 | `HighSpeedSteerLoss` | 0 | `HiSpeedGrip` | 1.5 |
 | `SteerMaxAngle` | 1 | | |
 
-The copy also replaces `SteerMaxVisualAngle` (1), `Mass` (2500), `EngineTorque` (300), the suspension
-strengths (50) and damps (2), the gear ratios (5, 1, 2, 1.4, 1, 0.6, 0.4),
-the rpm points (8000, 1000, 5000, 7000, 3000, slip 2000), both torque
-factors (1) and `ClutchDelayTime` (0.5). But `CarSim_ApplyHandling` does
-not read those fields, so they have no effect through this path (Traced).
-Whether any other code reads the applied copy is Open; the copy lives on
-the stack.
+Through 0x821A0390 the copy's engine fields take effect too (Traced):
+`EngineTorque` 300, the gear ratios (`GearRatioPrimary` 5, `Reverse` 1,
+`1` to `5`: 2, 1.4, 1, 0.6, 0.4), the rpm points (max 8000, min 1000,
+opt 5000, upshift 7000, downshift 3000, slip 2000), both torque factors
+(1) and `ClutchDelayTime` 0.5. `RearToFrontTorqueDistrib` is not set, so
+the drive shares stay the car's own. The copy also replaces
+`SteerMaxVisualAngle` (1), `Mass` (2500) and the suspension strengths (50)
+and damps (2), but nothing on this path reads those (Traced). Whether any
+other code reads the applied copy is Open; the copy lives on the stack.
+
+Bikes run the same class (vtable 0x820C8560), so they switch too.
 
 ### Other car slots
 
@@ -265,6 +287,87 @@ another (Traced):
 `PhysicsEvents_Post` (0x821A07D0) is the queue for those events: 32
 entries of 20 bytes at 0x8322D788. The event handler 0x82205620 reads it.
 
+**Who reads 0x39D42118 (round 68).** Two code sites build the constant.
+One is the poster. The other is the car class's vtable slot +0xEC
+(0x820C864C in vtable 0x820C8560), `CarPhys_OnPhysicsEvent` 0x82189F38,
+which the event handler calls on the struck actor. Traced:
+
+- Any other event id is ignored. So is a car with no drive state
+  (actor +0x158).
+- It takes the event's vector (+0x08..+0x10, the contact point relative
+  to the struck car) and dots it with the chassis's third axis (body
+  +0x100..+0x108, its forward axis, **Inferred**). Above 0, it sets the
+  drive state's byte +0x280 to 1 (hit in the front half), else to 0.
+- It copies +0x278 into +0x27C, which restarts a timer at its full
+  length.
+
+The readers of +0x27C and +0x280:
+
+1. **`CarDrive_Step` 0x8219BDC8** (the car's per-step drive, which runs
+   the tyre steps 0x8219F510, 0x8219FB08 and 0x8219FE80):
+   - with t = +0x27C ÷ +0x278, it forms w = 1 − (1 − t)³;
+   - for each of the two axles it picks a gain:
+
+     | Axle (loop index) | Byte +0x280 | Gain |
+     |---|---|---|
+     | 0 | 1 (hit in front) | +0x210 |
+     | 0 | 0 | +0x20C |
+     | 1 | 1 (hit in front) | +0x20C |
+     | 1 | 0 | +0x210 |
+
+     Which axle index 0 is (front or rear) was not traced.
+
+   - The rest of that block is vector code.
+2. **The push** (0x8219C518) replaces one factor of its force with 0
+   while +0x27C is over 1e-4 (0x820B7A44).
+3. **The car action** (0x8219EBF0) passes +0x27C into a vector block.
+
+**Round 69 answers.** Traced:
+
+- **Timer length.** `CarDrive_Init` 0x8219B5A0 sets +0x278 to **1.0 s**
+  (and +0x27C, +0x270 and +0x274 to 0) when the car's drive is built.
+  The handler's reset therefore starts a 1 s timer.
+- **Countdown.** `CarAction_Step` 0x8219EBF0 sets +0x27C to
+  max(+0x27C − dt, 0) every physics step, before it calls the drive step
+  and the push. In the same block it also stores +0x174 (the level speed
+  × 0x820B7744) and +0x16C.
+- **The gains are the PIT manoeuvre's.** `CarDrive_Init` copies the
+  `_CarPhysicsV2` record's last four fields:
+
+  | Record offset | Field (schema 0x823EB210) | Default | Drive state |
+  |---|---|---|---|
+  | +0x17C | `PitAttack` | 1.0 | not copied; see below |
+  | +0x180 | `PitDefence` | 1.0 | +0x214 |
+  | +0x184 | `PitNearWheelFrictionMulit` | 0.0 | +0x20C |
+  | +0x188 | `PitFarWheelFrictionMulit` | 0.0 | +0x210 |
+
+- **How they apply.** In `CarDrive_Step`, each axle's friction force
+  (from 0x821A08D8, applied to the chassis through its vtable +0x4C) is
+  scaled by gain × w + (1 − w). Here w = 1 − (1 − t)³ and t is the time
+  left ÷ 1 s. Right after a hit the axle takes the full multiplier, which
+  is 0 by default, so it has **no grip**. The grip comes back along the
+  cubic over 1 s.
+- **Which axle gets which.** Hit in the front half: axle 0 takes `Far`
+  and axle 1 takes `Near`. Hit in the back half: the reverse.
+  **Inferred** from the names: axle 0 is the rear. The near wheels are
+  then the end that was hit.
+- **Who can PIT whom** (`CarContact_PostCarHit` 0x8219B2E8):
+  - The attacker's +0x18 (its attack value) and the target's drive
+    +0x214 (`PitDefence`, −1 when it has no drive state) must both be
+    0 or more.
+  - The attacker must move faster than √30.8642 m/s (20 km/h).
+  - With va and vb the two velocities, (attack × va − defence × vb) · va
+    must be over 1e-4.
+  - **Open:** where the attacker's +0x18 comes from. **Inferred:**
+    `PitAttack`.
+
+**Inferred:** a car struck from in front or behind loses the grip of one
+or both axles for a moment and has its push held at 0 while the 1 s
+timer runs. This is the PIT manoeuvre.
+
+The tank reads of +0x280 (0x821A4F10, 0x821A53E0) are a different
+structure: an array of 0x80-byte entries. They are not this flag.
+
 ## Damage and handling
 
 No damage path changes how a car drives (Traced, call graph):
@@ -300,19 +403,24 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
 
 ## Compared with the port
 
-- **AI handling (to port).** The port gives every car its own record. On
-  the 360 an AI-driven car uses the fixed values above, which matter most
-  for traffic and convoy cars:
-  - `MaxSpeed` 200;
-  - side friction 2 and forward friction 0.05;
-  - brakes 5;
-  - `HiSpeedGrip` 1.5;
-  - `SteerSpeed` 1, `SteerMaxAngle` 1, no high-speed steer loss.
-  
-  The switch back happens when a player takes the wheel.
+- **AI handling (ported, 2026-12-02).** `Physics::set_driver` follows
+  `CarPhys_PostStep`: an AI driver puts a car or motorbike on the fixed
+  values above (handling, tyres and, through 0x821A0390, its engine and
+  gears), keeping the rest of its own record. A player taking the wheel
+  puts its own record back; an empty driver's seat changes nothing. Each
+  swap starts the gearbox over (first gear, clutch free, idle rpm). The
+  alpha calls it wherever an AI drives (traffic, road traffic, paths,
+  pursuers) and at the player's driver's seat. The wheels' grip cap needs
+  no port: it cancels out of the coefficients the port works out.
 - **Upside-down events 5 and 6.** Check what the port's flipped-car logic
   posts (0x8322DA60 readers are Open).
-- **Car-on-car hit event 0x39D42118.** Not in the port.
+- **Car-on-car hit event 0x39D42118 (the PIT manoeuvre).** Not in the port. Port it as follows:
+  - the hit test, with `PitAttack`, `PitDefence` and 20 km/h;
+  - on the struck car, the front/back flag and a 1 s timer that counts down by dt;
+  - while the timer runs, hold the push factor at 0;
+  - scale each axle's friction by gain × w + (1 − w), with w = 1 − (1 − t)³ and the `PitNear`/`PitFar` multipliers (default 0) swapped by the flag.
+
+  Measure with a unit test: just after a hit, the far axle's friction is 0. After 0.5 s it is (1 − 0.5)³ = 0.125 of normal, and after 1 s it is back to normal.
 - **Record offsets.** The port reads fields by name hash, so the offsets
   above are for reference only.
 
