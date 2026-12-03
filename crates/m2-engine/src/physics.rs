@@ -3251,11 +3251,19 @@ fn stand(v: &mut VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
 }
 
 /// Floats an intact boat on its four springs as the 360 code does
-/// ([`BoatFloat`]; 0x82199548, 0x8219A390 and 0x82199EA8), still water
-/// standing at `water` under every spring (the 360 code eases each toward
-/// the highest water it samples round it; the alpha's sea has no waves).
-/// Returns the share of its springs whose bottoms are under the water.
-fn float_hull(hull: &mut Hull, b: &mut r::RigidBody, water: f32, touched: bool, dt: f32) -> f32 {
+/// ([`BoatFloat`]; 0x82199548, 0x8219A390 and 0x82199EA8) on the sea of
+/// still level `water` after `time` seconds (`None`: a still sea, for
+/// tests). Each spring eases toward the highest water it samples
+/// ([`float_water`]). Returns the share of
+/// its springs whose bottoms are under the water.
+fn float_hull(
+    hull: &mut Hull,
+    b: &mut r::RigidBody,
+    water: f32,
+    time: Option<f32>,
+    touched: bool,
+    dt: f32,
+) -> f32 {
     use crate::tuning::ease;
     // How long since its hull touched anything solid, or how long it
     // has (0x821999E0).
@@ -3389,7 +3397,10 @@ fn float_hull(hull: &mut Hull, b: &mut r::RigidBody, water: f32, touched: bool, 
     let mut deeps = 0.0;
     for (i, &(corner, lean, lift)) in hull.springs.iter().enumerate() {
         let bottom = (at + turn * corner.with_y(spring.start)).y - up.y * length;
-        let stood = hull.wet[i].map_or(water, |w| ease(w, water, f.smoothing, dt));
+        let under = time.map_or(water, |t| {
+            float_water(&hull.springs, i, f.samples, at, turn, water, t)
+        });
+        let stood = hull.wet[i].map_or(under, |w| ease(w, under, f.smoothing, dt));
         hull.wet[i] = Some(stood);
         let over = stood + lean * hull.lean + lift * hull.lift - bottom;
         let deep = if length > 1e-4 {
@@ -3443,6 +3454,53 @@ fn float_hull(hull: &mut Hull, b: &mut r::RigidBody, water: f32, touched: bool, 
     let w = vec3(b.angvel());
     b.set_angvel(vector(w - bow * (w.dot(bow) * hull.stabilise)), true);
     wet
+}
+
+/// The water float `i` of `springs` ([`Hull`]) stands in, its boat at
+/// `at` turned `turn`, on the sea of still level `level` after `time`
+/// seconds, as `Boat_HighestWaterOnGrid` (0x82199D40, from 0x82199548)
+/// finds it: the highest [`crate::sea::surface`] over a grid of `samples`
+/// points across and along, from the float inward, each step of the
+/// boat's own across and along a half of its beam or length over one
+/// fewer than the points (one point: the float's own place). Every
+/// probe is 100 m under the float, so none is refused as above the sea.
+fn float_water(
+    springs: &[(Vec3, f32, f32); 4],
+    i: usize,
+    samples: (u32, u32),
+    at: Vec3,
+    turn: Quat,
+    level: f32,
+    time: f32,
+) -> f32 {
+    let corner = springs[i].0;
+    let beam = springs[1].0.x - springs[0].0.x;
+    let length = springs[0].0.z - springs[2].0.z;
+    // Inward: port floats (low x) step to starboard, bow floats (high z)
+    // step aft.
+    let across = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+    let along = if i < 2 { -1.0 } else { 1.0 };
+    let step = |n: u32, half: f32, sign: f32, axis: Vec3| {
+        if n < 2 {
+            Vec3::ZERO
+        } else {
+            turn * axis * (half * 0.5 * sign / (n - 1) as f32)
+        }
+    };
+    let (n, m) = (samples.0.max(1), samples.1.max(1));
+    let (dx, dz) = (
+        step(n, beam, across, Vec3::X),
+        step(m, length, along, Vec3::Z),
+    );
+    let origin = at + turn * corner;
+    let mut highest = f32::MIN;
+    for a in 0..n {
+        for c in 0..m {
+            let p = origin + dx * a as f32 + dz * c as f32;
+            highest = highest.max(crate::sea::surface(level, p.x, p.z, time));
+        }
+    }
+    highest
 }
 
 /// An intact boat's velocity after the water's drag for a step `dt`, as
@@ -3759,6 +3817,9 @@ pub struct Physics {
     /// How long it has run, seconds: the game's clock its helicopters'
     /// turbulence reads ([`turbulence`]).
     time: f32,
+    /// Whether boats' floats feel the sea's waves ([`crate::sea::surface`]);
+    /// off only in tests that measure a hull on still water.
+    waves: bool,
     /// Winches' cables ([`winch_cable`]).
     cables: Vec<Option<winch_cable::Cable>>,
 }
@@ -3827,6 +3888,7 @@ impl Physics {
             water: None,
             inland: None,
             time: 0.0,
+            waves: true,
             cables: Vec::new(),
         }
     }
@@ -4224,6 +4286,7 @@ impl Physics {
         let Some(water) = self.water else {
             return;
         };
+        let time = self.waves.then_some(self.time);
         for v in self.vehicles.iter_mut().flatten() {
             let held = v.held;
             let Some(hull) = v.hull.as_mut().filter(|_| !held) else {
@@ -4249,7 +4312,7 @@ impl Physics {
             if v.wrecked {
                 continue;
             }
-            let wet = float_hull(hull, b, water, touched, dt);
+            let wet = float_hull(hull, b, water, time, touched, dt);
             if wet == 0.0 {
                 continue;
             }
@@ -8913,6 +8976,46 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_boat_float_stands_in_the_highest_water_of_its_own_grid() {
+        // A 2 m by 6 m hull: bow port, bow starboard, stern port, stern
+        // starboard.
+        let springs = [
+            (Vec3::new(-1.0, 0.0, 3.0), 0.0, 0.0),
+            (Vec3::new(1.0, 0.0, 3.0), 0.0, 0.0),
+            (Vec3::new(-1.0, 0.0, -3.0), 0.0, 0.0),
+            (Vec3::new(1.0, 0.0, -3.0), 0.0, 0.0),
+        ];
+        let (at, turn, t) = (Vec3::new(10.0, 0.0, -4.0), Quat::from_rotation_y(0.4), 2.5);
+        // One point (every shipped boat): the sea at the float's place.
+        let mut heights = [0.0; 4];
+        for (i, h) in heights.iter_mut().enumerate() {
+            let p = at + turn * springs[i].0;
+            *h = float_water(&springs, i, (1, 1), at, turn, 0.0, t);
+            assert_eq!(*h, crate::sea::surface(0.0, p.x, p.z, t));
+        }
+        // The floats stand in different water, not one height for all.
+        assert!(
+            heights.iter().any(|&h| (h - heights[0]).abs() > 0.01),
+            "{heights:?}"
+        );
+        // A grid keeps the highest of its points, the float's among them,
+        // and reaches half the beam and half the length inward.
+        let p = at + turn * springs[0].0;
+        let own = crate::sea::surface(0.0, p.x, p.z, t);
+        let grid = float_water(&springs, 0, (3, 3), at, turn, 0.0, t);
+        assert!(grid >= own);
+        let far = at + turn * Vec3::new(0.0, 0.0, 0.0);
+        let mut most = f32::MIN;
+        for a in 0..3 {
+            for c in 0..3 {
+                let q = p + turn * Vec3::new(0.5 * a as f32, 0.0, -1.5 * c as f32);
+                most = most.max(crate::sea::surface(0.0, q.x, q.z, t));
+            }
+        }
+        assert_eq!(grid, most);
+        assert!(most >= crate::sea::surface(0.0, far.x, far.z, t));
+    }
 
     /// A ramp of `deg` degrees from x 0 (flat ground before it) and a
     /// ledge of `h` m at x 3, and how far up each a person walking +x for
@@ -9294,6 +9397,8 @@ mod tests {
         let rolled = |wall: bool, stabilization: f32| {
             let mut p = Physics::new();
             p.set_water(0.0);
+            // On still water: the waves' own roll is not what is measured.
+            p.waves = false;
             if wall {
                 let block = CollisionShape::cuboid(Vec3::new(20.0, 5.0, 1.0));
                 p.add_static(

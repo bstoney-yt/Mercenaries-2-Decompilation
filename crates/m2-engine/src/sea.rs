@@ -20,6 +20,15 @@
 //!   the gate of the water action's share under the water (0x821A7ED0,
 //!   [`crate::durability::submerged_share`]).
 //!
+//! - `Water_HeightAt` (0x821D15A0), the height boats' floats
+//!   (0x82199D40) and the water action's hull points read, finds the
+//!   water body under the point (0x821D28D8), refuses a point more than
+//!   [`RISE`] above its level, and adds the waves in table order, the
+//!   first always and each next one while its amplitude is over
+//!   [`SURFACE_LEAST`] ([`surface`]): the first five, 0.444 m at most. A
+//!   caller can ask for one more term (a moving surface, 0x821D2F80);
+//!   boats and hull points do not.
+//!
 //! - The renderer packs all 20 into its water shader's one `Waves`
 //!   constant (0x821D7610: 30 vectors, five groups of four waves, six rows
 //!   each). How that shader sums them is not readable, so the port's
@@ -103,6 +112,26 @@ pub fn height(level: f32, x: f32, z: f32, t: f32) -> f32 {
     level + WAVES[0].lift(x, z, t)
 }
 
+/// The least amplitude of a wave `Water_HeightAt` (0x821D15A0) adds past
+/// the first, metres (the float at 0x820B8170, compared with each next
+/// wave's amplitude).
+pub const SURFACE_LEAST: f32 = 0.05;
+
+/// The sea's surface at world (`x`, `z`) after `t` seconds, its still
+/// level `level`, as `Water_HeightAt` (0x821D15A0) gives it to boats'
+/// floats: the level and the waves in table order, the first always and
+/// each next one while its amplitude is over [`SURFACE_LEAST`].
+pub fn surface(level: f32, x: f32, z: f32, t: f32) -> f32 {
+    let mut h = level + WAVES[0].lift(x, z, t);
+    for w in WAVES[1..]
+        .iter()
+        .take_while(|w| w.amplitude > SURFACE_LEAST)
+    {
+        h += w.lift(x, z, t);
+    }
+    h
+}
+
 /// Whether a point at height `y` over world (`x`, `z`) is under the sea
 /// after `t` seconds (`Water_IsBelowSurface`, 0x821A7DD0): never more
 /// than [`RISE`] above its level, and otherwise at or below
@@ -152,5 +181,28 @@ mod tests {
         assert!(!below(2.0, 0.0, 1.86, 0.0, 0.0));
         // Never more than the rise above the level.
         assert!(!below(2.0, 0.0, 2.81, 0.0, 0.0));
+    }
+
+    #[test]
+    fn the_surface_adds_the_first_five_waves() {
+        // Waves over 0.05 m: 14.52, 12.24, 6.54, 6.06 and 5.04 m.
+        let taken: Vec<f32> = std::iter::once(WAVES[0])
+            .chain(
+                WAVES[1..]
+                    .iter()
+                    .copied()
+                    .take_while(|w| w.amplitude > SURFACE_LEAST),
+            )
+            .map(|w| w.wavelength)
+            .collect();
+        assert_eq!(taken, [14.52, 12.24, 6.54, 6.06, 5.04]);
+        let most: f32 = WAVES[..5].iter().map(|w| w.amplitude).sum();
+        assert!((most - 0.444).abs() < 1e-4, "{most}");
+        // The five summed, nothing else, anywhere and at any time.
+        for &(x, z, t) in &[(0.0, 0.0, 0.0), (3.7, -11.2, 4.5), (-40.0, 25.0, 100.0)] {
+            let five: f32 = WAVES[..5].iter().map(|w| w.lift(x, z, t)).sum();
+            assert!((surface(1.0, x, z, t) - (1.0 + five)).abs() < 1e-5);
+            assert!((surface(1.0, x, z, t) - 1.0).abs() <= most + 1e-5);
+        }
     }
 }

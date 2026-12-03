@@ -479,6 +479,12 @@ pub struct BoatFloat {
     /// How its engine's throttle eases to the throttle asked
     /// (`EngineInertia`, kept each 1/60 s; 0x82198F08).
     pub engine_inertia: f32,
+    /// How many points each float samples the water at, across and along
+    /// (`NumSamplesPerSpringX`, `NumSamplesPerSpringZ`; 0x82199548, every
+    /// shipped boat 1 x 1): from the float inward over half the beam and
+    /// half the length, the highest water found standing
+    /// (`physics::float_hull`, 0x82199D40).
+    pub samples: (u32, u32),
 }
 
 impl BoatFloat {
@@ -521,6 +527,7 @@ impl BoatFloat {
         hit_torque: 1.0,
         ang_damp: [0.0, 0.0, 0.5],
         engine_inertia: 0.975,
+        samples: (1, 1),
     };
 
     /// Its springs at `going` of its top speed (0 to 1).
@@ -2393,6 +2400,15 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                                     g("AngDampYaw", d.ang_damp[2]),
                                 ],
                                 engine_inertia: g("EngineInertia", d.engine_inertia),
+                                samples: {
+                                    let n = |name: &str, d: u32| {
+                                        boat.word(r, name_hash(name)).unwrap_or(d)
+                                    };
+                                    (
+                                        n("NumSamplesPerSpringX", d.samples.0),
+                                        n("NumSamplesPerSpringZ", d.samples.1),
+                                    )
+                                },
                             }
                         },
                     };
