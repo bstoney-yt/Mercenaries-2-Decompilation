@@ -26,7 +26,9 @@ Traced.
   0x821B95F0-0x821B9828 are stored as data and installed by
   `RenderFrame_Setup` 0x821B9A10; the last (`RenderThread_EndFrame`)
   swaps the camera state (`CameraState_Swap`). `RenderFrame_Setup` also
-  fills a 16-bit-indexed float table at 0x82ECB1F0 from 0x821F6A00.
+  fills a 65,536-entry half-float to float table at 0x82ECB1F0 (from
+  `Half_ToFloat` 0x821F6A00, see
+  [renderer-water-trees-terrain-and-ui.md](renderer-water-trees-terrain-and-ui.md)).
 - Traced: **render list phases.** `RenderList_BeginFrame` 0x821BA580
   (from `Game_FrameUpdate`) stores the frame time and resets a table of
   48-byte phase records; `RenderList_RunPhase` 0x821BA4C0 runs one phase.
