@@ -297,6 +297,22 @@ pub struct GameAudio {
     /// and the shot cues heard so far (each logged once).
     gun_cues: GunCues,
     shots_heard: HashSet<u32>,
+    /// The contacts' and the hits' one-shot pools (from the 360 code,
+    /// [`m2_engine::sound_limits::OneShotPool`]).
+    one_shots: [m2_engine::sound_limits::OneShotPool<VoiceId>; 2],
+    /// How many copies of each shooter's shot cue play
+    /// ([`m2_engine::sound_limits::CueRefs`]), and the voices counted, in
+    /// the order they started.
+    cue_refs: m2_engine::sound_limits::CueRefs,
+    shot_voices: HashMap<(u32, u32), std::collections::VecDeque<VoiceId>>,
+    /// Each shooter's variation of a shot
+    /// ([`m2_engine::sound_limits::Variations`]).
+    variations: m2_engine::sound_limits::Variations,
+    /// (sound set, variation) pairs heard so far (each logged once).
+    variations_heard: HashSet<(u32, usize)>,
+    /// Contacts and hits the pools dropped, and shot copies stopped for
+    /// a fourth (logged now and then).
+    limited: (u32, u32),
     /// Each gun cue's punch ([`KeySounds::punch`]), once measured.
     punches: HashMap<u32, f32>,
     /// Shots heard with their own cue, and with the rifle's standing in.
@@ -1501,6 +1517,12 @@ impl GameAudio {
                 }
             }),
             shots_heard: HashSet::new(),
+            one_shots: Default::default(),
+            cue_refs: m2_engine::sound_limits::CueRefs::new(),
+            shot_voices: HashMap::new(),
+            variations: Default::default(),
+            variations_heard: HashSet::new(),
+            limited: (0, 0),
             punches: HashMap::new(),
             shots: (0, 0),
             launches: (0, 0),
@@ -2406,6 +2428,7 @@ impl GameAudio {
     pub fn play_fight(&mut self, sounds: &[Sound], db: Option<&m2_engine::world::Templates>) {
         self.keys_loaded();
         self.spins_stopped();
+        self.one_shot_frame();
         // Where a building's state messages last played a cue of its own:
         // its collapse there needs no rumble standing in.
         let mut object_heard: Option<Vec3> = None;
@@ -2522,8 +2545,14 @@ impl GameAudio {
                     self.play_key(key, at);
                     continue;
                 }
-                Sound::Contact { at, key, level } => {
-                    self.play_key_at(key, at, level);
+                Sound::Contact {
+                    at,
+                    key,
+                    level,
+                    priority,
+                    hit,
+                } => {
+                    self.play_one_shot(key, at, level, priority, hit);
                     continue;
                 }
                 Sound::Reload { set } => {
@@ -2690,11 +2719,61 @@ impl GameAudio {
     /// if still fresh ([`KEY_FRESH`]). A key that nothing answers stays
     /// silent: no other sound stands in for it.
     fn play_key(&mut self, key: u32, at: Vec3) {
-        self.play_key_at(key, at, 1.0);
+        let _ = self.play_key_at(key, at, 1.0);
     }
 
     /// [`play_key`](Self::play_key) at `level` of its usual.
-    fn play_key_at(&mut self, key: u32, at: Vec3, level: f32) {
+    /// One frame of the one-shot pools and the shot copies: slots and
+    /// copies whose sound finished are freed, and the pools' slots grow a
+    /// frame older (0x8235EEB8; the finished list, 0x8235CD20).
+    fn one_shot_frame(&mut self) {
+        let out = &self.out;
+        for pool in &mut self.one_shots {
+            pool.free_finished(|v| !out.with(|m| m.is_playing(v)));
+            pool.age();
+        }
+        let mut ended = Vec::new();
+        for (&(shooter, cue), voices) in &mut self.shot_voices {
+            voices.retain(|&v| {
+                let on = out.with(|m| m.is_playing(v));
+                if !on {
+                    ended.push((shooter, cue));
+                }
+                on
+            });
+        }
+        self.shot_voices.retain(|_, v| !v.is_empty());
+        for (shooter, cue) in ended {
+            self.cue_refs.finished(shooter, cue);
+        }
+    }
+
+    /// A contact's or a hit's cue `key` at `level`, through its one-shot
+    /// pool by `level` x `priority` (0x82361DB8): into a free slot, else
+    /// over the oldest no louder (its sound stopped), else not heard. A
+    /// cue not yet read plays when it is, outside the pool.
+    fn play_one_shot(&mut self, key: u32, at: Vec3, level: f32, priority: f32, hit: bool) {
+        let value = level * priority;
+        let pool = usize::from(hit);
+        let Some((slot, old)) = self.one_shots[pool].post(value) else {
+            self.limited.0 += 1;
+            if self.limited.0 % 20 == 1 {
+                eprintln!(
+                    "sound: {} one-shots dropped, their pool full of louder ones",
+                    self.limited.0
+                );
+            }
+            return;
+        };
+        if let Some(old) = old {
+            self.out.with(|m| m.stop(old));
+        }
+        if let Some(voice) = self.play_key_at(key, at, level) {
+            self.one_shots[pool].fill(slot, voice, value);
+        }
+    }
+
+    fn play_key_at(&mut self, key: u32, at: Vec3, level: f32) -> Option<VoiceId> {
         match self.keys.get(&key) {
             Some(Some(found)) => {
                 let found = found.clone();
@@ -2720,26 +2799,33 @@ impl GameAudio {
                         Some(f) => play.falloff(f),
                         None => play,
                     };
-                    self.out.with(|m| m.play(play));
+                    return Some(self.out.with(|m| m.play(play)));
                 }
+                None
             }
-            Some(None) => eprintln!("sound: key {key:08x}: nothing found for it, silent"),
+            Some(None) => {
+                eprintln!("sound: key {key:08x}: nothing found for it, silent");
+                None
+            }
             None => {
                 if self.install.is_none() {
                     self.keys.insert(key, None);
-                    return;
+                    return None;
                 }
                 self.key_waiting.push((key, at, Instant::now()));
                 self.ask_key(key);
+                None
             }
         }
     }
 
     /// A gun's shot at `at`, of sound set `set`, by the hero or someone
-    /// else (`npc`, numbered `shooter`, whose variant of the shot it plays
-    /// where the set has variants): the cue the `Sounds` table gives it
-    /// (someone else's shot falls back to the hero's cue if its own plays
-    /// nothing).
+    /// else (`npc`, numbered `shooter`, whose variation of the shot it
+    /// plays where the set has variants,
+    /// [`m2_engine::sound_limits::Variations`]): the cue the `Sounds` table
+    /// gives it (someone else's shot falls back to the hero's cue if its
+    /// own plays nothing), at most three copies of it at once on the
+    /// shooter ([`m2_engine::sound_limits::CueRefs`]).
     /// False when no cue of its is read yet or none plays anything: the
     /// rifle's shot stands in. A cue not yet read is read on a thread.
     fn play_shot(&mut self, at: Vec3, set: Option<u32>, npc: bool, shooter: u32) -> bool {
@@ -2747,7 +2833,26 @@ impl GameAudio {
         if let Some(cue) = self.gun_cues.spin(set, npc) {
             return self.spin(cue, set, npc, at);
         }
-        let own = self.gun_cues.shot_by(set, npc, shooter);
+        // The shooter's variation (0x82360FA8): an integer draw of the
+        // engine's, uniform over 0 to 29 so both % 5 and % 6 are even.
+        let draw = (self.random() * 30.0) as u32;
+        let variation = self.variations.of(shooter, set, draw);
+        let own = self.gun_cues.shot_by(set, npc, variation);
+        let event = if npc {
+            m2_engine::gun_sounds::FIRE_NPC
+        } else {
+            m2_engine::gun_sounds::FIRE
+        };
+        if !self.gun_cues.variants(set, event).is_empty()
+            && self.variations_heard.insert((set, variation))
+        {
+            eprintln!(
+                "sound: variation {} (variant_{}) of set {set:08x} heard, shooter {shooter}: cue {:08x}",
+                variation,
+                variation + 1,
+                own.unwrap_or(0)
+            );
+        }
         let hero = npc
             .then(|| self.gun_cues.cue(set, m2_engine::gun_sounds::FIRE))
             .flatten();
@@ -2775,7 +2880,28 @@ impl GameAudio {
                         Some(f) => play.falloff(f),
                         None => play,
                     };
-                    self.out.with(|m| m.play(play));
+                    // At most three copies of a cue on one shooter: a
+                    // fourth stops the oldest first (0x82362470).
+                    let (stop, counted) = self.cue_refs.start(shooter, cue);
+                    let copies = self.shot_voices.entry((shooter, cue)).or_default();
+                    if stop && let Some(oldest) = copies.pop_front() {
+                        // Its end counts down, as the 360's finished list
+                        // tells it.
+                        self.out.with(|m| m.stop(oldest));
+                        self.cue_refs.finished(shooter, cue);
+                        self.limited.1 += 1;
+                        if self.limited.1 % 50 == 1 {
+                            eprintln!(
+                                "sound: {} shot copies stopped for a fourth of the same cue on \
+                                 one shooter",
+                                self.limited.1
+                            );
+                        }
+                    }
+                    let voice = self.out.with(|m| m.play(play));
+                    if counted {
+                        copies.push_back(voice);
+                    }
                     return true;
                 }
                 Some(None) => {}

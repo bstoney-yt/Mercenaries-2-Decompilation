@@ -30,7 +30,7 @@ now given to these functions in the project's Ghidra database
 | Voice lines and subtitles | 0x82277B38 and its family | `vo.rs` | ported from the 360 code |
 | Distance fade | 0x828424A0, 0x828375F8 | `audio.rs` `Falloff` | ported |
 | Bank requests and residency | `SoundBanks_*`, `ResReg*_Load` | banks read by name when needed | not needed as such (below) |
-| One-shot pools, cue limit, variations | 0x8235EEB8, 0x82362470, 0x82361AE8 | not found | **gap** (small) |
+| One-shot pools, cue limit, variations | 0x8235EEB8, 0x82362470, 0x82361AE8 | `m2-engine` `sound_limits.rs`, `m2-alpha` `sound.rs` | ported (2026-12-02) |
 
 ## Banks (Traced)
 
@@ -193,14 +193,30 @@ per second; a smaller gap is closed at once. It only rises this way.
   (`SoundOneShots_PickSlot` 0x823620B0); if none, it is not played. The
   slot's previous cue is stopped first (`SoundOneShots_Post`
   0x82361DB8).
+- **What goes in the pools.** The frame's three loudest contacts (by the
+  two bodies' mass) and three loudest hits (by the damage cell), kept by
+  0x82361CE8; contacts go in the first pool, hits in the second. A
+  slot's value is the sound's level times that priority. Slots age one
+  a frame; a finished sound frees its slot (0x82361EE0). The walk for
+  the oldest starts at slot 0, so when no slot is older than slot 0 and
+  slot 0 is louder, the sound is dropped.
 - **Same cue on one object.** The engine counts how many times each of
   an object's cues is playing (50 objects, 5 cues each). A **fourth**
   start of the same cue stops one first (`SoundCueRefs_Add` 0x82362470),
-  so at most three overlap.
+  so at most three overlap. The stop takes the **oldest** copy: an
+  emitter keeps its voices in the order they started (0x82366AC0) and
+  the stop takes the first that matches (0x82366C28). Only the engine's
+  own object sounds count (event type 6: shots and the other item
+  sounds); the scripts' `Sound.CueSound` posts type 4 and is not
+  limited. A finished sound counts down (0x82362378).
 - **Variations.** `Sound_PickVariation` (0x82361AE8) picks a variation
   0 to 4 for a key; when that would repeat the key's last pick, it
   takes 5 instead. A key seen for the first time picks 0 to 5. It keeps
-  the last 6 keys.
+  the last 6 keys. The key is the object's sound set, and the pick
+  belongs to the object: the last 15 objects keep theirs (a ring,
+  0x82360FA8). The variation is the item sound's parameter,
+  `variant_1` to `variant_6` (table 0x820B81B0), which picks the
+  assault rifles' six `Sounds` rows for a soldier's shot.
 - **Near the listener.** `SoundEmitter_ProximityTrigger` (0x8236DD78)
   starts an object's cue 0x390ADD0A when it comes within **30 m** of the
   listener (with a random gate) and stops it beyond 30 m.
@@ -237,10 +253,12 @@ events by handle hash (the names behind the hashes are not known):
    playing to a marker and the two overlap for 0.5 s;
    today the new cue cuts in at once.
 2. **Radios**: pick the next song at random, never the one just played.
-3. **Cue limit**: at most three of the same cue on one object.
-4. **Variations**: 0 to 4, with 5 in place of a repeat.
-5. **One-shot pools**: two pools of 10; take a free slot or the oldest
-   no louder, else drop.
+3. **Cue limit** (done 2026-12-02, for shots): at most three of the
+   same cue on one object.
+4. **Variations** (done 2026-12-02): 0 to 4, with 5 in place of a
+   repeat; kept per shooter.
+5. **One-shot pools** (done 2026-12-02): two pools of 10; take a free
+   slot or the oldest no louder, else drop.
 6. **Source fade-in**: ease up at 10 × the gap per second above a 0.1
    gap.
 7. **Banks**: load a `SoundBank`'s `SoundDb` with it; restart a driven

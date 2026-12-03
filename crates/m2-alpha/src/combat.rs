@@ -1652,11 +1652,16 @@ pub enum Sound {
     },
     /// Two things meeting: the sound table's cue `key`
     /// ([`m2_engine::tuning::KeyTable::contact_cue`]) at `level` of its
-    /// usual ([`m2_engine::tuning::contact_level`]).
+    /// usual ([`m2_engine::tuning::contact_level`]), played through the
+    /// contacts' one-shot pool, or the hits' when `hit` (a round striking),
+    /// by `level` times `priority` (the two bodies' mass; a hit's damage
+    /// cell) ([`m2_engine::sound_limits::OneShotPool`]).
     Contact {
         at: Vec3,
         key: u32,
         level: f32,
+        priority: f32,
+        hit: bool,
     },
 }
 
@@ -3783,9 +3788,16 @@ impl Combat {
     }
 
     /// Two things met at `at`, heard as the sound table's cue `key` at
-    /// `level` ([`Sound::Contact`]).
-    pub fn contact(&mut self, at: Vec3, key: u32, level: f32) {
-        self.sounds.push(Sound::Contact { at, key, level });
+    /// `level`, of `priority`, a round's hit when `hit`
+    /// ([`Sound::Contact`]).
+    pub fn contact(&mut self, at: Vec3, key: u32, level: f32, priority: f32, hit: bool) {
+        self.sounds.push(Sound::Contact {
+            at,
+            key,
+            level,
+            priority,
+            hit,
+        });
     }
 
     /// Where she is a target: her chest, or `None` while down, flying or
