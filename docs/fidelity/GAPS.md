@@ -34,7 +34,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
 | [A4](#a4) | Upper/lower-body split derived from the skeleton; tables' `PartitionMask` unread | Animation/movement | P2 | Data, Ghidra |
-| [A5](#a5) | Jump and landing: invented take-off speed, pelvis pinned during the clip | Animation/movement | P2 | Data, footage |
+| [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
@@ -285,8 +285,12 @@ Animation/movement · P2
    identified as jump height or gravity.
 2. **Ours:** Take-off at 4 m/s, about 0.8 m high
    (`crates/m2-alpha/src/player.rs:27`, invented). Gravity is 9.81
-   (`crates/m2-engine/src/physics.rs:43`, assumed). The jump clip plays
-   with the pelvis held at standing height (`Animator::play_leveled`).
+   (`crates/m2-engine/src/physics.rs:43`, assumed). The jump clips play
+   as authored, feet on her origin: the 360's action driver keeps the
+   root of an action whose row isn't `Driven` (weight 1, see
+   [animation-events.md](animation-events.md)), and no jump row is
+   (`drivenrows` example). The port's old pinned pelvis lifted her feet
+   up to 0.26 m off the ground in the take-off (`jumppose` example; #1054).
    Landing hands back 0.1 s before its clip ends (`player.rs:32`,
    invented).
 3. **Difference:** Jump height, airtime and landing timing may differ.
@@ -298,8 +302,7 @@ Animation/movement · P2
    against objects of known size. Data: the unidentified `_HumanPhysics`
    fields. 360 code: the character controller's jump.
 6. **Correction:** Establish jump speed and gravity from the controller
-   code, as part of M1's research. Then drop the pinned pelvis if the
-   original lets the clip move it.
+   code, as part of M1's research. (The pinned pelvis is gone.)
 7. **Verification:** Measure apex height and airtime for a standing and a
    running jump, before and after. Compare with footage measurements
    (Approximated) or with an emulator of the traced controller (Verified).
