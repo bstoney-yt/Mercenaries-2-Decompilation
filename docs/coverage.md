@@ -128,6 +128,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Engine core: memory, shaders, draw lists and the file cache ([engine-memory-shaders-and-file-cache.md](fidelity/engine-memory-shaders-and-file-cache.md)): the `Mem_Alloc`/`Mem_Free` pair and device heaps, the shader library and shared shader constants, the sorted primitive draw list, the DVD cache; 292 functions newly cited (94 EA SDK functions skipped) | 292 | 10,984 (28.3%) |
 | 2026-12-03 | Animation tables and bone-controller tracks ([animation-tables-and-bone-tracks.md](fidelity/animation-tables-and-bone-tracks.md)): the `SequenceTable`, `AnimationTable` and `TransitionTable` loaders, the per-component tracks (rotor, wind, look-at, local rotation/translation, rotation copy, fake wheel, physics actor, car and boat physics) and the building-collapse piece (block 0x8241 is not FaceFX); 52 functions newly cited | 52 | 11,036 (28.4%) |
 | 2026-12-03 | Sea waves to shader ([renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)): all 20 waves go to the water vertex shader's `Waves` constant (30 vec4: five groups of four waves, six rows each, phase precomputed on the CPU); wave 15's amplitude traced as 0.0204; the `PgWaterVP` static object; 1 function newly cited | 1 | 11,037 (28.4%) |
+| 2026-12-03 | Contact dispatch and soft contacts ([contact-dispatch-and-soft-contacts.md](fidelity/contact-dispatch-and-soft-contacts.md)): 0x8263B1D8 and 0x82641738 are the physics library's listener loops; contacts of bodies that report contacts are made soft (0.003, 10.0); the car listener only acts on physics-actor props; a lead for the trailers' ease-back (process-wide easing static 0x8387C0F8); 7 functions newly cited | 7 | 11,044 (28.4%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -140,7 +141,7 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,037
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,044
 functions).
 
 | Group | Functions | Covered | Share |
@@ -149,7 +150,7 @@ functions).
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,187 | 85% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
-| Havok (physics, animation, MOPP, reflection) | 15,244 | 247 | 2% |
+| Havok (physics, animation, MOPP, reflection) | 15,244 | 254 | 2% |
 | Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 249 | 3% |
 
 | Range | Group | Functions | Covered | Contents |
@@ -166,7 +167,7 @@ functions).
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 311 | Renderer: mesh shaders, device heaps |
 | 0x82580000-0x825BFFFF | system | 712 | 9 | XAPI, D3D runtime, PIX, image loaders |
-| 0x825C0000-0x826AFFFF | havok | 2,882 | 79 | Havok animation, physics, serialization |
+| 0x825C0000-0x826AFFFF | havok | 2,882 | 86 | Havok animation, physics, serialization |
 | 0x826B0000-0x826CFFFF | middleware | 541 | 3 | EA DirtySDK networking |
 | 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
 | 0x82700000-0x827BFFFF | middleware | 2,935 | 16 | Scaleform GFx |
