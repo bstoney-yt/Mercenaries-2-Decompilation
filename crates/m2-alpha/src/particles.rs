@@ -27,7 +27,7 @@ use m2_engine::AssetSource;
 use m2_engine::model::{MaterialCache, upload_texture};
 use m2_engine::particles::{HOLD, Library, Particles, Sprite};
 use m2_engine::world::Templates;
-use m2_math::glam::{Mat4, Vec3};
+use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
     BlendMode, BufferUsage, DrawCall, DrawQueue, Geometry, IndexBufferDesc, IndexBufferHandle,
     IndexFormat, Layer, MaterialDesc, MaterialId, PointLight, Primitive, RenderBackend, Topology,
@@ -73,6 +73,9 @@ pub struct ParticleDraw {
     ids: HashMap<String, Option<u32>>,
     /// Template ids by their names' hashes, once one is asked for so.
     by_hash: Option<HashMap<u32, u32>>,
+    /// The effects started on owners, by (owner, template name hash), for
+    /// `StopEmitter` ([`Self::stop`]).
+    owned: HashMap<(u64, u32), Vec<u32>>,
     /// Per template asked for (its name, or its id in hex).
     pub resolved: HashMap<String, Resolved>,
     /// The lights the effects lit ([`m2_engine::lights`]).
@@ -193,6 +196,7 @@ impl ParticleDraw {
             vertices: Vec::new(),
             ids: HashMap::new(),
             by_hash: None,
+            owned: HashMap::new(),
             resolved: HashMap::new(),
             flashes: Vec::new(),
             clock: 0.0,
@@ -282,11 +286,59 @@ impl ParticleDraw {
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
                 let run = id.and_then(|id| self.lib.run(id, k));
+                let before = self.sim.running();
+                // Over its object's surface, when its template says so and
+                // it was started on an object (0x8222FA68): placed with the
+                // object, riding on it.
+                let mesh = run.and_then(|r| Some((r, r.mesh?))).and_then(|(r, m)| {
+                    let (surface, place) = fx.surface.as_ref()?;
+                    Some((r, surface.source(&m)?, *place))
+                });
+                if let Some((run, source, place)) = mesh {
+                    if first && k == 0 {
+                        eprintln!(
+                            "particles: {label} gives off over its object: {} {}",
+                            source.faces.len(),
+                            if source.boxed {
+                                "box sides"
+                            } else {
+                                "triangles"
+                            }
+                        );
+                    }
+                    self.sim
+                        .spawn_mesh(&self.lib, h, place, run, std::sync::Arc::new(source));
+                    if let Some((owner, _, _)) = fx.owner {
+                        self.sim.attach(before, owner, (Vec3::ZERO, Quat::IDENTITY));
+                        if let FxTemplate::Hash(t) = fx.template {
+                            let list = self.owned.entry((owner, t)).or_default();
+                            if !list.contains(&h) {
+                                list.push(h);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 match (fx.hold, run) {
                     (Some(key), _) => self.sim.hold(&self.lib, key, h, fx.at, 1.0),
                     (None, Some(run)) => self.sim.spawn_run(&self.lib, h, fx.at, run, 1.0),
                     (None, None) => self.sim.spawn(&self.lib, h, fx.at, 0.0, 1.0),
                 };
+                if let Some((owner, at, turn)) = fx.owner {
+                    if let FxTemplate::Hash(t) = fx.template {
+                        let list = self.owned.entry((owner, t)).or_default();
+                        if !list.contains(&h) {
+                            list.push(h);
+                        }
+                    }
+                    if first && k == 0 {
+                        eprintln!(
+                            "particles: {label} rides on object {owner:#x} at {:.2?}",
+                            at.to_array()
+                        );
+                    }
+                    self.sim.attach(before, owner, (at, turn));
+                }
             }
             let Some(id) = id else { continue };
             // What it sets off with it ([`m2_engine::lights::links`]): each
@@ -312,10 +364,22 @@ impl ParticleDraw {
                 let at = fx.at + fx.turn.map_or(offset, |t| t * offset);
                 if k > 0 {
                     for &h in self.lib.of_template(child) {
+                        let before = self.sim.running();
                         match fx.hold {
                             Some(key) => self.sim.hold(&self.lib, key, h, at, 1.0),
                             None => self.sim.spawn(&self.lib, h, at, 0.0, 1.0),
                         };
+                        // A child rides at its offset from its parent.
+                        if let Some((owner, local, turn)) = fx.owner {
+                            if let FxTemplate::Hash(t) = fx.template {
+                                let list = self.owned.entry((owner, t)).or_default();
+                                if !list.contains(&h) {
+                                    list.push(h);
+                                }
+                            }
+                            self.sim
+                                .attach(before, owner, (local + turn * offset, turn));
+                        }
                     }
                 }
                 // A light: a flash that runs its envelope, or a held fire's
@@ -440,6 +504,21 @@ impl ParticleDraw {
             );
         }
         self.sim.update_terrain(ground);
+    }
+
+    /// Stops the effects of template `template` (name hash) started on
+    /// `owner` (`ObjectState.StopEmitter`): how many were running.
+    pub fn stop(&mut self, owner: u64, template: u32) -> usize {
+        let Some(effects) = self.owned.get(&(owner, template)) else {
+            return 0;
+        };
+        self.sim.stop_owned(owner, &|e| effects.contains(&e))
+    }
+
+    /// Moves the effects riding on objects to where `place` says their
+    /// owners are now ([`Particles::follow`]).
+    pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
+        self.sim.follow(place);
     }
 
     pub fn step(&mut self, dt: f32) {
