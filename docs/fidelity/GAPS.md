@@ -105,6 +105,9 @@ details are in the linked page.
 | 35 | Passers-by: keep the zone's people count (+0x28; 2 outside zones) out by the far ring (62 to 70 m, every 0.1 s) and the near ring (8 m, every 0.5 s), at most 10 a frame; kept within 50 m, taken past 100 m, between only when unseen (round 81) ([population-density.md](population-density.md)) | `Population_TopUp` 0x82266090, `SpawnTimer_Far` 0x8226A968, `SpawnTimer_Near` 0x8226AAD0, `Population_KeepTest` 0x82263318 | `m2-alpha` `npc.rs` walkers, `m2-engine` `world.rs` `add_walkers` | A zone of 6 people: 6 out within 70 m in about a second; walk 120 m away and they are gone, new ones ahead | **Invented**: fixed walkers along roads, `MAX_WALKERS` 24, 450/500 m |
 | 36 | During a pursuit: no new passers-by and no doubling of traffic (round 81) | `Population_TopUp` 0x82266090 | `m2-engine` `road_population.rs` `wanted`, `npc.rs` | Start a pursuit in a dense zone in a car: vehicles wanted = zone count, not twice; no new walkers | Doubles and keeps walkers |
 | 37 | Pursuers: leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m (round 81 re-check of the pursuit page) ([pursuit-units-and-sm-instances.md](pursuit-units-and-sm-instances.md)) | `Pursuer_CheckRange` 0x82236588, `PursuitWaiting_Prune` 0x82236D40 | `m2-alpha` `pursuers.rs`, `gunships.rs` `VANISH` | A pursuit car 210 m behind her is removed the next tick | **Invented**: `VANISH` 900 m |
+| 38 | Subdue and carry as the engine does them: a taken scripted prompt is matched by its text hash (`[ContextAction.Subdue]`, `[ContextAction.Carry]`); subdue only from `KnockedDown` `Idle`, paired `Subdue` action, ends when the attacker's `SubdueAttacker` clip ends and sets the subdued flag; carry attaches the pair (key 0xCBC1EB51) and plays `PickUp` on both; no struggle minigame (round 82) ([contract-flow-and-hvt-capture.md](contract-flow-and-hvt-capture.md)) | `ContextAction_TakeScripted` 0x8222A5A8, `Subdue_Start` 0x8225BE88, `Subdue_Finish` 0x8225C070, `Carry_Start` 0x8225C248, `Carry_Drop` 0x8225C890 | `m2-alpha` `mission.rs` (context taken), `npc.rs` `Down`, `action_prompt.rs` | Bash an HVT, take Subdue: she turns to the target, both play their `Subdue` sides, the target is `Subdued` `Idle` when the attacker's clip ends; Carry: both play `PickUp` | **Invented**: `SUBDUE_SECONDS` 1 s, carry pose over the right shoulder |
+| 39 | Load the prisoner with the player's `StowHvt` prompt (kind 18): offered while she carries someone (flag 0x10) at an entrance with a free seat (slotless seat flagged 0x200000, or a free slot) (round 82) | `Player_PickUseAction` 0x82432F68, `Entrance_FreeSeat` 0x822A6A90, `Player_OnFootUse` 0x824333E0 | `m2-alpha` `mission.rs` (carry block), `action_prompt.rs` | Carrying the HVT beside the landed extraction helicopter: the `StowHvt` prompt shows at its free seat, and only a press seats her | **Invented**: `LOAD_REACH`, no prompt |
+| 40 | Pin the contract payouts and retry with a scripted test: capture pays `nCash`, kill half (`EnableCashRewardHalving`), `nCashOverride` in full; a failed contract's Retry loads "retry" (round 82) | Scripts `MrxRewardData`, `MrxTaskJobVerifySet`, `MrxTaskContract` | `m2-game` `mission.rs` tests | A 10,000 bounty: 10,000 captured, 5,000 killed | Not pinned (scripts run as they are) |
 
 **Nothing to port** (traced, the port already matches or the scripts do
 it): faction mood never decays and bribes (economy.md); support fuel and
@@ -112,7 +115,7 @@ refunds; cash and fuel pickups through `AddCashQty`/`AddFuelQty`; outpost
 alarms and reinforcements (`alarm.rs`, the scripts); vehicle burn-out
 (`durability.rs`); HUD prompt timing; the contact dispatch loops; the
 allocator. Damage is **not** scaled by difficulty: the 360 reads the
-setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it. The helicopter rotor's state 2 is never set by any code (round 80), so it needs no port. A soldier's own movement does not change his aim (round 80).
+setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it. The helicopter rotor's state 2 is never set by any code (round 80), so it needs no port. A soldier's own movement does not change his aim (round 80). The contract flow (start, fee, bonuses, fail, retry) is all script, and every native it uses is ported (round 82). An HVT capture has no struggle minigame (round 82).
 
 ---
 
@@ -1046,6 +1049,7 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - `STILL` 0.01 m/s standing test (`blend.rs`, queue 4; a misread, not a guess).
 - Passers-by at fixed points, `MAX_WALKERS` 24, `MAX_SOLDIERS` 48, 450/500 m (`npc.rs`, queue 35); pursuer `VANISH` 900 m (queue 37).
 - Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32).
+- HVT subdue `SUBDUE_SECONDS`, carry pose and `LOAD_REACH` (`npc.rs`, `mission.rs`, queue 38 and 39).
 
 **Ragdolls and falls**
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
