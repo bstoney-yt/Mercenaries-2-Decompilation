@@ -3555,6 +3555,13 @@ impl WgpuBackend {
         }
     }
 
+    /// The bytes texture `texture` holds on the GPU (its mips as
+    /// uploaded), or `None` if it is not live: to share the GPU memory
+    /// line out among the models holding each texture.
+    pub fn texture_bytes(&self, texture: crate::TextureHandle) -> Option<u64> {
+        self.textures.get(texture.0).ok().map(|t| t.bytes)
+    }
+
     /// The pipelines made on first use since last taken, the time they
     /// took, and how many in all ([`crate::PipelineWork`]).
     pub fn take_pipeline_work(&mut self) -> crate::PipelineWork {

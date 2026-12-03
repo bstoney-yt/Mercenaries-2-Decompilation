@@ -3116,6 +3116,53 @@ fn log_gpu_memory(backend: &WgpuBackend, game: &Game) {
         m.materials,
         game.scene.world.as_ref().map(|w| w.stats())
     );
+    eprintln!("gpu memory by owner: {}", gpu_owners(backend, &game.scene));
+}
+
+/// Whose models hold the textures on the GPU: per owner its models, and
+/// the textures they hold and those textures' MB (a texture two owners
+/// share counts in both), then the textures no model holds.
+fn gpu_owners(backend: &WgpuBackend, scene: &scene::Scene) -> String {
+    use std::collections::HashSet;
+    let materials = &scene.materials;
+    let mut all = HashSet::new();
+    let mut owner = |name: &str, models: &mut dyn Iterator<Item = &m2_engine::GpuModel>| {
+        let mut held = HashSet::new();
+        let mut count = 0;
+        for m in models {
+            count += 1;
+            for &id in m.material_ids() {
+                held.extend(materials.material_textures_held(id).iter().copied());
+            }
+        }
+        let bytes: u64 = (held.iter())
+            .filter_map(|&h| materials.uploaded(h))
+            .filter_map(|u| backend.texture_bytes(u.handle))
+            .sum();
+        let textures = held.len();
+        all.extend(held);
+        format!(
+            "{name} {count} models, {textures} textures {:.0} MB",
+            bytes as f64 / (1024.0 * 1024.0)
+        )
+    };
+    let island = match &scene.world {
+        Some(w) => owner("island", &mut w.gpu_models()),
+        None => owner("island", &mut std::iter::empty()),
+    };
+    let props = owner("state layers", &mut scene.props.gpu_models());
+    let moving = owner("moving", &mut scene.moving_gpu_models());
+    let flights = owner("flights", &mut scene.flights.gpu_models());
+    let m = backend.memory();
+    let held: u64 = (all.iter())
+        .filter_map(|&h| materials.uploaded(h))
+        .filter_map(|u| backend.texture_bytes(u.handle))
+        .sum();
+    format!(
+        "{island}; {props}; {moving}; {flights}; held by none {} textures {:.0} MB",
+        m.textures.saturating_sub(all.len()),
+        m.texture_bytes.saturating_sub(held) as f64 / (1024.0 * 1024.0)
+    )
 }
 
 /// What the frames have made of pipelines, for `--pipelines-check`.

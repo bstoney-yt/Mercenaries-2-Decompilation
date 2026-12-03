@@ -317,6 +317,11 @@ impl std::fmt::Debug for Flights {
 }
 
 impl Flights {
+    /// The flights' models on the GPU.
+    pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
+        self.models.values().flatten().map(|m| &m.gpu)
+    }
+
     /// Starts helicopter `copter` from `from` to the drop point `to` (on
     /// the ground) with `loads` on its winch.
     pub fn start(&mut self, copter: Copter, loads: Vec<Load>, from: Vec3, to: Vec3) {

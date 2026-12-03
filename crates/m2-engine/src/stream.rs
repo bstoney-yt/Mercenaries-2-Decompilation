@@ -876,6 +876,14 @@ impl World {
         self.stats
     }
 
+    /// The island's placed objects' models on the GPU.
+    pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
+        self.models.values().filter_map(|s| match s {
+            Slot::Ready(m) => Some(m),
+            Slot::Loading | Slot::Failed => None,
+        })
+    }
+
     /// The mass to shift (kg) to knock placed object `i` loose; `None`
     /// unless its model comes loose ([`Loose`]) and it stands (with
     /// standing collision or not: a crate whose every shape is on its
