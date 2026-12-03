@@ -20,9 +20,10 @@
 //!   the gate of the water action's share under the water (0x821A7ED0,
 //!   [`crate::durability::submerged_share`]).
 //!
-//! Wave 15's amplitude is not visible in the decompiled call, where a
-//! register is reused from wave 14. Its wavelength over 100, as every
-//! other wave's, is inferred.
+//! - The renderer packs all 20 into its water shader's one `Waves`
+//!   constant (0x821D7610: 30 vectors, five groups of four waves, six rows
+//!   each). How that shader sums them is not readable, so the port's
+//!   water shader keeps its own sum of these waves' slopes.
 
 /// One wave: its direction (radians), its wavelength and its amplitude
 /// (metres).

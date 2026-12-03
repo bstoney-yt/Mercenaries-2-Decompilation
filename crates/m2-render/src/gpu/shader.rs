@@ -718,8 +718,9 @@ fn sunlight(p: vec3<f32>, n: vec3<f32>) -> f32 {
 // amplitude is its wavelength over 100. From the 360 code: the 20 waves
 // `Water_BuildWaves` (0x821D1B48) builds into its wave table, each a
 // deep-water wave under g = 9.18 (`m2_engine::sea`, which keeps the same
-// table for the sea's height). How the 360's water shader splits them
-// between its `Waves` constants and passes is not read.
+// table for the sea's height). The 360 packs all 20 into its water
+// shader's one `Waves` constant (0x821D7610); how that shader sums them is
+// not readable, so this sums their slopes.
 var<private> WAVES: array<vec2<f32>, 20> = array<vec2<f32>, 20>(
     vec2<f32>(0.319, 14.52),
     vec2<f32>(-0.473, 12.24),
