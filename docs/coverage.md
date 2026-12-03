@@ -133,6 +133,9 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Locomotion gait pick ([locomotion-node-gait-pick.md](fidelity/locomotion-node-gait-pick.md)): the picker 0x82807F70 takes the raw level speed of the physics proxy (no smoothing, no hysteresis); standing is speed² ≤ 0.01 (0.1 m/s); heading turns at 720°/s; forward/backward hysteresis; 4 functions newly cited | 4 | 11,048 (28.5%) |
 | 2026-12-03 | Laser designator ([support-strikes.md](fidelity/support-strikes.md#the-laser-designator-round-64)): a gun mode; the lock is 1.0 s of laser time, after which the designator's callback gets a homing-target object that follows the beam until release; the old `LaserDesignator_Attach` is the `Sticky` component's impact code; no new functions | 0 | 11,048 (28.5%) |
 | 2026-12-03 | Helicopter winch ([support-strikes.md](fidelity/support-strikes.md#the-winch-round-65)): the pickup task hovers with the cable out and lets the magnet hook; deploying is refused when a ray 1.0 m under the bone hits; hooking needs 7+ links and the nearest hardpoint; no lift force, the link chain carries the cargo; release sets body property 0x2006 = 120 on some cargo; 12 winch functions named, 3 Havok property helpers | 3 | 11,051 (28.5%) |
+| 2026-12-03 | HUD prompts and pop-ups ([hud.md](fidelity/hud.md#prompts-the-weapon-panel-and-objective-pop-ups-round-66)): the engine never times or fades a HUD item, the scripts do; the script-made context prompt is the nearest record in reach (sphere, or model bounds grown by a negative reach); the Grapple fallback is network-only; objective and show-message natives only send inside a network session (flag set by 0x82469508) | 0 | 11,051 (28.5%) |
+| 2026-12-03 | Winch release property ([support-strikes.md](fidelity/support-strikes.md)): Havok property 0x2006 multiplies a contact's collision event (effects and crash damage) once, then is removed; a dropped car's landing counts 120 x | 1 | 11,052 (28.5%) |
+| 2026-12-03 | Car-on-car hit reader ([vehicle-physics.md](fidelity/vehicle-physics.md)): the struck car's vtable +0xEC handler 0x82189F38 flags a front or back hit and restarts a timer that holds a push factor at 0 and swaps axle gains | 0 | 11,052 (28.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -145,7 +148,7 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,051
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,052
 functions).
 
 | Group | Functions | Covered | Share |
@@ -154,7 +157,7 @@ functions).
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,191 | 85% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
-| Havok (physics, animation, MOPP, reflection) | 15,244 | 257 | 2% |
+| Havok (physics, animation, MOPP, reflection) | 15,244 | 258 | 2% |
 | Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 249 | 3% |
 
 | Range | Group | Functions | Covered | Contents |
@@ -171,7 +174,7 @@ functions).
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
 | 0x82560000-0x8257FFFF | engine | 405 | 311 | Renderer: mesh shaders, device heaps |
 | 0x82580000-0x825BFFFF | system | 712 | 9 | XAPI, D3D runtime, PIX, image loaders |
-| 0x825C0000-0x826AFFFF | havok | 2,882 | 89 | Havok animation, physics, serialization |
+| 0x825C0000-0x826AFFFF | havok | 2,882 | 90 | Havok animation, physics, serialization |
 | 0x826B0000-0x826CFFFF | middleware | 541 | 3 | EA DirtySDK networking |
 | 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
 | 0x82700000-0x827BFFFF | middleware | 2,935 | 16 | Scaleform GFx |

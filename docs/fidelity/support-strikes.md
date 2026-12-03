@@ -334,11 +334,36 @@ Each step:
 - the cargo's +0xC4 flag back to 0, and its vtable +0x24 is called;
 - **if the cargo is a kind-2 body and the helicopter's vtable +0x30
   check is true**, each of its parts gets Havok property **0x2006 = 120.0**
-  (`HkProps_Set` 0x8262BC50 or `HkProps_Add` 0x8262BB10). **Open:** what
-  property 0x2006 does; 120 reads as seconds;
+  (`HkProps_Set` 0x8262BC50 or `HkProps_Add` 0x8262BB10). Property
+  0x2006 is a **one-shot collision-size multiplier** (round 67; see below);
 - cargo and part key cleared; the end link goes back to its own group
   (+0x158) and is refreshed; the joint is rebuilt; +0x168 (time hung
   empty) goes back to 0.
+
+**Property 0x2006 (round 67).** `Contact_PostCollisionEvent` 0x82162BB8
+builds the collision event for each new contact. It is called from
+`Contact_Post` 0x821639A4 and from 0x82153238. It does nothing when the
+relative-velocity vector's squared length is over 1e16 (0x820F9740) or
+when either side has no physics actor. The rest:
+
+- It checks the first body, then the second, for property 0x2006
+  (`PhysBody_FindProperty`). The first one that has it gives its value as
+  a multiplier, default **1.0**. That actor then loses the property from
+  **every** part (`HkProps_Remove` 0x8262BBA0), so it applies once.
+- The lookup is skipped when either side is a winch actor (kind 9).
+- The event's size is the multiplier × (field +0x2C ÷ the contact count
+  × field +0x34) of the contact record, passed to 0x82163B80. The event
+  goes to the collision queue 0x8320C6F0.
+- That queue feeds the effects (strength 20 or more, [vfx.md](vfx.md))
+  and the crash damage (0x8228B5F0: under 5 nothing, else a hundredth of
+  the size through the damage table; `crush.rs`).
+
+So a car the winch lets go of has its first contact after the release
+(normally its landing) count **120 ×** as big, for both the effects and
+the crash damage. Then it is back to normal. **Inferred:** this is how
+a car dropped from the winch lands hard enough to wreck itself or what
+it lands on. **Open:** what the helicopter's vtable +0x30 check is (it
+gates the mark).
 
 **The magnet** (`Winch_Magnet` 0x82197710): deployed or deploying, no
 cargo, **more than 6 links**, and hung empty for **more than 2.0 s**
@@ -357,8 +382,9 @@ below 0).
    retracted.
 2. **Hooking rules.** Need 7+ links, an active body, its main part and no
    0xD2111B26 hardpoint; hang from the nearest hardpoint.
-3. **Release.** Clear the cargo, and for a kind-2 body under a qualifying
-   helicopter set property 0x2006 = 120 on each part (meaning Open).
+3. **Release.** Clear the cargo. For a car (kind 2) under a qualifying
+   helicopter, mark it so its next collision event is 120 × as big, once
+   (below).
 4. **AI pickup.** Hover with the cable out, let the magnet hook; then
    settle at 1.5 × the wanted height and finish past 1.3 ×.
 
@@ -439,6 +465,8 @@ the helicopter lets go only within 2 m of the point.
 | 0x82626948 | `HkWorld_UpdateFilterOnEntity` | Refresh a body's collision filter |
 | 0x8262BC50 | `HkProps_Set` | Set an existing body property |
 | 0x8262BB10 | `HkProps_Add` | Add a body property |
+| 0x8262BBA0 | `HkProps_Remove` | Remove a body property |
+| 0x82162BB8 | `Contact_PostCollisionEvent` | Build and queue a contact's collision event |
 | 0x822D3370 | `Heli_SteerYaw` | Yaw input towards a heading |
 | 0x8282EEB8 | `MusicDeck_Init` | A deck's start state (fade 1.5 s) |
 

@@ -38,7 +38,10 @@ now given to these functions in the project's Ghidra database
   upright again. (Traced)
 - **Car-on-car hits post a physics event.** The car's contact listener
   posts event 0x39D42118 for the other car when a car hits it fast
-  enough. (Traced; the name of the hash is Open.)
+  enough. The struck car's own handler (vtable +0xEC,
+  `CarPhys_OnPhysicsEvent` 0x82189F38) remembers which half was hit and
+  restarts a timer that the drive step reads (round 68, below). (Traced;
+  the name of the hash is Open.)
 
 ## The physics-actor classes
 
@@ -265,6 +268,54 @@ another (Traced):
 `PhysicsEvents_Post` (0x821A07D0) is the queue for those events: 32
 entries of 20 bytes at 0x8322D788. The event handler 0x82205620 reads it.
 
+**Who reads 0x39D42118 (round 68).** Two code sites build the constant.
+One is the poster. The other is the car class's vtable slot +0xEC
+(0x820C864C in vtable 0x820C8560), `CarPhys_OnPhysicsEvent` 0x82189F38,
+which the event handler calls on the struck actor. Traced:
+
+- Any other event id is ignored. So is a car with no drive state
+  (actor +0x158).
+- It takes the event's vector (+0x08..+0x10, the contact point relative
+  to the struck car) and dots it with the chassis's third axis (body
+  +0x100..+0x108, its forward axis, **Inferred**). Above 0, it sets the
+  drive state's byte +0x280 to 1 (hit in the front half), else to 0.
+- It copies +0x278 into +0x27C, which restarts a timer at its full
+  length.
+
+The readers of +0x27C and +0x280:
+
+1. **`CarDrive_Step` 0x8219BDC8** (the car's per-step drive, which runs
+   the tyre steps 0x8219F510, 0x8219FB08 and 0x8219FE80):
+   - with t = +0x27C ÷ +0x278, it forms w = 1 − (1 − t)³;
+   - for each of the two axles it picks a gain:
+
+     | Axle (loop index) | Byte +0x280 | Gain |
+     |---|---|---|
+     | 0 | 1 (hit in front) | +0x210 |
+     | 0 | 0 | +0x20C |
+     | 1 | 1 (hit in front) | +0x20C |
+     | 1 | 0 | +0x210 |
+
+     Which axle index 0 is (front or rear) was not traced.
+
+   - The rest of that block is vector code.
+2. **The push** (0x8219C518) replaces one factor of its force with 0
+   while +0x27C is over 1e-4 (0x820B7A44).
+3. **The car action** (0x8219EBF0) passes +0x27C into a vector block.
+
+**Open:**
+- where +0x27C counts down; no scalar store but the handler's writes it,
+  so it is likely the vector code;
+- where +0x278 (the timer's length) comes from;
+- what the gains +0x20C and +0x210 are.
+
+**Inferred:** a car struck from in front or behind loses its push for a
+short time and has its axle gains swapped by which end was hit. Its
+grip then eases back over the cubic w.
+
+The tank reads of +0x280 (0x821A4F10, 0x821A53E0) are a different
+structure: an array of 0x80-byte entries. They are not this flag.
+
 ## Damage and handling
 
 No damage path changes how a car drives (Traced, call graph):
@@ -312,7 +363,7 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
   The switch back happens when a player takes the wheel.
 - **Upside-down events 5 and 6.** Check what the port's flipped-car logic
   posts (0x8322DA60 readers are Open).
-- **Car-on-car hit event 0x39D42118.** Not in the port.
+- **Car-on-car hit event 0x39D42118.** Not in the port. Port the struck car's side: the front/back flag and the timer reset, the push factor held at 0 while the timer runs, and the axle-gain swap (round 68). Start with the push hold, which is fully traced. The countdown and the timer's length are Open.
 - **Record offsets.** The port reads fields by name hash, so the offsets
   above are for reference only.
 
