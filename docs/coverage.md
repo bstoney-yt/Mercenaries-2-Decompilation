@@ -117,6 +117,7 @@ is the judgement of what is actually ported.
 | 2026-12-02 | Component store internals ([component-store-internals.md](fidelity/component-store-internals.md)): the open-addressed index (4/3 buckets, no tombstones), paged records, template look-up, the 32-iterator pool, registry lists and mask-index order, the object model table setters, the last typed inserts; 61 functions newly cited | 61 | 8,913 (23.0%) |
 | 2026-12-02 | Component schemas and manager destructors ([component-schema-and-managers.md](fidelity/component-schema-and-managers.md)): field reads by name with defaults and bit fields, enums, string pools, component start-up, 70 runtime-manager destructors, strap-on and tentacle bone controllers; 145 functions newly cited | 145 | 9,058 (23.3%) |
 | 2026-12-02 | The front end ([front-end-gui-and-shell.md](fidelity/front-end-gui-and-shell.md)): Flash movie events and the GUI's Lua side, the shell's save and profile prompts, the minimap movie and GPS line (256 points, 30 m), partner tags past 50 m, HUD text widgets, the alarm message, homing target markers, the 20-step trajectory test; 253 functions newly cited | 253 | 9,311 (24.0%) |
+| 2026-12-03 | Goals from Lua tables, event queues and object filters ([lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md)): 13 `Ai.Goal` readers by name and kind, the script event manager's queue readers, the object filter expression syntax, panic points within 30 m; 99 functions newly cited | 99 | 9,410 (24.2%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -129,12 +130,12 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-02 (repo and PR bodies, 9,311
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 9,410
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 7,914 | 85% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,013 | 86% |
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 840 | 32% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
@@ -146,7 +147,7 @@ functions).
 | 0x82150000-0x821AFFFF | engine | 1,095 | 651 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,803 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
-| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,477 | Lua natives and the script event manager |
+| 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,576 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 637 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 2,508 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 82 | FaceFX |
@@ -198,7 +199,7 @@ code.
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
 | Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
 | World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (1,256 of 1,576 cited; each native's engine callees in [lua-native-calls.md](fidelity/lua-native-calls.md); events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (all 1,576 cited, goal readers and filters in [lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md); each native's engine callees in [lua-native-calls.md](fidelity/lua-native-calls.md); events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) |
 | Saves and profile | ported; slots and steps mapped ([fidelity/save-slots.md](fidelity/save-slots.md)) | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |
