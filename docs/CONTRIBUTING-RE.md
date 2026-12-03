@@ -64,7 +64,7 @@ counts and method: [coverage.md](coverage.md).
 
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
-| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 628 |
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 824 |
 | 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 114 |
 | 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,303 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,576 |
@@ -123,6 +123,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Component schemas, managers | mapped ([fidelity/component-schema-and-managers.md](fidelity/component-schema-and-managers.md)) | field getters 0x823E7F50-0x823E8610; string pool 0x823E8700; strap-on 0x8240C288 | 15 manager tables by address; strap-on solve |
 | Front end, shell, minimap | mapped ([fidelity/front-end-gui-and-shell.md](fidelity/front-end-gui-and-shell.md)) | movie events 0x823729F0; shell 0x82378CC8; GPS line 0x82388798; partner tag 0x823772A0 | free-space unit; GPS map offset |
 | Lua goals, event queues, object filters | mapped ([fidelity/lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md)) | goal readers 0x8230DDA8-0x8230F610; filter parser 0x8235A378 | three goal hashes; squad layout |
+| Deferred physics queries, event queue readers | mapped ([fidelity/physics-glue-queries-and-event-queues.md](fidelity/physics-glue-queries-and-event-queues.md)) | submit 0x8215A1C0; frame step 0x82159220; frame end 0x82159DB8 | what six queues carry; attachments and tethers |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
