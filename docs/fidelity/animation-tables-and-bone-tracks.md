@@ -80,9 +80,8 @@ summary marks what is Traced.
   sources (position, strength, radius): each source within its radius
   adds (1 - distance / radius) x strength, and the total is clamped to
   0..1. When the strength rises above 0 the track switches a model part
-  on, and when it falls back to 0 it switches it off. Inferred: the
-  point sources are rotor downwash and explosions (the list's owner is
-  not named).
+  on, and when it falls back to 0 it switches it off. The point sources
+  are the shared **foliage-push slots** (round 62, below).
 - Traced: **physics-actor track** (`PhysActorTrack_Update`) copies each
   physics actor's body transform onto its bone every frame and rebuilds
   its bone list when the actor's body count changes.
@@ -104,6 +103,42 @@ summary marks what is Traced.
   Building collapse is dormant in shipped play (see
   [game-flow.md](game-flow.md)), so this has no visible effect.
 
+## Foliage-push sources (round 62)
+
+Traced. The wind track's point list is a pool of **10 slots** owned by the
+world's wind record: the record is at 0x82EC5620 +0x134, and the pool is
+its +0x178. The same record bends plants
+([grapple.md](grapple.md), [particles.md](particles.md)). Each slot
+(0x1C bytes, from pool +0x60) holds a position, a strength, a radius, an
+id and a flag.
+
+- `FoliagePush_AddSource` 0x822028D8 (renamed from `UiLights_Add`) takes
+  the free slot with the lowest strength, stopping early at one with
+  strength 0. A slot with its flag set is never taken. The new source
+  gets a running id that wraps at 10,000; with no free slot it returns
+  -1.
+- `FoliagePush_NextSource` 0x822029C0 (renamed from `UiLights_Next`)
+  walks the slots whose strength is above 0.
+- A source is dropped by setting its strength to 0, its id to -1 and
+  its flag to 0.
+
+Three callers fill the pool:
+
+| Source | Code | Position | Strength | Radius | Flag |
+|---|---|---|---|---|---|
+| A moving person | `HumanPhys_FoliagePush` 0x82177E00 | the person, refreshed while they move | 0.3 x min(speed, 2) + 0.7 x last; dropped below 1e-4 | **5 m** | 0 |
+| A helicopter | `HeliPhys_VtC4` 0x8218C508 | its ground point, smoothed 0.95 old + 0.05 new each call | its vtable +100 value (Inferred: rotor wash); dropped at 1e-4 or less | **40 m** | 1 |
+| A blast push | `PhysAttach_Update` 0x8215C758 | the push's centre (+0x21C) | 3 x (1 - age / life)^2, added once | the push's radius (+0x228) | 0 |
+
+Inferred: the "PhysAttach" object is a blast or wind burst.
+`PhysAttach_UpdateAll` 0x8215C840 pushes every point of the list
+0x83174FD0 away from the centre with a strength of (1 - distance / radius,
+at least the floor at +0x230) x (+0x22C), and caps the level speed at
+10 m/s. What the list holds is Open.
+
+So a wind-bone part (`BoneCtrlWind`) switches on near people moving
+through it, under a helicopter, and during a blast.
+
 ## The port today
 
 | What | 360 | Rust |
@@ -111,6 +146,7 @@ summary marks what is Traced.
 | Rotor, wind, fake wheel, physics-actor tracks | per-component tracks with update + apply | not ported (`scene.rs` notes fake wheels as not ported) |
 | Transition / sequence tables | loaded as resources | not parsed |
 | Building collapse | dormant | nothing to do |
+| Foliage-push slots | 10 shared sources: people 5 m, helicopters 40 m, blasts | not found in the port |
 
 ## Port checklist
 
@@ -119,7 +155,8 @@ summary marks what is Traced.
    wheels when the index is -1.
 2. Wind parts: a model with `BoneCtrlWind` switches a part on while the
    summed point-source strength (1 - d/r) x strength (clamped 0..1) is
-   above 0.
+   above 0. Feed it from one 10-slot source pool filled as in the
+   foliage-push table (the same pool should bend plants).
 3. Local rotation: angle about the component axis applied to the bind
    pose.
 4. `TransitionTable` rows: two name hashes, value, mode (None/1/2),
@@ -134,7 +171,6 @@ Coverage: 52 functions newly cited (all named, tag `anim-2026-12-03`):
 ## Still open
 
 - The meaning of the two 16-bit/32-bit values in transition rows.
-- The owner of the wind point-source list (at 0x82EC5620 +0x134 +0x178).
 - What the car and boat physics tracks write (their apply functions are
   vector code).
 
