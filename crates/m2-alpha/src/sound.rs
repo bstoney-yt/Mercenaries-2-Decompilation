@@ -181,7 +181,16 @@ pub enum CategoryChange {
 pub struct GameAudio {
     pub out: AudioOut,
     streams: Option<Arc<Streams>>,
-    music: Option<VoiceId>,
+    /// The music's two decks ([`m2_engine::music_decks`]): their state,
+    /// each one's voice, its decoded stream, a start waiting for its
+    /// stream to decode, and whether its cue loops.
+    decks: m2_engine::music_decks::Decks,
+    music: [Option<VoiceId>; 2],
+    deck_buffers: [Option<SoundBuffer>; 2],
+    deck_start: [Option<f32>; 2],
+    deck_looped: [bool; 2],
+    /// When the decks were last stepped.
+    decks_at: Option<Instant>,
     /// The music stream asked for (by hash) and whether it loops: a
     /// decoded stream that is not it was overtaken and is dropped.
     music_wanted: Option<(u32, bool)>,
@@ -1363,7 +1372,12 @@ impl GameAudio {
         let mut audio = Self {
             out,
             streams,
-            music: None,
+            decks: Default::default(),
+            music: [None; 2],
+            deck_buffers: [None, None],
+            deck_start: [None; 2],
+            deck_looped: [false; 2],
+            decks_at: None,
             music_wanted: None,
             music_place: None,
             next_track: 0,
@@ -1615,25 +1629,146 @@ impl GameAudio {
             eprintln!("music: {cue} not found, what plays goes on");
             return;
         }
-        if let Some(id) = self.music.take() {
-            self.out.with(|m| m.stop(id));
-        }
-        self.music_wanted = None;
         let Some((cue, Some((stream, looped)))) = found else {
+            self.stop_music();
             eprintln!("music: stopped");
             return;
         };
-        let hash = self
+        let Some(hash) = self
             .streams
             .as_ref()
             .and_then(|s| s.music.streams.get(stream))
-            .map(|s| s.hash);
-        eprintln!(
-            "music: {cue}, stream {stream}{}",
-            if looped { ", looped" } else { "" }
-        );
-        self.music_wanted = hash.map(|h| (h, looped));
-        self.decode("music", stream);
+            .map(|s| s.hash)
+        else {
+            return;
+        };
+        if self.change_music(hash, looped) {
+            eprintln!(
+                "music: {cue}, stream {stream}{}",
+                if looped { ", looped" } else { "" }
+            );
+            self.decode("music", stream);
+        } else {
+            eprintln!("music: {cue} not taken, both decks busy (as the 360's switch)");
+        }
+    }
+
+    /// Stops both decks at once.
+    fn stop_music(&mut self) {
+        for k in 0..2 {
+            if let Some(id) = self.music[k].take() {
+                self.out.with(|m| m.stop(id));
+            }
+        }
+        self.decks = Default::default();
+        self.deck_buffers = [None, None];
+        self.deck_start = [None; 2];
+        self.music_wanted = None;
+    }
+
+    /// Asks the decks for stream `hash` (0x8282F230): false when both are
+    /// busy and the change is not taken.
+    fn change_music(&mut self, hash: u32, looped: bool) -> bool {
+        let positions = self.deck_positions();
+        let markers = self.streams.as_ref().and_then(|s| s.markers.as_ref());
+        let actions = self.decks.switch(hash, false, positions, markers);
+        if actions.is_empty() {
+            return false;
+        }
+        if let Some(k) = (0..2).find(|&k| self.decks.decks[k].stream == Some(hash)) {
+            self.deck_looped[k] = looped;
+        }
+        self.music_wanted = Some((hash, looped));
+        self.apply_music(actions);
+        true
+    }
+
+    /// Each deck's play position now.
+    fn deck_positions(&mut self) -> [f32; 2] {
+        let voices = self.music;
+        self.out
+            .with(|m| voices.map(|v| v.and_then(|v| m.play_position(v)).unwrap_or(0.0)))
+    }
+
+    /// Plays what the decks ask for on the mixer.
+    fn apply_music(&mut self, actions: Vec<m2_engine::music_decks::Action>) {
+        use m2_engine::music_decks::Action;
+        for a in actions {
+            match a {
+                Action::Load { deck, .. } => {
+                    self.deck_buffers[deck] = None;
+                    self.deck_start[deck] = None;
+                }
+                Action::Start { deck, at } => match self.deck_buffers[deck].clone() {
+                    Some(buffer) => self.start_deck(deck, buffer, at),
+                    None => self.deck_start[deck] = Some(at),
+                },
+                Action::Level { deck, level } => {
+                    if let Some(id) = self.music[deck] {
+                        self.out.with(|m| m.set_gain(id, MUSIC_GAIN * level));
+                    }
+                }
+                Action::Stop { deck } => {
+                    if let Some(id) = self.music[deck].take() {
+                        self.out.with(|m| m.stop(id));
+                    }
+                    self.deck_buffers[deck] = None;
+                    self.deck_start[deck] = None;
+                }
+            }
+        }
+    }
+
+    /// Plays `buffer` on `deck` from `at` seconds, silent (0x8282E3D0).
+    fn start_deck(&mut self, deck: usize, buffer: SoundBuffer, at: f32) {
+        let play = match self.music_place {
+            Some((p, reach)) => Play::at(buffer, p).falloff(radio_falloff(reach)),
+            None => Play::flat(buffer),
+        }
+        .gain(0.0)
+        .category(Category::Music);
+        let play = if self.deck_looped[deck] {
+            play.looped()
+        } else {
+            play
+        };
+        if let Some(old) = self.music[deck].take() {
+            self.out.with(|m| m.stop(old));
+        }
+        let id = self.out.with(|m| {
+            let id = m.play(play);
+            m.seek(id, at);
+            id
+        });
+        self.music[deck] = Some(id);
+        self.deck_start[deck] = None;
+        eprintln!("music: deck {deck} in at {at:.2} s");
+    }
+
+    /// Steps the decks (0x8282E6C8).
+    fn step_music(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .decks_at
+            .replace(now)
+            .map_or(0.0, |t| (now - t).as_secs_f32());
+        let positions = self.deck_positions();
+        let voices = self.music;
+        let pending = self.deck_start;
+        let waiting = self
+            .decks
+            .decks
+            .map(|d| d.state == m2_engine::music_decks::State::Waiting);
+        let mut playing = [false; 2];
+        for k in 0..2 {
+            playing[k] = match voices[k] {
+                Some(v) => self.out.with(|m| m.is_playing(v)),
+                // Its stream still decoding: still to come.
+                None => pending[k].is_some() || waiting[k],
+            };
+        }
+        let actions = self.decks.update(dt, positions, playing);
+        self.apply_music(actions);
     }
 
     /// Plays the interface's sound cue `cue` (`ui_HUD_Objective_New`),
@@ -3522,8 +3657,8 @@ impl GameAudio {
 
     /// Starts the next music track, or stops the music.
     pub fn toggle_music(&mut self) {
-        if let Some(id) = self.music.take() {
-            self.out.with(|m| m.stop(id));
+        if self.music.iter().any(Option::is_some) {
+            self.stop_music();
             return;
         }
         let Some(count) = self.streams.as_ref().map(|s| s.music.streams.len()) else {
@@ -3534,13 +3669,18 @@ impl GameAudio {
         }
         let track = self.next_track % count;
         self.next_track += 1;
-        self.music_wanted = self
+        let Some(hash) = self
             .streams
             .as_ref()
             .and_then(|s| s.music.streams.get(track))
-            .map(|s| (s.hash, false));
-        eprintln!("music: track {track} of {count}");
-        self.decode("music", track);
+            .map(|s| s.hash)
+        else {
+            return;
+        };
+        if self.change_music(hash, false) {
+            eprintln!("music: track {track} of {count}");
+            self.decode("music", track);
+        }
     }
 
     /// Starts what finished decoding and moves the listener.
@@ -3600,21 +3740,20 @@ impl GameAudio {
                     continue;
                 }
                 self.music_wanted = None;
-                let play = match self.music_place {
-                    Some((at, reach)) => Play::at(buffer, at).falloff(radio_falloff(reach)),
-                    None => Play::flat(buffer),
+                // The deck it was asked for keeps it, and starts if its
+                // start came while it decoded.
+                if let Some(k) = (0..2).find(|&k| self.decks.decks[k].stream == Some(hash)) {
+                    self.deck_looped[k] = looped;
+                    self.deck_buffers[k] = Some(buffer.clone());
+                    if let Some(at) = self.deck_start[k] {
+                        self.start_deck(k, buffer, at);
+                    }
                 }
-                .gain(MUSIC_GAIN)
-                .category(Category::Music);
-                let play = if looped { play.looped() } else { play };
-                if let Some(old) = self.music.take() {
-                    self.out.with(|m| m.stop(old));
-                }
-                self.music = Some(self.out.with(|m| m.play(play)));
                 continue;
             }
             self.bed_decoded(buffer);
         }
+        self.step_music();
         // Locked, the listener stays where it was (from the 360 code,
         // the listener's update 0x8236D4D8: the camera's place is taken
         // only while the lock, the manager's byte at +0x50, is clear).
