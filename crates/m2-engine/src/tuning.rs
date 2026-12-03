@@ -1888,14 +1888,29 @@ fn turret_look(table: &Table<'_>, r: &[u8]) -> Option<crate::pad_camera::TurretL
     })
 }
 
-pub fn camera_modifiers(db: &Layer<'_>) -> HashMap<u32, (u32, f32)> {
+/// Each item template's `HumanCameraModifier`: its `RotationSpeed`
+/// category and `YawSpeed` ([`crate::pad_camera::camera_row`]), and the
+/// aim-assist set it picks ([`crate::aim_assist::pick`]; set 0 when the
+/// record has no `AimAssist`).
+pub fn camera_modifiers(db: &Layer<'_>) -> HashMap<u32, (u32, f32, usize)> {
     let table = Table::new(db, "HumanCameraModifier");
     let (category, yaw) = (name_hash("RotationSpeed"), name_hash("YawSpeed"));
+    let assist = name_hash("AimAssist");
+    let close = name_hash("HorizontalAimAssistClose");
+    let far = name_hash("HorizontalAimAssistFar");
     table
         .templates()
         .filter_map(|t| {
             let r = table.of_template(t).first()?;
-            Some((t, (table.word(r, category)?, table.float(r, yaw)?)))
+            let set = match (
+                table.word(r, assist),
+                table.float(r, close),
+                table.float(r, far),
+            ) {
+                (Some(a), Some(c), Some(f)) => crate::aim_assist::pick(a, c, f),
+                _ => 0,
+            };
+            Some((t, (table.word(r, category)?, table.float(r, yaw)?, set)))
         })
         .collect()
 }
