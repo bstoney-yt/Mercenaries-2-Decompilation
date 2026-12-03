@@ -300,13 +300,14 @@ callers are the full list of what gives her away:
 | Getting out, or a vehicle without disguise data | `VehDisguise_OnEnterExit` 0x82446568, `VehDisguise_UpdateCover` 0x824463F0 | |
 | Someone who is not a player rides in it | `VehDisguise_HasAiRider` 0x82446330 | any rider without a player record |
 | Pressing the button with input bit 0x100 while driving | player character update 0x8242E7A0 (call at 0x8242F010) | It starts the vehicle's sound event 0xFC703E23 first. That hash is `name_hash("honk")` (checked in round 75), and `spawn_sound.rs` already has this update starting it as the horn goes down. So it is the horn. One press blows it outright |
-| The vehicle takes a hit of 1.0 damage or more | `AnimDriver_OnDamage` 0x824203F0 -> `VehDisguise_DropRidersOnHit` 0x82445938 | cars, tanks, helicopters, boats and physics kind 8; every rider |
+| The vehicle deals a hit of 1.0 damage or more to a character (a run-over, for example; the damage message's source +0x18 is the vehicle) | `AnimDriver_OnDamage` 0x824203F0 (a character's damage handler) -> `VehDisguise_DropRidersOnHit` 0x82445938 | source of kind car, tank, helicopter, boat or physics kind 8 (kinds 2/3/4/8/10); every rider |
 | A shot fired from the vehicle | `AiMgr_ReadGunshots` 0x822FA410 (event 0x2C49ADC9 from `Gun_ShotLoop`) | the shooter, or its owner, is looked up in store 0x83656058 and its driver loses the disguise. Inferred: that store is the vehicle's |
 | A player's gunshot heard by a soldier | `PerceptHandler_Sounds` 0x822DF5C0 | already in [ai-minds.md](ai-minds.md): players riding with the shooter |
 
-Running someone over is not on the list as its own cause. Inferred: it
-blows the disguise only through the vehicle taking a hit of 1.0 or
-more. Getting close is not on the list either: it only drains the gauge
+Running someone over is the hit row above: the run-over person's
+damage handler sees the vehicle as the source of a hit of 1.0 or more
+(corrected in round 83; the earlier reading had the vehicle taking the
+hit). Getting close is not on the list either: it only drains the gauge
 over 40 s.
 
 `AiMgr_ReadGunshots` also feeds hearing. Every mind hears a shot with
@@ -379,7 +380,7 @@ listed here.
    a second within 12 m and comes back at 5 a second. Replace it with
    `m2-engine` `vehicle_disguise.rs`, which is the traced model. Then:
    - one horn press (confirmed, round 75), a shot from the vehicle, or a hit of 1.0 or more
-     on it blows it to 0 with a 2 s hold before refilling;
+     it deals to a character (a run-over) blows it to 0 with a 2 s hold before refilling;
    - an AI rider blows it;
    - after a blow it fills again from 0 over `GainTime` once nobody is
      close.
@@ -440,7 +441,7 @@ listed here.
 | 0x822F8A10 | `AiMgr_ForgetWatcher` | An AI off both lists |
 | 0x824457F8 | `VehDisguise_Drop` | Blow the disguise |
 | 0x82445778 | `VehDisguise_PerceivedFaction` | Faction she passes for |
-| 0x82445938 | `VehDisguise_DropRidersOnHit` | A hit of 1.0 or more blows riders' disguises |
+| 0x82445938 | `VehDisguise_DropRidersOnHit` | A hit of 1.0 or more dealt by the vehicle blows its riders' disguises |
 | 0x82446568 | `VehDisguise_OnEnterExit` | Getting in or out |
 | 0x82446330 | `VehDisguise_HasAiRider` | A rider who is not a player |
 | 0x822FA410 | `AiMgr_ReadGunshots` | Shots heard; a shot from a vehicle blows its driver's disguise |
