@@ -299,7 +299,7 @@ callers are the full list of what gives her away:
 |---|---|---|
 | Getting out, or a vehicle without disguise data | `VehDisguise_OnEnterExit` 0x82446568, `VehDisguise_UpdateCover` 0x824463F0 | |
 | Someone who is not a player rides in it | `VehDisguise_HasAiRider` 0x82446330 | any rider without a player record |
-| Pressing the button with input bit 0x100 while driving | player character update 0x8242E7A0 (call at 0x8242F010) | It plays the vehicle's sound event 0xFC703E23 first. Inferred: the horn. One press blows it outright |
+| Pressing the button with input bit 0x100 while driving | player character update 0x8242E7A0 (call at 0x8242F010) | It starts the vehicle's sound event 0xFC703E23 first. That hash is `name_hash("honk")` (checked in round 75), and `spawn_sound.rs` already has this update starting it as the horn goes down. So it is the horn. One press blows it outright |
 | The vehicle takes a hit of 1.0 damage or more | `AnimDriver_OnDamage` 0x824203F0 -> `VehDisguise_DropRidersOnHit` 0x82445938 | cars, tanks, helicopters, boats and physics kind 8; every rider |
 | A shot fired from the vehicle | `AiMgr_ReadGunshots` 0x822FA410 (event 0x2C49ADC9 from `Gun_ShotLoop`) | the shooter, or its owner, is looked up in store 0x83656058 and its driver loses the disguise. Inferred: that store is the vehicle's |
 | A player's gunshot heard by a soldier | `PerceptHandler_Sounds` 0x822DF5C0 | already in [ai-minds.md](ai-minds.md): players riding with the shooter |
@@ -378,7 +378,7 @@ listed here.
    uses an invented model. It starts full, a honk costs 30, it leaks 12
    a second within 12 m and comes back at 5 a second. Replace it with
    `m2-engine` `vehicle_disguise.rs`, which is the traced model. Then:
-   - one horn press, a shot from the vehicle, or a hit of 1.0 or more
+   - one horn press (confirmed, round 75), a shot from the vehicle, or a hit of 1.0 or more
      on it blows it to 0 with a 2 s hold before refilling;
    - an AI rider blows it;
    - after a blow it fills again from 0 over `GainTime` once nobody is

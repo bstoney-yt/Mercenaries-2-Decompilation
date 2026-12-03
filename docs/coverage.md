@@ -142,6 +142,9 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Faction mood over time ([economy.md](fidelity/economy.md)): nothing decays a relation; reports dock the weighted infractions with no cap (the -60 floor only limits a net gain); a bribe costs 20% of cash and sets 66.5 | 0 | 11,052 (28.5%) |
 | 2026-12-03 | What blows a vehicle disguise ([economy.md](fidelity/economy.md)): every caller of `VehDisguise_Drop` 0x824457F8: getting out, an AI rider, the horn button, a hit of 1.0+ on the vehicle (0x82445938), a shot from it (0x822FA410), a heard player gunshot; no on-foot disguise | 0 | 11,052 (28.5%) |
 | 2026-12-03 | Fuel and money ([economy.md](fidelity/economy.md)): support takes min(cost, fuel); airstrike fuel 140-300; walked-over `Type` 5/6 pickups call `AddCashQty`/`AddFuelQty` (0x8228F5E8); munitions crates give 50/500/5,000 fuel or 100,000 cash | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Horn confirmed ([economy.md](fidelity/economy.md)): the disguise-blowing sound event 0xFC703E23 is `name_hash("honk")` | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Outpost alerts ([usables.md](fidelity/usables.md)): senses -> alarm tower within 50 m -> `Occupied` buildings within 100 m spawn; a damaged occupied building wakes on its own; random ones by rarity; pursuit only from reports | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Player health ([death.md](fidelity/death.md)): the hero script heals 3% of the missing health a tick after 7.5 s (4 s in survival), ticks max(2.5/amount, 0.3) s apart; survival below 10 with 3 s invincible; riders take no damage without bit 0x40000; difficulty is never read (0x8239CD40 only) | 0 | 11,052 (28.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
