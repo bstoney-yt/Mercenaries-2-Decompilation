@@ -150,11 +150,47 @@ the two items marked **Gap**.
   - 0.925 wrecked.
 
   The port has all of these. Two more cases, Traced:
-  - **State 2** keeps 0.99 a 1/60 s whatever the stick says. Open: who
-    sets it.
+  - **State 2** keeps 0.99 a 1/60 s whatever the stick says. Round 80:
+    nothing sets it. The state (+0x44) is written only by `HeliSim_Init`
+    0x821A3278 (0) and `HeliSim_UpdateState` (0, 1 or 3), and a sweep of
+    the whole program for a store of the number 2 at +0x44 finds no
+    helicopter code. Traced: state 2 is dead in the shipped game, so
+    there is nothing to port.
   - **A lift input of exactly 5.0** sets the rotor straight to 0.95. Lift
     needs a full rotor, so this holds the blades turning without
-    climbing. Open: who sends 5.0.
+    climbing. Round 80: only the AI's idle helicopter sends it (see
+    below).
+- **Who sends which lift (round 80).** Eleven places build the lift
+  message (0xE6FA6B1B). Apart from the stick handler itself
+  (`HeliPhys_OnInput`) and a second vehicle class's copy (0x8218DB60),
+  they are:
+  - **The player** (`HeliInputCtl_Update` 0x824307C0): the two lift
+    triggers' difference, held to -1..1.
+  - **An idle AI helicopter** (`TaskHeliIdle_Think` 0x822AF0E0): its
+    other three sticks at 0, and a lift of **-1**, so a helicopter that
+    sits idle on the ground spins its rotor down. The lift is **5.0**
+    instead in two cases:
+    - its goal's `MaintainRotorSpeed` is true (goal kind 0x11, read by
+      `lua_ParseGoal_Kind11` 0x8230E700 into the goal's +0x1C byte);
+    - it is in a world list of kind-3 entries (the list at +0x11400 of
+      the world record) whose entry has its +0x38 top bit set
+      (`Heli_FindHoldEntry` 0x822C2488). What that list holds is Open.
+      A helicopter that was in the list and has left it ends the task.
+  - **Takeoff** (`TaskHeliTakeoff_Think` 0x822AF2F8): lift 1.0 until it
+    is 10 m up, then 0.
+  - **Hover and flying to a point** (`Heli_LiftToHeight` 0x822D3288,
+    `Heli_FlyToPoint` 0x822D3798, `HeliIdle_HoverStep` 0x822AEC78): a
+    height controller. The lift is 0.5 × the height error plus 25 × the
+    error's change, held to -1..1. A flag (+0xD0 bit 0x40) scales it by
+    +0xC4. The idle hover adds a random lift and sideways stick in
+    -0.5..0.5 and -1..1 every 0.5 s.
+  - **Landing** (`Heli_LandDescent` 0x822D4848): -1 under 0.2 m.
+    Higher up, -(0.1 + min(((h - 0.2) × 0.1)², 0.9)), at most -0.5.
+    `TaskHeliLand_Think` 0x822AF3D8 ends with lift -1.
+
+  Gap: the port has no 5.0 case. An AI helicopter told to keep its rotor
+  turning (`MaintainRotorSpeed`) should sit at 0.95 spin and not climb.
+  GAPS row 34. Traced.
 - **Gap: in the water.** `HeliSim_UpdateState` puts the helicopter in
   state 3 when its physics actor's water value (+0x50) is over **0.25**.
   That value is written by the water action from the share of its hull
@@ -223,7 +259,7 @@ the two items marked **Gap**.
 
 ## Port checklist
 
-1. Helicopters and boats (round 79): see the gaps above and the port queue in [GAPS.md](GAPS.md) rows 28 to 30. Before round 79 this read: nothing to add. No damage spin exists. Waves
+1. Helicopters and boats (round 79): see the gaps above and the port queue in [GAPS.md](GAPS.md) rows 28 to 30, and row 34 (round 80: the 5.0 lift). Before round 79 this read: nothing to add. No damage spin exists. Waves
    or inland water would use the highest-water grid.
 2. Strike planes:
    - fly the Hermite curve through the path, two segments at a time, at
@@ -244,6 +280,17 @@ the two items marked **Gap**.
 | 0x821A38F0 | `HeliSim_Step` | The helicopter step's order |
 | 0x821A2150 | `HeliSim_SpinRotor` | Rotor spin rates |
 | 0x821A2010 | `HeliSim_UpdateState` | State (3 = in the water), air/ground timers |
+| 0x821A3278 | `HeliSim_Init` | Zeroes the sim; the only other writer of the state |
+| 0x824307C0 | `HeliInputCtl_Update` | Player lift: trigger difference, -1..1 |
+| 0x822AF0E0 | `TaskHeliIdle_Think` | Idle lift -1, or 5.0 to keep the rotor turning |
+| 0x822C2488 | `Heli_FindHoldEntry` | World list entry for this helicopter, its flag |
+| 0x8230E700 | `lua_ParseGoal_Kind11` | `MaintainRotorSpeed` into the goal's +0x1C |
+| 0x822AF2F8 | `TaskHeliTakeoff_Think` | Lift 1 until 10 m up |
+| 0x822D3288 | `Heli_LiftToHeight` | Height controller, 0.5 and 25 |
+| 0x822D3798 | `Heli_FlyToPoint` | Fly to a point: steer, speed, height |
+| 0x822AEC78 | `HeliIdle_HoverStep` | Idle hover: random lift and slide every 0.5 s |
+| 0x822D4848 | `Heli_LandDescent` | Landing lift by height |
+| 0x822AF3D8 | `TaskHeliLand_Think` | Landing task; ends with lift -1 |
 | 0x821A3210 | `HeliSim_BankShare` | Bank into a slide |
 | 0x821A7608 | `Water_ActionStep` | Water value on the actor (+0x50) |
 | 0x82198FF8 | `Boat_InitSim` | Record into the boat sim |

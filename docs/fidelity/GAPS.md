@@ -98,6 +98,10 @@ details are in the linked page.
 | 28 | Sea height for physics: level + the first five waves (amplitude over 0.05 m, up to 0.444 m), not the first only (round 79; with row 3) ([flight.md](flight.md)) | `Water_HeightAt` 0x821D15A0 | `m2-engine` `sea.rs` `height` (PR #1062) | Height = level + Σ of waves 0..4's lift at any (x, z, t) | **Bug** in #1062: first wave only |
 | 29 | Boat floats: each float takes the highest water over its `NumSamplesPerSpringX` × `NumSamplesPerSpringZ` grid (default 1 × 1), eased by `SpringWaterSmoothing` | `Boat_SampleWater` 0x82199548, 0x82199D40 | `m2-engine` `physics.rs` `float_hull` | A boat across a wave crest: bow and stern floats read different heights | One height for all four |
 | 30 | A helicopter more than a quarter in the water: rotor winds down 0.925 a 1/60 s, no lift or pull | `HeliSim_UpdateState` 0x821A2010, `HeliSim_SpinRotor` 0x821A2150 | `m2-engine` `physics.rs` `Rotor::spin`, `fly_helicopters` | Dunked at full spin: under 0.01 after 1 s; no climb force | Not ported |
+| 31 | Soldiers lead a moving target: her place kept every 0.25 s (last four), velocity = newest − oldest × 1.3333, aim at place + velocity × the round's time there when seen within 0.1 s; aim up for drop when `GravityScale` is set (round 80) ([soldier-fire-control.md](soldier-fire-control.md)) | `FireCtl_Think` 0x822C95D8, `Aim_LeadTime` 0x822D5620 | `m2-alpha` `combat.rs` `npc_shoot` (reuse `gunner_aim::Watch`, `gunner_aim::aim`) | Her car crossing at 20 m/s, 50 m off: after 0.75 s the soldier's aim point is ahead of her by 20 × the round's time there | Soldiers aim at her place + 1.2 m |
+| 32 | Soldier and gunner bursts: burst and pause straight from the close values at `MinFireRange` to the far ones at `FireRange`; pause doubled while no player camera has the shooter in view; no jitter (round 80) | `FireCycle_BurstAndPause` 0x822F0098, `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` (burst), `combat.rs` `gunner_burst`; use `FireCycle` | Assault rifle at 35.5 m: bursts of 0.8 s, pauses of 5.25 s (10.5 s out of view), every time the same | **Invented**: close within 15 m (`FireHint::CLOSE`), ±25% jitter (`PAUSE_JITTER`) |
+| 33 | A person's reach is 1.1 × `FireRange` (80 m with no `WeaponHint`); he gives up after 2 s unseen (vehicles 5 s) (round 80) | `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` fire test | Assault rifle (`FireRange` 70): fires at 76 m, not at 78 m | `FireRange` exactly; stand-in 70 m |
+| 34 | Lift 5.0 sets the rotor to 0.95 at once; an idle AI helicopter sends -1 (rotor spins down) unless its goal says `MaintainRotorSpeed` or its hold entry's flag is set, then 5.0 (round 80) ([flight.md](flight.md)) | `HeliSim_SpinRotor` 0x821A2150, `TaskHeliIdle_Think` 0x822AF0E0 | `m2-engine` `physics.rs` `Rotor::spin`; the AI helicopter's idle | Idle with `MaintainRotorSpeed`: spin 0.95 in one step and no climb; without: spin falls | No 5.0 case |
 
 **Nothing to port** (traced, the port already matches or the scripts do
 it): faction mood never decays and bribes (economy.md); support fuel and
@@ -105,7 +109,7 @@ refunds; cash and fuel pickups through `AddCashQty`/`AddFuelQty`; outpost
 alarms and reinforcements (`alarm.rs`, the scripts); vehicle burn-out
 (`durability.rs`); HUD prompt timing; the contact dispatch loops; the
 allocator. Damage is **not** scaled by difficulty: the 360 reads the
-setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it.
+setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it. The helicopter rotor's state 2 is never set by any code (round 80), so it needs no port. A soldier's own movement does not change his aim (round 80).
 
 ---
 
@@ -1037,6 +1041,7 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - Laser lock `LASE_TIME` 1.5 s (`support.rs`, queue 7).
 - Delivery helicopter flight in `flights.rs` (queue 8).
 - `STILL` 0.01 m/s standing test (`blend.rs`, queue 4; a misread, not a guess).
+- Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32).
 
 **Ragdolls and falls**
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
