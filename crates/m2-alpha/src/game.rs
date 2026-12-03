@@ -3015,6 +3015,8 @@ impl Game {
                         at: p.at,
                         hold: None,
                         turn: None,
+                        owner: None,
+                        surface: None,
                     });
                 }
                 // Heard as its own sound set says it is taken (the ammo
@@ -3214,6 +3216,24 @@ impl Game {
             physics
                 .cast_ray(top, Vec3::NEG_Y, GROUND_QUERY_TOP * 2.0)
                 .map(|(d, n)| (GROUND_QUERY_TOP - d, n))
+        });
+        // The effects on a vehicle or a prop take its transform this
+        // frame (0x83656008's link table).
+        let (vehicles, props) = (&scene.vehicles, &scene.props);
+        p.follow(&|owner| match owner >> 40 {
+            1 => {
+                let i = usize::try_from(owner & 0xff_ffff_ffff).ok()?;
+                let at = vehicles
+                    .get(i)?
+                    .id
+                    .and_then(|id| physics.vehicle_transform(id))?;
+                let (_, turn, place) = at.to_scale_rotation_translation();
+                Some((place, turn))
+            }
+            2 => props
+                .get(owner as u32)
+                .map(|(prop, _)| (prop.position, prop.rotation)),
+            _ => None,
         });
         p.step(dt);
     }
@@ -4785,6 +4805,8 @@ fn hit_world(
                 at,
                 hold: None,
                 turn: None,
+                owner: None,
+                surface: None,
             });
         }
     }
@@ -5854,11 +5876,23 @@ fn state_effects(world: &World, combat: &mut Combat) {
         };
         let placed = Mat4::from_rotation_translation(o.rotation, o.position);
         for fx in model.state_fx.iter().filter(|fx| fx.state == state) {
+            // From the 360 code: 0x8222FA68 starts nothing on a hardpoint
+            // the model doesn't have (0x8241E720 finds no node, and a prop
+            // has no skeleton to look in).
+            let Some(at) = fx.at else {
+                eprintln!(
+                    "state effect: {:08x} of object {i} names no node of its model: not started",
+                    fx.effect
+                );
+                continue;
+            };
             combat.game_fx.push(combat::GameFx {
                 template: combat::FxTemplate::Hash(fx.effect),
-                at: fx.at.map_or(o.position, |at| placed.transform_point3(at)),
+                at: placed.transform_point3(at),
                 hold: None,
                 turn: None,
+                owner: None,
+                surface: None,
             });
         }
     }
@@ -5898,6 +5932,13 @@ fn exhaust_smoke(
                 at: (at * *rest).w_axis.truncate(),
                 hold: Some(0xe000_0000_0000_0000 | (i as u64) << 8 | k as u64),
                 turn: None,
+                // On its node (the link table, 0x83656008): it rides with
+                // the vehicle.
+                owner: Some({
+                    let (_, turn, place) = rest.to_scale_rotation_translation();
+                    (combat::vehicle_owner(i), place, turn)
+                }),
+                surface: None,
             });
         }
     }
