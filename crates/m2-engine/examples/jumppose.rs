@@ -38,7 +38,9 @@ fn hex(s: &str) -> Option<u32> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let root = args.first().ok_or("usage: jumppose <install dir> [model] [clips]")?;
+    let root = args
+        .first()
+        .ok_or("usage: jumppose <install dir> [model] [clips]")?;
     let model = args.get(1).and_then(|s| hex(s)).unwrap_or(JENNIFER);
     let clips: Vec<u32> = args
         .get(2)

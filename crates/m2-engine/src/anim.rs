@@ -661,9 +661,6 @@ struct Playing {
     clip: usize,
     time: f32,
     once: bool,
-    /// Keeps the pelvis at this height, metres (a jump: the body rises in
-    /// the game's physics, not in the clip).
-    level: Option<f32>,
     /// A gait of the locomotion node: its length, seconds. Gaits keep in
     /// step ([`Animator::play_gait`]).
     gait: Option<f32>,
@@ -726,14 +723,14 @@ impl Animator {
     /// Switches to clip `index`, looped (no-op if it is already playing),
     /// fading from the current one: locomotion, in the `Idle` action.
     pub fn play(&mut self, index: usize) {
-        self.start(index, false, None, blend::action::IDLE);
+        self.start(index, false, blend::action::IDLE);
     }
 
     /// Plays clip `index` once from the start and holds its last frame
     /// (a reaction, a pickup), fading from the current one as into an
     /// action with no special blend.
     pub fn play_once(&mut self, index: usize) {
-        self.start(index, true, None, blend::action::UNNAMED);
+        self.start(index, true, blend::action::UNNAMED);
     }
 
     /// Plays clip `index` for the original action `action` (its name
@@ -745,16 +742,7 @@ impl Animator {
     }
 
     pub fn play_action(&mut self, index: usize, once: bool, action: u32) {
-        self.start(index, once, None, action);
-    }
-
-    /// Plays clip `index` once for `action` like
-    /// [`play_action`](Self::play_action), with the pelvis held at `hips`
-    /// metres (standing height): a jump whose rise the physics already
-    /// gives the character, and whose crouch shouldn't sink her into the
-    /// ground.
-    pub fn play_leveled(&mut self, index: usize, hips: f32, action: u32) {
-        self.start(index, true, Some(hips), action);
+        self.start(index, once, action);
     }
 
     /// Plays clip `index`, `length` seconds long, looped as a gait of the locomotion
@@ -766,7 +754,6 @@ impl Animator {
         if let Some(c) = self.current.as_mut()
             && c.clip == index
             && !c.once
-            && c.level.is_none()
         {
             c.gait = Some(length);
             return;
@@ -777,7 +764,7 @@ impl Animator {
             self.stride = p;
         }
         if !from_gait {
-            self.start(index, false, None, blend::action::IDLE);
+            self.start(index, false, blend::action::IDLE);
             if let Some(c) = self.current.as_mut() {
                 c.gait = Some(length);
                 c.time = self.stride * length;
@@ -797,7 +784,6 @@ impl Animator {
             clip: index,
             time: self.stride * length,
             once: false,
-            level: None,
             gait: Some(length),
         });
         self.fade = 0.0;
@@ -815,10 +801,10 @@ impl Animator {
         self.fade_time
     }
 
-    fn start(&mut self, clip: usize, once: bool, level: Option<f32>, action: u32) {
+    fn start(&mut self, clip: usize, once: bool, action: u32) {
         if self
             .current
-            .is_some_and(|c| c.clip == clip && c.once == once && c.level == level)
+            .is_some_and(|c| c.clip == clip && c.once == once)
         {
             return;
         }
@@ -846,7 +832,6 @@ impl Animator {
             clip,
             time: 0.0,
             once,
-            level,
             gait: None,
         });
         self.fade = if self.previous.is_some() && self.fade_time >= blend::INSTANT {
@@ -1007,12 +992,6 @@ impl Animator {
                     c.sample_looped(skeleton, time)
                 };
                 pose.strip_root_motion(skeleton.root(), c.info.pin);
-                if let Some(hips) = p.level
-                    && let Some(pelvis) = skeleton.pelvis()
-                {
-                    let rise = skeleton.model_matrices(&pose)[pelvis].w_axis.y - hips;
-                    pose.0[skeleton.root()].translation.y -= rise;
-                }
                 pose
             })
         };
@@ -1166,7 +1145,7 @@ mod tests {
         anim.play_once(1);
         assert_eq!((anim.fade, anim.fade_time()), (0.0, 0.2));
         // A jump snaps: nothing left to fade from.
-        anim.play_leveled(2, 1.0, JUMP);
+        anim.play_action(2, true, JUMP);
         assert_eq!(anim.fade, 1.0);
         assert!(anim.previous.is_none());
         // So does the landing, and Idle then settles in quickly.
