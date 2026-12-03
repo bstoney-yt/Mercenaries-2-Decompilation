@@ -311,6 +311,11 @@ pub struct Entity {
     /// the faction's template, `Allied`, `China`, `Guerilla`), when it
     /// says.
     pub association: Option<String>,
+    /// A skirmish point's formation, by its name hash (its own or its
+    /// template's `SkirmishZone` record, the word at +4: from the 360
+    /// code, 0x823FFEC0 passes the record to 0x8223C778, which looks the
+    /// formation up by it). [`crate::skirmish`].
+    pub skirmish: Option<u32>,
 }
 
 impl Entity {
@@ -453,6 +458,7 @@ impl GameData {
         let mut template_script_data: HashMap<u32, u32> = HashMap::new();
         let mut template_alarms: HashSet<u32> = HashSet::new();
         let mut template_associations: HashMap<u32, u32> = HashMap::new();
+        let mut template_skirmish: HashMap<u32, u32> = HashMap::new();
         // Faction zones' faction templates, and every template's name.
         let mut zone_factions: Vec<(String, usize, u32)> = Vec::new();
         let mut template_names: HashMap<u32, String> = HashMap::new();
@@ -498,6 +504,7 @@ impl GameData {
                     template_script_data = script_data(&db);
                     template_alarms = carriers(&db, "Alarm");
                     template_associations = db.hashes("Association");
+                    template_skirmish = skirmish_points(&db);
                     template_riders = db.component("Rider").map(|c| riders(c)).unwrap_or_default();
                     (data.max_reserve, data.thrown) = crate::inventory::read(&db);
                     data.relations = m2_engine::ai::relations(&db);
@@ -532,6 +539,7 @@ impl GameData {
                     let own_data = script_data(&layer);
                     let alarms = carriers(&layer, "Alarm");
                     let zones = layer.hashes("FactionZone");
+                    let skirmish = skirmish_points(&layer);
                     let path_of = layer.hashes("Path");
                     let mut rides = layer
                         .component("Rider")
@@ -569,6 +577,7 @@ impl GameData {
                             crew: Vec::new(),
                             alarm: alarms.contains(&guid),
                             association: None,
+                            skirmish: skirmish.get(&guid).copied(),
                         });
                         if let Some(r) = rides.remove(&guid) {
                             own_riders.push((name.clone(), list.len() - 1, r));
@@ -594,6 +603,12 @@ impl GameData {
                 e.script_data = template_script_data.get(template).copied();
             }
             e.alarm |= template_alarms.contains(template);
+            if e.skirmish.is_none() {
+                e.skirmish = template_skirmish
+                    .get(template)
+                    .or_else(|| template_skirmish.get(&(template & !TEMPLATE_BIT)))
+                    .copied();
+            }
         }
         for (layer, i, template) in zone_factions {
             if let Some(n) = template_names.get(&template) {
@@ -1373,6 +1388,11 @@ impl Mission {
             let mut waves = std::mem::take(&mut w.heli_waves);
             waves.update(dt as f32, &mut *w);
             w.heli_waves = waves;
+            // The 360 ticks skirmishes from its road population update
+            // (0x822639A0); here, with the scripts' world each tick.
+            let mut skirmishes = std::mem::take(&mut w.skirmishes);
+            skirmishes.tick(&mut *w);
+            w.skirmishes = skirmishes;
         }
         // The object scripts of what the scripts spawned and removed
         // since the last tick ([`OBJECT_SCRIPTS`]).
@@ -3182,6 +3202,12 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             if e.alarm {
                 w.alarms.add(e.guid, e.script, e.association.clone());
             }
+            // A skirmish point (0x823FFEC0 -> 0x8223C778).
+            if let Some(f) = e.skirmish {
+                let mut s = std::mem::take(&mut w.skirmishes);
+                s.register(e.guid, f, e.at, &*w);
+                w.skirmishes = s;
+            }
             if let Some(r) = &e.region {
                 w.regions.insert(e.guid, r.clone());
             }
@@ -3443,6 +3469,19 @@ pub const SUPPLY_CRATE: u32 = 0x33ed_14de;
 pub const ALARM: u32 = 0xbe65_fdd0;
 
 /// The entities with a component, its own records.
+/// `SkirmishZone` records' formation names (the word at +4), by entity or
+/// template.
+fn skirmish_points(layer: &Layer) -> HashMap<u32, u32> {
+    layer
+        .component("SkirmishZone")
+        .and_then(|c| c.records())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, r)| r.len() >= 8)
+        .map(|(e, r)| (e, u32::from_le_bytes([r[4], r[5], r[6], r[7]])))
+        .collect()
+}
+
 fn carriers(layer: &Layer, component: &str) -> HashSet<u32> {
     layer
         .component(component)
@@ -4820,6 +4859,7 @@ mod tests {
             ],
             alarm: false,
             association: None,
+            skirmish: None,
         }
     }
 
