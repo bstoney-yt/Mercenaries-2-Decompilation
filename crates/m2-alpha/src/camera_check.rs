@@ -183,7 +183,10 @@ pub fn run(install: &Install, kind: &str) -> anyhow::Result<bool> {
         "heli-follow" => heli_follow(&records, &mut t),
         "turret-limits" => turret_limits(&records, &mut t),
         "gunner" => gunner(&records, &mut t),
-        "onfoot" => onfoot(&mut t),
+        "onfoot" => {
+            onfoot(&mut t);
+            onfoot_ease(&mut t);
+        }
         other => anyhow::bail!(
             "--camera-check: no kind {other:?} (tank, turret, heli, heli-follow, turret-limits, gunner, onfoot)"
         ),
@@ -252,6 +255,35 @@ fn onfoot(t: &mut Tally) {
             near_abs(t, &what("focus back"), back(focus), look.1);
         }
     }
+}
+
+/// Aiming in eases the rig: one sixtieth after, a point has gone 15% of
+/// the way to the aiming table (0x824C3158 keeping 0.85 a sixtieth), and
+/// after two seconds it is there.
+fn onfoot_ease(t: &mut Tally) {
+    let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+    p.yaw = 0.0;
+    p.pitch = 0.0;
+    p.ease_camera(DT as f32);
+    p.aiming = true;
+    let (from, to) = (RIG_STANDING[1][0], RIG_AIMING[1][0] - 0.3);
+    p.ease_camera(DT as f32);
+    let after_one = p.camera_place_height(1);
+    near_abs(
+        t,
+        "onfoot ease: a sixtieth after aiming, the middle place's height",
+        after_one,
+        from + (to - from) * 0.15,
+    );
+    for _ in 0..120 {
+        p.ease_camera(DT as f32);
+    }
+    near_abs(
+        t,
+        "onfoot ease: two seconds after, the middle place's height",
+        p.camera_place_height(1),
+        to,
+    );
 }
 
 /// `got` within a centimetre of `want`, metres.
@@ -570,7 +602,8 @@ mod tests {
     fn the_onfoot_check_passes() {
         let mut t = Tally::default();
         onfoot(&mut t);
+        onfoot_ease(&mut t);
         assert_eq!(t.failed, 0);
-        assert_eq!(t.passed, 40);
+        assert_eq!(t.passed, 42);
     }
 }
