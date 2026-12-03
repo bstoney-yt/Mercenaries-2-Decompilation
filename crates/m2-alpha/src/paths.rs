@@ -23,13 +23,23 @@
 //!
 //! The goal's `Haste` is that factor: the scripts' `PathMove` reader
 //! (0x8230EB48) puts it in the request's +0x24, 0 when the goal has none
-//! (so the mind's 0.4). Not ported: the search for a way between the
-//! points (0x822BF7A8); it goes straight at each.
+//! (so the mind's 0.4), and its `Timeout` in +0x28.
+//!
+//! A car or a tank steers at its path follower's point on the path
+//! ([`m2_engine::path_follower`], 0x822E2770, with its driver's reach),
+//! as `CarMove` (0x822AC458) and the tank's move do; a boat goes straight
+//! at each point. From the 360 code: the move fails (4) once the
+//! follower has not got on for longer than the goal's `Timeout` (over 0)
+//! (0x822B4538), and the goal's script callback then gets 0; driven to its
+//! end, it gets 1 (0x822D94D8 → 0x822CF1A0). Not ported: the search for
+//! a way between the points (0x822BF7A8).
 
 use std::collections::HashMap;
 
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
+use m2_engine::path_follower::{self, Follower};
 use m2_engine::path_move::Mover;
+use m2_engine::path_search::Way;
 use m2_engine::{Physics, VehicleControls, boat_attack, tank_attack};
 use m2_game::path_order::PathMode;
 use m2_math::glam::{Vec2, Vec3};
@@ -58,6 +68,11 @@ struct PathMove {
     /// A car's driver and what its input holds.
     driver: CarDriver,
     held: CarInputs,
+    /// Who has the goal (its callback's), the goal's `Timeout` (0: none)
+    /// and its path follower.
+    by: u32,
+    timeout: f32,
+    follower: Follower,
 }
 
 impl PathMove {
@@ -78,6 +93,7 @@ impl PathMove {
             }
         }
         self.route = self.lap.clone();
+        self.follower.reset();
         true
     }
 }
@@ -86,6 +102,9 @@ impl PathMove {
 #[derive(Debug, Default)]
 pub struct PathMoves {
     moves: HashMap<u32, PathMove>,
+    /// Goals ended since they were last taken: who had each and whether it
+    /// was done (else it failed).
+    ended: Vec<(u32, bool)>,
 }
 
 impl PathMoves {
@@ -95,13 +114,17 @@ impl PathMoves {
     /// Along `route` first and then, by `mode`, `lap` (the whole path as
     /// it is travelled) again: round it from its first point (`Loop`) or
     /// back and forth (`Bounce`).
+    /// `by` has the goal, and `timeout` is its `Timeout` (0 for none).
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         vehicle: u32,
+        by: u32,
         route: Vec<Vec3>,
         lap: Vec<Vec3>,
         mode: PathMode,
         haste: Option<f32>,
+        timeout: f32,
     ) {
         if route.is_empty() {
             return;
@@ -117,6 +140,9 @@ impl PathMoves {
                 steps: 0,
                 driver: CarDriver::default(),
                 held: CarInputs::default(),
+                by,
+                timeout,
+                follower: Follower::default(),
             },
         );
     }
@@ -137,6 +163,12 @@ impl PathMoves {
         true
     }
 
+    /// The goals ended since the last call: who had each, and whether it
+    /// was done (else it failed).
+    pub fn take_ended(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.ended)
+    }
+
     /// Drives each vehicle on a path one step; `driven` is the one she is
     /// in, which leaves its path.
     pub fn drive(
@@ -147,6 +179,7 @@ impl PathMoves {
         dt: f32,
     ) {
         let afloat = crate::pursuers::afloat(physics, vehicles);
+        let ended = &mut self.ended;
         self.moves.retain(|&g, m| {
             let Some((i, v)) = vehicles.iter().enumerate().find(|(_, v)| v.guid == Some(g)) else {
                 return true;
@@ -188,6 +221,7 @@ impl PathMoves {
                     },
                 );
                 eprintln!("paths: {g:#x} drove its path to the end, at {here:.1}");
+                ended.push((m.by, true));
                 return false;
             }
             let mover = if v.spec.tracked {
@@ -213,8 +247,38 @@ impl PathMoves {
                     .normalize_or(Vec3::Z),
                 velocity: physics.vehicle_velocity(id),
             };
+            // A car or a tank: toward its path follower's point.
+            let mut to = m.route[m.next];
+            if !v.spec.is_boat() {
+                let (lo, hi) = v.spec.bounds;
+                let window =
+                    path_follower::window((hi - lo).max_element(), car.velocity.length(), dt);
+                let reach = crate::pursuers::follow_reach(&v.spec, &car);
+                let way = Way {
+                    points: m.route.clone(),
+                };
+                if let Some(p) = m.follower.update(&way, here, reach, window, dt) {
+                    to = p;
+                }
+                if path_follower::stuck_out(m.follower.stuck, m.timeout) {
+                    eprintln!(
+                        "paths: {g:#x} has not got on for {:.1} s, past its Timeout of {:.1} s: \
+                         its PathMove fails, at {here:.1}",
+                        m.follower.stuck, m.timeout
+                    );
+                    physics.drive(
+                        id,
+                        VehicleControls {
+                            parked: true,
+                            ..VehicleControls::default()
+                        },
+                    );
+                    ended.push((m.by, false));
+                    return false;
+                }
+            }
             let controls = if v.spec.tracked {
-                let t = tank_attack::drive_to(&car, m.route[m.next], top, false);
+                let t = tank_attack::drive_to(&car, to, top, false);
                 VehicleControls {
                     throttle: t.throttle,
                     steer: t.steer,
@@ -233,7 +297,7 @@ impl PathMoves {
                     ..VehicleControls::default()
                 }
             } else {
-                let input = m.driver.drive_to(&car, m.route[m.next], top, false, dt);
+                let input = m.driver.drive_to(&car, to, top, false, dt);
                 let forward = physics.vehicle_gear(id).is_none_or(|(g, _)| g != 0);
                 m.held.take(&input, forward);
                 m.held.controls()
@@ -311,14 +375,16 @@ mod tests {
     #[test]
     fn an_empty_route_is_not_driven() {
         let mut p = PathMoves::default();
-        p.start(7, Vec::new(), Vec::new(), PathMode::Oneway, None);
+        p.start(7, 7, Vec::new(), Vec::new(), PathMode::Oneway, None, 0.0);
         assert!(p.moves.is_empty());
         p.start(
+            7,
             7,
             vec![Vec3::ZERO],
             vec![Vec3::ZERO],
             PathMode::Oneway,
             None,
+            0.0,
         );
         assert!(p.moves.contains_key(&7));
     }
@@ -328,7 +394,7 @@ mod tests {
         let lap = vec![Vec3::ZERO, Vec3::X * 50.0, Vec3::new(50.0, 0.0, 50.0)];
         let mut p = PathMoves::default();
         assert!(!p.stop(7), "not on a path");
-        p.start(7, lap.clone(), lap, PathMode::Loop, None);
+        p.start(7, 7, lap.clone(), lap, PathMode::Loop, None, 0.0);
         assert!(p.stop(7));
         let m = p.moves.get_mut(&7).unwrap();
         // At its end at once (parked at the next step), and no lap to loop.
@@ -342,7 +408,7 @@ mod tests {
         let at_end = |mode| {
             let mut p = PathMoves::default();
             // Joined at its second point (a `Nearest` start).
-            p.start(7, lap[1..].to_vec(), lap.clone(), mode, None);
+            p.start(7, 7, lap[1..].to_vec(), lap.clone(), mode, None, 0.0);
             let mut m = p.moves.remove(&7).unwrap();
             m.next = m.route.len();
             let again = m.again();
@@ -356,7 +422,15 @@ mod tests {
         assert_eq!(at_end(PathMode::Bounce), (true, back, 1));
         // One point is nowhere to go again.
         let mut p = PathMoves::default();
-        p.start(7, vec![Vec3::ZERO], vec![Vec3::ZERO], PathMode::Loop, None);
+        p.start(
+            7,
+            7,
+            vec![Vec3::ZERO],
+            vec![Vec3::ZERO],
+            PathMode::Loop,
+            None,
+            0.0,
+        );
         assert!(!p.moves.get_mut(&7).unwrap().again());
     }
 }

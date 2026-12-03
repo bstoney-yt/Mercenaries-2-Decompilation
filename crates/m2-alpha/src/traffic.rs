@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
+use m2_engine::path_follower::{self, Follower};
 use m2_engine::path_move::Mover;
 use m2_engine::world::TrafficPoint;
 use m2_engine::{Catalogue, Physics, VehicleControls, WorldIndex};
@@ -80,6 +81,8 @@ pub struct Traffic {
     /// Per spawner: its car's driver and what its input holds
     /// ([`m2_engine::car_driver`]).
     drivers: HashMap<u32, (CarDriver, CarInputs)>,
+    /// Each patrol's path follower, with the point it was started for.
+    followers: HashMap<u32, (usize, Follower)>,
     /// Why a spawner in reach sent nothing out, said once each.
     skipped: HashMap<u32, &'static str>,
     rng: u32,
@@ -228,6 +231,7 @@ impl Traffic {
             self.skipped.remove(&entity);
             self.wait.remove(&entity);
             self.next.remove(&entity);
+            self.followers.remove(&entity);
             room[share] -= 1;
         }
         for (entity, why) in skip {
@@ -389,10 +393,29 @@ impl Traffic {
                 forward: Vec3::new(forward.x, 0.0, forward.y).normalize_or(Vec3::Z),
                 velocity: physics.vehicle_velocity(id),
             };
+            // Its path follower over the way on from the stretch into
+            // `next`, started again when that moves on.
             let (lo, hi) = v.spec.bounds;
             let side = (hi - lo).max_element();
-            let ahead = path_search::lookahead(side, physics.vehicle_speed(id), dt);
-            let point_to = look_ahead(route, next, closed, here, ahead);
+            let window = path_follower::window(side, car.velocity.length(), dt);
+            let reach = crate::pursuers::follow_reach(&v.spec, &car);
+            let (from, follower) = self
+                .followers
+                .entry(entity)
+                .or_insert((usize::MAX, Follower::default()));
+            if *from != next {
+                if *from == usize::MAX {
+                    eprintln!(
+                        "traffic {entity:#x}: follows its path, reach {reach:.1} m, window \
+                         {window:.1} m"
+                    );
+                }
+                *from = next;
+                follower.reset();
+            }
+            let point_to = follower
+                .update(&way_on(route, next, closed, here), here, reach, window, dt)
+                .unwrap_or(route[next]);
             let controls = if v.spec.tracked {
                 let cap = Mover::Tank.speed(haste);
                 let t = tank_attack::drive_to(&car, point_to, cap, false);
@@ -414,10 +437,10 @@ impl Traffic {
     }
 }
 
-/// The point `ahead` metres on along `route` from where `here` is nearest
-/// the stretch into point `next` and those after it (round to the start
-/// again when `closed`): the path follower's (0x822E2770).
-fn look_ahead(route: &[Vec3], next: usize, closed: bool, here: Vec3, ahead: f32) -> Vec3 {
+/// The way on along `route`: the stretch into point `next` and those
+/// after it (round to the start again when `closed`), for the path
+/// follower (0x822E2770).
+fn way_on(route: &[Vec3], next: usize, closed: bool, here: Vec3) -> path_search::Way {
     let mut points = Vec::with_capacity(route.len() + 1);
     if next > 0 {
         points.push(route[next - 1]);
@@ -430,7 +453,7 @@ fn look_ahead(route: &[Vec3], next: usize, closed: bool, here: Vec3, ahead: f32)
     if closed {
         points.extend_from_slice(&route[..next]);
     }
-    path_search::Way { points }.ahead_of(here, ahead)
+    path_search::Way { points }
 }
 
 impl Traffic {
@@ -921,10 +944,21 @@ mod tests {
             Vec3::new(20.0, 0.0, 20.0),
             Vec3::new(20.0, 0.0, 0.0),
         ];
-        let p = look_ahead(&route, 1, false, Vec3::new(0.0, 0.0, 15.0), 10.0);
+        let follow = |next, closed, here| {
+            Follower::default()
+                .update(
+                    &way_on(&route, next, closed, here),
+                    here,
+                    if closed { 15.0 } else { 10.0 },
+                    3.0,
+                    0.1,
+                )
+                .unwrap()
+        };
+        let p = follow(1, false, Vec3::new(0.0, 0.0, 15.0));
         assert!(p.distance(Vec3::new(5.0, 0.0, 20.0)) < 1e-3, "{p}");
         // Closed: from the last stretch on round to the first point.
-        let p = look_ahead(&route, 0, true, Vec3::new(10.0, 0.0, 0.0), 15.0);
+        let p = follow(0, true, Vec3::new(10.0, 0.0, 0.0));
         assert!(p.distance(Vec3::new(0.0, 0.0, 5.0)) < 1e-3, "{p}");
     }
 

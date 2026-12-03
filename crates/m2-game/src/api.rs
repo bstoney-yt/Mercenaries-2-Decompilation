@@ -2085,6 +2085,15 @@ pub fn answer_asset_loads(world: &Shared) -> Vec<mlua::Error> {
 /// result)`: it gets the pilot out of the helicopter, and takes a result
 /// of 0 for a landing that failed). Returns any errors.
 pub fn goal_finished(world: &Shared, guid: u32) -> Vec<mlua::Error> {
+    goal_ended(world, guid, true)
+}
+
+/// Calls the goal callbacks of `guid`'s ended AI goals as
+/// [`goal_finished`] does, with 1 when the goal was done and 0 when it
+/// failed. From the 360 code: a goal whose task ends calls its callback
+/// with its data, who had it, and 1 for a task done (3) or 0 for one
+/// failed (4) (0x822D94D8 → 0x822D95F0 → 0x822D05C8 → 0x822CF1A0).
+pub fn goal_ended(world: &Shared, guid: u32, done_ok: bool) -> Vec<mlua::Error> {
     let done: Vec<_> = {
         let mut w = world.borrow_mut();
         let (done, keep) = std::mem::take(&mut w.goal_callbacks)
@@ -2099,7 +2108,10 @@ pub fn goal_finished(world: &Shared, guid: u32) -> Vec<mlua::Error> {
             Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
             None => Vec::new(),
         };
-        args.extend([guid_value(Some(guid)), Value::Integer(1)]);
+        args.extend([
+            guid_value(Some(guid)),
+            Value::Integer(mlua::Integer::from(u8::from(done_ok))),
+        ]);
         if let Err(e) = f.call::<()>(MultiValue::from_vec(args)) {
             errors.push(e);
         }
@@ -8550,6 +8562,32 @@ mod tests {
             (me.as_str(), pilot.as_str(), result),
             ("copter", "Mattias", 1)
         );
+    }
+
+    // From the 360 code (0x822D94D8): a `PathMove` that fails (its task
+    // gives 4, stuck past its `Timeout`) calls back with 0.
+    #[test]
+    fn a_failed_path_move_calls_back_with_0() {
+        let (host, world) = setup();
+        world
+            .borrow_mut()
+            .insert(60, Object::new("Path_Test", [0.0, 0.0, 0.0]));
+        host.lua()
+            .load(
+                r#"Ai.Goal({ AIGuid = Sys.StringToGuid("0x1"), Goal = "PathMove",
+                    Target = Pg.GetGuidByName("Path_Test"), Timeout = 5,
+                    Callback = function(me, who, result) heard = result end,
+                    CallbackData = { "tank" } })"#,
+            )
+            .exec()
+            .unwrap();
+        assert!(matches!(
+            world.borrow_mut().take_commands().last(),
+            Some(Command::Goal { path: Some(p), .. }) if p.timeout == 5.0
+        ));
+        assert!(goal_ended(&world, 1, false).is_empty());
+        let result: i64 = host.lua().load("return heard").eval().unwrap();
+        assert_eq!(result, 0);
     }
 
     #[test]

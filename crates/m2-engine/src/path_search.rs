@@ -52,9 +52,8 @@
 //!   comes with over 120 seen. The first node's key is 1 (0x822E6600),
 //!   not 0, so its edges count as pairs too: one already tried is not
 //!   added again (0x822E67F8).
-//! - **Following** (0x822E2770): the point a lookahead on along the way
-//!   from where the vehicle is nearest it, the lookahead the larger of
-//!   3 m, half its box's largest side and its speed over the think.
+//! - **Following** (0x822E2770): see [`crate::path_follower`] (the reach
+//!   its driver sets, the point search and the stuck time).
 //!
 //! The sweeps and ground rays see the layers of
 //! [`PATH_MASK`](crate::collision_layers::PATH_MASK): so not a chain-link
@@ -581,8 +580,10 @@ pub fn find(world: &mut impl PathWorld, size: Size, start: Vec3, goal: Vec3) -> 
     p.step(world, u32::MAX).0.flatten()
 }
 
-/// 0x822E2770's lookahead: the larger of 3 m, half the vehicle's box's
-/// largest side and its speed over the think.
+/// 0x822E2770's window: the larger of 3 m, half the box's largest side
+/// and its speed over the think ([`crate::path_follower::window`]). People
+/// still follow a way this far on (inferred; vehicles follow by their
+/// driver's reach, [`crate::path_follower`]).
 pub fn lookahead(largest_side: f32, speed: f32, dt: f32) -> f32 {
     3f32.max(largest_side * 0.5).max(speed * dt)
 }
