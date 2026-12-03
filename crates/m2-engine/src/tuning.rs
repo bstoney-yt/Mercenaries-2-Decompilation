@@ -92,6 +92,10 @@ pub struct VehicleTuning {
     /// `ee30a43d`, name unknown: 20 for the light helicopters, 39 for the
     /// Mi-26; and `DefaultPitch`).
     pub chase: Option<(f32, f32)>,
+    /// Its `VehicleDisguiseScale` (fields 0xDAAE14B4, 0x260FFA47,
+    /// 0xF550BFA1: radius, fill and drain), if it has one: only a vehicle
+    /// that has one disguises her (0x824463F0, 0x824461D8).
+    pub disguise: Option<crate::vehicle_disguise::DisguiseScale>,
     /// A car's or a boat's driver camera's preset (its
     /// `CameraCarPresetLink`'s `PresetTemplate`'s `CameraCarPreset`).
     pub car_camera: Option<crate::pad_camera::CarPreset>,
@@ -2040,6 +2044,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
     let car = Table::new(db, "_CarPhysicsV2");
     // A boat's, if it names them as the others do.
     let boat = Table::new(db, "_BoatPhysics");
+    let disguise = Table::new(db, "VehicleDisguiseScale");
     let turret = Table::new(db, "Turret");
     let camera = Table::new(db, "CameraTank");
     let links = Table::new(db, "PhysicalLink");
@@ -2449,6 +2454,14 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                     };
                     b.balances().then_some(b)
                 })(),
+                disguise: disguise.of_template(id).first().map(|r| {
+                    let d = crate::vehicle_disguise::DisguiseScale::default();
+                    crate::vehicle_disguise::DisguiseScale {
+                        radius: disguise.float(r, 0xDAAE_14B4).unwrap_or(d.radius),
+                        fill: disguise.float(r, 0x260F_FA47).unwrap_or(d.fill),
+                        drain: disguise.float(r, 0xF550_BFA1).unwrap_or(d.drain),
+                    }
+                }),
                 chase: (|| {
                     let records = heli_camera.of_template(id);
                     let seat = name_hash("SeatName");

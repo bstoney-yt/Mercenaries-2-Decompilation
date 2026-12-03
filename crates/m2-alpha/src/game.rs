@@ -382,6 +382,9 @@ pub struct Game {
     kicks: Vec<(m2_engine::VehicleId, String, f32, f32)>,
     /// Her vehicle disguise ([`crate::disguise`]).
     pub disguise: crate::disguise::Disguise,
+    /// The vehicle she drove last tick and the shots fired from it by
+    /// then, for her disguise's shot from the vehicle (0x822FA410).
+    pub disguise_shots: Option<(usize, u32)>,
     /// The shakes her pad is asked for (the rumble queue: `Pg.Rumble`, a
     /// fall's impact), each its seconds, for the pad to take.
     pub rumble: Vec<f64>,
@@ -690,6 +693,7 @@ impl Game {
             kicks: Vec::new(),
             semi_gain: crate::config::SEMI_ENGINE_GAIN,
             disguise: crate::disguise::Disguise::default(),
+            disguise_shots: None,
             rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
