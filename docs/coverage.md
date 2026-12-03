@@ -126,6 +126,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Renderer: models, post effects and effect systems ([renderer-models-post-effects-and-fx.md](fidelity/renderer-models-post-effects-and-fx.md)): render-thread callbacks and render-list phases, the 256-slot light pool, post-pass shader parameter names, LOD fade (hard switch unless flagged), model loading and renderables, spatial-grid cell boxes; 260 functions newly cited | 260 | 10,340 (26.6%) |
 | 2026-12-03 | Renderer: water, effects, decals, trees, terrain, lights and UI drawing ([renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)): the sea's 20 fixed waves (g = 9.18) and its height test, half-float conversion, the shader inventory for water, trees, terrain, scrub, ribbons, roads and the UI; 352 functions newly cited | 352 | 10,692 (27.5%) |
 | 2026-12-03 | Engine core: memory, shaders, draw lists and the file cache ([engine-memory-shaders-and-file-cache.md](fidelity/engine-memory-shaders-and-file-cache.md)): the `Mem_Alloc`/`Mem_Free` pair and device heaps, the shader library and shared shader constants, the sorted primitive draw list, the DVD cache; 292 functions newly cited (94 EA SDK functions skipped) | 292 | 10,984 (28.3%) |
+| 2026-12-03 | Animation tables and bone-controller tracks ([animation-tables-and-bone-tracks.md](fidelity/animation-tables-and-bone-tracks.md)): the `SequenceTable`, `AnimationTable` and `TransitionTable` loaders, the per-component tracks (rotor, wind, look-at, local rotation/translation, rotation copy, fake wheel, physics actor, car and boat physics) and the building-collapse piece (block 0x8241 is not FaceFX); 52 functions newly cited | 52 | 11,036 (28.4%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -138,7 +139,7 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 10,984
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,036
 functions).
 
 | Group | Functions | Covered | Share |
@@ -148,7 +149,7 @@ functions).
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
 | Havok (physics, animation, MOPP, reflection) | 15,244 | 246 | 2% |
-| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 197 | 2% |
+| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 249 | 3% |
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
@@ -158,7 +159,7 @@ functions).
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,576 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 637 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 2,508 | Runtime object and component types and their parameters |
-| 0x82410000-0x8241FFFF | middleware | 134 | 82 | FaceFX |
+| 0x82410000-0x8241FFFF | middleware | 134 | 134 | FaceFX glue, animation tables, bone-controller tracks |
 | 0x82420000-0x824BFFFF | gameplay | 1,760 | 672 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 91 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
