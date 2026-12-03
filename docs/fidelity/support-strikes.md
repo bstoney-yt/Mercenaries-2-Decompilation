@@ -58,12 +58,65 @@ in `MrxSupportData` and `MrxSupportManager`, which the port already runs.
   guid that thrown objects and projectiles carry (store 0x83656720,
   `RuntimeOwnerGuid`). The smoke grenade's own script
   (`MrxSupportManager`) asks this when it lands.
-- **Laser** (`LaserDesignator_Attach` 0x8228B160): where the laser hits a
-  body (not kind 1 or 12), the mark is linked to the hit part's
-  hardpoint (link table 0x83656008), so it moves with the target. Then
-  the script event `OnDesignate` runs with the mark, its owner and the
-  object hit.
+- **Sticking designators** (`LaserDesignator_Attach` 0x8228B160; the
+  name is historical). Round 64 found that this code runs from the
+  impact handler 0x8228B5F0 for any object with the `Sticky` component
+  (store 0x83655460), not for the laser. A sticky designator that hits a
+  body (not kind 1 or 12) is linked to the hit part's hardpoint (link
+  table 0x83656008), so it moves with the target. Then the script event
+  `OnDesignate` runs with the designator, its owner and the object hit.
+- **Laser**: see "The laser designator" below.
 - **Satellite**: script-driven; see `m2-alpha` `support.rs`.
+
+## The laser designator (round 64)
+
+**Traced** unless marked. The laser is a gun mode: `Gun_Update`
+0x8227F958 drives it for a gun whose flag byte +0x26 has bits 0x30 both
+set. Its state is the `RuntimeLaserDesignator` record (store
+0x83656FF8). The flag byte's bit 7 means the laser is on and bit 6 is
+the HUD's state; +4 is the lock timer and +8 the target object.
+`LaserDesignator_Update` 0x823911F0 (renamed this round) runs it each
+frame.
+
+- **Target object.** On first use it spawns a homing-target object
+  (`HomingTarget_Spawn`) at the gun's place and keeps its guid. Guided
+  ordnance can home on this object.
+- **Turning on.** The laser is on while fire is held and the gun has a
+  valid aim. Inferred: the condition is a record in store 0x83657FA8
+  with its +0x10C set. Turning on:
+  - resets the timer to 0;
+  - shows the target object (clears its hidden bit 0x40);
+  - sends the HUD event `LaserState` with `bActive` true and
+    `nTime` 1.0.
+- **Beam.** Every frame the laser is on, `Gun_UpdateTargetMarker`
+  0x82391090 moves the target object to the end of the gun's aim, and
+  the HUD marker is set there.
+- **Lock time: 1.0 s.** The timer adds the frame time while the laser is
+  on. On the frame it first reaches **1.0 s** (0x820BAEE8), the
+  designator's script callback runs once with the target object. The
+  callback is the one stored by `Airstrike.EquipDesignator` (store
+  0x83656850). The gun is then flagged done (store 0x83656838). Moving
+  the beam does not reset the timer; only turning the laser off and on
+  again does.
+- **After the lock** the laser can stay on, and the target object keeps
+  following the beam. Inferred: a guided strike keeps tracking where
+  the player points until release.
+- **Turning off.** The target object is hidden again and the HUD gets
+  `bActive` false.
+  - Before the lock (timer under 1 s): nothing else happens, and the
+    next press starts again from 0.
+  - After the lock (timer 1 s or more): the designator is taken from
+    the owner's hands (`Designator_Remove`), an event goes to the queue
+    at 0x8357F9B8 with the target object, and the target guid is
+    cleared.
+- **Placement.** The strike itself is placed by the mission script from
+  the target object it is handed. The engine supplies only the object
+  and keeps it on the beam.
+
+**Port:** `m2-alpha` `support.rs` uses an invented `LASE_TIME` of 1.5 s.
+It resets the hold whenever fire is released or the aim is lost, and it
+ends the call at the lock with a fixed point. The 360 locks at 1.0 s and
+keeps a target object on the beam until the laser is released.
 
 ## Ordnance
 
@@ -221,7 +274,10 @@ slowing curve (0x822D3CB0, 0x822D40E0).
    the hover drop and the drop on the move above, and fly away 1000 m
    once empty.
 7. **Helicopter pickup.** As above.
-8. **Laser.** Link the mark to the hit part and fire `OnDesignate`.
+8. **Laser.** Lock at 1.0 s of laser time (not the invented 1.5 s), hand
+   the script a target object that follows the beam until release, and
+   take the designator away on release after a lock. Sticky designators
+   link to the hit part and fire `OnDesignate`.
 
 **Measure:** a unit test with a cone of 10 at speed 40 and cone 30°:
 every bomblet's speed is within 34..46 m/s and its tilt within
