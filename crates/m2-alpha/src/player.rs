@@ -989,6 +989,15 @@ impl Player {
         Some(length)
     }
 
+    /// The names of her clips' events posted since last asked, for the
+    /// weapon and melee handlers.
+    pub fn take_events(&mut self) -> Vec<String> {
+        self.model
+            .as_mut()
+            .map(|(_, rig)| std::mem::take(&mut rig.posted))
+            .unwrap_or_default()
+    }
+
     /// Whether she is free to bash: not throwing, bashing or in a jump.
     pub fn can_bash(&self) -> bool {
         self.throwing.is_none() && self.bashing.is_none() && self.leap == Leap::No
@@ -3299,7 +3308,10 @@ mod tests {
     #[test]
     fn getting_in_leaves_her_aim_and_carry_behind() {
         let mut rig = crate::npc::tests::rig();
-        rig.animator.set_upper(Some((0, vec![true].into())));
+        rig.animator.set_upper(Some((
+            0,
+            m2_engine::anim_partition::Layers::from_mask(&[true]),
+        )));
         rig.aim = Some(Vec3::X);
         rig.two_handed = true;
         let mut p = Player::new(0.0, 0.0, 0.0, None);

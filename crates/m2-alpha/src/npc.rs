@@ -1659,6 +1659,7 @@ pub fn empty_rig() -> Rig {
         shuffling: false,
         aim_clock: 0.0,
         cues: Vec::new(),
+        posted: Vec::new(),
         own: Default::default(),
         foreign: Default::default(),
         theirs: Default::default(),

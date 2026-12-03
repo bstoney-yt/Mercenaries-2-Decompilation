@@ -1213,10 +1213,17 @@ impl Arsenal {
     }
 }
 
-/// The upper body of a human skeleton (from its hands), for clips laid
-/// over the legs.
-pub fn upper_body(skeleton: &Skeleton) -> Option<std::sync::Arc<[bool]>> {
-    skeleton.upper_body(node(skeleton, RIGHT_HAND)?, node(skeleton, LEFT_HAND)?)
+/// The two tracks of a clip laid over the legs: the action on the
+/// `UpperBody` bones and the locomotion on the `LowerBody` ones, summed
+/// bone by bone as the 360's blend does
+/// ([`m2_engine::anim_partition::Layers`]). In place of the waist switch
+/// ([`Skeleton::upper_body`]), kept for skeletons whose bones the
+/// partitions don't name.
+pub fn upper_body(skeleton: &Skeleton) -> Option<m2_engine::anim_partition::Layers> {
+    m2_engine::anim_partition::Layers::upper_over_lower(skeleton).or_else(|| {
+        let mask = skeleton.upper_body(node(skeleton, RIGHT_HAND)?, node(skeleton, LEFT_HAND)?)?;
+        Some(m2_engine::anim_partition::Layers::from_mask(&mask))
+    })
 }
 
 /// The right- and left-hand nodes of a human skeleton.
@@ -3912,33 +3919,54 @@ impl Combat {
         // A clip changed starts her reload clip over her upper body, and
         // the rifle's change lasts as long as it (playtest 8: only the
         // reload's sound was heard).
+        // Her clips' events, read by name as the 360's weapon handler
+        // (0x82280930) and the game loop's melee check (0x8222B1A0) read
+        // the event queue.
+        let posted = f.player.take_events();
+        let heard = |name: &str| posted.iter().any(|p| p.eq_ignore_ascii_case(name));
         if self.change_clip(trigger, on_foot, dt)
             && let Some(length) = f.player.start_reload()
             && self.changing.is_some()
         {
             self.changing = Some(length);
         }
-        // A grenade leaves her hand at its moment in the throw; knocked
-        // down or in a vehicle by then, she never let go.
-        if let Some(t) = &mut self.throw_in {
-            *t -= dt;
-            if *t <= 0.0 {
+        // `reloadweapon`: the reload is done (0x822853F8), when her clip
+        // says so; a clip without it finishes at its end.
+        if self.changing.is_some() && heard("reloadweapon") {
+            eprintln!("event: reloadweapon, her reload is done");
+            self.changing = Some(0.0);
+            self.change_clip(Trigger::default(), on_foot, 0.0);
+        }
+        // `releasegrenade`: the grenade leaves her hand; knocked down or in
+        // a vehicle by then, she never let go. A throw whose clip ended
+        // without it never lets go either.
+        if self.throw_in.is_some() {
+            if heard("releasegrenade") {
+                eprintln!("event: releasegrenade, the throw lets go");
                 self.throw_in = None;
                 if on_foot {
                     let hand = Self::right_hand(f);
                     self.throw(f, hand);
                 }
+            } else if f.player.throwing.is_none() {
+                self.throw_in = None;
             }
         }
-        // A bash's blow lands at its moment in the clip.
-        if let Some((t, low)) = &mut self.bash_in {
-            *t -= dt;
-            if *t <= 0.0 {
-                let low = *low;
+        // `meleebash` / `MeleeBashLow`: the blow lands, high or low.
+        if let Some((_, low)) = self.bash_in {
+            let high = heard("meleebash");
+            let down = heard("MeleeBashLow");
+            if high || down {
+                eprintln!(
+                    "event: {}, the bash lands",
+                    if down { "MeleeBashLow" } else { "meleebash" }
+                );
                 self.bash_in = None;
                 if on_foot {
-                    self.bash(f, low);
+                    self.bash(f, down || (low && !high));
                 }
+            } else if f.player.bashing.is_none() {
+                self.bash_in = None;
             }
         }
         let throwing = self.throw_in.is_some() || f.player.throwing.is_some();
@@ -9463,7 +9491,9 @@ mod tests {
             inverse_bind: vec![Mat4::IDENTITY; 5],
         };
         let mut r = rig();
-        r.upper = Some(vec![false, false, true, true, true].into());
+        r.upper = Some(m2_engine::anim_partition::Layers::from_mask(&[
+            false, false, true, true, true,
+        ]));
         r.skeleton = std::sync::Arc::new(skeleton);
         r.two_handed = true;
         r

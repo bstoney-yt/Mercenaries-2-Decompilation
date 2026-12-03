@@ -28,6 +28,7 @@ pub mod alarm_goal;
 pub mod ambience;
 pub mod ambience_stack;
 pub mod anim;
+pub mod anim_partition;
 pub mod assets;
 pub mod atmosphere;
 pub mod audio;
