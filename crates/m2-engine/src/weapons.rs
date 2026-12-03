@@ -352,14 +352,15 @@ pub struct Ammo {
     pub human_boost: f32,
     /// `GravityScale`: 0 flies straight, 1 falls as anything does.
     pub gravity: f32,
-    /// `Damage`, and `DamageMinimum` with the ranges it falls over.
+    /// `Damage`, and `DamageMinimum`; `falloff` is `DamageDropoffStart`
+    /// (metres flown before it falls) and `DamageDropoffStop` (the most
+    /// metres it falls over).
     pub damage: f32,
     pub damage_min: f32,
     pub falloff: (f32, f32),
-    /// `DamageDropoff`: the share of `Damage` lost over the falloff range
-    /// (the carbine round's 0.1, the shotgun's 0.5, the tank shells' 1;
-    /// 0 on the sniper and anti-material rifles' rounds and every
-    /// rocket).
+    /// `DamageDropoff`: the damage lost per metre past the start (the
+    /// carbine round's 0.1, the shotgun's 0.5, the tank shells' 1; 0 on
+    /// the sniper and anti-material rifles' rounds and every rocket).
     pub dropoff: f32,
     /// `HeroMultiplier`: what the hero's rounds of it do, times `Damage`
     /// (1 where the template gives none).
@@ -398,22 +399,21 @@ impl Ammo {
         self.blast.or(self.timer_blast)
     }
 
-    /// Its damage at `distance` metres: `Damage` up to
-    /// `DamageDropoffStart`, then falling straight by its `DamageDropoff`
-    /// share of `Damage` by `DamageDropoffStop`, never below
-    /// `DamageMinimum` (nor above `Damage`). Inferred from the names and
-    /// values (gap-list sweep): the carbine round's 6 falls to 5.4 at 50 m
-    /// (it fell to its minimum 3 before), the shotgun's 15 to 7.5, a tank
-    /// shell's 100 to its minimum 50 as before, and a sniper round (0)
-    /// keeps its 60 (it fell to 15 at 100 m before).
+    /// Its damage at `distance` metres flown. From the 360 code (the hit
+    /// test, `Projectile_HitTest` 0x82296940): `Damage` up to
+    /// `DamageDropoffStart`; past it, `DamageDropoff` less for every metre,
+    /// over no more than `DamageDropoffStop` metres, and never under
+    /// `DamageMinimum`. A round whose `DamageDropoff` is 0 keeps its
+    /// `Damage`. The carbine round's 6 is 4.5 at 30 m and its minimum 3
+    /// from 45 m (it was read before as a share of `Damage` lost by 50 m,
+    /// inferred: 5.74 at 30 m).
     pub fn damage_at(&self, distance: f32) -> f32 {
-        let (near, far) = self.falloff;
-        if far <= near || distance <= near {
+        let (start, stop) = self.falloff;
+        if self.dropoff == 0.0 || distance <= start {
             return self.damage;
         }
-        let t = ((distance - near) / (far - near)).clamp(0.0, 1.0);
-        let floor = self.damage_min.min(self.damage);
-        (self.damage * (1.0 - self.dropoff.clamp(0.0, 1.0) * t)).max(floor)
+        let metres = (distance - start).min(stop);
+        (self.damage - self.dropoff * metres).max(self.damage_min)
     }
 }
 
@@ -869,6 +869,49 @@ pub enum Trigger {
     Off,
 }
 
+/// A gun's cooldown over one frame, as the 360's gun update runs it
+/// (`Gun_Update` 0x8227F958, the weapon state's +0x2C, seconds): it loses
+/// `dt`, and while the trigger is up it stops at 0, so an idle gun saves
+/// up no shots. While the trigger is held it goes below 0, and that carries
+/// into the next shots ([`gun_shots`]). From the 360 code.
+pub fn gun_cool(left: f32, dt: f32, held: bool) -> f32 {
+    let left = left - dt;
+    if held { left } else { left.max(0.0) }
+}
+
+/// The shots a held gun fires this frame, as the 360's shot loop does
+/// (`Gun_ShotLoop` 0x82283A10), with its cooldown `left` ([`gun_cool`]),
+/// `gap` seconds between shots (60 / `RateOfFire`) and `rounds` in its
+/// clip. From the 360 code:
+///
+/// - The first shot of a pull (`first`) sets the cooldown to 0.
+/// - Each shot is `max(0, -left)` late (what it returns, a round started
+///   that much further along its flight), takes a round and adds `gap`.
+/// - An automatic gun goes on in the same frame while it is ready (a round
+///   in the clip and the cooldown at or under 0, `Gun_Ready` 0x8227F908);
+///   a semi-automatic one (`FireType` 1, `auto` false) fires one.
+///
+/// A fast gun thus keeps its full rate at any frame rate. Nothing is fired
+/// unless the gun is ready.
+pub fn gun_shots(left: &mut f32, gap: f32, rounds: u32, first: bool, auto: bool) -> Vec<f32> {
+    let mut late = Vec::new();
+    if rounds == 0 || *left > 0.0 {
+        return late;
+    }
+    if first {
+        *left = 0.0;
+    }
+    let gap = gap.max(1e-3);
+    while (late.len() as u32) < rounds && *left <= 0.0 {
+        late.push((-*left).max(0.0));
+        *left += gap;
+        if !auto {
+            break;
+        }
+    }
+    late
+}
+
 /// How far past a hit on a vehicle a round is cast on to reach its riders,
 /// metres (`Hit_IntoVehicle` 0x8228BD70 casts from this far before the
 /// hit to this far after it). From the 360 code.
@@ -1234,25 +1277,41 @@ pub struct Throwable {
 }
 
 impl Throwable {
-    /// Its throw speed with the reticle at `pitch` degrees.
+    /// Its throw speed leaving her hand at `pitch` degrees (her aim plus
+    /// `ThrowAngle`, held to +-90: [`Throwable::launch_pitch`]). From the
+    /// 360 code (0x82432A78): at or below the middle pitch, `t` is how far
+    /// the pitch is from the lowest to the middle, else from the middle to
+    /// the highest, held to 0..1; the speed eases between that part's two
+    /// speeds by `t^2 (3 - 2t)` (it was read as straight before,
+    /// inferred). A part under 0.0001 degrees wide gives its upper speed
+    /// below the middle, its lower one above.
     pub fn speed_at(&self, pitch: f32) -> f32 {
         let [p0, p1, p2] = self.pitches;
         let [s0, s1, s2] = self.speeds;
-        if pitch <= p1 {
-            let t = if p1 > p0 {
-                (pitch - p0) / (p1 - p0)
+        let (a, b, t) = if p1 < pitch {
+            let span = p2 - p1;
+            let t = if span > 1e-4 {
+                ((pitch - p1) / span).clamp(0.0, 1.0)
             } else {
-                1.0
+                0.0
             };
-            s0 + (s1 - s0) * t.clamp(0.0, 1.0)
+            (s1, s2, t)
         } else {
-            let t = if p2 > p1 {
-                (pitch - p1) / (p2 - p1)
+            let span = p1 - p0;
+            let t = if span > 1e-4 {
+                ((pitch - p0) / span).clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            s1 + (s2 - s1) * t.clamp(0.0, 1.0)
-        }
+            (s0, s1, t)
+        };
+        a + (b - a) * t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The pitch it leaves her hand at, degrees, aimed `aim` degrees up:
+    /// `aim` plus its `ThrowAngle`, held to +-90 (0x82432A78).
+    pub fn launch_pitch(&self, aim: f32) -> f32 {
+        (aim + self.throw_angle).clamp(-90.0, 90.0)
     }
 }
 
@@ -2196,9 +2255,10 @@ mod tests {
         assert_eq!(machine_gun(&[]), MachineGun::StandIn);
     }
 
-    // The carbine round: 6 out to 15 m, a tenth less by 50 m; 340 m/s
-    // from her hands, under its 300 m/s most. A round whose dropoff is
-    // whole falls to its minimum; one of 0 keeps its damage.
+    // The carbine round (360 code): 6 out to 15 m, 0.1 less a metre past
+    // it, 4.5 at 30 m and its minimum 3 from 45 m; 340 m/s from her
+    // hands, under its 300 m/s most. A round whose dropoff is 0 keeps its
+    // damage.
     #[test]
     fn a_round_falls_off_with_range_and_flies_at_its_human_speed() {
         assert_eq!(
@@ -2216,8 +2276,15 @@ mod tests {
             ..ammo(6.0, 3.0, (15.0, 50.0))
         };
         assert_eq!(a.damage_at(10.0), 6.0);
-        assert!((a.damage_at(32.5) - 5.7).abs() < 1e-4);
-        assert!((a.damage_at(80.0) - 5.4).abs() < 1e-4);
+        assert!((a.damage_at(30.0) - 4.5).abs() < 1e-4);
+        assert!((a.damage_at(40.0) - 3.5).abs() < 1e-4);
+        assert_eq!(a.damage_at(60.0), 3.0);
+        // The drop stops `DamageDropoffStop` metres past its start.
+        let long = Ammo {
+            dropoff: 0.1,
+            ..ammo(60.0, 0.0, (10.0, 50.0))
+        };
+        assert!((long.damage_at(100.0) - 55.0).abs() < 1e-4);
         let shell = ammo(100.0, 50.0, (25.0, 300.0));
         assert_eq!(shell.damage_at(300.0), 50.0);
         let sniper = Ammo {
@@ -2226,6 +2293,45 @@ mod tests {
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
         assert_eq!(a.human_speed(), 300.0);
+    }
+
+    // The 360's cooldown carries: a 600-a-minute gun (0.1 s) held at
+    // 30 fps fires its 100 rounds in 10 s, as at 60 fps, two in some
+    // frames; the frame cap of the old wait (a shot a frame at most, the
+    // wait set to the gap) gave it 75 at 30 fps.
+    #[test]
+    fn a_held_gun_keeps_its_rate_at_any_frame_rate() {
+        let count = |fps: f32, auto: bool| {
+            let (dt, mut left, mut n, mut first) = (1.0 / fps, 0.0f32, 0usize, true);
+            for _ in 0..(10.0 * fps) as usize {
+                left = gun_cool(left, dt, true);
+                let shots = gun_shots(&mut left, 0.1, 1000, first, auto);
+                if !shots.is_empty() {
+                    first = false;
+                }
+                n += shots.len();
+            }
+            n
+        };
+        assert_eq!(count(60.0, true), 100);
+        assert_eq!(count(30.0, true), 100);
+        assert_eq!(count(24.0, true), 100);
+        // A semi-automatic gun fires one a frame at most.
+        assert_eq!(count(5.0, false), 50);
+        // Late shots start further along.
+        let mut left = -0.25;
+        let late = gun_shots(&mut left, 0.1, 10, false, true);
+        assert_eq!(late.len(), 3);
+        assert!((late[0] - 0.25).abs() < 1e-6 && (late[2] - 0.05).abs() < 1e-6);
+        // A new pull starts from 0; the trigger up stops it at 0; the clip
+        // runs out.
+        let mut left = -0.25;
+        assert_eq!(gun_shots(&mut left, 0.1, 10, true, true), vec![0.0]);
+        assert_eq!(gun_cool(-0.3, 0.1, false), 0.0);
+        let mut left = -1.0;
+        assert_eq!(gun_shots(&mut left, 0.1, 2, false, true).len(), 2);
+        let mut left = 0.05;
+        assert!(gun_shots(&mut left, 0.1, 2, false, true).is_empty());
     }
 
     // Rifle rounds go on into cars; heavy rounds into cars and armour;
@@ -2242,7 +2348,9 @@ mod tests {
         assert_eq!(INTO_VEHICLE_REACH, 2.0);
     }
 
-    // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45.
+    // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45,
+    // eased between (360 code: smoothstep; a quarter of the way up from
+    // level it is 13.47, where the straight line read before gave 13.75).
     #[test]
     fn a_throw_is_faster_the_higher_she_aims() {
         let t = Throwable {
@@ -2260,8 +2368,13 @@ mod tests {
         };
         assert_eq!(t.speed_at(-90.0), 9.0);
         assert_eq!(t.speed_at(0.0), 13.0);
+        assert!((t.speed_at(11.25) - (13.0 + 3.0 * 0.15625)).abs() < 1e-4);
         assert!((t.speed_at(22.5) - 14.5).abs() < 1e-4);
+        assert!((t.speed_at(-22.5) - 11.0).abs() < 1e-4);
         assert_eq!(t.speed_at(60.0), 16.0);
+        // Its pitch: the aim plus `ThrowAngle` (20), held to 90.
+        assert_eq!(t.launch_pitch(10.0), 30.0);
+        assert_eq!(t.launch_pitch(85.0), 90.0);
     }
 
     // `WeaponHint`'s names hash to the fields the database lists, in

@@ -61,6 +61,78 @@ use crate::scene::{Carry, Rig};
 /// soldiers' own target looks go by the 360's lanes instead,
 /// [`m2_engine::ai_target::lane`]).
 const FOE_LOOKS: usize = 4;
+/// The tasks of a soldier's chase plan, as the alpha runs them
+/// ([`m2_engine::ai_plan_run::Callbacks`]):
+///
+/// - `HumanRun` (0x822B1A40, speed 1.0): to the entrance, done within
+///   [`BOARD_REACH`] (the arrival test 0x822BECB0's reach is invented);
+/// - `HumanStop` (0x822B1AF8): done under [`STOPPED_BELOW`];
+/// - `HumanBoard` (0x822B24A8): he gets in (the scene seats him); its
+///   abort test (0x822B2520), the vehicle no longer usable;
+/// - `CarPursue` and the rest: run by the pursuit's drivers once he is
+///   in; any other step is taken as done (inferred).
+struct BoardSteps<'a> {
+    npc: &'a mut Npc,
+    vehicle: UsableVehicle,
+    usable: &'a [UsableVehicle],
+    boarded: &'a mut Vec<(Option<u32>, usize, Option<&'static str>)>,
+}
+
+impl m2_engine::ai_plan_run::Callbacks for BoardSteps<'_> {
+    fn abort(&mut self, task: &m2_engine::ai_plan::Task) -> bool {
+        task.name == "HumanBoard" && !self.usable.iter().any(|u| u.index == self.vehicle.index)
+    }
+
+    fn think(&mut self, task: &m2_engine::ai_plan::Task) -> m2_engine::ai_plan_run::Status {
+        use m2_engine::ai_plan_run::Status;
+        let at = self.npc.character.position;
+        match task.name {
+            "HumanRun" | "HumanWalk" => {
+                if (self.vehicle.entrance - at).with_y(0.0).length() < BOARD_REACH {
+                    Status::Done
+                } else {
+                    Status::Running
+                }
+            }
+            "HumanStop" => {
+                if self.npc.character.velocity.with_y(0.0).length() < STOPPED_BELOW {
+                    Status::Done
+                } else {
+                    Status::Running
+                }
+            }
+            "HumanBoard" => {
+                self.boarded
+                    .push((self.npc.spawn, self.vehicle.index, self.npc.faction));
+                self.npc.board_to = None;
+                eprintln!(
+                    "minds: person {} boards vehicle {}",
+                    self.npc.uid, self.vehicle.index
+                );
+                Status::Done
+            }
+            "CarPursue" | "CarAttack" => Status::Running,
+            _ => Status::Done,
+        }
+    }
+}
+
+/// A vehicle a soldier may take (0x822ED448 usable, 0x822EBF58 enterable:
+/// upright, not reserved, over half health; here: upright, not wrecked,
+/// nobody in it, not hers, not the pursuit's).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsableVehicle {
+    pub index: usize,
+    pub at: Vec3,
+    pub entrance: Vec3,
+}
+
+/// How near the entrance he must be to get in, metres (invented: the
+/// entrance pick's own reach is the seat-pick side's).
+pub const BOARD_REACH: f32 = 1.5;
+/// Under this speed he has stopped (`HumanStop`, 0x822B1AF8), m/s.
+pub const STOPPED_BELOW: f32 = 1.45;
+
 /// A vehicle of an army, as those at war with it see it.
 #[derive(Clone, Copy, Debug)]
 pub struct VehicleSubject {
@@ -389,6 +461,9 @@ const SHOVE: f32 = 4.0;
 const STALLED: u8 = 10;
 /// How far ahead (seconds) people see a vehicle coming at them.
 const DODGE_TIME: f32 = 2.0;
+/// How fast a soldier diving from a vehicle leaves its line, m/s
+/// (invented: the dive action 0x502CD7E4's own motion is not read).
+const DIVE_SPEED: f32 = 4.0;
 
 /// Something between a soldier and her that he may shoot to clear his
 /// line of fire (the 360's line-of-fire upkeep 0x822C95D8, research
@@ -1286,6 +1361,21 @@ pub struct Npc {
     /// each think between looks, as the 360 rates the records it keeps
     /// (0x822DDF50); hers by [`HER`].
     pub senses: m2_engine::ai_sense::SenseTable,
+    /// His goals ([`m2_engine::ai_goals`]), and when each heard event's
+    /// record may be handled again (seconds left, by record number).
+    pub goals: m2_engine::ai_goals::Goals,
+    handled: HashMap<u32, f32>,
+    /// Time the AI's budget skipped him for, carried to his next update
+    /// (the 360's mind clock, +0x1160).
+    mind_clock: f32,
+    /// Diving out of a vehicle's way (his `react` goal taken).
+    diving: bool,
+    /// His plan ([`m2_engine::ai_plan_run`]) and the goal it serves.
+    pub plan: Option<m2_engine::ai_plan_run::PlanRun>,
+    plan_for: Option<(m2_engine::ai_goals::GoalKind, u32)>,
+    /// The vehicle he goes to board (index into the scene's vehicles) and
+    /// the entrance he runs to.
+    pub board_to: Option<(usize, Vec3)>,
     /// From how far they can see the one they look at, unless that's
     /// her ([`People::war`]).
     foe_reach: Option<f32>,
@@ -1844,6 +1934,13 @@ impl Npc {
             foe_body: None,
             lanes: m2_engine::ai_target::Lanes::default(),
             senses: m2_engine::ai_sense::SenseTable::default(),
+            goals: m2_engine::ai_goals::Goals::default(),
+            handled: HashMap::new(),
+            mind_clock: 0.0,
+            diving: false,
+            plan: None,
+            plan_for: None,
+            board_to: None,
             foe_reach: None,
             shot_by: None,
             heard: None,
@@ -2928,6 +3025,209 @@ impl Npc {
         }
     }
 
+    /// His goals this update ([`m2_engine::ai_goals`]), after his senses:
+    ///
+    /// - From the 360 code: `attack` 9 while he has a target (0x822E0988);
+    ///   on to her while she drives, the chase, `enter` 9.5 (no usable
+    ///   vehicle of his is looked for here, so never `drive`); a vehicle
+    ///   whose path passes within its half width + 1.2 m, `react` 9 under
+    ///   4 m (when the roll allows; he dives), else 4.5 (0x822E02A0); each
+    ///   heard event's record handled again only after its time
+    ///   (0x822DF388); the decay, margin and idle goal each update.
+    /// - Inferred: a heard event he cannot attack (an impact, a gunshot, a
+    ///   crash) is scanned toward (`aimedscan`, 0x822E0D68's scan for what
+    ///   he may scan but not attack); the dive's roll is even; `attack`
+    ///   decays 0.99 and `react` 0.98 an update (invented for `react`).
+    #[allow(clippy::too_many_arguments)]
+    fn think_goals(
+        &mut self,
+        events: &[m2_engine::stimulus::Event],
+        moving: &[(Vec3, Vec3, f32)],
+        her_driving: Option<u32>,
+        her: Option<Vec3>,
+        usable: &[UsableVehicle],
+        boarded: &mut Vec<(Option<u32>, usize, Option<&'static str>)>,
+        rng: &mut Rng,
+        dt: f32,
+    ) {
+        use m2_engine::ai_goals::{self as ag, Goal, GoalKind, Heard};
+        use m2_engine::stimulus::EventKind;
+        let at = self.character.position;
+        let anchored = self.anchor.is_some_and(|a| a.holds());
+        for t in self.handled.values_mut() {
+            *t -= dt;
+        }
+        self.handled.retain(|_, t| *t > 0.0);
+        // Heard events.
+        for e in events {
+            let key = event_key(e.id);
+            if self.senses.get(key).is_none() || self.handled.contains_key(&key) {
+                continue;
+            }
+            let heard = match e.kind {
+                EventKind::Impact => Heard::Impact,
+                EventKind::Shot => Heard::Shot,
+                EventKind::Crash => Heard::Crash,
+                EventKind::ObjectEvent => Heard::ObjectEvent,
+                EventKind::VehicleEntry => continue,
+            };
+            self.handled.insert(key, ag::rehandle(heard));
+            if self.slot.who.is_none() {
+                self.goals.scan(e.at, e.at.distance(at));
+            }
+        }
+        // His target.
+        if let Some(w) = self.slot.who {
+            let _ = self
+                .goals
+                .post(Goal::new(GoalKind::Attack, w, 9.0, 0.99), anchored);
+            if w == HER
+                && let Some(v) = her_driving
+            {
+                // A usable vehicle under 40 m: drive it after her; else
+                // get into hers (0x822E0D68).
+                let near = usable
+                    .iter()
+                    .map(|u| (u, u.at.distance(at)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                let mut g = match near {
+                    Some((u, d)) => ag::chase(Some(d), VEHICLES + u.index as u32),
+                    None => ag::chase(None, v),
+                };
+                g.position = near.map(|(u, _)| u.entrance).or(her);
+                let _ = self.goals.post(g, anchored);
+            }
+        }
+        // Vehicles coming at him.
+        for &(c, velocity, half) in moving {
+            let speed = velocity.with_y(0.0).length();
+            if speed < 1.0 {
+                continue;
+            }
+            let heading = velocity.with_y(0.0) / speed;
+            let rel = (at - c).with_y(0.0);
+            let ahead = rel.dot(heading);
+            if ahead <= 0.0 || ahead > speed * 3.0 {
+                continue;
+            }
+            let side = (rel - heading * ahead).length();
+            let d = rel.length();
+            let roll = rng.next() < 0.5 || d < 4.0;
+            if let Some(p) = ag::dive(d, half, side, roll) {
+                let _ = self
+                    .goals
+                    .post(Goal::new(GoalKind::React, 0, p, 0.98).at(c), anchored);
+            }
+        }
+        self.goals.update(at, dt);
+        self.run_plan(usable, boarded);
+        // Acting on the top goal: a dive off the vehicle's line.
+        let react = self
+            .goals
+            .acting()
+            .filter(|g| g.kind == GoalKind::React && g.priority >= 9.0 * 0.98f32.powi(3))
+            .copied();
+        if let Some(g) = react
+            && !self.diving
+            && let Some(c) = g.position
+        {
+            self.diving = true;
+            let rel = (at - c).with_y(0.0);
+            let side = Vec3::new(-rel.z, 0.0, rel.x).normalize_or(Vec3::X);
+            self.character.velocity = side * DIVE_SPEED;
+            self.threat_reaction(None);
+            eprintln!("minds: person {} dives from a vehicle", self.uid);
+        } else if react.is_none() {
+            self.diving = false;
+        }
+    }
+
+    /// His plan for the goal he acts on (0x822D90D8, 0x822D94D8): a
+    /// `drive` goal (the chase, with a vehicle to take) plans from his
+    /// state, on foot and standing, a vehicle to board (bit 47), a target
+    /// (44) getting away (58), to a fight (35): run, stop, board, pursue.
+    /// A new goal on top, or the plan's end, plans again. Other goals keep
+    /// no plan here (their tasks are run by the alpha's own brains).
+    fn run_plan(
+        &mut self,
+        usable: &[UsableVehicle],
+        boarded: &mut Vec<(Option<u32>, usize, Option<&'static str>)>,
+    ) {
+        use m2_engine::ai_goals::GoalKind;
+        use m2_engine::ai_plan::State;
+        use m2_engine::ai_plan_run::{Ended, PlanRun};
+        let acting = self.goals.acting().map(|g| (g.kind, g.target));
+        if acting != self.plan_for {
+            self.plan = None;
+            self.board_to = None;
+            self.plan_for = acting;
+        }
+        let Some((GoalKind::Drive, target)) = acting else {
+            return;
+        };
+        let index = target.wrapping_sub(VEHICLES) as usize;
+        let Some(vehicle) = usable.iter().find(|u| u.index == index).copied() else {
+            return;
+        };
+        if self.plan.is_none() {
+            let speed = self.character.velocity.with_y(0.0).length();
+            let now = State::default()
+                .with(5, true)
+                .with(1, true)
+                .with(47, true)
+                .with(44, true)
+                .with(58, true)
+                .with(6, false)
+                .with(7, false)
+                .with(8, false)
+                .with(9, false)
+                .with(10, false)
+                .with(25, false)
+                .with(21, speed < STOPPED_BELOW);
+            let goal = State::default().with(35, true);
+            match m2_engine::ai_plan::plan(now, goal) {
+                Some((steps, cost)) => {
+                    eprintln!(
+                        "minds: person {} plans {} (cost {cost:.1}) to take vehicle {index}",
+                        self.uid,
+                        steps.iter().map(|t| t.name).collect::<Vec<_>>().join(" > ")
+                    );
+                    self.plan = Some(PlanRun::new(steps));
+                    self.board_to = Some((index, vehicle.entrance));
+                }
+                None => return,
+            }
+        }
+        let Some(mut run) = self.plan.take() else {
+            return;
+        };
+        let mut steps = BoardSteps {
+            npc: self,
+            vehicle,
+            usable,
+            boarded,
+        };
+        match run.think(&mut steps) {
+            None => self.plan = Some(run),
+            Some(Ended::Success) => {}
+            Some(end) => {
+                eprintln!("minds: person {}'s plan ends: {end:?}", self.uid);
+                self.board_to = None;
+            }
+        }
+    }
+
+    /// Which way he faces to scan: toward his `aimedscan` goal's point,
+    /// while it is what he acts on and he has no target.
+    fn scan_facing(&self, at: Vec3) -> Option<f32> {
+        let g = self.goals.acting()?;
+        if g.kind != m2_engine::ai_goals::GoalKind::AimedScan || self.slot.who.is_some() {
+            return None;
+        }
+        let d = (g.position? - at).with_y(0.0);
+        (d.length_squared() > 1e-4).then(|| d.x.atan2(d.z))
+    }
+
     fn turn_to(&mut self, target: f32, dt: f32) -> f32 {
         let mut turn = (target - self.facing).rem_euclid(std::f32::consts::TAU);
         if turn > std::f32::consts::PI {
@@ -3513,8 +3813,9 @@ impl Npc {
         let carry = if ahead { Carry::Aim } else { Carry::Ready };
         // Aiming, his legs go forwards or backwards by the way he moves
         // from the way he faces, as the 360's locomotion node picks
-        // (0x828071A8: still at or under 0.01 m/s, 0x82052394).
-        let heading = (moved > 0.01).then(|| {
+        // (0x828071A8: still at or under 0.1 m/s, its squared speed
+        // against 0.01 at 0x82052394).
+        let heading = (moved > m2_engine::blend::STILL).then(|| {
             let v = self.character.velocity;
             v.x.atan2(v.z)
         });
@@ -3551,6 +3852,25 @@ impl Npc {
         }
         if (ahead || shuffling.is_some()) && self.striking <= 0.0 {
             self.rig.aim_along(self.feet(), Some(threat - self.chest()));
+        }
+        // For play checks: a gait undone before its blend was through
+        // (A-B-A), with what the gait was picked from.
+        let bounces = self.rig.animator.take_bounces();
+        if bounces > 0 && BOUNCE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            let v = self.character.velocity;
+            eprintln!(
+                "anim bounce: fighter at [{:.1}, {:.1}, {:.1}] x{bounces}: gait {gait:?} at {moved:.3} m/s, velocity [{:.3}, {:.3}, {:.3}], wanted [{:.2}, {:.2}], ahead {ahead} ({off:.2} rad off), aim walk {:?}, clip {:?}",
+                self.character.position.x,
+                self.character.position.y,
+                self.character.position.z,
+                v.x,
+                v.y,
+                v.z,
+                wanted.x,
+                wanted.z,
+                self.rig.aim_walk,
+                self.rig.animator.current().map(|(c, _)| c),
+            );
         }
         self.cooldown -= dt;
         self.launcher_wait -= dt;
@@ -4072,8 +4392,17 @@ impl Npc {
             self.post_at = None;
             self.returning = false;
         }
+        let scan = self.scan_facing(at);
         match &mut self.brain {
             _ if self.flee.is_some() => {}
+            // Running to a vehicle to board (`HumanRun`, full speed).
+            _ if self.board_to.is_some() => {
+                let to = self.board_to.map_or(at, |b| b.1);
+                let off = (to - at).with_y(0.0);
+                if off.length() >= BOARD_REACH * 0.5 {
+                    wanted = off.normalize_or_zero() * run;
+                }
+            }
             _ if self.alarm.is_some() => {
                 let to = self.alarm.as_ref().map_or(at, |r| r.to);
                 if !m2_engine::alarm_goal::reached(at.to_array(), to.to_array()) {
@@ -4095,7 +4424,7 @@ impl Npc {
                     wanted = flat.normalize() * speed;
                 } else {
                     self.returning = false;
-                    face = Some(*facing);
+                    face = Some(scan.unwrap_or(*facing));
                 }
             }
             Brain::Patrol {
@@ -4271,6 +4600,20 @@ impl Npc {
         } else {
             self.rig.set_gait(gait);
         }
+        let bounces = self.rig.animator.take_bounces();
+        if bounces > 0 && BOUNCE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            let v = self.character.velocity;
+            eprintln!(
+                "anim bounce: walker at [{:.1}, {:.1}, {:.1}] x{bounces}: gait {gait:?} at {moved:.3} m/s, velocity [{:.3}, {:.3}, {:.3}], clip {:?}",
+                self.character.position.x,
+                self.character.position.y,
+                self.character.position.z,
+                v.x,
+                v.y,
+                v.z,
+                self.rig.animator.current().map(|(c, _)| c),
+            );
+        }
         // His number stands in for the game's entity handle (invented).
         let rate = self.rig.play_rate(gait, moved, self.shooter);
         lap.mark("person: steer and gait");
@@ -4278,6 +4621,9 @@ impl Npc {
         lap.mark("person: animation");
     }
 }
+
+/// How many gait bounces the people have logged (at most 60 a run).
+static BOUNCE_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A follower keeps off a drop deeper than this (metres).
 const LEDGE: f32 = 3.0;
@@ -4642,6 +4988,24 @@ pub struct People {
     /// The event stimuli alive now, and the noise each one made
     /// ([`m2_engine::stimulus`]).
     pub stimuli: m2_engine::stimulus::Store,
+    /// The vehicle she drives (its record number), while she drives one:
+    /// soldiers on to her chase it ([`m2_engine::ai_goals::chase`]).
+    pub her_driving: Option<u32>,
+    /// The vehicles moving near the people this frame: where, how fast,
+    /// half their width ([`Self::vehicles_near`]).
+    pub moving_vehicles: Vec<(Vec3, Vec3, f32)>,
+    /// The vehicles a soldier may take to chase her: each one's index
+    /// among the scene's vehicles, where it is, and the entrance he goes
+    /// to ([`UsableVehicle`]).
+    pub usable_vehicles: Vec<UsableVehicle>,
+    /// Soldiers who boarded a vehicle this frame: his spawn and the
+    /// vehicle's index, for the scene to seat him and hand it to the
+    /// pursuit's drivers.
+    pub boarded: Vec<(Option<u32>, usize, Option<&'static str>)>,
+    /// The AI's time budget a frame ([`m2_engine::ai_goals::Budget`]).
+    pub budget: m2_engine::ai_goals::Budget,
+    /// Minds the budget skipped, since the start (log).
+    pub skipped: u64,
     pub noise: m2_engine::stimulus::Noise,
     /// Soldiers who noticed an event stimulus, by its kind (each soldier
     /// once an event), for the log and the measurement.
@@ -5701,11 +6065,27 @@ impl People {
         let horn = self.horn;
         let events = self.stimuli.events.clone();
         let mut noticed: Vec<(usize, m2_engine::stimulus::Event, f32)> = Vec::new();
+        let moving = self.moving_vehicles.clone();
+        let usable = self.usable_vehicles.clone();
+        let mut boarded = Vec::new();
+        let her_driving = self.her_driving;
+        self.budget.start(self.npcs.len());
         // Sight checks so far this frame, across all of them.
         let mut looks = 0usize;
         let bodies: Vec<_> = self.vehicle_subjects.iter().map(|v| v.vehicle).collect();
         self.calm(dt);
-        for i in 0..self.npcs.len() {
+        for i in (0..self.npcs.len()).rev() {
+            // The AI's budget (0x822F8270): minds are stepped last to
+            // first; one past it neither senses nor thinks now, and keeps
+            // its time for its next update.
+            if !self.budget.may_run() {
+                self.npcs[i].mind_clock += dt;
+                self.skipped += 1;
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let mind_dt = std::mem::take(&mut self.npcs[i].mind_clock) + dt;
+            let dt = mind_dt;
             if !self.npcs[i].can_war() {
                 self.npcs[i].senses.forget_all();
                 if self.npcs[i].foe_at.take().is_some() {
@@ -5927,6 +6307,17 @@ impl People {
             for w in known.iter().filter(|w| !keep.contains(w)) {
                 n.senses.lose(*w);
             }
+            n.think_goals(
+                &events,
+                &moving,
+                her_driving,
+                threat,
+                &usable,
+                &mut boarded,
+                &mut self.rng,
+                dt,
+            );
+            self.budget.ran(started.elapsed().as_secs_f32() * 1000.0);
             match n.slot.who.filter(|&w| w != HER) {
                 Some(w) => {
                     let c = all.iter().find(|c| c.0 == w);
@@ -5965,6 +6356,8 @@ impl People {
                 }
             }
         }
+        self.budget.end();
+        self.boarded.extend(boarded);
         for (i, e, d) in noticed {
             *self.noticed.entry(e.kind).or_default() += 1;
             let side = self.npcs[i].faction.unwrap_or("no");
@@ -6667,6 +7060,21 @@ impl People {
     /// kills. Those who don't fight in its path (as wide as it is, and a
     /// little more) dive out of the way, but story characters. The number
     /// of soldiers killed.
+    /// The vehicles moving this frame, as [`Self::traffic`] takes them,
+    /// for the minds' step-aside and dive ([`m2_engine::ai_goals`]).
+    pub fn vehicles_near(&mut self, cars: &[(Mat4, Vec3, (Vec3, Vec3), f32)]) {
+        self.moving_vehicles = cars
+            .iter()
+            .map(|&(at, velocity, (lo, hi), _)| {
+                (
+                    at.transform_point3((lo + hi) * 0.5),
+                    velocity,
+                    (hi.x - lo.x) * 0.5,
+                )
+            })
+            .collect();
+    }
+
     pub fn traffic(
         &mut self,
         cars: &[(Mat4, Vec3, (Vec3, Vec3), f32)],
@@ -8031,6 +8439,7 @@ pub(crate) mod tests {
             breakup: None,
             parts: None,
             state_fx: Default::default(),
+            hardpoints: Default::default(),
             part_states: None,
             state_messages: Default::default(),
             looks: None,
@@ -9478,6 +9887,190 @@ pub(crate) mod tests {
     // event stimuli). Her, still or running 15 m behind one: whether he
     // hears her, by the default `StimulusModifier` on the schema's
     // `Audibility` of 40 (the hero's own is read from the data in game).
+    /// What a soldier is doing, for ai-minds.md's measurement: his top
+    /// goal and its priority, and his alert, target and flight.
+    fn doing(n: &Npc) -> String {
+        let goal = n.goals.top().map_or("-".to_owned(), |g| {
+            format!("{} {:.2}", g.kind.name(), g.priority)
+        });
+        format!(
+            "goal {goal}; alert {} target {} fleeing {}",
+            n.alert,
+            n.slot.who.map_or("-".to_owned(), |w| if w == HER {
+                "her".into()
+            } else {
+                format!("{w:x}")
+            }),
+            n.flee.is_some()
+        )
+    }
+
+    // ai-minds.md's measurement (checklist 10): a soldier's top goal each
+    // second with a pistol shot at 10 m and at 30 m, a car driven at him
+    // at 15 m/s, and her driving off from 20 m. Printed for the PR; the
+    // asserts pin what the goal list must do.
+    // The chase acted on: she drives off from 20 m with an empty jeep
+    // 10 m from the soldier on to her. He takes `drive` (9.6), plans run,
+    // stop, board, pursue, runs to its entrance and boards it; with the
+    // jeep gone from the usable list his plan's abort test ends it.
+    #[test]
+    fn a_soldier_runs_to_a_vehicle_and_boards_it_to_chase_her() {
+        let physics = ground();
+        let mut people = People::default();
+        let mut n = Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        );
+        n.faction = Some("Vza");
+        n.gun = Some(rifle());
+        n.landed = true;
+        n.spawn = Some(42);
+        people.npcs.push(n);
+        people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
+        people.her_arms = Some(Arms::Vehicle {
+            threat: 1.0,
+            priority: false,
+        });
+        people.her_driving = Some(VEHICLES + 9);
+        let jeep = UsableVehicle {
+            index: 3,
+            at: Vec3::new(10.0, 1.0, 0.0),
+            entrance: Vec3::new(8.0, 1.0, 0.0),
+        };
+        people.usable_vehicles = vec![jeep];
+        let mut boarded_at = None;
+        let mut first_goal = None;
+        for t in 0..200 {
+            let her = Vec3::new(0.0, 1.0, -20.0 - t as f32 * 0.1);
+            people.npcs[0].alert = true;
+            people.war(&physics, Some(her), 0.1);
+            if first_goal.is_none() {
+                first_goal = people.npcs[0].goals.top().map(|g| (g.kind, g.priority));
+            }
+            // His legs: toward where his brain wants him (the test moves
+            // him as `update` would, at run speed).
+            if let Some((_, to)) = people.npcs[0].board_to {
+                let n = &mut people.npcs[0];
+                let off = (to - n.character.position).with_y(0.0);
+                let step = off.normalize_or_zero() * 5.0;
+                n.character.velocity = if off.length() > 0.5 { step } else { Vec3::ZERO };
+                n.character.position += n.character.velocity * 0.1;
+            } else {
+                people.npcs[0].character.velocity = Vec3::ZERO;
+            }
+            if !people.boarded.is_empty() {
+                boarded_at = Some(t as f32 * 0.1);
+                break;
+            }
+        }
+        eprintln!(
+            "measure: she drives off from 20 m, a jeep 10 m off: goal {:?}, boarded after {:?} s",
+            first_goal, boarded_at
+        );
+        assert_eq!(
+            first_goal.map(|g| g.0),
+            Some(m2_engine::ai_goals::GoalKind::Drive)
+        );
+        assert_eq!(people.boarded, vec![(Some(42), 3, Some("Vza"))]);
+        assert!(boarded_at.is_some_and(|s| s < 4.0), "{boarded_at:?}");
+    }
+
+    #[test]
+    fn measure_soldiers_top_goals() {
+        let physics = ground();
+        let soldier = || {
+            let mut people = People::default();
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(0.0, 1.0, 0.0),
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            );
+            n.faction = Some("Vza");
+            n.gun = Some(rifle());
+            n.landed = true;
+            people.npcs.push(n);
+            people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
+            people
+        };
+        let mut tops = Vec::new();
+        for d in [10.0f32, 30.0] {
+            let mut people = soldier();
+            people.stimuli.shot(Vec3::new(d, 1.6, 0.0), None, 99, None);
+            for t in 0..30 {
+                people.war(&physics, None, 0.1);
+                people.stimuli.age(0.1);
+                if t % 10 == 9 {
+                    let line = doing(&people.npcs[0]);
+                    eprintln!("measure: shot at {d} m, {} s: {line}", t / 10 + 1);
+                    tops.push((d, line));
+                }
+            }
+        }
+        // A car at 15 m/s, from 45 m, straight at him.
+        let mut people = soldier();
+        let mut car_goals = Vec::new();
+        for t in 0..30 {
+            let at = Vec3::new(0.0, 1.0, 45.0 - 15.0 * 0.1 * t as f32);
+            let car = (
+                Mat4::from_translation(at),
+                Vec3::new(0.0, 0.0, -15.0),
+                (Vec3::new(-1.0, -0.5, -2.0), Vec3::new(1.0, 1.0, 2.0)),
+                1500.0,
+            );
+            people.vehicles_near(&[car]);
+            people.traffic(&[car], None);
+            people.war(&physics, None, 0.1);
+            if t % 10 == 9 || t == 25 {
+                let line = doing(&people.npcs[0]);
+                eprintln!(
+                    "measure: car at 15 m/s, {:.1} s ({:.0} m off): {line}",
+                    (t + 1) as f32 * 0.1,
+                    at.z
+                );
+                car_goals.push(line);
+            }
+        }
+        // Her driving off from 20 m at 10 m/s.
+        let mut people = soldier();
+        people.her_arms = Some(Arms::Vehicle {
+            threat: 1.0,
+            priority: false,
+        });
+        people.her_driving = Some(7);
+        let mut chase = Vec::new();
+        for t in 0..30 {
+            let her = Vec3::new(0.0, 1.0, -20.0 - t as f32);
+            people.npcs[0].alert = true;
+            people.war(&physics, Some(her), 0.1);
+            if t % 10 == 9 {
+                let line = doing(&people.npcs[0]);
+                eprintln!(
+                    "measure: she drives off from 20 m, {} s: {line}",
+                    t / 10 + 1
+                );
+                chase.push(line);
+            }
+        }
+        assert!(tops[0].1.contains("aimedscan"), "{:?}", tops[0]);
+        assert!(
+            car_goals.iter().any(|l| l.contains("react")),
+            "{car_goals:?}"
+        );
+        assert!(
+            chase
+                .iter()
+                .any(|l| l.contains("enter") || l.contains("drive")),
+            "{chase:?}"
+        );
+    }
+
     #[test]
     fn soldiers_notice_crashes_and_impacts_25_m_away() {
         use m2_engine::stimulus::EventKind;

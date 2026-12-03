@@ -58,12 +58,65 @@ in `MrxSupportData` and `MrxSupportManager`, which the port already runs.
   guid that thrown objects and projectiles carry (store 0x83656720,
   `RuntimeOwnerGuid`). The smoke grenade's own script
   (`MrxSupportManager`) asks this when it lands.
-- **Laser** (`LaserDesignator_Attach` 0x8228B160): where the laser hits a
-  body (not kind 1 or 12), the mark is linked to the hit part's
-  hardpoint (link table 0x83656008), so it moves with the target. Then
-  the script event `OnDesignate` runs with the mark, its owner and the
-  object hit.
+- **Sticking designators** (`LaserDesignator_Attach` 0x8228B160; the
+  name is historical). Round 64 found that this code runs from the
+  impact handler 0x8228B5F0 for any object with the `Sticky` component
+  (store 0x83655460), not for the laser. A sticky designator that hits a
+  body (not kind 1 or 12) is linked to the hit part's hardpoint (link
+  table 0x83656008), so it moves with the target. Then the script event
+  `OnDesignate` runs with the designator, its owner and the object hit.
+- **Laser**: see "The laser designator" below.
 - **Satellite**: script-driven; see `m2-alpha` `support.rs`.
+
+## The laser designator (round 64)
+
+**Traced** unless marked. The laser is a gun mode: `Gun_Update`
+0x8227F958 drives it for a gun whose flag byte +0x26 has bits 0x30 both
+set. Its state is the `RuntimeLaserDesignator` record (store
+0x83656FF8). The flag byte's bit 7 means the laser is on and bit 6 is
+the HUD's state; +4 is the lock timer and +8 the target object.
+`LaserDesignator_Update` 0x823911F0 (renamed this round) runs it each
+frame.
+
+- **Target object.** On first use it spawns a homing-target object
+  (`HomingTarget_Spawn`) at the gun's place and keeps its guid. Guided
+  ordnance can home on this object.
+- **Turning on.** The laser is on while fire is held and the gun has a
+  valid aim. Inferred: the condition is a record in store 0x83657FA8
+  with its +0x10C set. Turning on:
+  - resets the timer to 0;
+  - shows the target object (clears its hidden bit 0x40);
+  - sends the HUD event `LaserState` with `bActive` true and
+    `nTime` 1.0.
+- **Beam.** Every frame the laser is on, `Gun_UpdateTargetMarker`
+  0x82391090 moves the target object to the end of the gun's aim, and
+  the HUD marker is set there.
+- **Lock time: 1.0 s.** The timer adds the frame time while the laser is
+  on. On the frame it first reaches **1.0 s** (0x820BAEE8), the
+  designator's script callback runs once with the target object. The
+  callback is the one stored by `Airstrike.EquipDesignator` (store
+  0x83656850). The gun is then flagged done (store 0x83656838). Moving
+  the beam does not reset the timer; only turning the laser off and on
+  again does.
+- **After the lock** the laser can stay on, and the target object keeps
+  following the beam. Inferred: a guided strike keeps tracking where
+  the player points until release.
+- **Turning off.** The target object is hidden again and the HUD gets
+  `bActive` false.
+  - Before the lock (timer under 1 s): nothing else happens, and the
+    next press starts again from 0.
+  - After the lock (timer 1 s or more): the designator is taken from
+    the owner's hands (`Designator_Remove`), an event goes to the queue
+    at 0x8357F9B8 with the target object, and the target guid is
+    cleared.
+- **Placement.** The strike itself is placed by the mission script from
+  the target object it is handed. The engine supplies only the object
+  and keeps it on the beam.
+
+**Port:** `m2-alpha` `support.rs` uses an invented `LASE_TIME` of 1.5 s.
+It resets the hold whenever fire is released or the aim is lost, and it
+ends the call at the lock with a fixed point. The 360 locks at 1.0 s and
+keeps a target object on the beam until the laser is released.
 
 ## Ordnance
 
@@ -181,16 +234,163 @@ think, for a helicopter mind with a goal:
      above it, within **30 m** across the ground, and the predicted
      landing is within **15 m**.
 
-**Pickup** (`TaskHeliPickup_Think` 0x822AFF88). Traced:
+**Pickup** (`TaskHeliPickup_Think` 0x822AFF88, re-read in round 65).
+Traced:
 
-- It aims at the middle of the target's bounds (or its position).
-- It stops when the target is destroyed (health in store 0x83656558 at
-  0 or below).
-- It flies to the target until within the arrival radius; then lowers the
-  cable if it is not out (`Heli_PressWinch`); when the winch holds the
-  target (+0xBC), it marks it (flag 8) and climbs to 1.5 × the load's
-  height (`Heli_SettleHeight` 0x822D35A0); it hovers over the target
-  meanwhile.
+- It only runs for a helicopter (type byte 3); for anything else it ends
+  at once (result 3). If its way is blocked it sidesteps as above and
+  keeps running (result 2).
+- **Aim point:** the middle of the target's bounds turned into the world
+  (half the sum of the bounds' corners, rotated by the body and added to
+  its position); with no physics body, the target's position.
+- **Distance** is measured across the ground (X and Z only) from the
+  helicopter to that point, or from the hook (winch block +0xB0) once the
+  hook is out (flag 0x20). While the winch holds anything (flag 0x40 and
+  cargo +0xBC set) the distance counts as 0.
+- **Target gone:** if the target has a health record (store 0x83656558)
+  at 0 or below, the task ends (result 4).
+- **Picked flag:** once it has marked the pickup (flag 8) and the winch no
+  longer holds anything, the task ends (result 3).
+- It presses the winch button (`Heli_PressWinch`) every think until the
+  hook is out (flag 0x20).
+- Farther than its arrival radius (+0x2C0): fly to the aim point
+  (`Heli_FlyTo`, speed scale 1.0).
+- Within it:
+  - holding the target: mark it (flag 8) and settle at **1.5 ×** the
+    winch block's +0xC0 (`Heli_SettleHeight`); the task ends (result 3)
+    once +0x04 has passed **1.3 ×** +0xC0, else keeps running;
+  - holding something else: the task ends (result 4);
+  - else hover over the aim point (`Heli_HoverAt`, scale 1.0), and strictly
+    inside the radius also turn to face it (0x82855A28 on its transform,
+    then `Heli_SteerYaw` 0x822D3370).
+- **Open:** what the winch block's +0x04 and +0xC0 hold (they read as a
+  current and a wanted height) and which of results 3 and 4 the planner
+  counts as success.
+
+**Inferred:** the helicopter never steers the hook itself. It hovers over
+the target with the cable out, and the winch's own magnet (below) does
+the hooking.
+
+### The winch (round 65)
+
+The cable's update, payout, buttons and stretch test are already ported
+in `crates/m2-engine/src/winch.rs` and agree with the code (re-checked
+this round: links 2 × 0.08 m, at most max(7, trunc(Length × 6.25 + 1)),
+autodrop at max(4, trunc(x × 6.25)) links, 6 m/s out and 3 m/s in,
+stretch at 4 × or 1.21 × mean squared length, 0.2 s). What follows is the
+part the port still lists as not ported. Traced unless marked.
+
+**Rope length.** `Length` (default **5 m**) gives the link count above, so
+a default winch hangs 32 links, 5.12 m. Each step's payout adds
+trunc(speed × dt ÷ 0.16) links plus a carried fraction (+0x16C).
+
+**Deploying near the ground** (`Winch_AddLinks` 0x821962B8, first links
+only). Before the first link goes out it reads the hook model's bounds
+(resource 0x42740E1B / 0x5B724250: its field 4 into +0x1F4, else 0.3,
+and its field 1 into +0x1F8, else −0.3), finds the winch bone, and casts a ray from **0.1 m
+above** the bone straight down to **0.4 + |+0x1F4| + |+0x1F8|** below it
+(1.0 m with the defaults), filter 0x023363DA, passing the helicopter's
+handle (**Inferred:** so the ray skips it). If
+it hits, the winch goes back to retracted (state 0) and nothing goes out.
+The first payout always puts out two links.
+
+**Hooking** (`Winch_TryAttach` 0x82195C30, called by the magnet and by
+`AttachCargoToWinch`). Only while deployed or deploying (states 1, 2).
+The target must:
+
+- have a physics body that is active (its vtable +0xC0 check);
+- have no hardpoint keyed **0xD2111B26** (the port's `NOT_CONNECTABLE`);
+- have a part with id 0xFFFF / 0xEEEE (its main part).
+
+It then takes, of the target's hardpoints (store 0x83652244), the one
+nearest the hook point (0x82196238). With none, it builds a hang point
+from the body's transform (`Winch_FallbackHangPoint` 0x82197C28, VMX;
+**Open**). It lets go of any old cargo, then joins
+(`Winch_AttachCargo` 0x82195E58), which needs **7 or more links out**:
+
+- stores the hang transform (+0x180), the cargo (+0x170) and its part key
+  (+0x174);
+- tells the player code the offset from the cargo part to the hook point
+  (`Winch_PlayerHook`, kind 1);
+- puts the end link in the cargo's collision group (its group | 0x1B) and
+  refreshes its filter (`HkWorld_UpdateFilterOnEntity` 0x82626948);
+- sets the cargo body's +0xC4 flag to 1 and posts event 1 to 0x83232C58.
+
+**Lift. Traced:** there is no lift force on the cargo. The cargo hangs
+from the end link by a joint (built in 0x82196BB8, VMX), and the chain of
+links carries it. What the helicopter feels comes through the chain. The
+links' masses are in `winch.rs`.
+
+**Letting go** (`Winch_ReleaseCargo` 0x82195FF8). It runs when:
+
+- a button drops the cargo;
+- the cable stretches for 0.2 s;
+- reeling in reaches the autodrop count (`Winch_RemoveLinks` 0x82197360);
+- the cargo's body goes inactive, or its hung part (+0x174) is gone.
+
+Each step:
+
+- `Winch_PlayerHook` kind 0 and event 2 to 0x83232C58;
+- the cargo's +0xC4 flag back to 0, and its vtable +0x24 is called;
+- **if the cargo is a kind-2 body and the helicopter's vtable +0x30
+  check is true**, each of its parts gets Havok property **0x2006 = 120.0**
+  (`HkProps_Set` 0x8262BC50 or `HkProps_Add` 0x8262BB10). Property
+  0x2006 is a **one-shot collision-size multiplier** (round 67; see below);
+- cargo and part key cleared; the end link goes back to its own group
+  (+0x158) and is refreshed; the joint is rebuilt; +0x168 (time hung
+  empty) goes back to 0.
+
+**Property 0x2006 (round 67).** `Contact_PostCollisionEvent` 0x82162BB8
+builds the collision event for each new contact. It is called from
+`Contact_Post` 0x821639A4 and from 0x82153238. It does nothing when the
+relative-velocity vector's squared length is over 1e16 (0x820F9740) or
+when either side has no physics actor. The rest:
+
+- It checks the first body, then the second, for property 0x2006
+  (`PhysBody_FindProperty`). The first one that has it gives its value as
+  a multiplier, default **1.0**. That actor then loses the property from
+  **every** part (`HkProps_Remove` 0x8262BBA0), so it applies once.
+- The lookup is skipped when either side is a winch actor (kind 9).
+- The event's size is the multiplier × (field +0x2C ÷ the contact count
+  × field +0x34) of the contact record, passed to 0x82163B80. The event
+  goes to the collision queue 0x8320C6F0.
+- That queue feeds the effects (strength 20 or more, [vfx.md](vfx.md))
+  and the crash damage (0x8228B5F0: under 5 nothing, else a hundredth of
+  the size through the damage table; `crush.rs`).
+
+So a car the winch lets go of has its first contact after the release
+(normally its landing) count **120 ×** as big, for both the effects and
+the crash damage. Then it is back to normal. **Inferred:** this is how
+a car dropped from the winch lands hard enough to wreck itself or what
+it lands on. **Open:** what the helicopter's vtable +0x30 check is (it
+gates the mark).
+
+**The magnet** (`Winch_Magnet` 0x82197710): deployed or deploying, no
+cargo, **more than 6 links**, and hung empty for **more than 2.0 s**
+(+0x168, which counts up only while not retracted and empty). Then a
+sphere search about the hook (VMX; the port has it).
+
+**Each step** (`Winch_Update` 0x82195780) also does two things through
+VMX code. **Open:** when the helicopter's height is under **−5 m**, or
+it is deploying empty, and when it is going down (height change ÷ dt
+below 0).
+
+## Port checklist (round 65)
+
+1. **Ground check on deploy.** Before the first links, ray down from
+   0.1 m above the bone to 1.0 m below (0.4 + 0.3 + 0.3); on a hit stay
+   retracted.
+2. **Hooking rules.** Need 7+ links, an active body, its main part and no
+   0xD2111B26 hardpoint; hang from the nearest hardpoint.
+3. **Release.** Clear the cargo. For a car (kind 2) under a qualifying
+   helicopter, mark it so its next collision event is 120 × as big, once
+   (below).
+4. **AI pickup.** Hover with the cable out, let the magnet hook; then
+   settle at 1.5 × the wanted height and finish past 1.3 ×.
+
+**Measure:** a unit test with a default winch over flat ground 0.8 m
+under the bone: pressing pay-out leaves it retracted; at 1.2 m it
+deploys. Today's port deploys at any height.
 
 **Flying** (`Heli_FlyTo` 0x822D43A8). Traced in outline: it turns its
 heading and pitch towards the point at most π/2 × dt a frame (dt capped
@@ -221,7 +421,10 @@ slowing curve (0x822D3CB0, 0x822D40E0).
    the hover drop and the drop on the move above, and fly away 1000 m
    once empty.
 7. **Helicopter pickup.** As above.
-8. **Laser.** Link the mark to the hit part and fire `OnDesignate`.
+8. **Laser.** Lock at 1.0 s of laser time (not the invented 1.5 s), hand
+   the script a target object that follows the beam until release, and
+   take the designator away on release after a lock. Sticky designators
+   link to the hit part and fire `OnDesignate`.
 
 **Measure:** a unit test with a cone of 10 at speed 40 and cone 30°:
 every bomblet's speed is within 34..46 m/s and its tilt within
@@ -247,6 +450,23 @@ the helicopter lets go only within 2 m of the point.
 | 0x822D39F0 | `Heli_HoverAt` | Hover over a point |
 | 0x822D3238 | `Heli_PressWinch` | Press the winch action |
 | 0x822D35A0 | `Heli_SettleHeight` | Settle at a height |
+| 0x82195780 | `Winch_Update` | The winch's physics step |
+| 0x82195C30 | `Winch_TryAttach` | Pick a hang point and hook |
+| 0x82195E58 | `Winch_AttachCargo` | Join the cargo (7+ links) |
+| 0x82195FF8 | `Winch_ReleaseCargo` | Let the cargo go |
+| 0x821952E8 | `WinchPhys_Construct` | Build the winch actor |
+| 0x82197FC0 | `Winch_Reel` | Pay out or reel in by speed |
+| 0x821962B8 | `Winch_AddLinks` | Add links; ground check first |
+| 0x82197360 | `Winch_RemoveLinks` | Take links in |
+| 0x82197710 | `Winch_Magnet` | Hook after 2 s empty |
+| 0x82198308 | `Winch_StretchCheck` | Drop or reel in when stretched |
+| 0x82198118 | `Winch_OnAction` | The two winch buttons |
+| 0x82197C28 | `Winch_FallbackHangPoint` | Hang point with no hardpoint |
+| 0x82626948 | `HkWorld_UpdateFilterOnEntity` | Refresh a body's collision filter |
+| 0x8262BC50 | `HkProps_Set` | Set an existing body property |
+| 0x8262BB10 | `HkProps_Add` | Add a body property |
+| 0x8262BBA0 | `HkProps_Remove` | Remove a body property |
+| 0x82162BB8 | `Contact_PostCollisionEvent` | Build and queue a contact's collision event |
 | 0x822D3370 | `Heli_SteerYaw` | Yaw input towards a heading |
 | 0x8282EEB8 | `MusicDeck_Init` | A deck's start state (fade 1.5 s) |
 

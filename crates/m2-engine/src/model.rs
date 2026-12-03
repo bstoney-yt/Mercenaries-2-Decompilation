@@ -952,6 +952,187 @@ impl MorphedFace {
     }
 }
 
+/// A model's hardpoints, as the 360 finds one by name: from the 360
+/// code, `Hardpoint_FindInModel`'s model lookup (0x82426B00 through
+/// 0x82429658) hashes the name into the model's own node table and takes
+/// that node's transform, so a hardpoint is a node of the model. Each
+/// node's name hash and model-space transform, in node order.
+pub fn hardpoints(model: &Model<'_>) -> Vec<(u32, Mat4)> {
+    (0..model.nodes.len())
+        .filter_map(|n| {
+            let n = u16::try_from(n).ok()?;
+            Some((
+                model.nodes[usize::from(n)].name_hash,
+                model.node_to_model(n)?,
+            ))
+        })
+        .collect()
+}
+
+/// The model-space transform of the hardpoint named `name` (a name
+/// hash) among `hardpoints`: the first node of that name.
+pub fn hardpoint(hardpoints: &[(u32, Mat4)], name: u32) -> Option<Mat4> {
+    hardpoints.iter().find(|(h, _)| *h == name).map(|&(_, m)| m)
+}
+
+/// The segments a mesh effect covers on `model`, as the 360's
+/// `MeshEmit_Walk` (0x821EA888) and `MeshEmit_Place` (0x821EB2A8) pick
+/// them. From the 360 code:
+/// - a segment counts when its node is shown, or `use_invisible`
+///   (template `UseInvisibleNodes`, slot +0x7A5 bit 0x80) is set
+///   (`hidden` per node, slot table +0x218);
+/// - with a `hardpoint` (name hash, 0 for none), only segments whose node
+///   is that node or under it;
+/// - of those, only the level of detail that is the coarsest of their
+///   finest ones (each segment's lowest set LOD bit, the highest of those).
+fn mesh_segments<'m>(
+    model: &'m Model<'_>,
+    hardpoint: u32,
+    use_invisible: bool,
+    hidden: Option<&[bool]>,
+) -> Vec<&'m m2_assets::model::Segment> {
+    let under = |node: u16| {
+        let mut at = Some(node);
+        while let Some(n) = at {
+            let Some(rec) = model.nodes.get(usize::from(n)) else {
+                return false;
+            };
+            if rec.name_hash == hardpoint {
+                return true;
+            }
+            at = rec.parent;
+        }
+        false
+    };
+    let counts = |s: &m2_assets::model::Segment| {
+        (use_invisible
+            || !hidden.is_some_and(|h| h.get(usize::from(s.node)).copied().unwrap_or(false)))
+            && (hardpoint == 0 || under(s.node))
+    };
+    let Some(lod) = model
+        .segments
+        .iter()
+        .filter(|s| counts(s) && s.lod_mask != 0)
+        .map(|s| s.lod_mask.trailing_zeros())
+        .max()
+    else {
+        return Vec::new();
+    };
+    model
+        .segments
+        .iter()
+        .filter(|s| counts(s) && s.in_lod(lod))
+        .collect()
+}
+
+/// A primitive group's vertex positions as the stream holds them.
+fn group_positions(group: &m2_assets::model::PrimitiveGroup<'_>) -> Vec<Vec3> {
+    group
+        .decl
+        .find(DeclUsage::Position, 0)
+        .and_then(|e| group.vertices.read(e))
+        .unwrap_or_default()
+        .iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .collect()
+}
+
+/// The triangles a `Mesh` effect (kind 1) gives off over on `model`
+/// ([`mesh_segments`]): each draw range's strip read as triangles
+/// `i, i + 1, i + 2` for `i` over its primitive count, skipping any with a
+/// 0xFFFF index. Each comes with its corners in model space (its node's
+/// transform applied), in the strip's winding order (from the 360 code,
+/// 0x821EB2A8: the first corner, then the other two swapped on every
+/// other triangle from the range's start or the last skipped one), and
+/// its area as the count takes it: half |(c - b) x (a - b)| of the
+/// untransformed vertices (0x821EA888's VMX128 pass).
+///
+/// Inferred: the 360's range list (+0xD8, 16-byte records: start +4,
+/// primitive count +8) is the PC `PRMT` draw ranges, whose layout it
+/// matches.
+pub fn mesh_triangles(
+    model: &Model<'_>,
+    hardpoint: u32,
+    use_invisible: bool,
+    hidden: Option<&[bool]>,
+) -> Vec<([Vec3; 3], f32)> {
+    let mut out = Vec::new();
+    for s in mesh_segments(model, hardpoint, use_invisible, hidden) {
+        let (Some(geometry), Some(node)) = (model.geometry(s.slot), model.node_to_model(s.node))
+        else {
+            continue;
+        };
+        for group in &geometry.groups {
+            let at = group_positions(group);
+            for r in &group.material_ranges {
+                let start = r.start_index as usize;
+                let mut restart = start;
+                for i in start..start + usize::from(r.primitive_count) {
+                    let Some(t) = group.indices.get(i..i + 3) else {
+                        break;
+                    };
+                    if t.contains(&0xffff) {
+                        restart = i + 1;
+                        continue;
+                    }
+                    let (Some(&a), Some(&b), Some(&c)) = (
+                        at.get(usize::from(t[0])),
+                        at.get(usize::from(t[1])),
+                        at.get(usize::from(t[2])),
+                    ) else {
+                        continue;
+                    };
+                    let area = 0.5 * (c - b).cross(a - b).length();
+                    let (b, c) = if (i - restart).is_multiple_of(2) {
+                        (b, c)
+                    } else {
+                        (c, b)
+                    };
+                    out.push(([a, b, c].map(|p| node.transform_point3(p)), area));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The box a `BBox4Sides` or `BBox5Sides` effect (kinds 4, 5) gives off
+/// around on `model` ([`mesh_segments`]): from the 360 code (0x821EA888's
+/// box pass), the union of each segment's geometry box turned into model
+/// space by its node (0x821E99F8). Inferred: the geometry's box (its
+/// vtable +0x18, +0x1C) is its vertices' bounds.
+pub fn mesh_box(
+    model: &Model<'_>,
+    hardpoint: u32,
+    use_invisible: bool,
+    hidden: Option<&[bool]>,
+) -> Option<(Vec3, Vec3)> {
+    let mut out: Option<(Vec3, Vec3)> = None;
+    for s in mesh_segments(model, hardpoint, use_invisible, hidden) {
+        let (Some(geometry), Some(node)) = (model.geometry(s.slot), model.node_to_model(s.node))
+        else {
+            continue;
+        };
+        let points: Vec<Vec3> = geometry.groups.iter().flat_map(group_positions).collect();
+        let Some(first) = points.first() else {
+            continue;
+        };
+        let (lo, hi) = points
+            .iter()
+            .fold((*first, *first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        for k in 0..8 {
+            let corner = Vec3::new(
+                if k & 1 == 0 { lo.x } else { hi.x },
+                if k & 2 == 0 { lo.y } else { hi.y },
+                if k & 4 == 0 { lo.z } else { hi.z },
+            );
+            let p = node.transform_point3(corner);
+            out = Some(out.map_or((p, p), |(a, b)| (a.min(p), b.max(p))));
+        }
+    }
+    out
+}
+
 /// How far a weight must move before a face is blended again.
 const MORPH_STEP: f32 = 1.0 / 256.0;
 
@@ -1080,6 +1261,9 @@ pub struct CpuModel {
     /// The effects its part states start (`StartEmitter`), by state
     /// ([`StateFx`]).
     pub state_fx: std::sync::Arc<Vec<StateFx>>,
+    /// Its hardpoints: each node's name hash and model-space transform,
+    /// in node order ([`hardpoints`]).
+    pub hardpoints: std::sync::Arc<Vec<(u32, Mat4)>>,
     /// Its part state machines and its nodes' name hashes, for running
     /// them once its object is destroyed ([`crate::part_runner`]).
     pub part_states: Option<std::sync::Arc<(m2_assets::model::PartStates, Vec<u32>)>>,
@@ -1581,6 +1765,7 @@ impl CpuModel {
             breakup: None,
             parts,
             state_fx: std::sync::Arc::new(StateFx::of(model)),
+            hardpoints: std::sync::Arc::new(hardpoints(model)),
             part_states: model.states.as_ref().map(|st| {
                 std::sync::Arc::new((
                     st.clone(),
@@ -1745,6 +1930,7 @@ pub struct GpuModel {
     /// Per node, hidden whatever the state ([`hide`](Self::hide)).
     forced: Vec<bool>,
     /// The effects its part states start ([`CpuModel::state_fx`]).
+    pub hardpoints: std::sync::Arc<Vec<(u32, Mat4)>>,
     pub state_fx: std::sync::Arc<Vec<StateFx>>,
     /// Its part state machines and its nodes' name hashes, for running
     /// them once its object is destroyed ([`crate::part_runner`]).
@@ -2012,6 +2198,7 @@ impl GpuModel {
             track_travel: 0.0,
             parts: cpu.parts.clone(),
             state_fx: cpu.state_fx.clone(),
+            hardpoints: cpu.hardpoints.clone(),
             part_states: cpu.part_states.clone(),
             state_messages: cpu.state_messages.clone(),
             parts_hidden: None,
@@ -2340,6 +2527,16 @@ impl GpuModel {
             }
         }
         Some(mask)
+    }
+
+    /// Per node, whether it is hidden as the model stands now: its parts'
+    /// states when they have changed anything, else intact or wrecked.
+    pub fn hidden_now(&self) -> Vec<bool> {
+        self.parts_hidden
+            .as_deref()
+            .filter(|_| !self.wrecked)
+            .unwrap_or(&self.hidden[usize::from(self.wrecked)])
+            .to_vec()
     }
 
     /// As [`shown`](Self::shown), in look `look` (per node, hidden) when
@@ -3012,5 +3209,18 @@ mod complete_mips_tests {
         let mut empty = texture(16, 16, 0);
         complete_mips(&mut empty);
         assert!(empty.mips.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hardpoint_tests {
+    use super::*;
+
+    #[test]
+    fn a_hardpoint_is_the_first_node_of_its_name() {
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
+        let nodes = [(1, at(1.0)), (0x15c0_2da4, at(2.0)), (0x15c0_2da4, at(3.0))];
+        assert_eq!(hardpoint(&nodes, 0x15c0_2da4), Some(at(2.0)));
+        assert_eq!(hardpoint(&nodes, 9), None);
     }
 }

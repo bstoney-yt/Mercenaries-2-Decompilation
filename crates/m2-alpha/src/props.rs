@@ -1696,8 +1696,9 @@ impl Props {
     /// unless it is shown and its model has loaded.
     /// What `entity`'s model starts on entering part state `state` (its
     /// `StartEmitter`s, [`m2_engine::StateFx`]): each effect template's
-    /// name hash and where, in the world (at the prop for a locator the
-    /// model doesn't carry; inferred).
+    /// name hash and where, in the world. From the 360 code: one on a
+    /// hardpoint the model doesn't have starts nothing (0x8222FA68 returns
+    /// when 0x8241E720 finds no node of that name).
     pub fn state_effects(&self, entity: u32, state: u32) -> Vec<(u32, Vec3)> {
         let Some((placed, _)) = self.placed_bounds(entity) else {
             return Vec::new();
@@ -1713,10 +1714,7 @@ impl Props {
             .state_fx
             .iter()
             .filter(|fx| fx.state == state)
-            .map(|fx| {
-                let at = fx.at.unwrap_or(Vec3::ZERO);
-                (fx.effect, placed.transform_point3(at))
-            })
+            .filter_map(|fx| Some((fx.effect, placed.transform_point3(fx.at?))))
             .collect()
     }
 
@@ -1744,6 +1742,26 @@ impl Props {
             }
         }
         out
+    }
+
+    /// Shown prop `entity`'s hardpoint `name` (a name hash), as the
+    /// 360's `Hardpoint_FindInModel` finds it on a model without a
+    /// skeleton ([`m2_engine::model::hardpoint`]): its place and turn on
+    /// the prop, and the prop's place and turn. `None` when the prop isn't
+    /// shown, its model hasn't loaded, or no node of it has that name.
+    pub fn hardpoint(&self, entity: u32, name: u32) -> Option<((Vec3, Quat), (Vec3, Quat))> {
+        let p = self.shown.get(&entity)?;
+        let m = self.models.get(&p.model)?.as_ref()?;
+        let at = m2_engine::model::hardpoint(&m.gpu.hardpoints, name)?;
+        let (_, turn, place) = at.to_scale_rotation_translation();
+        Some(((place, turn), (p.position, p.rotation)))
+    }
+
+    /// Per node of shown prop `entity`'s model, whether it is hidden as
+    /// the prop stands now; `None` unless its model has loaded.
+    pub fn hidden_now(&self, entity: u32) -> Option<Vec<bool>> {
+        let p = self.shown.get(&entity)?;
+        Some(self.models.get(&p.model)?.as_ref()?.gpu.hidden_now())
     }
 
     pub fn placed_bounds(&self, entity: u32) -> Option<(Mat4, (Vec3, Vec3))> {

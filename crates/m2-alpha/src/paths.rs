@@ -180,7 +180,8 @@ impl PathMoves {
                 return true;
             }
             if m.next >= m.route.len() {
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     VehicleControls {
                         parked: true,
@@ -249,7 +250,7 @@ impl PathMoves {
                 );
             }
             m.steps += 1;
-            physics.drive(id, controls);
+            crate::traffic::drive_ai(physics, id, controls);
             true
         });
     }

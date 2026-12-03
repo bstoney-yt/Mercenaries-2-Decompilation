@@ -317,12 +317,15 @@ pub enum Command {
     },
     /// `Camera.SetYaw`: the camera turned to this yaw (radians).
     CameraYaw(f32),
-    /// `ObjectState.StartEmitter` / `StopEmitter`: an emitter of an
-    /// object's state, by the two name hashes the scripts give.
+    /// `ObjectState.StartEmitter` / `StopEmitter` (0x823341F0,
+    /// 0x82334298): an effect template started on the object's hardpoint,
+    /// or stopped, by the two name hashes the scripts give. From the 360
+    /// code: the second argument is the hardpoint `Effect_StartOnHardpoint`
+    /// (0x8222FA68) places it on, the third the template it spawns.
     Emitter {
         guid: u32,
-        state: u32,
-        emitter: u32,
+        hardpoint: u32,
+        effect: u32,
         on: bool,
     },
     /// `Object.PlayMaterialAnimation(object, name, loop)`.
@@ -1039,6 +1042,9 @@ pub struct ScriptWorld {
     pub ai_states: HashMap<(u32, String), bool>,
     /// `Pg.StartHeliWaveSpawner`'s waves under way.
     pub heli_waves: crate::heliwaves::HeliWaves,
+    /// Faction skirmishes ([`crate::skirmish`]): the scripts' tables and
+    /// formations, and the placed `SkirmishZone` points.
+    pub skirmishes: crate::skirmish::Skirmishes,
     /// How each person regards another (`Ai.SetFeeling`), by (person,
     /// other).
     pub feelings: HashMap<(u32, u32), f32>,
@@ -2295,6 +2301,49 @@ impl crate::heliwaves::WaveWorld for ScriptWorld {
     }
 }
 
+impl crate::skirmish::SkirmishWorld for ScriptWorld {
+    fn relation(&self, a: u32, b: u32) -> f32 {
+        let name = |h: u32| {
+            FACTIONS
+                .iter()
+                .find(|f| m2_assets::name_hash(f) == h)
+                .map(|f| f.to_ascii_lowercase())
+        };
+        match (name(a), name(b)) {
+            (Some(x), Some(y)) => match self.relations.get(&(x.clone(), y.clone())) {
+                Some(&r) => r,
+                None if x == y => RELATION_LIMIT,
+                None => 0.0,
+            },
+            _ => 0.0,
+        }
+    }
+    fn object(&self, guid: u32) -> Option<([f32; 3], f32)> {
+        self.objects.get(&guid).map(|o| (o.position, o.yaw))
+    }
+    fn spawn(&mut self, template: u32, at: [f32; 3], yaw: f32) -> Option<u32> {
+        let name = self.objects.get(&template)?.name.clone();
+        Some(ScriptWorld::spawn(self, name, at, yaw))
+    }
+    fn done(&self, guid: u32) -> bool {
+        self.objects.get(&guid).is_none_or(|o| !o.alive)
+    }
+    fn move_to(&mut self, guid: u32, at: [f32; 3]) -> bool {
+        if !self.objects.contains_key(&guid) {
+            return false;
+        }
+        self.commands.push(Command::Goal {
+            guid,
+            goal: "MoveTo".into(),
+            location: Some(at),
+            target: None,
+            haste: None,
+            path: None,
+        });
+        true
+    }
+}
+
 type Native = fn(&mut ScriptWorld, &Lua, &[Value]) -> mlua::Result<MultiValue>;
 
 /// Natives ported from the 360 code one by one (the PMC thread's share of
@@ -2468,15 +2517,15 @@ fn install_ported(
             Some(Value::Integer(i)) => Some(*i as u32),
             _ => None,
         };
-        let (Some(guid), Some(state), Some(emitter)) =
+        let (Some(guid), Some(hardpoint), Some(effect)) =
             (id(a.first()), hash(a.get(1)), hash(a.get(2)))
         else {
             return values([Value::Nil]);
         };
         w.commands.push(Command::Emitter {
             guid,
-            state,
-            emitter,
+            hardpoint,
+            effect,
             on,
         });
         values([])
@@ -2632,6 +2681,77 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
     add(&pg, "StopHeliWaveSpawner", |w, _, _| {
         w.heli_waves.stop();
+        values([])
+    })?;
+    // Faction skirmishes ([`crate::skirmish`]; natives 0x8233A9B8,
+    // 0x8233AF50 and 0x8233B128). All three return nothing.
+    add(&pg, "SetSkirmishTable", |w, _, a| {
+        if let Some(Value::Table(t)) = a.first()
+            && let Some(faction) = id(Some(&t.raw_get::<Value>("Faction")?))
+            && let Some(kind) = num(Some(&t.raw_get::<Value>("Type")?))
+            && let Value::Table(list) = t.raw_get::<Value>("list")?
+        {
+            let n = list.raw_len();
+            let mut pairs = Vec::new();
+            for k in (1..=n).step_by(2) {
+                let template = id(Some(&list.raw_get::<Value>(k)?));
+                let weight = num(Some(&list.raw_get::<Value>(k + 1)?)).unwrap_or(0.0);
+                if let Some(t) = template.filter(|t| w.objects.contains_key(t)) {
+                    pairs.push((t, weight as u32));
+                }
+            }
+            if kind >= 0.0 {
+                w.skirmishes.set_table(faction, kind as usize, &pairs);
+            }
+        }
+        values([])
+    })?;
+    add(&pg, "AddSkirmishTemplate", |w, _, a| {
+        if let Some(Value::Table(t)) = a.first() {
+            let name = match t.raw_get::<Value>("name")? {
+                Value::String(s) => Some(m2_assets::name_hash(&s.to_string_lossy())),
+                v => id(Some(&v)),
+            };
+            if let (Some(name), Value::Table(setup), Some(faction)) = (
+                name,
+                t.raw_get::<Value>("setup")?,
+                id(Some(&t.raw_get::<Value>("Faction")?)),
+            ) {
+                let mut rows = Vec::new();
+                for k in 1..=setup.raw_len() {
+                    let Value::Table(r) = setup.raw_get::<Value>(k)? else {
+                        continue;
+                    };
+                    let Value::Table(places) = r.raw_get::<Value>(1)? else {
+                        continue;
+                    };
+                    let places = (1..=places.raw_len().min(crate::skirmish::MAX_PLACES))
+                        .filter_map(|i| num(Some(&places.raw_get::<Value>(i).ok()?)))
+                        .map(|v| v as i32)
+                        .collect();
+                    let float = |i| num(Some(&r.raw_get::<Value>(i).ok()?));
+                    rows.push(crate::skirmish::Row {
+                        places,
+                        floats: [float(2).unwrap_or(0.0), float(3).unwrap_or(0.0)],
+                    });
+                }
+                w.skirmishes.add_formation(crate::skirmish::Formation {
+                    name,
+                    faction,
+                    rows,
+                });
+            }
+        }
+        values([])
+    })?;
+    add(&pg, "SetGlobalSkirmishState", |w, _, a| {
+        let on = match a.first() {
+            Some(Value::Boolean(b)) => *b,
+            v => num(v).is_some_and(|n| n != 0.0),
+        };
+        let mut s = std::mem::take(&mut w.skirmishes);
+        s.set_on(on, &*w);
+        w.skirmishes = s;
         values([])
     })?;
     // The pursuit ([`Pursuit`]).
@@ -8925,6 +9045,53 @@ mod tests {
         }
         host.lua().load("Pg.StopHeliWaveSpawner()").exec().unwrap();
         assert!(!world.borrow().heli_waves.running());
+    }
+
+    // A script fills the skirmish tables (none of the shipped scripts
+    // does); two hostile points then spawn their squads and send each
+    // person to their place.
+    #[test]
+    fn script_filled_skirmish_tables_spawn_squads_at_paired_points() {
+        let (host, world) = setup();
+        let (vz, china) = (m2_assets::name_hash("VZ"), m2_assets::name_hash("China"));
+        let n: i64 = host
+            .lua()
+            .load(format!(
+                "local c = Pg.GetGuidByName('Carbine')
+                 Pg.SetSkirmishTable({{ Faction = {vz}, Type = 1, list = {{ c, 1 }} }})
+                 Pg.SetSkirmishTable({{ Faction = {china}, Type = 2, list = {{ c, 1, 'nothing', 2 }} }})
+                 Pg.AddSkirmishTemplate({{ name = 'VzLine', Faction = {vz}, setup = {{ {{ {{ 1, 0, 1 }} }} }} }})
+                 Pg.AddSkirmishTemplate({{ name = 'ChinaPair', Faction = {china},
+                   setup = {{ {{ {{ 2 }} }}, {{ {{ -2 }}, 1.5, 2 }} }} }})
+                 return select('#', Pg.SetGlobalSkirmishState(true))"
+            ))
+            .eval()
+            .unwrap();
+        assert_eq!(n, 0);
+        let mut w = world.borrow_mut();
+        assert_eq!(w.skirmishes.formations.len(), 2);
+        assert_eq!(w.skirmishes.formations[1].rows[1].floats, [1.5, 2.0]);
+        assert_eq!(w.skirmishes.tables[&china][2].templates.len(), 1);
+        w.relations.insert(("vz".into(), "china".into()), -80.0);
+        w.insert(80, Object::new("SkirmishPointA", [0.0, 0.0, 0.0]));
+        w.insert(81, Object::new("SkirmishPointB", [0.0, 0.0, 60.0]));
+        w.take_commands();
+        let mut s = std::mem::take(&mut w.skirmishes);
+        assert!(s.register(80, m2_assets::name_hash("VzLine"), [0.0; 3], &*w));
+        assert!(s.register(81, m2_assets::name_hash("ChinaPair"), [0.0, 0.0, 60.0], &*w));
+        assert_eq!(s.fighting.len(), 2);
+        s.tick(&mut *w);
+        w.skirmishes = s;
+        let commands = w.take_commands();
+        let spawns = commands
+            .iter()
+            .filter(|c| matches!(c, Command::Spawn { what, .. } if what.eq_ignore_ascii_case("carbine")))
+            .count();
+        let moves = commands
+            .iter()
+            .filter(|c| matches!(c, Command::Goal { goal, .. } if goal == "MoveTo"))
+            .count();
+        assert_eq!((spawns, moves), (4, 4));
     }
 
     #[test]
