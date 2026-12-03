@@ -3,7 +3,8 @@
 This is the tracker described in [README.md](README.md). It reflects
 `main` at `de7ea9d` (2026-10-26), and code references point to that commit.
 Records A6 and P3 and the "Still invented" list were refreshed on
-2026-12-01.
+2026-12-01. The [port queue](#port-queue-from-the-360-deep-reads-rounds-56-to-77)
+was added on 2026-12-03.
 
 **Audit limits.** This first pass is based only on the code and the
 project's notes. None of it has been checked against footage, the game's
@@ -33,7 +34,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
 | [A4](#a4) | Upper/lower-body split derived from the skeleton; tables' `PartitionMask` unread | Animation/movement | P2 | Data, Ghidra |
-| [A5](#a5) | Jump and landing: invented take-off speed, pelvis pinned during the clip | Animation/movement | P2 | Data, footage |
+| [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
@@ -54,6 +55,73 @@ available, (6) Correction, (7) Verification and (8) Risk.
 Animation gaps A1 to A4 share one root cause. The game's animation tables
 hold transition, time-scale and layering data that our runtime does not
 read yet. Investigate them together (roadmap stage F1).
+
+## Port queue from the 360 deep reads (rounds 56 to 77)
+
+One ranked list of every port checklist item from rounds 56 to 77 (rows 25 to 27 from round 78, 28 to 30 from round 79) that
+still needs work, added 2026-12-03. The most visible to a player comes
+first. Each row gives the 360 evidence, the port file to change and a
+one-line test that pins the 360's behavior. **Inv.** marks a row whose
+port code today is an invented stand-in (also in "Still invented"
+below); **Bug** marks port code that misreads traced behavior. The
+details are in the linked page.
+
+| # | What | 360 | Port file | Test | Today |
+|---|---|---|---|---|---|
+| 1 | Player healing: 7.5 s after the last hit (4 s in survival), each tick heals 3% of the missing health (at least 1, twice in a seat), next tick max(2.5 / amount, 0.3) s later ([death.md](death.md)) | hero script 0x51728909; no engine regen | `m2-alpha` `combat.rs` (`REGEN_AFTER`, `REGEN_RATE`) | From 10 health of 100, nothing before 7.5 s; the first tick adds 2.7 and the next comes 0.93 s later | **Inv.** 4 s, then 25 a second |
+| 2 | Vehicle disguise: a horn press, a shot from the vehicle, a hit of 1.0+ it deals to a character (a run-over; corrected round 83: not a hit it takes) or an AI rider blows it to 0; refills over `GainTime` once nobody is close ([economy.md](economy.md)) | `VehDisguise_Drop` 0x824457F8 and its callers 0x8242F010, 0x82445938, 0x822FA410, 0x82446330 | swap `m2-alpha` `disguise.rs` for `m2-engine` `vehicle_disguise.rs` | Gauge reads 0 one frame after a horn press; 100 after 10 s with nobody within 30 m | **Inv.** honk costs 30, leaks 12/s within 12 m, recovers 5/s |
+| 3 | Sea: 20 waves, amplitude = wavelength/100, g = 9.18, all in one `Waves` constant; physics height = level + first wave ([renderer-water-trees-terrain-and-ui.md](renderer-water-trees-terrain-and-ui.md)) | 0x821D1B48, 0x821D7610, 0x821D1498 | `m2-render` `gpu/shader.rs` `WAVES`; `m2-engine` `physics.rs` sea height (PR #1062) | Wave 15's amplitude is 0.0204; buoyancy height equals level + wave 0 at three sample points | **Inv.** 8 waves |
+| 4 | Standing vs walking: stand when speed² ≤ 0.01 (0.1 m/s), fed the proxy's level velocity, not a position delta ([locomotion-node-gait-pick.md](locomotion-node-gait-pick.md)) | 0x82807F70 | `m2-engine` `blend.rs` (`STILL`), `m2-alpha` `player.rs` | `gait(paces, 0.09)` is `Still`; `gait(paces, 0.11)` is `Walk` | **Bug** `STILL` = 0.01 m/s compared to speed |
+| 5 | `ConeSpawn` reads speed, then count; bomblets go evenly round with jitter, tilt r × cone, speed × r, 2 m out ([support-strikes.md](support-strikes.md)) | `Ordnance_ConeSpawn` 0x823923B8 | `m2-game` `airstrike.rs` | Cone of 10 at 40 m/s, 30°: 10 bomblets at 34..46 m/s, tilt 25.5..34.5°, one per 36° ± 12° | **Bug** reads 40 bomblets at 10 m/s |
+| 6 | Carpet line centred on the point (i from -count/2) along the heading's side axis; defaults 16 bombs, 3 m, (0, -70, 0) | 0x823923B8 area, `SpawnCarpetBombLine` | `m2-game` `airstrike.rs` | Default line: 16 bombs, first at -24 m, last at +21 m sideways | Partly invented |
+| 7 | Laser designator locks after 1.0 s of laser time, then hands the script a target object that follows the beam until release | 0x8227F958, 0x823911F0, 0x82391090 | `m2-alpha` `support.rs` (`LASE_TIME`) | Lock fires on the 60th tick at 60 Hz, not the 90th | **Inv.** `LASE_TIME` = 1.5 s |
+| 8 | Helicopter delivery: hover drop within 2 m of the point, or the drop on the move; fly 1000 m ahead once empty | `TaskHeliDeliver_Think` 0x822AFA18, `Heli_FlyTo` 0x822D43A8, `Heli_HoverAt` 0x822D39F0, `Heli_FlyAway` 0x822AF900 | `m2-alpha` `flights.rs` | The crate is let go only within 2 m of the point; the helicopter ends 1000 m ahead | **Inv.** invented flight |
+| 9 | On-foot pickups: in reach under max(`Radius`, 1 m) in 3D (plus half the vehicle diagonal in a vehicle), at most 16, the first weapon in store order offered; a swap drops the gun in use and keeps the ground gun's rounds ([kit.md](kit.md)) | 0x82440CB8 | `m2-alpha` `flights.rs` `within_by` | A `Radius` 0.5 pickup 0.6 m out and 0.6 m up (0.85 m) is in reach; 0.8 m out and 0.8 m up (1.13 m) is not, though a flat test takes it | Flat distance, nearest first |
+| 10 | A player in a vehicle seat takes no direct damage unless bit 0x40000 of component 0x83653E8C is set ([death.md](death.md)) | damage clamp path, component 0x83653E8C | `m2-alpha` `combat.rs` | A rifle hit on her in a jeep seat leaves her health unchanged | Not ported |
+| 11 | PIT manoeuvre: a car hit front or back above 20 km/h with `PitAttack`/`PitDefence` starts a 1.0 s timer that swaps the axle gains (`PitNear`/`PitFarWheelFrictionMulit`, default 0), blended back over (1 - t)³ ([vehicle-physics.md](vehicle-physics.md)) | 0x82189F38, 0x8219B2E8, 0x8219B5A0, 0x8219EBF0 | `m2-engine` `vehicle.rs`, `tuning.rs` | Rear hit at 30 km/h: timer 1.0 s, rear friction scale 0 at t = 0, back to 1 at t = 1 s | Not ported |
+| 12 | Winch: ray from 0.1 m above the bone to 1.0 m below before paying out; hook needs 7+ links and the nearest hardpoint | `Winch_AddLinks` 0x821962B8, `Winch_AttachCargo` 0x82195E58, `Winch_TryAttach` 0x82195C30 | `m2-alpha` `winches.rs` | Ground 0.8 m under the bone: stays retracted; at 1.2 m it deploys | Deploys at any height |
+| 13 | Winch release: a car dropped from a helicopter gets property 0x2006, so its next collision event is 120 × as big, once | `Winch_ReleaseCargo` 0x82195FF8, `Contact_PostCollisionEvent` 0x82162BB8 | `m2-alpha` `winches.rs`, crash damage | The first landing's crash damage is 120 × the same drop without the flag; the second is not | Not ported |
+| 14 | Retry load: the engine's resets in order (AI, pursuit, heli waves, transients, camera modifiers, seats and survival, the 80-entry list, effects) ([death.md](death.md)) | see death.md | `m2-alpha` `mission.rs` | After a retry, no pursuer, effect or seated player survives from before | Not ported |
+| 15 | Ordnance fuses `time` and `proximity`, the obstructed fuse's ray, the lost-target fallback; flyby speed 200, path over objects, climbs away | `Ordnance_FuseStep` 0x82391678, `Airstrike_Flyby` 0x82392AE8 | `m2-game` `airstrike.rs` | A `time` 2 fuse bursts at 2.0 s in the air; a flyby passes at 200 m/s | Not ported |
+| 16 | Wind parts and the foliage push pool: one 10-slot source pool filled by moving people (5 m), helicopters (40 m) and blasts; strength (1 - d/r) × s ([animation-tables-and-bone-tracks.md](animation-tables-and-bone-tracks.md)) | wind track, wind record pool | plant bending in `m2-alpha` `scene.rs` | A helicopter 20 m from a palm adds strength 0.5 × its own | Not ported |
+| 17 | Fake wheels: each wheel bone follows its wheel actor's contact (position minus normal × radius) | `BoneCtrlFakeWheel` track | `m2-alpha` `scene.rs` | A wheel on a 0.2 m step shows its bone 0.2 m up | Not ported |
+| 18 | Model LODs switch without a cross-fade unless the model asks; the light pool stops at 256 ([renderer-models-post-effects-and-fx.md](renderer-models-post-effects-and-fx.md)) | render list phases, 256-slot pool | `m2-render` | The 257th light is refused | Check |
+| 19 | Trailer ease-back: the process-wide easing static (0.9, 0.5 if braking, 0 forever after the first falling coefficient), see [P9](#p9) | 0x8219FB08, static 0x8387C0F8 | `m2-engine` `tuning.rs` (Tyres) | `--parked-settle-check` trailers within 0.02 m of Xenia sub1 | Taken as 0 |
+| 20 | Soft contacts (0.003, 10.0) on bodies that report contacts ([contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md)) | 0x8263B1D8, 0x82641738 | `m2-engine` `physics.rs` | Record as a gap until the solver's soft rule is known | Gap |
+| 21 | Forward/backward gait hysteresis table, when backward gaits are ported | 0x82807F70 | `m2-engine` `blend.rs` | Table values round-trip | Later |
+| 22 | `TransitionTable` rows parsed (two hashes, value, mode, value, hash) | table loaders | `m2-assets` | Every row of the shipped tables parses | Later |
+| 23 | Report penalty: no cap on the loss (the -60 floor only limits a gain) | report script | `m2-game` `report.rs` comment | Comment only; play already right | Doc fix |
+| 24 | HUD pop-ups: read 0x82DE698C in single player in Xenia; close the Grapple fallback note | `SendEvent_ObjectiveMessage` | `m2-alpha` `gamehud.rs` | Xenia read | Open |
+| 25 | Shell arc (round 78; by visibility it belongs beside row 3): rounds with `GravityScale` bend under the world's 9.0 × scale at constant speed in sub-steps of at most 0.08 s; default scale 0 ([vehicle-weapons.md](vehicle-weapons.md)) | `Projectile_Integrate` 0x82295DF0, `Schema_ProjectilePhysics` 0x823EFEF0 | `m2-alpha` `combat.rs` (`Projectile::Rocket`), `m2-engine` `tuning.rs` default | 72 m/s level, scale 1, 60 Hz: 36.0 m drop by 200 m in 2.85 s | **Bug** shells fly straight; `tuning.rs` defaults the scale to 1 |
+| 26 | Turret pitch is a critically damped spring (ω = 8), not a rate cap; player turrets blend the wanted pitch by min(0.2 × d, 1) near the muzzle | `Turret_StepPitch` 0x822749E8 | `m2-engine` `vehicle.rs` `Aimer`, `m2-alpha` `game.rs` | A 10° rise from rest is 59% done after 0.25 s, never overshoots | Rate cap at `MaxPitchSpeed` |
+| 27 | Missing `MaxYawSpeed`/`MaxPitchSpeed` mean 20°/s; a released turret returns to centre | `Comp_ReadSlow_Turret` 0x823EC738, `Turret_Step` 0x82275608 | `m2-engine` `seats.rs` | A record without the speeds turns 90° in 4.5 s | Read as 0 |
+| 28 | Sea height for physics: level + the first five waves (amplitude over 0.05 m, up to 0.444 m), not the first only (round 79; with row 3) ([flight.md](flight.md)) | `Water_HeightAt` 0x821D15A0 | `m2-engine` `sea.rs` `height` (PR #1062) | Height = level + Σ of waves 0..4's lift at any (x, z, t) | **Bug** in #1062: first wave only |
+| 29 | Boat floats: each float takes the highest water over its `NumSamplesPerSpringX` × `NumSamplesPerSpringZ` grid (default 1 × 1), eased by `SpringWaterSmoothing` | `Boat_SampleWater` 0x82199548, 0x82199D40 | `m2-engine` `physics.rs` `float_hull` | A boat across a wave crest: bow and stern floats read different heights | One height for all four |
+| 30 | A helicopter more than a quarter in the water: rotor winds down 0.925 a 1/60 s, no lift or pull | `HeliSim_UpdateState` 0x821A2010, `HeliSim_SpinRotor` 0x821A2150 | `m2-engine` `physics.rs` `Rotor::spin`, `fly_helicopters` | Dunked at full spin: under 0.01 after 1 s; no climb force | Not ported |
+| 31 | Soldiers lead a moving target: her place kept every 0.25 s (last four), velocity = newest − oldest × 1.3333, aim at place + velocity × the round's time there when seen within 0.1 s; aim up for drop when `GravityScale` is set (round 80) ([soldier-fire-control.md](soldier-fire-control.md)) | `FireCtl_Think` 0x822C95D8, `Aim_LeadTime` 0x822D5620 | `m2-alpha` `combat.rs` `npc_shoot` (reuse `gunner_aim::Watch`, `gunner_aim::aim`) | Her car crossing at 20 m/s, 50 m off: after 0.75 s the soldier's aim point is ahead of her by 20 × the round's time there | Soldiers aim at her place + 1.2 m |
+| 32 | Soldier and gunner bursts: burst and pause straight from the close values at `MinFireRange` to the far ones at `FireRange`; pause doubled while no player camera has the shooter in view; no jitter (round 80) | `FireCycle_BurstAndPause` 0x822F0098, `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` (burst), `combat.rs` `gunner_burst`; use `FireCycle` | Assault rifle at 35.5 m: bursts of 0.8 s, pauses of 5.25 s (10.5 s out of view), every time the same | **Invented**: close within 15 m (`FireHint::CLOSE`), ±25% jitter (`PAUSE_JITTER`) |
+| 33 | A person's reach is 1.1 × `FireRange` (80 m with no `WeaponHint`); he gives up after 2 s unseen (vehicles 5 s) (round 80) | `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` fire test | Assault rifle (`FireRange` 70): fires at 76 m, not at 78 m | `FireRange` exactly; stand-in 70 m |
+| 34 | Lift 5.0 sets the rotor to 0.95 at once; an idle AI helicopter sends -1 (rotor spins down) unless its goal says `MaintainRotorSpeed` or its hold entry's flag is set, then 5.0 (round 80) ([flight.md](flight.md)) | `HeliSim_SpinRotor` 0x821A2150, `TaskHeliIdle_Think` 0x822AF0E0 | `m2-engine` `physics.rs` `Rotor::spin`; the AI helicopter's idle | Idle with `MaintainRotorSpeed`: spin 0.95 in one step and no climb; without: spin falls | No 5.0 case |
+| 35 | Passers-by: keep the zone's people count (+0x28; 2 outside zones) out by the far ring (62 to 70 m, every 0.1 s) and the near ring (8 m, every 0.5 s), at most 10 a frame; kept within 50 m, taken past 100 m, between only when unseen (round 81) ([population-density.md](population-density.md)) | `Population_TopUp` 0x82266090, `SpawnTimer_Far` 0x8226A968, `SpawnTimer_Near` 0x8226AAD0, `Population_KeepTest` 0x82263318 | `m2-alpha` `npc.rs` walkers, `m2-engine` `world.rs` `add_walkers` | A zone of 6 people: 6 out within 70 m in about a second; walk 120 m away and they are gone, new ones ahead | **Invented**: fixed walkers along roads, `MAX_WALKERS` 24, 450/500 m |
+| 36 | During a pursuit: no new passers-by and no doubling of traffic (round 81) | `Population_TopUp` 0x82266090 | `m2-engine` `road_population.rs` `wanted`, `npc.rs` | Start a pursuit in a dense zone in a car: vehicles wanted = zone count, not twice; no new walkers | Doubles and keeps walkers |
+| 37 | Pursuers: leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m (round 81 re-check of the pursuit page) ([pursuit-units-and-sm-instances.md](pursuit-units-and-sm-instances.md)) | `Pursuer_CheckRange` 0x82236588, `PursuitWaiting_Prune` 0x82236D40 | `m2-alpha` `pursuers.rs`, `gunships.rs` `VANISH` | A pursuit car 210 m behind her is removed the next tick | **Invented**: `VANISH` 900 m |
+| 38 | Subdue and carry as the engine does them: a taken scripted prompt is matched by its text hash (`[ContextAction.Subdue]`, `[ContextAction.Carry]`); subdue only from `KnockedDown` `Idle`, paired `Subdue` action, ends when the attacker's `SubdueAttacker` clip ends and sets the subdued flag; carry attaches the pair (key 0xCBC1EB51) and plays `PickUp` on both; no struggle minigame (round 82) ([contract-flow-and-hvt-capture.md](contract-flow-and-hvt-capture.md)) | `ContextAction_TakeScripted` 0x8222A5A8, `Subdue_Start` 0x8225BE88, `Subdue_Finish` 0x8225C070, `Carry_Start` 0x8225C248, `Carry_Drop` 0x8225C890 | `m2-alpha` `mission.rs` (context taken), `npc.rs` `Down`, `action_prompt.rs` | Bash an HVT, take Subdue: she turns to the target, both play their `Subdue` sides, the target is `Subdued` `Idle` when the attacker's clip ends; Carry: both play `PickUp` | **Invented**: `SUBDUE_SECONDS` 1 s, carry pose over the right shoulder |
+| 39 | Load the prisoner with the player's `StowHvt` prompt (kind 18): offered while she carries someone (flag 0x10) at an entrance with a free seat (slotless seat flagged 0x200000, or a free slot) (round 82) | `Player_PickUseAction` 0x82432F68, `Entrance_FreeSeat` 0x822A6A90, `Player_OnFootUse` 0x824333E0 | `m2-alpha` `mission.rs` (carry block), `action_prompt.rs` | Carrying the HVT beside the landed extraction helicopter: the `StowHvt` prompt shows at its free seat, and only a press seats her | **Invented**: `LOAD_REACH`, no prompt |
+| 40 | Pin the contract payouts and retry with a scripted test: capture pays `nCash`, kill half (`EnableCashRewardHalving`), `nCashOverride` in full; a failed contract's Retry loads "retry" (round 82) | Scripts `MrxRewardData`, `MrxTaskJobVerifySet`, `MrxTaskContract` | `m2-game` `mission.rs` tests | A 10,000 bounty: 10,000 captured, 5,000 killed | Not pinned (scripts run as they are) |
+| 41 | The `Minigame` event as the engine runs it: a tap's "update" passes the seconds since the last update (the hijack's tug of war adds 1 − that per tap, so slow taps lose); a wrong button fails a press, tap or alternate test; a hold sends running updates and fails on release (round 83) ([player-hijack-and-melee.md](player-hijack-and-melee.md)) | `EvMinigame_Test` 0x82356730; script `MrxActionHijack` `HandleTapMinigame` | `m2-game` `hijack.rs` `check_minigame` | M1A2 tug of war: tapping B every 0.5 s wins its rounds, every 1.5 s loses them; pressing X during it fails the hijack | Every tap worth 1; wrong buttons ignored |
+| 42 | Bash repeat: a new press bashes as soon as she is out of the last bash action; presses during one are dropped; no other cooldown, no combo (round 83) | `Player_OnFootUse` 0x824333E0, `MeleeBash_Start` 0x8222A828 | `m2-alpha` `combat.rs` (`BASH_GAP`, `can_bash`) | Mash bash: one bash per bash clip, the next starting the frame the clip ends | **Invented**: `BASH_GAP` 0.8 s |
+| 43 | The player's rifle and machine-gun rounds fly: each leaves at `Velocity` × `HumanBoost`, started as far along as the shot overshot, and is tested for hits along each step's segment; no hitscan (round 84) ([player-weapons-aim-assist.md](player-weapons-aim-assist.md), [weapons.md](weapons.md)) | `Projectile_HitTest` 0x82296940 | `m2-alpha` `combat.rs` (`player_shoot`, `cast_shot`) | A rifle round at a soldier 100 m away lands after 100 / speed seconds, not the frame it is fired | **Bug**: hitscan |
+| 44 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − DamageDropoffStart, DamageDropoffStop))`, then `HeroMultiplier` for the player (round 84) | [weapons.md](weapons.md) (round 12) | `m2-engine` `weapons.rs` `Ammo::damage_at` | A round 10 m past the start loses 10 × `DamageDropoff`, floored at `DamageMinimum` | **Bug**: read as a share of `Damage` |
+| 45 | Headshots: a player's round whose line passes within about 0.16 m of a person's head node (hash 0x705C4508) does ×1000 (round 84) | `Hit_IsHeadshot` 0x8228BB90 | `m2-alpha` `combat.rs` (round hits) | One pistol round through a soldier's head kills him; one in the chest does not | None |
+| 46 | Aim assist is a sticky camera yaw pull: the gun's `HumanCameraModifier` picks one of three sets (`AimAssist` 3: set 1 if horizontal close ≥ 1 and far < 0.1, set 2 if both < 0.1, else 0); strength lerp(close, far) from 5 m to 25 m × stick strength (still / moving / full stick 0.7 / 0.7 / 0.2 in set 0; 0.7 or 1.0 in the first 3 s of aiming) × fade-in over 0.25 s × fade-out over 0.5 s; yaw only; rounds are never bent (round 84) ([player-weapons-aim-assist.md](player-weapons-aim-assist.md)) | `CameraOnFoot_PickFeel` 0x824C3E98, `CameraOnFoot_Defaults` 0x824C6150, `CameraOnFoot_AimAssistStrength` 0x824C5098, `AimAssist_StickyYaw` 0x824BAB40 | `m2-engine` `weapons.rs` (`AimAssist`), `m2-alpha` `combat.rs` (`assisted_aim`), the on-foot camera | Rifle, stick still, soldier crossing at 10 m: after 0.25 s on target the camera follows 0.7 of his drift; no round leaves off the crosshair line | **Invented**: angle window drawing rounds onto the chest, 10 m to 100 m |
+
+**Nothing to port** (traced, the port already matches or the scripts do
+it): faction mood never decays and bribes (economy.md); support fuel and
+refunds; cash and fuel pickups through `AddCashQty`/`AddFuelQty`; outpost
+alarms and reinforcements (`alarm.rs`, the scripts); vehicle burn-out
+(`durability.rs`); HUD prompt timing; the contact dispatch loops; the
+allocator. Damage is **not** scaled by difficulty: the 360 reads the
+setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it. The helicopter rotor's state 2 is never set by any code (round 80), so it needs no port. A soldier's own movement does not change his aim (round 80). The contract flow (start, fee, bonuses, fail, retry) is all script, and every native it uses is ported (round 82). An HVT capture has no struggle minigame (round 82).
 
 ---
 
@@ -217,8 +285,12 @@ Animation/movement · P2
    identified as jump height or gravity.
 2. **Ours:** Take-off at 4 m/s, about 0.8 m high
    (`crates/m2-alpha/src/player.rs:27`, invented). Gravity is 9.81
-   (`crates/m2-engine/src/physics.rs:43`, assumed). The jump clip plays
-   with the pelvis held at standing height (`Animator::play_leveled`).
+   (`crates/m2-engine/src/physics.rs:43`, assumed). The jump clips play
+   as authored, feet on her origin: the 360's action driver keeps the
+   root of an action whose row isn't `Driven` (weight 1, see
+   [animation-events.md](animation-events.md)), and no jump row is
+   (`drivenrows` example). The port's old pinned pelvis lifted her feet
+   up to 0.26 m off the ground in the take-off (`jumppose` example; #1054).
    Landing hands back 0.1 s before its clip ends (`player.rs:32`,
    invented).
 3. **Difference:** Jump height, airtime and landing timing may differ.
@@ -230,8 +302,7 @@ Animation/movement · P2
    against objects of known size. Data: the unidentified `_HumanPhysics`
    fields. 360 code: the character controller's jump.
 6. **Correction:** Establish jump speed and gravity from the controller
-   code, as part of M1's research. Then drop the pinned pelvis if the
-   original lets the clip move it.
+   code, as part of M1's research. (The pinned pelvis is gone.)
 7. **Verification:** Measure apex height and airtime for a standing and a
    running jump, before and after. Compare with footage measurements
    (Approximated) or with an emulator of the traced controller (Verified).
@@ -977,6 +1048,19 @@ the parked brake-and-hold rule for empty vehicles (#742, inputs cleared);
 the Y seat switch and armed-seat cycle in vehicles (#716); the engine
 load's 3/s ease (#630); the fixed 0.6 rumble on both motors (#729); the
 binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
+
+**From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
+- Player healing 4 s / 25 a second (`combat.rs`, queue 1).
+- Vehicle disguise model in `disguise.rs` (queue 2).
+- Eight sea waves in `shader.rs` (queue 3; #1062 replaces it).
+- Laser lock `LASE_TIME` 1.5 s (`support.rs`, queue 7).
+- Delivery helicopter flight in `flights.rs` (queue 8).
+- `STILL` 0.01 m/s standing test (`blend.rs`, queue 4; a misread, not a guess).
+- Passers-by at fixed points, `MAX_WALKERS` 24, `MAX_SOLDIERS` 48, 450/500 m (`npc.rs`, queue 35); pursuer `VANISH` 900 m (queue 37).
+- Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32).
+- HVT subdue `SUBDUE_SECONDS`, carry pose and `LOAD_REACH` (`npc.rs`, `mission.rs`, queue 38 and 39).
+- Bash repeat gap `BASH_GAP` 0.8 s (`combat.rs`, queue 42).
+- Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46).
 
 **Ragdolls and falls**
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).

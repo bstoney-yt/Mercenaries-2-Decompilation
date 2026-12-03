@@ -62,10 +62,11 @@ constants in the code; each one named below matched exactly.
   0x8225C530) tries **8 headings, 45° apart**, starting from their own
   heading plus a given angle, at a given distance, and takes the first
   clear spot. When none is clear they stay where they are.
-- Traced: when a vehicle is **taken over** (`HumanSM_TakeOverVehicle`
-  0x8225C070), the driver who loses it stops talking and event
-  0x85648F87 is posted for them at priority 50. Inferred: the hijacked
-  driver's line.
+- Traced: when a **subdue** ends (`Subdue_Finish` 0x8225C070, round 82
+  corrects the earlier reading as a vehicle takeover), the subdued person
+  stops talking and event 0x85648F87 is posted for them at priority 50.
+  Inferred: their subdued line. See
+  [contract-flow-and-hvt-capture.md](contract-flow-and-hvt-capture.md).
 - Traced: an object whose height goes past **±2,048 m** is sent to the
   removal queue 0x8357F9B8, unless the player is driving it
   (`Removal_CheckHeight` 0x822569C0).
@@ -169,13 +170,16 @@ adaptive mode. Open: which preset the shipped settings file picks.
 `HumanSM_Subscribe` 0x8225B958 joins the animation bus 0x8323F3C8 as
 `PgSysHumanStateMachine`.
 
-- `HumanSM_TakeOverVehicle` 0x8225C070 and `HumanSM_EnterVehicle`
-  0x8225C890 work on the vehicle's controller (store 0x836571D4, when
-  its virtual +0xE0 gives 1): they clear its driver flag, seat the new
-  person (0x8225BCC8, 0x8225B9A8) and set seat flags (store 0x83657304,
-  +0x3C). The takeover also stops the old driver's chatter and posts
-  event 0x85648F87 for them through `Chatter_Post` 0x82253960.
-- `HumanSM_MarkSeatTaken` 0x8225C458 sets the seat flags alone.
+- `Subdue_Finish` 0x8225C070 and `Carry_Drop` 0x8225C890 (renamed in
+  round 82 from `HumanSM_TakeOverVehicle` and `HumanSM_EnterVehicle`)
+  work on the held person's character controller (store 0x836571D4, when
+  its virtual +0xE0 gives 1). They free it, unlink and detach the pair
+  (`HumanPair_Attach` 0x8225BCC8, `HumanPair_Link` 0x8225B9A8) and clear
+  the human record's flags (store 0x83657304, +0x3C). The subdue's end
+  also stops the subdued person's chatter and posts event 0x85648F87 for
+  them through `Chatter_Post` 0x82253960.
+- `Carry_PickedUp` 0x8225C458 (was `HumanSM_MarkSeatTaken`) sets the
+  carrier's flags alone.
 - `HumanSM_PlaceAtSeatExit` 0x8225BBE8: when the spot is not clear and
   the seat has its flag 4 (+0x324), the person goes to the seat's stored
   exit point (+0x328).

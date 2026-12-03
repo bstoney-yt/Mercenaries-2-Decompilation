@@ -888,7 +888,14 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         // the reflection over that; blended here, the same sum is the
         // body and reflection over the reflection's and body's share.
         water_alpha = mix(opacity, 1.0, k);
-        let r = reflect(-view, n);
+        // The game's mirror is a planar render of what stands above the
+        // water (its ReflectionMap), so a wave's slope never mirrors the
+        // seabed or what lies below the surface: a ray the slope turns
+        // down is held at the horizon. Turned down, the frame's own depth
+        // found the seabed under the surface, and rows of dark blots of it
+        // lay along the waves (#1049).
+        var r = reflect(-view, n);
+        r = normalize(vec3<f32>(r.x, max(r.y, 0.0), r.z) + vec3<f32>(0.0, 1e-4, 0.0));
         var mirror = environment(r) * material.water.y;
         if frame.mirror.x > 0.5 {
             // The scene around it, where the ray finds some, over the sky.
