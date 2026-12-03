@@ -19,8 +19,8 @@
 //! SpawnTargettedOrdnance(template, x, y, z, dx, dy, dz, target, fuse,
 //!               fuse value, owner, callback, data) -> ordnance
 //! ConeSpawn(template, x, y, z, dx, dy, dz, cone degrees, count, speed)
-//! SpawnCarpetBombLine(x, y, z, heading, owner, nil, count, spacing)
-//!               -> next x, next z
+//! SpawnCarpetBombLine(x, y, z, heading, owner[, template, count,
+//!               spacing, vx, vy, vz]) -> next x, next z
 //! SpawnDirectedObject(effect, x, y, z, dx, dy, dz) -> object
 //! EquipDesignator(owner, designation type) -> weapon
 //! ```
@@ -36,9 +36,8 @@
 //! before its fuse where the others put it after (the first string is
 //! taken as the fuse, and a number after it as its value); `ConeSpawn`'s
 //! count and speed are the two numbers after the cone (the cluster bomb
-//! passes 15 or 30 degrees, then a count, then 10 or 20); a carpet bomb
-//! line drops `count` "Carpet Bomb Projectile"s `spacing` metres apart
-//! along the heading and answers the point after the last.
+//! passes 15 or 30 degrees, then a count, then 10 or 20). The carpet
+//! line is read from the 360 code ([`carpet_line`]).
 
 use std::collections::HashMap;
 
@@ -384,6 +383,29 @@ fn cone_spawn(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiVa
     values([])
 }
 
+/// A carpet line's defaults (0x823150D0): 16 bombs (0x10), 3 m apart
+/// (0x820C7A20), falling at (0, -70, 0) (0x820F9930).
+const CARPET_COUNT: u32 = 16;
+const CARPET_SPACING: f32 = 3.0;
+const CARPET_VELOCITY: [f32; 3] = [0.0, -70.0, 0.0];
+
+/// `Airstrike.SpawnCarpetBombLine` (0x823150D0). From the 360 code: it
+/// reads the place, the heading (degrees), the owner, the template (the
+/// carpet bomb by default), the count, the spacing and the velocity, the
+/// last three defaulting to [`CARPET_COUNT`], [`CARPET_SPACING`] and
+/// [`CARPET_VELOCITY`]. For i from -count/2, count times
+/// ([`carpet_bombs`]):
+///
+/// - the bomb's place is (i x spacing, 0, 0) turned by the heading about
+///   +y (so across the heading), then moved by (r1 - 0.5) x spacing x 0.5
+///   in x, r2 x the last fall speed x 0.1 in height (the velocity's y for
+///   the first bomb, each bomb's own after), and (r3 - 0.5) x spacing x 2
+///   in z, in world axes;
+/// - its velocity is the velocity with its y x (0.75 + r4 x 0.5);
+/// - it goes as ordnance (`Ordnance_Spawn` 0x82391B88, fuse value -1).
+///
+/// It answers x and z of the place moved `spacing` along the heading,
+/// where the scripts start their next line.
 fn carpet_line(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
     let Some(at) = point(a, 0) else {
         return values([]);
@@ -392,28 +414,57 @@ fn carpet_line(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiV
     // 0.01745, 0x820f8c74).
     let heading = num(a.get(3)).unwrap_or(0.0).to_radians();
     let owner = id(a.get(4));
-    let count = num(a.get(6)).unwrap_or(1.0).max(0.0) as u32;
-    let spacing = num(a.get(7)).unwrap_or(0.0);
-    let (s, c) = heading.sin_cos();
-    for k in 0..count {
-        let k = k as f32 * spacing;
+    let what = template_name(w, a.get(5)).unwrap_or_else(|| CARPET_BOMB.to_owned());
+    let count = num(a.get(6)).map_or(CARPET_COUNT, |n| n.max(0.0) as u32);
+    let spacing = num(a.get(7)).unwrap_or(CARPET_SPACING);
+    let velocity = point(a, 8).unwrap_or(CARPET_VELOCITY);
+    for (place, v) in carpet_bombs(at, heading, count, spacing, velocity, || w.strikes.random()) {
         launch(
             w,
-            CARPET_BOMB.to_owned(),
-            [at[0] + s * k, at[1], at[2] + c * k],
-            Launch::Along([0.0, -1.0, 0.0]),
+            what.clone(),
+            place,
+            Launch::Velocity(v),
             Fuse::Impact,
             None,
             owner,
             None,
         );
     }
-    let k = count as f32 * spacing;
+    let (s, c) = heading.sin_cos();
     values([
-        Value::Number(f64::from(at[0] + s * k)),
-        Value::Number(f64::from(at[2] + c * k)),
-        Value::Number(f64::from(at[1])),
+        Value::Number(f64::from(at[0] + s * spacing)),
+        Value::Number(f64::from(at[2] + c * spacing)),
     ])
+}
+
+/// A carpet line's bombs: each one's place and velocity
+/// ([`carpet_line`]).
+fn carpet_bombs(
+    at: [f32; 3],
+    heading: f32,
+    count: u32,
+    spacing: f32,
+    velocity: [f32; 3],
+    mut random: impl FnMut() -> f32,
+) -> Vec<([f32; 3], [f32; 3])> {
+    let (s, c) = heading.sin_cos();
+    let mut fall = velocity[1];
+    let first = -((count / 2) as i32);
+    (0..count as i32)
+        .map(|k| {
+            let i = (first + k) as f32 * spacing;
+            // Turned about +y: (x, 0, 0) goes to (x cos, 0, -x sin).
+            let (x, z) = (i * c, -i * s);
+            let dz = (random() - 0.5) * spacing * 2.0;
+            let dy = random() * fall * 0.1;
+            let dx = (random() - 0.5) * spacing * 0.5;
+            fall = (random() * 0.5 + 0.75) * velocity[1];
+            (
+                [at[0] + x + dx, at[1] + dy, at[2] + z + dz],
+                [velocity[0], fall, velocity[2]],
+            )
+        })
+        .collect()
 }
 
 fn directed_object(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
@@ -510,6 +561,48 @@ fn values<I: IntoIterator<Item = Value>>(v: I) -> mlua::Result<MultiValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0x823150D0: the default line is 16 bombs across the heading,
+    /// centred on the place: the first 24 m to one side, the last 21 m
+    /// to the other, each within its jitter, falling at 52.5..87.5 m/s.
+    #[test]
+    fn a_carpet_line_is_centred_across_its_heading() {
+        let mut seed = 0u32;
+        let random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        // Heading 0 (along +z): the line runs along x.
+        let bombs = carpet_bombs(
+            [100.0, 50.0, 200.0],
+            0.0,
+            CARPET_COUNT,
+            CARPET_SPACING,
+            CARPET_VELOCITY,
+            random,
+        );
+        assert_eq!(bombs.len(), 16);
+        for (k, (at, v)) in bombs.iter().enumerate() {
+            let along = (k as f32 - 8.0) * 3.0;
+            assert!((at[0] - 100.0 - along).abs() <= 0.75, "{k}: {at:?}");
+            assert!((at[2] - 200.0).abs() <= 3.0, "{k}: {at:?}");
+            assert!(at[1] <= 50.0 && at[1] >= 50.0 - 8.75, "{k}: {at:?}");
+            assert!((-87.5..=-52.5).contains(&v[1]) && v[0] == 0.0 && v[2] == 0.0);
+        }
+        assert!((bombs[0].0[0] - 76.0).abs() <= 0.75);
+        assert!((bombs[15].0[0] - 121.0).abs() <= 0.75);
+        // Heading 90 (along +x): the line runs along -z..+z.
+        let turned = carpet_bombs(
+            [0.0; 3],
+            90f32.to_radians(),
+            2,
+            10.0,
+            CARPET_VELOCITY,
+            || 0.5,
+        );
+        assert!((turned[0].0[2] - 10.0).abs() < 1e-4 && turned[0].0[0].abs() < 1e-4);
+        assert!(turned[1].0[2].abs() < 1e-4);
+    }
 
     /// What the scripts spawn or fly over is an object of its template:
     /// its object script is noted for the mission to run on it (and
