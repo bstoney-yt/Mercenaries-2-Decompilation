@@ -23,7 +23,8 @@
 //!   call the shell and answer nothing. `Gui.IsPdaOnSelect` (`0x8231AB50`)
 //!   answers the byte at `0x82B767CD`, 1 in the image.
 //! - `Player.GetAvailableCostumes` (`0x8233FCC8`) answers the profile byte
-//!   at options +0x222.
+//!   at +0x222 (options +0x1B2), which `Player.SetAvailableCostumes`
+//!   (`0x8233FD00`) writes.
 //! - `Object.RemoveQualityRef` (`0x82333170`) releases the object's model
 //!   quality reference and always answers nil, even on success.
 //! - `Graphics.AA.SetThreshold` (`0x8231A310`) reads a number and stores
@@ -32,8 +33,8 @@
 //!   `0x836508E8`/`EC`/`F0` and `0x83650904`/`08`. All answer nil without a
 //!   number and nothing otherwise.
 //!
-//! Invented: `GetAvailableCostumes` answers 0 (a fresh profile's byte, not
-//! traced). The renderer doesn't read the bloom and contrast values yet.
+//! Invented: `GetAvailableCostumes` answers 0 until `SetAvailableCostumes`
+//! sets the byte (a fresh profile's byte, not traced). The renderer doesn't read the bloom and contrast values yet.
 
 use mlua::{Lua, MultiValue, Table, Value};
 
@@ -191,11 +192,11 @@ fn gui_is_pda_on_select(
 
 // Player.GetAvailableCostumes()
 fn player_get_available_costumes(
-    _w: &mut ScriptWorld,
+    w: &mut ScriptWorld,
     _lua: &Lua,
     _args: &[Value],
 ) -> mlua::Result<MultiValue> {
-    Ok(number(0.0))
+    Ok(number(f32::from(w.sys.available_costumes)))
 }
 
 // Object.RemoveQualityRef(obj)

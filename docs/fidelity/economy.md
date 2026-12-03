@@ -28,13 +28,13 @@ project's Ghidra database (2026-12-02, tag `economy-2026-12-02`).
   scripts the same events.
 - **The engine side is small.** It is the relation store, the cash and
   fuel counters, the reporter system, the vehicle disguise and one
-  trespass detector. All but the trespass detector are in the port.
-- **Missing in the port: the trespass detector.** Each frame the engine
-  works out which faction zones each player stands in and calls the
-  faction manager's `TresspasserCallback` on every change. The port keeps
-  the callback but never calls it, so Fiona's "you're in their zone"
-  lines never play. The same mask also marks trespassers in the soldiers'
-  percepts. Traced.
+  trespass detector. All are in the port.
+- **The trespass detector** (ported 2026-12-02, `ported_init.rs`): each
+  frame the engine works out which faction zones each player stands in
+  and calls the faction manager's `TresspasserCallback` on every change,
+  which plays Fiona's "you're in their zone" lines. The same mask also
+  marks trespassers in the soldiers' percepts, which the port does not
+  do yet. Traced.
 
 ## Engine services
 
@@ -65,17 +65,18 @@ Both live in the profile record (pointer 0x83134474), as whole numbers:
 | +0x2C | Cash | `GetCash` 0x8233F588, `SetCash` 0x8233F5C0, `AddCash` 0x8233F668 |
 | +0x30 | Fuel | `GetFuel` 0x8233F728, `SetFuel` 0x8233F760, `AddFuel` 0x8233F828 |
 | +0x2CC | Fuel capacity | `GetFuelCapacity` 0x8233F8D0, `SetFuelCapacity` 0x8233F908 |
-| +0x10 bit 0 | Changed since the last save | set by any change of cash or fuel |
+| +0x10 bit 0 | Changed since the last save | set by `SetFuel` when the fuel changes; `SetCash` does not set it |
 
 - `AddCash` takes away at most what there is: cash never goes below 0.
 - `AddFuel` adds with no limit; the scripts keep fuel within capacity.
+- `SetCash`, `SetFuel`, `AddCash` and `AddFuel` read their amount as a
+  whole number (`0x82308320`: truncated toward zero).
 - `SetCash` and `SetFuel` take an optional second argument. When it is
-  true, they change nothing. No shipped script passes it. Inferred: a
-  network hook.
+  the boolean true (`0x82308230`; any other type reads as false), they
+  change nothing. No shipped script passes it. Inferred: a network hook.
 
-The port keeps cash as a float and does not read the second argument.
-Neither changes play, since the scripts pass whole numbers and one
-argument.
+The port does the same (`api.rs`, 2026-12-02): cash and fuel only ever
+hold whole numbers. It has no save-dirty flag to set.
 
 ### Reporting (Traced; ported)
 
@@ -95,7 +96,7 @@ The functions now have names: `VehDisguise_Tick` 0x82445C38,
 `AiMgr_ResetSenseOfPlayer` 0x822F87C0 and `AiMgr_ForgetWatcher`
 0x822F8A10.
 
-### Faction zones and trespassing (Traced; not ported)
+### Faction zones and trespassing (Traced; ported)
 
 A `FactionZone` entity (component table 0x83653BCC, record: its
 faction's guid) has a volume. When it wakes, `FactionZone_OnActivate`
@@ -137,6 +138,18 @@ What the scripts do with the callback (From samples):
 faction's `tTresspassVO` lines (Fiona; a generic pair when the faction
 has none) at contract priority. It then plays no other trespass line for
 60 s. Leaving does nothing.
+
+The port (`ported_init.rs`, `zone_mask` and `update_trespass`, run
+each frame from `Mission::tick`) takes every placed `FactionZone` entity
+with its `LineRegion` outline as a row, gives each faction a bit the
+first time one of its zones is seen, tests the player's x and z (her
+vehicle's when she rides) against each outline (even-odd) and calls the
+callback with (her, entered, the faction's guid) for each changed bit,
+lowest first. Each crossing is logged as `trespass: entered faction zone
+<guid>, callback called` (or `left`, or `(no callback set)`). Inferred: zones get their bits in guid order, where
+the 360 gives them in the order they wake; the bit order only decides
+which of two crossings in one frame is told first. Not ported: the
+percept bit below, and the second local player.
 
 The `FactionZone` object script (0x67267CC1) is separate. It uses
 boundary events to tell the HUD (`TrespassStateChange`), and the port
@@ -256,7 +269,7 @@ drops it), `MrxSupportCopterDelivery`, `MrxSupportPickup`,
 
 ## Port checklist
 
-1. **Trespass detector** (the gap):
+1. **Trespass detector** (done 2026-12-02, but for the second player):
    - keep the `FactionZone` volumes awake as rows (box and polygon) with
      one bit per faction;
    - each frame, for each local player, compute the mask with
@@ -269,9 +282,9 @@ drops it), `MrxSupportCopterDelivery`, `MrxSupportPickup`,
 2. **Trespass percept bit** (`Percept_UpdateTrespass`): set it for a
    target of another faction standing in a zone of the perceiver's
    faction. Wait for the reader (Open) before using it.
-3. **Cash and fuel natives**: keep cash as a whole number. Make
-   `SetCash`/`SetFuel` do nothing when the second argument is true.
-   Keep the save-dirty flag. Nothing else is missing.
+3. **Cash and fuel natives** (done 2026-12-02): whole numbers, and
+   `SetCash`/`SetFuel` do nothing when the second argument is true. The
+   port has no save-dirty flag to keep.
 4. **Nothing to port in the scripts**: the attitude bands, bribes, shop
    prices, rewards, collateral damage and fuel limits run as they are.
    Check them in playtests against the tables above.

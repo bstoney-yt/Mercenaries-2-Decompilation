@@ -1405,6 +1405,18 @@ impl Mission {
             ));
         }
         self.check_boundary(now);
+        for t in crate::ported_init::update_trespass(&self.world) {
+            self.log.push(format!(
+                "  t={now:.1} trespass: {} faction zone {:08x}{}",
+                if t.entered { "entered" } else { "left" },
+                t.faction,
+                match (&t.error, t.told) {
+                    (Some(e), _) => format!(", callback failed: {}", first_lines(&e.to_string())),
+                    (None, true) => ", callback called".to_owned(),
+                    (None, false) => " (no callback set)".to_owned(),
+                }
+            ));
+        }
         for e in crate::api::answer_asset_loads(&self.world) {
             self.log.push(format!(
                 "  t={now:.1} asset load callback: {}",
