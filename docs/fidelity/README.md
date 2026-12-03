@@ -72,6 +72,7 @@ per-item exception only when the original data or code proves it.
 | [ride-requests-and-net-replication.md](ride-requests-and-net-replication.md) | Packed ride requests and seat takeovers, ride aim, network bit packing and replicator channels |
 | [renderer-models-post-effects-and-fx.md](renderer-models-post-effects-and-fx.md) | Renderer lifetime and render-thread callbacks, light pool, post-pass shader parameters, LOD fade, model loading, effect systems |
 | [renderer-water-trees-terrain-and-ui.md](renderer-water-trees-terrain-and-ui.md) | The sea's 20 waves and height test, half floats, effects, decals, trees, terrain, scrub, lights, ribbons, roads and the UI renderer |
+| [engine-memory-shaders-and-file-cache.md](engine-memory-shaders-and-file-cache.md) | The allocator and device heaps, the shader library and shared constants, the primitive draw list, the DVD cache |
 | [locomotion.md](locomotion.md) | The 360's on-foot movement: the `_HumanPhysics` fields, the Havok character (slope limit, capsules), the people's frame, stances, and which actions their clips move |
 | [hud.md](hud.md) | How the 360 drives the HUD: the 16 `Gui*` events the engine fires to the scripts, which values each carries, how often, and what our port still misses |
 | [hud-markers.md](hud-markers.md) | World markers, blips, the waypoint, the minimap's engine side and the PDA camera: records, settings, each frame's build and drawing, the GUI natives still missing, and the port checklist |

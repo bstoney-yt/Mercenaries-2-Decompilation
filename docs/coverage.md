@@ -125,6 +125,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Ride requests, ride aim and the network replicator ([ride-requests-and-net-replication.md](fidelity/ride-requests-and-net-replication.md)): packed ride requests and seat takeovers (cancel the occupant's hijack, then Lua `EnterBestAvailableSeat`), ride aim clamps, bit packing, the replicator's message channels; 85 functions newly cited | 85 | 10,080 (26.0%) |
 | 2026-12-03 | Renderer: models, post effects and effect systems ([renderer-models-post-effects-and-fx.md](fidelity/renderer-models-post-effects-and-fx.md)): render-thread callbacks and render-list phases, the 256-slot light pool, post-pass shader parameter names, LOD fade (hard switch unless flagged), model loading and renderables, spatial-grid cell boxes; 260 functions newly cited | 260 | 10,340 (26.6%) |
 | 2026-12-03 | Renderer: water, effects, decals, trees, terrain, lights and UI drawing ([renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)): the sea's 20 fixed waves (g = 9.18) and its height test, half-float conversion, the shader inventory for water, trees, terrain, scrub, ribbons, roads and the UI; 352 functions newly cited | 352 | 10,692 (27.5%) |
+| 2026-12-03 | Engine core: memory, shaders, draw lists and the file cache ([engine-memory-shaders-and-file-cache.md](fidelity/engine-memory-shaders-and-file-cache.md)): the `Mem_Alloc`/`Mem_Free` pair and device heaps, the shader library and shared shader constants, the sorted primitive draw list, the DVD cache; 292 functions newly cited (94 EA SDK functions skipped) | 292 | 10,984 (28.3%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -137,13 +138,13 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 10,692
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 10,984
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
 | Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,196 | 88% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 1,895 | 73% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,187 | 85% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
 | Havok (physics, animation, MOPP, reflection) | 15,244 | 246 | 2% |
@@ -161,7 +162,7 @@ functions).
 | 0x82420000-0x824BFFFF | gameplay | 1,760 | 672 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 91 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
-| 0x82560000-0x8257FFFF | engine | 405 | 19 | Renderer: mesh shaders, device heaps |
+| 0x82560000-0x8257FFFF | engine | 405 | 311 | Renderer: mesh shaders, device heaps |
 | 0x82580000-0x825BFFFF | system | 712 | 9 | XAPI, D3D runtime, PIX, image loaders |
 | 0x825C0000-0x826AFFFF | havok | 2,882 | 79 | Havok animation, physics, serialization |
 | 0x826B0000-0x826CFFFF | middleware | 541 | 3 | EA DirtySDK networking |

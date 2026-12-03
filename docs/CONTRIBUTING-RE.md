@@ -130,6 +130,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Ride requests, ride aim, network replicator | mapped ([fidelity/ride-requests-and-net-replication.md](fidelity/ride-requests-and-net-replication.md)) | ride request 0x82470730; ride aim 0x8246BF88; replicator 0x824729C8 | ride aim weapon hashes |
 | Renderer: models, post effects, effect systems | mapped ([fidelity/renderer-models-post-effects-and-fx.md](fidelity/renderer-models-post-effects-and-fx.md)) | renderer 0x821B6358; frame setup 0x821B9A10; LOD fade 0x821C0960; model load 0x821C14D0 |
 | Renderer: water, effects, decals, trees, terrain, lights, UI | mapped ([fidelity/renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)) | sea waves 0x821D1B48; sea height 0x821D1498; half floats 0x821F6A00; trees 0x821F1EC8 |
+| Engine core: memory, shaders, draw lists, file cache | mapped ([fidelity/engine-memory-shaders-and-file-cache.md](fidelity/engine-memory-shaders-and-file-cache.md)) | alloc 0x82574E88; free 0x82574FA8; shaders 0x8256FA68; draw sort 0x8256B410 |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
