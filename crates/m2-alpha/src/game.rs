@@ -2779,6 +2779,36 @@ impl Game {
                     _ => None,
                 })
             };
+            // The vehicles a soldier may take to chase her: upright, not
+            // wrecked, nobody aboard, not hers or the pursuit's, placed by
+            // the island's layers. The entrance is the driver's side, 1 m
+            // out (invented, until the entrance pick is ported).
+            let driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            self.scene.people.usable_vehicles = self
+                .scene
+                .vehicles
+                .iter()
+                .enumerate()
+                .filter(|(i, v)| {
+                    !v.wrecked
+                        && v.crew.is_empty()
+                        && Some(*i) != driven
+                        && v.spot.is_some_and(|(e, _, _)| !self.pursuers.owns(e))
+                })
+                .filter_map(|(i, v)| {
+                    let m = world.physics.vehicle_transform(v.id?)?;
+                    if m.y_axis.truncate().normalize_or_zero().y < 0.75 {
+                        return None;
+                    }
+                    let (lo, hi) = v.spec.bounds;
+                    let side = Vec3::new(hi.x + 1.0, 0.0, (lo.z + hi.z) * 0.5);
+                    Some(crate::npc::UsableVehicle {
+                        index: i,
+                        at: m.transform_point3(Vec3::ZERO),
+                        entrance: m.transform_point3(side),
+                    })
+                })
+                .collect();
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,
@@ -2787,6 +2817,28 @@ impl Game {
                 &hints,
                 dt,
             );
+            // Those who boarded: out of play as its driver, and the
+            // vehicle to the pursuit's drivers, `CarPursue` at her.
+            for (spawn, i, faction) in std::mem::take(&mut self.scene.people.boarded) {
+                let (Some(spawn), Some(v)) = (spawn, self.scene.vehicles.get_mut(i)) else {
+                    continue;
+                };
+                let Some((entity, _, _)) = v.spot else {
+                    continue;
+                };
+                let at =
+                    v.id.and_then(|id| world.physics.vehicle_transform(id))
+                        .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO));
+                if self.scene.people.board(&mut world.physics, spawn, true, at) {
+                    v.crew = vec![("seat_driver".to_owned(), "Soldier".to_owned())];
+                    let faction = faction.unwrap_or("Vza");
+                    self.pursuers
+                        .commandeer(entity, faction, v.spec.label.clone(), at);
+                    eprintln!(
+                        "minds: a {faction} soldier takes vehicle {i} to chase her (CarPursue)"
+                    );
+                }
+            }
             self.social.step(
                 &world.index,
                 &world.destroyed,
