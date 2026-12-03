@@ -130,6 +130,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Sea waves to shader ([renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)): all 20 waves go to the water vertex shader's `Waves` constant (30 vec4: five groups of four waves, six rows each, phase precomputed on the CPU); wave 15's amplitude traced as 0.0204; the `PgWaterVP` static object; 1 function newly cited | 1 | 11,037 (28.4%) |
 | 2026-12-03 | Contact dispatch and soft contacts ([contact-dispatch-and-soft-contacts.md](fidelity/contact-dispatch-and-soft-contacts.md)): 0x8263B1D8 and 0x82641738 are the physics library's listener loops; contacts of bodies that report contacts are made soft (0.003, 10.0); the car listener only acts on physics-actor props; a lead for the trailers' ease-back (process-wide easing static 0x8387C0F8); 7 functions newly cited | 7 | 11,044 (28.4%) |
 | 2026-12-03 | Foliage-push sources ([animation-tables-and-bone-tracks.md](fidelity/animation-tables-and-bone-tracks.md)): the wind track's point list is the wind record's 10-slot pool, filled by moving people (5 m), helicopters (40 m) and blast pushes; two misnamed functions renamed; no new functions | 0 | 11,044 (28.4%) |
+| 2026-12-03 | Locomotion gait pick ([locomotion-node-gait-pick.md](fidelity/locomotion-node-gait-pick.md)): the picker 0x82807F70 takes the raw level speed of the physics proxy (no smoothing, no hysteresis); standing is speed² ≤ 0.01 (0.1 m/s); heading turns at 720°/s; forward/backward hysteresis; 4 functions newly cited | 4 | 11,048 (28.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -142,13 +143,13 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,044
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,048
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
 | Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,196 | 88% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,187 | 85% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,191 | 85% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
 | Havok (physics, animation, MOPP, reflection) | 15,244 | 254 | 2% |
@@ -173,7 +174,7 @@ functions).
 | 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
 | 0x82700000-0x827BFFFF | middleware | 2,935 | 16 | Scaleform GFx |
 | 0x827C0000-0x827FFFFF | middleware | 976 | 47 | Lua 5.1.2 |
-| 0x82800000-0x8280FFFF | engine | 342 | 40 | Animation graph (aim nodes, IK) |
+| 0x82800000-0x8280FFFF | engine | 342 | 44 | Animation graph (aim nodes, IK) |
 | 0x82810000-0x8282FFFF | middleware | 692 | 44 | zlib, FaceFX runtime; from about 0x8282E000 the Pal engine's music player and front end (see [audio-system.md](fidelity/audio-system.md)) |
 | 0x82830000-0x8284FFFF | audio | 699 | 95 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
 | 0x82850000-0x8285FFFF | system | 378 | 42 | Locale and session glue |

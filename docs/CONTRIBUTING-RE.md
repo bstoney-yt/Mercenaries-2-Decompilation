@@ -71,7 +71,7 @@ counts and method: [coverage.md](coverage.md).
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 637 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 1,339 |
 | 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 621 |
-| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 38 |
+| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 42 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
 
 The ranges were named from the strings, class names and Lua natives their
