@@ -4645,6 +4645,9 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
             decals::PER_PART,
         )
     };
+    // The count before this frame's marks, rounds' and blasts' both, for
+    // the log below.
+    let made = combat.decals.made;
     let struck: Vec<_> = combat.struck.clone();
     for s in struck {
         let Some(key) = s.key else { continue };
@@ -4679,7 +4682,6 @@ fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
             },
         );
     }
-    let made = combat.decals.made;
     let explosion = decals::kind_of(m2_assets::name_hash("Explosion"));
     for at in combat.went_off.clone() {
         let size = rocket_blasts(templates, at)
