@@ -3977,7 +3977,13 @@ impl Combat {
                 Weapon::Rifle => self.rifle.semi,
                 _ => self.launcher.semi,
             };
-            let pulled = trigger.fire && !(semi && self.fire_held);
+            // A clip's `fireweapon` fires what she holds, as the trigger
+            // does (the weapon handler 0x82280930).
+            let fired_by_clip = heard("fireweapon");
+            if fired_by_clip {
+                eprintln!("event: fireweapon, her weapon fires");
+            }
+            let pulled = (trigger.fire && !(semi && self.fire_held)) || fired_by_clip;
             if pulled && self.reload <= 0.0 && self.changing.is_none() {
                 match self.weapon {
                     Weapon::Rifle => {
