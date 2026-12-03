@@ -223,6 +223,9 @@ struct Flight {
     /// How low its load's underside comes over the drop point before it
     /// lets go, m (the order's value, 0.5 when none: 0x822DC468).
     drop: f32,
+    /// The order is careless: the load is dropped on the move
+    /// ([`HeliPilot::deliver`]).
+    careless: bool,
     /// A landing's search for its spot ([`HeliPilot::land_near`]), and
     /// whether, sent home from it, it has taken off again.
     search: Option<m2_engine::heli_land::LandingSearch>,
@@ -362,6 +365,7 @@ impl Flights {
             pilot_ai: None,
             turn: None,
             drop: DROP_DEFAULT,
+            careless: false,
             search: None,
             up: false,
         });
@@ -372,6 +376,13 @@ impl Flights {
     pub fn drop_height(&mut self, pilot: u32, height: f32) {
         for f in self.flights.iter_mut().filter(|f| f.pilot == pilot) {
             f.drop = if height > 0.0 { height } else { DROP_DEFAULT };
+        }
+    }
+
+    /// Pilot `pilot`'s order is careless ([`HeliPilot::deliver`]).
+    pub fn careless(&mut self, pilot: u32) {
+        for f in self.flights.iter_mut().filter(|f| f.pilot == pilot) {
+            f.careless = true;
         }
     }
 
@@ -913,6 +924,7 @@ impl Flights {
                 at,
                 below: f.at.y - under,
                 under: true,
+                velocity: Vec3::ZERO,
             }
         });
         let id = match f.body {
@@ -953,7 +965,9 @@ impl Flights {
         let Some(pilot) = f.pilot_ai.as_mut() else {
             return false;
         };
-        pilot.load = slung;
+        // The load hangs fixed under it (invented, above): it goes as
+        // the helicopter goes.
+        pilot.load = slung.map(|s| Slung { velocity, ..s });
         pilot.airborne = airborne;
         pilot.sense(at, turn, velocity, ground, dt);
         let mut sight = Sight { physics, own: id };
@@ -991,7 +1005,8 @@ impl Flights {
                 stick
             }
             _ => {
-                let (stick, gone) = pilot.deliver(f.to, f.drop, half_wide, size, &mut sight, dt);
+                let (stick, gone) =
+                    pilot.deliver(f.to, f.drop, f.careless, half_wide, size, &mut sight, dt);
                 let late = f.clock > INBOUND_LONGEST && f.phase == Phase::Inbound;
                 if (gone || late) && !f.released {
                     if late {

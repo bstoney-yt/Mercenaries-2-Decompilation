@@ -9289,6 +9289,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
+        Command::CarelessDelivery(guid) => {
+            game.scene.flights.careless(*guid);
+            return false;
+        }
         Command::OpenGate(guid) => {
             let name = mission
                 .world()
