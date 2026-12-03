@@ -371,6 +371,8 @@ pub enum Command {
         guid: u32,
         target: Option<u32>,
         near: f32,
+        /// The whole role ([`crate::follow_role`]); `None` with no target.
+        role: Option<crate::follow_role::FollowRole>,
     },
     /// Open a gate or door (`Object.OpenGate`): PmcCon001's villa doors
     /// as the player comes near them.
@@ -989,6 +991,8 @@ pub struct ScriptWorld {
     pub layers: crate::layers::LayerState,
     /// Goal callbacks waiting for the AI to finish: guid, callback, data.
     goal_callbacks: Vec<(u32, Function, Option<Table>)>,
+    /// Each person's `Follow` role's callback, with its data.
+    role_callbacks: Vec<(u32, Function, Option<Table>)>,
     /// Drop zone tests asked for (`Ai.TestDropZone`) and not yet
     /// answered: their number, callback, the point tested and the test.
     drop_tests: Vec<(u32, Function, [f32; 3], DropZone)>,
@@ -2100,6 +2104,34 @@ pub fn goal_finished(world: &Shared, guid: u32) -> Vec<mlua::Error> {
             None => Vec::new(),
         };
         args.extend([guid_value(Some(guid)), Value::Integer(1)]);
+        if let Err(e) = f.call::<()>(MultiValue::from_vec(args)) {
+            errors.push(e);
+        }
+    }
+    errors
+}
+
+/// `guid`'s `Follow` role ended for `reason` (`"targetdead"`,
+/// `"targettoofar"`, ...): its callback runs with its data, who had the
+/// role, then the reason (from the 360 code, 0x822D12A8), and is dropped.
+/// Returns any errors.
+pub fn role_ended(world: &Shared, lua: &Lua, guid: u32, reason: &str) -> Vec<mlua::Error> {
+    let done: Vec<_> = {
+        let mut w = world.borrow_mut();
+        let (done, keep) = std::mem::take(&mut w.role_callbacks)
+            .into_iter()
+            .partition(|(g, _, _)| *g == guid);
+        w.role_callbacks = keep;
+        done
+    };
+    let mut errors = Vec::new();
+    for (_, f, data) in done {
+        let mut args: Vec<Value> = match data {
+            Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
+            None => Vec::new(),
+        };
+        let reason = lua.create_string(reason).map_or(Value::Nil, Value::String);
+        args.extend([guid_value(Some(guid)), reason]);
         if let Err(e) = f.call::<()>(MultiValue::from_vec(args)) {
             errors.push(e);
         }
@@ -4634,8 +4666,26 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             Value::String(s) if s.as_bytes().eq_ignore_ascii_case(b"follow")
         );
         let target = id(t.raw_get::<Value>("Target").ok().as_ref()).filter(|_| follow);
-        let near = num(t.raw_get::<Value>("MoveDistance").ok().as_ref()).unwrap_or(4.0);
-        w.commands.push(Command::Follow { guid, target, near });
+        // From the 360 code (0x8230F770): `Follow` needs its `Target`, and
+        // takes `MoveDistance` 7 when it gives none
+        // ([`crate::follow_role`]).
+        let role = crate::follow_role::FollowRole::read(t, target);
+        if follow && role.is_none() {
+            return values([Value::Integer(0)]);
+        }
+        let near = role.map_or(crate::follow_role::MOVE_DISTANCE, |r| r.move_distance);
+        // A new role replaces the person's last, and its callback.
+        w.role_callbacks.retain(|(g, _, _)| *g != guid);
+        if follow && let Value::Function(f) = t.raw_get::<Value>("Callback")? {
+            let data = t.raw_get::<Option<Table>>("CallbackData")?;
+            w.role_callbacks.push((guid, f, data));
+        }
+        w.commands.push(Command::Follow {
+            guid,
+            target,
+            near,
+            role,
+        });
         // From the 360 code (0x82310d50): a number, 1 when there was an AI
         // to give the role to (0 when not).
         values([Value::Integer(mlua::Integer::from(
@@ -8607,6 +8657,35 @@ mod tests {
         assert_eq!((china, all, same, other), (1, 2, true, false));
     }
 
+    // From the 360 code (0x822D12A8): a follow role's callback hears its
+    // data, the follower, and why the role ended.
+    #[test]
+    fn a_follow_role_callback_hears_why_it_ended() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"Ai.Role({ AIGuid = Sys.StringToGuid("0x1"), Role = "Follow",
+                    Target = Sys.StringToGuid("0x1"), Callback = function(me, who, why)
+                        heard = { me, why } end, CallbackData = { "escort" } })"#,
+            )
+            .exec()
+            .unwrap();
+        assert!(role_ended(&world, host.lua(), 1, "targettoofar").is_empty());
+        let (me, why): (String, String) =
+            host.lua().load("return heard[1], heard[2]").eval().unwrap();
+        assert_eq!((me.as_str(), why.as_str()), ("escort", "targettoofar"));
+        // Heard once: the role is over.
+        host.lua().load("heard = nil").exec().unwrap();
+        assert!(role_ended(&world, host.lua(), 1, "targettoofar").is_empty());
+        assert!(
+            host.lua()
+                .load("return heard")
+                .eval::<Value>()
+                .unwrap()
+                .is_nil()
+        );
+    }
+
     #[test]
     fn a_follow_role_reaches_the_game_and_another_role_ends_it() {
         // `MrxFollow` gives a released VIP `Follow` on her, and `Idle`
@@ -8621,21 +8700,24 @@ mod tests {
             )
             .exec()
             .unwrap();
-        assert_eq!(
-            world.borrow_mut().take_commands(),
+        let commands = world.borrow_mut().take_commands();
+        assert!(matches!(
+            commands.as_slice(),
             [
                 Command::Follow {
                     guid: 0x70,
                     target: Some(1),
-                    near: 4.0
+                    near: 4.0,
+                    role: Some(r),
                 },
                 Command::Follow {
                     guid: 0x70,
                     target: None,
-                    near: 4.0
+                    near: 7.0,
+                    role: None,
                 }
-            ]
-        );
+            ] if r.max_distance == 30.0 && r.min_distance == 2.0
+        ));
     }
 
     // `Object.FadeOut(object, seconds, true)` (OilCon001's executive): it
