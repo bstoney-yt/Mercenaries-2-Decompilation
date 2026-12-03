@@ -2998,6 +2998,38 @@ impl Game {
                     self.picked_up_loose.push((p.what.template, p.at));
                 }
             }
+            // A vehicle she drives over a vehicle's pickup takes it: a
+            // repair mends it fully while hurt, a vehicle's ammunition
+            // fills its weapons; then the pickup is gone (from the 360
+            // code, 0x82290430; no pickup of the PC data is either).
+            if let Some(i) = player.driving
+                && let Some(v) = scene.vehicles.get(i)
+                && let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id))
+            {
+                let hurt = v.damage > 0.0;
+                let templates = &world.index.template_db;
+                let kind_of = |p: &crate::flights::Pickup| {
+                    templates
+                        .leavings
+                        .pickups
+                        .get(&p.what.template)
+                        .and_then(|info| m2_engine::pickup::vehicle_takes(info.kind, hurt))
+                };
+                let found = scene
+                    .flights
+                    .within_by(at.w_axis.truncate(), |p| u8::from(kind_of(p).is_none()))
+                    .and_then(|p| Some((p.key(), kind_of(p)?)));
+                if let Some((key, take)) = found
+                    && scene.flights.take(key).is_some()
+                {
+                    let v = &mut scene.vehicles[i];
+                    match take {
+                        m2_engine::pickup::VehicleTake::Repair => v.damage = 0.0,
+                        m2_engine::pickup::VehicleTake::Rearm => (v.fired, v.mg_fired) = (0, 0),
+                    }
+                    eprintln!("pickup: her vehicle takes a {take:?}");
+                }
+            }
             // Off an emplaced gun once she is down, in a vehicle, or it
             // is gone with its layer.
             if let Some(m) = &self.combat.manned
