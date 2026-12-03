@@ -2752,6 +2752,13 @@ impl Game {
                 threat: vehicle_threat(&v.spec),
                 priority: false,
             });
+        // The vehicle she drives, for soldiers to chase.
+        self.scene.people.her_driving = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .map(|i| crate::npc::VEHICLES + i as u32);
         self.scene.people.her_arms =
             Some(driven.unwrap_or(crate::npc::Arms::Person(self.combat.carried_hints())));
         if let Some(world) = &mut self.scene.world
@@ -2800,6 +2807,7 @@ impl Game {
                     Some(((at, velocity, v.spec.hull, v.spec.mass), i))
                 })
                 .unzip();
+            self.scene.people.vehicles_near(&cars);
             let run_over = self
                 .scene
                 .people
