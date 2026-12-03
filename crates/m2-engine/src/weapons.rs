@@ -381,15 +381,11 @@ pub struct Ammo {
 }
 
 impl Ammo {
-    /// Its speed fired by a person: `Velocity` times `HumanBoost`, no more
-    /// than `MaxVelocity`.
+    /// Its speed fired by a person: `Velocity` times `HumanBoost`
+    /// (0x82297CF0 reads `ControllerVelocity` +8 and +0x14). From the 360
+    /// code: `MaxVelocity` does not cap it there.
     pub fn human_speed(&self) -> f32 {
-        let v = self.velocity * self.human_boost.max(1.0);
-        if self.max_velocity > 0.0 {
-            v.min(self.max_velocity)
-        } else {
-            v
-        }
+        self.velocity * self.human_boost.max(1.0)
     }
 
     /// The explosion it becomes: where it strikes, else when its timer
@@ -398,24 +394,46 @@ impl Ammo {
         self.blast.or(self.timer_blast)
     }
 
-    /// Its damage at `distance` metres: `Damage` up to
-    /// `DamageDropoffStart`, then falling straight by its `DamageDropoff`
-    /// share of `Damage` by `DamageDropoffStop`, never below
-    /// `DamageMinimum` (nor above `Damage`). Inferred from the names and
-    /// values (gap-list sweep): the carbine round's 6 falls to 5.4 at 50 m
-    /// (it fell to its minimum 3 before), the shotgun's 15 to 7.5, a tank
-    /// shell's 100 to its minimum 50 as before, and a sniper round (0)
-    /// keeps its 60 (it fell to 15 at 100 m before).
+    /// Its damage after flying `distance` metres, as `Projectile_HitTest`
+    /// (0x82296940) works it out (from the 360 code): with a
+    /// `DamageDropoff` other than 0 and past `DamageDropoffStart`, it is
+    /// `Damage` less `DamageDropoff` a metre for the metres past the start,
+    /// at most `DamageDropoffStop` of them, never under `DamageMinimum`.
+    /// The carbine round (6, minimum 3, 15 m, 50, 0.1) does 6 out to 15 m,
+    /// 4.5 at 30 m and 3 from 45 m. `HeroMultiplier` comes after, for the
+    /// player's rounds.
     pub fn damage_at(&self, distance: f32) -> f32 {
-        let (near, far) = self.falloff;
-        if far <= near || distance <= near {
+        let (start, stop) = self.falloff;
+        if self.dropoff == 0.0 || distance <= start {
             return self.damage;
         }
-        let t = ((distance - near) / (far - near)).clamp(0.0, 1.0);
-        let floor = self.damage_min.min(self.damage);
-        (self.damage * (1.0 - self.dropoff.clamp(0.0, 1.0) * t)).max(floor)
+        let metres = (distance - start).min(stop);
+        (self.damage - self.dropoff * metres).max(self.damage_min)
     }
 }
+
+/// Whether a round striking at `hit` along `dir` (unit) passes the head
+/// node at `head` (`Hit_IsHeadshot` 0x8228BB90, from the 360 code): the
+/// line from the hit point to the head, `d` metres, is within the angle
+/// whose cosine is `d / sqrt(d² + 0.025)` of the round's: about
+/// [`HEADSHOT_REACH`] off its line. A player's headshot does
+/// [`HEADSHOT_SCALE`] times the damage (`Hit_Apply` 0x8228BFA8).
+pub fn headshot(hit: Vec3, dir: Vec3, head: Vec3) -> bool {
+    let to = head - hit;
+    let d = to.length();
+    if d < 1e-6 {
+        return true;
+    }
+    to.dot(dir) / d >= d / (d * d + HEADSHOT_REACH * HEADSHOT_REACH).sqrt()
+}
+
+/// How far off a round's line the head node may be for a headshot,
+/// metres: sqrt(0.025) (0x8228BB90).
+pub const HEADSHOT_REACH: f32 = 0.158_113_88;
+/// What a player's headshot multiplies the damage by (0x8228BFA8).
+pub const HEADSHOT_SCALE: f32 = 1000.0;
+/// The head node's name hash (0x8228BB90).
+pub const HEAD_NODE: u32 = 0x705c_4508;
 
 /// How a weapon's rounds travel, as its ammunition says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2255,11 +2273,12 @@ mod tests {
         assert_eq!(machine_gun(&[]), MachineGun::StandIn);
     }
 
-    // The carbine round: 6 out to 15 m, a tenth less by 50 m; 340 m/s
-    // from her hands, under its 300 m/s most. A round whose dropoff is
-    // whole falls to its minimum; one of 0 keeps its damage.
+    // The carbine round (Projectile_HitTest, 0x82296940): 6 out to 15 m,
+    // then 0.1 a metre for at most 50 m, never under 3: 4.5 at 30 m, 3
+    // from 45 m. 340 m/s from her hands: `MaxVelocity` caps nothing. A
+    // dropoff of 0 keeps its damage.
     #[test]
-    fn a_round_falls_off_with_range_and_flies_at_its_human_speed() {
+    fn a_round_falls_off_per_metre_and_flies_at_its_human_speed() {
         assert_eq!(
             [DAMAGE_DROPOFF, DAMAGE_MINIMUM, FALLOFF_NEAR, FALLOFF_FAR],
             [
@@ -2275,16 +2294,40 @@ mod tests {
             ..ammo(6.0, 3.0, (15.0, 50.0))
         };
         assert_eq!(a.damage_at(10.0), 6.0);
-        assert!((a.damage_at(32.5) - 5.7).abs() < 1e-4);
-        assert!((a.damage_at(80.0) - 5.4).abs() < 1e-4);
-        let shell = ammo(100.0, 50.0, (25.0, 300.0));
-        assert_eq!(shell.damage_at(300.0), 50.0);
+        assert!((a.damage_at(30.0) - 4.5).abs() < 1e-4);
+        assert_eq!(a.damage_at(45.0), 3.0);
+        assert_eq!(a.damage_at(200.0), 3.0);
+        // The stop is the most metres of drop: with no floor it ends there.
+        let b = Ammo {
+            dropoff: 0.1,
+            ..ammo(6.0, 0.0, (15.0, 20.0))
+        };
+        assert!((b.damage_at(100.0) - 4.0).abs() < 1e-4);
         let sniper = Ammo {
             dropoff: 0.0,
             ..ammo(60.0, 15.0, (50.0, 100.0))
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
-        assert_eq!(a.human_speed(), 300.0);
+        assert_eq!(a.human_speed(), 340.0);
+    }
+
+    // Hit_IsHeadshot (0x8228BB90): a line passing within about 0.16 m of
+    // the head node.
+    #[test]
+    fn a_round_past_the_head_node_is_a_headshot() {
+        let head = Vec3::new(0.0, 1.7, 10.0);
+        let dir = Vec3::Z;
+        // Struck at the face, the head 0.1 m behind: on its line.
+        assert!(headshot(Vec3::new(0.0, 1.7, 9.9), dir, head));
+        // 0.15 m off the line, 1 m before the head: within reach.
+        assert!(headshot(Vec3::new(0.0, 1.55, 9.0), dir, head));
+        // 0.17 m off: not.
+        assert!(!headshot(Vec3::new(0.0, 1.53, 9.0), dir, head));
+        // Struck in the chest, half a metre under: not.
+        assert!(!headshot(Vec3::new(0.0, 1.2, 9.9), dir, head));
+        // The head behind the round's way: not.
+        assert!(!headshot(Vec3::new(0.0, 1.7, 10.5), dir, head));
+        assert_eq!((HEADSHOT_SCALE, HEAD_NODE), (1000.0, 0x705c_4508));
     }
 
     // The 360's cooldown carries: a 600-a-minute gun (0.1 s) held at

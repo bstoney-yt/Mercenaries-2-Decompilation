@@ -459,6 +459,10 @@ struct CrewGun {
 /// field gives a reload time).
 const RIFLE_RELOAD: f32 = 2.0;
 const RIFLE_RANGE: f32 = 400.0;
+/// Her rifle's round's speed, m/s, for a gun whose round's template is
+/// not read: the carbine round's `Velocity` x `HumanBoost` (inferred: a
+/// stand-in only; every shipped gun's round is read).
+const RIFLE_SPEED: f32 = 340.0;
 /// What a carbine round does to crates and explosive props (theirs is
 /// the alpha's own scale, not yet the damage table's).
 const RIFLE_DAMAGE: f32 = 34.0;
@@ -1771,6 +1775,19 @@ struct DirectHit {
     army: bool,
 }
 
+/// Where her rifle's flying round struck ([`Projectile::Bullet`]): from
+/// the start of the step's line, along it, how far, whom, and how far it
+/// had flown by then.
+struct RoundHit {
+    from: Vec3,
+    dir: Vec3,
+    d: f32,
+    who: Option<usize>,
+    flown: f32,
+    ammo: Option<m2_engine::weapons::Ammo>,
+    fallback: f32,
+}
+
 /// A round's `DamageKey`: its ammunition's, a plain `Bullet` for none.
 pub fn round_kind(key: Option<u32>) -> u32 {
     key.filter(|&k| k != 0)
@@ -1867,6 +1884,19 @@ enum Projectile {
         blast: Option<Blast>,
         /// A soldier's, as a rocket's.
         army: bool,
+    },
+    /// A round from her rifle. From the 360 code there is no hitscan
+    /// (`Projectile_Step` 0x82297230, `Projectile_HitTest` 0x82296940):
+    /// it flies at its ammunition's `Velocity` x `HumanBoost`, falls by its
+    /// `GravityScale`, and each step the line it flew is tested.
+    Bullet {
+        at: Vec3,
+        velocity: Vec3,
+        /// Metres flown, for its drop over range.
+        flown: f32,
+        ammo: Option<m2_engine::weapons::Ammo>,
+        /// Its gun's damage when its round is not read.
+        fallback: f32,
     },
     /// A grenade launcher's round: bursts where it lands.
     Round {
@@ -2950,6 +2980,7 @@ impl Combat {
             Projectile::Rocket { at, velocity, .. } => Some((Flying::Rocket, at, velocity)),
             Projectile::Grenade { at, velocity, .. } => Some((Flying::Grenade, at, velocity)),
             Projectile::Round { at, velocity, .. } => Some((Flying::Round, at, velocity)),
+            Projectile::Bullet { .. } => None,
             Projectile::Charge {
                 at,
                 velocity,
@@ -4359,11 +4390,6 @@ impl Combat {
         let (from, case) = Self::muzzle_and_case(f, f.arsenal.of_gun(&self.rifle));
         let ammo = self.rifle.ammo;
         self.firing = ammo.map_or(0, |a| a.template);
-        let round = match ammo.and_then(|a| a.key) {
-            Some(k) if k == m2_assets::name_hash("Bullet") || k == 0 => Round::Bullet,
-            Some(_) => Round::BulletLarge,
-            None => Round::Bullet,
-        };
         // Each of its rounds a shot (the shotgun's 10), scattered over its
         // cone (degrees across: `ScatterMin`, more each shot held, to
         // `ScatterMax`; [`Feel::cone`]).
@@ -4374,7 +4400,7 @@ impl Combat {
         // nearly impossible to hit; the rifles' windows are widest far).
         let assist = self.rifle.assist;
         let feel = self.rifle.feel;
-        let mut killed = false;
+        let speed = self.rifle.speed(RIFLE_SPEED);
         let mut first = None;
         for _ in 0..self.rifle.pellets.max(1) {
             // Each round out of the cone as it stands, which it then
@@ -4384,44 +4410,21 @@ impl Combat {
             let (a, b) = (self.random(), self.random());
             let dir = m2_engine::weapons::stray_360(aim, cone, feel.center_bias(), a, b);
             let dir = assist.map_or(dir, |s| assisted_aim(&s, f.people, eye, dir, RIFLE_RANGE));
-            let hit = cast_shot(f.physics, f.people, eye, dir, RIFLE_RANGE, None, None);
-            let to = hit.map_or(eye + dir * RIFLE_RANGE, |h| eye + dir * h.0);
+            // From the 360 code: her round leaves the muzzle aimed through
+            // the camera's aim point (the muzzle is off the camera's line),
+            // and flies.
+            let reach = cast_shot(f.physics, f.people, eye, dir, RIFLE_RANGE, None, None)
+                .map_or(RIFLE_RANGE, |h| h.0);
+            let to = eye + dir * reach;
             first.get_or_insert(to);
-            // Its round's `Damage`, falling to `DamageMinimum` with range.
-            let damage = ammo.map_or(self.rifle.damage, |a| {
-                a.damage_at(hit.map_or(RIFLE_RANGE, |h| h.0))
+            let way = (to - from).normalize_or(dir);
+            self.projectiles.push(Projectile::Bullet {
+                at: from,
+                velocity: way * speed,
+                flown: 0.0,
+                ammo,
+                fallback: self.rifle.damage,
             });
-            // To crates and explosive props, the alpha's own scale.
-            let on_props = RIFLE_DAMAGE * damage / CARBINE_ROUND;
-            if let Some((t, None)) = hit {
-                self.round_on_vehicle(f, (eye, dir, t), (damage, round), None);
-                self.hit_explosives_in(f.explosives, eye + dir * t, on_props);
-                // What it hit, if the scene's (a crate takes the round),
-                // and the impact it throws up.
-                let key = self.strike_world(f.physics, eye, dir, t);
-                self.struck.push(Strike {
-                    at: eye + dir * t,
-                    damage: on_props,
-                    key,
-                    round: damage,
-                    kind: round_kind(ammo.and_then(|a| a.key)),
-                });
-            }
-            // What it does to people: its `Damage` times the damage
-            // table's cell for their `ModifierKey` and its `DamageKey`,
-            // against their template's `Health`.
-            if let Some((d, Some(i))) = hit {
-                let key = ammo.and_then(|a| a.key);
-                let hero = ammo.map_or(1.0, |a| a.hero);
-                killed |= self.round_on_person(
-                    f.people,
-                    i,
-                    (damage, hero),
-                    key,
-                    dir * SHOT_PUSH,
-                    Some(eye + dir * d),
-                );
-            }
             if self.rifle.pellets > 1 {
                 self.effect(Effect::Tracer { from, to }, 0.05);
             }
@@ -4441,10 +4444,71 @@ impl Combat {
         if let Some((_, rig)) = &mut f.player.model {
             rig.fired();
         }
-        if killed {
-            self.remarks.push(Remark::Kill);
-        }
         alarm(f.people, f.player.character.position);
+    }
+
+    /// Her rifle's flying round struck ([`Projectile::Bullet`]): what it
+    /// does. Whether it killed a soldier.
+    fn round_hit(&mut self, f: &mut Field<'_>, h: RoundHit) -> bool {
+        let RoundHit {
+            from,
+            dir,
+            d,
+            who,
+            flown,
+            ammo,
+            fallback,
+        } = h;
+        let at = from + dir * d;
+        self.firing = ammo.map_or(0, |a| a.template);
+        let round = match ammo.and_then(|a| a.key) {
+            Some(k) if k == m2_assets::name_hash("Bullet") || k == 0 => Round::Bullet,
+            Some(_) => Round::BulletLarge,
+            None => Round::Bullet,
+        };
+        // Its round's `Damage` over the metres it flew (0x82296940).
+        let damage = ammo.map_or(fallback, |a| a.damage_at(flown));
+        // To crates and explosive props, the alpha's own scale.
+        let on_props = RIFLE_DAMAGE * damage / CARBINE_ROUND;
+        let Some(i) = who else {
+            self.round_on_vehicle(f, (from, dir, d), (damage, round), None);
+            self.hit_explosives_in(f.explosives, at, on_props);
+            // What it hit, if the scene's (a crate takes the round), and
+            // the impact it throws up.
+            let key = self.strike_world(f.physics, from, dir, d);
+            self.struck.push(Strike {
+                at,
+                damage: on_props,
+                key,
+                round: damage,
+                kind: round_kind(ammo.and_then(|a| a.key)),
+            });
+            return false;
+        };
+        // What it does to people: its `Damage` times the damage table's
+        // cell for their `ModifierKey` and its `DamageKey`, against their
+        // template's `Health`; a thousand times past the head node
+        // (0x8228BB90, 0x8228BFA8).
+        let head = f.people.npcs[i].node_world(m2_engine::weapons::HEAD_NODE);
+        let headshot = head.is_some_and(|p| m2_engine::weapons::headshot(at, dir, p));
+        if headshot {
+            eprintln!("rifle: headshot on person {i} at {flown:.1} m");
+        }
+        let scale = if headshot {
+            m2_engine::weapons::HEADSHOT_SCALE
+        } else {
+            1.0
+        };
+        let key = ammo.and_then(|a| a.key);
+        let hero = ammo.map_or(1.0, |a| a.hero);
+        self.round_on_person(
+            f.people,
+            i,
+            (damage * scale, hero),
+            key,
+            dir * SHOT_PUSH,
+            Some(at),
+        )
     }
 
     /// The vehicle she drives as homing weapons see it: where, how big,
@@ -7518,6 +7582,8 @@ impl Combat {
         // Rounds with no blast that struck something: what they struck
         // takes their own `Damage` ([`Combat::round_strikes`]).
         let mut strikes: Vec<DirectHit> = Vec::new();
+        // Her rifle's rounds that struck something.
+        let mut round_hits: Vec<RoundHit> = Vec::new();
         // Explosives alight burn on; one burnt out goes off.
         for i in 0..f.explosives.len() {
             if f.explosives[i].burn_on(dt) {
@@ -7681,6 +7747,33 @@ impl Combat {
                 }
                 true
             }
+            Projectile::Bullet {
+                at,
+                velocity,
+                flown,
+                ammo,
+                fallback,
+            } => {
+                let fall = ammo.map_or(0.0, |a| a.gravity);
+                velocity.y -= m2_engine::physics::GRAVITY * fall * dt;
+                let step = *velocity * dt;
+                let len = step.length();
+                if let Some((d, who)) = cast_shot(f.physics, f.people, *at, step, len, None, None) {
+                    round_hits.push(RoundHit {
+                        from: *at,
+                        dir: step.normalize_or_zero(),
+                        d,
+                        who,
+                        flown: *flown + d,
+                        ammo: *ammo,
+                        fallback: *fallback,
+                    });
+                    return false;
+                }
+                *at += step;
+                *flown += len;
+                *flown <= RIFLE_RANGE
+            }
             Projectile::Round {
                 at,
                 velocity,
@@ -7793,6 +7886,13 @@ impl Combat {
         }
         for hit in strikes {
             self.round_strikes(f, hit);
+        }
+        let mut killed = false;
+        for hit in round_hits {
+            killed |= self.round_hit(f, hit);
+        }
+        if killed {
+            self.remarks.push(Remark::Kill);
         }
         for (at, blast, key) in blasts {
             // A soldier's blast isn't to her account.
@@ -10563,6 +10663,83 @@ mod tests {
         assert_eq!(people.npcs[1].character.velocity, before[1].1, "nor pushed");
         assert_eq!(combat.hp, hp, "she is not hurt");
         assert_eq!(player.character.velocity, her_v, "nor pushed");
+    }
+
+    /// Her rifle's round flies (no hitscan, 0x82297230): at 340 m/s a
+    /// soldier 30 m off is struck on its sixth 1/60 s step, not before, and
+    /// takes its damage over the 30 m it flew (0x82296940): 4.5 of the
+    /// carbine round's 6, as 10 m off it takes all 6.
+    #[test]
+    fn her_rifle_round_flies_and_falls_off_with_the_metres_it_flew() {
+        let dt = 1.0 / 60.0;
+        let carbine = m2_engine::weapons::Ammo {
+            template: 1,
+            velocity: 42.5,
+            max_velocity: 300.0,
+            human_boost: 8.0,
+            gravity: 0.0,
+            damage: 6.0,
+            damage_min: 3.0,
+            falloff: (15.0, 50.0),
+            dropoff: 0.1,
+            hero: 1.0,
+            key: None,
+            blast: None,
+            timer: None,
+            timer_blast: None,
+            homing: None,
+            model: None,
+            sticky: false,
+        };
+        let lost = |off: f32| -> (Vec<f32>, f32) {
+            let mut physics = ground();
+            let mut player = Player::new(0.0, 0.0, -50.0, None);
+            let mut people = People::default();
+            people.npcs.push(Npc::new(
+                0,
+                &rig(),
+                Vec3::new(0.0, 1.0, off),
+                std::f32::consts::PI,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            ));
+            for _ in 0..3 {
+                people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+            }
+            let arsenal = Arsenal::default();
+            let mut vehicles = Vec::new();
+            let mut combat = Combat::default();
+            let hp = people.npcs[0].hp;
+            let from = people.npcs[0].chest() - Vec3::Z * off;
+            combat.projectiles.push(Projectile::Bullet {
+                at: from,
+                velocity: Vec3::Z * carbine.human_speed(),
+                flown: 0.0,
+                ammo: Some(carbine),
+                fallback: 0.0,
+            });
+            let mut after = Vec::new();
+            for _ in 0..8 {
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.fly(&mut field, dt);
+                after.push(hp - people.npcs[0].hp);
+            }
+            let last = *after.last().unwrap();
+            (after, last)
+        };
+        let (steps, far) = lost(30.0);
+        let first = steps.iter().position(|&l| l > 0.0);
+        assert_eq!(first, Some(5), "{steps:?}");
+        let (_, near) = lost(10.0);
+        assert!(near > 0.0 && far > 0.0);
+        assert!((far / near - 0.75).abs() < 0.02, "{far} {near}");
     }
 
     /// Her limp body lasts while she is down and goes when she is up
