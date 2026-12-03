@@ -146,6 +146,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Outpost alerts ([usables.md](fidelity/usables.md)): senses -> alarm tower within 50 m -> `Occupied` buildings within 100 m spawn; a damaged occupied building wakes on its own; random ones by rarity; pursuit only from reports | 0 | 11,052 (28.5%) |
 | 2026-12-03 | Player health ([death.md](fidelity/death.md)): the hero script heals 3% of the missing health a tick after 7.5 s (4 s in survival), ticks max(2.5/amount, 0.3) s apart; survival below 10 with 3 s invincible; riders take no damage without bit 0x40000; difficulty is never read (0x8239CD40 only) | 0 | 11,052 (28.5%) |
 | 2026-12-03 | Vehicle weapons ([vehicle-weapons.md](fidelity/vehicle-weapons.md)): turret yaw capped at `MaxYawSpeed` (0x82274530), pitch a critically damped spring with ω 8 (0x822749E8), defaults 20°/s; vehicle guns reload at once on the next pull (0x82285548); shells bend under g × `GravityScale` at constant speed, 0.08 s sub-steps (0x82295DF0) | 0 | 11,052 (28.5%) |
+| 2026-12-03 | Helicopter and boat check ([flight.md](fidelity/flight.md)): the port matches both models; gaps: physics water height sums the first five waves (0x821D15A0), each boat float samples its own grid, a helicopter over a quarter in the water loses its rotor (0x821A2010); 12 step functions named | 0 | 11,052 (28.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
