@@ -189,9 +189,24 @@ only these fields (Traced):
 | Each wheel +0x114, +0x110, +0xFC, +0x100 | `*Brake`, `*EmergencyBrake`, `*WheelFrictionFwd`, `*WheelFrictionSide`; front wheels (wheel +0x120 set) take the front fields, the rest the rear |
 
 Then each wheel's grip cap (+0x104) is set to the largest of its brake,
-emergency brake and two frictions, times the larger of 1 and wheel +0x11C,
-times the larger of 1 and `HiSpeedGrip`. Last, the drive shares are
-worked out again (0x821A0390).
+emergency brake and two frictions (and its +0x118, -1 from the wheel's
+build), times the larger of 1 and wheel +0x11C (its axle's
+`*Rev180FrictionMulti`, set at the wheel's build 0x8219EF90), times the
+larger of 1 and `HiSpeedGrip`. The only reader is the wheel step
+(0x8219FB08): it multiplies the wheel's stored coefficients (+0x10,
++0x14) by the cap, works them out, and stores them divided by it again,
+so the cap cancels out of the coefficients. (Traced)
+
+Last, a tail call sets up the car's drive (+0x94) from the same record
+(0x821A0390, called with the drive, the record and the car; Traced). It
+reads `EngineTorque`, both `TorqueFactor`s, `RearToFrontTorqueDistrib`
+(each rear wheel's share 2 x it over the rear wheels' number, each front
+wheel's 2 x (1 - it) over theirs), `GearRatioPrimary`, `GearRatioReverse`
+(stored negated), `GearRatio1` to `5`, `GearUpshiftRPM`,
+`GearDownshiftRPM`, `GearMinRPM`, `GearOptRPM`, `GearMaxRPM`,
+`GearSlipRPM` and `ClutchDelayTime`. It also starts the gearbox over: the
+clutch timer (+0x0) at 0, first gear (+0x4) and the engine at
+`GearMinRPM` (+0xC), as the engine step 0x821A0528 reads them.
 
 ### Who drives decides the handling
 
@@ -222,13 +237,17 @@ reads (Traced; values from the program's constants):
 | `HighSpeedSteerLoss` | 0 | `HiSpeedGrip` | 1.5 |
 | `SteerMaxAngle` | 1 | | |
 
-The copy also replaces `SteerMaxVisualAngle` (1), `Mass` (2500), `EngineTorque` (300), the suspension
-strengths (50) and damps (2), the gear ratios (5, 1, 2, 1.4, 1, 0.6, 0.4),
-the rpm points (8000, 1000, 5000, 7000, 3000, slip 2000), both torque
-factors (1) and `ClutchDelayTime` (0.5). But `CarSim_ApplyHandling` does
-not read those fields, so they have no effect through this path (Traced).
-Whether any other code reads the applied copy is Open; the copy lives on
-the stack.
+Through 0x821A0390 the copy's engine fields take effect too (Traced):
+`EngineTorque` 300, the gear ratios (`GearRatioPrimary` 5, `Reverse` 1,
+`1` to `5`: 2, 1.4, 1, 0.6, 0.4), the rpm points (max 8000, min 1000,
+opt 5000, upshift 7000, downshift 3000, slip 2000), both torque factors
+(1) and `ClutchDelayTime` 0.5. `RearToFrontTorqueDistrib` is not set, so
+the drive shares stay the car's own. The copy also replaces
+`SteerMaxVisualAngle` (1), `Mass` (2500) and the suspension strengths (50)
+and damps (2), but nothing on this path reads those (Traced). Whether any
+other code reads the applied copy is Open; the copy lives on the stack.
+
+Bikes run the same class (vtable 0x820C8560), so they switch too.
 
 ### Other car slots
 
@@ -300,16 +319,15 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
 
 ## Compared with the port
 
-- **AI handling (to port).** The port gives every car its own record. On
-  the 360 an AI-driven car uses the fixed values above, which matter most
-  for traffic and convoy cars:
-  - `MaxSpeed` 200;
-  - side friction 2 and forward friction 0.05;
-  - brakes 5;
-  - `HiSpeedGrip` 1.5;
-  - `SteerSpeed` 1, `SteerMaxAngle` 1, no high-speed steer loss.
-  
-  The switch back happens when a player takes the wheel.
+- **AI handling (ported, 2026-12-02).** `Physics::set_driver` follows
+  `CarPhys_PostStep`: an AI driver puts a car or motorbike on the fixed
+  values above (handling, tyres and, through 0x821A0390, its engine and
+  gears), keeping the rest of its own record. A player taking the wheel
+  puts its own record back; an empty driver's seat changes nothing. Each
+  swap starts the gearbox over (first gear, clutch free, idle rpm). The
+  alpha calls it wherever an AI drives (traffic, road traffic, paths,
+  pursuers) and at the player's driver's seat. The wheels' grip cap needs
+  no port: it cancels out of the coefficients the port works out.
 - **Upside-down events 5 and 6.** Check what the port's flipped-car logic
   posts (0x8322DA60 readers are Open).
 - **Car-on-car hit event 0x39D42118.** Not in the port.

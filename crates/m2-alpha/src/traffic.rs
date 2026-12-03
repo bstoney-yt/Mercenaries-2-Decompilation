@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::path_move::Mover;
 use m2_engine::world::TrafficPoint;
-use m2_engine::{Catalogue, Physics, VehicleControls, WorldIndex};
+use m2_engine::{Catalogue, Driver, Physics, VehicleControls, VehicleId, WorldIndex};
 use m2_engine::{path_search, tank_attack};
 use m2_math::glam::{Vec2, Vec3};
 
@@ -315,7 +315,8 @@ impl Traffic {
             if done {
                 // At its path's end a boat lets go of its helm and throttle
                 // (0x822A7C30); a car parks.
-                physics.drive(
+                drive_ai(
+                    physics,
                     id,
                     VehicleControls {
                         parked: !boat,
@@ -369,7 +370,8 @@ impl Traffic {
                 // opens its throttle 0.1 a m/s short of that.
                 let want = task.min(reference * 0.1309 / (off.abs() + 0.1309));
                 let speed = physics.vehicle_speed(id);
-                physics.drive(
+                drive_ai(
+                    physics,
                     id,
                     VehicleControls {
                         throttle: ((want - speed) * 0.1).clamp(-1.0, 1.0),
@@ -409,7 +411,7 @@ impl Traffic {
                 held.take(&input, ahead_gear);
                 held.controls()
             };
-            physics.drive(id, controls);
+            drive_ai(physics, id, controls);
         }
     }
 }
@@ -417,6 +419,16 @@ impl Traffic {
 /// The point `ahead` metres on along `route` from where `here` is nearest
 /// the stretch into point `next` and those after it (round to the start
 /// again when `closed`): the path follower's (0x822E2770).
+/// Drives a vehicle an AI has the wheel of: a car goes on the 360's AI
+/// handling first, as `CarPhys_PostStep` (0x8218A6F0) puts it
+/// ([`Physics::set_driver`]).
+pub(crate) fn drive_ai(physics: &mut Physics, id: VehicleId, controls: VehicleControls) {
+    if physics.set_driver(id, Some(Driver::Ai)) {
+        eprintln!("ai handling: {id:?} on the AI handling");
+    }
+    physics.drive(id, controls);
+}
+
 fn look_ahead(route: &[Vec3], next: usize, closed: bool, here: Vec3, ahead: f32) -> Vec3 {
     let mut points = Vec::with_capacity(route.len() + 1);
     if next > 0 {
