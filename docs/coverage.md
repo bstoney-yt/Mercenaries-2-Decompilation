@@ -120,6 +120,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Goals from Lua tables, event queues and object filters ([lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md)): 13 `Ai.Goal` readers by name and kind, the script event manager's queue readers, the object filter expression syntax, panic points within 30 m; 99 functions newly cited | 99 | 9,410 (24.2%) |
 | 2026-12-03 | Physics glue: deferred queries and event queues ([physics-glue-queries-and-event-queues.md](fidelity/physics-glue-queries-and-event-queues.md)): rays and shape casts answered one frame late (512 rays and 128 shape casts a frame), the reader functions of nine engine event queues, `PgHavokManager` life cycle, the node pool; 196 functions newly cited | 196 | 9,606 (24.7%) |
 | 2026-12-03 | DLC packages and the online event queue ([dlc-packages-and-online-queue.md](fidelity/dlc-packages-and-online-queue.md)): `package.cfg` keys (`datafile`, `description`, `valid`, `day`/`month`/`year`), mounting and checking each package, the online queue drained every frame; the other 294 functions of 0x8244A860-0x8245FFFF are co-op networking, left for later; 32 functions newly cited | 32 | 9,638 (24.8%) |
+| 2026-12-03 | Physics actors' parts, point chains and resource handlers ([physics-actors-parts-and-resource-handlers.md](fidelity/physics-actors-parts-and-resource-handlers.md)): a falling point (-9.0 dt), point chains (1-5 substeps at 30 per second), actor part helpers, contact filters, Havok memory hooks, resource-type handlers (chatter table, id table); 247 functions newly cited | 247 | 9,885 (25.5%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -132,13 +133,13 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 9,638
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 9,885
 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
 | Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,045 | 87% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 1,036 | 40% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 1,283 | 50% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
 | Havok (physics, animation, MOPP, reflection) | 15,244 | 202 | 1% |
@@ -146,7 +147,7 @@ functions).
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
-| 0x82150000-0x821AFFFF | engine | 1,095 | 847 | Physics glue, Havok integration, vehicle dynamics |
+| 0x82150000-0x821AFFFF | engine | 1,095 | 1,094 | Physics glue, Havok integration, vehicle dynamics |
 | 0x821B0000-0x821FFFFF | engine | 743 | 130 | Renderer: post, sky, water, terrain, trees, effects |
 | 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,803 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,576 | Lua natives and the script event manager |
