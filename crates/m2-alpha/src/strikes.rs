@@ -68,6 +68,9 @@ struct Shell {
     /// The cone it sees its target in and how fast it turns (degrees).
     homing: Option<(f32, f32)>,
     target: Option<Vec3>,
+    /// The object it makes for (a laser's target), followed as it moves
+    /// ([`Strikes::target_moved`]).
+    target_object: Option<u32>,
     fuse: Fuse,
     travelled: f32,
     age: f32,
@@ -121,6 +124,18 @@ fn fly(j: &mut Jet, dt: f32) -> bool {
 
 impl Strikes {
     /// Starts what command `c` flies, if it is a strike's.
+    /// Object `guid` (a laser's target on its beam) is now at `at`: the
+    /// shells making for it make for there (from the 360 code: the
+    /// target object follows the beam, `Gun_UpdateTargetMarker`
+    /// 0x82391090, and the homing reads where it stands).
+    pub fn target_moved(&mut self, guid: u32, at: Vec3) {
+        for s in &mut self.shells {
+            if s.target_object == Some(guid) {
+                s.target = Some(at);
+            }
+        }
+    }
+
     pub fn start(&mut self, c: &Command, templates: &Templates) {
         match c {
             Command::Flyby {
@@ -182,6 +197,7 @@ impl Strikes {
                     gravity: info.map_or(1.0, |i| i.gravity),
                     homing: info.and_then(|i| i.homing),
                     target: target.map(|(_, p)| Vec3::from(p)),
+                    target_object: target.and_then(|(g, _)| g),
                     fuse: fuse.clone(),
                     travelled: 0.0,
                     age: 0.0,
@@ -336,6 +352,29 @@ mod tests {
         let mut v = Vec3::Z * 10.0;
         home(&mut v, Vec3::ZERO, -Vec3::Z * 100.0, 30.0, 90.0, 0.5);
         assert_eq!(v, Vec3::Z * 10.0);
+    }
+
+    /// A shell making for a laser's target makes for where the beam has
+    /// moved it.
+    #[test]
+    fn a_shell_follows_its_laser_target() {
+        let mut s = Strikes::default();
+        s.start(
+            &Command::Ordnance {
+                guid: 9,
+                what: "Laser Guided Bomb".into(),
+                at: [0.0, 80.0, -100.0],
+                launch: m2_game::airstrike::Launch::Velocity([0.0, -60.0, 90.0]),
+                fuse: m2_game::airstrike::Fuse::Impact,
+                target: Some((Some(4), [0.0, 0.0, 0.0])),
+                owner: Some(1),
+            },
+            &Templates::default(),
+        );
+        s.target_moved(4, Vec3::new(20.0, 0.0, 5.0));
+        assert_eq!(s.shells[0].target, Some(Vec3::new(20.0, 0.0, 5.0)));
+        s.target_moved(5, Vec3::ZERO);
+        assert_eq!(s.shells[0].target, Some(Vec3::new(20.0, 0.0, 5.0)));
     }
 
     /// A bomb let go is where it has fallen to, for its radar blip, and

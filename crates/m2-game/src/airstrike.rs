@@ -22,7 +22,7 @@
 //! SpawnCarpetBombLine(x, y, z, heading, owner, nil, count, spacing)
 //!               -> next x, next z
 //! SpawnDirectedObject(effect, x, y, z, dx, dy, dz) -> object
-//! EquipDesignator(owner, designation type) -> weapon
+//! EquipDesignator(owner, designation type[, callback, data, flag]) -> weapon
 //! ```
 //!
 //! `SpawnTargettedOrdnance`'s `dx, dy, dz` is its launch: every caller
@@ -95,6 +95,12 @@ pub struct Strikes {
     pub designators: HashMap<u32, u32>,
     /// The designator weapon each owner holds.
     pub equipped: HashMap<u32, u32>,
+    /// The callback each owner's laser designator runs at its lock, and
+    /// its data (`EquipDesignator`'s third and fourth arguments: the laser
+    /// item's `LaserFinished` and `{ self }`).
+    pub(crate) lasers: HashMap<u32, (Function, Option<Table>)>,
+    /// Each owner's laser target object, while one is out.
+    pub laser_targets: HashMap<u32, u32>,
     /// For cones of bomblets.
     seed: u32,
 }
@@ -453,6 +459,14 @@ fn equip_designator(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<M
     );
     w.inventory.weapons.entry(who).or_default().push(weapon);
     w.strikes.equipped.insert(who, weapon);
+    // The laser's callback for its lock (stored by the 360 at 0x83656850).
+    if let Some(Value::Function(f)) = a.get(2) {
+        let data = match a.get(3) {
+            Some(Value::Table(t)) => Some(t.clone()),
+            _ => None,
+        };
+        w.strikes.lasers.insert(who, (f.clone(), data));
+    }
     w.commands
         .push(Command::EquipDesignator { who, weapon, kind });
     values([guid_value(Some(weapon))])

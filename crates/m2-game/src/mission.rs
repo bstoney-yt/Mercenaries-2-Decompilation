@@ -46,6 +46,10 @@ pub const BOOTSTRAP: u32 = 0xb442_0059;
 /// (`MrxSupportCopterDelivery._HeliReady`).
 pub const LAND: &str = "HeliLand";
 
+/// The name of a laser's target object (the port's: the 360 spawns a
+/// homing target, `HomingTarget_Spawn`, whose template is not read).
+pub const LASER_TARGET: &str = "laser target";
+
 /// The base block's layer (`vz_base_P000_Q3.block`), always resident.
 const BASE_LAYER: &str = "vz_base";
 /// Activates the player's character as the engine does its object
@@ -2141,6 +2145,61 @@ impl Mission {
         guid
     }
 
+    /// `owner`'s laser is on, its beam ending at `at`: its target object
+    /// goes there, made the first time (`HomingTarget_Spawn` under
+    /// `LaserDesignator_Update` 0x823911F0; `Gun_UpdateTargetMarker`
+    /// 0x82391090 moves it each frame). Its guid.
+    pub fn laser_beam(&mut self, owner: u32, at: [f32; 3]) -> u32 {
+        let mut w = self.world.borrow_mut();
+        let guid = match w.strikes.laser_targets.get(&owner) {
+            Some(&g) => g,
+            None => {
+                let g = w.spawn_guid();
+                w.insert(g, api::Object::new(LASER_TARGET, at));
+                w.strikes.laser_targets.insert(owner, g);
+                g
+            }
+        };
+        if let Some(o) = w.objects.get_mut(&guid) {
+            o.position = at;
+            o.rotation = None;
+        }
+        guid
+    }
+
+    /// `owner`'s laser locked: the callback its designator was handed
+    /// with (`LaserFinished`) runs once, with its data and then the
+    /// target object. Whether there was one.
+    pub fn laser_locked(&mut self, owner: u32) -> bool {
+        let (callback, target) = {
+            let mut w = self.world.borrow_mut();
+            (
+                w.strikes.lasers.remove(&owner),
+                w.strikes.laser_targets.get(&owner).copied(),
+            )
+        };
+        let (Some((f, data)), Some(target)) = (callback, target) else {
+            return false;
+        };
+        let mut args: Vec<mlua::Value> = match data {
+            Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
+            None => Vec::new(),
+        };
+        args.push(crate::events::guid_value(target));
+        if let Err(e) = f.call::<()>(mlua::MultiValue::from_vec(args)) {
+            self.log
+                .push(format!("  laser locked: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, laser locked", self.now));
+        true
+    }
+
+    /// `owner`'s laser was turned off after its lock: the target object
+    /// is let go (its guid cleared; the object stays where it was).
+    pub fn laser_released(&mut self, owner: u32) {
+        self.world.borrow_mut().strikes.laser_targets.remove(&owner);
+    }
+
     /// The designator `guid` has lain at `at` its template's time
     /// (`TriggerOnTimer`: 4 s for the smoke grenade): the support manager
     /// marks the spot there (`OnTimer`), and the support's own script
@@ -3682,6 +3741,45 @@ mod tests {
             names.into_iter().collect::<Vec<_>>(),
             ["Init", "TimerEvent"]
         );
+    }
+
+    /// 0x823911F0: a laser designator's callback (`LaserFinished`,
+    /// handed to `Airstrike.EquipDesignator`) runs once at the lock, with
+    /// its data and then the target object, which follows the beam.
+    #[test]
+    fn a_laser_lock_hands_its_callback_the_target_on_the_beam() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                r#"
+                calls = 0
+                local item = { name = "laser item" }
+                local function finished(self, target)
+                    calls = calls + 1
+                    who = self.name
+                    seen = target
+                    x, y, z = Object.GetPosition(target)
+                end
+                Airstrike.EquipDesignator(Player.GetCharacter(1), "Laser Designator", finished, { item }, false)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = m.laser_beam(PLAYER, [10.0, 1.0, 20.0]);
+        assert_eq!(m.laser_beam(PLAYER, [12.0, 1.0, 21.0]), g, "one target");
+        assert!(m.laser_locked(PLAYER));
+        let lua = m.lua();
+        let get = |n: &str| lua.globals().get::<mlua::Value>(n).unwrap();
+        assert_eq!(lua.globals().get::<u32>("calls").unwrap(), 1);
+        assert_eq!(lua.globals().get::<String>("who").unwrap(), "laser item");
+        assert_eq!(crate::events::as_guid(&get("seen")), Some(g));
+        assert_eq!(lua.globals().get::<f32>("x").unwrap(), 12.0);
+        // Once only; the target keeps following the beam until let go.
+        assert!(!m.laser_locked(PLAYER));
+        m.laser_beam(PLAYER, [30.0, 1.0, 5.0]);
+        assert_eq!(m.world.borrow().objects[&g].position, [30.0, 1.0, 5.0]);
+        m.laser_released(PLAYER);
+        assert_ne!(m.laser_beam(PLAYER, [0.0; 3]), g);
     }
 
     /// An island tree no layer places becomes an object of its template's
