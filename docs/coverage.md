@@ -127,6 +127,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Renderer: water, effects, decals, trees, terrain, lights and UI drawing ([renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)): the sea's 20 fixed waves (g = 9.18) and its height test, half-float conversion, the shader inventory for water, trees, terrain, scrub, ribbons, roads and the UI; 352 functions newly cited | 352 | 10,692 (27.5%) |
 | 2026-12-03 | Engine core: memory, shaders, draw lists and the file cache ([engine-memory-shaders-and-file-cache.md](fidelity/engine-memory-shaders-and-file-cache.md)): the `Mem_Alloc`/`Mem_Free` pair and device heaps, the shader library and shared shader constants, the sorted primitive draw list, the DVD cache; 292 functions newly cited (94 EA SDK functions skipped) | 292 | 10,984 (28.3%) |
 | 2026-12-03 | Animation tables and bone-controller tracks ([animation-tables-and-bone-tracks.md](fidelity/animation-tables-and-bone-tracks.md)): the `SequenceTable`, `AnimationTable` and `TransitionTable` loaders, the per-component tracks (rotor, wind, look-at, local rotation/translation, rotation copy, fake wheel, physics actor, car and boat physics) and the building-collapse piece (block 0x8241 is not FaceFX); 52 functions newly cited | 52 | 11,036 (28.4%) |
+| 2026-12-03 | Sea waves to shader ([renderer-water-trees-terrain-and-ui.md](fidelity/renderer-water-trees-terrain-and-ui.md)): all 20 waves go to the water vertex shader's `Waves` constant (30 vec4: five groups of four waves, six rows each, phase precomputed on the CPU); wave 15's amplitude traced as 0.0204; the `PgWaterVP` static object; 1 function newly cited | 1 | 11,037 (28.4%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -139,7 +140,7 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,036
+row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,037
 functions).
 
 | Group | Functions | Covered | Share |
@@ -148,7 +149,7 @@ functions).
 | Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,187 | 85% |
 | Audio (Pal sound engine) | 699 | 95 | 14% |
 | System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
-| Havok (physics, animation, MOPP, reflection) | 15,244 | 246 | 2% |
+| Havok (physics, animation, MOPP, reflection) | 15,244 | 247 | 2% |
 | Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 249 | 3% |
 
 | Range | Group | Functions | Covered | Contents |
@@ -175,7 +176,7 @@ functions).
 | 0x82830000-0x8284FFFF | audio | 699 | 95 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
 | 0x82850000-0x8285FFFF | system | 378 | 42 | Locale and session glue |
 | 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |
-| 0x828A0000-0x82A3DDFF | havok | 12,195 | 76 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
+| 0x828A0000-0x82A3DDFF | havok | 12,195 | 77 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
 | 0x82A3DE00-0x82A4FFFF | middleware | 118 | 1 | Bink |
 
 About 26,000 functions (Havok, middleware, system) are libraries the port
