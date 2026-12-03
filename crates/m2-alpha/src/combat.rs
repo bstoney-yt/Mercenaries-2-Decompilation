@@ -3845,7 +3845,9 @@ impl Combat {
             e.1 -= dt;
         }
         self.effects.retain(|e| e.1 > 0.0);
-        self.reload -= dt;
+        // The gun's cooldown carries while the trigger is held and stops at
+        // 0 while it is up (the 360's gun update, 0x8227F958).
+        self.reload = m2_engine::weapons::gun_cool(self.reload, dt, trigger.fire);
         self.mg_reload -= dt;
         self.bomb_reload -= dt;
         self.aim_left -= dt;
@@ -3950,7 +3952,21 @@ impl Combat {
             let pulled = trigger.fire && !(semi && self.fire_held);
             if pulled && self.reload <= 0.0 && self.changing.is_none() {
                 match self.weapon {
-                    Weapon::Rifle => self.player_shoot(f),
+                    Weapon::Rifle => {
+                        // As many shots as the 360's shot loop fires this
+                        // frame: an automatic gun keeps its full rate at
+                        // any frame rate (0x82283A10).
+                        let shots = m2_engine::weapons::gun_shots(
+                            &mut self.reload,
+                            self.rifle.gap,
+                            self.rifle_rounds.clip,
+                            !self.fire_held,
+                            !self.rifle.semi,
+                        );
+                        for _ in shots {
+                            self.player_shoot(f);
+                        }
+                    }
                     Weapon::Rpg => self.launch(f),
                     Weapon::GrenadeLauncher => self.lob(f),
                 }
@@ -4326,7 +4342,6 @@ impl Combat {
         }
         self.rifle_rounds.clip -= 1;
         self.fired.rifle += 1;
-        self.reload = self.rifle.gap;
         self.aim_left = AIM_AFTER_SHOT;
         let (eye, aim) = Self::aim_ray(f.player);
         let (from, case) = Self::muzzle_and_case(f, f.arsenal.of_gun(&self.rifle));
