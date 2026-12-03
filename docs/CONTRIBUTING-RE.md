@@ -70,7 +70,7 @@ counts and method: [coverage.md](coverage.md).
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,576 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 637 |
 | 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 1,339 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 536 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 621 |
 | 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 38 |
 | 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
 
@@ -127,6 +127,7 @@ but some parts are invented or still unknown. **Missing** means there's no
 | DLC packages, online event queue | mapped ([fidelity/dlc-packages-and-online-queue.md](fidelity/dlc-packages-and-online-queue.md)) | package.cfg reader 0x8244A608; loader 0x8244A338 | one `package.cfg` key; `.doh` files |
 | Physics actor parts, point chains, resource handlers | mapped ([fidelity/physics-actors-parts-and-resource-handlers.md](fidelity/physics-actors-parts-and-resource-handlers.md)) | chain step 0x82161D70; falling point 0x8218B8D0; chatter table 0x821AD250 | chain owners; seven resource types |
 | Camera class helpers, road path, movie player | mapped ([fidelity/camera-classes-and-movie-player.md](fidelity/camera-classes-and-movie-player.md)) | boundary effect 0x824BE8A0; road path 0x824B9EF8; movie player 0x824B6688 | boundary radius; road path use |
+| Ride requests, ride aim, network replicator | mapped ([fidelity/ride-requests-and-net-replication.md](fidelity/ride-requests-and-net-replication.md)) | ride request 0x82470730; ride aim 0x8246BF88; replicator 0x824729C8 | ride aim weapon hashes |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060; on-foot class 0x820F0290 | The on-foot camera's distances and heights |
 | Melee | partial | 0x822D2348, 0x8222A828 | How hard a hit shoves people |
 | Ragdoll and get-up | partial | crash toss 0x82428658; limp camera class 0x820EC978 | The get-up from lying to standing |
