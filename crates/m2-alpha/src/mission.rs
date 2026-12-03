@@ -4015,9 +4015,26 @@ impl MissionLink {
                 );
                 self.stock_look = 0;
             }
-            // An aimed designator came down: the support manager takes the
-            // spot as it takes a thrown marker's (the laser's own callback,
-            // `LaserFinished`, isn't called).
+            // Her laser on: its target object on the beam's end, and the
+            // ordnance making for it with it.
+            if let Some(at) = game.support.beam {
+                let g = mission.laser_beam(PLAYER, at.to_array());
+                game.scene.strikes.target_moved(g, at);
+            }
+            // The laser locked: the callback it was handed with
+            // (`LaserFinished`) takes the target object.
+            let laser = support::Aim::Laser.designator();
+            if game.support.designated.is_some_and(|d| d.0 == laser) && mission.laser_locked(PLAYER)
+            {
+                game.support.designated = None;
+                eprintln!("mission: her laser locks; its callback has the target");
+                self.stock_look = 0;
+            }
+            if game.support.laser_released {
+                mission.laser_released(PLAYER);
+            }
+            // An aimed designator came down with no callback for it: the
+            // support manager takes the spot as it takes a thrown marker's.
             if let Some((what, at)) = game.support.designated.take() {
                 let at = ground_under(game, at);
                 let g = mission.designator_thrown(PLAYER, what, at.to_array());
