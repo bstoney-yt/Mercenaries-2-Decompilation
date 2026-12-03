@@ -694,3 +694,338 @@ fn dry_run_posts_nothing_and_says_what_it_would() {
         "{log:?}"
     );
 }
+
+// ---- cancels and Retries -----------------------------------------------------
+
+/// A race cancelled by its timer, Retry taken, and the contract put back
+/// on offer instead of restarted (the shape of the nightly trial's run).
+fn cancelled_log(retry_restarts: bool) -> String {
+    let mut s = String::from("autoplay 4.6 s: on contract Some((\"PirCon001\", 1))\n");
+    s += "autoplay 15.8 s: objectives [\"A\", \"Race (0/30)\"]\n";
+    for (i, t) in [18.2, 20.9, 25.1, 38.0, 46.6, 61.7, 66.6]
+        .iter()
+        .enumerate()
+    {
+        s += &format!(
+            "autoplay {t:.1} s: objectives [\"A\", \"Race ({}/30)\"]\n",
+            i + 1
+        );
+        s += &format!("autoplay {t:.1} s: racing to checkpoint{i}\n");
+    }
+    s += "autoplay 79.8 s: racing, something solid ahead: round it\n";
+    s += "mission: contract cancelled (1 so far)\n";
+    s += "autoplay: contract cancelled (1 so far) after 79.8 s of play\n";
+    s += "autoplay 79.8 s: objectives [\"A\"]\n";
+    s += "autoplay 82.6 s: at [1.0, -36.0, 1.0], in a boat\n";
+    s += "autoplay: she takes Retry on the failed contract's fanfare (HUD call 734, retry 1)\n";
+    if retry_restarts {
+        s += "autoplay 85.0 s: objectives [\"A\", \"Race (0/30)\"]\n";
+        s += "autoplay 90.0 s: objectives [\"A\", \"Race (1/30)\"]\n";
+        s += "autoplay: contract 1 completed after 400.0 s of play\n";
+        s += "autoplay: 401.0 s played, 0 hops;\n";
+    } else {
+        s += "autoplay 82.8 s: on contract None\n";
+        for t in (90..710).step_by(15) {
+            s += &format!("autoplay {t}.0 s: at [5.0, -36.0, 5.0], on foot\n");
+        }
+    }
+    s
+}
+
+#[test]
+fn a_cancel_and_a_retry_that_put_it_back_on_offer_are_named() {
+    let a = analyse(
+        &cancelled_log(false),
+        &Exit {
+            code: None,
+            killed: Some(Killed::Stuck),
+            wall_seconds: 600.0,
+        },
+        &th(),
+    );
+    let kinds: Vec<Kind> = a.failures.iter().map(|f| f.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::ContractCancelled,
+            Kind::RetryFailed,
+            Kind::Stuck,
+            Kind::NotCompleted
+        ]
+    );
+    let c = &a.failures[0];
+    assert_eq!(c.at, Some(79.8));
+    assert!(
+        c.detail
+            .contains("1 time(s), at 79.8 s of play, the first while racing"),
+        "{}",
+        c.detail
+    );
+    assert!(c.detail.contains("1 Retry and 0 Continue"), "{}", c.detail);
+    let r = &a.failures[1];
+    assert_eq!(r.at, Some(82.6));
+    assert!(
+        r.detail.contains("on no contract from 82.8 s"),
+        "{}",
+        r.detail
+    );
+    // The stuck stretch after it is the cancel's doing: no issue of its own.
+    assert_eq!(
+        issue_kinds(&a.failures),
+        vec![Kind::RetryFailed, Kind::ContractCancelled]
+    );
+    assert_eq!(Kind::from_name("retry-failed"), Some(Kind::RetryFailed));
+    assert_eq!(
+        Kind::from_name("contract-cancelled"),
+        Some(Kind::ContractCancelled)
+    );
+}
+
+#[test]
+fn a_retry_that_restarts_and_completes_is_a_pass() {
+    let a = analyse(&cancelled_log(true), &clean(), &th());
+    assert!(a.completed);
+    assert_eq!(a.failures, vec![]);
+}
+
+#[test]
+fn stuck_before_a_cancel_still_files() {
+    let fs = vec![
+        Failure {
+            kind: Kind::Stuck,
+            at: Some(100.0),
+            detail: String::new(),
+        },
+        Failure {
+            kind: Kind::ContractCancelled,
+            at: Some(900.0),
+            detail: String::new(),
+        },
+        Failure {
+            kind: Kind::NotCompleted,
+            at: None,
+            detail: String::new(),
+        },
+    ];
+    assert_eq!(issue_kinds(&fs), vec![Kind::ContractCancelled, Kind::Stuck]);
+}
+
+/// The nightly trial2's shape: Retry, autoplay on no contract while the
+/// retry save reloads behind the loading screen, then the contract back
+/// 5.4 s later and the race again. Not a failed Retry.
+#[test]
+fn a_retry_that_reloads_behind_the_loading_screen_is_not_failed() {
+    let mut s = String::from("autoplay 4.6 s: on contract Some((\"PirCon001\", 45))\n");
+    s += "autoplay 15.8 s: objectives [\"A\", \"Race (0/30)\"]\n";
+    s += "autoplay 47.0 s: racing to checkpoint5\n";
+    s += "autoplay: contract cancelled (1 so far) after 47.4 s of play\n";
+    s += "autoplay 47.4 s: objectives [\"A\"]\n";
+    s += "autoplay: she takes Retry on the failed contract's fanfare (HUD call 642, retry 1)\n";
+    s += "autoplay 50.4 s: on contract None\n";
+    s += "loading screen: Start { covered: false } at 50.5 s\n";
+    s += "loading screen: FadeOut at 54.6 s\n";
+    s += "autoplay 55.8 s: on contract Some((\"PirCon001\", 45))\n";
+    s += "autoplay 56.0 s: objectives [\"A\", \"Race (0/30)\"]\n";
+    for t in (60..200).step_by(20) {
+        s += &format!(
+            "autoplay {t}.0 s: objectives [\"A\", \"Race ({}/30)\"]\n",
+            t / 20
+        );
+    }
+    let wall = Exit {
+        code: None,
+        killed: Some(Killed::Wall),
+        wall_seconds: 2700.0,
+    };
+    let a = analyse(&s, &wall, &th());
+    let kinds: Vec<Kind> = a.failures.iter().map(|f| f.kind).collect();
+    assert!(!kinds.contains(&Kind::RetryFailed), "{:?}", a.failures);
+    assert!(kinds.contains(&Kind::ContractCancelled));
+    // Cut off before the grace is up (the window closing): not judged.
+    let cut: String = s.lines().take(7).map(|l| format!("{l}\n")).collect();
+    let deadline = Exit {
+        code: None,
+        killed: Some(Killed::Deadline),
+        wall_seconds: 60.0,
+    };
+    let a = analyse(&cut, &deadline, &th());
+    assert!(
+        a.failures.iter().all(|f| f.kind != Kind::RetryFailed),
+        "{:?}",
+        a.failures
+    );
+}
+
+// ---- PR game checks -------------------------------------------------------------
+
+mod pr_check {
+    use crate::check::{
+        COMMENT_MARKER, Outcome, Seen, Verdict, judge, local_minute, parse_specs, parse_window,
+        redact, report, split_args, touches_quiet,
+    };
+
+    const BODY: &str = "Some prose.\r\n\r\n```\r\nnot a check\r\n```\r\n\r\n\
+```game-check\r\n\
+name: credits\r\n\
+args: --mission --credits-check --size 640x360 --screenshot \"<out>\\credits shot.ppm\"\r\n\
+pass: credits-check: PASS\r\n\
+fail: credits-check: FAIL\r\n\
+minutes: 25\r\n\
+```\r\n\
+~~~game-check\n\
+args: --alpha\n\
+pass: one\n\
+pass: two\n\
+exit: any\n\
+stop: pass\n\
+~~~\n";
+
+    #[test]
+    fn blocks_parse_from_a_pr_body() {
+        let s = parse_specs(BODY).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].name, "credits");
+        assert_eq!(
+            s[0].args,
+            [
+                "--mission",
+                "--credits-check",
+                "--size",
+                "640x360",
+                "--screenshot",
+                "<out>\\credits shot.ppm"
+            ]
+        );
+        assert_eq!(s[0].pass, ["credits-check: PASS"]);
+        assert_eq!(s[0].fail, ["credits-check: FAIL"]);
+        assert_eq!(s[0].minutes, 25.0);
+        assert!(s[0].exit_zero && !s[0].stop_on_pass);
+        assert_eq!(s[1].name, "check-2");
+        assert_eq!(s[1].pass, ["one", "two"]);
+        assert!(!s[1].exit_zero && s[1].stop_on_pass);
+        assert_eq!(
+            parse_specs("no blocks here\n```rust\nfn x() {}\n```"),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn bad_blocks_say_why() {
+        let bad = |b: &str| parse_specs(&format!("```game-check\n{b}\n```")).unwrap_err();
+        assert!(bad("args: --alpha").contains("no `pass:`"));
+        assert!(bad("pass: x").contains("no `args:`"));
+        assert!(bad("args: --install C:\\x\npass: x").contains("--install"));
+        assert!(bad("args: --alpha\npass: x\nminutes: 500").contains("minutes"));
+        assert!(bad("args: --alpha\npass: x\ncolour: red").contains("unknown key"));
+        assert!(bad("args: --alpha\npass: x\nname: a b").contains("name"));
+        let two = "```game-check\nname: a\nargs: x\npass: y\n```\n```game-check\nname: a\nargs: x\npass: y\n```";
+        assert!(parse_specs(two).unwrap_err().contains("two checks"));
+    }
+
+    #[test]
+    fn args_split_on_spaces_and_quotes_group() {
+        assert_eq!(
+            split_args(r#"a  "b c" d"e f"g """#),
+            ["a", "b c", "de fg", ""]
+        );
+    }
+
+    #[test]
+    fn a_check_passes_only_on_every_pass_line_no_fail_line_and_a_clean_exit() {
+        let spec = parse_specs("```game-check\nargs: x\npass: A\npass: B\n```").unwrap()[0].clone();
+        let seen = |p: [bool; 2], code: Option<i32>| Seen {
+            pass_seen: p.to_vec(),
+            exit_code: code,
+            ..Seen::default()
+        };
+        assert_eq!(judge(&spec, &seen([true, true], Some(0))).0, Verdict::Pass);
+        let (v, why) = judge(&spec, &seen([true, false], Some(0)));
+        assert_eq!(v, Verdict::Fail);
+        assert_eq!(why, ["never saw `B`"]);
+        let (_, why) = judge(&spec, &seen([true, true], Some(101)));
+        assert_eq!(why, ["exit code 101 (0x00000065)"]);
+        let mut s = seen([true, true], Some(0));
+        s.fail_lines.push("thread 'main' panicked at x".into());
+        assert_eq!(judge(&spec, &s).0, Verdict::Fail);
+        let mut s = seen([true, true], None);
+        s.timed_out = true;
+        assert_eq!(judge(&spec, &s).1, ["stopped at its 30 min limit"]);
+        // Stopped by `stop: pass`: no exit code is needed.
+        let mut s = seen([true, true], None);
+        s.stopped_on_pass = true;
+        assert_eq!(judge(&spec, &s).0, Verdict::Pass);
+    }
+
+    #[test]
+    fn posted_lines_hide_local_paths() {
+        let known = vec![
+            (
+                r"C:\Games\Mercenaries 2 World in Flames".to_string(),
+                "<install dir>",
+            ),
+            (r"C:\Claude\scratch\chk\gc-1".to_string(), "<out>"),
+        ];
+        assert_eq!(
+            redact(
+                r"loaded c:\games\mercenaries 2 World in Flames\data\vz.wad into C:\Claude\scratch\chk\gc-1\a.ppm",
+                &known
+            ),
+            r"loaded <install dir>\data\vz.wad into <out>\a.ppm"
+        );
+        assert_eq!(
+            redact(r"panicked at C:\Users\someone\.cargo\x.rs and `code`", &[]),
+            r"panicked at C:\Users\<user>\.cargo\x.rs and 'code'"
+        );
+        assert_eq!(redact(&"x".repeat(300), &[]).chars().count(), 201);
+    }
+
+    #[test]
+    fn runs_keep_clear_of_the_night_window() {
+        let (from, to) = parse_window("01:00-07:00").unwrap();
+        assert_eq!((from, to), (60, 420));
+        // 00:20 + 30 min ends 00:50: clear. 00:40 + 30 min reaches 01:10.
+        assert!(!touches_quiet(20, 30.0, from, to));
+        assert!(touches_quiet(40, 30.0, from, to));
+        assert!(touches_quiet(3 * 60, 5.0, from, to));
+        assert!(!touches_quiet(7 * 60, 120.0, from, to));
+        // 23:50 + 90 min wraps past midnight into 01:20.
+        assert!(touches_quiet(23 * 60 + 50, 90.0, from, to));
+        // A window across midnight.
+        let (f, t) = parse_window("22:00-02:00").unwrap();
+        assert!(touches_quiet(23 * 60, 1.0, f, t));
+        assert!(touches_quiet(60, 1.0, f, t));
+        assert!(!touches_quiet(12 * 60, 60.0, f, t));
+        assert!(parse_window("25:00-01:00").is_none());
+        // 2026-12-01 14:00 UTC is 06:00 at UTC-8.
+        assert_eq!(local_minute(1_796_133_600, -480), 6 * 60);
+    }
+
+    #[test]
+    fn the_report_holds_verdicts_and_matched_lines_only() {
+        let o = |name: &str, v: Verdict| Outcome {
+            name: name.into(),
+            verdict: v,
+            reasons: if v == Verdict::Fail {
+                vec!["never saw `B`".into()]
+            } else {
+                vec![]
+            },
+            lines: vec!["credits-check: PASS after 431 s".into()],
+            minutes: 7.25,
+        };
+        let r = report("0123456789ab", &[o("a", Verdict::Pass)], None, "<logs>");
+        assert!(r.starts_with(COMMENT_MARKER));
+        assert!(r.contains("✅ PASS at `01234567`"));
+        assert!(r.contains("- **a**: PASS (7.2 min)"));
+        assert!(r.contains("  - `credits-check: PASS after 431 s`"));
+        let r = report(
+            "0123",
+            &[o("a", Verdict::Pass), o("b", Verdict::Fail)],
+            None,
+            "x",
+        );
+        assert!(r.contains("❌ FAIL") && r.contains("- **b**: FAIL (7.2 min): never saw `B`"));
+        let r = report("0123", &[], Some("not run: busy"), "x");
+        assert!(r.contains("NOT RUN") && r.contains("not run: busy"));
+    }
+}

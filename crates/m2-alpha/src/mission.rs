@@ -1802,10 +1802,9 @@ impl MissionLink {
     /// it closes (its script `vz_da6af53d`, line 979 on: her
     /// invincibility for the fanfare off, `MrxHqManager.UnlockAllHq`),
     /// then its callback, which for a contract's, a mission's or a wager's
-    /// fanfare is handed `bRetry` after its own data ([`FANFARE_ANSWER`];
-    /// from the scripts: the fanfare widget's delete, which reads the
-    /// flash's answer "false" as Retry). A Retry has the scripts load the
-    /// retry save (`Pg.LoadGame("retry")`).
+    /// fanfare is handed the widget's `CustomData.bRetry` after its own
+    /// data ([`FANFARE_ANSWER`]: `false` for a Retry, from the scripts).
+    /// A Retry has the scripts load the retry save (`Pg.LoadGame("retry")`).
     pub fn answer_fanfare(&mut self, seq: u64, retry: bool) {
         let State::Running(m) = &mut self.state else {
             return;
@@ -2898,6 +2897,50 @@ impl MissionLink {
             p.carrying = carrying;
         }
         lap.mark("scripts: actions");
+        // Civilians worn down to a casualty (0x822D9990): the faction
+        // manager's `ResolveCivCasualty(target, cause, killer)`, as the
+        // engine calls it; the script charges the player's casualties
+        // (`ChargeCivCasualty`: the collateral penalty, its cash, the
+        // `CollateralDamage` event, the tutorial and the heroes' lines).
+        // Inferred: the cause is nil and the killer her when she hurt
+        // them, as for `ObjectDeath`.
+        {
+            let civ = m2_assets::name_hash("Civ");
+            let w = mission.world().borrow();
+            for n in &mut game.scene.people.npcs {
+                if n.civ_label.is_none()
+                    && let Some(o) = n.spawn.and_then(|g| w.objects.get(&g))
+                {
+                    n.civ_label = Some(o.all_labels().contains(&civ));
+                }
+            }
+        }
+        let casualties: Vec<(u32, bool)> = game
+            .scene
+            .people
+            .npcs
+            .iter_mut()
+            .filter_map(|n| std::mem::take(&mut n.casualty).then_some((n.spawn?, n.hurt_by_her)))
+            .collect();
+        for (g, hers) in casualties {
+            let killer = if hers {
+                PLAYER.to_string()
+            } else {
+                "nil".to_owned()
+            };
+            let call = format!(
+                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty({g}, nil, {killer}) return true end return false"
+            );
+            match mission.lua().load(call).eval::<bool>() {
+                Ok(ran) => eprintln!(
+                    "scripts: civilian casualty {g:#x}: ResolveCivCasualty {}",
+                    if ran { "ran" } else { "not loaded" }
+                ),
+                Err(e) => {
+                    eprintln!("scripts: civilian casualty {g:#x}: ResolveCivCasualty failed: {e}")
+                }
+            }
+        }
         // The placed people's human states, as they change, for the
         // scripts' `HumanStateTransition` events.
         for n in &game.scene.people.npcs {
@@ -4284,7 +4327,7 @@ impl MissionLink {
                                     "mission: her gun is the {} ({} a clip)",
                                     rifle.name, rifle.clip
                                 );
-                                game.combat.scripted_rifle(rifle);
+                                game.combat.scripted_gun(rifle);
                             }
                             None => game.combat.carbine_only(),
                         }
@@ -4311,6 +4354,15 @@ impl MissionLink {
                         } else if weapon.eq_ignore_ascii_case(CARBINE) {
                             game.combat.rifle_rounds.stored =
                                 (*rounds * combat::RIFLE_CLIP).min(combat::RIFLE_SPARE);
+                        } else if game.combat.second.is_some()
+                            && weapon.eq_ignore_ascii_case(&game.combat.launcher.name)
+                        {
+                            // Clips of the launcher she was handed, as for
+                            // a gun in the rifle's place.
+                            let clip = game.combat.launcher.clip.max(1);
+                            if let Some(r) = game.combat.launcher_rounds.as_mut() {
+                                r.stored = *rounds * clip;
+                            }
                         }
                     }
                     // The scripts anchor someone (`Ai.Anchor`): to the
@@ -5413,19 +5465,76 @@ impl MissionLink {
             .collect()
     }
 
-    /// The regions she must not leave, as the scripts watch them
-    /// (`Event.Boundary` on "exit": PmcCon034's out-of-bounds, which
-    /// cancels it): each outline with where it is placed and its turn.
-    pub fn kept_within(&self) -> Vec<crate::autoplay::Keep> {
+    /// The objects the scripts wait to die, where each stands now: what
+    /// they score (PmcCon018's vehicles and barrels).
+    pub fn deaths_watched(&self, game: &crate::game::Game) -> Vec<(u32, Vec3)> {
         let State::Running(m) = &self.state else {
             return Vec::new();
         };
         let w = m.world().borrow();
-        m.exits_watched()
+        m.deaths_watched()
             .into_iter()
+            .filter_map(|g| {
+                let at = game
+                    .scene
+                    .vehicles
+                    .iter()
+                    .find(|v| v.guid == Some(g) && !v.wrecked)
+                    .and_then(|v| {
+                        let m = game
+                            .scene
+                            .world
+                            .as_ref()?
+                            .physics
+                            .vehicle_transform(v.id?)?;
+                        Some(m.w_axis.truncate())
+                    })
+                    .or_else(|| w.objects.get(&g).map(|o| Vec3::from(o.position)))?;
+                Some((g, at))
+            })
+            .collect()
+    }
+
+    /// The regions she must not leave, as the scripts watch them
+    /// (`Event.Boundary` on "exit": PmcCon034's out-of-bounds, which
+    /// cancels it): each outline with where it is placed and its turn.
+    pub fn kept_within(&self) -> Vec<crate::autoplay::Keep> {
+        self.regions_watched(true)
+    }
+
+    /// The regions the scripts wait for her to come into (`Event.Boundary`
+    /// on "enter"): a checkpoint's, or a boundary she has left while its
+    /// out-of-bounds timer runs (PmcCon018's), which the autoplay tells
+    /// apart by having kept her within it first.
+    pub fn entries_watched(&self) -> Vec<crate::autoplay::Keep> {
+        self.regions_watched(false)
+    }
+
+    fn regions_watched(&self, exits: bool) -> Vec<crate::autoplay::Keep> {
+        let State::Running(m) = &self.state else {
+            return Vec::new();
+        };
+        let w = m.world().borrow();
+        let guids = if exits {
+            m.exits_watched()
+        } else {
+            m.entries_watched()
+        };
+        guids
+            .into_iter()
+            // Not the static world's: its place names (`poi_*`) and
+            // atmosphere regions (`rgn_atmo_*`) are watched on "exit" by
+            // scripts that run whatever the contract, and keeping her in
+            // them held her in the town she started in (the nightlies of
+            // 11-28 to 12-01: ChiCon001-003 stood 600 s at the edge of
+            // `poi_cumanafortress`, 100 m across). A contract's own bounds
+            // are its state layer's (`vz_state_pmc`'s `LR_PMCOOB`,
+            // `vz_state_pmccon018`'s `PMCCon018OutOfBounds`).
+            .filter(|&g| !m.static_region(g))
             .filter_map(|g| {
                 let (r, o) = (w.regions.get(&g)?, w.objects.get(&g)?);
                 Some(crate::autoplay::Keep {
+                    guid: g,
                     region: r.clone(),
                     centre: [o.position[0], o.position[2]],
                     yaw: o.yaw,
@@ -5913,8 +6022,19 @@ fn hud_calls(lua: &mlua::Lua) -> Vec<HudCall> {
 /// callback has not been called.
 /// Calls a fanfare's callback `t` as the fanfare widget's delete does
 /// (from the scripts: the HUD's fanfare script, `_DeleteFanfareWidget`'s
-/// target): `fCallback(unpack(tCallbackData))`, with `bRetry` added after
-/// the data for a fanfare of `sType` "contract", "mission" or "wager".
+/// target): `fCallback(unpack(tCallbackData))`, with the widget's
+/// `CustomData.bRetry` added after the data for a fanfare of `sType`
+/// "contract", "mission" or "wager".
+///
+/// That field reads the other way round from its name (from the scripts):
+/// the HUD's `_EndFanfare` sets it `false` for the flash's answer "true"
+/// (Retry) and `true` for "false" (closed: the co-op client's
+/// `NetClientCloseFanfare`, where Retry is never offered, answers
+/// "false"), and the contract's callback (`MrxTaskContract`, its line
+/// 476 on) takes `not` it, and its retry allowance, as `Cancel`'s
+/// `bRetry`. So a Retry hands `false` here. Handing `true` (round 4's
+/// reading) made every Retry a Continue: the contract went back on offer
+/// and the retry save was never loaded (the nightly trial's PirCon001).
 const FANFARE_ANSWER: &str = "(function(t, bRetry)
     if type(t) ~= 'table' or type(t.fCallback) ~= 'function' then return end
     local a = {}
@@ -5922,7 +6042,7 @@ const FANFARE_ANSWER: &str = "(function(t, bRetry)
         for i = 1, table.getn(t.tCallbackData) do a[i] = t.tCallbackData[i] end
     end
     if t.sType == 'contract' or t.sType == 'mission' or t.sType == 'wager' then
-        a[table.getn(a) + 1] = bRetry
+        a[table.getn(a) + 1] = not bRetry
     end
     t.fCallback(unpack(a))
 end)";
@@ -8498,6 +8618,60 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             eprintln!("war: {guid:#x} is made a priority target");
             game.scene.people.priority.insert(*guid);
         }
+        // An effect the scripts start on a prop's hardpoint, or stop
+        // (`ObjectState.StartEmitter` / `StopEmitter`). From the 360 code:
+        // 0x8222FA68 finds the hardpoint on the object's model (0x8241E720:
+        // a node of that name, else a skeleton bone of it) and starts
+        // nothing when there is none; else it spawns the template there and
+        // links it to the object, which it then follows (0x83656008).
+        // 0x8222FD78 stops every one linked to the object from that
+        // template.
+        Command::Emitter {
+            guid,
+            hardpoint,
+            effect,
+            on,
+        } => {
+            let owner = crate::combat::prop_owner(*guid);
+            if !*on {
+                let stopped = game
+                    .scene
+                    .particles
+                    .as_mut()
+                    .map_or(0, |p| p.stop(owner, *effect));
+                eprintln!("emitter: {guid:#x} stops {effect:08x}: {stopped} running");
+            } else if let Some(((local, turn), (place, rotation))) =
+                game.scene.props.hardpoint(*guid, *hardpoint)
+            {
+                let scene = &mut game.scene;
+                let surface = scene.props.get(*guid).map(|(p, _)| p.model).and_then(|m| {
+                    let hidden = scene.props.hidden_now(*guid)?;
+                    let data = scene.source.as_mut()?.model(m).ok()?;
+                    let model = data.parse().ok()?;
+                    Some(std::sync::Arc::new(m2_engine::particles::Surface::of(
+                        &model, *hardpoint, &hidden,
+                    )))
+                });
+                eprintln!(
+                    "emitter: {guid:#x} starts {effect:08x} on hardpoint {hardpoint:08x} at {:.2?}",
+                    (place + rotation * local).to_array()
+                );
+                game.combat.game_fx.push(crate::combat::GameFx {
+                    template: crate::combat::FxTemplate::Hash(*effect),
+                    at: place + rotation * local,
+                    hold: None,
+                    turn: Some(rotation * turn),
+                    owner: Some((owner, local, turn)),
+                    // Its prop's surface under the hardpoint, for a
+                    // template that gives off over it (0x8222FA68).
+                    surface: surface.map(|s| (s, (place, rotation))),
+                });
+            } else {
+                eprintln!(
+                    "emitter: {guid:#x} has no hardpoint {hardpoint:08x}: {effect:08x} not started"
+                );
+            }
+        }
         Command::Remove(guid) => {
             game.scene.people.priority.remove(guid);
             game.scene
@@ -8691,6 +8865,16 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 view: None,
                 unplaced_logged: false,
             });
+            return false;
+        }
+        // `Camera.SetPitch` on her camera, as the camera she has takes it
+        // (the 360's `0xDD8FBBCF` handlers: 0x824C2480, 0x824C0DF0,
+        // 0x824C5E18).
+        Command::CameraPitch(radians) => {
+            if let Some(p) = game.scene.player.as_mut() {
+                p.set_camera_pitch(*radians);
+                eprintln!("mission: her camera's pitch set by {radians:.3} rad");
+            }
             return false;
         }
         Command::AimMode(on) => {
@@ -9264,6 +9448,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 && p.holstered == *on
             {
                 p.holstered = !on;
+                if !*on {
+                    game.combat.put_weapons_away();
+                }
                 eprintln!(
                     "mission: her weapons {}",
                     if *on { "back in her hands" } else { "put away" }
@@ -9614,8 +9801,25 @@ pub(crate) fn offer(templates: &Templates, combat: &combat::Combat, what: &Leave
     }
     if what.weapon.is_some() {
         let is = |t: Option<u32>| t.is_some() && (t == what.gun || t == Some(what.template));
-        let carries =
-            is(combat.rifle.template) || (combat.second.is_some() && is(combat.launcher.template));
+        // From the 360 code (0x8228FC30): a weapon lying there is offered
+        // only while no weapon she carries uses any of its ammunition
+        // records; else it gives her that ammunition.
+        let records: Vec<u32> = templates
+            .leavings
+            .pickups
+            .get(&what.template)
+            .map(|p| p.gives.iter().map(|g| g.0).collect())
+            .unwrap_or_default();
+        let uses = |r: &combat::Rifle| {
+            let fires = r.ammo.map(|a| a.template);
+            records
+                .iter()
+                .any(|&a| takes(templates, r.template, fires, a))
+        };
+        let carries = is(combat.rifle.template)
+            || (combat.second.is_some() && is(combat.launcher.template))
+            || uses(&combat.rifle)
+            || (combat.second.is_some() && uses(&combat.launcher));
         return if carries {
             Offer::TakeAmmo
         } else {
@@ -10441,8 +10645,9 @@ mod tests {
     }
 
     // The fail fanfare's answer reaches a contract's callback as the
-    // fanfare widget's delete hands it: `bRetry` after the callback's own
-    // data, only for a contract's, a mission's or a wager's fanfare.
+    // fanfare widget's delete hands it: its `CustomData.bRetry` (false for
+    // a Retry) after the callback's own data, only for a contract's, a
+    // mission's or a wager's fanfare.
     #[test]
     fn the_fanfare_answer_hands_a_contract_its_retry() {
         let lua = mlua::Lua::new();
@@ -10479,10 +10684,34 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("mission".to_owned(), Some(true)),
                 ("mission".to_owned(), Some(false)),
+                ("mission".to_owned(), Some(true)),
                 ("other".to_owned(), None),
             ]
+        );
+        // ...and the contract's own callback (`MrxTaskContract`'s, as its
+        // line 476 on reads it: `not` the answer, with retries allowed)
+        // then cancels with `bRetry` true for a Retry.
+        lua.load(
+            r#"
+            cancelled = {}
+            local bAllowRetry = true
+            function contract_cb(b)
+                if b ~= nil then b = not b end
+                b = bAllowRetry and b
+                cancelled[table.getn(cancelled) + 1] = b
+            end
+            "#,
+        )
+        .exec()
+        .unwrap();
+        answer("{ sType = 'contract', fCallback = contract_cb }", true);
+        answer("{ sType = 'contract', fCallback = contract_cb }", false);
+        let cancelled: Vec<bool> = lua.load("return cancelled").eval().unwrap();
+        assert_eq!(
+            cancelled,
+            [true, false],
+            "Retry cancels with bRetry, Continue without"
         );
     }
 

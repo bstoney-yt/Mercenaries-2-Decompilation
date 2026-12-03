@@ -80,24 +80,19 @@ const STEP: f32 = 0.1;
 /// Reach beyond the entrance's radius, metres, measured flat from the
 /// hull.
 pub const SLACK: f32 = 2.0;
-/// The camera during a hijack: this far from her chest ([`CHEST`] above
-/// her pelvis), looking at her a little down. From the footage (the
-/// hijack video's tanks: her and the crewman fill the frame, some 2-3 m
-/// off); the 6 m read from the scripts' `Camera.SetFocusParams(cam, 0, 0,
-/// 0.1, 4, 6, 1)` left them small across the hull (playtest 8).
-const CAMERA_DISTANCE: f32 = 2.8;
-const CAMERA_PITCH: f32 = -0.35;
-/// Her chest above her pelvis, metres.
-const CHEST: f32 = 0.35;
-/// The camera goes to her side of the vehicle once she is this far off
-/// its middle, metres; and looks back at her from this far ahead for
-/// each metre out to the side. From the footage's framing; invented
-/// numbers.
-const SIDE_SWITCH: f32 = 0.3;
-const CAMERA_AHEAD: f32 = 0.6;
-/// How far above the vehicle's top (later her feet) the camera looks,
-/// metres.
-const CAMERA_LIFT: f32 = 1.0;
+/// The camera during a hijack is the vehicle seat's own.
+///
+/// From the 360 code: a hijack is an entering, and her player's human mode
+/// (0x82443AC8) answers the seat-entering message (kind 2, unless the
+/// vehicle's flag 0x40000000 holds it) by switching to the enter-seat
+/// mode, which builds the seat's camera from the vehicle's camera records
+/// (0x82443D00 -> 0x8243EAC0: the seat's own, the car or tank preset, or
+/// the turret camera), the same camera the seated mode (0x824440B0) keeps
+/// once she sits. The hijack script (`MrxActionHijack`) only sets that
+/// camera's depth of field and field of view per section
+/// (`Graphics.Camera.SetFocusParams`, `SetFovParams`); it never places it.
+/// So the alpha's chase rig for the vehicle ([`crate::player::ChaseRig`])
+/// is the hijack's camera from its start, as when she drives it.
 /// How long an action lasts when its clip is unknown, seconds.
 const UNKNOWN_CLIP: f64 = 2.0;
 /// What the keyboard does for a hijack prompt ("E", "hold Space", "R and
@@ -228,8 +223,6 @@ struct Active {
     held: Vec<u32>,
     /// Her hijack clip playing (an index into her rig's clips).
     clip: Option<usize>,
-    /// The entrance, in the world when it started: the camera looks at it.
-    at: Vec3,
     /// The vehicle's model space from its pistol prop's parent node: the
     /// vehicle's clips carry the pistol she holds.
     pistol_parent: Option<Mat4>,
@@ -824,7 +817,6 @@ impl Hijacks {
             return;
         };
         let origin = at.transform_point3(Vec3::ZERO);
-        let v_top = v.spec.bounds.1.y;
         let forward = at.transform_vector3(Vec3::Z);
         let yaw = forward.x.atan2(forward.z);
         let (Some(vehicle), Some(crewman)) = (
@@ -900,27 +892,34 @@ impl Hijacks {
                 actions: Vec::new(),
                 held: Vec::new(),
                 clip: None,
-                // Over the entrance at the top of the vehicle, where the
-                // hijack plays out (the M1A2's driver's hatch is low on
-                // the front deck, the fight on the turret).
-                at: Vec3::new(
-                    c.at.x,
-                    at.transform_point3(Vec3::new(0.0, v_top, 0.0)).y + CAMERA_LIFT,
-                    c.at.z,
-                ),
             });
             // Her clips move her from here on (`down` keeps her own
             // moves and gaits from playing over them, and what she did on
             // foot stops: her weapon's pose would lie over the clips);
             // the camera looks across the vehicle from its side.
-            if let Some(p) = &mut game.scene.player {
+            let rig = game
+                .scene
+                .vehicles
+                .get(c.vehicle)
+                .map(|v| crate::player::ChaseRig::of(&v.spec));
+            if let (Some(p), Some(rig)) = (&mut game.scene.player, rig) {
                 p.down = true;
                 p.off_foot();
-                // From the entrance's side of the vehicle.
-                let side = at.inverse().transform_point3(c.at).x.signum();
-                let out = at.transform_vector3(Vec3::X * side);
-                p.yaw = (-out.x).atan2(-out.z);
-                p.pitch = CAMERA_PITCH;
+                // The seat's camera from the start (0x82443AC8): as she
+                // would drive it, its pitch the rig's.
+                p.pitch = rig
+                    .pitch
+                    .unwrap_or(p.pitch)
+                    .clamp(rig.pitch_range.0, rig.pitch_range.1);
+                if rig.follows_aim {
+                    let f = at.transform_vector3(Vec3::Z);
+                    p.yaw = f.x.atan2(f.z);
+                }
+                p.chase_target = Some((at.transform_point3(rig.pivot), rig.distance));
+                eprintln!(
+                    "hijack: camera is the seat's own from the start: {:.2} m back from {:.2} m up, pitch {:.2} rad",
+                    rig.distance, rig.pivot.y, p.pitch
+                );
             }
         } else {
             eprintln!("hijack: {}'s script did not start", c.template);
@@ -1044,7 +1043,7 @@ impl Hijacks {
         let (Some(world), Some(p)) = (&scene.world, &mut scene.player) else {
             return;
         };
-        p.chase_target = Some((a.at, CAMERA_DISTANCE));
+        // The seat's camera (0x8243EAC0) about the vehicle, set below.
         let Some(clip) = a.clip else { return };
         let Some(at) = scene.vehicles[a.vehicle]
             .id
@@ -1088,26 +1087,11 @@ impl Hijacks {
             a.lift.unwrap_or(0.0)
         };
         p.character.position = origin + off + Vec3::Y * lift;
-        // The camera follows her about the vehicle, close, at her chest
-        // (her clip's pelvis, which climbs onto the hull with her) as
-        // the footage's is.
-        let pelvis = rig
-            .skeleton
-            .pelvis()
-            .map_or(root.y, |i| rig.skeleton.model_matrices(&pose)[i].w_axis.y);
-        p.chase_target = Some((
-            p.character.position + Vec3::Y * (pelvis + CHEST),
-            CAMERA_DISTANCE,
-        ));
-        // From her side of the hull and a little ahead, as the footage's
-        // camera looks across her at the crewman (from the entrance's side
-        // the turret hid her: round H20, playtest 8).
-        if root.x.abs() > SIDE_SWITCH {
-            let out = at
-                .transform_vector3(Vec3::new(root.x.signum(), 0.0, CAMERA_AHEAD))
-                .normalize_or(Vec3::X);
-            p.yaw = (-out.x).atan2(-out.z);
-        }
+        // The vehicle seat's camera, as when she drives it (0x8243EAC0;
+        // see the note above `UNKNOWN_CLIP`).
+        let chase = crate::player::ChaseRig::of(&scene.vehicles[a.vehicle].spec);
+        p.chase_target = Some((at.transform_point3(chase.pivot), chase.distance));
+        p.pitch = p.pitch.clamp(chase.pitch_range.0, chase.pitch_range.1);
         p.character.velocity = Vec3::ZERO;
     }
 
@@ -2059,21 +2043,7 @@ impl Hijacks {
         let (lo, hi) = v.spec.bounds;
         let inside = (lo.x..=hi.x).contains(&local.x) && (lo.z..=hi.z).contains(&local.z);
         let clear = || {
-            let id = v.id?;
-            let centre = at.transform_point3((lo + hi) * 0.5);
-            let ahead = at.transform_vector3(Vec3::Z);
-            let yaw = ahead.x.atan2(ahead.z);
-            let from = centre.with_y(place.y + 1.2);
-            m2_engine::seats::clear_points(centre, yaw, (hi - lo).length() * 0.5)
-                .into_iter()
-                .enumerate()
-                .find(|(_, q)| {
-                    let way = q.with_y(from.y) - from;
-                    world
-                        .physics
-                        .cast_ray_past(from, way, way.length(), id)
-                        .is_none()
-                })
+            crate::game::clear_point_indexed(&world.physics, v, at)
                 .map(|(k, q)| (k, q.with_y(place.y)))
         };
         match (inside, inside.then(clear).flatten()) {
@@ -2343,7 +2313,7 @@ fn follow(
             // A missed press shakes her pad (`Pg.Rumble(hijacker, s)`).
             HijackCommand::Rumble { guid, seconds } if guid == a.hero => {
                 eprintln!("hijack: pad shakes {seconds:.1} s");
-                game.rumble = game.rumble.max(f64::from(seconds));
+                game.rumble.push(f64::from(seconds));
             }
             _ => {}
         }

@@ -311,6 +311,11 @@ pub struct Entity {
     /// the faction's template, `Allied`, `China`, `Guerilla`), when it
     /// says.
     pub association: Option<String>,
+    /// A skirmish point's formation, by its name hash (its own or its
+    /// template's `SkirmishZone` record, the word at +4: from the 360
+    /// code, 0x823FFEC0 passes the record to 0x8223C778, which looks the
+    /// formation up by it). [`crate::skirmish`].
+    pub skirmish: Option<u32>,
 }
 
 impl Entity {
@@ -453,6 +458,7 @@ impl GameData {
         let mut template_script_data: HashMap<u32, u32> = HashMap::new();
         let mut template_alarms: HashSet<u32> = HashSet::new();
         let mut template_associations: HashMap<u32, u32> = HashMap::new();
+        let mut template_skirmish: HashMap<u32, u32> = HashMap::new();
         // Faction zones' faction templates, and every template's name.
         let mut zone_factions: Vec<(String, usize, u32)> = Vec::new();
         let mut template_names: HashMap<u32, String> = HashMap::new();
@@ -498,6 +504,7 @@ impl GameData {
                     template_script_data = script_data(&db);
                     template_alarms = carriers(&db, "Alarm");
                     template_associations = db.hashes("Association");
+                    template_skirmish = skirmish_points(&db);
                     template_riders = db.component("Rider").map(|c| riders(c)).unwrap_or_default();
                     (data.max_reserve, data.thrown) = crate::inventory::read(&db);
                     data.relations = m2_engine::ai::relations(&db);
@@ -532,6 +539,7 @@ impl GameData {
                     let own_data = script_data(&layer);
                     let alarms = carriers(&layer, "Alarm");
                     let zones = layer.hashes("FactionZone");
+                    let skirmish = skirmish_points(&layer);
                     let path_of = layer.hashes("Path");
                     let mut rides = layer
                         .component("Rider")
@@ -569,6 +577,7 @@ impl GameData {
                             crew: Vec::new(),
                             alarm: alarms.contains(&guid),
                             association: None,
+                            skirmish: skirmish.get(&guid).copied(),
                         });
                         if let Some(r) = rides.remove(&guid) {
                             own_riders.push((name.clone(), list.len() - 1, r));
@@ -594,6 +603,12 @@ impl GameData {
                 e.script_data = template_script_data.get(template).copied();
             }
             e.alarm |= template_alarms.contains(template);
+            if e.skirmish.is_none() {
+                e.skirmish = template_skirmish
+                    .get(template)
+                    .or_else(|| template_skirmish.get(&(template & !TEMPLATE_BIT)))
+                    .copied();
+            }
         }
         for (layer, i, template) in zone_factions {
             if let Some(n) = template_names.get(&template) {
@@ -717,6 +732,18 @@ fn yaw([x, y, z, w]: [f32; 4]) -> f32 {
     (2.0 * (w * y + x * z)).atan2(1.0 - 2.0 * (x * x + y * y))
 }
 
+/// The guids of the regions in the static world's layers
+/// ([`LayerState::is_static`]).
+fn static_regions(layers: &BTreeMap<String, Vec<Entity>>) -> HashSet<u32> {
+    layers
+        .iter()
+        .filter(|(name, _)| crate::layers::LayerState::is_static(name))
+        .flat_map(|(_, entities)| entities)
+        .filter(|e| e.region.is_some())
+        .map(|e| e.guid)
+        .collect()
+}
+
 /// A running mission session.
 #[derive(Debug)]
 pub struct Mission {
@@ -724,6 +751,10 @@ pub struct Mission {
     events: Events,
     world: Shared,
     layers: BTreeMap<String, Vec<Entity>>,
+    /// The regions of the static world (`layers_static`: the place names
+    /// `poi_*`, the atmosphere's `rgn_atmo_*`), as opposed to a state
+    /// layer's (`vz_state_pmc`'s `LR_PMCOOB`).
+    static_regions: HashSet<u32>,
     strings: StringTable,
     /// Modules loaded before play started.
     started: usize,
@@ -779,6 +810,7 @@ impl Mission {
             .flatten()
             .filter(|e| e.region.is_some())
             .count();
+        let static_regions = static_regions(&layers);
         let mut log = vec![format!(
             "{} scripts; {} layers; {shapes} region shapes; {regions} regions; {} landing zones; {} strings",
             library.scripts().len(),
@@ -931,6 +963,7 @@ impl Mission {
             events,
             world,
             layers,
+            static_regions,
             strings,
             started,
             now: 0.0,
@@ -946,6 +979,12 @@ impl Mission {
         };
         mission.settle("set-up");
         Ok(mission)
+    }
+
+    /// Whether region `guid` belongs to the static world
+    /// (`layers_static`), not to a state layer.
+    pub fn static_region(&self, guid: u32) -> bool {
+        self.static_regions.contains(&guid)
     }
 
     /// The first entity of any layer (loaded or not) whose object script
@@ -1349,6 +1388,11 @@ impl Mission {
             let mut waves = std::mem::take(&mut w.heli_waves);
             waves.update(dt as f32, &mut *w);
             w.heli_waves = waves;
+            // The 360 ticks skirmishes from its road population update
+            // (0x822639A0); here, with the scripts' world each tick.
+            let mut skirmishes = std::mem::take(&mut w.skirmishes);
+            skirmishes.tick(&mut *w);
+            w.skirmishes = skirmishes;
         }
         // The object scripts of what the scripts spawned and removed
         // since the last tick ([`OBJECT_SCRIPTS`]).
@@ -2896,10 +2940,22 @@ end
         self.events.sight_watched(&*self.world.borrow())
     }
 
+    /// The objects the scripts wait to die
+    /// ([`crate::events::Events::deaths_watched`]).
+    pub fn deaths_watched(&self) -> Vec<u32> {
+        self.events.deaths_watched(&*self.world.borrow())
+    }
+
     /// The regions pending `Boundary` events wait for something to leave
     /// ([`crate::events::Events::exits_watched`]).
     pub fn exits_watched(&self) -> Vec<u32> {
         self.events.exits_watched(&*self.world.borrow())
+    }
+
+    /// The regions the scripts wait for her to come into
+    /// ([`crate::events::Events::entries_watched`]).
+    pub fn entries_watched(&self) -> Vec<u32> {
+        self.events.entries_watched(&*self.world.borrow())
     }
 
     /// The objects the game found behind something solid from the camera
@@ -3145,6 +3201,12 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             }
             if e.alarm {
                 w.alarms.add(e.guid, e.script, e.association.clone());
+            }
+            // A skirmish point (0x823FFEC0 -> 0x8223C778).
+            if let Some(f) = e.skirmish {
+                let mut s = std::mem::take(&mut w.skirmishes);
+                s.register(e.guid, f, e.at, &*w);
+                w.skirmishes = s;
             }
             if let Some(r) = &e.region {
                 w.regions.insert(e.guid, r.clone());
@@ -3407,6 +3469,19 @@ pub const SUPPLY_CRATE: u32 = 0x33ed_14de;
 pub const ALARM: u32 = 0xbe65_fdd0;
 
 /// The entities with a component, its own records.
+/// `SkirmishZone` records' formation names (the word at +4), by entity or
+/// template.
+fn skirmish_points(layer: &Layer) -> HashMap<u32, u32> {
+    layer
+        .component("SkirmishZone")
+        .and_then(|c| c.records())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, r)| r.len() >= 8)
+        .map(|(e, r)| (e, u32::from_le_bytes([r[4], r[5], r[6], r[7]])))
+        .collect()
+}
+
 fn carriers(layer: &Layer, component: &str) -> HashSet<u32> {
     layer
         .component(component)
@@ -4784,7 +4859,41 @@ mod tests {
             ],
             alarm: false,
             association: None,
+            skirmish: None,
         }
+    }
+
+    #[test]
+    fn only_the_static_worlds_regions_count_as_static() {
+        let region = |guid: u32, name: &str| Entity {
+            guid,
+            name: name.into(),
+            region: Some(m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            }),
+            ..villa_tank()
+        };
+        // From the nightlies' layers: a place name and an atmosphere
+        // region in the static world, a contract's bounds in its state
+        // layer.
+        let layers = BTreeMap::from([
+            (
+                "layers_static".to_owned(),
+                vec![
+                    region(0xf9a21, "poi_cumanafortress"),
+                    region(0xa3bb6, "rgn_atmo_Caracas"),
+                    villa_tank(),
+                ],
+            ),
+            (
+                "vz_state_pmc".to_owned(),
+                vec![region(0x140139, "LR_PMCOOB")],
+            ),
+        ]);
+        let found = static_regions(&layers);
+        assert_eq!(found, HashSet::from([0xf9a21, 0xa3bb6]));
     }
 
     #[test]
@@ -5068,7 +5177,8 @@ mod tests {
         m.set_human_state(9, "Subdued.Idle");
         m.action_finished(PLAYER);
         m.tick(0.1);
-        assert_eq!(heard(&m), ["down", "up", "subdued", "photo"]);
+        // The action's channel (13) goes before the states' (14).
+        assert_eq!(heard(&m), ["down", "up", "photo", "subdued"]);
         // And carrying, as `Human.IsCarrying` reads it.
         m.set_carrying(PLAYER, Some(9));
         m.run(

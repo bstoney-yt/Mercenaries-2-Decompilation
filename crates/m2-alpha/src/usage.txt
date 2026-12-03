@@ -235,7 +235,7 @@ m2-alpha [options]
                          FAIL
   --pda                  with --screenshot: the picture with her PDA open
   --binoculars <zoom>    with --screenshot: the picture through her
-                         binoculars at zoom 1..7, their screen up
+                         binoculars at zoom 2..7, their screen up
   --pda-click <x,y>      a left click there (screen pixels) among the
                          --pda-keys typed into the pause menu
   --pause                with --screenshot: the picture with the game's
@@ -249,6 +249,16 @@ m2-alpha [options]
                          stands hit (unseen walls, steps in the ground)
   --wreck                with --drive: wreck the vehicle at speed at the
                          end and log how it comes to rest
+  --ragdoll-check        offscreen, no world: the ragdoll (limp body) camera
+                         driven by a scripted look; ragdoll-check: PASS or
+  --binocular-check      offscreen, no world: the binoculars' camera driven by
+                         a scripted look and zoom; binocular-check: PASS or
+                         FAIL lines and a RESULT line (exit 1 on a failure)
+  --camera-check <kind>  offscreen, no world: the pad's cameras driven by a
+                         scripted right stick against the game's records,
+                         camera-check: PASS/FAIL lines and a RESULT line
+                         (exit 1 on a failure); kinds: tank, turret, heli,
+                         heli-follow, turret-limits, gunner
   --seat-check           with --screenshot (no --drive needed): park a
                          --vehicle (default M151) with a gunner's own
                          entrance near her if none is (trying its models one
@@ -439,6 +449,17 @@ m2-alpha [options]
                          game's own particle effects (to compare)
   --no-fx                no fire or smoke drawn at all (to measure what
                          they cover)
+  --photo-mode           photo mode on F10 (not the original game's: the 360
+                         has none; settings [enhanced] photo_mode): the world
+                         holds still while a free camera flies (W A S D,
+                         Space/C, mouse, Shift/Ctrl, wheel field of view, Q/E
+                         roll, R level, +/- speed), H the game's HUD, P hides
+                         her, F1 help, F12 saves a PNG to
+                         %LOCALAPPDATA%\m2-alpha\Screenshots (M2_SCREENSHOTS)
+  --photo-check          check: with --screenshot on foot, photo mode entered,
+                         flown 3 s and pictured (<out>-photo.png), then left:
+                         PASS when the picture is saved, she and the game's
+                         camera held still and the view comes back the same
   --smarter-ai           the enhanced, smarter enemy soldiers (not the
                          original game's; settings [enhanced.smarter_ai])
   --autoplay             with --mission --screenshot: she plays the contract
@@ -473,7 +494,7 @@ hold F (or the middle button) to sound the horn.
 Fighting (mouse captured): left button fires, Tab or the wheel switches
 weapon, R reloads, right button or G throws a grenade, V picks the next
 explosive, F or the middle button bashes (a supply crate breaks open),
-X sets off C4, Y moves to the next seat. 4 or Right (the view switch) does
+X sets off C4, Y in a vehicle shows the HUD's counters. 4 or Right (the view switch) does
 nothing yet.
 Support: 1 or Up (and 2 or Down) opens the support menu and moves its
 line, and E takes up the item's designator and looks through the

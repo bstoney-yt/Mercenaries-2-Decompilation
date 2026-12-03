@@ -230,7 +230,7 @@ const GAIT_KEYS: [(Gait, u32); 5] = [
 /// run the alpha's sprint (`Upright_Run_Forward`), and its sprint
 /// [`Gait::FullSprint`] (`Upright_Sprint_Forward`).
 ///
-/// She stands at the 360's [`STILL`](m2_engine::blend::STILL), 0.01 m/s
+/// She stands at the 360's [`STILL`](m2_engine::blend::STILL), 0.1 m/s
 /// of her controller's velocity, the walk its walls leave her
 /// ([`m2_engine::Physics::move_character`]), as the node reads its
 /// proxy's (0x828071A8 through 0x82175C10).
@@ -1418,6 +1418,8 @@ const FACE_KEPT: u64 = 600;
 
 #[derive(Debug)]
 pub struct Scene {
+    /// Photo mode hides her body ([`crate::photo`]); nothing else reads it.
+    pub hide_player: bool,
     /// People's faces on the GPU, by the person's own number, with the
     /// frame each was last drawn in: freed once they have not been drawn
     /// for a while ([`FACE_KEPT`]).
@@ -2320,6 +2322,7 @@ impl Scene {
         let ground = ground(backend, &mut materials)?;
         let effects = Effects::new(backend, &mut materials)?;
         Ok(Self {
+            hide_player: false,
             ruins: Default::default(),
             faces: HashMap::new(),
             hero_face: Default::default(),
@@ -3688,6 +3691,9 @@ impl Scene {
         }
         if let Some(world) = &mut self.world {
             let frustum = Frustum::from_view_proj(view.projection * view.view);
+            // Who is in view steps every frame, the rest every third
+            // ([`npc::OffScreen`]).
+            self.people.view = Some(frustum);
             world.draw(backend, queue, eye, &frustum)?;
             self.props.draw(
                 queue,
@@ -3812,6 +3818,7 @@ impl Scene {
             v.model.draw_posed(backend, queue, at, &nodes, &[])?;
         }
         if let Some(player) = &self.player
+            && !self.hide_player
             && player.landed
             && (player.driving.is_none() || player.seated)
             && player.binoculars.is_none()
@@ -4796,14 +4803,15 @@ mod tests {
         assert_eq!(loco_gait([1.2, 2.5, 5.0, -1.0], 9.0), Gait::Sprint);
     }
 
-    /// She stands at the 360's 0.01 m/s and walks above it (0x828071A8),
-    /// where the alpha stood her below 0.3.
+    /// She stands at the 360's 0.1 m/s (its squared speed against 0.01,
+    /// 0x828071A8) and walks above it, where the alpha stood her below 0.3.
     #[test]
-    fn she_stands_at_a_hundredth_of_a_metre_a_second() {
+    fn she_stands_at_a_tenth_of_a_metre_a_second() {
         let jen = [2.0, 5.0, 7.0, 12.0];
         assert_eq!(loco_gait(jen, 0.0), Gait::Idle);
-        assert_eq!(loco_gait(jen, 0.01), Gait::Idle);
-        assert_eq!(loco_gait(jen, 0.02), Gait::Walk);
+        assert_eq!(loco_gait(jen, 0.02), Gait::Idle);
+        assert_eq!(loco_gait(jen, 0.1), Gait::Idle);
+        assert_eq!(loco_gait(jen, 0.11), Gait::Walk);
         assert_eq!(loco_gait(jen, 0.2), Gait::Walk);
     }
 

@@ -215,6 +215,30 @@ impl AnimationTable {
         })
     }
 
+    /// A table of `columns` (name, type code as `TYPE` writes it) and
+    /// `rows` of cells, with no lists: for building one in code (tests,
+    /// tools). Rows shorter or longer than the columns are cut or padded
+    /// with [`ANY`].
+    pub fn from_rows(columns: &[(&str, u16)], rows: &[&[u32]]) -> Self {
+        let n = columns.len();
+        let cells = rows
+            .iter()
+            .flat_map(|r| (0..n).map(|i| r.get(i).copied().unwrap_or(ANY)))
+            .collect();
+        Self {
+            columns: columns
+                .iter()
+                .map(|&(name, code)| Column {
+                    name: name.to_owned(),
+                    kind: ColumnKind::from(code),
+                })
+                .collect(),
+            rows: rows.len(),
+            cells,
+            lists: Vec::new(),
+        }
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -535,6 +559,75 @@ pub fn action_handle(actions: &AnimationTable, stance: &str, action: &str) -> Op
         ],
         "AnimationHandles",
     )
+}
+
+/// What moves a character while its action plays: the stance and action
+/// table's ([`ACTIONS`]) `Driven` column (record +0x2C).
+///
+/// From the 360 code: the animation driver (`AnimDriver_Update`
+/// 0x82420A00) starts the driven mode when the row says so
+/// (`AnimDriver_IsDriven` 0x824216D8): mode 1 for `true`, 2 for `gravity`.
+/// From samples: 654 rows `true`, 33 `gravity`, the rest none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driven {
+    /// Code moves the character.
+    No,
+    /// The clip's root moves it (`true`).
+    Clip,
+    /// The clip's root moves it across, and it can still fall (`gravity`).
+    ClipFalling,
+}
+
+/// The `Driven` column's `true` (the word's hash).
+pub const DRIVEN_TRUE: u32 = 0x1e52_08dd;
+/// The `Driven` column's `gravity`.
+pub const DRIVEN_GRAVITY: u32 = 0x14bd_1bbd;
+
+/// Whether a character in `stance` doing `action` is moved by its clip,
+/// as the stance and action table's row for it says ([`Driven`]).
+pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Driven {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(crate::name_hash(stance))),
+        ("Action", Some(crate::name_hash(action))),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", None),
+    ]);
+    let cell = row.and_then(|r| actions.cell(r, actions.column("Driven")?));
+    match cell {
+        Some(DRIVEN_TRUE) => Driven::Clip,
+        Some(DRIVEN_GRAVITY) => Driven::ClipFalling,
+        _ => Driven::No,
+    }
+}
+
+/// As [`handle_clip`], but a handle no row of the on-foot table gives
+/// plays the table's stand-in clip ([`NO_ANIMATION`]) where it `fits`.
+///
+/// From the 360 code: the pick (82801508) starts from the stand-in, and
+/// the player's bind (82801650) falls back to it when the row's clip is
+/// not there. So an action with no clip of its own, such as `Upright`
+/// `KnockDown` (no stance and action row of its own: the catch-all
+/// handle 74a3b540, which no on-foot row gives), plays the stand-in. Its
+/// `Complete` then comes as the stand-in ends (82420A00).
+pub fn handle_clip_or_stand_in(
+    table: &AnimationTable,
+    handle: u32,
+    who: (u32, u32),
+    equipment: u32,
+    fits: impl Fn(u32) -> bool,
+) -> Option<CharacterClip> {
+    handle_clip(table, handle, who, equipment, &fits).or_else(|| {
+        fits(NO_ANIMATION).then_some(CharacterClip {
+            clip: NO_ANIMATION,
+            handle,
+            row: 0,
+            by: Precedence::Handle,
+        })
+    })
 }
 
 /// As [`handle_clip`] with something in use: its equipment class
@@ -1048,8 +1141,15 @@ mod tests {
         // Mattias has no row of his own here, and Chris's outscores
         // anyone's: nothing but the stand-in.
         assert_eq!(pick("mattias", pistol), Some((NO_ANIMATION, Handle)));
-        // A handle no row gives: nothing.
+        // A handle no row gives: nothing; as the 360's player binds it,
+        // the stand-in.
         assert_eq!(handle_clip(&t, 0x1234, (hero, 1), RIFLE, |_| true), None);
+        let stand_in = handle_clip_or_stand_in(&t, 0x1234, (hero, 1), RIFLE, |_| true);
+        assert_eq!(stand_in.map(|p| p.clip), Some(NO_ANIMATION));
+        // One that does keeps its own clip.
+        let own = handle_clip_or_stand_in(&t, PICKUP, (0, 0), pistol, |_| true);
+        assert_eq!(own.map(|p| p.clip), Some(0x9874_62fc));
+        assert!(handle_clip_or_stand_in(&t, 0x1234, (hero, 1), RIFLE, |_| false).is_none());
         // A template that leaves its set 0 asks for anyone's.
         let blank = handle_clip(&t, PICKUP, (0, 0), pistol, |_| true);
         assert_eq!(blank.map(|p| p.clip), Some(0x9874_62fc));

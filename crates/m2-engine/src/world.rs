@@ -330,6 +330,9 @@ pub struct Templates {
     /// What each template with a `SoundEffect` plays as its objects come
     /// into being, by id ([`crate::spawn_sound`]).
     pub spawn_sounds: HashMap<u32, crate::spawn_sound::SpawnSound>,
+    /// The engine sounds' gears of each engine's sound set, by set
+    /// ([`crate::sound_gears`]).
+    pub sound_gears: HashMap<u32, crate::sound_gears::SoundGearbox>,
     /// The AI's class of each vehicle template's driver, by the
     /// vehicle's id ([`crate::vehicle_class`]).
     pub vehicle_classes: HashMap<u32, u8>,
@@ -418,6 +421,9 @@ pub struct Templates {
     /// Each item template's camera row's inputs, by id
     /// ([`crate::tuning::camera_modifiers`]).
     pub camera_modifiers: HashMap<u32, (u32, f32)>,
+    /// Each template's turret camera, by id
+    /// ([`crate::tuning::turret_cameras`]).
+    pub turret_cameras: HashMap<u32, crate::pad_camera::TurretLookTuning>,
     /// Hand-held guns that fire rounds, by id ([`crate::tuning::hand_guns`]).
     pub guns: HashMap<u32, HandGun>,
     /// What each template's `EquipmentLink`s hand it, by id.
@@ -602,6 +608,7 @@ impl Templates {
             gun: self.rifle_of(id).map(|(_, g)| g),
             launcher: self.launcher_of(id),
             cycle: None,
+            path_count: 0,
         })
     }
 
@@ -1072,6 +1079,13 @@ impl Templates {
             .map_or(crate::vehicle_class::OTHER, |(class, _)| class)
     }
 
+    /// The engine sounds' gears of a vehicle of `model`: those of its
+    /// [`engine_set_for_model`](Self::engine_set_for_model), as the 360
+    /// fetches them by the entity's sound set ([`crate::sound_gears`]).
+    pub fn sound_gearbox_for_model(&self, model: u32) -> Option<&crate::sound_gears::SoundGearbox> {
+        self.sound_gears.get(&self.engine_set_for_model(model)?)
+    }
+
     /// The sound set most templates of `model` with an engine name in
     /// their `SoundEffect` ([`crate::spawn_sound::SpawnSound::engine`]):
     /// the set its engine's start and stop are heard from.
@@ -1115,6 +1129,21 @@ impl Templates {
             return Default::default();
         };
         let atmosphere = Atmosphere::read(&db, "Default");
+        let spawn_sounds = crate::spawn_sound::read(&db);
+        let sound_gears = source
+            .asset(
+                crate::sound_gears::SOUND_GEARS,
+                m2_assets::animation_table::ANIMATION_TABLE_TYPE,
+            )
+            .ok()
+            .and_then(|d| m2_assets::animation_table::AnimationTable::parse(&d).ok())
+            .map(|t| {
+                crate::sound_gears::SoundGearbox::read_all(
+                    &t,
+                    spawn_sounds.values().filter(|s| s.engine).map(|s| s.set),
+                )
+            })
+            .unwrap_or_default();
         let damage = source
             .asset(name_hash(DAMAGE_TABLE), DAMAGE_TABLE_TYPE)
             .ok()
@@ -1214,7 +1243,8 @@ impl Templates {
             explosions: crate::durability::explosions(&db),
             hijack: crate::hijack::read(&db),
             music_sources: crate::music_source::read(&db),
-            spawn_sounds: crate::spawn_sound::read(&db),
+            spawn_sounds,
+            sound_gears,
             vehicle_classes: crate::vehicle_class::read(&db),
             exhausts: crate::vehicle_parts::read(&db),
             winches: crate::winch::read(&db),
@@ -1267,6 +1297,7 @@ impl Templates {
             human_sets: crate::tuning::human_animation_sets(&db),
             face_actors: crate::tuning::face_actors(&db),
             camera_modifiers: crate::tuning::camera_modifiers(&db),
+            turret_cameras: crate::tuning::turret_cameras(&db),
             guns: crate::tuning::hand_guns(&db),
             equipment: crate::tuning::equipment(&db),
             arms: crate::weapons::read(&db),
@@ -1467,6 +1498,10 @@ pub struct SpawnPoint {
     /// For a spawner: its `SecondsPerCycle`, how long after its last one
     /// fell it sends another.
     pub cycle: Option<f32>,
+    /// For a spawner: its `PathCount`; over 0 with a route, it puts whom
+    /// it spawns on the route, not at its own place
+    /// ([`crate::population::Spawner::path_count`]).
+    pub path_count: u8,
 }
 
 /// Passers-by on the roads (`WorldIndex::add_walkers`) have entities
@@ -2240,6 +2275,10 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map(|s| s.seconds_per_cycle),
+                path_count: own_spawners
+                    .get(&id)
+                    .or_else(|| templates.population.spawners.get(&p.parent))
+                    .map_or(0, |s| s.path_count),
             }
         };
         for component in ["PopulationSimpleSpawner", "Ai", "AiPatrol"] {
@@ -2280,6 +2319,7 @@ impl WorldIndex {
                         entity,
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
+                        path_count: spawner.path_count,
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -2425,6 +2465,8 @@ impl WorldIndex {
                         * crate::population::HIBERNATION_WAKE,
                     kind: 0,
                     far: None,
+                    path_count: 0,
+                    path_spacing: 0.0,
                 },
                 vehicles: vec![(name.to_owned(), 1.0)],
                 route: Vec::new(),
@@ -4255,6 +4297,7 @@ impl WorldIndex {
                     gun: None,
                     launcher: None,
                     cycle: None,
+                    path_count: 0,
                 });
             }
         }
