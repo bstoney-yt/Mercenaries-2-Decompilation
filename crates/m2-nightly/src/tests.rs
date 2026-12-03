@@ -855,3 +855,68 @@ fn a_retry_that_reloads_behind_the_loading_screen_is_not_failed() {
         a.failures
     );
 }
+
+// ---- Contact sheets ----------------------------------------------------------
+
+#[test]
+fn a_contract_records_a_frame_each_second_of_its_play() {
+    let a = alpha_args(
+        "PirCon001",
+        std::path::Path::new("i"),
+        std::path::Path::new("o.ppm"),
+        1500,
+    );
+    assert!(a.windows(2).any(|w| w == ["--record", "0,1500,1"]));
+}
+
+#[test]
+fn frames_shrink_to_tiles_and_a_minute_makes_a_stamped_sheet() {
+    use crate::sheets::{COLUMNS, Picture, ROWS, SHRINK, clock, make};
+    let mut ppm = b"P6\n8 4\n255\n".to_vec();
+    ppm.extend(std::iter::repeat_n([200u8, 100, 0], 32).flatten());
+    let p = Picture::from_ppm(&ppm).unwrap();
+    assert_eq!((p.width, p.height), (8, 4));
+    let t = p.shrink(SHRINK);
+    assert_eq!(
+        (t.width, t.height, &t.rgb[..3]),
+        (2, 1, &[200u8, 100, 0][..])
+    );
+    assert_eq!(clock(0), "0:00");
+    assert_eq!(clock(125), "2:05");
+    // 61 frames of 640x360: two sheets, the second holding the last.
+    let dir = std::env::temp_dir().join(format!("m2-sheets-{}", std::process::id()));
+    let rec = dir.join("X-rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let mut frame = b"P6\n640 360\n255\n".to_vec();
+    frame.extend(std::iter::repeat_n(90u8, 640 * 360 * 3));
+    for k in 0..61 {
+        std::fs::write(rec.join(format!("{k:06}.ppm")), &frame).unwrap();
+    }
+    assert_eq!(make(&rec, &dir, "X").unwrap(), 2);
+    let decoder = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(dir.join("X-sheet-000.png")).unwrap(),
+    ));
+    let info = decoder.read_info().unwrap().info().clone();
+    assert_eq!(
+        (info.width as usize, info.height as usize),
+        (
+            COLUMNS * 160 + (COLUMNS + 1) * 2,
+            ROWS * 90 + (ROWS + 1) * 2
+        )
+    );
+    assert!(dir.join("X-sheet-001.png").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stamp_writes_white_digits_on_black() {
+    use crate::sheets::Picture;
+    let mut p = Picture::new(40, 20);
+    p.rgb.fill(128);
+    p.stamp("1", 0, 0, 1);
+    // The box is black; the 1's middle column, top row, is white.
+    assert_eq!(&p.rgb[..3], &[0, 0, 0]);
+    let at = |x: usize, y: usize| &p.rgb[(y * 40 + x) * 3..(y * 40 + x) * 3 + 3];
+    assert_eq!(at(2, 1), &[255, 255, 255]);
+    assert_eq!(at(39, 19), &[128, 128, 128]);
+}

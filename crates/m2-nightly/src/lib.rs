@@ -18,6 +18,7 @@ pub mod gpu;
 pub mod issues;
 pub mod night;
 pub mod run;
+pub mod sheets;
 
 #[cfg(test)]
 mod tests;

@@ -216,6 +216,15 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
     summary.push('\n');
     summary.push_str(&m2_runsum::to_text(&a.summary, &format!("{id}.err")));
     std::fs::write(dir.join("summary.txt"), summary)?;
+    // The recorded frames, as contact sheets (the frames themselves go).
+    let rec = dir.join(format!("{id}-rec"));
+    if rec.is_dir() {
+        match crate::sheets::make(&rec, &dir, id) {
+            Ok(n) => eprintln!("nightly: {id}: {n} contact sheets"),
+            Err(e) => eprintln!("nightly: {id}: contact sheets: {e:#}"),
+        }
+        let _ = std::fs::remove_dir_all(&rec);
+    }
     if outcome == Outcome::Pass && !cfg.keep_pictures {
         for e in std::fs::read_dir(&dir)?.flatten() {
             if e.path().extension().is_some_and(|x| x == "ppm") {
