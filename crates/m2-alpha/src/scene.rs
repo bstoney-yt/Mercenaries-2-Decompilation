@@ -3222,7 +3222,10 @@ impl Scene {
         if let Some(world) = &mut self.world {
             world.update(backend, &mut self.materials, eye)?;
         }
-        self.hibernate_vehicles(backend, eye)?;
+        // The 360's viewers are the players themselves (0x8227A8C0), not
+        // the camera: a picture taken from elsewhere wakes nothing.
+        let viewer = self.player.as_ref().map_or(eye, |p| p.character.position);
+        self.hibernate_vehicles(backend, viewer)?;
         split(0, &mut self.streamed);
         // At most one model a frame from each: each uploads a model.
         if let Some(rx) = &self.vehicle_loads {

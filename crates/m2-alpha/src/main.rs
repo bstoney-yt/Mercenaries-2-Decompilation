@@ -7644,7 +7644,7 @@ fn mission_for_screenshot(
                 );
             }
             // Sleeping vehicles woken as she nears (`-wakeN`, the first
-            // VEHICLE_WAKE_SHOTS, a second after each comes back, from 30 m
+            // VEHICLE_WAKE_SHOTS, a second after each comes back, from 12 m
             // off): whether each is drawn whole again, and how long its
             // model took.
             for (v, took) in game.scene.take_woken() {
@@ -7680,6 +7680,23 @@ fn mission_for_screenshot(
                 };
                 let Some(at) = at else { continue };
                 let (label, asleep) = (veh.spec.label.clone(), veh.model.is_unloaded());
+                // From 12 m off on her side and 4 m up, kept 2 m over the
+                // ground, so a hill between doesn't fill the picture.
+                let toward = (game.focus() - at)
+                    .with_y(0.0)
+                    .try_normalize()
+                    .unwrap_or(m2_math::glam::Vec3::X);
+                let mut eye = at + toward * 12.0 + m2_math::glam::Vec3::Y * 4.0;
+                if let Some(world) = &game.scene.world {
+                    let top = eye + m2_math::glam::Vec3::Y * 300.0;
+                    if let Some((t, _)) =
+                        world
+                            .physics
+                            .cast_ray(top, m2_math::glam::Vec3::NEG_Y, 600.0)
+                    {
+                        eye.y = eye.y.max(top.y - t + 2.0);
+                    }
+                }
                 let look = at + m2_math::glam::Vec3::Y * 1.0;
                 delivery_picture(
                     backend,
@@ -7688,7 +7705,7 @@ fn mission_for_screenshot(
                     aspect,
                     at,
                     look,
-                    None,
+                    Some(eye),
                     &picture(format!("wake{n}")),
                 )?;
                 eprintln!(
