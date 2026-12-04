@@ -2317,6 +2317,12 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
 }
 
 impl Scene {
+    /// The models of what moves (people, vehicles, pickups, wrecks) on
+    /// the GPU.
+    pub fn moving_gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
+        self.chunk_models.values().flatten()
+    }
+
     pub fn new(backend: &mut dyn RenderBackend) -> anyhow::Result<Self> {
         let mut materials = MaterialCache::new();
         let ground = ground(backend, &mut materials)?;
