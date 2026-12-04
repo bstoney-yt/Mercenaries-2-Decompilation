@@ -6323,7 +6323,7 @@ impl Fleet {
         let mut wanted: Vec<(f32, u32, Vec<CatalogueEntry>)> = w
             .objects
             .iter()
-            .filter(|(g, o)| o.alive && !self.requested.contains(g))
+            .filter(|(g, o)| may_load_as_vehicle(**g, o) && !self.requested.contains(*g))
             .filter_map(|(&g, o)| {
                 let d = Vec3::from(o.position).distance(near);
                 (d <= VEHICLE_REACH).then_some((d, g, o))
@@ -6394,6 +6394,17 @@ impl Fleet {
             }
         }
     }
+}
+
+/// Whether the scripts' object `guid` may be loaded and placed as a
+/// vehicle: one alive in the world, not an object template. A template
+/// (`"RTR (racing)"`, made when the scripts name one, say for the PMC
+/// garage) is a record they copy with `Pg.Spawn`, kept at the origin and
+/// never in the world; loaded, it stood in the sea there, sank and fell
+/// below the island for good, and sent its `VehicleSinking` to the
+/// scripts (AllCon001 runs: the RTR, Pony and Veyron 0x3000xxxx).
+fn may_load_as_vehicle(guid: u32, o: &m2_game::api::Object) -> bool {
+    o.alive && !m2_game::api::is_template_guid(guid)
 }
 
 /// How many of the loaded vehicles at `positions` count against
@@ -11009,6 +11020,23 @@ mod tests {
     }
 
     use super::*;
+
+    // A template the scripts named (the garage's `RTR (racing)`, at the
+    // origin) is never loaded as a vehicle; a spawned or placed one is,
+    // while alive.
+    #[test]
+    fn object_templates_are_not_loaded_as_vehicles() {
+        let o = m2_game::api::Object::new("RTR (racing)", [0.0; 3]);
+        assert!(!may_load_as_vehicle(
+            m2_game::api::FIRST_TEMPLATE + 0x6c,
+            &o
+        ));
+        assert!(may_load_as_vehicle(m2_game::api::FIRST_SPAWNED + 1, &o));
+        assert!(may_load_as_vehicle(0x0014_3590, &o));
+        let mut dead = o.clone();
+        dead.alive = false;
+        assert!(!may_load_as_vehicle(0x0014_3590, &dead));
+    }
 
     #[test]
     fn she_is_put_on_dry_ground_not_on_the_sea() {
