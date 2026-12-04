@@ -1514,7 +1514,10 @@ pub struct Scene {
     requests: (Sender<Loaded>, Receiver<Loaded>),
     /// Sleeping vehicles whose model is being read again
     /// ([`Scene::hibernate_vehicles`]), by index.
-    vehicle_wakes: HashSet<usize>,
+    vehicle_wakes: HashMap<usize, Instant>,
+    /// Vehicles whose model came back since [`take_woken`](Self::take_woken):
+    /// index and seconds from asking to drawing.
+    woken: Vec<(usize, f32)>,
     /// Per vehicle, its model and its template's `HibernationControl`
     /// `Distance` ([`m2_engine::TemplateDb::hibernation_for`]), read once.
     vehicle_sleep: Vec<(u32, f32)>,
@@ -2383,7 +2386,8 @@ impl Scene {
             catalogue: None,
             install: None,
             requests: channel(),
-            vehicle_wakes: HashSet::new(),
+            vehicle_wakes: HashMap::new(),
+            woken: Vec::new(),
             vehicle_sleep: Vec::new(),
             keep_vehicle_models: std::env::var_os("M2_KEEP_VEHICLE_MODELS").is_some(),
             chunks: Vec::new(),
@@ -3178,11 +3182,11 @@ impl Scene {
                 );
             }
             let flat = (at - viewer).with_y(0.0).length();
-            let now = !v.model.is_unloaded() || self.vehicle_wakes.contains(&i);
+            let now = !v.model.is_unloaded() || self.vehicle_wakes.contains_key(&i);
             let next = m2_engine::population::hibernation_awake(now, flat, known.1);
             if now && !next && !v.model.is_unloaded() {
                 sleep.push(i);
-            } else if next && v.model.is_unloaded() && !self.vehicle_wakes.contains(&i) {
+            } else if next && v.model.is_unloaded() && !self.vehicle_wakes.contains_key(&i) {
                 wake.push((flat, i));
             }
         }
@@ -3196,10 +3200,16 @@ impl Scene {
             if self.vehicle_wakes.len() >= VEHICLE_WAKES {
                 break;
             }
-            self.vehicle_wakes.insert(i);
+            self.vehicle_wakes.insert(i, Instant::now());
             self.load_vehicle_model(i, self.vehicles[i].model.hash);
         }
         Ok(())
+    }
+
+    /// The vehicles whose model came back since last asked: index and
+    /// seconds from asking to drawing (for the run's checks).
+    pub fn take_woken(&mut self) -> Vec<(usize, f32)> {
+        std::mem::take(&mut self.woken)
     }
 
     /// Streams around `eye`.
@@ -3273,7 +3283,7 @@ impl Scene {
                 return Ok(());
             }
             Loaded::VehicleModel(i, cpu) => {
-                self.vehicle_wakes.remove(i);
+                let asked = self.vehicle_wakes.remove(i);
                 // Still the same sleeping model (traffic may have put
                 // another in its place meanwhile).
                 if let Some(v) = self.vehicles.get_mut(*i)
@@ -3281,7 +3291,10 @@ impl Scene {
                     && v.model.hash == cpu.hash
                 {
                     self.materials.load_model_textures(backend, source, cpu)?;
-                    v.model.reload(backend, &mut self.materials, cpu)?;
+                    if v.model.reload(backend, &mut self.materials, cpu)? {
+                        let took = asked.map_or(0.0, |t| t.elapsed().as_secs_f32());
+                        self.woken.push((*i, took));
+                    }
                 }
                 return Ok(());
             }

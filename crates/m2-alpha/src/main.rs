@@ -3086,6 +3086,9 @@ fn hud_info(
     info
 }
 
+/// Woken vehicles pictured in a `--screenshot` run (`-wakeN`).
+const VEHICLE_WAKE_SHOTS: usize = 8;
+
 /// How often the GPU memory line is logged, seconds of wall clock.
 const GPU_LOG_EVERY: u64 = 60;
 
@@ -6150,6 +6153,9 @@ fn mission_for_screenshot(
     let mut opened: HashSet<(u32, u32)> = HashSet::new();
     // When to picture each, which, and its number.
     let mut pickup_shots: Vec<(u32, (u32, u32), usize)> = Vec::new();
+    // Vehicles woken so far, and the pictures due (tick, vehicle, number).
+    let mut woken = 0usize;
+    let mut wake_shots: Vec<(u32, usize, usize)> = Vec::new();
     // And the satellite's view as the timing wheel comes up for each
     // call (`-satelliteN`), her PDA as she opens it (`-pdaN`), and her own
     // view two seconds after each bomb lands (`-bombN`) and eight
@@ -7634,6 +7640,63 @@ fn mission_for_screenshot(
                         Some(m) if game.scene.flights.has_model(m) => format!("{m:08x} drawn"),
                         Some(m) => format!("{m:08x} not loaded: not drawn"),
                         None => "none".into(),
+                    }
+                );
+            }
+            // Sleeping vehicles woken as she nears (`-wakeN`, the first
+            // VEHICLE_WAKE_SHOTS, a second after each comes back, from 30 m
+            // off): whether each is drawn whole again, and how long its
+            // model took.
+            for (v, took) in game.scene.take_woken() {
+                let at = game.scene.vehicles.get(v).and_then(|veh| match veh.id {
+                    Some(id) => (game.scene.world.as_ref())
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map(|m| m.w_axis.truncate()),
+                    None => veh.spot.map(|(_, at, _)| at),
+                });
+                let Some(at) = at else { continue };
+                woken += 1;
+                let away = (at - game.focus()).with_y(0.0).length();
+                eprintln!(
+                    "vehicle woke: {} ({v}) {away:.0} m from her, model back in {took:.2} s",
+                    game.scene.vehicles[v].spec.label
+                );
+                if woken <= VEHICLE_WAKE_SHOTS {
+                    wake_shots.push((i + (1.0 / tick) as u32, v, woken));
+                }
+            }
+            for (_, v, n) in wake_shots
+                .iter()
+                .filter(|s| s.0 == i)
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                let veh = &game.scene.vehicles[v];
+                let at = match veh.id {
+                    Some(id) => (game.scene.world.as_ref())
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map(|m| m.w_axis.truncate()),
+                    None => veh.spot.map(|(_, at, _)| at),
+                };
+                let Some(at) = at else { continue };
+                let (label, asleep) = (veh.spec.label.clone(), veh.model.is_unloaded());
+                let look = at + m2_math::glam::Vec3::Y * 1.0;
+                delivery_picture(
+                    backend,
+                    game,
+                    fov,
+                    aspect,
+                    at,
+                    look,
+                    None,
+                    &picture(format!("wake{n}")),
+                )?;
+                eprintln!(
+                    "wake picture {n}: {label} at {at:.0}, {}",
+                    if asleep {
+                        "asleep again: not drawn"
+                    } else {
+                        "drawn"
                     }
                 );
             }
