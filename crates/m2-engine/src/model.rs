@@ -1963,6 +1963,9 @@ pub struct GpuModel {
     /// Its beam materials shine whatever the hour
     /// ([`DrawCall::beams_lit`]): a marker model's.
     pub beams_lit: bool,
+    /// Its buffers and material holds are given back while its object
+    /// sleeps ([`unload`](Self::unload)); everything else is kept.
+    unloaded: bool,
 }
 
 /// Which of a vehicle's lamps are lit ([`GpuModel::lamps`]).
@@ -2206,6 +2209,7 @@ impl GpuModel {
             looks: cpu.looks.clone(),
             lamps: Lamps::default(),
             lamp_nodes: cpu.lamp_nodes.clone(),
+            unloaded: false,
         })
     }
 
@@ -2685,6 +2689,64 @@ impl GpuModel {
         Ok(freed)
     }
 
+    /// Gives back its buffers and its holds on its materials, as
+    /// [`release`](Self::release) does, but keeps the model: its bounds,
+    /// nodes, parts and state (wrecked, parts hidden, lamps, tracks) stay,
+    /// and it draws nothing until [`reload`](Self::reload). The 360 lets go
+    /// of a sleeping object's model request the same way
+    /// (`ObjModel_ReleaseTree` 0x8226D968, from the frame update 0x8221E340
+    /// when its quality band drops to 0), and a model resource no request
+    /// holds is freed with its parts' textures (`ResMgr_Release`
+    /// 0x82846D48). Returns the textures freed; does nothing when already
+    /// unloaded.
+    pub fn unload(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+    ) -> Result<Vec<u32>, BackendError> {
+        if self.unloaded {
+            return Ok(Vec::new());
+        }
+        self.unloaded = true;
+        for p in std::mem::take(&mut self.pieces) {
+            backend.destroy_vertex_buffer(p.vertex_buffer)?;
+            backend.destroy_index_buffer(p.index_buffer)?;
+        }
+        let mut freed = Vec::new();
+        for id in std::mem::take(&mut self.material_ids) {
+            freed.extend(materials.release(backend, id)?);
+        }
+        self.surfaces.borrow_mut().clear();
+        Ok(freed)
+    }
+
+    /// Uploads `cpu` (the same model, decoded again, its textures already
+    /// in `materials`) into an [`unload`](Self::unload)ed model, keeping
+    /// its state. False, and nothing done, when it isn't unloaded or `cpu`
+    /// is another model.
+    pub fn reload(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        cpu: &CpuModel,
+    ) -> Result<bool, BackendError> {
+        if !self.unloaded || cpu.hash != self.hash {
+            return Ok(false);
+        }
+        let fresh = Self::upload(backend, materials, cpu)?;
+        self.pieces = fresh.pieces;
+        self.material_ids = fresh.material_ids;
+        self.material_names = fresh.material_names;
+        self.material_constants = fresh.material_constants;
+        self.unloaded = false;
+        Ok(true)
+    }
+
+    /// Whether its buffers are given back ([`unload`](Self::unload)).
+    pub fn is_unloaded(&self) -> bool {
+        self.unloaded
+    }
+
     /// The materials it draws with, one per material of its source.
     pub fn material_ids(&self) -> &[MaterialId] {
         &self.material_ids
@@ -2699,6 +2761,47 @@ impl GpuModel {
 mod tests {
     use super::*;
     use m2_render::NullBackend;
+
+    /// A sleeping vehicle's model gives back every buffer and material
+    /// hold, keeps its state, draws nothing, and comes back whole.
+    #[test]
+    fn an_unloaded_model_frees_its_buffers_and_reloads_with_its_state() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        let pieces = m.pieces.len();
+        assert!(pieces > 0);
+        let draws = m.draw_count();
+        assert_eq!(backend.live_buffers().vertex, pieces);
+        m.wrecked = true;
+        m.parts_hidden = Some(vec![true]);
+        m.unload(&mut backend, &mut cache).unwrap();
+        assert!(m.is_unloaded());
+        assert_eq!(backend.live_buffers().vertex, 0);
+        assert_eq!(backend.live_buffers().index, 0);
+        assert_eq!(m.draw_count(), 0);
+        assert!(m.material_ids().is_empty());
+        // Twice is once.
+        assert!(m.unload(&mut backend, &mut cache).unwrap().is_empty());
+        let mut queue = DrawQueue::new();
+        m.draw(&mut queue, Mat4::IDENTITY);
+        assert_eq!(queue.len(), 0);
+        // Another model's data is refused.
+        let mut other = cpu.clone();
+        other.hash ^= 1;
+        assert!(!m.reload(&mut backend, &mut cache, &other).unwrap());
+        assert!(m.reload(&mut backend, &mut cache, &cpu).unwrap());
+        assert!(!m.is_unloaded());
+        assert_eq!(backend.live_buffers().vertex, pieces);
+        assert_eq!(m.draw_count(), draws);
+        assert_eq!(m.material_ids().len(), cpu.materials.len());
+        assert!(m.wrecked);
+        assert_eq!(m.parts_hidden, Some(vec![true]));
+        // Loaded already: a second reload does nothing.
+        assert!(!m.reload(&mut backend, &mut cache, &cpu).unwrap());
+        assert_eq!(backend.live_buffers().vertex, pieces);
+    }
 
     // A part's DestroyMsg handler in its intact state sends it on: the
     // fortress's part told its object script's OnStateChange.

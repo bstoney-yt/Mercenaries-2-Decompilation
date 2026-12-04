@@ -1512,6 +1512,15 @@ pub struct Scene {
     pub install: Option<Install>,
     /// Vehicles loaded on request ([`Scene::load_vehicle`]).
     requests: (Sender<Loaded>, Receiver<Loaded>),
+    /// Sleeping vehicles whose model is being read again
+    /// ([`Scene::hibernate_vehicles`]), by index.
+    vehicle_wakes: HashSet<usize>,
+    /// Per vehicle, its model and its template's `HibernationControl`
+    /// `Distance` ([`m2_engine::TemplateDb::hibernation_for`]), read once.
+    vehicle_sleep: Vec<(u32, f32)>,
+    /// `M2_KEEP_VEHICLE_MODELS` set: no vehicle's model is ever let go
+    /// (the old behaviour, for measuring against).
+    keep_vehicle_models: bool,
     /// Chunks wrecks have thrown, flying or lying ([`Chunk`]).
     pub chunks: Vec<Chunk>,
     /// The chunks' models by hash, `None` while one loads.
@@ -2098,6 +2107,11 @@ const PARKED: usize = 8;
 /// reach goes by its size, which is known once it has loaded).
 const PROP_MARGIN: f32 = 100.0;
 
+/// Sleeping vehicles' models read again at once at most
+/// ([`Scene::hibernate_vehicles`]). Invented: the 360 wakes objects under a
+/// per-frame time budget (0x82BD21A4) instead.
+const VEHICLE_WAKES: usize = 4;
+
 /// The catalogue's person models loaded up front: those of the roles
 /// soldiers' names ask for, for soldiers whose template has no model of
 /// its own (the rest stand in their template's).
@@ -2139,6 +2153,9 @@ pub enum Loaded {
     ),
     /// A wreck's chunk's model ([`Chunk`]): its hash and model.
     Chunk(u32, CpuModel),
+    /// A sleeping vehicle's model read again as it wakes
+    /// ([`Scene::hibernate_vehicles`]): its index and model.
+    VehicleModel(usize, CpuModel),
     /// A marker's model ([`crate::marker_models`]): its hash, model, and
     /// per node its name hash and its place in the model at rest.
     Marker(u32, CpuModel, Vec<(u32, Mat4)>),
@@ -2366,6 +2383,9 @@ impl Scene {
             catalogue: None,
             install: None,
             requests: channel(),
+            vehicle_wakes: HashSet::new(),
+            vehicle_sleep: Vec::new(),
+            keep_vehicle_models: std::env::var_os("M2_KEEP_VEHICLE_MODELS").is_some(),
             chunks: Vec::new(),
             chunk_models: HashMap::new(),
             marker_models: Vec::new(),
@@ -3087,6 +3107,101 @@ impl Scene {
         });
     }
 
+    /// Reads vehicle `index`'s model `hash` again on a thread, for
+    /// [`hibernate_vehicles`](Self::hibernate_vehicles).
+    fn load_vehicle_model(&self, index: usize, hash: u32) {
+        let Some(install) = self.install.clone() else {
+            return;
+        };
+        let tx = self.requests.0.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<()> {
+                let mut source = install.open_world()?;
+                let data = source.model(hash)?;
+                let model = data.parse()?;
+                let mut cpu = CpuModel::build(hash, &model, 0);
+                cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
+                let _ = tx.send(Loaded::VehicleModel(index, cpu));
+                Ok(())
+            })();
+            if let Err(e) = result {
+                eprintln!("vehicle {index} model {hash:08x} on waking: {e:#}");
+            }
+        });
+    }
+
+    /// Lets go of the models of vehicles that sleep and reads them again
+    /// as they wake, as the 360 does for every object
+    /// ([`m2_engine::GpuModel::unload`]): a vehicle sleeps once `viewer`
+    /// is past 1.2 x its template's `HibernationControl` `Distance` plus
+    /// 7 m, flat, and wakes inside 1.2 x it
+    /// ([`m2_engine::population::hibernation_awake`]). Its entry, body,
+    /// state and indices stay; only its buffers and its holds on its
+    /// materials go, so its textures are freed once no awake vehicle (or
+    /// anything else) uses them. Vehicles hanging under a helicopter follow
+    /// the helicopter. Invented: at most [`VEHICLE_WAKES`] models read at
+    /// once, nearest first (the 360 wakes under a time budget).
+    fn hibernate_vehicles(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        viewer: Vec3,
+    ) -> anyhow::Result<()> {
+        if self.keep_vehicle_models {
+            return Ok(());
+        }
+        let Some(world) = &self.world else {
+            return Ok(());
+        };
+        let hung: HashSet<u32> = self.flights.hung_vehicles().collect();
+        let db = &world.index.template_db;
+        self.vehicle_sleep.resize(self.vehicles.len(), (0, 0.0));
+        let (mut sleep, mut wake) = (Vec::new(), Vec::new());
+        for (i, v) in self.vehicles.iter().enumerate() {
+            if m2_engine::osprey::is_osprey(v.spec.model)
+                || v.guid.is_some_and(|g| hung.contains(&g))
+            {
+                continue;
+            }
+            let at = match v.id {
+                Some(id) => world
+                    .physics
+                    .vehicle_transform(id)
+                    .map(|m| m.w_axis.truncate()),
+                None => v.spot.map(|(_, at, _)| at),
+            };
+            let Some(at) = at else { continue };
+            let known = &mut self.vehicle_sleep[i];
+            if known.0 != v.model.hash || known.1 <= 0.0 {
+                *known = (
+                    v.model.hash,
+                    db.hibernation_for(&v.spec.label, v.spec.model),
+                );
+            }
+            let flat = (at - viewer).with_y(0.0).length();
+            let now = !v.model.is_unloaded() || self.vehicle_wakes.contains(&i);
+            let next = m2_engine::population::hibernation_awake(now, flat, known.1);
+            if now && !next && !v.model.is_unloaded() {
+                sleep.push(i);
+            } else if next && v.model.is_unloaded() && !self.vehicle_wakes.contains(&i) {
+                wake.push((flat, i));
+            }
+        }
+        for i in sleep {
+            self.vehicles[i]
+                .model
+                .unload(backend, &mut self.materials)?;
+        }
+        wake.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, i) in wake {
+            if self.vehicle_wakes.len() >= VEHICLE_WAKES {
+                break;
+            }
+            self.vehicle_wakes.insert(i);
+            self.load_vehicle_model(i, self.vehicles[i].model.hash);
+        }
+        Ok(())
+    }
+
     /// Streams around `eye`.
     pub fn update(&mut self, backend: &mut dyn RenderBackend, eye: Vec3) -> anyhow::Result<()> {
         let mut lap = Instant::now();
@@ -3097,6 +3212,7 @@ impl Scene {
         if let Some(world) = &mut self.world {
             world.update(backend, &mut self.materials, eye)?;
         }
+        self.hibernate_vehicles(backend, eye)?;
         split(0, &mut self.streamed);
         // At most one model a frame from each: each uploads a model.
         if let Some(rx) = &self.vehicle_loads {
@@ -3154,6 +3270,19 @@ impl Scene {
             }
             Loaded::NoPerson(model, template) => {
                 self.people.refuse(*model, template.clone());
+                return Ok(());
+            }
+            Loaded::VehicleModel(i, cpu) => {
+                self.vehicle_wakes.remove(i);
+                // Still the same sleeping model (traffic may have put
+                // another in its place meanwhile).
+                if let Some(v) = self.vehicles.get_mut(*i)
+                    && v.model.is_unloaded()
+                    && v.model.hash == cpu.hash
+                {
+                    self.materials.load_model_textures(backend, source, cpu)?;
+                    v.model.reload(backend, &mut self.materials, cpu)?;
+                }
                 return Ok(());
             }
             Loaded::Vehicle(_, cpu)
@@ -3215,7 +3344,7 @@ impl Scene {
             spec
         };
         match loaded {
-            Loaded::Catalogue(_) | Loaded::NoPerson(..) => {}
+            Loaded::Catalogue(_) | Loaded::NoPerson(..) | Loaded::VehicleModel(..) => {}
             Loaded::Vehicle(spec, _) => self.vehicles.push(ParkedVehicle {
                 spec: tune(spec),
                 model,
@@ -3318,7 +3447,12 @@ impl Scene {
                     );
                 }
                 match old {
-                    Some(i) => self.vehicles[i] = vehicle,
+                    Some(i) => {
+                        // The one it replaces gives back its buffers and its
+                        // holds on materials: dropped, they stayed for good.
+                        let old = std::mem::replace(&mut self.vehicles[i], vehicle);
+                        old.model.release(backend, &mut self.materials)?;
+                    }
                     None => self.vehicles.push(vehicle),
                 }
             }

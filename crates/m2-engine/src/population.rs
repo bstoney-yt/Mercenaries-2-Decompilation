@@ -594,6 +594,25 @@ pub fn hibernation(c: &Component<'_>) -> HashMap<u32, f32> {
 pub const HIBERNATION_DEFAULT: f32 = 100.0;
 pub const HIBERNATION_WAKE: f32 = 1.2;
 
+/// How much farther than its wake radius a player must be before an awake
+/// object goes back to sleep, metres (the 360 grid job's hysteresis,
+/// 0x820D329C, read by `HibGrid_TestCellSlots` 0x8285B030).
+pub const HIBERNATION_SLEEP_MARGIN: f32 = 7.0;
+
+/// Whether an object whose template's `HibernationControl` `Distance` is
+/// `distance` is awake next, `flat` metres (x, z) from the nearest player,
+/// `awake` now: it wakes inside 1.2 x `distance` and sleeps again only past
+/// that plus [`HIBERNATION_SLEEP_MARGIN`] (from the 360 code,
+/// `HibGrid_TestCellSlots` 0x8285B030, single player).
+pub fn hibernation_awake(awake: bool, flat: f32, distance: f32) -> bool {
+    let wake = distance * HIBERNATION_WAKE;
+    if awake {
+        flat <= wake + HIBERNATION_SLEEP_MARGIN
+    } else {
+        flat < wake
+    }
+}
+
 /// Where the field named `name` is in a record, by its hash.
 fn field_at(c: &Component<'_>, name: &str) -> Option<usize> {
     let h = name_hash(name);
@@ -779,6 +798,20 @@ pub fn pick(entries: &[(u32, f32)], roll: f32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A truck's `Distance` 250: awake inside 300 m, asleep again only
+    /// past 307 m (the 360's 7 m), and between the two it stays as it was.
+    #[test]
+    fn hibernation_wakes_inside_the_radius_and_sleeps_past_the_margin() {
+        assert!(!hibernation_awake(false, 300.5, 250.0));
+        assert!(hibernation_awake(false, 299.5, 250.0));
+        assert!(hibernation_awake(true, 306.9, 250.0));
+        assert!(!hibernation_awake(true, 307.1, 250.0));
+        assert!(!hibernation_awake(false, 303.0, 250.0));
+        // Without the component: 100 m, so 120 m and 127 m.
+        assert!(hibernation_awake(false, 119.0, HIBERNATION_DEFAULT));
+        assert!(!hibernation_awake(true, 128.0, HIBERNATION_DEFAULT));
+    }
 
     #[test]
     fn weights_read_as_integers_or_floats() {

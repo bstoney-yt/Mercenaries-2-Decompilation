@@ -3153,13 +3153,24 @@ fn gpu_owners(backend: &WgpuBackend, scene: &scene::Scene) -> String {
     let props = owner("state layers", &mut scene.props.gpu_models());
     let moving = owner("moving", &mut scene.moving_gpu_models());
     let flights = owner("flights", &mut scene.flights.gpu_models());
+    let asleep = (scene.vehicles.iter())
+        .filter(|v| v.model.is_unloaded())
+        .count();
+    let vehicles = owner(
+        "vehicles",
+        &mut scene
+            .vehicles
+            .iter()
+            .map(|v| &v.model)
+            .filter(|m| !m.is_unloaded()),
+    );
     let m = backend.memory();
     let held: u64 = (all.iter())
         .filter_map(|&h| materials.uploaded(h))
         .filter_map(|u| backend.texture_bytes(u.handle))
         .sum();
     format!(
-        "{island}; {props}; {moving}; {flights}; held by none {} textures {:.0} MB",
+        "{island}; {props}; {moving}; {flights}; {vehicles}, {asleep} asleep; held by none {} textures {:.0} MB",
         m.textures.saturating_sub(all.len()),
         m.texture_bytes.saturating_sub(held) as f64 / (1024.0 * 1024.0)
     )
