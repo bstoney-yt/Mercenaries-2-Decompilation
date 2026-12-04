@@ -3318,7 +3318,12 @@ impl Scene {
                     );
                 }
                 match old {
-                    Some(i) => self.vehicles[i] = vehicle,
+                    Some(i) => {
+                        // The one it replaces gives back its buffers and its
+                        // holds on materials: dropped, they stayed for good.
+                        let old = std::mem::replace(&mut self.vehicles[i], vehicle);
+                        old.model.release(backend, &mut self.materials)?;
+                    }
                     None => self.vehicles.push(vehicle),
                 }
             }
