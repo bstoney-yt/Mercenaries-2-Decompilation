@@ -340,30 +340,21 @@ impl Rifle {
 /// passenger, or a gunner whose seat has none).
 pub const NO_GUN: usize = usize::MAX;
 
-/// A gunner's wait after a round `gap` seconds from the last, and the
-/// rounds then left in his burst (`left` before it), as soldiers fire
-/// ([`m2_engine::weapons::FireHint`]): bursts of its length, the pause
-/// after each. Without a hint, round after round.
-fn gunner_burst(
-    hint: Option<m2_engine::weapons::FireHint>,
-    gap: f32,
-    close: bool,
-    left: u32,
-) -> (f32, u32) {
-    let Some(h) = hint else {
-        return (gap, 0);
-    };
-    let left = if left == 0 {
-        h.rounds(gap, close)
-    } else {
-        left
-    } - 1;
-    let wait = if left == 0 {
-        gap + h.burst(close).1
-    } else {
-        gap
-    };
-    (wait, left)
+/// Whether an AI gunner holds his trigger this frame, as soldiers fire:
+/// his fire control's cycle ([`m2_engine::weapons::FireCycle`],
+/// 0x822F0098) for a target `dist` metres off (3D), the pause doubled
+/// while he is out of her view (`seen` false); without a hint, 2 s and
+/// 2 s. His gun fires at its own rate while it is held.
+fn gunner_pulls(
+    cycle: &mut m2_engine::weapons::FireCycle,
+    hint: Option<&m2_engine::weapons::FireHint>,
+    dist: f32,
+    seen: bool,
+) -> bool {
+    !matches!(
+        cycle.trigger(hint, dist, seen, false),
+        m2_engine::weapons::Trigger::Off
+    )
 }
 
 /// An AI pilot's gun's timers: its fire cycle and burst (its mind's
@@ -449,7 +440,7 @@ struct CrewGun {
     watch: m2_engine::gunner_aim::Watch,
     look: f32,
     wait: f32,
-    burst: u32,
+    cycle: m2_engine::weapons::FireCycle,
     clip: m2_engine::weapons::AiClip,
 }
 
@@ -2357,8 +2348,8 @@ pub struct Combat {
     /// crews'), for the `--homing-check` log.
     pub homing_fired: u32,
     gunner_wait: Vec<f32>,
-    /// Rounds left in each such gunner's burst.
-    gunner_burst: Vec<u32>,
+    /// Each such gunner's fire cycle ([`gunner_pulls`]).
+    gunner_cycle: Vec<m2_engine::weapons::FireCycle>,
     /// Each such gunner's clip ([`m2_engine::weapons::AiClip`]).
     gunner_clips: Vec<m2_engine::weapons::AiClip>,
     /// What AI pilots ask their guns to fire at this frame
@@ -2786,7 +2777,7 @@ impl Default for Combat {
             homing_check: false,
             homing_fired: 0,
             gunner_wait: Vec::new(),
-            gunner_burst: Vec::new(),
+            gunner_cycle: Vec::new(),
             gunner_clips: Vec::new(),
             pilot_shots: Vec::new(),
             pilot_view: None,
@@ -6036,7 +6027,7 @@ impl Combat {
     /// nearest of those fighting her within its first weapon's
     /// `WeaponHint` range, at the turret's speeds and within its arc, and
     /// fires once he is inside its arc and tilt, in the bursts its `WeaponHint`
-    /// gives soldiers ([`gunner_burst`]), each round strayed in the
+    /// gives soldiers ([`gunner_pulls`]), each round strayed in the
     /// weapon's own cone ([`Combat::fire_mount`]).
     ///
     /// Provenance: from the 360 code, an AI rider's attack behaviour
@@ -6054,14 +6045,14 @@ impl Combat {
     fn gunners_fire(&mut self, f: &mut Field<'_>, dt: f32) {
         let Some(i) = f.player.driving.filter(|&i| i < f.vehicles.len()) else {
             self.gunner_wait.clear();
-            self.gunner_burst.clear();
+            self.gunner_cycle.clear();
             self.gunner_clips.clear();
             return;
         };
         let seats = armed_seats(&f.vehicles[i]);
         let riders = f.people.gunners().min(seats.len().saturating_sub(1));
         self.gunner_wait.resize(riders, 0.0);
-        self.gunner_burst.resize(riders, 0);
+        self.gunner_cycle.resize(riders, Default::default());
         self.gunner_clips.resize(riders, Default::default());
         let Some(body) = f.vehicles[i]
             .id
@@ -6077,8 +6068,11 @@ impl Combat {
             .filter(|n| n.alive && n.faction.is_some_and(|x| f.people.fights_for(x)))
             .map(|n| n.character.position + Vec3::Y * 1.2)
             .collect();
+        // Her gunners ride with her: in her view as her vehicle is.
+        let seen = crate::npc::in_view(self.pilot_view, centre);
         for k in 0..riders {
             self.gunner_wait[k] -= dt;
+            self.gunner_cycle[k].tick(dt);
             self.gunner_clips[k].tick(dt);
             let seat = k + 1;
             if seat == self.seat {
@@ -6126,13 +6120,13 @@ impl Combat {
             if !laid || self.gunner_wait[k] > 0.0 || !self.gunner_clips[k].gunner_empty(size) {
                 continue;
             }
-            let to = at - centre;
-            let close = to.length() < m2_engine::weapons::FireHint::CLOSE;
+            let dist = at.distance(centre);
+            if !gunner_pulls(&mut self.gunner_cycle[k], hint.as_ref(), dist, seen) {
+                continue;
+            }
             if self.fire_mount(f, i, seat, 0, Some(at)).is_some() {
                 self.gunner_clips[k].shot(size);
-                let (wait, burst) = gunner_burst(hint, gap, close, self.gunner_burst[k]);
-                self.gunner_wait[k] = wait;
-                self.gunner_burst[k] = burst;
+                self.gunner_wait[k] = gap;
                 self.gunner_rounds += 1;
             }
         }
@@ -6226,6 +6220,7 @@ impl Combat {
                 let aimer = v.spec.aimer_of_seat(mount);
                 let gun = self.crews.entry((i, seat)).or_default();
                 gun.wait -= dt;
+                gun.cycle.tick(dt);
                 gun.clip.tick(dt);
                 gun.look -= dt;
                 if gun.look <= 0.0 {
@@ -6323,7 +6318,7 @@ impl Combat {
                         |o, d, r| f.physics.cast_ray_past(o, d, r, own).map(|h| h.0),
                     );
                 }
-                let (wait, left, empty) = (gun.wait, gun.burst, gun.clip.gunner_empty(size));
+                let (wait, empty) = (gun.wait, gun.clip.gunner_empty(size));
                 let v = &mut f.vehicles[i];
                 let laid = match aimer {
                     Some(a) => {
@@ -6341,6 +6336,13 @@ impl Combat {
                     }
                 };
                 if !laid || wait > 0.0 || !empty {
+                    continue;
+                }
+                // Its fire control's cycle: bursts and pauses by the
+                // distance, the pause doubled out of her view.
+                let seen = crate::npc::in_view(self.pilot_view, centre);
+                let gun = self.crews.entry((i, seat)).or_default();
+                if !gunner_pulls(&mut gun.cycle, hint.as_ref(), at.distance(centre), seen) {
                     continue;
                 }
                 // ... and it holds its fire until locked, each missile
@@ -6366,8 +6368,6 @@ impl Combat {
                     self.homing_fired += 1;
                     eprintln!("homing: a crew's gun locked on her vehicle fires");
                 }
-                let to = at - centre;
-                let close = to.length() < m2_engine::weapons::FireHint::CLOSE;
                 self.crew_firing = true;
                 let fired = self.fire_mount(f, i, seat, 0, Some(at)).is_some();
                 self.crew_firing = false;
@@ -6375,9 +6375,7 @@ impl Combat {
                     f.people.war_tally.0 += 1;
                     let gun = self.crews.entry((i, seat)).or_default();
                     gun.clip.shot(size);
-                    let (wait, burst) = gunner_burst(hint, gap, close, left);
-                    gun.wait = wait;
-                    gun.burst = burst;
+                    gun.wait = gap;
                 }
             }
         }
@@ -11896,33 +11894,60 @@ mod tests {
     }
 
     #[test]
-    fn gunners_fire_their_weapons_bursts() {
-        // The carbine's hint: 0.3 s bursts, 4.5 s pauses; 562 a minute.
+    fn gunners_fire_in_the_360s_cycle_by_distance_and_view() {
+        // The assault rifle's hint: 0.8 s bursts both ends, pauses 1.5 s
+        // at 1 m to 9 s at 70 m; 450 a minute.
         let hint = m2_engine::weapons::FireHint {
             min_range: 1.0,
             range: 70.0,
-            angle: 0,
-            on: 0.3,
-            off: 4.5,
-            on_close: -1.0,
-            off_close: 0.75,
+            angle: 2,
+            on: 0.8,
+            off: 9.0,
+            on_close: 0.8,
+            off_close: 1.5,
             against: [3, 1, 0, 0],
             kinds: [3, 1],
             single: false,
         };
-        let gap = 60.0 / 562.0;
-        let mut left = 0;
-        let mut waits = Vec::new();
-        for _ in 0..4 {
-            let (w, l) = gunner_burst(Some(hint), gap, false, left);
-            waits.push(w);
-            left = l;
-        }
-        // Three rounds a burst, then the pause.
-        assert!((waits[0] - gap).abs() < 1e-6 && (waits[1] - gap).abs() < 1e-6);
-        assert!((waits[2] - (gap + 4.5)).abs() < 1e-5);
-        assert!((waits[3] - gap).abs() < 1e-6);
-        assert_eq!(gunner_burst(None, gap, false, 0), (gap, 0));
+        let gap = 60.0 / 450.0;
+        // 20 s at 60 a second: the times each burst starts and the rounds.
+        let run = |dist: f32, seen: bool| {
+            let mut cycle = m2_engine::weapons::FireCycle::default();
+            let (mut wait, mut rounds, mut starts) = (0.0f32, 0, Vec::new());
+            let mut held = false;
+            for n in 0..1200 {
+                let dt = 1.0 / 60.0;
+                cycle.tick(dt);
+                wait -= dt;
+                let pulls = gunner_pulls(&mut cycle, Some(&hint), dist, seen);
+                if pulls && !held {
+                    starts.push(n as f32 * dt);
+                }
+                held = pulls;
+                if pulls && wait <= 0.0 {
+                    rounds += 1;
+                    wait = gap;
+                }
+            }
+            (starts, rounds)
+        };
+        // 35.5 m, in view: t = 0.5, a 0.8 s burst and a 5.25 s pause.
+        let (starts, rounds) = run(35.5, true);
+        assert!((starts[1] - starts[0] - 6.05).abs() < 0.05, "{starts:?}");
+        assert_eq!(starts.len(), 4);
+        // Six or seven rounds a 0.8 s burst at 450 a minute, the same
+        // every time (no jitter).
+        assert!((24..=28).contains(&rounds), "{rounds}");
+        // Out of her view the pause doubles: 0.8 + 10.5.
+        let (starts, _) = run(35.5, false);
+        assert!((starts[1] - starts[0] - 11.3).abs() < 0.05, "{starts:?}");
+        // Close in, the close pause: at 1 m, 0.8 + 1.5.
+        let (starts, _) = run(1.0, true);
+        assert!((starts[1] - starts[0] - 2.3).abs() < 0.05, "{starts:?}");
+        // No hint: 2 s and 2 s.
+        let mut c = m2_engine::weapons::FireCycle::default();
+        assert!(gunner_pulls(&mut c, None, 30.0, true));
+        assert_eq!(c.cycle, 4.0);
     }
 
     #[test]
