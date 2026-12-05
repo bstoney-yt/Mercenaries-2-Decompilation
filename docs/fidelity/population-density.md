@@ -204,8 +204,11 @@ port's `pursuers.rs` already follows it.
    them past 100 m, or past 50 m when no player sees them. Replace the
    fixed walkers and `MAX_WALKERS`. GAPS row 35. Ported: the keep test
    (#1085), the timers, rings and placer (`population::PeopleTimers`,
-   `person_spot`; `m2-alpha` `roads.rs` `place_people`). Not ported:
-   the people's clear-box test.
+   `person_spot`; `m2-alpha` `roads.rs` `place_people`), and the
+   people's clear-box test (the vehicles' box, 4 × 2 m, 0.2 to 3 m up,
+   along the walkway). The placer clears the request's +0x4B at each
+   ring point (0x8226A438), so 0x8226BD10 tests the box once there,
+   before 0x8226C618 spreads the group; making a person sets +0x4B.
 2. During a pursuit, no new passers-by, and no doubling of traffic.
    `road_population::wanted` takes a pursuit flag. GAPS row 36.
 3. Pursuers: the 200 m leash (400 m air and sea) and the 100 m unseen

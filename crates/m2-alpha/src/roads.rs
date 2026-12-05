@@ -395,7 +395,21 @@ impl RoadTraffic {
         } else {
             let wanted = zone.map_or(road_population::DEFAULT_WANTED, |z| z.people) as usize;
             let short = wanted.saturating_sub(scene.people.walkers_out());
-            self.place_people(index, &flood, &viewer, in_vehicle, focus, short, mode, dt)
+            let clear = (
+                &world.physics,
+                &blocks as &dyn Fn(StaticKey) -> bool,
+                &stands[..],
+            );
+            self.place_people(
+                index,
+                &flood,
+                &viewer,
+                (in_vehicle, focus),
+                clear,
+                short,
+                mode,
+                dt,
+            )
         };
         let mut loads = Vec::new();
         for (road, forward, s, list, pick, at, dir) in places {
@@ -491,15 +505,23 @@ impl RoadTraffic {
     /// picks (0x8380ECD0's bit 2), the second 1.5 to 3.5 m on along it; a
     /// spot must pass [`m2_engine::population::person_spot`]. Inferred: the
     /// near probe looks straight ahead (its angle argument isn't read).
-    /// Not ported: 0x8226BD10's clear-box test for people.
+    /// A group's first spot must also find its box clear (0x8226BD10, the
+    /// vehicles' box: [`road_population::spawn_box`] along the walkway)
+    /// of vehicles and props, and of vehicles put out and not yet in the
+    /// world (`clear`: the physics, which statics block, and those
+    /// boxes). From the 360 code: the placer hands 0x8226C618 its request
+    /// with +0x4B clear at each ring point (0x8226A438), so the box test
+    /// runs once, at the spot, before the group is spread round it; once
+    /// a person is made, +0x4B is set and no later test of that request
+    /// runs it.
     #[allow(clippy::too_many_arguments)]
     fn place_people(
         &mut self,
         index: &m2_engine::world::WorldIndex,
         flood: &Flood,
         viewer: &Viewer,
-        in_vehicle: bool,
-        focus: Vec3,
+        (in_vehicle, focus): (bool, Vec3),
+        (physics, blocks, stands): ClearTest<'_>,
         short: usize,
         mode: Mode,
         dt: f32,
@@ -559,6 +581,11 @@ impl RoadTraffic {
                     let seen = viewer.sees(at + Vec3::Y * 0.9);
                     let from_viewer = viewer.distance(at, in_vehicle);
                     if !pop::person_spot(flat, at.y - focus.y, seen, from_viewer) {
+                        break;
+                    }
+                    if k == 0
+                        && !people_box_clear(at, w.rotation * Vec3::Z, physics, blocks, stands)
+                    {
                         break;
                     }
                     members.push(w);
@@ -1102,6 +1129,32 @@ fn next_point(points: &[Vec3], s: f32, forward: bool) -> usize {
     }
 }
 
+/// What a new passer-by's box is tested against: the physics, which
+/// statics block, and the boxes of vehicles put out and not yet in it.
+type ClearTest<'a> = (
+    &'a Physics,
+    &'a dyn Fn(StaticKey) -> bool,
+    &'a [(Vec3, Vec3)],
+);
+
+/// Whether a passer-by's spot `at`, facing `forward` along the walkway,
+/// finds its box clear (0x8226BD10, 0x82153B30): the vehicles' box
+/// ([`road_population::spawn_box`]), meeting no static `blocks` names
+/// and no vehicle body in `physics`, nor any of `stands` (vehicles put
+/// out and not yet in the world).
+fn people_box_clear(
+    at: Vec3,
+    forward: Vec3,
+    physics: &Physics,
+    blocks: &dyn Fn(StaticKey) -> bool,
+    stands: &[(Vec3, Vec3)],
+) -> bool {
+    let forward = forward.with_y(0.0).normalize_or(Vec3::Z);
+    let (lo, hi) = road_population::spawn_box(at, forward);
+    let meets = |o: &(Vec3, Vec3)| lo.cmple(o.1).all() && hi.cmpge(o.0).all();
+    physics.box_clear(lo, hi, blocks) && !stands.iter().any(meets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,6 +1209,46 @@ mod tests {
         assert!(!in_lane(&r, car(true), Vec3::new(2.0, 0.0, 50.0)));
         assert!(in_lane(&r, car(false), Vec3::new(2.0, 0.0, 50.0)));
         assert!(!in_lane(&r, car(true), Vec3::new(-6.0, 0.0, 50.0)));
+    }
+
+    // 0x8226BD10 for a passer-by: the vehicles' box at the spot, so a
+    // prop inside it, or a vehicle put out there and not yet in the
+    // world, keeps them from coming out; a building does not.
+    #[test]
+    fn a_passer_by_needs_a_clear_box() {
+        let mut physics = Physics::new();
+        let at = Vec3::new(0.0, 0.0, 0.0);
+        let none = |_: StaticKey| false;
+        let props = |k: StaticKey| matches!(k, StaticKey::Object(9));
+        assert!(people_box_clear(at, Vec3::Z, &physics, &props, &[]));
+        physics.add_static(
+            StaticKey::Object(9),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(0.5, 0.5, 0.5)),
+            Vec3::new(0.0, 1.0, 1.5),
+            m2_math::glam::Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        assert!(!people_box_clear(at, Vec3::Z, &physics, &props, &[]));
+        assert!(
+            people_box_clear(at, Vec3::Z, &physics, &none, &[]),
+            "not a blocker"
+        );
+        // 2 m along: a crate 3.5 m on along the walkway is past the box.
+        assert!(people_box_clear(
+            at - Vec3::Z * 2.0,
+            Vec3::Z,
+            &physics,
+            &props,
+            &[]
+        ));
+        let stand = road_population::spawn_box(Vec3::new(1.5, 0.0, 0.0), Vec3::Z);
+        assert!(!people_box_clear(
+            Vec3::new(10.0, 0.0, 0.0) - Vec3::X * 8.0,
+            Vec3::Z,
+            &Physics::new(),
+            &none,
+            &[stand]
+        ));
     }
 
     // 0x8226A438 on her road: the 110 m ring's point ahead of her, in
