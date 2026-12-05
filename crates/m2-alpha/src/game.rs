@@ -45,10 +45,10 @@ const LENS_EASE: f32 = 8.0;
 /// How fast a flown helicopter's rotors turn, radians a second (about five
 /// turns; invented, the rotor blur hides it).
 const ROTOR_SPIN: f32 = 30.0;
-/// How fast a turret turns after the camera, and its gun tilts to the
-/// crosshair, radians a second, when its template doesn't say (invented).
+/// How fast a turret turns after the camera, radians a second, when its
+/// template doesn't say (invented). Its gun tilts by the 360's pitch
+/// spring ([`m2_engine::vehicle::pitch_spring`]), which has no speed.
 const TURRET_RATE: f32 = 1.2;
-const GUN_RATE: f32 = 0.6;
 /// How near a building the town's sounds play, metres.
 const TOWN_REACH: f32 = 150.0;
 
@@ -1998,7 +1998,8 @@ impl Game {
                     let goal = Combat::aim_point(physics, &scene.people, player, v.id);
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                     let want = v.spec.aim_toward(k, at, v.turret, goal);
-                    v.aims[k] = v.spec.aimers[k].step(v.aims[k], want, dt);
+                    v.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                    v.aims[k] = v.spec.aimers[k].step(v.aims[k], &mut v.aim_rates[k], want, dt);
                 }
                 if let Some(v) = player.driving.and_then(|i| scene.vehicles.get_mut(i))
                     && !v.wrecked
@@ -2036,12 +2037,13 @@ impl Game {
                             - pivot;
                         let (down, up) = v.spec.elevation;
                         let want = local.y.atan2(local.with_y(0.0).length()).clamp(down, up);
-                        let rate = turret.map_or(GUN_RATE, |t| t.pitch_speed);
-                        // Asked on from where it was last asked to; a gun
-                        // on its own body is drawn where it has got to
+                        // Asked on from where it was last asked to, by the
+                        // 360's pitch spring (0x822749E8, no speed cap); a
+                        // gun on its own body is drawn where it has got to
                         // ([`m2_engine::Physics::gun_pitch`]).
                         let from = v.id.and_then(|id| physics.gun_target(id)).unwrap_or(v.gun);
-                        v.gun = from + (want - from).clamp(-rate * dt, rate * dt);
+                        v.gun = m2_engine::vehicle::pitch_spring(from, &mut v.gun_rate, want, dt)
+                            .clamp(down, up);
                         if let Some(id) = v.id {
                             physics.aim_gun(id, v.gun);
                             v.gun = physics.gun_pitch(id).unwrap_or(v.gun);
@@ -7576,6 +7578,8 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
+            aim_rates: Vec::new(),
+            gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,
             mg_fired: 0,

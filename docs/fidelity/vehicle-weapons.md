@@ -236,7 +236,7 @@ down at a steady rate and the shell does not gain speed.
 | What | 360 | Port |
 |---|---|---|
 | Yaw | capped at `MaxYawSpeed`, no easing | capped (`vehicle.rs` `Aimer`; `game.rs`) — matches |
-| Pitch | critically damped spring, ω = 8; `MaxPitchSpeed` unused | capped at `MaxPitchSpeed` |
+| Pitch | critically damped spring, ω = 8; `MaxPitchSpeed` unused | the same spring (`vehicle.rs` `pitch_spring`, rate kept per turret) — matches |
 | Missing speed fields | 20°/s | 0 (`seats.rs` reads `unwrap_or(0.0)`), so a record without them never turns |
 | Close aim | pitch blend within 5 m of the muzzle (player) | none |
 | Free turrets | hinge on the body, return to centre when released | stay where left |

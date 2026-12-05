@@ -1624,6 +1624,10 @@ pub struct ParkedVehicle {
     /// turned and tilted (yaw, pitch), radians; one not yet aimed is
     /// straight ahead.
     pub aims: Vec<(f32, f32)>,
+    /// Each aimer's pitch rate, and its main gun's, radians a second: the
+    /// 360's pitch spring's state ([`m2_engine::vehicle::pitch_spring`]).
+    pub aim_rates: Vec<f32>,
+    pub gun_rate: f32,
     /// How far it has rolled, metres (backwards less), for turning a
     /// tracked vehicle's road wheels; a helicopter's: how far its rotors
     /// have turned, radians.
@@ -3374,6 +3378,8 @@ impl Scene {
                 door_turns: Vec::new(),
                 gun: 0.0,
                 aims: Vec::new(),
+                aim_rates: Vec::new(),
+                gun_rate: 0.0,
                 rolled: 0.0,
                 fired: 0,
                 mg_fired: 0,
@@ -3409,6 +3415,8 @@ impl Scene {
                     door_turns: Vec::new(),
                     gun: 0.0,
                     aims: Vec::new(),
+                    aim_rates: Vec::new(),
+                    gun_rate: 0.0,
                     rolled: 0.0,
                     fired: 0,
                     mg_fired: 0,
@@ -3439,6 +3447,8 @@ impl Scene {
                     door_turns: Vec::new(),
                     gun: 0.0,
                     aims: Vec::new(),
+                    aim_rates: Vec::new(),
+                    gun_rate: 0.0,
                     rolled: 0.0,
                     fired: 0,
                     mg_fired: 0,
@@ -4607,6 +4617,8 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
+            aim_rates: Vec::new(),
+            gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,
             mg_fired: 0,
