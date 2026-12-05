@@ -2548,6 +2548,7 @@ impl Scene {
         self.focus = (Vec3::new(x, y, z), Vec3::new(x, y - 20.0, z + 60.0));
         self.props.physics_props = world.index.template_db.prop_physics.clone();
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
+        self.props.wind_records = world.index.template_db.wind.clone();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
         self.world = Some(world);
 
@@ -3852,12 +3853,13 @@ impl Scene {
             self.people.view = Some(frustum);
             world.draw(backend, queue, eye, &frustum)?;
             self.props.draw(
+                backend,
                 queue,
                 &world.physics,
                 eye,
                 &frustum,
                 world.settings.object_distance,
-            );
+            )?;
         } else {
             self.draw_ground(queue);
         }
