@@ -406,6 +406,7 @@ mod tests {
             start: StartDraw::FLAT,
             positional: false,
             exponent: 1.0,
+            envelope: None,
             variants: vec![(hash, stream, 1.0)],
         };
         let mut other = record("not_music", 3);
