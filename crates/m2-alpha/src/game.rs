@@ -2123,6 +2123,11 @@ impl Game {
                 eprintln!("winch: {carrier:?}'s magnet took {taken:?}");
             }
         }
+        // What a winch let go of (here or by the scripts) lands hard once.
+        for dropped in self.winches.take_dropped() {
+            eprintln!("winch: let go of {dropped:?}; its next crash is x120");
+            self.combat.mark_dropped(dropped);
+        }
         // Each one's own collision goes on it for the goods on its bed.
         if let Some(world) = &mut self.scene.world {
             for v in &self.scene.vehicles {

@@ -2297,6 +2297,11 @@ pub struct Combat {
     pub bumping: std::collections::HashSet<(VehicleId, VehicleId)>,
     /// The vehicles touching statics last tick, and what ([`Combat::world_crashes`]).
     pub bumping_statics: std::collections::HashSet<(VehicleId, m2_engine::StaticKey)>,
+    /// What the next collision event of each of these vehicles is
+    /// multiplied by, once (the 360's Havok property 0x2006: a car the
+    /// winch let go of, [`m2_engine::winch::DROP_CRASH_SCALE`];
+    /// [`Combat::mark_dropped`]).
+    pub crash_scale: std::collections::HashMap<VehicleId, f32>,
     /// The thrown weapons she can carry, as their templates say: the
     /// grenade, C4 and the proximity mine; which she throws, and how many
     /// C4 charges and mines she has (grenades are
@@ -2761,6 +2766,7 @@ impl Default for Combat {
             particle_table: None,
             bumping: Default::default(),
             bumping_statics: Default::default(),
+            crash_scale: Default::default(),
             throwables: Vec::new(),
             explosive: 0,
             charges: 0,
@@ -6911,11 +6917,19 @@ impl Combat {
                 mass: vehicles[i].spec.mass + vehicles[j].spec.mass,
                 damaging,
             });
-            let size = m2_engine::durability::crash_size(
-                vehicles[i].spec.mass,
-                vehicles[j].spec.mass,
-                closing,
-            );
+            // The first side's one-off multiplier, else the second's
+            // (0x82162BB8), taken from it.
+            let scale = self
+                .crash_scale
+                .remove(&a)
+                .or_else(|| self.crash_scale.remove(&b))
+                .unwrap_or(1.0);
+            let size = scale
+                * m2_engine::durability::crash_size(
+                    vehicles[i].spec.mass,
+                    vehicles[j].spec.mass,
+                    closing,
+                );
             if size < m2_engine::durability::CRASH_FLOOR {
                 continue;
             }
@@ -7009,7 +7023,8 @@ impl Combat {
                 mass: vehicles[i].spec.mass + mass,
                 damaging: cell > 0.0,
             });
-            let size = d::crash_size(vehicles[i].spec.mass, mass, closing);
+            let scale = self.crash_scale.remove(&a).unwrap_or(1.0);
+            let size = scale * d::crash_size(vehicles[i].spec.mass, mass, closing);
             if size < d::CRASH_FLOOR {
                 continue;
             }
@@ -7025,6 +7040,17 @@ impl Combat {
             out.push((i, key, closing, damage));
         }
         out
+    }
+
+    /// A winch let go of vehicle `id`: its next collision event, met
+    /// with another vehicle or the world, is
+    /// [`m2_engine::winch::DROP_CRASH_SCALE`] times as big, once (from the
+    /// 360 code: 0x82195FF8 sets property 0x2006 on a kind-2 cargo,
+    /// 0x82162BB8 takes it). Open: the helicopter's vtable +0x30 check
+    /// that gates it in 0x82195FF8 is taken as always passing (invented).
+    pub fn mark_dropped(&mut self, id: VehicleId) {
+        self.crash_scale
+            .insert(id, m2_engine::winch::DROP_CRASH_SCALE);
     }
 
     /// Vehicle `i`, `v`, takes `damage`: wrecked once it has taken its
@@ -10323,6 +10349,91 @@ mod tests {
             d.extend(c.to_bits().to_le_bytes());
         }
         DamageTable::parse(&d).expect("a table")
+    }
+
+    /// A car dropped from `height` m onto the ground, the winch's mark
+    /// on it or not; its crashes with the ground, (closing, damage), and
+    /// what is left of the mark.
+    fn drop_car(height: f32, marked: bool) -> (Vec<(f32, f32)>, Option<f32>, f32) {
+        use m2_engine::tuning::VehicleTuning;
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        // No wheels: it lands on its hull.
+        let spec = m2_engine::VehicleSpec {
+            wheels: Vec::new(),
+            tracked: false,
+            ..crate::npc::tests::tank(VehicleTuning {
+                key: Some(m2_assets::name_hash("Car")),
+                ..VehicleTuning::default()
+            })
+        };
+        let mass = spec.mass;
+        let id = physics.add_vehicle(&spec, Vec3::new(0.0, height, 0.0), 0.0);
+        let mut vehicles = vec![ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+        }];
+        let mut combat = Combat {
+            // The car's row: 1 of `Terrain`.
+            damage_table: Some(damage_table(&["Car"], &["Any", "Terrain"], &[0.0, 1.0])),
+            ..Combat::default()
+        };
+        if marked {
+            combat.mark_dropped(id);
+        }
+        let terrain = m2_assets::name_hash("Terrain");
+        let key_of = |k: StaticKey| matches!(k, StaticKey::Cell(_)).then_some(terrain);
+        let mut crashes = Vec::new();
+        for _ in 0..180 {
+            physics.step(dt);
+            for (_, _, closing, damage) in combat.world_crashes(&mut physics, &mut vehicles, key_of)
+            {
+                crashes.push((closing, damage));
+            }
+        }
+        (crashes, combat.crash_scale.get(&id).copied(), mass)
+    }
+
+    // 0x82195FF8 / 0x82162BB8: the winch's mark makes the first landing's
+    // crash 120 x as big, then is gone.
+    #[test]
+    fn a_car_the_winch_let_go_of_lands_120_times_as_hard_once() {
+        // Dropped 0.3 m unmarked: under the damage table's 1, nothing.
+        let (plain, _, mass) = drop_car(0.3, false);
+        assert!(plain.iter().all(|&(_, d)| d == 0.0), "{plain:?}");
+        // Marked, the same landing is a crash 120 x as big.
+        let (marked, left, _) = drop_car(0.3, true);
+        let (c, damage) = *marked.first().expect("it never landed hard");
+        assert!(c > 1.0, "{c}");
+        let size = 120.0 * m2_engine::durability::crash_size(mass, 0.0, c);
+        let want = m2_engine::durability::crash_damage(size, 1.0);
+        assert!(
+            want > 1.0 && (damage - want).abs() < want * 1e-3,
+            "{damage} {want}"
+        );
+        // Once: the mark is gone and no later meeting is scaled.
+        assert_eq!(left, None);
+        for &(_, d) in &marked[1..] {
+            assert_eq!(d, 0.0);
+        }
     }
 
     #[test]

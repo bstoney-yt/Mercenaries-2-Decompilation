@@ -468,6 +468,14 @@ pub const MAGNET_SEARCH: f32 = 2.0;
 /// Seconds a winch hangs empty before its magnet looks (0x820C77A4).
 pub const MAGNET_WAIT: f32 = 2.0;
 
+/// How many times as big the first collision event of a car the winch
+/// let go of is (from the 360 code: `Winch_ReleaseCargo` 0x82195FF8
+/// gives each part of a kind-2 cargo Havok property 0x2006 = 120.0;
+/// `Contact_PostCollisionEvent` 0x82162BB8 multiplies the next event's
+/// size by the first side's 0x2006, then removes it from that actor's
+/// every part, so it applies once).
+pub const DROP_CRASH_SCALE: f32 = 120.0;
+
 /// Something under the hook the magnet may take (0x82197710's loop).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MagnetCandidate {
