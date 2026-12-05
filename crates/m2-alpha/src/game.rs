@@ -2358,6 +2358,9 @@ impl Game {
                     .pilot_shots
                     .extend(self.pursuers.shots.iter().copied());
                 self.combat.pilot_view = Some((self.camera.position, self.camera.forward()));
+                // Soldiers' pauses are doubled while out of her view
+                // (0x822F0098).
+                self.scene.people.camera = self.combat.pilot_view;
             }
             self.paths
                 .drive(&mut world.physics, &self.scene.vehicles, driven, dt);

@@ -48,7 +48,7 @@ use m2_engine::ai_mover::{Mover, PROBE, Sense, Side, Spot, State as MoverState, 
 use m2_engine::population::SpawnerSlot;
 use m2_engine::stagger::{Direction, Stagger};
 use m2_engine::tuning::HandGun;
-use m2_engine::weapons::{FireHint, NpcLauncher};
+use m2_engine::weapons::{FireCycle, FireHint, NpcLauncher, Trigger};
 use m2_engine::world::{SpawnPoint, is_walker};
 use m2_engine::{AiProfile, BoundClip, Character, Gait, GpuModel, Physics, RagdollId};
 use m2_game::spawner_tweak::SpawnerRecord;
@@ -344,10 +344,15 @@ const COVER_STUCK: f32 = 6.0;
 /// Nearer than this to the cover spot counts as progress, metres
 /// (inferred).
 const COVER_PROGRESS: f32 = 0.1;
-/// They fire in bursts as their gun's `WeaponHint` has it
-/// ([`FireHint`]): rounds at its `RateOfFire` for `BurstOnLength`, then
-/// `BurstOffLength`'s pause (the close pair within [`FireHint::CLOSE`]),
-/// between its `MinFireRange` and `FireRange`. Those whose template names
+/// They fire in bursts as their gun's `WeaponHint` has it, through the
+/// 360's fire cycle ([`FireCycle`], [`FireHint::cycle`], 0x822F0098): the
+/// trigger held for a burst whose length runs straight from
+/// `BurstOnCloseLength` at `MinFireRange` to `BurstOnLength` at
+/// `FireRange` by the 3D distance, his gun firing at its `RateOfFire`
+/// meanwhile, then a pause between `BurstOffCloseLength` and
+/// `BurstOffLength` the same way, doubled while she doesn't have him in
+/// view (within 90 degrees of her camera's heading, 0x822EC720); no
+/// jitter. Those whose template names
 /// no gun fire as the "Assault Rifle" does (the AK47 stands in): 450 a
 /// minute, its `WeaponHint` below (gap round 13's dump).
 const BURST_GAP: f32 = 60.0 / 450.0;
@@ -363,12 +368,20 @@ const STAND_IN: FireHint = FireHint {
     kinds: [3, 1],
     single: false,
 };
+/// Whether a shooter at `at` is in view of her camera `view` (its place
+/// and heading): within 90 degrees of the heading, seen from above, as
+/// 0x822F0098 asks 0x822EC720 (1.5705 rad, cosine 0 from its sine table).
+/// From the 360 code. No camera: in view.
+pub fn in_view(view: Option<(Vec3, Vec3)>, at: Vec3) -> bool {
+    view.is_none_or(|(eye, ahead)| {
+        let d = at - eye;
+        ahead.x * d.x + ahead.z * d.z > 0.0
+    })
+}
+
 /// The least pause between a soldier's rockets, seconds, where his
 /// launcher's `BurstOffLength` is shorter (invented).
 const LAUNCHER_GAP: f32 = 4.0;
-/// Each pause is this much longer or shorter at random, so soldiers who
-/// see her together don't fire together (invented).
-const PAUSE_JITTER: f32 = 0.25;
 const PAUSE: (f32, f32) = (2.0, 6.0);
 
 /// The enhanced, smarter soldiers: not the original game's. Off by
@@ -1502,8 +1515,13 @@ pub struct Npc {
     hit: bool,
     /// His way to where he is going ([`Route`]).
     pub route: Route,
-    /// Rounds left in the burst he is firing, and seconds since his last.
-    burst: u32,
+    /// His fire control's burst and pause ([`FireCycle`], 0x822F0098), and
+    /// seconds since his last round.
+    fire_cycle: FireCycle,
+    /// Whether her camera has him in view (its heading within 90 degrees
+    /// of him, seen from above: 0x822EC720), as last set by
+    /// [`People::camera`]; out of view his pauses are doubled.
+    in_view: bool,
     since_shot: f32,
     /// Running from gunfire: where to, and for how much longer.
     flee: Option<(Vec3, f32)>,
@@ -1991,7 +2009,8 @@ impl Npc {
             cover: None,
             hit: false,
             route: Route::default(),
-            burst: 0,
+            fire_cycle: FireCycle::default(),
+            in_view: true,
             since_shot: f32::INFINITY,
             flee: None,
             anchor: None,
@@ -2142,7 +2161,7 @@ impl Npc {
         }
         self.fires = false;
         self.throws = None;
-        self.burst = 0;
+        self.fire_cycle = FireCycle::default();
         self.rig.aim = None;
         self.rig.animator.set_upper(None);
         self.rig.two_handed = false;
@@ -3622,7 +3641,7 @@ impl Npc {
                 },
                 // Inferred: every soldier may ask (mind +0x7F0 bit 4).
                 may_cover: true,
-                firing: self.burst > 0,
+                firing: self.fire_cycle.burst > 0.0,
                 has_grenade: self.ai.grenades && !self.ai.flags.no_grenades,
                 grenade_pause_out: self.grenade_pause <= 0.0,
             };
@@ -3870,6 +3889,7 @@ impl Npc {
         }
         self.cooldown -= dt;
         self.launcher_wait -= dt;
+        self.fire_cycle.tick(dt);
         let hint = self.fire_hint();
         self.choose_weapon(distance, rng, dt);
         // His launcher, when he has it up, within its range, once its
@@ -3883,8 +3903,13 @@ impl Npc {
             {
                 self.launches = true;
                 self.since_shot = 0.0;
-                let pause = l.hint.off.max(LAUNCHER_GAP);
-                self.launcher_wait = pause * rng.range(1.0 - PAUSE_JITTER, 1.0 + PAUSE_JITTER);
+                // Its hint's pause at that distance, doubled out of her
+                // view (0x822F0098), no less than [`LAUNCHER_GAP`].
+                let (_, mut pause) = FireHint::cycle(Some(&l.hint), to.length());
+                if !self.in_view {
+                    pause *= 2.0;
+                }
+                self.launcher_wait = pause.max(LAUNCHER_GAP);
             }
         } else if let Some(b) = self.blocker.filter(|b| b.cleared && !seen) {
             // A blocker cleared as worth it: he shoots it, with his gun's
@@ -3902,17 +3927,19 @@ impl Npc {
             && distance < hint.range
             && distance >= hint.min_range
         {
-            self.fires = true;
-            self.since_shot = 0.0;
-            let close = distance < FireHint::CLOSE;
-            if self.burst == 0 {
-                self.burst = hint.rounds(self.burst_gap(), close);
-            }
-            self.burst -= 1;
-            self.cooldown = self.burst_gap();
-            if self.burst == 0 {
-                let pause = hint.burst(close).1;
-                self.cooldown += pause * rng.range(1.0 - PAUSE_JITTER, 1.0 + PAUSE_JITTER);
+            // His fire control's cycle (0x822C95D8, 0x822F0098): a burst
+            // and a pause by the 3D distance, the pause doubled while she
+            // doesn't have him in view; the trigger held through the burst,
+            // his gun firing at its own rate.
+            let pulls = !matches!(
+                self.fire_cycle
+                    .trigger(Some(&hint), to.length(), self.in_view, false),
+                Trigger::Off
+            );
+            if pulls && self.cooldown <= 0.0 {
+                self.fires = true;
+                self.since_shot = 0.0;
+                self.cooldown = self.burst_gap();
             }
         }
         // His number stands in for the game's entity handle (invented).
@@ -4944,6 +4971,10 @@ pub struct People {
     /// Followers riding her vehicle (`Vehicle.Enter` by `MrxFollow`): out
     /// of play until they get out ([`People::board`]).
     aboard: HashSet<u32>,
+    /// Her camera: where it is and its heading, set each frame by the
+    /// game; each person is in her view when they lie within 90 degrees
+    /// of the heading, seen from above (0x822EC720). `None`: everyone is.
+    pub camera: Option<(Vec3, Vec3)>,
     /// Those aboard who came at her horn, to man her vehicle's guns
     /// ([`People::man_guns`]).
     gunners: HashSet<u32>,
@@ -6824,6 +6855,7 @@ impl People {
         self.scripted = scripted;
         for n in &mut self.npcs {
             n.follow_to = focus;
+            n.in_view = in_view(self.camera, n.character.position);
         }
         let mut callouts = Vec::new();
         // Each person's row of the damage table, by number.
@@ -9529,6 +9561,46 @@ pub(crate) mod tests {
         eprintln!("measure: stuck on the way to cover, gives up after {held_for:.1} s");
         assert!(n.cover_spot.is_none(), "given up");
         assert!((6.0..6.5).contains(&held_for), "{held_for}");
+    }
+
+    // The assault rifle's cycle (his stand-in hint) at 35.5 m: bursts of
+    // 0.8 s, then 5.25 s pauses, the same each time; out of her view the
+    // pause doubles (0x822F0098). Before: 9 s +-25% from 15 m on.
+    #[test]
+    fn a_soldier_pauses_by_distance_and_twice_as_long_unseen() {
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let starts = |seen: bool| {
+            let mut rng = Rng::default();
+            let post = Brain::Post { facing: 0.0 };
+            let at = Vec3::new(0.0, 1.0, 0.0);
+            let mut soldier = Npc::new(0, &rig(), at, 0.0, post, Some(1));
+            soldier.update(&physics, &mut rng, None, dt);
+            soldier.alert = true;
+            soldier.in_view = seen;
+            let mut starts = Vec::new();
+            let mut last = f32::NEG_INFINITY;
+            for n in 0..60 * 30 {
+                let here = soldier.character.position;
+                let threat = here + Vec3::new(35.5, 0.0, 0.0);
+                soldier.update(&physics, &mut rng, Some(threat), dt);
+                if std::mem::take(&mut soldier.fires) {
+                    let t = n as f32 * dt;
+                    if t - last > 0.5 {
+                        starts.push(t);
+                    }
+                    last = t;
+                }
+            }
+            starts
+        };
+        let gaps = |s: &[f32]| s.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        let seen = gaps(&starts(true));
+        assert!(seen.len() >= 3, "{seen:?}");
+        assert!(seen.iter().all(|g| (g - 6.05).abs() < 0.1), "{seen:?}");
+        let unseen = gaps(&starts(false));
+        assert!(!unseen.is_empty(), "{unseen:?}");
+        assert!(unseen.iter().all(|g| (g - 11.3).abs() < 0.1), "{unseen:?}");
     }
 
     #[test]
