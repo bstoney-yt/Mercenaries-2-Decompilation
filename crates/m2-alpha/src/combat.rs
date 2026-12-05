@@ -2997,6 +2997,15 @@ pub fn explosives(index: &m2_engine::WorldIndex) -> Vec<Explosive> {
 }
 
 impl Combat {
+    /// Drops every round, rocket and grenade in flight, as a load does
+    /// (from the 360 code: the reset 0x8230C740 sends the round pool's
+    /// list, `World_ClearRemovalList` 0x822975E0, to removal): how many.
+    pub fn drop_rounds(&mut self) -> usize {
+        let n = self.projectiles.len();
+        self.projectiles.clear();
+        n
+    }
+
     /// The `WeaponHint`s of the guns she carries: her rifle's, and the
     /// launcher's while she has one. Soldiers rate her threat by every
     /// weapon in her inventory, carried or in her hands (0x822EC1B8 walks

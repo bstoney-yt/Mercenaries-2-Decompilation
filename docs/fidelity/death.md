@@ -208,17 +208,15 @@ object-death event.
 2. Do not scale damage by difficulty: the 360 game never reads it.
 3. A player riding a vehicle takes no direct damage unless her bit
    0x40000 (component 0x83653E8C) is set.
-4. Port the load reset in order, as listed above. The port today does
-   none of the engine's own resets before a retry load (`mission.rs`
-   says so):
+4. Port the load reset in order, as listed above. A retry load now
+   sends `Command::LoadReset` ahead of the scripts' load, and
+   `Game::reset_for_load` gives up the pursuit, zeroes the camera's
+   modifiers, puts her out of her seat and survival mode, and drops the
+   rounds in flight and the running effects. Still to do, of the list:
    - AI reset;
-   - pursuit defaults;
+   - pursuit defaults beyond giving it up (the level times, m2-game's);
    - heli waves;
-   - transients removed;
-   - camera modifiers zeroed;
-   - players out of seats and out of survival;
-   - the 80-entry list cleared;
-   - effects dropped.
+   - transients removed.
 5. In co-op (parked):
    - the 60 s `CoopRevive` hint;
    - the revive and teleport events to `MrxPlayer`;

@@ -115,6 +115,15 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl CameraShake {
+    /// Zeroes the camera's modifiers, as a load does (from the 360 code:
+    /// `Camera_ResetModifiers` 0x824BB868 zeroes each slot's values and
+    /// flags): no shake runs, the springs rest, no rumble.
+    pub fn reset(&mut self) {
+        self.shakes.clear();
+        self.banks = [[Spring::default(); 5]; 2];
+        self.rumble = [0.0; 2];
+    }
+
     fn rand(&mut self) -> f32 {
         let mut x = self.seed;
         x ^= x << 13;
@@ -357,6 +366,29 @@ mod tests {
 
     // A shake 340 m off arrives in a second, easing in; its strength
     // falls with distance past 16 m and with its time.
+    // A load zeroes the camera's modifiers (`Camera_ResetModifiers`
+    // 0x824BB868): no shake left, the springs at rest, no rumble.
+    #[test]
+    fn a_reset_leaves_the_camera_still() {
+        let mut c = CameraShake::default();
+        c.add(5.0, 10.0, Some(1), [0.0, 0.0, 34.0], CAM, true, true);
+        c.kick(
+            3.0,
+            [0.0, 0.0, 5.0],
+            CAM,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            false,
+            true,
+        );
+        c.step(0.2, CAM);
+        assert!(!c.quiet());
+        c.reset();
+        assert!(c.quiet());
+        assert_eq!(c.view(1.0), ShakeView::default());
+        assert_eq!(c.rumble, [0.0; 2]);
+    }
+
     #[test]
     fn a_shake_arrives_at_the_speed_of_sound_and_fades() {
         let mut c = CameraShake::default();

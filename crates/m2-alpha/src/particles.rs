@@ -515,6 +515,15 @@ impl ParticleDraw {
         self.sim.stop_owned(owner, &|e| effects.contains(&e))
     }
 
+    /// Drops every effect and the lights they lit, as a load does
+    /// ([`Particles::clear`]): how many effects ran.
+    pub fn drop_all(&mut self) -> usize {
+        self.owned.clear();
+        self.flashes.clear();
+        self.held_asks.clear();
+        self.sim.clear()
+    }
+
     /// Moves the effects riding on objects to where `place` says their
     /// owners are now ([`Particles::follow`]).
     pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {

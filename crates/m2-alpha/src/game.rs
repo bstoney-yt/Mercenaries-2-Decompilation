@@ -3570,21 +3570,49 @@ impl Game {
         Some(SaveGame::of(self.scene.hero))
     }
 
-    /// The world's part of a load, as the 360 does it before the scripts
-    /// are handed their data (from the 360 code: `0x8230C740` puts every
-    /// player out of her seat, `0x822A1280`, and leaves the rest to the
-    /// scripts' `LoadSingleton`): she is put on foot where she is.
+    /// The world's part of a load, the retry's included, as the 360 does
+    /// it before the scripts are handed their data (from the 360 code:
+    /// the reset 0x8230C740, in its order): the pursuit given up
+    /// (0x82236410 restores its defaults), her camera's modifiers zeroed
+    /// (`Camera_ResetModifiers` 0x824BB868), she is put on foot where she
+    /// is and out of survival mode (0x822A1280, 0x8243AED8), the rounds in
+    /// flight dropped (`World_ClearRemovalList` 0x822975E0) and the
+    /// effects with them (the library's reset). The rest is the scripts'
+    /// `LoadSingleton`. Not ported: the AI agents' reset (0x822F8868), the
+    /// helicopter waves stopped (0x8223B390), the transients removed
+    /// (`World_RemoveTransients` 0x82211670). Logs what went.
     pub fn reset_for_load(&mut self) {
-        let Some(player) = &mut self.scene.player else {
-            return;
-        };
-        if player.driving.take().is_some() {
-            let at = player.character.position;
-            player.drop_at(at);
+        let chased = self.scene.people.pursuit.len();
+        self.scene.people.pursuit.clear();
+        self.support.shake.reset();
+        self.support.shake_at.clear();
+        self.shake_view = Default::default();
+        let seated = self
+            .scene
+            .player
+            .as_ref()
+            .is_some_and(|p| p.driving.is_some());
+        if let Some(player) = &mut self.scene.player {
+            if player.driving.take().is_some() {
+                let at = player.character.position;
+                player.drop_at(at);
+            }
+            player.chase_target = None;
+            self.ride = None;
+            self.on_foot = true;
         }
-        player.chase_target = None;
-        self.ride = None;
-        self.on_foot = true;
+        let survival = std::mem::take(&mut self.combat.survival);
+        self.combat.survival_beat = false;
+        let rounds = self.combat.drop_rounds();
+        let effects = self
+            .scene
+            .particles
+            .as_mut()
+            .map_or(0, crate::particles::ParticleDraw::drop_all);
+        eprintln!(
+            "load reset: {chased} pursuits given up, camera modifiers zeroed, seated {seated}, \
+             survival {survival}, {rounds} rounds and {effects} effects dropped"
+        );
     }
 
     /// Parking is finished: every vehicle loaded is parked, or the search

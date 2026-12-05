@@ -4269,6 +4269,12 @@ impl MissionLink {
                         );
                         game.combat.revive_hp = Some(*health);
                     }
+                    // A retry load: the world's resets, ahead of what the
+                    // scripts do with the save (0x8230C740).
+                    Command::LoadReset => {
+                        eprintln!("mission: load reset");
+                        game.reset_for_load();
+                    }
                     Command::SurvivalMode { on, beat } => {
                         eprintln!("mission: survival mode {on}");
                         if *on != game.combat.survival {
