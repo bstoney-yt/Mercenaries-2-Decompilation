@@ -2017,6 +2017,18 @@ pub fn arrived(world: &Shared, guid: u32, at: [f32; 3]) -> Vec<mlua::Error> {
 }
 
 impl ScriptWorld {
+    /// The script side of the engine's reset before a retry load (the 360's
+    /// 0x8230C740). From the 360 code: it stops the helicopter waves
+    /// (0x8223B390 frees the table `Pg.StartHeliWaveSpawner` wrote and
+    /// zeroes its state), and AI_ResetForLoad (0x822F8868) frees every AI
+    /// agent and cancels their pending requests (0x822FA340). Inferred: an
+    /// agent freed takes its goal with it, so no goal callback waiting on
+    /// the AI may fire into the reloaded scripts.
+    pub fn reset_for_load(&mut self) {
+        self.heli_waves.stop();
+        self.goal_callbacks.clear();
+    }
+
     /// The game searches the drop zones the scripts test from now on
     /// ([`ScriptWorld::drop_tests`], [`ScriptWorld::answer_drop_test`]).
     pub fn search_drop_zones(&mut self) {
@@ -9025,6 +9037,36 @@ mod tests {
             ]
         );
         assert_eq!(w.ai_states.get(&(50, "vip".into())), Some(&true));
+    }
+
+    // The retry load's reset (0x8230C740): the helicopter waves stop
+    // (0x8223B390) and the AI's pending goals go with the freed agents
+    // (0x822F8868), so their callbacks never reach the reloaded scripts.
+    #[test]
+    fn a_retry_reset_stops_the_waves_and_drops_pending_goals() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                done = nil
+                local alouette = Pg.GetGuidByName('Carbine')
+                Pg.StartHeliWaveSpawner({ { WaveDelay = 5, units = { { alouette, 1 } } } })
+                local g = Pg.Spawn("Veyron", 1, 2, 3, 0.5, false, true)
+                Ai.Goal({ AIGuid = g, Goal = "MoveTo", Location = { 4, 5, 6 },
+                          Callback = function() done = true end })
+                spawned = g
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g =
+            crate::events::as_guid(&host.lua().globals().get::<Value>("spawned").unwrap()).unwrap();
+        assert!(world.borrow().heli_waves.running());
+        world.borrow_mut().reset_for_load();
+        assert!(!world.borrow().heli_waves.running());
+        assert!(goal_finished(&world, g).is_empty());
+        let done: Value = host.lua().globals().get("done").unwrap();
+        assert!(done.is_nil(), "the callback was dropped");
     }
 
     #[test]

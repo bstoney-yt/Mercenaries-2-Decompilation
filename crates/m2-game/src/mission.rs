@@ -1104,7 +1104,11 @@ impl Mission {
         };
         // The world's resets first, then the scripts' load: the game takes
         // the commands in order.
-        self.world.borrow_mut().commands.push(Command::LoadReset);
+        {
+            let mut w = self.world.borrow_mut();
+            w.reset_for_load();
+            w.commands.push(Command::LoadReset);
+        }
         let lua = self.host.lua();
         let loaded = lua
             .globals()
@@ -3698,11 +3702,19 @@ mod tests {
             let mut w = m.world.borrow_mut();
             w.retry_save = Some("{}".into());
             w.retry_load = true;
+            w.heli_waves.start(vec![crate::heliwaves::Wave {
+                count: 1,
+                delay: 5.0,
+                distance: 200.0,
+                units: vec![(1, 1)],
+            }]);
+            assert!(w.heli_waves.running());
         }
         let before = m.world.borrow().commands.len();
         assert!(m.answer_retry_load());
         let w = m.world.borrow();
         assert_eq!(w.commands.get(before), Some(&Command::LoadReset));
+        assert!(!w.heli_waves.running(), "the waves stop (0x8223B390)");
         drop(w);
         assert!(!m.answer_retry_load(), "once");
     }
