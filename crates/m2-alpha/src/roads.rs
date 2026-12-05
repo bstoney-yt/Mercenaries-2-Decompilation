@@ -284,7 +284,10 @@ impl RoadTraffic {
             |z| (z.vehicles, z.people),
         );
         let mode = Mode::of(zv, zp, height, afloat_or_flying);
-        let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle);
+        // A pursuit on (a faction after her, [`crate::npc::People::pursuit`];
+        // inferred to be the 360's pursuit flag 0x82F0BF08): no doubling.
+        let pursuit = !scene.people.pursuit.is_empty();
+        let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle, pursuit);
 
         // Those that go (0x82263590): a rotating few looked at a frame,
         // at most two taken.
