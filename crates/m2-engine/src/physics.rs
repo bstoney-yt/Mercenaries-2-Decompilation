@@ -1925,6 +1925,9 @@ struct VehicleBody {
     /// ([`Physics::drive`]), which they push it with each step
     /// ([`push_axles`]).
     axles: [Axle; 2],
+    /// The coefficients its axles last drove with ([`ease_axles`]), none
+    /// before its first drive.
+    driven: [Axle; 2],
     /// How well it stands on the ground under it now ([`Tyres::footing`];
     /// 1 on the flat).
     footing: f32,
@@ -2316,6 +2319,44 @@ impl Rotor {
         }
         out
     }
+}
+
+/// How much of its last coefficients an axle keeps each step, the first
+/// time the game's wheels are worked (from the 360 code: 0x8219FB08's
+/// static 0x8387C0F8, set from 0x820D3254 and 0x820D9EDC), unless that
+/// first wheel brakes.
+pub const WHEEL_EASE: f32 = 0.9;
+pub const WHEEL_EASE_BRAKING: f32 = 0.5;
+
+/// A wheeled vehicle's axles' coefficients this step, `target` as its
+/// driver works them, eased from the ones it last drove with (`last`;
+/// 0 before its first). From the 360 code (0x8219FB08): one easing `s`
+/// for the whole game (`ease`, a static at 0x8387C0F8), set by the first
+/// wheel ever worked ([`WHEEL_EASE`], or [`WHEEL_EASE_BRAKING`] if it
+/// brakes), and 0 for good once any wheel's target along falls below its
+/// last; each coefficient is `(1 - s) x target + s x last`. Inferred: the
+/// port's axle stands for its wheels (the code works each wheel, then
+/// averages them by axle).
+fn ease_axles(
+    ease: &mut Option<f32>,
+    braking: bool,
+    last: [Axle; 2],
+    target: [Axle; 2],
+) -> [Axle; 2] {
+    let s = ease.get_or_insert(if braking {
+        WHEEL_EASE_BRAKING
+    } else {
+        WHEEL_EASE
+    });
+    let mut out = target;
+    for (o, (l, t)) in out.iter_mut().zip(last.iter().zip(&target)) {
+        if t.along < l.along {
+            *s = 0.0;
+        }
+        o.along = (1.0 - *s) * t.along + *s * l.along;
+        o.across = (1.0 - *s) * t.across + *s * l.across;
+    }
+    out
 }
 
 /// One axle's tyres as its driver works them ([`Tyres`]): its coefficient
@@ -3864,6 +3905,9 @@ struct Ragdoll {
 
 /// The physics world.
 pub struct Physics {
+    /// The wheels' easing, one for the whole game ([`ease_axles`]): unset
+    /// until the first wheeled vehicle drives.
+    wheel_ease: Option<f32>,
     world: r::PhysicsWorld,
     statics: HashMap<StaticKey, r::ColliderHandle>,
     /// What each static collider belongs to.
@@ -3975,6 +4019,7 @@ impl Physics {
                 ..r::PhysicsWorld::default()
             },
             statics: HashMap::new(),
+            wheel_ease: None,
             keys: HashMap::new(),
             surfaces: HashMap::new(),
             path_solid: HashMap::new(),
@@ -5880,6 +5925,7 @@ impl Physics {
             tops,
             tyres,
             axles: Axle::standing(&tyres),
+            driven: [Axle::default(); 2],
             footing: 1.0,
             last_footing: 0.0,
             gravity_factor,
@@ -6165,7 +6211,10 @@ impl Physics {
         // A wheeled vehicle's axles hold it, not Rapier's tyres (which give
         // it no grip), and its engine pushes it ([`push_axles`]).
         if let Some(axles) = tyres {
-            v.axles = axles;
+            // The first wheel's brake (its +0x30) picks the easing.
+            let braking = !controls.parked && pressed > 0.0;
+            v.axles = ease_axles(&mut self.wheel_ease, braking, v.driven, axles);
+            v.driven = v.axles;
         }
         let own = tyres.is_some() || v.tank.is_some();
         for (i, w) in v.controller.wheels_mut().iter_mut().enumerate() {
@@ -9142,6 +9191,39 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    // 0x8219FB08's static 0x8387C0F8: the first wheels worked ease up
+    // from nothing by 0.9 a step (0.5 braking), until a target falls,
+    // which ends the easing for the rest of the game.
+    #[test]
+    fn the_wheels_ease_until_a_coefficient_first_falls() {
+        let a = |along: f32, across: f32| Axle {
+            along,
+            across,
+            hold: false,
+        };
+        let close = |x: f32, y: f32| assert!((x - y).abs() < 1e-6, "{x} {y}");
+        let mut ease = None;
+        let target = [a(1.5, 2.0), a(1.2, 2.0)];
+        let one = super::ease_axles(&mut ease, false, [Axle::default(); 2], target);
+        assert_eq!(ease, Some(super::WHEEL_EASE));
+        close(one[0].along, 0.15);
+        close(one[1].across, 0.2);
+        let two = super::ease_axles(&mut ease, false, one, target);
+        close(two[0].along, 0.15 * 0.9 + 0.15);
+        // A target below the last: no easing from then on, for anyone.
+        let fell = [a(0.1, 2.0), a(1.2, 2.0)];
+        let three = super::ease_axles(&mut ease, false, two, fell);
+        assert_eq!(ease, Some(0.0));
+        close(three[0].along, 0.1);
+        close(three[1].along, 1.2);
+        let other = super::ease_axles(&mut ease, false, [Axle::default(); 2], target);
+        close(other[0].along, 1.5);
+        // Set by a braking first wheel, it keeps half.
+        let mut ease = None;
+        super::ease_axles(&mut ease, true, [Axle::default(); 2], target);
+        assert_eq!(ease, Some(super::WHEEL_EASE_BRAKING));
+    }
+
     #[test]
     fn each_boat_float_stands_in_the_highest_water_of_its_own_grid() {
         // A 2 m by 6 m hull: bow port, bow starboard, stern port, stern

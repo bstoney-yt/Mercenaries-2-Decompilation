@@ -962,10 +962,10 @@ impl Springs {
 /// - Each wheel's coefficients are scaled by the share of the vehicle's
 ///   wheels on the ground; an axle's are its wheels' mean, a wheel off
 ///   the ground giving none.
-/// - Each step's coefficients are the new ones outright: the code eases
-///   them from the last step's (by 0.9, 0.5 braking) only until the first
-///   time one falls, which zeroes the easing for good (a static at
-///   0x8387C0F8).
+/// - Each step's coefficients are eased from the last step's (by 0.9,
+///   0.5 if the first wheel ever worked brakes) only until the first time
+///   one falls, which zeroes the easing for good (a static at
+///   0x8387C0F8; `physics.rs` `ease_axles`).
 ///
 /// A field the record leaves out takes the 360 code's own default
 /// (0x823EB210).
