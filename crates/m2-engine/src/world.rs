@@ -443,6 +443,10 @@ pub struct Templates {
     /// The templates whose objects have a physics body, by id
     /// ([`crate::durability::physical`]).
     pub physical: HashSet<u32>,
+    /// The templates whose objects take no decals (a `DisableDecals`
+    /// component; from the 360 code, `Decal_Project` 0x821E59A8 gives up
+    /// on them, table 0x83655974).
+    pub no_decals: HashSet<u32>,
     /// The collision preset of each template whose objects aren't
     /// buildings, by id ([`crate::durability::presets`]).
     pub presets: HashMap<u32, crate::collision_layers::Preset>,
@@ -1301,6 +1305,13 @@ impl Templates {
             sound_keys: crate::durability::sound_keys(&db),
             prop_physics: crate::durability::prop_physics(&db),
             physical: crate::durability::physical(&db),
+            no_decals: db
+                .component("DisableDecals")
+                .and_then(|c| c.records())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
             presets: crate::durability::presets(&db),
             gravity_scales: crate::durability::gravity_scales(&db),
             projectiles: crate::durability::projectiles(&db),

@@ -8210,6 +8210,50 @@ impl Physics {
         }
     }
 
+    /// The world's fixed triangles within the box `lo`..`hi`, world space,
+    /// with their part's key: at most `per_part` from each part (a decal's
+    /// gathering, the 360's `Decal_ClipToPart` 0x821E4F40, 500 a part).
+    /// Triangle meshes only, and those inside compounds; other shapes
+    /// give none.
+    pub fn static_triangles(
+        &self,
+        lo: Vec3,
+        hi: Vec3,
+        per_part: usize,
+    ) -> Vec<(StaticKey, [Vec3; 3])> {
+        use rapier3d::parry::bounding_volume::{Aabb, BoundingVolume};
+        let world_box = Aabb::new(vector(lo), vector(hi));
+        let mut out = Vec::new();
+        for (&key, &h) in &self.statics {
+            let Some(c) = self.world.colliders.get(h) else {
+                continue;
+            };
+            if !c.compute_aabb().intersects(&world_box) {
+                continue;
+            }
+            let pos = *c.position();
+            let mut parts: Vec<(r::Pose, &rapier3d::parry::shape::TriMesh)> = Vec::new();
+            if let Some(tm) = c.shape().as_trimesh() {
+                parts.push((pos, tm));
+            } else if let Some(compound) = c.shape().as_compound() {
+                for (local, shape) in compound.shapes() {
+                    if let Some(tm) = shape.as_trimesh() {
+                        parts.push((pos * *local, tm));
+                    }
+                }
+            }
+            for (at, tm) in parts {
+                let local = world_box.transform_by(&at.inverse());
+                for i in tm.bvh().intersect_aabb(&local).take(per_part) {
+                    let t = tm.triangle(i);
+                    let p = |v: r::Vector| vec3(at.transform_point(v));
+                    out.push((key, [p(t.a), p(t.b), p(t.c)]));
+                }
+            }
+        }
+        out
+    }
+
     /// The first static surface along a ray: (distance, normal).
     pub fn cast_ray(&self, origin: Vec3, direction: Vec3, max: f32) -> Option<(f32, Vec3)> {
         self.cast_ray_keyed(origin, direction, max)
@@ -9074,6 +9118,38 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+
+    // A decal's gathering: the fixed triangles within a box, at most so
+    // many a part.
+    #[test]
+    fn static_triangles_are_gathered_in_a_box_up_to_a_part_limit() {
+        let mut physics = Physics::new();
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        for i in 0..10 {
+            let x = i as f32 * 2.0;
+            let b = verts.len() as u32;
+            verts.extend([
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x + 1.0, 0.0, 1.0),
+                Vec3::new(x + 1.0, 0.0, 0.0),
+            ]);
+            tris.push([b, b + 1, b + 2]);
+        }
+        let shape = CollisionShape::mesh(&verts, &tris).unwrap();
+        physics.add_static(StaticKey::Cell(7), &shape, Vec3::ZERO, Quat::IDENTITY);
+        let near =
+            physics.static_triangles(Vec3::new(-0.5, -1.0, -0.5), Vec3::new(3.5, 1.0, 1.5), 500);
+        assert_eq!(near.len(), 2);
+        assert!(near.iter().all(|t| t.0 == StaticKey::Cell(7)));
+        let all = physics.static_triangles(Vec3::splat(-1.0), Vec3::new(30.0, 1.0, 2.0), 4);
+        assert_eq!(all.len(), 4, "the part's limit");
+        assert!(
+            physics
+                .static_triangles(Vec3::new(50.0, -1.0, 0.0), Vec3::splat(60.0), 500)
+                .is_empty()
+        );
+    }
 
     /// A ramp of `deg` degrees from x 0 (flat ground before it) and a
     /// ledge of `h` m at x 3, and how far up each a person walking +x for
