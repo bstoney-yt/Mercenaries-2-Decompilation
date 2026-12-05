@@ -382,6 +382,9 @@ pub struct Game {
     kicks: Vec<(m2_engine::VehicleId, String, f32, f32)>,
     /// Her vehicle disguise ([`crate::disguise`]).
     pub disguise: crate::disguise::Disguise,
+    /// The vehicle she drove last tick and the shots fired from it by
+    /// then, for her disguise's shot from the vehicle (0x822FA410).
+    pub disguise_shots: Option<(usize, u32)>,
     /// The shakes her pad is asked for (the rumble queue: `Pg.Rumble`, a
     /// fall's impact), each its seconds, for the pad to take.
     pub rumble: Vec<f64>,
@@ -690,6 +693,7 @@ impl Game {
             kicks: Vec::new(),
             semi_gain: crate::config::SEMI_ENGINE_GAIN,
             disguise: crate::disguise::Disguise::default(),
+            disguise_shots: None,
             rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
@@ -1804,6 +1808,11 @@ impl Game {
                 } else if let Some((id, v)) = id
                     && !v.wrecked
                 {
+                    // A car an AI drove gets its own handling back once the
+                    // player has its wheel (0x8218A6F0).
+                    if physics.set_driver(id, Some(m2_engine::Driver::Player)) {
+                        eprintln!("ai handling: {id:?} back on its own handling");
+                    }
                     self.throttle = intent.movement.y;
                     // A helicopter flies as the 360 code's pad maps it
                     // (0x824307C0): the movement stick, seen from the camera,
@@ -4092,6 +4101,15 @@ impl Game {
                         top = top.max(y);
                     }
                 }
+            }
+            // The 360 first asks whether its bottom is under the sea's
+            // first wave there at all ([`m2_engine::sea::below`],
+            // 0x821A7DD0); inferred: from its box's bottom under its
+            // middle.
+            let middle = at.transform_point3((lo + hi) * 0.5);
+            let clock = world.physics.time();
+            if !m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
+                continue;
             }
             if submerged_share(bottom, top, sea) < SINK_SHARE {
                 continue;

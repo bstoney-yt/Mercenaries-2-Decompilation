@@ -93,6 +93,7 @@ pub mod road_population;
 pub mod road_ring;
 pub mod run_over;
 pub mod scatter;
+pub mod sea;
 pub mod seats;
 pub mod social_use;
 pub mod sound_gears;
@@ -130,8 +131,8 @@ pub use model::{
     StateMessage,
 };
 pub use physics::{
-    Breakup, Character, CollisionShape, DebrisId, Loose, LoosePiece, Physics, RagdollId, StaticKey,
-    VehicleControls, VehicleId,
+    Breakup, Character, CollisionShape, DebrisId, Driver, Loose, LoosePiece, Physics, RagdollId,
+    StaticKey, VehicleControls, VehicleId,
 };
 pub use stream::{Frustum, World, WorldSettings, WorldStats};
 pub use technique::Technique;

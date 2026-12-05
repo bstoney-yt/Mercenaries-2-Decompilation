@@ -1707,10 +1707,10 @@ impl Player {
                         _ => 0.0,
                     }
                 );
-                let hips = rig
-                    .gait_clip(Gait::Idle)
-                    .map_or(1.0, |i| rig.clips[i].info.hips);
-                rig.animator.play_leveled(clip, hips, act);
+                // As the clip is authored: the 360's action driver keeps
+                // the root of an action that isn't `Driven`, so the
+                // take-off crouches with her feet on the ground.
+                rig.animator.play_action(clip, true, act);
             } else if jump.is_some() {
                 // Out of a take-off the rise is the `Jump` action's.
                 let risen = matches!(self.leap, Leap::Windup(..));
@@ -1742,12 +1742,8 @@ impl Player {
                     None => clips.jump.map(|c| (c, action::JUMP)),
                 };
                 if let Some((clip, act)) = played {
-                    // At the height she stands at, so the take-off's
-                    // crouch doesn't sink her.
-                    let hips = rig
-                        .gait_clip(Gait::Idle)
-                        .map_or(1.0, |i| rig.clips[i].info.hips);
-                    rig.animator.play_leveled(clip, hips, act);
+                    // As the clip is authored, as for the wind-up above.
+                    rig.animator.play_action(clip, true, act);
                 }
             } else {
                 let states = self.moves.states.clone();

@@ -48,6 +48,12 @@ pub fn investigator(lua: &Lua, player: Option<u32>, ai: u32, came: bool) -> mlua
 pub const WINCH_STATES: [&str; 4] = ["retracted", "deployed", "deploying", "retracting"];
 /// Guids of object templates start here.
 pub const FIRST_TEMPLATE: u32 = 0x3000_0000;
+
+/// Whether `guid` is an object template's ([`ScriptWorld::template`]): a
+/// record scripts copy with `Pg.Spawn`, not an object in the world.
+pub fn is_template_guid(guid: u32) -> bool {
+    (FIRST_TEMPLATE..FIRST_SPAWNED).contains(&guid)
+}
 /// How far off an object can be seen on screen, metres (inferred: about
 /// as far as the game draws the scripts' vehicles; the engine's own draw
 /// distance isn't read).

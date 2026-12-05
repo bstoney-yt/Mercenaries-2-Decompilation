@@ -3268,10 +3268,6 @@ impl Npc {
     /// ([`m2_engine::ai_sense::DisguiseGate`]): a civilian (here, one of
     /// no army: a stand-in for the 360's `Civ` label), or aboard his
     /// task's vehicle (not modelled: never).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the vehicle disguise once both are in")
-    )]
     pub fn disguise_gate(&self) -> m2_engine::ai_sense::DisguiseGate {
         m2_engine::ai_sense::DisguiseGate {
             civilian: self.faction.is_none(),
@@ -3813,8 +3809,9 @@ impl Npc {
         let carry = if ahead { Carry::Aim } else { Carry::Ready };
         // Aiming, his legs go forwards or backwards by the way he moves
         // from the way he faces, as the 360's locomotion node picks
-        // (0x828071A8: still at or under 0.01 m/s, 0x82052394).
-        let heading = (moved > 0.01).then(|| {
+        // (0x828071A8: still at or under 0.1 m/s, its squared speed
+        // against 0.01 at 0x82052394).
+        let heading = (moved > m2_engine::blend::STILL).then(|| {
             let v = self.character.velocity;
             v.x.atan2(v.z)
         });
@@ -3851,6 +3848,25 @@ impl Npc {
         }
         if (ahead || shuffling.is_some()) && self.striking <= 0.0 {
             self.rig.aim_along(self.feet(), Some(threat - self.chest()));
+        }
+        // For play checks: a gait undone before its blend was through
+        // (A-B-A), with what the gait was picked from.
+        let bounces = self.rig.animator.take_bounces();
+        if bounces > 0 && BOUNCE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            let v = self.character.velocity;
+            eprintln!(
+                "anim bounce: fighter at [{:.1}, {:.1}, {:.1}] x{bounces}: gait {gait:?} at {moved:.3} m/s, velocity [{:.3}, {:.3}, {:.3}], wanted [{:.2}, {:.2}], ahead {ahead} ({off:.2} rad off), aim walk {:?}, clip {:?}",
+                self.character.position.x,
+                self.character.position.y,
+                self.character.position.z,
+                v.x,
+                v.y,
+                v.z,
+                wanted.x,
+                wanted.z,
+                self.rig.aim_walk,
+                self.rig.animator.current().map(|(c, _)| c),
+            );
         }
         self.cooldown -= dt;
         self.launcher_wait -= dt;
@@ -4580,6 +4596,20 @@ impl Npc {
         } else {
             self.rig.set_gait(gait);
         }
+        let bounces = self.rig.animator.take_bounces();
+        if bounces > 0 && BOUNCE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            let v = self.character.velocity;
+            eprintln!(
+                "anim bounce: walker at [{:.1}, {:.1}, {:.1}] x{bounces}: gait {gait:?} at {moved:.3} m/s, velocity [{:.3}, {:.3}, {:.3}], clip {:?}",
+                self.character.position.x,
+                self.character.position.y,
+                self.character.position.z,
+                v.x,
+                v.y,
+                v.z,
+                self.rig.animator.current().map(|(c, _)| c),
+            );
+        }
         // His number stands in for the game's entity handle (invented).
         let rate = self.rig.play_rate(gait, moved, self.shooter);
         lap.mark("person: steer and gait");
@@ -4587,6 +4617,9 @@ impl Npc {
         lap.mark("person: animation");
     }
 }
+
+/// How many gait bounces the people have logged (at most 60 a run).
+static BOUNCE_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A follower keeps off a drop deeper than this (metres).
 const LEDGE: f32 = 3.0;
@@ -6966,6 +6999,9 @@ impl People {
                         &world,
                         push,
                     );
+                    // The living go down with their joint motors on, the
+                    // dead limp (0x82421E98: health over 0.01).
+                    physics.power_ragdoll(id, npc.alive && npc.hp > 0.01);
                     npc.ragdoll = Some(id);
                 }
             }
