@@ -349,6 +349,10 @@ enum Leap {
     /// Landed this many seconds ago, playing the landing clip.
     Land(f32, usize),
 }
+/// How far from the one she subdues she stands, metres. From the 360
+/// code: `Subdue_Start` 0x8225BE88 places the taker 1 m clear around the
+/// target (`HumanSM_PlaceClearAround` 0x8225C530).
+pub const SUBDUE_CLEAR: f32 = 1.0;
 
 /// The player character.
 #[derive(Debug)]
@@ -570,6 +574,9 @@ pub struct Player {
     pub binoculars: Option<Binoculars>,
     /// Picking a weapon up: the clip and seconds in (she stands).
     pub picking: Option<(usize, f32)>,
+    /// Subduing someone ([`Player::start_subdue`]): her `Upright`
+    /// `SubdueAttacker` clip and seconds in (she stands).
+    pub subduing: Option<(usize, f32)>,
     /// Changing the clip ([`Player::start_reload`]): the clip and seconds
     /// in, over her upper body.
     pub reloading: Option<(usize, f32)>,
@@ -641,6 +648,7 @@ impl Player {
                 self.throwing = None;
                 self.bashing = None;
                 self.picking = None;
+                self.subduing = None;
                 self.leap = Leap::No;
             }
             // Out when the ground holds the swim shape more than its
@@ -809,6 +817,7 @@ impl Player {
             stand: m2_engine::stand_idle::StandIdle::new(0.5),
             fidgeted: 0.0,
             picking: None,
+            subduing: None,
             reloading: None,
             binoculars: None,
             swim: None,
@@ -851,6 +860,7 @@ impl Player {
         self.bashing = None;
         self.switching = None;
         self.picking = None;
+        self.subduing = None;
         self.reloading = None;
         // The rifle's clips are the ones just given: another class held
         // takes its own.
@@ -911,6 +921,36 @@ impl Player {
         true
     }
 
+    /// Starts subduing someone lying at `target`, as the 360's
+    /// `Subdue_Start` (0x8225BE88) does the taker's side: she turns to
+    /// face them (`HumanSM_FaceToward` 0x8225BD58), stands clear of them
+    /// at [`SUBDUE_CLEAR`] (`HumanSM_PlaceClearAround` 0x8225C530), and
+    /// plays her `Upright` `SubdueAttacker` clip whole. The seconds it
+    /// lasts, which the subdue lasts (`Subdue_Finish` 0x8225C070 runs as
+    /// it ends); `None` without the clip. Not while she carries someone.
+    pub fn start_subdue(&mut self, target: Vec3) -> Option<f32> {
+        if self.carrying || self.driving.is_some() {
+            return None;
+        }
+        let away = (self.character.position - target) * Vec3::new(1.0, 0.0, 1.0);
+        let away = away
+            .try_normalize()
+            .unwrap_or_else(|| -Vec3::new(self.facing.sin(), 0.0, self.facing.cos()));
+        let at = target + away * SUBDUE_CLEAR;
+        self.character.position.x = at.x;
+        self.character.position.z = at.z;
+        self.facing = (-away.x).atan2(-away.z);
+        let clip = self.clips.subdue?;
+        let (_, rig) = self.model.as_mut()?;
+        rig.animator.set_upper(None);
+        rig.animator.play_once(clip);
+        rig.animator.seek(0.0);
+        rig.two_handed = false;
+        let length = rig.clips[clip].info.duration;
+        self.subduing = Some((clip, 0.0));
+        Some(length)
+    }
+
     /// Leaves what she does on foot behind for a vehicle's clips (in a
     /// seat, or hijacking one), which only [`update`](Self::update)
     /// would otherwise end: the weapon's pose over her upper body (a
@@ -928,6 +968,7 @@ impl Player {
         self.throwing = None;
         self.bashing = None;
         self.picking = None;
+        self.subduing = None;
         self.reloading = None;
         // A switch under way is over: she holds what the fight has up.
         if self.switching.take().is_some() {
@@ -1423,7 +1464,7 @@ impl Player {
             }
         };
         // Bashing or picking a weapon up, she stands.
-        let bashing = self.bashing.is_some() || self.picking.is_some();
+        let bashing = self.bashing.is_some() || self.picking.is_some() || self.subduing.is_some();
         // The stick picks her pace, as the 360 player's does: its own
         // length, the walk key standing for its lightest push (0.25,
         // the least the 360's player control passes on); the full push
@@ -1813,6 +1854,12 @@ impl Player {
                     self.bashing = None;
                 }
             }
+            if let Some((clip, t)) = &mut self.subduing {
+                *t += dt;
+                if *t + LAND_FADE >= rig.clips[*clip].info.duration {
+                    self.subduing = None;
+                }
+            }
             if let Some((clip, t)) = &mut self.picking {
                 *t += dt;
                 if *t + LAND_FADE >= rig.clips[*clip].info.duration {
@@ -1848,7 +1895,11 @@ impl Player {
             // The aim reference keeps time with a shuffle round alone
             // ([`Rig::shuffling`]).
             rig.shuffling = shuffling.is_some();
-            if self.bashing.is_some() || self.picking.is_some() || self.stopping.is_some() {
+            if self.bashing.is_some()
+                || self.picking.is_some()
+                || self.subduing.is_some()
+                || self.stopping.is_some()
+            {
                 rig.two_handed = false;
             } else if let Some((c, _, fresh)) = shuffling {
                 // The shuffle round plays whole, the rifle aimed.
@@ -1896,6 +1947,7 @@ impl Player {
                     && !self.aiming
                     && self.bashing.is_none()
                     && self.picking.is_none()
+                    && self.subduing.is_none()
                     && self.throwing.is_none()
                     && self.switching.is_none()
                     && self.reloading.is_none()
@@ -1957,7 +2009,10 @@ impl Player {
             // A weapon switch: what she holds goes away over her upper
             // body, then the next comes up ([`crate::held`]); her pose
             // takes the new class's clips between the two.
-            let free = self.bashing.is_none() && self.picking.is_none() && self.throwing.is_none();
+            let free = self.bashing.is_none()
+                && self.picking.is_none()
+                && self.subduing.is_none()
+                && self.throwing.is_none();
             if self.switching.is_none() && self.in_hand != self.shown && free && swap.is_none() {
                 let s = Switch::new(&self.moves, self.shown, self.in_hand, gait != Gait::Idle)
                     .timed(|c| rig.clips[c].info.duration);
@@ -2585,6 +2640,24 @@ impl Player {
 
 #[cfg(test)]
 mod tests {
+    // `Subdue_Start` (0x8225BE88): she stands 1 m clear of the one she
+    // subdues, facing them; without her clip there is no clip time, and
+    // carrying someone she can't.
+    #[test]
+    fn she_subdues_from_a_metre_facing_them() {
+        let mut p = Player::new(3.0, 0.0, 0.0, None);
+        let target = Vec3::new(0.0, 0.0, 0.0);
+        assert_eq!(p.start_subdue(target), None);
+        let at = p.character.position;
+        assert!((Vec3::new(at.x, 0.0, at.z) - Vec3::X * SUBDUE_CLEAR).length() < 1e-5);
+        let ahead = Vec3::new(p.facing.sin(), 0.0, p.facing.cos());
+        assert!((ahead + Vec3::X).length() < 1e-5, "{ahead}");
+        let mut c = Player::new(3.0, 0.0, 0.0, None);
+        c.carrying = true;
+        assert_eq!(c.start_subdue(target), None);
+        assert!((c.character.position.x - 3.0).abs() < 1e-5);
+    }
+
     use super::*;
 
     // 0x824C3158: aiming in, the camera's offsets ease to the aiming rig,

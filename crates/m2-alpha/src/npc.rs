@@ -604,6 +604,11 @@ pub struct FightClips {
     pub fall_light: Option<usize>,
     pub fall_heavy: Option<usize>,
     pub subdued: Option<usize>,
+    /// The two sides of a subdue: the taker's `Upright` `SubdueAttacker`
+    /// and the one taken's `KnockedDown` `SubdueDefender`
+    /// ([`FightClips::SUBDUE`], [`FightClips::SUBDUE_DEFENDER`]).
+    pub subdue: Option<usize>,
+    pub subdue_defender: Option<usize>,
 }
 
 /// The clips of the 14 directions a person dies in on foot
@@ -889,6 +894,11 @@ impl FightClips {
     pub const FALL_LIGHT: u32 = 0x580a_a328;
     pub const FALL_HEAVY: u32 = 0x1897_ecf1;
     pub const SUBDUED: u32 = 0xf550_757d;
+    /// `Upright` `SubdueAttacker` (handle 1f5c7822) and `KnockedDown`
+    /// `SubdueDefender` (f2a2998a): from samples, each handle's one
+    /// on-foot row (anyone, anything held) gives one clip.
+    pub const SUBDUE: u32 = 0x450c_1354;
+    pub const SUBDUE_DEFENDER: u32 = 0x8a67_3369;
     /// Jennifer's running take-offs (0.93 s, 3.6 m/s), then the
     /// resident's; standing (0.37 s).
     pub const TAKEOFF: [u32; 4] = [0xdaf7_966f, 0x4fdb_3497, 0x0e18_b683, 0x47af_6321];
@@ -975,6 +985,8 @@ impl FightClips {
             fall_light: find(Self::FALL_LIGHT),
             fall_heavy: find(Self::FALL_HEAVY),
             subdued: find(Self::SUBDUED),
+            subdue: find(Self::SUBDUE),
+            subdue_defender: find(Self::SUBDUE_DEFENDER),
         }
     }
 
@@ -2756,14 +2768,21 @@ impl Npc {
         }
     }
 
-    /// Subdued where they lie (the player's `Subdue`): false if they
-    /// aren't down to be.
-    pub fn subdue(&mut self) -> bool {
-        if !matches!(self.down, Some(Down::Falling(_) | Down::Knocked(_))) {
+    /// Subdued where they lie (the player's `Subdue`), over `seconds`
+    /// (how long her `SubdueAttacker` clip lasts: from the 360 code,
+    /// `Subdue_Finish` 0x8225C070 runs when it ends; without it,
+    /// [`SUBDUE_SECONDS`], invented): false if they aren't lying down
+    /// (`Subdue_Start` 0x8225BE88 takes only `KnockedDown` `Idle`).
+    pub fn subdue(&mut self, seconds: Option<f32>) -> bool {
+        if !matches!(self.down, Some(Down::Knocked(_))) {
             return false;
         }
-        self.down = Some(Down::Subduing(SUBDUE_SECONDS));
+        self.down = Some(Down::Subduing(seconds.unwrap_or(SUBDUE_SECONDS)));
         // `KnockedDown` `SubdueDefender` is a clip's (mode `NONE`).
+        if let Some(c) = self.clips.subdue_defender {
+            self.rig.animator.play_once(c);
+            self.rig.animator.seek(0.0);
+        }
         self.rise = true;
         true
     }
@@ -11638,13 +11657,20 @@ pub(crate) mod tests {
         assert_eq!(n.human_state(), "KnockedDown.Getup");
         step(&mut n, GETUP_SECONDS + 0.1, &mut rng);
         assert_eq!(n.human_state(), "Upright.Idle");
-        // Standing, he can't be subdued; down, he can, for good.
-        assert!(!n.subdue());
+        // Standing, he can't be subdued, nor while he falls (the 360
+        // takes only `KnockedDown` `Idle`); lying, he can, for good, for
+        // as long as her `SubdueAttacker` clip lasts.
+        assert!(!n.subdue(None));
         n.knock_down();
+        assert!(!n.subdue(None));
         step(&mut n, FALL_SECONDS + 0.1, &mut rng);
-        assert!(n.subdue());
+        assert!(n.subdue(Some(2.5)));
         assert_eq!(n.human_state(), "KnockedDown.SubdueDefender");
-        step(&mut n, SUBDUE_SECONDS + KNOCKED_SECONDS + 1.0, &mut rng);
+        step(&mut n, 2.4, &mut rng);
+        assert_eq!(n.human_state(), "KnockedDown.SubdueDefender");
+        step(&mut n, 0.2, &mut rng);
+        assert_eq!(n.human_state(), "Subdued.Idle");
+        step(&mut n, KNOCKED_SECONDS + 1.0, &mut rng);
         assert_eq!(n.human_state(), "Subdued.Idle");
         // Carried, and put down again.
         assert!(n.carry(true));
