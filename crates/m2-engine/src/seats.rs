@@ -381,6 +381,21 @@ pub struct VehicleSeats {
     pub doors: Vec<crate::vehicle_door::Door>,
 }
 
+/// A `Turret` record's angle field `field` in radians, from its value in
+/// degrees, or the field's default when the record leaves it out. From
+/// the 360 code (`Comp_ReadSlow_Turret` 0x823EC738): `MinYaw`/`MinPitch`
+/// -90, `MaxYaw`/`MaxPitch` 90, `MaxYawSpeed`/`MaxPitchSpeed` 20 a second.
+pub fn turret_angle(value: Option<f32>, field: &str) -> f32 {
+    value
+        .unwrap_or(match field {
+            "MinYaw" | "MinPitch" => -90.0,
+            "MaxYaw" | "MaxPitch" => 90.0,
+            "MaxYawSpeed" | "MaxPitchSpeed" => 20.0,
+            _ => 0.0,
+        })
+        .to_radians()
+}
+
 /// One `Turret` record of a vehicle template: a gun mount its seat's rider
 /// turns and tilts.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -883,7 +898,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                 None => entrances.push(e),
             }
         }
-        let deg = |r: &[u8], f: &str| turret.float(r, h(f)).unwrap_or(0.0).to_radians();
+        let deg = |r: &[u8], f: &str| turret_angle(turret.float(r, h(f)), f);
         let turrets = turret
             .of_template(vehicle)
             .iter()
@@ -1085,6 +1100,20 @@ pub fn may_switch(seated: bool, taken: bool, busy: bool) -> Result<(), SwitchRef
 
 #[cfg(test)]
 mod tests {
+    // A `Turret` record without its speeds turns at 20 degrees a second
+    // (90 in 4.5 s), within +-90 degrees, as on the 360 (0x823EC738).
+    #[test]
+    fn a_turret_record_without_speeds_or_limits_takes_the_360s_defaults() {
+        let r = |d: f32| d.to_radians();
+        let speed = super::turret_angle(None, "MaxYawSpeed");
+        assert!((speed * 4.5 - r(90.0)).abs() < 1e-5);
+        assert_eq!(super::turret_angle(None, "MaxPitchSpeed"), speed);
+        assert_eq!(super::turret_angle(None, "MinYaw"), r(-90.0));
+        assert_eq!(super::turret_angle(None, "MaxPitch"), r(90.0));
+        assert_eq!(super::turret_angle(Some(45.0), "MaxYawSpeed"), r(45.0));
+        assert_eq!(super::turret_angle(Some(0.0), "MaxYaw"), 0.0);
+    }
+
     use super::*;
 
     const DRIVER_TPL: u32 = 0x8000_63dc;

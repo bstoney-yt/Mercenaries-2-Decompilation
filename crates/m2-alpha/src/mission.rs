@@ -10500,6 +10500,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             aim_rates: Vec::new(),
+            centring: Vec::new(),
             gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,

@@ -295,6 +295,9 @@ pub struct Game {
     /// name ([`crate::ride`]); while she rides any other, or none is
     /// given, she sits at the wheel.
     pub ride: Option<(usize, u32)>,
+    /// The vehicle and turret ([`m2_engine::vehicle::VehicleSpec::aimers`])
+    /// her seat aimed last frame; let go, it turns back to centre.
+    pub aimed: Option<(usize, usize)>,
     /// Her getting in or out by the clips, under way ([`crate::boarding`]).
     pub boarding: Option<crate::boarding::Boarding>,
     /// A helicopter's bail-out prompt ([`crate::action_prompt::ExitConfirm`]).
@@ -665,6 +668,7 @@ impl Game {
             social: Default::default(),
             climb: None,
             ride: None,
+            aimed: None,
             boarding: None,
             exit_confirm: Default::default(),
             seat_locks: [true; 3],
@@ -2001,6 +2005,11 @@ impl Game {
                     v.aim_rates.resize(v.spec.aimers.len(), 0.0);
                     v.aims[k] = v.spec.aimers[k].step(v.aims[k], &mut v.aim_rates[k], want, dt);
                 }
+                let aimed = player.driving.and_then(|i| {
+                    let v = scene.vehicles.get(i).filter(|v| !v.wrecked)?;
+                    Some((i, her_seat.and_then(|s| v.spec.aimer_of_seat(s))?))
+                });
+                release_turrets(&mut scene.vehicles, &mut self.aimed, aimed, dt);
                 if let Some(v) = player.driving.and_then(|i| scene.vehicles.get_mut(i))
                     && !v.wrecked
                     && v.spec.turns_main_turret(her_seat)
@@ -7531,6 +7540,46 @@ fn switch_weapon(
     })
 }
 
+/// The turret her seat aims this frame is `aimed`; the one it aimed last
+/// frame (`last`), if another, is let go. Each let-go turret turns back
+/// to centre at its own rules until it rests ([`m2_engine::vehicle::
+/// Aimer::centre`]; from the 360 code, `Turret_Step` 0x82275608, flag
+/// 0x20). A wreck's turrets stay where they are.
+fn release_turrets(
+    vehicles: &mut [crate::scene::ParkedVehicle],
+    last: &mut Option<(usize, usize)>,
+    aimed: Option<(usize, usize)>,
+    dt: f32,
+) {
+    if *last != aimed
+        && let Some((i, k)) = last.take()
+        && let Some(v) = vehicles.get_mut(i)
+        && k < v.spec.aimers.len()
+    {
+        v.centring.resize(v.spec.aimers.len(), false);
+        v.centring[k] = true;
+    }
+    if let Some((i, k)) = aimed
+        && let Some(v) = vehicles.get_mut(i)
+        && let Some(c) = v.centring.get_mut(k)
+    {
+        *c = false;
+    }
+    *last = aimed;
+    for v in vehicles.iter_mut().filter(|v| !v.wrecked) {
+        for k in 0..v.centring.len().min(v.spec.aimers.len()) {
+            if !v.centring[k] {
+                continue;
+            }
+            v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
+            v.aim_rates.resize(v.spec.aimers.len(), 0.0);
+            if v.spec.aimers[k].centre(&mut v.aims[k], &mut v.aim_rates[k], dt) {
+                v.centring[k] = false;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -7553,6 +7602,76 @@ mod tests {
     // with no fit to the ground and no drop; a script's where it said,
     // upright at its yaw; one with neither rests on the ground and is let
     // go DROP over it.
+    // The turret her seat aimed is let go when she leaves it and turns back
+    // to centre, then rests; while she aims it, it is not let go
+    // (Turret_Step 0x82275608, flag 0x20).
+    #[test]
+    fn a_turret_she_lets_go_turns_back_to_centre() {
+        use m2_engine::seats::TurretRecord;
+        use m2_engine::vehicle::Aimer;
+        let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        spec.aimers = vec![Aimer {
+            record: TurretRecord {
+                name: 1,
+                bone_yaw: None,
+                bone_pitch: None,
+                yaw: (-1.5, 1.5),
+                yaw_speed: 1.0,
+                pitch: (-0.2, 0.5),
+                pitch_speed: 1.0,
+            },
+            yaw_nodes: Vec::new(),
+            pitch_nodes: Vec::new(),
+            yaw_pivot: None,
+            pitch_pivot: None,
+        }];
+        let mut v = vec![crate::scene::ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: vec![(1.0, 0.4)],
+            aim_rates: vec![0.0],
+            centring: Vec::new(),
+            gun_rate: 0.0,
+            rolled: 0.0,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+        }];
+        let dt = 1.0 / 60.0;
+        let mut last = None;
+        // She aims it: it stays where she put it.
+        super::release_turrets(&mut v, &mut last, Some((0, 0)), dt);
+        assert_eq!(v[0].aims[0], (1.0, 0.4));
+        // She gets out: a second at 1 rad/s brings the yaw home.
+        let mut steps = 0;
+        loop {
+            super::release_turrets(&mut v, &mut last, None, dt);
+            steps += 1;
+            if !v[0].centring[0] {
+                break;
+            }
+            assert!(steps < 600, "{:?}", v[0].aims);
+        }
+        assert!((60..=120).contains(&steps), "{steps}");
+        assert!(v[0].aims[0].0.abs() < 1e-6 && v[0].aims[0].1.abs() < 1e-3);
+        // At rest it stays at rest.
+        super::release_turrets(&mut v, &mut last, None, dt);
+        assert!(!v[0].centring[0]);
+    }
+
     #[test]
     fn a_layer_vehicle_is_placed_as_authored_a_scripts_where_it_said() {
         use m2_math::glam::{Quat, Vec3};
@@ -7579,6 +7698,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             aim_rates: Vec::new(),
+            centring: Vec::new(),
             gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,

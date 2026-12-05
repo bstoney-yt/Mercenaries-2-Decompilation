@@ -319,6 +319,19 @@ impl Aimer {
         }
         (yaw, held)
     }
+
+    /// One step of `dt` seconds of a released turret turning back to
+    /// straight ahead by the same rules as [`Aimer::step`] (yaw and pitch
+    /// 0, within its limits); whether it has come to rest. From the 360
+    /// code (`Turret_Step` 0x82275608): leaving the turret sets its
+    /// return-to-centre flag (0x20), which drives it toward 0 and clears
+    /// once both its rates are 0. Invented: "0" here is a yaw step under
+    /// 1e-6 rad and a pitch rate under 1e-4 rad/s.
+    pub fn centre(&self, aim: &mut (f32, f32), pitch_rate: &mut f32, dt: f32) -> bool {
+        let before = aim.0;
+        *aim = self.step(*aim, pitch_rate, (0.0, 0.0), dt);
+        (aim.0 - before).abs() < 1e-6 && pitch_rate.abs() < 1e-4
+    }
 }
 
 /// How stiff a turret's pitch spring is, per second (`Turret_StepPitch`
@@ -1803,6 +1816,26 @@ fn fit_plane(points: &[(Vec3, f32)]) -> Option<(f32, f32, f32)> {
 
 #[cfg(test)]
 mod tests {
+    // A released turret goes back to straight ahead at its yaw speed and
+    // pitch spring, then rests (Turret_Step 0x82275608, flag 0x20).
+    #[test]
+    fn a_released_turret_turns_back_to_centre_and_rests() {
+        let s = m151();
+        let a = &s.aimers[0];
+        let r = |d: f32| d.to_radians();
+        let (mut aim, mut rate) = ((r(50.0), r(20.0)), 0.0);
+        let dt = 1.0 / 60.0;
+        let mut steps = 0;
+        while !a.centre(&mut aim, &mut rate, dt) {
+            steps += 1;
+            assert!(steps < 600, "{aim:?}");
+        }
+        // 50 degrees at 100 a second is half a second (30 steps); the
+        // pitch spring settles under 1e-4 rad/s by about 1.6 s (96).
+        assert!((90..=110).contains(&steps), "{steps}");
+        assert!(aim.0.abs() < 1e-6 && aim.1.abs() < 1e-3, "{aim:?}");
+    }
+
     // The 360's pitch spring (0x822749E8): a 10 degree rise from rest is
     // 59% done after 0.25 s at 60 Hz, and never overshoots.
     #[test]
