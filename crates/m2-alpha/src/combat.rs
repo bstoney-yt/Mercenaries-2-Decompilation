@@ -700,7 +700,18 @@ fn body_height(n: &crate::npc::Npc) -> f32 {
 /// A blow's damage against the supply crates, which are not worn through
 /// the damage table here (the alpha's own: their 100 health, one blow).
 const BASH_BREAK: f32 = 100.0;
-const BASH_GAP: f32 = 0.8;
+
+/// Whether a press of the bash button bashes: each press sends one bash,
+/// refused only while she is in a bash already (`can_bash` false, or its
+/// blow still to land), so presses during one are dropped, not queued.
+/// No other wait: the next bash can start the step the last one's action
+/// ends. From the 360 code (`MeleeBash_Start` 0x8222A828 skips an
+/// attacker whose action is the high or low bash; `Player_OnFootUse`
+/// 0x824333E0 sends one per press). The port also keeps her from bashing
+/// mid-throw or mid-jump ([`Player::can_bash`]).
+fn takes_bash(pressed: bool, can_bash: bool, blow_pending: bool) -> bool {
+    pressed && can_bash && !blow_pending
+}
 /// A collapsing building: its world box (least, most) and its model's
 /// box (model to world, least and most in the model).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4073,8 +4084,7 @@ impl Combat {
                     None => self.throw(f, None),
                 }
             }
-            if trigger.melee && self.reload <= 0.0 && f.player.can_bash() {
-                self.reload = BASH_GAP;
+            if takes_bash(trigger.melee, f.player.can_bash(), self.bash_in.is_some()) {
                 let low = Self::low_blow(f);
                 // Without her bash clip, it lands at once.
                 match f.player.start_bash(low) {
@@ -11965,6 +11975,59 @@ mod tests {
             aim = aimer.step(aim, want, dt);
         }
         assert!((aim.0 - 70f32.to_radians()).abs() < 1e-5);
+    }
+
+    // A bash press bashes unless she is in a bash: presses during one are
+    // dropped, the next is taken the moment it ends, and nothing else
+    // (her gun's cooling) holds it back (0x8222A828).
+    #[test]
+    fn a_bash_waits_only_for_the_last_bash() {
+        assert!(takes_bash(true, true, false));
+        assert!(!takes_bash(true, false, false), "in a bash: dropped");
+        assert!(!takes_bash(true, true, true), "its blow still to land");
+        assert!(!takes_bash(false, true, false));
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        people.npcs.push(Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.0, 1.0, 1.0),
+            std::f32::consts::PI,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        ));
+        for _ in 0..3 {
+            people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+            player.update(&physics, Default::default(), dt);
+        }
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        // Her rifle still cooling from a shot: the bash goes at once (it
+        // waited for the old 0.8 s gap's shared cooldown before).
+        let mut combat = Combat {
+            reload: 0.5,
+            ..Combat::default()
+        };
+        let bash = Trigger {
+            melee: true,
+            ..Trigger::default()
+        };
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        combat.step(&mut field, bash, dt);
+        assert_eq!(combat.hits, 1);
+        // Without her bash clip it is over as it lands: the next press,
+        // one step later, bashes again.
+        assert!(field.player.can_bash());
+        assert!(combat.bash_in.is_none());
     }
 
     #[test]
