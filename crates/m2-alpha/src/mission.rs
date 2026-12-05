@@ -999,9 +999,6 @@ const STORY_REACH: f32 = 450.0;
 /// how long an action without a clip lasts (invented).
 const VERIFY_CLIPS: [u32; 3] = [0x5ae2_cef2, 0x0053_81c4, 0xb448_382e];
 const ACTION_SECONDS: f32 = 2.0;
-/// How near the extraction helicopter she loads a prisoner, metres
-/// (invented).
-const LOAD_REACH: f32 = 8.0;
 
 /// A marker the scripts put up, over one of their objects.
 #[derive(Clone, Debug, PartialEq)]
@@ -2855,13 +2852,14 @@ impl MissionLink {
                 n.facing = facing + std::f32::consts::PI;
             }
         }
-        // Carrying a prisoner to the extraction helicopter (the verify
-        // objective's `ExtractionHelicopter`, landed for her): within
-        // [`LOAD_REACH`] of it she loads them aboard, the seat event the
-        // objective waits on (`ObjectInSeat { target, "ExtractionHelicopter",
-        // "a", "e" }`), and they leave with it. Inferred: no script seats
-        // the prisoner, so the engine does it; the reach is invented.
-        if let Some(her) = game.scene.player.as_ref().map(|p| p.character.position)
+        // Stowing the prisoner she carries (the verify objective's HVT): the
+        // use key at a vehicle's entrance with a free seat (`StowHvt`, from
+        // the 360 code: `Player_PickUseAction` 0x82432F68, `Player_OnFootUse`
+        // 0x824333E0) seats them there, the seat event the objective waits
+        // on (`ObjectInSeat { target, "ExtractionHelicopter", "a", "e" }`),
+        // and they leave with it. Not ported: a prisoner riding any other
+        // vehicle (they are seated in it for the scripts, and no longer drawn).
+        if let Some((i, _seat)) = game.stow.take()
             && let Some(k) = game
                 .scene
                 .people
@@ -2869,12 +2867,9 @@ impl MissionLink {
                 .iter()
                 .position(|n| n.down == Some(crate::npc::Down::Carried))
             && let Some(g) = game.scene.people.npcs[k].spawn
-            && let Some((heli, _)) = mission
-                .labelled("ExtractionHelicopter")
-                .into_iter()
-                .find(|(_, at)| Vec3::from(*at).distance(her) <= LOAD_REACH)
+            && let Some(heli) = game.scene.vehicles.get(i).and_then(|v| v.guid)
         {
-            eprintln!("mission: she loads {g:#x} into the extraction helicopter {heli:#x}");
+            eprintln!("mission: she stows {g:#x} in {heli:#x}");
             game.scene.people.npcs.remove(k);
             // Gone with it: their spawn places nobody again.
             game.scene.people.killed.insert(g);
