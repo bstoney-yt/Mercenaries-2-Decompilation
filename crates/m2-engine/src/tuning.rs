@@ -87,6 +87,8 @@ pub struct VehicleTuning {
     /// A wheeled vehicle's inertia and centre of mass (`_CarPhysicsV2`),
     /// as the 360 code sets every car's body (0x8219BA08, 0x8219BABC).
     pub body: Option<CarBody>,
+    /// A car's PIT manoeuvre gains (`_CarPhysicsV2`'s last four fields).
+    pub pit: Option<PitTuning>,
     /// How far behind a helicopter its pilot's camera sits, metres, and
     /// how far it looks down, radians (`CameraHelicopter`'s field
     /// `ee30a43d`, name unknown: 20 for the light helicopters, 39 for the
@@ -941,6 +943,101 @@ impl Springs {
     pub fn wheel_radius(&self, front: bool, model: f32) -> f32 {
         let r = if front { self.radius.0 } else { self.radius.1 };
         if r > 0.0 { r } else { model }
+    }
+}
+
+/// How one car spins another out by striking it (the PIT manoeuvre),
+/// from its `_CarPhysicsV2` (schema 0x823EB210, record +0x17C..+0x188).
+///
+/// From the 360 code (vehicle physics rounds 68 and 69):
+/// - `CarContact_PostCarHit` (0x8219B2E8) runs as a car's body touches
+///   another car's. With va and vb the two bodies' velocities, the
+///   striker's attack and the struck car's `PitDefence` both 0 or more,
+///   it strikes when |va|² is over 30.8642 (20 km/h) and
+///   (attack × va − defence × vb) · va is over 1e-4 ([`strikes`]). It
+///   posts event 0x39D42118 with the contact point from the struck
+///   car's body.
+/// - `CarPhys_OnPhysicsEvent` (0x82189F38) on the struck car sets a flag
+///   for its front half (the point along its forward axis over 0) and
+///   restarts its 1 s timer (+0x27C from +0x278, which `CarDrive_Init`
+///   0x8219B5A0 sets to 1). `CarAction_Step` (0x8219EBF0) takes each
+///   step off it, down to 0.
+/// - While it runs, `CarDrive_Step` (0x8219BDC8) scales each axle's
+///   friction push by gain × w + (1 − w), w = 1 − (1 − t)³ with t the
+///   time left of 1 s ([`grip`]); the engine's push (0x8219C518) is
+///   multiplied by 0 while more than 1e-4 s is left ([`pushes`]).
+///
+/// Inferred: the striker's attack is its `PitAttack` (`CarDrive_Init`
+/// copies the other three; the hit test reads the attack from the
+/// contact listener's +0x18, whose source was not traced). Inferred from
+/// the names: the 360's axle 0 is the rear, so the struck end's axle
+/// takes `PitNearWheelFrictionMulit` and the other's `...Far...`.
+///
+/// [`strikes`]: PitTuning::strikes
+/// [`grip`]: PitTuning::grip
+/// [`pushes`]: PitTuning::pushes
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PitTuning {
+    /// `PitAttack` (default 1).
+    pub attack: f32,
+    /// `PitDefence` (default 1; the 360 keeps it at the drive's +0x214).
+    pub defence: f32,
+    /// The struck end's axle's friction just after a strike, of its own
+    /// (`PitNearWheelFrictionMulit`, default 0; drive +0x20C).
+    pub near: f32,
+    /// The other axle's (`PitFarWheelFrictionMulit`, default 0; +0x210).
+    pub far: f32,
+}
+
+impl PitTuning {
+    /// The 360 code's defaults (0x823EB210).
+    pub const DEFAULT: PitTuning = PitTuning {
+        attack: 1.0,
+        defence: 1.0,
+        near: 0.0,
+        far: 0.0,
+    };
+
+    /// How long a strike's grip loss lasts, seconds (0x8219B5A0).
+    pub const TIME: f32 = 1.0;
+
+    /// The least squared speed a striker moves at, (m/s)² (0x820F932C:
+    /// 20 km/h).
+    pub const SPEED2: f32 = 30.8642;
+
+    /// What a strike's closing must pass, and the time left above which
+    /// the engine's push is held (0x820B7A44).
+    pub const EPSILON: f32 = 1e-4;
+
+    /// Whether a car with this tuning moving at `va` strikes a car whose
+    /// `defence` is given (`None` for no car's drive: -1 in the 360 code)
+    /// moving at `vb`.
+    pub fn strikes(&self, va: [f32; 3], defence: Option<f32>, vb: [f32; 3]) -> bool {
+        let defence = defence.unwrap_or(-1.0);
+        if self.attack < 0.0 || defence < 0.0 {
+            return false;
+        }
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let closing = [0, 1, 2].map(|i| self.attack * va[i] - defence * vb[i]);
+        dot(va, va) > Self::SPEED2 && dot(closing, va) > Self::EPSILON
+    }
+
+    /// Each axle's grip, front then back, of its own, with `left` seconds
+    /// of a strike's timer left, struck in its front half or not.
+    pub fn grip(&self, left: f32, struck_front: bool) -> [f32; 2] {
+        let t = (left / Self::TIME).clamp(0.0, 1.0);
+        let w = 1.0 - (1.0 - t).powi(3);
+        let scale = |gain: f32| gain * w + (1.0 - w);
+        if struck_front {
+            [scale(self.near), scale(self.far)]
+        } else {
+            [scale(self.far), scale(self.near)]
+        }
+    }
+
+    /// Whether the engine pushes with `left` seconds of the timer left.
+    pub fn pushes(left: f32) -> bool {
+        left <= Self::EPSILON
     }
 }
 
@@ -2433,6 +2530,17 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                             .unwrap_or([0.0; 3]),
                     })
                 })(),
+                pit: (|| {
+                    let r = *car.of_template(id).first()?;
+                    let d = PitTuning::DEFAULT;
+                    let f = |name, default| car.float(r, name_hash(name)).unwrap_or(default);
+                    Some(PitTuning {
+                        attack: f("PitAttack", d.attack),
+                        defence: f("PitDefence", d.defence),
+                        near: f("PitNearWheelFrictionMulit", d.near),
+                        far: f("PitFarWheelFrictionMulit", d.far),
+                    })
+                })(),
                 bike: (|| {
                     let r = *car.of_template(id).first()?;
                     let f = |name, default| car.float(r, name_hash(name)).unwrap_or(default);
@@ -2645,6 +2753,50 @@ mod tests {
     }
 
     use super::*;
+
+    // The PIT manoeuvre's grip (0x8219BDC8): just after a strike the far
+    // axle's friction is its gain (0 by default), after 0.5 s
+    // (1 - 0.5)^3 = 0.125 of normal, after 1 s normal.
+    #[test]
+    fn a_struck_cars_grip_comes_back_along_a_cubic_over_a_second() {
+        let d = PitTuning::DEFAULT;
+        assert_eq!(d.grip(1.0, true), [0.0, 0.0]);
+        let half = d.grip(0.5, false);
+        assert!((half[0] - 0.125).abs() < 1e-6 && (half[1] - 0.125).abs() < 1e-6);
+        assert_eq!(d.grip(0.0, true), [1.0, 1.0]);
+        // The struck end takes the near gain, the other the far.
+        let p = PitTuning {
+            near: 0.5,
+            far: 0.2,
+            ..d
+        };
+        assert_eq!(p.grip(1.0, true), [0.5, 0.2]);
+        assert_eq!(p.grip(1.0, false), [0.2, 0.5]);
+        // The engine's push is held until 1e-4 s is left.
+        assert!(!PitTuning::pushes(0.001) && PitTuning::pushes(1e-4));
+    }
+
+    // The hit test (0x8219B2E8): over 20 km/h and closing.
+    #[test]
+    fn a_car_strikes_another_only_over_20_kmh_and_closing() {
+        let d = PitTuning::DEFAULT;
+        let still = [0.0; 3];
+        assert!(d.strikes([0.0, 0.0, 5.6], Some(1.0), still));
+        assert!(
+            !d.strikes([0.0, 0.0, 5.5], Some(1.0), still),
+            "under 20 km/h"
+        );
+        // Side by side at the same speed it isn't closing.
+        assert!(!d.strikes([0.0, 0.0, 10.0], Some(1.0), [0.0, 0.0, 10.0]));
+        assert!(d.strikes([0.0, 0.0, 10.0], Some(1.0), [0.0, 0.0, 9.0]));
+        // A target with no car's drive (-1), or a negative attack or
+        // defence, is never struck.
+        assert!(!d.strikes([0.0, 0.0, 10.0], None, still));
+        let meek = PitTuning { attack: -1.0, ..d };
+        assert!(!meek.strikes([0.0, 0.0, 10.0], Some(1.0), still));
+        // A defence of 0 counts only the striker's own speed.
+        assert!(d.strikes([0.0, 0.0, 10.0], Some(0.0), [0.0, 0.0, 20.0]));
+    }
 
     // The area damage's lookup (0x823987D0): a key the table lacks finds
     // the first row or column.

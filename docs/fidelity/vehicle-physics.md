@@ -414,13 +414,35 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
   no port: it cancels out of the coefficients the port works out.
 - **Upside-down events 5 and 6.** Check what the port's flipped-car logic
   posts (0x8322DA60 readers are Open).
-- **Car-on-car hit event 0x39D42118 (the PIT manoeuvre).** Not in the port. Port it as follows:
-  - the hit test, with `PitAttack`, `PitDefence` and 20 km/h;
-  - on the struck car, the front/back flag and a 1 s timer that counts down by dt;
-  - while the timer runs, hold the push factor at 0;
-  - scale each axle's friction by gain × w + (1 − w), with w = 1 − (1 − t)³ and the `PitNear`/`PitFar` multipliers (default 0) swapped by the flag.
+- **Car-on-car hit event 0x39D42118 (the PIT manoeuvre).** Ported
+  (`m2-engine` `tuning.rs` `PitTuning`, `physics.rs`
+  `Physics::strike_cars`):
+  - the hit test, with `PitAttack`, `PitDefence` and 20 km/h, on every
+    car body to car body contact after the step, with both cars'
+    velocities from before the step (Rapier's first step in contact has
+    already evened them out; Havok's contact callback runs before its
+    solve);
+  - on the struck car, the front/back flag and a 1 s timer that counts
+    down by dt before the drive;
+  - while the timer runs, the engine's drive push (which stands for
+    0x8219C518's) is held at 0;
+  - each axle's friction push is scaled by gain × w + (1 − w), with
+    w = 1 − (1 − t)³ and the `PitNear`/`PitFar` multipliers (default 0)
+    swapped by the flag.
 
-  Measure with a unit test: just after a hit, the far axle's friction is 0. After 0.5 s it is (1 − 0.5)³ = 0.125 of normal, and after 1 s it is back to normal.
+  Disassembly of 0x8219C518 (round 70): the push's size is
+  clamp((+0x180 − +0x174) ÷ (+0x180 × k), 0, 1) × +0x178 × … and the
+  whole of it is multiplied by 0 (0x820BAF14) while +0x27C is over 1e-4
+  (0x8219C6D4..0x8219C70C), else by 1 (0x820BAEE8).
+
+  Measured by unit tests: just after a hit both axles' friction is 0;
+  after 0.5 s it is 0.125 of normal; after 1 s it is normal. A car
+  rammed from behind at 10 m/s has its timer at 1.0 s, struck in its
+  back half; one rammed at 5 m/s (under 20 km/h) is not struck.
+
+  Still invented: a car held against another while closing keeps
+  restarting the timer (the 360 tests only new contact points); a
+  wrecked or held car neither strikes nor is struck.
 - **Record offsets.** The port reads fields by name hash, so the offsets
   above are for reference only.
 
