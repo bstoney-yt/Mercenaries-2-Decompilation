@@ -8351,16 +8351,34 @@ impl Physics {
         radius: f32,
         skip: Option<VehicleId>,
     ) -> bool {
+        self.sphere_meets_below_except(origin, down, radius, skip, &|_| false)
+            .is_some()
+    }
+
+    /// [`sphere_meets_below`](Self::sphere_meets_below), passing through
+    /// the static objects `leave_out` names too (the trees a landing spot's
+    /// upper clearance check leaves out): what it meets, by its static key
+    /// (`None` for a body that has none: a vehicle, a prop, debris).
+    pub fn sphere_meets_below_except(
+        &self,
+        origin: Vec3,
+        down: f32,
+        radius: f32,
+        skip: Option<VehicleId>,
+        leave_out: &dyn Fn(StaticKey) -> bool,
+    ) -> Option<Option<StaticKey>> {
         if down <= 0.0 {
-            return false;
+            return None;
         }
         let ball = r::Ball::new(radius.max(1e-3));
         let skip_body = skip
             .and_then(|v| self.vehicles.get(v.0))
             .and_then(Option::as_ref)
             .map(|v| v.controller.chassis);
-        let not_terrain = |h: r::ColliderHandle, _: &r::Collider| {
-            !matches!(self.keys.get(&h), Some(StaticKey::Cell(_)))
+        let not_terrain = |h: r::ColliderHandle, _: &r::Collider| match self.keys.get(&h) {
+            Some(StaticKey::Cell(_)) => false,
+            Some(&k) => !leave_out(k),
+            None => true,
         };
         let mut filter = solid().predicate(&not_terrain);
         if let Some(b) = skip_body {
@@ -8379,7 +8397,7 @@ impl Physics {
                 options,
                 filter,
             )
-            .is_some()
+            .map(|(h, _)| self.keys.get(&h).copied())
     }
 
     /// How far a ball of `radius` metres goes from `origin` along
@@ -14628,6 +14646,40 @@ mod tests {
         // Gone with it.
         p.remove_static(StaticKey::Object(9));
         assert!(p.boxes.is_empty());
+    }
+
+    // A landing spot's clearance ball meets a trunk standing in it, but
+    // not the terrain under it; told to leave that object out, it passes.
+    #[test]
+    fn a_clearance_ball_can_pass_through_objects_left_out() {
+        let mut p = Physics::new();
+        let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
+        p.add_static(
+            StaticKey::Cell(1),
+            &ground,
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        let trunk = CollisionShape::cuboid(Vec3::new(0.5, 7.0, 0.5));
+        p.add_static(
+            StaticKey::Object(9),
+            &trunk,
+            Vec3::new(8.0, 7.0, 0.0),
+            Quat::IDENTITY,
+        );
+        p.step(DT);
+        let top = Vec3::new(0.0, 16.0, 0.0);
+        assert_eq!(
+            p.sphere_meets_below_except(top, 13.5, 13.0, None, &|_| false),
+            Some(Some(StaticKey::Object(9)))
+        );
+        assert!(p.sphere_meets_below(top, 13.5, 13.0, None));
+        assert_eq!(
+            p.sphere_meets_below_except(top, 13.5, 13.0, None, &|k| k == StaticKey::Object(9)),
+            None
+        );
+        // Out of the ball's reach the trunk isn't met at all.
+        assert!(!p.sphere_meets_below(top, 13.5, 6.0, None));
     }
 
     #[test]

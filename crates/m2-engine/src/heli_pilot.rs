@@ -183,6 +183,17 @@ pub trait PilotWorld {
         let _ = (top, down, radius);
         false
     }
+    /// [`column`](Self::column) for the upper clearance check over a
+    /// landing spot, which passes through trees: from the 360 code,
+    /// 0x822CDB60 gathers the bodies in a box the clear radius wide over
+    /// the spot (`PgHavokManager_RayCast`), adds every one of kind 6 whose
+    /// object carries the label `tree` (0x71246D6D, store 0x83653C4C) to
+    /// the cast's ignore list (`BodyList_AddWithAttached`), then casts
+    /// (0x822CE820). The lower check, before it, has only the helicopter
+    /// on that list.
+    fn column_past_trees(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
+        self.column(top, down, radius)
+    }
     /// The water's height over `at`, if there is water there.
     fn water(&mut self, at: Vec3) -> Option<f32> {
         let _ = at;
@@ -194,6 +205,10 @@ pub trait PilotWorld {
 pub struct Sight<'a> {
     pub physics: &'a crate::Physics,
     pub own: crate::VehicleId,
+    /// The world's index, for which of its objects are trees (a landing
+    /// spot's upper clearance check passes through them); `None` sees
+    /// every tree as solid.
+    pub trees: Option<&'a crate::world::WorldIndex>,
 }
 
 impl std::fmt::Debug for Sight<'_> {
@@ -219,6 +234,15 @@ impl PilotWorld for Sight<'_> {
     fn column(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
         self.physics
             .sphere_meets_below(top, down, radius, Some(self.own))
+    }
+
+    fn column_past_trees(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
+        let trees = self.trees;
+        self.physics
+            .sphere_meets_below_except(top, down, radius, Some(self.own), &|k| {
+                trees.is_some_and(|i| i.is_tree(k))
+            })
+            .is_some()
     }
 
     fn water(&mut self, at: Vec3) -> Option<f32> {

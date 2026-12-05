@@ -189,6 +189,7 @@ fn round_the_wall(
             let mut sight = m2_engine::heli_pilot::Sight {
                 physics: &p,
                 own: vid,
+                trees: None,
             };
             pilot.fly_round_to(goal, 1.0, true, true, size, &mut sight, DT)
         };
@@ -283,6 +284,7 @@ fn land_by_a_shed(
             let mut sight = m2_engine::heli_pilot::Sight {
                 physics: &p,
                 own: vid,
+                trees: None,
             };
             pilot.land_near(point, &mut search, spec.hull, size, &mut sight, DT)
         };
@@ -345,6 +347,7 @@ fn attack_a_point(
             let mut sight = m2_engine::heli_pilot::Sight {
                 physics: &p,
                 own: vid,
+                trees: None,
             };
             pilot.attack(&target, size, &mut sight, rand, DT)
         };
