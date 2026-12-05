@@ -568,9 +568,10 @@ pub fn action_handle(actions: &AnimationTable, stance: &str, action: &str) -> Op
 /// 0x82420A00) starts the driven mode when the row says so
 /// (`AnimDriver_IsDriven` 0x824216D8): mode 1 for `true`, 2 for `gravity`.
 /// From samples: 654 rows `true`, 33 `gravity`, the rest none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Driven {
     /// Code moves the character.
+    #[default]
     No,
     /// The clip's root moves it (`true`).
     Clip,
@@ -586,6 +587,18 @@ pub const DRIVEN_GRAVITY: u32 = 0x14bd_1bbd;
 /// Whether a character in `stance` doing `action` is moved by its clip,
 /// as the stance and action table's row for it says ([`Driven`]).
 pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Driven {
+    action_driven_hurt(actions, stance, action, None)
+}
+
+/// As [`action_driven`], for the row of damage direction `direction`
+/// (as [`action_handle_hurt`]): `StaggerLong`'s four `gravity` rows are
+/// one for each direction.
+pub fn action_driven_hurt(
+    actions: &AnimationTable,
+    stance: &str,
+    action: &str,
+    direction: Option<u32>,
+) -> Driven {
     let row = actions.lookup_row(&[
         ("Stance", Some(crate::name_hash(stance))),
         ("Action", Some(crate::name_hash(action))),
@@ -594,7 +607,7 @@ pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Dr
         ("Seat", None),
         ("Target", None),
         ("ActionDirection", None),
-        ("DamageDirection", None),
+        ("DamageDirection", direction),
     ]);
     let cell = row.and_then(|r| actions.cell(r, actions.column("Driven")?));
     match cell {

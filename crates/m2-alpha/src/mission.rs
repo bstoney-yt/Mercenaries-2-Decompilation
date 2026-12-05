@@ -2817,6 +2817,11 @@ impl MissionLink {
                         eprintln!("mission: she subdues {g:#x}");
                     } else if text.eq_ignore_ascii_case("[ContextAction.Carry]") && n.carry(true) {
                         eprintln!("mission: she picks {g:#x} up");
+                        // `Carrying` `Pickup`: a driven action.
+                        if let Some(p) = game.scene.player.as_mut() {
+                            let clip = p.moves.carry_pickup;
+                            p.start_driven(clip, false);
+                        }
                     }
                 }
             }
@@ -9437,6 +9442,11 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             for n in &mut game.scene.people.npcs {
                 if n.carry(false) {
                     eprintln!("mission: {guid:#x} puts down {:?}", n.spawn);
+                    // `Carrying` `Drop`: a driven action.
+                    if let Some(p) = game.scene.player.as_mut() {
+                        let clip = p.moves.carry_drop;
+                        p.start_driven(clip, false);
+                    }
                 }
             }
         }

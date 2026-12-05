@@ -4,7 +4,7 @@
 use m2_engine::on_foot::{self, AimLegs, HumanMotion, Pace, RunStop, Start, StopEvent, Turn};
 use m2_engine::pad_camera::PITCH_RANGE;
 use m2_engine::{Character, Gait, GpuModel, Physics, VehicleId, VehicleSpec};
-use m2_math::glam::{Mat4, Vec2, Vec3};
+use m2_math::glam::{Mat4, Quat, Vec2, Vec3};
 use m2_render::View;
 
 use crate::binoculars::Binoculars;
@@ -350,6 +350,21 @@ enum Leap {
     Land(f32, usize),
 }
 
+/// A driven action under way (the 360's physics mode 1 or 2, started by
+/// the animation driver 0x82420A00 when the action's row is `Driven`):
+/// her placement when it began (+0x1E4), the clip whose root moves her
+/// and how far into it she is, and whether she can still fall (mode 2,
+/// `gravity`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Driven {
+    pub clip: usize,
+    pub hash: u32,
+    pub time: f32,
+    pub start: Vec3,
+    pub facing: f32,
+    pub falling: bool,
+}
+
 /// The player character.
 #[derive(Debug)]
 pub struct Player {
@@ -492,7 +507,7 @@ pub struct Player {
     /// A stagger picked for her, to start on her rig this step (its clip
     /// and action), and the seconds since her last began
     /// ([`m2_engine::stagger`]).
-    stagger_pending: Option<(usize, u32)>,
+    stagger_pending: Option<(usize, u32, m2_assets::animation_table::Driven)>,
     since_stagger: Option<f32>,
     /// Whether she carries someone (a subdued prisoner): her gaits are
     /// then the `Carrying` stance's ([`crate::held::Moves::carrying`]; from
@@ -570,6 +585,9 @@ pub struct Player {
     pub binoculars: Option<Binoculars>,
     /// Picking a weapon up: the clip and seconds in (she stands).
     pub picking: Option<(usize, f32)>,
+    /// A driven action under way: its clip's root moves her
+    /// ([`Driven`]).
+    pub driven: Option<Driven>,
     /// Changing the clip ([`Player::start_reload`]): the clip and seconds
     /// in, over her upper body.
     pub reloading: Option<(usize, f32)>,
@@ -809,6 +827,7 @@ impl Player {
             stand: m2_engine::stand_idle::StandIdle::new(0.5),
             fidgeted: 0.0,
             picking: None,
+            driven: None,
             reloading: None,
             binoculars: None,
             swim: None,
@@ -892,6 +911,79 @@ impl Player {
 
     /// Starts picking a weapon up off the ground (the whole body, once:
     /// she stands till it is over), if she has the clip and is free to.
+    /// Starts driven action clip `clip` (its row `Driven` `true`, or
+    /// `gravity` with `falling`): her controls held while it plays, its
+    /// root moving her ([`Driven`]). False with no model or the clip.
+    pub fn start_driven(&mut self, clip: Option<usize>, falling: bool) -> bool {
+        let Some(clip) = clip else {
+            return false;
+        };
+        let Some((_, rig)) = self.model.as_mut() else {
+            return false;
+        };
+        let Some(c) = rig.clips.get(clip) else {
+            return false;
+        };
+        let hash = c.hash;
+        rig.animator.set_upper(None);
+        rig.animator.play_once(clip);
+        rig.animator.seek(0.0);
+        rig.two_handed = false;
+        eprintln!(
+            "driven: {hash:08x} starts ({:.2} s){}",
+            c.info.duration,
+            if falling { ", falling" } else { "" }
+        );
+        self.driven = Some(Driven {
+            clip,
+            hash,
+            time: 0.0,
+            start: self.character.position,
+            facing: self.facing,
+            falling,
+        });
+        true
+    }
+
+    /// One step of the driven action under way, its clip's root having
+    /// moved `motion.0` (her own space) of its `motion.1` seconds: the
+    /// clip's root moves her toward where it has taken her since its
+    /// start, at most 30 m/s, the proxy as ever stopping her at walls
+    /// (`HumanPhys_DrivenVelocity` 0x82179F40), no walk and no gravity
+    /// but the `gravity` rows' (0x8217A2D0's driven modes). Ends the action
+    /// once its clip has played.
+    pub fn step_driven(&mut self, physics: &Physics, motion: (Vec3, f32), dt: f32) {
+        let Some(d) = self.driven else {
+            return;
+        };
+        // Across only: the pose she is drawn with keeps the clip's height
+        // (its root pinned only across), so moving her body up and down as
+        // well would count it twice (inferred).
+        let world = (Quat::from_rotation_y(d.facing) * motion.0).with_y(0.0);
+        let v = m2_engine::on_foot::driven_velocity(
+            d.start,
+            world,
+            self.character.position,
+            dt,
+            d.falling,
+            self.character.velocity.y,
+            self.character.gravity,
+        );
+        self.character.velocity = v;
+        self.character.hold = dt;
+        physics.move_character(&mut self.character, Vec3::ZERO, None, dt);
+        if d.time >= motion.1 {
+            let moved = (self.character.position - d.start).with_y(0.0).length();
+            eprintln!(
+                "driven: {:08x} ended, {moved:.2} m from its start ({:.2} m by its clip)",
+                d.hash,
+                world.length()
+            );
+            self.character.velocity = Vec3::ZERO;
+            self.driven = None;
+        }
+    }
+
     pub fn start_pickup(&mut self) -> bool {
         let Some(clip) = self.moves.pickup else {
             return false;
@@ -1367,6 +1459,27 @@ impl Player {
             return;
         }
 
+        if let Some(time) = self.driven.as_mut().map(|d| {
+            d.time += dt;
+            d.time
+        }) {
+            let clip = self.driven.map_or(0, |d| d.clip);
+            let motion = self
+                .model
+                .as_ref()
+                .and_then(|(_, rig)| {
+                    let c = rig.clips.get(clip)?;
+                    Some((c.root_motion(&rig.skeleton, time), c.info.duration))
+                })
+                .unwrap_or((Vec3::ZERO, 0.0));
+            self.step_driven(physics, motion, dt);
+            if let Some((_, rig)) = &mut self.model {
+                rig.advance(dt);
+            }
+            self.camera(physics);
+            return;
+        }
+
         if self.down {
             physics.move_character(&mut self.character, Vec3::ZERO, None, dt);
             if let Some((_, rig)) = &mut self.model {
@@ -1793,11 +1906,31 @@ impl Player {
             }
             // A stagger plays whole in the same way (a whole-body action
             // of the `Upright` stance).
-            if let Some((clip, action)) = self.stagger_pending.take() {
+            if let Some((clip, action, driven)) = self.stagger_pending.take() {
                 eprintln!("stagger: she plays {:08x}", rig.clips[clip].hash);
                 rig.animator.set_upper(None);
                 rig.animator.play_action(clip, true, action);
                 self.leap = Leap::Land(0.0, clip);
+                // A driven row (`StaggerLong`'s are `gravity`): its clip's
+                // root moves her, and she can still fall, until it ends.
+                if driven != m2_assets::animation_table::Driven::No {
+                    let falling = driven == m2_assets::animation_table::Driven::ClipFalling;
+                    eprintln!(
+                        "driven: {:08x} starts ({:.2} s){}",
+                        rig.clips[clip].hash,
+                        rig.clips[clip].info.duration,
+                        if falling { ", falling" } else { "" }
+                    );
+                    self.leap = Leap::No;
+                    self.driven = Some(Driven {
+                        clip,
+                        hash: rig.clips[clip].hash,
+                        time: 0.0,
+                        start: self.character.position,
+                        facing: self.facing,
+                        falling,
+                    });
+                }
             }
             let leaping = self.leap != Leap::No;
             // The launcher rides on her shoulder, as when she aims it.
@@ -2198,18 +2331,17 @@ impl Player {
         ) else {
             return false;
         };
-        let Some(clip) = self
-            .moves
-            .of(self.shown.class)
-            .and_then(|h| h.staggers[pick.stagger as usize][pick.direction as usize])
-        else {
+        let Some((clip, driven)) = self.moves.of(self.shown.class).and_then(|h| {
+            let (s, d) = (pick.stagger as usize, pick.direction as usize);
+            Some((h.staggers[s][d]?, h.staggers_driven[s][d]))
+        }) else {
             return false;
         };
         eprintln!(
             "stagger: she staggers {:?} {:?}",
             pick.stagger, pick.direction
         );
-        self.stagger_pending = Some((clip, pick.stagger.action()));
+        self.stagger_pending = Some((clip, pick.stagger.action(), driven));
         // Turned at once to the picker's heading, as the people are
         // (0x8241FE38).
         self.facing = pick.turn_to;
@@ -2769,6 +2901,54 @@ mod tests {
         };
         assert!(run(true), "out of a vehicle she lands");
         assert!(!run(false), "put down while streaming she waits");
+    }
+
+    /// A driven action moves her as far as its clip's root goes (here
+    /// 1 m ahead over 1 s), turned to the way she faced as it began, then
+    /// ends with its clip; a wall in the way stops her
+    /// (0x82179F40, 0x8217A2D0).
+    #[test]
+    fn a_driven_action_moves_her_by_its_clip() {
+        let run = |wall: bool| {
+            let mut physics = ground();
+            if wall {
+                physics.add_static(
+                    StaticKey::Cell(2),
+                    &CollisionShape::cuboid(Vec3::new(5.0, 2.0, 0.1)),
+                    Vec3::new(0.0, 12.0, 0.9),
+                    Quat::IDENTITY,
+                );
+                physics.step(1.0 / 60.0);
+            }
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.character.radius = 0.4;
+            p.character.position = Vec3::new(0.0, 10.0, 0.0);
+            p.driven = Some(Driven {
+                clip: 0,
+                hash: 1,
+                time: 0.0,
+                start: p.character.position,
+                facing: 0.0,
+                falling: false,
+            });
+            let dt = 1.0 / 30.0;
+            let mut steps = 0;
+            while p.driven.is_some() && steps < 60 {
+                steps += 1;
+                let t = steps as f32 * dt;
+                if let Some(d) = &mut p.driven {
+                    d.time = t;
+                }
+                p.step_driven(&physics, (Vec3::Z * t.min(1.0), 1.0), dt);
+            }
+            (p.character.position, steps, p.driven.is_none())
+        };
+        let (at, steps, done) = run(false);
+        assert!(done && (29..=31).contains(&steps), "{steps}");
+        assert!((at.z - 1.0).abs() < 0.05 && at.x.abs() < 1e-3, "{at}");
+        assert!((at.y - 10.0).abs() < 0.05, "{at}");
+        let (at, _, done) = run(true);
+        assert!(done && at.z < 0.9 - 0.1 - 0.35, "the wall stops her: {at}");
     }
 
     fn ground() -> Physics {
@@ -3355,7 +3535,11 @@ mod tests {
         assert!(p.stagger(&hit(Vec3::NEG_Z, true, true, None), false));
         assert_eq!(
             p.stagger_pending,
-            Some((11, m2_engine::blend::action::STAGGER_IN_PLACE))
+            Some((
+                11,
+                m2_engine::blend::action::STAGGER_IN_PLACE,
+                m2_assets::animation_table::Driven::No
+            ))
         );
         // A bash travelling -z from ahead: she is turned to face where
         // it came from, +z (heading 0).
