@@ -160,8 +160,9 @@ through it, under a helicopter, and during a blast.
 3. Local rotation: angle about the component axis applied to the bind
    pose.
 4. `TransitionTable` rows: two name hashes, value, mode (None/1/2),
-   value, name hash, as listed above; parse in `m2-assets` when the
-   animation graph needs them.
+   value, name hash, as listed above. Nothing to parse on PC: no asset
+   of kind 0x5CC0D3D4 is in vz, vz-patch, shell, English or Loading.wad
+   (`wad types`, 2026-12-05), so the PC game is taken to run with no transition rows (inferred).
 
 ## Measurement
 
