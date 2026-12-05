@@ -41,7 +41,8 @@
 //!
 //! Inferred: the helicopter's sim +0x3C is its rotor's speed (of full);
 //! a part is the node of that name and every node under it. Not ported:
-//! the sway itself (the apply), so the swaying set stands still.
+//! posing the swaying bones (the turn is in [`crate::wind_sway`]), so the
+//! swaying set stands still.
 
 use m2_math::glam::Vec3;
 

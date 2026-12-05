@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     records.sort_by_key(|(id, _)| *id);
     let (mut both, mut neither, mut one) = (0, 0, 0);
     let (mut drawn_both, mut drawn_any) = (0, 0);
+    let (mut bones, mut bones_found, mut most) = (0, 0, 0.0f32);
     for (id, r) in &records {
         let words: Vec<String> = r
             .chunks_exact(4)
@@ -93,6 +94,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drawn_any += 1;
             print!("pieces drawn still {s} swaying {w}; ");
         }
+        // The record's bones and angles (wind_sway::record) and whether the
+        // model has each named bone.
+        let raw: Vec<u32> = r
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        for (hash, angle) in m2_engine::wind_sway::record(&raw) {
+            let found = parsed
+                .as_ref()
+                .is_some_and(|m| m.nodes.iter().any(|n| n.name_hash == hash));
+            bones += 1;
+            bones_found += usize::from(found);
+            most = most.max(angle);
+            print!(
+                "bone {hash:08x} {:.1} deg found {found}; ",
+                angle / m2_engine::wind_sway::DEGREES
+            );
+        }
         match nodes {
             Some((true, true, _)) => both += 1,
             Some((false, false, _)) | None => neither += 1,
@@ -107,6 +126,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{} records: both nodes {both}, one {one}, neither {neither}; models drawn today with both still and swaying pieces {drawn_both} of {drawn_any}",
         records.len()
+    );
+    println!(
+        "bones named {bones}, found in their models {bones_found}; largest angle {:.1} deg",
+        most / m2_engine::wind_sway::DEGREES
     );
     Ok(())
 }
