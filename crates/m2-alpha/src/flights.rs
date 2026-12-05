@@ -87,9 +87,22 @@ const GRAVITY: f32 = 9.81;
 /// it open, as does a blast this near, metres.
 const CRATE_HP: f32 = 100.0;
 const CRATE_BLAST: f32 = 6.0;
-/// She takes a pickup from no further above or below it than this,
-/// metres (its template gives only how far across).
-const TAKE_HEIGHT: f32 = 2.0;
+/// The most pickups in her reach at once (`PlayerSlot_GatherPickups`
+/// 0x82440CB8: slot +0x45C, 16 entries).
+pub const MOST_IN_REACH: usize = 16;
+
+/// Whether a pickup `offset` from her (3D), of `Radius` `radius`, is in her
+/// reach. From the 360 code (`PlayerSlot_GatherPickups` 0x82440CB8, the
+/// test squared): on foot, under max(`Radius`, 1 m); in a vehicle whose
+/// physics bounds' diagonal is `vehicle_diagonal`, measured from the
+/// vehicle, under `Radius`^2 + 1/4 diagonal^2.
+pub fn in_reach(offset: Vec3, radius: f32, vehicle_diagonal: Option<f32>) -> bool {
+    let bound = match vehicle_diagonal {
+        None => (radius * radius).max(1.0),
+        Some(d) => radius * radius + 0.25 * d * d,
+    };
+    offset.length_squared() < bound
+}
 /// What a crate leaves lies this far apart across it when it leaves more
 /// than one thing (the first contract's holds a grenade launcher and
 /// rockets), metres: its template gives no places for them.
@@ -551,15 +564,20 @@ impl Flights {
         self.models.get(&hash).is_some_and(Option::is_some)
     }
 
-    /// The nearest of what lies with `at` (her feet, on foot) within its
-    /// reach: level with her, within a body's height.
+    /// The first of what lies in her reach on foot, she at `at`
+    /// ([`in_reach`]), in the order the pickups were placed.
     pub fn within(&self, at: Vec3) -> Option<&Pickup> {
-        self.within_by(at, |_| 0)
+        self.within_by(at, None, |_| 0)
     }
 
-    /// Of what lies with `at` within its reach ([`within`](Self::within)),
-    /// the first by `rank` (lowest first), then the nearest: what she
-    /// would take ahead of what she would leave lying. A soldier's
+    /// Of what lies in her reach ([`in_reach`]; `vehicle_diagonal` in a
+    /// vehicle, `at` its place), the first by `rank` (lowest first), then
+    /// the first in the store's order: the 360 lists at most
+    /// [`MOST_IN_REACH`] in its pickup store's order and offers the first
+    /// weapon of them, not the nearest (0x82440CB8, 0x8228F450; the
+    /// store's order is taken to be the order they were placed in:
+    /// inferred). `rank` is the port's: what she would take ahead of what
+    /// she would leave lying. A soldier's
     /// grenade, ammunition and gun fall together, and the grenade she has
     /// no room for hid the gun from her (playtest 5: the machine pistol
     /// could not be taken up at all).
@@ -567,14 +585,18 @@ impl Flights {
     /// Only those within reach are ranked: ranking each of the island's
     /// placed pickups (800 once the first contract is up) every tick took
     /// most of a second, and play ran at 1 fps (playtest 7).
-    pub fn within_by(&self, at: Vec3, rank: impl Fn(&Pickup) -> u8) -> Option<&Pickup> {
+    pub fn within_by(
+        &self,
+        at: Vec3,
+        vehicle_diagonal: Option<f32>,
+        rank: impl Fn(&Pickup) -> u8,
+    ) -> Option<&Pickup> {
+        // `min_by_key` keeps the first of equal ranks: the store's order.
         self.pickups
             .iter()
-            .map(|p| (p, (p.at - at).with_y(0.0).length()))
-            .filter(|&(p, d)| d <= p.what.reach && (p.at.y - at.y).abs() < TAKE_HEIGHT)
-            .map(|(p, d)| (p, rank(p), d))
-            .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
-            .map(|(p, _, _)| p)
+            .filter(|p| in_reach(p.at - at, p.what.reach, vehicle_diagonal))
+            .take(MOST_IN_REACH)
+            .min_by_key(|p| rank(p))
     }
 
     /// Takes the nearest of what lies with `at` within its reach
@@ -1969,12 +1991,13 @@ mod tests {
         let her = at + Vec3::X * 0.5;
         assert_eq!(flights.within(her), Some(&grenade));
         let rank = |p: &Pickup| u8::from(p.what.template == 0x8000_8a0b);
-        assert_eq!(flights.within_by(her, rank), Some(&pistol));
-        // The nearer of two she would take.
+        assert_eq!(flights.within_by(her, None, rank), Some(&pistol));
+        // Of two she would take, the first in the store's order, not the
+        // nearer (0x8228F450).
         let mut near = lying(3, 0x8000_6b59);
         near.at = at + Vec3::X * 0.4;
         flights.leave(near);
-        assert_eq!(flights.within_by(her, rank), Some(&near));
+        assert_eq!(flights.within_by(her, None, rank), Some(&pistol));
         assert_eq!(flights.take(pistol.key()), Some(pistol));
         assert_eq!(flights.take(pistol.key()), None);
         // Those out of reach aren't ranked at all (playtest 7: ranking
@@ -1989,8 +2012,48 @@ mod tests {
             ranked.set(ranked.get() + 1);
             rank(p)
         };
-        assert_eq!(flights.within_by(her, counting), Some(&near));
+        assert_eq!(flights.within_by(her, None, counting), Some(&near));
         assert_eq!(ranked.get(), 2, "the grenade and the near one");
+    }
+
+    // Her reach is 3D, at least 1 m (0x82440CB8): a `Radius` 0.5 pickup
+    // 0.6 m out and 0.6 m up (0.85 m) is in it; 0.8 m out and 0.8 m up
+    // (1.13 m) is not, though the old flat test (0.8 m across, 2 m band)
+    // took a `Radius` 1 one there. In a vehicle her reach grows by half
+    // its bounds' diagonal.
+    #[test]
+    fn her_reach_is_3d_and_at_least_a_metre() {
+        assert!(in_reach(Vec3::new(0.6, 0.6, 0.0), 0.5, None));
+        assert!(!in_reach(Vec3::new(0.8, 0.8, 0.0), 0.5, None));
+        assert!(!in_reach(Vec3::new(0.8, 1.5, 0.0), 1.0, None));
+        assert!(in_reach(Vec3::new(0.0, 0.0, 0.99), 0.2, None));
+        assert!(!in_reach(Vec3::new(0.0, 0.0, 1.01), 0.2, None));
+        // A 4 x 2 x 6 m car: half its diagonal is 3.74 m; a `Radius` 1
+        // pickup 3.8 m off is in reach (under sqrt(1 + 14) = 3.87 m).
+        let diagonal = Vec3::new(4.0, 2.0, 6.0).length();
+        assert!(in_reach(Vec3::X * 3.8, 1.0, Some(diagonal)));
+        assert!(!in_reach(Vec3::X * 3.9, 1.0, Some(diagonal)));
+        // At most 16 are in reach at once, in the store's order.
+        let mut flights = Flights::default();
+        for i in 0..20 {
+            flights.leave(Pickup {
+                from: i,
+                what: Leaves {
+                    template: 7,
+                    reach: 1.0,
+                    ..Leaves::default()
+                },
+                at: Vec3::ZERO,
+                yaw: 0.0,
+            });
+        }
+        let seen = std::cell::Cell::new(0);
+        let first = flights.within_by(Vec3::ZERO, None, |_| {
+            seen.set(seen.get() + 1);
+            0
+        });
+        assert_eq!(first.map(|p| p.from), Some(0));
+        assert_eq!(seen.get(), MOST_IN_REACH);
     }
 
     #[test]
