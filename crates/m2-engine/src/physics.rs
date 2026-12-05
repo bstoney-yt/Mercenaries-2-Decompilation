@@ -33,8 +33,8 @@ use rapier3d::control::{
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
 use crate::tuning::{
-    BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, Springs,
-    TankTuning, Tyres,
+    BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
+    Springs, TankTuning, Tyres,
 };
 use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
@@ -1968,6 +1968,9 @@ struct VehicleBody {
     /// A car or motorbike (the game's `_CarPhysicsV2`): its hull's
     /// friction follows how it lies ([`car_hull_friction`]).
     car_hull: bool,
+    /// A car's PIT manoeuvre as it runs ([`Physics::strike_cars`]); `None`
+    /// for anything but a car or motorbike.
+    pit: Option<Pit>,
     /// Its turret's colliders, and where they turn about (model space):
     /// turned with its turret ([`Physics::turn_turret`]).
     turret: (Vec<r::ColliderHandle>, Option<Vec3>),
@@ -2315,6 +2318,23 @@ impl Rotor {
             self.climb = 0.0;
         }
         out
+    }
+}
+
+/// A car's PIT manoeuvre as it runs ([`PitTuning`]): the time left of
+/// its last strike's grip loss, seconds (the 360's drive +0x27C), and
+/// whether it was struck in its front half (+0x280).
+#[derive(Clone, Copy, Debug)]
+struct Pit {
+    tuning: PitTuning,
+    left: f32,
+    front: bool,
+}
+
+impl Pit {
+    /// Its axles' grip now, front then back, of their own.
+    fn grip(&self) -> [f32; 2] {
+        self.tuning.grip(self.left, self.front)
     }
 }
 
@@ -3665,7 +3685,10 @@ fn push_axles(v: &VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
     let (side, ahead, up) = (turn * Vec3::X, turn * Vec3::Z, turn * Vec3::Y);
     let fast = (vec3(body.linvel()).with_y(0.0).length() / v.top.max(0.1)).min(1.0);
     let sway = tyres.sway(fast, side.y);
-    for (axle, front) in v.axles.iter().zip([true, false]) {
+    // Just after another car strikes it, its axles hold it less
+    // ([`PitTuning::grip`]).
+    let grip = v.pit.map_or([1.0; 2], |p| p.grip());
+    for ((axle, front), grip) in v.axles.iter().zip([true, false]).zip(grip) {
         let on: Vec<_> = wheels
             .iter()
             .zip(&v.steers)
@@ -3711,7 +3734,7 @@ fn push_axles(v: &VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
                 axle.across * k * velocity.dot(level),
             )
         };
-        let push = -(along * slow + level * slide) * v.mass * dt;
+        let push = -(along * slow + level * slide) * v.mass * dt * grip;
         body.apply_impulse_at_point(vector(push), vector(at), true);
     }
 }
@@ -3727,6 +3750,12 @@ fn drive_axles(v: &VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
     let Some(e) = v.engine.filter(|_| v.tyres.is_some() && v.drive != 0.0) else {
         return;
     };
+    // Its engine's push is held at 0 while a strike's timer runs (the
+    // 360's push 0x8219C518, which the drive here stands for;
+    // [`PitTuning::pushes`]).
+    if v.pit.is_some_and(|p| !PitTuning::pushes(p.left)) {
+        return;
+    }
     let Some(body) = bodies.get_mut(v.controller.chassis) else {
         return;
     };
@@ -4317,6 +4346,11 @@ impl Physics {
                 filter,
             );
             v.controller.update_vehicle(dt, queries);
+            // A strike's timer runs down before the drive and the push
+            // read it (0x8219EBF0).
+            if let Some(p) = &mut v.pit {
+                p.left = (p.left - dt).max(0.0);
+            }
             if !v.wrecked {
                 damp_wheels(v, &mut w.bodies, dt);
                 stand(v, &mut w.bodies, dt);
@@ -4379,6 +4413,64 @@ impl Physics {
             self.hold_ragdolls_together();
         }
         self.settle_debris();
+        self.strike_cars();
+    }
+
+    /// Cars that strike others this step start the struck cars' PIT
+    /// manoeuvre ([`PitTuning`]): its timer full and which half was struck.
+    ///
+    /// The 360 code tests each new contact point as Havok adds it
+    /// (0x8219B038) and the struck car takes the event at the next
+    /// event dispatch; here every car body to car body contact is tested
+    /// after the step, so a car held against another while closing on it
+    /// keeps restarting its timer (invented). A wrecked or held car
+    /// neither strikes nor is struck (invented: the 360's test skips a
+    /// car its vtable +0x30 says so of, not traced).
+    fn strike_cars(&mut self) {
+        let live = |v: &VehicleBody| !v.wrecked && !v.held;
+        let mut struck = Vec::new();
+        for (i, v) in self.vehicles.iter().enumerate() {
+            let Some(pit) = v.as_ref().filter(|v| live(v)).and_then(|v| v.pit) else {
+                continue;
+            };
+            // The velocities from before this step's solve, as Havok's
+            // contact callback sees them (Rapier's first step in contact
+            // has already evened them out).
+            let Some(va) = v.as_ref().map(|v| v.before) else {
+                continue;
+            };
+            if va.length_squared() <= PitTuning::SPEED2 {
+                continue;
+            }
+            for (other, at, _) in self.vehicle_bumps(VehicleId(i)) {
+                let Some(them) = self.vehicles.get(other.0).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let Some(b) = self.world.bodies.get(them.controller.chassis) else {
+                    continue;
+                };
+                let defence = them.pit.filter(|_| live(them)).map(|p| p.tuning.defence);
+                if pit
+                    .tuning
+                    .strikes(va.to_array(), defence, them.before.to_array())
+                {
+                    let turn = Quat::from_array(b.position().rotation.to_array());
+                    let from = at - vec3(b.translation());
+                    struck.push((other, from.dot(turn * Vec3::Z) > 0.0));
+                }
+            }
+        }
+        for (id, front) in struck {
+            if let Some(p) = self
+                .vehicles
+                .get_mut(id.0)
+                .and_then(Option::as_mut)
+                .and_then(|v| v.pit.as_mut())
+            {
+                p.left = PitTuning::TIME;
+                p.front = front;
+            }
+        }
     }
 
     /// Floats boats on the water ([`set_water`](Self::set_water)) and
@@ -5898,6 +5990,11 @@ impl Physics {
             wreck: spec.wreck.clone(),
             wrecked: false,
             car_hull,
+            pit: car_hull.then(|| Pit {
+                tuning: spec.tuning.pit.unwrap_or(PitTuning::DEFAULT),
+                left: 0.0,
+                front: false,
+            }),
             turret: (turret_colliders, spec.turret_mount()),
             hinge,
             held: false,
@@ -13307,6 +13404,68 @@ mod tests {
         let back = p.vehicle_bumps(b);
         assert_eq!(back.first().map(|m| m.0), Some(a));
         assert!(back[0].2.z < -0.9, "and back the other way");
+    }
+
+    /// Drives car `a` into the back of car `b`, standing `ahead` metres on,
+    /// at `speed`, and gives `b`'s PIT timer and struck half when they meet.
+    fn ram_from_behind(
+        ahead: f32,
+        speed: f32,
+    ) -> (Physics, VehicleId, VehicleId, Option<(f32, bool)>) {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+        p.step(DT);
+        let a = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let b = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, ahead), 0.0);
+        for _ in 0..60 {
+            p.step(DT);
+        }
+        let up = p.vehicle_velocity(a).y;
+        p.set_vehicle_velocity(a, Vec3::new(0.0, up, speed));
+        let pit = |p: &Physics, id: VehicleId| p.vehicles[id.0].as_ref().and_then(|v| v.pit);
+        for _ in 0..180 {
+            p.step(DT);
+            if !p.vehicle_bumps(a).is_empty() {
+                let struck = pit(&p, b).map(|s| (s.left, s.front));
+                return (p, a, b, struck);
+            }
+        }
+        panic!("they never met");
+    }
+
+    #[test]
+    fn a_car_struck_over_20_kmh_loses_its_grip_for_a_second() {
+        // At 10 m/s (36 km/h) it strikes: the struck car's timer starts
+        // full and it was struck in its back half.
+        let (mut p, a, b, struck) = ram_from_behind(10.0, 10.0);
+        let (left, front) = struck.unwrap();
+        assert!((left - PitTuning::TIME).abs() < 1e-6, "left {left}");
+        assert!(!front, "struck from behind");
+        // The striker's own timer doesn't start.
+        assert_eq!(p.vehicles[a.0].as_ref().unwrap().pit.unwrap().left, 0.0);
+        // Its axles have no grip at the default gains, and its engine
+        // doesn't push; once the timer is out both are back.
+        let grip = |p: &Physics| p.vehicles[b.0].as_ref().unwrap().pit.unwrap().grip();
+        assert_eq!(grip(&p), [0.0, 0.0]);
+        p.set_vehicle_velocity(a, Vec3::ZERO);
+        p.set_vehicle_velocity(b, Vec3::ZERO);
+        let s = p.vehicles[b.0].as_ref().unwrap().pit.unwrap();
+        assert!(!PitTuning::pushes(s.left));
+        for _ in 0..(PitTuning::TIME / DT).ceil() as usize + 1 {
+            p.set_vehicle_velocity(a, Vec3::ZERO);
+            p.step(DT);
+        }
+        let s = p.vehicles[b.0].as_ref().unwrap().pit.unwrap();
+        assert_eq!(s.left, 0.0);
+        assert!(PitTuning::pushes(s.left));
+        assert_eq!(grip(&p), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_car_under_20_kmh_strikes_nothing() {
+        // At 5 m/s (18 km/h), 0.6 m behind, the struck car keeps its grip.
+        let (_, _, _, struck) = ram_from_behind(5.0, 5.0);
+        assert_eq!(struck, Some((0.0, false)));
     }
 
     #[test]
