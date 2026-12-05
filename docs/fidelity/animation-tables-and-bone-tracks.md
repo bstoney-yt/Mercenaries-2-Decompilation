@@ -86,9 +86,16 @@ summary marks what is Traced.
   physics actor's body transform onto its bone every frame and rebuilds
   its bone list when the actor's body count changes.
 - Traced: **fake wheel track** (`FakeWheelTrack_Update`) walks the
-  object's wheel actors (store 0x83657B18). With a wheel index of -1 it
-  moves every wheel actor; otherwise only that one. It stores each
-  wheel's contact data (two words, and position minus normal x radius).
+  object's fake wheels (store 0x83657B18, one per `BoneCtrlFakeWheel`
+  record, made by `FakeWheel_Init` 0x82184D60). It probes every wheel
+  near the camera and one a frame (round robin) at the next detail level
+  (0x82181228). It stores per wheel the suspension and wheel bone
+  indices, the point top - axis x extension and the turn; the apply
+  moves the suspension bone there and turns the wheel bone about its x
+  axis. The record's fields, the probe and the easing are in
+  [`m2_engine::fake_wheel`](../../crates/m2-engine/src/fake_wheel.rs)
+  (round 2026-12-05): 1104 records on 90 templates, mostly tanks, the
+  M113s, the semi and the trailers.
 - Traced: **building-collapse piece.** `CollapsePiece_Ctor` 0x82414E20
   (two per call from the collapse animation 0x8222EFC0) stores a rate
   (+0x50), a cap (+0x54), a third value (+0x40) and a flat direction,
@@ -143,7 +150,7 @@ through it, under a helicopter, and during a blast.
 
 | What | 360 | Rust |
 |---|---|---|
-| Rotor, wind, fake wheel, physics-actor tracks | per-component tracks with update + apply | not ported (`scene.rs` notes fake wheels as not ported) |
+| Rotor, wind, fake wheel, physics-actor tracks | per-component tracks with update + apply | fake wheels ported (`m2_engine::fake_wheel`, every wheel every frame); the others not ported |
 | Transition / sequence tables | loaded as resources | not parsed |
 | Building collapse | dormant | nothing to do |
 | Foliage-push slots | 10 shared sources: people 5 m, helicopters 40 m, blasts | not found in the port |
