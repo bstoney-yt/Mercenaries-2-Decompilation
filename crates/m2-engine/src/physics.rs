@@ -6498,6 +6498,14 @@ impl Physics {
         v.rotor.as_ref().map(|r| r.state.ground <= 0.5)
     }
 
+    /// A helicopter's rotor speed, of full (0 to 1); `None` for anything
+    /// else. What it pushes plants with ([`crate::foliage_push::HeliPush`];
+    /// inferred: the 360's sim +0x3C, 0x8218BAD0).
+    pub fn rotor_speed(&self, id: VehicleId) -> Option<f32> {
+        let v = self.vehicles.get(id.0).and_then(Option::as_ref)?;
+        v.rotor.as_ref().map(|r| r.state.spin)
+    }
+
     /// Whether a vehicle stands on the ground as the 360's
     /// `ObjectIsGrounded` test has it (0x82354AE8, by its physics kind):
     /// a helicopter once on something over half a second (its rotor's
