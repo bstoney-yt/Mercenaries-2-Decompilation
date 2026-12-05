@@ -2968,7 +2968,6 @@ impl MissionLink {
         // witness of theirs near it (not the victim) is offered to the
         // faction manager ([`m2_game::report`]).
         let infractions = game.scene.people.take_infractions();
-        let hurt_someone = !infractions.is_empty();
         for inf in infractions {
             let label = crate::npc::faction_label(inf.faction);
             mission.record_infraction(label, inf.kind);
@@ -3019,35 +3018,70 @@ impl MissionLink {
         let riding = game.scene.player.as_ref().and_then(|p| p.driving);
         let faction = riding.and_then(|_| vehicle_faction(mission));
         let her = game.scene.player.as_ref().map(|p| p.character.position);
-        let near = match (faction, her) {
-            (Some(f), Some(at)) => game
+        let car = riding.and_then(|i| game.scene.vehicles.get(i));
+        let scale = car.and_then(|v| v.spec.tuning.disguise);
+        // Shots from her vehicle since the last tick (0x822FA410).
+        let shots = car.map(|v| v.fired + v.mg_fired);
+        let fired = match (riding, shots, game.disguise_shots) {
+            (Some(i), Some(n), Some((j, before))) => i == j && n > before,
+            _ => false,
+        };
+        game.disguise_shots = riding.zip(shots);
+        // Soldiers whose fresh, seen record of her is within the radius
+        // (0x822DF988), by their spawn's guid.
+        let radius = scale.unwrap_or_default().radius;
+        let watchers: Vec<(u32, f32)> = match (faction, her) {
+            (Some(_), Some(_)) => game
                 .scene
                 .people
                 .npcs
                 .iter()
-                .filter(|n| n.alive && n.faction == Some(f))
-                .filter(|n| n.character.position.distance(at) <= crate::disguise::NEAR)
-                .count(),
-            _ => 0,
+                .filter(|n| n.alive)
+                .filter_map(|n| {
+                    let rec = n.senses.get(crate::npc::HER)?;
+                    m2_engine::ai_sense::feeds_disguise(rec, &n.disguise_gate(), radius)
+                        .then_some((n.spawn?, rec.distance))
+                })
+                .collect(),
+            _ => Vec::new(),
         };
         let enabled = mission.world().borrow().vehicle_disguise;
         // The vehicle she rides hit someone, anyone, for at least 1: the
         // 360 gives away the disguise of every player riding it
-        // (0x82445938 → 0x824457F8).
+        // (0x824203F0 → 0x82445938 → 0x824457F8).
         let ran_over = riding.is_some_and(|i| game.vehicles_hit_someone.contains(&i));
         game.vehicles_hit_someone.clear();
-        let state = game.disguise.update(
+        let (state, events) = game.disguise.update(
             crate::disguise::Tick {
                 enabled,
                 vehicle: riding,
                 faction,
+                scale,
                 honks,
-                near,
-                hurt_someone: (hurt_someone && riding.is_some()) || ran_over,
+                ai_rider: !game.scene.people.aboard().is_empty(),
+                hit: ran_over,
+                fired,
+                watchers,
             },
             dt,
         );
         mission.world().borrow_mut().disguise = state;
+        let player = mission.world().borrow().player;
+        for e in events {
+            let told = match e {
+                m2_engine::vehicle_disguise::DisguiseEvent::Changed(on) => {
+                    eprintln!("disguise: {}", if on { "disguised" } else { "undisguised" });
+                    m2_game::vehicle_state::disguise_changed(mission.lua(), mission.world(), on)
+                }
+                m2_engine::vehicle_disguise::DisguiseEvent::Watcher { who, came } => {
+                    m2_game::api::investigator(mission.lua(), player, who, came)
+                }
+                m2_engine::vehicle_disguise::DisguiseEvent::LookAgain => Ok(()),
+            };
+            if let Err(e) = told {
+                eprintln!("disguise: script callback failed: {e}");
+            }
+        }
         game.scene.people.set_disguise(game.disguise.holds());
         // Reporters: each calls in, then gets through (state 1) and the
         // faction manager's own timer finishes his report; one killed

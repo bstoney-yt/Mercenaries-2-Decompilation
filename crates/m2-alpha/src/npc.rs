@@ -3268,10 +3268,6 @@ impl Npc {
     /// ([`m2_engine::ai_sense::DisguiseGate`]): a civilian (here, one of
     /// no army: a stand-in for the 360's `Civ` label), or aboard his
     /// task's vehicle (not modelled: never).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the vehicle disguise once both are in")
-    )]
     pub fn disguise_gate(&self) -> m2_engine::ai_sense::DisguiseGate {
         m2_engine::ai_sense::DisguiseGate {
             civilian: self.faction.is_none(),

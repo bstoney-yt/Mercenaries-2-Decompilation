@@ -8972,16 +8972,22 @@ fn disguise_check() -> bool {
         );
         let ran_over = people.vehicle_hits.contains(&0);
         let mut d = Disguise::default();
-        let tick = |hurt| Tick {
+        let tick = |hit| Tick {
             enabled: true,
             vehicle: Some(0),
             faction: Some("Vza"),
-            honks: 0,
-            near: 0,
-            hurt_someone: hurt,
+            scale: Some(m2_engine::vehicle_disguise::DisguiseScale::default()),
+            hit,
+            ..Tick::default()
         };
-        d.update(tick(false), 1.0 / 60.0);
-        let holds = d.update(tick(ran_over), 1.0 / 60.0).is_some_and(|(_, h)| h);
+        // Disguised first: the gauge fills over its 10 s unwatched.
+        for _ in 0..660 {
+            d.update(tick(false), 1.0 / 60.0);
+        }
+        let holds = d
+            .update(tick(ran_over), 1.0 / 60.0)
+            .0
+            .is_some_and(|(_, h)| h);
         (ran_over, holds)
     };
     let mut all = true;
