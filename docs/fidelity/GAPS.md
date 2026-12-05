@@ -82,7 +82,7 @@ the end.
 | 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | none | **Inv.** `BASH_GAP` |
 | 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #997 (blasts only) | Not ported |
 | 12 | Pursuers' leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m | Row 37 | #1041 | **Inv.** 900 m |
-| 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | none | **Inv.** |
+| 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | claude/passers-by-keep (keep test, 70 m arrival) | Keep test ported; rings and 2 outside zones open |
 | 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | none | Doubles |
 | 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | none | Flat, nearest |
 | 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 (older, check) | **Bug** straight |

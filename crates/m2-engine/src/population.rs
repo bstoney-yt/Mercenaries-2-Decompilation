@@ -795,8 +795,45 @@ pub fn pick(entries: &[(u32, f32)], roll: f32) -> Option<u32> {
     entries.last().map(|&(t, _)| t)
 }
 
+/// A passer-by is always kept within this flat distance of the viewer's
+/// point, metres (`Population_KeepTest` 0x82263318, kind 0).
+pub const PERSON_KEEP: f32 = 50.0;
+/// Beyond this flat distance a passer-by is always taken, metres (0x82263318).
+pub const PERSON_TAKE: f32 = 100.0;
+/// Between the two, a passer-by is taken only when no player sees a ball
+/// this wide round them, metres (0x82263318).
+pub const PERSON_SEEN_BALL: f32 = 2.0;
+/// Passers-by taken at most in one pass (`Population_DespawnPass`
+/// 0x82263590).
+pub const PERSON_MOST_TAKEN: usize = 2;
+/// The far timer's ring: passers-by come out this far from the viewer,
+/// metres (`SpawnTimer_Far` 0x8226A968: 62 + 8 x random).
+pub const FAR_RING: (f32, f32) = (62.0, 70.0);
+
+/// Whether a passer-by `flat` metres (x and z) from the viewer's point
+/// goes, `seen` whether a player sees the ball round them. From the 360
+/// code (`Population_KeepTest` 0x82263318, kind 0; that kind 0 is people
+/// is inferred: vehicles are kinds 1 and 3): kept within [`PERSON_KEEP`],
+/// taken beyond [`PERSON_TAKE`], between taken only unseen.
+pub fn person_goes(flat: f32, seen: bool) -> bool {
+    flat > PERSON_TAKE || (flat > PERSON_KEEP && !seen)
+}
+
 #[cfg(test)]
 mod tests {
+    // A passer-by stays within 50 m, goes past 100 m, and between goes
+    // only when nobody sees them (0x82263318).
+    #[test]
+    fn a_passer_by_goes_past_100_m_or_unseen_past_50() {
+        use super::person_goes;
+        assert!(!person_goes(49.0, false));
+        assert!(!person_goes(50.0, false));
+        assert!(!person_goes(80.0, true));
+        assert!(person_goes(80.0, false));
+        assert!(!person_goes(100.0, true));
+        assert!(person_goes(100.5, true));
+    }
+
     use super::*;
 
     /// A truck's `Distance` 250: awake inside 300 m, asleep again only

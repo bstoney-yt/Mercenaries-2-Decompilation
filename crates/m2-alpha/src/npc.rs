@@ -247,7 +247,18 @@ const INACTIVE: f32 = 500.0;
 /// (invented: the frame rate's limits; the traffic zones ask for 20 at
 /// most, Maracaibo's centre).
 const MAX_SOLDIERS: usize = 48;
-const MAX_WALKERS: usize = 24;
+
+/// How near spawn `entity` comes into play, flat metres: a passer-by
+/// within the far timer's ring (70 m, `SpawnTimer_Far` 0x8226A968; the
+/// port's walkers stand at fixed points, so it comes in when within the
+/// ring's outer edge: inferred), anyone else within [`ACTIVE`].
+fn come_within(entity: u32) -> f32 {
+    if is_walker(entity) {
+        m2_engine::population::FAR_RING.1
+    } else {
+        ACTIVE
+    }
+}
 /// Whether a spawner sends anyone, by its record in the data (`slot`), the
 /// scripts' changes to its object's spawners if any (`record`) and its
 /// roll (0 to 1). From the 360 code (the spawners' start test, 82241C38):
@@ -7666,15 +7677,66 @@ impl People {
         }
     }
 
+    /// Whether spawn `entity` at `at` may come into play by the passers-by
+    /// rule: anyone not a passer-by; a passer-by within [`PERSON_KEEP`]
+    /// of `focus`, or beyond it only where a player sees them. Inferred
+    /// from the 360's: its far ring places people where they come out in
+    /// sight (0x8226A438's flags), and its keep test takes them beyond
+    /// 50 m unseen (0x82263318), so one is never made only to be taken.
+    ///
+    /// [`PERSON_KEEP`]: m2_engine::population::PERSON_KEEP
+    fn walker_comes(&self, entity: u32, at: Vec3, focus: Vec3) -> bool {
+        use m2_engine::population::{PERSON_KEEP, PERSON_SEEN_BALL};
+        !is_walker(entity)
+            || Vec2::new(at.x - focus.x, at.z - focus.z).length() <= PERSON_KEEP
+            || self
+                .view
+                .as_ref()
+                .is_none_or(|v| v.sees(at + Vec3::Y * 0.9, PERSON_SEEN_BALL))
+    }
+
     fn populate(&mut self, physics: &mut Physics, spawns: &[SpawnPoint], focus: Vec3) {
         let far = |p: Vec3, d: f32| Vec2::new(p.x - focus.x, p.z - focus.z).length() > d;
         // People out of range, or whose layer went, go.
         let layers = self.state_layers.as_ref();
         let (active, killed) = (&mut self.active, &mut self.killed);
         let following = &self.following;
+        let view = self.view.as_ref();
+        let mut walkers_taken = 0;
         self.npcs.retain(|n| match n.spawn {
             // Following her, they stay with her.
             Some(id) if following.contains_key(&id) => true,
+            // A passer-by goes past 100 m, or past 50 m unseen, two at
+            // most a pass (0x82263318, 0x82263590). The viewer's point is
+            // where she is (inferred; the 360's is her camera or the point
+            // ahead of it on foot, the nearer).
+            Some(id)
+                if is_walker(id)
+                    && walkers_taken < m2_engine::population::PERSON_MOST_TAKEN
+                    && m2_engine::population::person_goes(
+                        Vec2::new(
+                            n.character.position.x - focus.x,
+                            n.character.position.z - focus.z,
+                        )
+                        .length(),
+                        view.is_none_or(|v| {
+                            v.sees(
+                                n.character.position + Vec3::Y * 0.9,
+                                m2_engine::population::PERSON_SEEN_BALL,
+                            )
+                        }),
+                    ) =>
+            {
+                walkers_taken += 1;
+                if let Some(doll) = n.ragdoll {
+                    physics.remove_ragdoll(doll);
+                }
+                active.remove(&id);
+                if !n.alive {
+                    killed.insert(id);
+                }
+                false
+            }
             Some(id)
                 if far(n.character.position, INACTIVE)
                     || n.layer
@@ -7757,7 +7819,8 @@ impl People {
                     && !held.contains(&s.entity)
                     && !self.killed.contains(&s.entity)
                     && !self.aboard.contains(&s.entity)
-                    && !far(moved.unwrap_or(s.position), ACTIVE)
+                    && !far(moved.unwrap_or(s.position), come_within(s.entity))
+                    && self.walker_comes(s.entity, moved.unwrap_or(s.position), focus)
                     && self.layer_in(s.layer)
             })
             .map(|(s, moved)| {
@@ -7783,7 +7846,9 @@ impl People {
         // And they come even when the island's soldiers fill the place up
         // (playtest 8: with 48 about, the villa's waves never stood).
         let mut room = MAX_SOLDIERS.saturating_sub(soldiers);
-        let mut walker_room = self.walker_cap.min(MAX_WALKERS).saturating_sub(walkers);
+        // Passers-by: as many as the zone wants (the 360 holds 512 brains,
+        // [`civilians`](m2_engine); no other cap).
+        let mut walker_room = self.walker_cap.saturating_sub(walkers);
         for (_, s, at) in near {
             let target = self.mission_soldiers.contains(&s.entity);
             // Sent somewhere, or following her (a VIP released), or made
@@ -9067,6 +9132,42 @@ pub(crate) mod tests {
         let base = m2_engine::world::WALKER_BASE;
         assert_eq!(out, [Some(base), Some(base + 1)]);
         assert!(people.npcs.iter().all(|n| !n.soldier));
+    }
+
+    // Passers-by come within the far ring (70 m), stay within 50 m or in
+    // view, and go unseen past 50 m, two a pass (0x82263318, 0x82263590).
+    #[test]
+    fn passers_by_go_unseen_past_50_m_two_a_pass() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("Civ Casual (male)", true));
+        let walker = |i: u32, x: f32| SpawnPoint {
+            list: vec![("Civ Casual (male)".into(), 0x6e44, 1.0)],
+            ..spawn(m2_engine::world::WALKER_BASE + i, "walker", x)
+        };
+        let spawns = [walker(0, 5.0), walker(1, 10.0), walker(2, 15.0)];
+        let dt = 1.0 / 60.0;
+        people.walker_cap = 3;
+        // 85 m and more off: beyond the ring, nobody comes.
+        people.update(&mut physics, &spawns, Vec3::new(-80.0, 0.0, 0.0), None, dt);
+        assert!(people.npcs.is_empty());
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        assert_eq!(people.npcs.len(), 3);
+        // She walks off 60 to 70 m: seen (no view: all is seen), they stay.
+        let off = Vec3::new(75.0, 0.0, 0.0);
+        people.update(&mut physics, &spawns, off, None, dt);
+        assert_eq!(people.npcs.len(), 3);
+        // Looking away from them: two go this pass, the last the next,
+        // and none comes back unseen.
+        let eye = off + Vec3::Y * 2.0;
+        let away = m2_math::glam::Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0)
+            * m2_math::glam::Mat4::look_at_rh(eye, eye + Vec3::X, Vec3::Y);
+        people.view = Some(m2_engine::Frustum::from_view_proj(away));
+        people.update(&mut physics, &spawns, off, None, dt);
+        assert_eq!(people.npcs.len(), 1);
+        people.update(&mut physics, &spawns, off, None, dt);
+        people.update(&mut physics, &spawns, off, None, dt);
+        assert!(people.npcs.is_empty());
     }
 
     #[test]
