@@ -94,7 +94,7 @@ the end.
 | 22 | Retry load resets in the engine's order | Row 14 | #849 (save only) | Not ported |
 | 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
 | 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | none | Partial |
-| 25 | PIT manoeuvre timer and axle gains | Row 11 | PR (this) | Ported |
+| 25 | PIT manoeuvre timer and axle gains | Row 11 | #1094 | Ported |
 | 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | none | Not ported |
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | none | Check |
