@@ -15405,6 +15405,7 @@ impl Running {
             // camera's own ([`m2_engine::pad_camera::HeliFollow`]).
             self.pad.pitch = p.pitch - p.heli_lift;
             self.pad.yaw = p.yaw;
+            self.pad.assist_target = !p.look_targets.is_empty();
         }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),

@@ -439,6 +439,9 @@ pub struct Input {
     pad_look: (f64, f64),
     /// The pad's on-foot camera turn, radians (yaw right, pitch up).
     pad_turn: (f64, f64),
+    /// The right stick's length on foot, as the camera reads it (its dead
+    /// zone cut, [`m2_engine::pad_camera::stick`]); 0 elsewhere.
+    pub look_stick: f32,
 }
 
 impl Input {
@@ -579,6 +582,7 @@ impl Input {
         self.stick = [0.0; 2];
         self.pad_look = (0.0, 0.0);
         self.pad_turn = (0.0, 0.0);
+        self.look_stick = 0.0;
     }
 
     pub fn held(&self, action: Action) -> bool {

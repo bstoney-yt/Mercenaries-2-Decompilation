@@ -420,7 +420,7 @@ pub struct Templates {
     pub face_actors: HashMap<u32, u32>,
     /// Each item template's camera row's inputs, by id
     /// ([`crate::tuning::camera_modifiers`]).
-    pub camera_modifiers: HashMap<u32, (u32, f32)>,
+    pub camera_modifiers: HashMap<u32, (u32, f32, usize)>,
     /// Each template's turret camera, by id
     /// ([`crate::tuning::turret_cameras`]).
     pub turret_cameras: HashMap<u32, crate::pad_camera::TurretLookTuning>,
@@ -741,9 +741,17 @@ impl Templates {
     /// ([`crate::pad_camera::camera_row`]), whatever its case.
     pub fn camera_row(&self, name: &str) -> Option<usize> {
         self.ids(name).iter().find_map(|id| {
-            let &(category, yaw) = self.camera_modifiers.get(id)?;
+            let &(category, yaw, _) = self.camera_modifiers.get(id)?;
             Some(crate::pad_camera::camera_row(category, yaw))
         })
+    }
+
+    /// Item template `name`'s aim-assist set
+    /// ([`crate::aim_assist::pick`]), whatever its case.
+    pub fn aim_assist_set(&self, name: &str) -> Option<usize> {
+        self.ids(name)
+            .iter()
+            .find_map(|id| Some(self.camera_modifiers.get(id)?.2))
     }
 
     pub fn face_actor(&self, name: &str) -> Option<u32> {

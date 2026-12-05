@@ -1298,16 +1298,27 @@ impl Game {
         // the people's points 0.875 m up within the view's cone, with a
         // clear line from the eye ([`Player::auto_look`]).
         if let (Some(world), Some(p)) = (&scene.world, scene.player.as_mut()) {
+            // The held gun's aim-assist set (0x824C3E98); none known: 0.
+            let held = match self.combat.weapon {
+                crate::combat::Weapon::Rifle => self.combat.rifle.name.as_str(),
+                crate::combat::Weapon::Rpg => "RPG",
+                crate::combat::Weapon::GrenadeLauncher => "Grenade Launcher",
+            };
+            p.assist_set = world.index.template_db.aim_assist_set(held).unwrap_or(0);
             let eye = p.eye();
             let view = p.camera_forward();
             p.look_targets = scene
                 .people
                 .npcs
                 .iter()
-                .filter(|n| n.alive && n.landed)
-                .map(|n| n.character.position + m2_math::glam::Vec3::Y * 0.875)
-                .filter(|&t| (t - eye).normalize_or_zero().dot(view) > 0.95)
-                .filter(|&t| {
+                .enumerate()
+                .filter(|(_, n)| n.alive && n.landed)
+                .map(|(i, n)| {
+                    let id = n.spawn.unwrap_or(i as u32 | 0x8000_0000);
+                    (id, n.character.position + m2_math::glam::Vec3::Y * 0.875)
+                })
+                .filter(|&(_, t)| (t - eye).normalize_or_zero().dot(view) > 0.95)
+                .filter(|&(_, t)| {
                     let d = t - eye;
                     let far = d.length() - 0.5;
                     far <= 0.0
