@@ -4074,10 +4074,13 @@ impl Game {
         };
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
-            if v.wrecked || v.spec.is_boat() || self.sunk.contains(&i) {
+            if v.spec.is_boat() {
                 continue;
             }
-            let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id)) else {
+            let Some(id) = v.id else {
+                continue;
+            };
+            let Some(at) = world.physics.vehicle_transform(id) else {
                 continue;
             };
             let (lo, hi) = v.spec.bounds;
@@ -4097,10 +4100,17 @@ impl Game {
             // middle.
             let middle = at.transform_point3((lo + hi) * 0.5);
             let clock = world.physics.time();
-            if !m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
-                continue;
+            let share = if m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
+                submerged_share(bottom, top, sea)
+            } else {
+                0.0
+            };
+            // A helicopter's rotor reads the same share (its water
+            // action's, 0x821A2010: over a quarter, it is in the water).
+            if v.spec.is_helicopter() {
+                world.physics.set_rotor_water(id, share);
             }
-            if submerged_share(bottom, top, sea) < SINK_SHARE {
+            if v.wrecked || self.sunk.contains(&i) || share < SINK_SHARE {
                 continue;
             }
             let t = self.in_water.entry(i).or_insert(0.0);
