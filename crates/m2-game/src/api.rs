@@ -27,6 +27,10 @@ use crate::script::safe_function;
 /// Guids handed to objects scripts spawn start here, above any layer's
 /// entity ids.
 pub const FIRST_SPAWNED: u32 = 0x4000_0000;
+
+/// The damage the rider system posts to the player as the vehicle she
+/// rides dies (the float at 0x820D9F18, from 0x822A5D98).
+pub const WRECK_DAMAGE: f32 = 100.0;
 /// What crews a vehicle spawned with its driver.
 pub const PILOT: &str = "Pilot";
 /// The Lua registry name `Disguise.Init`'s `InvestigatorCallback` is
@@ -965,6 +969,10 @@ pub struct ScriptWorld {
     pub fades: HashMap<u32, (f32, bool)>,
     /// The player's character.
     pub player: Option<u32>,
+    /// Damage messages posted to the player as the vehicle she rode died
+    /// (her, the vehicle, the damage), oldest first: not dealt (see
+    /// `Mission::kill`).
+    pub wreck_damage: Vec<(u32, u32, f32)>,
     pub commands: Vec<Command>,
     /// `Debug.Printf` output, oldest first.
     pub printed: Vec<String>,

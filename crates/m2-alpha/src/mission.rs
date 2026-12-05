@@ -9488,11 +9488,25 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if fleet.reenter == Some(*guid) {
                 fleet.boarding = 1;
             }
-            // A rider of a vehicle that died ([`Mission::kill`]): no
-            // longer to be set out of it.
+            // A rider killed aboard (out of play; their vehicle died,
+            // [`Mission::kill`]) is pulled out at their seat's exit first,
+            // as the 360's rider death handler does (0x822A1280, place 1):
+            // their body lies there.
+            let out = *guid != PLAYER
+                && fleet.passengers.contains_key(guid)
+                && {
+                    let place = (
+                        &game.scene.flights,
+                        &game.scene.vehicles[..],
+                        game.scene.world.as_ref(),
+                    );
+                    set_out_at_exit(place, &mut game.scene.people, mission, fleet, *guid)
+                }
+                && game.scene.people.killed_at_exit(*guid);
             fleet.passengers.remove(guid);
             let scene = &mut game.scene;
-            if let Some(world) = &mut scene.world
+            if !out
+                && let Some(world) = &mut scene.world
                 && (is_spawn(world, *guid)
                     || scripted_person(mission, &world.index.template_db, *guid).is_some())
             {

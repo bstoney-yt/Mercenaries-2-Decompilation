@@ -2332,15 +2332,43 @@ impl Mission {
     /// out of their seat (0x822A1280: at the seat's exit, then set down or
     /// falling) and, unless it is the character the player controls, sent
     /// to the kill queue (0x831AD128, the queue `Object.Kill`'s state
-    /// machine op takes: 0x82231AD0), with no killer. The player is dealt
-    /// a damage event instead (0x82155680 on 0x8318C480; not ported here).
-    /// A dead rider (the object itself seated) is pulled out too. The game
-    /// is told of each death ([`Command::Kill`]).
+    /// machine op takes: 0x82231AD0), with no killer. The player is pulled
+    /// out too, but not killed: the handler posts her a damage message of
+    /// [`api::WRECK_DAMAGE`] from the vehicle, with no damage key and up
+    /// (0x820D9F18 on 0x8318C480), which is not dealt: she is still the
+    /// rider when it is read (0x822889F8 passes over riders in seats that
+    /// don't take hits), and Xenia's six wrecks lost her no health. It is
+    /// kept as [`api::ScriptWorld::wreck_damage`]. A rider in the middle
+    /// of a hijack of the vehicle (link state 1) has the hijack aborted
+    /// (`Rider_AbortHijack` 0x822A3758, which `Vehicle.HijackAbort` also
+    /// calls: the hijacker is unlinked, rider event 1). A dead rider (the
+    /// object itself seated) is pulled out too. The game is told of each
+    /// death ([`Command::Kill`]).
     fn riders_go_down(&mut self, vehicle: u32) {
         let riders: Vec<u32> = {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&vehicle) {
                 o.vehicle = None;
+            }
+            if let Some(o) = w.objects.get_mut(&PLAYER)
+                && o.vehicle == Some(vehicle)
+            {
+                o.vehicle = None;
+                o.not_driving = false;
+                o.seated_instantly = false;
+                w.wreck_damage.push((PLAYER, vehicle, api::WRECK_DAMAGE));
+            }
+            if let Some((hero, _, _)) = w.hijack.current.filter(|&(_, _, v)| v == vehicle) {
+                // Inferred: with its vehicle dead nothing finishes the
+                // abort's script side, so it is done at once (the game's
+                // hijack ends on `AbortDone`).
+                w.hijack.current = None;
+                for c in [
+                    crate::hijack::HijackCommand::Aborted { hero },
+                    crate::hijack::HijackCommand::AbortDone { hero },
+                ] {
+                    w.commands.push(crate::api::Command::Hijack(c));
+                }
             }
             let mut riders: Vec<u32> = w
                 .objects
@@ -4624,6 +4652,40 @@ mod tests {
             })
             .collect();
         assert_eq!(kills, [pilot, soldier]);
+        // She is pulled out, alive, and the 100 posted to her is kept,
+        // not dealt.
+        if let Some(her) = w.objects.get(&PLAYER) {
+            assert_eq!(her.vehicle, None, "she is pulled out of it");
+            assert_eq!(w.wreck_damage, [(PLAYER, heli, crate::api::WRECK_DAMAGE)]);
+        }
+    }
+
+    // `Rider_AbortHijack` (0x822A3758) from the rider death handler: a
+    // hijack of the vehicle that died is given up.
+    #[test]
+    fn a_hijack_of_a_vehicle_that_dies_is_aborted() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let (tank, other) = {
+            let mut w = m.world.borrow_mut();
+            let tank = w.spawn("M1A2".into(), [0.0; 3], 0.0);
+            let other = w.spawn("M1A2".into(), [0.0; 3], 0.0);
+            let crew = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            w.hijack.current = Some((PLAYER, crew, tank));
+            w.take_commands();
+            (tank, other)
+        };
+        // Another vehicle's death leaves it be.
+        m.kill(other);
+        assert!(m.world.borrow().hijack.current.is_some());
+        m.kill(tank);
+        let w = m.world.borrow();
+        assert_eq!(w.hijack.current, None);
+        assert!(w.commands.contains(&crate::api::Command::Hijack(
+            crate::hijack::HijackCommand::Aborted { hero: PLAYER }
+        )));
+        assert!(w.commands.contains(&crate::api::Command::Hijack(
+            crate::hijack::HijackCommand::AbortDone { hero: PLAYER }
+        )));
     }
     #[test]
     fn a_death_and_a_state_change_reach_the_objects_script_once() {
