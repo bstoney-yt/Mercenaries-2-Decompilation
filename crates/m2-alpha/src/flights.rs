@@ -172,6 +172,42 @@ pub struct Hanging {
     pub hung: Vec<(usize, Mat4)>,
 }
 
+/// Which seat a rider the scripts seated sits in: the driver's, or the
+/// passengers' in the order they were seated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seated {
+    Driver,
+    Passenger(usize),
+}
+
+/// Where a rider of a vehicle placed by `place` (model to world) gets
+/// out: the entrance their seat is left through
+/// ([`m2_engine::seats::VehicleSeats::exit_of`], 0x8229C190; a passenger's
+/// seat by [`m2_engine::seats::VehicleSeats::passenger_seat`]), at its
+/// hardpoint, as the 360's `Rider_BeginExit` (0x822A1A28) sets a rider
+/// out at their exit. With no such entrance in `spec`, beside the vehicle:
+/// 3 m out, passengers on alternate sides a metre further back each pair
+/// (invented: the 360's `Rider_PlaceAtExit` is not traced).
+pub fn exit_point(spec: Option<&VehicleSpec>, place: Mat4, seated: Seated) -> Vec3 {
+    let hardpoint = spec.and_then(|s| {
+        let seats = s.seating.as_ref()?;
+        let seat = match seated {
+            Seated::Driver => seats.driver()?,
+            Seated::Passenger(k) => seats.passenger_seat(k)?,
+        };
+        s.entrance_at(seats.exit_of(seat)?.name)
+    });
+    let local = hardpoint.unwrap_or_else(|| {
+        let k = match seated {
+            Seated::Driver => 0,
+            Seated::Passenger(k) => k,
+        };
+        let side = if k % 2 == 0 { 3.0 } else { -3.0 };
+        Vec3::new(side, 0.0, -((k / 2) as f32))
+    });
+    place.transform_point3(local)
+}
+
 /// A delivery's helicopter: the scripts' object and its pilot, its model
 /// and the sound bank its template names, if known.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -786,6 +822,14 @@ impl Flights {
             .iter()
             .filter(|c| c.falling.is_none() && !c.broken)
             .map(|c| c.guid)
+    }
+
+    /// Where a rider the scripts seated in helicopter `copter` gets out,
+    /// in the world ([`exit_point`]). `None`: no such helicopter in flight.
+    pub fn passenger_exit(&self, copter: u32, seated: Seated) -> Option<Vec3> {
+        let f = self.flights.iter().find(|f| f.copter == copter)?;
+        let spec = f.model.and_then(|m| self.specs.get(&m));
+        Some(exit_point(spec, self.body(f), seated))
     }
 
     /// Whether `pilot` is flying a delivery.
@@ -1481,6 +1525,35 @@ fn floor_under(physics: &Physics, was: Vec3, fall: f32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // With no exit entrance known, riders get out beside the vehicle:
+    // passengers on alternate sides, a pair a metre further back, turned
+    // with it.
+    #[test]
+    fn riders_without_an_exit_get_out_beside_the_vehicle() {
+        let place = Mat4::from_translation(Vec3::new(10.0, 5.0, 0.0));
+        let near = |a: Vec3, b: Vec3| a.distance(b) < 1e-4;
+        assert!(near(
+            exit_point(None, place, Seated::Passenger(0)),
+            Vec3::new(13.0, 5.0, 0.0)
+        ));
+        assert!(near(
+            exit_point(None, place, Seated::Passenger(1)),
+            Vec3::new(7.0, 5.0, 0.0)
+        ));
+        assert!(near(
+            exit_point(None, place, Seated::Passenger(2)),
+            Vec3::new(13.0, 5.0, -1.0)
+        ));
+        let turned = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(10.0, 5.0, 0.0),
+        );
+        assert!(near(
+            exit_point(None, turned, Seated::Driver),
+            Vec3::new(10.0, 5.0, -3.0)
+        ));
+    }
 
     const COPTER: Copter = Copter {
         guid: 1,

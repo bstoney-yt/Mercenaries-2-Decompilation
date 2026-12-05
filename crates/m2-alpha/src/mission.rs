@@ -49,7 +49,7 @@ use m2_math::glam::Vec3;
 
 use crate::combat::{self, Weapon};
 use crate::config::Config;
-use crate::flights::{Copter, Leaves, Load};
+use crate::flights::{Copter, Leaves, Load, Seated, exit_point};
 use crate::game::{Game, Put, get_out, place};
 use crate::gamehud::{HudCall, Plain, RadarRegion};
 use crate::hero::Hero;
@@ -1262,6 +1262,14 @@ struct Fleet {
     /// Let go by a delivery's helicopter, falling from where they hung:
     /// not placed afresh when the scripts move them to the drop point.
     dropped: HashSet<u32>,
+    /// The scripts' passengers seated in a vehicle of theirs, by person:
+    /// the vehicle, and which of its passengers they are (in the order
+    /// seated). They get out at its exits
+    /// ([`crate::flights::Flights::passenger_exit`]).
+    passengers: HashMap<u32, (u32, Seated)>,
+    /// Set out of a delivery's helicopter at its exit: not placed afresh
+    /// where `Ai.Deploy` moves them (round the helicopter).
+    set_out: HashSet<u32>,
     /// Those let go, by the scripts' time until which the scripts keep
     /// them at the drop point as they fall and land.
     landing: HashMap<u32, f64>,
@@ -7123,6 +7131,89 @@ pub(crate) fn dry_spot(
 }
 
 /// Whether `guid` is a layer entity that places a person.
+/// A rider the scripts seated in a vehicle of theirs, put out of it (a
+/// soldier delivery's, by `Ai.Deploy` once the helicopter has landed),
+/// gets out at their seat's exit ([`exit_point`]: of the helicopter in
+/// flight, else of the scene's vehicle, else where the scripts hold it),
+/// and then, from the 360 code (`Rider_SnapToGroundOrFall`, 0x822A23F8),
+/// stands where they are, is put on the ground, or falls
+/// ([`m2_engine::seats::set_down`]). The ground is looked for from 2 m
+/// over the exit, past vehicles and people (invented: the 360's probe,
+/// 0x822ED5D8, is not traced). They come into play there. False when
+/// they weren't aboard (in play already: left as before) or there's no
+/// such vehicle.
+fn set_out_at_exit(
+    (flights, vehicles, world): (
+        &crate::flights::Flights,
+        &[crate::scene::ParkedVehicle],
+        Option<&m2_engine::World>,
+    ),
+    people: &mut crate::npc::People,
+    mission: &Mission,
+    fleet: &mut Fleet,
+    guid: u32,
+) -> bool {
+    use m2_engine::seats::{SetDown, set_down};
+    let Some(&(vehicle, seated)) = fleet.passengers.get(&guid) else {
+        return false;
+    };
+    let exit = flights
+        .passenger_exit(vehicle, seated)
+        .or_else(|| {
+            let v = vehicles.iter().find(|v| v.guid == Some(vehicle))?;
+            let place = world?.physics.vehicle_transform(v.id?)?;
+            Some(exit_point(Some(&v.spec), place, seated))
+        })
+        .or_else(|| {
+            let w = mission.world().borrow();
+            let o = w.objects.get(&vehicle)?;
+            let place = m2_math::glam::Mat4::from_rotation_translation(
+                m2_math::glam::Quat::from_rotation_y(o.yaw),
+                Vec3::from(o.position),
+            );
+            Some(exit_point(None, place, seated))
+        });
+    let (Some(exit), Some(world)) = (exit, world) else {
+        return false;
+    };
+    let from = exit + Vec3::Y * 2.0;
+    let ground = world
+        .physics
+        .cast_ray_fixed(from, Vec3::NEG_Y, 400.0)
+        .map(|(d, _)| from.y - d);
+    let (at, falls) = match set_down(exit.y, ground) {
+        SetDown::Stay => (exit, false),
+        SetDown::Ground(g) => (exit.with_y(g), false),
+        SetDown::Fall => (exit, true),
+    };
+    if !people.set_out(guid, at, falls) {
+        return false;
+    }
+    fleet.passengers.remove(&guid);
+    fleet.set_out.insert(guid);
+    eprintln!(
+        "people: {guid:08x} gets out of {vehicle:#x} ({seated:?}) at {at:.1}{}",
+        match ground {
+            Some(g) => format!(", {:.2} m over the ground", exit.y - g),
+            None => ", no ground found".into(),
+        } + if falls { ": falls" } else { "" }
+    );
+    true
+}
+
+/// Whether the scripts' object `vehicle` is a helicopter (its template's
+/// physics is `_HelicopterPhysics`).
+fn script_helicopter(game: &Game, mission: &Mission, vehicle: u32) -> bool {
+    let Some(world) = game.scene.world.as_ref() else {
+        return false;
+    };
+    let w = mission.world().borrow();
+    w.objects.get(&vehicle).is_some_and(|o| {
+        world.index.template_db.get(&o.name).and_then(|t| t.vehicle)
+            == Some(m2_engine::world::VehicleKind::Helicopter)
+    })
+}
+
 fn is_spawn(world: &m2_engine::World, guid: u32) -> bool {
     world.index.spawns.iter().any(|s| s.entity == guid)
 }
@@ -9036,6 +9127,52 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 .follow(*guid, target.is_some().then_some(*near));
             return false;
         }
+        // One the scripts seated in a vehicle of theirs (a soldier
+        // delivery's riders, its pilot) gets out at its exit
+        // ([`set_out_at_exit`]).
+        Command::ExitVehicle(guid)
+            if *guid != PLAYER && fleet.passengers.contains_key(guid) && {
+                let place = (
+                    &game.scene.flights,
+                    &game.scene.vehicles[..],
+                    game.scene.world.as_ref(),
+                );
+                set_out_at_exit(place, &mut game.scene.people, mission, fleet, *guid)
+            } =>
+        {
+            return false;
+        }
+        // Made by the scripts and seated at once in a helicopter of theirs
+        // (a soldier delivery's riders and pilot, a pursuit helicopter's,
+        // made with it in the air): aboard from the start, out of play,
+        // as the 360 makes them in their seats, not falling from where
+        // they were made; their seat noted, to get out by its exit.
+        // Others the scripts seat at once (a tank's commander) are left
+        // as before.
+        Command::EnterVehicle {
+            guid,
+            vehicle,
+            seat,
+            ..
+        } if *guid != PLAYER
+            && fleet.riding != Some(*vehicle)
+            && script_helicopter(game, mission, *vehicle)
+            && game.scene.people.seat_made(*guid) =>
+        {
+            let seated = if seat.eq_ignore_ascii_case("d") {
+                Seated::Driver
+            } else {
+                let k = fleet
+                    .passengers
+                    .values()
+                    .filter(|(v, s)| *v == *vehicle && matches!(s, Seated::Passenger(_)))
+                    .count();
+                Seated::Passenger(k)
+            };
+            fleet.passengers.insert(*guid, (*vehicle, seated));
+            eprintln!("people: {guid:08x} made in their seat ({seated:?}) in {vehicle:#x}");
+            return false;
+        }
         // A follower gets into her vehicle (`MrxFollow`: `Vehicle.Enter(v,
         // actor, "p")`) and rides it, out of play, or gets out beside her.
         Command::EnterVehicle { guid, .. } | Command::ExitVehicle(guid) if *guid != PLAYER => {
@@ -9065,6 +9202,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         // A delivery's load let go: falling from where it hung.
         Command::Move { guid, .. } if fleet.dropped.remove(guid) => return false,
+        // Set out at their helicopter's exit: not moved round it.
+        Command::Move { guid, .. } if fleet.set_out.remove(guid) => return false,
         // Moved by the scripts: a vehicle is placed afresh where they now
         // say, with her back in it if she was driving it; a layer's model
         // or person just moves.
