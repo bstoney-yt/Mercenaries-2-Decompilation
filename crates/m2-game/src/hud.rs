@@ -175,9 +175,18 @@ pub struct Marker {
     /// values; [`MARKER_NEAR`] and [`MARKER_FAR`] when it gives none.
     pub near: f32,
     pub far: f32,
-    /// The call's two sizes (its third and eleventh arguments: 32 and 32
-    /// in the first contract's); which is for what isn't known yet.
-    pub sizes: [f32; 2],
+    /// Its size on the screen (the call's third argument; 32 in the first
+    /// contract's): the 360 keeps half of it, the icon's half-width
+    /// (`Gui._MarkerAdd`, 0x8231AEE8).
+    pub size: f32,
+    /// Its edge distance, metres (the call's eleventh argument; -1 when
+    /// left out): within it over the ground, the blip is held on the
+    /// screen's edge (from the 360 code, 0x8231AEE8 and the blip drawer
+    /// 0x82375DB0). At 0 or below it never is.
+    pub edge: f32,
+    /// Its group (the call's twelfth argument when it is a string): the
+    /// HUD draws only the nearest few of each group (0x82377B08).
+    pub group: Option<String>,
     /// The call's last argument ("2D only"): its fade measures the
     /// distance over the ground, leaving height out (from the 360 code).
     pub flat: bool,
@@ -755,7 +764,12 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 height: f(7, 0.0),
                 near: f(8, f64::from(MARKER_NEAR)),
                 far: f(9, f64::from(MARKER_FAR)),
-                sizes: [f(2, 0.0), f(10, 0.0)],
+                size: f(2, 0.0),
+                edge: f(10, -1.0),
+                group: match a.get(11) {
+                    Some(Value::String(s)) => Some(s.to_string_lossy()),
+                    _ => None,
+                },
                 flat: matches!(a.get(12), Some(Value::Boolean(true))),
                 // A list of missions (a race's gates pass one) gives its
                 // first.
@@ -1211,7 +1225,7 @@ mod tests {
             // The call's own fade is kept, not the defaults.
             assert_eq!((m.target, m.height), (Some(734_801), 2.0));
             assert_eq!((m.near, m.far), (5.0, 175.0));
-            assert_eq!((m.sizes, m.flat), ([32.0, 32.0], false));
+            assert_eq!((m.size, m.edge, m.flat), (32.0, 32.0, false));
         }
         host.lua()
             .load(

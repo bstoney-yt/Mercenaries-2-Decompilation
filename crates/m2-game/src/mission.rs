@@ -4676,7 +4676,7 @@ mod tests {
         assert_eq!(blip.icon, "pickup_crate_2");
         assert_eq!(blip.colour, [255; 4]);
         assert_eq!((blip.height, blip.near, blip.far), (0.5, 16.0, 20.0));
-        assert_eq!(blip.sizes[0], 48.0);
+        assert_eq!(blip.size, 48.0);
         drop(w);
         m.lua().load("Marker.Remove(h)").exec().unwrap();
         assert!(m.world.borrow().hud.markers.is_empty());

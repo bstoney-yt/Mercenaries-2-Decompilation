@@ -238,6 +238,14 @@ pub struct MarkerView {
     /// Its size as the scripts ask (the call's first size, 32 in the first
     /// contract's).
     pub size: f32,
+    /// Its edge distance, metres (-1: never held on the screen's edge;
+    /// [`crate::blip::place`]).
+    pub edge: f32,
+    /// Its group, of which only the nearest few are drawn
+    /// ([`crate::blip::within_limit`]).
+    pub group: Option<String>,
+    /// Its pulse's colour while it pulses (`Marker.Pulse`).
+    pub pulse: Option<[u8; 3]>,
 }
 
 impl MarkerView {
@@ -5710,8 +5718,8 @@ impl MissionLink {
         let objectives = objective_texts(mission, hud);
         let markers = hud
             .markers
-            .values()
-            .filter_map(|m| {
+            .iter()
+            .filter_map(|(handle, m)| {
                 let g = m.target?;
                 let o = w.objects.get(&g)?;
                 let at = self
@@ -5726,7 +5734,10 @@ impl MissionLink {
                     near: m.near,
                     far: m.far,
                     flat: m.flat,
-                    size: m.sizes[0],
+                    size: m.size,
+                    edge: m.edge,
+                    group: m.group.clone(),
+                    pulse: hud.pulses.get(handle).copied(),
                 })
             })
             .collect();
@@ -7601,7 +7612,7 @@ fn follow_markers(
                 m.height,
                 m.near,
                 m.far,
-                m.sizes,
+                (m.size, m.edge),
                 m.flat,
                 if marked.contains_key(&g) {
                     ", over the soldier it placed"
@@ -11860,6 +11871,9 @@ mod tests {
             far: 175.0,
             flat: false,
             size: 32.0,
+            edge: -1.0,
+            group: None,
+            pulse: None,
         };
         assert_eq!(m.label(), "deliverable");
         // Close by it shows in full: the beta hid it within `near`.
@@ -11894,6 +11908,9 @@ mod tests {
             far: m2_game::hud::MARKER_FAR,
             flat: false,
             size: 32.0,
+            edge: -1.0,
+            group: None,
+            pulse: None,
         };
         // 5 m off: shown (the beta's 5 m default hid it there).
         assert_eq!(m.alpha_from(Vec3::new(3.0, 0.0, 0.0)), 1.0);

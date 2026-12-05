@@ -20,8 +20,9 @@
 //! the window's; with it the icon sits in the backing's box over its tab,
 //! as the 360 footage shows (round 1 of the footage thread, 00:05:13).
 //! The squares are taken as square (the renderer's width also takes a
-//! factor, +0x2BD0, not identified). The marker shown for camera mode 4
-//! (100 m) is not drawn: that mode isn't identified.
+//! factor, +0x2BD0, not identified). Camera kind 4 is the binoculars'
+//! (from the 360 code, the binocular camera 0x820EC8D8): through them the
+//! HUD's second view is used, the scripts' second reach (100 m).
 
 use egui::{Pos2, Rect, pos2, vec2};
 use m2_math::glam::Vec3;
