@@ -39,7 +39,7 @@ use crate::tuning::Table;
 /// `PhysicalLink`'s field naming the template it links (name unknown).
 const LINK: u32 = 0x5470_4554;
 /// `ControllerVelocity`'s multiple of `Velocity` when a person fires it.
-const HUMAN_BOOST: u32 = 0xf3f6_f0a9;
+pub(crate) const HUMAN_BOOST: u32 = 0xf3f6_f0a9;
 /// `ProjectilePhysics`' `DamageMinimum`, `DamageDropoffStart` and
 /// `DamageDropoffStop` (metres: the carbine round's 15 and 50 m, the
 /// shotgun's 5 and 50, the heavy machine gun's 20 and 300) and
@@ -379,6 +379,14 @@ pub struct Ammo {
     pub model: Option<u32>,
     /// It sticks where it lands (`Sticky`).
     pub sticky: bool,
+}
+
+/// How fast a round leaves a person's gun, m/s: its `Velocity` times its
+/// `HumanBoost` (at least 1), with no `MaxVelocity` cap. From the 360
+/// code: `Projectile_Launch` 0x82298208 multiplies the launch speed by
+/// `HumanBoost` when a person fires it and caps it nowhere.
+pub fn person_speed(velocity: f32, human_boost: f32) -> f32 {
+    velocity * human_boost.max(1.0)
 }
 
 impl Ammo {

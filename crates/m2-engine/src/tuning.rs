@@ -1963,6 +1963,13 @@ pub struct HandGun {
     /// how far off a soldier's facing he fires it
     /// ([`crate::weapons::ai_hand_arc`]).
     pub aim_ai: f32,
+    /// How fast its round flies fired by a soldier, m/s: the round's
+    /// `ControllerVelocity` `Velocity` times `HumanBoost`, no
+    /// `MaxVelocity` cap ([`crate::weapons::person_speed`]); 0 where the
+    /// round gives none.
+    pub speed: f32,
+    /// Its round's `GravityScale` (0: it flies straight).
+    pub fall: f32,
 }
 
 impl HandGun {
@@ -1980,6 +1987,8 @@ impl HandGun {
             hint: w.hint,
             pellets: w.pellets,
             aim_ai: w.aim_ai,
+            speed: crate::weapons::person_speed(w.ammo.velocity, w.ammo.human_boost),
+            fall: w.ammo.gravity,
         }
     }
 }
@@ -1990,6 +1999,7 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
     let physics = Table::new(db, "ProjectilePhysics");
     let key = Table::new(db, "DamageKey");
     let hint = Table::new(db, "WeaponHint");
+    let velocity = Table::new(db, "ControllerVelocity");
     let models = db.hashes("ModelName");
     weapon
         .templates()
@@ -2023,6 +2033,15 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
                         .float(r, name_hash("MaxAimAngleAi"))
                         .unwrap_or(15.0)
                         .to_radians(),
+                    speed: velocity.of_template(ammo).first().map_or(0.0, |&v| {
+                        crate::weapons::person_speed(
+                            velocity.float(v, name_hash("Velocity")).unwrap_or(0.0),
+                            velocity
+                                .float(v, crate::weapons::HUMAN_BOOST)
+                                .unwrap_or(1.0),
+                        )
+                    }),
+                    fall: physics.get(ammo, "GravityScale").unwrap_or(0.0),
                 },
             ))
         })
