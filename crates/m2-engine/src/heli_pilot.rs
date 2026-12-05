@@ -96,6 +96,38 @@ pub struct Slung {
     pub under: bool,
 }
 
+/// A drop on the move (from the 360 code, `TaskHeliDeliver_Think`
+/// 0x822AFA18, the goal's flag set): the helicopter at `at`, its load at
+/// `load` moving at `velocity`, the drop point `target`. It aims ahead
+/// along the way to the point, 0.75 of the distance left across the
+/// ground and at most 50 m, at the point's height (`Some`); within 10 m
+/// it hovers over the point (`None`). It lets go (`true`) when it is
+/// slow (speed² under 1) with the load within 5 m across of the point;
+/// or when it heads at the point, the load is under 20 m over it, the
+/// helicopter within 30 m across, and where the load would land has
+/// passed the point and lies within 15 m of it. The load would land
+/// where the helicopter is plus its velocity across the ground for the
+/// fall time `sqrt(2 h / 9)`, `h` the load's height over the point.
+pub fn moving_drop(at: Vec3, load: Vec3, velocity: Vec3, target: Vec3) -> (Option<Vec3>, bool) {
+    let way = (target - at).with_y(0.0);
+    let d2 = way.length_squared();
+    let d = d2.sqrt();
+    let aim = (d > 10.0).then(|| {
+        let ahead = (0.75 * d).min(50.0);
+        let dir = way / d;
+        Vec3::new(at.x + dir.x * ahead, target.y, at.z + dir.z * ahead)
+    });
+    let v = velocity.with_y(0.0);
+    let h = load.y - target.y;
+    let fall = (h * (2.0 / 9.0)).max(0.0).sqrt();
+    let lands = Vec3::new(at.x + v.x * fall, at.y, at.z + v.z * fall);
+    let across = |p: Vec3| (target - p).with_y(0.0).length_squared();
+    let slow = v.length_squared() < 1.0 && across(load) < 25.0;
+    let past = (target - lands).with_y(0.0).dot(v) < 0.0;
+    let run = way.dot(v) > 0.0 && past && h < 20.0 && d2 < 900.0 && across(lands) < 225.0;
+    (aim, slow || run)
+}
+
 /// `x` held to -1..1, as each controller holds its message.
 fn unit(x: f32) -> f32 {
     x.clamp(-1.0, 1.0)
@@ -407,11 +439,15 @@ impl HeliPilot {
     /// way it heads (0x822AF900). The task never ends of itself. Which
     /// of the facing and floor flags the 360 hands 0x822D43A8 and
     /// 0x822D39F0 here is not traced (taken as below).
+    ///
+    /// With the order's flag (`Ai.Deliver`'s sixth argument, which
+    /// 0x822DC468 makes the goal's +0x3C) it drops on the move instead
+    /// ([`moving_drop`]).
     #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &mut self,
         target: Vec3,
-        drop: f32,
+        (drop, moving): (f32, bool),
         half_wide: f32,
         size: (f32, f32),
         world: &mut dyn PilotWorld,
@@ -423,6 +459,17 @@ impl HeliPilot {
             let stick = self.fly_round_to(away, 1.0, true, true, size, world, dt);
             return (stick, false);
         };
+        if moving {
+            // The load swings under it: its velocity taken as the
+            // helicopter's (the 360 asks the held body for its own).
+            let velocity = self.turn * self.along;
+            let (aim, go) = moving_drop(self.at, load.at, velocity, target);
+            let stick = match aim {
+                Some(aim) => self.fly_to(aim, 1.0, true),
+                None => self.fly_to(target, 1.0, false),
+            };
+            return (stick, go);
+        }
         let across = (target - load.at).with_y(0.0).length();
         if across > half_wide {
             self.face = self.heading;
@@ -995,6 +1042,54 @@ mod tests {
     // Delivering, it lets its load go once over the point and its load's
     // underside within the drop height, then hovers its `MinAltitude`
     // up; with nothing slung it flies on ahead (0x822AFA18, 0x822AF900).
+    /// Dropping on the move: it aims 0.75 of the way (at most 50 m)
+    /// ahead and hovers within 10 m; it lets go running in low once the
+    /// load's landing has passed the point and lies within 15 m, or
+    /// slow over the point (0x822AFA18).
+    #[test]
+    fn a_moving_drop_lets_go_when_the_load_would_land_on_the_point() {
+        let target = Vec3::new(0.0, 0.0, 100.0);
+        let (aim, go) = moving_drop(
+            Vec3::new(0.0, 30.0, 0.0),
+            Vec3::new(0.0, 20.0, 0.0),
+            Vec3::Z * 20.0,
+            target,
+        );
+        assert_eq!(aim, Some(Vec3::new(0.0, 0.0, 50.0)));
+        assert!(!go);
+        let (aim, _) = moving_drop(
+            Vec3::new(0.0, 30.0, 60.0),
+            Vec3::new(0.0, 20.0, 60.0),
+            Vec3::Z * 20.0,
+            target,
+        );
+        assert_eq!(aim, Some(Vec3::new(0.0, 0.0, 90.0)));
+        // 10 m up at 20 m/s: falls 1.49 s, 29.8 m on.
+        let at = |z: f32| (Vec3::new(0.0, 15.0, z), Vec3::new(0.0, 10.0, z));
+        let (h, l) = at(70.1);
+        assert!(
+            !moving_drop(h, l, Vec3::Z * 20.0, target).1,
+            "would land short of it"
+        );
+        let (h, l) = at(80.0);
+        assert!(
+            moving_drop(h, l, Vec3::Z * 20.0, target).1,
+            "lands just past"
+        );
+        let (h, l) = at(95.0);
+        assert!(
+            !moving_drop(h, l, Vec3::Z * 20.0, target).1,
+            "lands too far past"
+        );
+        let (aim, go) = moving_drop(
+            Vec3::new(3.0, 8.0, 99.0),
+            Vec3::new(3.0, 2.0, 99.0),
+            Vec3::X * 0.5,
+            target,
+        );
+        assert_eq!((aim, go), (None, true));
+    }
+
     #[test]
     fn it_lets_its_load_go_over_the_point_and_low() {
         let mut p = pilot();
@@ -1011,7 +1106,14 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (_, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (_, gone) = p.deliver(
+            target,
+            (0.5, false),
+            6.0,
+            (3.0, 12.0),
+            &mut Open,
+            1.0 / 60.0,
+        );
         assert!(gone);
         // Too high yet: it comes down onto the point.
         p.sense(
@@ -1021,7 +1123,14 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (stick, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (stick, gone) = p.deliver(
+            target,
+            (0.5, false),
+            6.0,
+            (3.0, 12.0),
+            &mut Open,
+            1.0 / 60.0,
+        );
         assert!(!gone && stick.lift < 0.0, "{stick:?}");
         // Unladen: on ahead, the way it heads.
         p.load = None;
@@ -1032,7 +1141,14 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (stick, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (stick, gone) = p.deliver(
+            target,
+            (0.5, false),
+            6.0,
+            (3.0, 12.0),
+            &mut Open,
+            1.0 / 60.0,
+        );
         assert!(!gone && stick.ahead > 0.9, "{stick:?}");
     }
 

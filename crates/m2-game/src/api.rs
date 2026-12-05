@@ -218,6 +218,13 @@ impl Object {
 /// Something a script asked the game to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// `Ai.Deliver`'s sixth argument was true: helicopter `guid` drops its
+    /// load on the move (from the 360 code: 0x82311C50 keeps it in the
+    /// order, 0x822DC468 makes it the goal's +0x3C, and 0x822AFA18 takes
+    /// that branch).
+    DeliverOnTheMove {
+        guid: u32,
+    },
     /// What a script asked of a vehicle ([`crate::vehicle_state`]).
     Vehicle(crate::vehicle_state::VehicleCommand),
     /// A hijack's own requests (`crate::hijack`).
@@ -5055,6 +5062,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             haste: num(a.get(4)),
             path: None,
         });
+        if location.is_some() && matches!(a.get(5), Some(Value::Boolean(true))) {
+            w.commands.push(Command::DeliverOnTheMove { guid });
+        }
         // From the 360 code (0x82311c50): false, once it has a place to go;
         // nothing without one.
         if location.is_none() {

@@ -121,7 +121,7 @@ fn fly(j: &mut Jet, dt: f32) -> bool {
 
 impl Strikes {
     /// Starts what command `c` flies, if it is a strike's.
-    pub fn start(&mut self, c: &Command, templates: &Templates) {
+    pub fn start(&mut self, c: &Command, templates: &Templates, physics: Option<&Physics>) {
         match c {
             Command::Flyby {
                 guid,
@@ -130,7 +130,10 @@ impl Strikes {
                 to,
                 speed,
             } => {
-                let (from, to) = (Vec3::from(*from), Vec3::from(*to));
+                let (from, mut to) = (Vec3::from(*from), Vec3::from(*to));
+                if let Some(physics) = physics {
+                    to.y = clear_height(physics, to, PLANE_SIZE * 0.5);
+                }
                 let model = templates.get(what).and_then(|t| t.model);
                 let sound_set = templates
                     .id(what)
@@ -167,7 +170,12 @@ impl Strikes {
                 self.wanted.extend(model);
                 let speed = info.map_or(0.0, |i| i.speed);
                 let velocity = match launch {
-                    Launch::Velocity(v) => Vec3::from(*v),
+                    // The template's own speed, when it has one, along
+                    // the way given (0x82391B88).
+                    Launch::Velocity(v) if speed > 0.0 => {
+                        Vec3::from(*v).normalize_or(Vec3::NEG_Y) * speed
+                    }
+                    Launch::Velocity(v) | Launch::Exact(v) => Vec3::from(*v),
                     Launch::Along(d) => {
                         Vec3::from(*d).normalize_or(Vec3::NEG_Y)
                             * if speed > 0.0 { speed } else { FALL_SPEED }
@@ -254,15 +262,40 @@ impl Strikes {
                     );
                     s.at + dir * d
                 });
+            // Its fuse (from the 360 code, `Ordnance_FuseStep` 0x82391678).
             let off = match &s.fuse {
-                // Opens when what lies ahead is this near.
-                Fuse::Obstructed(near) => physics
-                    .cast_ray(s.at, dir, length + near)
-                    .map(|_| s.at)
-                    .or(hit),
+                // A ray ahead along its way, speed x dt x 2 + the value
+                // long, meeting something within the value (the 360 casts
+                // it one frame and reads it the next, with its template's
+                // speed; here the ordnance's own, at once); or the
+                // water test below.
+                &Fuse::Obstructed(near) => {
+                    let ray = s.velocity.length() * dt * 2.0 + near;
+                    let met = physics
+                        .cast_ray(s.at, dir, ray)
+                        .is_some_and(|(d, _)| d <= near);
+                    // Heading down, the point the value ahead under the
+                    // sea's surface (0x821D15A0, the water's height with
+                    // its waves) and at or under 0: it opens over water.
+                    let under = dir.y < 0.0 && {
+                        let ahead = s.at + dir * near;
+                        ahead.y <= 0.0
+                            && physics
+                                .water_at(ahead.x, ahead.z)
+                                .is_some_and(|w| ahead.y <= w)
+                    };
+                    (met || under).then_some(s.at).or(hit)
+                }
                 Fuse::Distance(far) if s.travelled + length >= *far => {
                     Some(s.at + dir * (far - s.travelled).max(0.0))
                 }
+                &Fuse::Time(after) if s.age >= after => Some(s.at),
+                // Within the value of its target; without one, on impact.
+                &Fuse::Proximity(near) => s
+                    .target
+                    .filter(|t| t.distance(s.at) <= near)
+                    .map(|_| s.at)
+                    .or(hit),
                 _ => hit,
             }
             .or_else(|| s.timer.filter(|&t| s.age >= t).map(|_| s.at));
@@ -305,6 +338,30 @@ impl Strikes {
     }
 }
 
+/// A plane's size when its physics gives none, m (from the 360 code,
+/// 0x82392AE8: its physics record's +0x90, else 10). Which planes give
+/// one isn't read here, so every flyby takes this.
+const PLANE_SIZE: f32 = 10.0;
+
+/// How high a flyby passes over its mark `to` (from the 360 code,
+/// 0x82392AE8): its altitude, raised to clear what is there by `half`
+/// (half its size): the ground's height plus `half`, and the top of
+/// anything within `half` of the mark plus `half`. The ground and the
+/// tops are found by rays straight down at the mark and `half` from it
+/// each way (the 360 asks the ground and each object's box).
+fn clear_height(physics: &Physics, to: Vec3, half: f32) -> f32 {
+    const LOOK: f32 = 3000.0;
+    [Vec3::ZERO, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
+        .into_iter()
+        .filter_map(|o| {
+            let top = Vec3::new(to.x, LOOK * 0.5, to.z) + o * half;
+            physics
+                .cast_ray(top, Vec3::NEG_Y, LOOK)
+                .map(|(d, _)| top.y - d + half)
+        })
+        .fold(to.y, f32::max)
+}
+
 /// Turns `velocity` towards `target` by at most `turn` degrees a second,
 /// if it lies within `cone` degrees of where it is heading.
 fn home(velocity: &mut Vec3, at: Vec3, target: Vec3, cone: f32, turn: f32, dt: f32) {
@@ -324,6 +381,24 @@ fn home(velocity: &mut Vec3, at: Vec3, target: Vec3, cone: f32, turn: f32, dt: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flyby over a 20 m tower passes 5 m over its top, and over open
+    /// ground keeps its altitude (0x82392AE8).
+    #[test]
+    fn a_flyby_clears_what_stands_at_its_mark() {
+        let mut physics = crate::npc::tests::ground();
+        physics.add_static(
+            m2_engine::StaticKey::Entity(5),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(2.0, 10.0, 2.0)),
+            Vec3::new(0.0, 10.0, 0.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let over = clear_height(&physics, Vec3::new(3.0, 12.0, 0.0), 5.0);
+        assert!((over - 25.0).abs() < 0.2, "{over}");
+        let open = clear_height(&physics, Vec3::new(200.0, 40.0, 0.0), 5.0);
+        assert_eq!(open, 40.0);
+    }
 
     #[test]
     fn homing_turns_no_faster_than_its_rate() {
@@ -354,6 +429,7 @@ mod tests {
                 owner: Some(1),
             },
             &Templates::default(),
+            None,
         );
         let physics = Physics::default();
         let (_, before, _) = s.ordnance().next().unwrap();
@@ -376,6 +452,7 @@ mod tests {
                 speed: 100.0,
             },
             &Templates::default(),
+            None,
         );
         let physics = Physics::default();
         for _ in 0..30 {
@@ -420,6 +497,7 @@ mod tests {
                 speed: 40.0,
             },
             &Templates::default(),
+            None,
         );
         let run_in = Vec3::new(50.0, 0.0, -300.0).length();
         let physics = Physics::default();
