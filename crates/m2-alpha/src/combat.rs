@@ -7621,10 +7621,28 @@ impl Combat {
                 });
             }
             Some(i) => {
+                // A thousand times past the head node (from the 360 code:
+                // 0x8228BB90, 0x8228BFA8).
+                let head = f.people.npcs[i].node_world(m2_engine::weapons::HEAD_NODE);
+                let headshot = head.is_some_and(|p| m2_engine::weapons::headshot(at, dir, p));
+                if headshot {
+                    eprintln!("rifle: headshot on person {i} at {flown:.1} m");
+                }
+                let scale = if headshot {
+                    m2_engine::weapons::HEADSHOT_SCALE
+                } else {
+                    1.0
+                };
                 let key = shot.ammo.and_then(|a| a.key);
                 let hero = shot.ammo.map_or(1.0, |a| a.hero);
-                if self.round_on_person(f.people, i, (damage, hero), key, dir * SHOT_PUSH, Some(at))
-                {
+                if self.round_on_person(
+                    f.people,
+                    i,
+                    (damage * scale, hero),
+                    key,
+                    dir * SHOT_PUSH,
+                    Some(at),
+                ) {
                     self.remarks.push(Remark::Kill);
                 }
             }
@@ -10777,6 +10795,87 @@ mod tests {
         assert_eq!(people.npcs[1].character.velocity, before[1].1, "nor pushed");
         assert_eq!(combat.hp, hp, "she is not hurt");
         assert_eq!(player.character.velocity, her_v, "nor pushed");
+    }
+
+    /// Her rifle's round flies (no hitscan, 0x82297230): at 340 m/s a
+    /// soldier 30 m off is struck on its sixth 1/60 s step, not before, and
+    /// takes its damage over the 30 m it flew (0x82296940): 4.5 of the
+    /// carbine round's 6, as 10 m off it takes all 6.
+    #[test]
+    fn her_rifle_round_flies_and_falls_off_with_the_metres_it_flew() {
+        let dt = 1.0 / 60.0;
+        let carbine = m2_engine::weapons::Ammo {
+            template: 1,
+            velocity: 42.5,
+            max_velocity: 300.0,
+            human_boost: 8.0,
+            gravity: 0.0,
+            damage: 6.0,
+            damage_min: 3.0,
+            falloff: (15.0, 50.0),
+            dropoff: 0.1,
+            hero: 1.0,
+            key: None,
+            blast: None,
+            timer: None,
+            timer_blast: None,
+            homing: None,
+            model: None,
+            sticky: false,
+        };
+        let lost = |off: f32| -> (Vec<f32>, f32) {
+            let mut physics = ground();
+            let mut player = Player::new(0.0, 0.0, -50.0, None);
+            let mut people = People::default();
+            people.npcs.push(Npc::new(
+                0,
+                &rig(),
+                Vec3::new(0.0, 1.0, off),
+                std::f32::consts::PI,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            ));
+            for _ in 0..3 {
+                people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+            }
+            let arsenal = Arsenal::default();
+            let mut vehicles = Vec::new();
+            let mut combat = Combat::default();
+            let hp = people.npcs[0].hp;
+            let from = people.npcs[0].chest() - Vec3::Z * off;
+            combat.projectiles.push(Projectile::Bullet {
+                at: from,
+                velocity: Vec3::Z * carbine.human_speed(),
+                flown: 0.0,
+                shot: Shot {
+                    ammo: Some(carbine),
+                    damage: 0.0,
+                    firing: 0,
+                    round: Round::Bullet,
+                },
+            });
+            let mut after = Vec::new();
+            for _ in 0..8 {
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.fly(&mut field, dt);
+                after.push(hp - people.npcs[0].hp);
+            }
+            let last = *after.last().unwrap();
+            (after, last)
+        };
+        let (steps, far) = lost(30.0);
+        let first = steps.iter().position(|&l| l > 0.0);
+        assert_eq!(first, Some(5), "{steps:?}");
+        let (_, near) = lost(10.0);
+        assert!(near > 0.0 && far > 0.0);
+        assert!((far / near - 0.75).abs() < 0.02, "{far} {near}");
     }
 
     /// Her limp body lasts while she is down and goes when she is up

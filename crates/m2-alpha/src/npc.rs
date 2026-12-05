@@ -2952,6 +2952,19 @@ impl Npc {
         stick * self.motion.full_speed()
     }
 
+    /// Where node `hash` of their posed skeleton is in the world, if
+    /// their rig has it.
+    pub fn node_world(&self, hash: u32) -> Option<Vec3> {
+        let i = self
+            .rig
+            .skeleton
+            .name_hashes
+            .iter()
+            .position(|&h| h == hash)?;
+        let (nodes, _) = self.rig.posed();
+        Some((self.model_matrix() * *nodes.get(i)?).w_axis.truncate())
+    }
+
     /// Chest height, where shots aim.
     pub fn chest(&self) -> Vec3 {
         self.character.position + Vec3::Y * 1.3
