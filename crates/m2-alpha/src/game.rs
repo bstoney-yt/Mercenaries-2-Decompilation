@@ -4087,6 +4087,15 @@ impl Game {
                     }
                 }
             }
+            // The 360 first asks whether its bottom is under the sea's
+            // first wave there at all ([`m2_engine::sea::below`],
+            // 0x821A7DD0); inferred: from its box's bottom under its
+            // middle.
+            let middle = at.transform_point3((lo + hi) * 0.5);
+            let clock = world.physics.time();
+            if !m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
+                continue;
+            }
             if submerged_share(bottom, top, sea) < SINK_SHARE {
                 continue;
             }

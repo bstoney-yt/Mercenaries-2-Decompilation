@@ -714,39 +714,53 @@ fn sunlight(p: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(1.0, lit / 9.0, fade);
 }
 
-// The sea's waves: direction (radians), wavelength and amplitude (metres).
-// The game's water shader sums eight such waves (two sets of four) whose
-// constants its code sets at run time; these are invented to look calm,
-// spread around a wind from one side so no crest runs straight for long.
-var<private> WAVES: array<vec3<f32>, 8> = array<vec3<f32>, 8>(
-    vec3<f32>(0.3, 31.0, 0.3),
-    vec3<f32>(1.15, 23.0, 0.2),
-    vec3<f32>(-0.55, 13.0, 0.11),
-    vec3<f32>(0.75, 8.7, 0.06),
-    vec3<f32>(-0.15, 5.3, 0.035),
-    vec3<f32>(1.7, 3.1, 0.022),
-    vec3<f32>(-1.2, 1.9, 0.013),
-    vec3<f32>(0.45, 1.1, 0.007),
+// The sea's waves: direction (radians) and wavelength (metres); each one's
+// amplitude is its wavelength over 100. From the 360 code: the 20 waves
+// `Water_BuildWaves` (0x821D1B48) builds into its wave table, each a
+// deep-water wave under g = 9.18 (`m2_engine::sea`, which keeps the same
+// table for the sea's height). The 360 packs all 20 into its water
+// shader's one `Waves` constant (0x821D7610); how that shader sums them is
+// not readable, so this sums their slopes.
+var<private> WAVES: array<vec2<f32>, 20> = array<vec2<f32>, 20>(
+    vec2<f32>(0.319, 14.52),
+    vec2<f32>(-0.473, 12.24),
+    vec2<f32>(-0.297, 6.54),
+    vec2<f32>(-0.187, 6.06),
+    vec2<f32>(0.627, 5.04),
+    vec2<f32>(0.055, 4.08),
+    vec2<f32>(0.209, 3.66),
+    vec2<f32>(-0.165, 3.54),
+    vec2<f32>(-0.627, 3.24),
+    vec2<f32>(-0.132, 3.06),
+    vec2<f32>(0.638, 2.82),
+    vec2<f32>(-0.253, 2.52),
+    vec2<f32>(0.011, 2.34),
+    vec2<f32>(-0.253, 2.04),
+    vec2<f32>(-0.990, 2.04),
+    vec2<f32>(0.627, 1.68),
+    vec2<f32>(-0.825, 1.50),
+    vec2<f32>(-0.561, 1.26),
+    vec2<f32>(0.022, 1.08),
+    vec2<f32>(0.176, 0.96),
 );
 
-// The sea's normal at p (world x, z) after t seconds. Waves too short for
-// a pixel `footprint` metres wide fade out as the game's do (its
-// sat(2 - pixel length * OOWavelengthScale), PC round X), the scale taken
-// as material.water.w over the wavelength (inferred). Each wave's height swells and falls over
-// a few hundred metres so the pattern doesn't repeat evenly.
+// The sea's normal at p (world x, z) after t seconds: the slope of the
+// 360's waves, each lifting the water by -A cos(k (sin a x + cos a z) -
+// w t) as its `Water_SampleHeight` (0x821D1498) gives the first. Waves
+// too short for a pixel `footprint` metres wide fade out as the game's do
+// (its sat(2 - pixel length * OOWavelengthScale), PC round X), the scale
+// taken as material.water.w over the wavelength (inferred).
 fn sea_normal(p: vec2<f32>, t: f32, footprint: f32) -> vec3<f32> {
     var slope = vec2<f32>(0.0);
-    for (var i = 0u; i < 8u; i = i + 1u) {
+    for (var i = 0u; i < 20u; i = i + 1u) {
         let w = WAVES[i];
-        let dir = vec2<f32>(cos(w.x), sin(w.x));
+        let dir = vec2<f32>(sin(w.x), cos(w.x));
         let k = 6.2831853 / w.y;
-        // Deep water: speed follows wavelength.
-        let theta = k * dot(dir, p) - sqrt(9.81 * k) * t + f32(i) * 1.7;
+        let amplitude = w.y * 0.01;
+        let theta = k * dot(dir, p) - sqrt(9.18 * k) * t;
         let fade = max(clamp(2.0 - material.water.w * footprint / w.y, 0.0, 1.0), frame.glint_fit.z);
-        let across = vec2<f32>(-dir.y, dir.x);
-        let swell = 0.65 + 0.35 * sin(dot(p, across) * (0.021 + 0.004 * f32(i)) + f32(i) * 2.3)
-            * sin(dot(p, dir) * 0.013 - t * 0.05 + f32(i));
-        slope = slope + dir * (w.z * material.water.z * k * fade * swell * cos(theta));
+        // d/dp of -A cos(theta) is A k sin(theta) along the wave.
+        slope = slope + dir * (amplitude * material.water.z * k * fade * sin(theta));
     }
     return normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
 }
