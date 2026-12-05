@@ -186,8 +186,8 @@ can start as soon as the last one's action ends.
 | What | 360 | Port today |
 |---|---|---|
 | Hijack sections, buttons, time limits | Vehicle scripts | Scripts run as they are |
-| Tug of war | `HandleTapMinigame`: 1 − v per tap, driver every `nDriverDifficulty` s | Same script; v always 0 |
-| Wrong button in a tap or alternate test | Fails | Ignored |
+| Tug of war | `HandleTapMinigame`: 1 − v per tap, driver every `nDriverDifficulty` s | Same script; v is the seconds since the last tap (`m2-game` `hijack.rs` `check_minigame`) — matches |
+| Wrong button in a tap or alternate test | Fails | Fails (pad codes 1 to 24) — matches |
 | Hold test | Running updates; fails on release | Success only |
 | Stick-turn test `r` | Present | Missing (no shipped hijack found using it) |
 | Bash repeat | Refused only during a bash action | **Invented** `BASH_GAP` 0.8 s |

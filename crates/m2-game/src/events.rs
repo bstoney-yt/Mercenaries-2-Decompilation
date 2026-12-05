@@ -382,6 +382,8 @@ struct Pending {
     /// the button it counted last.
     read: Option<usize>,
     memo: Option<u32>,
+    /// When it last sent a tapping update ([`crate::hijack::MinigameCheck`]).
+    updated: Option<f64>,
     /// It has been checked against the world once.
     checked: bool,
     /// The scripts' state, to make tables to pass.
@@ -607,6 +609,7 @@ impl Events {
                         made: now,
                         read: None,
                         memo: None,
+                        updated: None,
                         checked: false,
                         lua: LuaHandle(lua.weak()),
                     });
@@ -1165,6 +1168,7 @@ impl Events {
                     Check::Minigame(m) => {
                         p.read = Some(m.read);
                         p.memo = m.last;
+                        p.updated = m.updated;
                         let lua = s.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
                         for (status, value) in m.fires {
                             let Some(text) =
@@ -2132,7 +2136,7 @@ fn check(
             None => no,
         },
         "Minigame" => Check::Minigame(crate::hijack::check_minigame(
-            &h.params, p.made, now, p.read, p.memo, world,
+            &h.params, p.made, now, p.read, p.memo, p.updated, world,
         )),
         // { object, "awake" or "hibernated" }: while it is simulated near
         // the player (or hibernates away from her); passes the object.
