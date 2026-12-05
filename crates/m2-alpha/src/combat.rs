@@ -8218,15 +8218,24 @@ impl Combat {
             }
         }
         self.blast_explosives(f.explosives, at, reach, |d| b.damage_at(d), b.key);
-        let d = (f.player.character.position + Vec3::Y).distance(at);
-        if d < reach * 2.0 && !(f.player.driving.is_none() && d < reach && !self.spare_her) {
+        // Where a blast finds her (0x82291B88's box search of the physics
+        // world): on foot, or seated in a `bIsRiderVulnerable` seat, whose
+        // rider's body stays in the world ([`Player::seat_exposed`]).
+        let her_at = match f.player.driving {
+            None => Some(f.player.character.position + Vec3::Y),
+            Some(_) => f.player.seat_exposed,
+        };
+        let d = her_at
+            .unwrap_or(f.player.character.position + Vec3::Y)
+            .distance(at);
+        if d < reach * 2.0 && !(her_at.is_some() && d < reach && !self.spare_her) {
             eprintln!(
                 "blast: {:08x} {d:.1} m off spares her: {}",
                 b.template,
                 if self.spare_her {
                     "the wreck she rode spares her"
-                } else if f.player.driving.is_some() {
-                    "she is in a vehicle"
+                } else if her_at.is_none() {
+                    "she is in a closed seat"
                 } else {
                     "past its reach"
                 }
@@ -8234,9 +8243,9 @@ impl Combat {
         }
         // Whoever is in its reach, on the ground or not: the 360's area
         // damage has no grounded test (0x82291B88's target filter is the
-        // body's type, an angle and a player's group). Not traced: whether
-        // a seated rider's body is among its targets (kept out here).
-        if f.player.driving.is_none() && d < reach && !self.spare_her {
+        // body's type, an angle and a player's group). A seated rider is
+        // among its targets only in an exposed seat (above).
+        if her_at.is_some() && d < reach && !self.spare_her {
             {
                 let before = self.hp;
                 let lost = self.hurt_player(f, b.damage_at(d) * hers, Some(at));
@@ -8504,8 +8513,15 @@ impl Combat {
             let n = &mut f.people.npcs[j];
             killed |= n.hurt_by_blast(at_d(d) * own, Vec3::ZERO, key, at) && n.soldier;
         }
-        let her = (f.player.driving.is_none() && f.player.landed)
-            .then(|| f.player.character.position + Vec3::Y)
+        // A blast finds what its box search of the physics world meets
+        // (0x82291B88: ±radius about it, 0x82153988): her body is there on
+        // foot, and seated only in a `bIsRiderVulnerable` seat (getting in
+        // takes it out of the world otherwise, 0x822A0958 and 0x821819E8).
+        let on_foot = (f.player.driving.is_none() && f.player.landed)
+            .then(|| f.player.character.position + Vec3::Y);
+        let seated = f.player.driving.and(f.player.seat_exposed);
+        let her = on_foot
+            .or(seated)
             .filter(|&p| p.distance(at) < radius && !shielded(p))
             .map(|p| at_d(p.distance(at)) * hers);
         let mut wrecking = Vec::new();
@@ -8541,7 +8557,14 @@ impl Combat {
         self.blast_explosives(f.explosives, at, radius, at_d, key);
         if let Some(d) = her {
             // For checking what hurts her (autoplay logs).
-            eprintln!("blast: at {at:.1}, she takes {d:.0}");
+            eprintln!(
+                "blast: at {at:.1}, she takes {d:.0}{}",
+                if f.player.driving.is_some() {
+                    " in her open seat"
+                } else {
+                    ""
+                }
+            );
             self.tally.taken_blasts += self.hurt_player(f, d, Some(at));
             self.blast_staggers_her(f, at, key);
         }
@@ -10608,6 +10631,38 @@ mod tests {
         assert!(none > 0.0);
         // 9 m of 10: a tenth of 100 against the least 30.
         assert!((least / none - 3.0).abs() < 0.05, "{none} vs {least}");
+    }
+
+    /// Seated, a blast finds her only in a `bIsRiderVulnerable` seat,
+    /// whose rider's body stays in the physics world (0x82291B88's box
+    /// search, 0x822A0958): at the seat, not in a closed one.
+    #[test]
+    fn a_blast_finds_her_seated_only_in_an_exposed_seat() {
+        let taken = |exposed: Option<Vec3>| {
+            let mut physics = Physics::new();
+            let mut player = Player::new(50.0, 0.0, 50.0, None);
+            player.landed = true;
+            player.driving = Some(0);
+            player.seat_exposed = exposed;
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+            let mut combat = Combat::default();
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.harm_at(&mut field, Vec3::new(0.0, 1.0, 0.0), 10.0, 100.0, 0.0, 0);
+            combat.tally.taken_blasts
+        };
+        assert_eq!(taken(None), 0.0);
+        assert!(taken(Some(Vec3::new(3.0, 1.0, 0.0))) > 0.0);
+        // The seat's place, not her stored one, is what the blast reaches.
+        assert_eq!(taken(Some(Vec3::new(30.0, 1.0, 0.0))), 0.0);
     }
 
     /// A round with no blast (a chain cannon's: no `Explosive` reached
