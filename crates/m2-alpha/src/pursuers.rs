@@ -41,9 +41,14 @@
 //! puts her while she is unsensed is [`TargetRecord`]'s
 //! ([`m2_engine::target_record`]). Inferred: the gunners aim at her where she is (0x822C95D8's lead
 //! and line-of-fire checks are not ported); the 360 thinks at its own
-//! rate (not traced), the alpha every step. Invented: once the pursuit is
-//! over a car stops (0x822AA568) and is taken out of play past
-//! [`crate::gunships::VANISH`] from her, as the gunships are.
+//! rate (not traced), the alpha every step.
+//!
+//! From the 360 code: each pursuit tick, a car or tank more than 200 m
+//! from her, or a boat more than 400 m, is taken off the pursuit and
+//! removed (`Pursuer_CheckRange` 0x82236588,
+//! [`m2_engine::pursuit_units`]). Invented: once the pursuit is over a car
+//! stops (0x822AA568); one still out within its leash is taken out of play
+//! past [`crate::gunships::VANISH`] from her, as the gunships are.
 
 use std::collections::HashSet;
 
@@ -325,6 +330,16 @@ impl Kind {
             Kind::Car => 0,
             Kind::Tank => 1,
             Kind::Boat => 2,
+        }
+    }
+
+    /// Its spawn type for the pursuit's rules
+    /// ([`m2_engine::pursuit_units`]).
+    pub fn unit(self) -> m2_engine::pursuit_units::Kind {
+        match self {
+            Kind::Car => m2_engine::pursuit_units::Kind::Car,
+            Kind::Tank => m2_engine::pursuit_units::Kind::Tank,
+            Kind::Boat => m2_engine::pursuit_units::Kind::Boat,
         }
     }
 
@@ -923,7 +938,21 @@ impl Pursuers {
                 forward,
                 velocity: physics.vehicle_velocity(id),
             };
-            if p.leaving && car.at.distance(her) > vanish {
+            // The pursuit's leash (`Pursuer_CheckRange` 0x82236588, each
+            // pursuit tick): past 200 m from her (400 m for a boat) it is
+            // taken off the pursuit and removed.
+            let d = car.at.distance(her);
+            if m2_engine::pursuit_units::off_leash(p.kind.unit(), d) {
+                eprintln!(
+                    "pursuers: {} {:#x} {d:.0} m from her, off its leash: removed",
+                    p.kind.table_name(),
+                    p.entity
+                );
+                self.gone.insert(p.entity);
+                drop.push(i);
+                continue;
+            }
+            if p.leaving && d > vanish {
                 self.gone.insert(p.entity);
                 drop.push(i);
                 continue;
