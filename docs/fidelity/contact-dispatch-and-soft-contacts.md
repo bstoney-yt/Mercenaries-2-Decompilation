@@ -98,10 +98,11 @@ of the wheel code turned up a better lead:
 2. Bodies that report contacts: make their contact points soft (0.003,
    10.0) once the solver's soft-contact rule is known; for now record it
    as a gap.
-3. Trailer ease-back: try the armed static (0.9 until the first falling
-   coefficient anywhere, then 0 for good) in the parked-settle check
-   (`--parked-settle-check`, `--spawn 1265,392`), and compare with
-   Xenia sub1.
+3. Trailer ease-back: the armed static is ported (`physics.rs`
+   `ease_axles`: 0.9, 0.5 if the first wheel brakes, 0 for good after the
+   first falling coefficient). Still to do: run the parked-settle check
+   (`--parked-settle-check`, `--spawn 1265,392`) and compare with Xenia
+   sub1.
 
 ## Measurement
 
