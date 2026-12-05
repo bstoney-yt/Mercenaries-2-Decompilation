@@ -1859,6 +1859,17 @@ const ROTOR_SPIN_UP: f32 = 0.25;
 const ROTOR_IDLE: (f32, f32) = (0.99, 0.95);
 const ROTOR_DOWN: f32 = 0.975;
 const ROTOR_WRECKED: f32 = 0.925;
+/// The lift input that holds a helicopter's rotor at [`ROTOR_HOLD`] of
+/// full speed at once, turning without climbing (from the 360 code,
+/// 0x821A2150: a lift of exactly 5.0, 0x820BAF84). Only the AI's idle
+/// helicopter sends it (0x822AF0E0, its goal's `MaintainRotorSpeed`).
+pub const KEEP_ROTOR_LIFT: f32 = 5.0;
+const ROTOR_HOLD: f32 = 0.95;
+/// A helicopter more than this share in the water is in the 360's
+/// state 3 (0x821A2010: its body's water value, property 0x2001's +0x50,
+/// over 0.25, 0x820DABDC): its rotor winds down as a wreck's and it
+/// neither lifts, pulls nor turns (0x821A25E0).
+pub const ROTOR_DUNK: f32 = 0.25;
 /// From this height up a helicopter's lift fades out over
 /// [`CEILING_FADE`] metres (from the 360 code, 0x821A25E0: 500 m and 0.01
 /// a metre).
@@ -2114,8 +2125,10 @@ struct Rotorcraft {
     /// ([`ai_wobble`]).
     ai: bool,
     controls: VehicleControls,
-    /// Up (1) or down (-1).
+    /// Up (1) or down (-1), or [`KEEP_ROTOR_LIFT`].
     lift: f32,
+    /// The share of it in the water ([`Physics::set_rotor_water`]).
+    water: f32,
     /// Slide right (1) or left (-1), its own way ([`Physics::strafe`]).
     strafe: f32,
     /// How it flies now, as the 360 code keeps it ([`Rotor`]).
@@ -2137,6 +2150,9 @@ struct Rotor {
     /// (each at most 1, the other 0).
     air: f32,
     ground: f32,
+    /// In the water (the 360's state 3, +0x44): once set, never cleared
+    /// by the state step (0x821A2010 leaves states 2 and 3 alone).
+    dunked: bool,
 }
 
 /// What a helicopter's pilot asks, each -1 to 1 (from the 360 code: the
@@ -2183,11 +2199,22 @@ impl Rotor {
     /// Its rotor's spin (0x821A2150) and how long it has been in the air
     /// or on something (0x821A2010), for `dt` seconds of `stick`; wrecked,
     /// its rotor winds down. `touching`: its body touches anything.
-    fn spin(&mut self, stick: Stick, wrecked: bool, touching: bool, dt: f32) {
-        self.spin = if wrecked {
+    ///
+    /// `water`: the share of it in the water. Wrecked or dunked
+    /// ([`ROTOR_DUNK`]), its rotor winds down at [`ROTOR_WRECKED`]; a lift
+    /// of [`KEEP_ROTOR_LIFT`] sets it to [`ROTOR_HOLD`]. The state step
+    /// after it (0x821A2010) puts it in the water when its rotor turns at
+    /// all, it isn't wrecked, and more than [`ROTOR_DUNK`] of it is in
+    /// the water; nothing takes it out again.
+    fn spin(&mut self, stick: Stick, wrecked: bool, touching: bool, water: f32, dt: f32) {
+        self.spin = if wrecked || self.dunked {
             keep_per_frame(self.spin, ROTOR_WRECKED, dt)
         } else if stick.lift > 0.0 {
-            self.spin + dt * ROTOR_SPIN_UP
+            if stick.lift == KEEP_ROTOR_LIFT {
+                ROTOR_HOLD
+            } else {
+                self.spin + dt * ROTOR_SPIN_UP
+            }
         } else if self.ground <= 0.5 {
             self.spin
         } else if stick.lift == 0.0 {
@@ -2201,6 +2228,9 @@ impl Rotor {
             keep_per_frame(self.spin, ROTOR_DOWN, dt)
         }
         .clamp(0.0, 1.0);
+        if !self.dunked {
+            self.dunked = self.spin != 0.0 && !wrecked && water > ROTOR_DUNK;
+        }
         if touching {
             self.ground = (self.ground + dt).min(1.0);
             self.air = 0.0;
@@ -2261,6 +2291,11 @@ impl Rotor {
                 spin2 * (roll_rate * zc - pitch_rate * xc) + (1.0 - spin2) * w
             };
             out.spin_across = Some((across(z.x, x.x, angular.x), across(z.z, x.z, angular.z)));
+        }
+        // In the water the lift, pull and turn step does nothing
+        // (0x821A25E0 in state 3).
+        if self.dunked {
+            return out;
         }
         let ahead = z.with_y(0.0).normalize_or_zero();
         let right = (-x).with_y(0.0).normalize_or_zero();
@@ -4461,13 +4496,17 @@ impl Physics {
                 Stick::default()
             } else {
                 Stick {
-                    lift: r.lift.clamp(-1.0, 1.0),
+                    lift: if r.lift == KEEP_ROTOR_LIFT {
+                        r.lift
+                    } else {
+                        r.lift.clamp(-1.0, 1.0)
+                    },
                     yaw: -c.steer.clamp(-1.0, 1.0),
                     ahead: c.throttle.clamp(-1.0, 1.0),
                     right: r.strafe.clamp(-1.0, 1.0),
                 }
             };
-            r.state.spin(stick, v.wrecked, touching, dt);
+            r.state.spin(stick, v.wrecked, touching, r.water, dt);
             let Some(b) = self.world.bodies.get_mut(v.controller.chassis) else {
                 continue;
             };
@@ -5840,6 +5879,7 @@ impl Physics {
                     ..VehicleControls::default()
                 },
                 lift: 0.0,
+                water: 0.0,
                 strafe: 0.0,
                 state: Rotor::default(),
                 phase: turbulence_phase(self.vehicles.len() as u32),
@@ -6614,8 +6654,23 @@ impl Physics {
         }
     }
 
+    /// How much of a helicopter is in the water, 0 to 1 (the 360's water
+    /// action's share, 0x821A7608), which its rotor's state reads
+    /// ([`ROTOR_DUNK`]).
+    pub fn set_rotor_water(&mut self, id: VehicleId, share: f32) {
+        if let Some(r) = self
+            .vehicles
+            .get_mut(id.0)
+            .and_then(Option::as_mut)
+            .and_then(|v| v.rotor.as_mut())
+        {
+            r.water = share;
+        }
+    }
+
     /// Asks a helicopter to climb (1) or come down (-1), as fast as it
-    /// can; 0 holds its height.
+    /// can; 0 holds its height; [`KEEP_ROTOR_LIFT`] keeps its rotor
+    /// turning at 0.95 without climbing.
     pub fn fly(&mut self, id: VehicleId, lift: f32) {
         if let Some(r) = self
             .vehicles
@@ -12013,16 +12068,95 @@ mod tests {
             ..Stick::default()
         };
         let mut r = Rotor::default();
-        r.spin(up, false, true, 2.0);
+        r.spin(up, false, true, 0.0, 2.0);
         assert_eq!(r.spin, 0.5);
-        r.spin(up, false, false, 3.0);
+        r.spin(up, false, false, 0.0, 3.0);
         assert_eq!(r.spin, 1.0);
-        r.spin(Stick::default(), false, false, 1.0);
+        r.spin(Stick::default(), false, false, 0.0, 1.0);
         assert_eq!(r.spin, 1.0, "kept in the air");
-        r.spin(Stick::default(), false, true, 1.0);
+        r.spin(Stick::default(), false, true, 0.0, 1.0);
         assert_eq!(r.spin, 1.0, "kept its first half second down");
-        r.spin(Stick::default(), false, true, 1.0);
+        r.spin(Stick::default(), false, true, 0.0, 1.0);
         assert!((r.spin - 0.99f32.powi(60)).abs() < 1e-3, "{}", r.spin);
+    }
+
+    /// 0x821A2010 / 0x821A2150: more than a quarter in the water, its
+    /// rotor winds down as a wreck's (0.925 a 1/60 s) whatever the stick
+    /// asks, it neither climbs nor pulls, and it stays so out of the water.
+    #[test]
+    fn a_dunked_helicopter_s_rotor_winds_down_and_it_cannot_climb() {
+        let up = Stick {
+            lift: 1.0,
+            ahead: 1.0,
+            ..Stick::default()
+        };
+        let mut r = Rotor {
+            spin: 1.0,
+            air: 1.0,
+            ..Rotor::default()
+        };
+        // A quarter in is not enough.
+        r.spin(up, false, false, ROTOR_DUNK, 1.0 / 60.0);
+        assert_eq!((r.spin, r.dunked), (1.0, false));
+        // Over a quarter: in the water after this step; from the next its
+        // rotor winds down, under 0.01 within a second.
+        r.spin(up, false, false, 0.3, 1.0 / 60.0);
+        assert!(r.dunked);
+        for _ in 0..60 {
+            r.spin(up, false, false, 0.3, 1.0 / 60.0);
+        }
+        assert!(r.spin < 0.01, "{}", r.spin);
+        // No climb force nor pull, at any spin.
+        r.spin = 1.0;
+        let flown = r.fly(
+            &FlightTuning::DEFAULT,
+            up,
+            [0.0; 3],
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            10.0,
+            1000.0,
+            WORLD_GRAVITY,
+            1.0 / 60.0,
+        );
+        assert_eq!((flown.impulse, flown.torque_y), (Vec3::ZERO, 0.0));
+        // Out of the water it stays dunked.
+        r.spin(up, false, false, 0.0, 1.0 / 60.0);
+        assert!(r.dunked && r.spin < 1.0);
+    }
+
+    /// 0x821A2150: a lift of exactly 5.0 sets the rotor to 0.95 at once,
+    /// which turns without climbing.
+    #[test]
+    fn a_lift_of_five_holds_the_rotor_at_0_95_without_climbing() {
+        let hold = Stick {
+            lift: KEEP_ROTOR_LIFT,
+            ..Stick::default()
+        };
+        let mut r = Rotor {
+            ground: 1.0,
+            ..Rotor::default()
+        };
+        r.spin(hold, false, true, 0.0, 1.0 / 60.0);
+        assert_eq!(r.spin, ROTOR_HOLD);
+        let flown = r.fly(
+            &FlightTuning::DEFAULT,
+            hold,
+            [0.0; 3],
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            10.0,
+            1000.0,
+            WORLD_GRAVITY,
+            1.0 / 60.0,
+        );
+        assert_eq!(flown.impulse.y, 0.0, "no lift under full spin");
+        // From full spin too.
+        r.spin = 1.0;
+        r.spin(hold, false, false, 0.0, 1.0 / 60.0);
+        assert_eq!(r.spin, ROTOR_HOLD);
     }
 
     /// The Speed Boat's `_BoatPhysics` (gap round 17): flat out it
