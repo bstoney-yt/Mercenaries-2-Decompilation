@@ -57,8 +57,8 @@ names now given to these functions in the project's Ghidra database
      - Otherwise it adds a contact-point property of type 0x18 with the
        values 1.0 and **2.0** (0x820C77A4), ordered by which body is the
        car (`CarContact_SetFrictionScale`, name kept from the vehicle
-       round). Inferred: a per-contact mass or friction scale between a
-       car and a loose prop.
+       round). Type 0x18 is the **mass changer** (see below): this car's
+       side gets 1.0 and the prop's side 2.0.
   3. The tank listener (`TankContact_PointAdded` 0x821A3F00) picks the
      other body and then runs vector code that Ghidra cannot decode.
 - Traced: **no impulse, damage or sound** is applied in any of these
@@ -92,12 +92,55 @@ of the wheel code turned up a better lead:
   Xenia sub1. Measuring it needs Xenia to read 0x8387C0F8 on those
   frames (or the port to run once with the static armed).
 
+## The contact-point modifier family (2026-12-05)
+
+The setters that share `ContactProps_Find` carry the physics library's
+profiler tags. Those tags name the property types (From the 360 code):
+
+| Type | Setter | Tag | Values (+0x20, +0x24) | Game callers |
+|---|---|---|---|---|
+| 0x17 | `Contact_SetSoftContact` 0x8262F030 | `TtSetSoftContact` | 0.003, 10.0 | body listener |
+| 0x18 | `Contact_SetMassChanger` 0x8262EEB0 (also 0x821620F0, and inlined in `CarContact_SetFrictionScale` 0x8219B1F8) | `TtSetMassChang` | factor for body A, factor for body B | fake props (`FakeMass`, `m2-engine` `durability.rs`), the car listener |
+| 0x19 | `Contact_SetSurfaceViscosity` 0x8262F400 | `TtSetSurfVisc` | none | none found |
+| 0x1B | `Contact_DisableConstraint` 0x8262F530 | `TtDsblConstr` | none | none found |
+
+- Traced: modifiers sit in a linked list ahead of the contact atom. A
+  type at or above 0x17 is a modifier, and the walk stops at the first
+  type below it (`ContactProps_Find`; `ContactProps_Remove`
+  0x8262E600).
+- Traced: when a modifier is added to a live constraint, its solver
+  needs are ORed into the constraint's flag byte (+0x12)
+  (`ContactProp_SolverNeeds` 0x82647C10 and `ContactProps_SolverNeeds`
+  0x82647C78). The needs by type are:
+  - 0x17 and 0x19 set bit 2.
+  - 0x18 and 0x1A add 0x50 bytes to the solver's per-constraint size.
+  - 0x1B takes back the size of the contact behind it (0x82647B78).
+- Traced: the island step `Island_ConstraintCallbacks` 0x8264BBE8
+  (tags `LtIntegrate` and `StConstraintCallbacks`) reads the flag
+  byte. Bit 1 runs 0x8262B588 and bit 4 runs the constraint's vtable
+  +0x28. No reader of bit 2 (the soft contact's flag) is found outside
+  the solver.
+- Traced: the car listener's mass changer puts 1.0 (0x820BAEE8) on this
+  car's side and 2.0 (0x820C77A4) on the prop's side. Inferred, by the
+  same reading as `FakeMass`, where a side's factor scales that body's
+  inverse mass: the car feels a physics-actor prop at half its mass.
+  Not ported (the Rapier solver has no per-contact mass scale).
+- Still unread: how the solver turns 0.003 and 10.0 into a soft
+  response. The solver's constraint build is vector code. I searched
+  0x82600000-0x82700000 for compares with 0x17: the 22 hits are either
+  the list walkers above or unrelated state machines.
+
 ## Port checklist
 
 1. Nothing to port for the two dispatch loops.
 2. Bodies that report contacts: make their contact points soft (0.003,
    10.0) once the solver's soft-contact rule is known; for now record it
-   as a gap.
+   as a gap. The 2026-12-05 pass named the property family but found no
+   reader of the soft values outside the solver's vector code.
+2a. Car against a physics-actor prop: mass changer 1.0 (car) / 2.0
+   (prop), Inferred as the prop felt at half its mass. Port once the
+   physics has a per-contact mass scale (the same need as `FakeMass`
+   on real bodies, GAPS P7).
 3. Trailer ease-back: try the armed static (0.9 until the first falling
    coefficient anywhere, then 0 for good) in the parked-settle check
    (`--parked-settle-check`, `--spawn 1265,392`), and compare with
@@ -109,6 +152,10 @@ Coverage: 7 functions newly cited (10 named; 0x8263B1D8, 0x82641738 and
 0x826207D0 were already cited): 11,037 to 11,044 of 38,832 functions
 (28.44%). No port behaviour was changed.
 
+2026-12-05: 7 more functions newly named (0x8262EEB0, 0x8262F400,
+0x8262F530, 0x8262E600, 0x82647C10, 0x82647C78, 0x8264BBE8); no port
+behaviour was changed.
+
 ## Every function (address and name)
 
-0x8262E710 `ContactProps_Find`, 0x8262E778 `ContactProps_Add`, 0x8262F030 `Contact_SetSoftContact`, 0x826207D0 `HkContactMgr_FirePointAdded`, 0x8263A818 `WorldContactListeners_Compact`, 0x8263B1D8 `WorldContactListeners_FireAdded`, 0x82641180 `EntityContactListeners_Compact`, 0x82641738 `EntityContactListeners_FireAdded`, 0x82645CD0 `HkContactMgr_FireToiPointAdded`, 0x82695DC0 `HkContactMgr_AddContactPoint`.
+0x8262E710 `ContactProps_Find`, 0x8262E778 `ContactProps_Add`, 0x8262F030 `Contact_SetSoftContact`, 0x826207D0 `HkContactMgr_FirePointAdded`, 0x8263A818 `WorldContactListeners_Compact`, 0x8263B1D8 `WorldContactListeners_FireAdded`, 0x82641180 `EntityContactListeners_Compact`, 0x82641738 `EntityContactListeners_FireAdded`, 0x82645CD0 `HkContactMgr_FireToiPointAdded`, 0x82695DC0 `HkContactMgr_AddContactPoint`, 0x8262EEB0 `Contact_SetMassChanger`, 0x8262F400 `Contact_SetSurfaceViscosity`, 0x8262F530 `Contact_DisableConstraint`, 0x8262E600 `ContactProps_Remove`, 0x82647B78 `ContactProp_DisableSize`, 0x82647C10 `ContactProp_SolverNeeds`, 0x82647C78 `ContactProps_SolverNeeds`, 0x8264BBE8 `Island_ConstraintCallbacks`.
