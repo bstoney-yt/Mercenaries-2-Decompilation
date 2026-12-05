@@ -3578,9 +3578,12 @@ impl Game {
     /// is and out of survival mode (0x822A1280, 0x8243AED8), the rounds in
     /// flight dropped (`World_ClearRemovalList` 0x822975E0) and the
     /// effects with them (the library's reset). The rest is the scripts'
-    /// `LoadSingleton`. Not ported: the AI agents' reset (0x822F8868), the
-    /// helicopter waves stopped (0x8223B390), the transients removed
-    /// (`World_RemoveTransients` 0x82211670). Logs what went.
+    /// `LoadSingleton`. The AI agents' reset (0x822F8868), the helicopter
+    /// waves (0x8223B390) and the scripts' spawns among the transients
+    /// (`World_RemoveTransients` 0x82211670) are the script side's
+    /// (`ScriptWorld::reset_for_load`); its removals reach here as
+    /// `Command::Remove` ahead of this. Not ported: the engine's own
+    /// transients here (traffic, passers-by, debris). Logs what went.
     pub fn reset_for_load(&mut self) {
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
