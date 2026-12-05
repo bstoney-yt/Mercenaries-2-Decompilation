@@ -140,6 +140,11 @@ pub struct RoadTraffic {
     reloading: HashMap<u32, Vec3>,
     /// Her place last frame, for her speed.
     last_focus: Option<Vec3>,
+    /// The people timers (0x8380ECD4, 0x8380ECE0), the placer's turn
+    /// counter (0x8380ECD0) and the passers-by made so far.
+    people_timers: m2_engine::population::PeopleTimers,
+    people_turn: u32,
+    walkers_made: u32,
 }
 
 /// A place for one to come out ([`RoadTraffic::places_on`]): the road,
@@ -382,6 +387,16 @@ impl RoadTraffic {
             n
         });
         self.spawner = spawner;
+        // Passers-by, while fewer are about than the zone wants (outside
+        // every zone, 2: 0x82233B88), unless she is afloat or flying high
+        // (0x82266090).
+        let walkers = if afloat_or_flying && height >= m2_engine::population::PEOPLE_LIFTED {
+            Vec::new()
+        } else {
+            let wanted = zone.map_or(road_population::DEFAULT_WANTED, |z| z.people) as usize;
+            let short = wanted.saturating_sub(scene.people.walkers_out());
+            self.place_people(index, &flood, &viewer, in_vehicle, focus, short, mode, dt)
+        };
         let mut loads = Vec::new();
         for (road, forward, s, list, pick, at, dir) in places {
             let r = &index.roads[road];
@@ -441,6 +456,9 @@ impl RoadTraffic {
         for (entity, at, yaw, crew, models) in loads {
             scene.load_world_vehicle(entity, at, yaw, crew, models);
         }
+        for w in walkers {
+            scene.people.place_walker(w);
+        }
     }
 
     /// Whether `entity` is a road vehicle taken away, waiting to come
@@ -463,8 +481,112 @@ impl RoadTraffic {
         Flood::new(net, road, frac, dir, road_ring::REACH)
     }
 
-    /// Up to `ask.count` places on its ring (0x8226A438): on her side the
-    /// ask says, on a road over [`SHORTEST`] long, kept [`END_GAP`] off
+    /// Passers-by put out as the 360's people timers do
+    /// ([`m2_engine::population::PeopleTimers`]): the far ring is 62 to 70
+    /// m out along the roads from her (the flood the vehicles use, 0x8362C000
+    /// built by 0x822644E0), the near ring 8 m along the road nearest a
+    /// probe 50 m ahead of her look within 40 m (`ViewProbe_Near`
+    /// 0x822659F0). Each spot the ring meets (0x8226A438) takes a group of 1
+    /// or 2 on the road's walkway, on the side a counter turned each spot
+    /// picks (0x8380ECD0's bit 2), the second 1.5 to 3.5 m on along it; a
+    /// spot must pass [`m2_engine::population::person_spot`]. Inferred: the
+    /// near probe looks straight ahead (its angle argument isn't read).
+    /// Not ported: 0x8226BD10's clear-box test for people.
+    #[allow(clippy::too_many_arguments)]
+    fn place_people(
+        &mut self,
+        index: &m2_engine::world::WorldIndex,
+        flood: &Flood,
+        viewer: &Viewer,
+        in_vehicle: bool,
+        focus: Vec3,
+        short: usize,
+        mode: Mode,
+        dt: f32,
+    ) -> Vec<m2_engine::world::SpawnPoint> {
+        use m2_engine::population as pop;
+        let mut out = Vec::new();
+        // Random numbers for the timers and for the groups.
+        let rolls: Vec<f32> = (0..16).map(|_| self.roll()).collect();
+        let (timer_rolls, group_rolls) = rolls.split_at(8);
+        let mut timer_roll = timer_rolls.iter().copied().cycle();
+        let mut group_roll = group_rolls.iter().copied().cycle();
+        let mut roll = || timer_roll.next().unwrap_or(0.5);
+        let Some(net) = self.net.as_ref() else {
+            return out;
+        };
+        let look = viewer.look.with_y(0.0).normalize_or(Vec3::Z);
+        let near = net
+            .nearest_within(focus + look * pop::NEAR_PROBE, pop::PROBE_ROAD)
+            .and_then(|(road, frac, _)| {
+                Flood::new(net, road, frac.clamp(0.001, 0.999), 1, road_ring::REACH)
+            });
+        let mut timers = self.people_timers;
+        let (mut turn, mut made) = (self.people_turn, self.walkers_made);
+        let net_roads = &self.net_roads;
+        let mut put = |ring: pop::PeopleRing| {
+            let from = if ring.near {
+                near.as_ref()
+            } else {
+                Some(flood)
+            };
+            let Some(from) = from else {
+                return 0;
+            };
+            let mut placed = 0;
+            for p in from.ring(ring.radius) {
+                if placed >= ring.count {
+                    break;
+                }
+                let Some(&road) = net_roads.get(p.road) else {
+                    continue;
+                };
+                let length = net.roads[p.road].length;
+                let side = if turn & 2 != 0 { -1.0 } else { 1.0 };
+                turn = (turn + 1) % 4;
+                let along = p.frac * length;
+                let group = pop::people_group(group_roll.next().unwrap_or(0.0));
+                let gap = pop::group_gap(group_roll.next().unwrap_or(0.0));
+                let mut members = Vec::new();
+                for k in 0..group {
+                    let entity = m2_engine::world::WALKER_BASE + made + k as u32;
+                    let Some(w) = index.walker_at(road, along + gap * k as f32, side, entity)
+                    else {
+                        break;
+                    };
+                    let at = w.position;
+                    let flat = Vec2::new(at.x - focus.x, at.z - focus.z).length();
+                    let seen = viewer.sees(at + Vec3::Y * 0.9);
+                    let from_viewer = viewer.distance(at, in_vehicle);
+                    if !pop::person_spot(flat, at.y - focus.y, seen, from_viewer) {
+                        break;
+                    }
+                    members.push(w);
+                }
+                if members.len() == group {
+                    made += group as u32;
+                    placed += group;
+                    out.extend(members);
+                }
+            }
+            placed
+        };
+        let n = timers.step(dt, mode == Mode::Sparse, short, &mut roll, &mut put);
+        self.people_timers = timers;
+        self.people_turn = turn;
+        self.walkers_made = made;
+        if n > 0 {
+            eprintln!(
+                "passers-by: {n} put out on the rings ({mode:?}, {short} wanted): {:?}",
+                out.iter()
+                    .map(|w| (w.position.x.round(), w.position.z.round()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        out
+    }
+
+    /// Up to `ask.count` places on its ring (0x8226A438): on her side the    /// ask says, on a road over [`SHORTEST`] long, kept [`END_GAP`] off
     /// its ends; far enough from her and no farther than
     /// [`road_population::FARTHEST`], seen or not as the ask says, passing
     /// the vehicles' keep test, clear of the others, and in a zone that

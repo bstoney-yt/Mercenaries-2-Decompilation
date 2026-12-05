@@ -61,6 +61,9 @@ use crate::scene::{Carry, Rig};
 /// soldiers' own target looks go by the 360's lanes instead,
 /// [`m2_engine::ai_target::lane`]).
 const FOE_LOOKS: usize = 4;
+/// How long a passer-by the placer put out may take to come in before
+/// their spot is let go, seconds (invented: the 360 makes them at once).
+const PLACED_WAIT: f32 = 10.0;
 /// The tasks of a soldier's chase plan, as the alpha runs them
 /// ([`m2_engine::ai_plan_run::Callbacks`]):
 ///
@@ -4980,6 +4983,10 @@ pub struct People {
     /// How many passers-by the traffic zone where she is asks for (its
     /// people count, [`m2_engine::population::DensityZone`]).
     pub walker_cap: usize,
+    /// Passers-by the people placer put out on the roads
+    /// ([`crate::roads::RoadTraffic`]), each with the seconds it has
+    /// waited to come in (-1 once in).
+    placed: Vec<(SpawnPoint, f32)>,
     rng: Rng,
     /// The enhanced, smarter soldiers' settings (off: the original's).
     pub smarter: SmarterAi,
@@ -6818,6 +6825,25 @@ impl People {
         }
         self.refill(spawns, focus, dt);
         self.populate(physics, spawns, focus);
+        // Passers-by the placer put out come in as any spawn does. One
+        // taken or killed is let go (the 360's placer makes each afresh),
+        // as is one not in within PLACED_WAIT.
+        if !self.placed.is_empty() {
+            let placed: Vec<SpawnPoint> = self.placed.iter().map(|(s, _)| s.clone()).collect();
+            self.populate(physics, &placed, focus);
+            let (active, killed) = (&self.active, &self.killed);
+            self.placed.retain_mut(|(s, waited)| {
+                if active.contains(&s.entity) {
+                    *waited = -1.0;
+                    true
+                } else if *waited < 0.0 || killed.contains(&s.entity) {
+                    false
+                } else {
+                    *waited += dt;
+                    *waited < PLACED_WAIT
+                }
+            });
+        }
         lap.mark("people: spawning");
         // Those the scripts keep from dying, as they come into play.
         for n in &mut self.npcs {
@@ -7693,6 +7719,26 @@ impl People {
                 .view
                 .as_ref()
                 .is_none_or(|v| v.sees(at + Vec3::Y * 0.9, PERSON_SEEN_BALL))
+    }
+
+    /// Passers-by about, and those put out and still to come in.
+    pub fn walkers_out(&self) -> usize {
+        let about = self
+            .npcs
+            .iter()
+            .filter(|n| n.spawn.is_some_and(is_walker))
+            .count();
+        about
+            + self
+                .placed
+                .iter()
+                .filter(|(s, _)| !self.active.contains(&s.entity))
+                .count()
+    }
+
+    /// A passer-by the people placer put out: they come in as a spawn.
+    pub fn place_walker(&mut self, s: SpawnPoint) {
+        self.placed.push((s, 0.0));
     }
 
     fn populate(&mut self, physics: &mut Physics, spawns: &[SpawnPoint], focus: Vec3) {
@@ -9168,6 +9214,41 @@ pub(crate) mod tests {
         people.update(&mut physics, &spawns, off, None, dt);
         people.update(&mut physics, &spawns, off, None, dt);
         assert!(people.npcs.is_empty());
+    }
+
+    // A passer-by the placer puts out comes in, counts as out while
+    // coming, and once taken never comes back on that spot: the 360's
+    // placer makes each afresh (0x8226A438).
+    #[test]
+    fn placed_passers_by_come_in_and_are_let_go_once_taken() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("Civ Casual (male)", true));
+        let base = m2_engine::world::WALKER_BASE;
+        people.place_walker(SpawnPoint {
+            list: vec![("Civ Casual (male)".into(), 0x6e44, 1.0)],
+            ..spawn(base, "walker", 40.0)
+        });
+        assert_eq!(people.walkers_out(), 1, "coming counts as out");
+        people.walker_cap = 2;
+        let dt = 1.0 / 60.0;
+        people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+        assert_eq!(
+            people
+                .npcs
+                .iter()
+                .filter_map(|n| n.spawn)
+                .collect::<Vec<_>>(),
+            [base]
+        );
+        assert_eq!(people.walkers_out(), 1);
+        // She goes 150 m off: taken, and the spot is let go.
+        let off = Vec3::new(190.0, 0.0, 0.0);
+        people.update(&mut physics, &[], off, None, dt);
+        assert!(people.npcs.is_empty());
+        people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+        assert!(people.npcs.is_empty(), "not back on the old spot");
+        assert_eq!(people.walkers_out(), 0);
     }
 
     #[test]
