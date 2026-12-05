@@ -152,6 +152,7 @@ is the judgement of what is actually ported.
 | 2026-12-03 | Contract flow and HVT capture ([contract-flow-and-hvt-capture.md](fidelity/contract-flow-and-hvt-capture.md)): the contract's start, fee and bonuses, fail and retry are script; a kill pays half the bounty (script halving); the engine starts a subdue or carry from the taken prompt's text hash (0x8222A5A8), a paired `Subdue` from `KnockedDown` `Idle` (0x8225BE88) ending with the attacker's clip (0x8225C070), a carry with `PickUp` on both (0x8225C248); the player's `StowHvt` prompt at a free seat (0x82432F68, 0x822A6A90); 15 functions named, 3 earlier names corrected | 0 | 11,052 (28.5%) |
 | 2026-12-03 | Player hijack and melee ([player-hijack-and-melee.md](fidelity/player-hijack-and-melee.md)): 26 hijack scripts on `MrxActionHijack`, four rule sets; press tests 0.5-1 s, a 35 s tug of war scored 1 − the seconds since the last tap against a driver every 1-1.2 s; wrong buttons fail (0x82356730); the bash press posts one bash a press (0x824333E0), refused only during a bash action (0x8222A828), no combos; disguise-drop direction corrected in economy.md | 0 | 11,052 (28.5%) |
 | 2026-12-03 | Player weapons and aim assist ([player-weapons-aim-assist.md](fidelity/player-weapons-aim-assist.md)): no hitscan, per-metre drop and ×1000 headshots summed up from weapons.md; the `HumanCameraModifier` record (0x823F0EE0) picks one of three aim-assist sets (0x824C3E98, 0x824C6150), blended in (0x824C5520, 0x824C4038) and scaled by stick (0x824C5200, 0x824C5098); the pull is a sticky camera yaw pull, 5 m to 25 m, 0.25 s in and 0.5 s out (0x824BAB40); lock-on is the homing lock | 0 | 11,052 (28.5%) |
+| 2026-12-05 | Mapping finished for the single-player code: the animation graph block ([animation-graph-nodes.md](fidelity/animation-graph-nodes.md)), the Pal sound engine ([pal-sound-engine.md](fidelity/pal-sound-engine.md)), the resource manager internals, math library, streams and ini reader ([resource-reads-math-and-ini.md](fidelity/resource-reads-math-and-ini.md)) and the last gameplay and engine stragglers ([engine-stragglers-and-helpers.md](fidelity/engine-stragglers-and-helpers.md)); 925 functions named in Ghidra. Counted with Ghidra names from here on: gameplay, engine and audio 11,229 of 12,581 (89.3%). The 1,352 left are co-op replication (0x82448000-0x824B7FFF), the network bitstream (0x8284A5C8-0x82853638) and EA online code (0x82560000-0x82565FFF), left on purpose | 925 | 12,137 (31.3%) |
 
 Contributors can help: [CONTRIBUTING-RE.md](CONTRIBUTING-RE.md).
 
@@ -164,43 +165,43 @@ The linker placed each library in one run of addresses. Each range was
 named from the source-file paths, class names and message text its
 functions reference, and from the Lua native names. Boundaries are rounded
 to 64 KB, so a few hundred functions near the edges may sit in the wrong
-row. Covered counts re-measured 2026-12-03 (repo and PR bodies, 11,052
-functions).
+row. Covered counts re-measured 2026-12-05 (repo, PR bodies and Ghidra
+names, 12,137 functions).
 
 | Group | Functions | Covered | Share |
 |---|---|---|---|
-| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,196 | 88% |
-| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,585 | 2,191 | 85% |
-| Audio (Pal sound engine) | 699 | 95 | 14% |
-| System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 53 | 2% |
-| Havok (physics, animation, MOPP, reflection) | 15,244 | 258 | 2% |
-| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 249 | 3% |
+| Gameplay (game systems, Lua natives, front end, object types, player modes) | 9,296 | 8,216 | 88% |
+| Engine (physics glue, vehicle dynamics, renderer, animation graph) | 2,586 | 2,493 | 96% |
+| Audio (Pal sound engine) | 699 | 520 | 74% |
+| System (XAPI, D3D runtime, C runtime, shader compiler) | 2,212 | 147 | 7% |
+| Havok (physics, animation, MOPP, reflection) | 15,244 | 476 | 3% |
+| Other middleware (Scaleform GFx, Lua VM, EA online SDK, DirtySDK, ad SDK, FaceFX, zlib, Bink) | 8,795 | 285 | 3% |
 
 | Range | Group | Functions | Covered | Contents |
 |---|---|---|---|---|
-| 0x82150000-0x821AFFFF | engine | 1,095 | 1,094 | Physics glue, Havok integration, vehicle dynamics |
-| 0x821B0000-0x821FFFFF | engine | 743 | 742 | Renderer: post, sky, water, terrain, trees, effects |
-| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,803 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
+| 0x82150000-0x821AFFFF | engine | 1,095 | 1,095 | Physics glue, Havok integration, vehicle dynamics |
+| 0x821B0000-0x821FFFFF | engine | 743 | 743 | Renderer: post, sky, water, terrain, trees, effects |
+| 0x82200000-0x822FFFFF | gameplay | 2,815 | 2,815 | Game systems: actions, weapons, riders, hijack, AI behaviours and planner, save screens |
 | 0x82300000-0x8235FFFF | gameplay | 1,576 | 1,576 | Lua natives and the script event manager |
 | 0x82360000-0x8239FFFF | gameplay | 637 | 637 | Front end, profiles, leaderboards, PDA text |
 | 0x823A0000-0x8240FFFF | gameplay | 2,508 | 2,508 | Runtime object and component types and their parameters |
 | 0x82410000-0x8241FFFF | middleware | 134 | 134 | FaceFX glue, animation tables, bone-controller tracks |
-| 0x82420000-0x824BFFFF | gameplay | 1,760 | 672 | Player modes, networked gameplay, PMC, camera, movies |
+| 0x82420000-0x824BFFFF | gameplay | 1,760 | 680 | Player modes, networked gameplay, PMC, camera, movies |
 | 0x824C0000-0x824CFFFF | havok | 167 | 91 | Havok versioning |
 | 0x824D0000-0x8255FFFF | middleware | 2,438 | 3 | EA online SDK |
-| 0x82560000-0x8257FFFF | engine | 405 | 311 | Renderer: mesh shaders, device heaps |
+| 0x82560000-0x8257FFFF | engine | 405 | 313 | Renderer: mesh shaders, device heaps |
 | 0x82580000-0x825BFFFF | system | 712 | 9 | XAPI, D3D runtime, PIX, image loaders |
-| 0x825C0000-0x826AFFFF | havok | 2,882 | 90 | Havok animation, physics, serialization |
+| 0x825C0000-0x826AFFFF | havok | 2,882 | 88 | Havok animation, physics, serialization |
 | 0x826B0000-0x826CFFFF | middleware | 541 | 3 | EA DirtySDK networking |
 | 0x826D0000-0x826FFFFF | middleware | 961 | 1 | In-game ad SDK, md5 |
-| 0x82700000-0x827BFFFF | middleware | 2,935 | 16 | Scaleform GFx |
+| 0x82700000-0x827BFFFF | middleware | 2,935 | 14 | Scaleform GFx |
 | 0x827C0000-0x827FFFFF | middleware | 976 | 47 | Lua 5.1.2 |
-| 0x82800000-0x8280FFFF | engine | 342 | 44 | Animation graph (aim nodes, IK) |
-| 0x82810000-0x8282FFFF | middleware | 692 | 44 | zlib, FaceFX runtime; from about 0x8282E000 the Pal engine's music player and front end (see [audio-system.md](fidelity/audio-system.md)) |
-| 0x82830000-0x8284FFFF | audio | 699 | 95 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
-| 0x82850000-0x8285FFFF | system | 378 | 42 | Locale and session glue |
+| 0x82800000-0x8280FFFF | engine | 342 | 342 | Animation graph (aim nodes, IK) |
+| 0x82810000-0x8282FFFF | middleware | 692 | 84 | zlib, FaceFX runtime; from about 0x8282E000 the Pal engine's music player and front end (see [audio-system.md](fidelity/audio-system.md)) |
+| 0x82830000-0x8284FFFF | audio | 699 | 520 | Pal sound engine (from about 0x82845900: the resource manager, see [streaming.md](fidelity/streaming.md)) |
+| 0x82850000-0x8285FFFF | system | 378 | 134 | Locale and session glue |
 | 0x82860000-0x8289FFFF | system | 1,122 | 2 | C runtime, D3D shader compiler |
-| 0x828A0000-0x82A3DDFF | havok | 12,195 | 77 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
+| 0x828A0000-0x82A3DDFF | havok | 12,195 | 297 | Havok animation, collision, MOPP, class tables (about 10,400 small functions, one per Havok class) |
 | 0x82A3DE00-0x82A4FFFF | middleware | 118 | 1 | Bink |
 
 About 26,000 functions (Havok, middleware, system) are libraries the port
@@ -257,9 +258,9 @@ code.
 From the pace table: the last two weeks added about 190 newly cited
 functions a week; the six weeks since 2026-10-26 averaged about 370.
 
-- **Every gameplay, engine and audio function cited** (about 10,100 left):
-  27 weeks at the six-week average, 53 weeks at the last two weeks' pace.
-  Range: 6 to 13 months.
+- **Every gameplay, engine and audio function cited**: done for the
+  single-player code on 2026-12-05 (measured, not estimated). The 1,352
+  left are co-op and online code the port does not need yet.
 - **Every function in the program cited** (about 36,100 left): 2 to 4
   years. Not a useful target, because most of it is Havok and middleware
   the port replaces.
@@ -281,3 +282,6 @@ name source, call edges and string references to local files (not
 committed). A Python pass maps every 0x82/0x83 address from
 `git grep origin/main` and from the PR bodies to the function containing
 it, then counts by the ranges above.
+From 2026-12-05 the count also includes names a person gave in the main
+Ghidra project (auto names `FUN_`, `Function_`, `thunk_`, `LAB_`,
+`switchD` and `caseD` do not count), dumped with a read-only headless run.
