@@ -23,7 +23,16 @@
 //!   goes.
 //! - **Blasts** (`PhysAttach_Update` 0x8215C758). Once, while 3 x (1 -
 //!   age / life)^2 is above 1e-4, a blast takes a slot of that strength
-//!   at its centre and of its radius.
+//!   at its centre and of its radius ([`BlastSource`]). The blast is the
+//!   physics world's explosion action (0x82154F60, a slot of its vtable
+//!   at 0x820C79C4), made only for a radius and a force both above 0;
+//!   its constructor (0x8215C110) sets its radius (+0x228), force
+//!   (+0x22C), least falloff (+0x230), age 0 (+8) and life 2.0 s
+//!   (+0x23C, 0x820C77A4), then runs the update at once: so a slot of
+//!   strength 3 at the moment it goes off, unless none is free, when
+//!   each later update tries again with what is left. Its destruction
+//!   (`PhysAttach_Detach` 0x8215C6D8) lets the slot go if it still holds
+//!   it. Inferred: it is destroyed at the end of its life.
 //! - **Wind parts** (`BoneCtrlWind`, `WindTrack_BindBones` 0x82414218,
 //!   `WindTrack_Update` 0x82414440). A model with the record has two
 //!   parts, 0x874AEE1B ([`STILL`]) and 0x4A403E02 ([`SWAYING`]). On
@@ -67,6 +76,8 @@ pub const HELI_KEEP: f32 = 0.95;
 pub const HELI_TAKE: f32 = 0.05;
 /// A blast's push: this x (1 - age / life)^2 (0x820C7A20).
 pub const BLAST_SCALE: f32 = 3.0;
+/// A blast's life, seconds (+0x23C, 0x820C77A4, 0x8215C110).
+pub const BLAST_LIFE: f32 = 2.0;
 
 /// The wind track's still part (shown at rest) and swaying part.
 pub const STILL: u32 = 0x874a_ee1b;
@@ -172,6 +183,53 @@ impl Pool {
         (push > FLOOR)
             .then(|| self.add(centre, push, radius, false))
             .flatten()
+    }
+}
+
+/// A blast's push source over its life (`PhysAttach`, 0x8215C110,
+/// 0x8215C758, 0x8215C6D8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlastSource {
+    pub centre: Vec3,
+    pub radius: f32,
+    /// Seconds since it went off.
+    pub age: f32,
+    /// Its slot, once it has one.
+    pub id: Option<i32>,
+}
+
+impl BlastSource {
+    /// A blast at `centre` of `radius` and `force`: `None` unless both
+    /// are above 0 (0x82154F60). It tries for a slot at once.
+    pub fn new(pool: &mut Pool, centre: Vec3, radius: f32, force: f32) -> Option<Self> {
+        if radius <= 0.0 || force <= 0.0 {
+            return None;
+        }
+        let mut b = Self {
+            centre,
+            radius,
+            age: 0.0,
+            id: None,
+        };
+        b.id = pool.blast(centre, radius, 0.0, BLAST_LIFE);
+        Some(b)
+    }
+
+    /// One step of `dt` seconds: without a slot it tries again with what
+    /// is left of its push; at the end of its life it lets its slot go.
+    /// Whether it is still going.
+    pub fn step(&mut self, pool: &mut Pool, dt: f32) -> bool {
+        self.age += dt;
+        if self.age >= BLAST_LIFE {
+            if let Some(id) = self.id.take() {
+                pool.remove(id);
+            }
+            return false;
+        }
+        if self.id.is_none() {
+            self.id = pool.blast(self.centre, self.radius, self.age, BLAST_LIFE);
+        }
+        true
     }
 }
 
@@ -345,6 +403,33 @@ mod tests {
         }
         assert_eq!(p.id, None);
         assert_eq!(pool.sources().count(), 0);
+    }
+
+    #[test]
+    fn a_blast_holds_its_slot_for_its_life_and_waits_for_one() {
+        let mut pool = Pool::default();
+        assert_eq!(BlastSource::new(&mut pool, Vec3::ZERO, 0.0, 10.0), None);
+        assert_eq!(BlastSource::new(&mut pool, Vec3::ZERO, 8.0, 0.0), None);
+        let mut b = BlastSource::new(&mut pool, Vec3::ZERO, 8.0, 100.0).unwrap();
+        let id = b.id.unwrap();
+        assert_eq!(pool.get_mut(id).unwrap().strength, 3.0);
+        // Its strength stays as it was set.
+        assert!(b.step(&mut pool, 1.0));
+        assert_eq!(pool.get_mut(id).unwrap().strength, 3.0);
+        assert!(!b.step(&mut pool, 1.0), "2 s on, it is gone");
+        assert!(pool.get_mut(id).is_none());
+        assert_eq!(pool.sources().count(), 0);
+        // With every slot held, it waits, and takes one with what is
+        // left: 3 x (1 - 0.5)^2 a second on.
+        for i in 0..SLOTS {
+            pool.add(Vec3::X * i as f32, 1.0, 5.0, true);
+        }
+        let mut late = BlastSource::new(&mut pool, Vec3::ZERO, 8.0, 100.0).unwrap();
+        assert_eq!(late.id, None);
+        pool.slots[0] = Slot::default();
+        assert!(late.step(&mut pool, 1.0));
+        let id = late.id.unwrap();
+        assert!((pool.get_mut(id).unwrap().strength - 0.75).abs() < 1e-6);
     }
 
     #[test]

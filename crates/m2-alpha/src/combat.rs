@@ -2199,6 +2199,9 @@ pub struct Combat {
     death_exit: Option<DeathExit>,
     /// The last such, once she is up again (`--wreck-rider-check`).
     pub death_exit_done: Option<DeathExit>,
+    /// Blasts gone off since the last step (centre, radius, force), for
+    /// the foliage pool ([`m2_engine::foliage_push::BlastSource`]).
+    pub foliage_blasts: Vec<(Vec3, f32, f32)>,
     /// The effect templates that go off as blasts, by name hash: their own
     /// `Explosive` and their `PhysicalLink`s' (each with the link's
     /// offset). A vehicle part's state that starts one sets them all off
@@ -2724,6 +2727,7 @@ impl Default for Combat {
             blast_effects: std::collections::HashMap::new(),
             death_exit: None,
             death_exit_done: None,
+            foliage_blasts: Vec::new(),
             wreck_blasts: std::collections::HashMap::new(),
             part_blasts_fired: Vec::new(),
             wreck_due: None,
@@ -8206,6 +8210,9 @@ impl Combat {
             self.show_fx(fx::GRENADE, at);
             return;
         };
+        // The physics world's explosion action (0x82154F60) pushes plants
+        // too.
+        self.foliage_blasts.push((at, b.radius, b.max_force));
         // Fire and smoke the size of a grenade's at its 5 m reach.
         self.burst(
             at,
@@ -11180,6 +11187,9 @@ mod tests {
         };
         let before = combat.hp;
         combat.explode_keyed(&mut field, at, Some(test_blast()), test_blast().key);
+        // It pushes plants too (0x82154F60): its centre, radius and force.
+        let b = test_blast();
+        assert_eq!(combat.foliage_blasts, [(at, b.radius, b.max_force)]);
         let lost = before - combat.hp;
         let blast = 100.0 * (1.0 - 1.0 / REACH);
         assert!((lost - blast * 0.2).abs() < 0.01, "{lost}");

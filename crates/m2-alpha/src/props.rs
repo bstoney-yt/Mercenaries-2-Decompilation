@@ -253,6 +253,8 @@ pub struct Props {
     pub foliage: m2_engine::foliage_push::Pool,
     pub walker_pushes: HashMap<usize, (m2_engine::foliage_push::PersonPush, Vec3)>,
     pub rotor_pushes: HashMap<usize, m2_engine::foliage_push::HeliPush>,
+    /// Blasts pushing plants for their life.
+    pub blast_pushes: Vec<m2_engine::foliage_push::BlastSource>,
     /// Shown since their model came in, their collision (or body) not yet
     /// up: built in order within the rebuild's budget each update
     /// ([`BuildQueue`]).
