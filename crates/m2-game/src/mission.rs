@@ -1088,8 +1088,9 @@ impl Mission {
     /// (`Pg.LoadGame("retry")`): as the 360's 0x8230C880 does, its data is
     /// compiled as `"return " .. data` and handed to the bootstrap's
     /// `LoadSingleton` in the running scripts, `Pg.LoadIsRetry` answering
-    /// true. Not done here (unknown in the 360's 0x8230C740, which runs
-    /// first): the engine's own resets before the load. Whether it ran.
+    /// true. The engine's own resets (the 360's 0x8230C740, which runs
+    /// first) go to the game ahead of it ([`Command::LoadReset`]). Whether
+    /// it ran.
     fn answer_retry_load(&mut self) -> bool {
         let text = {
             let mut w = self.world.borrow_mut();
@@ -1101,6 +1102,9 @@ impl Mission {
         let Some(text) = text else {
             return false;
         };
+        // The world's resets first, then the scripts' load: the game takes
+        // the commands in order.
+        self.world.borrow_mut().commands.push(Command::LoadReset);
         let lua = self.host.lua();
         let loaded = lua
             .globals()
@@ -3682,6 +3686,25 @@ mod tests {
             names.into_iter().collect::<Vec<_>>(),
             ["Init", "TimerEvent"]
         );
+    }
+
+    // The retry load hands the game its resets (0x8230C740) before the
+    // scripts' load, so they come first among the commands.
+    #[test]
+    fn a_retry_load_sends_the_world_reset_first() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        assert!(!m.answer_retry_load(), "nothing asked");
+        {
+            let mut w = m.world.borrow_mut();
+            w.retry_save = Some("{}".into());
+            w.retry_load = true;
+        }
+        let before = m.world.borrow().commands.len();
+        assert!(m.answer_retry_load());
+        let w = m.world.borrow();
+        assert_eq!(w.commands.get(before), Some(&Command::LoadReset));
+        drop(w);
+        assert!(!m.answer_retry_load(), "once");
     }
 
     /// An island tree no layer places becomes an object of its template's

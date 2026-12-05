@@ -218,6 +218,11 @@ impl Object {
 /// Something a script asked the game to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// A load is under way (the retry's, `Pg.LoadGame("retry")`): the
+    /// world's own resets run now, before what the scripts do with the
+    /// save (from the 360 code: 0x8230C880 runs the reset 0x8230C740
+    /// before handing the scripts their data).
+    LoadReset,
     /// What a script asked of a vehicle ([`crate::vehicle_state`]).
     Vehicle(crate::vehicle_state::VehicleCommand),
     /// A hijack's own requests (`crate::hijack`).
