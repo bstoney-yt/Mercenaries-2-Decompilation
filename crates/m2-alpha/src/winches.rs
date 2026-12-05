@@ -69,6 +69,9 @@ pub struct HeliWinch {
     cargo: Option<VehicleId>,
     /// How long it has hung empty while out (+0x168), s.
     empty: f32,
+    /// The cargo it has let go of since [`Winches::take_dropped`] last
+    /// asked (0x82195FF8).
+    dropped: Vec<VehicleId>,
 }
 
 /// Something a winch might take: a vehicle in play, its `ConnectPoint`s
@@ -105,7 +108,17 @@ impl Winches {
             cable: None,
             cargo: None,
             empty: 0.0,
+            dropped: Vec::new(),
         });
+    }
+
+    /// The cargo the winches have let go of since last asked: each lands
+    /// [`m2_engine::winch::DROP_CRASH_SCALE`] times as hard, once (0x82195FF8).
+    pub fn take_dropped(&mut self) -> Vec<VehicleId> {
+        self.by_vehicle
+            .values_mut()
+            .flat_map(|w| std::mem::take(&mut w.dropped))
+            .collect()
     }
 
     /// Model `model`'s nodes, looked up once by `find`.
@@ -224,8 +237,9 @@ fn let_go(physics: &mut Physics, w: &mut HeliWinch) {
     if let Some(cable) = w.cable {
         physics.cable_detach(cable);
     }
-    if w.cargo.take().is_some() {
+    if let Some(cargo) = w.cargo.take() {
         w.empty = 0.0;
+        w.dropped.push(cargo);
     }
     w.winch.cargo = false;
 }
@@ -459,10 +473,14 @@ mod tests {
         assert!(!ws.told(9, false));
         assert_eq!(ws.carrier_of(load2), Some(id));
         assert!(ws.by_vehicle[&id].winch.cargo);
-        // Let go: the time hung empty starts again.
+        // Let go: the time hung empty starts again, and what it let go
+        // of is told once (0x82195FF8's mark for its landing).
+        assert!(ws.take_dropped().is_empty());
         ws.detach(&mut p, id);
         assert_eq!(ws.carrier_of(load2), None);
         assert_eq!(ws.by_vehicle[&id].empty, 0.0);
+        assert_eq!(ws.take_dropped(), vec![load2]);
+        assert!(ws.take_dropped().is_empty());
         // A helicopter is never taken.
         let cargo = [Cargo {
             id: load2,
