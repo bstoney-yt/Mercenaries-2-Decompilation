@@ -1882,6 +1882,40 @@ fn bullet_speed(ammo: Option<m2_engine::weapons::Ammo>) -> f32 {
         .unwrap_or(3000.0)
 }
 
+/// What a soldier's round in flight does where it lands: who fired it,
+/// from where and with what, and whether it was fired at her.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ArmyRound {
+    /// Where it left his muzzle: what she is hurt from.
+    from: Vec3,
+    /// His spawn, which it passes through, and his shooter id, by which
+    /// those it hits are hurt.
+    spawn: Option<u32>,
+    shooter: u32,
+    gun: Option<m2_engine::tuning::HandGun>,
+    at_her: bool,
+}
+
+/// How fast a soldier's round flies, m/s: his gun's round's `Velocity`
+/// times `HumanBoost`, no `MaxVelocity` cap, as hers (the 360's launch,
+/// 0x82298208, [`m2_engine::weapons::person_speed`]). Invented: 3000 m/s
+/// where his gun's round isn't read, as hers.
+fn army_speed(gun: Option<m2_engine::tuning::HandGun>) -> f32 {
+    gun.map(|g| g.speed).filter(|v| *v > 1.0).unwrap_or(3000.0)
+}
+
+/// Where a soldier's round flying `dir` from `at`, `len` this step, passes
+/// her (her chest `her`): the nearest point of the step to her, if it
+/// passes within 0.45 m and nothing it struck (`hit`, metres along) stops
+/// it more than a metre before. The test is the one his hitscan round
+/// made against the line to her (inferred), now made where she is as the
+/// round goes by.
+fn passes_her(at: Vec3, dir: Vec3, len: f32, hit: Option<f32>, her: Vec3) -> Option<(f32, Vec3)> {
+    let s = (her - at).dot(dir).clamp(0.0, len);
+    let closest = at + dir * s;
+    (closest.distance(her) < 0.45 && hit.is_none_or(|d| d >= s - 1.0)).then_some((s, closest))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Projectile {
     /// A rocket, or a tank's shell (no smoke trail, drawn as a streak),
@@ -1926,6 +1960,15 @@ enum Projectile {
         velocity: Vec3,
         flown: f32,
         shot: Shot,
+    },
+    /// A soldier's round from his hand gun: it flies at its speed, as
+    /// hers does, and does where it lands what his hitscan round did
+    /// ([`Combat::army_round_lands`]).
+    Army {
+        at: Vec3,
+        velocity: Vec3,
+        flown: f32,
+        round: ArmyRound,
     },
     /// A grenade launcher's round: bursts where it lands.
     Round {
@@ -3008,7 +3051,9 @@ impl Combat {
     /// Rockets, grenades and rounds in flight: what, where, velocity.
     pub fn projectiles(&self) -> impl Iterator<Item = (Flying, Vec3, Vec3)> + '_ {
         self.projectiles.iter().filter_map(|p| match *p {
-            Projectile::Rocket { shell: true, .. } | Projectile::Bullet { .. } => None,
+            Projectile::Rocket { shell: true, .. }
+            | Projectile::Bullet { .. }
+            | Projectile::Army { .. } => None,
             Projectile::Rocket { at, velocity, .. } => Some((Flying::Rocket, at, velocity)),
             Projectile::Grenade { at, velocity, .. } => Some((Flying::Grenade, at, velocity)),
             Projectile::Round { at, velocity, .. } => Some((Flying::Round, at, velocity)),
@@ -4823,7 +4868,6 @@ impl Combat {
             }
             _ => (n.chest(), None),
         };
-        let distance = from.distance(aim);
         // From the 360 code: he aims at his wandered aim point
         // ([`AimWander`], 0x822BFD90), and each round (each of a
         // shotgun's pellets too) strays from that within his gun's cone
@@ -4845,17 +4889,21 @@ impl Combat {
             };
             let (a, b) = (self.random(), self.random());
             let dir = m2_engine::weapons::stray_360(aimed, cone, bias, a, b);
-            let hit = cast_shot(
-                f.physics,
-                f.people,
-                from,
-                dir,
-                distance + 2.0,
-                Some(i),
-                None,
-            );
-            let end = hit.map_or(from + dir * (distance + 2.0), |h| from + dir * h.0);
-            self.effect(Effect::Tracer { from, to: end }, 0.07);
+            // From the 360 code: his round flies, as hers does, at its
+            // speed (0x82298208); what it lands on takes what his hitscan
+            // round's did ([`Combat::army_round_lands`]).
+            self.projectiles.push(Projectile::Army {
+                at: from,
+                velocity: dir * army_speed(gun),
+                flown: 0.0,
+                round: ArmyRound {
+                    from,
+                    spawn: f.people.npcs[i].spawn,
+                    shooter,
+                    gun,
+                    at_her,
+                },
+            });
             if k == 0 {
                 f.people.heard_shot(i, from, ALERT_RANGE);
                 // The shot as a stimulus, one for his weapon, and his
@@ -4868,26 +4916,66 @@ impl Combat {
                 self.gun_fired(feel, (from, case), dir, RIFLE_FLASH, Some(shooter));
                 f.people.npcs[i].rig.fired();
             }
-            let closest = from + dir * (aim - from).dot(dir).max(0.0);
-            let blocked = hit.is_some_and(|h| h.0 < distance - 1.0);
-            if let Some((_, Some(j))) = hit
-                && f.people.enemies(i, j)
-            {
-                // The round's `Damage` by their own row of the table, as
-                // her rounds are, without her gun's `Hero` multiple.
-                let round = gun.map_or(NPC_DAMAGE, |g| g.damage);
-                let key = gun.and_then(|g| g.damage_key);
-                let taken = round * self.on_person(&f.people.npcs[j], key);
-                let killed = f.people.npcs[j].shot_by_army(taken, dir * SHOT_PUSH, shooter);
-                f.people.war_tally.1 += 1;
-                f.people.war_tally.2 += u32::from(killed);
-            }
-            if at_her && f.player.driving.is_none() && !blocked && closest.distance(aim) < 0.45 {
+        }
+    }
+
+    /// A soldier's round that, flying `dir` from `at`, struck `hit` (metres
+    /// along, and whom) or passed her (`her`: where), does what his
+    /// hitscan round did there: an enemy of his struck is hurt by his
+    /// gun's round and counted in the war's tally; she is hurt as by his
+    /// gun; a vehicle struck takes it (and her in it, if it goes on into
+    /// her car); the world struck wears as by her rounds.
+    fn army_round_lands(
+        &mut self,
+        f: &mut Field<'_>,
+        round: ArmyRound,
+        (at, dir): (Vec3, Vec3),
+        hit: Option<(f32, Option<usize>)>,
+        her: Option<Vec3>,
+    ) {
+        let ArmyRound {
+            from,
+            spawn,
+            shooter,
+            gun,
+            ..
+        } = round;
+        let i = spawn.and_then(|s| f.people.npcs.iter().position(|n| n.spawn == Some(s)));
+        if let (Some((_, Some(j))), Some(i)) = (hit, i)
+            && f.people.enemies(i, j)
+        {
+            // The round's `Damage` by their own row of the table, as
+            // her rounds are, without her gun's `Hero` multiple.
+            let round = gun.map_or(NPC_DAMAGE, |g| g.damage);
+            let key = gun.and_then(|g| g.damage_key);
+            let taken = round * self.on_person(&f.people.npcs[j], key);
+            let killed = f.people.npcs[j].shot_by_army(taken, dir * SHOT_PUSH, shooter);
+            f.people.war_tally.1 += 1;
+            f.people.war_tally.2 += u32::from(killed);
+        }
+        if let Some(closest) = her {
+            let damage = self.npc_round(gun);
+            self.firing = gun.map_or(0, |g| g.template);
+            let key = gun.and_then(|g| g.damage_key);
+            self.hit_events.push(Hit {
+                at: closest,
+                round: self.firing,
+                kind: key.unwrap_or(0),
+                struck: Struck::Her,
+                cell: Some(self.hero_scale(key)),
+            });
+            let lost = self.hurt_player(f, damage, Some(from));
+            self.tally.taken_rounds += lost;
+            self.tally.rounds_on_her += u32::from(lost > 0.0);
+        }
+        if let Some((t, None)) = hit {
+            self.round_on_vehicle(f, (at, dir, t), npc_round_on_vehicle(gun), None);
+            if self.round_into_her_car(f, (at, dir, t), gun) {
                 let damage = self.npc_round(gun);
                 self.firing = gun.map_or(0, |g| g.template);
                 let key = gun.and_then(|g| g.damage_key);
                 self.hit_events.push(Hit {
-                    at: closest,
+                    at: at + dir * t,
                     round: self.firing,
                     kind: key.unwrap_or(0),
                     struck: Struck::Her,
@@ -4896,40 +4984,22 @@ impl Combat {
                 let lost = self.hurt_player(f, damage, Some(from));
                 self.tally.taken_rounds += lost;
                 self.tally.rounds_on_her += u32::from(lost > 0.0);
+                self.into_her_car += 1;
+                eprintln!(
+                    "combat: a round goes on into her car and hits her ({lost:.1} lost, {} so far)",
+                    self.into_her_car
+                );
             }
-            if let Some((t, None)) = hit {
-                self.round_on_vehicle(f, (from, dir, t), npc_round_on_vehicle(gun), None);
-                if self.round_into_her_car(f, (from, dir, t), gun) {
-                    let damage = self.npc_round(gun);
-                    self.firing = gun.map_or(0, |g| g.template);
-                    let key = gun.and_then(|g| g.damage_key);
-                    self.hit_events.push(Hit {
-                        at: from + dir * t,
-                        round: self.firing,
-                        kind: key.unwrap_or(0),
-                        struck: Struck::Her,
-                        cell: Some(self.hero_scale(key)),
-                    });
-                    let lost = self.hurt_player(f, damage, Some(from));
-                    self.tally.taken_rounds += lost;
-                    self.tally.rounds_on_her += u32::from(lost > 0.0);
-                    self.into_her_car += 1;
-                    eprintln!(
-                        "combat: a round goes on into her car and hits her ({lost:.1} lost, {} so far)",
-                        self.into_her_car
-                    );
-                }
-                // What of the world it meets, it wears as her rounds do.
-                if let Some((_, _, Some(key))) = f.physics.cast_ray_keyed(from, dir, t + 0.05) {
-                    let round = gun.map_or(NPC_DAMAGE, |g| g.damage);
-                    self.struck.push(Strike {
-                        at: from + dir * t,
-                        damage: round,
-                        key: Some(key),
-                        round,
-                        kind: round_kind(gun.and_then(|g| g.damage_key)),
-                    });
-                }
+            // What of the world it meets, it wears as her rounds do.
+            if let Some((_, _, Some(key))) = f.physics.cast_ray_keyed(at, dir, t + 0.05) {
+                let round = gun.map_or(NPC_DAMAGE, |g| g.damage);
+                self.struck.push(Strike {
+                    at: at + dir * t,
+                    damage: round,
+                    key: Some(key),
+                    round,
+                    kind: round_kind(gun.and_then(|g| g.damage_key)),
+                });
             }
         }
     }
@@ -4944,12 +5014,49 @@ impl Combat {
         vehicles: &mut [ParkedVehicle],
         gun: Option<m2_engine::tuning::HandGun>,
     ) {
+        self.npc_shoot_from_for_test(physics, player, people, (arsenal, vehicles), gun, 5.0);
+        let dt = 1.0 / 60.0;
+        for _ in 0..600 {
+            if !self.army_rounds_flying() {
+                break;
+            }
+            let mut f = Field {
+                physics: &mut *physics,
+                player: &mut *player,
+                people: &mut *people,
+                vehicles: &mut *vehicles,
+                arsenal,
+                explosives: &mut [],
+            };
+            self.fly(&mut f, dt);
+        }
+    }
+
+    #[cfg(test)]
+    fn army_rounds_flying(&self) -> bool {
+        self.projectiles
+            .iter()
+            .any(|p| matches!(p, Projectile::Army { .. }))
+    }
+
+    /// A soldier `away` metres in front of her fires once at her; his
+    /// rounds are left in flight.
+    #[cfg(test)]
+    fn npc_shoot_from_for_test(
+        &mut self,
+        physics: &mut Physics,
+        player: &mut Player,
+        people: &mut People,
+        (arsenal, vehicles): (&Arsenal, &mut [ParkedVehicle]),
+        gun: Option<m2_engine::tuning::HandGun>,
+        away: f32,
+    ) {
         let target = self.target(player, true);
         people.npcs.clear();
         people.npcs.push(crate::npc::Npc::new(
             0,
             &crate::npc::tests::rig(),
-            player.character.position + Vec3::new(0.0, 0.0, 5.0),
+            player.character.position + Vec3::new(0.0, 0.0, away),
             0.0,
             crate::npc::Brain::Post { facing: 0.0 },
             Some(1),
@@ -7689,6 +7796,12 @@ impl Combat {
         let mut puffs = Vec::new();
         let mut streaks = Vec::new();
         let mut bullets = Vec::new();
+        // Soldiers' rounds that landed, and where she is to them: on foot
+        // (in a vehicle, only what goes on into her car hits her).
+        let mut landed = Vec::new();
+        let her = self
+            .target(f.player, true)
+            .filter(|_| f.player.driving.is_none());
         // Where soldiers' rockets and grenades burst.
         let mut armies = Vec::new();
         // Where people and vehicles are, for mines.
@@ -7822,6 +7935,40 @@ impl Combat {
                 // reach (invented), or in the sea (0x82296940 strikes it).
                 !(*flown >= RIFLE_RANGE || f.physics.water().is_some_and(|w| at.y < w))
             }
+            Projectile::Army {
+                at,
+                velocity,
+                flown,
+                round,
+            } => {
+                let fall = round.gun.map_or(0.0, |g| g.fall);
+                velocity.y -= m2_engine::physics::GRAVITY * fall * dt;
+                let step = *velocity * dt;
+                let len = step.length().min(RIFLE_RANGE - *flown).max(0.0);
+                let dir = step.normalize_or_zero();
+                let skip = round
+                    .spawn
+                    .and_then(|s| f.people.npcs.iter().position(|n| n.spawn == Some(s)));
+                let hit = cast_shot(f.physics, f.people, *at, dir, len, skip, None);
+                let passed = her
+                    .filter(|_| round.at_her)
+                    .and_then(|h| passes_her(*at, dir, len, hit.map(|h| h.0), h));
+                if hit.is_some() || passed.is_some() {
+                    // Struck beyond her, it counts within 2 m of her, as
+                    // the hitscan round's line ran 2 m past its aim.
+                    let hit = hit.filter(|h| passed.is_none_or(|(s, _)| h.0 < s + 2.0));
+                    let end = passed.map_or(0.0, |p| p.0).max(hit.map_or(0.0, |h| h.0));
+                    streaks.push((*at, *at + dir * end));
+                    landed.push((*at, dir, hit, passed.map(|p| p.1), *round));
+                    return false;
+                }
+                streaks.push((*at, *at + dir * len));
+                *at += dir * len;
+                *flown += len;
+                // Gone past the rifle's reach (invented, as hers), or in
+                // the sea.
+                !(*flown >= RIFLE_RANGE || f.physics.water().is_some_and(|w| at.y < w))
+            }
             Projectile::Round {
                 at,
                 velocity,
@@ -7939,6 +8086,9 @@ impl Combat {
         }
         for (from, dir, t, flown, who, shot) in bullets {
             self.bullet_hit(f, (from, dir, t), flown, who, shot);
+        }
+        for (at, dir, hit, passed, round) in landed {
+            self.army_round_lands(f, round, (at, dir), hit, passed);
         }
         for (at, blast, key) in blasts {
             // A soldier's blast isn't to her account.
@@ -11128,6 +11278,8 @@ mod tests {
                 hint: None,
                 pellets,
                 aim_ai: 15f32.to_radians(),
+                speed: 0.0,
+                fall: 0.0,
             };
             let mut combat = Combat::default();
             combat.npc_shoot_at_for_test(
@@ -11140,6 +11292,132 @@ mod tests {
             );
             assert_eq!(tracers(&combat), want);
         }
+    }
+
+    fn test_rifle(speed: f32) -> m2_engine::tuning::HandGun {
+        m2_engine::tuning::HandGun {
+            template: 1,
+            model: None,
+            rate_of_fire: 600.0,
+            clip: 30,
+            reserve_clips: 4,
+            damage: 15.0,
+            damage_key: None,
+            hint: None,
+            pellets: 1,
+            aim_ai: 15f32.to_radians(),
+            speed,
+            fall: 0.0,
+        }
+    }
+
+    // A soldier's round flies at its gun's speed (`Velocity` x
+    // `HumanBoost`, 0x82298208): 50 m off, a 100 m/s round reaches her
+    // half a second after it is fired, and a 2400 m/s one (a rifle round's
+    // 300 x 8) on the second 60 Hz step, not the frame it is fired.
+    #[test]
+    fn a_soldiers_round_reaches_her_after_its_flight() {
+        let dt = 1.0 / 60.0;
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        for _ in 0..3 {
+            player.update(&physics, Default::default(), dt);
+        }
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        for (speed, want) in [(100.0, 30i32), (2400.0, 2)] {
+            let mut people = People::default();
+            let mut hit_at = None;
+            // Rounds that pass her are fired again until one hits.
+            'shots: for _ in 0..200 {
+                let mut combat = Combat::default();
+                let gun = Some(test_rifle(speed));
+                combat.npc_shoot_from_for_test(
+                    &mut physics,
+                    &mut player,
+                    &mut people,
+                    (&arsenal, &mut vehicles),
+                    gun,
+                    50.0,
+                );
+                assert_eq!(combat.hp, 100.0, "hit the frame it was fired");
+                for step in 1..=120 {
+                    let mut f = Field {
+                        physics: &mut physics,
+                        player: &mut player,
+                        people: &mut people,
+                        vehicles: &mut vehicles,
+                        arsenal: &arsenal,
+                        explosives: &mut [],
+                    };
+                    combat.fly(&mut f, dt);
+                    if combat.hp < 100.0 {
+                        hit_at = Some(step);
+                        break 'shots;
+                    }
+                    if !combat.army_rounds_flying() {
+                        break;
+                    }
+                }
+            }
+            let step = hit_at.expect("no round hit her");
+            assert!((step - want).abs() <= 1, "{speed} m/s: step {step}");
+        }
+    }
+
+    // Flying, a soldier's rounds hit a still target exactly as often as
+    // his hitscan rounds did: each round's line passing within 0.45 m of
+    // her chest is a hit, and no other.
+    #[test]
+    fn a_still_target_is_hit_as_often_as_by_hitscan() {
+        let dt = 1.0 / 60.0;
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        for _ in 0..3 {
+            player.update(&physics, Default::default(), dt);
+        }
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut predicted = 0;
+        let shots = 300;
+        // One fight, its rounds' strays drawn in turn; she is made whole
+        // after each shot.
+        let mut combat = Combat::default();
+        for _ in 0..shots {
+            let mut people = People::default();
+            combat.hp = 100.0;
+            combat.npc_shoot_from_for_test(
+                &mut physics,
+                &mut player,
+                &mut people,
+                (&arsenal, &mut vehicles),
+                Some(test_rifle(2400.0)),
+                60.0,
+            );
+            let her = combat.target(&player, true).unwrap();
+            for p in &combat.projectiles {
+                if let Projectile::Army { at, velocity, .. } = *p {
+                    let dir = velocity.normalize();
+                    let closest = at + dir * (her - at).dot(dir).max(0.0);
+                    predicted += u32::from(closest.distance(her) < 0.45);
+                }
+            }
+            for _ in 0..60 {
+                let mut f = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.fly(&mut f, dt);
+            }
+        }
+        let hits = combat.tally.rounds_on_her;
+        eprintln!("still target at 60 m: {hits} of {shots} hit (hitscan's line test: {predicted})");
+        assert!(predicted > 0 && predicted < shots);
+        assert_eq!(hits, predicted);
     }
 
     #[test]
@@ -11219,6 +11497,8 @@ mod tests {
             hint: None,
             pellets: 1,
             aim_ai: 15f32.to_radians(),
+            speed: 0.0,
+            fall: 0.0,
         };
         assert_eq!(combat.npc_round(Some(gun)), 3.0);
         assert_eq!(combat.npc_round(None), NPC_DAMAGE);
@@ -11289,6 +11569,8 @@ mod tests {
             hint: None,
             pellets: 1,
             aim_ai: 15f32.to_radians(),
+            speed: 0.0,
+            fall: 0.0,
         };
         let rifle = Rifle::of("Bullpup Rifle", &bullpup);
         assert_eq!((rifle.model, rifle.clip, rifle.spare), ("bullpup", 30, 210));
