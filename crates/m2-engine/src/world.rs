@@ -396,6 +396,10 @@ pub struct Templates {
     /// `AMX30_RUIN`), each with the model of its intact twin, whose
     /// `Health` is not 0 (round EC).
     pub ruined: HashSet<u32>,
+    /// The templates labelled `tree` (a `Label` record whose name is
+    /// 0x71246D6D), by id: what a landing spot's upper clearance check
+    /// passes through ([`crate::heli_land`]).
+    pub trees: HashSet<u32>,
     /// Each template's `Health`, by id, where it has one.
     pub health: HashMap<u32, f32>,
     /// Each person template's walk, run and sprint speeds, by id
@@ -1252,6 +1256,7 @@ impl Templates {
             part_healths: crate::vehicle_damage::read(&db),
             leavings: crate::pickup::read(&db),
             ruined: ruined(&db),
+            trees: labelled(&db, TREE_LABEL),
             motions: crate::motion::read_templates(&db),
             population: crate::population::Population::read(&db),
             ai: crate::ai::read(&db),
@@ -1365,6 +1370,31 @@ fn localized_names(db: &Layer<'_>) -> HashMap<u32, u32> {
 }
 
 /// The templates whose `Health` is 0 (its first field, an f32).
+/// `Label`'s field: the label's name hash.
+const LABEL_FIELD: u32 = 0xfd08_4cce;
+
+/// The label `tree` (`name_hash("tree")`), which the 360's landing-spot
+/// search looks for (0x822CDB60 compares 0x71246D6D).
+pub const TREE_LABEL: u32 = 0x7124_6d6d;
+
+/// The templates with a `Label` record named `label`, by id.
+fn labelled(db: &Layer<'_>, label: u32) -> HashSet<u32> {
+    let Some(c) = db.component("Label") else {
+        return HashSet::new();
+    };
+    let at = c
+        .fields
+        .iter()
+        .find(|f| f.name_hash == LABEL_FIELD)
+        .map_or(0, |f| usize::from(f.offset));
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, r)| r.get(at..at + 4) == Some(&label.to_le_bytes()[..]))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 fn ruined(db: &Layer<'_>) -> HashSet<u32> {
     db.component("Health")
         .and_then(|c| c.records())
@@ -1827,6 +1857,20 @@ impl WorldIndex {
             Some(s) if o.template == 0 => self.tree_templates.get(s).copied().unwrap_or(0),
             _ => o.template,
         }
+    }
+
+    /// Whether the static collider `key` belongs to an object whose
+    /// template is labelled `tree` ([`Templates::trees`]): a placed
+    /// object (the island's trees by their species' template), or a
+    /// state layer's.
+    pub fn is_tree(&self, key: crate::physics::StaticKey) -> bool {
+        use crate::physics::StaticKey;
+        let template = match key {
+            StaticKey::Object(i) => self.object_template(i),
+            StaticKey::Entity(e) => self.state_objects.get(&e).map_or(0, |o| o.template),
+            StaticKey::Cell(_) | StaticKey::Member(..) => 0,
+        };
+        template != 0 && self.template_db.trees.contains(&template)
     }
 
     /// Reads every entity layer in the archive.

@@ -2604,6 +2604,7 @@ impl MissionLink {
                 &tests,
                 &mut crate::drop_zones::Ground {
                     physics: &world.physics,
+                    index: &world.index,
                 },
             );
             for (id, found, at) in ended {
@@ -2615,6 +2616,14 @@ impl MissionLink {
                     at[2]
                 );
                 mission.world().borrow_mut().answer_drop_test(id, found, at);
+            }
+            if scene
+                .flights
+                .index
+                .as_ref()
+                .is_none_or(|i| !std::sync::Arc::ptr_eq(i, &world.index))
+            {
+                scene.flights.index = Some(world.index.clone());
             }
             let releases = scene
                 .flights

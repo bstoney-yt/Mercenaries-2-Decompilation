@@ -18,11 +18,14 @@ use std::collections::HashMap;
 use m2_engine::Physics;
 use m2_engine::heli_land::{DropZone, LandingSearch, Search};
 use m2_engine::heli_pilot::PilotWorld;
+use m2_engine::world::WorldIndex;
 use m2_math::glam::{Quat, Vec3};
 
-/// The alpha's physics as a drop zone search sees it.
+/// The alpha's physics as a drop zone search sees it, and the world's
+/// index, for which of its objects are trees.
 pub struct Ground<'a> {
     pub physics: &'a Physics,
+    pub index: &'a WorldIndex,
 }
 
 impl PilotWorld for Ground<'_> {
@@ -41,6 +44,13 @@ impl PilotWorld for Ground<'_> {
 
     fn column(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
         self.physics.sphere_meets_below(top, down, radius, None)
+    }
+
+    fn column_past_trees(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
+        let index = self.index;
+        self.physics
+            .sphere_meets_below_except(top, down, radius, None, &|k| index.is_tree(k))
+            .is_some()
     }
 
     fn water(&mut self, _: Vec3) -> Option<f32> {
