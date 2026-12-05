@@ -281,8 +281,10 @@ another (Traced):
   other, it posts physics event 0x39D42118 for the other car, with the
   contact point relative to it.
 - Otherwise `CarContact_SetFrictionScale` (0x8219B1F8) adds a contact
-  property (0x18) holding 1 and 2, swapped by which side is this car
-  (Inferred: a friction or impulse scale).
+  property (0x18) holding 1 and 2, swapped by which side is this car.
+  Type 0x18 is the physics library's mass changer (profiler tag
+  `TtSetMassChang`; see [contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md)):
+  the car's side gets 1, the prop's 2. Inferred: the prop is felt at half its mass.
 
 `PhysicsEvents_Post` (0x821A07D0) is the queue for those events: 32
 entries of 20 bytes at 0x8322D788. The event handler 0x82205620 reads it.
