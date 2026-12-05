@@ -84,6 +84,32 @@ struct PropModel {
     /// Its hinged leaves, a gate's ([`m2_engine::gate`]), and its
     /// collision with them swung open.
     gate: Option<GateModel>,
+    /// Its wind parts, a tree's or a bush's ([`Wind`]).
+    wind: Option<Wind>,
+}
+
+/// A model's wind parts ([`m2_engine::foliage_push`]): per node, what is
+/// hidden at rest (the swaying set) and while pushed (the still set).
+#[derive(Clone, Debug, PartialEq)]
+struct Wind {
+    rest: Vec<bool>,
+    pushed: Vec<bool>,
+}
+
+impl Wind {
+    /// Model `parsed`'s, if it has both the still and the swaying node.
+    fn of(parsed: &m2_assets::model::Model<'_>) -> Option<Self> {
+        let names: Vec<u32> = parsed.nodes.iter().map(|n| n.name_hash).collect();
+        let parents: Vec<Option<u16>> = parsed.nodes.iter().map(|n| n.parent).collect();
+        Some(Self {
+            rest: m2_engine::foliage_push::wind_hidden(&names, &parents, false)?,
+            pushed: m2_engine::foliage_push::wind_hidden(&names, &parents, true)?,
+        })
+    }
+
+    fn hidden(&self, pushed: bool) -> &[bool] {
+        if pushed { &self.pushed } else { &self.rest }
+    }
 }
 
 /// A gate's leaves, and its collision with them open: the 360's leaves
@@ -218,6 +244,15 @@ pub struct Props {
     /// are pulled that many times the world's gravity
     /// ([`Physics::set_debris_gravity`]).
     pub gravity_scales: HashMap<u32, f32>,
+    /// Those with wind parts a push source reaches now, showing their
+    /// swaying set ([`Props::blow`]).
+    pushed: HashSet<u32>,
+    /// The world's foliage-push sources ([`m2_engine::foliage_push`]),
+    /// and who holds them: people by index (her as `usize::MAX`) with
+    /// their last place, helicopters by vehicle index.
+    pub foliage: m2_engine::foliage_push::Pool,
+    pub walker_pushes: HashMap<usize, (m2_engine::foliage_push::PersonPush, Vec3)>,
+    pub rotor_pushes: HashMap<usize, m2_engine::foliage_push::HeliPush>,
     /// Shown since their model came in, their collision (or body) not yet
     /// up: built in order within the rebuild's budget each update
     /// ([`BuildQueue`]).
@@ -429,7 +464,11 @@ use m2_engine::stream::MODEL_KEEP_MARGIN;
 
 /// A model decoded on a loading thread (and, for a merged batch, the
 /// entities it is made of), or why not.
-type Load = (u32, Result<(CpuModel, Vec<u32>, Option<GateModel>), String>);
+type Load = (u32, Result<Decoded, String>);
+
+/// A prop model decoded off the main thread: its model, the members of a
+/// merged batch, a gate's leaves and its wind parts.
+type Decoded = (CpuModel, Vec<u32>, Option<GateModel>, Option<Wind>);
 
 /// The loading threads: models are asked by hash and come back decoded.
 #[derive(Debug)]
@@ -449,6 +488,36 @@ fn on_top_of(local: Vec3, lo: Vec3, hi: Vec3, pad: f32) -> bool {
 }
 
 impl Props {
+    /// Each shown prop with wind parts takes the push at its model's
+    /// bounds centre (its place plus the centre, unturned, as 0x82414440
+    /// adds them) from `pool`: above 0 it shows its swaying set, at 0 its
+    /// still set. Returns how many swapped.
+    pub fn blow(&mut self, pool: &m2_engine::foliage_push::Pool) -> usize {
+        let mut swapped = 0;
+        for (&e, p) in &self.shown {
+            let Some(Some(m)) = self.models.get(&p.model) else {
+                continue;
+            };
+            if m.wind.is_none() {
+                continue;
+            }
+            let (lo, hi) = m.gpu.bounds;
+            let strength = pool.strength_at(p.position + (lo + hi) * 0.5);
+            let mut part = m2_engine::foliage_push::WindPart {
+                pushed: self.pushed.contains(&e),
+            };
+            if part.update(strength) {
+                swapped += 1;
+                if part.pushed {
+                    self.pushed.insert(e);
+                } else {
+                    self.pushed.remove(&e);
+                }
+            }
+        }
+        swapped
+    }
+
     /// The state layers' models on the GPU.
     pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
         self.models.values().flatten().map(|m| &m.gpu)
@@ -2434,9 +2503,9 @@ impl Props {
         materials: &mut MaterialCache,
         source: &mut AssetSource<BufReader<File>>,
         hash: u32,
-        cpu: Result<(CpuModel, Vec<u32>, Option<GateModel>), String>,
+        cpu: Result<Decoded, String>,
     ) -> anyhow::Result<()> {
-        let (mut cpu, members, gate) = match cpu {
+        let (mut cpu, members, gate, wind) = match cpu {
             Ok(cpu) => cpu,
             Err(e) => {
                 eprintln!("state layer model {hash:08x}: {e}");
@@ -2519,6 +2588,7 @@ impl Props {
                 breakup: cpu.breakup,
                 members,
                 gate,
+                wind,
             }),
         );
         for e in queued {
@@ -2888,8 +2958,26 @@ impl Props {
                 self.parts_down.get(e),
             ) {
                 (Some(nodes), _) => m.gpu.draw_moved(queue, at, nodes, false, &[]),
-                // Some parts broken, the rest standing.
-                (None, Some(down)) if !p.wrecked => m.gpu.draw_hiding(queue, at, &down.hidden),
+                // Some parts broken, the rest standing; a tree's wind
+                // parts showing one set of the two.
+                (None, down) if !p.wrecked && (down.is_some() || m.wind.is_some()) => {
+                    // What its state hides (its intact set when no part
+                    // is down), and the wind set it isn't showing.
+                    let base = down.map_or_else(|| m.gpu.hidden_now(), |d| d.hidden.clone());
+                    let hidden: Vec<bool> = match &m.wind {
+                        Some(w) => {
+                            let w = w.hidden(self.pushed.contains(e));
+                            (0..base.len().max(w.len()))
+                                .map(|k| {
+                                    base.get(k).copied().unwrap_or(false)
+                                        || w.get(k).copied().unwrap_or(false)
+                                })
+                                .collect()
+                        }
+                        None => base,
+                    };
+                    m.gpu.draw_hiding(queue, at, &hidden);
+                }
                 _ => m.gpu.draw_as(queue, at, p.wrecked),
             }
             self.draw_sinking(queue, *e, m, at);
@@ -3217,7 +3305,9 @@ impl Loaders {
                                             ),
                                             gate,
                                         });
-                                    Ok((cpu, members, gate))
+                                    // Its wind parts' two sets, if it has them.
+                                    let wind = Wind::of(&parsed);
+                                    Ok((cpu, members, gate, wind))
                                 })
                                 .map_err(|e| e.to_string())
                         }))
@@ -3236,6 +3326,68 @@ impl Loaders {
 
 #[cfg(test)]
 mod tests {
+
+    /// A palm with wind parts shows its still set until a helicopter's
+    /// rotor (40 m) or someone walking by (5 m) reaches it, then its
+    /// swaying set, and its still set again once they have gone.
+    #[test]
+    fn a_palm_swaps_to_its_swaying_set_while_pushed() {
+        use m2_engine::foliage_push::{HeliPush, PersonPush};
+        let mut props = Props::default();
+        props.shown.insert(
+            1,
+            Prop {
+                model: 7,
+                position: Vec3::new(30.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        props.models.insert(
+            7,
+            Some(PropModel {
+                gpu: crate::npc::tests::empty_model(),
+                collision: None,
+                breakup: None,
+                members: Vec::new(),
+                gate: None,
+                wind: Some(Wind {
+                    rest: vec![false, false, true],
+                    pushed: vec![false, true, false],
+                }),
+            }),
+        );
+        let pool = props.foliage.clone();
+        assert_eq!(props.blow(&pool), 0);
+        assert!(!props.pushed.contains(&1));
+        let mut heli = HeliPush::default();
+        heli.step(&mut props.foliage, Vec3::ZERO, 1.0);
+        let pool = props.foliage.clone();
+        assert_eq!(props.blow(&pool), 1);
+        assert!(props.pushed.contains(&1));
+        heli.step(&mut props.foliage, Vec3::ZERO, 0.0);
+        let pool = props.foliage.clone();
+        assert_eq!(props.blow(&pool), 1);
+        assert!(!props.pushed.contains(&1));
+        // Someone walking 4 m from it.
+        let mut walker = PersonPush::default();
+        walker.step(&mut props.foliage, Vec3::new(26.0, 0.0, 0.0), true, 1.5);
+        let pool = props.foliage.clone();
+        assert_eq!(props.blow(&pool), 1);
+        assert_eq!(
+            props.models[&7]
+                .as_ref()
+                .unwrap()
+                .wind
+                .as_ref()
+                .unwrap()
+                .hidden(true),
+            &[false, true, false]
+        );
+    }
 
     /// Models of props left far behind are freed and wait to load again;
     /// one with a prop near, or one in play (knocked loose), is kept.
@@ -3263,6 +3415,7 @@ mod tests {
                 breakup: None,
                 members: Vec::new(),
                 gate: None,
+                wind: None,
             })
         };
         // Near, far, and far but knocked loose.

@@ -2140,6 +2140,9 @@ impl Game {
         let focus = self.focus();
         // Vehicles under the water long enough sink.
         self.sink(dt);
+        // People walking and helicopters' rotors push plants: trees and
+        // bushes with wind parts show their swaying set while pushed.
+        self.blow_foliage();
         if let Some(world) = &mut self.scene.world {
             let driven = self
                 .scene
@@ -4254,6 +4257,82 @@ impl Game {
     }
 
     /// Where the world streams around.
+    /// Steps the foliage-push sources ([`m2_engine::foliage_push`]): her
+    /// and the people on foot (`PersonPush`, 5 m), each helicopter by its
+    /// rotor over its ground point (`HeliPush`, 40 m), then each prop with
+    /// wind parts takes the push at it ([`crate::props::Props::blow`]).
+    fn blow_foliage(&mut self) {
+        use m2_engine::foliage_push::PersonPush;
+        let Some(world) = &self.scene.world else {
+            return;
+        };
+        let props = &mut self.scene.props;
+        let mut walkers: Vec<(usize, Vec3, f32)> = self
+            .scene
+            .people
+            .npcs
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i, n.character.position, n.character.velocity.length()))
+            .collect();
+        if let Some(p) = self.scene.player.as_ref().filter(|_| self.on_foot) {
+            walkers.push((
+                usize::MAX,
+                p.character.position,
+                p.character.velocity.length(),
+            ));
+        }
+        let here: HashSet<usize> = walkers.iter().map(|w| w.0).collect();
+        let gone: Vec<usize> = (props.walker_pushes.keys())
+            .filter(|k| !here.contains(k))
+            .copied()
+            .collect();
+        for k in gone {
+            if let Some((p, _)) = props.walker_pushes.remove(&k)
+                && let Some(id) = p.id
+            {
+                props.foliage.remove(id);
+            }
+        }
+        for (k, at, speed) in walkers {
+            let (push, last) = props
+                .walker_pushes
+                .entry(k)
+                .or_insert((PersonPush::default(), at));
+            let moved = *last != at;
+            *last = at;
+            push.step(&mut props.foliage, at, moved, speed);
+        }
+        for (i, v) in self.scene.vehicles.iter().enumerate() {
+            let Some(spin) = v.id.and_then(|id| world.physics.rotor_speed(id)) else {
+                continue;
+            };
+            let Some(at) =
+                v.id.and_then(|id| world.physics.vehicle_transform(id))
+                    .map(|m| m.w_axis.truncate())
+            else {
+                continue;
+            };
+            // Its ground point: straight below it (invented: the 360's
+            // ground query 0x8218C7A0 is not decoded), else where it is.
+            let ground =
+                v.id.and_then(|id| world.physics.cast_ray_past(at, Vec3::NEG_Y, 200.0, id))
+                    .map_or(at, |(d, _)| at - Vec3::Y * d);
+            props
+                .rotor_pushes
+                .entry(i)
+                .or_default()
+                .step(&mut props.foliage, ground, spin);
+        }
+        let swapped = props.blow(&props.foliage.clone());
+        if swapped > 0 && std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
+            eprintln!(
+                "foliage: {swapped} plants swapped sets; {} push sources",
+                props.foliage.sources().count()
+            );
+        }
+    }
+
     pub fn focus(&self) -> Vec3 {
         match self.walking() {
             Some(p) => p.character.position,
