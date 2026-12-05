@@ -2142,7 +2142,7 @@ impl Game {
         self.sink(dt);
         // People walking and helicopters' rotors push plants: trees and
         // bushes with wind parts show their swaying set while pushed.
-        self.blow_foliage();
+        self.blow_foliage(dt);
         if let Some(world) = &mut self.scene.world {
             let driven = self
                 .scene
@@ -4261,12 +4261,21 @@ impl Game {
     /// and the people on foot (`PersonPush`, 5 m), each helicopter by its
     /// rotor over its ground point (`HeliPush`, 40 m), then each prop with
     /// wind parts takes the push at it ([`crate::props::Props::blow`]).
-    fn blow_foliage(&mut self) {
-        use m2_engine::foliage_push::PersonPush;
+    /// Each blast holds a slot for its life (`BlastSource`, 2 s), taken as
+    /// it goes off.
+    fn blow_foliage(&mut self, dt: f32) {
+        use m2_engine::foliage_push::{BlastSource, PersonPush};
+        let props = &mut self.scene.props;
+        let pool = &mut props.foliage;
+        props.blast_pushes.retain_mut(|b| b.step(pool, dt));
+        for (at, radius, force) in self.combat.foliage_blasts.drain(..) {
+            if let Some(b) = BlastSource::new(&mut props.foliage, at, radius, force) {
+                props.blast_pushes.push(b);
+            }
+        }
         let Some(world) = &self.scene.world else {
             return;
         };
-        let props = &mut self.scene.props;
         let mut walkers: Vec<(usize, Vec3, f32)> = self
             .scene
             .people
