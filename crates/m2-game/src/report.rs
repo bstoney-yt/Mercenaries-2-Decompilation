@@ -14,7 +14,8 @@
 //! `Report.GetInfractions(reporter)` for what he saw, docks the PMC's
 //! standing with that faction by it (`DamagePerson` 3, `DestroyPerson` 50,
 //! `DamageObject` 1, `DestroyObject` 25, `Trespassing` 20, `Hijack` 10
-//! each, at most 60) and calls `Report.Completed`. A reporter stopped
+//! each; the loss has no cap, as the script's -60 floor only limits a
+//! gain) and calls `Report.Completed`. A reporter stopped
 //! before then is state 2 (`HandleReporter2`, which takes the display
 //! down; `DisableReporting(true)` sends it too, as the HQ does on entry).
 //!
