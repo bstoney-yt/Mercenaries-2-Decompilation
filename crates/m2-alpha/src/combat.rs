@@ -579,9 +579,19 @@ impl Default for HeroDamage {
 const BODY_RADIUS: f32 = 0.3;
 /// What she loses put out of a vehicle sunk under her ([`Combat::sank_out`]).
 pub const SANK_OUT: f32 = 100.0;
-/// Health comes back after this many quiet seconds, at this rate a second.
-const REGEN_AFTER: f32 = 4.0;
-const REGEN_RATE: f32 = 25.0;
+/// Her healing without the scripts, as the hero script (module
+/// 51728909, from samples) heals her: [`REGEN_AFTER`] quiet seconds after
+/// the last hit ([`REGEN_AFTER_SURVIVAL`] in survival mode) each tick adds
+/// [`HEAL_SHARE`] of the health she is missing (twice that in a seat), at
+/// least 1, and the next comes max([`HEAL_PACE`] / that amount,
+/// [`HEAL_SOONEST`]) seconds later, the amount taken before its floor of 1.
+/// The engine itself raises no player's health over time (0x822889F8 and
+/// the `RuntimeHealth` readers; docs/fidelity death.md).
+const REGEN_AFTER: f32 = 7.5;
+const REGEN_AFTER_SURVIVAL: f32 = 4.0;
+const HEAL_SHARE: f32 = 0.03;
+const HEAL_PACE: f32 = 2.5;
+const HEAL_SOONEST: f32 = 0.3;
 /// Where the health clamp (`Player.SetHealthClamp`) stops her health:
 /// 3 with one player, 1 with two. From the 360 code (the health change
 /// 0x822889F8: 0x820C7A20 when fewer than two players have joined,
@@ -2137,6 +2147,8 @@ pub struct Combat {
     /// it off drops a scope that is up.
     pub scope_off: bool,
     quiet: f32,
+    /// Seconds until her next heal tick ([`REGEN_AFTER`]).
+    heal_wait: f32,
     reload: f32,
     /// Seconds until a tank's machine gun fires again.
     mg_reload: f32,
@@ -2687,6 +2699,7 @@ impl Default for Combat {
             fire_lock: false,
             scope_off: false,
             quiet: 0.0,
+            heal_wait: 0.0,
             reload: 0.0,
             mg_reload: 0.0,
             bomb_reload: 0.0,
@@ -3947,8 +3960,8 @@ impl Combat {
                 f.player.down = false;
                 f.player.aiming = false;
             }
-        } else if !self.scripted_health && self.quiet > REGEN_AFTER {
-            self.hp = (self.hp + REGEN_RATE * dt).min(self.max_hp);
+        } else if !self.scripted_health {
+            self.heal(f.player.driving.is_some(), dt);
         }
 
         let on_foot = f.player.landed && f.player.driving.is_none() && self.down <= 0.0;
@@ -5109,6 +5122,8 @@ impl Combat {
                 .take()
                 .unwrap_or(f.player.character.velocity),
         );
+        // Alive, she goes down with her joint motors on (0x82421E98).
+        f.physics.power_ragdoll(id, true);
         f.player.ragdoll = Some(id);
         f.player.down = true;
         f.player.aiming = false;
@@ -5371,6 +5386,28 @@ impl Combat {
     /// by the caller. A hit from a crusher (`crushed`: its template
     /// carries `Crusher`, table 0x83655CC8, [`m2_game::crusher`]) is
     /// neither held by the clamp nor starts survival mode.
+    /// One step of `dt` of her healing without the scripts ([`REGEN_AFTER`]);
+    /// `seated`: she sits in a vehicle.
+    fn heal(&mut self, seated: bool, dt: f32) {
+        let after = if self.survival {
+            REGEN_AFTER_SURVIVAL
+        } else {
+            REGEN_AFTER
+        };
+        if self.quiet < after {
+            self.heal_wait = 0.0;
+            return;
+        }
+        self.heal_wait -= dt;
+        let missing = self.max_hp - self.hp;
+        if self.heal_wait > 0.0 || missing <= 0.0 {
+            return;
+        }
+        let amount = missing * HEAL_SHARE * if seated { 2.0 } else { 1.0 };
+        self.hp = (self.hp + amount.max(1.0)).min(self.max_hp);
+        self.heal_wait = (HEAL_PACE / amount).max(HEAL_SOONEST);
+    }
+
     fn survival_damage(&mut self, damage: f32, attacked: bool, crushed: bool) -> f32 {
         if self.health_clamp && !crushed {
             if self.hp - damage < self.clamp_floor() && !self.survival {
@@ -9335,6 +9372,68 @@ mod tests {
         c.sank_out();
         assert_eq!(c.hp, CLAMP_FLOOR);
         assert_eq!(CLAMP_FLOOR, 3.0);
+    }
+
+    // Without the scripts she heals as the hero script heals her: nothing
+    // for 7.5 s, then 3% of what she is missing a tick, ticks
+    // max(2.5 / amount, 0.3) s apart.
+    #[test]
+    fn she_heals_as_the_hero_script_heals_her() {
+        let mut c = Combat {
+            hp: 10.0,
+            max_hp: 100.0,
+            ..Combat::default()
+        };
+        let dt = 1.0 / 60.0;
+        let mut ticks = Vec::new();
+        for k in 1..=(20.0f32 / dt).round() as usize {
+            let before = c.hp;
+            c.quiet += dt;
+            c.heal(false, dt);
+            if c.hp > before {
+                ticks.push((k as f32 * dt, c.hp - before));
+            }
+        }
+        // The first at 7.5 s: 2.7 of the 90 missing.
+        let (t0, a0) = ticks[0];
+        assert!((t0 - 7.5).abs() < 0.02, "{t0}");
+        assert!((a0 - 2.7).abs() < 1e-3, "{a0}");
+        // The next 2.5 / 2.7 = 0.93 s on.
+        let (t1, a1) = ticks[1];
+        assert!((t1 - t0 - 2.5 / 2.7).abs() < 0.02, "{}", t1 - t0);
+        assert!((a1 - 87.3 * 0.03).abs() < 1e-3);
+        // In a seat twice the share; near full at least 1, 8.3 s apart.
+        let mut s = Combat {
+            hp: 10.0,
+            max_hp: 100.0,
+            quiet: 8.0,
+            ..Combat::default()
+        };
+        s.heal(true, dt);
+        assert!((s.hp - 15.4).abs() < 1e-3);
+        let mut n = Combat {
+            hp: 90.0,
+            max_hp: 100.0,
+            quiet: 8.0,
+            ..Combat::default()
+        };
+        n.heal(false, dt);
+        assert_eq!(n.hp, 91.0);
+        assert!((n.heal_wait - 2.5 / 0.3).abs() < 1e-3);
+        // A hit starts the wait again; in survival mode it is 4 s.
+        let mut v = Combat {
+            hp: 5.0,
+            max_hp: 100.0,
+            quiet: 4.1,
+            survival: true,
+            ..Combat::default()
+        };
+        v.heal(false, dt);
+        assert!(v.hp > 5.0);
+        v.quiet = 0.0;
+        let hp = v.hp;
+        v.heal(false, dt);
+        assert_eq!(v.hp, hp);
     }
 
     // Put out after sitting quiet past the regen delay, she does not heal

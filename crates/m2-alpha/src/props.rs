@@ -133,6 +133,9 @@ pub struct Props {
     fresh: std::cell::RefCell<Option<(u64, HashMap<u32, f32>)>>,
     /// How far from the focus models were last wanted (metres).
     reach: f32,
+    /// Where the focus was when far models were last freed
+    /// ([`free_far_models`](Self::free_far_models)).
+    freed_at: Option<Vec3>,
     /// Those knocked loose: their pieces, in [`Loose`] order.
     knocked: HashMap<u32, Vec<DebrisId>>,
     /// The templates' collision presets, from the first put up.
@@ -422,6 +425,8 @@ const IN_FLIGHT: usize = 8;
 /// this far (metres), or those shown have changed.
 const RENEAR: f32 = 50.0;
 
+use m2_engine::stream::MODEL_KEEP_MARGIN;
+
 /// A model decoded on a loading thread (and, for a merged batch, the
 /// entities it is made of), or why not.
 type Load = (u32, Result<(CpuModel, Vec<u32>, Option<GateModel>), String>);
@@ -444,6 +449,11 @@ fn on_top_of(local: Vec3, lo: Vec3, hi: Vec3, pad: f32) -> bool {
 }
 
 impl Props {
+    /// The state layers' models on the GPU.
+    pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
+        self.models.values().flatten().map(|m| &m.gpu)
+    }
+
     /// How many of `entity`'s `parts` (those its template's objects are
     /// broken in, one at a time, by vehicles: a hedge's sections) stand:
     /// none once it is wrecked or gone.
@@ -2245,6 +2255,7 @@ impl Props {
                 );
             }
         }
+        self.free_far_models(backend, materials, focus)?;
         let Some(loaders) = &self.loaders else {
             return Ok(());
         };
@@ -2324,6 +2335,73 @@ impl Props {
                 .or_insert(d);
         }
         near
+    }
+
+    /// Frees the loaded models no shown prop stands within their reach
+    /// plus [`MODEL_KEEP_MARGIN`] of `focus`, with the materials and
+    /// textures only they used, as the island's own models are freed
+    /// ([`m2_engine::World`]); they wait to load again as she comes back.
+    /// A model is kept while any prop drawn with it is in play beyond
+    /// standing (knocked loose, breaking, sinking, carried, swinging,
+    /// posed, animated or with parts down), as those hold its pieces.
+    /// Worked out again once the focus has moved [`RENEAR`].
+    fn free_far_models(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        focus: Vec3,
+    ) -> Result<(), m2_render::BackendError> {
+        if self.freed_at.is_some_and(|at| at.distance(focus) <= RENEAR) {
+            return Ok(());
+        }
+        self.freed_at = Some(focus);
+        let keep = self.reach + MODEL_KEEP_MARGIN;
+        let keep = keep * keep;
+        let busy = |e: &u32| {
+            self.knocked.contains_key(e)
+                || self.broken.contains_key(e)
+                || self.sinking.contains_key(e)
+                || self.cargo.contains_key(e)
+                || self.as_body.contains(e)
+                || self.material_anims.contains_key(e)
+                || self.part_runners.contains_key(e)
+                || self.kept_runners.contains(e)
+                || self.poses.contains_key(e)
+                || self.turned.contains_key(e)
+                || self.swings.contains_key(e)
+                || self.held.contains(e)
+                || self.parts_down.contains_key(e)
+                || self.island_thrown.contains_key(e)
+        };
+        let mut kept = HashSet::new();
+        for (e, p) in &self.shown {
+            if !kept.contains(&p.model) && (busy(e) || p.position.distance_squared(focus) <= keep) {
+                kept.insert(p.model);
+            }
+        }
+        let far: Vec<u32> = (self.models.iter())
+            .filter(|(h, m)| m.is_some() && !kept.contains(*h))
+            .map(|(&h, _)| h)
+            .collect();
+        if far.is_empty() {
+            return Ok(());
+        }
+        let mut textures = 0;
+        for h in &far {
+            if let Some(Some(m)) = self.models.insert(*h, None) {
+                textures += m.gpu.release(backend, materials)?.len();
+            }
+            self.waiting.insert(*h);
+        }
+        // The nearness of those waiting is taken again.
+        self.changes += 1;
+        eprintln!(
+            "props: freed {} far models and {textures} textures only they used (none within \
+             {:.0} m)",
+            far.len(),
+            keep.sqrt()
+        );
+        Ok(())
     }
 
     /// A prop was put up or taken down (or broke).
@@ -3158,6 +3236,57 @@ impl Loaders {
 
 #[cfg(test)]
 mod tests {
+
+    /// Models of props left far behind are freed and wait to load again;
+    /// one with a prop near, or one in play (knocked loose), is kept.
+    #[test]
+    fn far_models_are_freed_and_wait_to_load_again() {
+        let mut backend = m2_render::NullBackend::default();
+        let mut materials = MaterialCache::new();
+        let mut props = Props {
+            reach: 300.0,
+            ..Props::default()
+        };
+        let prop = |model, x| Prop {
+            model,
+            position: Vec3::new(x, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            wrecked: false,
+            template: 0,
+            named: false,
+            preset: Default::default(),
+        };
+        let loaded = || {
+            Some(PropModel {
+                gpu: crate::npc::tests::empty_model(),
+                collision: None,
+                breakup: None,
+                members: Vec::new(),
+                gate: None,
+            })
+        };
+        // Near, far, and far but knocked loose.
+        for (e, model, x) in [(1, 7, 100.0), (2, 8, 1000.0), (3, 9, 1000.0)] {
+            props.shown.insert(e, prop(model, x));
+            props.models.insert(model, loaded());
+        }
+        props.knocked.insert(3, Vec::new());
+        props
+            .free_far_models(&mut backend, &mut materials, Vec3::ZERO)
+            .unwrap();
+        assert!(matches!(props.models.get(&7), Some(Some(_))));
+        assert!(matches!(props.models.get(&8), Some(None)));
+        assert!(props.waiting.contains(&8) && !props.waiting.contains(&7));
+        assert!(matches!(props.models.get(&9), Some(Some(_))));
+        // Kept within reach + 100 m: 350 m off it stays.
+        props.models.insert(8, loaded());
+        props.shown.insert(2, prop(8, 350.0));
+        props.freed_at = None;
+        props
+            .free_far_models(&mut backend, &mut materials, Vec3::ZERO)
+            .unwrap();
+        assert!(matches!(props.models.get(&8), Some(Some(_))));
+    }
 
     /// A gate the scripts open swings open over its time and stands in
     /// nobody's way meanwhile; shut, it swings back and stands in the way

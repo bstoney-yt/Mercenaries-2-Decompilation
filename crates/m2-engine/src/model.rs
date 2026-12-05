@@ -126,6 +126,12 @@ impl MaterialCache {
         self.uploaded(hash).map(|t| (t.handle, t.alpha))
     }
 
+    /// The textures model material `id` holds (none for a material not
+    /// made by [`material`](Self::material)).
+    pub fn material_textures_held(&self, id: MaterialId) -> &[u32] {
+        self.held.get(&id).map_or(&[], |h| &h.textures)
+    }
+
     /// The uploaded texture `hash`.
     pub fn uploaded(&self, hash: u32) -> Option<Uploaded> {
         self.textures.get(&hash).copied().flatten()
@@ -493,6 +499,48 @@ impl MaterialCache {
             self.translucent.insert(id);
         }
         Ok(id)
+    }
+
+    /// Defines `desc` as a material held once, as [`material`](Self::material)
+    /// holds one, also holding `textures`: [`release`](Self::release) frees
+    /// it, and each texture no material holds any more, once the last hold
+    /// ([`hold`](Self::hold)) is given back. For materials made outside a
+    /// model (the ground).
+    pub fn define_held(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        desc: &MaterialDesc,
+        textures: &[u32],
+    ) -> Result<MaterialId, BackendError> {
+        let id = self.define(backend, desc)?;
+        let mut held = Vec::with_capacity(textures.len());
+        for &t in textures {
+            if !held.contains(&t) {
+                held.push(t);
+                *self.texture_holds.entry(t).or_default() += 1;
+            }
+        }
+        self.held.insert(
+            id,
+            Held {
+                count: 1,
+                key: None,
+                textures: held,
+            },
+        );
+        Ok(id)
+    }
+
+    /// One more hold on held material `id` (see [`release`](Self::release)).
+    /// Returns whether it is held (and so still defined).
+    pub fn hold(&mut self, id: MaterialId) -> bool {
+        match self.held.get_mut(&id) {
+            Some(h) => {
+                h.count += 1;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Holds texture `hash` for good: one drawn by something other than a
@@ -1957,6 +2005,9 @@ pub struct GpuModel {
     /// Its beam materials shine whatever the hour
     /// ([`DrawCall::beams_lit`]): a marker model's.
     pub beams_lit: bool,
+    /// Its buffers and material holds are given back while its object
+    /// sleeps ([`unload`](Self::unload)); everything else is kept.
+    unloaded: bool,
 }
 
 /// Which of a vehicle's lamps are lit ([`GpuModel::lamps`]).
@@ -2200,6 +2251,7 @@ impl GpuModel {
             looks: cpu.looks.clone(),
             lamps: Lamps::default(),
             lamp_nodes: cpu.lamp_nodes.clone(),
+            unloaded: false,
         })
     }
 
@@ -2679,6 +2731,69 @@ impl GpuModel {
         Ok(freed)
     }
 
+    /// Gives back its buffers and its holds on its materials, as
+    /// [`release`](Self::release) does, but keeps the model: its bounds,
+    /// nodes, parts and state (wrecked, parts hidden, lamps, tracks) stay,
+    /// and it draws nothing until [`reload`](Self::reload). The 360 lets go
+    /// of a sleeping object's model request the same way
+    /// (`ObjModel_ReleaseTree` 0x8226D968, from the frame update 0x8221E340
+    /// when its quality band drops to 0), and a model resource no request
+    /// holds is freed with its parts' textures (`ResMgr_Release`
+    /// 0x82846D48). Returns the textures freed; does nothing when already
+    /// unloaded.
+    pub fn unload(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+    ) -> Result<Vec<u32>, BackendError> {
+        if self.unloaded {
+            return Ok(Vec::new());
+        }
+        self.unloaded = true;
+        for p in std::mem::take(&mut self.pieces) {
+            backend.destroy_vertex_buffer(p.vertex_buffer)?;
+            backend.destroy_index_buffer(p.index_buffer)?;
+        }
+        let mut freed = Vec::new();
+        for id in std::mem::take(&mut self.material_ids) {
+            freed.extend(materials.release(backend, id)?);
+        }
+        self.surfaces.borrow_mut().clear();
+        Ok(freed)
+    }
+
+    /// Uploads `cpu` (the same model, decoded again, its textures already
+    /// in `materials`) into an [`unload`](Self::unload)ed model, keeping
+    /// its state. False, and nothing done, when it isn't unloaded or `cpu`
+    /// is another model.
+    pub fn reload(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        cpu: &CpuModel,
+    ) -> Result<bool, BackendError> {
+        if !self.unloaded || cpu.hash != self.hash {
+            return Ok(false);
+        }
+        let fresh = Self::upload(backend, materials, cpu)?;
+        self.pieces = fresh.pieces;
+        self.material_ids = fresh.material_ids;
+        self.material_names = fresh.material_names;
+        self.material_constants = fresh.material_constants;
+        self.unloaded = false;
+        Ok(true)
+    }
+
+    /// Whether its buffers are given back ([`unload`](Self::unload)).
+    pub fn is_unloaded(&self) -> bool {
+        self.unloaded
+    }
+
+    /// The materials it draws with, one per material of its source.
+    pub fn material_ids(&self) -> &[MaterialId] {
+        &self.material_ids
+    }
+
     pub fn draw_count(&self) -> usize {
         self.pieces.iter().map(|p| p.ranges.len()).sum()
     }
@@ -2688,6 +2803,47 @@ impl GpuModel {
 mod tests {
     use super::*;
     use m2_render::NullBackend;
+
+    /// A sleeping vehicle's model gives back every buffer and material
+    /// hold, keeps its state, draws nothing, and comes back whole.
+    #[test]
+    fn an_unloaded_model_frees_its_buffers_and_reloads_with_its_state() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        let pieces = m.pieces.len();
+        assert!(pieces > 0);
+        let draws = m.draw_count();
+        assert_eq!(backend.live_buffers().vertex, pieces);
+        m.wrecked = true;
+        m.parts_hidden = Some(vec![true]);
+        m.unload(&mut backend, &mut cache).unwrap();
+        assert!(m.is_unloaded());
+        assert_eq!(backend.live_buffers().vertex, 0);
+        assert_eq!(backend.live_buffers().index, 0);
+        assert_eq!(m.draw_count(), 0);
+        assert!(m.material_ids().is_empty());
+        // Twice is once.
+        assert!(m.unload(&mut backend, &mut cache).unwrap().is_empty());
+        let mut queue = DrawQueue::new();
+        m.draw(&mut queue, Mat4::IDENTITY);
+        assert_eq!(queue.len(), 0);
+        // Another model's data is refused.
+        let mut other = cpu.clone();
+        other.hash ^= 1;
+        assert!(!m.reload(&mut backend, &mut cache, &other).unwrap());
+        assert!(m.reload(&mut backend, &mut cache, &cpu).unwrap());
+        assert!(!m.is_unloaded());
+        assert_eq!(backend.live_buffers().vertex, pieces);
+        assert_eq!(m.draw_count(), draws);
+        assert_eq!(m.material_ids().len(), cpu.materials.len());
+        assert!(m.wrecked);
+        assert_eq!(m.parts_hidden, Some(vec![true]));
+        // Loaded already: a second reload does nothing.
+        assert!(!m.reload(&mut backend, &mut cache, &cpu).unwrap());
+        assert_eq!(backend.live_buffers().vertex, pieces);
+    }
 
     // A part's DestroyMsg handler in its intact state sends it on: the
     // fortress's part told its object script's OnStateChange.
@@ -3028,6 +3184,43 @@ mod tests {
         cache.pin(10);
         assert!(cache.release(&mut backend, again).unwrap().is_empty());
         assert!(cache.has_texture(10));
+    }
+
+    /// A material defined with its textures held (the ground) is freed,
+    /// with each texture nothing else holds, once its last hold is given
+    /// back; a pinned texture stays.
+    #[test]
+    fn held_definitions_free_their_textures() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let t = DecodedTexture {
+            width: 1,
+            height: 1,
+            mips: vec![vec![1, 2, 3, 255]],
+            alpha: false,
+            linear: false,
+            lod_bias: 0.0,
+            flags: 0,
+        };
+        for h in [20, 21, 22] {
+            cache.add_texture(&mut backend, h, Some(&t)).unwrap();
+        }
+        cache.pin(22);
+        let desc = MaterialDesc::default();
+        let g = cache
+            .define_held(&mut backend, &desc, &[20, 21, 21, 22])
+            .unwrap();
+        // A second cell takes the same ground.
+        assert!(cache.hold(g));
+        assert!(cache.release(&mut backend, g).unwrap().is_empty());
+        assert_eq!(backend.live_buffers().texture, 3);
+        let mut freed = cache.release(&mut backend, g).unwrap();
+        freed.sort_unstable();
+        assert_eq!(freed, vec![20, 21]);
+        assert_eq!(backend.live_buffers().texture, 1);
+        assert!(cache.has_texture(22));
+        // Gone, it is held no more.
+        assert!(!cache.hold(g));
     }
 
     #[test]
