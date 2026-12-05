@@ -460,6 +460,57 @@ pub struct Record {
     pub positional: bool,
     pub exponent: f32,
     pub variants: Vec<(u32, u32, f32)>,
+    /// A long record's (the byte at 0x0c set) variation count and mode,
+    /// the bytes at 0x2d and 0x2e; `None` for a short one, which plays
+    /// its one variant at 0x34.
+    ///
+    /// From the 360 code: `PalCue_PickVariation` (0x82843000) plays a
+    /// record whose +0x0c is 0 by its variant at +0x34, else picks by the
+    /// mode at +0x2e (0 in order, 1 at random, 2 shuffled without a
+    /// repeat, else nothing) among +0x2d variants
+    /// ([`VariationOrder`]).
+    pub variation: Option<(u8, u8)>,
+}
+
+/// How a long record picks among its variants (its mode byte, 0x2e).
+///
+/// From the 360 code (`PalCue_PickVariation` 0x82843000 and the three
+/// pickers it calls).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VariationOrder {
+    /// 0: one after another, from the first again after the last
+    /// (`PalVariation_PickSequential` 0x82842AD8).
+    InOrder,
+    /// 1: at random by weight (`PalVariation_PickRandom` 0x828429A8).
+    #[default]
+    Random,
+    /// 2: at random by weight, never the last pick again: the last pick's
+    /// weight is shared out evenly among the others
+    /// (`PalVariation_PickShuffle` 0x82842BA8).
+    Shuffle,
+    /// Any other mode: nothing plays.
+    Silent,
+}
+
+impl VariationOrder {
+    /// The order mode byte `mode` names.
+    pub fn of(mode: u8) -> Self {
+        match mode {
+            0 => Self::InOrder,
+            1 => Self::Random,
+            2 => Self::Shuffle,
+            _ => Self::Silent,
+        }
+    }
+}
+
+impl Record {
+    /// How it picks among its variants: a short record's one variant
+    /// counts as [`VariationOrder::Random`] (it has only the one).
+    pub fn order(&self) -> VariationOrder {
+        self.variation
+            .map_or(VariationOrder::Random, |(_, mode)| VariationOrder::of(mode))
+    }
 }
 
 /// A plain cue in the cue list: name hash, flags (0), two values not yet
@@ -571,6 +622,7 @@ impl CueTable {
                         .filter(|at| at + 12 <= size)
                         .map(|at| (word(at), word(at + 4), f32::from_bits(word(at + 8))))
                         .collect(),
+                    variation: (rec[0x0c] != 0).then(|| (rec[0x2d], rec[0x2e])),
                 });
             } else {
                 all.push(Record {
@@ -582,6 +634,7 @@ impl CueTable {
                     positional: false,
                     exponent: 0.0,
                     variants: Vec::new(),
+                    variation: None,
                 });
             }
             if end - start != LINE_RECORD {
