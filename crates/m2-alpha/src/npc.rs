@@ -7531,6 +7531,9 @@ impl People {
     /// don't come back.
     pub fn script_kill(&mut self, physics: &mut Physics, entity: u32, gone: bool) {
         self.killed.insert(entity);
+        // Aboard a vehicle that died: they go down with it.
+        self.aboard.remove(&entity);
+        self.gunners.remove(&entity);
         if gone {
             let (npcs, active) = (&mut self.npcs, &mut self.active);
             npcs.retain(|n| {
@@ -11321,6 +11324,15 @@ pub(crate) mod tests {
         assert_eq!(people.drops.get(&6), Some(&1.0));
         // Only once.
         assert!(!people.set_out(5, exit, false));
+
+        // Killed aboard (their helicopter died): off the aboard list,
+        // never set out and never in play.
+        people.scripted_spawn(made(9), None);
+        assert!(people.seat_made(9));
+        people.script_kill(&mut Physics::new(), 9, false);
+        assert!(!people.aboard.contains(&9));
+        assert!(people.killed.contains(&9));
+        assert!(!people.set_out(9, exit, false));
     }
 
     // `Object.Remove` of a person the scripts made (the paratrooper

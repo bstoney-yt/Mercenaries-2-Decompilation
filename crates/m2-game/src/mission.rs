@@ -2322,6 +2322,45 @@ impl Mission {
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
+            self.riders_go_down(guid);
+        }
+    }
+
+    /// Vehicle `vehicle` died: those seated in it go down with it. From
+    /// the 360 code (the rider system's death handler, 0x822A5D98, on the
+    /// death queue 0x831B21C0): each rider of the dead object is pulled
+    /// out of their seat (0x822A1280: at the seat's exit, then set down or
+    /// falling) and, unless it is the character the player controls, sent
+    /// to the kill queue (0x831AD128, the queue `Object.Kill`'s state
+    /// machine op takes: 0x82231AD0), with no killer. The player is dealt
+    /// a damage event instead (0x82155680 on 0x8318C480; not ported here).
+    /// A dead rider (the object itself seated) is pulled out too. The game
+    /// is told of each death ([`Command::Kill`]).
+    fn riders_go_down(&mut self, vehicle: u32) {
+        let riders: Vec<u32> = {
+            let mut w = self.world.borrow_mut();
+            if let Some(o) = w.objects.get_mut(&vehicle) {
+                o.vehicle = None;
+            }
+            let mut riders: Vec<u32> = w
+                .objects
+                .iter()
+                .filter(|&(&g, o)| o.vehicle == Some(vehicle) && g != PLAYER)
+                .map(|(&g, _)| g)
+                .collect();
+            riders.sort_unstable();
+            for g in &riders {
+                if let Some(o) = w.objects.get_mut(g) {
+                    o.vehicle = None;
+                    o.not_driving = false;
+                    o.seated_instantly = false;
+                }
+                w.commands.push(crate::api::Command::Kill(*g));
+            }
+            riders
+        };
+        for g in riders {
+            self.kill(g);
         }
     }
 
@@ -2411,6 +2450,7 @@ impl Mission {
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
+            self.riders_go_down(guid);
         }
     }
 
@@ -4545,6 +4585,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn riders_go_down_with_the_vehicle_they_sit_in() {
+        // From the 360 code (0x822A5D98): a vehicle's death pulls its
+        // riders out and kills them, all but the player.
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let (heli, pilot, soldier, walker) = {
+            let mut w = m.world.borrow_mut();
+            let heli = w.spawn("UH1 Transport".into(), [0.0; 3], 0.0);
+            let pilot = w.spawn("Pilot".into(), [0.0; 3], 0.0);
+            let soldier = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            let walker = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            for g in [pilot, soldier, PLAYER] {
+                if let Some(o) = w.objects.get_mut(&g) {
+                    o.vehicle = Some(heli);
+                }
+            }
+            w.objects.get_mut(&soldier).unwrap().not_driving = true;
+            w.take_commands();
+            (heli, pilot, soldier, walker)
+        };
+        m.kill(heli);
+        let w = m.world.borrow();
+        for g in [pilot, soldier] {
+            assert!(!w.objects[&g].alive, "{g:#x} dies with it");
+            assert_eq!(w.objects[&g].vehicle, None);
+        }
+        assert!(w.objects[&walker].alive, "one not aboard lives");
+        if let Some(her) = w.objects.get(&PLAYER) {
+            assert!(her.alive, "the player is not killed by it");
+        }
+        let kills: Vec<_> = w
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::api::Command::Kill(g) => Some(*g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kills, [pilot, soldier]);
+    }
     #[test]
     fn a_death_and_a_state_change_reach_the_objects_script_once() {
         let mut crate_ = villa_tank();

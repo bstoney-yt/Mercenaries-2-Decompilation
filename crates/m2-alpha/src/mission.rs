@@ -9488,9 +9488,13 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if fleet.reenter == Some(*guid) {
                 fleet.boarding = 1;
             }
+            // A rider of a vehicle that died ([`Mission::kill`]): no
+            // longer to be set out of it.
+            fleet.passengers.remove(guid);
             let scene = &mut game.scene;
             if let Some(world) = &mut scene.world
-                && is_spawn(world, *guid)
+                && (is_spawn(world, *guid)
+                    || scripted_person(mission, &world.index.template_db, *guid).is_some())
             {
                 scene.people.script_kill(&mut world.physics, *guid, false);
             }
