@@ -2197,6 +2197,8 @@ impl Game {
                     // As the chassis moves forward: a parked or held
                     // vehicle's tracks stand still (playtest 5).
                     v.rolled += world.physics.vehicle_rolling(id) * dt;
+                    // Its fake wheels (a trailer's) feel for the ground.
+                    step_fake_wheels(world, v, id, dt);
                 }
                 // Nobody at the wheel: its inputs are cleared, as the
                 // 360's are when its driver leaves ([`driverless_controls`]):
@@ -7577,6 +7579,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
@@ -8446,6 +8449,53 @@ fn limp_camera(field: &mut Field<'_>, look: Vec2, dt: f32) {
     c.look(limp_stick(look, dt));
     c.step(dt);
     p.limp_view = Some(c.view(at));
+}
+
+/// Steps vehicle `v`'s fake wheels ([`m2_engine::fake_wheel`]), binding
+/// them from its template on its first step: each casts down from the top
+/// of its travel, past its own vehicle, and hangs to what it meets.
+fn step_fake_wheels(
+    world: &m2_engine::World,
+    v: &mut crate::scene::ParkedVehicle,
+    id: m2_engine::VehicleId,
+    dt: f32,
+) {
+    let fake = v.fake_wheels.get_or_insert_with(|| {
+        let records = world
+            .index
+            .template_db
+            .fake_wheels_for(&v.spec.label, v.spec.model);
+        let bound = m2_engine::fake_wheel::bind_all(records, &v.spec);
+        if !bound.is_empty() {
+            eprintln!(
+                "fake wheels: {}: {} of {} bound",
+                v.spec.label,
+                bound.len(),
+                records.len()
+            );
+        }
+        bound
+    });
+    if fake.is_empty() {
+        return;
+    }
+    let Some(at) = world.physics.vehicle_transform(id) else {
+        return;
+    };
+    let speed = world.physics.vehicle_rolling(id);
+    for w in fake {
+        let (from, down, reach) = w.ray();
+        let hit = world
+            .physics
+            .cast_ray_past(
+                at.transform_point3(from),
+                at.transform_vector3(down),
+                reach,
+                id,
+            )
+            .map(|(d, _)| d);
+        w.settle(hit, speed, dt);
+    }
 }
 
 /// What a vehicle nobody drives is asked: nothing.
