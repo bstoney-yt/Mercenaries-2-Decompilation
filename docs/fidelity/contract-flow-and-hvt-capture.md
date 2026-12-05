@@ -255,7 +255,7 @@ clears the mind's +0x7CC byte, sends the action `Subdue`, and sets flag
 |---|---|---|
 | Contract start, fee, bonuses, fail, retry | Scripts | Scripts run as they are |
 | Kill vs capture pay | Kill half `nCash` (script halving) | From the scripts |
-| Subdue | Prompt hash → `Subdue_Start`; paired `Subdue` action; ends with the attacker's clip | `n.subdue()`; **invented** `SUBDUE_SECONDS` 1 s |
+| Subdue | Prompt hash → `Subdue_Start`; paired `Subdue` action; ends with the attacker's clip | Matches: only from `KnockedDown` `Idle`, she faces them 1 m clear (`Player::start_subdue`), both clips play (`SubdueAttacker` 450c1354, 2.34 s; `SubdueDefender` 8a673369, 2.47 s), it ends with hers; `SUBDUE_SECONDS` only without the clip |
 | Carry | `Carry_Start`; pair attached with key 0xCBC1EB51; `PickUp` on both | `n.carry(true)`; **invented** pose over the right shoulder |
 | Load | `StowHvt` prompt (kind 18) at a free seat flagged 0x200000 | **Invented** `LOAD_REACH`, no prompt |
 | Getting up before the subdue | Time down; prompt taken away | Matches (`knock_down_for`) |

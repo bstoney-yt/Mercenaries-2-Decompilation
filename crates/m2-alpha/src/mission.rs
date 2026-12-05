@@ -2813,8 +2813,25 @@ impl MissionLink {
                     .iter_mut()
                     .find(|n| n.spawn == Some(g))
                 {
-                    if text.eq_ignore_ascii_case("[ContextAction.Subdue]") && n.subdue() {
-                        eprintln!("mission: she subdues {g:#x}");
+                    // The subdue lasts her `SubdueAttacker` clip, she faces
+                    // them from 1 m (`Subdue_Start` 0x8225BE88), and only
+                    // one lying down, by her with no one on her shoulder.
+                    let lying = n
+                        .down
+                        .is_some_and(|d| matches!(d, crate::npc::Down::Knocked(_)));
+                    let free = game
+                        .scene
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| !p.carrying && p.driving.is_none());
+                    if text.eq_ignore_ascii_case("[ContextAction.Subdue]") && lying && free {
+                        let at = n.character.position;
+                        let seconds = game.scene.player.as_mut().and_then(|p| p.start_subdue(at));
+                        n.subdue(seconds);
+                        eprintln!(
+                            "mission: she subdues {g:#x} ({})",
+                            seconds.map_or("no clip: 1 s".to_owned(), |s| format!("{s:.2} s clip"))
+                        );
                     } else if text.eq_ignore_ascii_case("[ContextAction.Carry]") && n.carry(true) {
                         eprintln!("mission: she picks {g:#x} up");
                     }
