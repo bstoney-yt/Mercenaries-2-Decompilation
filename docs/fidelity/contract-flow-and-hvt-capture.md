@@ -257,7 +257,7 @@ clears the mind's +0x7CC byte, sends the action `Subdue`, and sets flag
 | Kill vs capture pay | Kill half `nCash` (script halving) | From the scripts |
 | Subdue | Prompt hash → `Subdue_Start`; paired `Subdue` action; ends with the attacker's clip | Matches: only from `KnockedDown` `Idle`, she faces them 1 m clear (`Player::start_subdue`), both clips play (`SubdueAttacker` 450c1354, 2.34 s; `SubdueDefender` 8a673369, 2.47 s), it ends with hers; `SUBDUE_SECONDS` only without the clip |
 | Carry | `Carry_Start`; pair attached with key 0xCBC1EB51; `PickUp` on both | `n.carry(true)`; **invented** pose over the right shoulder |
-| Load | `StowHvt` prompt (kind 18) at a free seat flagged 0x200000 | **Invented** `LOAD_REACH`, no prompt |
+| Load | `StowHvt` prompt (kind 18) at a free seat flagged 0x200000 | `StowHvt` at an entrance with a seat no one holds (`ride.rs` `stow_seat`); the press seats the prisoner, not her. The 0x200000 slotless-seat rule is not read |
 | Getting up before the subdue | Time down; prompt taken away | Matches (`knock_down_for`) |
 | Struggle minigame | None | None |
 
