@@ -2636,6 +2636,7 @@ impl MissionLink {
                 self.counts.arrived += 1;
             }
             for (pilot, home) in scene.flights.take_home() {
+                eprintln!("delivery: {pilot} flies out of sight on its way home");
                 mission.arrived(pilot, home.to_array());
             }
         }
@@ -8553,7 +8554,25 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
             // support's recruit for the next call.
             && (!landed.contains(guid) || mission.world().borrow().vehicle_of(*guid).is_some()) =>
         {
+            eprintln!(
+                "delivery: {guid} sent home (MoveTo) to {:.1}",
+                Vec3::from(*to)
+            );
             game.scene.flights.send_home(*guid, Vec3::from(*to));
+        }
+        // Sent off from a landing but kept where it is: say why, so a run
+        // shows where the send-home chain stops.
+        Command::Goal {
+            guid,
+            goal,
+            location: Some(_),
+            ..
+        } if goal == "MoveTo" && landed.contains(guid) => {
+            eprintln!(
+                "delivery: {guid} sent off from its landing but stays (flying {}, seated {})",
+                game.scene.flights.flying(*guid),
+                mission.world().borrow().vehicle_of(*guid).is_some()
+            );
         }
         Command::Remove(guid) => game
             .scene

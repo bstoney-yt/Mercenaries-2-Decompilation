@@ -7656,6 +7656,58 @@ mod tests {
     }
 
     #[test]
+    fn a_landed_transport_deploys_its_passengers_then_sends_its_pilot_home() {
+        // The soldier delivery's chain (`MrxSoldierDelivery`): landed, its
+        // passengers are put out (`Ai.Deploy`, role Passenger) and the
+        // deploy's callback sends the pilot home (`MrxSupport.GoHome`:
+        // `Vehicle.GetDriver`, then a `MoveTo` for him).
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                heli = Pg.Spawn("Veyron", 0, 0, 0, 0, false, true)
+                pilot = Pg.Spawn("Veyron", 0, 0, 0, 0, false, true)
+                Vehicle.Enter(heli, pilot, "d", true)
+                for i = 1, 2 do
+                    Vehicle.Enter(heli, Pg.Spawn("Veyron", 0, 0, 0, 0, false, true), "p", true)
+                end
+                Ai.Deploy({ Vehicle = heli, Role = "Passenger", Force = true,
+                    MaintainRotorSpeed = true,
+                    Callback = function(h)
+                        local d = Vehicle.GetDriver(h)
+                        Ai.Goal({ AIGuid = d, Goal = "MoveTo", Location = { 0, 30, 500 } })
+                    end,
+                    CallbackData = { heli } })
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = |name: &str| {
+            crate::events::as_guid(&host.lua().globals().get::<Value>(name).unwrap()).unwrap()
+        };
+        let (heli, pilot) = (g("heli"), g("pilot"));
+        // The passengers get out at once, the pilot stays.
+        let deployed = world.borrow_mut().take_commands();
+        let exits = deployed
+            .iter()
+            .filter(|c| matches!(c, Command::ExitVehicle(_)))
+            .count();
+        assert_eq!(exits, 2, "{deployed:?}");
+        // The callback answers on the next tick.
+        assert!(answer_asset_loads(&world).is_empty());
+        let commands = world.borrow_mut().take_commands();
+        assert!(commands.contains(&Command::Goal {
+            guid: pilot,
+            goal: "MoveTo".into(),
+            location: Some([0.0, 30.0, 500.0]),
+            target: None,
+            haste: None,
+            path: None,
+        }));
+        // Still at the controls, as the alpha's send-home needs him.
+        assert_eq!(world.borrow().vehicle_of(pilot), Some(heli));
+    }
+    #[test]
     fn spawns_get_guids_and_goals_call_back() {
         let (host, world) = setup();
         host.lua()
