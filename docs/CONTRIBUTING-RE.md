@@ -64,15 +64,20 @@ counts and method: [coverage.md](coverage.md).
 
 | Range | Contents | Functions | Mapped |
 |---|---|---|---|
-| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 1,071 |
-| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 726 |
-| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,303 |
+| 0x82150000-0x821AFFFF | Physics glue, Havok integration, vehicle dynamics | 1,096 | 1,095 |
+| 0x821B0000-0x821FFFFF | Renderer: post, sky, water, terrain, trees, effects | 743 | 743 |
+| 0x82200000-0x822FFFFF | Game systems: actions, weapons, riders, hijack, AI behaviors and planner | 2,815 | 2,815 |
 | 0x82300000-0x8235FFFF | Lua natives | 1,576 | 1,576 |
 | 0x82360000-0x8239FFFF | Front end, profiles, PDA text | 637 | 637 |
-| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 1,339 |
-| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies | 1,760 | 621 |
-| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 42 |
-| 0x82830000-0x8284FFFF | Pal sound engine | 699 | 62 |
+| 0x823A0000-0x8240FFFF | Runtime object and component types and their parameters | 2,508 | 2,508 |
+| 0x82420000-0x824BFFFF | Player modes, PMC, camera, movies; co-op replication (0x82448000-0x824B7FFF, left on purpose) | 1,760 | 680 |
+| 0x82800000-0x8280FFFF | Animation graph (aim nodes, IK) | 342 | 342 |
+| 0x82830000-0x8284FFFF | Pal sound engine, resource manager; network bitstream from 0x8284A5C8 (left on purpose) | 699 | 520 |
+
+Counts measured 2026-12-05. Every function in these ranges that is not
+co-op or online code now has a name; what is left is the co-op
+replication layer, the network bitstream and EA's online SDK, which the
+single-player port does not need.
 
 The ranges were named from the strings, class names and Lua natives their
 functions use. Their edges are rounded to 64 KB, so they're approximate.
@@ -162,8 +167,9 @@ but some parts are invented or still unknown. **Missing** means there's no
 | Witness reports (`Report`) | mapped, not ported ([fidelity/reporters.md](fidelity/reporters.md)) | reporter update 0x822F7158; end 0x822F6E18; tally 0x822D1DB8 | Which perception stimuli count as which infraction event (0x822DF388); the victim value store 0x83653DC4 |
 | Economy, shops, support, strikes | ported; faction mood and economy mapped ([fidelity/economy.md](fidelity/economy.md)); designators, ordnance fuses, payload patterns, flyby and helicopter delivery mapped ([fidelity/support-strikes.md](fidelity/support-strikes.md)) | run by the scripts through the natives; relations 0x822F0440, 0x822F0600; faction-zone trespass (not ported) in `Player_RideSnapshot` 0x822F7B30; plane spawn 0x82392940, exit point 0x82391F48 ([fidelity/factions.md](fidelity/factions.md)); fuses 0x82391678; heli delivery 0x822AFA18 | `Heli_FlyTo`'s slowing curve; `FindExitPoint` past its part test (bad instruction data at 0x82392268); who reads the percept trespass bit (0x400000 at +0xE8) |
 | UI, HUD, PDA (Flash) | events mapped, partly ported ([fidelity/hud.md](fidelity/hud.md)); world markers, blips, waypoint and minimap engine side mapped ([fidelity/hud-markers.md](fidelity/hud-markers.md)) | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; marker build 0x823751B8; blips 0x82375DB0; waypoint 0x82440018; `Gui*` event factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C | What the reticle's standing value 0x82457AE8 is; the ammo factor (+0x26); which binoculars button sets the waypoint; gradients, filters and blend modes in the Flash renderer |
-| Animation | partial; driver and graph mapped ([fidelity/animation-graph.md](fidelity/animation-graph.md)); clip events, per-bone blending, partitions and `Complete` listeners mapped ([fidelity/animation-events.md](fidelity/animation-events.md)) | driver 0x82420A00; graph nodes 0x827FA2A8-0x828119B8; event queue 0x83209A20 (post 0x824102A0, read 0x8222BAC0); blend 0x827F9C28 | What node kinds 6, 9, 0xC and 0x12 compute; the special handles' names; how the locomotion track's graph is built; three partition names; what sound event 0x4DFAB0F8 does with gain and reach |
-| Music and sound | partial; gameplay side mapped ([fidelity/audio.md](fidelity/audio.md)); banks, music crossfades and the hand-off to Pal mapped ([fidelity/audio-system.md](fidelity/audio-system.md)) | music 0x823633E8; crossfade 0x8282F230; banks 0x82364828; sound frame 0x8235CD20; event lookup 0x8236CD40; contacts 0x82360BA0; radios 0x82362E30; wave stealing 0x82837D90 | The contact and vehicle event names; the wave pool's size; the `MusicMarkers` and `MusicTransitions` byte layout; whether Pal applies Doppler |
+| Animation | partial; driver and graph mapped ([fidelity/animation-graph.md](fidelity/animation-graph.md)); clip events, per-bone blending, partitions and `Complete` listeners mapped ([fidelity/animation-events.md](fidelity/animation-events.md)); every node, row and sampler function named ([fidelity/animation-graph-nodes.md](fidelity/animation-graph-nodes.md)) | driver 0x82420A00; graph nodes 0x827FA2A8-0x828119B8; event queue 0x83209A20 (post 0x824102A0, read 0x8222BAC0); blend 0x827F9C28 | What node kinds 6, 9, 0xC and 0x12 compute; the special handles' names; how the locomotion track's graph is built; three partition names; what sound event 0x4DFAB0F8 does with gain and reach |
+| Music and sound | partial; gameplay side mapped ([fidelity/audio.md](fidelity/audio.md)); banks, music crossfades and the hand-off to Pal mapped ([fidelity/audio-system.md](fidelity/audio-system.md)); the whole Pal engine named ([fidelity/pal-sound-engine.md](fidelity/pal-sound-engine.md)) | music 0x823633E8; crossfade 0x8282F230; banks 0x82364828; sound frame 0x8235CD20; event lookup 0x8236CD40; contacts 0x82360BA0; radios 0x82362E30; wave stealing 0x82837D90 | The contact and vehicle event names; the wave pool's size; the `MusicMarkers` and `MusicTransitions` byte layout; whether Pal applies Doppler (no Doppler step found in the engine) |
+| Engine math, streams, ini files, resource internals | mapped ([fidelity/resource-reads-math-and-ini.md](fidelity/resource-reads-math-and-ini.md)); the port uses `glam` and its own loader | quaternion slerp 0x82854778; transform product 0x82854DD0; ini reader 0x82857DB0; read pump 0x8284A200 | Nothing open |
 | Renderer effects | partial; scripted atmosphere in [fidelity/atmosphere.md](fidelity/atmosphere.md) | atmosphere 0x821B5608, script changes 0x8224D1B8; particles 0x821E3F38 | What draws with `uiAmbientColor` (record +0x300); the region shape test 0x821AEE90 |
 | Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF | |
 
