@@ -9029,6 +9029,13 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             game.scene.people.set_living_world(*guid, *on);
             return false;
         }
+        // A helicopter idling on its goal keeps its rotor turning, or not
+        // (`MaintainRotorSpeed`: 0x822AF0E0).
+        Command::KeepRotor { guid, keep } => {
+            game.scene.flights.keep_rotor(*guid, *keep);
+            eprintln!("delivery: {guid} keeps its rotor turning: {keep}");
+            return false;
+        }
         // Someone following her (`Ai.Role` `Follow`: a VIP to deliver).
         Command::Follow { guid, target, near } => {
             game.scene

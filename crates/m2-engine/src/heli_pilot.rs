@@ -683,6 +683,22 @@ impl HeliPilot {
         self.stick
     }
 
+    /// Idles (`TaskHeliIdle_Think` 0x822AF0E0): ahead, sideways and yaw
+    /// 0, and a lift of -1, so on the ground its rotor spins down; a lift
+    /// of [`KEEP_ROTOR_LIFT`](crate::physics::KEEP_ROTOR_LIFT) instead when
+    /// its goal or hold entry keeps the rotor turning
+    /// (`MaintainRotorSpeed`).
+    pub fn idle(&mut self, keep_rotor: bool) -> PilotStick {
+        self.stick = PilotStick {
+            lift: if keep_rotor {
+                crate::physics::KEEP_ROTOR_LIFT
+            } else {
+                -1.0
+            },
+            ..PilotStick::default()
+        };
+        self.stick
+    }
     /// Flies to `target` going round what is in its way (0x822D43A8),
     /// at `haste`, facing its way if `facing`; held its `MinAltitude`
     /// over the ground there if `above` (0x822D3B60: a ray from 2 m over
@@ -797,6 +813,28 @@ impl HeliPilot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Idle (0x822AF0E0): nothing but a lift of -1, or 5.0 when the rotor
+    // is kept turning.
+    #[test]
+    fn an_idle_pilot_lets_the_rotor_down_unless_kept() {
+        let mut p = pilot();
+        p.stick = PilotStick {
+            lift: 0.3,
+            yaw: 0.2,
+            ahead: 0.5,
+            right: -0.1,
+        };
+        assert_eq!(
+            p.idle(false),
+            PilotStick {
+                lift: -1.0,
+                ..PilotStick::default()
+            }
+        );
+        assert_eq!(p.idle(true).lift, crate::physics::KEEP_ROTOR_LIFT);
+        assert_eq!(p.idle(true).ahead, 0.0);
+    }
 
     fn pilot() -> HeliPilot {
         HeliPilot::new(PilotTuning::DEFAULT, &FlightTuning::DEFAULT)

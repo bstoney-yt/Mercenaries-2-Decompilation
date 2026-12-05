@@ -373,6 +373,14 @@ pub enum Command {
         path: Option<crate::path_order::PathOrder>,
     },
     ExitVehicle(u32),
+    /// Whether a helicopter idling on its goal keeps its rotor turning
+    /// (`MaintainRotorSpeed` on `Ai.Goal` or `Ai.Deploy`; the 360's idle
+    /// task 0x822AF0E0 then sends a lift of 5.0, else -1): `guid` is the
+    /// one the goal is for (its pilot, or the vehicle a deploy names).
+    KeepRotor {
+        guid: u32,
+        keep: bool,
+    },
     /// A person keeps near `target` (`Ai.Role` `Follow`: a VIP being
     /// delivered, `MrxFollow`), within `near` metres (its
     /// `MoveDistance`); `None`: no longer following (another role).
@@ -998,6 +1006,9 @@ pub struct ScriptWorld {
     pub layers: crate::layers::LayerState,
     /// Goal callbacks waiting for the AI to finish: guid, callback, data.
     goal_callbacks: Vec<(u32, Function, Option<Table>)>,
+    /// Those whose last goal asked to keep a helicopter's rotor turning
+    /// ([`Command::KeepRotor`]).
+    rotor_kept: HashSet<u32>,
     /// Drop zone tests asked for (`Ai.TestDropZone`) and not yet
     /// answered: their number, callback, the point tested and the test.
     drop_tests: Vec<(u32, Function, [f32; 3], DropZone)>,
@@ -2088,6 +2099,26 @@ pub fn answer_asset_loads(world: &Shared) -> Vec<mlua::Error> {
         }
     }
     errors
+}
+
+/// An AI order's `MaintainRotorSpeed` for `guid`: each new order sets it
+/// (a goal record's flag that the 360's idle helicopter task 0x822AF0E0
+/// reads; a later order without it lets the rotor spin down). Told to
+/// the game only when it is set or was.
+fn keep_rotor(w: &mut ScriptWorld, t: &Table, guid: u32) -> mlua::Result<()> {
+    let keep = matches!(
+        t.raw_get::<Value>("MaintainRotorSpeed")?,
+        Value::Boolean(true)
+    );
+    let was = if keep {
+        !w.rotor_kept.insert(guid)
+    } else {
+        w.rotor_kept.remove(&guid)
+    };
+    if keep || was {
+        w.commands.push(Command::KeepRotor { guid, keep });
+    }
+    Ok(())
 }
 
 /// Calls the goal callbacks of `guid`'s finished AI goals, with their data
@@ -4830,6 +4861,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             w.commands.push(Command::ExitVehicle(g));
             w.commands.push(Command::Move { guid: g, position });
         }
+        keep_rotor(w, t, vehicle)?;
         if let Value::Function(f) = t.raw_get::<Value>("Callback")? {
             let data = t.raw_get::<Value>("CallbackData")?;
             w.asset_loads.push((f, data));
@@ -5004,6 +5036,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let path = (goal == "PathMove")
             .then(|| crate::path_order::PathOrder::read(t))
             .transpose()?;
+        keep_rotor(w, t, guid)?;
         w.commands.push(Command::Goal {
             guid,
             goal,
@@ -9020,6 +9053,54 @@ mod tests {
             ]
         );
         assert_eq!(w.ai_states.get(&(50, "vip".into())), Some(&true));
+    }
+
+    // `MaintainRotorSpeed` on a goal or a deploy keeps an idle
+    // helicopter's rotor turning (0x822AF0E0); the next goal without it
+    // lets it spin down; goals that never had it tell the game nothing.
+    #[test]
+    fn maintain_rotor_speed_is_told_to_the_game() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                local pilot = Pg.Spawn("Veyron", 1, 2, 3, 0.5, false, true)
+                local soldier = Pg.Spawn("Veyron", 5, 2, 3, 0.5, false, true)
+                Ai.Goal({ AIGuid = soldier, Goal = "MoveTo", Location = { 4, 5, 6 } })
+                Ai.Goal({ AIGuid = pilot, Goal = "Idle", Priority = "hiPri", MaintainRotorSpeed = true })
+                Ai.Goal({ AIGuid = pilot, Goal = "Idle", MaintainRotorSpeed = true })
+                Ai.Goal({ AIGuid = pilot, Goal = "MoveTo", Location = { 4, 5, 6 } })
+                Ai.Goal({ AIGuid = soldier, Goal = "MoveTo", Location = { 4, 5, 7 } })
+                spawned = pilot
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let pilot =
+            crate::events::as_guid(&host.lua().globals().get::<Value>("spawned").unwrap()).unwrap();
+        let keeps: Vec<Command> = world
+            .borrow_mut()
+            .take_commands()
+            .into_iter()
+            .filter(|c| matches!(c, Command::KeepRotor { .. }))
+            .collect();
+        assert_eq!(
+            keeps,
+            [
+                Command::KeepRotor {
+                    guid: pilot,
+                    keep: true
+                },
+                Command::KeepRotor {
+                    guid: pilot,
+                    keep: true
+                },
+                Command::KeepRotor {
+                    guid: pilot,
+                    keep: false
+                },
+            ]
+        );
     }
 
     #[test]
