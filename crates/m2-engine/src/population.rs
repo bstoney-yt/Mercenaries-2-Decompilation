@@ -819,6 +819,129 @@ pub fn person_goes(flat: f32, seen: bool) -> bool {
     flat > PERSON_TAKE || (flat > PERSON_KEEP && !seen)
 }
 
+/// How often the far timer may place passers-by, seconds (`SpawnTimer_Far`
+/// 0x8226A968: 0.1).
+pub const FAR_RING_EVERY: f32 = 0.1;
+/// How often the near timer may place them, seconds (`SpawnTimer_Near`
+/// 0x8226AAD0: 0.5).
+pub const NEAR_RING_EVERY: f32 = 0.5;
+/// The near timer's ring, metres along the road from its probe
+/// (0x8226AAD0: 8).
+pub const NEAR_RING: f32 = 8.0;
+/// How far ahead of her the near ring's probe is, metres, and how far
+/// from it the road it takes may be (`ViewProbe_Near` 0x822659F0: 50 and
+/// 40).
+pub const NEAR_PROBE: f32 = 50.0;
+pub const PROBE_ROAD: f32 = 40.0;
+/// The least flat distance from every player a passer-by comes out,
+/// metres (0x8226A438 hands 0x8226C618 35 for people; 0x8226BF00 refuses
+/// nearer).
+pub const PERSON_LEAST: f32 = 35.0;
+/// The most a passer-by's spot may stand above the nearest player,
+/// metres (0x8226BF00: 8).
+pub const PERSON_MOST_RISE: f32 = 8.0;
+/// No passers-by come out for a viewer afloat or flying this high or
+/// higher above the ground, metres (`Population_TopUp` 0x82266090: 15).
+pub const PEOPLE_LIFTED: f32 = 15.0;
+/// The most passers-by placed in a frame (0x82266090: 10).
+pub const PEOPLE_MOST_A_FRAME: usize = 10;
+
+/// One ring a people timer asks for (one 0x8226A438 call): `count` more
+/// people at most, `radius` metres along the roads from its middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PeopleRing {
+    pub radius: f32,
+    pub count: usize,
+    /// The near ring (on the road by the probe ahead of her), else the far
+    /// ring (round her).
+    pub near: bool,
+}
+
+/// The two people timers of a viewer (0x8380ECD4, 0x8380ECE0).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PeopleTimers {
+    far: f32,
+    near: f32,
+}
+
+impl PeopleTimers {
+    /// One frame of `Population_TopUp`'s people part for one viewer, while
+    /// `short` people are still wanted: the far timer, then the near one
+    /// for any still short, each at most 2 a call, at most
+    /// [`PEOPLE_MOST_A_FRAME`] in all. `sparse` is the upkeep's sparse
+    /// mode, `roll` gives random numbers 0..1 and `put` places up to a
+    /// ring's count, saying how many came out. From the 360 code
+    /// (0x82266090, 0x8226A968, 0x8226AAD0): a timer runs only while it is
+    /// called; past its time it asks for its ring, then starts again at
+    /// -0.25 x random seconds (-2 x random far, -1 x random near, when
+    /// sparse). The far ring is 62 + 8 x random metres and holds one
+    /// group, none a quarter of the time (a random 0 to 3 held to 1).
+    pub fn step(
+        &mut self,
+        dt: f32,
+        sparse: bool,
+        short: usize,
+        roll: &mut dyn FnMut() -> f32,
+        put: &mut dyn FnMut(PeopleRing) -> usize,
+    ) -> usize {
+        let mut placed = 0;
+        let left = |placed: usize| short.min(PEOPLE_MOST_A_FRAME).saturating_sub(placed);
+        if left(placed) > 0 {
+            self.far += dt;
+            if self.far > FAR_RING_EVERY {
+                let radius = FAR_RING.0 + (FAR_RING.1 - FAR_RING.0) * roll();
+                let count = usize::from(roll() >= 0.25);
+                if count > 0 {
+                    placed += put(PeopleRing {
+                        radius,
+                        count,
+                        near: false,
+                    });
+                }
+                self.far = -roll() * if sparse { 2.0 } else { 0.25 };
+            }
+        }
+        if left(placed) > 0 {
+            self.near += dt;
+            if self.near > NEAR_RING_EVERY {
+                placed += put(PeopleRing {
+                    radius: NEAR_RING,
+                    count: 1,
+                    near: true,
+                });
+                self.near = -roll() * if sparse { 1.0 } else { 0.25 };
+            }
+        }
+        placed
+    }
+}
+
+/// How many come out together at one spot: 1 or 2 (0x8226A438:
+/// `rand % 2 + 1`), `roll` 0..1.
+pub fn people_group(roll: f32) -> usize {
+    1 + usize::from(roll >= 0.5)
+}
+
+/// How far apart the members of a group stand along the walkway, metres
+/// (0x8226C618: 1.5 + 2 x random).
+pub fn group_gap(roll: f32) -> f32 {
+    1.5 + 2.0 * roll
+}
+
+/// Whether a passer-by may come out at a spot (0x8226C618 and
+/// 0x8226BF00 with the people placer's flags 0xA): `flat` metres from the
+/// nearest player, `rise` metres above them, `seen` whether a player
+/// sees a ball round it, `from_viewer` its flat distance from the
+/// viewer's point. It must be at least [`PERSON_LEAST`] off and no
+/// farther than 400 m, no more than [`PERSON_MOST_RISE`] up, seen (flag
+/// 8), and kept by the people's keep test ([`person_goes`]).
+pub fn person_spot(flat: f32, rise: f32, seen: bool, from_viewer: f32) -> bool {
+    (PERSON_LEAST..=crate::road_population::FARTHEST).contains(&flat)
+        && rise <= PERSON_MOST_RISE
+        && seen
+        && !person_goes(from_viewer, seen)
+}
+
 #[cfg(test)]
 mod tests {
     // A passer-by stays within 50 m, goes past 100 m, and between goes
@@ -832,6 +955,78 @@ mod tests {
         assert!(person_goes(80.0, false));
         assert!(!person_goes(100.0, true));
         assert!(person_goes(100.5, true));
+    }
+
+    // The far timer asks once past 0.1 s for 62 to 70 m and one group,
+    // then starts again at -0.25 x random; the near one asks past 0.5 s
+    // for 8 m while some are still short (0x8226A968, 0x8226AAD0).
+    #[test]
+    fn the_people_timers_ask_for_their_rings() {
+        use super::{PeopleRing, PeopleTimers};
+        let mut t = PeopleTimers::default();
+        let asks = std::cell::RefCell::new(Vec::new());
+        let mut rolls = [0.5_f32, 0.9, 0.4].into_iter().cycle();
+        let mut roll = || rolls.next().unwrap();
+        let mut put = |r: PeopleRing| {
+            asks.borrow_mut().push(r);
+            0
+        };
+        assert_eq!(t.step(0.05, false, 3, &mut roll, &mut put), 0);
+        assert_eq!(t.step(0.06, false, 3, &mut roll, &mut put), 0);
+        {
+            let asks = asks.borrow();
+            assert_eq!(asks.len(), 1);
+            assert_eq!(asks[0].radius, 66.0);
+            assert_eq!((asks[0].count, asks[0].near), (1, false));
+        }
+        // Started again at -0.25 x 0.4.
+        assert_eq!(t.far, -0.1);
+        // The near ring is due once 0.5 s has run on its clock.
+        for _ in 0..4 {
+            t.step(0.1, false, 3, &mut roll, &mut put);
+        }
+        assert!(
+            asks.borrow()
+                .iter()
+                .any(|a| a.near && a.radius == 8.0 && a.count == 1)
+        );
+        // Nobody short: neither timer runs.
+        let before = (t.far, t.near);
+        t.step(1.0, false, 0, &mut roll, &mut put);
+        assert_eq!((t.far, t.near), before);
+    }
+
+    // A quarter of the time the far ring holds nobody (rand & 3, held to 1).
+    #[test]
+    fn the_far_ring_holds_nobody_a_quarter_of_the_time() {
+        use super::{PeopleRing, PeopleTimers};
+        let mut t = PeopleTimers::default();
+        let mut asks = 0;
+        let mut rolls = [0.0_f32, 0.2, 0.0].into_iter().cycle();
+        let mut roll = || rolls.next().unwrap();
+        let mut put = |r: PeopleRing| {
+            if !r.near {
+                asks += 1;
+            }
+            1
+        };
+        t.step(0.2, false, 1, &mut roll, &mut put);
+        assert_eq!(asks, 0);
+    }
+
+    // A spot must be 35 to 400 m from her, at most 8 m above her, seen,
+    // and kept by the keep test (0x8226C618, 0x8226BF00, 0x82263318).
+    #[test]
+    fn a_passer_by_comes_out_seen_35_m_off_or_more() {
+        use super::person_spot;
+        assert!(person_spot(66.0, 0.0, true, 66.0));
+        assert!(!person_spot(66.0, 0.0, false, 66.0));
+        assert!(!person_spot(30.0, 0.0, true, 30.0));
+        assert!(!person_spot(66.0, 9.0, true, 66.0));
+        assert!(person_spot(66.0, -20.0, true, 66.0));
+        assert!(!person_spot(120.0, 0.0, true, 120.0), "taken past 100 m");
+        assert_eq!(super::people_group(0.3), 1);
+        assert_eq!(super::people_group(0.7), 2);
     }
 
     use super::*;

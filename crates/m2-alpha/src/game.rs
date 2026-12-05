@@ -1269,7 +1269,9 @@ impl Game {
                 let zones = world.index.zones.iter().filter(|z| layer_in(z.layer));
                 self.scene.people.walker_cap =
                     m2_engine::population::zone_at(zones, focus.x, focus.z)
-                        .map_or(0, |z| z.people as usize);
+                        .map_or(m2_engine::road_population::DEFAULT_WANTED as usize, |z| {
+                            z.people as usize
+                        });
             }
             // Her camera, as the upkeep measures and sees from it.
             let (fov, aspect) = self.lens;
