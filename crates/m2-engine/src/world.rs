@@ -1410,7 +1410,17 @@ const HIDDEN_BELOW: f32 = -1000.0;
 
 /// Components whose entities are never a template placement: roads,
 /// paths, regions, lights, sounds and such.
-const NOT_TEMPLATES: [&str; 16] = [
+///
+/// Not `PopulationSimpleSpawner`: a spawner may stand in a model of its
+/// own, its template's (an outpost's guard tower and the defender made on
+/// it, `_ocoutpost_guardtower`). From the 360 code: the layer loader makes
+/// each entity once with its template's physics (0x823E6AB8 ->
+/// 0x82408C30 -> the template's physics creator), its spawner one more
+/// component of it. From samples: OilCon050's two tower posts
+/// (`PointTraffic_OC_Soldiers` 0x13c335, 0x13c336) stand 7.3 m up on
+/// two of `vz_state_oc_depot`'s 26 towers, none of which had a model here,
+/// so the soldiers made there fell to their deaths over and over.
+const NOT_TEMPLATES: [&str; 15] = [
     "Road",
     "RoadIntersection",
     "Path",
@@ -1421,7 +1431,6 @@ const NOT_TEMPLATES: [&str; 16] = [
     "TerrainObject",
     "LowResTerrainObject",
     "PopulationDensity",
-    "PopulationSimpleSpawner",
     "MusicRegion",
     "MusicSource",
     "SoundAmbience",
@@ -3741,6 +3750,21 @@ mod tests {
         // Whatever else it has that isn't a prop still leaves it out.
         assert!(leaves_out("Path", true));
         assert!(leaves_out("Ai", true));
+    }
+
+    // A spawner stands in its template's model (the 360's layer loader
+    // makes every entity with its template's physics): OilCon050's OC
+    // guard towers, whose posts are 7.3 m up, are put up with their
+    // defender's spawner; a person's own components still leave theirs
+    // out.
+    #[test]
+    fn a_spawner_still_stands_in_its_templates_model() {
+        let left_out = |c: &str| {
+            (NOT_TEMPLATES.contains(&c) || NOT_PROPS.contains(&c)) && leaves_out(c, false)
+        };
+        assert!(!left_out("PopulationSimpleSpawner"));
+        assert!(left_out("Ai"));
+        assert!(left_out("PopulationDensity"));
     }
 
     #[test]
