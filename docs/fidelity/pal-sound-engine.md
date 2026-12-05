@@ -17,13 +17,25 @@ here is decompiler output.
 **What the port needs from here** (the port plays sound through its own
 mixer; these are the behaviors to match, not code to translate)
 
-- **Categories**: 15 category records start at volume 1.0 (0x8282FDB8); a
-  volume outside 0..1 is refused, not clamped (0x8282F578, 0x82830C40,
-  0x82831E88). Fades step per frame toward a target (0x82830408).
+- **Categories**: 15 category records start at volume 1.0 (0x8282FDB8). A
+  volume outside 0..1 is clamped to it by `PalCategory_SetVolume`
+  (0x8282F578; corrected round 81 from "refused": the decompile sets it
+  to 0 or 1); 0x82830C40 and 0x82831E88 were not re-read. The scripts'
+  `Sound.SetCategoryVolume` (0x82341198) goes another way, through
+  0x8236C678 with a fade time of 0 (not traced further). Fades step per
+  frame toward a target (0x82830408).
 - **Voices** move through five states: 1 starting, 2 playing, 3 paused,
   4 done, 5 stopped (0x82839D50 and the voice manager around it).
 - **Cue variations**: a cue picks its wave at random (0x828429A8), in order
-  (0x82842AD8) or shuffled without a repeat (0x82842BA8).
+  (0x82842AD8) or shuffled without a repeat (0x82842BA8). Round 81:
+  `PalCue_PickVariation` (0x82843000) plays a record whose byte 0x0c is 0
+  by its one variant at 0x34, else by the mode byte at 0x2e (0 in order,
+  1 random, 2 shuffled, else none) among the 0x2d variants. Shuffled: with
+  a last pick and more than one variant, the last's weight is shared
+  evenly among the others; else random. The last pick is kept per cue.
+  The world's records (`cueorder` example): 344 short, and long ones 23
+  in order, 1,123 random, 286 shuffled, each count byte matching the
+  variants read. Ported: `m2_engine::audio::KeySounds::pick`.
 - **3D**: distance attenuation from the listener uses a rolloff curve
   table (0x82842530, 0x828444B0); the mix runs per active voice against
   the listener (0x82839588). No Doppler step was found.

@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use m2_assets::sound::{SOUND_BANK_TYPE, decode_xbox_adpcm};
-use m2_assets::voice::CUE_TABLE_TYPE;
+use m2_assets::voice::{CUE_TABLE_TYPE, VariationOrder};
 use m2_assets::{BlockContents, CueTable, SoundBank, StreamIndex, name_hash};
 use m2_math::glam::Vec3;
 
@@ -1196,6 +1196,38 @@ pub struct KeySounds {
     /// negative for a loop, [`m2_assets::voice::PlainCue::seconds`]);
     /// `None` where no cue list entry says (a bank's or a block's sounds).
     pub looped: Option<bool>,
+    /// How it picks among its sounds: its record's mode
+    /// ([`m2_assets::voice::Record::order`]); anything not read from a
+    /// record picks at random.
+    pub order: VariationOrder,
+    /// The sound it played last (the 360 keeps one per cue, in the
+    /// table at its bank list's +0x24).
+    pub last: LastPick,
+}
+
+/// The sound a cue played last, if any, shared by every holder of the
+/// cue (index + 1; 0 for none).
+#[derive(Debug, Default)]
+pub struct LastPick(std::sync::atomic::AtomicUsize);
+
+impl LastPick {
+    fn get(&self) -> Option<usize> {
+        self.0
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .checked_sub(1)
+    }
+
+    fn set(&self, i: usize) {
+        self.0.store(i + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Clone for LastPick {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(
+            self.0.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
 }
 
 impl KeySounds {
@@ -1267,6 +1299,8 @@ impl KeySounds {
                 falloff,
                 how,
                 looped,
+                order: record.order(),
+                last: LastPick::default(),
             });
         }
         if let Some(found) = tables
@@ -1297,6 +1331,8 @@ impl KeySounds {
                 volume: 1.0,
                 falloff: None,
                 looped: None,
+                order: VariationOrder::Random,
+                last: LastPick::default(),
             })
         };
         let library = SoundLibrary::load_banks(source, &[key]);
@@ -1380,6 +1416,8 @@ impl KeySounds {
         (!sounds.is_empty()).then(|| Self {
             start: None,
             looped: None,
+            order: VariationOrder::Random,
+            last: LastPick::default(),
             how: format!(
                 "mixed cue: {} of its {} tracks ({}), {} takes of {:.2} s, peak {peak:.2} of full scale",
                 layers.len(),
@@ -1410,24 +1448,79 @@ impl KeySounds {
             .fold(0.0, f32::max)
     }
 
-    /// One of its sounds, `pick` (0 to 1) choosing by weight.
+    /// One of its sounds by its [`order`](Self::order), `pick` (0 to 1)
+    /// the draw for a weighted choice; remembered as its last.
+    ///
+    /// From the 360 code (`PalCue_PickVariation` 0x82843000):
+    /// - in order (0x82842AD8): the one after the last, the first after
+    ///   the last of them;
+    /// - at random (0x828429A8): the first whose running sum of weights
+    ///   reaches the draw;
+    /// - shuffled (0x82842BA8): with a last pick and more than one sound,
+    ///   the same over all but the last pick, each weighing its own plus
+    ///   an even share of the last pick's (its weight over the count less
+    ///   one); else at random;
+    /// - any other mode: none.
+    ///
+    /// The draw is the alpha's, not the sound engine's own generator
+    /// (0x19660D, 0x3C6EF35F); where the weights fall short of it the last
+    /// candidate plays (the 360 plays none; the records' weights sum to 1).
     pub fn pick(&self, pick: f32) -> Option<&SoundBuffer> {
-        let total: f32 = self.sounds.iter().map(|s| s.1).sum();
-        if total <= 0.0 {
-            let i = (pick * self.sounds.len() as f32) as usize;
-            return self
-                .sounds
-                .get(i.min(self.sounds.len().saturating_sub(1)))
-                .map(|s| &s.0);
+        let i = self.pick_index(pick)?;
+        self.last.set(i);
+        self.sounds.get(i).map(|s| &s.0)
+    }
+
+    fn pick_index(&self, pick: f32) -> Option<usize> {
+        let n = self.sounds.len();
+        if n == 0 {
+            return None;
         }
-        let mut left = pick.clamp(0.0, 1.0) * total;
-        for (s, w) in &self.sounds {
-            if left <= *w {
-                return Some(s);
+        let last = self.last.get().filter(|&l| l < n);
+        match self.order {
+            VariationOrder::Silent => None,
+            VariationOrder::InOrder => Some(last.map_or(0, |l| (l + 1) % n)),
+            VariationOrder::Shuffle if n > 1 && last.is_some() => {
+                let skip = last.unwrap_or(0);
+                let total: f32 = self.sounds.iter().map(|s| s.1).sum();
+                let weight = |i: usize| {
+                    if total > 0.0 {
+                        self.sounds[i].1
+                    } else {
+                        1.0 / n as f32
+                    }
+                };
+                let share = weight(skip) / (n - 1) as f32;
+                // Over the weights' sum, as the random pick's (1 in the
+                // records).
+                let draw = pick.clamp(0.0, 1.0) * if total > 0.0 { total } else { 1.0 };
+                let mut sum = 0.0;
+                let mut candidate = None;
+                for i in (0..n).filter(|&i| i != skip) {
+                    sum += weight(i) + share;
+                    candidate = Some(i);
+                    if draw <= sum {
+                        return Some(i);
+                    }
+                }
+                candidate
             }
-            left -= w;
+            VariationOrder::Random | VariationOrder::Shuffle => {
+                let total: f32 = self.sounds.iter().map(|s| s.1).sum();
+                if total <= 0.0 {
+                    let i = (pick * n as f32) as usize;
+                    return Some(i.min(n - 1));
+                }
+                let mut left = pick.clamp(0.0, 1.0) * total;
+                for (i, (_, w)) in self.sounds.iter().enumerate() {
+                    if left <= *w {
+                        return Some(i);
+                    }
+                    left -= w;
+                }
+                Some(n - 1)
+            }
         }
-        self.sounds.last().map(|s| &s.0)
     }
 }
 
@@ -2193,6 +2286,8 @@ mod tests {
             falloff: None,
             how: String::new(),
             looped: None,
+            order: VariationOrder::Random,
+            last: LastPick::default(),
         };
         assert_eq!(key.pick(0.0).map(|s| s.hash), Some(1));
         assert_eq!(key.pick(0.2).map(|s| s.hash), Some(1));
@@ -2206,6 +2301,54 @@ mod tests {
         assert_eq!(alike.pick(0.1).map(|s| s.hash), Some(1));
         assert_eq!(alike.pick(0.9).map(|s| s.hash), Some(2));
         assert!(KeySounds::default().pick(0.5).is_none());
+    }
+
+    // 0x82843000's three modes: in order, shuffled without a repeat, and
+    // none for any other.
+    #[test]
+    fn a_cue_plays_its_variants_in_order_or_shuffled_by_its_mode() {
+        let sound = |hash| SoundBuffer {
+            hash,
+            ..tone(22050, 10)
+        };
+        let cue = |order, weights: &[f32]| KeySounds {
+            sounds: weights
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| (sound(i as u32), w))
+                .collect(),
+            volume: 1.0,
+            order,
+            ..KeySounds::default()
+        };
+        let hashes = |k: &KeySounds, draws: &[f32]| -> Vec<u32> {
+            draws
+                .iter()
+                .filter_map(|&d| k.pick(d).map(|s| s.hash))
+                .collect()
+        };
+        // In order: whatever the draw, the first, then on round.
+        let ordered = cue(VariationOrder::InOrder, &[0.5, 0.25, 0.25]);
+        assert_eq!(hashes(&ordered, &[0.9; 7]), [0, 1, 2, 0, 1, 2, 0]);
+        // A clone shares its last pick, as one cue's table entry.
+        let shared = ordered.clone();
+        assert_eq!(hashes(&shared, &[0.9]), [1]);
+        // Shuffled: never the same twice running. Its first is at random
+        // (0.9 of 0.5, 0.25, 0.25: the third); then the last's 0.25 is
+        // shared out, 0.125 each: 0.625 and 0.375 for the first two.
+        let shuffled = cue(VariationOrder::Shuffle, &[0.5, 0.25, 0.25]);
+        assert_eq!(hashes(&shuffled, &[0.9]), [2]);
+        assert_eq!(hashes(&shuffled, &[0.6]), [0]);
+        // Last the first (0.5 shared: 0.5, 0.5): 0.6 is the third.
+        assert_eq!(hashes(&shuffled, &[0.6]), [2]);
+        let draws: Vec<f32> = (0..200).map(|i| (i as f32 * 0.618_034) % 1.0).collect();
+        let run = hashes(&shuffled, &draws);
+        assert!(run.windows(2).all(|w| w[0] != w[1]), "{run:?}");
+        // One sound: it plays every time.
+        let one = cue(VariationOrder::Shuffle, &[1.0]);
+        assert_eq!(hashes(&one, &[0.3, 0.7]), [0, 0]);
+        // Any other mode: nothing.
+        assert!(cue(VariationOrder::Silent, &[1.0]).pick(0.5).is_none());
     }
 
     #[test]

@@ -3922,6 +3922,7 @@ mod tests {
             positional: false,
             exponent: 1.0,
             variants: vec![(table, stream, 1.0)],
+            variation: None,
         };
         m2_assets::CueTable {
             hash: table,

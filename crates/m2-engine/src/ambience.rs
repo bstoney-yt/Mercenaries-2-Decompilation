@@ -247,6 +247,7 @@ mod tests {
             positional: true,
             exponent: 1.0,
             variants,
+            variation: None,
         }
     }
 
