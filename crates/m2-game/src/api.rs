@@ -2023,10 +2023,49 @@ impl ScriptWorld {
     /// zeroes its state), and AI_ResetForLoad (0x822F8868) frees every AI
     /// agent and cancels their pending requests (0x822FA340). Inferred: an
     /// agent freed takes its goal with it, so no goal callback waiting on
-    /// the AI may fire into the reloaded scripts.
+    /// the AI may fire into the reloaded scripts. Then the transients go
+    /// ([`ScriptWorld::remove_transients`]).
     pub fn reset_for_load(&mut self) {
         self.heli_waves.stop();
         self.goal_callbacks.clear();
+        self.remove_transients();
+    }
+
+    /// Takes away every object made since the level was laid out, as the
+    /// retry's `World_RemoveTransients` (0x82211670) does; returns how
+    /// many. From the 360 code: every object whose record (0x8365808C)
+    /// has flag 0x40 at +0x1A goes to the removal queue `Object.Remove`
+    /// uses (0x822567D0 on 0x8357F9B8). The scripts' spawns set that flag
+    /// (`Pg.Spawn`, `Pg.SpawnRelative`, `Pg.SpawnFromCamera`,
+    /// `Junk.SpawnWithModel`, `Junk.SpawnHomingProjectile`, the air
+    /// strikes' spawns), as do the engine's own (riders it seats, thrown
+    /// weapons, projectiles, debris, traffic and passers-by). First, for
+    /// each player, the flag is cleared on her and on everything linked
+    /// under her, all the way down (0x82211598 walks the link table
+    /// 0x83656008, [`crate::links`]), so she and what she holds stay.
+    /// Inferred: the weapons she carries are linked under her. Here, the
+    /// objects made with a spawned guid ([`FIRST_SPAWNED`] and up) are the
+    /// flagged ones.
+    pub fn remove_transients(&mut self) -> usize {
+        let mut keep = HashSet::new();
+        let mut open: Vec<u32> = self.player.into_iter().collect();
+        while let Some(g) = open.pop() {
+            if keep.insert(g) {
+                open.extend(self.links.children(g));
+                open.extend(self.inventory.of(g).iter().copied());
+            }
+        }
+        let mut gone: Vec<u32> = self
+            .objects
+            .keys()
+            .copied()
+            .filter(|&g| g >= FIRST_SPAWNED && !keep.contains(&g))
+            .collect();
+        gone.sort_unstable();
+        for &g in &gone {
+            self.remove_object(g);
+        }
+        gone.len()
     }
 
     /// The game searches the drop zones the scripts test from now on
@@ -9069,6 +9108,33 @@ mod tests {
         assert!(done.is_nil(), "the callback was dropped");
     }
 
+    // `World_RemoveTransients` (0x82211670): what was spawned goes by the
+    // removal queue; she and what is linked under her stay.
+    #[test]
+    fn a_retry_reset_takes_the_spawned_but_not_her_or_what_she_holds() {
+        let (host, world) = setup();
+        crate::hijack::install(&host, &world).unwrap();
+        world.borrow_mut().player = Some(1);
+        let (car, pistol): (Value, Value) = host
+            .lua()
+            .load(
+                "local car = Pg.Spawn('Veyron', 1, 2, 3, 0.5, false, true)
+                 local _, p = Object.Attach(1, 'bone_attach_rhand', Pg.GetGuidByName('Carbine'))
+                 return car, p",
+            )
+            .eval()
+            .unwrap();
+        let car = crate::events::as_guid(&car).unwrap();
+        let pistol = crate::events::as_guid(&pistol).unwrap();
+        world.borrow_mut().take_commands();
+        world.borrow_mut().reset_for_load();
+        let w = world.borrow();
+        assert!(!w.objects.contains_key(&car), "the spawned car went");
+        assert!(w.commands.contains(&Command::Remove(car)));
+        assert!(w.objects.contains_key(&pistol), "what she holds stays");
+        assert!(w.objects.contains_key(&1), "she stays");
+        assert!(!w.commands.contains(&Command::Remove(pistol)));
+    }
     #[test]
     fn the_scripts_start_and_stop_helicopter_waves() {
         // PmcCon003's first wave: one Alouette at once, 200 m off.

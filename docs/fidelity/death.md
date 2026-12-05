@@ -162,8 +162,21 @@ and from the co-op session step 0x8245F668. Traced, except where marked:
    - It resets two systems (0x8220A6E8, 0x8220A838).
    - It runs a per-player step (0x82211598).
    - It sends to the removal queue (0x8357F9B8) every object with flag
-     0x40 at +0x1A, unless that object's record has bit 1 at +0x9C.
-   - Inferred: the spawned, temporary objects go and the placed ones stay.
+     0x40 at +0x1A, unless that object's record (0x83656344) has flag
+     0x1000000 at +0x9C (the round-pool flag; step 9 takes those).
+   - Flag 0x40 marks what was made after the level was laid out. Its
+     setters: the scripts' spawns (`Pg.Spawn`, `Pg.SpawnRelative`,
+     `Pg.SpawnFromCamera`, `Junk.SpawnWithModel`,
+     `Junk.SpawnHomingProjectile`, the air strikes' spawns), riders the
+     engine seats (0x822439C0), thrown weapons in the hand (0x8227F368), projectiles
+     (0x82298258), debris (0x82209B98), traffic (0x82265810), passers-by
+     (0x8226C3C4), released pursuit vehicles (0x82236A94), heli waves
+     (0x82239B60, 0x8223AD50) riders getting out (0x822A27DC), and two not named (0x8227F0C0, 0x8228F2BC).
+   - The per-player step (0x82211598) first clears flag 0x40 on each
+     player and on everything linked under her (0x83656008), all the way
+     down, so she and what she holds stay.
+   - The two system resets are the hidden debris (0x8220A6E8) and four
+     debris pools (0x8220A838).
 6. Each entry of a table of 0x550-byte records (count 0x82ECAE24) is
    reset by 0x821F0558. Open: vector code, not readable.
 7. `Camera_ResetModifiers` (0x824BB868) runs on five camera slots. Each
@@ -213,10 +226,9 @@ object-death event.
    `Game::reset_for_load` gives up the pursuit, zeroes the camera's
    modifiers, puts her out of her seat and survival mode, and drops the
    rounds in flight and the running effects. Still to do, of the list:
-   - AI reset;
    - pursuit defaults beyond giving it up (the level times, m2-game's);
-   - heli waves;
-   - transients removed.
+   - the engine's own transients in the alpha (traffic, passers-by,
+     debris). The scripts' spawns now go (`ScriptWorld::remove_transients`).
 5. In co-op (parked):
    - the 60 s `CoopRevive` hint;
    - the revive and teleport events to `MrxPlayer`;
