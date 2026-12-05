@@ -227,6 +227,9 @@ struct Flight {
     /// whether, sent home from it, it has taken off again.
     search: Option<m2_engine::heli_land::LandingSearch>,
     up: bool,
+    /// Its goal keeps the rotor turning while it idles
+    /// (`MaintainRotorSpeed`, [`Flights::keep_rotor`]).
+    keep_rotor: bool,
 }
 
 /// A crate let go: falling, then lying where it landed, until broken
@@ -369,6 +372,7 @@ impl Flights {
             drop: DROP_DEFAULT,
             search: None,
             up: false,
+            keep_rotor: false,
         });
     }
 
@@ -437,6 +441,19 @@ impl Flights {
     pub fn land(&mut self, pilot: u32) {
         for f in self.flights.iter_mut().filter(|f| f.pilot == pilot) {
             f.lands = true;
+        }
+    }
+
+    /// Whether the helicopter of the flight whose pilot or helicopter is
+    /// `guid` keeps its rotor turning as it idles (the scripts'
+    /// `MaintainRotorSpeed`, on its pilot's goal or a deploy from it).
+    pub fn keep_rotor(&mut self, guid: u32, keep: bool) {
+        for f in self
+            .flights
+            .iter_mut()
+            .filter(|f| f.pilot == guid || f.copter == guid)
+        {
+            f.keep_rotor = keep;
         }
     }
 
@@ -993,7 +1010,13 @@ impl Flights {
                     f.phase = Phase::Leaving;
                     f.clock = 0.0;
                 }
-                stick
+                // Down and waiting: it idles (`TaskHeliIdle_Think`
+                // 0x822AF0E0), its rotor spinning down unless kept.
+                if how == Landing::Landed && f.released && f.home.is_none() {
+                    pilot.idle(f.keep_rotor)
+                } else {
+                    stick
+                }
             }
             _ => {
                 let (stick, gone) = pilot.deliver(f.to, f.drop, half_wide, size, &mut sight, dt);
@@ -1561,6 +1584,25 @@ mod tests {
             flights.step(dt, &mut physics, &mut [], Vec3::ZERO);
         }
         assert!(!flights.flying(2));
+    }
+
+    // `MaintainRotorSpeed` reaches the flight by its pilot or by its
+    // helicopter (a deploy names the vehicle), and a later goal without it
+    // takes it back.
+    #[test]
+    fn a_kept_rotor_is_set_by_pilot_or_helicopter() {
+        let mut flights = Flights::default();
+        flights.start(COPTER, Vec::new(), Vec3::ZERO, Vec3::new(0.0, 0.0, 100.0));
+        let (copter, pilot) = (flights.flights[0].copter, flights.flights[0].pilot);
+        assert!(!flights.flights[0].keep_rotor);
+        flights.keep_rotor(copter, true);
+        assert!(flights.flights[0].keep_rotor);
+        flights.keep_rotor(pilot, false);
+        assert!(!flights.flights[0].keep_rotor);
+        flights.keep_rotor(pilot, true);
+        assert!(flights.flights[0].keep_rotor);
+        flights.keep_rotor(0x1234, false);
+        assert!(flights.flights[0].keep_rotor, "another's goal");
     }
 
     #[test]
