@@ -99,9 +99,12 @@ In `FireCtl_Think` 0x822C95D8. Traced.
 - A round whose ammunition has a `GravityScale` is aimed up by the drop
   on the way (the arc solver 0x828542C0, at the world's gravity × the
   scale).
-- The port's vehicle gunners do all of this (`gunner_aim::aim`). Its
-  soldiers on foot do not: `Combat::target` is her position + 1.2 m, and
-  each round is aimed there.
+- The port's vehicle gunners and soldiers on foot both do all of this
+  (`gunner_aim::aim`). A soldier's watch is `Npc::lead`, kept in
+  `Combat::npc_aim_step` and started afresh when he turns between her and
+  another army. "Seen within 0.1 s" is his last look (`Npc::just_saw`;
+  the port looks every 0.2 s: inferred). A blocker he shoots at is not
+  led.
 
 ## Reach, too near and lost
 
@@ -171,8 +174,8 @@ Traced.
 |---|---|---|
 | Wandering miss | `Accuracy`, `Honorable`, target facing, (d − 2)/38 | Same (`AimWander`) |
 | Shooter's own movement | Not read | Not read |
-| Lead of a moving target | 4 places, 0.25 s apart; lead when seen within 0.1 s | Gunners only; soldiers aim at her place |
-| Drop | Aim up by the arc when `GravityScale` is set | Gunners only |
+| Lead of a moving target | 4 places, 0.25 s apart; lead when seen within 0.1 s | Same (soldiers: seen at the last look) |
+| Drop | Aim up by the arc when `GravityScale` is set | Same |
 | Reach | 1.1 × `FireRange` for a person; 80 m without a hint | `FireRange`; stand-in 70 m |
 | Lost | 2 s for a person, 5 s others | Own timings |
 | Burst and pause | Straight between close and far by distance; pause × 2 out of view | Close within 15 m (invented), ±25% jitter (invented); pilots match |

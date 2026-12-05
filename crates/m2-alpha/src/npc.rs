@@ -1440,6 +1440,11 @@ pub struct Npc {
     /// have widened his gun's cone by: as the 360's AI aims and fires
     /// ([`m2_engine::weapons::AimWander`], [`m2_engine::weapons::Bloom`]).
     pub aim_wander: m2_engine::weapons::AimWander,
+    /// His fire control's watch on his target's motion, for the lead
+    /// (0x822C95D8, [`m2_engine::gunner_aim::Watch`]), and whether it is
+    /// her it watches (a new target starts it afresh).
+    pub lead: m2_engine::gunner_aim::Watch,
+    pub lead_on_her: bool,
     pub bloom: m2_engine::weapons::Bloom,
     /// The pace their walking picked this tick ([`m2_engine::on_foot::pace`]):
     /// what the 360 keeps in bits 0x3800 of the character record's +0x3C
@@ -1964,6 +1969,8 @@ impl Npc {
             alert: false,
             fires: false,
             aim_wander: Default::default(),
+            lead: Default::default(),
+            lead_on_her: true,
             bloom: Default::default(),
             pace_now: m2_engine::on_foot::Pace::Still,
             rammed: 0.0,
@@ -3300,6 +3307,20 @@ impl Npc {
     /// in a fight, where he keeps turning to her), and nothing static
     /// between, all the way to it (the car she sits in is no static
     /// surface, so it does not hide her).
+    /// Whether he saw her at his last look (the port looks every
+    /// [`LOOK_EVERY`] s; the 360's fire control leads a target seen within
+    /// 0.1 s, which the port's looks can't tell apart: inferred).
+    pub fn just_saw(&self) -> bool {
+        self.last_seen.is_some() && self.unseen < LOOK_EVERY * 1.5
+    }
+
+    /// He sees her at `at` this moment.
+    #[cfg(test)]
+    pub fn saw_for_test(&mut self, at: Vec3) {
+        self.last_seen = Some(at);
+        self.unseen = 0.0;
+    }
+
     pub fn sees(&self, physics: &Physics, target: Vec3, any_way: bool) -> bool {
         self.sees_past(physics, target, any_way, None)
     }

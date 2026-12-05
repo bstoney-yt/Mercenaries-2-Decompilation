@@ -4197,8 +4197,10 @@ impl Combat {
             let foe = f.people.npcs[i].foe_at;
             self.npc_aim_step(f, i, foe.or(target), dt);
             if std::mem::take(&mut f.people.npcs[i].fires) {
-                let at = f.people.npcs[i].fire_at.take().or(foe).or(target);
-                self.npc_shoot(f, i, at);
+                // A blocker he shoots at stands still: no lead.
+                let blocker = f.people.npcs[i].fire_at.take();
+                let at = blocker.or(foe).or(target);
+                self.npc_shoot(f, i, at, blocker.is_none());
             }
             let launches = std::mem::take(&mut f.people.npcs[i].launches);
             match self.npc_seek(f, i, mark, launches, dt) {
@@ -4833,13 +4835,22 @@ impl Combat {
             0.0
         };
         let (s, k) = AimWander::miss(n.accuracy(), n.ai.honorable, away);
+        // His fire control keeps his target's place every 0.25 s for the
+        // lead (0x822C95D8); a new target starts the watch afresh.
+        let on_her = n.foe_at.is_none();
+        let n = &mut f.people.npcs[i];
+        if n.lead_on_her != on_her {
+            n.lead = Default::default();
+            n.lead_on_her = on_her;
+        }
+        n.lead.see(at, dt);
         let wander = &mut f.people.npcs[i].aim_wander;
         wander.step(s, k, dt, || {
             m2_engine::weapons::normal_pick(|| self.random())
         });
     }
 
-    fn npc_shoot(&mut self, f: &mut Field<'_>, i: usize, target: Option<Vec3>) {
+    fn npc_shoot(&mut self, f: &mut Field<'_>, i: usize, target: Option<Vec3>, lead: bool) {
         let Some(aim) = target else { return };
         let n = &f.people.npcs[i];
         let gun = n.gun;
@@ -4867,6 +4878,19 @@ impl Combat {
                     })
             }
             _ => (n.chest(), None),
+        };
+        // From the 360 code (0x822C95D8, 0x822D5620): he leads his target,
+        // seen at his last look, by its watched velocity times his round's
+        // time there, and aims up for his round's drop
+        // ([`m2_engine::gunner_aim::aim`]); unseen, at where it is held.
+        let aim = if lead {
+            let n = &f.people.npcs[i];
+            let seen = n.foe_at.is_some() || n.just_saw();
+            let fall = gun.map_or(0.0, |g| g.fall);
+            let v = n.lead.velocity;
+            m2_engine::gunner_aim::aim(from, aim, v, v, seen, aim, army_speed(gun), fall)
+        } else {
+            aim
         };
         // From the 360 code: he aims at his wandered aim point
         // ([`AimWander`], 0x822BFD90), and each round (each of a
@@ -5070,7 +5094,7 @@ impl Combat {
             arsenal,
             explosives: &mut [],
         };
-        self.npc_shoot(&mut f, 0, target);
+        self.npc_shoot(&mut f, 0, target, true);
     }
 
     /// Whether a soldier's round that struck the vehicle she drives `t`
@@ -11418,6 +11442,77 @@ mod tests {
         eprintln!("still target at 60 m: {hits} of {shots} hit (hitscan's line test: {predicted})");
         assert!(predicted > 0 && predicted < shots);
         assert_eq!(hits, predicted);
+    }
+
+    // A soldier leads her as the 360's fire control does (0x822C95D8,
+    // 0x822D5620): watching her cross 50 m off at 20 m/s for a second, he
+    // aims his 100 m/s round half a second (10 m) ahead of her, and his
+    // rounds find her; aimed at her place, none do.
+    #[test]
+    fn a_soldier_leads_her_as_she_crosses() {
+        let dt = 1.0 / 60.0;
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        for _ in 0..3 {
+            player.update(&physics, Default::default(), dt);
+        }
+        let start = player.character.position - Vec3::X * 20.0;
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let gun = Some(test_rifle(100.0));
+        let mut hits = [0; 2];
+        for (k, lead) in [false, true].into_iter().enumerate() {
+            let mut combat = Combat::default();
+            for _ in 0..40 {
+                combat.hp = 100.0;
+                player.character.position = start;
+                let mut people = People::default();
+                people.npcs.push(crate::npc::Npc::new(
+                    0,
+                    &crate::npc::tests::rig(),
+                    start + Vec3::new(20.0, 0.0, 50.0),
+                    0.0,
+                    crate::npc::Brain::Post { facing: 0.0 },
+                    Some(1),
+                ));
+                people.npcs[0].gun = gun;
+                people.npcs[0].alert = true;
+                let mut f = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                let mut target = None;
+                for _ in 0..60 {
+                    f.player.character.position.x += 20.0 * dt;
+                    target = combat.target(f.player, true);
+                    f.people.npcs[0].saw_for_test(target.unwrap());
+                    combat.npc_aim_step(&mut f, 0, target, dt);
+                }
+                // Its 0.25 s clock keeps a place every 16th 60 Hz step,
+                // so three gaps are 0.8 s, read as 0.75: 21.3 m/s.
+                let v = f.people.npcs[0].lead.velocity;
+                assert!(
+                    (v - Vec3::X * 20.0 * 0.8 * 1.333_333_4).length() < 0.1,
+                    "{v}"
+                );
+                combat.npc_shoot(&mut f, 0, target, lead);
+                for _ in 0..120 {
+                    f.player.character.position.x += 20.0 * dt;
+                    combat.fly(&mut f, dt);
+                }
+            }
+            hits[k] = combat.tally.rounds_on_her;
+        }
+        eprintln!(
+            "crossing at 20 m/s, 50 m off, 40 shots: {} hit aimed at her, {} led",
+            hits[0], hits[1]
+        );
+        assert_eq!(hits[0], 0);
+        assert!(hits[1] >= 12, "{hits:?}");
     }
 
     #[test]
