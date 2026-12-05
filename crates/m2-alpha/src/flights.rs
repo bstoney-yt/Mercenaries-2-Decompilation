@@ -1239,6 +1239,17 @@ impl Flights {
     /// Queues the helicopters, the crates hanging from them and the crates
     /// let go; returns the cables to draw and the vehicles hanging, for the
     /// scene to draw posed.
+    /// The scripts' objects of the vehicles hanging under a helicopter
+    /// now: they follow it, not their own wake radius (the 360's attached
+    /// objects take their parent's, `HibLink_SetRadiusTree0` 0x8227C670).
+    pub fn hung_vehicles(&self) -> impl Iterator<Item = u32> + '_ {
+        (self.flights.iter())
+            .filter(|f| !f.released)
+            .flat_map(|f| f.loads.iter())
+            .filter(|l| l.model.is_none())
+            .map(|l| l.guid)
+    }
+
     pub fn draw(&self, queue: &mut DrawQueue, vehicles: &[ParkedVehicle]) -> Hanging {
         let mut cables = Vec::new();
         let mut hung = Vec::new();
