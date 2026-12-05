@@ -174,7 +174,7 @@ port's `pursuers.rs` already follows it.
 | What | 360 | Port today |
 |---|---|---|
 | Vehicles wanted | Zone +0x24; 2 outside; doubled in a vehicle when dense and no pursuit | Same, but doubled during a pursuit too |
-| People wanted | Zone +0x28; 2 outside; 0 during a pursuit | `walker_cap` = zone count, no other cap (0 outside zones) |
+| People wanted | Zone +0x28; 2 outside; 0 during a pursuit | `walker_cap` = zone count, at most 24 (invented) |
 | Where people come out | 62 to 70 m every 0.1 s, 8 m every 0.5 s | Fixed points every `WALKER_EVERY` m along roads (invented), in play within 70 m, beyond 50 m only in view (inferred) |
 | Where people go | Kept within 50 m, taken beyond 100 m, unseen between | Same for walkers (`population::person_goes`, two a pass); others 450 m and 500 m |
 | Soldiers out | Spawners and pursuit, no global cap found | `MAX_SOLDIERS` 48 (invented) |
