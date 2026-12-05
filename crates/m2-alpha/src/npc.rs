@@ -368,6 +368,31 @@ const STAND_IN: FireHint = FireHint {
     kinds: [3, 1],
     single: false,
 };
+/// A person's fire control fires out to this share of his gun's
+/// `FireRange` (flat distance; a vehicle's gunner to 1.0 of it).
+/// From the 360 code (`FireCtl_Think` 0x822C95D8).
+pub const PERSON_REACH: f32 = 1.1;
+/// The range of a gun with no `WeaponHint`, metres (0x822C95D8,
+/// 0x820BAF98).
+pub const NO_HINT_RANGE: f32 = 80.0;
+/// Seconds a person's fire control goes on without seeing his target
+/// before it stops firing, at the aim point it last had (0x822C95D8; 5 s
+/// for others, [`crate::combat`]'s crews).
+pub const LOST_PERSON: f32 = 2.0;
+
+/// Whether a person's fire control fires at a target `flat` metres off
+/// (flat distance) with a gun of hint `hint`: nearer than
+/// [`PERSON_REACH`] x `FireRange` and farther than `MinFireRange`. From
+/// the 360 code (0x822C95D8: too far at or past it, too near at or
+/// under). Without a hint, nearer than [`NO_HINT_RANGE`] (inferred: the
+/// 80 m taken as the reach itself, not multiplied).
+pub fn reaches(hint: Option<&FireHint>, flat: f32) -> bool {
+    match hint {
+        Some(h) => flat < h.range * PERSON_REACH && flat > h.min_range,
+        None => flat < NO_HINT_RANGE,
+    }
+}
+
 /// Whether a shooter at `at` is in view of her camera `view` (its place
 /// and heading): within 90 degrees of the heading, seen from above, as
 /// 0x822F0098 asks 0x822EC720 (1.5705 rad, cosine 0 from its sine table).
@@ -3890,7 +3915,7 @@ impl Npc {
         self.cooldown -= dt;
         self.launcher_wait -= dt;
         self.fire_cycle.tick(dt);
-        let hint = self.fire_hint();
+        let control = self.control_hint();
         self.choose_weapon(distance, rng, dt);
         // His launcher, when he has it up, within its range, once its
         // pause since the last is out.
@@ -3920,12 +3945,12 @@ impl Npc {
                 self.since_shot = 0.0;
                 self.cooldown = self.burst_gap();
             }
-        } else if seen
+        } else if self.last_seen.is_some()
+            && self.unseen < LOST_PERSON
             && self.weapon == Some(0)
             && self.cooldown <= 0.0
             && off < self.fire_arc()
-            && distance < hint.range
-            && distance >= hint.min_range
+            && reaches(control.as_ref(), distance)
         {
             // His fire control's cycle (0x822C95D8, 0x822F0098): a burst
             // and a pause by the 3D distance, the pause doubled while she
@@ -3933,10 +3958,15 @@ impl Npc {
             // his gun firing at its own rate.
             let pulls = !matches!(
                 self.fire_cycle
-                    .trigger(Some(&hint), to.length(), self.in_view, false),
+                    .trigger(control.as_ref(), to.length(), self.in_view, false),
                 Trigger::Off
             );
             if pulls && self.cooldown <= 0.0 {
+                // Unseen a moment (under [`LOST_PERSON`]): at where he
+                // last saw her, as the 360's aim point stays there.
+                if !seen {
+                    self.fire_at = self.last_seen;
+                }
                 self.fires = true;
                 self.since_shot = 0.0;
                 self.cooldown = self.burst_gap();
@@ -4032,6 +4062,17 @@ impl Npc {
     /// Rifle"'s ([`STAND_IN`]).
     fn fire_hint(&self) -> FireHint {
         self.gun.and_then(|g| g.hint).unwrap_or(STAND_IN)
+    }
+
+    /// The hint his fire control runs on (0x822C95D8): his gun's
+    /// `WeaponHint`; `None` for a gun without one (the 360's 80 m reach and
+    /// 2 s bursts and pauses); with no gun read, [`STAND_IN`]'s (the
+    /// port's stand-in rifle).
+    fn control_hint(&self) -> Option<FireHint> {
+        match self.gun {
+            Some(g) => g.hint,
+            None => Some(STAND_IN),
+        }
     }
 
     /// How far off his facing he fires, radians: his gun's
@@ -9561,6 +9602,19 @@ pub(crate) mod tests {
         eprintln!("measure: stuck on the way to cover, gives up after {held_for:.1} s");
         assert!(n.cover_spot.is_none(), "given up");
         assert!((6.0..6.5).contains(&held_for), "{held_for}");
+    }
+
+    // A person reaches 1.1 x `FireRange` (flat), not under `MinFireRange`;
+    // 80 m with a gun that has no hint (0x822C95D8).
+    #[test]
+    fn a_person_fires_out_to_eleven_tenths_of_his_range() {
+        // The assault rifle: `FireRange` 70, `MinFireRange` 1.
+        assert!(reaches(Some(&STAND_IN), 76.0));
+        assert!(!reaches(Some(&STAND_IN), 78.0));
+        assert!(!reaches(Some(&STAND_IN), 77.0), "at 77 m: too far");
+        assert!(!reaches(Some(&STAND_IN), 1.0), "at MinFireRange: too near");
+        assert!(reaches(Some(&STAND_IN), 1.5));
+        assert!(reaches(None, 79.0) && !reaches(None, 80.0));
     }
 
     // The assault rifle's cycle (his stand-in hint) at 35.5 m: bursts of

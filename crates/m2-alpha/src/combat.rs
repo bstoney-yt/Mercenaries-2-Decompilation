@@ -389,6 +389,16 @@ pub fn armed_seats(v: &ParkedVehicle) -> Vec<u32> {
 /// How often an army's vehicle's gun looks for a target, seconds (as a
 /// soldier does, `npc::LOOK_EVERY`; inferred).
 const CREW_LOOK: f32 = 0.2;
+/// Seconds a vehicle gunner's fire control goes on at its last aim point
+/// without seeing its target (0x822C95D8: 5 s for others than a person,
+/// [`crate::npc::LOST_PERSON`] for a person).
+const CREW_LOST: f32 = 5.0;
+
+/// Whether a crew still holds its aim point after `unseen` seconds
+/// without seeing its target ([`CREW_LOST`]).
+fn crew_holds(unseen: f32) -> bool {
+    unseen < CREW_LOST
+}
 
 /// Vehicle `v`'s armed seat `seat`'s wire-guided weapon, if one: its
 /// `HomingWeapon` record and its round's `HomingProjectile`.
@@ -439,6 +449,9 @@ struct CrewGun {
     /// Its watch on that one's motion.
     watch: m2_engine::gunner_aim::Watch,
     look: f32,
+    /// Seconds its target has gone unseen while it keeps the last aim
+    /// point ([`CREW_LOST`]).
+    unseen: f32,
     wait: f32,
     cycle: m2_engine::weapons::FireCycle,
     clip: m2_engine::weapons::AiClip,
@@ -6226,6 +6239,8 @@ impl Combat {
                 if gun.look <= 0.0 {
                     gun.look = CREW_LOOK;
                     let current = gun.at.map(|a| a.distance(centre));
+                    let held = gun.at.filter(|_| gun.slot.who.is_some());
+                    let held_slot = gun.slot;
                     gun.at = None;
                     let mut best = gun.slot;
                     let seen = f.people.foes_of(side, centre);
@@ -6258,6 +6273,17 @@ impl Combat {
                                 gun.at = Some(at);
                             }
                         }
+                    }
+                    // Its target out of sight: it keeps the aim point it
+                    // had, firing there, until [`CREW_LOST`] has gone by
+                    // (0x822C95D8).
+                    match (gun.at, held) {
+                        (None, Some(at)) if crew_holds(gun.unseen + CREW_LOOK) => {
+                            gun.unseen += CREW_LOOK;
+                            gun.at = Some(at);
+                            best = held_slot;
+                        }
+                        _ => gun.unseen = 0.0,
                     }
                     if gun.slot.who != best.who {
                         gun.watch = Default::default();
@@ -11891,6 +11917,20 @@ mod tests {
         alarm(&mut people, Vec3::ZERO);
         assert!(people.npcs[0].flees(), "25 m: startled");
         assert!(!people.npcs[1].flees(), "35 m: not");
+    }
+
+    #[test]
+    fn a_crew_keeps_its_aim_point_five_seconds_unseen() {
+        // Looked for every 0.2 s: it lets go once 5 s have gone by.
+        let mut unseen = 0.0;
+        let mut held = 0;
+        while crew_holds(unseen + CREW_LOOK) {
+            unseen += CREW_LOOK;
+            held += 1;
+        }
+        // 24 or 25 looks held, by rounding: under 5 s, never past it.
+        assert!((24..=25).contains(&held), "{held} {unseen}");
+        assert!(unseen < CREW_LOST && unseen > CREW_LOST - CREW_LOOK - 1e-3);
     }
 
     #[test]
