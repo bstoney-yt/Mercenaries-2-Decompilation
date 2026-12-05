@@ -49,9 +49,9 @@
 //! nodes, and the alpha drew both sets at once on every one of them.
 //!
 //! Inferred: the helicopter's sim +0x3C is its rotor's speed (of full);
-//! a part is the node of that name and every node under it. Not ported:
-//! posing the swaying bones (the turn is in [`crate::wind_sway`]), so the
-//! swaying set stands still.
+//! a part is the node of that name and every node under it. The swaying
+//! bones' turn is [`crate::wind_sway`]; the alpha poses them by skinning
+//! while the swaying set shows.
 
 use m2_math::glam::Vec3;
 

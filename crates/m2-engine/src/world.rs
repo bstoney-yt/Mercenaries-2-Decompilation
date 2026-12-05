@@ -449,6 +449,9 @@ pub struct Templates {
     /// Each template's gravity scale where it gives one, by id
     /// ([`crate::durability::gravity_scales`]).
     pub gravity_scales: HashMap<u32, f32>,
+    /// Each template's `BoneCtrlWind` bones and angles, by id
+    /// ([`crate::wind_sway::templates`]).
+    pub wind: HashMap<u32, Vec<(u32, f32)>>,
     /// What each projectile does where it lands, by id
     /// ([`crate::durability::projectiles`]).
     pub projectiles: HashMap<u32, crate::durability::Projectile>,
@@ -1303,6 +1306,7 @@ impl Templates {
             physical: crate::durability::physical(&db),
             presets: crate::durability::presets(&db),
             gravity_scales: crate::durability::gravity_scales(&db),
+            wind: crate::wind_sway::templates(&db),
             projectiles: crate::durability::projectiles(&db),
             modifiers: crate::durability::modifier_keys(&db),
             buoyancy: crate::durability::buoyancy(&db),

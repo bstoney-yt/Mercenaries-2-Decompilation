@@ -47,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut both, mut neither, mut one) = (0, 0, 0);
     let (mut drawn_both, mut drawn_any) = (0, 0);
     let (mut bones, mut bones_found, mut most) = (0, 0, 0.0f32);
+    let (mut sway_skinned, mut sway_rigid_on, mut sway_rigid_off) = (0, 0, 0);
     for (id, r) in &records {
         let words: Vec<String> = r
             .chunks_exact(4)
@@ -93,6 +94,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drawn_both += usize::from(s > 0 && w > 0);
             drawn_any += 1;
             print!("pieces drawn still {s} swaying {w}; ");
+            // How the swaying set hangs off the record's bones: skinned
+            // to them, or rigid on (or under) them.
+            let raw: Vec<u32> = r
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let named: Vec<usize> = m2_engine::wind_sway::record(&raw)
+                .iter()
+                .filter_map(|(h, _)| m.nodes.iter().position(|n| n.name_hash == *h))
+                .collect();
+            let (mut skinned, mut rigid_on, mut rigid_off) = (0, 0, 0);
+            for p in cpu
+                .pieces
+                .iter()
+                .filter(|p| under(usize::from(p.at), SWAYING))
+            {
+                if !p.bones.is_empty() {
+                    skinned +=
+                        usize::from(p.bones.iter().any(|b| named.contains(&usize::from(*b))));
+                } else if p.node.is_some_and(|n| {
+                    named.iter().any(|&k| {
+                        let top = m.nodes[k].name_hash;
+                        under(usize::from(n), top)
+                    })
+                }) {
+                    rigid_on += 1;
+                } else {
+                    rigid_off += 1;
+                }
+            }
+            sway_skinned += skinned;
+            sway_rigid_on += rigid_on;
+            sway_rigid_off += rigid_off;
+            print!(
+                "swaying skinned to its bones {skinned}, rigid under them {rigid_on}, rigid elsewhere {rigid_off}; "
+            );
         }
         // The record's bones and angles (wind_sway::record) and whether the
         // model has each named bone.
@@ -128,7 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         records.len()
     );
     println!(
-        "bones named {bones}, found in their models {bones_found}; largest angle {:.1} deg",
+        "bones named {bones}, found in their models {bones_found}; largest angle {:.1} deg; swaying pieces skinned to the bones {sway_skinned}, rigid under them {sway_rigid_on}, rigid elsewhere {sway_rigid_off}",
         most / m2_engine::wind_sway::DEGREES
     );
     Ok(())

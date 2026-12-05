@@ -89,11 +89,14 @@ struct PropModel {
 }
 
 /// A model's wind parts ([`m2_engine::foliage_push`]): per node, what is
-/// hidden at rest (the swaying set) and while pushed (the still set).
-#[derive(Clone, Debug, PartialEq)]
+/// hidden at rest (the swaying set) and while pushed (the still set), and
+/// its node hierarchy, which the swaying bones turn in
+/// ([`m2_engine::wind_sway`]).
+#[derive(Clone, Debug)]
 struct Wind {
     rest: Vec<bool>,
     pushed: Vec<bool>,
+    skeleton: Option<Arc<m2_engine::anim::Skeleton>>,
 }
 
 impl Wind {
@@ -104,6 +107,9 @@ impl Wind {
         Some(Self {
             rest: m2_engine::foliage_push::wind_hidden(&names, &parents, false)?,
             pushed: m2_engine::foliage_push::wind_hidden(&names, &parents, true)?,
+            skeleton: Some(Arc::new(m2_engine::anim::Skeleton::from_nodes(
+                &parsed.nodes,
+            ))),
         })
     }
 
@@ -247,6 +253,13 @@ pub struct Props {
     /// Those with wind parts a push source reaches now, showing their
     /// swaying set ([`Props::blow`]).
     pushed: HashSet<u32>,
+    /// Each template's `BoneCtrlWind` record ([`m2_engine::wind_sway`]),
+    /// by id.
+    pub wind_records: HashMap<u32, Vec<(u32, f32)>>,
+    /// The wind tracks bound to shown props, by entity, with the push
+    /// they last summed (0..1): bound the first time a push reaches them
+    /// (0x82414440 binds on its first update), dropped when they go.
+    sways: HashMap<u32, (m2_engine::wind_sway::Sway, f32)>,
     /// The world's foliage-push sources ([`m2_engine::foliage_push`]),
     /// and who holds them: people by index (her as `usize::MAX`) with
     /// their last place, helicopters by vehicle index.
@@ -489,22 +502,53 @@ fn on_top_of(local: Vec3, lo: Vec3, hi: Vec3, pad: f32) -> bool {
         && (local.y - hi.y).abs() <= pad
 }
 
+/// The random numbers (each 0..1) entity `entity`'s wind track draws its
+/// seeds and clocks from. Invented: the 360 draws them from its shared
+/// generator (0x8215E160), whose state depends on everything drawn
+/// before; here each entity has a stream of its own, so a plant sways
+/// the same way every time it is seen.
+fn seeds(entity: u32) -> impl FnMut() -> f32 {
+    let mut state = u64::from(entity).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
 impl Props {
     /// Each shown prop with wind parts takes the push at its model's
     /// bounds centre (its place plus the centre, unturned, as 0x82414440
     /// adds them) from `pool`: above 0 it shows its swaying set, at 0 its
-    /// still set. Returns how many swapped.
-    pub fn blow(&mut self, pool: &m2_engine::foliage_push::Pool) -> usize {
+    /// still set. Its wind track (its template's `BoneCtrlWind` bound to
+    /// its model once a push first reaches it) keeps the push and gains
+    /// `dt` on its clocks ([`m2_engine::wind_sway`]). Returns how many
+    /// swapped.
+    pub fn blow(&mut self, pool: &m2_engine::foliage_push::Pool, dt: f32) -> usize {
         let mut swapped = 0;
+        let shown = &self.shown;
+        self.sways.retain(|e, _| shown.contains_key(e));
         for (&e, p) in &self.shown {
             let Some(Some(m)) = self.models.get(&p.model) else {
                 continue;
             };
-            if m.wind.is_none() {
+            let Some(wind) = &m.wind else {
                 continue;
-            }
+            };
             let (lo, hi) = m.gpu.bounds;
             let strength = pool.strength_at(p.position + (lo + hi) * 0.5);
+            if let Some(s) = self.sways.get_mut(&e) {
+                s.0.clocks.step(dt);
+                s.1 = strength;
+            } else if strength > 0.0
+                && let (Some(record), Some(skel)) =
+                    (self.wind_records.get(&p.template), &wind.skeleton)
+                && let Some(sway) =
+                    m2_engine::wind_sway::Sway::bind(&skel.name_hashes, record, &mut seeds(e))
+            {
+                self.sways.insert(e, (sway, strength));
+            }
             let mut part = m2_engine::foliage_push::WindPart {
                 pushed: self.pushed.contains(&e),
             };
@@ -518,6 +562,12 @@ impl Props {
             }
         }
         swapped
+    }
+
+    /// `entity`'s wind track, if bound, and the push it last summed.
+    #[cfg(test)]
+    fn sway(&self, entity: u32) -> Option<&(m2_engine::wind_sway::Sway, f32)> {
+        self.sways.get(&entity)
     }
 
     /// The state layers' models on the GPU.
@@ -2881,12 +2931,13 @@ impl Props {
     /// their pieces where `physics` has them.
     pub fn draw(
         &self,
+        backend: &mut dyn RenderBackend,
         queue: &mut DrawQueue,
         physics: &Physics,
         eye: Vec3,
         frustum: &Frustum,
         limit: f32,
-    ) {
+    ) -> Result<(), m2_render::BackendError> {
         for (e, p) in &self.shown {
             let Some(Some(m)) = self.models.get(&p.model) else {
                 continue;
@@ -2966,9 +3017,10 @@ impl Props {
                     // What its state hides (its intact set when no part
                     // is down), and the wind set it isn't showing.
                     let base = down.map_or_else(|| m.gpu.hidden_now(), |d| d.hidden.clone());
+                    let pushed = self.pushed.contains(e);
                     let hidden: Vec<bool> = match &m.wind {
                         Some(w) => {
-                            let w = w.hidden(self.pushed.contains(e));
+                            let w = w.hidden(pushed);
                             (0..base.len().max(w.len()))
                                 .map(|k| {
                                     base.get(k).copied().unwrap_or(false)
@@ -2978,12 +3030,31 @@ impl Props {
                         }
                         None => base,
                     };
-                    m.gpu.draw_hiding(queue, at, &hidden);
+                    // The swaying set, skinned to the record's bones,
+                    // turned by its wind track while pushed.
+                    let posed = m.wind.as_ref().and_then(|w| w.skeleton.as_ref());
+                    match (posed, self.sways.get(e)) {
+                        (Some(skel), Some((sway, push))) if pushed && *push > 0.0 => {
+                            let pose = sway.pose(skel, *push);
+                            let nodes = skel.model_matrices(&pose);
+                            let skin = skel.skin_matrices(&pose);
+                            m.gpu.draw_posed_as(
+                                backend,
+                                queue,
+                                at,
+                                &nodes,
+                                &skin,
+                                Some(&hidden),
+                            )?;
+                        }
+                        _ => m.gpu.draw_hiding(queue, at, &hidden),
+                    }
                 }
                 _ => m.gpu.draw_as(queue, at, p.wrecked),
             }
             self.draw_sinking(queue, *e, m, at);
         }
+        Ok(())
     }
 
     /// Draws `entity`'s intact walls going down, if they are on their way.
@@ -3359,26 +3430,27 @@ mod tests {
                 wind: Some(Wind {
                     rest: vec![false, false, true],
                     pushed: vec![false, true, false],
+                    skeleton: None,
                 }),
             }),
         );
         let pool = props.foliage.clone();
-        assert_eq!(props.blow(&pool), 0);
+        assert_eq!(props.blow(&pool, 0.0), 0);
         assert!(!props.pushed.contains(&1));
         let mut heli = HeliPush::default();
         heli.step(&mut props.foliage, Vec3::ZERO, 1.0);
         let pool = props.foliage.clone();
-        assert_eq!(props.blow(&pool), 1);
+        assert_eq!(props.blow(&pool, 0.0), 1);
         assert!(props.pushed.contains(&1));
         heli.step(&mut props.foliage, Vec3::ZERO, 0.0);
         let pool = props.foliage.clone();
-        assert_eq!(props.blow(&pool), 1);
+        assert_eq!(props.blow(&pool, 0.0), 1);
         assert!(!props.pushed.contains(&1));
         // Someone walking 4 m from it.
         let mut walker = PersonPush::default();
         walker.step(&mut props.foliage, Vec3::new(26.0, 0.0, 0.0), true, 1.5);
         let pool = props.foliage.clone();
-        assert_eq!(props.blow(&pool), 1);
+        assert_eq!(props.blow(&pool, 0.0), 1);
         assert_eq!(
             props.models[&7]
                 .as_ref()
@@ -3389,6 +3461,88 @@ mod tests {
                 .hidden(true),
             &[false, true, false]
         );
+    }
+
+    /// A plant whose template has a `BoneCtrlWind` record binds its wind
+    /// track the first time a push reaches it (the model's named bones,
+    /// seeds drawn the same for the same entity), keeps the push, gains
+    /// the step on its clocks, and is dropped once it is no longer shown.
+    #[test]
+    fn a_pushed_plant_binds_its_wind_track_and_sways() {
+        use m2_engine::foliage_push::HeliPush;
+        let rest = m2_engine::anim::Local {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let skeleton = m2_engine::anim::Skeleton {
+            name_hashes: vec![0x10, 0x20, 0x30],
+            parents: vec![None, Some(0), Some(1)],
+            rest: vec![rest; 3],
+            inverse_bind: vec![Mat4::IDENTITY; 3],
+        };
+        let mut props = Props::default();
+        props.wind_records.insert(5, vec![(0x30, 0.2)]);
+        props.shown.insert(
+            1,
+            Prop {
+                model: 7,
+                position: Vec3::new(30.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 5,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        props.models.insert(
+            7,
+            Some(PropModel {
+                gpu: crate::npc::tests::empty_model(),
+                collision: None,
+                breakup: None,
+                members: Vec::new(),
+                gate: None,
+                wind: Some(Wind {
+                    rest: vec![false, false, true],
+                    pushed: vec![false, true, false],
+                    skeleton: Some(Arc::new(skeleton.clone())),
+                }),
+            }),
+        );
+        // No push: nothing bound.
+        let pool = props.foliage.clone();
+        props.blow(&pool, 0.1);
+        assert!(props.sway(1).is_none());
+        let mut heli = HeliPush::default();
+        heli.step(&mut props.foliage, Vec3::ZERO, 1.0);
+        let pool = props.foliage.clone();
+        props.blow(&pool, 0.1);
+        let (sway, push) = props.sway(1).cloned().unwrap();
+        assert!(push > 0.0);
+        assert_eq!(sway.bones.len(), 1);
+        assert_eq!((sway.bones[0].0, sway.bones[0].1), (2, 0.2));
+        let s = sway.bones[0].2;
+        assert!((0.0..1.0).contains(&s.x) && (0.0..1.0).contains(&s.z));
+        // The same entity draws the same seeds.
+        assert_eq!(
+            m2_engine::wind_sway::Sway::bind(&[0x30], &[(0x30, 0.2)], &mut seeds(1))
+                .unwrap()
+                .bones[0]
+                .2,
+            s
+        );
+        // Its clocks gain the step; the swaying bone turns, the rest stay.
+        props.blow(&pool, 0.25);
+        let (later, _) = props.sway(1).cloned().unwrap();
+        assert!((later.clocks.0[0] - sway.clocks.0[0] - 0.25).abs() < 1e-6);
+        let pose = later.pose(&skeleton, push);
+        assert_ne!(pose.0[2].rotation, Quat::IDENTITY);
+        assert_eq!(pose.0[1].rotation, Quat::IDENTITY);
+        // Gone from view: dropped.
+        props.shown.clear();
+        props.blow(&pool, 0.1);
+        assert!(props.sway(1).is_none());
     }
 
     /// Models of props left far behind are freed and wait to load again;

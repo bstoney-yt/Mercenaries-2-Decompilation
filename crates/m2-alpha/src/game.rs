@@ -4333,7 +4333,7 @@ impl Game {
                 .or_default()
                 .step(&mut props.foliage, ground, spin);
         }
-        let swapped = props.blow(&props.foliage.clone());
+        let swapped = props.blow(&props.foliage.clone(), dt);
         if swapped > 0 && std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
             eprintln!(
                 "foliage: {swapped} plants swapped sets; {} push sources",
