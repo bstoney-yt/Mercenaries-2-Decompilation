@@ -237,9 +237,9 @@ down at a steady rate and the shell does not gain speed.
 |---|---|---|
 | Yaw | capped at `MaxYawSpeed`, no easing | capped (`vehicle.rs` `Aimer`; `game.rs`) — matches |
 | Pitch | critically damped spring, ω = 8; `MaxPitchSpeed` unused | the same spring (`vehicle.rs` `pitch_spring`, rate kept per turret) — matches |
-| Missing speed fields | 20°/s | 0 (`seats.rs` reads `unwrap_or(0.0)`), so a record without them never turns |
+| Missing speed fields | 20°/s | 20°/s, limits ±90° (`seats.rs` `turret_angle`) — matches |
 | Close aim | pitch blend within 5 m of the muzzle (player) | none |
-| Free turrets | hinge on the body, return to centre when released | stay where left |
+| Free turrets | hinge on the body, return to centre when released | the turret her seat aimed turns back to centre and rests (`game.rs` `release_turrets`); no hinge |
 | Vehicle reload | instant on the next pull; only 60 / `RateOfFire` | 60 / `RateOfFire` (`combat.rs`) — matches |
 | Shell path | bends under g × `GravityScale` at constant speed, 0.08 s sub-steps | straight line (`combat.rs` `Projectile::Rocket` ignores `gravity_scale`) |
 | `GravityScale` default | 0 | 1.0 in `tuning.rs`, 0.0 in `weapons.rs` |

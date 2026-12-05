@@ -6118,6 +6118,8 @@ impl Combat {
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                     let want = v.spec.aim_toward(a, body, v.turret, at);
                     v.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                    v.centring.resize(v.spec.aimers.len(), false);
+                    v.centring[a] = false;
                     let now = v.spec.aimers[a].step(v.aims[a], &mut v.aim_rates[a], want, dt);
                     v.aims[a] = now;
                     let margin = m2_engine::weapons::ai_turret_margin(m.weapon.aim_ai);
@@ -6338,6 +6340,8 @@ impl Combat {
                         v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                         let want = v.spec.aim_toward(a, body, v.turret, at);
                         v.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                        v.centring.resize(v.spec.aimers.len(), false);
+                        v.centring[a] = false;
                         let now = v.spec.aimers[a].step(v.aims[a], &mut v.aim_rates[a], want, dt);
                         v.aims[a] = now;
                         let margin = m2_engine::weapons::ai_turret_margin(aim_ai);
@@ -9984,6 +9988,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             aim_rates: Vec::new(),
+            centring: Vec::new(),
             gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,
@@ -10373,6 +10378,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             aim_rates: Vec::new(),
+            centring: Vec::new(),
             gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,
@@ -10495,6 +10501,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             aim_rates: Vec::new(),
+            centring: Vec::new(),
             gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,
@@ -10589,6 +10596,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             aim_rates: Vec::new(),
+            centring: Vec::new(),
             gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,
