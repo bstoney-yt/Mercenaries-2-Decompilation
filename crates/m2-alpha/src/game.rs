@@ -2984,9 +2984,11 @@ impl Game {
             let templates = &world.index.template_db;
             // What she would take comes ahead of what she would leave
             // lying ([`crate::flights::Flights::within_by`]).
-            let chosen = scene.flights.within_by(player.character.position, |p| {
-                would_leave(templates, &self.combat, p)
-            });
+            let chosen = scene
+                .flights
+                .within_by(player.character.position, None, |p| {
+                    would_leave(templates, &self.combat, p)
+                });
             let chosen_key = chosen.map(crate::flights::Pickup::key);
             let near = chosen.map(|p| {
                 let refill = crate::mission::refill(templates, &self.combat, &p.what);
@@ -3088,7 +3090,11 @@ impl Game {
                 };
                 let found = scene
                     .flights
-                    .within_by(at.w_axis.truncate(), |p| u8::from(kind_of(p).is_none()))
+                    .within_by(
+                        at.w_axis.truncate(),
+                        Some((v.spec.bounds.1 - v.spec.bounds.0).length()),
+                        |p| u8::from(kind_of(p).is_none()),
+                    )
                     .and_then(|p| Some((p.key(), kind_of(p)?)));
                 if let Some((key, take)) = found
                     && scene.flights.take(key).is_some()
@@ -3684,8 +3690,9 @@ impl Game {
                 match self
                     .scene
                     .flights
-                    .within_by(p.character.position, |l| would_leave(db, &self.combat, l))
-                {
+                    .within_by(p.character.position, None, |l| {
+                        would_leave(db, &self.combat, l)
+                    }) {
                     Some(lying) => match crate::mission::offer(db, &self.combat, &lying.what) {
                         // Walked over, unworded.
                         Offer::Walk => None,
