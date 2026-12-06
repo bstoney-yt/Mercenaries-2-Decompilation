@@ -2597,13 +2597,15 @@ impl Props {
             return Ok(());
         }
         self.weigh(hash, &mut cpu);
-        materials.load_model_textures(backend, source, &cpu)?;
+        materials.load_model_textures_at(backend, source, &cpu, level)?;
         let Some(Some(m)) = self.models.get_mut(&hash) else {
             return Ok(());
         };
         if !m.gpu.swap(backend, materials, &cpu)? {
             return Ok(());
         }
+        // Its textures follow its level (`ResParts_SetLevel` 0x8256E970).
+        m.gpu.hold_texture_level(materials, level);
         m.collision = cpu.collision;
         m.breakup = cpu.breakup;
         self.levels.insert(hash, level);
@@ -2673,8 +2675,9 @@ impl Props {
         };
         self.weigh(hash, &mut cpu);
         self.levels.insert(hash, level);
-        materials.load_model_textures(backend, source, &cpu)?;
-        let gpu = GpuModel::upload(backend, materials, &cpu)?;
+        materials.load_model_textures_at(backend, source, &cpu, level)?;
+        let mut gpu = GpuModel::upload(backend, materials, &cpu)?;
+        gpu.hold_texture_level(materials, level);
         let (lo, hi) = gpu.bounds;
         let reach = ((lo + hi) * 0.5).length() + (hi - lo).length() * 0.5;
         if reach.is_finite() {
@@ -3405,7 +3408,7 @@ impl Loaders {
                                     let mut cpu = CpuModel::from_data(&data, 0)?;
                                     let parsed = data.parse()?;
                                     cpu.breakup = Breakup::of(&parsed, 0).map(Arc::new);
-                                    cpu.decode_textures(source, MODEL_TEXTURE_WIDTH);
+                                    cpu.decode_textures_at(source, MODEL_TEXTURE_WIDTH, level);
                                     // A merged batch is in no one's way: its
                                     // members are, as their own props (the
                                     // island's batches are the same).

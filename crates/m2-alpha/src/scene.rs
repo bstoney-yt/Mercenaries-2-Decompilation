@@ -2113,6 +2113,11 @@ const PARKED: usize = 8;
 /// reach goes by its size, which is known once it has loaded).
 const PROP_MARGIN: f32 = 100.0;
 
+/// How long a frame may spend reading textures again at another quality
+/// level ([`MaterialCache::relevel_textures`]); at least one is read.
+/// **Invented**: the 360's reads run on its streaming thread.
+const TEXTURE_RELEVEL_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+
 /// Sleeping vehicles' models read again at once at most
 /// ([`Scene::hibernate_vehicles`]). Invented: the 360 wakes objects under a
 /// per-frame time budget (0x82BD21A4) instead.
@@ -3168,7 +3173,7 @@ impl Scene {
                 let data = source.model_at(hash, level)?;
                 let model = data.parse()?;
                 let mut cpu = CpuModel::build(hash, &model, 0);
-                cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
+                cpu.decode_textures_at(&mut source, MODEL_TEXTURE_WIDTH, level);
                 let _ = tx.send(Loaded::VehicleModel(index, cpu, level));
                 Ok(())
             })();
@@ -3330,6 +3335,10 @@ impl Scene {
                 eye,
                 reach,
             )?;
+            // Textures whose models' levels changed: read again at the
+            // finest level still held.
+            self.materials
+                .relevel_textures(backend, source, TEXTURE_RELEVEL_BUDGET)?;
         }
         split(2, &mut self.streamed);
         Ok(())
@@ -3366,7 +3375,8 @@ impl Scene {
                 if let Some(v) = self.vehicles.get_mut(*i)
                     && v.model.hash == cpu.hash
                 {
-                    self.materials.load_model_textures(backend, source, cpu)?;
+                    self.materials
+                        .load_model_textures_at(backend, source, cpu, *level)?;
                     let took = if v.model.is_unloaded() {
                         let woke = v.model.reload(backend, &mut self.materials, cpu)?;
                         if woke {
@@ -3377,6 +3387,11 @@ impl Scene {
                     } else {
                         v.model.swap(backend, &mut self.materials, cpu)?
                     };
+                    if took {
+                        // Its textures at its level too (the 360's model
+                        // parts follow their model, 0x8256E970).
+                        v.model.hold_texture_level(&mut self.materials, *level);
+                    }
                     if let (true, Some(l)) = (took, self.vehicle_level.get_mut(*i)) {
                         l.level = *level;
                     }
@@ -3393,13 +3408,28 @@ impl Scene {
             | Loaded::Chunk(_, cpu)
             | Loaded::Marker(_, cpu, _) => cpu,
         };
-        let uploaded = self
-            .materials
-            .load_model_textures(backend, source, cpu)
+        // A vehicle's textures are held at a level (whole, level 0, until
+        // its band is known), so they follow its model's level later.
+        let vehicle = matches!(
+            loaded,
+            Loaded::Vehicle(..) | Loaded::MissionVehicle(..) | Loaded::WorldVehicle(..)
+        );
+        let textures = if vehicle {
+            self.materials
+                .load_model_textures_at(backend, source, cpu, 0)
+        } else {
+            self.materials.load_model_textures(backend, source, cpu)
+        };
+        let uploaded = textures
             .map_err(anyhow::Error::from)
             .and_then(|()| Ok(GpuModel::upload(backend, &mut self.materials, cpu)?));
         let model = match uploaded {
-            Ok(model) => model,
+            Ok(mut model) => {
+                if vehicle {
+                    model.hold_texture_level(&mut self.materials, 0);
+                }
+                model
+            }
             Err(e) => {
                 // A template's own person model that won't go up: its
                 // spawns stand as their name's role, or not at all,

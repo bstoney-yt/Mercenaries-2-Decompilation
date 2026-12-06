@@ -44,6 +44,8 @@ pub struct Uploaded {
     pub lod_bias: f32,
     /// Its header's flags (see [`DecodedTexture::flags`]).
     pub flags: u16,
+    /// It holds data rather than colour ([`DecodedTexture::linear`]).
+    pub linear: bool,
 }
 
 /// What a model material is cached by.
@@ -91,6 +93,19 @@ pub struct MaterialCache {
     all_double_sided: bool,
     /// Largest texture width to read for models; bigger mips are skipped.
     pub max_texture_width: u32,
+    /// The quality level each texture read at one was read at
+    /// ([`add_texture_at`](Self::add_texture_at)); the rest were read
+    /// whole.
+    texture_levels: HashMap<u32, u8>,
+    /// Textures something reads whole ([`add_texture`](Self::add_texture),
+    /// [`load_textures`](Self::load_textures)): kept whole while held.
+    whole: HashSet<u32>,
+    /// Per texture, how many models hold it at each quality level
+    /// ([`hold_levels`](Self::hold_levels)).
+    level_refs: HashMap<u32, [u32; 4]>,
+    /// Textures whose held levels changed, to read again at the finest
+    /// ([`relevel_textures`](Self::relevel_textures)).
+    relevel: HashSet<u32>,
 }
 
 impl Default for MaterialCache {
@@ -107,6 +122,10 @@ impl Default for MaterialCache {
             texture_holds: HashMap::new(),
             all_double_sided: false,
             max_texture_width: MODEL_TEXTURE_WIDTH,
+            texture_levels: HashMap::new(),
+            whole: HashSet::new(),
+            level_refs: HashMap::new(),
+            relevel: HashSet::new(),
         }
     }
 }
@@ -148,6 +167,35 @@ impl MaterialCache {
         if self.has_texture(hash) {
             return Ok(());
         }
+        self.insert_texture(backend, hash, texture)?;
+        self.whole.insert(hash);
+        Ok(())
+    }
+
+    /// As [`add_texture`](Self::add_texture), for `texture` read at quality
+    /// `level` ([`AssetSource::texture_at`]): it is read again at another
+    /// level as the models holding it ask ([`hold_levels`](Self::hold_levels)).
+    pub fn add_texture_at(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        hash: u32,
+        texture: Option<&DecodedTexture>,
+        level: u8,
+    ) -> Result<(), BackendError> {
+        if self.has_texture(hash) {
+            return Ok(());
+        }
+        self.insert_texture(backend, hash, texture)?;
+        self.texture_levels.insert(hash, level);
+        Ok(())
+    }
+
+    fn insert_texture(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        hash: u32,
+        texture: Option<&DecodedTexture>,
+    ) -> Result<(), BackendError> {
         let uploaded = match texture {
             Some(t) if !t.mips.is_empty() => {
                 let (handle, alpha) = upload_texture(backend, t)?;
@@ -157,6 +205,7 @@ impl MaterialCache {
                     alpha_x: alpha_holds_x(t),
                     lod_bias: t.lod_bias,
                     flags: t.flags,
+                    linear: t.linear,
                 })
             }
             _ => None,
@@ -175,6 +224,13 @@ impl MaterialCache {
         requests: impl IntoIterator<Item = (u32, bool)>,
     ) -> Result<(), BackendError> {
         for (hash, linear) in requests {
+            // Read at a level and wanted whole now: whole at once, so the
+            // caller gets the whole one's handle.
+            if self.texture_levels.get(&hash).is_some_and(|&l| l > 0) {
+                self.whole.insert(hash);
+                self.read_again(backend, source, hash, 0)?;
+            }
+            self.whole.insert(hash);
             if !self.has_texture(hash) {
                 let t = source
                     .texture(hash, self.max_texture_width)
@@ -203,6 +259,163 @@ impl MaterialCache {
             }
         }
         self.load_textures(backend, source, cpu.texture_requests())
+    }
+
+    /// As [`load_model_textures`](Self::load_model_textures), for a model
+    /// read at quality `level`: textures not yet in are read at that level
+    /// (those it decoded ahead are taken to be). A model's textures load
+    /// at its level on the 360: its parts' texture requests (type
+    /// 0xF011157A, made by 0x8256DD60) follow the model's level
+    /// (`ResParts_SetLevel` 0x8256E970, from the model type's vtable +0x40,
+    /// 0x821C1D90). Hold the level once the model is up
+    /// ([`GpuModel::hold_texture_level`]).
+    pub fn load_model_textures_at<R: Read + Seek>(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        source: &mut AssetSource<R>,
+        cpu: &CpuModel,
+        level: u8,
+    ) -> Result<(), BackendError> {
+        for (hash, t) in &cpu.textures {
+            self.add_texture_at(backend, *hash, t.as_ref(), level)?;
+        }
+        for (hash, linear) in cpu.texture_requests() {
+            if !self.has_texture(hash) {
+                let t = source
+                    .texture_at(hash, self.max_texture_width, level)
+                    .ok()
+                    .map(|mut t| {
+                        t.linear = linear;
+                        t
+                    });
+                self.add_texture_at(backend, hash, t.as_ref(), level)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One more model holds `textures` at quality `level`. A texture is
+    /// kept at the finest level any holder asks for, as the 360's resource
+    /// manager keeps a resource at its finest referenced level (its level
+    /// references, `Res_AddLevelRef` 0x82847D98); a change is read in by
+    /// [`relevel_textures`](Self::relevel_textures).
+    pub fn hold_levels(&mut self, textures: &[u32], level: u8) {
+        let l = usize::from(level.min(3));
+        for &t in textures {
+            self.level_refs.entry(t).or_default()[l] += 1;
+            self.relevel.insert(t);
+        }
+    }
+
+    /// Gives back a hold of [`hold_levels`](Self::hold_levels).
+    pub fn drop_levels(&mut self, textures: &[u32], level: u8) {
+        let l = usize::from(level.min(3));
+        for &t in textures {
+            if let Some(r) = self.level_refs.get_mut(&t) {
+                r[l] = r[l].saturating_sub(1);
+                if r.iter().all(|&n| n == 0) {
+                    self.level_refs.remove(&t);
+                }
+                self.relevel.insert(t);
+            }
+        }
+    }
+
+    /// The level texture `hash` is to be held at: whole when something
+    /// reads it whole, else the finest its holders ask for; `None` when
+    /// nothing holds it at a level.
+    pub fn wanted_level(&self, hash: u32) -> Option<u8> {
+        if self.whole.contains(&hash) {
+            return Some(0);
+        }
+        let r = self.level_refs.get(&hash)?;
+        (0..4u8).find(|&l| r[usize::from(l)] > 0)
+    }
+
+    /// The level texture `hash` was read at (0 for one read whole).
+    pub fn texture_level(&self, hash: u32) -> Option<u8> {
+        self.has_texture(hash)
+            .then(|| self.texture_levels.get(&hash).copied().unwrap_or(0))
+    }
+
+    /// Reads again, at the level their holders now ask for, the textures
+    /// whose holds changed, while `budget` lasts (at least one): uploaded
+    /// anew, put in place in every material drawing with them, and the old
+    /// upload freed. Returns how many were read again.
+    pub fn relevel_textures<R: Read + Seek>(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        source: &mut AssetSource<R>,
+        budget: std::time::Duration,
+    ) -> Result<usize, BackendError> {
+        let started = std::time::Instant::now();
+        let mut done = 0;
+        let pending: Vec<u32> = self.relevel.iter().copied().collect();
+        for hash in pending {
+            if done > 0 && started.elapsed() > budget {
+                break;
+            }
+            self.relevel.remove(&hash);
+            let (Some(want), Some(now)) = (self.wanted_level(hash), self.texture_level(hash))
+            else {
+                continue;
+            };
+            if want != now && self.read_again(backend, source, hash, want)? {
+                done += 1;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Reads texture `hash` again at `level` and puts it in place of the
+    /// one uploaded. False, and nothing done, when it isn't uploaded or
+    /// can't be read.
+    fn read_again<R: Read + Seek>(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        source: &mut AssetSource<R>,
+        hash: u32,
+        level: u8,
+    ) -> Result<bool, BackendError> {
+        let Some(old) = self.uploaded(hash) else {
+            return Ok(false);
+        };
+        let Ok(mut t) = source.texture_at(hash, self.max_texture_width, level) else {
+            return Ok(false);
+        };
+        if t.mips.is_empty() {
+            return Ok(false);
+        }
+        t.linear = old.linear;
+        let (handle, _) = upload_texture(backend, &t)?;
+        self.replace_texture(backend, old.handle, handle)?;
+        backend.destroy_texture(old.handle)?;
+        // Its cut-out and swizzle stay as first read, so its materials
+        // draw the same way.
+        self.textures.insert(hash, Some(Uploaded { handle, ..old }));
+        self.texture_levels.insert(hash, level);
+        Ok(true)
+    }
+
+    /// Puts texture `new` in place of `old` in every material defined.
+    fn replace_texture(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        old: TextureHandle,
+        new: TextureHandle,
+    ) -> Result<(), BackendError> {
+        for (id, desc) in &mut self.defined {
+            if swap_handle(desc, old, new) {
+                backend.set_material(
+                    *id,
+                    &MaterialDesc {
+                        double_sided: self.all_double_sided || desc.double_sided,
+                        ..*desc
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// The material for a model material record, shaded as its technique
@@ -587,6 +800,10 @@ impl MaterialCache {
             *n -= 1;
             if *n == 0 {
                 self.texture_holds.remove(&t);
+                self.texture_levels.remove(&t);
+                self.whole.remove(&t);
+                self.level_refs.remove(&t);
+                self.relevel.remove(&t);
                 if let Some(Some(u)) = self.textures.remove(&t) {
                     backend.destroy_texture(u.handle)?;
                 }
@@ -628,6 +845,37 @@ impl MaterialCache {
     pub fn is_empty(&self) -> bool {
         self.defined.is_empty()
     }
+}
+
+/// Puts texture `new` in place of `old` wherever `desc` draws with it;
+/// whether it did.
+fn swap_handle(desc: &mut MaterialDesc, old: TextureHandle, new: TextureHandle) -> bool {
+    let mut changed = false;
+    let mut put = |h: &mut TextureHandle| {
+        if *h == old {
+            *h = new;
+            changed = true;
+        }
+    };
+    if let Some(h) = desc.texture.as_mut() {
+        put(h);
+    }
+    if let Some(h) = desc.specular.as_mut().and_then(|s| s.map.as_mut()) {
+        put(h);
+    }
+    if let Some(h) = desc.emissive.as_mut().and_then(|e| e.map.as_mut()) {
+        put(h);
+    }
+    if let Some(n) = desc.normal_map.as_mut() {
+        put(&mut n.texture);
+    }
+    if let Some(d) = desc.detail.as_mut() {
+        put(&mut d.texture);
+    }
+    for l in desc.layers.iter_mut().flatten() {
+        put(&mut l.texture);
+    }
+    changed
 }
 
 /// Widest model texture read by default; bigger mips are skipped.
@@ -1854,11 +2102,36 @@ impl CpuModel {
     /// [`textures`](Self::textures), so a loading thread does the work
     /// rather than the frame that uploads the model.
     pub fn decode_textures<R: Read + Seek>(&mut self, source: &mut AssetSource<R>, max_width: u32) {
+        self.decode_textures_from(source, max_width, None);
+    }
+
+    /// As [`decode_textures`](Self::decode_textures), each texture read at
+    /// quality `level` ([`AssetSource::texture_at`]), for
+    /// [`MaterialCache::load_model_textures_at`].
+    pub fn decode_textures_at<R: Read + Seek>(
+        &mut self,
+        source: &mut AssetSource<R>,
+        max_width: u32,
+        level: u8,
+    ) {
+        self.decode_textures_from(source, max_width, Some(level));
+    }
+
+    fn decode_textures_from<R: Read + Seek>(
+        &mut self,
+        source: &mut AssetSource<R>,
+        max_width: u32,
+        level: Option<u8>,
+    ) {
         self.textures = self
             .texture_requests()
             .into_iter()
             .map(|(hash, linear)| {
-                let t = source.texture(hash, max_width).ok().map(|mut t| {
+                let read = match level {
+                    Some(level) => source.texture_at(hash, max_width, level),
+                    None => source.texture(hash, max_width),
+                };
+                let t = read.ok().map(|mut t| {
                     t.linear = linear;
                     // Filtered here, on the loading thread, not at upload.
                     complete_mips(&mut t);
@@ -2008,6 +2281,9 @@ pub struct GpuModel {
     /// Its buffers and material holds are given back while its object
     /// sleeps ([`unload`](Self::unload)); everything else is kept.
     unloaded: bool,
+    /// The quality level it holds its textures at, and those textures
+    /// ([`hold_texture_level`](Self::hold_texture_level)).
+    texture_level: Option<(u8, Vec<u32>)>,
 }
 
 /// Which of a vehicle's lamps are lit ([`GpuModel::lamps`]).
@@ -2252,6 +2528,7 @@ impl GpuModel {
             lamps: Lamps::default(),
             lamp_nodes: cpu.lamp_nodes.clone(),
             unloaded: false,
+            texture_level: None,
         })
     }
 
@@ -2723,6 +3000,9 @@ impl GpuModel {
         materials: &mut MaterialCache,
     ) -> Result<Vec<u32>, BackendError> {
         let ids = self.material_ids.clone();
+        if let Some((level, textures)) = &self.texture_level {
+            materials.drop_levels(textures, *level);
+        }
         self.destroy(backend)?;
         let mut freed = Vec::new();
         for id in ids {
@@ -2750,6 +3030,9 @@ impl GpuModel {
             return Ok(Vec::new());
         }
         self.unloaded = true;
+        if let Some((level, textures)) = self.texture_level.take() {
+            materials.drop_levels(&textures, level);
+        }
         for p in std::mem::take(&mut self.pieces) {
             backend.destroy_vertex_buffer(p.vertex_buffer)?;
             backend.destroy_index_buffer(p.index_buffer)?;
@@ -2815,6 +3098,30 @@ impl GpuModel {
         }
         self.surfaces.borrow_mut().clear();
         Ok(true)
+    }
+
+    /// Holds the textures its materials draw with at quality `level` (the
+    /// level it was read at, [`MaterialCache::load_model_textures_at`]),
+    /// then gives back the hold it had, so a texture it keeps is never let
+    /// down to a coarser level between: as `ResReq_SetLevel` 0x82847968
+    /// adds the new level's reference before dropping the old. Call after
+    /// each upload, [`swap`](Self::swap) or [`reload`](Self::reload); the
+    /// textures are read again by [`MaterialCache::relevel_textures`].
+    pub fn hold_texture_level(&mut self, materials: &mut MaterialCache, level: u8) {
+        let mut textures: Vec<u32> = (self.material_ids.iter())
+            .flat_map(|&id| materials.material_textures_held(id).iter().copied())
+            .collect();
+        textures.sort_unstable();
+        textures.dedup();
+        materials.hold_levels(&textures, level);
+        if let Some((old, before)) = self.texture_level.replace((level, textures)) {
+            materials.drop_levels(&before, old);
+        }
+    }
+
+    /// The level it holds its textures at, if any.
+    pub fn texture_level(&self) -> Option<u8> {
+        self.texture_level.as_ref().map(|t| t.0)
     }
 
     /// Whether its buffers are given back ([`unload`](Self::unload)).
@@ -2901,6 +3208,66 @@ mod tests {
         m.unload(&mut backend, &mut cache).unwrap();
         assert_eq!(backend.live_buffers().vertex, 0);
         assert!(!m.swap(&mut backend, &mut cache, &cpu).unwrap());
+    }
+
+    /// A texture is held at the finest level its models ask for; a new
+    /// hold comes before the old one goes, so it never drops coarser
+    /// between; one something reads whole stays whole; a texture read
+    /// again is put in place in every material drawing with it.
+    #[test]
+    fn a_texture_is_held_at_its_models_finest_level() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let t = DecodedTexture {
+            width: 4,
+            height: 4,
+            mips: vec![vec![0; 64]],
+            alpha: false,
+            linear: false,
+            lod_bias: 0.0,
+            flags: 0,
+        };
+        cache.add_texture_at(&mut backend, 7, Some(&t), 3).unwrap();
+        assert_eq!(cache.texture_level(7), Some(3));
+        assert_eq!(cache.wanted_level(7), None);
+        // A far model at 3, a nearer one at 1: wanted 1.
+        cache.hold_levels(&[7], 3);
+        cache.hold_levels(&[7], 1);
+        assert_eq!(cache.wanted_level(7), Some(1));
+        // The near one swaps to 2: held at 2 before 1 goes.
+        cache.hold_levels(&[7], 2);
+        assert_eq!(cache.wanted_level(7), Some(1));
+        cache.drop_levels(&[7], 1);
+        assert_eq!(cache.wanted_level(7), Some(2));
+        cache.drop_levels(&[7], 2);
+        cache.drop_levels(&[7], 3);
+        assert_eq!(cache.wanted_level(7), None);
+        // Read whole by something else: whole.
+        cache.add_texture(&mut backend, 8, Some(&t)).unwrap();
+        cache.hold_levels(&[8], 3);
+        assert_eq!(cache.wanted_level(8), Some(0));
+        assert_eq!(cache.texture_level(8), Some(0));
+
+        // Put in place in its materials.
+        let old = cache.uploaded(7).unwrap().handle;
+        let id = cache
+            .define(
+                &mut backend,
+                &MaterialDesc {
+                    texture: Some(old),
+                    normal_map: Some(m2_render::NormalMap {
+                        texture: old,
+                        alpha_x: false,
+                    }),
+                    ..MaterialDesc::default()
+                },
+            )
+            .unwrap();
+        let (new, _) = upload_texture(&mut backend, &t).unwrap();
+        cache.replace_texture(&mut backend, old, new).unwrap();
+        let desc = cache.defined.iter().find(|d| d.0 == id).unwrap().1;
+        assert_eq!(desc.texture, Some(new));
+        assert_eq!(desc.normal_map.map(|n| n.texture), Some(new));
     }
 
     // A part's DestroyMsg handler in its intact state sends it on: the
