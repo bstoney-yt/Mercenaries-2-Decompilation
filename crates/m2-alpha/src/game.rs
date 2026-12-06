@@ -3247,6 +3247,9 @@ impl Game {
                 .map(|(prop, _)| (prop.position, prop.rotation)),
             _ => None,
         });
+        // The effects with a wind force are pushed by the plants' push
+        // sources (0x821D8D28): people walking, rotors, blasts.
+        p.set_push_sources(&props.foliage);
         p.step(dt);
     }
 

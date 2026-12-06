@@ -43,7 +43,9 @@
 //!
 //! From the 360 code: how particles move once given off, by the effect's
 //! forces and their emitter's mass and per-kind scales ([`ForceSpec`],
-//! [`LiveForce`], [`push`]).
+//! [`LiveForce`], [`push`]), and how an effect with a wind force takes the
+//! nearest foliage-push sources and its particles are pushed by them
+//! ([`pick_push_sources`], [`source_push`], [`push_sourced`]).
 //!
 //! Invented (no data decides them yet): how long a constant-rate emitter runs in a one-off effect
 //! ([`ONE_OFF`]), which way a particle leaves its shape (along its
@@ -723,10 +725,36 @@ pub fn push(
     u: f32,
     dt: f32,
 ) -> (Vec3, Vec3) {
+    push_sourced(forces, e, at, velocity, u, dt, &[])
+}
+
+/// [`push`], with the push sources its effect took this frame
+/// ([`pick_push_sources`]) adding their [`source_push`] to the forces'
+/// push before the step. From the 360 code (0x827DE510, after the force
+/// loop): the response is the emitter's `forcewind` at the particle's draw
+/// (the value the loop's wind case leaves on the stack, 0x827DDD64), 0 for
+/// an effect with no wind force.
+pub fn push_sourced(
+    forces: &[LiveForce],
+    e: &EmitterSpec,
+    at: Vec3,
+    velocity: Vec3,
+    u: f32,
+    dt: f32,
+    sources: &[PushSlot],
+) -> (Vec3, Vec3) {
     let mass = e.mass.at(u);
     let mut sums = Sums::default();
     for f in forces {
         f.add(e, at, velocity, u, mass, &mut sums);
+    }
+    if !sources.is_empty() {
+        let response = if forces.iter().any(|f| f.kind == ForceKind::Wind) {
+            e.wind.at(u)
+        } else {
+            0.0
+        };
+        sums.push += source_push(sources, at, response);
     }
     let k = if sums.wind > 0.0 {
         sums.drag * sums.wind
@@ -742,6 +770,98 @@ pub fn push(
     let step = dt / mass;
     let v = velocity + (sums.push - velocity * (k * speed)) * step / (1.0 + k * step);
     (v, at + v * dt)
+}
+
+/// How many push sources an effect takes (0x821D8D28).
+pub const PUSH_SLOTS: usize = 4;
+/// A taken source's strength, cut to 1, is kept this many times over
+/// (0x82DE8C2C).
+pub const PUSH_SCALE: f32 = 1000.0;
+
+/// A push source as an effect took it ([`pick_push_sources`]): the
+/// effect's +0x620 + 0x14 x slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PushSlot {
+    pub at: Vec3,
+    pub radius: f32,
+    /// The source's strength cut to 1, times [`PUSH_SCALE`].
+    pub strength: f32,
+}
+
+/// The push sources an effect whose box runs from `lo` to `hi` takes for a
+/// frame, from the foliage-push pool's live `sources` in pool order.
+///
+/// From the 360 code (`Effect_CalcBounds` 0x821D8D28, called by
+/// `Effect_UpdateBounds` 0x821D8F20 for every running effect before its
+/// particles move): only for an effect with the start flag (+0x809 bit
+/// 0x80, copied by `Effect_Start` 0x821D7B10 from its resource's +0x94 bit
+/// 0x40, which the loader 0x821E0C00 sets for a wind force's chunk), and
+/// only while the world's wind record exists. The box's middle and half
+/// its diagonal: a source counts when its distance from that middle is
+/// below its radius plus the half diagonal. The first [`PUSH_SLOTS`] that
+/// count fill the slots; after that one goes into the first slot whose
+/// source was farther, else it is left out. Each slot keeps the source's
+/// place, its radius and its strength cut to 1 times [`PUSH_SCALE`]; how
+/// many were taken is the effect's +0x804 bits 24-27.
+pub fn pick_push_sources<'a>(
+    sources: impl IntoIterator<Item = &'a crate::foliage_push::Slot>,
+    lo: Vec3,
+    hi: Vec3,
+) -> Vec<PushSlot> {
+    let half = (hi - lo) * 0.5;
+    let middle = lo + half;
+    let reach = half.length();
+    let mut slots: Vec<PushSlot> = Vec::with_capacity(PUSH_SLOTS);
+    let mut far = [0.0f32; PUSH_SLOTS];
+    for s in sources {
+        let d = middle.distance(s.position);
+        if d >= s.radius + reach {
+            continue;
+        }
+        let slot = PushSlot {
+            at: s.position,
+            radius: s.radius,
+            strength: s.strength.min(1.0) * PUSH_SCALE,
+        };
+        let k = if slots.len() < PUSH_SLOTS {
+            slots.push(slot);
+            slots.len() - 1
+        } else if let Some(k) = far.iter().position(|&f| f > d) {
+            slots[k] = slot;
+            k
+        } else {
+            continue;
+        };
+        far[k] = d;
+    }
+    slots
+}
+
+/// What an effect's push sources add to the push on one of its particles
+/// at `at`, `response` its emitter's response ([`push_sourced`]).
+///
+/// From the 360 code (the particle step's last loop, 0x827DE510 to
+/// 0x827DE59C, VMX128 read by hand): for each source, `r` the particle's
+/// place less the source's and `d` its length (the 360 takes it as
+/// `(r.r)^0.5`, 0x8206A260), `r x strength x fall x response / (1 + r.r)`
+/// (the 1 at 0x8206A270), `fall` being `1 - d / radius`, nothing past the
+/// radius. The 360 takes `1 / radius` and `1 / (1 + r.r)` by its
+/// reciprocal estimate; here they are exact.
+pub fn source_push(sources: &[PushSlot], at: Vec3, response: f32) -> Vec3 {
+    sources
+        .iter()
+        .map(|s| {
+            let r = at - s.at;
+            let r2 = r.length_squared();
+            let d = r2.sqrt();
+            let fall = if d > s.radius {
+                0.0
+            } else {
+                1.0 - d / s.radius
+            };
+            r * (s.strength * fall * response) / (1.0 + r2)
+        })
+        .sum()
 }
 
 /// Every effect, the atlas, and which effects each template shows.
@@ -1210,9 +1330,20 @@ pub struct Particles {
     /// The camera's place and its right, up and forward ways, for the
     /// effects kept about it ([`Particles::set_camera`]).
     camera: Option<[Vec3; 4]>,
+    /// The foliage-push pool's live sources this frame
+    /// ([`Particles::set_push_sources`]), in pool order.
+    push_sources: Vec<crate::foliage_push::Slot>,
 }
 
 impl Particles {
+    /// The foliage-push pool's sources for the next steps: the effects
+    /// with a wind force take the nearest of them ([`pick_push_sources`])
+    /// and their particles are pushed ([`source_push`]).
+    pub fn set_push_sources(&mut self, pool: &crate::foliage_push::Pool) {
+        self.push_sources.clear();
+        self.push_sources.extend(pool.sources().copied());
+    }
+
     /// Starts `effect` at `at`, `scale` times its size; constant-rate
     /// emitters run `seconds` ([`ONE_OFF`] if 0). False if the library
     /// has no such effect.
@@ -1587,11 +1718,29 @@ impl Particles {
                 .iter()
                 .map(|f| f.live(frame, inst.at, inst.scale))
                 .collect();
-            // Move and age what is there, by the effect's forces ([`push`]).
+            // The push sources it takes, from its box as its particles
+            // left it last step, with its own place (0x821D8F20: the box
+            // starts at the effect's place and its particles widen it as
+            // they move); only with a wind force ([`pick_push_sources`]).
+            let sources = if !self.push_sources.is_empty()
+                && live.iter().any(|f| f.kind == ForceKind::Wind)
+            {
+                let (lo, hi) = inst
+                    .particles
+                    .iter()
+                    .fold((inst.at, inst.at), |(lo, hi), p| {
+                        (lo.min(p.at), hi.max(p.at))
+                    });
+                pick_push_sources(&self.push_sources, lo, hi)
+            } else {
+                Vec::new()
+            };
+            // Move and age what is there, by the effect's forces and push
+            // sources ([`push_sourced`]).
             for p in &mut inst.particles {
                 let e = &spec.emitters[usize::from(p.emitter)];
                 p.age += dt;
-                (p.velocity, p.at) = push(&live, e, p.at, p.velocity, p.draw, dt);
+                (p.velocity, p.at) = push_sourced(&live, e, p.at, p.velocity, p.draw, dt, &sources);
                 p.turn += p.spin * dt;
             }
             inst.particles.retain(|p| p.age < p.life);
@@ -2316,6 +2465,104 @@ mod tests {
             "{:?}",
             q.velocity
         );
+    }
+
+    fn source(x: f32, strength: f32, radius: f32) -> crate::foliage_push::Slot {
+        crate::foliage_push::Slot {
+            position: Vec3::new(x, 1.0, 1.0),
+            strength,
+            radius,
+            id: 0,
+            held: false,
+        }
+    }
+
+    /// `Effect_CalcBounds` (0x821D8D28): a box from 0 to 2 has its middle
+    /// at 1 and reaches 3^0.5. Sources past their radius plus that are
+    /// left out; the first four fill the slots, strength cut to 1 x 1000;
+    /// a nearer one then takes the first slot holding a farther one, not
+    /// the farthest; one farther than all is left out.
+    #[test]
+    fn an_effect_takes_its_push_sources_as_the_360_does() {
+        let reach = 3.0f32.sqrt();
+        let mut pool = vec![
+            source(1.0 + reach + 2.0, 1.0, 1.9), // just out of reach
+            source(5.0, 0.5, 5.0),               // 4 m: slot 0
+            source(3.0, 2.0, 5.0),               // 2 m: slot 1, cut to 1
+            source(7.0, 1.0, 9.0),               // 6 m: slot 2
+            source(4.0, 1.0, 5.0),               // 3 m: slot 3
+        ];
+        let picked = pick_push_sources(&pool, Vec3::ZERO, Vec3::splat(2.0));
+        let xs: Vec<f32> = picked.iter().map(|s| s.at.x).collect();
+        assert_eq!(xs, [5.0, 3.0, 7.0, 4.0]);
+        assert_eq!(picked[0].strength, 500.0);
+        assert_eq!(picked[1].strength, PUSH_SCALE);
+        assert_eq!(picked[0].radius, 5.0);
+        // 2.5 m: slot 0 (4 m) is the first farther, though slot 2 (6 m) is
+        // the farthest.
+        pool.push(source(3.5, 1.0, 5.0));
+        // 10 m: farther than all, left out.
+        pool.push(source(11.0, 1.0, 20.0));
+        let picked = pick_push_sources(&pool, Vec3::ZERO, Vec3::splat(2.0));
+        let xs: Vec<f32> = picked.iter().map(|s| s.at.x).collect();
+        assert_eq!(xs, [3.5, 3.0, 7.0, 4.0]);
+    }
+
+    /// The particle step's source loop (0x827DE510): 2 m from a source of
+    /// strength 1000 and radius 4, response 0.5: 2 x 1000 x (1 - 2/4) x
+    /// 0.5 / (1 + 4) = 100 along the way out; nothing past the radius.
+    #[test]
+    fn a_push_source_pushes_a_particle_as_the_360_step_does() {
+        let s = PushSlot {
+            at: Vec3::ZERO,
+            radius: 4.0,
+            strength: PUSH_SCALE,
+        };
+        let f = source_push(&[s], Vec3::new(2.0, 0.0, 0.0), 0.5);
+        assert!(f.abs_diff_eq(Vec3::new(100.0, 0.0, 0.0), 1e-3), "{f}");
+        assert_eq!(source_push(&[s], Vec3::new(0.0, 4.5, 0.0), 0.5), Vec3::ZERO);
+        // Two sources add up.
+        let both = source_push(&[s, s], Vec3::new(2.0, 0.0, 0.0), 0.5);
+        assert!(both.abs_diff_eq(f * 2.0, 1e-3));
+        // In the step: mass 2, dt 0.1, still: 100 N gives 5 m/s. Only an
+        // effect with a wind force responds (the wind case sets the
+        // response), even with the world's wind at 0 as the alpha has it.
+        let mut e = burst();
+        e.mass = spread(2.0);
+        e.wind = spread(0.5);
+        let at = Vec3::new(2.0, 0.0, 0.0);
+        let wind = force(ForceKind::Wind, 1.0).live(0.0, Vec3::ZERO, 1.0);
+        let (v, _) = push_sourced(&[wind], &e, at, Vec3::ZERO, 0.0, 0.1, &[s]);
+        assert!(v.abs_diff_eq(Vec3::new(5.0, 0.0, 0.0), 1e-3), "{v}");
+        let gravity = force(ForceKind::Gravity, 0.0).live(0.0, Vec3::ZERO, 1.0);
+        let (v, _) = push_sourced(&[gravity], &e, at, Vec3::ZERO, 0.0, 0.1, &[s]);
+        assert_eq!(v, Vec3::ZERO);
+    }
+
+    /// In [`Particles::step`]: a source beside a running effect pushes the
+    /// particles of an effect with a wind force away from it, and not
+    /// those of one without.
+    #[test]
+    fn push_sources_move_only_wind_carried_particles() {
+        let mut e = burst();
+        e.speed = plain(0.0);
+        e.wind = spread(1.0);
+        let run = |forces: Vec<ForceSpec>| {
+            let lib = library_with(e.clone(), forces);
+            let mut p = Particles::default();
+            let mut pool = crate::foliage_push::Pool::default();
+            pool.add(Vec3::new(-1.0, 0.0, 0.0), 1.0, 5.0, false);
+            p.set_push_sources(&pool);
+            p.spawn(&lib, 7, Vec3::ZERO, 0.0, 1.0);
+            for _ in 0..5 {
+                p.step(&lib, 0.05);
+            }
+            p.instances[0].particles[0].velocity
+        };
+        let pushed = run(vec![force(ForceKind::Wind, 0.0)]);
+        assert!(pushed.x > 1.0, "{pushed}");
+        let still = run(vec![force(ForceKind::Drag, 0.0)]);
+        assert_eq!(still, Vec3::ZERO);
     }
 
     fn library_with(e: EmitterSpec, forces: Vec<ForceSpec>) -> Library {

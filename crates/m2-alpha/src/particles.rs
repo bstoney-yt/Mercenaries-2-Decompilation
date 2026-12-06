@@ -521,6 +521,12 @@ impl ParticleDraw {
         self.sim.follow(place);
     }
 
+    /// The plants' push sources for the next step
+    /// ([`Particles::set_push_sources`]).
+    pub fn set_push_sources(&mut self, pool: &m2_engine::foliage_push::Pool) {
+        self.sim.set_push_sources(pool);
+    }
+
     pub fn step(&mut self, dt: f32) {
         self.sim.step(&self.lib, dt);
         self.clock += dt;
