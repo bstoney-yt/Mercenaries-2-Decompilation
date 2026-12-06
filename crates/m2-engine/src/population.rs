@@ -613,6 +613,96 @@ pub fn hibernation_awake(awake: bool, flat: f32, distance: f32) -> bool {
     }
 }
 
+/// The distances, metres, inside which a template's model is asked for at
+/// its finer quality levels: `HibernationControl` `Q2Distance`,
+/// `Q1Distance` and `Q0Distance`, a byte each (record +2, +3, +4; from the
+/// 360 code, `HibernationControl_Parse` 0x823F17D8, which also gives the
+/// defaults 160, 60 and 20).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QualityDistances {
+    pub q2: f32,
+    pub q1: f32,
+    pub q0: f32,
+}
+
+impl Default for QualityDistances {
+    fn default() -> Self {
+        Self {
+            q2: 160.0,
+            q1: 60.0,
+            q0: 20.0,
+        }
+    }
+}
+
+/// Each record's [`QualityDistances`], by id. A field the component's
+/// schema lacks takes its default.
+pub fn quality_distances(c: &Component<'_>) -> HashMap<u32, QualityDistances> {
+    let d = QualityDistances::default();
+    let at = |name: &str| field_at(c, name);
+    let (q2, q1, q0) = (at("Q2Distance"), at("Q1Distance"), at("Q0Distance"));
+    let byte = |r: &[u8], at: Option<usize>, or: f32| {
+        at.and_then(|a| r.get(a).copied()).map_or(or, f32::from)
+    };
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, r)| {
+            let q = QualityDistances {
+                q2: byte(r, q2, d.q2),
+                q1: byte(r, q1, d.q1),
+                q0: byte(r, q0, d.q0),
+            };
+            (id, q)
+        })
+        .collect()
+}
+
+/// The quality band an object is in next (0 to 4), from the band it is in
+/// (`old`), the flat (x, z) and 3D distances to the nearest player,
+/// metres, its wake radius (1.2 x `HibernationControl` `Distance`), its
+/// model's bounding radius and its [`QualityDistances`]. From the 360
+/// code, `HibGrid_TestCellSlots` 0x8285B030 (single player, one viewer):
+///
+/// - past the wake radius plus [`HIBERNATION_SLEEP_MARGIN`]: 0 (asleep);
+/// - past the wake radius but inside the margin: 1 if it has a band now,
+///   else still 0;
+/// - inside the wake radius, by the 3D distance `d` against each edge
+///   (Q2, Q1, Q0, each plus the bounding radius), from the coarsest: past
+///   an edge plus the margin is that edge's band (1 past Q2, 2 past Q1, 3
+///   past Q0); inside the margin it keeps the finer band only if it is in
+///   one now, so it goes coarser only once `d` is 7 m past the edge; inside
+///   the Q0 edge it is 4.
+pub fn quality_band(old: u8, flat: f32, d: f32, wake: f32, bound: f32, q: QualityDistances) -> u8 {
+    let m = HIBERNATION_SLEEP_MARGIN;
+    if flat >= wake + m {
+        return 0;
+    }
+    if flat >= wake {
+        return u8::from(old != 0);
+    }
+    // (edge, band past it with the margin, band inside it)
+    for (edge, past) in [(q.q2, 1), (q.q1, 2), (q.q0, 3)] {
+        let edge = edge + bound;
+        if edge + m <= d {
+            return past;
+        }
+        if edge <= d {
+            return if old <= past { past } else { past + 1 };
+        }
+    }
+    4
+}
+
+/// The quality level a band asks the object's model for: 4 - band, so
+/// band 4 is level 0 (the archive's `_Q0` blocks, finest) and band 1 level
+/// 3 (`_Q3`, coarsest); `None` for band 0, which releases the model (from
+/// the 360 code, the frame update 0x8221E340 with `ObjModel_SetLevelTree`
+/// 0x8226D6B0).
+pub fn quality_level(band: u8) -> Option<u8> {
+    (1..=4).contains(&band).then(|| 4 - band)
+}
+
 /// Where the field named `name` is in a record, by its hash.
 fn field_at(c: &Component<'_>, name: &str) -> Option<usize> {
     let h = name_hash(name);
@@ -798,6 +888,44 @@ pub fn pick(entries: &[(u32, f32)], roll: f32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quality band a 2 m object with the default Q distances is in,
+    /// coming nearer and going away (0x8285B030).
+    #[test]
+    fn quality_bands_follow_the_grid_job() {
+        let q = QualityDistances::default();
+        let band = |old, d| quality_band(old, d, d, 120.0, 2.0, q);
+        // A 2 m object waking 119 m off (its wake radius 120 m) is already
+        // inside Q2's edge, 162 m, so it wakes at band 2; with a 300 m wake
+        // radius it wakes at band 1 (Q3).
+        assert_eq!(band(0, 125.0), 0);
+        assert_eq!(band(0, 119.0), 2);
+        assert_eq!(quality_band(0, 299.0, 299.0, 300.0, 2.0, q), 1);
+        let near = |old, d| quality_band(old, 10.0, d, 120.0, 2.0, q);
+        assert_eq!(near(1, 161.0), 2);
+        assert_eq!(near(2, 61.0), 3);
+        assert_eq!(near(3, 21.0), 4);
+        // Going away it keeps the finer band 7 m past each edge.
+        assert_eq!(near(4, 28.9), 4);
+        assert_eq!(near(4, 29.0), 3);
+        assert_eq!(near(3, 68.9), 3);
+        assert_eq!(near(3, 69.0), 2);
+        assert_eq!(near(2, 168.9), 2);
+        assert_eq!(near(2, 169.0), 1);
+        // Inside an edge's margin from a coarser band it stays coarser.
+        assert_eq!(near(1, 165.0), 1);
+        assert_eq!(near(2, 25.0), 3);
+        // A jump from Q0 into Q2's margin lands on Q2's band.
+        assert_eq!(near(4, 165.0), 2);
+        // Past the wake radius: band 1 inside the margin if it had a band,
+        // asleep past it.
+        assert_eq!(band(3, 124.0), 1);
+        assert_eq!(band(0, 124.0), 0);
+        assert_eq!(band(1, 127.0), 0);
+        // Levels: 4 - band, none for band 0.
+        let levels: Vec<_> = (0..=4).map(quality_level).collect();
+        assert_eq!(levels, [None, Some(3), Some(2), Some(1), Some(0)]);
+    }
 
     /// A truck's `Distance` 250: awake inside 300 m, asleep again only
     /// past 307 m (the 360's 7 m), and between the two it stays as it was.
