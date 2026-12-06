@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 pub use m2_engine::heli_land::DropZone;
+use m2_engine::population::{HIBERNATION_DEFAULT, hibernation_awake};
 use m2_math::glam::Vec3;
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
@@ -61,10 +62,6 @@ pub const VISIBLE_RANGE: f32 = 400.0;
 /// The scripts put objects they don't want seen far under the island
 /// (about 40 km down): those below this height are hidden.
 const HIDDEN_BELOW: f32 = -1000.0;
-/// An awake object goes to sleep this far beyond its hibernation distance
-/// (metres), so one at the edge doesn't wake and sleep by turns
-/// (inferred).
-const HIBERNATION_MARGIN: f32 = 10.0;
 
 /// Where the player's camera looks from and how wide it sees: the game
 /// feeds it each tick, for `Event.ObjectIsVisible`.
@@ -131,10 +128,14 @@ pub struct Object {
     /// ([`ScriptWorld::update_hibernation`]).
     pub awake: bool,
     /// Its own hibernation distance, whole metres, when a script set one
-    /// (`Object.SetHibernationDistance`); else [`HIBERNATION_DISTANCE`].
-    /// From the 360 code: the engine keeps it per object as a 16-bit
-    /// count, which `Object.GetHibernationDistance` reads back.
+    /// (`Object.SetHibernationDistance`); else its template's
+    /// ([`Self::template_distance`]). From the 360 code: the engine keeps
+    /// it per object as a 16-bit count, which
+    /// `Object.GetHibernationDistance` reads back.
     pub hibernation_distance: Option<u16>,
+    /// Its template's `HibernationControl` `Distance`, whole metres, when
+    /// the template has one.
+    pub template_distance: Option<u16>,
     /// Hidden by the scripts (`Object.SetVisible(o, false)`): not on
     /// screen.
     pub hidden: bool,
@@ -194,11 +195,14 @@ impl Object {
             .collect()
     }
 
-    /// How near the player must come to wake it, metres: its own
-    /// distance, else [`HIBERNATION_DISTANCE`].
+    /// Its hibernation distance, metres: its own, else its template's,
+    /// else the component's default, 100 (from the 360 code,
+    /// `HibernationControl_Parse` 0x823F17D8). The player wakes it within
+    /// 1.2 times this ([`ScriptWorld::update_hibernation`]).
     pub fn hibernation_distance(&self) -> f32 {
         self.hibernation_distance
-            .map_or(HIBERNATION_DISTANCE as f32, f32::from)
+            .or(self.template_distance)
+            .map_or(HIBERNATION_DEFAULT, f32::from)
     }
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
@@ -1136,6 +1140,9 @@ pub struct ScriptWorld {
     pub reticle_target: Option<([f32; 3], Option<u32>)>,
     /// Templates' labels (name hashes) by name in lower case, for spawns.
     pub template_labels: HashMap<String, Vec<u32>>,
+    /// Templates' `HibernationControl` `Distance` by name in lower case,
+    /// for the objects made of them ([`Object::template_distance`]).
+    pub template_hibernation: HashMap<String, u16>,
     /// Templates' object scripts by name in lower case: the module's hash
     /// and its data ([`crate::mission::GameData::template_scripts`]).
     pub template_scripts: HashMap<String, (u32, Option<u32>)>,
@@ -1411,7 +1418,15 @@ impl ScriptWorld {
     }
 
     /// Adds (or replaces) an object scripts can name.
-    pub fn insert(&mut self, guid: u32, object: Object) {
+    pub fn insert(&mut self, guid: u32, mut object: Object) {
+        // An object made of a template by its name (a spawn, a rider, a
+        // weapon) takes that template's distance.
+        if object.template_distance.is_none() {
+            object.template_distance = self
+                .template_hibernation
+                .get(&object.name.to_ascii_lowercase())
+                .copied();
+        }
         if object.vehicle.is_some() {
             self.riders.push(guid);
         }
@@ -1747,16 +1762,14 @@ impl ScriptWorld {
         }
     }
 
-    /// Wakes the objects the player has come within their hibernation
-    /// distance of (its own, [`Object::hibernation_distance`]; every
-    /// other object's [`HIBERNATION_DISTANCE`] until the templates' own
-    /// are read) and puts to sleep those she has left
-    /// [`HIBERNATION_MARGIN`] beyond it: what `Object.IsAwake` and
-    /// `Event.ObjectHibernation` read. The engine hibernates what is far
-    /// from the player (inferred from the scripts: PmcCon001's gate
-    /// opener waits for the villa's front door to sleep, then to wake as
-    /// she comes back). She, what she rides, templates and carried
-    /// weapons keep theirs. Objects of layers not loaded aren't in play
+    /// Wakes the objects the player has come within 1.2 times their
+    /// hibernation distance of ([`Object::hibernation_distance`]), flat
+    /// (x, z), and puts to sleep those she has left 7 m beyond that: what
+    /// `Object.IsAwake` and `Event.ObjectHibernation` read. From the 360
+    /// code (single player): the grid job `HibGrid_TestCellSlots`
+    /// 0x8285B030 wakes an object inside r = 1.2 x `Distance` and lets it
+    /// sleep only past r + 7 m ([`hibernation_awake`]). She, what she
+    /// rides, templates and carried weapons keep theirs. Objects of layers not loaded aren't in play
     /// at all, and never awake.
     ///
     /// What the scripts spawned since the last update is left awake this
@@ -1791,10 +1804,10 @@ impl ScriptWorld {
             // only those need the checks of who keeps theirs (look-ups in
             // the carried weapons and the fresh spawns, which cost a 1440p
             // story tick more than all the rest of the pass).
-            let wake = o.hibernation_distance();
-            let d = Vec3::from(o.position).distance(at);
-            let sleeps = o.awake && d > wake + HIBERNATION_MARGIN;
-            let wakes = !o.awake && d <= wake;
+            let flat = Vec3::from(o.position).with_y(0.0).distance(at.with_y(0.0));
+            let next = hibernation_awake(o.awake, flat, o.hibernation_distance());
+            let sleeps = o.awake && !next;
+            let wakes = !o.awake && next;
             if !(sleeps || wakes)
                 || Some(*g) == self.player
                 || Some(*g) == riding
@@ -2164,9 +2177,6 @@ pub const FACTIONS: [&str; 9] = [
 
 /// How many VO sequences the engine keeps (from the 360 code: 0x20).
 const VO_SEQUENCES: usize = 32;
-
-/// [`Object.GetHibernationDistance`]'s answer, metres.
-const HIBERNATION_DISTANCE: f64 = 155.0;
 
 /// A distance as `Object.SetHibernationDistance` keeps it: truncated to
 /// whole metres (the PowerPC's float-to-integer conversion), low 16 bits
@@ -3240,13 +3250,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         // to take the place from.
         values([Value::Boolean(true)])
     })?;
-    // How far off an object goes to sleep (metres). The deliveries place
-    // a helicopter's cargo by it, with 155 as their own fallback: that,
-    // until the templates' hibernation data is read.
+    // An object's hibernation distance (metres): its own, else its
+    // template's `HibernationControl` `Distance`. The deliveries place a
+    // helicopter's cargo by it.
     //
     // From the 360 code (`Object.GetHibernationDistance`, 0x82330de0): an
     // object without hibernation data answers -1. Here every object in
-    // play has some.
+    // play has some: one whose template has none takes the component's
+    // default, 100.
     add(&object, "GetHibernationDistance", |w, _, a| {
         let d = id(a.first())
             .and_then(|g| w.objects.get(&g))
@@ -6261,12 +6272,13 @@ mod tests {
         let mut w = world.borrow_mut();
         w.update_hibernation();
         assert!(w.is_awake(50));
-        let far = HIBERNATION_DISTANCE as f32 + 5.0;
-        // Just past the distance: still awake (the margin), then asleep.
+        // Its wake radius is 1.2 x 100 m: 5 m past it, still awake (the
+        // 7 m margin), then asleep 8 m past.
+        let far = HIBERNATION_DEFAULT * 1.2 + 5.0;
         w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [far + HIBERNATION_MARGIN, 0.0, 0.0];
+        w.objects.get_mut(&1).unwrap().position = [far + 3.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(50));
         // She keeps hers.
@@ -6300,12 +6312,8 @@ mod tests {
             {
                 continue;
             }
-            let d = Vec3::from(o.position).distance(at);
-            if o.awake && d > wake + HIBERNATION_MARGIN {
-                o.awake = false;
-            } else if !o.awake && d <= wake {
-                o.awake = true;
-            }
+            let d = Vec3::from(o.position).with_y(0.0).distance(at.with_y(0.0));
+            o.awake = hibernation_awake(o.awake, d, wake);
         }
         riders
     }
@@ -6375,11 +6383,11 @@ mod tests {
             )
             .eval()
             .unwrap();
-        assert_eq!(before, HIBERNATION_DISTANCE);
+        assert_eq!(before, f64::from(HIBERNATION_DEFAULT));
         // Cut to whole metres, for that object alone.
         assert!(set);
         assert_eq!(after, 300.0);
-        assert_eq!(other, HIBERNATION_DISTANCE);
+        assert_eq!(other, f64::from(HIBERNATION_DEFAULT));
         // No such object: nothing kept, and -1 for its distance.
         assert!(!missing);
         assert_eq!(unknown, -1.0);
@@ -6388,16 +6396,45 @@ mod tests {
         assert_eq!(world.borrow().objects[&50].hibernation_distance, Some(300));
     }
 
+    /// An object made of a template takes the template's `Distance`, a
+    /// script's own distance wins over it, and height does not count (the
+    /// 360's test is flat).
+    #[test]
+    fn objects_take_their_templates_hibernation_distance() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        w.template_hibernation.insert("monster truck".into(), 250);
+        w.insert(71, Object::new("Monster Truck", [0.0, 0.0, 0.0]));
+        assert_eq!(w.objects[&71].template_distance, Some(250));
+        assert_eq!(w.objects[&71].hibernation_distance(), 250.0);
+        // Awake to 1.2 x 250 + 7 = 307 m, asleep past it; the jeep (no
+        // template data: 100) is asleep at 200 m.
+        w.objects.get_mut(&1).unwrap().position = [200.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(w.is_awake(71));
+        assert!(!w.is_awake(50));
+        w.objects.get_mut(&1).unwrap().position = [307.5, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(71));
+        // Straight above, 300 m up: flat distance 0, so awake.
+        w.objects.get_mut(&1).unwrap().position = [0.0, 300.0, 0.0];
+        w.update_hibernation();
+        assert!(w.is_awake(71));
+        assert!(w.is_awake(50));
+        w.objects.get_mut(&71).unwrap().hibernation_distance = Some(20);
+        assert_eq!(w.objects[&71].hibernation_distance(), 20.0);
+    }
+
     #[test]
     fn an_object_with_a_longer_hibernation_distance_stays_awake_further_off() {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
         w.objects.get_mut(&50).unwrap().hibernation_distance = Some(300);
-        let gone = HIBERNATION_DISTANCE as f32 + HIBERNATION_MARGIN + 20.0;
+        let gone = HIBERNATION_DEFAULT * 1.2 + 7.0 + 20.0;
         w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [300.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
+        w.objects.get_mut(&1).unwrap().position = [300.0 * 1.2 + 7.0 + 1.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(50));
         // It wakes at its own distance, not the usual one.

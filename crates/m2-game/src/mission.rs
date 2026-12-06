@@ -359,6 +359,10 @@ pub struct GameData {
     /// Templates' labels (name hashes) by the template's name in lower
     /// case, for objects the scripts spawn.
     pub template_labels: HashMap<String, Vec<u32>>,
+    /// Templates' `HibernationControl` `Distance`, whole metres, by the
+    /// template's name in lower case
+    /// ([`m2_engine::population::hibernation`]).
+    pub template_hibernation: HashMap<String, u16>,
     /// Templates' object scripts by the template's name in lower case:
     /// the module's hash and what the engine hands it
     /// ([`Entity::script`], [`Entity::script_data`]), for objects the
@@ -496,6 +500,16 @@ impl GameData {
                     && let Ok(db) = Layer::parse(asset)
                 {
                     template_labels = labels_of(db.component("Label"));
+                    let hibernation = db
+                        .component("HibernationControl")
+                        .map(m2_engine::population::hibernation)
+                        .unwrap_or_default();
+                    for (id, name) in db.names() {
+                        if let Some(&d) = hibernation.get(&id) {
+                            data.template_hibernation
+                                .insert(name.to_ascii_lowercase(), d as u16);
+                        }
+                    }
                     data.template_cash = crate::cash::template_cash(&db);
                     data.template_crushers = crate::crusher::template_crushers(&db);
                     data.template_children = crate::links::template_children(&db);
@@ -792,6 +806,7 @@ impl Mission {
             shapes,
             strings,
             template_labels,
+            template_hibernation,
             template_scripts,
             physical_links,
             template_children,
@@ -822,6 +837,7 @@ impl Mission {
             let mut w = world.borrow_mut();
             w.layers.known = layers.keys().cloned().collect();
             w.template_labels = template_labels;
+            w.template_hibernation = template_hibernation;
             w.template_scripts = template_scripts;
             w.relations = relations
                 .into_iter()
@@ -3183,6 +3199,11 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             o.rotation = Some(e.rotation);
             o.label_hashes.clone_from(&e.labels);
             o.faction = e.faction;
+            o.template_distance = e
+                .template
+                .as_ref()
+                .and_then(|t| w.template_hibernation.get(&t.to_ascii_lowercase()))
+                .copied();
             w.insert(e.guid, o);
             // Its data-authored links (`PhysicalLink`), made as it is
             // placed, as the 360's instancing (0x82408c30) makes them.
