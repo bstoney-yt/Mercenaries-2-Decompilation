@@ -357,9 +357,37 @@ impl<R: Read + Seek> AssetSource<R> {
     /// than `max_width` and going down to 1x1. Uses the streamed tiers when
     /// they are present and the resident mips otherwise.
     pub fn texture(&mut self, hash: u32, max_width: u32) -> Result<DecodedTexture, AssetError> {
+        let blocks = self.blocks_of(hash);
+        self.texture_from(hash, max_width, blocks, None)
+    }
+
+    /// Texture `hash` as the 360 holds it at quality `level` (0 finest to 3
+    /// coarsest), decoded as [`texture`](Self::texture) does: the streamed
+    /// tiers in its blocks of that level and the coarser ones, and its
+    /// resident mips. From the 360 code, as for [`model_at`](Self::model_at):
+    /// a texture's ASET record's four blocks are its levels'
+    /// (`Archive_MakeReadReq` 0x828486B0), and a request at a level holds
+    /// the coarser ones. Level 3 is the resident mips alone.
+    pub fn texture_at(
+        &mut self,
+        hash: u32,
+        max_width: u32,
+        level: u8,
+    ) -> Result<DecodedTexture, AssetError> {
+        let blocks = self.blocks_at(hash, level);
+        self.texture_from(hash, max_width, blocks, Some(level))
+    }
+
+    fn texture_from(
+        &mut self,
+        hash: u32,
+        max_width: u32,
+        blocks: Vec<usize>,
+        level: Option<u8>,
+    ) -> Result<DecodedTexture, AssetError> {
         let mut base = None;
         let mut tiers: [Option<Vec<u8>>; 3] = Default::default();
-        for b in self.blocks_of(hash) {
+        for b in blocks {
             let tier = block_tier(&self.wad.index().blocks()[b].path);
             let decoded = self.block(b)?;
             for (e, data) in BlockContents::parse(&decoded)?.iter() {
@@ -387,14 +415,19 @@ impl<R: Read + Seek> AssetSource<R> {
             format,
             PixelFormat::Dxt3 | PixelFormat::Dxt5 | PixelFormat::A8R8G8B8
         );
-        let chain = tex.assemble([
+        let chunks = [
             tiers[0].as_deref(),
             tiers[1].as_deref(),
             tiers[2].as_deref(),
-        ]);
-        let all = match &chain {
-            Ok(c) => tex.chain_mips(c).map_err(err)?,
-            Err(_) => tex.resident_mips(),
+        ];
+        // The whole chain, read whole; at a level, the tiers from it on.
+        let chain = level.is_none().then(|| tex.assemble(chunks).ok()).flatten();
+        let all = match (level, &chain) {
+            (Some(level), _) => tex
+                .level_mips(usize::from(level), chunks)
+                .unwrap_or_else(|_| tex.resident_mips()),
+            (None, Some(c)) => tex.chain_mips(c).map_err(err)?,
+            (None, None) => tex.resident_mips(),
         };
         let mut mips = Vec::new();
         let mut size: Option<(u32, u32)> = None;
