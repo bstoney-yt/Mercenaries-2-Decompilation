@@ -1889,9 +1889,14 @@ impl Game {
                         if let Some(t) = camera {
                             rig.car = None;
                             rig.heli = None;
+                            rig.tank = false;
                             rig.pitch_range = t.pitch_up();
                         }
-                        player.chase(at, rig, intent.look, speed, dt);
+                        let tank = crate::player::TankDrive {
+                            drive: self.throttle,
+                            stick: intent.tank_stick,
+                        };
+                        player.chase(at, rig, intent.look, speed, tank, dt);
                         if let Some(t) = camera {
                             let f = at.transform_vector3(m2_math::glam::Vec3::Z);
                             player.yaw = m2_engine::pad_camera::turret_clamp(

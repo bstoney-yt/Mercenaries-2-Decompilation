@@ -1137,8 +1137,6 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - Binoculars: no depth of field, scope sway or stepped zoom (#724).
 - Turret limits measured from the vehicle's heading and about level, not
   from the turret base (#718); no limits on the M113 AA driver turret (#713).
-- Tank camera: the soft return inside the pitch limits and the line-up
-  reset are not ported (#700).
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).

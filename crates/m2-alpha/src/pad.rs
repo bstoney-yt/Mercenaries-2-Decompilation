@@ -380,6 +380,11 @@ pub struct Pad {
     /// `CameraTank`) and its state ([`Mode::Tank`]).
     pub tank_tuning: Option<m2_engine::pad_camera::TankLookTuning>,
     pub tank_camera: m2_engine::pad_camera::TankLook,
+    /// The tank's drive axis now (its throttle; pushed, the camera lines
+    /// up and its eased inputs go to 0, 0x824C8AD0), and its pitch at or
+    /// past a limit last update (the eased pitch input to 0, 0x824C86E0).
+    pub tank_drive: f32,
+    pub tank_pitch_held: bool,
     /// An emplaced gun's: its turret camera's tuning while she mans one
     /// with a `CameraTurret`, and its state.
     pub turret_tuning: Option<m2_engine::pad_camera::TurretLookTuning>,
@@ -651,8 +656,19 @@ impl Pad {
             let [x, y] = s.right_raw;
             let y = if self.invert { -y } else { y };
             let stick = m2_engine::pad_camera::stick(x, y);
+            if self.tank_drive * self.tank_drive >= m2_engine::pad_camera::TANK_DRIVE_HELD {
+                self.tank_camera.line_up();
+            }
+            if std::mem::take(&mut self.tank_pitch_held) {
+                self.tank_camera.pitch.value = 0.0;
+            }
             let (yaw, pitch) = self.tank_camera.step(stick, &t, dt as f32);
             input.pad_turn(f64::from(yaw), f64::from(pitch));
+            input.set_tank_stick([
+                self.tank_camera.yaw.value,
+                self.tank_camera.pitch.value,
+                stick[1],
+            ]);
         } else if mode == Mode::Car {
             // As the 360's car camera turns: the camera's own dead zone,
             // eased, linear ([`m2_engine::pad_camera::CarLook`]).

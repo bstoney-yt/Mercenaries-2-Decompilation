@@ -15398,6 +15398,15 @@ impl Running {
             self.pad.tank_camera = Default::default();
         }
         self.pad.tank_tuning = tank;
+        // Its drive and pitch hold reach the camera's look (0x824C8AD0).
+        self.pad.tank_drive = if tank.is_some() {
+            self.game.throttle
+        } else {
+            0.0
+        };
+        if let Some(p) = self.game.scene.player.as_mut() {
+            self.pad.tank_pitch_held |= std::mem::take(&mut p.tank_pitch_held);
+        }
         // Her pitch, and the held item's camera row (its template's
         // `HumanCameraModifier`; none known: row 0).
         if let Some(p) = self.game.scene.player.as_ref() {

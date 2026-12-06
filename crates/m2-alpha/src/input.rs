@@ -439,6 +439,9 @@ pub struct Input {
     pad_look: (f64, f64),
     /// The pad's on-foot camera turn, radians (yaw right, pitch up).
     pad_turn: (f64, f64),
+    /// In a tank: its camera's eased look inputs and the pitch stick
+    /// ([`crate::player::TankDrive::stick`]).
+    tank_stick: Option<[f32; 3]>,
 }
 
 impl Input {
@@ -528,6 +531,17 @@ impl Input {
     pub fn pad_turn(&mut self, yaw: f64, pitch: f64) {
         self.pad_turn.0 += yaw;
         self.pad_turn.1 += pitch;
+    }
+
+    /// The pad drives a tank camera: its eased yaw and pitch inputs and
+    /// the pitch stick.
+    pub fn set_tank_stick(&mut self, stick: [f32; 3]) {
+        self.tank_stick = Some(stick);
+    }
+
+    /// The tank camera's stick as last set since the last call.
+    pub fn take_tank_stick(&mut self) -> Option<[f32; 3]> {
+        self.tank_stick.take()
     }
 
     /// The pad's turn since the last call ([`pad_turn`](Self::pad_turn)).
