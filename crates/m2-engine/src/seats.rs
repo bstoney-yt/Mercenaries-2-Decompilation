@@ -332,7 +332,8 @@ pub struct SeatCamera {
 
 /// A seat's `SeatParameters` bits the scripts read and the alpha does
 /// not act on: `bIsCargoSeat`, `bIsHijackBlocker`, `bIsRiderInvisible`,
-/// `bIsRiderVulnerable`, `bIsRiderBashable`, `bIsStowable`.
+/// `bIsRiderVulnerable`, `bIsRiderBashable`, `bIsStowable`,
+/// `bIsPlayerVulnerable`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeatFlags {
     pub cargo: bool,
@@ -341,6 +342,9 @@ pub struct SeatFlags {
     pub rider_vulnerable: bool,
     pub rider_bashable: bool,
     pub stowable: bool,
+    /// `bIsPlayerVulnerable` (bit 18, 0x40000; default off): a player
+    /// riding it can be hurt ([`shields_player`]).
+    pub player_vulnerable: bool,
     /// Its template has a `ControllerLadder` (the store 0x83653518 that
     /// `Vehicle.IsSeatALadder`, 0x82347408, asks).
     pub ladder: bool,
@@ -860,6 +864,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                             rider_vulnerable: b("bIsRiderVulnerable"),
                             rider_bashable: b("bIsRiderBashable"),
                             stowable: b("bIsStowable"),
+                            player_vulnerable: b("bIsPlayerVulnerable"),
                             ladder: !ladder.of_template(template).is_empty(),
                         }
                     },
@@ -1000,6 +1005,19 @@ pub struct SeatClaim {
 /// the holder's. A rider already seated claims nothing (the caller's).
 pub fn claim_stands(old: Option<&SeatClaim>, claimant: u32, score: f32) -> bool {
     old.is_none_or(|o| o.claimant == claimant || o.score <= score)
+}
+
+/// Whether a player riding a vehicle is kept from all damage, `seat` the
+/// seat she rides in (`None` where the vehicle has no seat data).
+///
+/// From the 360 code (`Damage_ApplyToHealth` 0x822889F8): for a player's
+/// health, unless the hit is a crusher's (its last argument), a player
+/// linked to a seat (`RiderLink` 0x836540FC) takes nothing when that
+/// seat's `SeatParameters` (0x83653E8C) is missing or lacks
+/// `bIsPlayerVulnerable` (bit 18, 0x40000, which the field reader
+/// 0x823F1988 defaults to off). On foot she is never kept from it.
+pub fn shields_player(riding: bool, seat: Option<&Seat>) -> bool {
+    riding && !seat.is_some_and(|s| s.flags.player_vulnerable)
 }
 
 /// Whether a rider of `seat` keeps their character controller on while
@@ -1461,6 +1479,21 @@ mod tests {
         gunner.hijackable = false;
         let driver = seat("seat_driver", true, &[("entrance_driver", true, true)]);
         vec![right, gunner, driver]
+    }
+
+    /// `Damage_ApplyToHealth` (0x822889F8): riding keeps her from damage
+    /// unless her seat is `bIsPlayerVulnerable`; a vehicle without seat
+    /// data keeps her too; on foot nothing does.
+    #[test]
+    fn a_player_riding_is_hurt_only_in_a_player_vulnerable_seat() {
+        let mut open = seat("seat_gunner", false, &[]);
+        let closed = seat("seat_driver", true, &[]);
+        assert!(shields_player(true, Some(&closed)));
+        assert!(shields_player(true, None));
+        open.flags.player_vulnerable = true;
+        assert!(!shields_player(true, Some(&open)));
+        assert!(!shields_player(false, None));
+        assert!(!shields_player(false, Some(&closed)));
     }
 
     #[test]

@@ -2883,6 +2883,18 @@ impl Game {
             }
         }
         split("game: people");
+        // Whether her seat lets her be hurt (`bIsPlayerVulnerable`,
+        // [`m2_engine::seats::shields_player`]).
+        self.combat.her_seat_vulnerable = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| {
+                let v = self.scene.vehicles.get(i)?;
+                her_seat_of(v, self.ride.filter(|r| r.0 == i).map(|r| r.1))
+            })
+            .is_some_and(|s| s.flags.player_vulnerable);
         let scene = &mut self.scene;
         if self.on_foot
             && let (Some(world), Some(player)) = (&mut scene.world, &mut scene.player)
