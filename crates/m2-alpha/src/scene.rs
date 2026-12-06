@@ -2590,6 +2590,8 @@ impl Scene {
         self.focus = (Vec3::new(x, y, z), Vec3::new(x, y - 20.0, z + 60.0));
         self.props.physics_props = world.index.template_db.prop_physics.clone();
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
+        self.props.quality = world.index.template_db.quality.clone();
+        self.props.whole_models = std::env::var_os("M2_WHOLE_PROP_MODELS").is_some();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
         self.world = Some(world);
 

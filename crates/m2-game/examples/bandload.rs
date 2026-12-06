@@ -8,6 +8,10 @@
 //! it) wakes and sleeps by the 360's rule. Bytes are the model's resident
 //! asset plus its streamed geometry at that level.
 //!
+//! With `--props`, the placed objects that are not vehicles instead:
+//! never asleep in the alpha, each model in while any of its props is
+//! within 900 m, read at the finest level any of them asks for.
+//!
 //! ```text
 //! cargo run --release -p m2-game --example bandload -- "<install dir>" [--layers vza,static]
 //! ```
@@ -34,7 +38,12 @@ const ROUTE: [&str; 5] = [
     "region_vza_amxdrop",
 ];
 
+/// How far the alpha keeps props' models in (`prop_distance` 800 m plus
+/// its 100 m margin).
+const PROP_REACH: f32 = 900.0;
+
 struct Car {
+    model: u32,
     at: Vec3,
     distance: f32,
     q: QualityDistances,
@@ -56,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|i| args.get(i + 1))
         .map(|s| s.split(',').map(str::to_ascii_lowercase).collect())
         .unwrap_or_default();
+    let props = args.iter().any(|a| a == "--props");
     let install = Install::find(Path::new(root))?;
     let mut source = install.open_world()?;
     let data = {
@@ -111,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 continue;
             };
-            if !vehicles.contains_key(id) {
+            if vehicles.contains_key(id) == props {
                 continue;
             }
             let Some(&model) = models.get(id) else {
@@ -140,6 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             };
             cars.push(Car {
+                model,
                 at: Vec3::from(e.at),
                 distance: dist.get(id).copied().unwrap_or(HIBERNATION_DEFAULT),
                 q: qs.get(id).copied().unwrap_or_default(),
@@ -151,13 +162,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "placed vehicles: {} ({} models)",
+        "placed {}: {} ({} models)",
+        if props { "props" } else { "vehicles" },
         cars.len(),
         model_info.len()
     );
 
     let mb = |b: usize| b as f64 / 1e6;
+    // Props: never asleep in the alpha; a model is in while any prop of it
+    // is within the alpha's reach (800 m + 100 m), whole before, at the
+    // finest level its props' bands ask for after.
+    let prop_step = |viewer: Vec3, cars: &mut Vec<Car>| -> (usize, usize, usize) {
+        let mut finest: HashMap<u32, (u8, [usize; 4])> = HashMap::new();
+        let mut near = 0;
+        for c in cars.iter_mut() {
+            let d = (c.at - viewer).length();
+            let flat = (c.at - viewer).with_y(0.0).length();
+            c.band = quality_band(c.band.max(1), flat, d, f32::INFINITY, c.bound, c.q).max(1);
+            if d > PROP_REACH {
+                continue;
+            }
+            near += 1;
+            let level = quality_level(c.band).unwrap_or(3);
+            finest
+                .entry(c.model)
+                .and_modify(|f| f.0 = f.0.min(level))
+                .or_insert((level, c.bytes));
+        }
+        let whole = finest.values().map(|f| f.1[0]).sum();
+        let banded = finest.values().map(|f| f.1[usize::from(f.0)]).sum();
+        (near, whole, banded)
+    };
     let step = |viewer: Vec3, cars: &mut Vec<Car>| -> (usize, usize, usize) {
+        if props {
+            return prop_step(viewer, cars);
+        }
         let (mut awake, mut whole, mut banded) = (0, 0, 0);
         for c in cars.iter_mut() {
             let flat = (c.at - viewer).with_y(0.0).length();
@@ -201,7 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for (i, (awake, whole, banded)) in at_places.iter().enumerate() {
         println!(
-            "at {}: {awake} vehicles awake, whole models {:.1} MB, at their band's level {:.1} MB",
+            "at {}: {awake} awake / within reach, whole models {:.1} MB, at their band's level {:.1} MB",
             ROUTE[i],
             mb(*whole),
             mb(*banded)

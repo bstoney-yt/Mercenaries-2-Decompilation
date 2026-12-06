@@ -136,6 +136,22 @@ pub struct Props {
     /// Where the focus was when far models were last freed
     /// ([`free_far_models`](Self::free_far_models)).
     freed_at: Option<Vec3>,
+    /// Each template's quality distances (its `HibernationControl`
+    /// `Q2`/`Q1`/`Q0Distance`), by id; the defaults for the rest.
+    pub quality: HashMap<u32, QualityDistances>,
+    /// Set (`M2_WHOLE_PROP_MODELS`): every model is read whole, as before
+    /// the quality bands, for A/B runs.
+    pub whole_models: bool,
+    /// Each shown prop's quality band, as last worked out.
+    bands: HashMap<u32, u8>,
+    /// The level each loaded model was read at.
+    levels: HashMap<u32, u8>,
+    /// The level the props of each model ask for (the finest of theirs)
+    /// and how near (squared) the nearest is, as of where the focus was
+    /// and change [`placed`](Self::placed).
+    wanted: Option<(Vec3, u64, Wanted)>,
+    /// Loaded models asked of the loaders again at another level.
+    releveling: HashSet<u32>,
     /// Those knocked loose: their pieces, in [`Loose`] order.
     knocked: HashMap<u32, Vec<DebrisId>>,
     /// The templates' collision presets, from the first put up.
@@ -425,17 +441,47 @@ const IN_FLIGHT: usize = 8;
 /// this far (metres), or those shown have changed.
 const RENEAR: f32 = 50.0;
 
+/// The level each model's props ask for is worked out again once the
+/// focus has moved this far (metres), or props were put up or taken down.
+/// **Invented**: the 360's grid job bands each object every pass.
+const RELEVEL: f32 = 5.0;
+
+use m2_engine::population::{QualityDistances, quality_band, quality_level};
 use m2_engine::stream::MODEL_KEEP_MARGIN;
 
-/// A model decoded on a loading thread (and, for a merged batch, the
+/// What a loading thread decoded: a model (and, for a merged batch, the
 /// entities it is made of), or why not.
-type Load = (u32, Result<(CpuModel, Vec<u32>, Option<GateModel>), String>);
+type Decoded = Result<(CpuModel, Vec<u32>, Option<GateModel>), String>;
 
-/// The loading threads: models are asked by hash and come back decoded.
+/// By model: the level its props ask for, and how near (squared) the
+/// nearest is.
+type Wanted = HashMap<u32, (u8, f32)>;
+
+/// A model decoded on a loading thread at a quality level.
+type Load = (u32, u8, Decoded);
+
+/// The loading threads: models are asked by hash and quality level and
+/// come back decoded.
 #[derive(Debug)]
 struct Loaders {
-    ask: Sender<u32>,
+    ask: Sender<(u32, u8)>,
     done: Receiver<Load>,
+}
+
+/// The quality band of a prop `to` away from the player (the 360 grid
+/// job, [`quality_band`]), its model `bound` metres round and with its
+/// template's distances `q`, from band `old`. Props never sleep in the
+/// alpha, so it is always 1 or more.
+fn prop_band(old: u8, to: Vec3, bound: f32, q: QualityDistances) -> u8 {
+    let flat = to.with_y(0.0).length();
+    quality_band(old.max(1), flat, to.length(), f32::INFINITY, bound, q).max(1)
+}
+
+/// How far round a model's bounds reach from their middle: half their
+/// diagonal (**inferred**: the 360 reads the model record's +0x90).
+fn bound_of((lo, hi): (Vec3, Vec3)) -> f32 {
+    let r = (hi - lo).length() * 0.5;
+    if r.is_finite() { r } else { 0.0 }
 }
 
 /// Whether `local` (in a box's model space) is at the top of box `lo`..`hi`,
@@ -2260,7 +2306,8 @@ impl Props {
             return Ok(());
         };
         self.decoded.extend(loaders.done.try_iter());
-        if self.decoded.is_empty() && (self.waiting.is_empty() || self.asked.len() >= IN_FLIGHT) {
+        self.ask_levels(focus);
+        if self.decoded.is_empty() && (self.waiting.is_empty() || self.in_flight() >= IN_FLIGHT) {
             return Ok(());
         }
         let near = match self.near.take() {
@@ -2277,9 +2324,16 @@ impl Props {
         while let Some(i) = (0..self.decoded.len())
             .min_by(|&a, &b| far(&self.decoded[a].0).total_cmp(&far(&self.decoded[b].0)))
         {
-            let (hash, cpu) = self.decoded.swap_remove(i);
-            self.asked.remove(&hash);
-            self.upload(backend, materials, source, hash, cpu)?;
+            let (hash, level, cpu) = self.decoded.swap_remove(i);
+            if !self.releveling.remove(&hash) {
+                self.asked.remove(&hash);
+                self.upload(backend, materials, source, hash, level, cpu)?;
+            } else if matches!(self.models.get(&hash), Some(Some(_))) {
+                self.swap_level(backend, materials, source, physics, hash, level, cpu)?;
+            } else if self.waiting.remove(&hash) {
+                // Freed while it was read again: it comes back at this.
+                self.upload(backend, materials, source, hash, level, cpu)?;
+            }
             if started.elapsed() > UPLOAD_BUDGET {
                 break;
             }
@@ -2295,8 +2349,9 @@ impl Props {
         for h in unwanted {
             self.waiting.remove(&h);
             self.models.remove(&h);
+            self.levels.remove(&h);
         }
-        let room = IN_FLIGHT.saturating_sub(self.asked.len());
+        let room = IN_FLIGHT.saturating_sub(self.in_flight());
         if room > 0 && !self.waiting.is_empty() {
             let within = reach * reach;
             let mut next: Vec<u32> = self
@@ -2309,8 +2364,9 @@ impl Props {
             for hash in next.into_iter().take(room) {
                 self.waiting.remove(&hash);
                 self.asked.insert(hash);
+                let level = self.wanted_level(hash);
                 if let Some(loaders) = &self.loaders
-                    && loaders.ask.send(hash).is_err()
+                    && loaders.ask.send((hash, level)).is_err()
                 {
                     // The loaders are gone: nothing more will load.
                     self.asked.remove(&hash);
@@ -2357,25 +2413,11 @@ impl Props {
         self.freed_at = Some(focus);
         let keep = self.reach + MODEL_KEEP_MARGIN;
         let keep = keep * keep;
-        let busy = |e: &u32| {
-            self.knocked.contains_key(e)
-                || self.broken.contains_key(e)
-                || self.sinking.contains_key(e)
-                || self.cargo.contains_key(e)
-                || self.as_body.contains(e)
-                || self.material_anims.contains_key(e)
-                || self.part_runners.contains_key(e)
-                || self.kept_runners.contains(e)
-                || self.poses.contains_key(e)
-                || self.turned.contains_key(e)
-                || self.swings.contains_key(e)
-                || self.held.contains(e)
-                || self.parts_down.contains_key(e)
-                || self.island_thrown.contains_key(e)
-        };
         let mut kept = HashSet::new();
         for (e, p) in &self.shown {
-            if !kept.contains(&p.model) && (busy(e) || p.position.distance_squared(focus) <= keep) {
+            if !kept.contains(&p.model)
+                && (self.in_play(e) || p.position.distance_squared(focus) <= keep)
+            {
                 kept.insert(p.model);
             }
         }
@@ -2391,6 +2433,7 @@ impl Props {
             if let Some(Some(m)) = self.models.insert(*h, None) {
                 textures += m.gpu.release(backend, materials)?.len();
             }
+            self.levels.remove(h);
             self.waiting.insert(*h);
         }
         // The nearness of those waiting is taken again.
@@ -2402,6 +2445,189 @@ impl Props {
             keep.sqrt()
         );
         Ok(())
+    }
+
+    /// Whether prop `e` is in play beyond standing (knocked loose,
+    /// breaking, sinking, carried, swinging, posed, animated or with parts
+    /// down): its model's pieces are held, so the model is neither freed
+    /// nor read again at another level.
+    fn in_play(&self, e: &u32) -> bool {
+        self.knocked.contains_key(e)
+            || self.broken.contains_key(e)
+            || self.sinking.contains_key(e)
+            || self.cargo.contains_key(e)
+            || self.as_body.contains(e)
+            || self.material_anims.contains_key(e)
+            || self.part_runners.contains_key(e)
+            || self.kept_runners.contains(e)
+            || self.poses.contains_key(e)
+            || self.turned.contains_key(e)
+            || self.swings.contains_key(e)
+            || self.held.contains(e)
+            || self.parts_down.contains_key(e)
+            || self.island_thrown.contains_key(e)
+    }
+
+    /// Models asked of the loaders and not yet in: new ones and those read
+    /// again at another level.
+    fn in_flight(&self) -> usize {
+        self.asked.len() + self.releveling.len()
+    }
+
+    /// The level model `hash`'s props ask for (level 3, the coarsest, when
+    /// none within reach does; level 0 with [`whole_models`](Self::whole_models)).
+    fn wanted_level(&self, hash: u32) -> u8 {
+        if self.whole_models {
+            return 0;
+        }
+        (self.wanted.as_ref())
+            .and_then(|(_, _, w)| w.get(&hash))
+            .map_or(3, |w| w.0)
+    }
+
+    /// Works out each shown prop's quality band and the level each model's
+    /// props ask for: as the 360's grid job bands each object by its
+    /// template's quality distances and its model's bounding radius
+    /// (`HibGrid_TestCellSlots` 0x8285B030) and sets its model's level to
+    /// 4 − band (`ObjModel_SetLevelTree` 0x8226D6B0). Props share a model
+    /// here, so it is read at the finest level any prop within reach asks
+    /// for. Bands of props whose model isn't in yet take a radius of 0.
+    fn band_levels(&mut self, focus: Vec3) -> HashMap<u32, (u8, f32)> {
+        let reach = self.reach * self.reach;
+        let mut wanted: HashMap<u32, (u8, f32)> = HashMap::new();
+        let mut bands = HashMap::with_capacity(self.shown.len());
+        for (&e, p) in &self.shown {
+            let to = p.position - focus;
+            let q = self.quality.get(&p.template).copied().unwrap_or_default();
+            let bound = match self.models.get(&p.model) {
+                Some(Some(m)) => bound_of(m.gpu.bounds),
+                _ => 0.0,
+            };
+            let band = prop_band(self.bands.get(&e).copied().unwrap_or(0), to, bound, q);
+            bands.insert(e, band);
+            let d = to.length_squared();
+            if d > reach {
+                continue;
+            }
+            let level = quality_level(band).unwrap_or(3);
+            wanted
+                .entry(p.model)
+                .and_modify(|w| *w = (w.0.min(level), w.1.min(d)))
+                .or_insert((level, d));
+        }
+        self.bands = bands;
+        wanted
+    }
+
+    /// Asks the loaders again for loaded models whose props now ask for
+    /// another level, nearest first, within the loaders' room
+    /// ([`IN_FLIGHT`]). A model a prop has in play keeps its level.
+    fn ask_levels(&mut self, focus: Vec3) {
+        let stale = self
+            .wanted
+            .as_ref()
+            .is_none_or(|(at, placed, _)| *placed != self.placed || at.distance(focus) > RELEVEL);
+        if stale {
+            let wanted = self.band_levels(focus);
+            self.wanted = Some((focus, self.placed, wanted));
+        }
+        if self.whole_models {
+            return;
+        }
+        let room = IN_FLIGHT.saturating_sub(self.in_flight());
+        let (Some(loaders), Some((_, _, wanted)), true) = (&self.loaders, &self.wanted, room > 0)
+        else {
+            return;
+        };
+        let mut next: Vec<(u32, u8, f32)> = (self.models.iter())
+            .filter(|(h, m)| m.is_some() && !self.releveling.contains(*h))
+            .filter_map(|(&h, _)| {
+                let &(level, d) = wanted.get(&h)?;
+                (self.levels.get(&h).copied().unwrap_or(0) != level).then_some((h, level, d))
+            })
+            .collect();
+        if next.is_empty() {
+            return;
+        }
+        let in_play: HashSet<u32> = (self.shown.iter())
+            .filter(|(e, _)| self.in_play(e))
+            .map(|(_, p)| p.model)
+            .collect();
+        next.retain(|(h, _, _)| !in_play.contains(h));
+        next.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let mut asked = Vec::new();
+        for (hash, level, _) in next.into_iter().take(room) {
+            if loaders.ask.send((hash, level)).is_err() {
+                break;
+            }
+            asked.push(hash);
+        }
+        self.releveling.extend(asked);
+    }
+
+    /// Puts model `hash`, read again at `level`, in place of the one
+    /// loaded: its geometry swapped in ([`GpuModel::swap`], the new level's
+    /// textures held before the old let go, as `ResReq_SetLevel`
+    /// 0x82847968 does), its collision and breaking taken from the new
+    /// read, and its props' collision put up again. Not while a prop has
+    /// it in play: it keeps its level then.
+    #[allow(clippy::too_many_arguments)]
+    fn swap_level(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        source: &mut AssetSource<BufReader<File>>,
+        physics: &mut Physics,
+        hash: u32,
+        level: u8,
+        cpu: Decoded,
+    ) -> anyhow::Result<()> {
+        let mut cpu = match cpu {
+            Ok((cpu, _, _)) => cpu,
+            Err(e) => {
+                eprintln!("props: model {hash:08x} at level {level}: {e}");
+                return Ok(());
+            }
+        };
+        let users: Vec<u32> = (self.shown.iter())
+            .filter(|(_, p)| p.model == hash)
+            .map(|(&e, _)| e)
+            .collect();
+        if users.iter().any(|e| self.in_play(e)) {
+            return Ok(());
+        }
+        self.weigh(hash, &mut cpu);
+        materials.load_model_textures(backend, source, &cpu)?;
+        let Some(Some(m)) = self.models.get_mut(&hash) else {
+            return Ok(());
+        };
+        if !m.gpu.swap(backend, materials, &cpu)? {
+            return Ok(());
+        }
+        m.collision = cpu.collision;
+        m.breakup = cpu.breakup;
+        self.levels.insert(hash, level);
+        for e in users {
+            if physics.has_static(StaticKey::Entity(e)) {
+                physics.remove_static(StaticKey::Entity(e));
+                self.unwalled.insert(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// A physics prop (`_PropPhysics`) whose model `hash` has no body that
+    /// moves comes loose as one, of its template's mass.
+    fn weigh(&self, hash: u32, cpu: &mut CpuModel) {
+        let physics_prop = (self.shown.values())
+            .filter(|p| p.model == hash)
+            .find_map(|p| self.physics_props.get(&p.template).copied());
+        if let (Some(c), Some(prop)) = (cpu.collision.as_mut(), physics_prop)
+            && c.loose.is_none()
+            && let Some(whole) = &c.whole
+        {
+            c.loose = Some(Arc::new(whole.weighing(prop.kg())));
+        }
     }
 
     /// A prop was put up or taken down (or broke).
@@ -2434,7 +2660,8 @@ impl Props {
         materials: &mut MaterialCache,
         source: &mut AssetSource<BufReader<File>>,
         hash: u32,
-        cpu: Result<(CpuModel, Vec<u32>, Option<GateModel>), String>,
+        level: u8,
+        cpu: Decoded,
     ) -> anyhow::Result<()> {
         let (mut cpu, members, gate) = match cpu {
             Ok(cpu) => cpu,
@@ -2444,17 +2671,8 @@ impl Props {
                 return Ok(());
             }
         };
-        // A physics prop (`_PropPhysics`) whose model has no body that
-        // moves comes loose as one, of its template's mass.
-        let physics_prop = (self.shown.values())
-            .filter(|p| p.model == hash)
-            .find_map(|p| self.physics_props.get(&p.template).copied());
-        if let (Some(c), Some(prop)) = (cpu.collision.as_mut(), physics_prop)
-            && c.loose.is_none()
-            && let Some(whole) = &c.whole
-        {
-            c.loose = Some(Arc::new(whole.weighing(prop.kg())));
-        }
+        self.weigh(hash, &mut cpu);
+        self.levels.insert(hash, level);
         materials.load_model_textures(backend, source, &cpu)?;
         let gpu = GpuModel::upload(backend, materials, &cpu)?;
         let (lo, hi) = gpu.bounds;
@@ -3160,7 +3378,7 @@ impl Loaders {
     /// Starts [`LOADERS`] threads, each reading `install` on its own and
     /// decoding the models (with their collision) asked of it.
     fn start(install: &Install) -> Self {
-        let (ask, asked) = channel::<u32>();
+        let (ask, asked) = channel::<(u32, u8)>();
         let asked = Arc::new(Mutex::new(asked));
         let (tx, done) = channel();
         for _ in 0..LOADERS {
@@ -3174,7 +3392,7 @@ impl Loaders {
                         Err(_) => return,
                     };
                     // The game has quit.
-                    let Ok(m) = next else {
+                    let Ok((m, level)) = next else {
                         return;
                     };
                     // One model that can't be read (even one that panics)
@@ -3182,7 +3400,7 @@ impl Loaders {
                     let cpu = match &mut source {
                         Ok(source) => std::panic::catch_unwind(AssertUnwindSafe(|| {
                             source
-                                .model(m)
+                                .model_at(m, level)
                                 .and_then(|data| {
                                     let mut cpu = CpuModel::from_data(&data, 0)?;
                                     let parsed = data.parse()?;
@@ -3224,7 +3442,7 @@ impl Loaders {
                         .unwrap_or_else(|_| Err("panicked while decoding".to_owned())),
                         Err(e) => Err(e.clone()),
                     };
-                    if tx.send((m, cpu)).is_err() {
+                    if tx.send((m, level, cpu)).is_err() {
                         return;
                     }
                 }
@@ -3286,6 +3504,89 @@ mod tests {
             .free_far_models(&mut backend, &mut materials, Vec3::ZERO)
             .unwrap();
         assert!(matches!(props.models.get(&8), Some(Some(_))));
+    }
+
+    /// Each model is read at the finest level its props within reach ask
+    /// for by their quality bands (defaults 160 / 60 / 20 m, or their
+    /// template's), with the grid job's 7 m hysteresis going coarser; a
+    /// loaded model whose props now ask for another level is asked of the
+    /// loaders again, unless a prop has it in play.
+    #[test]
+    fn a_models_props_ask_for_the_finest_level_and_it_is_read_again() {
+        let mut props = Props {
+            reach: 900.0,
+            ..Props::default()
+        };
+        let prop = |model, x, template| Prop {
+            model,
+            position: Vec3::new(x, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            wrecked: false,
+            template,
+            named: false,
+            preset: Default::default(),
+        };
+        // Template 5 bands from farther out.
+        props.quality.insert(
+            5,
+            QualityDistances {
+                q2: 600.0,
+                q1: 60.0,
+                q0: 20.0,
+            },
+        );
+        for (e, model, x, template) in [
+            (1, 7, 300.0, 0),
+            (2, 7, 40.0, 0),
+            (3, 8, 500.0, 0),
+            (4, 9, 1000.0, 0),
+            (5, 10, 500.0, 5),
+            (6, 11, 10.0, 0),
+        ] {
+            props.shown.insert(e, prop(model, x, template));
+        }
+        let w = props.band_levels(Vec3::ZERO);
+        // 40 m (inside Q1): level 1; the one at 300 m asks for no less.
+        assert_eq!(w[&7].0, 1);
+        assert_eq!(w[&8].0, 3);
+        assert_eq!(w[&10].0, 2);
+        assert_eq!(w[&11].0, 0);
+        // Beyond reach: not wanted.
+        assert!(!w.contains_key(&9));
+        // Going away it keeps its band 7 m past the edge.
+        assert_eq!(props.band_levels(Vec3::new(-25.0, 0.0, 0.0))[&7].0, 1);
+        assert_eq!(props.band_levels(Vec3::new(-30.0, 0.0, 0.0))[&7].0, 2);
+
+        // Loaded at other levels: 7 read whole, 8 whole but in play.
+        let (ask, asked) = std::sync::mpsc::channel();
+        let (_tx, done) = std::sync::mpsc::channel();
+        props.loaders = Some(Loaders { ask, done });
+        props.bands.clear();
+        for (model, level) in [(7, 0), (8, 0), (10, 2)] {
+            props.models.insert(
+                model,
+                Some(PropModel {
+                    gpu: crate::npc::tests::empty_model(),
+                    collision: None,
+                    breakup: None,
+                    members: Vec::new(),
+                    gate: None,
+                }),
+            );
+            props.levels.insert(model, level);
+        }
+        props.knocked.insert(3, Vec::new());
+        props.ask_levels(Vec3::ZERO);
+        let sent: Vec<(u32, u8)> = asked.try_iter().collect();
+        assert_eq!(sent, vec![(7, 1)]);
+        assert!(props.releveling.contains(&7) && props.in_flight() == 1);
+        // Not asked twice while it is being read.
+        props.wanted = None;
+        props.ask_levels(Vec3::ZERO);
+        assert_eq!(asked.try_iter().count(), 0);
+        // Whole models (A/B): every model read at level 0.
+        props.whole_models = true;
+        assert_eq!(props.wanted_level(8), 0);
     }
 
     /// A gate the scripts open swings open over its time and stands in
