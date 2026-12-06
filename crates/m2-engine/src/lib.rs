@@ -103,6 +103,7 @@ pub mod stand_idle;
 pub mod standin;
 pub mod stimulus;
 pub mod stream;
+pub mod streaming;
 pub mod surface;
 pub mod tank_attack;
 pub mod target_record;
