@@ -350,6 +350,9 @@ pub struct Templates {
     /// How near a player wakes each template that says so, by id: its
     /// `HibernationControl` `Distance` ([`crate::population::hibernation`]).
     pub hibernation: HashMap<u32, f32>,
+    /// Each template's quality distances, by id, for those with a
+    /// `HibernationControl` ([`crate::population::quality_distances`]).
+    pub quality: HashMap<u32, crate::population::QualityDistances>,
     /// Each hero template's grappling hook, by id ([`crate::grapple`]).
     pub grapple: HashMap<u32, crate::grapple::Grapple>,
     /// Where each template's entrances are got in by (`DriverHatch`), by
@@ -902,6 +905,23 @@ impl Templates {
             .unwrap_or(crate::population::HIBERNATION_DEFAULT)
     }
 
+    /// The quality distances of template `name` (a vehicle's own), else of
+    /// the lowest id of `model`'s templates that have them, else the
+    /// defaults, as [`Self::hibernation_for`] finds the `Distance`.
+    pub fn quality_for(&self, name: &str, model: u32) -> crate::population::QualityDistances {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.quality.get(id).copied())
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.quality.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.quality.get(&id).copied())
+            })
+            .unwrap_or_default()
+    }
     /// The exhausts of template `name` (a vehicle's own), else of the
     /// lowest id of `model`'s templates that have them.
     pub fn exhausts_for(&self, name: &str, model: u32) -> &[crate::vehicle_parts::Exhaust] {
@@ -1283,6 +1303,10 @@ impl Templates {
             hibernation: db
                 .component("HibernationControl")
                 .map(|c| crate::population::hibernation(c))
+                .unwrap_or_default(),
+            quality: db
+                .component("HibernationControl")
+                .map(|c| crate::population::quality_distances(c))
                 .unwrap_or_default(),
             grapple: crate::grapple::read(&db),
             entrance_points: crate::hijack::entrance_points(&db),

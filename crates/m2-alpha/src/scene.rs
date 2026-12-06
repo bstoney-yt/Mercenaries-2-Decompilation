@@ -1521,6 +1521,9 @@ pub struct Scene {
     /// Per vehicle, its model and its template's `HibernationControl`
     /// `Distance` ([`m2_engine::TemplateDb::hibernation_for`]), read once.
     vehicle_sleep: Vec<(u32, f32)>,
+    /// Per vehicle, its model's quality band and level
+    /// ([`Scene::hibernate_vehicles`]).
+    vehicle_level: Vec<VehicleLevel>,
     /// `M2_KEEP_VEHICLE_MODELS` set: no vehicle's model is ever let go
     /// (the old behaviour, for measuring against).
     keep_vehicle_models: bool,
@@ -2115,6 +2118,44 @@ const PROP_MARGIN: f32 = 100.0;
 /// per-frame time budget (0x82BD21A4) instead.
 const VEHICLE_WAKES: usize = 4;
 
+/// A vehicle's model's quality band and the level it was read at
+/// ([`Scene::hibernate_vehicles`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct VehicleLevel {
+    /// The model these are for (traffic may put another in its place).
+    hash: u32,
+    quality: m2_engine::population::QualityDistances,
+    /// Its quality band, 0 (asleep) to 4.
+    band: u8,
+    /// The level its model was read at: 0, the whole model, for one read
+    /// before its band was known.
+    level: u8,
+}
+
+/// A vehicle's next quality band and the level its model should be read
+/// at (`None` asleep), from the 360's grid job
+/// ([`m2_engine::population::quality_band`]): `awake` as
+/// [`m2_engine::population::hibernation_awake`] decides it, `flat` and `d`
+/// its flat and 3D distances to the player, `distance` its template's
+/// `HibernationControl` `Distance` and `bound` its model's bounding radius.
+/// An awake vehicle is in band 1 at least.
+fn vehicle_band(
+    old: u8,
+    awake: bool,
+    flat: f32,
+    d: f32,
+    distance: f32,
+    bound: f32,
+    q: m2_engine::population::QualityDistances,
+) -> (u8, Option<u8>) {
+    use m2_engine::population::{HIBERNATION_WAKE, quality_band, quality_level};
+    if !awake {
+        return (0, None);
+    }
+    let band = quality_band(old.max(1), flat, d, distance * HIBERNATION_WAKE, bound, q).max(1);
+    (band, quality_level(band))
+}
+
 /// The catalogue's person models loaded up front: those of the roles
 /// soldiers' names ask for, for soldiers whose template has no model of
 /// its own (the rest stand in their template's).
@@ -2158,7 +2199,7 @@ pub enum Loaded {
     Chunk(u32, CpuModel),
     /// A sleeping vehicle's model read again as it wakes
     /// ([`Scene::hibernate_vehicles`]): its index and model.
-    VehicleModel(usize, CpuModel),
+    VehicleModel(usize, CpuModel, u8),
     /// A marker's model ([`crate::marker_models`]): its hash, model, and
     /// per node its name hash and its place in the model at rest.
     Marker(u32, CpuModel, Vec<(u32, Mat4)>),
@@ -2389,6 +2430,7 @@ impl Scene {
             vehicle_wakes: HashMap::new(),
             woken: Vec::new(),
             vehicle_sleep: Vec::new(),
+            vehicle_level: Vec::new(),
             keep_vehicle_models: std::env::var_os("M2_KEEP_VEHICLE_MODELS").is_some(),
             chunks: Vec::new(),
             chunk_models: HashMap::new(),
@@ -3113,7 +3155,7 @@ impl Scene {
 
     /// Reads vehicle `index`'s model `hash` again on a thread, for
     /// [`hibernate_vehicles`](Self::hibernate_vehicles).
-    fn load_vehicle_model(&self, index: usize, hash: u32) {
+    fn load_vehicle_model(&self, index: usize, hash: u32, level: u8) {
         let Some(install) = self.install.clone() else {
             return;
         };
@@ -3121,11 +3163,11 @@ impl Scene {
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
-                let data = source.model(hash)?;
+                let data = source.model_at(hash, level)?;
                 let model = data.parse()?;
                 let mut cpu = CpuModel::build(hash, &model, 0);
                 cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                let _ = tx.send(Loaded::VehicleModel(index, cpu));
+                let _ = tx.send(Loaded::VehicleModel(index, cpu, level));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -3159,7 +3201,9 @@ impl Scene {
         let hung: HashSet<u32> = self.flights.hung_vehicles().collect();
         let db = &world.index.template_db;
         self.vehicle_sleep.resize(self.vehicles.len(), (0, 0.0));
-        let (mut sleep, mut wake) = (Vec::new(), Vec::new());
+        self.vehicle_level
+            .resize(self.vehicles.len(), VehicleLevel::default());
+        let (mut sleep, mut wake, mut relevel) = (Vec::new(), Vec::new(), Vec::new());
         for (i, v) in self.vehicles.iter().enumerate() {
             if m2_engine::osprey::is_osprey(v.spec.model)
                 || v.guid.is_some_and(|g| hung.contains(&g))
@@ -3182,12 +3226,37 @@ impl Scene {
                 );
             }
             let flat = (at - viewer).with_y(0.0).length();
-            let now = !v.model.is_unloaded() || self.vehicle_wakes.contains_key(&i);
+            let pending = self.vehicle_wakes.contains_key(&i);
+            let now = !v.model.is_unloaded() || pending;
             let next = m2_engine::population::hibernation_awake(now, flat, known.1);
+            let lv = &mut self.vehicle_level[i];
+            if lv.hash != v.model.hash {
+                *lv = VehicleLevel {
+                    hash: v.model.hash,
+                    quality: db.quality_for(&v.spec.label, v.spec.model),
+                    ..VehicleLevel::default()
+                };
+            }
+            let (lo, hi) = v.model.bounds;
+            let bound = (hi - lo).length() * 0.5;
+            let (band, level) = vehicle_band(
+                lv.band,
+                next,
+                flat,
+                (at - viewer).length(),
+                known.1,
+                bound,
+                lv.quality,
+            );
+            lv.band = band;
             if now && !next && !v.model.is_unloaded() {
                 sleep.push(i);
-            } else if next && v.model.is_unloaded() && !self.vehicle_wakes.contains_key(&i) {
-                wake.push((flat, i));
+            } else if let (Some(level), false) = (level, pending) {
+                if v.model.is_unloaded() {
+                    wake.push((flat, i, level));
+                } else if level != lv.level {
+                    relevel.push((flat, i, level));
+                }
             }
         }
         for i in sleep {
@@ -3195,13 +3264,15 @@ impl Scene {
                 .model
                 .unload(backend, &mut self.materials)?;
         }
+        // Wakes first, then changes of level, nearest first in each.
         wake.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, i) in wake {
+        relevel.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, i, level) in wake.into_iter().chain(relevel) {
             if self.vehicle_wakes.len() >= VEHICLE_WAKES {
                 break;
             }
             self.vehicle_wakes.insert(i, Instant::now());
-            self.load_vehicle_model(i, self.vehicles[i].model.hash);
+            self.load_vehicle_model(i, self.vehicles[i].model.hash, level);
         }
         Ok(())
     }
@@ -3285,18 +3356,27 @@ impl Scene {
                 self.people.refuse(*model, template.clone());
                 return Ok(());
             }
-            Loaded::VehicleModel(i, cpu) => {
+            Loaded::VehicleModel(i, cpu, level) => {
                 let asked = self.vehicle_wakes.remove(i);
-                // Still the same sleeping model (traffic may have put
-                // another in its place meanwhile).
+                // Still the same model (traffic may have put another in
+                // its place meanwhile): a sleeping one wakes with it, an
+                // awake one swaps to the new level.
                 if let Some(v) = self.vehicles.get_mut(*i)
-                    && v.model.is_unloaded()
                     && v.model.hash == cpu.hash
                 {
                     self.materials.load_model_textures(backend, source, cpu)?;
-                    if v.model.reload(backend, &mut self.materials, cpu)? {
-                        let took = asked.map_or(0.0, |t| t.elapsed().as_secs_f32());
-                        self.woken.push((*i, took));
+                    let took = if v.model.is_unloaded() {
+                        let woke = v.model.reload(backend, &mut self.materials, cpu)?;
+                        if woke {
+                            let took = asked.map_or(0.0, |t| t.elapsed().as_secs_f32());
+                            self.woken.push((*i, took));
+                        }
+                        woke
+                    } else {
+                        v.model.swap(backend, &mut self.materials, cpu)?
+                    };
+                    if let (true, Some(l)) = (took, self.vehicle_level.get_mut(*i)) {
+                        l.level = *level;
                     }
                 }
                 return Ok(());
@@ -4593,6 +4673,28 @@ fn rifle_clips(
 
 #[cfg(test)]
 mod tests {
+    /// A vehicle of `Distance` 250 (wakes within 300 m) and default
+    /// quality distances, 4 m across: asleep it asks for nothing; awake far
+    /// off, level 3; nearer, levels 2, 1 and 0; going away it keeps the
+    /// finer level 7 m past each edge (0x8285B030).
+    #[test]
+    fn a_vehicle_asks_for_its_bands_level() {
+        let q = m2_engine::population::QualityDistances::default();
+        let at = |old, d| super::vehicle_band(old, true, d, d, 250.0, 2.0, q);
+        assert_eq!(
+            super::vehicle_band(2, false, 400.0, 400.0, 250.0, 2.0, q),
+            (0, None)
+        );
+        assert_eq!(at(0, 290.0), (1, Some(3)));
+        assert_eq!(at(1, 150.0), (2, Some(2)));
+        assert_eq!(at(2, 50.0), (3, Some(1)));
+        assert_eq!(at(3, 10.0), (4, Some(0)));
+        assert_eq!(at(4, 28.0), (4, Some(0)));
+        assert_eq!(at(4, 30.0), (3, Some(1)));
+        // Inside the wake margin (300 to 307 m) and awake: band 1, level 3.
+        assert_eq!(at(3, 304.0), (1, Some(3)));
+    }
+
     fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {
         super::ParkedVehicle {
             spec: crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()),
