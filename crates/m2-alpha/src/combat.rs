@@ -628,11 +628,23 @@ const RPG_RELOAD: f32 = 1.0;
 /// `MaxAmmoReserve`: 3 clips of 1).
 pub const RPG_SPARE: u32 = 3;
 const ROCKET_RANGE: f32 = 400.0;
-/// Grenade: throw speed (m/s), fuse (s), bounce, and seconds before she
-/// can throw (or fire) again after starting a throw.
+/// Grenade: throw speed (m/s), fuse (s), and seconds before she can throw
+/// (or fire) again after starting a throw.
 const THROW: f32 = 12.0;
 const FUSE: f32 = 2.5;
-const BOUNCE: f32 = 0.4;
+/// A thrown grenade's (or designator's) friction where it touches.
+///
+/// From the 360 code: a thrown grenade is a prop rigid body, built by
+/// the body builder `0x8216A290` from its model's `PHY2` record. That
+/// builder starts from the Havok body description's defaults
+/// (`0x82621820`: +0x9C 0.5, +0xA0 0.4) and then sets +0x9C to the
+/// record's friction (+0x3C) and +0xA0 to 0.0. By the description's
+/// field order and its 0.4 default, +0xA0 is the restitution
+/// (inferred): props do not bounce.
+///
+/// From samples: the record's friction is 0.3 on 16,070 of the 16,088
+/// bodies in `vz.wad`; the grenade model's own record was not looked up.
+const THROWN_FRICTION: f32 = 0.3;
 const THROW_GAP: f32 = RPG_RELOAD * 0.5;
 /// Grenades she can carry (the `Grenade` template's `MaxAmmoReserve`);
 /// her hero template starts her with them, and the hero script fills
@@ -2056,8 +2068,26 @@ pub mod fx {
 const MARKER_SMOKE: (f32, f32) = (1.0, 30.0);
 const MARKER_PUFF: f32 = 0.3;
 
-/// A designator she threw: thrown as a grenade is, it bounces and comes
-/// to rest, and never goes off.
+/// A thrown grenade's velocity after it touches a surface of `normal`:
+/// with no restitution ([`THROWN_FRICTION`]'s note) the speed into the
+/// surface is lost, and friction takes up to [`THROWN_FRICTION`] times
+/// that speed off the speed along it (Coulomb's rule on the contact
+/// impulse; inferred for Havok's solver). Moving away, it is unchanged.
+fn touch(velocity: Vec3, normal: Vec3) -> Vec3 {
+    let into = velocity.dot(normal);
+    if into >= 0.0 {
+        return velocity;
+    }
+    let along = velocity - normal * into;
+    let speed = along.length();
+    if speed <= 0.0 {
+        return Vec3::ZERO;
+    }
+    along * ((speed + THROWN_FRICTION * into).max(0.0) / speed)
+}
+
+/// A designator she threw: thrown as a grenade is, it lands, slides to
+/// rest, and never goes off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Thrown {
     pub guid: Option<u32>,
@@ -7665,7 +7695,7 @@ impl Combat {
             let step = t.velocity * dt;
             if let Some((d, normal)) = f.physics.cast_ray(t.at, step, step.length()) {
                 t.at += step.normalize_or_zero() * (d - 0.05).max(0.0);
-                t.velocity = (t.velocity - normal * 2.0 * t.velocity.dot(normal)) * BOUNCE;
+                t.velocity = touch(t.velocity, normal);
                 // Rolling to a stop.
                 if t.velocity.length() < 0.5 {
                     t.velocity = Vec3::ZERO;
@@ -7902,7 +7932,7 @@ impl Combat {
                 let step = *velocity * dt;
                 if let Some((d, normal)) = f.physics.cast_ray(*at, step, step.length()) {
                     *at += step.normalize_or_zero() * (d - 0.05).max(0.0);
-                    *velocity = (*velocity - normal * 2.0 * velocity.dot(normal)) * BOUNCE;
+                    *velocity = touch(*velocity, normal);
                 } else {
                     *at += step;
                 }
@@ -11680,6 +11710,34 @@ mod tests {
         assert_eq!(combat.scope(), Some((2.0, 8.0)));
         combat.scope_off = true;
         assert_eq!(combat.scope(), None);
+    }
+
+    #[test]
+    fn a_thrown_grenade_lands_without_bouncing_and_slides_to_rest() {
+        // 12 m/s, 45° down onto flat ground: the speed into the ground is
+        // lost (restitution 0) and friction takes 0.3 of it off the rest.
+        let s = 12.0 * std::f32::consts::FRAC_1_SQRT_2;
+        let v = touch(Vec3::new(s, -s, 0.0), Vec3::Y);
+        assert_eq!(v.y, 0.0);
+        assert!((v.x - s * (1.0 - THROWN_FRICTION)).abs() < 1e-4, "{v}");
+        // Moving away from a surface it is unchanged.
+        let up = Vec3::new(1.0, 2.0, 0.0);
+        assert_eq!(touch(up, Vec3::Y), up);
+        // Straight down: it stops dead.
+        assert_eq!(touch(Vec3::new(0.0, -5.0, 0.0), Vec3::Y), Vec3::ZERO);
+        // Sliding on the ground at 3 m/s, gravity's pull each sixtieth
+        // slows it at 0.3 g: still in v / (0.3 g) ≈ 1.02 s.
+        let dt = 1.0 / 60.0;
+        let mut v = Vec3::new(3.0, 0.0, 0.0);
+        let mut ticks = 0;
+        while v.x > 0.0 {
+            v.y -= m2_engine::physics::GRAVITY * dt;
+            v = touch(v, Vec3::Y);
+            ticks += 1;
+            assert!(ticks < 120);
+        }
+        assert_eq!(v.y, 0.0);
+        assert!((61..=62).contains(&ticks), "{ticks}");
     }
 
     #[test]

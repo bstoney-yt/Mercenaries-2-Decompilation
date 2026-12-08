@@ -755,6 +755,11 @@ reported there.
    which is also recovered data (`crates/m2-engine/src/surface.rs:1`). We
    haven't found where the runtime's friction and restitution per
    surface or per class come from.
+   From the 360 code: the `PHY2` body builder (`0x8216A290`) gives every
+   moving or fixed model body the record's friction (+0x3C) and a
+   restitution of 0 (Havok description +0xA0, default 0.4 in
+   `0x82621820`; the field is named by order, inferred). Thrown grenades
+   use this since the grenade-bounce PR (`combat.rs` `touch`).
    Terrain cells' `PHY2` meshes carry a flags word of 10 on all 3,983,915 of their triangles (the 400 cells): no surface either.
 2. **Ours:** A model's shapes take the surface of most of its solid drawn
    area (`surface.rs:7` to `:11`, inferred). Dinghy 0xD5FBF rests 0.053 m level from the 360's rest (limit 0.05): hull/terrain contact friction and restitution not read. A terrain cell collides by its own `PHY2` mesh (the 360's ground, Xenia sub2), and each `PHY2` triangle takes the material of its nearest drawn ground triangle: **invented**. That surface only picks
