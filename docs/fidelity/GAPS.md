@@ -70,15 +70,15 @@ the end.
 
 | Rank | What | Detail | Open PR | Today |
 |---|---|---|---|---|
-| 1 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − start, stop))`, then `HeroMultiplier` | Row 44 | none found | **Bug** |
+| 1 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − start, stop))`, then `HeroMultiplier` | Row 44 | on main (`Ammo::damage_at`) | Done |
 | 2 | Headshots ×1000 for her rounds | Row 45 | #1065, #959 | None |
 | 3 | Aim assist as a sticky camera yaw pull | Row 46 | #1066 | **Inv.** |
 | 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | none | **Inv.** |
 | 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | none | Stand-in |
 | 6 | Soldiers lead a moving target (four places every 0.25 s) | Row 31 | none | Aim at her + 1.2 m |
 | 7 | Soldier AI: call the ported planner (0x822EA9A8) and finish the combat mover | [ai-planner.md](ai-planner.md), [combat-mover.md](combat-mover.md) | fighting thread's PRs | Partial |
-| 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | none | **Inv.** |
-| 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | none | **Bug** |
+| 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | A1 and A2 on main (`blend.rs`, `clip_time_scales`); A3, A4 open | Partial |
+| 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | on main (`blend::STILL`) | Done |
 | 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | none | **Inv.** `BASH_GAP` |
 | 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #997 (blasts only) | Not ported |
 | 12 | Pursuers' leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m | Row 37 | #1041 | **Inv.** 900 m |
@@ -93,19 +93,19 @@ the end.
 | 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | none | Every tap 1 |
 | 22 | Retry load resets in the engine's order | Row 14 | #849 (save only) | Not ported |
 | 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
-| 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | none | Partial |
+| 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | on main (`tuning::Gearbox`; easing static taken as 0, `Tyres`) | Done |
 | 25 | PIT manoeuvre timer and axle gains | Row 11 | none | Not ported |
 | 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | none | Not ported |
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | none | Check |
 | 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | none | Not ported |
-| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | none | Not ported |
+| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
 | 31 | Foliage push pool (10 sources) and wind | Row 16 | none | Not ported |
 | 32 | Fake wheel bones follow the wheel contact | Row 17 | none | Not ported |
 | 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | none | Check |
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | none | Not pinned |
 | 35 | Soft contacts (0.003, 10.0) | Row 20 | none | Gap |
-| 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | none | Later |
+| 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
 | 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | none | Doc fix / open |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
