@@ -49,6 +49,63 @@ port already leaves the healing to the scripts when they run
 (`Combat::scripted_health`). Its own 4 s and 25 a second fallback is
 Invented and is used only without them.
 
+### The hero script's healing (round 77; From samples)
+
+The hero module (`51728909`) does all of the healing. The engine only
+applies `Object.SetHealth`. Values:
+
+- **Delay.** Every loss of health restarts a 7.5 s timer
+  (`HealthDropped` rearms itself on each drop). In survival mode the
+  timer is 4 s.
+- **Each heal tick** adds 3% of the missing health (twice that while in
+  a seat), at least 1 point, up to the maximum.
+- **Ticks speed up while hurt.** The next tick comes after
+  max(2.5 / amount, 0.3) s, using the amount before the 1-point floor.
+  So with 90 missing, a tick of 2.7 comes every 0.93 s (about 2.9 a
+  second). With 10 missing, a tick of 1 comes after 8.3 s. Healing slows
+  sharply near full.
+- **Survival mode.** A drop that leaves health under 10 starts survival
+  mode, unless its cooldown is running:
+  - a red fade (0.3 s);
+  - invincible for 3 s (`Object.SetInvincible(..., "Survival")`);
+  - then invincibility ends, the engine's survival mode goes on and the
+    health clamp comes **off** (so the next big hit can kill), the
+    screen fades back over 3 s, and healing starts after 4 s.
+  - It ends when healing brings health back to 10 or more.
+  - While the 3 s cooldown runs, a hit starts no heal timer.
+  - The slow-motion step (`SetTimeScale`, factor 0.45) returns at once
+    and does nothing in the shipped script.
+- Outside survival mode the clamp is **on** (`SetupSurvivalSystem`).
+
+The port runs this script when it is loaded (`Combat::scripted_health`).
+The alpha's fallback (4 s, then 25 a second) is Invented and differs a
+lot: the script heals slowly and in shrinking steps.
+
+### Damage scaling (round 77; Traced)
+
+`Damage_ApplyToHealth` (0x822889F8) changes a player's damage in four
+ways. All are already in `combat.rs` except the second and third:
+
+- **The clamp:** the floor is 3 alone and 1 in co-op (above).
+- **Riding:** a player linked to a vehicle (`RiderLink` 0x836540FC)
+  takes no damage unless bit 18 (0x40000) of her component 0x83653E8C
+  is set. That is the same bit that lets her take a seat
+  (`Seat_CanTake`). Inferred: exposed seats set it.
+- **Damage kind 1** is multiplied by 0.25 when the health context's
+  byte +0x14 is set. The 0.25 is a global (0x82B7C130) that the debug
+  settings text can override (key 0x51C1A544, read in 0x822193D8).
+  Open: which kind 1 is, and what sets +0x14.
+- **Survival mode** (player +0x170): a hit with an attacker does 0.1 of
+  its damage.
+
+**Difficulty does nothing to damage.** The profile's `gameDifficulty`
+(options +0x0E, record +0x7E, default 2) is written by the options setter
+(0x8239B3C0) and copied to the console's title settings (0x8239CD40).
+Traced: no other code reads byte +0x7E. `Options_Apply` (0x8239E338)
+ignores it, and no script mentions difficulty. Inferred: it is a
+leftover option with no effect in the shipped game. The port should not
+scale damage by difficulty.
+
 ## Downed versus dead
 
 The engine has no downed state for the player. Traced:
@@ -143,8 +200,15 @@ object-death event.
 ## Port checklist
 
 1. Keep the regen in the scripts. Mark the alpha's 4 s and 25 a second
-   fallback as Invented, as it is. No engine regen exists.
-2. Port the load reset in order, as listed above. The port today does
+   fallback as Invented, as it is. No engine regen exists. Better: make
+   the fallback the script's own rule (7.5 s delay; 3% of the missing
+   health a tick, at least 1, twice in a seat; next tick after
+   max(2.5 / amount, 0.3) s). Measure: from 10 health, 90 missing, the
+   first tick 7.5 s after the hit adds 2.7.
+2. Do not scale damage by difficulty: the 360 game never reads it.
+3. A player riding a vehicle takes no direct damage unless her bit
+   0x40000 (component 0x83653E8C) is set.
+4. Port the load reset in order, as listed above. The port today does
    none of the engine's own resets before a retry load (`mission.rs`
    says so):
    - AI reset;
@@ -155,7 +219,7 @@ object-death event.
    - players out of seats and out of survival;
    - the 80-entry list cleared;
    - effects dropped.
-3. In co-op (parked):
+5. In co-op (parked):
    - the 60 s `CoopRevive` hint;
    - the revive and teleport events to `MrxPlayer`;
    - spawn points of kind 3, with a 15 s hold.

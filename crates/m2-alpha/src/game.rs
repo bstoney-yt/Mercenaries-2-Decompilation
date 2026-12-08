@@ -382,6 +382,9 @@ pub struct Game {
     kicks: Vec<(m2_engine::VehicleId, String, f32, f32)>,
     /// Her vehicle disguise ([`crate::disguise`]).
     pub disguise: crate::disguise::Disguise,
+    /// The vehicle she drove last tick and the shots fired from it by
+    /// then, for her disguise's shot from the vehicle (0x822FA410).
+    pub disguise_shots: Option<(usize, u32)>,
     /// The shakes her pad is asked for (the rumble queue: `Pg.Rumble`, a
     /// fall's impact), each its seconds, for the pad to take.
     pub rumble: Vec<f64>,
@@ -690,6 +693,7 @@ impl Game {
             kicks: Vec::new(),
             semi_gain: crate::config::SEMI_ENGINE_GAIN,
             disguise: crate::disguise::Disguise::default(),
+            disguise_shots: None,
             rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
@@ -1793,6 +1797,11 @@ impl Game {
                 } else if let Some((id, v)) = id
                     && !v.wrecked
                 {
+                    // A car an AI drove gets its own handling back once the
+                    // player has its wheel (0x8218A6F0).
+                    if physics.set_driver(id, Some(m2_engine::Driver::Player)) {
+                        eprintln!("ai handling: {id:?} back on its own handling");
+                    }
                     self.throttle = intent.movement.y;
                     // A helicopter flies as the 360 code's pad maps it
                     // (0x824307C0): the movement stick, seen from the camera,
@@ -2752,6 +2761,13 @@ impl Game {
                 threat: vehicle_threat(&v.spec),
                 priority: false,
             });
+        // The vehicle she drives, for soldiers to chase.
+        self.scene.people.her_driving = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .map(|i| crate::npc::VEHICLES + i as u32);
         self.scene.people.her_arms =
             Some(driven.unwrap_or(crate::npc::Arms::Person(self.combat.carried_hints())));
         if let Some(world) = &mut self.scene.world
@@ -2772,6 +2788,36 @@ impl Game {
                     _ => None,
                 })
             };
+            // The vehicles a soldier may take to chase her: upright, not
+            // wrecked, nobody aboard, not hers or the pursuit's, placed by
+            // the island's layers. The entrance is the driver's side, 1 m
+            // out (invented, until the entrance pick is ported).
+            let driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            self.scene.people.usable_vehicles = self
+                .scene
+                .vehicles
+                .iter()
+                .enumerate()
+                .filter(|(i, v)| {
+                    !v.wrecked
+                        && v.crew.is_empty()
+                        && Some(*i) != driven
+                        && v.spot.is_some_and(|(e, _, _)| !self.pursuers.owns(e))
+                })
+                .filter_map(|(i, v)| {
+                    let m = world.physics.vehicle_transform(v.id?)?;
+                    if m.y_axis.truncate().normalize_or_zero().y < 0.75 {
+                        return None;
+                    }
+                    let (lo, hi) = v.spec.bounds;
+                    let side = Vec3::new(hi.x + 1.0, 0.0, (lo.z + hi.z) * 0.5);
+                    Some(crate::npc::UsableVehicle {
+                        index: i,
+                        at: m.transform_point3(Vec3::ZERO),
+                        entrance: m.transform_point3(side),
+                    })
+                })
+                .collect();
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,
@@ -2780,6 +2826,28 @@ impl Game {
                 &hints,
                 dt,
             );
+            // Those who boarded: out of play as its driver, and the
+            // vehicle to the pursuit's drivers, `CarPursue` at her.
+            for (spawn, i, faction) in std::mem::take(&mut self.scene.people.boarded) {
+                let (Some(spawn), Some(v)) = (spawn, self.scene.vehicles.get_mut(i)) else {
+                    continue;
+                };
+                let Some((entity, _, _)) = v.spot else {
+                    continue;
+                };
+                let at =
+                    v.id.and_then(|id| world.physics.vehicle_transform(id))
+                        .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO));
+                if self.scene.people.board(&mut world.physics, spawn, true, at) {
+                    v.crew = vec![("seat_driver".to_owned(), "Soldier".to_owned())];
+                    let faction = faction.unwrap_or("Vza");
+                    self.pursuers
+                        .commandeer(entity, faction, v.spec.label.clone(), at);
+                    eprintln!(
+                        "minds: a {faction} soldier takes vehicle {i} to chase her (CarPursue)"
+                    );
+                }
+            }
             self.social.step(
                 &world.index,
                 &world.destroyed,
@@ -2800,6 +2868,7 @@ impl Game {
                     Some(((at, velocity, v.spec.hull, v.spec.mass), i))
                 })
                 .unzip();
+            self.scene.people.vehicles_near(&cars);
             let run_over = self
                 .scene
                 .people
@@ -2955,6 +3024,8 @@ impl Game {
                         at: p.at,
                         hold: None,
                         turn: None,
+                        owner: None,
+                        surface: None,
                     });
                 }
                 // Heard as its own sound set says it is taken (the ammo
@@ -2996,6 +3067,38 @@ impl Game {
                     self.picked_up.push(from);
                 } else {
                     self.picked_up_loose.push((p.what.template, p.at));
+                }
+            }
+            // A vehicle she drives over a vehicle's pickup takes it: a
+            // repair mends it fully while hurt, a vehicle's ammunition
+            // fills its weapons; then the pickup is gone (from the 360
+            // code, 0x82290430; no pickup of the PC data is either).
+            if let Some(i) = player.driving
+                && let Some(v) = scene.vehicles.get(i)
+                && let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id))
+            {
+                let hurt = v.damage > 0.0;
+                let templates = &world.index.template_db;
+                let kind_of = |p: &crate::flights::Pickup| {
+                    templates
+                        .leavings
+                        .pickups
+                        .get(&p.what.template)
+                        .and_then(|info| m2_engine::pickup::vehicle_takes(info.kind, hurt))
+                };
+                let found = scene
+                    .flights
+                    .within_by(at.w_axis.truncate(), |p| u8::from(kind_of(p).is_none()))
+                    .and_then(|p| Some((p.key(), kind_of(p)?)));
+                if let Some((key, take)) = found
+                    && scene.flights.take(key).is_some()
+                {
+                    let v = &mut scene.vehicles[i];
+                    match take {
+                        m2_engine::pickup::VehicleTake::Repair => v.damage = 0.0,
+                        m2_engine::pickup::VehicleTake::Rearm => (v.fired, v.mg_fired) = (0, 0),
+                    }
+                    eprintln!("pickup: her vehicle takes a {take:?}");
                 }
             }
             // Off an emplaced gun once she is down, in a vehicle, or it
@@ -3122,6 +3225,24 @@ impl Game {
             physics
                 .cast_ray(top, Vec3::NEG_Y, GROUND_QUERY_TOP * 2.0)
                 .map(|(d, n)| (GROUND_QUERY_TOP - d, n))
+        });
+        // The effects on a vehicle or a prop take its transform this
+        // frame (0x83656008's link table).
+        let (vehicles, props) = (&scene.vehicles, &scene.props);
+        p.follow(&|owner| match owner >> 40 {
+            1 => {
+                let i = usize::try_from(owner & 0xff_ffff_ffff).ok()?;
+                let at = vehicles
+                    .get(i)?
+                    .id
+                    .and_then(|id| physics.vehicle_transform(id))?;
+                let (_, turn, place) = at.to_scale_rotation_translation();
+                Some((place, turn))
+            }
+            2 => props
+                .get(owner as u32)
+                .map(|(prop, _)| (prop.position, prop.rotation)),
+            _ => None,
         });
         p.step(dt);
     }
@@ -3970,6 +4091,15 @@ impl Game {
                     }
                 }
             }
+            // The 360 first asks whether its bottom is under the sea's
+            // first wave there at all ([`m2_engine::sea::below`],
+            // 0x821A7DD0); inferred: from its box's bottom under its
+            // middle.
+            let middle = at.transform_point3((lo + hi) * 0.5);
+            let clock = world.physics.time();
+            if !m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
+                continue;
+            }
             if submerged_share(bottom, top, sea) < SINK_SHARE {
                 continue;
             }
@@ -4693,6 +4823,8 @@ fn hit_world(
                 at,
                 hold: None,
                 turn: None,
+                owner: None,
+                surface: None,
             });
         }
     }
@@ -5762,11 +5894,23 @@ fn state_effects(world: &World, combat: &mut Combat) {
         };
         let placed = Mat4::from_rotation_translation(o.rotation, o.position);
         for fx in model.state_fx.iter().filter(|fx| fx.state == state) {
+            // From the 360 code: 0x8222FA68 starts nothing on a hardpoint
+            // the model doesn't have (0x8241E720 finds no node, and a prop
+            // has no skeleton to look in).
+            let Some(at) = fx.at else {
+                eprintln!(
+                    "state effect: {:08x} of object {i} names no node of its model: not started",
+                    fx.effect
+                );
+                continue;
+            };
             combat.game_fx.push(combat::GameFx {
                 template: combat::FxTemplate::Hash(fx.effect),
-                at: fx.at.map_or(o.position, |at| placed.transform_point3(at)),
+                at: placed.transform_point3(at),
                 hold: None,
                 turn: None,
+                owner: None,
+                surface: None,
             });
         }
     }
@@ -5806,6 +5950,13 @@ fn exhaust_smoke(
                 at: (at * *rest).w_axis.truncate(),
                 hold: Some(0xe000_0000_0000_0000 | (i as u64) << 8 | k as u64),
                 turn: None,
+                // On its node (the link table, 0x83656008): it rides with
+                // the vehicle.
+                owner: Some({
+                    let (_, turn, place) = rest.to_scale_rotation_translation();
+                    (combat::vehicle_owner(i), place, turn)
+                }),
+                surface: None,
             });
         }
     }

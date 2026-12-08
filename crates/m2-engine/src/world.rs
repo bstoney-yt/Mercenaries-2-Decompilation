@@ -883,6 +883,25 @@ impl Templates {
             .or_else(|| self.tuning_for_model(model))
     }
 
+    /// The `HibernationControl` `Distance` of template `name` (a vehicle's
+    /// own), else of the lowest id of `model`'s templates that have one,
+    /// else [`crate::population::HIBERNATION_DEFAULT`]. The island's
+    /// vehicle templates give 100 to 400 m, most 200 or 250.
+    pub fn hibernation_for(&self, name: &str, model: u32) -> f32 {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.hibernation.get(id).copied())
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.hibernation.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.hibernation.get(&id).copied())
+            })
+            .unwrap_or(crate::population::HIBERNATION_DEFAULT)
+    }
+
     /// The exhausts of template `name` (a vehicle's own), else of the
     /// lowest id of `model`'s templates that have them.
     pub fn exhausts_for(&self, name: &str, model: u32) -> &[crate::vehicle_parts::Exhaust] {
