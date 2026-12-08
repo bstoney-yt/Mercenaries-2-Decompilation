@@ -150,6 +150,9 @@ pub struct Game {
     /// Log only: the goods loaded so far and how many frames more each
     /// frame's sleep is logged after the last load ([`CARGO_WAKE_LOG`]).
     cargo_watch: (usize, u32),
+    /// Log only: the vehicle she last drove, and how many frames more
+    /// its loads' bed test is logged ([`CARGO_SEAT_LOG`]).
+    cargo_seat: (Option<usize>, u32),
     /// The helicopters' winches ([`crate::winches`]).
     pub winches: crate::winches::Winches,
     /// Layer entities of the island's vehicles asked for so far.
@@ -607,6 +610,7 @@ impl Game {
             bed_shapes: HashMap::new(),
             beds_told: HashSet::new(),
             cargo_watch: (0, 0),
+            cargo_seat: (None, 0),
             winches: Default::default(),
             fetched: HashSet::new(),
             authored: HashMap::new(),
@@ -2459,12 +2463,52 @@ impl Game {
                     .vehicle_transform(id)
                     .is_none_or(|place| within_bed(place, v.model.bounds, bed, centre))
             };
+            // Log only: where the bed test put each load as she gets into or
+            // out of a vehicle carrying it, and for a few frames after
+            // (OilCon020: a crate "came off" as she sat in the El Grande).
+            let driving = self.scene.player.as_ref().and_then(|p| p.driving);
+            if driving != self.cargo_seat.0 {
+                self.cargo_seat = (driving, CARGO_SEAT_LOG);
+            }
+            if self.cargo_seat.1 > 0 {
+                let frame = CARGO_SEAT_LOG - self.cargo_seat.1;
+                self.cargo_seat.1 -= 1;
+                for (e, index, centre, on) in self.scene.props.cargo_riding_now(physics) {
+                    if !on {
+                        continue;
+                    }
+                    let v = &vehicles[index];
+                    eprintln!(
+                        "cargo-seat: frame {frame} after she {} (driving {driving:?}): {e:#x} on vehicle {index} ({}, body {:?}): {}",
+                        if driving.is_some() { "sat in" } else { "left" },
+                        v.spec.label,
+                        v.id,
+                        bed_test_report(
+                            v.id.and_then(|id| physics.vehicle_transform(id)),
+                            v.model.bounds,
+                            beds.get(index).copied().flatten(),
+                            centre
+                        )
+                    );
+                }
+            }
             for (e, index, at) in self.scene.props.carry(physics, aboard) {
                 let v = &vehicles[index];
                 let speed = v.id.map_or(0.0, |id| physics.vehicle_speed(id));
                 eprintln!(
                     "cargo: {e:#x} comes off the {} at {at:.1}, it going {speed:.1} m/s",
                     v.spec.label
+                );
+                eprintln!(
+                    "cargo-off: {e:#x} vehicle {index} ({}, body {:?}), she driving {driving:?}: {}",
+                    v.spec.label,
+                    v.id,
+                    bed_test_report(
+                        v.id.and_then(|id| physics.vehicle_transform(id)),
+                        v.model.bounds,
+                        beds.get(index).copied().flatten(),
+                        at
+                    )
                 );
             }
             // A crash throws her off the seat she rides, no exit pressed
@@ -4995,6 +5039,52 @@ fn within_bed(place: Mat4, (lo, hi): (Vec3, Vec3), bed: Vec3, c: Vec3) -> bool {
         && l.z < hi.z
         && l.y > bed.y - BED_UNDER
         && l.y < bed.y + BED_OVER
+}
+
+/// Frames the bed test is logged after she gets into or out of a vehicle.
+const CARGO_SEAT_LOG: u32 = 10;
+
+/// Log only: what [`within_bed`] sees for point `c` on a vehicle placed at
+/// `place` (none: no body, so the test passes it): the vehicle's place, the
+/// point in its space against the footprint and the height limits, and
+/// which limits it is outside.
+fn bed_test_report(
+    place: Option<Mat4>,
+    (lo, hi): (Vec3, Vec3),
+    bed: Option<Vec3>,
+    c: Vec3,
+) -> String {
+    let (Some(place), Some(bed)) = (place, bed) else {
+        return format!("no body or no bed node (passes): point {c:.2}");
+    };
+    let l = place.inverse().transform_point3(c);
+    let (under, over) = (bed.y - BED_UNDER, bed.y + BED_OVER);
+    let mut out = Vec::new();
+    if l.x <= lo.x || l.x >= hi.x {
+        out.push("x");
+    }
+    if l.z <= lo.z || l.z >= hi.z {
+        out.push("z");
+    }
+    if l.y <= under {
+        out.push("under");
+    }
+    if l.y >= over {
+        out.push("over");
+    }
+    format!(
+        "vehicle at {:.2}, local {l:.2} in x {:.2}..{:.2}, z {:.2}..{:.2}, y {under:.2}..{over:.2}: {}",
+        place.w_axis.truncate(),
+        lo.x,
+        hi.x,
+        lo.z,
+        hi.z,
+        if out.is_empty() {
+            "on the bed".to_owned()
+        } else {
+            format!("outside {}", out.join(", "))
+        }
+    )
 }
 
 /// Vehicles knock loose what they hit that comes loose, with the weight
@@ -7531,6 +7621,26 @@ fn switch_weapon(
 
 #[cfg(test)]
 mod tests {
+
+    // The bed test's log line says where a load stands in the vehicle's
+    // space and which limits it is outside, as `within_bed` judges it.
+    #[test]
+    fn the_bed_test_report_names_the_limits_a_load_is_outside() {
+        let bounds = (Vec3::new(-1.0, 0.0, -3.0), Vec3::new(1.0, 2.0, 3.0));
+        let bed = Vec3::new(0.0, 1.0, -1.0);
+        let place = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0));
+        let on = Vec3::new(10.5, 1.5, 0.0);
+        assert!(within_bed(place, bounds, bed, on));
+        assert!(bed_test_report(Some(place), bounds, Some(bed), on).ends_with("on the bed"));
+        let off = Vec3::new(12.0, 2.5, 0.0);
+        assert!(!within_bed(place, bounds, bed, off));
+        assert!(
+            bed_test_report(Some(place), bounds, Some(bed), off).ends_with("outside x, over"),
+            "{}",
+            bed_test_report(Some(place), bounds, Some(bed), off)
+        );
+        assert!(bed_test_report(None, bounds, Some(bed), off).contains("passes"));
+    }
 
     // Out of a vehicle that died under her: 10 m/s at 45 degrees, 7.07
     // out from its origin towards her and 7.07 up (0x82428EA0, the live
