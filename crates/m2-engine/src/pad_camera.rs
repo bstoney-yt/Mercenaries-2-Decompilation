@@ -561,9 +561,28 @@ pub struct CarFollow {
     velocity: f32,
     primed: bool,
     carry: f32,
+    /// A camera reset is under way ([`CarFollow::reset`], +0x6B9).
+    pub resetting: bool,
 }
 
 impl CarFollow {
+    /// The camera reset (R3; its handler 0x824C0DF0 on message
+    /// 0x5D4C76BF, which the seat controls 0x8242E7A0 post as button 22
+    /// is let go): the look timer (+0x63C) set to the fade
+    /// ([`CAR_LOOK_FADE`]) and the reset flag (+0x6B9) set. While it is
+    /// set (0x824C0AA0) the timer runs down whatever the speed, so the
+    /// view fades onto the follow heading within half a second; it ends
+    /// when the timer is out or a yaw input is over the threshold.
+    ///
+    /// **Inferred**: the follow heading's target is the car's heading
+    /// while it is set, even parked (the 360's target branch in 0x824C0040
+    /// is skipped and its default not read); the stick inputs the 360
+    /// zeroes while it is set (+0x600, +0x630, +0x634) are left.
+    pub fn reset(&mut self) {
+        self.timer = CAR_LOOK_FADE;
+        self.resetting = true;
+    }
+
     /// The view's yaw after a step of `dt` seconds: `yaw` the view's yaw
     /// with this step's turn, `heading` the car's, `speed` its speed (m/s,
     /// either way), `held` whether the stick's yaw input is over
@@ -583,16 +602,23 @@ impl CarFollow {
             self.follow = heading;
             self.primed = true;
         }
+        if self.resetting && (self.timer < 1e-4 || held) {
+            self.resetting = false;
+        }
         if held {
             self.timer = p.yaw_reset_time + CAR_LOOK_FADE;
-        } else if speed.abs() > 2.0 || self.timer > CAR_LOOK_FADE {
+        } else if self.resetting || speed.abs() > 2.0 || self.timer > CAR_LOOK_FADE {
             self.timer = (self.timer - dt).max(0.0);
         }
         // What the follow heading goes to (0x824C0040): the way the car
         // goes once it moves over 1 m/s, else the view's own heading, so
         // parked (the timer stalled a step inside the fade) nothing pulls
-        // the view.
-        let target = if speed.abs() > 1.0 { heading } else { yaw };
+        // the view; during a reset, the car's heading.
+        let target = if self.resetting || speed.abs() > 1.0 {
+            heading
+        } else {
+            yaw
+        };
         if self.timer > 1e-4 {
             self.velocity = 0.0;
             self.follow = target;
@@ -1659,6 +1685,36 @@ mod tests {
         let mouse = TankViewIn { eased: None, ..i };
         let (_, pitch, _) = v.step(0.0, 0.6, &mouse, up, 1.0 / 60.0);
         assert_eq!(pitch, 0.5);
+    }
+
+    #[test]
+    fn a_car_camera_reset_fades_the_view_behind_the_car_parked() {
+        let p = CarPreset {
+            yaw_reset_time: 2.0,
+            default_pitch: 0.0,
+            spring_strength: 0.1,
+            spring_dampening: 0.5,
+        };
+        let mut f = CarFollow::default();
+        // Parked, the view turned 1.5 rad off: it stays.
+        let mut yaw = f.step(&p, 1.5, 0.0, 0.0, true, 1.0 / 60.0);
+        for _ in 0..120 {
+            yaw = f.step(&p, yaw, 0.0, 0.0, false, 1.0 / 60.0);
+        }
+        assert!((yaw - 1.5).abs() < 1e-4, "{yaw}");
+        // R3: behind the car within half a second, and the reset ends.
+        f.reset();
+        for _ in 0..31 {
+            yaw = f.step(&p, yaw, 0.0, 0.0, false, 1.0 / 60.0);
+        }
+        assert!(yaw.abs() < 1e-3, "{yaw}");
+        assert!(!f.resetting);
+        // A yaw input ends it at once.
+        f.step(&p, 1.0, 0.0, 0.0, false, 1.0 / 60.0);
+        f.reset();
+        let y = f.step(&p, 1.0, 0.0, 0.0, true, 1.0 / 60.0);
+        assert!(!f.resetting);
+        assert!((y - 1.0).abs() < 1e-4, "{y}");
     }
 
     #[test]

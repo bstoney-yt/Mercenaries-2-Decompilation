@@ -146,13 +146,16 @@ pub struct ChaseRig {
     pub tank: bool,
 }
 
-/// What a tank's camera takes besides the turn
-/// ([`m2_engine::pad_camera::TankView`]): the drive axis (the throttle,
-/// -1..=1) and, on the pad, the look's eased inputs and the pitch stick.
+/// What a vehicle's camera takes besides the turn: the drive axis (the
+/// throttle, -1..=1) and, on the pad, a tank camera's eased look inputs
+/// and pitch stick ([`m2_engine::pad_camera::TankView`]); and the camera
+/// reset (R3, the layouts' `reset camera`: the seat controls 0x8242E7A0
+/// post 0x5D4C76BF to the camera as button 22 is let go).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct TankDrive {
+pub struct ChaseDrive {
     pub drive: f32,
     pub stick: Option<[f32; 3]>,
+    pub reset: bool,
 }
 
 /// How far above the middle of the screen a tank's crosshair sits,
@@ -283,8 +286,11 @@ pub struct Intent {
     /// Camera turn, radians: (yaw, pitch).
     pub look: Vec2,
     /// On the pad in a tank: its camera's eased yaw and pitch inputs and
-    /// the pitch stick ([`TankDrive::stick`]).
+    /// the pitch stick ([`ChaseDrive::stick`]).
     pub tank_stick: Option<[f32; 3]>,
+    /// Driving: the camera reset (R3, or the binoculars' key) was pressed
+    /// ([`ChaseDrive::reset`]).
+    pub camera_reset: bool,
     /// Weapons.
     pub trigger: Trigger,
 }
@@ -321,6 +327,7 @@ impl Intent {
             honk: input.held(Action::Melee),
             look,
             tank_stick: input.take_tank_stick(),
+            camera_reset: false,
             trigger: Trigger {
                 fire: input.held(Action::Fire),
                 reload: input.take_pressed(Action::Reload),
@@ -2426,7 +2433,7 @@ impl Player {
         rig: ChaseRig,
         look: Vec2,
         speed: f32,
-        tank: TankDrive,
+        tank: ChaseDrive,
         dt: f32,
     ) {
         let f = transform.transform_vector3(Vec3::Z);
@@ -2470,6 +2477,21 @@ impl Player {
             let nose = f.y.clamp(-1.0, 1.0).asin();
             let roll = (-up.y).clamp(-1.0, 1.0).asin();
             self.pitch -= self.heli_lift;
+            // R3's reset (0x824C23A0): a quarter of a second of easing back
+            // behind it and to its `DefaultPitch`; a pitch look ends it
+            // (inferred: any pitch turn stands for the eased input over
+            // 0.1 squared).
+            if tank.reset {
+                self.heli_follow.recentre();
+            }
+            let looked = if look.y != 0.0 { 1.0 } else { 0.0 };
+            self.pitch = self.heli_follow.recentring(
+                self.pitch,
+                -rig.pitch.unwrap_or(0.0),
+                heading,
+                looked,
+                dt,
+            );
             let (yaw, lift, rolled) = self.heli_follow.step(h, heading, nose, roll, dt);
             self.yaw = yaw;
             self.heli_lift = lift;
@@ -2484,6 +2506,10 @@ impl Player {
                 > m2_engine::pad_camera::CAR_RATES[0]
                     * m2_engine::pad_camera::CAR_YAW_THRESHOLD
                     * dt;
+            // R3's reset (0x824C0DF0): the view fades back behind it.
+            if tank.reset {
+                self.car_follow.reset();
+            }
             self.yaw = self
                 .car_follow
                 .step(preset, self.yaw, heading, speed, held, dt);
@@ -2511,11 +2537,11 @@ impl Player {
         rig: &ChaseRig,
         look: Vec2,
         heading: f32,
-        tank: TankDrive,
+        tank: ChaseDrive,
         dt: f32,
     ) {
         use m2_engine::pad_camera::{TANK_DRIVE_HELD, TankViewIn};
-        if tank.drive * tank.drive >= TANK_DRIVE_HELD {
+        if tank.reset || tank.drive * tank.drive >= TANK_DRIVE_HELD {
             self.tank_view.line_up();
         }
         let up = transform.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
@@ -2816,7 +2842,7 @@ mod tests {
             rig,
             Vec2::ZERO,
             0.0,
-            TankDrive::default(),
+            ChaseDrive::default(),
             1.0 / 60.0,
         );
         assert!((p.yaw - 2.0).abs() < 1e-5, "{}", p.yaw);
@@ -2829,29 +2855,46 @@ mod tests {
                 rig,
                 Vec2::new(0.005, 0.0),
                 10.0,
-                TankDrive::default(),
+                ChaseDrive::default(),
                 1.0 / 60.0,
             );
         }
         assert!((p.yaw - 2.6).abs() < 1e-3, "{}", p.yaw);
         // Driving on with the stick let go, it lines up behind the hull
         // again (0x824C86E0): 95% of the way in a second.
-        let drive = TankDrive {
+        let drive = ChaseDrive {
             drive: 1.0,
             stick: Some([0.0, 0.0, 0.0]),
+            reset: false,
         };
         for _ in 0..60 {
             p.chase(turned, rig, Vec2::ZERO, 10.0, drive, 1.0 / 60.0);
         }
         assert!((p.yaw - 2.0).abs() < 0.6 * 0.05, "{}", p.yaw);
         // A look on the stick ends it: it stays where she turns it.
-        let looking = TankDrive {
+        let looking = ChaseDrive {
             drive: 1.0,
             stick: Some([0.5, 0.0, 0.0]),
+            reset: false,
         };
         let at = p.yaw;
         p.chase(turned, rig, Vec2::new(0.01, 0.0), 10.0, looking, 1.0 / 60.0);
         assert!((p.yaw - (at + 0.01)).abs() < 1e-5, "{}", p.yaw);
+        // Parked, R3's reset lines it up too.
+        let reset = ChaseDrive {
+            reset: true,
+            stick: Some([0.0, 0.0, 0.0]),
+            ..ChaseDrive::default()
+        };
+        p.chase(turned, rig, Vec2::ZERO, 0.0, reset, 1.0 / 60.0);
+        let calm = ChaseDrive {
+            stick: Some([0.0, 0.0, 0.0]),
+            ..ChaseDrive::default()
+        };
+        for _ in 0..90 {
+            p.chase(turned, rig, Vec2::ZERO, 0.0, calm, 1.0 / 60.0);
+        }
+        assert!((p.yaw - 2.0).abs() < 0.02, "{}", p.yaw);
         // On foot again, the crosshair sits a little higher still.
         p.chase_target = None;
         let lift = p.aim_forward().y.asin() - p.camera_forward().y.asin();

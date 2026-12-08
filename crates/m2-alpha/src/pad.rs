@@ -41,8 +41,9 @@
 //! key.
 //!
 //! R3 puts the binoculars up on foot (the layout's zoom: [`Action::Binoculars`]).
-//! In a vehicle it does nothing here: the layout's camera reset has no
-//! counterpart yet, and none of the layouts rights an overturned vehicle
+//! In a vehicle it is the layout's camera reset (the same action; the
+//! game turns it into the reset, [`crate::player::ChaseDrive::reset`]).
+//! None of the layouts rights an overturned vehicle
 //! (playtest 2026-11-14: R3 flipped the car over, the alpha's own
 //! [`Action::Reset`], which stays on the keys).
 //! Invented where the alpha has a thing the layout doesn't: LT raises the
@@ -216,6 +217,7 @@ pub const DRIVING: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -231,6 +233,7 @@ pub const TANK: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -249,6 +252,7 @@ pub const HELICOPTER: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -656,7 +660,11 @@ impl Pad {
             let [x, y] = s.right_raw;
             let y = if self.invert { -y } else { y };
             let stick = m2_engine::pad_camera::stick(x, y);
-            if self.tank_drive * self.tank_drive >= m2_engine::pad_camera::TANK_DRIVE_HELD {
+            // Driving, or R3's camera reset (posted as it is let go,
+            // 0x8242E7A0; here as it is pressed), lines it up.
+            let reset = Button::RightStick.held(&s) && !Button::RightStick.held(&self.last);
+            if reset || self.tank_drive * self.tank_drive >= m2_engine::pad_camera::TANK_DRIVE_HELD
+            {
                 self.tank_camera.line_up();
             }
             if std::mem::take(&mut self.tank_pitch_held) {
