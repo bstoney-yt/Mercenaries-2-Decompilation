@@ -523,6 +523,51 @@ pub struct CarPreset {
     pub default_pitch: f32,
     pub spring_strength: f32,
     pub spring_dampening: f32,
+    /// Its in-car view ([`FirstPerson`]), when the preset gives one.
+    pub first_person: Option<FirstPerson>,
+}
+
+/// A car camera's first-person view (mode 1 of +0x60C).
+///
+/// From the 360 code: the camera-mode message (0xA4DF446D, which the seat
+/// controls 0x8242E7A0 post when input bit 0x10 is newly down: the
+/// layouts' d-pad right, `camera mode`) sets +0x608, and the next update
+/// (0x824C0D50) flips the mode and resets the camera (0x824BFBA8). In
+/// mode 1 the update is 0x824BFDB0 only, so the stick does not turn it:
+/// the view is the car's own frame turned down by `FirstPersonPitch`
+/// (+0x68C) about its side, at `FirstPersonOffset` (+0x680) in the car's
+/// frame. While R3 is held (message 0xAA535A9F each frame, +0x6B8, cleared
+/// after each update) it is turned half round and pitched by
+/// `FirstPersonReversePitch` (+0x69C) at `FirstPersonReverseOffset`
+/// (+0x690): looking back. The record's fields and their defaults are
+/// registered by 0x823F0548 (record +0x24, +0x30, +0x34, +0x40; the
+/// pitches default to 0.1, the offsets to 0) and placed by 0x824BFA10.
+///
+/// **Inferred**: positive pitch looks down (as the car camera's own
+/// pitch); the rotation about the car's side axis (0x825AF298).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FirstPerson {
+    pub offset: [f32; 3],
+    pub pitch: f32,
+    pub reverse_offset: [f32; 3],
+    pub reverse_pitch: f32,
+}
+
+impl FirstPerson {
+    /// Where the view sits in the car's frame (x right, y up, z ahead)
+    /// and its yaw and pitch from the car's (radians, pitch up positive):
+    /// ahead, or looking back while `back`.
+    pub fn view(&self, back: bool) -> ([f32; 3], f32, f32) {
+        if back {
+            (
+                self.reverse_offset,
+                std::f32::consts::PI,
+                -self.reverse_pitch,
+            )
+        } else {
+            (self.offset, 0.0, -self.pitch)
+        }
+    }
 }
 
 /// The look's fading back to the follow heading, seconds (+0x65C, 0.5,
@@ -1412,6 +1457,7 @@ mod tests {
             default_pitch: -0.2,
             spring_strength: 1.5,
             spring_dampening: 0.4,
+            first_person: None,
         };
         let dt = 1.0 / 60.0;
         let mut f = CarFollow::default();
@@ -1694,6 +1740,7 @@ mod tests {
             default_pitch: 0.0,
             spring_strength: 0.1,
             spring_dampening: 0.5,
+            first_person: None,
         };
         let mut f = CarFollow::default();
         // Parked, the view turned 1.5 rad off: it stays.
@@ -1715,6 +1762,20 @@ mod tests {
         let y = f.step(&p, 1.0, 0.0, 0.0, true, 1.0 / 60.0);
         assert!(!f.resetting);
         assert!((y - 1.0).abs() < 1e-4, "{y}");
+    }
+
+    #[test]
+    fn the_first_person_view_looks_ahead_or_back() {
+        let fp = FirstPerson {
+            offset: [-0.4, 1.2, 0.3],
+            pitch: 0.1,
+            reverse_offset: [0.0, 1.5, -1.0],
+            reverse_pitch: 0.2,
+        };
+        assert_eq!(fp.view(false), ([-0.4, 1.2, 0.3], 0.0, -0.1));
+        let (at, yaw, pitch) = fp.view(true);
+        assert_eq!((at, pitch), ([0.0, 1.5, -1.0], -0.2));
+        assert!((yaw - std::f32::consts::PI).abs() < 1e-6);
     }
 
     #[test]

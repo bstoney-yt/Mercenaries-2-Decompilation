@@ -2528,6 +2528,15 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         default_pitch: f("DefaultPitch")?,
                         spring_strength: f("SpringStrength")?,
                         spring_dampening: f("SpringDampening")?,
+                        first_person: (|| {
+                            let v = |n: &str| car_preset.vector(r, name_hash(n));
+                            Some(crate::pad_camera::FirstPerson {
+                                offset: v("FirstPersonOffset")?,
+                                pitch: f("FirstPersonPitch")?,
+                                reverse_offset: v("FirstPersonReverseOffset")?,
+                                reverse_pitch: f("FirstPersonReversePitch")?,
+                            })
+                        })(),
                     })
                 })(),
             };

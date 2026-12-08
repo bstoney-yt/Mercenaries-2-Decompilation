@@ -215,6 +215,7 @@ pub const DRIVING: &[(Button, Action)] = &[
     (Button::LeftTrigger, Action::MoveUp),
     (Button::RightTrigger, Action::Fire),
     (Button::RightBumper, Action::SwitchWeapon),
+    (Button::DpadRight, Action::ViewSwitch),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
     (Button::RightStick, Action::Binoculars),

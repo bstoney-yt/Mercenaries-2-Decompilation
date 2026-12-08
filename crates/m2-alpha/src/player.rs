@@ -156,6 +156,11 @@ pub struct ChaseDrive {
     pub drive: f32,
     pub stick: Option<[f32; 3]>,
     pub reset: bool,
+    /// The car's camera mode pressed (d-pad right, the layouts' `camera
+    /// mode`; the PC's view switch), and R3 held (in the in-car view, it
+    /// looks back), [`m2_engine::pad_camera::FirstPerson`].
+    pub view_switch: bool,
+    pub look_back: bool,
 }
 
 /// How far above the middle of the screen a tank's crosshair sits,
@@ -289,8 +294,10 @@ pub struct Intent {
     /// the pitch stick ([`ChaseDrive::stick`]).
     pub tank_stick: Option<[f32; 3]>,
     /// Driving: the camera reset (R3, or the binoculars' key) was pressed
-    /// ([`ChaseDrive::reset`]).
+    /// ([`ChaseDrive::reset`]), held, and the camera mode pressed.
     pub camera_reset: bool,
+    pub look_back: bool,
+    pub view_switch: bool,
     /// Weapons.
     pub trigger: Trigger,
 }
@@ -328,6 +335,8 @@ impl Intent {
             look,
             tank_stick: input.take_tank_stick(),
             camera_reset: false,
+            look_back: false,
+            view_switch: false,
             trigger: Trigger {
                 fire: input.held(Action::Fire),
                 reload: input.take_pressed(Action::Reload),
@@ -406,6 +415,8 @@ pub struct Player {
     pub tank_pitch_held: bool,
     pub heli_lift: f32,
     pub camera_roll: f32,
+    /// In a car: its in-car view is on ([`ChaseDrive::view_switch`]).
+    pub car_first_person: bool,
     /// While driving: the point the chase camera turns about, and how far
     /// behind it the camera sits ([`ChaseRig`]).
     pub chase_target: Option<(Vec3, f32)>,
@@ -762,6 +773,7 @@ impl Player {
             tank_pitch_held: false,
             heli_lift: 0.0,
             camera_roll: 0.0,
+            car_first_person: false,
             landed: false,
             land_from: None,
             streaming: false,
@@ -2443,6 +2455,8 @@ impl Player {
             self.heli_follow = Default::default();
             // Its activation (0x824C8638): no line-up.
             self.tank_view = Default::default();
+            // A new car camera starts in its chase view (mode 0).
+            self.car_first_person = false;
             self.tank_pitch_held = false;
             self.heli_lift = 0.0;
             self.camera_roll = 0.0;
@@ -2510,9 +2524,23 @@ impl Player {
             if tank.reset {
                 self.car_follow.reset();
             }
-            self.yaw = self
-                .car_follow
-                .step(preset, self.yaw, heading, speed, held, dt);
+            // The camera mode flips between the chase and the in-car
+            // view, the camera reset each time (0x824C0D50, 0x824BFBA8).
+            if tank.view_switch && preset.first_person.is_some() {
+                self.car_first_person = !self.car_first_person;
+                self.car_follow = Default::default();
+                self.yaw = heading;
+                self.pitch = preset.default_pitch;
+                self.camera_roll = 0.0;
+            }
+            match preset.first_person.filter(|_| self.car_first_person) {
+                Some(fp) => self.in_car_view(transform, &fp, tank.look_back),
+                None => {
+                    self.yaw = self
+                        .car_follow
+                        .step(preset, self.yaw, heading, speed, held, dt);
+                }
+            }
         } else if !rig.follows_aim && self.look_still > CHASE_HOLD && speed.abs() > 2.0 {
             let mut turn = (heading - self.yaw).rem_euclid(std::f32::consts::TAU);
             if turn > std::f32::consts::PI {
@@ -2525,6 +2553,27 @@ impl Player {
         // She rides along, so streaming and sound follow the vehicle.
         self.character.position = transform.transform_point3(Vec3::ZERO);
         self.character.velocity = Vec3::ZERO;
+    }
+
+    /// A car camera's in-car view (0x824BFDB0): the car's own frame at
+    /// its preset's offset, turned down by its pitch, or half round while
+    /// `back`; the stick does not turn it.
+    fn in_car_view(
+        &mut self,
+        transform: Mat4,
+        fp: &m2_engine::pad_camera::FirstPerson,
+        back: bool,
+    ) {
+        let (at, yaw, pitch) = fp.view(back);
+        let ahead = transform.transform_vector3(Vec3::Z).normalize_or(Vec3::Z);
+        let side = transform.transform_vector3(Vec3::X).normalize_or(Vec3::X);
+        let nose = ahead.y.clamp(-1.0, 1.0).asin();
+        let roll = (-side.y).clamp(-1.0, 1.0).asin();
+        let (nose, roll) = if back { (-nose, -roll) } else { (nose, roll) };
+        self.yaw = ahead.x.atan2(ahead.z) + yaw;
+        self.pitch = nose + pitch;
+        self.camera_roll = roll;
+        self.chase_target = Some((transform.transform_point3(Vec3::from_array(at)), 0.0));
     }
 
     /// A tank seat's camera's update after its turn `look`
@@ -2866,6 +2915,7 @@ mod tests {
             drive: 1.0,
             stick: Some([0.0, 0.0, 0.0]),
             reset: false,
+            ..ChaseDrive::default()
         };
         for _ in 0..60 {
             p.chase(turned, rig, Vec2::ZERO, 10.0, drive, 1.0 / 60.0);
@@ -2876,10 +2926,27 @@ mod tests {
             drive: 1.0,
             stick: Some([0.5, 0.0, 0.0]),
             reset: false,
+            ..ChaseDrive::default()
         };
         let at = p.yaw;
         p.chase(turned, rig, Vec2::new(0.01, 0.0), 10.0, looking, 1.0 / 60.0);
         assert!((p.yaw - (at + 0.01)).abs() < 1e-5, "{}", p.yaw);
+        // A car's in-car view: its own frame at the preset's offset,
+        // turned down by its pitch; half round while looking back.
+        let fp = m2_engine::pad_camera::FirstPerson {
+            offset: [-0.4, 1.2, 0.3],
+            pitch: 0.1,
+            reverse_offset: [0.0, 1.5, -1.0],
+            reverse_pitch: 0.0,
+        };
+        let mut q = Player::new(0.0, 0.0, 0.0, None);
+        q.in_car_view(turned, &fp, false);
+        assert!((q.yaw - 2.0).abs() < 1e-5 && (q.pitch + 0.1).abs() < 1e-5);
+        let eye = turned.transform_point3(Vec3::new(-0.4, 1.2, 0.3));
+        assert!((q.eye() - eye).length() < 1e-4, "{:?}", q.eye());
+        q.in_car_view(turned, &fp, true);
+        let back = (q.yaw - 2.0 - std::f32::consts::PI).abs();
+        assert!(back < 1e-5, "{}", q.yaw);
         // Parked, R3's reset lines it up too.
         let reset = ChaseDrive {
             reset: true,

@@ -1020,6 +1020,8 @@ impl Game {
                 .as_ref()
                 .is_some_and(|p| p.driving.is_some());
             intent.camera_reset = toggle && driving;
+            intent.look_back = driving && input.held(Action::Binoculars);
+            intent.view_switch = driving && input.take_pressed(Action::ViewSwitch);
             let toggle = toggle && !driving;
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
@@ -1904,6 +1906,8 @@ impl Game {
                             drive: self.throttle,
                             stick: intent.tank_stick,
                             reset: intent.camera_reset,
+                            view_switch: intent.view_switch,
+                            look_back: intent.look_back,
                         };
                         player.chase(at, rig, intent.look, speed, tank, dt);
                         if let Some(t) = camera {
