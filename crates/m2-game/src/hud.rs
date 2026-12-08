@@ -16,6 +16,7 @@ use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::api::Shared;
 use crate::events::{as_guid, guid_value};
+use crate::gui_runtime::{bracket_len, fill, split_top};
 use crate::script::safe_function;
 
 /// An objective on the map (the PDA) or radar.
@@ -290,7 +291,14 @@ const FIRST_MARKER: u32 = 0x5000_0000;
 /// (`[VzaCon001.Objectives.003] (0/4)` as `Secure the beach (0/4)`), and
 /// ids the table lacks made [`readable`].
 pub fn render(text: &str, table: &StringTable) -> String {
-    render_with(text, |id| table.lookup(id).map(str::to_owned))
+    render_with(text, |id| {
+        // `[0x8c4d842e]`: a text by its key hash.
+        id.strip_prefix("0x")
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .and_then(|k| table.get(k))
+            .or_else(|| table.lookup(id))
+            .map(str::to_owned)
+    })
 }
 
 /// A text id made readable without the string table: icon tags dropped,
@@ -309,6 +317,11 @@ fn render_with(text: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
         .join("\n")
 }
 
+/// One line. A token is `[Id]` or `[Id:a:b]`: the text with that id, its
+/// `%d`, `%s`... filled from the arguments in order, each argument a text
+/// of its own that may hold tokens
+/// (`[Tutorial.OutpostCapture.Key1:[Generic.Factions.Oil.Short]]`), as the
+/// GUI's text markup reads them ([`crate::gui_runtime`]).
 fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
     let mut out = Vec::new();
     let mut rest = text;
@@ -317,13 +330,17 @@ fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
         if !before.is_empty() {
             out.push(before.to_owned());
         }
-        let Some(close) = rest[open..].find(']') else {
+        let Some(len) = bracket_len(&rest[open..]) else {
+            rest = &rest[open..];
             break;
         };
-        let id = &rest[open + 1..open + close];
-        rest = &rest[open + close + 1..];
+        let inner = &rest[open + 1..open + len - 1];
+        rest = &rest[open + len..];
+        let parts = split_top(inner);
+        let (id, args) = (parts[0], &parts[1..]);
+        let args: Vec<String> = args.iter().map(|a| render_line(a, lookup)).collect();
         if let Some(found) = lookup(id) {
-            let found = found.trim();
+            let found = fill(found.trim(), &args);
             if !found.is_empty() {
                 out.push(found.replace("[n]", "\n"));
             }
@@ -332,7 +349,7 @@ fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
         let parts: Vec<&str> = id.split('.').collect();
         match parts.as_slice() {
             // An icon tag: `[objdeliver]`.
-            [_] => {}
+            [_] if args.is_empty() => {}
             [mission, "Objectives", n] => {
                 let n = n.trim_start_matches('0');
                 out.push(format!(
@@ -343,6 +360,7 @@ fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
             [.., last] => out.push(last.replace('_', " ")),
             [] => {}
         }
+        out.extend(args.into_iter().filter(|a| !a.is_empty()));
     }
     let rest = rest.trim();
     if !rest.is_empty() {
@@ -971,6 +989,62 @@ mod tests {
             ),
             "Objective completed: VzaCon001 objective 2"
         );
+    }
+
+    // A token's arguments are texts of their own, filled into its `%s`
+    // and `%d` in order (the outpost capture's tutorial lines nest the
+    // faction's name; PmcCon013's objective passes a number). Before,
+    // the first `]` closed the token: "Short ]", "short:5".
+    #[test]
+    fn nested_tokens_and_arguments_are_filled() {
+        let mut table = StringTable::default();
+        for (id, text) in [
+            ("Tutorial.OutpostCapture.Key1", "Side: %s[n]second line"),
+            (
+                "Tutorial.OutpostCapture.Key3",
+                "Call [green] %s[white][n]for %s men",
+            ),
+            ("Generic.Factions.Oil.Short", "Oilco"),
+            ("Generic.Factions.Oil.Adjectival", "Oily"),
+            ("support.soldierdelivery.oc.name", "Team A"),
+            ("pmccon013.objective.short", "Lift it %d m"),
+        ] {
+            table
+                .strings
+                .insert(m2_assets::name_hash(id), text.to_owned());
+        }
+        table.strings.insert(0x8c4d_842e, "Jeep".to_owned());
+        assert_eq!(
+            render(
+                "[Tutorial.OutpostCapture.Key1:[Generic.Factions.Oil.Short]]",
+                &table
+            ),
+            "Side: Oilco\nsecond line"
+        );
+        assert_eq!(
+            render(
+                "[Tutorial.OutpostCapture.Key3:[support.soldierdelivery.oc.name]:[Generic.Factions.Oil.Adjectival]]",
+                &table
+            ),
+            "Call [green] Team A[white]\nfor Oily men"
+        );
+        assert_eq!(
+            render("[pmccon013.objective.short:5]", &table),
+            "Lift it 5 m"
+        );
+        // An argument by its key hash.
+        assert_eq!(
+            render("[Tutorial.OutpostCapture.Key1:[0x8c4d842e]]", &table),
+            "Side: Jeep\nsecond line"
+        );
+        // Without the table: the ids made readable, arguments after.
+        assert_eq!(
+            readable("[Tutorial.OutpostCapture.Key1:[Generic.Factions.Oil.Short]] (1/2)"),
+            "Key1 Short (1/2)"
+        );
+        assert_eq!(readable("[pmccon013.objective.short:5]"), "short 5");
+        // A token that never closes stays as written.
+        assert_eq!(readable("Go [Test.Open:[x]"), "Go [Test.Open:[x]");
     }
 
     #[test]
