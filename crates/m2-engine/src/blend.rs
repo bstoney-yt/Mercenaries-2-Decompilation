@@ -85,7 +85,10 @@
 //! The beta has no sprint clip bound, so its [`LocoGait::Sprint`] plays the
 //! run's (not from the original).
 //!
-//! **Not ported**: the backward mode's gaits, the node's lean and the
+//! Turning on the run the node leans the body into the turn
+//! ([`RunLean`]).
+//!
+//! **Not ported**: the backward mode's gaits, the
 //! turn-in-place clips of the standing mode, and the carry gaits (the
 //! node's second set, picked by a flag in the human state, with its own
 //! threshold halfway between `CarryWalkSpeed` and `CarryJogSpeed`).
@@ -149,6 +152,101 @@ pub fn gait(paces: [f32; 4], speed: f32) -> LocoGait {
         LocoGait::Run
     } else {
         LocoGait::Sprint
+    }
+}
+
+/// The locomotion node's lean into a turn on the run. From the 360 code
+/// (`LocoNode_UpdateLean` 0x82806D00, stepped by `LocoNode_Step`
+/// 0x828071A8 unless the node is aimed or strafing):
+///
+/// - Moving at least [`RunLean::MIN_SPEED`] m/s level, turning at least
+///   [`RunLean::MIN_RATE`] rad/s, the side is minus the turn's sign. Once
+///   one side has held [`RunLean::HOLD`] s (a turn the other way first
+///   restarts the count), the lean heads for it. The count only clears
+///   when she neither turns nor leans, so a held lean swaps sides at once.
+/// - The lean moves towards its side at [`RunLean::IN`] a second, and back
+///   to 0 at [`RunLean::OUT`], is smoothstepped (0x82B4DB0C is set) and
+///   scaled by [`RunLean::ANGLE`] (0x82DE8810, set by a static
+///   initializer at 0x82906508 to 3 x pi/180).
+/// - The post node over the graph (`AnimPost` 0x82802780, its solve
+///   0x828025F0) turns the root bone by it about the model's z axis (its
+///   +0x30), so the whole body rolls about the feet.
+///
+/// The turn is that of her heading, `atan2(x, z)`, a frame's change over
+/// the frame's time (the node's direction after half a second forward
+/// is the human's facing).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunLean {
+    /// The eased lean, -1 to 1 (node +0x15D0).
+    value: f32,
+    /// The side being held (+0x15D4).
+    side: f32,
+    /// How long it has been held, s (+0x15D8).
+    held: f32,
+    /// The roll, radians (+0x15CC).
+    angle: f32,
+}
+
+impl RunLean {
+    /// Slowest level speed that leans, m/s (0x82DE8820).
+    pub const MIN_SPEED: f32 = 1.5;
+    /// Slowest turn that leans, rad/s (0x82DE8824).
+    pub const MIN_RATE: f32 = 0.1;
+    /// How long a turn holds one way before the lean starts, s (0x82DE881C).
+    pub const HOLD: f32 = 0.25;
+    /// Rate into the lean, per second (0x82DE8814).
+    pub const IN: f32 = 4.0;
+    /// Rate back out of it, per second (0x82DE8818).
+    pub const OUT: f32 = 2.0;
+    /// The full lean, radians: 3 degrees.
+    pub const ANGLE: f32 = 3.0 * std::f32::consts::PI / 180.0;
+
+    /// Steps the lean `dt` seconds with her level `speed` (m/s), her
+    /// heading's change `turned` (radians, wrapped to +-pi) and whether the
+    /// node is aimed or strafing; gives the roll, radians.
+    pub fn step(&mut self, dt: f32, speed: f32, turned: f32, aimed: bool) -> f32 {
+        let mut target = 0.0;
+        let mut turning = false;
+        if !aimed && speed >= Self::MIN_SPEED {
+            let rate = if dt > 0.0 { turned / dt } else { 0.0 };
+            if rate.abs() >= Self::MIN_RATE {
+                turning = true;
+                let side = -rate.signum();
+                if self.held < Self::HOLD {
+                    if self.held == 0.0 {
+                        self.side = side;
+                    }
+                    if side == self.side {
+                        self.held += dt;
+                    } else {
+                        self.held = 0.0;
+                    }
+                }
+                if self.held >= Self::HOLD {
+                    target = side;
+                }
+            }
+        }
+        if target == 0.0 && self.angle == 0.0 {
+            if !turning {
+                self.held = 0.0;
+            }
+        } else {
+            let rate = if target == 0.0 { Self::OUT } else { Self::IN };
+            let step = rate * dt;
+            self.value += (target - self.value).clamp(-step, step);
+            let t = self.value.abs();
+            self.angle = (3.0 - 2.0 * t) * t * t * self.value.signum() * Self::ANGLE;
+            if self.value == 0.0 {
+                self.angle = 0.0;
+            }
+        }
+        self.angle
+    }
+
+    /// The roll, radians: positive turns the model's y axis towards -x.
+    pub fn angle(&self) -> f32 {
+        self.angle
     }
 }
 
@@ -229,6 +327,57 @@ pub fn time(previous: Option<u32>, next: u32) -> f32 {
 mod tests {
     use super::*;
     use m2_assets::name_hash;
+
+    #[test]
+    fn the_run_leans_into_a_held_turn_and_back() {
+        let dt = 1.0 / 60.0;
+        let mut lean = RunLean::default();
+        // Turning left (heading growing) at 1 rad/s, running at 5 m/s.
+        let mut a = 0.0;
+        for _ in 0..14 {
+            a = lean.step(dt, 5.0, dt, false);
+        }
+        // Not before a quarter of a second.
+        assert_eq!(a, 0.0);
+        for _ in 0..60 {
+            a = lean.step(dt, 5.0, dt, false);
+        }
+        // Then all the way, the side away from the turn's sign: -3 degrees.
+        assert!((a + RunLean::ANGLE).abs() < 1e-6, "{a}");
+        // Straight again it eases back, at half the rate in.
+        let mut n = 0;
+        while lean.step(dt, 5.0, 0.0, false) != 0.0 {
+            n += 1;
+        }
+        assert!((29..=31).contains(&n), "{n} frames");
+    }
+
+    #[test]
+    fn walking_aiming_or_turning_slowly_does_not_lean() {
+        let dt = 1.0 / 60.0;
+        for (speed, turn, aimed) in [(1.4, 1.0, false), (5.0, 0.09, false), (5.0, 1.0, true)] {
+            let mut lean = RunLean::default();
+            for _ in 0..120 {
+                assert_eq!(lean.step(dt, speed, turn * dt, aimed), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_lean_swaps_sides_at_once() {
+        let dt = 1.0 / 60.0;
+        let mut lean = RunLean::default();
+        for _ in 0..60 {
+            lean.step(dt, 5.0, dt, false);
+        }
+        // The count stays full, so turning right heads straight for +1.
+        let a = lean.step(dt, 5.0, -dt, false);
+        assert!(a > -RunLean::ANGLE, "{a}");
+        for _ in 0..60 {
+            lean.step(dt, 5.0, -dt, false);
+        }
+        assert!((lean.angle() - RunLean::ANGLE).abs() < 1e-6);
+    }
 
     #[test]
     fn action_hashes_are_their_names() {
