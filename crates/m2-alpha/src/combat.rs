@@ -5117,6 +5117,7 @@ impl Combat {
             &rig.skeleton.name_hashes,
             &rig.skeleton.parents,
             &world,
+            Some(&rig.skeleton.inverse_bind),
             f.player
                 .launch
                 .take()
@@ -5500,6 +5501,7 @@ impl Combat {
                         &rig.skeleton.name_hashes,
                         &rig.skeleton.parents,
                         &world,
+                        Some(&rig.skeleton.inverse_bind),
                         Vec3::ZERO,
                     );
                     f.player.ragdoll = Some(id);

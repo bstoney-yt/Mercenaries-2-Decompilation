@@ -525,6 +525,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     }
 
     let gui = lib("Gui")?;
+    // (owner, guid): where the object shows, 640x480 ([`crate::gui_location`]).
+    crate::gui_location::install(lua, &gui, world)?;
     // (size, view): the size as a byte, 32 if not given (8231C350).
     add(&gui, "SetPickupMarkerSize", |hud, _, a| {
         let size = number(a.first()).map_or(32, |n| n as i64 as u8);
