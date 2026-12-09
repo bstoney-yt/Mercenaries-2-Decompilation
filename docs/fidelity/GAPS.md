@@ -308,6 +308,25 @@ Animation/movement · P2
 8. **Risk:** High for appearance, since this can replace picks Brendan has
    approved. Don't switch a pick without a footage check.
 
+**Update 2026-12-08 (gait coverage report):** the example
+`crates/m2-engine/examples/gaitcoverage.rs` resolves every gait of the
+three heroes and of the 20 `HumanAnimationSet`s (with the soldiers' blank
+one), rifle and unarmed, three ways: by root speed, by the alpha's gait
+key clip, and by the handle the 360's locomotion node names
+(`Upright_Walk_Forward`, `Upright_Jog_Forward`, `Upright_Run_Forward`,
+`Upright_Sprint_Forward`; from the 360 code, the node's list at
+0x82B4DA98) through the 360's row ranking (82410A18, 82411638, 82801508).
+Of 215 gaits, 212 agree: every key's first row names the 360's handle,
+and the alpha plays a clip of the row the 360 would pick. The 3 that
+disagree are all Jennifer's, where the alpha keeps her footage-matched
+picks over her own rifle rows: idle `01ca8a69` (listed only in Mattias's
+unarmed row 960; the table gives her row 1277), walk `067ab57f`
+(another set's unarmed row 1439; hers is row 1284, `3f845392`) and run
+`10912665` (Mattias's rifle row 976; hers is row 1285, `e34014c3`). Her
+sprint and full sprint, Mattias's and Chris's gaits, and the people's
+already come from the table. The fix (her gaits by the table) waits for
+a footage check, as the risk line below asks.
+
 ### A4
 
 **Upper/lower-body layering** · Animation/movement · P2
