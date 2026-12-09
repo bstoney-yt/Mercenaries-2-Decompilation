@@ -254,6 +254,21 @@ const CHATTER_TAGS: [(&str, &str); 6] = [
     ("Oil", "OC"),
     ("Pir", "Pirate"),
 ];
+/// A death's object event is seen within this, m (inferred: 4 x a
+/// person's box diagonal, as the pump gives objects with a victim value).
+const DEATH_SEEN: f32 = 8.0;
+
+/// What an object event of a death was ([`People::post_deaths`]).
+#[derive(Clone, Debug, PartialEq)]
+enum Destroyed {
+    Person(usize),
+    Vehicle {
+        words: Vec<u32>,
+        hers: bool,
+        side: Option<&'static str>,
+    },
+}
+
 /// A sighting remark is `Spot` from this far, metres; nearer, 0x939E5ED5
 /// (0x820BAEEC).
 const SPOT_NEAR: f32 = 10.0;
@@ -1621,6 +1636,8 @@ pub struct Npc {
     /// He said the closing-in callout this update (its mode is 2: it
     /// draws answers, [`m2_engine::mind_timers::remark_signal`]).
     closing_in_said: bool,
+    /// His death is posted as an object event ([`People::post_deaths`]).
+    death_posted: bool,
     /// Killed since [`People::take_deaths`] last looked.
     died: bool,
     /// Turning done standing still lately, radians, fading by half every
@@ -1725,10 +1742,31 @@ pub enum Shout {
     Alert,
     /// A civilian running from gunfire.
     Flee,
-    /// A line of his chatter table ([`m2_engine::chatter_lines`]), by its
-    /// cue in his voice set: a sighting remark, the closing-in callout or
-    /// an answer to a squadmate's.
-    Line(u32),
+}
+
+/// What a chatter line's talker slot brings when its hold runs out
+/// (`Chatter_TickTalking` 0x82253A58): the speaker, the line's event and
+/// target, and the mode it was posted with (2 or 3: a stimulus,
+/// [`m2_engine::mind_timers::remark_signal`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineTag {
+    pub speaker: usize,
+    pub event: u32,
+    pub who: Option<u32>,
+    pub mode: u8,
+}
+
+/// A chatter line posted (`Chatter_Post` 0x82253960): the sets of the
+/// speaker's table that match it, where it is said, how far it is heard
+/// and its priority. Its line is chosen when it plays
+/// ([`crate::sound::GameAudio::flush_barks`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinePost {
+    pub sets: Vec<m2_assets::chatter::ChatterSet>,
+    pub at: Vec3,
+    pub radius: f32,
+    pub priority: u8,
+    pub tag: LineTag,
 }
 
 /// A person's number from where they came in and which way they faced:
@@ -2040,6 +2078,7 @@ impl Npc {
             anchor: None,
             alarm: None,
             put_out: false,
+            death_posted: false,
             down: None,
             brain,
             spun: 0.0,
@@ -5048,9 +5087,13 @@ pub struct People {
     pub skipped: u64,
     /// Sighting calls made, since the start (log).
     pub sighting_calls: u64,
-    /// Chatter lines to say, for [`People::take_shouts`]: who, and the
-    /// line's cue.
-    lines: Vec<(usize, u32)>,
+    /// Chatter lines posted this update, for [`People::take_posts`].
+    posts: Vec<LinePost>,
+    /// The scene vehicle (as [`People::traffic`] numbers its cars) she
+    /// drives, if any.
+    pub her_car: Option<usize>,
+    /// The object deaths posted as stimuli: what each was, by event id.
+    deaths: HashMap<u32, Destroyed>,
     /// Answers said, since the start (log).
     pub answers_said: u64,
     /// Each army's chatter table ([`People::set_chatter`]).
@@ -6132,11 +6175,57 @@ impl People {
         }
     }
 
-    /// What person `i`'s chatter keys see of `who` (0x821AC6F8): her as
-    /// `Merc`, `Hero` and her hero's word; a soldier as `Soldier`; how he
-    /// stands to them; his army's tag.
+    /// The words true of her (`Merc`, `Hero` and 0xF5DB72BE for a
+    /// `Human` tagged `Hero`; her hero's name).
+    fn her_words(&self) -> Vec<u32> {
+        use m2_engine::chatter_lines::TargetWord;
+        [
+            TargetWord::Merc.hash(),
+            TargetWord::Hero.hash(),
+            0xf5db_72be,
+        ]
+        .into_iter()
+        .chain(self.her_word)
+        .collect()
+    }
+
+    /// The words true of person `j` to speaker `i` (`Chatter_TargetMatches`
+    /// 0x82254450): `Self`, `Soldier` (or `Civilians` for one who is not,
+    /// inferred), his faction's people, `Friend` or `Enemy`.
+    fn person_words(&self, i: usize, j: usize) -> Vec<u32> {
+        use m2_engine::chatter_lines::{TargetWord, faction_word};
+        let m = &self.npcs[j];
+        let mut words = Vec::new();
+        if i == j {
+            words.push(TargetWord::Myself.hash());
+        }
+        words.push(if m.soldier {
+            TargetWord::Soldier.hash()
+        } else {
+            TargetWord::Civilians.hash()
+        });
+        if let Some(w) = m
+            .faction
+            .and_then(|f| CHATTER_TAGS.iter().find(|t| t.0 == f))
+            .and_then(|t| faction_word(t.1))
+        {
+            words.push(w);
+        }
+        if i != j {
+            words.push(if self.enemies(i, j) {
+                TargetWord::Enemy.hash()
+            } else {
+                TargetWord::Friend.hash()
+            });
+        }
+        words
+    }
+
+    /// What person `i`'s chatter keys see of `who` as the target
+    /// (0x821AC6F8): her words, or a person's ([`People::person_words`]);
+    /// how he stands to them; his army's tag.
     fn chatter_facts(&self, i: usize, who: Option<u32>) -> m2_engine::chatter_lines::Facts {
-        use m2_engine::chatter_lines::{Facts, TargetWord};
+        use m2_engine::chatter_lines::Facts;
         let n = &self.npcs[i];
         let speaker_tag = n.faction.and_then(|f| {
             CHATTER_TAGS
@@ -6146,17 +6235,12 @@ impl People {
         });
         let (target, hostile) = match who {
             Some(HER) => (
-                [TargetWord::Merc.hash(), TargetWord::Hero.hash()]
-                    .into_iter()
-                    .chain(self.her_word)
-                    .collect(),
+                self.her_words(),
                 Some(n.alert || n.slot.who == Some(HER)).filter(|&h| h),
             ),
             Some(w) => match self.npcs.iter().position(|m| m.shooter == w) {
-                Some(j) if self.npcs[j].soldier => {
-                    (vec![TargetWord::Soldier.hash()], Some(self.enemies(i, j)))
-                }
-                _ => (Vec::new(), None),
+                Some(j) => (self.person_words(i, j), Some(self.enemies(i, j))),
+                None => (Vec::new(), None),
             },
             None => (Vec::new(), None),
         };
@@ -6164,15 +6248,24 @@ impl People {
             target,
             hostile,
             speaker_tag,
+            ..Facts::default()
         }
     }
 
-    /// Person `i` barks a line of his chatter table for `event` about
-    /// `who` (`Chatter_Post` 0x82253960 to `Chatter_TryPlay` 0x82253B70):
-    /// heard only by her within `radius` (`ChatterList_AddInRange`
-    /// 0x82253888); a line from the sets that match
-    /// ([`m2_engine::chatter_lines::choose`]). Whether one was said.
-    fn bark(&mut self, i: usize, event: u32, who: Option<u32>, radius: f32) -> bool {
+    /// Person `i` posts a chatter line for `event` (`Chatter_Post`
+    /// 0x82253960) with `facts`, naming `who`, heard within `radius`,
+    /// with `mode` for its hold's end: posted if he is alive, she is within
+    /// `radius` (`ChatterList_AddInRange` 0x82253888) and some set of his
+    /// table matches. Its line is chosen when it plays.
+    fn post(
+        &mut self,
+        i: usize,
+        event: u32,
+        facts: &m2_engine::chatter_lines::Facts,
+        who: Option<u32>,
+        radius: f32,
+        mode: u8,
+    ) -> bool {
         let n = &self.npcs[i];
         if !n.alive
             || self
@@ -6184,79 +6277,200 @@ impl People {
         let Some(table) = n.faction.and_then(|f| self.chatter.get(f)) else {
             return false;
         };
-        let facts = self.chatter_facts(i, who);
-        let rng = &mut self.rng;
-        let Some(cue) =
-            m2_engine::chatter_lines::choose(table, event, &facts, &|_| false, &mut || rng.next())
-        else {
+        let sets = m2_engine::chatter_lines::matching(table, event, facts);
+        if sets.is_empty() {
             return false;
-        };
-        eprintln!("chatter: {i} says {cue:08x} for event {event:08x}");
-        self.lines.push((i, cue));
+        }
+        self.posts.push(LinePost {
+            sets,
+            at: n.character.position + Vec3::Y * 1.7,
+            radius,
+            priority: m2_engine::chatter_lines::priority(event),
+            tag: LineTag {
+                speaker: i,
+                event,
+                who,
+                mode,
+            },
+        });
         true
+    }
+
+    /// The chatter lines posted since the last call.
+    pub fn take_posts(&mut self) -> Vec<LinePost> {
+        std::mem::take(&mut self.posts)
     }
 
     /// Remarks on first sightings (`Chatter_FromStimulus` 0x822D2B20, from
     /// 0x822DAEE8): `Spot` (0x7962CAF5) for one 10 m or more away,
-    /// 0x939E5ED5 for one nearer, heard within 25 m (0x820F02E4). Both
-    /// are posted with mode 2, so once said the speaker's remark step
-    /// sends kind 0x60 through timer 8 naming the one seen (0x822DAA18);
-    /// each mind that senses it says line 0x5BB12A5A about him, at 50 m
-    /// (0x822DE528). Ours counts a line said when it is chosen.
+    /// 0x939E5ED5 for one nearer, heard within 25 m (0x820F02E4), posted
+    /// with mode 2: once the line's hold ends, [`People::line_ended`].
     fn remark_sightings(&mut self, spotted: &[(usize, u32, f32)]) {
-        use m2_engine::mind_timers::{ANSWER_RADIUS, REMARK_939E, SPOT, UP, answer, remark_signal};
+        use m2_engine::mind_timers::{REMARK_939E, SPOT};
         for &(i, who, d) in spotted {
             let event = if d < SPOT_NEAR { REMARK_939E } else { SPOT };
-            if !self.bark(i, event, Some(who), SPOT_RADIUS) {
-                continue;
-            }
-            let Some(sender) = remark_signal(event, 2) else {
-                continue;
-            };
-            if !self.npcs[i].stim_timers.emit(sender.timer, self.rng.next()) {
-                continue;
-            }
-            let at = self.npcs[i].character.position + Vec3::Y * UP;
-            let line = answer(sender.kind).unwrap_or_default();
-            for j in self.hearers(i, at, sender.scale) {
-                if self.npcs[j].soldier && self.bark(j, line, Some(who), ANSWER_RADIUS) {
-                    self.answers_said += 1;
-                }
+            let facts = self.chatter_facts(i, Some(who));
+            self.post(i, event, &facts, Some(who), SPOT_RADIUS, 2);
+        }
+    }
+
+    /// A soldier's closing-in callout (0x822C53F8): his line for it, heard
+    /// within 50 m, posted with mode 2.
+    fn answer_callouts(&mut self) {
+        use m2_engine::chatter_lines::Facts;
+        use m2_engine::mind_timers::{ANSWER_RADIUS, CLOSING_IN};
+        for i in 0..self.npcs.len() {
+            if std::mem::take(&mut self.npcs[i].closing_in_said) {
+                let facts = self.chatter_facts(i, None);
+                let facts = Facts {
+                    speaker_tag: facts.speaker_tag,
+                    ..Facts::default()
+                };
+                self.post(i, CLOSING_IN, &facts, None, ANSWER_RADIUS, 2);
             }
         }
     }
 
-    /// Answers to the closing-in callout: his line for it (heard within
-    /// 50 m) is posted with mode 2, so once said the speaker's remark step
-    /// sends kind 0x68 through timer 9 (0x822DAA18); each soldier that
-    /// senses it ([`People::hearers`], loudness 0.7) says line 0xDC7060F2
-    /// back, heard within 50 m (0x822DE528). Ours counts a line said when
-    /// it is chosen, not once it has played (0x822F9260).
-    fn answer_callouts(&mut self) {
-        use m2_engine::mind_timers::{ANSWER_RADIUS, CLOSING_IN, UP, answer, remark_signal};
-        let Some(sender) = remark_signal(CLOSING_IN, 2) else {
+    /// A line's hold has run out (`Chatter_TickTalking` 0x82253A58 to
+    /// 0x822F9260): with mode 2 or 3, the speaker's remark step sends its
+    /// stimulus (0x822DAA18; kind 0x60 through timer 8 for `Spot` and
+    /// 0x939E5ED5, 0x68 through timer 9 for the closing-in callout), and
+    /// each soldier who senses it answers (0x822DE528): 0x5BB12A5A about
+    /// the one the line named, or 0xDC7060F2, heard within 50 m, mode 0.
+    pub fn line_ended(&mut self, tag: LineTag) {
+        use m2_engine::mind_timers::{ANSWER_RADIUS, UP, answer, remark_signal};
+        let i = tag.speaker;
+        let Some(sender) = remark_signal(tag.event, tag.mode) else {
             return;
         };
-        for i in 0..self.npcs.len() {
-            if !std::mem::take(&mut self.npcs[i].closing_in_said)
-                || !self.bark(i, CLOSING_IN, None, ANSWER_RADIUS)
-                || !self.npcs[i].stim_timers.emit(sender.timer, self.rng.next())
-            {
+        if !self.npcs.get(i).is_some_and(|n| n.alive && n.can_war())
+            || !self.npcs[i].stim_timers.emit(sender.timer, self.rng.next())
+        {
+            return;
+        }
+        let at = self.npcs[i].character.position + Vec3::Y * UP;
+        let Some(line) = answer(sender.kind) else {
+            return;
+        };
+        let mut said = 0;
+        for j in self.hearers(i, at, sender.scale) {
+            if !self.npcs[j].soldier {
                 continue;
             }
-            let at = self.npcs[i].character.position + Vec3::Y * UP;
-            let line = answer(sender.kind).unwrap_or_default();
-            let mut said = 0;
-            for j in self.hearers(i, at, sender.scale) {
-                if self.npcs[j].soldier && self.bark(j, line, None, ANSWER_RADIUS) {
-                    said += 1;
-                }
+            let facts = self.chatter_facts(j, tag.who.filter(|_| sender.kind == 0x60));
+            if self.post(j, line, &facts, tag.who, ANSWER_RADIUS, 0) {
+                said += 1;
             }
-            if said > 0 {
-                eprintln!("minds: {said} answer a closing-in callout ({line:08x})");
-            }
-            self.answers_said += said;
         }
+        if said > 0 {
+            eprintln!("minds: {said} answer a {:08x} line ({line:08x})", tag.event);
+        }
+        self.answers_said += said;
+    }
+
+    /// Those a vehicle struck who are still standing, each by the car's
+    /// number in [`People::traffic`]: a contact stimulus tied to them
+    /// (0x822F2AE0, kind 0x23) that each remarks on as `Damage`
+    /// (`Chatter_FromStimulus`): himself the target, the vehicle's driver
+    /// the second object (her, if she drives it; inferred: none for
+    /// another's), the vehicle the third; heard within 50 m.
+    fn remark_struck(&mut self, struck: &[(usize, usize)]) {
+        use m2_engine::chatter_lines::{DAMAGE, TargetWord};
+        for &(j, car) in struck {
+            let mut facts = self.chatter_facts(j, Some(self.npcs[j].shooter));
+            if self.her_car == Some(car) {
+                facts.second = self.her_words();
+            }
+            facts.third = vec![TargetWord::Vehicle.hash()];
+            let me = self.npcs[j].shooter;
+            self.post(j, DAMAGE, &facts, Some(me), 50.0, 0);
+        }
+    }
+
+    /// One thrown out of his seat by her hijack (`Vehicle.HijackComplete`
+    /// 0x82347AD8 to 0x822A39E8 to 0x822F2EC8): the first of them says
+    /// `Hijack` about himself, she the second object, heard within 50 m.
+    pub fn say_hijacked(&mut self, j: usize) {
+        use m2_engine::chatter_lines::HIJACK;
+        let Some(n) = self.npcs.get(j) else {
+            return;
+        };
+        let me = n.shooter;
+        let mut facts = self.chatter_facts(j, Some(me));
+        facts.second = self.her_words();
+        self.post(j, HIJACK, &facts, Some(me), 50.0, 0);
+    }
+
+    /// The newly dead, each as an object event (death queue 0x831B21C0
+    /// to `Stimulus_PumpEvents` 0x822F2F90, kind 0x2B): heard within 40 m,
+    /// seen within [`DEATH_SEEN`] (inferred: 4 x a person's box diagonal).
+    fn post_deaths(&mut self) {
+        for j in 0..self.npcs.len() {
+            let n = &mut self.npcs[j];
+            if n.alive || n.death_posted {
+                continue;
+            }
+            n.death_posted = true;
+            let at = n.character.position + Vec3::Y;
+            let id = self.stimuli.object_event(at, DEATH_SEEN, 0.0);
+            self.deaths.insert(id, Destroyed::Person(j));
+        }
+    }
+
+    /// A vehicle wrecked at `at`: an object event like a death, with the
+    /// words true of it (`words`), whether it is hers, and its riders' army.
+    pub fn vehicle_destroyed(
+        &mut self,
+        at: Vec3,
+        words: Vec<u32>,
+        hers: bool,
+        side: Option<&'static str>,
+    ) {
+        let id = self.stimuli.object_event(at, DEATH_SEEN, 0.0);
+        self.deaths
+            .insert(id, Destroyed::Vehicle { words, hers, side });
+    }
+
+    /// Minds that noticed an object's death remark on it as `Destroy`
+    /// (`Chatter_FromStimulus` 0x822D2B20, the death's percept): the dead
+    /// the target (inferred: the code names what 0x823F7B88 finds of the
+    /// record's +0x48), no second object, heard within 50 m.
+    fn remark_deaths(&mut self, noticed: &[(usize, m2_engine::stimulus::Event, f32)]) {
+        use m2_engine::chatter_lines::{DESTROY, Facts};
+        for &(i, e, _) in noticed {
+            if e.kind != m2_engine::stimulus::EventKind::ObjectEvent {
+                continue;
+            }
+            let Some(dead) = self.deaths.get(&e.id).cloned() else {
+                continue;
+            };
+            let base = self.chatter_facts(i, None);
+            let (facts, who) = match dead {
+                Destroyed::Person(j) => {
+                    let who = self.npcs[j].shooter;
+                    (self.chatter_facts(i, Some(who)), Some(who))
+                }
+                Destroyed::Vehicle { words, hers, side } => {
+                    let n = &self.npcs[i];
+                    let hostile = if hers {
+                        Some(n.alert || n.slot.who == Some(HER)).filter(|&h| h)
+                    } else {
+                        side.map(|f| n.faction.is_some_and(|me| me != f) && self.hostile(i, f))
+                    };
+                    (
+                        Facts {
+                            target: words,
+                            hostile,
+                            ..base
+                        },
+                        None,
+                    )
+                }
+            };
+            self.post(i, DESTROY, &facts, who, 50.0, 0);
+        }
+        self.deaths
+            .retain(|id, _| self.stimuli.events.iter().any(|e| e.id == *id));
     }
 
     pub fn enemies(&self, i: usize, j: usize) -> bool {
@@ -6320,6 +6534,7 @@ impl People {
         self.her_last = threat;
         let her_lane = lane_of(her_speed);
         let horn = self.horn;
+        self.post_deaths();
         let events = self.stimuli.events.clone();
         let mut noticed: Vec<(usize, m2_engine::stimulus::Event, f32)> = Vec::new();
         let moving = self.moving_vehicles.clone();
@@ -6653,6 +6868,7 @@ impl People {
         self.hear_sighting_calls(&calls);
         self.remark_sightings(&spotted);
         self.answer_callouts();
+        self.remark_deaths(&noticed);
         self.boarded.extend(boarded);
         for (i, e, d) in noticed {
             *self.noticed.entry(e.kind).or_default() += 1;
@@ -7380,6 +7596,7 @@ impl People {
         let human = m2_assets::name_hash("Human");
         let kind = m2_assets::name_hash(m2_engine::durability::RAM_KIND);
         let mut killed = 0;
+        let mut struck = Vec::new();
         for (car, &(at, velocity, (lo, hi), mass)) in cars.iter().enumerate() {
             let speed = velocity.length();
             if speed < RUN_OVER {
@@ -7389,7 +7606,12 @@ impl People {
             let centre = at.transform_point3((lo + hi) * 0.5);
             let heading = velocity.with_y(0.0).normalize_or_zero();
             let width = (hi.x - lo.x) * 0.5;
-            for n in self.npcs.iter_mut().filter(|n| n.alive && n.landed) {
+            for (k, n) in self
+                .npcs
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, n)| n.alive && n.landed)
+            {
                 let p = n.character.position;
                 let local = to_car.transform_point3(p + Vec3::Y * 0.9);
                 if in_ram(local, (lo, hi)) {
@@ -7407,6 +7629,7 @@ impl People {
                     if n.hurt(damage, push) {
                         killed += usize::from(n.soldier);
                     } else {
+                        struck.push((k, car));
                         // Knocked aside, off the way it drives.
                         let rel = (p - centre).with_y(0.0);
                         let side = (rel - heading * rel.dot(heading))
@@ -7452,6 +7675,7 @@ impl People {
                 }
             }
         }
+        self.remark_struck(&struck);
         killed
     }
 
@@ -7459,13 +7683,7 @@ impl People {
     /// a civilian the first tick they run (once until they calm down).
     /// Index into `npcs`, what, and where (their head).
     pub fn take_shouts(&mut self) -> Vec<(usize, Shout, Vec3)> {
-        let mut out: Vec<_> = std::mem::take(&mut self.lines)
-            .into_iter()
-            .filter_map(|(i, cue)| {
-                let n = self.npcs.get(i).filter(|n| n.alive)?;
-                Some((i, Shout::Line(cue), n.character.position + Vec3::Y * 1.7))
-            })
-            .collect();
+        let mut out = Vec::new();
         for (i, n) in self.npcs.iter_mut().enumerate() {
             let calm = !n.alive || (!n.alert && n.flee.is_none());
             if calm {
@@ -10144,6 +10362,9 @@ pub(crate) mod tests {
             second: 100.0,
         };
         let merc = TargetWord::Merc.hash();
+        let me = TargetWord::Myself.hash();
+        let tank = TargetWord::Tank.hash();
+        let jen = TargetWord::Jen.hash();
         let hostile = m2_assets::name_hash("Hostile");
         let set = |keys: [u32; 6], id| ChatterSet {
             keys,
@@ -10155,63 +10376,112 @@ pub(crate) mod tests {
             set([0xdc70_60f2, n, n, n, n, n], 0x222),
             set([0x7962_caf5, merc, n, n, hostile, n], 0x333),
             set([0x5bb1_2a5a, merc, n, n, n, n], 0x444),
+            set([0xf443_4ade, me, n, n, n, n], 0x555),
+            set([0x8ae3_d3bd, tank, n, n, hostile, n], 0x666),
+            set([0xac89_2801, me, jen, n, n, n], 0x777),
         ];
         people
             .chatter
             .insert("Vza", ChatterTable { version: 3, sets });
         people.her_now = Some(Vec3::new(5.0, 0.0, 0.0));
+        people.her_word = Some(jen);
         people
     }
 
-    fn lines_said(people: &mut People) -> Vec<(usize, u32)> {
+    /// The posts since the last call: who, the event, and the one line
+    /// each set of it has.
+    fn posted(people: &mut People) -> Vec<(usize, u32, Vec<u32>)> {
         people
-            .take_shouts()
+            .take_posts()
             .into_iter()
-            .filter_map(|s| match s.1 {
-                Shout::Line(cue) => Some((s.0, cue)),
-                _ => None,
+            .map(|p| {
+                let lines = p.sets.iter().map(|s| s.lines[0].id).collect();
+                (p.tag.speaker, p.tag.event, lines)
             })
             .collect()
     }
 
-    // 0x822C53F8 / 0x822DAA18 / 0x822DE528: a closing-in callout, said
-    // where she hears it, draws its answer from a squadmate in earshot,
-    // not from one far off; the next within timer 9's period draws none.
+    // 0x822C53F8 / 0x82253A58 / 0x822DAA18 / 0x822DE528: a closing-in
+    // callout is posted with mode 2 at priority 1; once its hold ends, a
+    // squadmate in earshot answers (mode 0), one far off does not; the
+    // next within timer 9's period draws none.
     #[test]
-    fn a_closing_in_callout_is_answered_by_a_near_squadmate() {
+    fn a_closing_in_callout_is_answered_once_its_hold_ends() {
         let mut people = chatty_squad(&[0.0, 10.0, 80.0]);
         people.npcs[0].closing_in_said = true;
         people.answer_callouts();
-        assert_eq!(lines_said(&mut people), [(0, 0x111), (1, 0x222)]);
-        people.npcs[0].closing_in_said = true;
-        people.answer_callouts();
-        assert_eq!(
-            lines_said(&mut people),
-            [(0, 0x111)],
-            "timer 9 holds the answer"
-        );
+        let posts = people.take_posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!((posts[0].tag.mode, posts[0].priority), (2, 1));
+        assert_eq!(posts[0].sets[0].lines[0].id, 0x111);
+        assert!(posted(&mut people).is_empty(), "no answer before it plays");
+        people.line_ended(posts[0].tag);
+        assert_eq!(posted(&mut people), [(1, 0xdc70_60f2, vec![0x222])]);
+        people.line_ended(posts[0].tag);
+        assert!(posted(&mut people).is_empty(), "timer 9 holds the answer");
         assert_eq!(people.answers_said, 1);
     }
 
     // 0x822D2B20 / 0x822DAA18 / 0x822DE528: a soldier on to her who first
-    // sees her 20 m off says `Spot` of a hostile Merc; a squadmate answers
-    // about her. Out of her hearing (25 m) nothing is said.
+    // sees her 20 m off posts `Spot` of a hostile Merc; once it has
+    // played, a squadmate answers about her. Out of her hearing (25 m)
+    // or not on to her, nothing is posted.
     #[test]
     fn a_first_sighting_of_her_is_spotted_aloud_and_answered() {
         let mut people = chatty_squad(&[0.0, 10.0]);
         people.npcs[0].alert = true;
         people.remark_sightings(&[(0, HER, 20.0)]);
-        assert_eq!(lines_said(&mut people), [(0, 0x333), (1, 0x444)]);
-        assert_eq!(m2_assets::name_hash("jen"), m2_assets::name_hash("Jen"));
+        let posts = people.take_posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].tag.event, 0x7962_caf5);
+        assert_eq!(posts[0].radius, 25.0);
+        people.line_ended(posts[0].tag);
+        assert_eq!(posted(&mut people), [(1, 0x5bb1_2a5a, vec![0x444])]);
         let mut far = chatty_squad(&[0.0, 10.0]);
         far.npcs[0].alert = true;
         far.her_now = Some(Vec3::new(60.0, 0.0, 0.0));
         far.remark_sightings(&[(0, HER, 60.0)]);
-        assert!(lines_said(&mut far).is_empty());
-        // Not on to her: no hostile `Spot` set matches.
+        assert!(posted(&mut far).is_empty());
         let mut calm = chatty_squad(&[0.0, 10.0]);
         calm.remark_sightings(&[(0, HER, 20.0)]);
-        assert!(lines_said(&mut calm).is_empty());
+        assert!(posted(&mut calm).is_empty());
+    }
+
+    // 0x822F2AE0 / 0x822D2B20: one a vehicle knocks aside says `Damage`
+    // about himself (priority 2); 0x822A39E8 / 0x822F2EC8: the driver she
+    // throws out says `Hijack` about himself, she the second object.
+    #[test]
+    fn the_struck_and_the_hijacked_say_so_about_themselves() {
+        let mut people = chatty_squad(&[0.0]);
+        people.remark_struck(&[(0, 3)]);
+        let posts = people.take_posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!((posts[0].tag.event, posts[0].priority), (0xf443_4ade, 2));
+        people.say_hijacked(0);
+        assert_eq!(posted(&mut people), [(0, 0xac89_2801, vec![0x777])]);
+        people.her_word = None;
+        people.say_hijacked(0);
+        assert!(posted(&mut people).is_empty(), "the set needs her name");
+    }
+
+    // 0x822F2F90 / 0x822D2B20: her tank wrecked, a soldier on to her who
+    // notices its death says `Destroy` of a hostile tank; a soldier's
+    // death is posted once as an object event.
+    #[test]
+    fn a_noticed_wreck_is_remarked_on() {
+        use m2_engine::chatter_lines::TargetWord;
+        let mut people = chatty_squad(&[0.0, 3.0]);
+        people.npcs[0].alert = true;
+        let words = vec![TargetWord::Vehicle.hash(), TargetWord::Tank.hash()];
+        people.vehicle_destroyed(Vec3::new(8.0, 0.0, 0.0), words, true, None);
+        let e = *people.stimuli.events.last().unwrap();
+        assert_eq!(e.kind, m2_engine::stimulus::EventKind::ObjectEvent);
+        people.remark_deaths(&[(0, e, 8.0)]);
+        assert_eq!(posted(&mut people), [(0, 0x8ae3_d3bd, vec![0x666])]);
+        people.npcs[1].alive = false;
+        people.post_deaths();
+        people.post_deaths();
+        assert_eq!(people.deaths.len(), 2);
     }
 
     #[test]

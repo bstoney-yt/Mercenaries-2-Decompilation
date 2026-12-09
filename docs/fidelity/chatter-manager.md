@@ -70,12 +70,26 @@ constants in the code; each one named below matched exactly.
 - Traced: an object whose height goes past **±2,048 m** is sent to the
   removal queue 0x8357F9B8, unless the player is driving it
   (`Removal_CheckHeight` 0x822569C0).
-- The port: barks play through the sound system without a chatter
-  manager; no priority order and no line waits. Sighting remarks, the
-  closing-in callout and their answers choose their line from the
-  speaker's chatter table by event and keys (`m2_engine::chatter_lines`;
-  target words `Merc`, `Hero`, hero name, `Soldier` and the vehicle
-  classes, stance, speaker tag) and are heard only within their radius. The PC build has its own vsync setting.
+- Traced: a line's wait is its record's +4, which the table reader
+  (0x821ACB00) makes the line's last value rounded up (100 s in tables
+  before version 3, and in nearly every line of the shipped tables). A
+  bark that plays holds a talker slot for **15 s** (0x820B7B44); while
+  any slot is held, nothing else plays. When the hold runs out
+  (`Chatter_TickTalking`), a line posted with a stimulus (mode 2 or 3)
+  sends it to the speaker's mind. `Chatter_StopSpeaker` (0x82252F30, from
+  the death handler and event bus 0x835A7A10) ends a hold early with no
+  stimulus; what posts to that bus is not traced.
+- Traced: `Chatter_FromStimulus` (0x822D2B20) remarks on a mind's new
+  percepts: an object's (`Spot` or 0x939E5ED5), a contact's (0x23,
+  `Damage`: the struck object the target, the striking vehicle's driver
+  or the contact's +0x38 the second, the striker the third, 50 m), a
+  death's (0x2B, `Destroy`: what 0x823F7B88 finds of the record's +0x48,
+  50 m). `Hijack` is posted by the hijack itself (0x822F2EC8, from
+  `Vehicle.HijackComplete`): the first one thrown out speaks, of himself,
+  the hijacker the second object.
+- The port: the chatter manager above (`m2_engine::chatter`) with the
+  chatter lines (`m2_engine::chatter_lines`) choosing their line when they
+  play. The PC build has its own vsync setting.
 
 ## Target words (`Chatter_TargetMatches`, recovered code)
 
@@ -216,10 +230,10 @@ adaptive mode. Open: which preset the shipped settings file picks.
 | What | 360 | Rust |
 |---|---|---|
 | Bark range | 50 m from a player (per bark) | the same (`m2-engine` `chatter.rs`, 2026-12-09) |
-| Barks at once | one; priority 3, 2, 1, 0; losers dropped | the same; the port's shouts are all priority 0 (table 0x831335C0 not mapped) |
-| Line waits | 5 s default, 256 at most | 5 s for every bark line (the record's +4 wait not read) |
-| Target words | the words of the table above | none |
-| Death line | the `Destroy` set | none |
+| Barks at once | one; priority 3, 2, 1, 0; losers dropped; a 15 s talker hold | the same; chatter lines by their kind's priority, the stand-in shouts 0 |
+| Line waits | the line's own (+4), 5 s if 0, 256 at most | the same for chatter lines; 5 s for the stand-in shouts |
+| Target words | the words of the table above | `Self`, `Merc`, `Hero`, 0xF5DB72BE, hero names, `Soldier`, `Civilians`, the factions' people, `Friend`, `Enemy`, `Vehicle` and the classes, `Truck`; keys 2 and 3 |
+| Death line | the `Destroy` set | seen deaths and wrecks (`Destroy`), not the dying's own line |
 | Frame pacing | presets, 1-6 refreshes a frame | PC vsync on or off |
 | Exit spot | 8 headings 45° apart, first clear | not checked |
 | Out of world | removed past ±2,048 m | not checked |

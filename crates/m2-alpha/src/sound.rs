@@ -254,11 +254,17 @@ pub struct GameAudio {
     said: (Sender<Spoken>, Receiver<Spoken>),
     /// When each line now playing or decoding ends.
     speaking: Vec<Instant>,
-    /// The barks heard this frame ([`m2_engine::chatter`]): voice set and
-    /// where said.
-    chatter: m2_engine::chatter::Chatter<(u32, Vec3)>,
+    /// The barks heard this frame ([`m2_engine::chatter`]).
+    chatter: m2_engine::chatter::Chatter<Bark>,
     /// Bark lines (by stream) waiting before they may play again.
     bark_waits: m2_engine::chatter::Waits,
+    /// Chatter lines (by id) waiting before they may play again.
+    line_waits: m2_engine::chatter::Waits,
+    /// The talker slots held ([`m2_engine::chatter::Talkers`]), each with
+    /// the chatter line it played, if one.
+    talkers: m2_engine::chatter::Talkers<Option<crate::npc::LineTag>>,
+    /// Chatter lines whose hold ran out, for [`GameAudio::take_lines_ended`].
+    lines_ended: Vec<crate::npc::LineTag>,
     /// Who the player is: whose voice set their remarks come from.
     pub hero: Hero,
     /// When the hero may speak again.
@@ -770,6 +776,14 @@ fn remark_chance(remark: Remark) -> f32 {
     }
 }
 const REMARK_GAP: f32 = 10.0;
+/// A bark in the chatter manager's list: a stand-in shout of a voice set,
+/// or a chatter line.
+#[derive(Clone, Debug)]
+enum Bark {
+    Set(u32, Vec3),
+    Line(crate::npc::LinePost),
+}
+
 /// Shouts are the sets' short lines said where the speaker stands.
 const SHOUT_LONGEST: f32 = 3.5;
 
@@ -1449,6 +1463,9 @@ impl GameAudio {
             speaking: Vec::new(),
             chatter: Default::default(),
             bark_waits: Default::default(),
+            line_waits: Default::default(),
+            talkers: Default::default(),
+            lines_ended: Vec::new(),
             hero: Hero::default(),
             quiet_until: Instant::now(),
             clip_sounds: None,
@@ -1884,27 +1901,86 @@ impl GameAudio {
     /// her at `ear` only within the chatter radius (50 m): it joins the
     /// frame's list ([`GameAudio::flush_barks`]).
     pub fn shout(&mut self, set: u32, at: Vec3, ear: Vec3, priority: u8) {
-        self.chatter.add(ear, at, None, priority, (set, at));
+        self.chatter
+            .add(ear, at, None, priority, Bark::Set(set, at));
     }
 
-    /// The frame's barks (`Chatter_Flush` 0x82253FC0): none while someone
-    /// is talking; otherwise tried forced first, then by priority, until
-    /// one plays; the rest are dropped. Lines' waits run down by `dt`.
+    /// A chatter line posted ([`crate::npc::LinePost`]), heard by her at
+    /// `ear` within its radius: it joins the frame's list.
+    pub fn post_line(&mut self, post: crate::npc::LinePost, ear: Vec3) {
+        let (at, radius, priority) = (post.at, post.radius, post.priority);
+        self.chatter
+            .add(ear, at, Some(radius), priority, Bark::Line(post));
+    }
+
+    /// The frame's barks (`Chatter_Flush` 0x82253FC0): none while a talker
+    /// slot is held; otherwise tried forced first, then by priority, until
+    /// one plays; the rest are dropped. One that plays holds a slot for
+    /// 15 s ([`m2_engine::chatter::HOLD`]). Waits and holds run down by
+    /// `dt`.
     pub fn flush_barks(&mut self, dt: f32) {
         self.bark_waits.tick(dt);
-        let now = Instant::now();
-        self.speaking.retain(|end| *end > now);
-        let talking = !self.speaking.is_empty();
-        for (set, at) in self.chatter.flush(talking) {
-            if self.bark(set, Some(at)) {
+        self.line_waits.tick(dt);
+        let ended = self.talkers.tick(dt);
+        self.lines_ended.extend(ended.into_iter().flatten());
+        let talking = self.talkers.talking();
+        for bark in self.chatter.flush(talking) {
+            let played = match bark {
+                Bark::Set(set, at) => self.bark(set, Some(at)).then_some(None),
+                Bark::Line(post) => self.play_line(&post).then_some(Some(post.tag)),
+            };
+            if let Some(tag) = played {
+                self.talkers.start(tag);
                 break;
             }
         }
     }
 
+    /// The chatter lines whose talker hold ran out since the last call
+    /// ([`crate::npc::People::line_ended`]).
+    pub fn take_lines_ended(&mut self) -> Vec<crate::npc::LineTag> {
+        std::mem::take(&mut self.lines_ended)
+    }
+
+    /// Plays a line of `post`'s sets (`Chatter_TryPlay` 0x82253B70): one
+    /// not waiting ([`m2_engine::chatter_lines::choose`]) whose cue a
+    /// voice set holds; it then waits its own time. Whether one played.
+    /// Inferred: a line whose cue no resident voice set has is passed
+    /// over for the next.
+    fn play_line(&mut self, post: &crate::npc::LinePost) -> bool {
+        let mut tried: Vec<u32> = Vec::new();
+        loop {
+            let waits = self.line_waits.clone();
+            let mut rolls = [0.0f32; 64];
+            for r in &mut rolls {
+                *r = self.random();
+            }
+            let mut k = 0;
+            let Some((id, wait)) = m2_engine::chatter_lines::choose(
+                &post.sets,
+                &|l| waits.waiting(l) || tried.contains(&l),
+                &mut || {
+                    k += 1;
+                    rolls[(k - 1) % rolls.len()]
+                },
+            ) else {
+                return false;
+            };
+            if self.play_cue(id, post.at) {
+                self.line_waits.start(id, wait);
+                eprintln!(
+                    "chatter: {} says {id:08x} for event {:08x}",
+                    post.tag.speaker, post.tag.event
+                );
+                return true;
+            }
+            tried.push(id);
+        }
+    }
+
     /// Says a short line of voice set `set` where `at` is (`None`: flat),
     /// one not waiting; whether one was said. The line then waits 5 s
-    /// (the line record's own wait, +4, is not read).
+    /// (the port's stand-in shouts have no chatter record).
     fn bark(&mut self, set: u32, at: Option<Vec3>) -> bool {
         let Some(voices) = self.voices.clone() else {
             return false;
@@ -1941,19 +2017,13 @@ impl GameAudio {
         true
     }
 
-    /// A person barks chatter line `cue` where `at` is: the cue is found in
-    /// any resident voice set (from samples, a chatter table's line ids are
-    /// cues of its people's voice set: `VZ Soldier`'s in set 0x467AAAD8),
-    /// one of a group's variants at random; nothing unless fewer than
-    /// [`MAX_SPEAKING`] are talking.
-    pub fn bark_line(&mut self, cue: u32, at: Vec3) {
-        let now = Instant::now();
-        self.speaking.retain(|end| *end > now);
-        if self.speaking.len() >= MAX_SPEAKING {
-            return;
-        }
+    /// Plays cue `cue` where `at` is: found in any resident voice set
+    /// (from samples, a chatter table's line ids are cues of its people's
+    /// voice set: `VZ Soldier`'s in set 0x467AAAD8), one of a group's
+    /// variants at random. Whether it was found.
+    fn play_cue(&mut self, cue: u32, at: Vec3) -> bool {
         let Some(voices) = self.voices.clone() else {
-            return;
+            return false;
         };
         let Some((streams, volume, near, far)) = voices.sets.iter().find_map(|t| {
             let (volume, near, far) = t
@@ -1969,10 +2039,10 @@ impl GameAudio {
                 })?;
             Some((t.streams(cue)?, volume, near, far))
         }) else {
-            return;
+            return false;
         };
         if streams.is_empty() {
-            return;
+            return false;
         }
         let pick = ((self.random() * streams.len() as f32) as usize).min(streams.len() - 1);
         let falloff = Falloff {
@@ -1981,6 +2051,7 @@ impl GameAudio {
             exponent: None,
         };
         self.speak(voices, streams[pick], Some(at), falloff, volume, None);
+        true
     }
 
     /// The hero says something about `remark`, now and then: a cue from
