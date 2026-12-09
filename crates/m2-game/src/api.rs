@@ -1028,6 +1028,9 @@ pub struct ScriptWorld {
     /// The squad link table (the 360's 0x8365269C): each unit's squad.
     /// A unit is in one squad at most (`AddUnit` drops its old link).
     pub squad_units: HashMap<u32, u32>,
+    /// The squads whose members the scripts have read, each logged once
+    /// (`squad: <name> has N members`, for the game check).
+    pub squads_read: HashSet<u32>,
     /// The child templates spawned with a template, by its name in lower
     /// case ([`crate::mission::GameData::template_children`]).
     pub template_children: HashMap<String, Vec<(u32, String)>>,
@@ -4830,6 +4833,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             values([Value::Table(list)])
         };
         use squad_action::*;
+        // The first read of a squad's members is logged (for the game
+        // check; invented).
+        if matches!(
+            action,
+            GET_UNITS | GET_ACTIVE_UNITS | GET_UNIT_COUNT | GET_ACTIVE_UNIT_COUNT
+        ) && w.squads_read.insert(squad)
+        {
+            let n = w.squad_units_of(squad, false).len();
+            let name = w.objects.get(&squad).map_or("", |o| o.name.as_str());
+            eprintln!("squad: {name} has {n} members");
+        }
         match action {
             ADD_UNIT => {
                 let Some(unit) = unit else {

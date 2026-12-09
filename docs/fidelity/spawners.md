@@ -301,6 +301,9 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   The port's `Ai.Squad` used a name guess (`<p>.vzsquad1` = the people
   named `<p>.vz1`), which finds 11 of the data's 57 links (7 squads; none
   of PmcCon001's 35, not OilCon001's officer); the links find all.
+  From samples: PmcCon001's 35 are in `vz_state_pmccon001old`, which no
+  script names (the live `pmccon001` layers carry none), and the only
+  squad a script names is `oc001.obj1.vzsquad1` (OilCon001, `GetUnits`).
   Inferred: units in guid order. Not ported: the squad's most members
   (0x082BB08F, `Max`), its move order (0x7481E995) and 0xF9E6FB73; what
   reads a mind's +0xC34; spawners' hand-overs entering their link in the
