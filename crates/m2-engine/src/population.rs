@@ -58,9 +58,59 @@ pub struct Spawner {
     /// (0x8285ED38), each at the path's point there (0x8223B8C8).
     pub path_count: u8,
     pub path_spacing: f32,
+    /// How it looks to send the next ([`crate::spawner_look`]): the
+    /// record's fields its live spawner keeps.
+    pub looks: Looks,
+}
+
+/// A spawner record's fields for its looks ([`crate::spawner_look`]).
+///
+/// From the 360 code: `Spawner_InitFromRecord` 0x82242048 copies each
+/// record field to its live spawner (record offset, live offset):
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Looks {
+    /// 76 -> +0x88: 0 always, 1 to 4 within `ActiveRadius`, 5 and 6
+    /// beyond it (`Spawner_InRadius` 0x82243200).
+    pub radius_type: u8,
+    /// 80 -> +0x89: 0 off, 1 on, 2 to 4 held by the owner's damage, 5
+    /// used up.
+    pub state: u8,
+    /// 92 -> +0x78, a hundredth: `SkipPercentChance`.
+    pub skip_chance: f32,
+    /// 93 -> +0x8F and 94 -> +0x90: the most skips and the most spawns
+    /// in a row, each at most 100 (0: no limit).
+    pub skip_limit: u8,
+    pub spawn_limit: u8,
+    /// 96 -> +0x80, a hundredth: `ChanceToDeactivate`.
+    pub deactivate_chance: f32,
+    /// 97 and 98 -> +0x60: the start delay, 97 + random x 98 seconds.
+    pub delay: (f32, f32),
+    /// 68 -> +0x3C: the template spawned once when the start delay ends
+    /// (0: none).
+    pub start_template: u32,
+    /// 72 -> +0x8E: how a template is picked from its list
+    /// ([`crate::spawner_look::pick`]).
+    pub pick: u8,
+    /// 100 -> flag 0x80: it spawns at its own place, not on a hardpoint.
+    pub free_standing: bool,
+    /// 104 -> flag 0x40: a hardpoint spawner whose one rises into place.
+    pub rise_in: bool,
+    /// 108 -> flag 0x10: what it sends joins traffic, never let go.
+    pub traffic: bool,
 }
 
 impl Spawner {
+    /// Its settings for its looks ([`crate::spawner_look::Rules`]).
+    pub fn rules(&self) -> crate::spawner_look::Rules {
+        crate::spawner_look::Rules {
+            looks: self.looks,
+            kind: self.kind,
+            cycle: self.seconds_per_cycle,
+            radius: self.active_radius,
+            leash: self.far,
+        }
+    }
+
     /// How near the player must be for it to spawn: its `ActiveRadius`,
     /// or where that is 0, the d192b18a field.
     pub fn reach(&self) -> f32 {
@@ -443,6 +493,7 @@ pub fn spawner_records(c: &Component<'_>) -> Vec<(Spawner, SpawnerSlot)> {
                     far: far.and_then(|at| float(r, at)),
                     path_count: r.get(path_count).copied().unwrap_or(0),
                     path_spacing: float(r, path_spacing).unwrap_or(0.0),
+                    looks: looks(r, state),
                 },
                 SpawnerSlot {
                     owner: id,
@@ -456,6 +507,28 @@ pub fn spawner_records(c: &Component<'_>) -> Vec<(Spawner, SpawnerSlot)> {
             ))
         })
         .collect()
+}
+
+/// A record's [`Looks`] (`state` is where its state word lies). The
+/// offsets are the 360's (0x82242048); the bytes are signed there.
+fn looks(r: &[u8], state: usize) -> Looks {
+    let byte = |at: usize| r.get(at).map_or(0, |&b| b as i8);
+    let limit = |at: usize| byte(at).clamp(0, 100) as u8;
+    let flag = |at: usize| word(r, at).is_some_and(|w| w != 0);
+    Looks {
+        radius_type: word(r, 76).map_or(0, |w| w as u8),
+        state: word(r, state).map_or(1, |w| w as u8),
+        skip_chance: f32::from(byte(92)) * 0.01,
+        skip_limit: limit(93),
+        spawn_limit: limit(94),
+        deactivate_chance: f32::from(byte(96)) * 0.01,
+        delay: (f32::from(byte(97)), f32::from(byte(98))),
+        start_template: word(r, 68).unwrap_or(0),
+        pick: word(r, 72).map_or(1, |w| w as u8),
+        free_standing: flag(100),
+        rise_in: flag(104),
+        traffic: flag(108),
+    }
 }
 
 /// The spawn entity of each of `owners`' records, in order: an owner's
@@ -508,6 +581,7 @@ pub fn spawners(c: &Component<'_>) -> HashMap<u32, Spawner> {
                     far: far.and_then(|at| float(r, at)),
                     path_count: r.get(path_count).copied().unwrap_or(0),
                     path_spacing: float(r, path_spacing).unwrap_or(0.0),
+                    looks: looks(r, STATE_AT),
                 },
             ))
         })
@@ -957,6 +1031,7 @@ mod tests {
             far: None,
             path_count: 0,
             path_spacing: 0.0,
+            looks: Looks::default(),
         };
         let slot = |owner, name, state| SpawnerSlot {
             owner,
@@ -1018,6 +1093,7 @@ mod tests {
             far: Some(1500.0),
             path_count: 0,
             path_spacing: 0.0,
+            looks: Looks::default(),
         };
         assert_eq!(s.reach(), 250.0);
         s.active_radius = 0.0;

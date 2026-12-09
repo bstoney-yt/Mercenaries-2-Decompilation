@@ -609,6 +609,7 @@ impl Templates {
             launcher: self.launcher_of(id),
             cycle: None,
             path_count: 0,
+            rules: None,
         })
     }
 
@@ -1521,6 +1522,9 @@ pub struct SpawnPoint {
     /// it spawns on the route, not at its own place
     /// ([`crate::population::Spawner::path_count`]).
     pub path_count: u8,
+    /// For a spawner: how it looks to send the next
+    /// ([crate::spawner_look]).
+    pub rules: Option<crate::spawner_look::Rules>,
 }
 
 /// Passers-by on the roads (`WorldIndex::add_walkers`) have entities
@@ -2298,6 +2302,10 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map_or(0, |s| s.path_count),
+                rules: own_spawners
+                    .get(&id)
+                    .or_else(|| templates.population.spawners.get(&p.parent))
+                    .map(crate::population::Spawner::rules),
             }
         };
         for component in ["PopulationSimpleSpawner", "Ai", "AiPatrol"] {
@@ -2339,6 +2347,7 @@ impl WorldIndex {
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
                         path_count: spawner.path_count,
+                        rules: Some(spawner.rules()),
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -2486,6 +2495,7 @@ impl WorldIndex {
                     far: None,
                     path_count: 0,
                     path_spacing: 0.0,
+                    looks: Default::default(),
                 },
                 vehicles: vec![(name.to_owned(), 1.0)],
                 route: Vec::new(),
@@ -4317,6 +4327,7 @@ impl WorldIndex {
                     launcher: None,
                     cycle: None,
                     path_count: 0,
+                    rules: None,
                 });
             }
         }

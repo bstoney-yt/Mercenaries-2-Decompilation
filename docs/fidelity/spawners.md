@@ -234,18 +234,29 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
 
 - Reads every record and the scripts' group settings; the start test is
   the 360's (`npc::spawner_starts`).
-- Sends one at a time per spawner, again `SecondsPerCycle` after the last
-  one fell and only when the player is more than 20 m off (invented
-  `REFILL_CLEAR`); caps of 48 soldiers and 24 walkers (invented).
-- Uses field 56 as how near the player must be for path spawners
-  (`Spawner::reach`): the 360 uses it as the leash.
+- Reads the record's look fields (`population::Looks`: 56, 68, 72, 76,
+  80, 92-98, 100, 104, 108) at the 360's offsets (2026-12-09).
+- People's spawners look as the 360's live spawners do
+  (`m2_engine::spawner_look`, `npc::People::refill`, 2026-12-09): the
+  0.1-3.1 s look wait, the occupant (gone when dead; let go past the
+  leash, field 56), radius types 0-6, the damage gate's states, the
+  start delay, the cycle, the skip roll and its limits, and the
+  deactivate roll (always for `SpawnerType` 2 and 5). The invented
+  `REFILL_CLEAR` (20 m) is gone.
+- From the data (1,065 people's spawners with a list): `SkipPercentChance`
+  0.42 with limits 4/2 and `ChanceToDeactivate` 0.2 on 229 (cycle 25 s);
+  state 3 on 210, all destroyers'; radius type 0 on 200, 1 on 844, 3 on
+  7, 5 on 14; start delays on 239; no start templates. The code skips
+  when `SkipPercentChance` is under the roll (0x82242024), so it is the
+  chance to spawn.
+- Caps of 48 soldiers and 24 walkers stay (invented).
 - Path groups place `PathCount` people along the path (the 360's rule).
-- Not done: the random re-check wait, start delay and start template,
-  skip limits, deactivation, damage states, radius types 5 and 6, the
-  leash, pick modes other than weighted, the rise-in offset, seat
-  spawners, doors, the `OccupiedBuildingSpawnCallback` call and the
-  pool's limits.
-
+- Traffic spawners still use field 56 as a reach (`Spawner::reach`).
+- Not done: the owner's health for the damage gate (every spawner is
+  taken as free-standing; the destroyers' state-3 crews are not held),
+  pick modes other than weighted, the rise-in offset, seat spawners,
+  doors, the `OccupiedBuildingSpawnCallback` call, `SpawnerType` 3 squads
+  and the pool's limits.
 ## Port checklist
 
 1. `population.rs`: name fields 36, 40, 48, 56 (leash), 68, 72 (pick

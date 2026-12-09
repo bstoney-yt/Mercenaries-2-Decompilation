@@ -98,6 +98,7 @@ pub mod social_use;
 pub mod sound_gears;
 pub mod sound_regions;
 pub mod spawn_sound;
+pub mod spawner_look;
 pub mod stagger;
 pub mod stand_idle;
 pub mod standin;

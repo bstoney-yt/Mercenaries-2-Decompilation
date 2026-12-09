@@ -1,0 +1,427 @@
+//! A live spawner's looks: when a `PopulationSimpleSpawner` sends the
+//! next one from its list.
+//!
+//! From the 360 code (`SpawnerB_Update` 0x82240FC8, the free-standing
+//! spawners' frame loop; the other three kinds run the same steps):
+//!
+//! - **The wait** (`Spawner_TickDue` 0x82240078): a spawner is looked at
+//!   only when its wait has run out, the time gathered since its last look
+//!   being that look's step; the wait then starts again at
+//!   0.1 + random x 3.0 s (0x820BB468, 0x820C7A20). A new spawner's wait
+//!   is 0: it is looked at on its first frame.
+//! - A spawner in state 0 (off) is freed; one whose place is gone too.
+//! - **The occupant** (`Spawner_OccupantGone` 0x82243320): with the one
+//!   it sent still out, nothing more happens. `SpawnerType` 1 never waits
+//!   for it; types 2 and 5 wait for ever (they spawn once). The one sent
+//!   counts as gone when deleted, at no health, or (with a leash over
+//!   1e-4, field 56) as far as the leash from the spawner, which lets it
+//!   go ([`Look::Release`]; not one that joined traffic).
+//! - State 5 (used up) frees it.
+//! - **The radius test** (`Spawner_InRadius` 0x82243200): type 0 always;
+//!   1 to 4 within `ActiveRadius`; 5 and 6 at or beyond it.
+//! - **The damage gate** (`Spawner_DamageGate` 0x822404D0), the owner's
+//!   health fraction `fraction` (1 for a free-standing spawner): state 2
+//!   holds while it is over 0, state 4 while it is 1, state 3 while the
+//!   owner's health component is at its most (none: no hold).
+//! - **The start delay** (field 97 + random x field 98, s): counts down a
+//!   look's step at a time; the look that ends it starts the start
+//!   template (if any) and goes no further.
+//! - **The cycle** (`Spawner_CycleCountdown` 0x82240780): a new
+//!   spawner's is 0; while over 0 it counts down, and a look that leaves
+//!   it over 0 goes no further. Past it, it restarts at
+//!   `SecondsPerCycle`.
+//! - **The skip roll** (`Spawner_SkipRoll` 0x82241F98): skip when the
+//!   spawns in a row have reached their limit (field 94, over 0); else,
+//!   while the skips in a row are under their limit (field 93; 0 none),
+//!   skip when `SkipPercentChance` is over 0 and *under* a random
+//!   number. So the field is the chance to spawn, not to skip: 0.42 on
+//!   229 records spawns 42 % of cycles (the code's comparison, read off
+//!   the disassembly; the name is the data's). A skip counts a skip in a
+//!   row (with a limit) and clears the spawns in a row; a spawn the other
+//!   way round.
+//! - **After a spawn** (`Spawner_DeactivateRoll` 0x82241F10): state 5
+//!   (used up) with `ChanceToDeactivate` over 0 and a random number
+//!   under it, and always for `SpawnerType` 2 and 5.
+//!
+//! **Inferred**: the radius test's four distance measures (0x82266D38,
+//! 0x822669F8, 0x822668A0, 0x822666F8) are all taken as the distance
+//! from the player.
+
+use crate::population::Looks;
+
+/// A spawner's settings for its looks: its record's [`Looks`] and the
+/// rest of its record they need.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rules {
+    pub looks: Looks,
+    /// `SpawnerType`.
+    pub kind: u32,
+    /// `SecondsPerCycle`.
+    pub cycle: f32,
+    /// `ActiveRadius`, m.
+    pub radius: f32,
+    /// Field 56, m: the one sent is let go this far from the spawner.
+    pub leash: Option<f32>,
+}
+
+/// The least spawn wait and its random spread (0x820BB468, 0x820C7A20).
+pub const LOOK_WAIT: (f32, f32) = (0.1, 3.0);
+
+/// A leash this short or less is none (0x820B7A44).
+pub const NO_LEASH: f32 = 1e-4;
+
+/// The one a spawner sent, as it stands at a look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Occupant {
+    /// None out (never sent, deleted, or let go).
+    None,
+    /// Out: whether alive, and how far from the spawner (m).
+    Out { alive: bool, distance: f32 },
+}
+
+/// The owner's health as the damage gate reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Owner {
+    /// The health fraction the spawner's kind gives (1 for a
+    /// free-standing one).
+    pub fraction: f32,
+    /// Whether the owner's health is under its most; `None` where it has
+    /// no health.
+    pub hurt: Option<bool>,
+}
+
+impl Default for Owner {
+    fn default() -> Self {
+        Self {
+            fraction: 1.0,
+            hurt: None,
+        }
+    }
+}
+
+/// What a look comes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Look {
+    /// Not looked at this frame, or nothing to do.
+    Wait,
+    /// The one sent is past the leash: it is no longer the spawner's.
+    Release,
+    /// The start delay ended: the start template (if any) comes now.
+    Started,
+    /// It sends one now.
+    Spawn,
+    /// It is done for good (off or used up): free it.
+    Freed,
+}
+
+/// A live spawner's state (the 360's live record, 0x94 bytes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Live {
+    /// +0x64: seconds to its next look.
+    pub wait: f32,
+    /// +0x68: time gathered since its last look.
+    pub gathered: f32,
+    /// +0x60: start delay left.
+    pub delay: f32,
+    /// +0x5C: cycle left.
+    pub cycle: f32,
+    /// +0x91, +0x92: skips and spawns in a row.
+    pub skips: u8,
+    pub spawns: u8,
+    /// +0x89: 0 off, 1 on, 2-4 gated, 5 used up.
+    pub state: u8,
+}
+
+impl Live {
+    /// A spawner taking its record (`Spawner_InitFromRecord`
+    /// 0x82242048): its start delay from `roll` (0 to 1), its wait and
+    /// cycle 0.
+    pub fn new(rules: &Rules, roll: f32) -> Self {
+        let (base, spread) = rules.looks.delay;
+        Self {
+            wait: 0.0,
+            gathered: 0.0,
+            delay: roll * spread + base,
+            cycle: 0.0,
+            skips: 0,
+            spawns: 0,
+            state: rules.looks.state,
+        }
+    }
+
+    /// One frame of `dt` s: whether it is looked at, and what that look
+    /// comes to. `occupant` is the one it sent, `player` the player's
+    /// distance from it (m), `owner` its owner's health; `rand` gives
+    /// random numbers from 0 to 1.
+    pub fn look(
+        &mut self,
+        rules: &Rules,
+        dt: f32,
+        (occupant, player, owner): (Occupant, f32, Owner),
+        rand: &mut impl FnMut() -> f32,
+    ) -> Look {
+        if self.state == 0 {
+            return Look::Freed;
+        }
+        // The wait.
+        let step = if self.wait <= 0.0 {
+            let step = self.gathered + dt;
+            self.gathered = 0.0;
+            self.wait = LOOK_WAIT.0 + rand() * LOOK_WAIT.1;
+            step
+        } else {
+            self.wait -= dt;
+            self.gathered += dt;
+            return Look::Wait;
+        };
+        // The occupant.
+        match (rules.kind, occupant) {
+            (1, _) | (_, Occupant::None) => {}
+            (2 | 5, Occupant::Out { .. }) => return Look::Wait,
+            (_, Occupant::Out { alive: false, .. }) => {}
+            (_, Occupant::Out { distance, .. }) => {
+                let leash = rules.leash.filter(|&l| l > NO_LEASH);
+                match leash {
+                    Some(l) if distance >= l && !rules.looks.traffic => return Look::Release,
+                    _ => return Look::Wait,
+                }
+            }
+        }
+        if self.state == 5 {
+            return Look::Freed;
+        }
+        // The radius test.
+        let within = player * player <= rules.radius * rules.radius;
+        let beyond = rules.radius * rules.radius <= player * player;
+        let in_radius = match rules.looks.radius_type {
+            0 => true,
+            5 | 6 => beyond,
+            _ => within,
+        };
+        if !in_radius || self.held(owner) {
+            return Look::Wait;
+        }
+        // The start delay.
+        if self.delay > 0.0 {
+            self.delay -= step;
+            return if self.delay <= 0.0 {
+                Look::Started
+            } else {
+                Look::Wait
+            };
+        }
+        // The cycle.
+        if self.cycle > 0.0 {
+            self.cycle -= step;
+            if self.cycle > 0.0 {
+                return Look::Wait;
+            }
+        }
+        self.cycle = rules.cycle;
+        // The skip roll.
+        let l = &rules.looks;
+        let skip = (l.spawn_limit > 0 && self.spawns >= l.spawn_limit)
+            || ((l.skip_limit == 0 || self.skips < l.skip_limit)
+                && l.skip_chance > 0.0
+                && l.skip_chance < rand());
+        if skip {
+            if l.skip_limit > 0 {
+                self.skips = self.skips.saturating_add(1);
+            }
+            self.spawns = 0;
+            return Look::Wait;
+        }
+        if l.spawn_limit > 0 {
+            self.spawns = self.spawns.saturating_add(1);
+        }
+        self.skips = 0;
+        // After the spawn: the deactivate roll.
+        let deactivate = (l.deactivate_chance > 0.0 && rand() < l.deactivate_chance)
+            || matches!(rules.kind, 2 | 5);
+        if deactivate {
+            self.state = 5;
+        }
+        Look::Spawn
+    }
+
+    /// The damage gate: whether the owner's health holds it back.
+    fn held(&self, owner: Owner) -> bool {
+        match self.state {
+            2 => owner.fraction > 0.0,
+            3 => owner.hurt == Some(false),
+            4 => owner.fraction == 1.0,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(cycle: f32) -> Rules {
+        Rules {
+            looks: Looks {
+                state: 1,
+                radius_type: 1,
+                ..Looks::default()
+            },
+            kind: 0,
+            cycle,
+            radius: 100.0,
+            leash: None,
+        }
+    }
+
+    /// Runs `live` frame by frame for `seconds`, returning the times of
+    /// each look that came to `want`.
+    fn run(
+        live: &mut Live,
+        rules: &Rules,
+        seconds: f32,
+        occupant: impl Fn(f32) -> Occupant,
+        want: Look,
+        rand: &mut impl FnMut() -> f32,
+    ) -> Vec<f32> {
+        let dt = 1.0 / 30.0;
+        let mut out = Vec::new();
+        let mut t = 0.0;
+        while t < seconds {
+            let look = live.look(rules, dt, (occupant(t), 10.0, Owner::default()), rand);
+            if look == want {
+                out.push(t);
+            }
+            t += dt;
+        }
+        out
+    }
+
+    // spawners.md's measure: SecondsPerCycle 10, no delay, no skips. Its
+    // first one comes on the first frame; with that one killed at once,
+    // the next comes at the first look past 10 s (10.1 to 13.1 s), not
+    // at 10 s.
+    #[test]
+    fn the_next_one_comes_at_the_first_look_after_the_cycle() {
+        let r = rules(10.0);
+        let mut seed = 0.37f32;
+        let mut rand = || {
+            seed = (seed * 997.0 + 0.13).fract();
+            seed
+        };
+        let mut live = Live::new(&r, 0.0);
+        let spawns = run(
+            &mut live,
+            &r,
+            40.0,
+            |_| Occupant::Out {
+                alive: false,
+                distance: 0.0,
+            },
+            Look::Spawn,
+            &mut rand,
+        );
+        assert_eq!(spawns[0], 0.0);
+        let gap = spawns[1] - spawns[0];
+        assert!((10.0..=13.2).contains(&gap), "{spawns:?}");
+        for w in spawns.windows(2) {
+            assert!(w[1] - w[0] >= 10.0 && w[1] - w[0] <= 13.2, "{spawns:?}");
+        }
+    }
+
+    // While the one sent lives (and no leash lets it go) it sends no
+    // other; one past the leash is let go.
+    #[test]
+    fn a_living_occupant_holds_it_and_the_leash_lets_one_go() {
+        let mut r = rules(1.0);
+        let mut rand = || 0.5;
+        let mut live = Live::new(&r, 0.0);
+        let alive = |_| Occupant::Out {
+            alive: true,
+            distance: 30.0,
+        };
+        assert!(run(&mut live, &r, 20.0, alive, Look::Spawn, &mut rand).is_empty());
+        r.leash = Some(25.0);
+        assert!(!run(&mut live, &r, 5.0, alive, Look::Release, &mut rand).is_empty());
+        r.leash = Some(40.0);
+        assert!(run(&mut live, &r, 5.0, alive, Look::Release, &mut rand).is_empty());
+    }
+
+    // The start delay holds the first one back; its end is the start.
+    #[test]
+    fn the_start_delay_comes_first() {
+        let mut r = rules(10.0);
+        r.looks.delay = (2.0, 10.0);
+        let mut rand = || 0.5;
+        let mut live = Live::new(&r, 0.5);
+        assert_eq!(live.delay, 7.0);
+        let none = |_| Occupant::None;
+        let started = run(&mut live, &r, 30.0, none, Look::Started, &mut rand);
+        assert_eq!(started.len(), 1);
+        assert!((7.0..10.2).contains(&started[0]), "{started:?}");
+    }
+
+    // SkipPercentChance is the chance to spawn (the code skips when it is
+    // under the roll); the limits cap the runs; ChanceToDeactivate and
+    // types 2 and 5 use it up.
+    #[test]
+    fn the_skip_roll_and_the_deactivate_roll() {
+        let mut r = rules(0.0);
+        r.looks.skip_chance = 0.42;
+        let mut live = Live::new(&r, 0.0);
+        let none = || Occupant::None;
+        let o = Owner::default();
+        let mut high = || 0.9;
+        assert_eq!(live.look(&r, 0.0, (none(), 10.0, o), &mut high), Look::Wait);
+        let mut low = || 0.1;
+        live.wait = 0.0;
+        assert_eq!(live.look(&r, 0.0, (none(), 10.0, o), &mut low), Look::Spawn);
+        // Two spawns in a row at most: the third look skips.
+        r.looks.skip_chance = 0.0;
+        r.looks.spawn_limit = 2;
+        let mut live = Live::new(&r, 0.0);
+        let mut looks = Vec::new();
+        for _ in 0..3 {
+            live.wait = 0.0;
+            looks.push(live.look(&r, 0.0, (none(), 10.0, o), &mut low));
+        }
+        assert_eq!(looks, [Look::Spawn, Look::Spawn, Look::Wait]);
+        // Spawning once: used up, then freed.
+        r.kind = 2;
+        r.looks.spawn_limit = 0;
+        let mut live = Live::new(&r, 0.0);
+        assert_eq!(live.look(&r, 0.0, (none(), 10.0, o), &mut low), Look::Spawn);
+        assert_eq!(live.state, 5);
+        live.wait = 0.0;
+        assert_eq!(live.look(&r, 0.0, (none(), 10.0, o), &mut low), Look::Freed);
+    }
+
+    // The radius types and the damage gate.
+    #[test]
+    fn the_radius_test_and_the_damage_gate() {
+        let mut r = rules(0.0);
+        let mut low = || 0.1;
+        let o = Owner::default();
+        let mut try_at = |r: &Rules, player: f32, owner: Owner| {
+            let mut live = Live::new(r, 0.0);
+            live.look(r, 0.0, (Occupant::None, player, owner), &mut low)
+        };
+        assert_eq!(try_at(&r, 150.0, o), Look::Wait);
+        assert_eq!(try_at(&r, 50.0, o), Look::Spawn);
+        r.looks.radius_type = 5;
+        assert_eq!(try_at(&r, 150.0, o), Look::Spawn);
+        assert_eq!(try_at(&r, 50.0, o), Look::Wait);
+        r.looks.radius_type = 0;
+        r.looks.state = 3;
+        let whole = Owner {
+            fraction: 1.0,
+            hurt: Some(false),
+        };
+        assert_eq!(try_at(&r, 50.0, whole), Look::Wait);
+        let hurt = Owner {
+            hurt: Some(true),
+            ..whole
+        };
+        assert_eq!(try_at(&r, 50.0, hurt), Look::Spawn);
+        assert_eq!(try_at(&r, 50.0, o), Look::Spawn);
+    }
+}
