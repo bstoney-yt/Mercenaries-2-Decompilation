@@ -99,6 +99,67 @@ pub fn place(at: (Vec3, Quat), rise_in: bool) -> (Vec3, Quat) {
     }
 }
 
+/// Where a rise-in spawner's one starts in its seat, before it slides
+/// into place (`SpawnerA_Update` 0x82240918: the occupant's link offset is
+/// this times 1 − the spawner's progress, +0x84).
+pub const RISE_IN_SLIDE: [f32; 3] = [0.0, -0.2, -0.75];
+
+/// How fast the rise-in slide goes, of the whole a second (0x820BB644):
+/// 0.8 s.
+pub const RISE_IN_RATE: f32 = 1.25;
+
+/// A spawner's one held in its seat ([`seated`]): a seat spawner's in its
+/// owner's seat, a rise-in spawner's in the helper's (`Ride_SpawnFindSeat`
+/// 0x822439C0), sliding up into it first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seat {
+    /// The seat's place and turn.
+    pub at: Vec3,
+    pub turn: Quat,
+    /// The slide's progress, 0 to 1 (1 for none: a seat spawner's).
+    pub progress: f32,
+}
+
+impl Seat {
+    /// Steps the slide `dt` seconds on; where the one is now.
+    pub fn step(&mut self, dt: f32) -> Vec3 {
+        if self.progress < 1.0 {
+            self.progress = (self.progress + dt * RISE_IN_RATE).min(1.0);
+        }
+        self.place()
+    }
+
+    /// Where the one is: the seat, less what is left of the slide.
+    pub fn place(&self) -> Vec3 {
+        self.at + self.turn * (Vec3::from(RISE_IN_SLIDE) * (1.0 - self.progress))
+    }
+}
+
+/// The seat a spawner of `list` (0 free-standing, 1 rise-in, 2 seat,
+/// 3 path group) and `SpawnerType` `kind` puts its one in at `at`, the
+/// place [`place`] gives:
+/// - a seat spawner, its owner's seat (`Spawner_OnSpawn` 0x82240E80 seats
+///   the one in the seat `SpawnerD_Start` found, +0x4C);
+/// - a rise-in spawner of `SpawnerType` 0, the seat of the helper it makes
+///   (template 0x2A8EFC41), sliding up into it over 0.8 s;
+/// - any other, none: they stand where they are made.
+pub fn seated(list: usize, kind: u32, at: (Vec3, Quat)) -> Option<Seat> {
+    let (at, turn) = at;
+    match (list, kind) {
+        (2, _) => Some(Seat {
+            at,
+            turn,
+            progress: 1.0,
+        }),
+        (1, 0) => Some(Seat {
+            at,
+            turn,
+            progress: 0.0,
+        }),
+        _ => None,
+    }
+}
+
 /// The least spawn wait and its random spread (0x820BB468, 0x820C7A20).
 pub const LOOK_WAIT: (f32, f32) = (0.1, 3.0);
 
@@ -519,6 +580,30 @@ pub fn pick_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A rise-in spawner's one (`SpawnerType` 0) starts 0.75 m back and
+    // 0.2 m down in the helper's seat, turned with it, and slides up into
+    // it in 0.8 s; a seat spawner's sits at once; the rest are not seated.
+    #[test]
+    fn a_rise_in_one_slides_into_its_seat_in_0_8_s() {
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let at = Vec3::new(10.0, 5.0, 0.0);
+        let mut seat = seated(1, 0, (at, turn)).unwrap();
+        let start = seat.place();
+        assert!((start - (at + turn * Vec3::new(0.0, -0.2, -0.75))).length() < 1e-5);
+        // Turned a quarter: back is along −x.
+        assert!((start - Vec3::new(9.25, 4.8, 0.0)).length() < 1e-5);
+        let half = seat.step(0.4);
+        assert!((half - Vec3::new(9.625, 4.9, 0.0)).length() < 1e-4);
+        assert!((seat.step(0.4) - at).length() < 1e-5);
+        assert_eq!(seat.progress, 1.0);
+        assert!((seat.step(1.0) - at).length() < 1e-6);
+        let sat = seated(2, 1, (at, turn)).unwrap();
+        assert_eq!(sat.place(), at);
+        assert_eq!(seated(1, 2, (at, turn)), None);
+        assert_eq!(seated(0, 0, (at, turn)), None);
+        assert_eq!(seated(3, 0, (at, turn)), None);
+    }
 
     // `SpawnerType` 3: it waits for a squad with room; its one, still out
     // at the next look, is handed to the squad and counts as gone, so it

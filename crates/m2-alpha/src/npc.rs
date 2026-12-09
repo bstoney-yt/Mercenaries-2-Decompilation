@@ -1567,6 +1567,11 @@ pub struct Npc {
     /// Knocked down and limp, they get up (or are subdued) this step:
     /// the limp body is given up and they are where it lay.
     rise: bool,
+    /// Held in a seat their spawner put them in, sliding up into it first
+    /// for a rise-in spawner ([`m2_engine::spawner_look::seated`]): they
+    /// stay there, turning and firing, until the spawner stops and asks
+    /// them out (`Spawner_EjectHeldRider` 0x822424B0).
+    pub seat: Option<m2_engine::spawner_look::Seat>,
     /// Knocked down and limp: seconds the body has lain still, and
     /// seconds it has been limp ([`LIMP_STILL`], [`LIMP_LONGEST`]).
     limp: LimpTimers,
@@ -1909,6 +1914,7 @@ impl Npc {
             fling: None,
             launch: None,
             rise: false,
+            seat: None,
             limp: LimpTimers::default(),
             last_hit: None,
             dying: None,
@@ -2934,13 +2940,26 @@ impl Npc {
         if let Some((_, t)) = &mut self.placed {
             *t += dt;
         }
-        physics.move_character(&mut self.character, wanted, None, dt);
+        // Knocked down or killed, they fall out of it (inferred: the
+        // 360's seated ragdoll isn't traced).
+        if !self.alive || self.down.is_some() {
+            self.seat = None;
+        }
+        if let Some(seat) = &mut self.seat {
+            // In their seat: where it holds them, not where they walk.
+            self.character.position = seat.step(dt);
+            self.character.velocity = Vec3::ZERO;
+            self.ground = Vec2::ZERO;
+            self.pace_now = on_foot::Pace::Still;
+        } else {
+            physics.move_character(&mut self.character, wanted, None, dt);
+        }
         let now = self.character.position;
         // Off an edge and down again: the fall hurts as hers does. Held
         // or carried, the 360's human physics' skip flag (+0x224, set
         // while grabbed, 0x8225BE88, or riding) sends no fall
         // (0x8217C410): the watch starts afresh.
-        if self.held || matches!(self.down, Some(Down::Carried)) {
+        if self.held || self.seat.is_some() || matches!(self.down, Some(Down::Carried)) {
             self.fall = m2_engine::on_foot::FallWatch::default();
         } else if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
             self.land(d);
@@ -7955,6 +7974,13 @@ impl People {
     /// Spawner `id` is no longer live: its look, its readiness, its draw
     /// and its squad pick go.
     fn stop_spawner(&mut self, id: u32) {
+        // Its one still in its seat is asked out (`Spawner_EjectHeldRider`
+        // 0x822424B0): they climb out and are on foot.
+        for n in self.npcs.iter_mut().filter(|n| n.spawn == Some(id)) {
+            if n.seat.take().is_some() {
+                eprintln!("people: {id:08x} stopped: its one gets out of the seat");
+            }
+        }
         self.looks.remove(&id);
         self.live_kind.remove(&id);
         self.ready.remove(&id);
@@ -8269,6 +8295,32 @@ impl People {
             // squad, at the squad's place ([`Self::join_squad`]; from the
             // 360 code, 82243320), not where they stand.
             npc.anchor = self.anchors.get(&s.entity).copied();
+            // A seat spawner's one sits in its owner's seat; a rise-in
+            // spawner's (`SpawnerType` 0) in its helper's, sliding up into
+            // it ([`m2_engine::spawner_look::seated`]). **Inferred**: the
+            // helper (template 0x2A8EFC41) isn't made; its seat is taken
+            // as the spawn place.
+            if let (Some(at), Some(rules)) = (placed, s.rules) {
+                let kind = self
+                    .spawner_slots
+                    .get(&s.entity)
+                    .map_or(rules.kind, |slot| slot.kind);
+                npc.seat =
+                    m2_engine::spawner_look::seated(spawner_list(&rules, s.path_count), kind, at);
+                if let Some(seat) = &npc.seat {
+                    npc.character.position = seat.place();
+                    eprintln!(
+                        "people: {:08x}'s one is seated at {:.1}{}",
+                        s.entity,
+                        seat.at,
+                        if seat.progress < 1.0 {
+                            ", rising in"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
             // Made in the air with a gravity scale (a paratrooper): falling
             // from where they were made, pulled that much of their
             // template's `Gravity`.
@@ -9208,6 +9260,85 @@ pub(crate) mod tests {
     // hardpoint) sends its sentry from the hardpoint, facing as it does;
     // a destroyer's crew (state 3) waits for the ship to be hurt; one whose
     // owner has no such hardpoint never starts.
+    #[test]
+    fn a_seat_spawner_s_one_sits_and_a_rise_in_one_slides_up_then_both_get_out() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let rules = |rise_in, kind| m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                state: 1,
+                hardpoint: 0xebbf_5043,
+                rise_in,
+                ..Default::default()
+            },
+            kind,
+            cycle: 10.0,
+            radius: 0.0,
+            leash: None,
+            list: 0,
+            attached: true,
+        };
+        let spawner = |e, rise_in, kind| SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(10.0),
+            rules: Some(rules(rise_in, kind)),
+            ..spawn(e, "PopulationSpawner", 40.0)
+        };
+        // 9 a tower's seat, 10 a rise-in hatch (`SpawnerType` 0), 11 a
+        // rise-in of another type (not seated).
+        let spawns = [
+            spawner(9, false, 2),
+            spawner(10, true, 0),
+            spawner(11, true, 2),
+        ];
+        let top = Vec3::new(40.0, 8.0, 2.0);
+        for e in [9, 10, 11] {
+            people
+                .hardpoints
+                .insert((e, 0xebbf_5043), Some((top, Quat::IDENTITY)));
+        }
+        let dt = 1.0 / 60.0;
+        let one = |p: &People, e| {
+            p.npcs
+                .iter()
+                .find(|n| n.spawn == Some(e))
+                .map(|n| (n.character.position, n.seat))
+        };
+        let mut first = None;
+        for _ in 0..(3.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+            if first.is_none()
+                && let Some(n) = one(&people, 10)
+            {
+                first = Some(n.0);
+            }
+        }
+        let hatch = m2_engine::spawner_look::place((top, Quat::IDENTITY), true).0;
+        // The hatch's one came in back and below its seat ...
+        let first = first.expect("the hatch sent its one");
+        assert!(
+            first.y < hatch.y - 0.15 && first.z < hatch.z - 0.6,
+            "{first}"
+        );
+        // ... and is in it once the slide is done, held there, high up.
+        let (risen, seat) = one(&people, 10).unwrap();
+        assert!(seat.is_some());
+        assert!(risen.distance(hatch) < 1e-3, "{risen}");
+        let (sat, seat) = one(&people, 9).unwrap();
+        assert!(seat.is_some_and(|s| s.progress == 1.0));
+        assert!(sat.distance(top) < 1e-3, "{sat}");
+        // Another type's rise-in isn't seated: they drop to the ground.
+        let (stood, seat) = one(&people, 11).unwrap();
+        assert!(seat.is_none() && stood.y < 1.0, "{stood}");
+        // She goes far off: the spawners stop and ask their ones out.
+        let far = Vec3::new(40.0 + INACTIVE + 50.0, 0.0, 0.0);
+        people.update(&mut physics, &spawns, far, None, dt);
+        for e in [9, 10] {
+            assert!(one(&people, e).is_none_or(|(_, s)| s.is_none()), "{e}");
+        }
+    }
+
     #[test]
     fn an_attached_spawner_sends_from_its_owner_s_hardpoint() {
         let mut physics = ground();

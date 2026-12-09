@@ -317,7 +317,13 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
 7. Pick modes 0 to 6 from `UnitList`, with per-owner and per-list decks.
 8. Rise-in spawners: the (0.35, −0.65, 0.25) start offset and the 0.8 s
    slide from (0, −0.2, −0.75). Seat spawners: put the one sent into the
-   named seat, eject it when the spawner stops.
+   named seat, eject it when the spawner stops. **Ported**
+   (`spawner_look::seated`, `Npc::seat`): a seat spawner's one is held at
+   the hardpoint; a `SpawnerType` 0 rise-in's starts at the slide's
+   offset, turned with the hardpoint, and rises into place at 1.25 a
+   second. Both are asked out when their spawner stops. Inferred: the
+   helper object (template 0x2A8EFC41) isn't made, and its seat is the
+   spawn place; one knocked down or killed falls out of the seat.
 9. Call the owner's `DangerousBuilding.OccupiedBuildingSpawnCallback(owner)`
    on each spawn, and open/shut the field-40 door through `vehicle_door`.
 10. `SpawnerType` 3: join the squad with fewest members under its size,
@@ -396,8 +402,13 @@ t = 10 s (10.1 to 13.1 s), not at "10 s and the player 20 m away".
 - Pick modes 7 and 8 (0x822493F0, 0x82249508).
 - The names of message 0x065BD62D and notice 0x7962CAF5, and the decal
   0x9620FEB7.
-- What sets a hardpoint spawner's +0x54 object, and the held-pair queue
-  at 0x8357AA48 (`SpawnerA_HoldQueueStep`).
+- The held-pair queue at 0x8357AA48 (`SpawnerA_HoldQueueStep`). The
+  +0x54 object is the rise-in helper `Ride_SpawnFindSeat` 0x822439C0
+  makes (template 0x2A8EFC41 at the hardpoint plus (0, 0.1, 0.25),
+  flagged 0x40 at +0x1A); its first seat component (0x12531EB9) is the
+  spawner's seat, +0x4C, and its door is 0x2A792A6B (not opened).
+- The slide is skipped when 0x82467A38 doesn't answer 1 (`Spawner_OnSpawn`
+  sets +0x8C from it). What that call reports is not traced.
 - What the owner method +0x9C refuses on (Inferred: a wrecked vehicle).
 - The road-vehicle spawner (`SpawnerType` 6) and its road map 0x8357AA90.
 
