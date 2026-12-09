@@ -1661,6 +1661,10 @@ pub struct Npc {
     /// A civilian casualty for the scripts' faction manager, since last
     /// taken ([`Npc::civilian_casualty`]).
     pub casualty: bool,
+    /// Worn down to a casualty and not yet knocked down for it: the
+    /// controller's request (+0x17DD bit 3) its next update acts on
+    /// ([`People::casualties_down`]).
+    casualty_down: bool,
     /// Whether their object's labels hold `Civ` (0xDCC8B14D), once the
     /// scripts' world has told (`None`: not known yet).
     pub civ_label: Option<bool>,
@@ -2001,6 +2005,7 @@ impl Npc {
             face_seed: uid.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             civ_meter: CIV_METER,
             casualty: false,
+            casualty_down: false,
             civ_label: None,
             scared: None,
             stagger: None,
@@ -2346,24 +2351,27 @@ impl Npc {
 
     /// A civilian hit for `damage`: their casualty meter runs down, and
     /// once it drops under 1 they count as a civilian casualty and are
-    /// knocked down for about 5 s (never halved).
+    /// asked to be knocked down ([`People::casualties_down`]).
     ///
     /// From the 360 code: an AI person whose labels hold `Civ` (0xDCC8B14D)
     /// has its controller's +0x17DC bit 0 set (0x822D7D50) and +0x1754 set
     /// to 100 (0x820D9F18). Each damage event (0x82289650 → 0x822D9990)
-    /// takes its amount from that meter while the person is not limp
-    /// (`FULL`), the meter is at least 1 and the controller's +0xFF4 is
-    /// clear. When it falls under 1 the engine calls the faction manager's
-    /// script (`MrxFactionManager`, hash 0xB2CEC5F5) `ResolveCivCasualty`
-    /// (0x823094F0, three arguments from the damage), and the
-    /// controller's update (0x822D9C10)
-    /// knocks them down (`KnockDown`, time down 0x82423848(5.0, not
-    /// disguised)) unless they are already limp.
+    /// takes its amount from that meter while the person is not limp (the
+    /// state record, table 0x83657B94, is not `full`), the meter is at
+    /// least 1 and the controller's +0xFF4 is 0. +0xFF4 is the vehicle
+    /// they ride (it is what the driver test 0x822D2E80 and the seat check
+    /// 0x822EBF58 are given, with the seat at +0xFF8), so riders' meters
+    /// stay whole; the port takes riders out of `npcs` while aboard
+    /// ([`People::board`]), so everyone here has it 0. When the meter falls
+    /// under 1 the request bit (+0x17DD, bits 3 and 4 cleared, 3 set) is
+    /// raised and the faction manager's script (`MrxFactionManager`, hash
+    /// 0xB2CEC5F5) gets `ResolveCivCasualty(nil, nil, attacker)`
+    /// (0x823094F0; two nils pushed, then the damage's attacker,
+    /// 0x822F1FB0). The call is made by the mission ([`Npc::casualty`]).
     /// The meter is theirs whose object's labels hold `Civ` as the 360
     /// finds it (the object's labels, table 0x83653C4C; [`Npc::civ_label`]);
     /// where the scripts' world has not told, the people of no faction
-    /// who are not soldiers (inferred). +0xFF4 is not modelled. The call
-    /// is made by the mission ([`Npc::casualty`]).
+    /// who are not soldiers (inferred).
     fn civilian_casualty(&mut self, damage: f32) {
         let civ = self
             .civ_label
@@ -2378,18 +2386,7 @@ impl Npc {
         if self.civ_meter >= 1.0 || self.hp <= 0.0 {
             return;
         }
-        let seed = &mut self.face_seed;
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
-        let r = (*seed >> 40) as f32 / (1u64 << 24) as f32;
-        let seconds =
-            m2_engine::melee::knockdown_seconds(m2_engine::durability::KNOCKDOWN_SECONDS, false, r);
-        eprintln!(
-            "people: {:08x} civilian casualty: down {seconds:.1} s",
-            self.spawn.unwrap_or(0)
-        );
-        self.knock_down_for(seconds, Vec3::ZERO);
+        self.casualty_down = true;
         self.casualty = true;
     }
 
@@ -7540,6 +7537,30 @@ impl People {
         }
     }
 
+    /// Knocks down the civilians worn down to a casualty since the last
+    /// update, unless limp or dead by now: the controller's update
+    /// (0x822D9C10) on the request bit, `KnockDown` for
+    /// 0x82423848(5, not a player): about 5 s spread by one draw of the
+    /// engine's random numbers `rng` (stream 1, 0x8215E260(1), the stream
+    /// the other knockdowns draw from).
+    pub fn casualties_down(&mut self, rng: &mut m2_game::script_math::EngineRng) {
+        for n in &mut self.npcs {
+            if !std::mem::take(&mut n.casualty_down) || !n.alive || n.ragdoll.is_some() {
+                continue;
+            }
+            let seconds = m2_engine::melee::knockdown_seconds(
+                m2_engine::durability::KNOCKDOWN_SECONDS,
+                false,
+                rng.unit(),
+            );
+            eprintln!(
+                "people: {:08x} civilian casualty: down {seconds:.1} s",
+                n.spawn.unwrap_or(0)
+            );
+            n.knock_down_for(seconds, Vec3::ZERO);
+        }
+    }
+
     /// The person the scripts made as `entity` ([`People::scripted_spawn`])
     /// is seated at once, before they came into play (a soldier
     /// delivery's riders, made with their helicopter in the air): aboard
@@ -11655,9 +11676,18 @@ pub(crate) mod tests {
         n.soldier = false;
         n.faction = None;
         n.hurt(60.0, Vec3::ZERO);
-        assert!(n.down.is_none());
+        assert!(n.down.is_none() && !n.casualty);
         n.hurt(39.5, Vec3::ZERO);
-        assert!(n.down.is_some(), "{}", n.civ_meter);
+        // A casualty at once; knocked down on the next update, by the
+        // engine's stream.
+        assert!(n.casualty && n.casualty_down && n.down.is_none());
+        let mut people = People::default();
+        people.npcs.push(n);
+        let mut rng = m2_game::script_math::EngineRng::default();
+        people.casualties_down(&mut rng);
+        let n = &people.npcs[0];
+        assert!(n.down.is_some() && !n.casualty_down, "{}", n.civ_meter);
+        assert!(n.knocked_for.is_some_and(|s| (4.0..=6.0).contains(&s)));
         let mut s = Npc::new(
             0,
             &rig(),
@@ -11669,7 +11699,7 @@ pub(crate) mod tests {
         s.hp = 1000.0;
         s.soldier = true;
         s.hurt(200.0, Vec3::ZERO);
-        assert!(s.down.is_none());
+        assert!(s.down.is_none() && !s.casualty_down);
     }
 
     /// A path spawner's person starts on its route's curve: at the ends

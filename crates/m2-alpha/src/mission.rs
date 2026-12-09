@@ -2920,8 +2920,11 @@ impl MissionLink {
         // engine calls it; the script charges the player's casualties
         // (`ChargeCivCasualty`: the collateral penalty, its cash, the
         // `CollateralDamage` event, the tutorial and the heroes' lines).
-        // Inferred: the cause is nil and the killer her when she hurt
-        // them, as for `ObjectDeath`.
+        // The engine pushes two nils and then the damage's attacker
+        // (0x822D9990, 0x822F1FB0); the script reads only the third, and
+        // only whether it is a player's character. Inferred: the
+        // attacker is her when she hurt them, else nil (someone else's
+        // casualty charges nothing either way).
         {
             let civ = m2_assets::name_hash("Civ");
             let w = mission.world().borrow();
@@ -2947,7 +2950,7 @@ impl MissionLink {
                 "nil".to_owned()
             };
             let call = format!(
-                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty({g}, nil, {killer}) return true end return false"
+                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty(nil, nil, {killer}) return true end return false"
             );
             match mission.lua().load(call).eval::<bool>() {
                 Ok(ran) => eprintln!(

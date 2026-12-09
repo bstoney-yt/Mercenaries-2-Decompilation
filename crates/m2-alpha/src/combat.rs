@@ -3883,6 +3883,9 @@ impl Combat {
     /// One fixed tick: her weapons, the soldiers' shots, projectiles,
     /// health and effects.
     pub fn step(&mut self, f: &mut Field<'_>, trigger: Trigger, dt: f32) {
+        // Civilians worn down to a casualty last frame go down now
+        // (0x822D9C10), by the knockdowns' stream.
+        f.people.casualties_down(&mut self.knock_rng);
         // Locked, the trigger does nothing (and a burst stops).
         let trigger = if self.fire_lock {
             Trigger {

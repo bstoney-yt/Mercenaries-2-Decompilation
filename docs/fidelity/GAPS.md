@@ -1189,8 +1189,10 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
   are created (#727, #729); #735 ports the 360's drop.
 - Collapse knockdown: tested against the building's oriented box, with
   lines from the chest (#731).
-- Civilian casualty meter: +0xFF4 taken as 0, `ResolveCivCasualty`'s cause
-  passed as nil, the person's own random stream for the time down (#731).
+- Civilian casualty meter: the attacker passed to `ResolveCivCasualty` is
+  her or nil (the 360 passes whoever hurt them; the script only asks
+  whether it is a player). +0xFF4 (the vehicle ridden), the two nil
+  arguments and the knockdown's stream are now from the 360 code.
 
 **Cameras**
 - Mouse look on the ragdoll and binocular cameras: a π rad/s turn counts
