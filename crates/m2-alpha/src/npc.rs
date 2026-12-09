@@ -1593,6 +1593,9 @@ pub struct Npc {
     pub use_meter: m2_engine::social_use::UseMeter,
     /// Has shouted since they were last calm.
     shouted: bool,
+    /// He said the closing-in callout this update (its mode is 2: it
+    /// draws answers, [`m2_engine::mind_timers::remark_signal`]).
+    closing_in_said: bool,
     /// Killed since [`People::take_deaths`] last looked.
     died: bool,
     /// Turning done standing still lately, radians, fading by half every
@@ -1697,6 +1700,9 @@ pub enum Shout {
     Alert,
     /// A civilian running from gunfire.
     Flee,
+    /// A soldier answering a squadmate's line (line 0xDC7060F2 to the
+    /// closing-in callout, [`m2_engine::mind_timers::answer`]).
+    Answer,
 }
 
 /// A person's number from where they came in and which way they faced:
@@ -1918,6 +1924,7 @@ impl Npc {
             using: None,
             use_meter: Default::default(),
             shouted: false,
+            closing_in_said: false,
             died: false,
             kind,
             soldier: spawn.is_some(),
@@ -3644,6 +3651,7 @@ impl Npc {
             let (mut dest, speed) = (mover.dest, mover.speed);
             let standing = matches!(mover.state(), MoverState::Stand | MoverState::Crouch);
             if out.callout {
+                self.closing_in_said = true;
                 eprintln!(
                     "people: {:08x} closes in ({:08x})",
                     self.spawn.unwrap_or(u32::MAX),
@@ -5014,6 +5022,10 @@ pub struct People {
     pub skipped: u64,
     /// Sighting calls made, since the start (log).
     pub sighting_calls: u64,
+    /// Soldiers answering a squadmate's line, for [`People::take_shouts`].
+    answers: Vec<usize>,
+    /// Answers said, since the start (log).
+    pub answers_said: u64,
     pub noise: m2_engine::stimulus::Noise,
     /// Soldiers who noticed an event stimulus, by its kind (each soldier
     /// once an event), for the log and the measurement.
@@ -6068,6 +6080,44 @@ impl People {
         }
     }
 
+    /// Answers to the closing-in callout. Its line is posted with mode 2,
+    /// so once said the speaker's remark step sends kind 0x68 through
+    /// timer 9 (0x822DAA18); each mind that senses it ([`People::hearers`],
+    /// loudness 0.7) says line 0xDC7060F2 back, heard within 50 m
+    /// (0x822DE528). Ours counts the callout said when it is posted: the
+    /// port's voice has no line for it, so the 360's wait for the line to
+    /// be played (0x822F9260) is not modelled.
+    fn answer_callouts(&mut self) {
+        use m2_engine::mind_timers::{CLOSING_IN, UP, answer, remark_signal};
+        let Some(sender) = remark_signal(CLOSING_IN, 2) else {
+            return;
+        };
+        for i in 0..self.npcs.len() {
+            if !std::mem::take(&mut self.npcs[i].closing_in_said)
+                || !self.npcs[i].alive
+                || !self.npcs[i].stim_timers.emit(sender.timer, self.rng.next())
+            {
+                continue;
+            }
+            let at = self.npcs[i].character.position + Vec3::Y * UP;
+            let heard: Vec<usize> = self
+                .hearers(i, at, sender.scale)
+                .into_iter()
+                .filter(|&j| self.npcs[j].alive && self.npcs[j].soldier)
+                .collect();
+            if heard.is_empty() {
+                continue;
+            }
+            let line = answer(sender.kind).unwrap_or_default();
+            eprintln!(
+                "minds: {} answer a closing-in callout ({line:08x})",
+                heard.len()
+            );
+            self.answers_said += heard.len() as u64;
+            self.answers.extend(heard);
+        }
+    }
+
     pub fn enemies(&self, i: usize, j: usize) -> bool {
         match (self.npcs[i].faction, self.npcs[j].faction) {
             (Some(a), Some(b)) => a != b && self.hostile(i, b),
@@ -6450,6 +6500,7 @@ impl People {
         }
         self.budget.end();
         self.hear_sighting_calls(&calls);
+        self.answer_callouts();
         self.boarded.extend(boarded);
         for (i, e, d) in noticed {
             *self.noticed.entry(e.kind).or_default() += 1;
@@ -7256,7 +7307,13 @@ impl People {
     /// a civilian the first tick they run (once until they calm down).
     /// Index into `npcs`, what, and where (their head).
     pub fn take_shouts(&mut self) -> Vec<(usize, Shout, Vec3)> {
-        let mut out = Vec::new();
+        let mut out: Vec<_> = std::mem::take(&mut self.answers)
+            .into_iter()
+            .filter_map(|i| {
+                let n = self.npcs.get(i).filter(|n| n.alive)?;
+                Some((i, Shout::Answer, n.character.position + Vec3::Y * 1.7))
+            })
+            .collect();
         for (i, n) in self.npcs.iter_mut().enumerate() {
             let calm = !n.alive || (!n.alert && n.flee.is_none());
             if calm {
@@ -9908,6 +9965,33 @@ pub(crate) mod tests {
         people.set_relations(war.into_iter().collect());
         let at = Vec3::new(0.0, 1.5, 0.0);
         assert_eq!(people.hearers(0, at, SIGHTING_CALL_SCALE), [1]);
+    }
+
+    // 0x822DAA18 / 0x822DE528: a closing-in callout draws an answer from
+    // a squadmate in earshot, not from one far off; the next callout
+    // within the timer's period draws none.
+    #[test]
+    fn a_closing_in_callout_is_answered_by_a_near_squadmate() {
+        let mut people = People::default();
+        for (k, x) in [0.0, 10.0, 80.0].into_iter().enumerate() {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(k, &rig(), Vec3::new(x, 1.0, 0.0), 0.0, post, Some(1));
+            n.faction = Some("Vza");
+            n.gun = Some(rifle());
+            n.soldier = true;
+            n.landed = true;
+            n.character.position = Vec3::new(x, 0.0, 0.0);
+            people.npcs.push(n);
+        }
+        people.npcs[0].closing_in_said = true;
+        people.answer_callouts();
+        let shouts = people.take_shouts();
+        let answers: Vec<_> = shouts.iter().filter(|s| s.1 == Shout::Answer).collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].0, 1);
+        people.npcs[0].closing_in_said = true;
+        people.answer_callouts();
+        assert_eq!(people.answers_said, 1, "timer 9 holds the next");
     }
 
     #[test]

@@ -215,13 +215,13 @@ events ask the minds that sense them to do something.
 | 0x08 | Goal `moveto` (0x20), priority 9 | Traced |
 | 0x18 | Sighting call: the hearer's percept of the one it names is made if need be and counts as in sight for 0.9 s (+0x64 = 0.9; 0x822DDF50 holds its visibility at full while +0x64 > 0). Sent by 0x822D8890 (timer 0, 0.8) with the target in sight. **Ported** (`SenseTable::tell_seen`) | Traced |
 | 0x20 | Goal `attack` (0x15), priority 9, decay 0.99 | Traced |
-| 0x28 | AI message 0x2E0D7E3F at 50 | Traced |
+| 0x28 | Chatter line 0x2E0D7E3F at 50 m (event kind 45) | Traced |
 | 0x30 | Goal `takecover` (0x16), priority 8, decay 0.98; interest `300 / (d² + 400)` | Traced |
 | 0x40 | Everyone out: a mind in the named vehicle takes goal `exit` (0x1D), priority 9.9999 | Traced |
 | 0x48 | Interest `75 / (d² + 100)` | Traced |
 | 0x50 | Goal `enter` (0x1C) the named vehicle, priority `7 x 400 / (d² + 400)`, decay 0.98. Within 20 m only | Traced |
 | 0x58 | The caller's percept is marked as heard calling (+0xD0 = 5 s) | Traced |
-| 0x60, 0x68 | AI messages 0x5BB12A5A, 0xDC7060F2 at 50 | Traced |
+| 0x60, 0x68 | Answers: the hearer says chatter line 0x5BB12A5A (naming the caller) or 0xDC7060F2 at 50 m, through `Chatter_Post` (0x822D2920 is its wrapper, not an AI message). Both are chatter event kinds (table 0x831334F8, kinds 43 and 11, priority 1). Sent when a line posted with mode 2 or 3 has been played: 0x60 for 0x939E5ED5 and `Spot`, 0x68 for the closing-in callout 0xBF0C1F5D (posted with mode 2). **0x68 ported** (`mind_timers::answer`; the answer's own voice line is not mapped) | Traced |
 
 Each handled signal is handled again after **3 s**.
 
