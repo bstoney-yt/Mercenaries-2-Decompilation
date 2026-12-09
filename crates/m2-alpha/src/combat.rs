@@ -2091,6 +2091,10 @@ pub struct Combat {
     pub toss_getup: f32,
     /// Vehicles that ran into her, and the health they took.
     pub run_overs: (u32, f32),
+    /// Her bumps into moving props hard enough to hurt her, to be taken
+    /// with the vehicles' ([`bumped_her`](Self::bumped_her)): damage and
+    /// where.
+    bumps_her: Vec<(f32, Vec3)>,
     /// The scripts keep her from dying (`Player.SetHealthClamp`): her
     /// health stops at [`CLAMP_FLOOR`] for their survival system.
     pub health_clamp: bool,
@@ -2681,6 +2685,7 @@ impl Default for Combat {
             collapses: Vec::new(),
             toss_getup: m2_engine::melee::TOSS_GETUP_SECONDS,
             run_overs: (0, 0.0),
+            bumps_her: Vec::new(),
             health_clamp: false,
             survival: false,
             survival_beat: true,
@@ -5085,6 +5090,7 @@ impl Combat {
                 hits.push((damage, point));
             }
         }
+        hits.append(&mut self.bumps_her);
         for (damage, from) in hits {
             let lost = self.hurt_player(f, damage, Some(from));
             self.run_overs.0 += 1;
@@ -5095,6 +5101,56 @@ impl Combat {
             // on 0x83657FA8), and the stagger picker gives a player none
             // for a direct hit that is not a melee bash (0x824220B0).
         }
+    }
+
+    /// Her collision event with a moving prop of `DamageKey` `kind` moving
+    /// at `prop_speed` ([`crate::game`]'s person bumps, 0x82178AD8): what
+    /// the crash step does to her (0x8228B5F0, 0x82287CF8,
+    /// [`m2_engine::run_over::person_damage`] by her `Hero` row's cell),
+    /// taken with the vehicles' hits ([`vehicles_hit_her`](Self::vehicles_hit_her)).
+    pub fn bumped_her(
+        &mut self,
+        event: m2_engine::run_over::Event,
+        prop_speed: f32,
+        kind: u32,
+        at: Vec3,
+    ) {
+        let hero = m2_assets::name_hash("Hero");
+        let cell = self
+            .damage_table
+            .as_ref()
+            .and_then(|t| t.scale(hero, kind))
+            .unwrap_or(1.0);
+        let damage = m2_engine::run_over::person_damage(&event, prop_speed, cell);
+        if damage > 0.0 {
+            self.bumps_her.push((damage, at));
+        }
+    }
+
+    /// Person `j`'s collision event with a moving prop of `DamageKey`
+    /// `kind`: the crash step's damage to them
+    /// ([`m2_engine::run_over::person_damage`] by their row's cell,
+    /// [`on_person`](Self::on_person)). True if it killed them.
+    pub fn bumped_person(
+        &mut self,
+        people: &mut People,
+        j: usize,
+        (event, prop_speed): (m2_engine::run_over::Event, f32),
+        kind: u32,
+        at: Vec3,
+    ) -> bool {
+        let Some(n) = people.npcs.get(j) else {
+            return false;
+        };
+        let cell = self.on_person(n, Some(kind));
+        let damage = m2_engine::run_over::person_damage(&event, prop_speed, cell);
+        if damage <= 0.0 {
+            return false;
+        }
+        let n = &mut people.npcs[j];
+        let push = (n.character.position - at).with_y(0.0);
+        eprintln!("bump: a prop hit person {j} for {damage:.1}");
+        n.hurt(damage, push)
     }
 
     /// Knocks her down for `seconds` (0x82423848's time down): the state
@@ -9072,6 +9128,32 @@ mod tests {
     /// PmcCon032 hands her the grenade launcher alone: it goes up in the
     /// launcher's place, a clip in, so it lobs its bursting rounds; a gun
     /// that fires rounds still takes the rifle's place.
+    // 0x8228B5F0: a person's bump hurts her only when the prop moves at
+    // 1 m/s or more and closes at 6 m/s or more; then a hundredth of the
+    // size times her cell (1 with no table), only past 1.
+    #[test]
+    fn a_prop_s_bump_hurts_her_only_when_it_comes_at_her() {
+        use m2_engine::run_over::Event;
+        let mut c = super::Combat::default();
+        let hard = Event {
+            size: 1000.0,
+            closing: 8.0,
+        };
+        c.bumped_her(hard, 0.5, 0, Vec3::ZERO);
+        c.bumped_her(
+            Event {
+                closing: 5.0,
+                ..hard
+            },
+            8.0,
+            0,
+            Vec3::ZERO,
+        );
+        assert!(c.bumps_her.is_empty());
+        c.bumped_her(hard, 8.0, 0, Vec3::X);
+        assert_eq!(c.bumps_her, vec![(10.0, Vec3::X)]);
+    }
+
     #[test]
     fn a_scripted_launcher_is_held_as_a_launcher() {
         use super::{Combat, Rifle, Rounds, Weapon};

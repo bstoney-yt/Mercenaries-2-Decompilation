@@ -2564,48 +2564,40 @@ const STAND_PROBE: f32 = 0.1;
 struct Met {
     impulse: Vec3,
     at: Vec3,
-    size: f32,
+    /// The largest event of the step's contacts with the body.
+    event: Option<crate::run_over::Event>,
+    point: Vec3,
     walk: Vec3,
     mass: f32,
+    person: Vec3,
+    body_speed: f32,
 }
 
-/// A person's first meeting with a moving body as it walks into it: the
-/// impact event the 360's proxy contact callback posts (0x82178AD8).
+/// A person's proxy meeting a loose prop: the collision event its
+/// contact callbacks post (0x82178AD8, [`crate::run_over::Touch::event`]),
+/// on a new contact (0x82176830) and on each step it pushes the body
+/// (0x82176520, an impulse over [`BUMP_PUSH`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PersonBump {
-    /// The body met, if one of the loose props' pieces.
+    /// The body met, one of the loose props' pieces.
     pub debris: DebrisId,
-    /// The event's size, `0.5 m v^2` ([`bump_size`]).
-    pub size: f32,
-    /// The person's walk and mass, for what it knocks loose.
+    /// The event (its size and closing speed).
+    pub event: crate::run_over::Event,
+    /// Where they met.
+    pub at: Vec3,
+    /// The person's place (feet) when they met: who it was.
+    pub person: Vec3,
+    /// The person's walk and mass.
     pub velocity: Vec3,
     pub mass: f32,
+    /// The body's own speed (m/s): the crash step's "other side moves"
+    /// ([`crate::run_over::OTHER_SPEED`]).
+    pub body_speed: f32,
 }
 
-/// The size of a person's impact on a body (0x82178AD8): half of a mass
-/// times the closing speed squared. The mass is the person's `person`
-/// (kg, moving at `person_speed`) or the body's `body` (at `body_speed`
-/// at the contact), whichever has the more `m v^2`; a body of no mass
-/// counts as 15000 kg (0x820C77FC). Each side's factor (the vfunc +0xBC
-/// both sides give) is taken as 1 (inferred: not traced). An event is
-/// posted only over [`BUMP_LEAST`].
-pub fn bump_size(person: f32, person_speed: f32, body: f32, body_speed: f32, closing: f32) -> f32 {
-    let body = if body > 0.0 {
-        body
-    } else {
-        crate::durability::FIXED_MASS
-    };
-    let mass = if person_speed * person_speed * person > body_speed * body_speed * body {
-        person
-    } else {
-        body
-    };
-    0.5 * mass * closing * closing
-}
-
-/// The size a person's impact must pass to be posted (0x82178D00
-/// against 0x820BAEE8).
-pub const BUMP_LEAST: f32 = 1.0;
+/// The push impulse over which the proxy's object-interaction callback
+/// (0x82176520) posts the event: 1e-4 (0x820B7A44).
+pub const BUMP_PUSH: f32 = 1e-4;
 
 /// `CharacterStrength` where the template gives none (0x820F8C98, read by
 /// 0x823EAE98).
@@ -9150,7 +9142,7 @@ impl Physics {
     fn push_met(
         &self,
         (strength, mass): (f32, f32),
-        walk: Vec3,
+        (from, walk): (Vec3, Vec3),
         hits: &[(r::ColliderHandle, Vec3, Vec3)],
         dt: f32,
     ) {
@@ -9176,19 +9168,34 @@ impl Physics {
                 continue;
             }
             let impulse = (b.mass() * closing).min(strength * dt);
-            let size = bump_size(mass, flat.length(), b.mass(), point.length(), closing);
+            let event = crate::run_over::Touch {
+                person_mass: mass,
+                person_velocity: flat,
+                body_mass: b.mass(),
+                body_velocity: point,
+                normal: n,
+            }
+            .event();
             let entry = pushes.entry(h).or_insert(Met {
                 impulse: Vec3::ZERO,
                 at,
-                size: 0.0,
+                event: None,
+                point: at,
                 walk: flat,
                 mass,
+                person: from,
+                body_speed: vec3(b.linvel()).length(),
             });
             if impulse > entry.impulse.length() {
                 entry.impulse = way * impulse;
                 entry.at = at;
             }
-            entry.size = entry.size.max(size);
+            if let Some(e) = event
+                && entry.event.is_none_or(|was| e.size > was.size)
+            {
+                entry.event = Some(e);
+                entry.point = at;
+            }
         }
     }
 
@@ -9203,17 +9210,21 @@ impl Physics {
             if let Some(b) = self.world.bodies.get_mut(h) {
                 b.apply_impulse_at_point(vector(m.impulse), vector(m.at), true);
             }
-            // A new contact posts the impact (0x82178AD8, from the proxy's
-            // contact callback 0x82176830).
-            if !self.pushed.contains(&h)
-                && m.size > BUMP_LEAST
+            // A new contact (0x82176830) or a push (0x82176520) posts the
+            // event (0x82178AD8) where it is over 1.
+            let new = !self.pushed.contains(&h);
+            if (new || m.impulse.length() > BUMP_PUSH)
+                && let Some(event) = m.event
                 && let Some(d) = self.debris.iter().position(|x| *x == Some(h)).map(DebrisId)
             {
                 self.bumps.push(PersonBump {
                     debris: d,
-                    size: m.size,
+                    event,
+                    at: m.point,
+                    person: m.person,
                     velocity: m.walk,
                     mass: m.mass,
+                    body_speed: m.body_speed,
                 });
             }
         }
@@ -9345,7 +9356,12 @@ impl Physics {
                 Some(if flat.dot(walk) > 0.0 { -flat } else { flat })
             })
             .collect();
-        self.push_met((character.strength, character.mass), walk, &hits, dt);
+        self.push_met(
+            (character.strength, character.mass),
+            (character.position + vec3(movement.translation), walk),
+            &hits,
+            dt,
+        );
         if movement.grounded {
             self.stand_on(
                 character.position + vec3(movement.translation),
@@ -15302,16 +15318,12 @@ mod tests {
         assert!(none < 0.05, "no strength, no push: {none}");
     }
 
-    // 0x82178AD8: the impact is half the heavier-moving side's mass times
-    // the closing speed squared; a body of no mass counts as 15000 kg.
-    // Walking into a box posts it at the first contact, not every step
-    // she pushes; catching it up again after it slid off is a new
-    // contact, at the smaller closing speed.
+    // 0x82178AD8 (through `run_over::Touch`): walking at 2 m/s into a
+    // still 20 kg box, her side has the more energy, so the event is
+    // 0.5 x sqrt(100) x 2^2 = 20 at the first contact. Pushing on posts
+    // again only while the closing speed keeps it over 1, not every step.
     #[test]
-    fn a_person_bumping_a_prop_posts_one_impact() {
-        assert_eq!(bump_size(100.0, 2.0, 20.0, 0.0, 2.0), 200.0);
-        assert_eq!(bump_size(100.0, 0.0, 0.0, 0.0, 1.0), 7500.0);
-        assert_eq!(bump_size(100.0, 1.0, 50.0, 3.0, 2.0), 100.0);
+    fn a_person_bumping_a_prop_posts_the_proxy_s_event() {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 100.0);
         let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.4), 20.0);
@@ -15330,15 +15342,13 @@ mod tests {
             p.step(DT);
             bumps.extend(p.take_person_bumps());
         }
-        assert!((1..=5).contains(&bumps.len()), "{bumps:?}");
+        assert!(!bumps.is_empty() && bumps.len() < 40, "{bumps:?}");
         assert!(bumps.iter().all(|b| b.debris == prop));
-        assert!((bumps[0].size - 200.0).abs() < 20.0, "{bumps:?}");
-        assert!(bumps[1..].iter().all(|b| b.size < bumps[0].size));
+        assert!((bumps[0].event.size - 20.0).abs() < 3.0, "{bumps:?}");
+        assert!((bumps[0].event.closing - 2.0).abs() < 0.3, "{bumps:?}");
+        assert!(bumps[0].body_speed < 0.5, "{bumps:?}");
+        assert!(bumps.iter().all(|b| b.event.size > crate::run_over::POSTED));
     }
-
-    // 0x82176F38: the proxy's character mass (`_HumanPhysics` `Mass`)
-    // weighs on what it stands on: a floating platform sinks under her,
-    // at her weight over its mass; with no mass it stays.
     #[test]
     fn a_person_s_weight_presses_on_the_body_under_her() {
         let run = |mass: f32| {

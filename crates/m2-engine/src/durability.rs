@@ -883,6 +883,10 @@ pub fn person_key(db: &Layer<'_>) -> u32 {
         .map_or(0, |(k, _)| k)
 }
 
+/// The `DamageKey` an object whose template names none has. From the 360
+/// code: `Object_DamageKey` 0x82398FC0 gives 0xED057225 then.
+pub const NO_DAMAGE_KEY: u32 = 0xED05_7225;
+
 /// Each template's `DamageKey` (name hash), by id, where it isn't 0.
 pub fn damage_keys(db: &Layer<'_>) -> HashMap<u32, u32> {
     let t = Table::new(db, "DamageKey");
