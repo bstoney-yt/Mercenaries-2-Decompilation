@@ -182,6 +182,30 @@ Traced for the inputs and thresholds. The words "creep", "spin",
 "swerve", "brake", "spin out" and "jink" are ours, from what the inputs
 do. Inferred.
 
+## Port today (2026-12-09)
+
+- Lane choice (checklist 2) is in the port: `road_driver::choose_lane`,
+  run each think in `roads.rs`.
+- Re-traced in 0x822AA748:
+  - lanes 0 to 3 are scored in order and the first best is kept (from
+    -1);
+  - clear scores 30 (0x820BB1F8), else the gap + 0.2 × its speed
+    (0x820B8054); the wanted lane gets +8 (0x820CA19C);
+  - nothing happens below 0.0001 or above 0.9999 of the road
+    (0x820F8BB0), or within 15 m of its end;
+  - a best that is the wanted lane changes only while the flag is set;
+  - a best that is neither the wanted nor the current lane changes and
+    sets the flag.
+- Inferred:
+  - the wanted lane is the lane it came out in;
+  - the open neighbours are those with no car of theirs within 15 m of
+    the point 8 m back (the 6 m side offset is not applied);
+  - the blend counter and route rebuild are the port's own steering to
+    the new lane's points.
+- Not ported: checklist 1, 3's side offset, 4 (it only moves to a wanted
+  lane, and a car in its wanted lane with the flag clear is already
+  there), and 5.
+
 ## Port checklist
 
 1. Wrap the traffic driver in the `CarDriveRoads` think:
