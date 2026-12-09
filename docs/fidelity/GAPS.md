@@ -1204,7 +1204,7 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
 - No hibernation; a still rotor on driverless helicopters.
-- #673 hull box for being thrown clear; mine crash gate. (Run-over damage and the hull test by the person's capsule: the 360's proxy contact, `run_over.rs`, for people too; only the knock-aside `SHOVE` and `RAM_GAP` stay invented.)
+- #673 hull box for being thrown clear; mine crash gate. (Run-over damage and the hull test by the person's capsule: the 360's proxy contact, `run_over.rs`, for people too; the reaction is the 360's Knockdown or stagger, 0x824203F0; the push out of the hull's way is inferred.)
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - Blast-wrecked vehicle impulse; `BLAST_PUSH` on people.
 - Crates hang rigidly from a delivery helicopter; #680 crate lift onto a
