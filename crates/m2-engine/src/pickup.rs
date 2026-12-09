@@ -42,6 +42,27 @@ pub const FUEL: u32 = 6;
 /// A vehicle's ammunition (`PickupTypeEnum` 4; from the 360 code, no
 /// template uses it).
 pub const VEHICLE_AMMUNITION: u32 = 4;
+/// A vehicle's repair (`Type` 3; no template in the PC data uses it).
+pub const REPAIR: u32 = 3;
+
+/// What a vehicle driven over a pickup of `kind` takes, as the 360 has it
+/// (0x82290430): a repair ([`REPAIR`]) mends it fully, only while it is
+/// hurt; a vehicle's ammunition ([`VEHICLE_AMMUNITION`]) fills its
+/// weapons. Anything else isn't a vehicle's. The pickup is then gone (the
+/// 360 also posts its event 0x8602E37D).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleTake {
+    Repair,
+    Rearm,
+}
+
+pub fn vehicle_takes(kind: u32, hurt: bool) -> Option<VehicleTake> {
+    match kind {
+        REPAIR if hurt => Some(VehicleTake::Repair),
+        VEHICLE_AMMUNITION => Some(VehicleTake::Rearm),
+        _ => None,
+    }
+}
 
 /// A pickup's template: what walking up to it gives.
 #[derive(Clone, Debug, PartialEq)]
@@ -195,6 +216,21 @@ fn deciding<R>(records: &[R], kind_of: impl Fn(&R) -> Option<u32>) -> Option<&R>
 
 #[cfg(test)]
 mod tests {
+
+    // A vehicle takes a repair only while hurt, and ammunition always;
+    // nothing else lying there is a vehicle's.
+    #[test]
+    fn a_vehicle_takes_repairs_while_hurt_and_ammunition() {
+        assert_eq!(vehicle_takes(REPAIR, true), Some(VehicleTake::Repair));
+        assert_eq!(vehicle_takes(REPAIR, false), None);
+        assert_eq!(
+            vehicle_takes(VEHICLE_AMMUNITION, false),
+            Some(VehicleTake::Rearm)
+        );
+        assert_eq!(vehicle_takes(HEALTH, true), None);
+        assert_eq!(vehicle_takes(AMMUNITION, true), None);
+    }
+
     use super::*;
 
     #[test]

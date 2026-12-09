@@ -311,6 +311,11 @@ pub struct Entity {
     /// the faction's template, `Allied`, `China`, `Guerilla`), when it
     /// says.
     pub association: Option<String>,
+    /// A skirmish point's formation, by its name hash (its own or its
+    /// template's `SkirmishZone` record, the word at +4: from the 360
+    /// code, 0x823FFEC0 passes the record to 0x8223C778, which looks the
+    /// formation up by it). [`crate::skirmish`].
+    pub skirmish: Option<u32>,
 }
 
 impl Entity {
@@ -372,6 +377,9 @@ pub struct GameData {
     /// Templates carrying `Crusher` ([`crate::crusher`]), by name in
     /// lower case.
     pub template_crushers: HashMap<String, f32>,
+    /// Templates' `HibernationControl` `Distance` by name in lower case
+    /// ([`crate::api::template_hibernation`]).
+    pub template_hibernation: HashMap<String, u16>,
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -453,6 +461,7 @@ impl GameData {
         let mut template_script_data: HashMap<u32, u32> = HashMap::new();
         let mut template_alarms: HashSet<u32> = HashSet::new();
         let mut template_associations: HashMap<u32, u32> = HashMap::new();
+        let mut template_skirmish: HashMap<u32, u32> = HashMap::new();
         // Faction zones' faction templates, and every template's name.
         let mut zone_factions: Vec<(String, usize, u32)> = Vec::new();
         let mut template_names: HashMap<u32, String> = HashMap::new();
@@ -492,12 +501,14 @@ impl GameData {
                     template_labels = labels_of(db.component("Label"));
                     data.template_cash = crate::cash::template_cash(&db);
                     data.template_crushers = crate::crusher::template_crushers(&db);
+                    data.template_hibernation = crate::api::template_hibernation(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
                     template_scripts = db.hashes("ObjectScript");
                     template_script_data = script_data(&db);
                     template_alarms = carriers(&db, "Alarm");
                     template_associations = db.hashes("Association");
+                    template_skirmish = skirmish_points(&db);
                     template_riders = db.component("Rider").map(|c| riders(c)).unwrap_or_default();
                     (data.max_reserve, data.thrown) = crate::inventory::read(&db);
                     data.relations = m2_engine::ai::relations(&db);
@@ -532,6 +543,7 @@ impl GameData {
                     let own_data = script_data(&layer);
                     let alarms = carriers(&layer, "Alarm");
                     let zones = layer.hashes("FactionZone");
+                    let skirmish = skirmish_points(&layer);
                     let path_of = layer.hashes("Path");
                     let mut rides = layer
                         .component("Rider")
@@ -569,6 +581,7 @@ impl GameData {
                             crew: Vec::new(),
                             alarm: alarms.contains(&guid),
                             association: None,
+                            skirmish: skirmish.get(&guid).copied(),
                         });
                         if let Some(r) = rides.remove(&guid) {
                             own_riders.push((name.clone(), list.len() - 1, r));
@@ -594,6 +607,12 @@ impl GameData {
                 e.script_data = template_script_data.get(template).copied();
             }
             e.alarm |= template_alarms.contains(template);
+            if e.skirmish.is_none() {
+                e.skirmish = template_skirmish
+                    .get(template)
+                    .or_else(|| template_skirmish.get(&(template & !TEMPLATE_BIT)))
+                    .copied();
+            }
         }
         for (layer, i, template) in zone_factions {
             if let Some(n) = template_names.get(&template) {
@@ -782,6 +801,7 @@ impl Mission {
             template_children,
             template_cash,
             template_crushers,
+            template_hibernation,
             template_nodes,
             template_names,
             template_drivers,
@@ -816,6 +836,7 @@ impl Mission {
             w.template_children = template_children;
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
+            w.template_hibernation = template_hibernation;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
@@ -1373,6 +1394,11 @@ impl Mission {
             let mut waves = std::mem::take(&mut w.heli_waves);
             waves.update(dt as f32, &mut *w);
             w.heli_waves = waves;
+            // The 360 ticks skirmishes from its road population update
+            // (0x822639A0); here, with the scripts' world each tick.
+            let mut skirmishes = std::mem::take(&mut w.skirmishes);
+            skirmishes.tick(&mut *w);
+            w.skirmishes = skirmishes;
         }
         // The object scripts of what the scripts spawned and removed
         // since the last tick ([`OBJECT_SCRIPTS`]).
@@ -2302,6 +2328,45 @@ impl Mission {
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
+            self.riders_go_down(guid);
+        }
+    }
+
+    /// Vehicle `vehicle` died: those seated in it go down with it. From
+    /// the 360 code (the rider system's death handler, 0x822A5D98, on the
+    /// death queue 0x831B21C0): each rider of the dead object is pulled
+    /// out of their seat (0x822A1280: at the seat's exit, then set down or
+    /// falling) and, unless it is the character the player controls, sent
+    /// to the kill queue (0x831AD128, the queue `Object.Kill`'s state
+    /// machine op takes: 0x82231AD0), with no killer. The player is dealt
+    /// a damage event instead (0x82155680 on 0x8318C480; not ported here).
+    /// A dead rider (the object itself seated) is pulled out too. The game
+    /// is told of each death ([`Command::Kill`]).
+    fn riders_go_down(&mut self, vehicle: u32) {
+        let riders: Vec<u32> = {
+            let mut w = self.world.borrow_mut();
+            if let Some(o) = w.objects.get_mut(&vehicle) {
+                o.vehicle = None;
+            }
+            let mut riders: Vec<u32> = w
+                .objects
+                .iter()
+                .filter(|&(&g, o)| o.vehicle == Some(vehicle) && g != PLAYER)
+                .map(|(&g, _)| g)
+                .collect();
+            riders.sort_unstable();
+            for g in &riders {
+                if let Some(o) = w.objects.get_mut(g) {
+                    o.vehicle = None;
+                    o.not_driving = false;
+                    o.seated_instantly = false;
+                }
+                w.commands.push(crate::api::Command::Kill(*g));
+            }
+            riders
+        };
+        for g in riders {
+            self.kill(g);
         }
     }
 
@@ -2391,6 +2456,7 @@ impl Mission {
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
+            self.riders_go_down(guid);
         }
     }
 
@@ -3182,6 +3248,12 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             if e.alarm {
                 w.alarms.add(e.guid, e.script, e.association.clone());
             }
+            // A skirmish point (0x823FFEC0 -> 0x8223C778).
+            if let Some(f) = e.skirmish {
+                let mut s = std::mem::take(&mut w.skirmishes);
+                s.register(e.guid, f, e.at, &*w);
+                w.skirmishes = s;
+            }
             if let Some(r) = &e.region {
                 w.regions.insert(e.guid, r.clone());
             }
@@ -3443,6 +3515,19 @@ pub const SUPPLY_CRATE: u32 = 0x33ed_14de;
 pub const ALARM: u32 = 0xbe65_fdd0;
 
 /// The entities with a component, its own records.
+/// `SkirmishZone` records' formation names (the word at +4), by entity or
+/// template.
+fn skirmish_points(layer: &Layer) -> HashMap<u32, u32> {
+    layer
+        .component("SkirmishZone")
+        .and_then(|c| c.records())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, r)| r.len() >= 8)
+        .map(|(e, r)| (e, u32::from_le_bytes([r[4], r[5], r[6], r[7]])))
+        .collect()
+}
+
 fn carriers(layer: &Layer, component: &str) -> HashSet<u32> {
     layer
         .component(component)
@@ -4507,6 +4592,46 @@ mod tests {
     }
 
     #[test]
+    fn riders_go_down_with_the_vehicle_they_sit_in() {
+        // From the 360 code (0x822A5D98): a vehicle's death pulls its
+        // riders out and kills them, all but the player.
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let (heli, pilot, soldier, walker) = {
+            let mut w = m.world.borrow_mut();
+            let heli = w.spawn("UH1 Transport".into(), [0.0; 3], 0.0);
+            let pilot = w.spawn("Pilot".into(), [0.0; 3], 0.0);
+            let soldier = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            let walker = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            for g in [pilot, soldier, PLAYER] {
+                if let Some(o) = w.objects.get_mut(&g) {
+                    o.vehicle = Some(heli);
+                }
+            }
+            w.objects.get_mut(&soldier).unwrap().not_driving = true;
+            w.take_commands();
+            (heli, pilot, soldier, walker)
+        };
+        m.kill(heli);
+        let w = m.world.borrow();
+        for g in [pilot, soldier] {
+            assert!(!w.objects[&g].alive, "{g:#x} dies with it");
+            assert_eq!(w.objects[&g].vehicle, None);
+        }
+        assert!(w.objects[&walker].alive, "one not aboard lives");
+        if let Some(her) = w.objects.get(&PLAYER) {
+            assert!(her.alive, "the player is not killed by it");
+        }
+        let kills: Vec<_> = w
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::api::Command::Kill(g) => Some(*g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kills, [pilot, soldier]);
+    }
+    #[test]
     fn a_death_and_a_state_change_reach_the_objects_script_once() {
         let mut crate_ = villa_tank();
         crate_.script = Some(MUNITIONS);
@@ -4820,6 +4945,7 @@ mod tests {
             ],
             alarm: false,
             association: None,
+            skirmish: None,
         }
     }
 
@@ -5137,7 +5263,8 @@ mod tests {
         m.set_human_state(9, "Subdued.Idle");
         m.action_finished(PLAYER);
         m.tick(0.1);
-        assert_eq!(heard(&m), ["down", "up", "subdued", "photo"]);
+        // The action's channel (13) goes before the states' (14).
+        assert_eq!(heard(&m), ["down", "up", "photo", "subdued"]);
         // And carrying, as `Human.IsCarrying` reads it.
         m.set_carrying(PLAYER, Some(9));
         m.run(

@@ -150,6 +150,9 @@ pub struct Game {
     /// Log only: the goods loaded so far and how many frames more each
     /// frame's sleep is logged after the last load ([`CARGO_WAKE_LOG`]).
     cargo_watch: (usize, u32),
+    /// Log only: the vehicle she last drove, and how many frames more
+    /// its loads' bed test is logged ([`CARGO_SEAT_LOG`]).
+    cargo_seat: (Option<usize>, u32),
     /// The helicopters' winches ([`crate::winches`]).
     pub winches: crate::winches::Winches,
     /// Layer entities of the island's vehicles asked for so far.
@@ -382,6 +385,9 @@ pub struct Game {
     kicks: Vec<(m2_engine::VehicleId, String, f32, f32)>,
     /// Her vehicle disguise ([`crate::disguise`]).
     pub disguise: crate::disguise::Disguise,
+    /// The vehicle she drove last tick and the shots fired from it by
+    /// then, for her disguise's shot from the vehicle (0x822FA410).
+    pub disguise_shots: Option<(usize, u32)>,
     /// The shakes her pad is asked for (the rumble queue: `Pg.Rumble`, a
     /// fall's impact), each its seconds, for the pad to take.
     pub rumble: Vec<f64>,
@@ -604,6 +610,7 @@ impl Game {
             bed_shapes: HashMap::new(),
             beds_told: HashSet::new(),
             cargo_watch: (0, 0),
+            cargo_seat: (None, 0),
             winches: Default::default(),
             fetched: HashSet::new(),
             authored: HashMap::new(),
@@ -690,6 +697,7 @@ impl Game {
             kicks: Vec::new(),
             semi_gain: crate::config::SEMI_ENGINE_GAIN,
             disguise: crate::disguise::Disguise::default(),
+            disguise_shots: None,
             rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
@@ -1259,6 +1267,9 @@ impl Game {
                 self.scene
                     .people
                     .set_authored_relations(&world.index.template_db.relations);
+                self.scene.people.set_chatter(&world.index.template_db);
+                self.scene.people.her_word =
+                    Some(m2_assets::name_hash(self.scene.hero.base_template()));
                 if self.scene.people.spawner_slots.len() != world.index.spawner_slots.len() {
                     self.scene.people.spawner_slots = world.index.spawner_slots.clone();
                 }
@@ -1793,6 +1804,11 @@ impl Game {
                 } else if let Some((id, v)) = id
                     && !v.wrecked
                 {
+                    // A car an AI drove gets its own handling back once the
+                    // player has its wheel (0x8218A6F0).
+                    if physics.set_driver(id, Some(m2_engine::Driver::Player)) {
+                        eprintln!("ai handling: {id:?} back on its own handling");
+                    }
                     self.throttle = intent.movement.y;
                     // A helicopter flies as the 360 code's pad maps it
                     // (0x824307C0): the movement stick, seen from the camera,
@@ -2188,6 +2204,8 @@ impl Game {
                     // As the chassis moves forward: a parked or held
                     // vehicle's tracks stand still (playtest 5).
                     v.rolled += world.physics.vehicle_rolling(id) * dt;
+                    // Its fake wheels (a trailer's) feel for the ground.
+                    step_fake_wheels(world, v, id, dt);
                 }
                 // Nobody at the wheel: its inputs are cleared, as the
                 // 360's are when its driver leaves ([`driverless_controls`]):
@@ -2349,6 +2367,9 @@ impl Game {
                     .pilot_shots
                     .extend(self.pursuers.shots.iter().copied());
                 self.combat.pilot_view = Some((self.camera.position, self.camera.forward()));
+                // Soldiers' pauses are doubled while out of her view
+                // (0x822F0098).
+                self.scene.people.camera = self.combat.pilot_view;
             }
             self.paths
                 .drive(&mut world.physics, &self.scene.vehicles, driven, dt);
@@ -2450,12 +2471,52 @@ impl Game {
                     .vehicle_transform(id)
                     .is_none_or(|place| within_bed(place, v.model.bounds, bed, centre))
             };
+            // Log only: where the bed test put each load as she gets into or
+            // out of a vehicle carrying it, and for a few frames after
+            // (OilCon020: a crate "came off" as she sat in the El Grande).
+            let driving = self.scene.player.as_ref().and_then(|p| p.driving);
+            if driving != self.cargo_seat.0 {
+                self.cargo_seat = (driving, CARGO_SEAT_LOG);
+            }
+            if self.cargo_seat.1 > 0 {
+                let frame = CARGO_SEAT_LOG - self.cargo_seat.1;
+                self.cargo_seat.1 -= 1;
+                for (e, index, centre, on) in self.scene.props.cargo_riding_now(physics) {
+                    if !on {
+                        continue;
+                    }
+                    let v = &vehicles[index];
+                    eprintln!(
+                        "cargo-seat: frame {frame} after she {} (driving {driving:?}): {e:#x} on vehicle {index} ({}, body {:?}): {}",
+                        if driving.is_some() { "sat in" } else { "left" },
+                        v.spec.label,
+                        v.id,
+                        bed_test_report(
+                            v.id.and_then(|id| physics.vehicle_transform(id)),
+                            v.model.bounds,
+                            beds.get(index).copied().flatten(),
+                            centre
+                        )
+                    );
+                }
+            }
             for (e, index, at) in self.scene.props.carry(physics, aboard) {
                 let v = &vehicles[index];
                 let speed = v.id.map_or(0.0, |id| physics.vehicle_speed(id));
                 eprintln!(
                     "cargo: {e:#x} comes off the {} at {at:.1}, it going {speed:.1} m/s",
                     v.spec.label
+                );
+                eprintln!(
+                    "cargo-off: {e:#x} vehicle {index} ({}, body {:?}), she driving {driving:?}: {}",
+                    v.spec.label,
+                    v.id,
+                    bed_test_report(
+                        v.id.and_then(|id| physics.vehicle_transform(id)),
+                        v.model.bounds,
+                        beds.get(index).copied().flatten(),
+                        at
+                    )
                 );
             }
             // A crash throws her off the seat she rides, no exit pressed
@@ -2752,6 +2813,13 @@ impl Game {
                 threat: vehicle_threat(&v.spec),
                 priority: false,
             });
+        // The vehicle she drives, for soldiers to chase.
+        self.scene.people.her_driving = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .map(|i| crate::npc::VEHICLES + i as u32);
         self.scene.people.her_arms =
             Some(driven.unwrap_or(crate::npc::Arms::Person(self.combat.carried_hints())));
         if let Some(world) = &mut self.scene.world
@@ -2772,6 +2840,36 @@ impl Game {
                     _ => None,
                 })
             };
+            // The vehicles a soldier may take to chase her: upright, not
+            // wrecked, nobody aboard, not hers or the pursuit's, placed by
+            // the island's layers. The entrance is the driver's side, 1 m
+            // out (invented, until the entrance pick is ported).
+            let driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            self.scene.people.usable_vehicles = self
+                .scene
+                .vehicles
+                .iter()
+                .enumerate()
+                .filter(|(i, v)| {
+                    !v.wrecked
+                        && v.crew.is_empty()
+                        && Some(*i) != driven
+                        && v.spot.is_some_and(|(e, _, _)| !self.pursuers.owns(e))
+                })
+                .filter_map(|(i, v)| {
+                    let m = world.physics.vehicle_transform(v.id?)?;
+                    if m.y_axis.truncate().normalize_or_zero().y < 0.75 {
+                        return None;
+                    }
+                    let (lo, hi) = v.spec.bounds;
+                    let side = Vec3::new(hi.x + 1.0, 0.0, (lo.z + hi.z) * 0.5);
+                    Some(crate::npc::UsableVehicle {
+                        index: i,
+                        at: m.transform_point3(Vec3::ZERO),
+                        entrance: m.transform_point3(side),
+                    })
+                })
+                .collect();
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,
@@ -2780,6 +2878,28 @@ impl Game {
                 &hints,
                 dt,
             );
+            // Those who boarded: out of play as its driver, and the
+            // vehicle to the pursuit's drivers, `CarPursue` at her.
+            for (spawn, i, faction) in std::mem::take(&mut self.scene.people.boarded) {
+                let (Some(spawn), Some(v)) = (spawn, self.scene.vehicles.get_mut(i)) else {
+                    continue;
+                };
+                let Some((entity, _, _)) = v.spot else {
+                    continue;
+                };
+                let at =
+                    v.id.and_then(|id| world.physics.vehicle_transform(id))
+                        .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO));
+                if self.scene.people.board(&mut world.physics, spawn, true, at) {
+                    v.crew = vec![("seat_driver".to_owned(), "Soldier".to_owned())];
+                    let faction = faction.unwrap_or("Vza");
+                    self.pursuers
+                        .commandeer(entity, faction, v.spec.label.clone(), at);
+                    eprintln!(
+                        "minds: a {faction} soldier takes vehicle {i} to chase her (CarPursue)"
+                    );
+                }
+            }
             self.social.step(
                 &world.index,
                 &world.destroyed,
@@ -2800,6 +2920,7 @@ impl Game {
                     Some(((at, velocity, v.spec.hull, v.spec.mass), i))
                 })
                 .unzip();
+            self.scene.people.vehicles_near(&cars);
             let run_over = self
                 .scene
                 .people
@@ -2955,6 +3076,8 @@ impl Game {
                         at: p.at,
                         hold: None,
                         turn: None,
+                        owner: None,
+                        surface: None,
                     });
                 }
                 // Heard as its own sound set says it is taken (the ammo
@@ -2996,6 +3119,38 @@ impl Game {
                     self.picked_up.push(from);
                 } else {
                     self.picked_up_loose.push((p.what.template, p.at));
+                }
+            }
+            // A vehicle she drives over a vehicle's pickup takes it: a
+            // repair mends it fully while hurt, a vehicle's ammunition
+            // fills its weapons; then the pickup is gone (from the 360
+            // code, 0x82290430; no pickup of the PC data is either).
+            if let Some(i) = player.driving
+                && let Some(v) = scene.vehicles.get(i)
+                && let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id))
+            {
+                let hurt = v.damage > 0.0;
+                let templates = &world.index.template_db;
+                let kind_of = |p: &crate::flights::Pickup| {
+                    templates
+                        .leavings
+                        .pickups
+                        .get(&p.what.template)
+                        .and_then(|info| m2_engine::pickup::vehicle_takes(info.kind, hurt))
+                };
+                let found = scene
+                    .flights
+                    .within_by(at.w_axis.truncate(), |p| u8::from(kind_of(p).is_none()))
+                    .and_then(|p| Some((p.key(), kind_of(p)?)));
+                if let Some((key, take)) = found
+                    && scene.flights.take(key).is_some()
+                {
+                    let v = &mut scene.vehicles[i];
+                    match take {
+                        m2_engine::pickup::VehicleTake::Repair => v.damage = 0.0,
+                        m2_engine::pickup::VehicleTake::Rearm => (v.fired, v.mg_fired) = (0, 0),
+                    }
+                    eprintln!("pickup: her vehicle takes a {take:?}");
                 }
             }
             // Off an emplaced gun once she is down, in a vehicle, or it
@@ -3122,6 +3277,24 @@ impl Game {
             physics
                 .cast_ray(top, Vec3::NEG_Y, GROUND_QUERY_TOP * 2.0)
                 .map(|(d, n)| (GROUND_QUERY_TOP - d, n))
+        });
+        // The effects on a vehicle or a prop take its transform this
+        // frame (0x83656008's link table).
+        let (vehicles, props) = (&scene.vehicles, &scene.props);
+        p.follow(&|owner| match owner >> 40 {
+            1 => {
+                let i = usize::try_from(owner & 0xff_ffff_ffff).ok()?;
+                let at = vehicles
+                    .get(i)?
+                    .id
+                    .and_then(|id| physics.vehicle_transform(id))?;
+                let (_, turn, place) = at.to_scale_rotation_translation();
+                Some((place, turn))
+            }
+            2 => props
+                .get(owner as u32)
+                .map(|(prop, _)| (prop.position, prop.rotation)),
+            _ => None,
         });
         p.step(dt);
     }
@@ -3970,6 +4143,15 @@ impl Game {
                     }
                 }
             }
+            // The 360 first asks whether its bottom is under the sea's
+            // first wave there at all ([`m2_engine::sea::below`],
+            // 0x821A7DD0); inferred: from its box's bottom under its
+            // middle.
+            let middle = at.transform_point3((lo + hi) * 0.5);
+            let clock = world.physics.time();
+            if !m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
+                continue;
+            }
             if submerged_share(bottom, top, sea) < SINK_SHARE {
                 continue;
             }
@@ -4693,6 +4875,8 @@ fn hit_world(
                 at,
                 hold: None,
                 turn: None,
+                owner: None,
+                surface: None,
             });
         }
     }
@@ -4863,6 +5047,52 @@ fn within_bed(place: Mat4, (lo, hi): (Vec3, Vec3), bed: Vec3, c: Vec3) -> bool {
         && l.z < hi.z
         && l.y > bed.y - BED_UNDER
         && l.y < bed.y + BED_OVER
+}
+
+/// Frames the bed test is logged after she gets into or out of a vehicle.
+const CARGO_SEAT_LOG: u32 = 10;
+
+/// Log only: what [`within_bed`] sees for point `c` on a vehicle placed at
+/// `place` (none: no body, so the test passes it): the vehicle's place, the
+/// point in its space against the footprint and the height limits, and
+/// which limits it is outside.
+fn bed_test_report(
+    place: Option<Mat4>,
+    (lo, hi): (Vec3, Vec3),
+    bed: Option<Vec3>,
+    c: Vec3,
+) -> String {
+    let (Some(place), Some(bed)) = (place, bed) else {
+        return format!("no body or no bed node (passes): point {c:.2}");
+    };
+    let l = place.inverse().transform_point3(c);
+    let (under, over) = (bed.y - BED_UNDER, bed.y + BED_OVER);
+    let mut out = Vec::new();
+    if l.x <= lo.x || l.x >= hi.x {
+        out.push("x");
+    }
+    if l.z <= lo.z || l.z >= hi.z {
+        out.push("z");
+    }
+    if l.y <= under {
+        out.push("under");
+    }
+    if l.y >= over {
+        out.push("over");
+    }
+    format!(
+        "vehicle at {:.2}, local {l:.2} in x {:.2}..{:.2}, z {:.2}..{:.2}, y {under:.2}..{over:.2}: {}",
+        place.w_axis.truncate(),
+        lo.x,
+        hi.x,
+        lo.z,
+        hi.z,
+        if out.is_empty() {
+            "on the bed".to_owned()
+        } else {
+            format!("outside {}", out.join(", "))
+        }
+    )
 }
 
 /// Vehicles knock loose what they hit that comes loose, with the weight
@@ -5762,11 +5992,23 @@ fn state_effects(world: &World, combat: &mut Combat) {
         };
         let placed = Mat4::from_rotation_translation(o.rotation, o.position);
         for fx in model.state_fx.iter().filter(|fx| fx.state == state) {
+            // From the 360 code: 0x8222FA68 starts nothing on a hardpoint
+            // the model doesn't have (0x8241E720 finds no node, and a prop
+            // has no skeleton to look in).
+            let Some(at) = fx.at else {
+                eprintln!(
+                    "state effect: {:08x} of object {i} names no node of its model: not started",
+                    fx.effect
+                );
+                continue;
+            };
             combat.game_fx.push(combat::GameFx {
                 template: combat::FxTemplate::Hash(fx.effect),
-                at: fx.at.map_or(o.position, |at| placed.transform_point3(at)),
+                at: placed.transform_point3(at),
                 hold: None,
                 turn: None,
+                owner: None,
+                surface: None,
             });
         }
     }
@@ -5806,6 +6048,13 @@ fn exhaust_smoke(
                 at: (at * *rest).w_axis.truncate(),
                 hold: Some(0xe000_0000_0000_0000 | (i as u64) << 8 | k as u64),
                 turn: None,
+                // On its node (the link table, 0x83656008): it rides with
+                // the vehicle.
+                owner: Some({
+                    let (_, turn, place) = rest.to_scale_rotation_translation();
+                    (combat::vehicle_owner(i), place, turn)
+                }),
+                surface: None,
             });
         }
     }
@@ -7381,6 +7630,26 @@ fn switch_weapon(
 #[cfg(test)]
 mod tests {
 
+    // The bed test's log line says where a load stands in the vehicle's
+    // space and which limits it is outside, as `within_bed` judges it.
+    #[test]
+    fn the_bed_test_report_names_the_limits_a_load_is_outside() {
+        let bounds = (Vec3::new(-1.0, 0.0, -3.0), Vec3::new(1.0, 2.0, 3.0));
+        let bed = Vec3::new(0.0, 1.0, -1.0);
+        let place = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0));
+        let on = Vec3::new(10.5, 1.5, 0.0);
+        assert!(within_bed(place, bounds, bed, on));
+        assert!(bed_test_report(Some(place), bounds, Some(bed), on).ends_with("on the bed"));
+        let off = Vec3::new(12.0, 2.5, 0.0);
+        assert!(!within_bed(place, bounds, bed, off));
+        assert!(
+            bed_test_report(Some(place), bounds, Some(bed), off).ends_with("outside x, over"),
+            "{}",
+            bed_test_report(Some(place), bounds, Some(bed), off)
+        );
+        assert!(bed_test_report(None, bounds, Some(bed), off).contains("passes"));
+    }
+
     // Out of a vehicle that died under her: 10 m/s at 45 degrees, 7.07
     // out from its origin towards her and 7.07 up (0x82428EA0, the live
     // values); along +Z right over it.
@@ -7426,6 +7695,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
@@ -8295,6 +8565,53 @@ fn limp_camera(field: &mut Field<'_>, look: Vec2, dt: f32) {
     c.look(limp_stick(look, dt));
     c.step(dt);
     p.limp_view = Some(c.view(at));
+}
+
+/// Steps vehicle `v`'s fake wheels ([`m2_engine::fake_wheel`]), binding
+/// them from its template on its first step: each casts down from the top
+/// of its travel, past its own vehicle, and hangs to what it meets.
+fn step_fake_wheels(
+    world: &m2_engine::World,
+    v: &mut crate::scene::ParkedVehicle,
+    id: m2_engine::VehicleId,
+    dt: f32,
+) {
+    let fake = v.fake_wheels.get_or_insert_with(|| {
+        let records = world
+            .index
+            .template_db
+            .fake_wheels_for(&v.spec.label, v.spec.model);
+        let bound = m2_engine::fake_wheel::bind_all(records, &v.spec);
+        if !bound.is_empty() {
+            eprintln!(
+                "fake wheels: {}: {} of {} bound",
+                v.spec.label,
+                bound.len(),
+                records.len()
+            );
+        }
+        bound
+    });
+    if fake.is_empty() {
+        return;
+    }
+    let Some(at) = world.physics.vehicle_transform(id) else {
+        return;
+    };
+    let speed = world.physics.vehicle_rolling(id);
+    for w in fake {
+        let (from, down, reach) = w.ray();
+        let hit = world
+            .physics
+            .cast_ray_past(
+                at.transform_point3(from),
+                at.transform_vector3(down),
+                reach,
+                id,
+            )
+            .map(|(d, _)| d);
+        w.settle(hit, speed, dt);
+    }
 }
 
 /// What a vehicle nobody drives is asked: nothing.

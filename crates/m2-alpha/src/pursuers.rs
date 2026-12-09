@@ -386,6 +386,9 @@ struct Pursuer {
     /// ([`m2_engine::gunner_aim::Report`]), by [`armed_seats`](crate::combat::armed_seats).
     reports: Vec<Report>,
     leaving: bool,
+    /// Taken by a soldier chasing her ([`Pursuers::commandeer`]): not the
+    /// pursuit's to call off.
+    commandeered: bool,
 }
 
 /// One army's patrol vehicle gone after its foe: see [`Assaults`].
@@ -494,7 +497,8 @@ impl Assaults {
                 };
                 a.tank.feel(std::mem::take(&mut v.hit), dt);
                 let t = a.tank.think(&hull, &sight, &mut world, dt);
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: t.throttle,
@@ -556,7 +560,7 @@ impl Assaults {
             };
             let ahead = physics.vehicle_gear(id).is_none_or(|(g, _)| g != 0);
             a.held.take(&input, ahead);
-            physics.drive(id, a.held.controls());
+            crate::traffic::drive_ai(physics, id, a.held.controls());
         }
     }
 }
@@ -758,6 +762,7 @@ impl Pursuers {
             record: TargetRecord::default(),
             reports: Vec::new(),
             leaving: false,
+            commandeered: false,
         });
         // 0x82239AD0: 5 s, a boat's 2.
         self.gate[kind.gate()] = if kind == Kind::Boat { 2 } else { GATE };
@@ -768,10 +773,46 @@ impl Pursuers {
         entity
     }
 
+    /// A soldier of `faction` took the scene's vehicle placed for
+    /// `entity` (already in play) to chase her: its driver now runs
+    /// `CarPursue` (0x822ADE08) as the pursuit's cars do. Inferred: the
+    /// chase is the soldier's, not the pursuit's, so it is never called
+    /// off; its car goes once wrecked.
+    pub fn commandeer(&mut self, entity: u32, faction: &'static str, template: String, at: Vec3) {
+        if self.owns(entity) {
+            return;
+        }
+        self.out.push(Pursuer {
+            entity,
+            kind: Kind::Car,
+            faction,
+            template,
+            arrival: Arrival {
+                at,
+                facing: Vec3::Z,
+                velocity: Vec3::ZERO,
+            },
+            driver: CarDriver::default(),
+            held: CarInputs::default(),
+            attacks: false,
+            attack: CarAttack::default(),
+            tank: TankAttack::default(),
+            boat: BoatAttack::default(),
+            route: None,
+            sight_wait: 0.0,
+            sees: false,
+            unseen: 0.0,
+            record: TargetRecord::default(),
+            reports: Vec::new(),
+            leaving: false,
+            commandeered: true,
+        });
+    }
+
     /// The pursuit of `faction` is over (or there is none): its cars stop.
     pub fn call_off(&mut self, faction: Option<&str>) {
         for p in &mut self.out {
-            if faction.is_none_or(|f| f != p.faction) {
+            if !p.commandeered && faction.is_none_or(|f| f != p.faction) {
                 p.leaving = true;
             }
         }
@@ -982,7 +1023,8 @@ impl Pursuers {
                         car.at.distance(her)
                     );
                 }
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: b.throttle,
@@ -1046,7 +1088,8 @@ impl Pursuers {
                         car.at.distance(her)
                     );
                 }
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: t.throttle,
@@ -1139,7 +1182,7 @@ impl Pursuers {
                         if p.leaving { " (leaving)" } else { "" }
                     );
                 }
-                physics.drive(id, p.held.controls());
+                crate::traffic::drive_ai(physics, id, p.held.controls());
                 if p.leaving {
                     continue;
                 }

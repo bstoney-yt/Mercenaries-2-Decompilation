@@ -104,9 +104,11 @@ pub const INSTANT: f32 = 1e-4;
 /// moving, seconds: the program's floats at 0x8206F93C and 0x8206F940.
 pub const GAIT: f32 = 0.3;
 
-/// The locomotion node stands when its speed is at most this, m/s (the
-/// float at 0x82052394, compared in 0x828071A8).
-pub const STILL: f32 = 0.01;
+/// The locomotion node stands when its speed is at most this, m/s. The
+/// node's step (0x828071A8) compares the squared level speed with the
+/// float 0.01 at 0x82052394, so it stands at 0.1 m/s (first read as 0.01
+/// m/s, the float itself, which let a creeping walker flip gaits).
+pub const STILL: f32 = 0.1;
 
 /// The node's gait threshold above the run when the template has no
 /// faster sprint: `FLT_MAX` (the float at 0x820F8BFC, as 0x828070D0
@@ -310,7 +312,11 @@ mod tests {
         assert_eq!(gait(people, 3.75), Run);
         assert_eq!(gait(people, 5.0), Run);
         assert_eq!(gait(people, 50.0), Run);
-        assert_eq!((super::GAIT, super::STILL), (0.3, 0.01));
+        assert_eq!((super::GAIT, super::STILL), (0.3, 0.1));
+        // A creeping walker stands: 0.1 m/s is 0.01 squared.
+        assert_eq!(gait(people, 0.05), Still);
+        assert_eq!(gait(people, 0.1), Still);
+        assert_eq!(gait(people, 0.11), Walk);
     }
 
     #[test]

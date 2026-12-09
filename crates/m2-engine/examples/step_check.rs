@@ -65,6 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             speed_var: 0.0,
             spread: attr(),
             spread_var: 0.0,
+            inherit: attr(),
+            inherit_var: 0.0,
             mass,
             gravity,
             drag,

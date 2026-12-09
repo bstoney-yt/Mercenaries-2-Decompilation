@@ -56,6 +56,11 @@ spawn routine 0x82405920; the address search can miss other forms.
 `population.rs`'s reading of the two counts (vehicles, people) stays
 Inferred from samples.
 
+Round 81: answered. `Population_ZoneCounts` 0x82233B88 reads the zone's
++0x24 (vehicles) and +0x28 (people) for each viewer, and
+`Population_TopUp` 0x82266090 spawns passers-by to the people count. See
+[population-density.md](population-density.md). Traced.
+
 ## The brain (`AIPed_Create` 0x823041C8)
 
 A pedestrian brain is a small state machine. Traced: its parts are
