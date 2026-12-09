@@ -139,7 +139,7 @@ now given to these functions in the project's Ghidra database
 | Behaviour switches | 15 bits, 14 named | 10 read |
 | Remarks from stimuli | `Spot`, `Damage`, `Destroy`, `Hijack` at 25 / 50 m | not checked |
 | Danger sectors | 8, fade 0.986, flee 50 m at 0.4 | none |
-| Mind timers | 10, 8 to 10 s | not checked |
+| Mind timers | 10, 8 to 10 s | not ported: no reader found (2026-12-09: no function in 0x82200000-0x822FFFFF uses a timer and its period at the mind's +0xC58/+0xC80 offsets directly; they are likely read through a pointer to the block) |
 
 ## Port checklist
 
