@@ -6010,32 +6010,43 @@ impl People {
     }
 
     /// Whether persons `i` and `j` are of armies at war.
-    /// Delivers sighting calls (0x822DE528, kind 0x18): each mind of war
-    /// but the caller that hears the call (heard within 0.8 x 40 m, seen
-    /// within 1.2 times that, through its own senses) counts the one it
-    /// names as in sight for 0.9 s
+    /// The minds that sense a signal of `scale` from `from` at `at`
+    /// (0x822DE528): minds of war other than the caller (the handler
+    /// drops its own), not hostile to it, that hear or see the stimulus
+    /// through their own senses (heard within `scale x 40` m, seen within
+    /// 1.2 times that). The 360 lets a mind react only where its attitude
+    /// band toward the caller has flag 8 (`Attitude_FlagsFor`
+    /// 0x82163CE0); which bands those are is not traced, so ours takes
+    /// every band but hostile.
+    fn hearers(&self, from: usize, at: Vec3, scale: f32) -> Vec<usize> {
+        use m2_engine::ai_sense::{Subject, sense};
+        let (heard, seen) = m2_engine::mind_timers::radii(scale);
+        let call = Subject {
+            position: at,
+            visibility: seen,
+            audibility: heard,
+            person: false,
+            object: true,
+            forgotten: false,
+        };
+        (0..self.npcs.len())
+            .filter(|&j| j != from && self.npcs[j].can_war() && !self.enemies(j, from))
+            .filter(|&j| {
+                sense(&self.npcs[j].sense_block(), &call, false, true).is_some_and(|r| r.perceived)
+            })
+            .collect()
+    }
+
+    /// Delivers sighting calls (0x822DE528, kind 0x18): each mind that
+    /// hears the call ([`People::hearers`], loudness 0.8) counts the one
+    /// it names as in sight for 0.9 s
     /// ([`m2_engine::ai_sense::SenseTable::tell_seen`]).
     fn hear_sighting_calls(&mut self, calls: &[(usize, Vec3, u32, Vec3)]) {
         use m2_engine::ai_sense::{Subject, sense};
-        let (heard, seen) = m2_engine::mind_timers::radii(SIGHTING_CALL_SCALE);
         for &(from, at, who, target) in calls {
             let mut told = 0;
-            for (j, n) in self.npcs.iter_mut().enumerate() {
-                if j == from || !n.can_war() {
-                    continue;
-                }
-                let block = n.sense_block();
-                let call = Subject {
-                    position: at,
-                    visibility: seen,
-                    audibility: heard,
-                    person: false,
-                    object: true,
-                    forgotten: false,
-                };
-                if !sense(&block, &call, false, true).is_some_and(|r| r.perceived) {
-                    continue;
-                }
+            for j in self.hearers(from, at, SIGHTING_CALL_SCALE) {
+                let n = &mut self.npcs[j];
                 let named = Subject {
                     position: target,
                     visibility: 1.0,
@@ -6044,7 +6055,7 @@ impl People {
                     object: false,
                     forgotten: false,
                 };
-                if let Some(r) = sense(&block, &named, false, false) {
+                if let Some(r) = sense(&n.sense_block(), &named, false, false) {
                     n.senses.tell_seen(who, r);
                     told += 1;
                 }
@@ -9873,6 +9884,30 @@ pub(crate) mod tests {
             people.war(&physics, Some(her), 0.25);
         }
         assert!(!people.npcs[1].senses.told(HER), "0.9 s on, it has run out");
+    }
+
+    // 0x822DE528: a signal reaches the minds near enough to sense it, not
+    // the caller and not those hostile to him (by the hearer's attitude).
+    #[test]
+    fn a_signal_is_sensed_by_near_friends_not_enemies_or_the_far() {
+        let mut people = People::default();
+        for (k, (x, side)) in [(0.0, "Vza"), (10.0, "Vza"), (-10.0, "All"), (80.0, "Vza")]
+            .into_iter()
+            .enumerate()
+        {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(k, &rig(), Vec3::new(x, 1.0, 0.0), 0.0, post, Some(1));
+            n.faction = Some(side);
+            n.gun = Some(rifle());
+            n.soldier = true;
+            n.landed = true;
+            n.character.position = Vec3::new(x, 0.0, 0.0);
+            people.npcs.push(n);
+        }
+        let war = [(("Vza", "All"), -80.0), (("All", "Vza"), -80.0)];
+        people.set_relations(war.into_iter().collect());
+        let at = Vec3::new(0.0, 1.5, 0.0);
+        assert_eq!(people.hearers(0, at, SIGHTING_CALL_SCALE), [1]);
     }
 
     #[test]
