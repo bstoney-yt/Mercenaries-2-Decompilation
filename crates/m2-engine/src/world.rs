@@ -396,6 +396,10 @@ pub struct Templates {
     /// `AMX30_RUIN`), each with the model of its intact twin, whose
     /// `Health` is not 0 (round EC).
     pub ruined: HashSet<u32>,
+    /// The templates labelled `tree` (a `Label` record whose name is
+    /// 0x71246D6D), by id: what a landing spot's upper clearance check
+    /// passes through ([`crate::heli_land`]).
+    pub trees: HashSet<u32>,
     /// Each template's `Health`, by id, where it has one.
     pub health: HashMap<u32, f32>,
     /// Each person template's walk, run and sprint speeds, by id
@@ -1252,6 +1256,7 @@ impl Templates {
             part_healths: crate::vehicle_damage::read(&db),
             leavings: crate::pickup::read(&db),
             ruined: ruined(&db),
+            trees: labelled(&db, TREE_LABEL),
             motions: crate::motion::read_templates(&db),
             population: crate::population::Population::read(&db),
             ai: crate::ai::read(&db),
@@ -1365,6 +1370,31 @@ fn localized_names(db: &Layer<'_>) -> HashMap<u32, u32> {
 }
 
 /// The templates whose `Health` is 0 (its first field, an f32).
+/// `Label`'s field: the label's name hash.
+const LABEL_FIELD: u32 = 0xfd08_4cce;
+
+/// The label `tree` (`name_hash("tree")`), which the 360's landing-spot
+/// search looks for (0x822CDB60 compares 0x71246D6D).
+pub const TREE_LABEL: u32 = 0x7124_6d6d;
+
+/// The templates with a `Label` record named `label`, by id.
+fn labelled(db: &Layer<'_>, label: u32) -> HashSet<u32> {
+    let Some(c) = db.component("Label") else {
+        return HashSet::new();
+    };
+    let at = c
+        .fields
+        .iter()
+        .find(|f| f.name_hash == LABEL_FIELD)
+        .map_or(0, |f| usize::from(f.offset));
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, r)| r.get(at..at + 4) == Some(&label.to_le_bytes()[..]))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 fn ruined(db: &Layer<'_>) -> HashSet<u32> {
     db.component("Health")
         .and_then(|c| c.records())
@@ -1410,7 +1440,17 @@ const HIDDEN_BELOW: f32 = -1000.0;
 
 /// Components whose entities are never a template placement: roads,
 /// paths, regions, lights, sounds and such.
-const NOT_TEMPLATES: [&str; 16] = [
+///
+/// Not `PopulationSimpleSpawner`: a spawner may stand in a model of its
+/// own, its template's (an outpost's guard tower and the defender made on
+/// it, `_ocoutpost_guardtower`). From the 360 code: the layer loader makes
+/// each entity once with its template's physics (0x823E6AB8 ->
+/// 0x82408C30 -> the template's physics creator), its spawner one more
+/// component of it. From samples: OilCon050's two tower posts
+/// (`PointTraffic_OC_Soldiers` 0x13c335, 0x13c336) stand 7.3 m up on
+/// two of `vz_state_oc_depot`'s 26 towers, none of which had a model here,
+/// so the soldiers made there fell to their deaths over and over.
+const NOT_TEMPLATES: [&str; 15] = [
     "Road",
     "RoadIntersection",
     "Path",
@@ -1421,7 +1461,6 @@ const NOT_TEMPLATES: [&str; 16] = [
     "TerrainObject",
     "LowResTerrainObject",
     "PopulationDensity",
-    "PopulationSimpleSpawner",
     "MusicRegion",
     "MusicSource",
     "SoundAmbience",
@@ -1827,6 +1866,20 @@ impl WorldIndex {
             Some(s) if o.template == 0 => self.tree_templates.get(s).copied().unwrap_or(0),
             _ => o.template,
         }
+    }
+
+    /// Whether the static collider `key` belongs to an object whose
+    /// template is labelled `tree` ([`Templates::trees`]): a placed
+    /// object (the island's trees by their species' template), or a
+    /// state layer's.
+    pub fn is_tree(&self, key: crate::physics::StaticKey) -> bool {
+        use crate::physics::StaticKey;
+        let template = match key {
+            StaticKey::Object(i) => self.object_template(i),
+            StaticKey::Entity(e) => self.state_objects.get(&e).map_or(0, |o| o.template),
+            StaticKey::Cell(_) | StaticKey::Member(..) => 0,
+        };
+        template != 0 && self.template_db.trees.contains(&template)
     }
 
     /// Reads every entity layer in the archive.
@@ -3741,6 +3794,21 @@ mod tests {
         // Whatever else it has that isn't a prop still leaves it out.
         assert!(leaves_out("Path", true));
         assert!(leaves_out("Ai", true));
+    }
+
+    // A spawner stands in its template's model (the 360's layer loader
+    // makes every entity with its template's physics): OilCon050's OC
+    // guard towers, whose posts are 7.3 m up, are put up with their
+    // defender's spawner; a person's own components still leave theirs
+    // out.
+    #[test]
+    fn a_spawner_still_stands_in_its_templates_model() {
+        let left_out = |c: &str| {
+            (NOT_TEMPLATES.contains(&c) || NOT_PROPS.contains(&c)) && leaves_out(c, false)
+        };
+        assert!(!left_out("PopulationSimpleSpawner"));
+        assert!(left_out("Ai"));
+        assert!(left_out("PopulationDensity"));
     }
 
     #[test]
