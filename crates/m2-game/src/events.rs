@@ -133,6 +133,12 @@ pub trait World {
     fn physics_event(&self, _object: u32, _name: &str) -> Option<bool> {
         None
     }
+    /// A number that moves whenever an object may have died or left
+    /// play, for `ObjectDeath` to be checked only then; `None` (a world
+    /// that can't say) checks it every update.
+    fn death_epoch(&self) -> Option<u64> {
+        None
+    }
     /// Whether it died: not alive, and not merely taken out of play
     /// (`ObjectDeath` fires on this; see `ScriptWorld::removed_alive`).
     fn died(&self, guid: u32) -> bool {
@@ -384,6 +390,9 @@ struct Pending {
     memo: Option<u32>,
     /// It has been checked against the world once.
     checked: bool,
+    /// An `ObjectDeath`'s [`World::death_epoch`] at its last check: until
+    /// it moves, nothing died, and the event is not checked again.
+    death_epoch: Option<u64>,
     /// The scripts' state, to make tables to pass.
     lua: LuaHandle,
 }
@@ -608,6 +617,7 @@ impl Events {
                         read: None,
                         memo: None,
                         checked: false,
+                        death_epoch: None,
                         lua: LuaHandle(lua.weak()),
                     });
                     Ok(MultiValue::from_vec(vec![Value::Number(f64::from(id))]))
@@ -998,11 +1008,27 @@ impl Events {
             let mut fired = Vec::new();
             let mut keep = Vec::with_capacity(s.pending.len());
             let before: Vec<u32> = s.pending.iter().map(|p| p.id).collect();
+            let deaths = world.death_epoch();
             for mut p in std::mem::take(&mut s.pending) {
                 // An event whose values are gone can't be checked or run.
                 let Some(mut h) = s.live(&p) else {
                     continue;
                 };
+                // From the 360 code: `ObjectDeath` listens on bus channel
+                // 2 and is tested only when a death message comes
+                // (`EvDeath_Test` 0x823516B8 matches the message's object
+                // against its filter); only channel 7's kinds are polled
+                // every frame. Here: checked again only once something
+                // may have died or left play since its last check.
+                if p.kind == "ObjectDeath" && p.checked && deaths.is_some() {
+                    if p.death_epoch == deaths {
+                        keep.push(p);
+                        continue;
+                    }
+                    p.death_epoch = deaths;
+                } else if p.kind == "ObjectDeath" {
+                    p.death_epoch = deaths;
+                }
                 // The wildcard characters stand for her ([`with_wildcards`]).
                 with_wildcards(&mut h, &p, world);
                 seqs.insert(p.id, p.seq);
@@ -2273,9 +2299,14 @@ mod tests {
         killers: HashMap<u32, u32>,
         /// Vehicles off the ground.
         airborne: Vec<u32>,
+        /// What [`World::death_epoch`] answers (none: unknown).
+        epoch: Option<u64>,
     }
 
     impl World for TestWorld {
+        fn death_epoch(&self) -> Option<u64> {
+            self.epoch
+        }
         fn is_visible(&self, guid: u32) -> Option<bool> {
             self.camera.then(|| self.visible.contains(&guid))
         }
@@ -2746,6 +2777,38 @@ mod tests {
         let mut got = log(&host);
         got.sort();
         assert_eq!(got, ["dead 5", "filter 5", "one 4"]);
+    }
+
+    /// From the 360 code (`ObjectDeath` on bus channel 2, tested only on a
+    /// death message): once checked, it is not checked again until the
+    /// world's death epoch moves.
+    #[test]
+    fn a_death_is_looked_for_only_once_something_died() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                r#"
+                Event.CreatePersistent(Event.ObjectDeath, { "tank" },
+                    function(g) table.insert(log, "dead " .. tostring(gid(g))) end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let mut world = TestWorld {
+            epoch: Some(1),
+            ..TestWorld::default()
+        };
+        events.update(0.1, &world);
+        assert!(log(&host).is_empty());
+        // The world says nothing died: not looked at, so not seen.
+        world.dead.push(5);
+        events.update(0.1, &world);
+        assert!(log(&host).is_empty());
+        // The epoch moves: the death is found, once.
+        world.epoch = Some(2);
+        events.update(0.1, &world);
+        events.update(0.1, &world);
+        assert_eq!(log(&host), ["dead 5"]);
     }
 
     // A filter holding a player wildcard (`ObjectFilter.UsePlayers`, or a

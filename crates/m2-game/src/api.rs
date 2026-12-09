@@ -1911,6 +1911,13 @@ impl World for ScriptWorld {
     fn died(&self, guid: u32) -> bool {
         !self.is_alive(guid) && !self.removed_alive.contains(&guid)
     }
+    fn death_epoch(&self) -> Option<u64> {
+        // How many objects there are, how many lie dead, and how many
+        // left play alive: a death, a removal or a newcomer moves it.
+        let dead = self.objects.values().filter(|o| !o.alive).count() as u64;
+        let n = self.objects.len() as u64;
+        Some((n << 42) ^ (dead << 21) ^ self.removed_alive.len() as u64)
+    }
     fn physics_event(&self, object: u32, name: &str) -> Option<bool> {
         match name {
             "gatefullyclosed" => Some(self.shut.contains(&object)),
@@ -8506,6 +8513,38 @@ mod tests {
             .unwrap();
         let w = world.borrow();
         assert_eq!((w.died(80), w.died(81)), (false, true));
+    }
+
+    /// The death epoch `ObjectDeath` waits on moves with a death, a
+    /// removal and a newcomer, and not otherwise.
+    #[test]
+    fn the_death_epoch_moves_when_something_dies_or_leaves() {
+        use crate::events::World as _;
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(80, Object::new("JetCon001_BunkerBuster03", [0.0; 3]));
+            w.insert(81, Object::new("VZ Soldier", [0.0; 3]));
+        }
+        let epoch = || world.borrow().death_epoch().unwrap();
+        let a = epoch();
+        assert_eq!(epoch(), a, "nothing happened");
+        host.lua()
+            .load("Object.Kill(Pg.GetGuidByName('VZ Soldier'))")
+            .exec()
+            .unwrap();
+        let b = epoch();
+        assert_ne!(b, a, "a death");
+        host.lua()
+            .load("Object.Remove(Pg.GetGuidByName('JetCon001_BunkerBuster03'))")
+            .exec()
+            .unwrap();
+        let c = epoch();
+        assert_ne!(c, b, "a removal");
+        world
+            .borrow_mut()
+            .insert(82, Object::new("VZ Soldier", [0.0; 3]));
+        assert_ne!(epoch(), c, "a newcomer");
     }
 
     #[test]
