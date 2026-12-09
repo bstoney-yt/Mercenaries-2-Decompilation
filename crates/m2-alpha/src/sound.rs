@@ -1927,7 +1927,21 @@ impl GameAudio {
         for bark in self.chatter.flush(talking) {
             let played = match bark {
                 Bark::Set(set, at) => self.bark(set, Some(at)).then_some(None),
-                Bark::Line(post) => self.play_line(&post).then_some(Some(post.tag)),
+                Bark::Line(post) => {
+                    // The manager's pick, whether a voice then plays it
+                    // or not (no voice banks loaded: an offscreen check).
+                    eprintln!(
+                        "chatter: {} is picked for event {:08x}{}",
+                        post.tag.speaker,
+                        post.tag.event,
+                        if self.voices.is_some() {
+                            ""
+                        } else {
+                            " (no voices loaded)"
+                        }
+                    );
+                    self.play_line(&post).then_some(Some(post.tag))
+                }
             };
             if let Some(tag) = played {
                 self.talkers.start(tag);
