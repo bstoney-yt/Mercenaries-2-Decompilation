@@ -119,7 +119,7 @@ requests are in [ai-state-tree.md](ai-state-tree.md).
 
 | What | 360 | Rust |
 |---|---|---|
-| Trail point spacing | not closer than √0.3 m | the same (`m2-engine` `path_trail.rs`, 2026-12-09; not yet called) |
+| Trail point spacing | not closer than √0.3 m | the same (`m2-engine` `path_trail.rs`, 2026-12-09): the scripts' `PathMove` routes for people (`People::walk`) and vehicles (`Paths::start`) go through it, as `MindPathMove`'s way puts a path's nodes in the mover's list one by one (0x822C1390 → 0x822E53C0 → `PathList_Append`) |
 | Corner nodes | tangent sum² ≤ 0.2 | the same (`path_trail.rs`) |
 | Tangent scale | length × 2(1 − k) | the same for trails (`path_trail.rs`); chord for authored paths |
 | Closest point on a piece | 3-point parabola search, 20 rounds | the same (`path_trail.rs`) |

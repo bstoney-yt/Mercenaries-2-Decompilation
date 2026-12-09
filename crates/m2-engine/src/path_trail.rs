@@ -163,9 +163,41 @@ impl Trail {
     }
 }
 
+/// The points of a path as a mover's trail keeps them: each one closer
+/// than √[`SPACING_SQ`] to the last kept is left out. `MindPathMove`'s
+/// way (0x822C1390) puts a path entity's nodes in the mover's list one by
+/// one through `PathList_Append` (0x822E53C0, a loop from the first node
+/// to the last, either way).
+pub fn spaced(points: &[Vec3]) -> Vec<Vec3> {
+    let mut t = Trail::default();
+    for &p in points {
+        t.append(p);
+    }
+    t.nodes.into_iter().map(|n| n.at).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paths_points_too_close_together_are_left_out() {
+        let pts = [
+            Vec3::ZERO,
+            Vec3::new(0.3, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.5),
+            Vec3::new(4.0, 0.0, 0.6),
+        ];
+        assert_eq!(
+            spaced(&pts),
+            [
+                Vec3::ZERO,
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(4.0, 0.0, 0.6)
+            ]
+        );
+    }
 
     #[test]
     fn points_too_close_are_not_added_and_a_turn_back_is_a_corner() {
