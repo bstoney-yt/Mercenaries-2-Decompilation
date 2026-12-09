@@ -984,6 +984,14 @@ reported there.
 
 ### U4
 
+**Update 2026-12-09.** `AnimateText` reveals and the clock wipes run as the
+360 does (`gui_anim.rs`, `gui_runtime/clock.rs`), and the radar blips'
+size, alpha and sonar animations are ported (`radar_anim.rs`). A census
+of the 50 interface scripts (`examples/natives.rs gui hud pda`) leaves
+`Gui.FindGuiLocation` (now ported, `gui_location.rs`), `Gui.OnShellLoaded`
+(Xbox sign-in) and eight online-lobby natives unwritten. The rest of this
+entry is kept for its history.
+
 **Native HUD text animation and clock wipes** · Visual discrepancy · P2
 
 1. **Original:** Recovered from the game's scripts (data): the HUD
