@@ -30,7 +30,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
 | [P2](#p2) | Explosion push on vehicles and people is a fixed invented velocity; `MaxForce` read but unused | Behavioral | P1 | Ghidra |
 | [U1](#u1) | Flash renderer: census done; the movies use only what is drawn, so footage checks remain | Visual | P3 | Footage |
-| [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
+| [U2](#u2) | Prompts already go to the game's widgets once its HUD runs; left in egui: the invented hijack key line and the pre-HUD stand-ins | Visual | P3 | Footage |
 | [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
 | [A4](#a4) | Upper/lower-body split derived from the skeleton; tables' `PartitionMask` unread | Animation/movement | P2 | Data, Ghidra |
@@ -972,7 +972,24 @@ entry as first written.
 
 ### U2
 
-**Prompts and loading lines in our own text** · Visual discrepancy · P1
+**Prompts and loading lines in our own text** · Visual discrepancy · P3 (was P1)
+
+**Recheck (2026-12-09, from the code).** Once the game's HUD runs, the
+use prompt goes to its `Context Action Text` widget
+(`action_prompt.rs`), and the tutorial box, objectives, fanfare and
+markers are the HUD's own. egui text then remains only for these:
+
+- The keyboard's key line under the hijack arrow (`ui.rs` `hijack_keys`).
+  It was added after playtest 12 and is invented. The game's own HUD
+  script (`MrxGuiHudActionHijack.ShowButton`) shows, without a pad, the
+  PC set of pictures (`_ControllerSpriteTextureMapping`:
+  `icon_hijack_button_A` and the others) and writes no key names (from
+  samples). Whether those pictures name keys is not checked; it needs
+  footage.
+- Stand-ins drawn before the HUD's scripts start (loading, the free
+  camera), and the developer overlays.
+
+The text below is the entry as first written.
 
 1. **Original:** Recovered data: the game's prompt strings (for example
    `Hijack %s`), its button-glyph page, and the loading screen's hints and
