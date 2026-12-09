@@ -234,9 +234,10 @@ The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
 | Faction standing, decay, gates | scripts | the game's scripts, run as they are |
 | Relation store | natives only | `api.rs` `relations` |
 | Pursuit clock | 0x82238020 and the rest | ported (`PursuitClock`) |
-| Pursuit level and timer adjust | 0x82238320, 0x822382A8, 0x822381F8, 0x82238168 | missing |
-| Custom pursuit | lists by kind, 100 s held when seconds < 0 | started only; no lists |
-| Restrictions | three flag groups | missing |
+| Pursuit level and timer adjust | 0x82238320, 0x822382A8, 0x822381F8, 0x82238168 | ported (`PursuitClock::level_up` and the rest; `AdjustPursuitLevel`, `AdjustPursuitTimer`, `SetMaxPursuitLevel`, `SetMaxPursuitTime`); no game script calls them |
+| Custom pursuit | lists by kind, 100 s held when seconds < 0 | the clock's middle level, 100 s locked when seconds < 0; its units sent by the ordinary table, not its lists |
+| Restrictions | three flag groups | ported (`PursuitRestrictions`, read by the send); no game script calls them |
+| `ClearPursuitLock(false)` | only unlocks (0x82339230) | ported |
 | Skirmishes | pairing, grid spawn, `moveto` orders | missing |
 | Support menu, prices, fuel | scripts | the game's scripts |
 | Strike natives | `Airstrike.*` | ported except `SpawnPlaneNew`, `FindExitPoint` |
