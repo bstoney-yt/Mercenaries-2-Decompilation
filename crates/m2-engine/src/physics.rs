@@ -289,8 +289,9 @@ pub struct CollisionShape {
     /// no body bumps into them and shots pass, but people walk round them
     /// ([`walkers`]: the 360's filter has layer 19 meet a person's proxy,
     /// layer 21, both ways). (It has layer 19 meet a vehicle's layers 8, 9
-    /// and 11 too; what a vehicle then does in a bush isn't traced, and the
-    /// alpha keeps driving through it.) A loose prop's leaves would take layer 18
+    /// and 11 too, and every contact point on layer 19 is soft, so the
+    /// alpha drives through it, slowed only as its soft contact slows it,
+    /// [`Physics::soften_in_leaves`].) A loose prop's leaves would take layer 18
     /// (its preset has no seventh layer); they are left out.
     pub leaves: Option<r::SharedShape>,
 }
@@ -2581,6 +2582,11 @@ const BED: r::Group = r::Group::GROUP_7;
 /// sensors, which every query sees but a wheel's look for the ground.
 const GHOST: r::Group = r::Group::GROUP_8;
 
+/// Of the change a contact's solve makes to the velocities of a pair on
+/// leaves, the share kept (the soft contact's first value, 0x820D9EE4,
+/// stored by 0x8262F030 and read by 0x826479A8). From the 360 code.
+pub const SOFT_KEEP: f32 = 0.003;
+
 /// The collision group of a model's leaves ([`CollisionShape::leaves`]):
 /// sensors that only a path search's queries and AI sight lines see.
 const LEAVES: r::Group = r::Group::GROUP_9;
@@ -3798,6 +3804,15 @@ fn paths<'a>() -> r::QueryFilter<'a> {
     ))
 }
 
+/// Queries that see only leaves ([`CollisionShape::leaves`]).
+fn leaves_only<'a>() -> r::QueryFilter<'a> {
+    r::QueryFilter::default().groups(r::InteractionGroups::new(
+        r::Group::ALL,
+        LEAVES,
+        r::InteractionTestMode::And,
+    ))
+}
+
 /// What a person's steps meet ([`Physics::move_character`]): what
 /// [`solid`] does, and leaves. From the 360 code: the world's filter
 /// (0x82164A58, [`collision_layers::FILTER`]) has a person's proxy, layer
@@ -4374,11 +4389,57 @@ impl Physics {
             },
             &(),
         );
+        self.soften_in_leaves();
         self.cap_ragdoll_speeds();
         if self.hold_ragdolls {
             self.hold_ragdolls_together();
         }
         self.settle_debris();
+    }
+
+    /// A vehicle in a bush or a tree's leaves ([`CollisionShape::leaves`])
+    /// is slowed as the 360's soft contact slows it.
+    ///
+    /// From the 360 code: the world's filter has layer 19 (leaves) meet a
+    /// vehicle's layers 8, 9 and 11, and a body on layer 19 reports its
+    /// contacts (0x8216D108, 0x8216D1F8), so each contact point it makes
+    /// is soft (0x8216CD48 to 0x8262F030: property 0x17, [`SOFT_KEEP`]).
+    /// Around each solve the solver saves the pair's rows (0x82647AA8)
+    /// and then sets each to `saved + k (solved - saved)` (0x826479A8,
+    /// VMX128 hand-decoded). Inferred: the rows are the bodies'
+    /// velocities. Invented: what the hard solve would have done. The
+    /// alpha's leaves are sensors with no contact to solve, so the solve
+    /// is taken as stopping the vehicle outright, and the vehicle keeps
+    /// `1 - k` of its velocity and spin each step it is in leaves.
+    fn soften_in_leaves(&mut self) {
+        let keep = 1.0 - SOFT_KEEP;
+        for v in self.vehicles.iter().flatten() {
+            if v.held {
+                continue;
+            }
+            let w = &self.world;
+            let Some(b) = w.bodies.get(v.controller.chassis) else {
+                continue;
+            };
+            if b.is_sleeping() {
+                continue;
+            }
+            let in_leaves = b.colliders().iter().any(|&h| {
+                w.colliders.get(h).is_some_and(|c| {
+                    w.intersect_shape(*c.position(), c.shape(), leaves_only())
+                        .next()
+                        .is_some()
+                })
+            });
+            if !in_leaves {
+                continue;
+            }
+            let (linvel, angvel) = (b.linvel(), b.angvel());
+            if let Some(b) = self.world.bodies.get_mut(v.controller.chassis) {
+                b.set_linvel(linvel * keep, true);
+                b.set_angvel(angvel * keep, true);
+            }
+        }
     }
 
     /// Floats boats on the water ([`set_water`](Self::set_water)) and
@@ -14771,6 +14832,42 @@ mod tests {
         assert!(p.sight_clear(a, b, None));
     }
 
+    // A car in a hedge keeps 1 - 0.003 of the velocity a step would leave
+    // it with outside one (the 360's soft contact); out of the leaves,
+    // all of it.
+    #[test]
+    fn a_car_in_leaves_keeps_all_but_the_soft_share_of_its_speed() {
+        let run = |leaves: bool| {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+            if leaves {
+                // Its trunk (2 cm) well over the car, its leaves down to
+                // the ground round it.
+                let mut hedge = CollisionShape::cuboid(Vec3::splat(0.01));
+                hedge.leaves = Some(r::SharedShape::cuboid(20.0, 6.0, 20.0));
+                p.add_static(
+                    StaticKey::Object(4),
+                    &hedge,
+                    Vec3::new(0.0, 5.0, 0.0),
+                    Quat::IDENTITY,
+                );
+            }
+            let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            p.set_vehicle_velocity(id, Vec3::new(0.0, 0.0, 10.0));
+            p.step(DT);
+            p.vehicle_velocity(id)
+        };
+        let (free, soft) = (run(false), run(true));
+        let want = free * (1.0 - SOFT_KEEP);
+        assert!(
+            (soft - want).length() < 1e-3,
+            "{soft} vs {want} (free {free})"
+        );
+        assert!(soft.z < free.z, "{soft} vs {free}");
+    }
     // CarAttack's line to her (0x82166958, the path mask) passes a loose
     // prop's solid shape (layer 18) and stops at leaves (19); a soldier's
     // line of fire (0x822C95D8, the sight mask) stops at both.
