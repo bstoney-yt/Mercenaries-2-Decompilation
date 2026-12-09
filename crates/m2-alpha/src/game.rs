@@ -5413,6 +5413,31 @@ fn knock_loose(
             knocked.push((id, v.spec.label.clone(), before.y));
         }
     }
+    // People's bumps into loose props: the same crash rules, at their
+    // impact's size and their `DamageKey` ([`Destruction::crash_person`]).
+    let kind = world.index.template_db.person_key;
+    for b in world.physics.take_person_bumps() {
+        let key = props
+            .body_entity(b.debris)
+            .map(StaticKey::Entity)
+            .or_else(|| {
+                world
+                    .as_bodies()
+                    .find(|(_, ids)| ids.contains(&b.debris))
+                    .map(|(i, _)| StaticKey::Object(i))
+            });
+        if let (Some(key), Some(install)) = (key, install) {
+            destruction.crash_person(
+                world,
+                props,
+                install,
+                key,
+                b.size,
+                kind,
+                (b.velocity, b.mass),
+            );
+        }
+    }
     let pairs: Vec<(usize, m2_engine::DebrisId)> = met.iter().map(|m| (m.0, m.1)).collect();
     let fresh = props.met_bodies(&pairs);
     if let Some(install) = install {

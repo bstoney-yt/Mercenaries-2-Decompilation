@@ -2548,7 +2548,59 @@ pub struct Character {
     /// template's `_HumanPhysics` `CharacterStrength` ([`CHARACTER_STRENGTH`]
     /// by default), the proxy's ([`Physics::move_character`]).
     pub strength: f32,
+    /// Its `_HumanPhysics` `Mass`, kg: the proxy's character mass (100
+    /// on every person template, from samples).
+    pub mass: f32,
 }
+
+/// What a person's walk did to a body it met this step
+/// ([`Physics::push_met`]).
+#[derive(Clone, Copy, Debug)]
+struct Met {
+    impulse: Vec3,
+    at: Vec3,
+    size: f32,
+    walk: Vec3,
+    mass: f32,
+}
+
+/// A person's first meeting with a moving body as it walks into it: the
+/// impact event the 360's proxy contact callback posts (0x82178AD8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PersonBump {
+    /// The body met, if one of the loose props' pieces.
+    pub debris: DebrisId,
+    /// The event's size, `0.5 m v^2` ([`bump_size`]).
+    pub size: f32,
+    /// The person's walk and mass, for what it knocks loose.
+    pub velocity: Vec3,
+    pub mass: f32,
+}
+
+/// The size of a person's impact on a body (0x82178AD8): half of a mass
+/// times the closing speed squared. The mass is the person's `person`
+/// (kg, moving at `person_speed`) or the body's `body` (at `body_speed`
+/// at the contact), whichever has the more `m v^2`; a body of no mass
+/// counts as 15000 kg (0x820C77FC). Each side's factor (the vfunc +0xBC
+/// both sides give) is taken as 1 (inferred: not traced). An event is
+/// posted only over [`BUMP_LEAST`].
+pub fn bump_size(person: f32, person_speed: f32, body: f32, body_speed: f32, closing: f32) -> f32 {
+    let body = if body > 0.0 {
+        body
+    } else {
+        crate::durability::FIXED_MASS
+    };
+    let mass = if person_speed * person_speed * person > body_speed * body_speed * body {
+        person
+    } else {
+        body
+    };
+    0.5 * mass * closing * closing
+}
+
+/// The size a person's impact must pass to be posted (0x82178D00
+/// against 0x820BAEE8).
+pub const BUMP_LEAST: f32 = 1.0;
 
 /// `CharacterStrength` where the template gives none (0x820F8C98, read by
 /// 0x823EAE98).
@@ -2568,6 +2620,7 @@ impl Character {
             hold: 0.0,
             slope_limit: MAX_SLOPE,
             strength: CHARACTER_STRENGTH,
+            mass: 100.0,
         }
     }
 
@@ -3946,7 +3999,13 @@ pub struct Physics {
     /// People's pushes on moving bodies, met in
     /// [`move_character`](Self::move_character) and given at the next
     /// [`step`](Self::step): each body's impulse and where.
-    pushes: std::sync::Mutex<HashMap<r::RigidBodyHandle, (Vec3, Vec3)>>,
+    pushes: std::sync::Mutex<HashMap<r::RigidBodyHandle, Met>>,
+    /// The bodies people were pushing at the last step: a meeting with
+    /// one of them is no new contact.
+    pushed: std::collections::HashSet<r::RigidBodyHandle>,
+    /// People's first meetings with loose props since they were last
+    /// taken ([`take_person_bumps`](Self::take_person_bumps)).
+    bumps: Vec<PersonBump>,
     /// Props that are bodies of their own from the start
     /// ([`add_prop_body`](Self::add_prop_body)): each sleeps by the 360's
     /// rule ([`Rest`]), as a tank's body does.
@@ -4041,6 +4100,8 @@ impl Physics {
             debris: Vec::new(),
             next_system: 0,
             pushes: std::sync::Mutex::new(HashMap::new()),
+            pushed: std::collections::HashSet::new(),
+            bumps: Vec::new(),
             prop_rest: HashMap::new(),
             prop_before: HashMap::new(),
             prop_sleep: Vec::new(),
@@ -9079,7 +9140,7 @@ impl Physics {
     /// speed into the body at the body's mass.
     fn push_met(
         &self,
-        strength: f32,
+        (strength, mass): (f32, f32),
         walk: Vec3,
         hits: &[(r::ColliderHandle, Vec3, Vec3)],
         dt: f32,
@@ -9100,15 +9161,25 @@ impl Physics {
                 continue;
             };
             let way = -Vec3::new(n.x, 0.0, n.z).normalize_or_zero();
-            let closing = flat.dot(way) - vec3(b.velocity_at_point(vector(at))).dot(way);
+            let point = vec3(b.velocity_at_point(vector(at)));
+            let closing = flat.dot(way) - point.dot(way);
             if closing <= 0.0 {
                 continue;
             }
             let impulse = (b.mass() * closing).min(strength * dt);
-            let entry = pushes.entry(h).or_insert((Vec3::ZERO, at));
-            if impulse > entry.0.length() {
-                *entry = (way * impulse, at);
+            let size = bump_size(mass, flat.length(), b.mass(), point.length(), closing);
+            let entry = pushes.entry(h).or_insert(Met {
+                impulse: Vec3::ZERO,
+                at,
+                size: 0.0,
+                walk: flat,
+                mass,
+            });
+            if impulse > entry.impulse.length() {
+                entry.impulse = way * impulse;
+                entry.at = at;
             }
+            entry.size = entry.size.max(size);
         }
     }
 
@@ -9119,11 +9190,31 @@ impl Physics {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for (h, (impulse, at)) in pushes {
+        for (&h, m) in &pushes {
             if let Some(b) = self.world.bodies.get_mut(h) {
-                b.apply_impulse_at_point(vector(impulse), vector(at), true);
+                b.apply_impulse_at_point(vector(m.impulse), vector(m.at), true);
+            }
+            // A new contact posts the impact (0x82178AD8, from the proxy's
+            // contact callback 0x82176830).
+            if !self.pushed.contains(&h)
+                && m.size > BUMP_LEAST
+                && let Some(d) = self.debris.iter().position(|x| *x == Some(h)).map(DebrisId)
+            {
+                self.bumps.push(PersonBump {
+                    debris: d,
+                    size: m.size,
+                    velocity: m.walk,
+                    mass: m.mass,
+                });
             }
         }
+        self.pushed = pushes.into_keys().collect();
+    }
+
+    /// People's first meetings with loose props since the last call
+    /// ([`PersonBump`]).
+    pub fn take_person_bumps(&mut self) -> Vec<PersonBump> {
+        std::mem::take(&mut self.bumps)
     }
 
     /// Moves `character` for `dt` seconds: horizontally at `walk` (m/s; its
@@ -9199,7 +9290,7 @@ impl Physics {
                 Some(if flat.dot(walk) > 0.0 { -flat } else { flat })
             })
             .collect();
-        self.push_met(character.strength, walk, &hits, dt);
+        self.push_met((character.strength, character.mass), walk, &hits, dt);
         let moved = vec3(movement.translation);
         character.position += moved;
         character.grounded = movement.grounded;
@@ -15146,6 +15237,40 @@ mod tests {
         assert!(heavy < 0.05, "5 t doesn't budge under 2500 N: {heavy}");
         let none = run(20.0, 0.0);
         assert!(none < 0.05, "no strength, no push: {none}");
+    }
+
+    // 0x82178AD8: the impact is half the heavier-moving side's mass times
+    // the closing speed squared; a body of no mass counts as 15000 kg.
+    // Walking into a box posts it at the first contact, not every step
+    // she pushes; catching it up again after it slid off is a new
+    // contact, at the smaller closing speed.
+    #[test]
+    fn a_person_bumping_a_prop_posts_one_impact() {
+        assert_eq!(bump_size(100.0, 2.0, 20.0, 0.0, 2.0), 200.0);
+        assert_eq!(bump_size(100.0, 0.0, 0.0, 0.0, 1.0), 7500.0);
+        assert_eq!(bump_size(100.0, 1.0, 50.0, 3.0, 2.0), 100.0);
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 100.0);
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.4), 20.0);
+        let prop = p.add_prop_body(
+            &piece,
+            Mat4::from_translation(Vec3::new(1.5, 0.4, 0.0)),
+            false,
+        );
+        for _ in 0..30 {
+            p.step(DT);
+        }
+        let mut c = Character::new(Vec3::ZERO);
+        let mut bumps = Vec::new();
+        for _ in 0..120 {
+            p.move_character(&mut c, Vec3::X * 2.0, None, DT);
+            p.step(DT);
+            bumps.extend(p.take_person_bumps());
+        }
+        assert!((1..=5).contains(&bumps.len()), "{bumps:?}");
+        assert!(bumps.iter().all(|b| b.debris == prop));
+        assert!((bumps[0].size - 200.0).abs() < 20.0, "{bumps:?}");
+        assert!(bumps[1..].iter().all(|b| b.size < bumps[0].size));
     }
 
     #[test]

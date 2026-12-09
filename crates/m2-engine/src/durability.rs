@@ -866,6 +866,23 @@ pub struct Explosion {
     pub kind: u32,
 }
 
+/// The `DamageKey` most person templates (those with `_HumanPhysics`)
+/// give: from samples, all 297 give the same key (0x7A313866), the
+/// column a prop a person bumps into takes its crash by. 0 with none.
+pub fn person_key(db: &Layer<'_>) -> u32 {
+    let keys = damage_keys(db);
+    let mut count: HashMap<u32, usize> = HashMap::new();
+    for id in crate::tuning::human_physics(db).keys() {
+        if let Some(&k) = keys.get(id) {
+            *count.entry(k).or_default() += 1;
+        }
+    }
+    count
+        .into_iter()
+        .max_by_key(|&(k, n)| (n, k))
+        .map_or(0, |(k, _)| k)
+}
+
 /// Each template's `DamageKey` (name hash), by id, where it isn't 0.
 pub fn damage_keys(db: &Layer<'_>) -> HashMap<u32, u32> {
     let t = Table::new(db, "DamageKey");
