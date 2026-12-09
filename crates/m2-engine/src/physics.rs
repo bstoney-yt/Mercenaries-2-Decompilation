@@ -4665,7 +4665,11 @@ impl Physics {
         spin: Vec3,
     ) -> DebrisId {
         if piece.is_small() {
-            return self.add_small_piece(piece, at, velocity);
+            // It starts at its parent's velocity: a building's or a
+            // fixed prop's, none. No blast reaches it (Havok's explosion
+            // pushes bodies only), so whatever throw it was given here
+            // goes unused: it drops where it broke off.
+            return self.add_small_piece(piece, at, Vec3::ZERO);
         }
         self.add_piece(
             piece,
@@ -4689,7 +4693,9 @@ impl Physics {
     /// From the 360 code: such a piece goes on a list of its own
     /// (0x823FD540) that the physics step moves each tick (0x82153238 to
     /// 0x8218B8D0): its velocity (its `InitialVelocity`'s
-    /// `LinearVelocity`) gains [`SMALL_PIECE_FALL`] down a second, then it
+    /// `LinearVelocity`, set when the spawn completes to its parent's
+    /// linear velocity, 0x8220A9A8, its spin none) gains
+    /// [`SMALL_PIECE_FALL`] down a second, then it
     /// moves by it. It meets nothing, doesn't turn, and is only kept
     /// inside the world's box (0x8227A028) until its object goes.
     /// Here a body that meets nothing, can't turn, and falls as fast.
@@ -15040,12 +15046,15 @@ mod tests {
         // 0.24 m long: no body; 0.26 m: one.
         assert!(chip(0.12).is_small());
         assert!(!chip(0.13).is_small());
-        let d = p.add_rubble(
+        // Thrown by a blast: no matter, it drops where it broke off.
+        let thrown = p.add_rubble(
             &chip(0.12),
-            Mat4::from_translation(Vec3::Y * 2.0),
-            Vec3::X,
+            Mat4::from_translation(Vec3::new(5.0, 2.0, 0.0)),
+            Vec3::X * 7.0,
             Vec3::Y * 5.0,
         );
+        // Started moving (a parent that moved): it keeps that across.
+        let d = p.add_small_piece(&chip(0.12), Mat4::from_translation(Vec3::Y * 2.0), Vec3::X);
         let steps = 60;
         for _ in 0..steps {
             p.step(DT);
@@ -15059,6 +15068,8 @@ mod tests {
         );
         assert!((velocity.x - 1.0).abs() < 1e-3, "{velocity}");
         assert_eq!(spin, Vec3::ZERO);
+        let (dropped, _) = p.debris_velocity(thrown).unwrap();
+        assert_eq!((dropped.x, dropped.z), (0.0, 0.0), "{dropped}");
         let at = p.debris_place(d).unwrap();
         assert!(at.w_axis.y < 0.0, "fell through the ground: {}", at.w_axis);
         assert_eq!(Quat::from_mat4(&at), Quat::IDENTITY);
