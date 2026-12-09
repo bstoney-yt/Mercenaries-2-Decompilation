@@ -5031,7 +5031,7 @@ impl Combat {
     /// or more, and only past 1.
     ///
     /// **Inferred**: her proxy's contact with the vehicle is her capsule
-    /// within its hull (padded as a person's is, [`crate::npc::in_ram`]);
+    /// meeting its hull ([`crate::npc::in_ram`], [`crate::npc::capsule_pad`]);
     /// the contact point is the nearest point of the hull's box to her
     /// middle and the normal points from it to her, level; her mass (proxy
     /// +0x70) is `_HumanPhysics` `Mass` ([`BODY_MASS`]). Each game step is
@@ -5049,7 +5049,8 @@ impl Combat {
             .as_ref()
             .and_then(|t| t.scale(hero, kind))
             .unwrap_or(1.0);
-        let her = f.player.character.position + Vec3::Y * 0.9;
+        let pad = crate::npc::capsule_pad(&f.player.motion);
+        let her = f.player.character.position + Vec3::Y * pad.y;
         let her_velocity = f.player.character.velocity;
         let mut hits = Vec::new();
         for v in f.vehicles.iter() {
@@ -5059,7 +5060,7 @@ impl Combat {
             };
             let (lo, hi) = v.spec.hull;
             let local = at.inverse().transform_point3(her);
-            if !crate::npc::in_ram(local, (lo, hi)) {
+            if !crate::npc::in_ram(local, (lo, hi), pad) {
                 continue;
             }
             let inside = local.cmpge(lo).all() && local.cmple(hi).all();

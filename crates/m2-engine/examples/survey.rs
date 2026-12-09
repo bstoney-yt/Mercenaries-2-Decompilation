@@ -9656,7 +9656,26 @@ fn runover<R: Read + Seek>(
     names: &Names,
     _arg: &str,
 ) -> Result<(), Error> {
-    use m2_engine::durability::{RAM_KIND, damage_keys, modifier_keys, run_over};
+    use m2_engine::durability::{RAM_KIND, damage_keys, modifier_keys};
+    // The 360's proxy contact (`m2_engine::run_over`): a vehicle of `mass`
+    // closing on a standing person at `v`, their row's cell for its key.
+    let run_over =
+        |table: &m2_engine::tuning::DamageTable, row: u32, key: u32, mass: f32, v: f32| {
+            let cell = table
+                .scale(row, key)
+                .or_else(|| table.scale(m2_assets::name_hash("Human"), key))
+                .unwrap_or(1.0);
+            let touch = m2_engine::run_over::Touch {
+                person_mass: 100.0,
+                person_velocity: m2_math::glam::Vec3::ZERO,
+                body_mass: mass,
+                body_velocity: m2_math::glam::Vec3::new(0.0, 0.0, v),
+                normal: m2_math::glam::Vec3::Z,
+            };
+            touch
+                .event()
+                .map_or(0.0, |e| m2_engine::run_over::person_damage(&e, v, cell))
+        };
     use m2_engine::tuning::{DAMAGE_TABLE, DAMAGE_TABLE_TYPE, DamageTable};
     let index = source.archive().index();
     let Some(db_hash) = index
