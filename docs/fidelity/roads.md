@@ -231,10 +231,9 @@ as they load (`Road_OnLoad` 0x82401828) and unload (`Road_OnUnload`
 0x82401788).
 
 `RoadMgr_OnRoadAdded` (0x82267530) handles a new **dynamic** road
-(`PopulationDynamicRoad` kind 2). It builds runtime records for the road's
-end junctions, or makes the missing junctions from its hint (0x82268FF8,
-0x82269420, 0x82269718; Open in detail). `RoadMgr_MakeJunction`
-(0x82267CB8) creates a junction entity at a point for that.
+(`PopulationDynamicRoad` kind 2); see "Dynamic roads" below.
+`RoadMgr_MakeJunction` (0x82267CB8) creates a junction entity at a point
+for that.
 `Road_JunctionWith` (0x82267E00) tells which end of a road shares a
 junction with another road.
 
@@ -243,13 +242,53 @@ corners (+0x10 and +0x1C), or 1 m round its position when it has none.
 
 ## When a road is destroyed (Traced, 0x82263058)
 
-`RoadMgr_OnObjectGone` runs for objects being removed. For a road (a
-`PopulationDynamicRoad` row), it first updates the arm marks of the
-junction the road is attached to. It then sets all four lanes to kind 3
-(`Road_CloseLanes` 0x82267B38) and takes the road off the active list.
-Both end junctions close the lanes of all their roads and rebuild
-(`Junction_CloseArms` 0x82267BD0). **Inferred:** destroyed bridges and
-roads stop traffic this way; footage has not been checked.
+`RoadMgr_OnObjectGone` reads the object events (queue 0x831B21C0) each
+road-manager update. They are posted when an object dies: a vehicle's
+death (0x82289F40), lethal damage that swaps in an object's wreck model
+(0x8222DF18, which also sets its health to 0), and a kill sent to an
+object without health (0x824AF290, 0x824B2F10; each posts once, marking
+bit 0x80 of +0x1A of the object's record in 0x8365808C). For a
+`PopulationDynamicRoad` row of kind 0 (Overpass) it marks the level arms
+of the junction it is attached to (0x8223D458). For kind 2 (Road) with a
+road built, it sets all four lanes to kind 3 (`Road_CloseLanes`
+0x82267B38), takes the road off the active list, and both end junctions
+close the lanes of all their roads and rebuild (`Junction_CloseArms`
+0x82267BD0).
+
+## Dynamic roads (Traced, 2026-12-02)
+
+The `PopulationDynamicRoad` rows are the bridge and elevated-freeway
+pieces: in vz.wad's template database 17 templates, all kind 2 (Road),
+and 133 pieces placed from them (From samples). Each update the road
+manager (0x822639A0) hands the pieces queued at 0x82DBED80 to
+`RoadMgr_OnRoadAdded` (`RoadMgr_AddPending` 0x82267738). A piece with a
+`Road` record only joins the active list. The others get a road built
+from their `RoadIntersection` (six road slots; slot i is an **arm** when
+its word at +0x64 + 4i is not 0, its end point at +0x1C + 12i) and their
+`IntersectionToIntersection` (the neighbouring pieces):
+
+- **Both neighbours** (0x82268FF8) or **one** (0x82269420): the piece's
+  model is searched for the road nodes listed at 0x820BB2F8 (13 name
+  hashes, in order, up to the first missing; 0x82268078, which also
+  moves the ends 4 m in and adds a middle point to a two-node path).
+  With such a path the arms nearest its first and last node are the two
+  ends (0x822688C0), and every slot road other than the two ends' is
+  closed then and there (0x82268DB0: lanes kind 3, the far junction's
+  hint rows cut). Without one, both neighbours take the first two arms;
+  one neighbour takes the end whose slot holds the first road, and the
+  first other arm.
+- **None** (0x82269718): the first two slot roads, on the first two arms.
+
+An end's **rank** (its arm's place among the arms) picks its road: the
+road in that slot, joined by a new junction (`RoadMgr_MakeJunction`,
+holding the road, then the piece; the road's end that named the piece
+now names the junction, 0x82268838), or, with that slot empty, the
+neighbour (0x82267EF0: a new junction of neighbour and piece, unless the
+neighbour's road already shares one). Which neighbour goes to which end
+comes from 0x8223F618 (Open). The piece's own road record is then
+written (0x82268620) and it joins the active list. When the piece dies,
+both its end junctions close their roads (above): the piece's own, and
+the road or neighbour at each end.
 
 ## Compared with the port
 
@@ -257,9 +296,13 @@ The port drives its traffic along roads and picks turns at junctions
 (`crates/m2-alpha/src/roads.rs`). It notes as not ported: "junctions'
 stop lines and flow control". This page supplies that part: the junction
 controller states, the four control modes, the 30 s light cycle and the queue
-distances (30 m, 10 m). The port also has no route graph costs, no lane
-counters and no closing of destroyed roads. All are in the port checklist
-sent with this page.
+distances (30 m, 10 m). The port also has no route graph costs and no lane
+counters. All are in the port checklist sent with this page. Dynamic
+roads are ported in `crates/m2-engine/src/dynamic_road.rs`: each piece's
+two ends are built as above, the roads its build closes are closed at
+load, and a piece destroyed (an island object brought down, or a state
+layer's prop wrecked) closes its road and the roads at its ends
+(`RoadTraffic::objects_gone`).
 
 ## Open
 
@@ -269,5 +312,30 @@ sent with this page.
   kind 0, while the cursor takes kind 1 at a junction and 0 or 1 when
   changing lanes. The port drives kind 0.
 - What the attachment whose 0x83651338 value clears the level marks is.
-- The dynamic junction builders 0x82268FF8, 0x82269420 and 0x82269718.
+- How 0x8223F618 pairs a dynamic road's two neighbours with its ends.
+- The lane and box the 360 builds along a dynamic road (0x82268620).
+- Whether a building brought down through the death queue (0x831AD128)
+  also posts the object event; the port takes any destroyed object as
+  one.
 - The `ModelName` readers are mapped in [components.md](components.md).
+
+## Who controls a junction (Traced, 2026-12-02)
+
+The "junction user" records are not per car. They are the
+`RtFlowControl` component (table 0x8365778C), made by 0x823FFF88 for
+each entity whose `PopulationFlow` component's first field
+(`FlowControlTypeEnum`: None 0, StopSign 1, TrafficLight 2, Yield 3,
+YieldT 4) is not None; 0x82400028 drops it. That field is the mode. The
+40 m junction search is from the control entity's own place. A driver
+finds the control through the road-claim table (0x822B81A0: a claim on
+the road it is on whose junction is the one ahead) and obeys it in
+0x822B9210. The light timer starts when the junction's first light
+enters, not when a car arrives.
+
+From samples (vz.wad's template database): 46 road cross pieces are
+Yield, 41 T pieces YieldT, 4 traffic-light props TrafficLight and 3
+stop-sign props StopSign; the layers' own 12 records are all None. A
+StopSign never enters (its road is never set), so it controls nothing.
+
+The port: `crates/m2-engine/src/flow_control.rs`.
+
