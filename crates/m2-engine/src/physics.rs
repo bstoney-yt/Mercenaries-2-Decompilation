@@ -2524,6 +2524,10 @@ pub struct Character {
     /// The steepest slope it walks up, radians: its template's
     /// `ImpassableSlopeAngle` ([`MAX_SLOPE`] by default).
     pub slope_limit: f32,
+    /// Standing still on the ground after its last move: how far below
+    /// its middle the ground was then ([`Physics::move_character`] keeps
+    /// it where it is while that holds).
+    pub rest: Option<f32>,
 }
 
 impl Character {
@@ -2539,6 +2543,7 @@ impl Character {
             wall: None,
             hold: 0.0,
             slope_limit: MAX_SLOPE,
+            rest: None,
         }
     }
 
@@ -9149,6 +9154,24 @@ impl Physics {
             }
             vertical -= character.gravity * dt;
         }
+        // At rest: standing still on the same ground as after its last
+        // move, a move would leave it where it is (no walk, and the
+        // ground's snap holds it), so it is kept there without one. Port
+        // engineering, not the 360's: the move's casts were half of a
+        // crowd's people update (perf round 5).
+        let still = !held && jump.is_none() && walk.x == 0.0 && walk.z == 0.0;
+        if still
+            && character.grounded
+            && character.velocity.length_squared() < REST_SPEED * REST_SPEED
+            && let Some(was) = character.rest
+            && self
+                .ground_below(character)
+                .is_some_and(|d| (d - was).abs() <= REST_SAME)
+        {
+            character.velocity = Vec3::ZERO;
+            character.wall = None;
+            return;
+        }
         let desired = Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt);
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
         let mut hits: Vec<(r::ColliderHandle, Vec3, Vec3)> = Vec::new();
@@ -9222,8 +9245,32 @@ impl Physics {
         if !movement.grounded && vertical > 0.0 && moved.y < desired.y * 0.5 {
             character.velocity.y = 0.0;
         }
+        character.rest = (still
+            && movement.grounded
+            && character.velocity.length_squared() < REST_SPEED * REST_SPEED)
+            .then(|| self.ground_below(character))
+            .flatten();
+    }
+
+    /// How far below a character's middle the ground under it is, if
+    /// there is ground (not a wall) within its height and a half.
+    fn ground_below(&self, character: &Character) -> Option<f32> {
+        let from = character.centre();
+        let ray = r::Ray::new(vector(from), vector(-Vec3::Y));
+        let (_, hit) = self
+            .world
+            .query_pipeline_with_filter(walkers())
+            .cast_ray_and_get_normal(&ray, character.height * 1.5, true)?;
+        (hit.normal.y >= WALL_NORMAL_Y).then_some(hit.time_of_impact)
     }
 }
+
+/// Slower than this, m/s, a character standing still is at rest
+/// ([`Character::rest`]). Invented.
+const REST_SPEED: f32 = 0.01;
+/// The ground under a character at rest is the same while it lies within
+/// this of where it was, metres ([`Character::rest`]). Invented.
+const REST_SAME: f32 = 0.001;
 
 /// A vehicle's `PhysicsPropertyGravityScaler` `scale` as the 360 applies
 /// it: as a prop's ([`prop_gravity_scale`]), none read as 1.
@@ -10661,6 +10708,39 @@ mod tests {
         p.remove_static(StaticKey::Cell(5));
         p.step(DT);
         assert!(down(&p, 1.0).is_none());
+    }
+
+    /// A character standing still on ground that stays is kept where it
+    /// is without a move; one walking, or whose ground went, moves.
+    #[test]
+    fn a_character_at_rest_stays_until_it_walks_or_its_ground_goes() {
+        let mut p = Physics::new();
+        let v = [
+            Vec3::new(-4.0, 0.0, -4.0),
+            Vec3::new(4.0, 0.0, -4.0),
+            Vec3::new(4.0, 0.0, 4.0),
+            Vec3::new(-4.0, 0.0, 4.0),
+        ];
+        let shape = CollisionShape::mesh_of(&v, &[[0, 2, 1], [0, 3, 2]], &[0, 0]).unwrap();
+        p.add_static(StaticKey::Cell(1), &shape, Vec3::ZERO, Quat::IDENTITY);
+        p.step(DT);
+        let mut c = Character::new(Vec3::new(0.0, 0.5, 0.0));
+        walk(&p, &mut c, Vec3::ZERO, 1.0);
+        assert!(c.grounded && c.rest.is_some(), "{c:?}");
+        let rested = c;
+        walk(&p, &mut c, Vec3::ZERO, 1.0);
+        assert_eq!(c.position, rested.position);
+        assert!(c.grounded && c.velocity == Vec3::ZERO);
+        // Walking off rest moves it, and it is no longer at rest.
+        walk(&p, &mut c, Vec3::X, 0.5);
+        assert!(c.position.x > 0.4 && c.rest.is_none(), "{c:?}");
+        walk(&p, &mut c, Vec3::ZERO, 0.5);
+        assert!(c.rest.is_some());
+        // The ground goes: it falls.
+        p.remove_static(StaticKey::Cell(1));
+        p.step(DT);
+        walk(&p, &mut c, Vec3::ZERO, 0.5);
+        assert!(!c.grounded && c.position.y < -0.5, "{c:?}");
     }
 
     fn walk(physics: &Physics, c: &mut Character, velocity: Vec3, seconds: f32) {
