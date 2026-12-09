@@ -66,45 +66,47 @@ most comes first, then what a contract needs, then polish. "Row" points to
 the detailed row in the queue below, which has the 360 evidence, port
 file and test. "PR" is an open pull request that already covers the item
 (check it before starting). Items merged since 2026-12-03 are listed at
-the end.
+the end. The PR column was refreshed against GitHub on 2026-12-09: every
+row not done has an open PR, and the "Today" column describes main
+before those PRs merge.
 
 | Rank | What | Detail | Open PR | Today |
 |---|---|---|---|---|
 | 1 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − start, stop))`, then `HeroMultiplier` | Row 44 | on main (`Ammo::damage_at`) | Done |
 | 2 | Headshots ×1000 for her rounds | Row 45 | #1065, #959 | None |
 | 3 | Aim assist as a sticky camera yaw pull | Row 46 | #1066 | **Inv.** |
-| 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | none | **Inv.** |
-| 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | none | Stand-in |
-| 6 | Soldiers lead a moving target (four places every 0.25 s) | Row 31 | none | Aim at her + 1.2 m |
+| 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | #1079 | **Inv.** |
+| 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | #1080 | Stand-in |
+| 6 | Soldiers lead a moving target (four places every 0.25 s) | Row 31 | #1082 | Aim at her + 1.2 m |
 | 7 | Soldier AI: call the ported planner (0x822EA9A8) and finish the combat mover | [ai-planner.md](ai-planner.md), [combat-mover.md](combat-mover.md) | fighting thread's PRs | Partial |
 | 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | A1 and A2 on main (`blend.rs`, `clip_time_scales`); A3, A4 open | Partial |
 | 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | on main (`blend::STILL`) | Done |
-| 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | none | **Inv.** `BASH_GAP` |
-| 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #997 (blasts only) | Not ported |
+| 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | #1083 | **Inv.** `BASH_GAP` |
+| 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #997 (blasts), #1119 (hits) | Not ported |
 | 12 | Pursuers' leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m | Row 37 | #1041 | **Inv.** 900 m |
-| 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | none | **Inv.** |
-| 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | none | Doubles |
-| 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | none | Flat, nearest |
-| 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 (older, check) | **Bug** straight |
-| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | none | Rate cap |
-| 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | none | Read as 0 |
+| 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | #1085, #1108, #1113 | **Inv.** |
+| 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | #1084 | Doubles |
+| 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | #1086 | Flat, nearest |
+| 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 | **Bug** straight |
+| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | #1087 | Rate cap |
+| 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | #1088 | Read as 0 |
 | 19 | Support strikes: `ConeSpawn` order, carpet line, laser lock 1.0 s, fuses and flyby, helicopter delivery drop | Rows 5, 6, 7, 15, 8 | #1068, #1069, #1067, #1018, #1070 | **Bug** / **Inv.** |
-| 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #984 (carry clips) | **Inv.** |
-| 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | none | Every tap 1 |
-| 22 | Retry load resets in the engine's order | Row 14 | #849 (save only) | Not ported |
-| 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
+| 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #1089 (subdue), #1090 (`StowHvt`), #984 (carry clips) | **Inv.** |
+| 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | #1091 | Every tap 1 |
+| 22 | Retry load resets in the engine's order | Row 14 | #1092, #1107, #1111, #849 (save) | Not ported |
+| 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused); #951 (knockdown get-up) | Not ported |
 | 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | on main (`tuning::Gearbox`; easing static taken as 0, `Tyres`) | Done |
-| 25 | PIT manoeuvre timer and axle gains | Row 11 | none | Not ported |
-| 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
-| 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | none | Not ported |
-| 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | none | Check |
-| 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | none | Not ported |
+| 25 | PIT manoeuvre timer and axle gains | Row 11 | #1094 | Not ported |
+| 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #1095, #1096, #819 (cable) | Not ported |
+| 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097, #1109 | Not ported |
+| 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | #1098, #1010 | Check |
+| 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | #932, #1123, #1160 | Not ported |
 | 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
-| 31 | Foliage push pool (10 sources) and wind | Row 16 | none | Not ported |
-| 32 | Fake wheel bones follow the wheel contact | Row 17 | none | Not ported |
-| 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | none | Check |
-| 34 | Contract payouts and retry pinned by a script test | Row 40 | none | Not pinned |
-| 35 | Soft contacts (0.003, 10.0) | Row 20 | none | Gap |
+| 31 | Foliage push pool (10 sources) and wind | Row 16 | #1100, #1110, #1114, #1115, #1118 | Not ported |
+| 32 | Fake wheel bones follow the wheel contact | Row 17 | #1099 | Not ported |
+| 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | #1101 | Check |
+| 34 | Contract payouts and retry pinned by a script test | Row 40 | #1102 | Not pinned |
+| 35 | Soft contacts (0.003, 10.0) | Row 20 | #1151, #1154, #1155, #1162 | Gap |
 | 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
 | 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | none | Doc fix / open |
 
