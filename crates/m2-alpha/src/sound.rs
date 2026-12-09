@@ -1944,12 +1944,13 @@ impl GameAudio {
     /// A person barks chatter line `cue` where `at` is: the cue is found in
     /// any resident voice set (from samples, a chatter table's line ids are
     /// cues of its people's voice set: `VZ Soldier`'s in set 0x467AAAD8),
-    /// one of a group's variants at random; nothing unless fewer than
-    /// [`MAX_SPEAKING`] are talking.
+    /// one of a group's variants at random; nothing while someone is
+    /// talking (the chatter manager's one at a time,
+    /// [`GameAudio::flush_barks`]).
     pub fn bark_line(&mut self, cue: u32, at: Vec3) {
         let now = Instant::now();
         self.speaking.retain(|end| *end > now);
-        if self.speaking.len() >= MAX_SPEAKING {
+        if !self.speaking.is_empty() {
             return;
         }
         let Some(voices) = self.voices.clone() else {
