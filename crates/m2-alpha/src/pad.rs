@@ -384,9 +384,10 @@ pub struct Pad {
     /// with a `CameraTurret`, and its state.
     pub turret_tuning: Option<m2_engine::pad_camera::TurretLookTuning>,
     pub turret_camera: m2_engine::pad_camera::TurretLook,
-    /// The gun's base heading while she mans one (its turret camera's
-    /// limits are about it), and her view's yaw now.
-    pub turret_base: Option<f32>,
+    /// The yaw and pitch (up positive) her turret camera's limits are
+    /// about while she mans a gun or rides a seat with one
+    /// ([`m2_engine::pad_camera::turret_base`]), and her view's yaw now.
+    pub turret_base: Option<(f32, f32)>,
     pub yaw: f32,
     /// A helicopter's: its pilot camera's tuning while she flies one with
     /// a `CameraHelicopter`, and its state.
@@ -627,8 +628,8 @@ impl Pad {
             let y = if self.invert { -y } else { y };
             let stick = cam::stick(x, y);
             if let Some(base) = self.turret_base {
-                let yaw_at = cam::turret_at(self.yaw, base, t.yaw);
-                let pitch_at = cam::turret_at(self.pitch, 0.0, t.pitch_up());
+                let yaw_at = cam::turret_at(self.yaw, base.0, t.yaw);
+                let pitch_at = cam::turret_at(self.pitch, base.1, t.pitch_up());
                 self.turret_camera.hold(stick, yaw_at, pitch_at);
             }
             let (yaw, pitch) = self.turret_camera.step(stick, &t, dt as f32);

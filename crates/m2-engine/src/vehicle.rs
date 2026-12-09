@@ -1524,6 +1524,40 @@ impl VehicleSpec {
                     .is_some_and(|g| g.rate_of_fire < CANNON_RATE))
     }
 
+    /// The frame a seat's turret camera holds its limits about, in the
+    /// vehicle's space: the rest transform of turret record `turret`'s
+    /// `BoneYaw` node (its `BonePitch` node when it has no yaw bone),
+    /// relative to its parent. `None` when the vehicle has no such record
+    /// or node.
+    ///
+    /// From the 360 code: the turret camera's update (0x824C9198) finds
+    /// the node (+0x688) by name in the vehicle's skeleton (0x82429658)
+    /// and reads its transform from the skeleton's node table
+    /// (0x824296C0: `{position, rotation, scale}`, 0x30 bytes a node),
+    /// made a matrix (0x82424E60) and put on the vehicle's world matrix.
+    /// The limits (0x824C95F0) are about that frame's yaw and pitch.
+    /// Inferred: the table is the skeleton's rest pose (it is reached
+    /// through the object that holds the node names, not the posed
+    /// instance's matrices), so the turret's own turn is not in it.
+    pub fn camera_base(&self, turret: u32) -> Option<Mat4> {
+        let record = self
+            .seating
+            .as_deref()?
+            .turrets
+            .iter()
+            .find(|r| r.name == turret)?;
+        let node = record.bone_yaw.or(record.bone_pitch)?;
+        let i = self.node_names.iter().position(|&n| n == node)?;
+        let at = *self.rest.get(i)?;
+        let parent = self
+            .node_parents
+            .get(i)
+            .copied()
+            .flatten()
+            .and_then(|p| self.rest.get(usize::from(p)).copied());
+        Some(parent.map_or(at, |p| p.inverse() * at))
+    }
+
     /// Where the turret turns about, model space: its pivot, or its
     /// mount (its first node's origin).
     pub fn turret_mount(&self) -> Option<Vec3> {
@@ -2071,6 +2105,30 @@ mod tests {
             up[2].abs_diff_eq(s.rest[2], 1e-6),
             "the pintle doesn't tilt"
         );
+    }
+
+    #[test]
+    fn a_turret_camera_is_held_about_its_turret_node_at_rest() {
+        let mut s = m151();
+        let turret = 0xedac_857b;
+        // The pintle (the record's BoneYaw), relative to its parent.
+        let base = s.camera_base(turret).unwrap();
+        assert!(base.abs_diff_eq(s.rest[0].inverse() * s.rest[2], 1e-6));
+        // On a hull pitched 0.2 rad nose up and turned 0.5 rad, the base
+        // is the hull's yaw and pitch: the limits ride with its slope.
+        let hull = Mat4::from_rotation_y(0.5) * Mat4::from_rotation_x(-0.2);
+        let (yaw, pitch) = crate::pad_camera::turret_base(hull * base);
+        assert!(
+            (yaw - 0.5).abs() < 1e-5 && (pitch - 0.2).abs() < 1e-5,
+            "{yaw} {pitch}"
+        );
+        assert_eq!(s.camera_base(0x1234_5678), None, "no such record");
+        // With no yaw bone, the pitch bone's.
+        let mut seating = (**s.seating.as_ref().unwrap()).clone();
+        seating.turrets[0].bone_yaw = None;
+        s.seating = Some(std::sync::Arc::new(seating));
+        let pitch_node = s.camera_base(turret).unwrap();
+        assert!(pitch_node.abs_diff_eq(s.rest[2].inverse() * s.rest[3], 1e-6));
     }
 
     #[test]

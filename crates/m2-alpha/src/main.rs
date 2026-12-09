@@ -9972,6 +9972,7 @@ const M151_GUNNER: (u32, m2_engine::seats::SeatCamera) = (
         pitch: (-0.19, 0.85),
         yaw_keep: [0.95, 0.91],
         pitch_keep: [0.97, 0.9],
+        turret: None,
     },
 );
 
@@ -15371,15 +15372,14 @@ impl Running {
                     .as_ref()?
                     .physics
                     .vehicle_transform(v.id?)?;
-                let f = at.transform_vector3(m2_math::glam::Vec3::Z);
                 Some((
                     m2_engine::pad_camera::TurretLookTuning::from(&c),
-                    f.x.atan2(f.z),
+                    crate::ride::seat_camera_base(&v.spec, &c, at),
                 ))
             });
         self.pad.turret_base = manned
-            .map(|(_, facing)| facing)
-            .or(driven.map(|(_, heading)| heading));
+            .map(|(_, facing)| (facing, 0.0))
+            .or(driven.map(|(_, base)| base));
         let driven = driven.map(|(t, _)| t);
         let turret = manned.map(|(t, _)| t).or(driven);
         if turret != self.pad.turret_tuning {

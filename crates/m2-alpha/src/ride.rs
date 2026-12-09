@@ -214,6 +214,21 @@ pub fn seat_camera(ride: Ride<'_>, seat: Option<u32>) -> Option<m2_engine::seats
     s.seats[i].camera
 }
 
+/// The yaw and pitch (up positive) seat camera `camera`'s limits are
+/// about, on a vehicle of `spec` at world transform `at`: its turret
+/// node's rest frame on the vehicle
+/// ([`m2_engine::vehicle::VehicleSpec::camera_base`],
+/// [`m2_engine::pad_camera::turret_base`]), or the vehicle's own frame
+/// when the record or node is missing.
+pub fn seat_camera_base(
+    spec: &m2_engine::vehicle::VehicleSpec,
+    camera: &m2_engine::seats::SeatCamera,
+    at: m2_math::glam::Mat4,
+) -> (f32, f32) {
+    let node = camera.turret.and_then(|t| spec.camera_base(t));
+    m2_engine::pad_camera::turret_base(node.map_or(at, |n| at * n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +420,7 @@ mod tests {
             pitch: (-0.19, 0.85),
             yaw_keep: [0.95, 0.91],
             pitch_keep: [0.97, 0.9],
+            turret: None,
         };
         let mut gunner = seat("seat_gunner", "entrance_rear", false, true, &[]);
         gunner.camera = Some(cam);

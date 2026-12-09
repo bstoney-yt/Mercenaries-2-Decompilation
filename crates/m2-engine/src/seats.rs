@@ -328,6 +328,13 @@ pub struct SeatCamera {
     /// `YawInputInertia`, `YawNoInputInertia`; the pitch's the same.
     pub yaw_keep: [f32; 2],
     pub pitch_keep: [f32; 2],
+    /// `TurretName` (+0x58): the `Turret` record whose node the limits
+    /// are about ([`crate::vehicle::VehicleSpec::camera_base`]). From the
+    /// 360 code: the camera factory (0x8243EAC0, at 0x8243F058) looks the
+    /// name up in the vehicle's turret store (0x83652054) and hands the
+    /// camera that record's `BoneYaw`, or its `BonePitch` when it has
+    /// none, which the camera keeps at +0x688.
+    pub turret: Option<u32>,
 }
 
 /// A seat's `SeatParameters` bits the scripts read and the alpha does
@@ -825,6 +832,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                             pitch: (f("PitchMin")?, f("PitchMax")?),
                             yaw_keep: [f("YawInputInertia")?, f("YawNoInputInertia")?],
                             pitch_keep: [f("PitchInputInertia")?, f("PitchNoInputInertia")?],
+                            turret: nonzero(camera_turret.word(c, h("TurretName"))),
                         })
                     });
                 Some(Seat {

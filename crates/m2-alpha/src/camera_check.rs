@@ -500,7 +500,7 @@ fn turret_limits(records: &Records, t: &mut Tally) {
     let (_, high) = tuning.pitch_up();
     let mut pad = Pad::default();
     pad.turret_tuning = Some(tuning);
-    pad.turret_base = Some(0.0);
+    pad.turret_base = Some((0.0, 0.0));
     pad.yaw = 0.0;
     // Eased up to speed below the limit, then held at the limit pushing on.
     pad.pitch = 0.0;

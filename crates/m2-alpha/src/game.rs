@@ -1875,31 +1875,32 @@ impl Game {
                         // In a seat with a turret camera (a gunner's, the
                         // M113 AA driver's) the view turns as the gun's
                         // camera does: no drift back behind the vehicle,
-                        // held to its limits about the vehicle's heading
-                        // (0x824C95F0; the base inferred).
+                        // held to its limits about its turret node's rest
+                        // frame on the vehicle (0x824C9198, 0x824C95F0;
+                        // [`crate::ride::seat_camera_base`]).
                         let seat = self
                             .ride
                             .filter(|r| Some(r.0) == player.driving)
                             .map(|r| r.1);
                         let camera = player.driving.and_then(|_| {
-                            crate::ride::seat_camera(crate::ride::Ride::of(v), seat)
-                                .map(|c| m2_engine::pad_camera::TurretLookTuning::from(&c))
+                            crate::ride::seat_camera(crate::ride::Ride::of(v), seat).map(|c| {
+                                (
+                                    m2_engine::pad_camera::TurretLookTuning::from(&c),
+                                    crate::ride::seat_camera_base(&v.spec, &c, at),
+                                )
+                            })
                         });
                         let mut rig = ChaseRig::of(&v.spec);
-                        if let Some(t) = camera {
+                        if let Some((t, (_, base_pitch))) = camera {
                             rig.car = None;
                             rig.heli = None;
-                            rig.pitch_range = t.pitch_up();
+                            let (low, high) = t.pitch_up();
+                            rig.pitch_range = (low + base_pitch, high + base_pitch);
                         }
                         player.chase(at, rig, intent.look, speed, dt);
-                        if let Some(t) = camera {
-                            let f = at.transform_vector3(m2_math::glam::Vec3::Z);
-                            player.yaw = m2_engine::pad_camera::turret_clamp(
-                                player.yaw,
-                                f.x.atan2(f.z),
-                                t.yaw,
-                            )
-                            .0;
+                        if let Some((t, (base_yaw, _))) = camera {
+                            player.yaw =
+                                m2_engine::pad_camera::turret_clamp(player.yaw, base_yaw, t.yaw).0;
                         }
                         player.keep_chase_clear(physics, Some(id));
                     }

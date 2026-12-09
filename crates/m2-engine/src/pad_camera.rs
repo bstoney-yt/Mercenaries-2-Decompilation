@@ -815,6 +815,21 @@ pub fn turret_at(angle: f32, base: f32, limits: (f32, f32)) -> Option<f32> {
     }
 }
 
+/// The yaw (this crate's heading: `atan2(x, z)` of its forward) and the
+/// pitch (radians, up positive) a turret camera's limits are about, from
+/// the world frame `base` of its node
+/// ([`crate::vehicle::VehicleSpec::camera_base`] on the vehicle's
+/// transform). From the 360 code: 0x824C9198 takes the yaw and the pitch
+/// of that frame (0x82855048, 0x82855440) as the bases of its two
+/// 0x824C95F0 holds. Inferred: both are read off the frame's forward
+/// (+z) axis.
+pub fn turret_base(base: m2_math::glam::Mat4) -> (f32, f32) {
+    let f = base
+        .transform_vector3(m2_math::glam::Vec3::Z)
+        .normalize_or_zero();
+    (f.x.atan2(f.z), f.y.clamp(-1.0, 1.0).asin())
+}
+
 /// `angle` held to `limits` (radians) about `base` (0x824C95F0), wrapped.
 pub fn turret_clamp(angle: f32, base: f32, limits: (f32, f32)) -> (f32, Option<f32>) {
     use std::f32::consts::{PI, TAU};
@@ -1172,6 +1187,7 @@ mod tests {
             pitch: (-0.19, 0.85),
             yaw_keep: [0.95, 0.91],
             pitch_keep: [0.97, 0.9],
+            turret: None,
         });
         assert_eq!(m151.yaw_keep, [0.95, 0.95, 0.91]);
         assert_eq!(m151.pitch_up(), (-0.85, 0.19));
