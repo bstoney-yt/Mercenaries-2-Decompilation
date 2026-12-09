@@ -39,6 +39,10 @@ mod homing;
 mod mines;
 pub use homing::{ANTI_AIR, HOMING_MISSILE, HomingKind, HomingPost};
 
+/// What a spawner's owner's script hears on each spawn
+/// ([`Mission::spawner_sent`]).
+pub const SPAWN_CALLBACK: &str = "OccupiedBuildingSpawnCallback";
+
 /// The script that starts the game (`Init`, then `LoadGame`).
 pub const BOOTSTRAP: u32 = 0xb442_0059;
 
@@ -2384,6 +2388,30 @@ impl Mission {
             self.log.push(format!("  {e} {template}"));
         }
         true
+    }
+
+    /// A spawner of object `owner`'s sent someone:
+    /// `DangerousBuilding.OccupiedBuildingSpawnCallback(owner)` is called,
+    /// whatever the owner's own script, as the spawners' updates do after
+    /// each spawn (0x82240918, 0x82240FC8, 0x822418A8: the module by its
+    /// hash [`DANGEROUS_BUILDING`], the function by name, the owner its
+    /// one argument). A script error is logged.
+    pub fn spawner_sent(&mut self, owner: u32) {
+        let lua = self.host.lua();
+        let call = lua
+            .globals()
+            .get::<Table>("DangerousBuilding")
+            .and_then(|m| m.get::<Option<Function>>(SPAWN_CALLBACK))
+            .and_then(|f| match f {
+                Some(f) => f.call::<()>(crate::events::guid_value(owner)),
+                None => Ok(()),
+            });
+        if let Err(e) = call {
+            self.log.push(format!(
+                "  DangerousBuilding.{SPAWN_CALLBACK} of {owner:#x}: {}",
+                first_lines(&e.to_string())
+            ));
+        }
     }
 
     /// One of object `guid`'s state machines (`machine`, its name's hash)
@@ -4790,6 +4818,31 @@ mod tests {
         bb.script_data = Some(3);
         assert!(activate(&lua, &[bb], true).is_empty());
         assert_eq!(lua.globals().get::<u32>("got").unwrap(), 3);
+    }
+
+    // The 360's spawners call the module by its hash, the function by
+    // name (0x820D23F4), with the owner.
+    #[test]
+    fn a_spawn_calls_the_dangerous_building_s_callback() {
+        assert_eq!(
+            m2_assets::name_hash("DangerousBuilding"),
+            DANGEROUS_BUILDING
+        );
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.host
+            .lua()
+            .load("DangerousBuilding = { OccupiedBuildingSpawnCallback = function(g) spawned = g end }")
+            .exec()
+            .unwrap();
+        m.spawner_sent(0x1234);
+        assert!(
+            m.host
+                .lua()
+                .globals()
+                .get::<mlua::Value>("spawned")
+                .unwrap()
+                != mlua::Value::Nil
+        );
     }
 
     #[test]

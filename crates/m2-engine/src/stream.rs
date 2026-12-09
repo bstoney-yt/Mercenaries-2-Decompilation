@@ -1103,6 +1103,11 @@ impl World {
     }
 
     /// Placed object `i`'s model, once loaded.
+    /// The placed object entity `e` places, by index.
+    pub fn object_of_entity(&self, e: u32) -> Option<usize> {
+        self.by_entity.get(&e).copied()
+    }
+
     pub fn object_model(&self, i: usize) -> Option<&GpuModel> {
         match self.models.get(&self.index.objects.get(i)?.model) {
             Some(Slot::Ready(m)) => Some(m),

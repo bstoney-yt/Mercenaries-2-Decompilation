@@ -97,6 +97,14 @@ pub struct Looks {
     pub rise_in: bool,
     /// 108 -> flag 0x10: what it sends joins traffic, never let go.
     pub traffic: bool,
+    /// 36 -> +0x28: the hardpoint on its owner it spawns at (a hardpoint
+    /// or seat spawner), a name hash.
+    pub hardpoint: u32,
+    /// 40 -> +0x30: a door of the owner opened on each spawn (0: none;
+    /// from samples, no record names one).
+    pub door: u32,
+    /// 48 -> +0x34: `SpawnerType` 3's squad source.
+    pub squad: u32,
 }
 
 impl Spawner {
@@ -109,6 +117,7 @@ impl Spawner {
             radius: self.active_radius,
             leash: self.far,
             list: self.list,
+            attached: !self.looks.free_standing && self.path_count == 0,
         }
     }
 
@@ -529,6 +538,9 @@ fn looks(r: &[u8], state: usize) -> Looks {
         free_standing: flag(100),
         rise_in: flag(104),
         traffic: flag(108),
+        hardpoint: word(r, 36).unwrap_or(0),
+        door: word(r, 40).unwrap_or(0),
+        squad: word(r, 48).unwrap_or(0),
     }
 }
 

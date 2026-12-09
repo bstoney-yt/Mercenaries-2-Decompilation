@@ -43,9 +43,18 @@
 //!   (used up) with `ChanceToDeactivate` over 0 and a random number
 //!   under it, and always for `SpawnerType` 2 and 5.
 //!
+//! - **Hardpoint and seat spawners** (`SpawnerA_Update` 0x82240918,
+//!   `SpawnerD_Update` 0x822418A8, neither free-standing nor a path
+//!   group): they send from their owner's hardpoint named by field 36
+//!   ([`place`]; the start fails where the owner has none), and are freed
+//!   once their owner's health fraction is 0 or less. Free-standing ones
+//!   pass a fraction of 1.
+//!
 //! **Inferred**: the radius test's four distance measures (0x82266D38,
 //! 0x822669F8, 0x822668A0, 0x822666F8) are all taken as the distance
 //! from the player.
+
+use m2_math::glam::{Quat, Vec3};
 
 use crate::population::Looks;
 
@@ -65,6 +74,29 @@ pub struct Rules {
     /// Its `UnitList` (a `PopulationList` template id): the key of pick
     /// mode 4's deck.
     pub list: u32,
+    /// A hardpoint or seat spawner (neither free-standing nor a path
+    /// group): it spawns at its owner's hardpoint ([`place`]) and lives
+    /// by its owner's health ([`Owner::of`]).
+    pub attached: bool,
+}
+
+/// Where a rise-in spawner's one starts, on its hardpoint (0x820F984C,
+/// 0x820F9848, 0x820DABDC, set as the live spawner's place by
+/// `Spawner_InitFromRecord`).
+pub const RISE_IN_OFFSET: [f32; 3] = [0.35, -0.65, 0.25];
+
+/// Where a hardpoint or seat spawner sends its one from
+/// (`Spawner_SpawnPlace` 0x82243740): its owner's hardpoint (`at`,
+/// world place and turn), moved by the spawner's own place turned by the
+/// hardpoint (0x82856130): [`RISE_IN_OFFSET`] for a rise-in spawner,
+/// none for the rest.
+pub fn place(at: (Vec3, Quat), rise_in: bool) -> (Vec3, Quat) {
+    let (p, q) = at;
+    if rise_in {
+        (p + q * Vec3::from(RISE_IN_OFFSET), q)
+    } else {
+        (p, q)
+    }
 }
 
 /// The least spawn wait and its random spread (0x820BB468, 0x820C7A20).
@@ -91,6 +123,28 @@ pub struct Owner {
     /// Whether the owner's health is under its most; `None` where it has
     /// no health.
     pub hurt: Option<bool>,
+}
+
+impl Owner {
+    /// A hardpoint or seat spawner's owner (`Spawner_OwnerHealthFraction`
+    /// 0x82243868) with health `most` and `left`: the fraction left, 0 to
+    /// 1 (0 with a most under 1e-4); hurt while under its most (the damage
+    /// gate's state 3 holds while the most is at or under what is left).
+    /// `None` (the port doesn't know its health): taken as whole, and
+    /// with no health (inferred; the 360's is 0 there, which frees it).
+    pub fn of(health: Option<(f32, f32)>) -> Self {
+        match health {
+            Some((most, left)) => Self {
+                fraction: if most >= NO_LEASH {
+                    (left / most).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                hurt: Some(most > left),
+            },
+            None => Self::default(),
+        }
+    }
 }
 
 impl Default for Owner {
@@ -163,7 +217,9 @@ impl Live {
         (occupant, player, owner): (Occupant, f32, Owner),
         rand: &mut impl FnMut() -> f32,
     ) -> Look {
-        if self.state == 0 {
+        // Off; or a hardpoint or seat spawner whose owner is destroyed
+        // (`SpawnerA_Update` 0x82240918, `SpawnerD_Update` 0x822418A8).
+        if self.state == 0 || (rules.attached && owner.fraction <= 0.0) {
             return Look::Freed;
         }
         // The wait.
@@ -358,6 +414,49 @@ pub fn pick(
 mod tests {
     use super::*;
 
+    // A destroyer's crew spawner (state 3) holds while the ship is whole,
+    // sends once it is hurt, and is freed when it is sunk; a rise-in
+    // spawner's one starts off its hardpoint by the offset, turned with it.
+    #[test]
+    fn an_attached_spawner_lives_by_its_owner_s_health() {
+        let rules = Rules {
+            looks: Looks {
+                state: 3,
+                ..Default::default()
+            },
+            cycle: 10.0,
+            attached: true,
+            ..Default::default()
+        };
+        let mut live = Live::new(&rules, 0.0);
+        let mut rand = || 0.0;
+        let whole = Owner::of(Some((1000.0, 1000.0)));
+        assert_eq!(whole.fraction, 1.0);
+        assert_eq!(
+            live.look(&rules, 0.1, (Occupant::None, 0.0, whole), &mut rand),
+            Look::Wait
+        );
+        let hurt = Owner::of(Some((1000.0, 900.0)));
+        live.wait = 0.0;
+        assert_eq!(
+            live.look(&rules, 0.1, (Occupant::None, 0.0, hurt), &mut rand),
+            Look::Spawn
+        );
+        let sunk = Owner::of(Some((1000.0, 0.0)));
+        assert_eq!(
+            live.look(&rules, 0.1, (Occupant::None, 0.0, sunk), &mut rand),
+            Look::Freed
+        );
+        // Health unknown: whole, never held by state 3.
+        assert_eq!(Owner::of(None), Owner::default());
+        assert_eq!(Owner::of(Some((0.0, 0.0))).fraction, 0.0);
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let (at, q) = place((Vec3::new(10.0, 5.0, 0.0), turn), true);
+        assert!(at.distance(Vec3::new(10.25, 4.35, -0.35)) < 1e-5, "{at}");
+        assert_eq!(q, turn);
+        assert_eq!(place((Vec3::ONE, turn), false).0, Vec3::ONE);
+    }
+
     // Mode 4's deck: weights 2 and 1 give three draws, two of the first
     // and one of the second, whatever the rolls; then it is filled again.
     #[test]
@@ -398,6 +497,7 @@ mod tests {
             radius: 100.0,
             leash: None,
             list: 0,
+            attached: false,
         }
     }
 

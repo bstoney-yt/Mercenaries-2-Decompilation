@@ -250,14 +250,32 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   when `SkipPercentChance` is under the roll (0x82242024), so it is the
   chance to spawn.
 - Picks by the record's mode (`spawner_look::pick`, 2026-12-09): 0/11 any alike, 1 by weight with the list sorted least first as 0x82248E60 keeps it (so the least weight gets one draw more, the greatest one fewer), 2-4 decks of each entry's weight (at least 1) per owner or per list, refilled when empty (3 uses the spawner up), 9/10 nothing; 5-8 (by owner health) are taken as 1. A draw is kept while its model loads.
+- Hardpoint and seat spawners (neither free-standing nor a path group,
+  2026-12-09) send from their owner's hardpoint named by field 36 (a
+  shown prop's or placed object's model node; rise-in ones moved by
+  (0.35, -0.65, 0.25) turned with it), facing as it does; one whose
+  owner's model has no such node never starts. They live by the owner's
+  health (`Destruction::health_of`): the damage gate holds state 3 (the
+  destroyers' crews) until the owner is hurt, and the spawner is freed
+  once it is destroyed. An owner whose health the port can't tell is
+  taken as whole (Inferred; the 360's fraction is then 0, which frees
+  it). From samples: 140 of the layers' guard tower spawners and 67 of
+  the destroyers' crew spawners find their hardpoint; 7 rise-in and 6
+  seat records do not.
+- Every spawn calls `DangerousBuilding.OccupiedBuildingSpawnCallback(owner)`
+  (`Mission::spawner_sent`; the module by hash 0x543977F7, the name at
+  0x820D23F4).
+- Doors (field 40): no record names one (all 0 in the database and the
+  layers), so nothing opens; only a rise-in hardpoint's own helper sets
+  0x2A792A6B, which the door step skips.
 - Caps of 48 soldiers and 24 walkers stay (invented).
 - Path groups place `PathCount` people along the path (the 360's rule).
 - Traffic spawners still use field 56 as a reach (`Spawner::reach`).
-- Not done: the owner's health for the damage gate (every spawner is
-  taken as free-standing; the destroyers' state-3 crews are not held),
-  pick modes 5-8 by owner health, the rise-in offset, seat spawners,
-  doors, the `OccupiedBuildingSpawnCallback` call, `SpawnerType` 3 squads
-  and the pool's limits.
+- Not done: pick modes 5-8 by owner health, the part's own health
+  (+0x48; the owner's whole health stands for it), the rise-in helper
+  object (template 0x2A8EFC41) with its seat and 0.8 s slide, putting
+  the one sent into the owner's seat and asking them out (they stand at
+  the hardpoint), `SpawnerType` 3 squads and the pool's limits.
 ## Port checklist
 
 1. `population.rs`: name fields 36, 40, 48, 56 (leash), 68, 72 (pick
