@@ -7404,6 +7404,40 @@ impl People {
         }
     }
 
+    /// The person the scripts made as `entity` ([`People::scripted_spawn`])
+    /// is seated at once, before they came into play (a soldier
+    /// delivery's riders, made with their helicopter in the air): aboard
+    /// from the start, so they don't come into play where they were made,
+    /// as the 360 makes them in their seats. Whether they were such a one.
+    pub fn seat_made(&mut self, entity: u32) -> bool {
+        let made = !self.active.contains(&entity)
+            && !self.npcs.iter().any(|n| n.spawn == Some(entity))
+            && self.scripted.iter().any(|s| s.entity == entity);
+        if made {
+            self.aboard.insert(entity);
+        }
+        made
+    }
+
+    /// The person of spawn `entity`, aboard ([`People::board`],
+    /// [`People::seat_made`]), is set out
+    /// of their seat at `at`: they come into play there (when she is
+    /// near), falling from there if `falls` (as one made in the air, at
+    /// full gravity), else stood there. Whether they were aboard.
+    pub fn set_out(&mut self, entity: u32, at: Vec3, falls: bool) -> bool {
+        if !self.aboard.remove(&entity) {
+            return false;
+        }
+        self.gunners.remove(&entity);
+        self.moved.insert(entity, at);
+        if falls {
+            self.drops.insert(entity, 1.0);
+        } else {
+            self.drops.remove(&entity);
+        }
+        true
+    }
+
     /// The scripts send the person of spawn `entity` along `route`
     /// (`Ai.Goal` `PathMove`, or `MoveTo` a point): they run it, then stand
     /// at its end. One not yet in play runs it when they come.
@@ -11242,6 +11276,51 @@ pub(crate) mod tests {
         people.npcs[1].hurt(30.0, Vec3::ZERO);
         assert_eq!(people.take_health_changes(), [(2, 120.0)]);
         assert!(people.take_health_changes().is_empty());
+    }
+
+    // A soldier delivery's rider, made 36 m up with the helicopter and
+    // seated at once, rides out of play; set out at the exit on the
+    // ground they come in there, stood; set out high they fall.
+    #[test]
+    fn a_rider_made_in_their_seat_comes_in_at_the_exit() {
+        let mut people = People::default();
+        let made = |entity| SpawnPoint {
+            entity,
+            name: "OC Soldier".into(),
+            template: None,
+            position: Vec3::new(0.0, 46.0, 0.0),
+            rotation: Quat::IDENTITY,
+            route: Vec::new(),
+            layer: None,
+            static_layer: false,
+            model: None,
+            list: Vec::new(),
+            ai: None,
+            gun: None,
+            launcher: None,
+            cycle: None,
+            path_count: 0,
+        };
+        people.scripted_spawn(made(5), None);
+        people.scripted_spawn(made(6), None);
+        assert!(people.seat_made(5) && people.seat_made(6));
+        assert_eq!(people.aboard.len(), 2);
+        // Not one the scripts made: not seated so.
+        assert!(!people.seat_made(7));
+        // One already in play is not either (boarded as a follower is).
+        people.scripted_spawn(made(8), None);
+        people.active.insert(8);
+        assert!(!people.seat_made(8));
+
+        let exit = Vec3::new(3.0, 10.0, 1.0);
+        assert!(people.set_out(5, exit, false));
+        assert!(!people.aboard.contains(&5));
+        assert_eq!(people.moved.get(&5), Some(&exit));
+        assert!(!people.drops.contains_key(&5));
+        assert!(people.set_out(6, exit + Vec3::Y * 5.0, true));
+        assert_eq!(people.drops.get(&6), Some(&1.0));
+        // Only once.
+        assert!(!people.set_out(5, exit, false));
     }
 
     // `Object.Remove` of a person the scripts made (the paratrooper
