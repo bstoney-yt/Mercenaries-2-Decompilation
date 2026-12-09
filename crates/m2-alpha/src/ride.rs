@@ -132,6 +132,7 @@ pub fn board(
         stayed: None,
     };
     if b.role == Role::Driver {
+        hostile_riders_get_out(ride, s, people, &mut b);
         return Some(b);
     }
     let driver = s
@@ -154,7 +155,33 @@ pub fn board(
         }
         SlideOver::Stay(why) => b.stayed = Some(why),
     }
+    hostile_riders_get_out(ride, s, people, &mut b);
     Some(b)
+}
+
+/// From the 360 code (`Mind_RefreshVehicleState` 0x822D8F10, each
+/// think): a passenger or a gunner (mind states 6 and 7) with a hostile
+/// boarder (0x822C2560) takes goal `exit` (0x1D) at priority 9.0 and holds
+/// the boarder's percept for 3 s. Here the riders of the other passengers'
+/// and gunners' seats of a faction that fights her are put out as she sits
+/// down (the crew keeps no minds; inferred: the 9.0 `exit` beats whatever
+/// else a rider holds, so they get out at once).
+fn hostile_riders_get_out(ride: Ride<'_>, s: &VehicleSeats, people: &People, b: &mut Boarding) {
+    for seat in &s.seats {
+        if Some(seat.name) == b.seat || b.out.contains(&Some(seat.name)) {
+            continue;
+        }
+        if seat.role() == Role::Driver {
+            continue;
+        }
+        let hostile = ride
+            .rider(seat.name)
+            .and_then(faction_of)
+            .is_some_and(|f| people.fights_for(f));
+        if hostile {
+            b.out.push(Some(seat.name));
+        }
+    }
 }
 
 /// Whether getting into `ride` by `entrance` only puts her aboard: the
@@ -350,6 +377,34 @@ mod tests {
         assert_eq!(b.seat, Some(name_hash("seat_driver")));
         assert_eq!(b.out, [Some(name_hash("seat_driver"))]);
         assert_eq!(b.slid_from, None);
+    }
+
+    // 0x822D8F10: a passenger or gunner with a hostile boarder takes the
+    // `exit` goal at 9.0. She takes the wheel from a VZ driver: the VZ
+    // gunner and passenger get out too; a friend at the gun stays.
+    #[test]
+    fn foes_aboard_get_out_when_she_boards() {
+        let foes = crew(&[
+            ("seat_driver", "VZ Soldier"),
+            ("seat_gunner_rearcenter", "VZ Soldier"),
+            ("seat_front_right", "VZ Soldier"),
+        ]);
+        let b = enter(&m151(), &foes, "entrance_driver").unwrap();
+        let mut out = b.out.clone();
+        out.sort_unstable();
+        let mut all = vec![
+            Some(name_hash("seat_driver")),
+            Some(name_hash("seat_gunner_rearcenter")),
+            Some(name_hash("seat_front_right")),
+        ];
+        all.sort_unstable();
+        assert_eq!(out, all);
+        let mixed = crew(&[
+            ("seat_driver", "VZ Soldier"),
+            ("seat_gunner_rearcenter", "Guerilla Soldier"),
+        ]);
+        let b = enter(&m151(), &mixed, "entrance_driver").unwrap();
+        assert_eq!(b.out, [Some(name_hash("seat_driver"))]);
     }
 
     #[test]
