@@ -4343,6 +4343,11 @@ impl MissionLink {
                             game.scene.people.set_unkillable(*guid, *on);
                         }
                     }
+                    // A body the scripts keep, or let go
+                    // (`Human.SetAllowCorpseCleanup`).
+                    Command::CorpseCleanup { guid, allow } => {
+                        game.scene.people.set_corpse_cleanup(*guid, *allow);
+                    }
                     // The shooting gallery holds her fire till it starts
                     // (`MrxShootingGallery`: `Human.SetFireLock`).
                     Command::FireLock { guid, on } if *guid == PLAYER => {

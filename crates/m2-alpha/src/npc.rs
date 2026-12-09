@@ -1623,6 +1623,9 @@ pub struct Npc {
     pub shooter: u32,
     /// Seconds since they died.
     dead_for: f32,
+    /// Dead and in the dead bodies' list ([`People::clean_corpses`]): it
+    /// may be cleared away.
+    listed: bool,
     /// Their body gone limp: once dead, and while knocked down.
     pub ragdoll: Option<RagdollId>,
     /// A shove not yet given to their body (m/s): they went limp, or
@@ -1977,6 +1980,7 @@ impl Npc {
             attach: crate::combat::right_attach(&rig.skeleton),
             shooter: shooter_number(at, facing),
             dead_for: 0.0,
+            listed: false,
             ragdoll: None,
             fling: None,
             launch: None,
@@ -5005,6 +5009,52 @@ impl OffScreen {
     }
 }
 
+/// How many dead bodies the 360's debris manager lists at most.
+///
+/// From the 360 code: a death read by the debris manager's update
+/// (0x822089B0) puts the dead body in its list (0x8220A270) unless the
+/// scripts keep it (tag 0xFAF6DA61, `Human.SetAllowCorpseCleanup`) or its
+/// physics is not a person's (virtual +0xE0 of its 0x836571D4 component;
+/// `HumanPhys` answers 1). The list holds 64 (0x82B815C8). One coming
+/// into a full list trims it first; when it is still full every body in
+/// it goes (0x8220A6E8).
+pub const CORPSE_LIST: usize = 64;
+/// How many dead bodies the list is trimmed to each update.
+///
+/// Invented: the 360's trim (0x8220A578) keeps the list to a limit read
+/// at 0x83133ED8, whose writer was not found. Below the list's 64, as a
+/// limit of 64 would leave nothing to trim before the whole list goes.
+pub const CORPSE_LIMIT: usize = 32;
+/// How much more an unseen body's distance weighs in the trim.
+pub const CORPSE_UNSEEN: f32 = 1000.0;
+
+/// A listed body's weight in the trim (from the 360 code, 0x8220A3F8):
+/// one a player can see weighs -1 and is never taken; one none sees
+/// weighs its distance x [`CORPSE_UNSEEN`] (`Players_NoneSee` 0x822080C8,
+/// a 2 m sphere against each view).
+///
+/// Not ported: a seen body whose 0x8365726C component has +0x130 set and
+/// +0x308 over 3 weighs its plain distance; a body riding something
+/// weighs -1. Inferred: the distance is from the focus (the 360's
+/// 0x822669F8 is not read).
+pub fn corpse_score(seen: bool, distance: f32) -> f32 {
+    if seen { -1.0 } else { distance * CORPSE_UNSEEN }
+}
+
+/// Which listed bodies (by their place in `scores`) the trim takes over
+/// `limit` (from the 360 code, 0x8220A578): the heaviest first, never one
+/// weighing under 0.
+pub fn corpses_to_trim(scores: &[f32], limit: usize) -> Vec<usize> {
+    let over = scores.len().saturating_sub(limit);
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    order
+        .into_iter()
+        .take(over)
+        .take_while(|&i| scores[i] >= 0.0)
+        .collect()
+}
+
 /// Everyone on the island but the player.
 #[derive(Debug, Default)]
 pub struct People {
@@ -5033,6 +5083,11 @@ pub struct People {
     /// Those the scripts took out of the living world (`Ai.LivingWorld`
     /// off), by spawn entity, here or still to come.
     out_of_living_world: HashSet<u32>,
+    /// Those whose bodies the scripts keep (`Human.SetAllowCorpseCleanup`
+    /// false), by spawn entity: kept out of the dead bodies' list.
+    keep_body: HashSet<u32>,
+    /// Dead bodies cleared away ([`People::clean_corpses`]) since made.
+    pub corpses_cleared: usize,
     /// Soldiers (by spawn entity) killed: they stay dead.
     pub killed: HashSet<u32>,
     /// Spawns a mission wants soldiers at though their names don't say
@@ -6943,6 +6998,8 @@ impl People {
         self.refill(spawns, focus, dt);
         self.populate(physics, spawns, focus);
         lap.mark("people: spawning");
+        self.clean_corpses(physics, focus);
+        lap.mark("people: dead bodies");
         // Those the scripts keep from dying, as they come into play.
         for n in &mut self.npcs {
             n.unkillable = n.spawn.is_some_and(|e| self.unkillable.contains(&e));
@@ -7610,6 +7667,97 @@ impl People {
                 route.len(),
                 route[0]
             );
+        }
+    }
+
+    /// The scripts keep the body of `entity` once dead, or let it be
+    /// cleared away (`Human.SetAllowCorpseCleanup`).
+    pub fn set_corpse_cleanup(&mut self, entity: u32, allow: bool) {
+        if allow {
+            self.keep_body.remove(&entity);
+        } else {
+            self.keep_body.insert(entity);
+        }
+    }
+
+    /// The dead bodies' list, as the 360's debris manager keeps it
+    /// ([`CORPSE_LIST`]): the newly dead come in, and the list is trimmed
+    /// to [`CORPSE_LIMIT`], unseen bodies farthest from `focus` first.
+    /// Those cleared away are gone for good, as killed.
+    fn clean_corpses(&mut self, physics: &mut Physics, focus: Vec3) {
+        let mut gone = vec![false; self.npcs.len()];
+        for i in 0..self.npcs.len() {
+            let n = &self.npcs[i];
+            if n.alive || n.listed || n.spawn.is_some_and(|e| self.keep_body.contains(&e)) {
+                continue;
+            }
+            if self.listed_count(&gone) >= CORPSE_LIST {
+                self.trim_corpses(focus, &mut gone);
+                if self.listed_count(&gone) >= CORPSE_LIST {
+                    // Still full: every body in the list goes
+                    // (0x8220A6E8).
+                    for (j, n) in self.npcs.iter().enumerate() {
+                        gone[j] |= n.listed;
+                    }
+                }
+            }
+            self.npcs[i].listed = true;
+        }
+        self.trim_corpses(focus, &mut gone);
+        if !gone.contains(&true) {
+            return;
+        }
+        let (active, killed) = (&mut self.active, &mut self.killed);
+        let mut i = 0;
+        let mut cleared = 0;
+        self.npcs.retain(|n| {
+            let go = gone[i];
+            i += 1;
+            if go {
+                if let Some(doll) = n.ragdoll {
+                    physics.remove_ragdoll(doll);
+                }
+                if let Some(e) = n.spawn {
+                    active.remove(&e);
+                    killed.insert(e);
+                }
+                cleared += 1;
+            }
+            !go
+        });
+        self.corpses_cleared += cleared;
+    }
+
+    /// Bodies in the list not yet marked `gone`.
+    fn listed_count(&self, gone: &[bool]) -> usize {
+        self.npcs
+            .iter()
+            .zip(gone)
+            .filter(|(n, g)| n.listed && !**g)
+            .count()
+    }
+
+    /// Marks `gone` the bodies over [`CORPSE_LIMIT`] the trim takes
+    /// ([`corpses_to_trim`]).
+    fn trim_corpses(&self, focus: Vec3, gone: &mut [bool]) {
+        let listed: Vec<usize> = (0..self.npcs.len())
+            .filter(|&i| self.npcs[i].listed && !gone[i])
+            .collect();
+        if listed.len() <= CORPSE_LIMIT {
+            return;
+        }
+        let scores: Vec<f32> = listed
+            .iter()
+            .map(|&i| {
+                let p = self.npcs[i].character.position;
+                let seen = self
+                    .view
+                    .is_some_and(|v| v.sees(p + Vec3::Y * 0.9, VIEW_SPHERE));
+                corpse_score(seen, p.distance(focus))
+            })
+            .collect();
+        for k in corpses_to_trim(&scores, CORPSE_LIMIT) {
+            gone[listed[k]] = true;
         }
     }
 
@@ -8408,6 +8556,73 @@ pub(crate) mod tests {
         // On the back: the other way.
         let up = getup_yaw(&lying(1.0), &hashes).unwrap();
         assert!((up.abs() - std::f32::consts::PI).abs() < 1e-5, "{up}");
+    }
+
+    /// From the 360 code (0x8220A578): over the limit, the heaviest go
+    /// first, and a body a player sees (-1) never goes.
+    #[test]
+    fn the_corpse_trim_takes_the_farthest_unseen_first_and_never_a_seen_one() {
+        let s = [
+            corpse_score(false, 10.0),
+            corpse_score(true, 50.0),
+            corpse_score(false, 30.0),
+        ];
+        assert_eq!(s, [10_000.0, -1.0, 30_000.0]);
+        assert_eq!(corpses_to_trim(&s, 2), vec![2]);
+        assert_eq!(corpses_to_trim(&s, 1), vec![2, 0]);
+        // Only the seen one is left to take: it stays.
+        assert_eq!(corpses_to_trim(&s, 0), vec![2, 0]);
+        assert!(corpses_to_trim(&s, 3).is_empty());
+    }
+
+    /// The dead bodies' list: trimmed to the limit, a full list emptied,
+    /// and a body the scripts keep never listed.
+    #[test]
+    fn dead_bodies_are_cleared_to_the_limit_and_a_kept_one_stays() {
+        let post = || Brain::Post { facing: 0.0 };
+        let dead = |x: f32, e: u32| {
+            let mut n = Npc::new(0, &rig(), Vec3::new(x, 0.0, 0.0), 0.0, post(), Some(e));
+            n.alive = false;
+            n
+        };
+        let mut physics = Physics::new();
+        // No view: none is seen, so the farthest go first.
+        let mut people = People {
+            npcs: (0..40).map(|i| dead(i as f32, 100 + i)).collect(),
+            ..Default::default()
+        };
+        people.set_corpse_cleanup(100 + 39, false);
+        people.clean_corpses(&mut physics, Vec3::ZERO);
+        assert_eq!(
+            people.npcs.len(),
+            CORPSE_LIMIT + 1,
+            "kept body stays over the limit"
+        );
+        assert_eq!(people.corpses_cleared, 40 - 1 - CORPSE_LIMIT);
+        assert!(
+            people.npcs.iter().any(|n| n.spawn == Some(139)),
+            "the kept body"
+        );
+        assert!(
+            people
+                .npcs
+                .iter()
+                .filter(|n| n.listed)
+                .all(|n| n.character.position.x < CORPSE_LIMIT as f32)
+        );
+        assert!(people.killed.contains(&(100 + 38)), "cleared as killed");
+        // Every body seen: none can be trimmed, and the list fills; the
+        // one that finds it full empties it (0x8220A6E8).
+        let mut people = People {
+            npcs: (0..CORPSE_LIST as u32 + 1)
+                .map(|i| dead(i as f32, 100 + i))
+                .collect(),
+            view: Some(m2_engine::Frustum::everything()),
+            ..Default::default()
+        };
+        people.clean_corpses(&mut physics, Vec3::ZERO);
+        assert_eq!(people.npcs.len(), 1);
+        assert_eq!(people.corpses_cleared, CORPSE_LIST);
     }
 
     #[test]

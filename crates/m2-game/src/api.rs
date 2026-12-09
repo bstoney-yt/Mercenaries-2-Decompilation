@@ -615,6 +615,13 @@ pub enum Command {
         guid: u32,
         on: bool,
     },
+    /// Whether `guid`'s body may be cleared away once dead
+    /// (`Human.SetAllowCorpseCleanup`; the verify objective keeps a
+    /// target's until it is photographed).
+    CorpseCleanup {
+        guid: u32,
+        allow: bool,
+    },
     /// Play a music cue (`mu_fac_pmc_explore_01`), looped unless it is a
     /// one-shot, in place of what plays; `None` stops the music.
     Music(Option<String>),
@@ -3671,9 +3678,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     let human = lib("Human")?;
     // Human.SetAllowCorpseCleanup(character, allow): whether the game may
     // clear its body away (the verify objective keeps a target's until it
-    // is photographed). The verify objective prints what it answers; true
-    // here (inferred), and bodies are never cleared yet.
-    add(&human, "SetAllowCorpseCleanup", |_, _, _| {
+    // is photographed). From the 360 code (0x823257E8): not allowed tags
+    // the character (0xFAF6DA61), which keeps its body out of the dead
+    // bodies' list; allowed takes the tag off. The verify objective
+    // prints what it answers; true here (inferred).
+    add(&human, "SetAllowCorpseCleanup", |w, _, a| {
+        if let (Some(guid), Some(Value::Boolean(allow))) = (id(a.first()), a.get(1)) {
+            w.commands.push(Command::CorpseCleanup {
+                guid,
+                allow: *allow,
+            });
+        }
         values([Value::Boolean(true)])
     })?;
     // Human.DoAction(character, action): a keyed action of the human state
