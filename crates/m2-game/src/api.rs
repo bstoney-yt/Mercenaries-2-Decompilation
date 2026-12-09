@@ -6345,23 +6345,29 @@ fn collect(
 
 /// A function that records `call` as a [`Command::Notify`].
 /// The Lua frames calling the native being run, innermost first, one a
-/// line: `name (source:line)`, at most 12.
+/// line: `name (source:line)`, from the 12 innermost (the port's wrapper
+/// of the native left out).
 fn call_stack(lua: &Lua) -> String {
     let mut out = Vec::new();
     for level in 1..=12 {
         let Some(frame) = lua.inspect_stack(level, |d| {
             let names = d.names();
             let source = d.source();
-            format!(
+            let src = source.short_src.as_deref().unwrap_or("?");
+            // The port's own wrapper of the native is not the scripts'.
+            if src.contains("m2-wrap") {
+                return None;
+            }
+            Some(format!(
                 "{} ({}:{})",
                 names.name.as_deref().unwrap_or("?"),
-                source.short_src.as_deref().unwrap_or("?"),
+                src,
                 d.current_line().map_or(-1, |l| l as i64)
-            )
+            ))
         }) else {
             break;
         };
-        out.push(frame);
+        out.extend(frame);
     }
     out.join(
         "
@@ -7292,6 +7298,32 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(world.borrow().objects[&1].position, [7.0, 8.0, 9.0]);
+    }
+
+    /// A contract's cancel is logged with the scripts' frames above it,
+    /// so the log says which mission rule cancelled it.
+    #[test]
+    fn a_cancel_records_where_the_scripts_called_it() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                function Contract_Cancel() Pg.ContractCancelled() end
+                function TimerRanOut() Contract_Cancel() end
+                TimerRanOut()
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let w = world.borrow();
+        assert_eq!(w.cancelled_from.len(), 1);
+        let frames: Vec<&str> = w.cancelled_from[0].lines().collect();
+        assert!(frames[0].starts_with("Contract_Cancel ("), "{frames:?}");
+        assert!(frames[1].starts_with("TimerRanOut ("), "{frames:?}");
+        assert!(
+            w.commands
+                .contains(&Command::Notify("Pg.ContractCancelled".into()))
+        );
     }
 
     #[test]
