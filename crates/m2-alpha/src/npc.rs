@@ -450,11 +450,6 @@ pub const DRAW_DISTANCE: f32 = 200.0;
 const TOPPLE: f32 = 0.6;
 /// Slowest a vehicle hurts people it meets, m/s.
 pub const RUN_OVER: f32 = 2.5;
-/// Seconds after a vehicle knocks someone aside before it knocks them
-/// aside again, and how hard it shoves them (m/s). Invented (the damage
-/// itself comes every contact update, [`m2_engine::run_over`]).
-pub const RAM_GAP: f32 = 1.0;
-const SHOVE: f32 = 4.0;
 /// Steps in a row stalled before people count it as walking into
 /// something (invented: a sixth of a second, long enough for the
 /// collision mesh catching them at an inner edge as their speed builds,
@@ -1538,8 +1533,6 @@ pub struct Npc {
     /// what the 360 keeps in bits 0x3800 of the character record's +0x3C
     /// (0x8217A56C), which the stagger picker reads as on the move.
     pace_now: m2_engine::on_foot::Pace,
-    /// Seconds before a vehicle can hurt them again ([`RAM_GAP`]).
-    pub rammed: f32,
     /// Out of view: frames since their last step, and the time they
     /// have to make up ([`OffScreen`]).
     off_screen: OffScreen,
@@ -2063,7 +2056,6 @@ impl Npc {
             aim_wander: Default::default(),
             bloom: Default::default(),
             pace_now: m2_engine::on_foot::Pace::Still,
-            rammed: 0.0,
             off_screen: OffScreen::default(),
             cooldown: 0.0,
             ai: AiProfile::default(),
@@ -7040,7 +7032,6 @@ impl People {
                 .motion
                 .capsule_height
                 .max(2.0 * npc.motion.capsule_radius);
-            npc.rammed = (npc.rammed - dt).max(0.0);
             let facing = npc.facing;
             let seen = self
                 .view
@@ -7200,11 +7191,10 @@ impl People {
     /// 360's proxy-contact damage ([`m2_engine::run_over`]: from 6 m/s of
     /// closing, a hundredth of the contact's size times their row's cell
     /// in the damage table `table` for the vehicle's kind) and is
-    /// knocked flying if it kills, shoved aside if not, and knocked down
-    /// when it took [`m2_engine::durability::KNOCKDOWN_DAMAGE`] or more
-    /// (and not hurt by a vehicle again for [`RAM_GAP`]); without the
-    /// table, as before, it
-    /// kills. Those who don't fight in its path (as wide as it is, and a
+    /// knocked flying if it kills; alive, pushed out of its way and,
+    /// as the 360 reacts (0x824203F0), knocked down when it took
+    /// [`m2_engine::durability::KNOCKDOWN_DAMAGE`] or more, else
+    /// staggered; without the table, as before, it kills. Those who don't fight in its path (as wide as it is, and a
     /// little more) dive out of the way, but story characters. The number
     /// of soldiers killed.
     /// The vehicles moving this frame, as [`Self::traffic`] takes them,
@@ -7293,35 +7283,47 @@ impl People {
                     if damage >= VEHICLE_HIT_GIVES_AWAY && !self.vehicle_hits.contains(&car) {
                         self.vehicle_hits.push(car);
                     }
-                    // Every contact update hurts (the 360 posts one each);
-                    // the knock aside comes once in a while ([`RAM_GAP`]).
-                    if n.rammed <= 0.0 {
-                        eprintln!(
-                            "run over: a vehicle runs into {:08x} at {:.1} m/s closing for {damage:.1}",
-                            n.spawn.unwrap_or(0),
-                            normal.dot(velocity - n.character.velocity)
-                        );
+                    // Every contact update hurts (the 360 posts one each).
+                    // The proxy is pushed out of the hull's way: its speed
+                    // along the normal made at least the vehicle's
+                    // (inferred: the character proxy's interaction with a
+                    // body moving into it).
+                    let along = normal.dot(n.character.velocity);
+                    let closing = normal.dot(velocity);
+                    if closing > along {
+                        n.character.velocity += normal * (closing - along);
                     }
+                    let upright = n.down.is_none();
                     if n.hurt(damage, push) {
                         killed += usize::from(n.soldier);
-                    } else if n.rammed <= 0.0 {
-                        // Knocked aside, off the way it drives.
-                        let rel = (p - centre).with_y(0.0);
-                        let side = (rel - heading * rel.dot(heading))
-                            .normalize_or(Vec3::new(heading.z, 0.0, -heading.x));
-                        let shove = heading * speed * 0.5 + side * SHOVE;
-                        n.character.velocity = shove;
-                        n.rammed = RAM_GAP;
+                    } else if upright {
+                        // The 360's reaction to a vehicle's hit
+                        // (0x824203F0): from [`KNOCKDOWN_DAMAGE`] up a
+                        // `Knockdown` for 0x82423848(5) (0x82422480),
+                        // else the stagger the picker gives (0x824220B0).
+                        // Already down, a new one changes nothing.
+                        let knocked = damage >= m2_engine::durability::KNOCKDOWN_DAMAGE;
+                        eprintln!(
+                            "run over: a vehicle runs into {:08x} at {closing:.1} m/s for {damage:.1}: {}",
+                            n.spawn.unwrap_or(0),
+                            if knocked { "Knockdown" } else { "stagger" }
+                        );
                         n.panic(centre);
-                        // Hit hard enough by a vehicle, the 360 knocks
-                        // them down ([`durability::KNOCKDOWN_DAMAGE`]).
-                        if damage >= m2_engine::durability::KNOCKDOWN_DAMAGE {
+                        if knocked {
                             let seconds = m2_engine::melee::knockdown_seconds(
                                 m2_engine::durability::KNOCKDOWN_SECONDS,
                                 false,
                                 self.rng.next(),
                             );
-                            n.knock_down_for(seconds, shove);
+                            let fling = n.character.velocity;
+                            n.knock_down_for(seconds, fling);
+                        } else {
+                            n.stagger_from(&m2_engine::stagger::Event {
+                                direction: velocity.with_y(0.0),
+                                direct: true,
+                                melee: false,
+                                key: Some(kind),
+                            });
                         }
                     }
                     continue;
@@ -11089,7 +11091,7 @@ pub(crate) mod tests {
         let slow = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 5.0), bounds, 2000.0);
         assert_eq!(people.traffic(&[slow], Some(&table)), 0);
         let n = &people.npcs[0];
-        assert!(n.alive && n.hp == 100.0 && n.rammed == 0.0);
+        assert!(n.alive && n.hp == 100.0 && n.down.is_none());
         // At 8 m/s: a `Human` takes three times the hundredth of the
         // size, a `HumanArmor` once, and both are knocked down.
         let at_8 = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 8.0), bounds, 2000.0);
@@ -11101,12 +11103,23 @@ pub(crate) mod tests {
         assert!((40.0..43.0).contains(&hurt), "{hurt}");
         assert!((people.npcs[0].hp - (100.0 - hurt)).abs() < 1e-3);
         assert!((people.npcs[1].hp - (100.0 - heavy)).abs() < 1e-3);
-        assert!(people.npcs.iter().all(|n| n.rammed == RAM_GAP));
-        assert!(matches!(people.npcs[0].down, Some(Down::Falling(_))));
         assert!(
-            people.npcs[0].fling.is_some_and(|f| f.x > 0.0),
-            "their limp body is shoved off its line"
+            people
+                .npcs
+                .iter()
+                .all(|n| matches!(n.down, Some(Down::Falling(_))))
         );
+        // Pushed out of its way: at least the car's speed along the normal.
+        let normal = Vec3::new(0.3, 0.0, 1.5).normalize();
+        let fling = people.npcs[0].fling.expect("limp body pushed");
+        assert!(fling.dot(normal) >= 8.0 * normal.z - 1e-3, "{fling}");
+        // Down already, the next contact hurts again but knocks no more.
+        let knocked = people.npcs[1].knocked_for;
+        let before = people.npcs[1].hp;
+        people.traffic(&[at_8], Some(&table));
+        assert!(people.npcs[1].hp < before);
+        assert_eq!(people.npcs[1].knocked_for, knocked);
+        assert!(fling.x > 0.0, "their limp body is shoved off its line");
         // At 15 m/s: a soldier dies, a heavy lives.
         let fast = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 15.0), bounds, 2000.0);
         let mut people = People::default();
