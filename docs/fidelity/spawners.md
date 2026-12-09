@@ -249,7 +249,7 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   7, 5 on 14; start delays on 239; no start templates. The code skips
   when `SkipPercentChance` is under the roll (0x82242024), so it is the
   chance to spawn.
-- Picks by the record's mode (`spawner_look::pick`, 2026-12-09): 0/11 any alike, 1 by weight with the list sorted least first as 0x82248E60 keeps it (so the least weight gets one draw more, the greatest one fewer), 2-4 decks of each entry's weight (at least 1) per owner or per list, refilled when empty (3 uses the spawner up), 9/10 nothing; 5-8 (by owner health) are taken as 1. A draw is kept while its model loads.
+- Picks by the record's mode (`spawner_look::pick`, 2026-12-09): 0/11 any alike, 1 by weight with the list sorted least first as 0x82248E60 keeps it (so the least weight gets one draw more, the greatest one fewer), 2-4 decks of each entry's weight (at least 1) per owner or per list, refilled when empty (3 uses the spawner up), 9/10 nothing. A draw is kept while its model loads.
 - Hardpoint and seat spawners (neither free-standing nor a path group,
   2026-12-09) send from their owner's hardpoint named by field 36 (a
   shown prop's or placed object's model node; rise-in ones moved by
@@ -278,15 +278,24 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   it (0x82243320), so it sends the next. The port's old anchor at the
   spawner's own place is gone. Inferred: the goal is a point within
   0.5 m of the squad's place; members are those alive it handed over.
+- The pool (2026-12-09): a list spawner is live only within the
+  people's reach (450 m, started; stopped past 500 m, then started afresh
+  from its record, its used-up state forgotten, as `Spawner_StopOwner`
+  and a new start do), at most 256 at once and 100 free-standing, 200
+  rise-in, 200 seat and 64 path-group (0x82241D60 and the four starts).
+  Inferred: the people's reach stands for the owner's streaming.
+- Pick modes 5 to 8 by the owner's health x 100 (0x822499B0, 0x822493F0,
+  0x82249508; `spawner_look::by_health`), with the owner's fraction for
+  hardpoint and seat spawners and 1 for the rest.
 - Caps of 48 soldiers and 24 walkers stay (invented).
 - Path groups place `PathCount` people along the path (the 360's rule).
 - Traffic spawners still use field 56 as a reach (`Spawner::reach`).
-- Not done: pick modes 5-8 by owner health, the part's own health
+- Not done: the part's own health
   (+0x48; the owner's whole health stands for it), the rise-in helper
   object (template 0x2A8EFC41) with its seat and 0.8 s slide, putting
   the one sent into the owner's seat and asking them out (they stand at
   the hardpoint), the layers' own `SquadUnitLink` people (57, not
-  spawners') and the pool's limits.
+  spawners'), and the start template (field 68; none in the people's data).
 ## Port checklist
 
 1. `population.rs`: name fields 36, 40, 48, 56 (leash), 68, 72 (pick

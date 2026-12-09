@@ -352,6 +352,67 @@ pub enum Pick {
     UsedUp,
 }
 
+/// Pick modes 5 to 8 (`SpawnList_PickByHealth` 0x822499B0), over the
+/// list sorted by weight, least first (as 0x82248E60 keeps it), each
+/// entry's weight (a whole number) against `h`, the owner's health
+/// fraction x [`HEALTH_SCALE`]:
+///
+/// - 5: of the entries up to the last whose weight is at most `h`, one
+///   at random below that last (the last itself only when it is the
+///   first); none at most `h`: nothing.
+/// - 6: one at random of those whose weight is over `h`; none: nothing.
+/// - 7 (0x822493F0): of the greatest weight at most `h`, one of the
+///   entries of that weight at random; none: nothing.
+/// - 8 (0x82249508): of the least weight over `h`, one of the entries of
+///   that weight at random; none: nothing.
+pub fn by_health(mode: u8, weights: &[f32], h: f32, below: &mut impl FnMut(u32) -> u32) -> Pick {
+    let n = weights.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| weights[i] as i32);
+    let w = |k: usize| (weights[order[k]] as i32) as f32;
+    let entry = |k: usize| Pick::Entry(order[k]);
+    // The last entry at most `h`, and the first over it.
+    let last_at_most = (0..n).rev().find(|&k| w(k) <= h);
+    let first_over = (0..n).find(|&k| w(k) > h);
+    let random = |below: &mut dyn FnMut(u32) -> u32, from: usize, count: usize| {
+        if count <= 1 {
+            from
+        } else {
+            from + (below(count as u32) as usize).min(count - 1)
+        }
+    };
+    match mode {
+        5 => match last_at_most {
+            None => Pick::Nothing,
+            Some(0) => entry(0),
+            Some(k) => entry(random(below, 0, k)),
+        },
+        6 => match first_over {
+            None => Pick::Nothing,
+            Some(k) => entry(random(below, k, n - k)),
+        },
+        7 => match last_at_most {
+            None => Pick::Nothing,
+            Some(k) => {
+                let from = (0..=k)
+                    .rev()
+                    .take_while(|&j| w(j) == w(k))
+                    .last()
+                    .unwrap_or(k);
+                entry(random(below, from, k - from + 1))
+            }
+        },
+        8 => match first_over {
+            None => Pick::Nothing,
+            Some(k) => {
+                let to = (k..n).take_while(|&j| w(j) == w(k)).last().unwrap_or(k);
+                entry(random(below, k, to - k + 1))
+            }
+        },
+        _ => Pick::Nothing,
+    }
+}
+
 /// A deck (pick modes 2 to 4): each entry's draws left and its count.
 pub type Deck = Vec<(u32, u32)>;
 
@@ -375,13 +436,30 @@ fn count(weight: f32) -> u32 {
 ///   under the draws left, the first entry whose running sum passes it,
 ///   taking one off; with none left the deck is filled again to its
 ///   counts. 3 as 2, but an empty draw uses the spawner up.
-/// - 5 to 8 pick by the owner's health (0x822499B0); taken here as 1
-///   (inferred: no owner health in the port), which is mode 1.
+/// - 5 to 8 pick by the owner's health ([`by_health`]); here with the
+///   owner whole ([`pick_with`] takes its fraction).
 /// - 9 and 10: nothing.
 pub fn pick(
     mode: u8,
     weights: &[f32],
     deck: &mut Option<Deck>,
+    below: &mut impl FnMut(u32) -> u32,
+) -> Pick {
+    pick_with(mode, weights, deck, 1.0, below)
+}
+
+/// The owner's health fraction is multiplied by this for pick modes 5
+/// to 8 (0x820D9F18).
+pub const HEALTH_SCALE: f32 = 100.0;
+
+/// [`pick`] with the owner's health fraction `fraction`
+/// (`Spawner_OwnerHealthFraction` 0x82243868; 1 for a free-standing
+/// spawner), for modes 5 to 8.
+pub fn pick_with(
+    mode: u8,
+    weights: &[f32],
+    deck: &mut Option<Deck>,
+    fraction: f32,
     below: &mut impl FnMut(u32) -> u32,
 ) -> Pick {
     let n = weights.len();
@@ -390,7 +468,8 @@ pub fn pick(
     }
     match mode {
         0 | 11 => Pick::Entry((below(n as u32) as usize).min(n - 1)),
-        1 | 5..=8 => {
+        5..=8 => by_health(mode, weights, fraction * HEALTH_SCALE, below),
+        1 => {
             // The list as the 360 keeps it: sorted by weight, least first
             // (0x82248E60 -> 0x8223B6A0), its total the counts' sum.
             let mut order: Vec<usize> = (0..n).collect();
@@ -529,6 +608,27 @@ mod tests {
         assert!(at.distance(Vec3::new(10.25, 4.35, -0.35)) < 1e-5, "{at}");
         assert_eq!(q, turn);
         assert_eq!(place((Vec3::ONE, turn), false).0, Vec3::ONE);
+    }
+
+    // Modes 5 to 8 by the owner's health x 100, over weights sorted
+    // (10, 20, 20, 60): at 55, 5 takes one below the last at most 55 (the
+    // third), 6 the one over (60), 7 one of the 20s, 8 the 60; at 5,
+    // nothing is at most it.
+    #[test]
+    fn the_health_modes_pick_by_the_owner_s_health() {
+        let w = [60.0, 20.0, 10.0, 20.0];
+        let mut top = |n: u32| n - 1;
+        assert_eq!(by_health(5, &w, 55.0, &mut top), Pick::Entry(1));
+        assert_eq!(by_health(5, &w, 5.0, &mut top), Pick::Nothing);
+        assert_eq!(by_health(5, &w, 10.0, &mut top), Pick::Entry(2));
+        assert_eq!(by_health(6, &w, 55.0, &mut top), Pick::Entry(0));
+        assert_eq!(by_health(6, &w, 60.0, &mut top), Pick::Nothing);
+        assert_eq!(by_health(7, &w, 55.0, &mut top), Pick::Entry(3));
+        assert_eq!(by_health(7, &w, 55.0, &mut |_| 0), Pick::Entry(1));
+        assert_eq!(by_health(8, &w, 15.0, &mut top), Pick::Entry(3));
+        assert_eq!(by_health(8, &w, 60.0, &mut top), Pick::Nothing);
+        let mut deck = None;
+        assert_eq!(pick_with(6, &w, &mut deck, 0.55, &mut top), Pick::Entry(0));
     }
 
     // Mode 4's deck: weights 2 and 1 give three draws, two of the first
