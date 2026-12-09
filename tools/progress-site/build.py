@@ -152,10 +152,15 @@ def read_coverage() -> dict:
         elif head[:2] == ["system", "rating"]:
             for r in rows:
                 rating = strip_md(r[1]).lower()
-                first = re.split(r"[\s,;(]", rating)[0]
-                # "mapped, not ported" and the like count as missing (no
-                # 360-based code yet).
-                status = first if first in ("ported", "partial") else "missing"
+                first = re.split(r"[\s,;:(]", rating)[0]
+                # Every rating starts with its word; anything else is a
+                # table edit to fix, never silently counted as missing.
+                if first not in ("ported", "partial", "missing"):
+                    raise SystemExit(
+                        f"docs/coverage.md, Gameplay systems: rating of {strip_md(r[0])!r} must start with "
+                        f"ported, partial or missing (got {strip_md(r[1])!r})"
+                    )
+                status = first
                 out["systems"].append(
                     {
                         "system": strip_md(r[0]),
