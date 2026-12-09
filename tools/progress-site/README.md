@@ -12,19 +12,24 @@ Python 3.11+, standard library only. Open `_site/index.html` in a browser.
 
 | Figure | Source |
 |---|---|
-| Functions mapped, areas, systems, weekly pace | `docs/coverage.md` |
+| Functions mapped | `docs/coverage.md`: the newest of the "Measured" table, the change log's last "Covered after", and the area table's re-measure (each dated) |
+| Areas, systems ported, weekly pace | `docs/coverage.md` (systems: the "Gameplay systems" ratings) |
+| Port queue done | `docs/fidelity/GAPS.md` "Ranked port queue": rows whose "Today" says Done, or whose listed PRs have all merged on `main` (a qualified cell such as "#997 (blasts only)" doesn't count) |
 | Mapping over time | `site/coverage-history.csv` (one row per full re-measure); until it has two rows, distinct addresses cited in the repo per week from git |
 | Still invented, open gaps | `docs/fidelity/GAPS.md` ("Still invented" bullets, summary table) |
-| Story contracts | `docs/contracts-status.toml` |
+| Story contracts | `docs/autoplay-results.toml` (autoplay sweep), else `docs/contracts-status.toml` |
 | Merged PRs, commits, lines of Rust, recent work by crate | `git log` / `git grep` on `main` |
 | Milestones | `site/milestones.toml` |
 | Stars, watchers, forks | GitHub API at build time (skipped if unreachable) |
 | YouTube and trailer links | `site/links.toml` (empty hides them; project channel only) |
 | Join page | written in `build.py` (`build_join`); its prompt points agents at `site/agents.md`, published as `/agents.md` |
-| Map functions page | `docs/CONTRIBUTING-RE.md`, rendered as is |
+| Help out page | `docs/CONTRIBUTING-RE.md`, rendered as is |
 
-**After a coverage re-measure**, update `docs/coverage.md` and add a row to
-`site/coverage-history.csv` (date, functions, cited, gameplay cited).
+The site rebuilds on every push to `main` and daily, so these follow the
+repo with no hand step. **After a coverage re-measure**, update
+`docs/coverage.md`; the newest measure is added to the history chart
+automatically (a row in `site/coverage-history.csv` keeps it once newer
+ones come).
 
 **Rules.** The repo and the site are public. The site shows figures only:
 no addresses outside the contributor page, no game text, assets or
