@@ -61,10 +61,19 @@ pub const VISIBLE_RANGE: f32 = 400.0;
 /// The scripts put objects they don't want seen far under the island
 /// (about 40 km down): those below this height are hidden.
 const HIDDEN_BELOW: f32 = -1000.0;
-/// An awake object goes to sleep this far beyond its hibernation distance
-/// (metres), so one at the edge doesn't wake and sleep by turns
-/// (inferred).
-const HIBERNATION_MARGIN: f32 = 10.0;
+/// An awake object goes to sleep this far beyond its wake radius
+/// (metres), so one at the edge doesn't wake and sleep by turns (from the
+/// 360 code: 0x820D329C, 7.0).
+const HIBERNATION_MARGIN: f32 = 7.0;
+/// An object's wake radius is its hibernation `Distance` times this, in
+/// single player (from the 360 code: `Hib_RadiusFor` 0x8227A4D8, S =
+/// 1.2 at 0x820C9BB8).
+const HIBERNATION_SCALE: f32 = 1.2;
+
+/// The distance from `a` to `b` across the ground (x and z).
+fn flat(a: Vec3, b: Vec3) -> f32 {
+    (a - b).with_y(0.0).length()
+}
 
 /// Where the player's camera looks from and how wide it sees: the game
 /// feeds it each tick, for `Event.ObjectIsVisible`.
@@ -199,6 +208,16 @@ impl Object {
     pub fn hibernation_distance(&self) -> f32 {
         self.hibernation_distance
             .map_or(HIBERNATION_DISTANCE as f32, f32::from)
+    }
+
+    /// How near the player it wakes, flat: [`HIBERNATION_SCALE`] x its
+    /// own `Distance` when the scripts set one; [`HIBERNATION_DISTANCE`]
+    /// (invented) until the templates' own are read.
+    pub fn wake_radius(&self) -> f32 {
+        self.hibernation_distance
+            .map_or(HIBERNATION_DISTANCE as f32, |d| {
+                f32::from(d) * HIBERNATION_SCALE
+            })
     }
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
@@ -1791,8 +1810,8 @@ impl ScriptWorld {
             // only those need the checks of who keeps theirs (look-ups in
             // the carried weapons and the fresh spawns, which cost a 1440p
             // story tick more than all the rest of the pass).
-            let wake = o.hibernation_distance();
-            let d = Vec3::from(o.position).distance(at);
+            let wake = o.wake_radius();
+            let d = flat(Vec3::from(o.position), at);
             let sleeps = o.awake && d > wake + HIBERNATION_MARGIN;
             let wakes = !o.awake && d <= wake;
             if !(sleeps || wakes)
@@ -6288,7 +6307,7 @@ mod tests {
         let her = w.player.and_then(|p| objects.get(&p)).unwrap();
         let (at, riding) = (Vec3::from(her.position), her.vehicle);
         for (g, o) in objects.iter_mut() {
-            let wake = o.hibernation_distance();
+            let wake = o.wake_radius();
             if o.vehicle.is_some() {
                 riders.push(*g);
             }
@@ -6300,7 +6319,7 @@ mod tests {
             {
                 continue;
             }
-            let d = Vec3::from(o.position).distance(at);
+            let d = flat(Vec3::from(o.position), at);
             if o.awake && d > wake + HIBERNATION_MARGIN {
                 o.awake = false;
             } else if !o.awake && d <= wake {
@@ -6397,11 +6416,15 @@ mod tests {
         w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [300.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
+        // 1.2 x 300 = 360 m, flat: height doesn't count.
+        w.objects.get_mut(&1).unwrap().position = [359.0, 500.0, 0.0];
+        w.update_hibernation();
+        assert!(w.is_awake(50));
+        w.objects.get_mut(&1).unwrap().position = [360.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(50));
-        // It wakes at its own distance, not the usual one.
-        w.objects.get_mut(&1).unwrap().position = [290.0, 0.0, 0.0];
+        // It wakes at its own radius, not the usual one.
+        w.objects.get_mut(&1).unwrap().position = [355.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
     }
