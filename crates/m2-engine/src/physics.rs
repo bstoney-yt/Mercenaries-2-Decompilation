@@ -646,6 +646,12 @@ impl LoosePiece {
         self.extent().length()
     }
 
+    /// Too small for a body of its own when it breaks off: its box's
+    /// longest side under [`SMALL_PIECE`].
+    pub fn is_small(&self) -> bool {
+        self.extent().max_element() < SMALL_PIECE
+    }
+
     /// Its box's sides along its node's axes, metres.
     pub fn extent(&self) -> Vec3 {
         let b = self.shape.compute_local_aabb();
@@ -878,6 +884,15 @@ pub struct Breakup {
     /// Model space.
     pub points: Vec<Vec3>,
 }
+
+/// The least a broken-off piece's box measures along its longest side
+/// for the piece to get a body, metres: from the 360 code, the debris
+/// set-up (0x823FD540) against 0.25 (0x820DABDC).
+pub const SMALL_PIECE: f32 = 0.25;
+/// How fast a piece without a body gains speed downward, m/s² (0x8218B8D0:
+/// -9 at 0x820F98CC, nothing across): the world's own pull
+/// ([WORLD_GRAVITY]). From the 360 code.
+pub const SMALL_PIECE_FALL: f32 = 9.0;
 
 /// How heavy a broken-off piece is for the room its box takes, kg/m³
 /// (stone; its boxes are loose fits, so less than stone's 2,500).
@@ -4631,6 +4646,17 @@ impl Physics {
 
     /// As [`add_debris`](Self::add_debris), a piece a building broke
     /// into: [`RUBBLE`], which lands on the world and nothing else.
+    ///
+    /// From the 360 code: pieces of one break-up don't meet each other
+    /// either. The debris body's collision group (vtable slot +0x104,
+    /// 0x8218B818) is set from its physics record, 1 to 30, when its
+    /// template's `_DebrisPhysics` `UseLimitedCollision` is set (the
+    /// default, and every debris template read), and Havok's group filter
+    /// keeps bodies of one group apart (inferred: the group is the same
+    /// for the pieces of one model).
+    ///
+    /// A piece under [`SMALL_PIECE`] across has no body at all
+    /// ([`add_small_piece`](Self::add_small_piece)).
     pub fn add_rubble(
         &mut self,
         piece: &LoosePiece,
@@ -4638,6 +4664,9 @@ impl Physics {
         velocity: Vec3,
         spin: Vec3,
     ) -> DebrisId {
+        if piece.is_small() {
+            return self.add_small_piece(piece, at, velocity);
+        }
         self.add_piece(
             piece,
             at,
@@ -4653,6 +4682,35 @@ impl Physics {
                 r::InteractionTestMode::And,
             ),
         )
+    }
+
+    /// A broken-off piece too small for a body ([`LoosePiece::is_small`]).
+    ///
+    /// From the 360 code: such a piece goes on a list of its own
+    /// (0x823FD540) that the physics step moves each tick (0x82153238 to
+    /// 0x8218B8D0): its velocity (its `InitialVelocity`'s
+    /// `LinearVelocity`) gains [`SMALL_PIECE_FALL`] down a second, then it
+    /// moves by it. It meets nothing, doesn't turn, and is only kept
+    /// inside the world's box (0x8227A028) until its object goes.
+    /// Here a body that meets nothing, can't turn, and falls as fast.
+    pub fn add_small_piece(&mut self, piece: &LoosePiece, at: Mat4, velocity: Vec3) -> DebrisId {
+        let (_, rotation, translation) = at.to_scale_rotation_translation();
+        let body = self.world.insert_body(
+            r::RigidBodyBuilder::dynamic()
+                .pose(pose(translation, rotation.normalize()))
+                .linvel(vector(velocity))
+                .lock_rotations(),
+        );
+        let collider = r::ColliderBuilder::new(piece.shape.clone())
+            .mass(piece.mass)
+            .collision_groups(r::InteractionGroups::new(
+                RUBBLE,
+                r::Group::NONE,
+                r::InteractionTestMode::And,
+            ));
+        insert_collider(&mut self.world, collider, Some(body));
+        self.debris.push(Some(body));
+        DebrisId(self.debris.len() - 1)
     }
 
     /// A whole prop as a loose body of its own from the start, at rest,
@@ -14966,6 +15024,44 @@ mod tests {
         );
         p.remove_debris(d);
         assert!(p.debris_place(d).is_none());
+    }
+
+    #[test]
+    fn a_piece_too_small_for_a_body_falls_through_without_turning() {
+        let mut p = ready();
+        p.step(DT);
+        let chip = |half: f32| LoosePiece {
+            node: Some(3),
+            shape: r::SharedShape::cuboid(half, 0.05, 0.05),
+            mass: 2.0,
+            material: BodyMaterial::DEBRIS,
+            from_model: Mat4::IDENTITY,
+        };
+        // 0.24 m long: no body; 0.26 m: one.
+        assert!(chip(0.12).is_small());
+        assert!(!chip(0.13).is_small());
+        let d = p.add_rubble(
+            &chip(0.12),
+            Mat4::from_translation(Vec3::Y * 2.0),
+            Vec3::X,
+            Vec3::Y * 5.0,
+        );
+        let steps = 60;
+        for _ in 0..steps {
+            p.step(DT);
+        }
+        let t = steps as f32 * DT;
+        let (velocity, spin) = p.debris_velocity(d).unwrap();
+        // 9 m/s² down, nothing across, no turn, through the ground.
+        assert!(
+            (velocity.y + SMALL_PIECE_FALL * t).abs() < 0.05,
+            "{velocity}"
+        );
+        assert!((velocity.x - 1.0).abs() < 1e-3, "{velocity}");
+        assert_eq!(spin, Vec3::ZERO);
+        let at = p.debris_place(d).unwrap();
+        assert!(at.w_axis.y < 0.0, "fell through the ground: {}", at.w_axis);
+        assert_eq!(Quat::from_mat4(&at), Quat::IDENTITY);
     }
 
     #[test]
