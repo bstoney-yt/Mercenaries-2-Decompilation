@@ -123,6 +123,23 @@ pub struct Owner {
     /// Whether the owner's health is under its most; `None` where it has
     /// no health.
     pub hurt: Option<bool>,
+    /// For a `SpawnerType` 3 spawner, whether one of its owner's squads
+    /// has room ([`pick_squad`]); true for the rest.
+    pub squad: bool,
+}
+
+/// The squad a `SpawnerType` 3 spawner feeds (`SquadSource_PickSquad`
+/// 0x822405A8): of its owner's squads, (id, size, members), the one with
+/// the fewest members under its size, the first of those tied; `None`
+/// with none under (`Spawner_SquadReady` 0x82240718 then holds it).
+pub fn pick_squad(squads: impl IntoIterator<Item = (u32, u32, u32)>) -> Option<u32> {
+    let mut best: Option<(u32, u32)> = None;
+    for (id, size, members) in squads {
+        if members < size && best.is_none_or(|(_, m)| members < m) {
+            best = Some((id, members));
+        }
+    }
+    best.map(|(id, _)| id)
 }
 
 impl Owner {
@@ -141,6 +158,7 @@ impl Owner {
                     0.0
                 },
                 hurt: Some(most > left),
+                squad: true,
             },
             None => Self::default(),
         }
@@ -152,6 +170,7 @@ impl Default for Owner {
         Self {
             fraction: 1.0,
             hurt: None,
+            squad: true,
         }
     }
 }
@@ -187,6 +206,10 @@ pub struct Live {
     pub spawns: u8,
     /// +0x89: 0 off, 1 on, 2-4 gated, 5 used up.
     pub state: u8,
+    /// A `SpawnerType` 3 spawner's one was handed to its squad at the
+    /// last look (`Spawner_OccupantGone` 0x82243320): for the caller to
+    /// give them the squad's goal and anchor, and clear.
+    pub to_squad: bool,
 }
 
 impl Live {
@@ -203,6 +226,7 @@ impl Live {
             skips: 0,
             spawns: 0,
             state: rules.looks.state,
+            to_squad: false,
         }
     }
 
@@ -238,10 +262,12 @@ impl Live {
             (1, _) | (_, Occupant::None) => {}
             (2 | 5, Occupant::Out { .. }) => return Look::Wait,
             (_, Occupant::Out { alive: false, .. }) => {}
-            (_, Occupant::Out { distance, .. }) => {
+            (kind, Occupant::Out { distance, .. }) => {
                 let leash = rules.leash.filter(|&l| l > NO_LEASH);
                 match leash {
                     Some(l) if distance >= l && !rules.looks.traffic => return Look::Release,
+                    // `SpawnerType` 3: handed to its squad, and gone.
+                    _ if kind == 3 => self.to_squad = true,
                     _ => return Look::Wait,
                 }
             }
@@ -257,7 +283,8 @@ impl Live {
             5 | 6 => beyond,
             _ => within,
         };
-        if !in_radius || self.held(owner) {
+        // The damage gate; then for `SpawnerType` 3 a squad with room.
+        if !in_radius || self.held(owner) || (rules.kind == 3 && !owner.squad) {
             return Look::Wait;
         }
         // The start delay.
@@ -413,6 +440,53 @@ pub fn pick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `SpawnerType` 3: it waits for a squad with room; its one, still out
+    // at the next look, is handed to the squad and counts as gone, so it
+    // sends the next at once (no cycle here).
+    #[test]
+    fn a_squad_spawner_feeds_the_emptiest_squad_with_room() {
+        assert_eq!(
+            pick_squad([(1, 4, 4), (2, 4, 3), (3, 6, 1), (4, 6, 1)]),
+            Some(3)
+        );
+        assert_eq!(pick_squad([(1, 4, 4), (2, 0, 0)]), None);
+        let rules = Rules {
+            looks: Looks {
+                state: 1,
+                ..Default::default()
+            },
+            kind: 3,
+            ..Default::default()
+        };
+        let mut live = Live::new(&rules, 0.0);
+        let mut rand = || 0.0;
+        let full = Owner {
+            squad: false,
+            ..Owner::default()
+        };
+        assert_eq!(
+            live.look(&rules, 0.1, (Occupant::None, 0.0, full), &mut rand),
+            Look::Wait
+        );
+        live.wait = 0.0;
+        let room = Owner::default();
+        assert_eq!(
+            live.look(&rules, 0.1, (Occupant::None, 0.0, room), &mut rand),
+            Look::Spawn
+        );
+        assert!(!live.to_squad);
+        live.wait = 0.0;
+        let out = Occupant::Out {
+            alive: true,
+            distance: 1.0,
+        };
+        assert_eq!(
+            live.look(&rules, 0.1, (out, 0.0, room), &mut rand),
+            Look::Spawn
+        );
+        assert!(live.to_squad);
+    }
 
     // A destroyer's crew spawner (state 3) holds while the ship is whole,
     // sends once it is hurt, and is freed when it is sunk; a rise-in
@@ -643,6 +717,7 @@ mod tests {
         let whole = Owner {
             fraction: 1.0,
             hurt: Some(false),
+            squad: true,
         };
         assert_eq!(try_at(&r, 50.0, whole), Look::Wait);
         let hurt = Owner {

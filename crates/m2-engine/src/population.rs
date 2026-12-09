@@ -150,6 +150,8 @@ pub struct Population {
     /// Who rides in a vehicle template, by id: each `Rider` record's seat
     /// (its name's hash) and person template id (empty seats left out).
     pub riders: HashMap<u32, Vec<(u32, u32)>>,
+    /// `Squad` templates' sizes (the most members), by id.
+    pub squad_sizes: HashMap<u32, u32>,
     /// The road kinds, by the hash of their template's name without its
     /// leading underscore (`commercial_road10`), the name a placed
     /// `Road` gives at 4: [`RoadKind`].
@@ -367,8 +369,68 @@ impl Population {
             haste: db.component("AiPatrol").map(haste).unwrap_or_default(),
             riders: db.component("Rider").map(riders).unwrap_or_default(),
             road_kinds: road_kinds(db),
+            squad_sizes: db
+                .component("Squad")
+                .and_then(|c| c.records())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(id, r)| Some((id, word(r, 0)?)))
+                .collect(),
         }
     }
+}
+
+/// A squad a layer places: an entity with a `Squad` (its own or its
+/// template's: the most members, at 0) and `SquadSource` records, each
+/// naming an object (at 0) whose `SpawnerType` 3 spawners feed it.
+///
+/// From the 360 code: 0x823FFAD0 maps each object a squad's
+/// `SquadSource` records name to that squad (`Squad_MapAdd` 0x82245A50,
+/// at most 8 squads an object), for an entity with a `Squad` component
+/// only; `SquadSource_PickSquad` 0x822405A8 reads its size from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Squad {
+    /// The most members.
+    pub size: u32,
+    /// Where the squad entity stands.
+    pub at: Vec3,
+    /// The objects whose spawners feed it.
+    pub owners: Vec<u32>,
+}
+
+/// A layer's squads, by entity ([`Squad`]); a squad's size its own
+/// `Squad` record's, else its template's in `sizes`.
+pub fn layer_squads(layer: &Layer<'_>, sizes: &HashMap<u32, u32>) -> HashMap<u32, Squad> {
+    let placements = layer.placements();
+    let own: HashMap<u32, u32> = layer
+        .component("Squad")
+        .and_then(|c| c.records())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, r)| Some((id, word(r, 0)?)))
+        .collect();
+    let mut out: HashMap<u32, Squad> = HashMap::new();
+    let sources = layer
+        .component("SquadSource")
+        .and_then(|c| c.records())
+        .unwrap_or_default();
+    for (id, r) in sources {
+        let (Some(owner), Some(p)) = (word(r, 0), placements.get(&id)) else {
+            continue;
+        };
+        let Some(size) = own.get(&id).or_else(|| sizes.get(&p.parent)).copied() else {
+            continue;
+        };
+        let squad = out.entry(id).or_insert_with(|| Squad {
+            size,
+            at: Vec3::from(p.position),
+            owners: Vec::new(),
+        });
+        if squad.owners.len() < 8 && !squad.owners.contains(&owner) {
+            squad.owners.push(owner);
+        }
+    }
+    out
 }
 
 /// Where a spawner record stands with the scripts' changes to an object's

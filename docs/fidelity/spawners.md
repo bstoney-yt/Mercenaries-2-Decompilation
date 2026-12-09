@@ -268,6 +268,16 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
 - Doors (field 40): no record names one (all 0 in the database and the
   layers), so nothing opens; only a rise-in hardpoint's own helper sets
   0x2A792A6B, which the door step skips.
+- `SpawnerType` 3 (2026-12-09): the layers' squads (`population::Squad`:
+  an entity's `Squad` size, its own or its template's, and its
+  `SquadSource` records naming the objects that feed it; 11 `Squad` and
+  26 `SquadSource` records) are read. Such a spawner holds until one of
+  its owner's squads has room (fewest members under its size, 0x822405A8),
+  and at its next look hands the one it sent to that squad: no longer
+  the spawner's, going to the squad's place and anchored within 50 m of
+  it (0x82243320), so it sends the next. The port's old anchor at the
+  spawner's own place is gone. Inferred: the goal is a point within
+  0.5 m of the squad's place; members are those alive it handed over.
 - Caps of 48 soldiers and 24 walkers stay (invented).
 - Path groups place `PathCount` people along the path (the 360's rule).
 - Traffic spawners still use field 56 as a reach (`Spawner::reach`).
@@ -275,7 +285,8 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   (+0x48; the owner's whole health stands for it), the rise-in helper
   object (template 0x2A8EFC41) with its seat and 0.8 s slide, putting
   the one sent into the owner's seat and asking them out (they stand at
-  the hardpoint), `SpawnerType` 3 squads and the pool's limits.
+  the hardpoint), the layers' own `SquadUnitLink` people (57, not
+  spawners') and the pool's limits.
 ## Port checklist
 
 1. `population.rs`: name fields 36, 40, 48, 56 (leash), 68, 72 (pick

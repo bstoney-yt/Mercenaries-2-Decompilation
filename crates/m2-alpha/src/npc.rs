@@ -43,7 +43,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use m2_engine::ai_anchor::{ANCHORING_SPAWNER, Anchor, SPAWNER_RADIUS};
+use m2_engine::ai_anchor::{Anchor, SPAWNER_RADIUS};
 use m2_engine::ai_mover::{Mover, PROBE, Sense, Side, Spot, State as MoverState, side_point};
 use m2_engine::population::SpawnerSlot;
 use m2_engine::stagger::{Direction, Stagger};
@@ -1507,6 +1507,8 @@ pub struct Npc {
     /// ([`m2_engine::ai_anchor`]): the scripts' (`Ai.Anchor`), or their
     /// spawner's.
     pub anchor: Option<Anchor>,
+    /// The squad a `SpawnerType` 3 spawner handed them to (its entity).
+    pub squad: Option<u32>,
     /// Running to raise an alarm ([`People::raise_alarms`]).
     pub alarm: Option<AlarmRun>,
     /// Put out of a vehicle's seat ([`People::put_out`]): no spawn keeps
@@ -1991,6 +1993,7 @@ impl Npc {
             since_shot: f32::INFINITY,
             flee: None,
             anchor: None,
+            squad: None,
             alarm: None,
             put_out: false,
             down: None,
@@ -4966,6 +4969,11 @@ pub struct People {
     /// `DangerousBuilding.OccupiedBuildingSpawnCallback`
     /// (`m2_game::mission::Mission::spawner_sent`).
     pub spawned_by: Vec<u32>,
+    /// The squads the layers place ([`m2_engine::population::Squad`]),
+    /// by entity.
+    pub squads: HashMap<u32, m2_engine::population::Squad>,
+    /// The squad each `SpawnerType` 3 spawner picked for the one it sent.
+    squad_picks: HashMap<u32, u32>,
     /// The pick decks (modes 2 to 4): per owner (`false`) or per list
     /// (`true`).
     decks: HashMap<(bool, u32), Option<m2_engine::spawner_look::Deck>>,
@@ -7734,7 +7742,10 @@ impl People {
                 self.used_up.insert(id);
                 continue;
             }
-            let owner = Owner::of(owners.get(&self.owner_of(id)).copied().flatten());
+            let mut owner = Owner::of(owners.get(&self.owner_of(id)).copied().flatten());
+            // `SpawnerType` 3: one of its owner's squads with room.
+            let squad = (rules.kind == 3).then(|| self.squad_for(id)).flatten();
+            owner.squad = rules.kind != 3 || squad.is_some();
             let place = self
                 .moved
                 .get(&id)
@@ -7760,11 +7771,24 @@ impl People {
                     if rules.attached {
                         owner
                     } else {
-                        Owner::default()
+                        Owner {
+                            squad: owner.squad,
+                            ..Owner::default()
+                        }
                     },
                 ),
                 &mut || rng.range(0.0, 1.0),
             );
+            if std::mem::take(&mut live.to_squad)
+                && let Some(j) = out
+            {
+                self.join_squad(id, j);
+            }
+            if look == Look::Spawn
+                && let Some(squad) = squad
+            {
+                self.squad_picks.insert(id, squad);
+            }
             match look {
                 Look::Release | Look::Spawn => {
                     if let Some(j) = out {
@@ -7790,6 +7814,70 @@ impl People {
             }
         }
         self.owners = owners;
+    }
+
+    /// Of the squads of `SpawnerType` 3 spawner `id`'s owner, the one it
+    /// feeds now ([`m2_engine::spawner_look::pick_squad`]): its members
+    /// those alive it was handed, and the spawner's own one still out, who
+    /// joins at this look (the 360 hands them over before it asks for
+    /// room, 0x822418A8).
+    fn squad_for(&self, id: u32) -> Option<u32> {
+        let owner = self.owner_of(id);
+        let joining = self
+            .squad_picks
+            .get(&id)
+            .filter(|_| self.npcs.iter().any(|n| n.alive && n.spawn == Some(id)))
+            .copied();
+        let mut mine: Vec<(u32, u32, u32)> = self
+            .squads
+            .iter()
+            .filter(|(_, s)| s.owners.contains(&owner))
+            .map(|(&id, s)| {
+                let members = self
+                    .npcs
+                    .iter()
+                    .filter(|n| n.alive && n.squad == Some(id))
+                    .count() as u32
+                    + u32::from(joining == Some(id));
+                (id, s.size, members)
+            })
+            .collect();
+        // The 360 keeps them in the order they were mapped; here by id.
+        mine.sort_unstable();
+        m2_engine::spawner_look::pick_squad(mine)
+    }
+
+    /// Spawn `id`'s one (`self.npcs[j]`) joins the squad its spawner
+    /// picked (`Spawner_OccupantGone` 0x82243320): no longer the
+    /// spawner's, they go to the squad's place, anchored within
+    /// [`SPAWNER_RADIUS`] of it.
+    fn join_squad(&mut self, id: u32, j: usize) {
+        let Some(squad) = self.squad_picks.remove(&id) else {
+            return;
+        };
+        let Some(at) = self.squads.get(&squad).map(|s| s.at) else {
+            return;
+        };
+        // A point within 0.5 m of it (inferred from the goal's random
+        // offset, 0x82243320).
+        let (r, a) = (
+            self.rng.range(0.0, 0.5),
+            self.rng.range(0.0, std::f32::consts::TAU),
+        );
+        let goal = at + Vec3::new(r * a.cos(), 0.0, r * a.sin());
+        let n = &mut self.npcs[j];
+        n.spawn = None;
+        n.squad = Some(squad);
+        n.anchor = Some(Anchor {
+            at,
+            radius: SPAWNER_RADIUS,
+        });
+        n.brain = Brain::Route {
+            route: vec![goal],
+            next: 0,
+        };
+        self.active.remove(&id);
+        eprintln!("people: {id:08x}'s one joins squad {squad:08x}, going to {goal:.1}");
     }
 
     /// The entity owning spawn `id`'s spawner record (`id` itself for an
@@ -8091,18 +8179,11 @@ impl People {
             };
             npc.launcher = if listed { None } else { s.launcher };
             npc.outfit = self.dress(kind, s);
-            // Anchored by the scripts before they stood, else by their
-            // spawner if it is of the type that anchors whom it sends
-            // (from the 360 code, 82243320: to its place, within 50 m).
-            npc.anchor = self.anchors.get(&s.entity).copied().or_else(|| {
-                self.spawner_slots
-                    .get(&s.entity)
-                    .filter(|slot| slot.kind == ANCHORING_SPAWNER)
-                    .map(|_| Anchor {
-                        at: s.position,
-                        radius: SPAWNER_RADIUS,
-                    })
-            });
+            // Anchored by the scripts before they stood. One a
+            // `SpawnerType` 3 spawner sends is anchored as it joins its
+            // squad, at the squad's place ([`Self::join_squad`]; from the
+            // 360 code, 82243320), not where they stand.
+            npc.anchor = self.anchors.get(&s.entity).copied();
             // Made in the air with a gravity scale (a paratrooper): falling
             // from where they were made, pulled that much of their
             // template's `Gravity`.
@@ -9315,47 +9396,55 @@ pub(crate) mod tests {
         assert!((n.character.position - home).with_y(0.0).length() < 0.3);
     }
 
+    // A `SpawnerType` 3 spawner (0x82243320, 0x822405A8) feeds its
+    // owner's squad: each one it sends is handed to the squad at its next
+    // look, anchored within 50 m of the squad's place (not the spawner's)
+    // and going there; with the squad full it sends no more.
     #[test]
-    fn a_spawner_of_the_anchoring_type_anchors_whom_it_sends() {
+    fn a_squad_spawner_hands_whom_it_sends_to_its_squad() {
         let mut physics = ground();
         let mut people = People::default();
         people.add_kind(kind("VZ Soldier", true));
-        let point = |entity, x| SpawnPoint {
+        let rules = m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                state: 1,
+                ..Default::default()
+            },
+            kind: 3,
+            cycle: 0.0,
+            radius: 0.0,
+            leash: None,
+            list: 0,
+            attached: false,
+        };
+        let spawns = [SpawnPoint {
             list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
-            cycle: Some(10.0),
-            ..spawn(entity, "spawner", x)
-        };
-        let spawns = [point(9, 40.0), point(10, 60.0)];
-        for (entity, kind) in [(9, ANCHORING_SPAWNER), (10, 2)] {
-            people.spawner_slots.insert(
-                entity,
-                SpawnerSlot {
-                    owner: entity,
-                    group: 0,
-                    state: 1,
-                    chance_not_active: 0,
-                    kind,
-                    name: 0,
-                    template: false,
-                },
-            );
+            rules: Some(rules),
+            ..spawn(9, "SquadSpawner", 40.0)
+        }];
+        let home = Vec3::new(60.0, 0.0, 10.0);
+        people.squads.insert(
+            77,
+            m2_engine::population::Squad {
+                size: 2,
+                at: home,
+                owners: vec![9],
+            },
+        );
+        let dt = 1.0 / 60.0;
+        for _ in 0..(20.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
         }
-        people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
-        let anchor_of = |e| {
-            people
-                .npcs
-                .iter()
-                .find(|n| n.spawn == Some(e))
-                .unwrap()
-                .anchor
-        };
-        let a = anchor_of(9).expect("anchored by its spawner");
-        assert_eq!(a.radius, SPAWNER_RADIUS);
-        assert_eq!(a.at, spawns[0].position);
-        // Another type of spawner anchors nobody.
-        assert_eq!(anchor_of(10), None);
+        let members: Vec<&Npc> = people.npcs.iter().filter(|n| n.squad == Some(77)).collect();
+        assert_eq!(members.len(), 2);
+        for m in &members {
+            assert_eq!(m.spawn, None);
+            let a = m.anchor.expect("anchored at the squad");
+            assert_eq!((a.at, a.radius), (home, SPAWNER_RADIUS));
+        }
+        // Full: the one out stays the spawner's, no third member.
+        assert!(people.npcs.len() <= 3, "{}", people.npcs.len());
     }
-
     #[test]
     fn as_many_pass_by_as_the_zone_asks() {
         let mut physics = ground();

@@ -1564,6 +1564,8 @@ pub struct WorldIndex {
     /// spawner records. An entity's second and later records have spawn
     /// entities of their own ([`crate::population::EXTRA_SPAWNERS`]).
     pub spawner_slots: HashMap<u32, crate::population::SpawnerSlot>,
+    /// The squads the layers place, by entity ([`crate::population::Squad`]).
+    pub squads: HashMap<u32, crate::population::Squad>,
     /// Every placed entity of the static layers by id: the buildings of
     /// the merged town batches are among them (see
     /// [`Model::tiny_members`](m2_assets::Model::tiny_members)).
@@ -2175,6 +2177,10 @@ impl WorldIndex {
             }
         }
         let names = layer.names();
+        self.squads.extend(crate::population::layer_squads(
+            layer,
+            &templates.population.squad_sizes,
+        ));
         let mut seen: HashSet<u32> = HashSet::new();
         // Every spawner record the layer's entities carry: an entity's
         // first is the entity's own spawner, its later ones spawners with
