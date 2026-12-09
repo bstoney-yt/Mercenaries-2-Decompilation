@@ -10,8 +10,10 @@
 //!   timer above 0 counts down by the frame's time.
 //! - `MindTimers_Emit` (0x822D71A0): while its timer is above 0, nothing.
 //!   Otherwise a point stimulus at the object (0x822D4E98 to
-//!   `Stimulus_CreateAt` 0x822F1038): seen within `scale x 40` m
-//!   (0x820BAFA8), heard within 1.2 (0x820C9BB8) times that, 1.5 m (0x820BB6AC)
+//!   `Stimulus_CreateAt` 0x822F1038, whose first radius is the
+//!   record's heard +0x5C and its second the seen +0x58, 0x822F0F20):
+//!   heard within `scale x 40` m (0x820BAFA8), seen within 1.2
+//!   (0x820C9BB8) times that, 1.5 m (0x820BB6AC)
 //!   above the object's place ([`radii`], [`UP`]); its kind bits `kind & 0x78 | 5`. Then the timer starts
 //!   from its period and a new period of 8 to 10 s is rolled.
 //!
@@ -37,10 +39,10 @@ pub const COUNT: usize = 10;
 /// A period's least and its spread, seconds (0x820CA19C, 0x820C77A4).
 pub const PERIOD_MIN: f32 = 8.0;
 pub const PERIOD_SPREAD: f32 = 2.0;
-/// Seen from `scale` times this, metres (0x820BAFA8).
-pub const SEEN_FROM: f32 = 40.0;
-/// Heard from this times the seen distance (0x820C9BB8).
-pub const HEARD_SCALE: f32 = 1.2;
+/// Heard from `scale` times this, metres (0x820BAFA8).
+pub const HEARD_FROM: f32 = 40.0;
+/// Seen from this times the heard distance (0x820C9BB8).
+pub const SEEN_SCALE: f32 = 1.2;
 /// The stimulus stands this far above the object's place, metres
 /// (0x820BB6AC).
 pub const UP: f32 = 1.5;
@@ -82,10 +84,10 @@ pub const SENDERS: [Sender; 5] = [
     },
 ];
 
-/// The stimulus's seen and heard distances for `scale`, metres.
+/// The stimulus's heard and seen distances for `scale`, metres.
 pub fn radii(scale: f32) -> (f32, f32) {
-    let seen = scale * SEEN_FROM;
-    (seen, seen * HEARD_SCALE)
+    let heard = scale * HEARD_FROM;
+    (heard, heard * SEEN_SCALE)
 }
 
 /// The stimulus's kind bits for a sender's `kind`.
@@ -169,9 +171,9 @@ mod tests {
     }
 
     #[test]
-    fn its_stimulus_reaches_scale_times_40_m_seen_and_1_2_times_heard() {
-        let (seen, heard) = radii(0.7);
-        assert!((seen - 28.0).abs() < 1e-4 && (heard - 33.6).abs() < 1e-4);
+    fn its_stimulus_is_heard_at_scale_times_40_m_and_seen_1_2_times_that() {
+        let (heard, seen) = radii(0.7);
+        assert!((heard - 28.0).abs() < 1e-4 && (seen - 33.6).abs() < 1e-4);
         assert_eq!(kind_bits(0x58), 0x5D);
         assert_eq!(SENDERS.len(), 5);
     }
