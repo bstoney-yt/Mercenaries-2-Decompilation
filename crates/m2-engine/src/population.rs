@@ -108,6 +108,7 @@ impl Spawner {
             cycle: self.seconds_per_cycle,
             radius: self.active_radius,
             leash: self.far,
+            list: self.list,
         }
     }
 

@@ -62,6 +62,9 @@ pub struct Rules {
     pub radius: f32,
     /// Field 56, m: the one sent is let go this far from the spawner.
     pub leash: Option<f32>,
+    /// Its `UnitList` (a `PopulationList` template id): the key of pick
+    /// mode 4's deck.
+    pub list: u32,
 }
 
 /// The least spawn wait and its random spread (0x820BB468, 0x820C7A20).
@@ -255,9 +258,133 @@ impl Live {
     }
 }
 
+/// What a spawner's pick from its list (field 72) comes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    /// The entry at this index.
+    Entry(usize),
+    /// Nothing this time.
+    Nothing,
+    /// Nothing for good: the spawner is freed (mode 3's empty deck).
+    UsedUp,
+}
+
+/// A deck (pick modes 2 to 4): each entry's draws left and its count.
+pub type Deck = Vec<(u32, u32)>;
+
+/// A list entry's count in a deck: its weight, at least 1
+/// (`SpawnList_BuildDeck` 0x82249628).
+fn count(weight: f32) -> u32 {
+    (weight as i32).max(1) as u32
+}
+
+/// Picks from a list of `weights` by pick mode `mode`, the 360's
+/// `Spawner_SpawnOne` 0x82243CA0. `below(n)` gives a random whole number
+/// from 0 to `n - 1` (0x821AD4D8); `deck` is the deck the mode keeps (per
+/// owner for 2 and 3, per list for 4), built on first use.
+///
+/// - 0 and 11: any entry, all alike.
+/// - 1: by weight (each at least 1), the list sorted by weight, least
+///   first (as 0x82248E60 keeps it): a draw under the total, the first
+///   entry whose running sum reaches it (so the least gets one draw more
+///   than its weight and the greatest one fewer), else the last.
+/// - 2 and 4: from the deck (`SpawnList_DrawDeck` 0x82249740): a draw
+///   under the draws left, the first entry whose running sum passes it,
+///   taking one off; with none left the deck is filled again to its
+///   counts. 3 as 2, but an empty draw uses the spawner up.
+/// - 5 to 8 pick by the owner's health (0x822499B0); taken here as 1
+///   (inferred: no owner health in the port), which is mode 1.
+/// - 9 and 10: nothing.
+pub fn pick(
+    mode: u8,
+    weights: &[f32],
+    deck: &mut Option<Deck>,
+    below: &mut impl FnMut(u32) -> u32,
+) -> Pick {
+    let n = weights.len();
+    if n == 0 {
+        return Pick::Nothing;
+    }
+    match mode {
+        0 | 11 => Pick::Entry((below(n as u32) as usize).min(n - 1)),
+        1 | 5..=8 => {
+            // The list as the 360 keeps it: sorted by weight, least first
+            // (0x82248E60 -> 0x8223B6A0), its total the counts' sum.
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by_key(|&i| weights[i] as i32);
+            let total: u32 = weights.iter().map(|&w| count(w)).sum();
+            let r = below(total);
+            let mut sum = 0;
+            for &i in &order {
+                sum += count(weights[i]);
+                if r <= sum {
+                    return Pick::Entry(i);
+                }
+            }
+            Pick::Entry(order[n - 1])
+        }
+        2..=4 => {
+            let d =
+                deck.get_or_insert_with(|| weights.iter().map(|&w| (count(w), count(w))).collect());
+            let mut left: u32 = d.iter().map(|e| e.0).sum();
+            if left == 0 {
+                for e in d.iter_mut() {
+                    e.0 = e.1;
+                }
+                left = d.iter().map(|e| e.0).sum();
+            }
+            if left > 0 {
+                let r = below(left);
+                let mut sum = 0;
+                for (i, e) in d.iter_mut().enumerate() {
+                    sum += e.0;
+                    if r < sum {
+                        e.0 -= 1;
+                        return Pick::Entry(i);
+                    }
+                }
+            }
+            if mode == 3 {
+                Pick::UsedUp
+            } else {
+                Pick::Nothing
+            }
+        }
+        _ => Pick::Nothing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Mode 4's deck: weights 2 and 1 give three draws, two of the first
+    // and one of the second, whatever the rolls; then it is filled again.
+    #[test]
+    fn a_deck_gives_each_entry_its_count_before_it_is_filled_again() {
+        let mut deck = None;
+        let mut below = |n: u32| n - 1;
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            got.push(pick(4, &[2.0, 1.0], &mut deck, &mut below));
+        }
+        let firsts = got[..3].iter().filter(|p| **p == Pick::Entry(0)).count();
+        assert_eq!(firsts, 2, "{got:?}");
+        assert_eq!(got[..3].iter().filter(|p| **p == Pick::Entry(1)).count(), 1);
+        assert_eq!(got[3..].iter().filter(|p| **p == Pick::Entry(0)).count(), 2);
+        // Modes 0 and 1, and 9 (nothing).
+        let mut zero = |_: u32| 0;
+        assert_eq!(pick(0, &[5.0, 1.0], &mut None, &mut |_| 1), Pick::Entry(1));
+        // Sorted (1, 5): draws 0 and 1 give the light one, 2 to 5 the other.
+        assert_eq!(pick(1, &[5.0, 1.0], &mut None, &mut zero), Pick::Entry(1));
+        assert_eq!(pick(1, &[5.0, 1.0], &mut None, &mut |_| 1), Pick::Entry(1));
+        assert_eq!(
+            pick(1, &[5.0, 1.0], &mut None, &mut |n| n - 1),
+            Pick::Entry(0)
+        );
+        assert_eq!(pick(1, &[0.0, 0.0], &mut None, &mut |_| 1), Pick::Entry(0));
+        assert_eq!(pick(9, &[1.0], &mut None, &mut zero), Pick::Nothing);
+    }
 
     fn rules(cycle: f32) -> Rules {
         Rules {
@@ -270,6 +397,7 @@ mod tests {
             cycle,
             radius: 100.0,
             leash: None,
+            list: 0,
         }
     }
 

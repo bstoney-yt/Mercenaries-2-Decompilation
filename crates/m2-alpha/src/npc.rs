@@ -4950,6 +4950,12 @@ pub struct People {
     ready: HashSet<u32>,
     /// Spawners done for good (off or used up).
     used_up: HashSet<u32>,
+    /// Each spawner's draw from its list for its next send, kept while
+    /// it waits for a model.
+    picks: HashMap<u32, usize>,
+    /// The pick decks (modes 2 to 4): per owner (`false`) or per list
+    /// (`true`).
+    decks: HashMap<(bool, u32), Option<m2_engine::spawner_look::Deck>>,
     /// Where each spawner's spawn entity stands with the scripts'
     /// changes (its owner, group, state and chance), from the world's
     /// index ([`m2_engine::world::WorldIndex::spawner_slots`]).
@@ -6602,9 +6608,47 @@ impl People {
         for (template, model, _) in &s.list {
             self.own(template, *model);
         }
-        let roll = self.rng.range(0.0, 1.0);
-        let Some(i) = m2_engine::population::pick(&weights, roll) else {
-            return Who::Nobody;
+        let i = if let Some(rules) = s.rules {
+            // The 360's pick by the record's mode (field 72,
+            // [`m2_engine::spawner_look::pick`]), drawn once per send: one
+            // still waiting for its model keeps its draw.
+            match self.picks.get(&s.entity) {
+                Some(&i) => i as u32,
+                None => {
+                    use m2_engine::spawner_look::{Pick, pick};
+                    let key = match rules.looks.pick {
+                        4 => (true, rules.list),
+                        _ => (
+                            false,
+                            self.spawner_slots
+                                .get(&s.entity)
+                                .map_or(s.entity, |x| x.owner),
+                        ),
+                    };
+                    let list: Vec<f32> = s.list.iter().map(|(_, _, w)| *w).collect();
+                    let (decks, rng) = (&mut self.decks, &mut self.rng);
+                    let deck = decks.entry(key).or_default();
+                    let mut below =
+                        |n: u32| (rng.range(0.0, n as f32) as u32).min(n.saturating_sub(1));
+                    match pick(rules.looks.pick, &list, deck, &mut below) {
+                        Pick::Entry(i) => {
+                            self.picks.insert(s.entity, i);
+                            i as u32
+                        }
+                        Pick::Nothing => return Who::Nobody,
+                        Pick::UsedUp => {
+                            self.used_up.insert(s.entity);
+                            return Who::Nobody;
+                        }
+                    }
+                }
+            }
+        } else {
+            let roll = self.rng.range(0.0, 1.0);
+            let Some(i) = m2_engine::population::pick(&weights, roll) else {
+                return Who::Nobody;
+            };
+            i
         };
         let (template, model, _) = &s.list[i as usize];
         let fights = faction_of(template).is_some_and(|f| self.fights_for(f));
@@ -7910,6 +7954,7 @@ impl People {
             };
             self.active.insert(s.entity);
             self.ready.remove(&s.entity);
+            self.picks.remove(&s.entity);
             let mut npc = Npc::new(
                 kind,
                 &self.kinds[kind].rig,
@@ -8862,6 +8907,7 @@ pub(crate) mod tests {
             cycle: 10.0,
             radius: 0.0,
             leash: None,
+            list: 0,
         };
         let spawner = SpawnPoint {
             list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
@@ -8907,6 +8953,7 @@ pub(crate) mod tests {
             cycle: 1.0,
             radius: 0.0,
             leash: None,
+            list: 0,
         };
         let spawns = [SpawnPoint {
             list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],

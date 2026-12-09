@@ -249,12 +249,13 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   7, 5 on 14; start delays on 239; no start templates. The code skips
   when `SkipPercentChance` is under the roll (0x82242024), so it is the
   chance to spawn.
+- Picks by the record's mode (`spawner_look::pick`, 2026-12-09): 0/11 any alike, 1 by weight with the list sorted least first as 0x82248E60 keeps it (so the least weight gets one draw more, the greatest one fewer), 2-4 decks of each entry's weight (at least 1) per owner or per list, refilled when empty (3 uses the spawner up), 9/10 nothing; 5-8 (by owner health) are taken as 1. A draw is kept while its model loads.
 - Caps of 48 soldiers and 24 walkers stay (invented).
 - Path groups place `PathCount` people along the path (the 360's rule).
 - Traffic spawners still use field 56 as a reach (`Spawner::reach`).
 - Not done: the owner's health for the damage gate (every spawner is
   taken as free-standing; the destroyers' state-3 crews are not held),
-  pick modes other than weighted, the rise-in offset, seat spawners,
+  pick modes 5-8 by owner health, the rise-in offset, seat spawners,
   doors, the `OccupiedBuildingSpawnCallback` call, `SpawnerType` 3 squads
   and the pool's limits.
 ## Port checklist
