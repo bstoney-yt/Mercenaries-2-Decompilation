@@ -558,6 +558,8 @@ pub struct FightClips {
     /// A jump: take-off and the air, ending off the ground (resident
     /// c846e6fd); the stand-in when the take-offs below aren't there.
     pub jump: Option<usize>,
+    /// Hanging on the grappling hook's line ([`FightClips::GRAPPLE_HANG`]).
+    pub grapple_hang: Option<usize>,
     /// Taking off on the run, and from standing (Jennifer's own, with
     /// `footstep_jumptakeoff` 0.1 s in).
     pub takeoff: Option<usize>,
@@ -812,6 +814,17 @@ impl FightClips {
     /// rolled); the run she had, 10912665, is Mattias's.
     pub const RUN_LOW: [u32; 4] = [0xe340_14c3, 0x2105_c540, 0x94b1_e4ac, 0x745e_b940];
     pub const JUMP: u32 = 0xc846_e6fd;
+    /// On the grappling line off the ground: `InAir` `Grapple` (from
+    /// `StartGrapple`, or `InAir` from `Upright` `Grapple`; the state
+    /// table) builds the special handle 0xD6FE195E graph
+    /// (`AnimGroundWater_Create` 0x827FFA70). With the person's movement
+    /// state (+0x170) not 0, 4 or 5 it takes its second set: a weight-1
+    /// track of handle 5ca01ab4 (this clip, resident 4dfa3322, hands
+    /// held over the head, 3.87 s) and a 0.75 track of handle 786c14d6
+    /// (d309c821) between two weight-0 ones; the graph has no update of
+    /// its own, so the weights stay. From the 360 code and samples. Not
+    /// ported: the 0.75 track (the alpha's animator plays one clip).
+    pub const GRAPPLE_HANG: u32 = 0x4dfa_3322;
     pub const DIE: u32 = 0x479c_4a51;
     /// The swim stroke and the climb-out (see [`FightClips::swim`]).
     pub const SWIM: u32 = 0xc846_e6fd;
@@ -946,6 +959,7 @@ impl FightClips {
             ready,
             run_low: first(&Self::RUN_LOW),
             jump: find(Self::JUMP),
+            grapple_hang: find(Self::GRAPPLE_HANG),
             takeoff: first(&Self::TAKEOFF),
             takeoff_still: first(&Self::TAKEOFF_STILL),
             land: first(&Self::LAND),
@@ -1299,11 +1313,18 @@ impl FightClips {
 
     /// Every clip, for rebinding.
     pub fn all(&self) -> impl Iterator<Item = usize> {
-        [self.aim, self.ready, self.run_low, self.jump, self.die]
-            .into_iter()
-            .chain(self.aim_gaits)
-            .chain(self.aim_shuffles)
-            .flatten()
+        [
+            self.aim,
+            self.ready,
+            self.run_low,
+            self.jump,
+            self.grapple_hang,
+            self.die,
+        ]
+        .into_iter()
+        .chain(self.aim_gaits)
+        .chain(self.aim_shuffles)
+        .flatten()
     }
 }
 

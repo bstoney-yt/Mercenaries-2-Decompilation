@@ -3160,6 +3160,10 @@ impl Game {
             }
             None => {}
         }
+        // Hooked, she hangs from the line until it lets her go.
+        if let Some(p) = &mut self.scene.player {
+            p.on_line = matches!(grapple.line, crate::grapple::Line::Reeling { .. });
+        }
         self.grapple = grapple;
     }
 
