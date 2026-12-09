@@ -88,6 +88,11 @@ pub struct Rig {
     pub gait: Gait,
     /// The upper body's nodes, for clips laid over the legs.
     pub upper: Option<Arc<[bool]>>,
+    /// How a clip laid over the legs mixes with them bone by bone: the
+    /// 360's `UpperBody` over `LowerBody` partitions
+    /// ([`m2_engine::partition`]), or a hard switch at [`Self::upper`]
+    /// for a skeleton without their bones.
+    pub layers: Option<Arc<m2_engine::partition::Layering>>,
     /// The pose holds a rifle in both hands (aiming, or at the ready).
     pub two_handed: bool,
     /// Where an aimed rifle should point, model space: the pose is turned
@@ -97,6 +102,15 @@ pub struct Rig {
     pub(crate) hands: std::sync::OnceLock<Option<(usize, usize)>>,
     /// The rifle's aim sweeps ([`m2_engine::aim_sweep`]), found once.
     pub(crate) sweeps: std::sync::OnceLock<Option<Sweeps>>,
+    /// The crouched stance's aim sweeps, found once (a soldier's,
+    /// [`Rig::crouched`]).
+    pub(crate) crouched_sweeps: std::sync::OnceLock<Option<Sweeps>>,
+    /// A soldier fighting crouched (his combat mover's stance): his aim
+    /// movement and sweeps are the crouched stance's where he has them.
+    pub crouched: bool,
+    /// A soldier fighting lying (his combat mover's state 11): his body
+    /// plays the `Prone` stance's `Idle` clip whole, without sweeps.
+    pub prone: bool,
     /// The sweeps pose the upper body alone, standing too: a hero's, who
     /// aims in crouched ([`Rig::set_sweeps`]). The bones are the 360's
     /// ([`m2_engine::aim_sweep::part`]), the crouched gait's motion laid
@@ -784,10 +798,14 @@ impl Rig {
         }
         Some(Self {
             upper: crate::combat::upper_body(&skeleton),
+            layers: crate::combat::layers(&skeleton),
             two_handed: false,
             aim: None,
             hands: Default::default(),
             sweeps: Default::default(),
+            crouched_sweeps: Default::default(),
+            crouched: false,
+            prone: false,
             sweep_upper: false,
             kick: Default::default(),
             aim_legs: false,
@@ -909,10 +927,14 @@ impl Rig {
         let locomotion = Locomotion::choose(&clips);
         let mut rig = Self {
             upper: crate::combat::upper_body(&skeleton),
+            layers: crate::combat::layers(&skeleton),
             two_handed: false,
             aim: None,
             hands: Default::default(),
             sweeps: Default::default(),
+            crouched_sweeps: Default::default(),
+            crouched: false,
+            prone: false,
             sweep_upper: false,
             kick: Default::default(),
             aim_legs: false,
@@ -951,6 +973,9 @@ impl Rig {
             scripted: None,
             hands: Default::default(),
             sweeps: Default::default(),
+            crouched_sweeps: Default::default(),
+            crouched: false,
+            prone: false,
             sweep_upper: false,
             kick: Default::default(),
             aim_legs: false,
@@ -1070,14 +1095,30 @@ impl Rig {
         // locomotion node plays its aim movement on the legs and the aim
         // sweeps over the upper body ([`Rig::sweep`]): the legs' gait is
         // the upright aim gait, where the rig has it and the sweeps.
+        // Crouched, the crouched stance's locomotion node plays its own
+        // aim movement (`Crouch_Aim_*`, [`npc::FightClips::CROUCH_GAITS`]).
         let back = self.aim_walk == m2_engine::on_foot::AimLegs::Backward;
-        let aim_gait = clips.aim_gaits[npc::FightClips::aim_gait_index(gait, back)]
+        let index = npc::FightClips::aim_gait_index(gait, back);
+        let crouched = self.crouched && self.crouched_sweeps().is_some();
+        let aim_gait = aim_legs_clip(clips, index, crouched)
             .filter(|_| carry == Carry::Aim && !self.sweep_upper && self.sweep_clips().is_some());
         self.aim_legs = aim_gait.is_some();
         if let Some(clip) = aim_gait {
             self.gait = gait;
             self.play_gait(clip);
             self.two_handed = true;
+            self.animator.set_upper(None);
+            return;
+        }
+        // Not aiming and going backwards, the node's backward state still
+        // plays its backward gaits (0x82809468: the list's entries 5, 3
+        // and 1, the `Upright_Aim_*Backward` handles; from the 360 code),
+        // over the whole body, its aim sweeps faded out.
+        if let Some(clip) = backward_clip(clips, gait, back, carry) {
+            self.gait = gait;
+            self.play_gait(clip);
+            self.two_handed = true;
+            self.aim = None;
             self.animator.set_upper(None);
             return;
         }
@@ -1089,7 +1130,7 @@ impl Rig {
             }
             None => self.set_gait(gait),
         }
-        let upper = upper.zip(self.upper.clone());
+        let upper = upper.zip(self.layers.clone());
         self.two_handed = whole.is_some() || upper.is_some();
         if carry != Carry::Aim {
             self.aim = None;
@@ -1122,6 +1163,11 @@ impl Rig {
         if self.sweep_upper || !self.own.is_empty() {
             return self.sweeps.get().copied().flatten();
         }
+        if self.crouched
+            && let Some(sweeps) = self.crouched_sweeps()
+        {
+            return Some(sweeps);
+        }
         *self.sweeps.get_or_init(|| {
             use m2_engine::aim_sweep::{
                 RIFLE_MOVING, RIFLE_MOVING_FIRE, RIFLE_STANDING, RIFLE_STANDING_FIRE,
@@ -1139,6 +1185,30 @@ impl Rig {
                 fire: find(RIFLE_STANDING_FIRE)
                     .zip(find(RIFLE_MOVING_FIRE))
                     .map(|(s, m)| [s, m]),
+            })
+        })
+    }
+
+    /// The crouched stance's sweep clips, standing and moving, if this rig
+    /// has them: the clips of the generic rifle rows under the crouched
+    /// node's sweep handles ([`npc::FightClips::CROUCHED_SWEEPS`]).
+    fn crouched_sweeps(&self) -> Option<Sweeps> {
+        if self.sweep_upper || !self.own.is_empty() {
+            return None;
+        }
+        *self.crouched_sweeps.get_or_init(|| {
+            let [s, m, sf, mf] = npc::FightClips::CROUCHED_SWEEPS;
+            let find = |hs: [u32; 3]| -> Option<[usize; 3]> {
+                let mut out = [0; 3];
+                for (o, h) in out.iter_mut().zip(hs) {
+                    let h = self.their_clip(h);
+                    *o = self.clips.iter().position(|c| c.hash == h)?;
+                }
+                Some(out)
+            };
+            Some(Sweeps {
+                aim: [find(s)?, find(m)?],
+                fire: find(sf).zip(find(mf)).map(|(s, m)| [s, m]),
             })
         })
     }
@@ -4571,6 +4641,24 @@ fn ground(
 /// hands, nothing over it ([`Rig::hold_rifle`]). `full_sprint` is the 360's sprint's
 /// clip, where the rig has its own (`gait` comes as [`Gait::Sprint`]
 /// where it has not).
+/// Unaimed and walking backwards (`back`), the upright node's backward
+/// gait for `gait`, if the rig has it.
+fn backward_clip(clips: &npc::FightClips, gait: Gait, back: bool, carry: Carry) -> Option<usize> {
+    if carry == Carry::Aim || !back || gait == Gait::Idle {
+        return None;
+    }
+    clips.aim_gaits[npc::FightClips::aim_gait_index(gait, true)]
+}
+
+/// A soldier's aim movement clip for aim gait `index`
+/// ([`npc::FightClips::aim_gait_index`]): crouched (with the crouched
+/// sweeps), the crouched stance's where he has it, else the upright one.
+fn aim_legs_clip(clips: &npc::FightClips, index: usize, crouched: bool) -> Option<usize> {
+    clips.crouch_gaits[index]
+        .filter(|_| crouched)
+        .or(clips.aim_gaits[index])
+}
+
 fn rifle_clips(
     gait: Gait,
     carry: Carry,
@@ -4670,6 +4758,54 @@ mod tests {
     /// both hands; the walk and the alpha's sprint (the 360's run) play
     /// their own gait clips with nothing over them, the jog its low
     /// two-handed run, and aiming the aim's arms.
+    /// Unaimed, going backwards plays the backward gait; forwards, standing
+    /// or aiming, not.
+    #[test]
+    fn unaimed_backwards_plays_the_backward_gait() {
+        let clips = npc::FightClips {
+            aim_gaits: [
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            backward_clip(&clips, Gait::Walk, true, Carry::Ready),
+            Some(5)
+        );
+        assert_eq!(backward_clip(&clips, Gait::Run, true, Carry::Low), Some(6));
+        assert_eq!(backward_clip(&clips, Gait::Walk, false, Carry::Ready), None);
+        assert_eq!(backward_clip(&clips, Gait::Idle, true, Carry::Ready), None);
+        assert_eq!(backward_clip(&clips, Gait::Walk, true, Carry::Aim), None);
+    }
+
+    /// Fighting crouched a soldier's legs play the crouched stance's aim
+    /// movement; standing, or without the crouched clip, the upright one.
+    #[test]
+    fn a_crouched_soldier_aims_with_the_crouched_gaits() {
+        let clips = npc::FightClips {
+            aim_gaits: [Some(1), Some(2), Some(3), Some(4), None, None, None],
+            crouch_gaits: [Some(11), Some(12), None, None, None, None, None],
+            ..Default::default()
+        };
+        assert_eq!(aim_legs_clip(&clips, 0, true), Some(11));
+        assert_eq!(aim_legs_clip(&clips, 1, true), Some(12));
+        assert_eq!(aim_legs_clip(&clips, 2, true), Some(3));
+        assert_eq!(aim_legs_clip(&clips, 0, false), Some(1));
+        // The clip hashes are their handles' generic rifle rows: seven
+        // distinct clips, none of them an upright one.
+        let mut all = npc::FightClips::CROUCH_GAITS.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 7);
+        assert!(all.iter().all(|h| !npc::FightClips::AIM_GAITS.contains(h)));
+    }
+
     #[test]
     fn the_sprint_holds_the_rifle_in_both_hands() {
         let clips = npc::FightClips {

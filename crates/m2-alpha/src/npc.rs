@@ -591,6 +591,18 @@ pub struct FightClips {
     /// running forward, then walking, jogging and running backward
     /// ([`FightClips::AIM_GAITS`]).
     pub aim_gaits: [Option<usize>; 7],
+    /// Aiming crouched, the legs' gaits, in the same order
+    /// ([`FightClips::CROUCH_GAITS`]).
+    pub crouch_gaits: [Option<usize>; 7],
+    /// Lying to fight, the whole body's loop ([`FightClips::PRONE`]).
+    pub prone: Option<usize>,
+    /// Going down to lie, and getting up from it, played once
+    /// ([`FightClips::PRONE_DOWN`], [`FightClips::PRONE_UP`]).
+    pub prone_down: Option<usize>,
+    pub prone_up: Option<usize>,
+    /// Aiming crouched and standing, the shuffles round to the left and
+    /// to the right ([`FightClips::CROUCH_SHUFFLES`]).
+    pub crouch_shuffles: [Option<usize>; 2],
     /// Aiming upright and standing, the shuffles round to the left and
     /// to the right ([`FightClips::AIM_SHUFFLES`]).
     pub aim_shuffles: [Option<usize>; 2],
@@ -845,6 +857,70 @@ impl FightClips {
         0xcafe_197d,
     ];
 
+    /// The crouched stance's aim movement, in [`Self::AIM_GAITS`]' order:
+    /// entries 6, 4, 2, 0, then 5, 3 and 1 of the crouched locomotion
+    /// node's handle list (0x82B4DBC0, from the 360 code), `Crouch_Aim_Idle`
+    /// (850901f6), `Crouch_Aim_WalkForward` (cdb6b2ca), `..._JogForward`
+    /// (614b2e07), `..._RunForward` (1e07933a), `..._WalkBackward`
+    /// (3a9730a0), `..._JogBackward` (23a7c407) and `..._RunBackward`
+    /// (343e06d0); the clips of their generic rifle rows (from samples,
+    /// the on-foot table; soldiers have no rows of their own for them).
+    pub const CROUCH_GAITS: [u32; 7] = [
+        0x6921_6003,
+        0x396e_42bf,
+        0x4680_24a0,
+        0x62ff_507b,
+        0x9548_27a1,
+        0x2400_9ff4,
+        0x6494_3945,
+    ];
+
+    /// Lying to fight, the `Prone` stance's `Idle` row of the stance and
+    /// action table (`6802c321`, from samples): handle a4d3c0f8, looping,
+    /// the whole body (`FullBody`); built as one clip player, as any
+    /// handle without a node of its own (0x82420A00, from the 360 code),
+    /// so no aim sweeps over it. Its clip here is the on-foot table's
+    /// generic rifle row for the handle (row 268, from samples). Inferred:
+    /// the combat mover's lying stance (0x5A86B86B, body stance 2) is the
+    /// table's `Prone`.
+    pub const PRONE: u32 = 0x8bf2_d70b;
+
+    /// Going down to lie: the combat mover's lying stance is the state
+    /// table's `GoProne` message (0x5A86B86B, the hash it asks for), which
+    /// takes `Upright` `Idle` to `Upright` `ProneTransition`, and its
+    /// `Complete` to `Prone` `Idle` (from samples, the state table). Its
+    /// row (handle f9d7a61c, `FullBody`, driven) has generic rifle clip
+    /// 479c4a51. Not ported: its root motion (the body is held still).
+    /// From `Crouched` `GoProne` goes straight to `Prone` `Idle`; the
+    /// alpha's crouched soldiers go down by this clip too (inferred).
+    pub const PRONE_DOWN: u32 = 0x479c_4a51;
+
+    /// Getting up: `Stand` takes `Prone` `Idle` to `Prone`
+    /// `UprightTransition`, `Complete` to `Upright` `Idle` (the state
+    /// table); its row (handle 83b7eec6, `FullBody`) has generic rifle
+    /// clip fa4f4753 (from samples).
+    pub const PRONE_UP: u32 = 0xfa4f_4753;
+
+    /// The crouched stance's shuffles round, standing aimed: entries 27
+    /// and 28 of the crouched node's handle list (0x82B4DBC0, from the 360
+    /// code), `Crouch_Aim_Shuffle_Left90` (84235d7e) and `..._Right90`
+    /// (407b6fa3), their generic rifle rows' clips (from samples). Both
+    /// nodes run the one standing step (0x82809D60), whose turns are the
+    /// code's own 110 and 90 degrees whatever the clip's name says, so
+    /// these play as the upright ones do ([`m2_engine::on_foot::Shuffle`]).
+    pub const CROUCH_SHUFFLES: [u32; 2] = [0x791c_c99a, 0x1d53_63b0];
+
+    /// The crouched node's aim sweeps (its entries 14 to 26,
+    /// [`m2_engine::aim_sweep::CROUCHED_STANDING`] and on): the clips of
+    /// the generic rifle rows under those handles (from samples), low, mid
+    /// and high, standing, moving, standing firing and moving firing.
+    pub const CROUCHED_SWEEPS: [[u32; 3]; 4] = [
+        [0x2793_1bc1, 0x5691_0b91, 0x0742_9b13],
+        [0xe8d1_d64c, 0x0706_e0b8, 0x6abf_e5b0],
+        [0x0da8_c5cd, 0xdd08_8cf5, 0xc65e_8717],
+        [0xcd24_1d16, 0xf588_f172, 0x2552_6b1a],
+    ];
+
     /// The upright stance's shuffles round, standing aimed: entries 27
     /// and 28 of its locomotion node's handle list (0x82B4DA98, from the
     /// 360 code), `Upright_Aim_Shuffle_Left110` (daf1c53a) and
@@ -969,6 +1045,11 @@ impl FightClips {
             swim_out: find(Self::SWIM_OUT),
             swim_gaits: Self::SWIM_GAITS.map(find),
             aim_gaits: Self::AIM_GAITS.map(find),
+            crouch_gaits: Self::CROUCH_GAITS.map(find),
+            prone: find(Self::PRONE),
+            prone_down: find(Self::PRONE_DOWN),
+            prone_up: find(Self::PRONE_UP),
+            crouch_shuffles: Self::CROUCH_SHUFFLES.map(find),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
             getup: find(Self::GETUP),
@@ -1299,11 +1380,22 @@ impl FightClips {
 
     /// Every clip, for rebinding.
     pub fn all(&self) -> impl Iterator<Item = usize> {
-        [self.aim, self.ready, self.run_low, self.jump, self.die]
-            .into_iter()
-            .chain(self.aim_gaits)
-            .chain(self.aim_shuffles)
-            .flatten()
+        [
+            self.aim,
+            self.ready,
+            self.run_low,
+            self.jump,
+            self.die,
+            self.prone,
+            self.prone_down,
+            self.prone_up,
+        ]
+        .into_iter()
+        .chain(self.aim_gaits)
+        .chain(self.crouch_gaits)
+        .chain(self.aim_shuffles)
+        .chain(self.crouch_shuffles)
+        .flatten()
     }
 }
 
@@ -1737,10 +1829,14 @@ pub fn empty_rig() -> Rig {
         animator: m2_engine::Animator::default(),
         gait: Gait::Idle,
         upper: None,
+        layers: None,
         two_handed: false,
         aim: None,
         hands: Default::default(),
         sweeps: Default::default(),
+        crouched_sweeps: Default::default(),
+        crouched: false,
+        prone: false,
         sweep_upper: false,
         kick: Default::default(),
         aim_legs: false,
@@ -2954,7 +3050,10 @@ impl Npc {
 
     /// Chest height, where shots aim.
     pub fn chest(&self) -> Vec3 {
-        self.character.position + Vec3::Y * 1.3
+        // Invented: lying, his chest (where he sees and shoots from) at
+        // 0.35 m.
+        let high = if self.rig.prone { 0.35 } else { 1.3 };
+        self.character.position + Vec3::Y * high
     }
 
     /// The way his feet point: his model turns to it.
@@ -3569,6 +3668,8 @@ impl Npc {
         if hiding || covered {
             self.mover = None;
             self.step = None;
+            self.rig.crouched = false;
+            self.rig.prone = false;
         } else {
             // The 360's combat mover (`HumanCombat`'s move block,
             // [`m2_engine::ai_mover`]): it decides to stand, crouch or lie
@@ -3633,6 +3734,28 @@ impl Npc {
             let out = mover.tick(&sense, &mut roll);
             let (mut dest, speed) = (mover.dest, mover.speed);
             let standing = matches!(mover.state(), MoverState::Stand | MoverState::Crouch);
+            // Fighting crouched, his body plays the crouched stance's aim
+            // movement and sweeps ([`crate::scene::Rig::crouched`]).
+            self.rig.crouched = mover.state() == MoverState::Crouch;
+            // Lying, the `Prone` idle loop ([`FightClips::PRONE`]); going
+            // down and getting up, the state table's transitions, played
+            // once, standing still ([`FightClips::PRONE_DOWN`]).
+            let lying = mover.state() == MoverState::Lie && clips.prone.is_some();
+            if lying != self.rig.prone {
+                let change = if lying {
+                    clips.prone_down
+                } else {
+                    clips.prone_up
+                };
+                if let Some(clip) = change {
+                    self.rig.animator.set_upper(None);
+                    self.rig.animator.play_once(clip);
+                    self.rig.animator.seek(0.0);
+                    self.striking = self.rig.clips[clip].info.duration;
+                    self.rig.aim = None;
+                }
+            }
+            self.rig.prone = lying;
             if out.callout {
                 eprintln!(
                     "people: {:08x} closes in ({:08x})",
@@ -3815,11 +3938,10 @@ impl Npc {
             let v = self.character.velocity;
             v.x.atan2(v.z)
         });
-        self.rig.aim_walk = if ahead {
-            self.rig.aim_walk.step(heading.map(|h| h - self.facing))
-        } else {
-            m2_engine::on_foot::AimLegs::Still
-        };
+        // The node picks forwards or backwards whether he aims or not
+        // (0x828071A8): unaimed, backwards plays its backward gait whole
+        // ([`crate::scene::Rig::hold_rifle`]).
+        self.rig.aim_walk = self.rig.aim_walk.step(heading.map(|h| h - self.facing));
         // Standing in a fight, his feet stay put while his body turns,
         // until they are past 60 degrees from it or the way he wants to
         // face (at her) is: then he shuffles round, aiming
@@ -3827,10 +3949,15 @@ impl Npc {
         // body, he would hold the rifle ready ([`AIM_ARC`]); the shuffle
         // that starts at once takes him round aimed (inferred: the 360's
         // AI holding its aim state, +0x15EC, at its target throughout).
+        // Crouched, the crouched node's own shuffles
+        // ([`FightClips::CROUCH_SHUFFLES`]), where he has both.
+        let shuffle_clips = match clips.crouch_shuffles {
+            [Some(l), Some(r)] if self.rig.crouched => [Some(l), Some(r)],
+            _ if self.rig.crouched => [None; 2],
+            _ => clips.aim_shuffles,
+        };
         let shuffles = if self.rig.sweep_clips().is_some() {
-            clips
-                .aim_shuffles
-                .map(|c| c.map(|c| (c, self.rig.clips[c].info.duration)))
+            shuffle_clips.map(|c| c.map(|c| (c, self.rig.clips[c].info.duration)))
         } else {
             [None; 2]
         };
@@ -3840,13 +3967,19 @@ impl Npc {
             shuffles,
             dt,
         );
-        if self.striking <= 0.0 {
+        if self.striking > 0.0 {
+            // A blow or a stance change playing out.
+        } else if let Some(clip) = clips.prone.filter(|_| self.rig.prone) {
+            // Lying, the one loop: no shuffle, no aim turned over it.
+            self.rig.play_gait(clip);
+            self.rig.aim = None;
+        } else {
             match shuffling {
                 Some((c, fresh, _)) => self.rig.shuffle_legs(c, fresh, &clips),
                 None => self.rig.hold_rifle(gait, &clips, carry),
             }
         }
-        if (ahead || shuffling.is_some()) && self.striking <= 0.0 {
+        if (ahead || shuffling.is_some()) && self.striking <= 0.0 && !self.rig.prone {
             self.rig.aim_along(self.feet(), Some(threat - self.chest()));
         }
         // For play checks: a gait undone before its blend was through
@@ -4076,6 +4209,8 @@ impl Npc {
 
     /// Calm again: forgets the fight.
     fn calm(&mut self) {
+        self.rig.crouched = false;
+        self.rig.prone = false;
         self.alert = false;
         self.last_seen = None;
         self.unseen = 0.0;
@@ -6997,6 +7132,7 @@ impl People {
                         &npc.rig.skeleton.name_hashes,
                         &npc.rig.skeleton.parents,
                         &world,
+                        Some(&npc.rig.skeleton.inverse_bind),
                         push,
                     );
                     // The living go down with their joint motors on, the
@@ -7402,6 +7538,40 @@ impl People {
         } else {
             false
         }
+    }
+
+    /// The person the scripts made as `entity` ([`People::scripted_spawn`])
+    /// is seated at once, before they came into play (a soldier
+    /// delivery's riders, made with their helicopter in the air): aboard
+    /// from the start, so they don't come into play where they were made,
+    /// as the 360 makes them in their seats. Whether they were such a one.
+    pub fn seat_made(&mut self, entity: u32) -> bool {
+        let made = !self.active.contains(&entity)
+            && !self.npcs.iter().any(|n| n.spawn == Some(entity))
+            && self.scripted.iter().any(|s| s.entity == entity);
+        if made {
+            self.aboard.insert(entity);
+        }
+        made
+    }
+
+    /// The person of spawn `entity`, aboard ([`People::board`],
+    /// [`People::seat_made`]), is set out
+    /// of their seat at `at`: they come into play there (when she is
+    /// near), falling from there if `falls` (as one made in the air, at
+    /// full gravity), else stood there. Whether they were aboard.
+    pub fn set_out(&mut self, entity: u32, at: Vec3, falls: bool) -> bool {
+        if !self.aboard.remove(&entity) {
+            return false;
+        }
+        self.gunners.remove(&entity);
+        self.moved.insert(entity, at);
+        if falls {
+            self.drops.insert(entity, 1.0);
+        } else {
+            self.drops.remove(&entity);
+        }
+        true
     }
 
     /// The scripts send the person of spawn `entity` along `route`
@@ -8293,10 +8463,56 @@ pub(crate) mod tests {
         assert!(people.npcs.iter().all(|n| n.alarm.is_none()));
     }
 
+    /// The crouched shuffles are their own clips, kept for rebinding.
+    #[test]
+    fn the_crouched_shuffles_are_their_own() {
+        let clips = FightClips {
+            crouch_shuffles: [Some(5), Some(6)],
+            ..FightClips::default()
+        };
+        assert_eq!(clips.all().filter(|c| [5, 6].contains(c)).count(), 2);
+        for h in FightClips::CROUCH_SHUFFLES {
+            assert!(!FightClips::AIM_SHUFFLES.contains(&h));
+        }
+    }
+
+    /// Lying to fight, the chest drops to 0.35 m and the prone loop is
+    /// kept for rebinding.
+    #[test]
+    fn a_soldier_lying_to_fight_sees_from_low() {
+        let clips = FightClips {
+            prone: Some(4),
+            prone_down: Some(8),
+            prone_up: Some(9),
+            ..FightClips::default()
+        };
+        for c in [4, 8, 9] {
+            assert!(clips.all().any(|a| a == c));
+        }
+        let three = [
+            FightClips::PRONE,
+            FightClips::PRONE_DOWN,
+            FightClips::PRONE_UP,
+        ];
+        assert!(three[0] != three[1] && three[1] != three[2] && three[0] != three[2]);
+        let mut npc = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            None,
+        );
+        assert!((npc.chest().y - 1.3).abs() < 1e-6);
+        npc.rig.prone = true;
+        assert!((npc.chest().y - 0.35).abs() < 1e-6);
+    }
+
     #[test]
     fn the_aim_gaits_are_kept_for_rebinding() {
         let clips = FightClips {
             aim_gaits: [Some(3), None, Some(5), Some(7), None, None, Some(9)],
+            crouch_gaits: [None; 7],
             ..FightClips::default()
         };
         let all: Vec<usize> = clips.all().collect();
@@ -11242,6 +11458,51 @@ pub(crate) mod tests {
         people.npcs[1].hurt(30.0, Vec3::ZERO);
         assert_eq!(people.take_health_changes(), [(2, 120.0)]);
         assert!(people.take_health_changes().is_empty());
+    }
+
+    // A soldier delivery's rider, made 36 m up with the helicopter and
+    // seated at once, rides out of play; set out at the exit on the
+    // ground they come in there, stood; set out high they fall.
+    #[test]
+    fn a_rider_made_in_their_seat_comes_in_at_the_exit() {
+        let mut people = People::default();
+        let made = |entity| SpawnPoint {
+            entity,
+            name: "OC Soldier".into(),
+            template: None,
+            position: Vec3::new(0.0, 46.0, 0.0),
+            rotation: Quat::IDENTITY,
+            route: Vec::new(),
+            layer: None,
+            static_layer: false,
+            model: None,
+            list: Vec::new(),
+            ai: None,
+            gun: None,
+            launcher: None,
+            cycle: None,
+            path_count: 0,
+        };
+        people.scripted_spawn(made(5), None);
+        people.scripted_spawn(made(6), None);
+        assert!(people.seat_made(5) && people.seat_made(6));
+        assert_eq!(people.aboard.len(), 2);
+        // Not one the scripts made: not seated so.
+        assert!(!people.seat_made(7));
+        // One already in play is not either (boarded as a follower is).
+        people.scripted_spawn(made(8), None);
+        people.active.insert(8);
+        assert!(!people.seat_made(8));
+
+        let exit = Vec3::new(3.0, 10.0, 1.0);
+        assert!(people.set_out(5, exit, false));
+        assert!(!people.aboard.contains(&5));
+        assert_eq!(people.moved.get(&5), Some(&exit));
+        assert!(!people.drops.contains_key(&5));
+        assert!(people.set_out(6, exit + Vec3::Y * 5.0, true));
+        assert_eq!(people.drops.get(&6), Some(&1.0));
+        // Only once.
+        assert!(!people.set_out(5, exit, false));
     }
 
     // `Object.Remove` of a person the scripts made (the paratrooper
