@@ -565,6 +565,33 @@ pub struct CarFollow {
 }
 
 impl CarFollow {
+    /// The car camera's reset (0x824BFBA8), with the car at `heading`
+    /// going at `velocity` (level, m/s, world x and z). From the 360 code:
+    /// - `reversed` (+0x644 clear) when the car goes backwards along its
+    ///   forward axis at [`CAR_REVERSED_AT_RESET`] or faster;
+    /// - the follow heading (+0x624) and its target (+0x628) put at the
+    ///   car's heading times 1, or times -1 when reversed: the angle is
+    ///   negated, not turned round, so backing off at heading h the view
+    ///   starts at -h and the spring swings it from there;
+    /// - the look timer (+0x63C) put to 0, so the view is the follow
+    ///   heading at once.
+    ///
+    /// It runs as the camera is made (0x824BFA10; here a follow's first
+    /// [`step`](Self::step)) and each time the car camera switches between
+    /// its follow view and its view fixed to the car (+0x60C: 0x824C0D50 on
+    /// the request flag +0x608, which message 0xA4DF446D sets, posted by
+    /// the seat controls 0x8242E7A0 on a button's press; and 0x824B15B0,
+    /// a slot's camera-state message, as its mode changes). The fixed view
+    /// (0x824BFDB0) is not ported, so nothing here switches yet.
+    pub fn reset_to(&mut self, heading: f32, velocity: [f32; 2]) {
+        let forward = [heading.sin(), heading.cos()];
+        let along = forward[0] * velocity[0] + forward[1] * velocity[1];
+        self.reversed = along <= CAR_REVERSED_AT_RESET;
+        self.follow = if self.reversed { -heading } else { heading };
+        self.timer = 0.0;
+        self.primed = true;
+    }
+
     /// The view's yaw after a step of `dt` seconds: `yaw` the view's yaw
     /// with this step's turn, `heading` the car's, `velocity` its level
     /// velocity (m/s, world x and z), `held` whether the stick's yaw input is over
@@ -581,17 +608,8 @@ impl CarFollow {
         use std::f32::consts::{PI, TAU};
         let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
         let speed = velocity[0].hypot(velocity[1]);
-        let forward = [heading.sin(), heading.cos()];
-        let along = forward[0] * velocity[0] + forward[1] * velocity[1];
         if !self.primed {
-            self.reversed = along <= CAR_REVERSED_AT_RESET;
-            // The reset (0x824BFBA8) puts the follow heading (+0x624) and
-            // its target (+0x628) at the car's heading times 1, or times
-            // -1 when it was going backwards: the angle is negated, not
-            // turned round, so backing off at heading h the view starts at
-            // -h and the spring swings it from there.
-            self.follow = if self.reversed { -heading } else { heading };
-            self.primed = true;
+            self.reset_to(heading, velocity);
         }
         if held {
             self.timer = p.yaw_reset_time + CAR_LOOK_FADE;
@@ -1446,6 +1464,16 @@ mod tests {
         let mut r = CarFollow::default();
         let first = r.step(&p, 0.5, 0.5, ahead, false, 1.0 / 60.0);
         assert!(!r.reversed && near(first, 0.5), "{first}");
+        // Reset again later (a switch of view): the look the stick gave
+        // is dropped, and the heading taken afresh as the car now goes.
+        r.step(&p, 2.0, 0.5, ahead, true, 1.0 / 60.0);
+        assert!(r.timer > 0.0);
+        r.reset_to(0.5, back);
+        assert!(r.reversed && near(r.follow, -0.5) && r.timer == 0.0);
+        let now = r.step(&p, -0.5, 0.5, back, false, 1.0 / 60.0);
+        // From -0.5, the spring's first pull swings it on towards facing
+        // the way it backs.
+        assert!(now < -0.5 && now > -0.7, "{now}");
         // Backing on at 5 m/s, the follow heading swings round to face back.
         let mut yaw = 0.0;
         for _ in 0..900 {
