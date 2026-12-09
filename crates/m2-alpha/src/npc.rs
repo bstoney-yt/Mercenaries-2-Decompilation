@@ -596,6 +596,9 @@ pub struct FightClips {
     pub crouch_gaits: [Option<usize>; 7],
     /// Lying to fight, the whole body's loop ([`FightClips::PRONE`]).
     pub prone: Option<usize>,
+    /// Aiming crouched and standing, the shuffles round to the left and
+    /// to the right ([`FightClips::CROUCH_SHUFFLES`]).
+    pub crouch_shuffles: [Option<usize>; 2],
     /// Aiming upright and standing, the shuffles round to the left and
     /// to the right ([`FightClips::AIM_SHUFFLES`]).
     pub aim_shuffles: [Option<usize>; 2],
@@ -878,6 +881,15 @@ impl FightClips {
     /// table's `Prone`.
     pub const PRONE: u32 = 0x8bf2_d70b;
 
+    /// The crouched stance's shuffles round, standing aimed: entries 27
+    /// and 28 of the crouched node's handle list (0x82B4DBC0, from the 360
+    /// code), `Crouch_Aim_Shuffle_Left90` (84235d7e) and `..._Right90`
+    /// (407b6fa3), their generic rifle rows' clips (from samples). Both
+    /// nodes run the one standing step (0x82809D60), whose turns are the
+    /// code's own 110 and 90 degrees whatever the clip's name says, so
+    /// these play as the upright ones do ([`m2_engine::on_foot::Shuffle`]).
+    pub const CROUCH_SHUFFLES: [u32; 2] = [0x791c_c99a, 0x1d53_63b0];
+
     /// The crouched node's aim sweeps (its entries 14 to 26,
     /// [`m2_engine::aim_sweep::CROUCHED_STANDING`] and on): the clips of
     /// the generic rifle rows under those handles (from samples), low, mid
@@ -1015,6 +1027,7 @@ impl FightClips {
             aim_gaits: Self::AIM_GAITS.map(find),
             crouch_gaits: Self::CROUCH_GAITS.map(find),
             prone: find(Self::PRONE),
+            crouch_shuffles: Self::CROUCH_SHUFFLES.map(find),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
             getup: find(Self::GETUP),
@@ -1357,6 +1370,7 @@ impl FightClips {
         .chain(self.aim_gaits)
         .chain(self.crouch_gaits)
         .chain(self.aim_shuffles)
+        .chain(self.crouch_shuffles)
         .flatten()
     }
 }
@@ -3894,13 +3908,15 @@ impl Npc {
         // body, he would hold the rifle ready ([`AIM_ARC`]); the shuffle
         // that starts at once takes him round aimed (inferred: the 360's
         // AI holding its aim state, +0x15EC, at its target throughout).
-        // Crouched, his feet turn without a shuffle clip (not ported: the
-        // crouched node's own shuffles, `Crouch_Aim_Shuffle_Left90` and
-        // `..._Right90`, turn other angles).
-        let shuffles = if self.rig.sweep_clips().is_some() && !self.rig.crouched {
-            clips
-                .aim_shuffles
-                .map(|c| c.map(|c| (c, self.rig.clips[c].info.duration)))
+        // Crouched, the crouched node's own shuffles
+        // ([`FightClips::CROUCH_SHUFFLES`]), where he has both.
+        let shuffle_clips = match clips.crouch_shuffles {
+            [Some(l), Some(r)] if self.rig.crouched => [Some(l), Some(r)],
+            _ if self.rig.crouched => [None; 2],
+            _ => clips.aim_shuffles,
+        };
+        let shuffles = if self.rig.sweep_clips().is_some() {
+            shuffle_clips.map(|c| c.map(|c| (c, self.rig.clips[c].info.duration)))
         } else {
             [None; 2]
         };
@@ -8367,6 +8383,19 @@ pub(crate) mod tests {
         tower.hardpoints.clear();
         people.raise_alarms(std::slice::from_ref(&tower));
         assert!(people.npcs.iter().all(|n| n.alarm.is_none()));
+    }
+
+    /// The crouched shuffles are their own clips, kept for rebinding.
+    #[test]
+    fn the_crouched_shuffles_are_their_own() {
+        let clips = FightClips {
+            crouch_shuffles: [Some(5), Some(6)],
+            ..FightClips::default()
+        };
+        assert_eq!(clips.all().filter(|c| [5, 6].contains(c)).count(), 2);
+        for h in FightClips::CROUCH_SHUFFLES {
+            assert!(!FightClips::AIM_SHUFFLES.contains(&h));
+        }
     }
 
     /// Lying to fight, the chest drops to 0.35 m and the prone loop is
