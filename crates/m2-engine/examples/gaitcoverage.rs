@@ -44,6 +44,23 @@ const GAIT_KEYS: [(Gait, u32); 5] = [
     (Gait::FullSprint, 0x50ab_fbf3),
 ];
 
+/// Jennifer's fight slots and their key clips (m2-alpha
+/// `FightClips::TABLE_KEYS`).
+const SLOT_KEYS: [(&str, u32); 12] = [
+    ("aim", 0x0163_f2aa),
+    ("ready", 0x178a_5642),
+    ("run", 0xe340_14c3),
+    ("jump", 0xc846_e6fd),
+    ("take-off", 0xdaf7_966f),
+    ("standing take-off", 0x3aee_9ae8),
+    ("land", 0xfe10_b04e),
+    ("standing land", 0xbe97_1f8f),
+    ("throw", 0xec6f_fa31),
+    ("bash", 0xfe47_371e),
+    ("low bash", 0x0ae1_9446),
+    ("die", 0x479c_4a51),
+];
+
 /// The 360 locomotion node's handle for each moving gait, as the alpha's
 /// gaits play them (`m2_engine::blend`): its jog is the alpha's run, its
 /// run the alpha's sprint, its sprint the full sprint. The standing
@@ -290,6 +307,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             jennifer,
             &mut tally,
         );
+    }
+
+    // Jennifer's fight slots: each slot's key clip (her pick by name,
+    // the likeliest of its list; m2-alpha `FightClips::TABLE_KEYS`)
+    // against what the table gives her: by the slot's action's handle
+    // where the 360 code names the action (`hero_action::SLOT_ACTIONS`),
+    // else by the key's first row.
+    {
+        let actions =
+            AnimationTable::parse(&source.asset(table::ACTIONS, table::ANIMATION_TABLE_TYPE)?)?;
+        let model = db.get("Jen").and_then(|i| i.model).unwrap_or(PEOPLE_MODEL);
+        let who = db
+            .animation_set("Jen")
+            .unwrap_or((name_hash("Hero"), name_hash("Jennifer")));
+        let skeleton = Skeleton::from_nodes(&source.model(model)?.parse()?.nodes);
+        let clips = load_clips_where(&mut source, &skeleton, |_| true)?;
+        let on_rig: HashSet<u32> = clips.iter().map(|c| c.hash).collect();
+        let fits = |c: u32| on_rig.contains(&c);
+        let (mut same, mut differ, mut none) = (0, 0, 0);
+        for (slot, key) in SLOT_KEYS {
+            let handle = m2_engine::hero_action::slot_action(slot)
+                .and_then(|a| table::action_handle(&actions, a.stance, a.action));
+            let pick = match handle {
+                Some(h) => table::handle_clip(&t, h, who, table::RIFLE, fits),
+                None => table::character_clip(&t, key, who, table::RIFLE, fits),
+            };
+            let verdict = match &pick {
+                None => {
+                    none += 1;
+                    "none"
+                }
+                Some(p) if p.clip == key => {
+                    same += 1;
+                    "same"
+                }
+                Some(_) => {
+                    differ += 1;
+                    "differ"
+                }
+            };
+            println!(
+                "slot Jen	{slot}	key {key:08x}	{}	{verdict}",
+                pick.map_or("table none".to_owned(), |p| format!(
+                    "table {:08x} row {} {:?} handle {:08x}{}",
+                    p.clip,
+                    p.row,
+                    p.by,
+                    p.handle,
+                    if handle.is_some() { " (action)" } else { "" }
+                ))
+            );
+        }
+        eprintln!("Jennifer's slots: {same} same, {differ} differ, {none} none");
     }
 
     // The people: Jennifer's skeleton and every clip, picked by speed,
