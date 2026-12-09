@@ -1159,23 +1159,21 @@ the Y seat switch and armed-seat cycle in vehicles (#716); the engine
 load's 3/s ease (#630); the fixed 0.6 rumble on both motors (#729); the
 binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 
-**From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
-- Player healing 4 s / 25 a second (`combat.rs`, queue 1).
-- Vehicle disguise model in `disguise.rs` (queue 2).
-- Eight sea waves in `shader.rs` (queue 3; #1062 replaces it).
-- Laser lock `LASE_TIME` 1.5 s (`support.rs`, queue 7).
-- Delivery helicopter flight in `flights.rs` (queue 8).
-- `STILL` 0.01 m/s standing test (`blend.rs`, queue 4; a misread, not a guess).
-- Passers-by at fixed points, `MAX_WALKERS` 24, `MAX_SOLDIERS` 48, 450/500 m (`npc.rs`, queue 35); pursuer `VANISH` 900 m (queue 37).
-- Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32).
-- HVT subdue `SUBDUE_SECONDS`, carry pose and `LOAD_REACH` (`npc.rs`, `mission.rs`, queue 38 and 39).
-- Bash repeat gap `BASH_GAP` 0.8 s (`combat.rs`, queue 42).
-- Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46).
+**From the deep reads (rounds 56 to 77)**, ranked in the port queue above
+(refreshed 2026-12-09: healing #1064, the disguise model #1063, the sea
+waves #1062 and `STILL` are on main; each line left names the open PR
+that replaces it):
+- Laser lock `LASE_TIME` 1.5 s (`support.rs`, queue 7; #1067).
+- Delivery helicopter flight in `flights.rs` (queue 8; #1070, #1078).
+- Passers-by at fixed points, `MAX_WALKERS` 24, `MAX_SOLDIERS` 48, 450/500 m (`npc.rs`, queue 35; #1085, #1108, #1113); pursuer `VANISH` 900 m (queue 37; #1041).
+- Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32; #1079).
+- HVT subdue `SUBDUE_SECONDS`, carry pose and `LOAD_REACH` (`npc.rs`, `mission.rs`, queue 38 and 39; #1089, #1090).
+- Bash repeat gap `BASH_GAP` 0.8 s (`combat.rs`, queue 42; #1083).
+- Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46; #1066).
+- Unlisted until now, no PR: a rocket's own `Damage` done within an invented 0.5 m of where it bursts (`game.rs` `ROCKET_HIT`; the 360's hit, 0x82296940, deals a projectile's damage to the object its ray struck, through 0x8228D270); civilians running from blasts within an invented 40 m (`combat.rs` `BLAST_PANIC_RANGE`; the 360's startle message 0x87BE5457 is posted only by the weapon-fire hearing pass 0x822FA410, so a blast's startle comes some other way, not traced); a killing round's 2 m/s shove (`combat.rs` `SHOT_PUSH`; no consumer traced).
 
 **Ragdolls and falls**
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
-- Spawned people snap to the ground instead of falling from where they
-  are created (#727, #729); #735 ports the 360's drop.
 - Collapse knockdown: tested against the building's oriented box, with
   lines from the chest (#731).
 - Civilian casualty meter: +0xFF4 taken as 0, `ResolveCivCasualty`'s cause
