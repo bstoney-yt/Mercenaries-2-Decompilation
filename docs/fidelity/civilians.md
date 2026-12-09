@@ -205,6 +205,15 @@ Traced:
   it arrives.
 - `RunInDir` runs **10 m** straight along its direction and ends after
   **2 s**.
+- How the parts are chosen (2026-12-09, traced): `Flee` uses the weighted
+  selector (0x822FCE78). `RunInPanic` wants 3 once its block has passed
+  and never ends itself; `Cower` wants 1 once its block has passed;
+  `RunInDir` wants 1 while set. A plain panic frees `RunInPanic`, so it
+  runs at once. After a vehicle's near miss (`PanicFrom`) both are
+  blocked, so they run aside for 2 s, stand, then at 8 s run (3 in 4) or
+  cower (1 in 4). The `Flee` step keeps `Cower` blocked while the
+  person's controller record (+0x1C, +0x24) is 0x4294EBA2 (not
+  ported). Ported in `m2-alpha` `ped_panic.rs`.
 - `AIPed_PickPanicSet` (0x82300768) picks one of two animation sets (the
   first unless the person's record, table 0x8365385C, is of kind
   0x6D8A40BB or 0x1AAF8C7D).
