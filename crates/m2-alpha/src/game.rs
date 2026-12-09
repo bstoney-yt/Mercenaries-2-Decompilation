@@ -1267,6 +1267,9 @@ impl Game {
                 self.scene
                     .people
                     .set_authored_relations(&world.index.template_db.relations);
+                self.scene.people.set_chatter(&world.index.template_db);
+                self.scene.people.her_word =
+                    Some(m2_assets::name_hash(self.scene.hero.base_template()));
                 if self.scene.people.spawner_slots.len() != world.index.spawner_slots.len() {
                     self.scene.people.spawner_slots = world.index.spawner_slots.clone();
                 }
