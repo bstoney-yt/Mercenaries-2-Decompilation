@@ -2955,29 +2955,25 @@ impl MissionLink {
             }
         }
         lap.mark("scripts: states");
-        // Her infractions against the factions, tallied for their
-        // witnesses; then the AI manager's reporter slots pick at most one
-        // reporter a faction, the best scorer near her that is not busy,
-        // a faction waiting 120 s from the start of its last report
+        // Her deeds, as each witness of the victim's faction tallied them
+        // ([`crate::npc::People::witness`], 0x822DEFC0); then the AI
+        // manager's reporter slots pick at most one reporter a faction,
+        // the best scorer near her by his own tally, a faction waiting
+        // 120 s from the start of its last report
         // ([`m2_engine::reporters`], 0x822F7158).
         for inf in game.scene.people.take_infractions() {
-            mission.record_infraction(crate::npc::faction_label(inf.faction), inf.kind);
+            eprintln!(
+                "mission: {} against {}: {} witness(es) tally it",
+                inf.kind().name(),
+                crate::npc::faction_label(inf.faction),
+                inf.witnesses
+            );
         }
         {
             use m2_engine::reporters::{Candidate, NEAR_FLAT, NEAR_HEIGHT, ReportEvent};
-            let (config, delays, totals) = {
+            let (config, delays) = {
                 let mut w = mission.world().borrow_mut();
-                let totals: HashMap<String, f32> = w
-                    .reports
-                    .seen
-                    .iter()
-                    .map(|(f, k)| (f.clone(), k.values().map(|&n| n as f32).sum()))
-                    .collect();
-                (
-                    w.reports.init,
-                    std::mem::take(&mut w.reports.delays),
-                    totals,
-                )
+                (w.reports.init, std::mem::take(&mut w.reports.delays))
             };
             let c = &mut game.report_slots.config;
             if let Some(n) = config.0 {
@@ -3003,10 +2999,7 @@ impl MissionLink {
                 .filter_map(|n| {
                     let f = n.faction.filter(|&f| f != "Vza")?;
                     let who = n.spawn.filter(|g| !reporting.contains(g))?;
-                    let total = totals
-                        .get(crate::npc::faction_label(f))
-                        .copied()
-                        .unwrap_or(0.0);
+                    let total = n.tally.total();
                     let near = her.is_some_and(|h| {
                         let d = n.character.position - h;
                         d.with_y(0.0).length() <= NEAR_FLAT && d.y.abs() <= NEAR_HEIGHT
@@ -3026,19 +3019,23 @@ impl MissionLink {
             for e in events {
                 match e {
                     ReportEvent::Start { who, .. } => {
-                        let Some(f) = game
+                        let Some((f, tally)) = game
                             .scene
                             .people
                             .npcs
                             .iter()
                             .find(|n| n.spawn == Some(who))
-                            .and_then(|n| n.faction)
+                            .and_then(|n| Some((n.faction?, n.tally)))
                         else {
                             continue;
                         };
                         let label = crate::npc::faction_label(f);
-                        if mission.begin_report(who, label) {
-                            eprintln!("mission: {who:#x} of {label} reports her");
+                        if mission.begin_report(who, tally) {
+                            eprintln!(
+                                "mission: {who:#x} of {label} reports her: {} deed(s), total {:.2}",
+                                tally.deeds(),
+                                tally.total()
+                            );
                             game.reporters.push((who, f, 0.0));
                         } else {
                             eprintln!("mission: {who:#x} of {label} was turned down as a reporter");
@@ -3143,6 +3140,11 @@ impl MissionLink {
         // inferred: the next tick); the faction manager's own timer
         // finishes his report.
         let mut through = Vec::new();
+        for &(g, _, _) in &game.reporters {
+            if let Some(n) = game.scene.people.npcs.iter().find(|n| n.spawn == Some(g)) {
+                mission.update_report_tally(g, n.tally);
+            }
+        }
         for (g, _, t) in &mut game.reporters {
             let before = *t;
             *t += dt;
@@ -3155,6 +3157,32 @@ impl MissionLink {
             mission.report_through(g);
         }
         for (g, done) in mission.take_report_ends() {
+            // `Report.Completed` clears the tallies of his whole faction
+            // (0x822F6E18), so the same deeds are not reported twice.
+            let faction = game
+                .reporters
+                .iter()
+                .find(|r| r.0 == g)
+                .map(|r| r.1)
+                .or_else(|| {
+                    let npcs = &game.scene.people.npcs;
+                    npcs.iter()
+                        .find(|n| n.spawn == Some(g))
+                        .and_then(|n| n.faction)
+                });
+            if done && let Some(f) = faction {
+                let mut cleared = 0;
+                for n in game.scene.people.npcs.iter_mut() {
+                    if n.faction == Some(f) && n.tally.deeds() > 0 {
+                        n.tally.clear();
+                        cleared += 1;
+                    }
+                }
+                eprintln!(
+                    "mission: {} reported: {cleared} tallies of theirs cleared",
+                    crate::npc::faction_label(f)
+                );
+            }
             game.reporters.retain(|r| r.0 != g);
             game.report_slots.end(g);
             eprintln!(

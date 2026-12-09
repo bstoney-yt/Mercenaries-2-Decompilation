@@ -2872,6 +2872,8 @@ impl Game {
                 })
                 .unzip();
             self.scene.people.vehicles_near(&cars);
+            let driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            self.scene.people.her_car = which.iter().position(|&i| Some(i) == driven);
             let run_over = self
                 .scene
                 .people

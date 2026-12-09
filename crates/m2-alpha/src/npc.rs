@@ -1407,6 +1407,9 @@ pub struct Npc {
     /// She killed them (her shots, blasts or vehicle): the scripts hear
     /// who killed them ([`People::her_kills`]).
     pub killed_by_her: bool,
+    /// What they hold against her: the deeds of hers they perceived
+    /// ([`People::witness`], 0x822DEFC0), which their reporter reports.
+    pub tally: m2_engine::infractions::Tally,
     /// A story character (placed by a layer, not fighting: `Carmona`):
     /// the scripts', they stay where they are put and never run.
     pub held: bool,
@@ -1950,6 +1953,7 @@ impl Npc {
             post_at: None,
             returning: false,
             hurt_by_her: false,
+            tally: m2_engine::infractions::Tally::default(),
             killed_by_her: false,
             reported_dead: false,
             gun: None,
@@ -5066,6 +5070,13 @@ pub struct People {
     /// What she did to the factions' people since the mission last took
     /// them ([`People::take_infractions`]), for their reporters.
     pub infractions: Vec<Infraction>,
+    /// Deeds of hers not yet perceived ([`People::witness`]).
+    deeds: Vec<Infraction>,
+    /// The car she drives, as an index into what [`People::traffic`] is
+    /// given: its hits on people are her deeds.
+    pub her_car: Option<usize>,
+    /// Whether [`People::witness`] has said it is tallying.
+    witness_told: bool,
 }
 
 /// Soldier-seconds near her, by what the soldiers were at (for checking
@@ -5403,17 +5414,45 @@ pub fn faction_of(name: &str) -> Option<&'static str> {
 }
 
 /// Something she did to one of a faction's people, for its witnesses to
-/// report ([`m2_game::report`]).
+/// tally ([`People::witness`]) and report ([`m2_game::report`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Infraction {
     /// The faction, as [`faction_of`] has it.
     pub faction: &'static str,
-    /// `DamagePerson` or `DestroyPerson` (a [`m2_game::report::KINDS`] key).
-    pub kind: &'static str,
+    /// The deed event ([`m2_engine::infractions::DAMAGE`] for her vehicle
+    /// hitting them, [`m2_engine::infractions::DESTROY`] for their death).
+    pub event: u32,
     /// Where the victim was.
     pub at: Vec3,
     /// The victim's spawn entity, if a layer's.
     pub victim: Option<u32>,
+    /// How many of the faction's people perceived and tallied it.
+    pub witnesses: usize,
+}
+
+impl Infraction {
+    /// The kind it is tallied as (the victims are people).
+    pub fn kind(&self) -> m2_engine::infractions::Kind {
+        m2_engine::infractions::Kind::of(self.event, true)
+    }
+
+    /// How far it is perceived from: a person's death as the object event
+    /// of the death queue (heard from [`m2_engine::stimulus::OBJECT_EVENT_HEARD`]),
+    /// a vehicle's hit as a person's contact of size
+    /// [`m2_engine::infractions::PERSON_CONTACT_SIZE`] (heard from 50 m,
+    /// [`m2_engine::stimulus::crash_radii`]). Inferred: the minds' own
+    /// hearing of those stimuli is taken as within their heard radius.
+    pub fn heard(&self) -> f32 {
+        if self.event == m2_engine::infractions::DESTROY {
+            m2_engine::stimulus::OBJECT_EVENT_HEARD
+        } else {
+            m2_engine::stimulus::crash_radii(
+                m2_engine::infractions::PERSON_CONTACT_SIZE,
+                m2_engine::stimulus::CRASH_DIAGONAL,
+            )
+            .0
+        }
+    }
 }
 
 /// The faction's label as the faction manager names it (`Object.HasLabel`
@@ -5899,6 +5938,8 @@ impl People {
             }
             let start = m2_engine::ai_target::Attitude::new(self.relation(side, PMC));
             let n = &mut self.npcs[i];
+            n.tally
+                .add(m2_engine::infractions::Kind::SpecialEvent, amount);
             let was = n.her_attitude.unwrap_or(start);
             n.her_attitude = Some(m2_engine::ai_target::Attitude(
                 (was.0 - amount * INFRACTION_COST).clamp(-100.0, 100.0),
@@ -6452,6 +6493,46 @@ impl People {
         }
     }
 
+    /// Her deeds as their faction's people perceive them: each alive
+    /// member of the victim's faction within its heard radius
+    /// ([`Infraction::heard`]), and the victim if still alive, tallies it
+    /// (`AiPercept_RecordInfraction` 0x822DEFC0: the victim of the
+    /// agent's faction, the attacker of another; a person has no
+    /// `FactionValue`, so the amount is the event's, 1).
+    pub fn witness(&mut self) {
+        use m2_engine::infractions::{Deed, Victim};
+        if !self.witness_told {
+            self.witness_told = true;
+            eprintln!("witness: her deeds are tallied by each witness of the victim's faction");
+        }
+        for mut d in std::mem::take(&mut self.deeds) {
+            let heard = d.heard();
+            let deed = Deed {
+                event: d.event,
+                amount: 1.0,
+                victim: Victim::Person,
+            };
+            for n in self.npcs.iter_mut().filter(|n| n.alive) {
+                let own = d.victim.is_some() && n.spawn == d.victim;
+                if n.faction != Some(d.faction)
+                    || !(own || n.character.position.distance(d.at) <= heard)
+                {
+                    continue;
+                }
+                if n.tally.record(deed).is_some() {
+                    d.witnesses += 1;
+                }
+            }
+            eprintln!(
+                "witness: {} against {} tallied by {} of theirs",
+                d.kind().name(),
+                faction_label(d.faction),
+                d.witnesses
+            );
+            self.infractions.push(d);
+        }
+    }
+
     /// The pursuits: a faction member she hurt starts one for their
     /// faction ([`PURSUIT_SECONDS`]), and each runs down by `dt`.
     fn pursue(&mut self, dt: f32) {
@@ -6459,22 +6540,19 @@ impl People {
         for n in &mut self.npcs {
             let Some(f) = n.faction else { continue };
             let hurt = std::mem::take(&mut n.hurt_by_her);
-            if hurt {
-                // What a witness of theirs reports: hurt, or killed.
-                let kind = if n.alive {
-                    "DamagePerson"
-                } else {
-                    "DestroyPerson"
-                };
-                if n.alive || !n.reported_dead {
-                    n.reported_dead |= !n.alive;
-                    self.infractions.push(Infraction {
-                        faction: f,
-                        kind,
-                        at: n.character.position,
-                        victim: n.spawn,
-                    });
-                }
+            // Their death is a deed of hers their faction's witnesses
+            // tally (the death queue's object event, event 1); a hurt
+            // that doesn't kill is not one (rounds' impacts make none:
+            // 0x822DF388), her vehicle's hits are ([`Self::traffic`]).
+            if !n.alive && !n.reported_dead && (hurt || n.killed_by_her) {
+                n.reported_dead = true;
+                self.deeds.push(Infraction {
+                    faction: f,
+                    event: m2_engine::infractions::DESTROY,
+                    at: n.character.position,
+                    victim: n.spawn,
+                    witnesses: 0,
+                });
             }
             if hurt && !n.provoked {
                 n.provoked = true;
@@ -6504,6 +6582,7 @@ impl People {
         if self.pursuit.len() != before || self.npcs.iter().any(|n| n.provoked && !n.soldier) {
             self.refresh_sides();
         }
+        self.witness();
     }
 
     /// A rider of template `template` (its own model `model`) put out of
@@ -7079,6 +7158,8 @@ impl People {
         let human = m2_assets::name_hash("Human");
         let kind = m2_assets::name_hash(m2_engine::durability::RAM_KIND);
         let mut killed = 0;
+        let her_car = self.her_car;
+        let mut deeds = Vec::new();
         for (car, &(at, velocity, (lo, hi), mass)) in cars.iter().enumerate() {
             let speed = velocity.length();
             if speed < RUN_OVER {
@@ -7102,6 +7183,19 @@ impl People {
                     });
                     if damage >= VEHICLE_HIT_GIVES_AWAY && !self.vehicle_hits.contains(&car) {
                         self.vehicle_hits.push(car);
+                    }
+                    // Her car's hit is a contact deed against their
+                    // faction (event 0; a person's contact counts whole).
+                    if her_car == Some(car)
+                        && let Some(f) = n.faction
+                    {
+                        deeds.push(Infraction {
+                            faction: f,
+                            event: m2_engine::infractions::DAMAGE,
+                            at: p,
+                            victim: n.spawn,
+                            witnesses: 0,
+                        });
                     }
                     if n.hurt(damage, push) {
                         killed += usize::from(n.soldier);
@@ -7151,6 +7245,7 @@ impl People {
                 }
             }
         }
+        self.deeds.extend(deeds);
         killed
     }
 
@@ -10694,6 +10789,68 @@ pub(crate) mod tests {
             m.scared_step(1.0 / 60.0);
         }
         assert!(m.face.plays(SCARED) && m.scared.is_some_and(|s| s < 0.0));
+    }
+
+    #[test]
+    fn her_deeds_are_tallied_by_the_victims_faction_within_hearing() {
+        use m2_engine::infractions::Kind;
+        let stroll = || Brain::Wander {
+            home: Vec3::ZERO,
+            target: Vec3::ZERO,
+            wait: 10.0,
+        };
+        let mut people = People::default();
+        // The victim in the car's path, and OC people 30, 45 and 60 m off,
+        // and a Chinese one 5 m off.
+        for (x, f) in [
+            (0.3, "Oil"),
+            (30.0, "Oil"),
+            (45.0, "Oil"),
+            (60.0, "Oil"),
+            (5.0, "Chi"),
+        ] {
+            let at = if x < 1.0 {
+                Vec3::new(x, 0.0, 1.5)
+            } else {
+                Vec3::new(x, 0.0, 0.0)
+            };
+            let mut n = Npc::new(0, &rig(), at, 0.0, stroll(), None);
+            n.landed = true;
+            n.faction = Some(f);
+            people.npcs.push(n);
+        }
+        let bounds = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 1.5, 2.0));
+        let car = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 10.0), bounds, 1000.0);
+        // Not her car: the hit is no deed of hers.
+        people.traffic(&[car], None);
+        assert!(people.deeds.is_empty());
+        // Her car: the hit (event 0) is heard from 50 m, the death
+        // (event 1) from 40 m.
+        let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 1.5), 0.0, stroll(), None);
+        n.landed = true;
+        n.faction = Some("Oil");
+        people.npcs[0] = n;
+        people.her_car = Some(0);
+        people.traffic(&[car], None);
+        assert!(!people.npcs[0].alive);
+        people.pursue(0.1);
+        let tallies: Vec<_> = people.npcs.iter().map(|n| n.tally).collect();
+        assert_eq!(tallies[1].get(Kind::DamagePerson), (1, 1.0));
+        assert_eq!(tallies[1].get(Kind::DestroyPerson), (1, 1.0));
+        assert_eq!(tallies[1].total(), 2.0);
+        assert_eq!(tallies[2].total(), 1.0, "45 m: the hit only");
+        assert_eq!(tallies[3].deeds(), 0, "60 m: neither");
+        assert_eq!(tallies[4].deeds(), 0, "another faction");
+        let inf = people.take_infractions();
+        assert_eq!(
+            inf.iter()
+                .map(|i| (i.kind(), i.witnesses))
+                .collect::<Vec<_>>(),
+            [(Kind::DamagePerson, 2), (Kind::DestroyPerson, 1)]
+        );
+        // Her deeds are told once.
+        people.pursue(0.1);
+        assert!(people.take_infractions().is_empty());
     }
 
     #[test]
