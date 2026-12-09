@@ -3938,11 +3938,10 @@ impl Npc {
             let v = self.character.velocity;
             v.x.atan2(v.z)
         });
-        self.rig.aim_walk = if ahead {
-            self.rig.aim_walk.step(heading.map(|h| h - self.facing))
-        } else {
-            m2_engine::on_foot::AimLegs::Still
-        };
+        // The node picks forwards or backwards whether he aims or not
+        // (0x828071A8): unaimed, backwards plays its backward gait whole
+        // ([`crate::scene::Rig::hold_rifle`]).
+        self.rig.aim_walk = self.rig.aim_walk.step(heading.map(|h| h - self.facing));
         // Standing in a fight, his feet stay put while his body turns,
         // until they are past 60 degrees from it or the way he wants to
         // face (at her) is: then he shuffles round, aiming

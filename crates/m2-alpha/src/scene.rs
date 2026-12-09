@@ -1110,6 +1110,18 @@ impl Rig {
             self.animator.set_upper(None);
             return;
         }
+        // Not aiming and going backwards, the node's backward state still
+        // plays its backward gaits (0x82809468: the list's entries 5, 3
+        // and 1, the `Upright_Aim_*Backward` handles; from the 360 code),
+        // over the whole body, its aim sweeps faded out.
+        if let Some(clip) = backward_clip(clips, gait, back, carry) {
+            self.gait = gait;
+            self.play_gait(clip);
+            self.two_handed = true;
+            self.aim = None;
+            self.animator.set_upper(None);
+            return;
+        }
         let (whole, upper) = rifle_clips(gait, carry, clips, self.gait_clip(Gait::FullSprint));
         match whole {
             Some(clip) => {
@@ -4629,6 +4641,15 @@ fn ground(
 /// hands, nothing over it ([`Rig::hold_rifle`]). `full_sprint` is the 360's sprint's
 /// clip, where the rig has its own (`gait` comes as [`Gait::Sprint`]
 /// where it has not).
+/// Unaimed and walking backwards (`back`), the upright node's backward
+/// gait for `gait`, if the rig has it.
+fn backward_clip(clips: &npc::FightClips, gait: Gait, back: bool, carry: Carry) -> Option<usize> {
+    if carry == Carry::Aim || !back || gait == Gait::Idle {
+        return None;
+    }
+    clips.aim_gaits[npc::FightClips::aim_gait_index(gait, true)]
+}
+
 /// A soldier's aim movement clip for aim gait `index`
 /// ([`npc::FightClips::aim_gait_index`]): crouched (with the crouched
 /// sweeps), the crouched stance's where he has it, else the upright one.
@@ -4737,6 +4758,32 @@ mod tests {
     /// both hands; the walk and the alpha's sprint (the 360's run) play
     /// their own gait clips with nothing over them, the jog its low
     /// two-handed run, and aiming the aim's arms.
+    /// Unaimed, going backwards plays the backward gait; forwards, standing
+    /// or aiming, not.
+    #[test]
+    fn unaimed_backwards_plays_the_backward_gait() {
+        let clips = npc::FightClips {
+            aim_gaits: [
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            backward_clip(&clips, Gait::Walk, true, Carry::Ready),
+            Some(5)
+        );
+        assert_eq!(backward_clip(&clips, Gait::Run, true, Carry::Low), Some(6));
+        assert_eq!(backward_clip(&clips, Gait::Walk, false, Carry::Ready), None);
+        assert_eq!(backward_clip(&clips, Gait::Idle, true, Carry::Ready), None);
+        assert_eq!(backward_clip(&clips, Gait::Walk, true, Carry::Aim), None);
+    }
+
     /// Fighting crouched a soldier's legs play the crouched stance's aim
     /// movement; standing, or without the crouched clip, the upright one.
     #[test]
