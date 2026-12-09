@@ -46,7 +46,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P5](#p5) | Collision materials: friction and restitution per surface not read | Behavioral | P3 | Data, Ghidra |
 | [P6](#p6) | Projectile guidance law, drag and range not established from code | Behavioral | P3 | Ghidra |
 | [P7](#p7) | Props as bodies: the fake-prop mass changer, prop-to-prop and prop-to-person contacts, crash rules on island objects' bodies | Behavioral | P2 | Ghidra, footage |
-| [P8](#p8) | Fast-mover sweep: the 360's per-body anti-tunnelling cast and plane limit vs. Rapier CCD on every body | Behavioral | P3 | Ghidra, footage |
+| [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
@@ -858,7 +858,8 @@ reported there.
 2. **Ours:** Rapier's continuous collision (`ccd_enabled`) is on for every loose piece, gun, vehicle chassis, turret body and ragdoll body (`Physics::add_piece`, `add_gun`, `add_vehicle_turned`, `add_asset_ragdoll`, `add_ragdoll`). It applies Rapier's own sweep every step and its own speed rule; it has none of the 360's period, factor, size or plane limit.
 3. **Difference:** Not measured. Expected: the port sweeps more often and on different terms; a fast body's stop at a thin wall may differ.
 4. **Likely cause:** Rapier's CCD stands in; the 360's sweep was found only while tracing the trailers (#769).
-5. **Evidence:** 360 code as listed. The factor 0x820F9644, the bound 0x820D9F18, and the size each body's sweep is given are not read. The limit in 0x821A0C00 is vector code.
+5. **Evidence:** 360 code as listed. **Read (2026-12-09):** the factor 0x820F9644 is 3.75; the bound 0x820D9F18 is 100 (squared, so 10 m); the size is 0.5 (0x820D9EDC) of the smallest side of the body's box (0x82170500), and a kind-4 sweep (vtable 0x820C9488, for an object whose 0x83651AE4 record is 1) has a floor of 0.001. Bodies whose shape kind is 6 or 7 get none. The limit in 0x821A0C00 is still vector code.
+   **Ported (2026-12-09):** the rule drives Rapier's continuous collision per body (`physics::Sweep`, `Physics::sweep_fast_movers`): on only while speed × step × 3.75 is over the sweep's size, decided one call in three. Rapier's own sweep still stands in for the cast and the plane limit, and the 10 m bound is not applied.
 6. **Correction:** Read the constants and the limit. Then either drive Rapier's CCD per body by the 360's rule (the size, the factor, every third step), or port the sweep and its plane limit and turn Rapier's CCD off.
 7. **Verification:** A thin-wall test: a body at the 360's threshold speed against a 0.1 m wall. Footage or Xenia of a flung wreck or debris against a fence (#728's wreck spot).
 8. **Risk:** Medium. It changes every fast body's collisions: wrecks, debris, ragdolls and vehicles at speed.
