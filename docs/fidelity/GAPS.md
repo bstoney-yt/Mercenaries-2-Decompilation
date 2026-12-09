@@ -1187,10 +1187,10 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
 - Spawned people snap to the ground instead of falling from where they
   are created (#727, #729); #735 ports the 360's drop.
-- Collapse knockdown: tested against the building's model box, not its
-  shape (#731). The lines now start at the feet, the person's object
-  position (vfunc +0x3C, 0x82181BB0), and the query takes the capsule's
-  box.
+- Collapse knockdown: a model with no collision shape is tested against
+  its box. (The lines now meet the building's own collision shape,
+  0x8216E330, start at the feet, vfunc +0x3C, and the query takes the
+  capsule's box.)
 - Civilian casualty meter: +0xFF4 taken as 0, `ResolveCivCasualty`'s cause
   passed as nil, the person's own random stream for the time down (#731).
 
