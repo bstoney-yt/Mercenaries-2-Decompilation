@@ -287,6 +287,25 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
 - Pick modes 5 to 8 by the owner's health x 100 (0x822499B0, 0x822493F0,
   0x82249508; `spawner_look::by_health`), with the owner's fraction for
   hardpoint and seat spawners and 1 for the rest.
+- The layers' own squad members (2026-12-09, `m2-game` `links::squad_unit_links`,
+  `Ai.Squad`): a `SquadUnitLink` record is owned by a placed unit and
+  its extra word (loader 0x823A1918) names the squad, entered in the
+  squad link table 0x8365269C. `AddUnit` (0x82313C30) drops the unit's
+  links, enters one naming the squad and sets its mind's +0xC34; a
+  mind's start (0x822F9F38) takes its first link the same way. A squad's
+  members are the links naming it, for the room test (0x822405A8) and
+  `lua_Ai_Squad` (0x82310428) alike, whose actions are told by their
+  names' hashes: `AddUnit`, `AddUnits`, `RemoveUnit`, `RemoveSquad`,
+  `GetUnits`, `GetActiveUnits` (those with an `Ai` component, table
+  0x836535B0; inferred: alive), `GetUnitCount`, `GetActiveUnitCount`.
+  The port's `Ai.Squad` used a name guess (`<p>.vzsquad1` = the people
+  named `<p>.vz1`), which finds 11 of the data's 57 links (7 squads; none
+  of PmcCon001's 35, not OilCon001's officer); the links find all.
+  Inferred: units in guid order. Not ported: the squad's most members
+  (0x082BB08F, `Max`), its move order (0x7481E995) and 0xF9E6FB73; what
+  reads a mind's +0xC34; spawners' hand-overs entering their link in the
+  scripts' table (the alpha's `Npc::squad` counts them); the placed
+  squads have no `SquadSource`, so no spawner room changes.
 - Caps of 48 soldiers and 24 walkers stay (invented).
 - Path groups place `PathCount` people along the path (the 360's rule).
 - Traffic spawners still use field 56 as a reach (`Spawner::reach`).
@@ -294,8 +313,7 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   (+0x48; the owner's whole health stands for it), the rise-in helper
   object (template 0x2A8EFC41) with its seat and 0.8 s slide, putting
   the one sent into the owner's seat and asking them out (they stand at
-  the hardpoint), the layers' own `SquadUnitLink` people (57, not
-  spawners'), and the start template (field 68; none in the people's data).
+  the hardpoint), and the start template (field 68; none in the people's data).
 ## Port checklist
 
 1. `population.rs`: name fields 36, 40, 48, 56 (leash), 68, 72 (pick

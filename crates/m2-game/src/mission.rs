@@ -371,6 +371,9 @@ pub struct GameData {
     /// The layers' `PhysicalLink` records by parent entity: (link name
     /// hash, child entity) ([`crate::links::physical_links`]).
     pub physical_links: HashMap<u32, Vec<(u32, u32)>>,
+    /// The layers' `SquadUnitLink` records: each unit's squad
+    /// ([`crate::links::squad_unit_links`]).
+    pub squad_links: HashMap<u32, u32>,
     /// The child templates spawned with a template, by its name in lower
     /// case: (link name hash, child template)
     /// ([`crate::links::template_children`]).
@@ -552,6 +555,11 @@ impl GameData {
                     let placements = layer.placements();
                     for (parent, link) in crate::links::physical_links(&layer) {
                         data.physical_links.entry(parent).or_default().push(link);
+                    }
+                    for (unit, squad) in crate::links::squad_unit_links(&layer) {
+                        // A unit's first link: the one a mind's start
+                        // takes (0x822F9F38).
+                        data.squad_links.entry(unit).or_insert(squad);
                     }
                     let mut own = labels_of(layer.component("Label"));
                     for (guid, entity) in layer.names() {
@@ -798,6 +806,7 @@ impl Mission {
             template_labels,
             template_scripts,
             physical_links,
+            squad_links,
             template_children,
             template_cash,
             template_crushers,
@@ -832,6 +841,7 @@ impl Mission {
                 .map(|(a, b, r)| ((a.to_ascii_lowercase(), b.to_ascii_lowercase()), r))
                 .collect();
             w.physical_links = physical_links;
+            w.squad_links = squad_links;
             w.template_children = template_children;
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
@@ -3223,6 +3233,11 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
                         child,
                     });
                 }
+            }
+            // Its squad (`SquadUnitLink`), entered in the squad link table
+            // as it loads (the component's loader 0x823A1918).
+            if let Some(&squad) = w.squad_links.get(&e.guid) {
+                w.squad_units.insert(e.guid, squad);
             }
             if e.script == Some(FRIENDLY_GATE) {
                 w.gates.insert(e.guid);
