@@ -40,9 +40,14 @@ in [roads.md](roads.md).
   0xAB3B572B (Open: its name; Inferred: back to the normal stance).
 - Traced: **turns at a junction** (`RoadFollower_TurnChoices`
   0x822B7DB8). The junction's arms are listed by turn kind: 0 straight
-  on, 1 and 2 the two sides, 3 any other. A lane change to a side is
-  offered only when the gap in progress along the road is under
-  **4.0**.
+  on, 1 and 2 the two sides, 3 any other. Corrected 2026-12-09 (read
+  again): the two sides are offered only when the gap between two of the
+  follower's per-lane values (record +0x188 and +0x178 by the lane's
+  number) is **4.0 or more** (0x820B7B6C), or there is no straight-on
+  arm; under 4.0 only straight on is offered. A side is offered only
+  when its arm carries one of the flags 0xF0000. Kind 3 is used alone
+  when the follower's +0x310 is 1. Open: what the two per-lane values
+  are (inferred: progress along the road).
 - Traced: `Pad_Released` 0x8220D4D8 tells whether a pad button was
   released this frame (it was named before but not cited).
 - The port: AI turret gunners turn at their aimer's pace and wait for
@@ -55,7 +60,7 @@ in [roads.md](roads.md).
 |---|---|---|
 | AI turret aim | from the eye +1.3 m; yaw and pitch inputs; squared error returned | checked 2026-12-09: AI gunners turn their aimer at its own pace and fire only once it reaches the aim within the weapon's AI margin (`combat.rs`, `Aimer::step`, `ai_turret_margin`); the aim is taken from the aimer's pivots, not the gunner's eye +1.3 m |
 | Facing turn | none within 45° | not checked |
-| Junction lane change | only when the progress gap is under 4.0 | not checked |
+| Junction lane change | sides only when the gap is 4.0 or more, or no straight arm | not ported (the port's road driver picks no junction arm by kind) |
 
 ## Port checklist
 

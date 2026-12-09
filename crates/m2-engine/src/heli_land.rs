@@ -11,9 +11,20 @@
 //! first value is whether the search's state is 5, found; then the
 //! window's centre, 0x822CD988).
 //!
-//! Provenance: from the 360 code, but where noted. The objects of kind 6
-//! whose records carry 0x71246D6D, which the 360 leaves out of its upper
-//! clearance check, are not told apart here (none left out).
+//! The upper clearance check passes through trees (from the 360 code:
+//! 0x822CDB60 gathers the bodies in a box the clear radius wide over the
+//! spot, puts every one of kind 6 whose object is labelled `tree`,
+//! 0x71246D6D, on its cast's ignore list with the helicopter, then casts
+//! by 0x822CE820; the lower check, before it, ignores only the
+//! helicopter): [`PilotWorld::column_past_trees`], the trees being the
+//! objects whose template's `Label` is `tree`
+//! ([`crate::world::Templates::trees`]; the island's tree-table trees by
+//! their species' template).
+//!
+//! Provenance: from the 360 code, but where noted. Inferred: that the
+//! clearance casts meet no terrain ([`crate::Physics::sphere_meets_below`]),
+//! and that the body kind 6 the 360 checks covers every placed object
+//! (the kind's meaning is not traced).
 
 use m2_math::glam::Vec3;
 
@@ -299,7 +310,7 @@ impl LandingSearch {
         if world.column(at(self.low), self.low - self.slope, self.step) {
             return Search::Looking;
         }
-        if world.column(at(self.high), self.high - self.low, self.clear) {
+        if world.column_past_trees(at(self.high), self.high - self.low, self.clear) {
             return Search::Looking;
         }
         let found = Search::Found(Vec3::new(self.centre.x, lowest, self.centre.z));
@@ -336,6 +347,73 @@ mod tests {
     fn search(at: Vec3) -> LandingSearch {
         let size = (Vec3::new(-2.0, 0.0, -6.0), Vec3::new(2.0, 3.0, 6.0));
         LandingSearch::new(at, size, 10.0, 1.0, 1.5)
+    }
+
+    /// Level open ground with one tree (`tree`), 1 m across: every
+    /// clearance check it falls in meets it, but the upper one when that
+    /// passes through trees (`past_trees`), as the 360's does.
+    struct Grove {
+        tree: Vec3,
+        past_trees: bool,
+        upper_checks: u32,
+    }
+
+    impl PilotWorld for Grove {
+        fn ground(&mut self, from: Vec3, _: Vec3) -> Option<Vec3> {
+            Some(from.with_y(0.0))
+        }
+        fn sweep(&mut self, _: Vec3, _: Quat, _: Vec3, _: Vec3, _: f32) -> f32 {
+            1.0
+        }
+        fn column(&mut self, top: Vec3, _: f32, radius: f32) -> bool {
+            (self.tree - top).with_y(0.0).length() < radius + 0.5
+        }
+        fn column_past_trees(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
+            self.upper_checks += 1;
+            !self.past_trees && self.column(top, down, radius)
+        }
+    }
+
+    // A tree 8 m from the target is inside the soldier delivery's 13 m
+    // clear radius: the 360's upper check passes through it and lands on
+    // the target; one meeting it (the port before) spirals away from it.
+    #[test]
+    fn the_upper_clearance_check_passes_through_trees() {
+        let zone = DropZone {
+            search_radius: 20.0,
+            inner_radius: 3.0,
+            outer_radius: 13.0,
+            inner_height: 2.0,
+            outer_height: 2.5,
+            height_max: 16.0,
+            water: false,
+            no_height_restriction: false,
+        };
+        let target = Vec3::new(100.0, 0.0, 100.0);
+        let run = |past_trees| {
+            let mut w = Grove {
+                tree: target + Vec3::new(8.0, 0.0, 0.0),
+                past_trees,
+                upper_checks: 0,
+            };
+            let mut s = LandingSearch::drop_zone(target, &zone);
+            for _ in 0..2000 {
+                if let Search::Found(p) = s.step(&mut w) {
+                    return (Some(p), w.upper_checks);
+                }
+                if s.result() == Search::Failed {
+                    break;
+                }
+            }
+            (None, w.upper_checks)
+        };
+        let (spot, checks) = run(true);
+        assert_eq!(spot, Some(target), "on the target past the tree");
+        assert_eq!(checks, 1);
+        let (spot, checks) = run(false);
+        let spot = spot.expect("a spot clear of the tree");
+        assert!((spot - target).length() > 1.0, "{spot}");
+        assert!(checks > 1);
     }
 
     // On level open ground it settles on the target itself once its
