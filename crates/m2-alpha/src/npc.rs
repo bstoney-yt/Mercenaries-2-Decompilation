@@ -591,6 +591,9 @@ pub struct FightClips {
     /// running forward, then walking, jogging and running backward
     /// ([`FightClips::AIM_GAITS`]).
     pub aim_gaits: [Option<usize>; 7],
+    /// Aiming crouched, the legs' gaits, in the same order
+    /// ([`FightClips::CROUCH_GAITS`]).
+    pub crouch_gaits: [Option<usize>; 7],
     /// Aiming upright and standing, the shuffles round to the left and
     /// to the right ([`FightClips::AIM_SHUFFLES`]).
     pub aim_shuffles: [Option<usize>; 2],
@@ -845,6 +848,35 @@ impl FightClips {
         0xcafe_197d,
     ];
 
+    /// The crouched stance's aim movement, in [`Self::AIM_GAITS`]' order:
+    /// entries 6, 4, 2, 0, then 5, 3 and 1 of the crouched locomotion
+    /// node's handle list (0x82B4DBC0, from the 360 code), `Crouch_Aim_Idle`
+    /// (850901f6), `Crouch_Aim_WalkForward` (cdb6b2ca), `..._JogForward`
+    /// (614b2e07), `..._RunForward` (1e07933a), `..._WalkBackward`
+    /// (3a9730a0), `..._JogBackward` (23a7c407) and `..._RunBackward`
+    /// (343e06d0); the clips of their generic rifle rows (from samples,
+    /// the on-foot table; soldiers have no rows of their own for them).
+    pub const CROUCH_GAITS: [u32; 7] = [
+        0x6921_6003,
+        0x396e_42bf,
+        0x4680_24a0,
+        0x62ff_507b,
+        0x9548_27a1,
+        0x2400_9ff4,
+        0x6494_3945,
+    ];
+
+    /// The crouched node's aim sweeps (its entries 14 to 26,
+    /// [`m2_engine::aim_sweep::CROUCHED_STANDING`] and on): the clips of
+    /// the generic rifle rows under those handles (from samples), low, mid
+    /// and high, standing, moving, standing firing and moving firing.
+    pub const CROUCHED_SWEEPS: [[u32; 3]; 4] = [
+        [0x2793_1bc1, 0x5691_0b91, 0x0742_9b13],
+        [0xe8d1_d64c, 0x0706_e0b8, 0x6abf_e5b0],
+        [0x0da8_c5cd, 0xdd08_8cf5, 0xc65e_8717],
+        [0xcd24_1d16, 0xf588_f172, 0x2552_6b1a],
+    ];
+
     /// The upright stance's shuffles round, standing aimed: entries 27
     /// and 28 of its locomotion node's handle list (0x82B4DA98, from the
     /// 360 code), `Upright_Aim_Shuffle_Left110` (daf1c53a) and
@@ -969,6 +1001,7 @@ impl FightClips {
             swim_out: find(Self::SWIM_OUT),
             swim_gaits: Self::SWIM_GAITS.map(find),
             aim_gaits: Self::AIM_GAITS.map(find),
+            crouch_gaits: Self::CROUCH_GAITS.map(find),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
             getup: find(Self::GETUP),
@@ -1302,6 +1335,7 @@ impl FightClips {
         [self.aim, self.ready, self.run_low, self.jump, self.die]
             .into_iter()
             .chain(self.aim_gaits)
+            .chain(self.crouch_gaits)
             .chain(self.aim_shuffles)
             .flatten()
     }
@@ -1741,6 +1775,8 @@ pub fn empty_rig() -> Rig {
         aim: None,
         hands: Default::default(),
         sweeps: Default::default(),
+        crouched_sweeps: Default::default(),
+        crouched: false,
         sweep_upper: false,
         kick: Default::default(),
         aim_legs: false,
@@ -3569,6 +3605,7 @@ impl Npc {
         if hiding || covered {
             self.mover = None;
             self.step = None;
+            self.rig.crouched = false;
         } else {
             // The 360's combat mover (`HumanCombat`'s move block,
             // [`m2_engine::ai_mover`]): it decides to stand, crouch or lie
@@ -3633,6 +3670,9 @@ impl Npc {
             let out = mover.tick(&sense, &mut roll);
             let (mut dest, speed) = (mover.dest, mover.speed);
             let standing = matches!(mover.state(), MoverState::Stand | MoverState::Crouch);
+            // Fighting crouched, his body plays the crouched stance's aim
+            // movement and sweeps ([`crate::scene::Rig::crouched`]).
+            self.rig.crouched = mover.state() == MoverState::Crouch;
             if out.callout {
                 eprintln!(
                     "people: {:08x} closes in ({:08x})",
@@ -3827,7 +3867,10 @@ impl Npc {
         // body, he would hold the rifle ready ([`AIM_ARC`]); the shuffle
         // that starts at once takes him round aimed (inferred: the 360's
         // AI holding its aim state, +0x15EC, at its target throughout).
-        let shuffles = if self.rig.sweep_clips().is_some() {
+        // Crouched, his feet turn without a shuffle clip (not ported: the
+        // crouched node's own shuffles, `Crouch_Aim_Shuffle_Left90` and
+        // `..._Right90`, turn other angles).
+        let shuffles = if self.rig.sweep_clips().is_some() && !self.rig.crouched {
             clips
                 .aim_shuffles
                 .map(|c| c.map(|c| (c, self.rig.clips[c].info.duration)))
@@ -4076,6 +4119,7 @@ impl Npc {
 
     /// Calm again: forgets the fight.
     fn calm(&mut self) {
+        self.rig.crouched = false;
         self.alert = false;
         self.last_seen = None;
         self.unseen = 0.0;
@@ -8297,6 +8341,7 @@ pub(crate) mod tests {
     fn the_aim_gaits_are_kept_for_rebinding() {
         let clips = FightClips {
             aim_gaits: [Some(3), None, Some(5), Some(7), None, None, Some(9)],
+            crouch_gaits: [None; 7],
             ..FightClips::default()
         };
         let all: Vec<usize> = clips.all().collect();
