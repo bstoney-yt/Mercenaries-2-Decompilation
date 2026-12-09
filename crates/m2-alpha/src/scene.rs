@@ -2859,6 +2859,10 @@ impl Scene {
             motion.jump_speed(),
             motion.max_rotation
         );
+        // Carrying someone, her template's carry paces.
+        let carry_paces = templates
+            .and_then(|t| t.carry_paces(hero.template()))
+            .unwrap_or(crate::player::CARRY_PACES);
         let swim_speeds = [swim[0], swim[1], swim[2]];
         let swim_full = swim[2].max(swim[3]);
         // The weapons already loaded were held by the last body's
@@ -2877,6 +2881,7 @@ impl Scene {
             player.speeds = speeds;
             player.swim_speeds = swim_speeds;
             player.swim_full = swim_full;
+            player.carry_paces = carry_paces;
         }
     }
 

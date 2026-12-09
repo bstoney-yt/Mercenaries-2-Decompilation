@@ -1847,6 +1847,29 @@ pub fn human_swim_speeds(db: &Layer<'_>) -> HashMap<u32, [f32; 4]> {
         .collect()
 }
 
+/// Every person template's `_HumanPhysics` `CarryWalkSpeed` and
+/// `CarryJogSpeed`, m/s, by id, where both are given and above 0 (the
+/// paces its locomotion node picks the carry gaits by,
+/// [`crate::blend::carry_gait`]).
+pub fn human_carry_paces(db: &Layer<'_>) -> HashMap<u32, [f32; 2]> {
+    let physics = Table::new(db, "_HumanPhysics");
+    let fields = [name_hash("CarryWalkSpeed"), name_hash("CarryJogSpeed")];
+    physics
+        .records
+        .keys()
+        .filter_map(|&id| {
+            let record = physics.of_template(id).first()?;
+            let mut out = [0.0; 2];
+            for (o, field) in out.iter_mut().zip(fields) {
+                *o = f32::from_bits(physics.word(record, field)?);
+            }
+            out.iter()
+                .all(|v| v.is_normal() && *v > 0.0)
+                .then_some((id, out))
+        })
+        .collect()
+}
+
 /// Every person template's `HumanAnimationSet`: its `Gender` and
 /// `CharacterName` (name hashes: Mattias's `Hero` and `mattias`), which
 /// pick the character's rows of the on-foot animation table

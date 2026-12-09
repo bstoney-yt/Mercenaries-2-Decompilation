@@ -85,6 +85,23 @@ pub const SWIM_FLOAT: f32 = 0.35;
 /// `SwimSprintSpeed` (0x823EAE98: 1, 2, 3 and 5; Jennifer's own are the
 /// same, and every soldier template read gives 2 to jog).
 pub const SWIM_SPEEDS: [f32; 4] = [1.0, 2.0, 3.0, 5.0];
+
+/// Her `CarryWalkSpeed` and `CarryJogSpeed` when her template gives
+/// none: `_HumanPhysics`'s registered defaults (0x823EAE98: 1.5 and 2.9).
+pub const CARRY_PACES: [f32; 2] = [1.5, 2.9];
+
+/// The gait whose carry clip she plays moving `moved` m/s carrying
+/// someone ([`m2_engine::blend::carry_gait`]): standing, the walk, or the
+/// jog ([`crate::held::Moves::carry_clip`] plays its one clip for the jog
+/// and up).
+fn carry_gait(paces: [f32; 2], moved: f32) -> Gait {
+    use m2_engine::blend::LocoGait;
+    match m2_engine::blend::carry_gait(paces, moved) {
+        LocoGait::Still => Gait::Idle,
+        LocoGait::Walk => Gait::Walk,
+        _ => Gait::Run,
+    }
+}
 /// The jog among them: people's pace as they swim ashore (inferred: the
 /// middle pace, as hers when neither walking nor sprinting).
 pub const SWIM_SPEED: f32 = SWIM_SPEEDS[1];
@@ -441,6 +458,9 @@ pub struct Player {
     /// Her swimming speeds, the same way: her template's `SwimWalkSpeed`,
     /// `SwimJogSpeed` and `SwimRunSpeed` ([`m2_engine::tuning::SWIM_SPEEDS`]).
     pub swim_speeds: [f32; 3],
+    /// Her template's `CarryWalkSpeed` and `CarryJogSpeed`, m/s: the paces
+    /// her carry gaits are picked by ([`m2_engine::blend::carry_gait`]).
+    pub carry_paces: [f32; 2],
     /// Her full swimming speed, m/s: the larger of her template's
     /// `SwimRunSpeed` and `SwimSprintSpeed`.
     pub swim_full: f32,
@@ -751,6 +771,7 @@ impl Player {
             clips: FightClips::default(),
             speeds: SPEEDS,
             swim_speeds: [SWIM_SPEEDS[0], SWIM_SPEEDS[1], SWIM_SPEEDS[2]],
+            carry_paces: CARRY_PACES,
             swim_full: SWIM_SPEEDS[2].max(SWIM_SPEEDS[3]),
             motion: JENNIFER,
             turn: Turn::default(),
@@ -1631,9 +1652,10 @@ impl Player {
                     h.crouch.iter().find(|(g, b, _)| *g == gait && *b == back)
                 })
                 .map(|&(_, _, c)| c);
-            // Carrying someone she is `Carrying`: its gait's clip, whole.
+            // Carrying someone she is `Carrying`: its gait's clip, whole,
+            // the gait by the carry paces ([`carry_gait`]).
             let carried = (self.carrying && !self.aiming)
-                .then(|| self.moves.carry_clip(gait))
+                .then(|| self.moves.carry_clip(carry_gait(self.carry_paces, moved)))
                 .flatten();
             // The jump: a take-off (on the run or standing), the air,
             // and a landing.
