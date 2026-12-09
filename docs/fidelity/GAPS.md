@@ -1211,8 +1211,9 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
   truck bed.
 
 **Weapons and combat**
-- Melee shove: which body a standing person's impulse moves (its mass,
-  the proxy's `Mass` 100, is traced); rocket offset and hit radius. (The
+- Melee shove: which wrapper a standing person's body list (+0x4C) holds
+  (the path to it, 0x82181858 and 0x8216DD38, is decoded; its mass, the
+  proxy's `Mass` 100, is traced); rocket offset and hit radius. (The
   TOW crew wire now runs along the mount's gun node, 0x82295400.)
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).

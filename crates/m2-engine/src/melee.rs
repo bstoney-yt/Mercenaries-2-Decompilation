@@ -60,11 +60,22 @@
 //!   297 templates with the record has `Mass` 100 (the `humanphysics`
 //!   example).
 //!
-//! **Inferred**: that the shove's impulse moves a body of that mass. The
-//! impulse goes to the person's +0x38 body, skipping motion type 7
-//! (0x8216DD38, VMX128), and which body a standing person's +0x38 is was
-//! not seen. Here the change of speed is `impulse / Mass`, with the
-//! proxy's 100.
+//! - **Which body the impulse reaches** (0x82181858 and 0x8216DD38, the
+//!   latter VMX128, decoded by hand). Slot 0x14 takes the record's body
+//!   index (+0x20); an index out of `[0, +0x50)` does nothing. With
+//!   +0x54 set, +0x4C is an array of body wrappers; with it clear, +0x4C
+//!   is the one wrapper. 0x8216DD38 takes that wrapper's Havok body
+//!   (+0x38). It does nothing without one, or if the body's motion type
+//!   (+0xD8) is 7. Otherwise it makes the impulse and the point into
+//!   vectors with w = 0x820BAF14 and calls 0x8262AC00(body, impulse,
+//!   point), which is Havok's point impulse.
+//!
+//! **Inferred**: which wrapper a standing person's list holds, and so
+//! that the shove moves a body of the proxy's mass. The code that fills
+//! +0x4C for the person's physics object was not found: it is neither
+//! the constructor's VMX128 tail nor a plain store at +0x4C. Type 7 is
+//! taken as Havok's fixed motion (stock enum). Here the change of speed
+//! is `impulse / Mass`, with the proxy's 100.
 
 use m2_math::glam::{Vec2, Vec3};
 
