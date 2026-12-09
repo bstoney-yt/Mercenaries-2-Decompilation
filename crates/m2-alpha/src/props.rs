@@ -218,6 +218,10 @@ pub struct Props {
     /// are pulled that many times the world's gravity
     /// ([`Physics::set_debris_gravity`]).
     pub gravity_scales: HashMap<u32, f32>,
+    /// Each template's fake-physics masses, by id
+    /// ([`m2_engine::durability::FakeMass`]): a fake prop's bodies give way
+    /// to real ones ([`Physics::set_debris_fake`]).
+    pub fake_masses: HashMap<u32, m2_engine::durability::FakeMass>,
     /// Shown since their model came in, their collision (or body) not yet
     /// up: built in order within the rebuild's budget each update
     /// ([`BuildQueue`]).
@@ -1500,6 +1504,11 @@ impl Props {
                 physics.set_debris_gravity(d, g);
             }
         }
+        if self.fake_masses.get(&p.template).is_some_and(|f| f.fake) {
+            for &d in &pieces {
+                physics.set_debris_fake(d);
+            }
+        }
         physics.group_debris(&pieces, placed);
         self.knocked.insert(entity, pieces);
         self.fresh_knocks.push(entity);
@@ -1530,6 +1539,11 @@ impl Props {
         if let Some(&g) = self.gravity_scales.get(&p.template) {
             for &d in &pieces {
                 physics.set_debris_gravity(d, g);
+            }
+        }
+        if self.fake_masses.get(&p.template).is_some_and(|f| f.fake) {
+            for &d in &pieces {
+                physics.set_debris_fake(d);
             }
         }
         physics.group_debris(&pieces, placed);

@@ -2588,6 +2588,10 @@ const RAGDOLL: r::Group = r::Group::GROUP_2;
 /// tumbling, not asleep.
 const DEBRIS: r::Group = r::Group::GROUP_3;
 
+/// The dominance group of a fake physics prop's bodies
+/// ([`Physics::set_debris_fake`]): under every other body's 0.
+const FAKE_DOMINANCE: i8 = -1;
+
 /// The collision group of vehicles' hulls and turrets.
 const VEHICLE: r::Group = r::Group::GROUP_4;
 
@@ -4655,6 +4659,32 @@ impl Physics {
             && !b.is_kinematic()
         {
             b.set_gravity_scale(scale, true);
+        }
+    }
+
+    /// Marks a loose piece or prop body as a "fake physics" prop's
+    /// ([`crate::durability::FakeMass`]): every other moving body meets it
+    /// as though it had no give (Rapier's dominance, one group down).
+    ///
+    /// From the 360 code: where a fake prop's body meets a real one that
+    /// moves, the contact gets Havok's mass changer (0x82163308 ->
+    /// 0x821620F0), which has the real body feel the prop as
+    /// `min(m_prop, FakeToRealMassRatio x m_real)`. Every fake template in
+    /// the install has the ratio at its default, 0.02 (from samples, 249
+    /// records), so a real body feels at most a fiftieth of its own mass
+    /// and the prop takes nearly all of the push. Dominance gives it all
+    /// of it: the real body's loss is off by at most that fiftieth.
+    /// Inferred: two fake props meet at full mass (both in the group), and
+    /// a real body at rest is dominant too, where the 360 asks it to move.
+    pub fn set_debris_fake(&mut self, id: DebrisId) {
+        if let Some(b) = self
+            .debris
+            .get(id.0)
+            .copied()
+            .flatten()
+            .and_then(|h| self.world.bodies.get_mut(h))
+        {
+            b.set_dominance_group(FAKE_DOMINANCE);
         }
     }
 
@@ -14970,6 +15000,35 @@ mod tests {
         assert!(x(over).y > 1.4, "rests on the other piece: {}", x(over));
     }
 
+    // 0x82163308 -> 0x821620F0: a real body meets a fake prop as at most a
+    // fiftieth of its own mass, so it falls on through one a third of its
+    // weight as fast as one that met nothing; through a real prop that
+    // heavy it loses a quarter of its speed.
+    #[test]
+    fn a_fake_prop_gives_way_to_a_real_body() {
+        let run = |fake: bool| {
+            let mut p = Physics::new();
+            let block = |kg| LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), kg);
+            let at = |x: f32, y: f32| Mat4::from_translation(Vec3::new(x, y, 0.0));
+            let real = p.add_prop_body(&block(1500.0), at(0.0, 52.0), false);
+            // Floating where it is (no pull) until the real one lands on it.
+            let prop = p.add_prop_body(&block(500.0), at(0.0, 50.0), false);
+            p.set_debris_gravity(prop, 0.0);
+            if fake {
+                p.set_debris_fake(prop);
+            }
+            let free = p.add_prop_body(&block(1500.0), at(20.0, 52.0), false);
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            let vy = |d| p.debris_velocity(d).unwrap().0.y;
+            vy(real) / vy(free)
+        };
+        let kept = run(false);
+        assert!(kept < 0.9, "a real prop takes its share: {kept}");
+        let kept = run(true);
+        assert!(kept > 0.98, "a fake one is felt as nothing much: {kept}");
+    }
     #[test]
     fn a_car_knocks_a_loose_pole_over_and_ploughs_on() {
         let mut p = Physics::new();
