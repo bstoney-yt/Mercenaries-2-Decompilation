@@ -407,6 +407,7 @@ mod tests {
             positional: false,
             exponent: 1.0,
             variants: vec![(hash, stream, 1.0)],
+            variation: None,
         };
         let mut other = record("not_music", 3);
         other.variants = vec![(name_hash("ui_hud"), 3, 1.0)];
