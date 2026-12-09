@@ -50,14 +50,15 @@ in [roads.md](roads.md).
   are (inferred: progress along the road).
 - Traced: `Pad_Released` 0x8220D4D8 tells whether a pad button was
   released this frame (it was named before but not cited).
-- The port: AI turret gunners turn at once instead of through turn
-  inputs with an error check, and facing posts have no 45° dead zone.
+- The port: AI turret gunners turn at their aimer's pace and wait for
+  it to reach the aim (checked 2026-12-09); facing posts have no 45° dead
+  zone (the port has no facing post: its turns follow movement).
 
 ## The port today
 
 | What | 360 | Rust |
 |---|---|---|
-| AI turret aim | from the eye +1.3 m; yaw and pitch inputs; squared error returned | not checked |
+| AI turret aim | from the eye +1.3 m; yaw and pitch inputs; squared error returned | checked 2026-12-09: AI gunners turn their aimer at its own pace and fire only once it reaches the aim within the weapon's AI margin (`combat.rs`, `Aimer::step`, `ai_turret_margin`); the aim is taken from the aimer's pivots, not the gunner's eye +1.3 m |
 | Facing turn | none within 45° | not checked |
 | Junction lane change | sides only when the gap is 4.0 or more, or no straight arm | not ported (the port's road driver picks no junction arm by kind) |
 
