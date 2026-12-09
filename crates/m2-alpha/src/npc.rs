@@ -310,6 +310,13 @@ pub const ON_FOOT_VISIBILITY: f32 = 90.0;
 const HELD_SIGHT: f32 = 1.5;
 /// From how high he sees (his head), and how often he looks, seconds.
 const EYE: f32 = 1.6;
+/// How high over their feet a standing person is seen (and heard) from,
+/// metres: their stimulus sits at their stance height, not their feet
+/// (`Stimulus_HeadXform` 0x822F3F70, table 0x82DE8B30, first entry). The
+/// other stances' heights are not read: every stance uses this.
+pub const SEEN_FROM: f32 = 1.6;
+/// Chest height, where shots aim, metres.
+const CHEST: f32 = 1.3;
 const LOOK_EVERY: f32 = 0.2;
 /// Seconds a soldier hunts without sight of her before calming down
 /// (invented: the 360's combat mover has no such timer; round (d) of the
@@ -2954,7 +2961,7 @@ impl Npc {
 
     /// Chest height, where shots aim.
     pub fn chest(&self) -> Vec3 {
-        self.character.position + Vec3::Y * 1.3
+        self.character.position + Vec3::Y * CHEST
     }
 
     /// The way his feet point: his model turns to it.
@@ -4307,8 +4314,14 @@ impl Npc {
             self.look -= dt;
             if self.look <= 0.0 {
                 self.look = LOOK_EVERY;
+                // Her, seen at her stance height; another foe at the
+                // point he holds for it.
+                let seen_at = |t: Vec3| match self.foe_at {
+                    None => t + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT),
+                    Some(_) => t,
+                };
                 if let Some(t) = threat
-                    && (self.sees_past(physics, t, false, self.foe_body) || self.hears(t))
+                    && (self.sees_past(physics, seen_at(t), false, self.foe_body) || self.hears(t))
                 {
                     self.alert = true;
                     self.spotted = true;
@@ -6179,8 +6192,13 @@ impl People {
                     looks <= LOOKS_PER_FRAME
                 };
                 // One his lane does not bring up now he rates as last seen.
+                // A person is seen at their stance height.
+                let seen_at = match arms {
+                    Arms::Person(_) => chest + Vec3::Y * (SEEN_FROM - CHEST),
+                    Arms::Vehicle { .. } => chest,
+                };
                 let sighted = if fresh {
-                    look() && n.sees_past(physics, chest, alert, body)
+                    look() && n.sees_past(physics, seen_at, alert, body)
                 } else {
                     known.contains(&who)
                 };
@@ -10975,6 +10993,27 @@ pub(crate) mod tests {
             n.sees(&physics, Vec3::new(0.0, 1.6, 27.0), false),
             "this side of it"
         );
+    }
+
+    // 0x822F3F70: a person is seen at their stance height (1.6 m), so a
+    // 1.45 m wall that hides their chest from him does not hide them.
+    #[test]
+    fn a_person_is_seen_at_their_stance_height_over_a_low_wall() {
+        let mut physics = ground();
+        let shape = CollisionShape::cuboid(Vec3::new(5.0, 0.725, 0.2));
+        physics.add_static(
+            StaticKey::Cell(3),
+            &shape,
+            Vec3::new(0.0, 0.725, 8.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+        n.character.position = Vec3::ZERO;
+        let feet = Vec3::new(0.0, 0.0, 10.0);
+        assert!(!n.sees_past(&physics, feet + Vec3::Y * CHEST, true, None));
+        assert!(n.sees_past(&physics, feet + Vec3::Y * SEEN_FROM, true, None));
     }
 
     // Playtest 8: the villa's waves stuck outside, on walls their paths
