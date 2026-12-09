@@ -1511,6 +1511,10 @@ pub struct Npc {
     /// ([`m2_engine::ai_anchor`]): the scripts' (`Ai.Anchor`), or their
     /// spawner's.
     pub anchor: Option<Anchor>,
+    /// For an anchor from their layer or template: its `AnchorResetDist`,
+    /// how far they may get before the anchor moves to them
+    /// ([`Anchor::reset`]). `None` for the scripts' and a spawner's.
+    pub anchor_reset: Option<f32>,
     /// Running to raise an alarm ([`People::raise_alarms`]).
     pub alarm: Option<AlarmRun>,
     /// Put out of a vehicle's seat ([`People::put_out`]): no spawn keeps
@@ -1995,6 +1999,7 @@ impl Npc {
             since_shot: f32::INFINITY,
             flee: None,
             anchor: None,
+            anchor_reset: None,
             alarm: None,
             put_out: false,
             down: None,
@@ -2866,6 +2871,11 @@ impl Npc {
     /// they slide 0.4 s ([`m2_engine::on_foot::RunStop`]).
     fn move_dry(&mut self, physics: &Physics, wanted: Vec3, dt: f32) {
         use m2_engine::on_foot;
+        // Carried (shoved, driven, chasing) past its reset distance, the
+        // anchor comes to them (0x822D7498).
+        if let (Some(anchor), Some(reset)) = (self.anchor.as_mut(), self.anchor_reset) {
+            anchor.reset(reset, self.character.position);
+        }
         // Anchored, they go no further from their anchor than its radius:
         // where the step would take them is clamped as the 360 clamps
         // where its people want to go (822C0800).
@@ -4960,6 +4970,9 @@ pub struct People {
     /// The layers' anchors by entity: the radius a placed person is held
     /// within about their place ([`m2_engine::world::WorldIndex::anchors`]).
     pub layer_anchors: HashMap<u32, f32>,
+    /// Their `AnchorResetDist`s, by entity
+    /// ([`m2_engine::world::WorldIndex::anchor_resets`]).
+    pub layer_anchor_resets: HashMap<u32, f32>,
     /// What the scripts changed of each object's attached spawners, by
     /// the object ([`People::tweak_spawners`]).
     spawner_records: HashMap<u32, SpawnerRecord>,
@@ -7923,9 +7936,12 @@ impl People {
                         })
                 })
                 .or_else(|| {
-                    self.layer_anchors.get(&s.entity).map(|&radius| Anchor {
-                        at: s.position,
-                        radius,
+                    self.layer_anchors.get(&s.entity).map(|&radius| {
+                        npc.anchor_reset = self.layer_anchor_resets.get(&s.entity).copied();
+                        Anchor {
+                            at: s.position,
+                            radius,
+                        }
                     })
                 });
             // Made in the air with a gravity scale (a paratrooper): falling

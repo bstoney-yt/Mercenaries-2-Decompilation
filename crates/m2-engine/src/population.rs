@@ -571,10 +571,26 @@ pub fn seat_name(hash: u32) -> String {
 /// they fill its anchor (the same one `Ai.Anchor` writes): the point and
 /// heading its place (0x822D7428), no anchor object, the radius
 /// `AnchorDist`, so a record without one (-1) holds nothing
-/// ([`crate::ai_anchor::Anchor::holds`]). Not ported: `AnchorResetDist`,
-/// the flags and `ThreatRange`, whose readers are not traced.
+/// ([`crate::ai_anchor::Anchor::holds`]), and `AnchorResetDist`
+/// ([`anchor_resets`]). Not ported: the flags and `ThreatRange` (every
+/// record in the install has the flags clear and `ThreatRange` 0).
 pub fn anchor_dists(c: &Component<'_>) -> HashMap<u32, f32> {
     let Some(at) = field_at(c, "AnchorDist") else {
+        return HashMap::new();
+    };
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, r)| Some((id, float(r, at)?)))
+        .collect()
+}
+
+/// Every `Anchor` record's `AnchorResetDist`, metres, by id: how far an
+/// AI may get from its anchor before the anchor is moved to it
+/// ([`crate::ai_anchor::Anchor::reset`]). In the install: mostly 100 m,
+/// 150 and 200 m on the templates, some 0 (the anchor follows the AI).
+pub fn anchor_resets(c: &Component<'_>) -> HashMap<u32, f32> {
+    let Some(at) = field_at(c, "AnchorResetDist") else {
         return HashMap::new();
     };
     c.records()
