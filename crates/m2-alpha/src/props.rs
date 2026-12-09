@@ -2178,6 +2178,25 @@ impl Props {
             );
         }
         self.disposer.update(self.clock, |e| seen.get(&e).copied());
+        // Broken-off pieces the player has left behind hibernate and are
+        // deleted ([`piece_hibernates`]). Their slots stay, so the rest
+        // keep their places in the breakup's order; a gone piece is drawn
+        // as nothing.
+        let mut gone = 0;
+        for pieces in self.broken.values() {
+            for &d in pieces {
+                if physics
+                    .debris_place(d)
+                    .is_some_and(|m| piece_hibernates(m.w_axis.truncate(), focus))
+                {
+                    physics.remove_debris(d);
+                    gone += 1;
+                }
+            }
+        }
+        if gone > 0 {
+            eprintln!("props: {gone} broken-off pieces hibernated and were deleted");
+        }
         // Gates swung open: their collision with their leaves open; one
         // whose model came in without a hinge stops swinging.
         let mut unhinged = Vec::new();
@@ -2846,15 +2865,19 @@ impl Props {
                 let Some(loose) = loose else {
                     continue;
                 };
-                let places: Vec<Mat4> = pieces
+                // A piece deleted as it hibernated is drawn as nothing (its
+                // nodes squashed to a point); one knocked loose has all of
+                // its pieces until it is put back.
+                let places: Vec<Option<Mat4>> =
+                    pieces.iter().map(|&d| physics.debris_place(d)).collect();
+                let near = places
                     .iter()
-                    .filter_map(|&d| physics.debris_place(d))
-                    .collect();
-                if places.len() == pieces.len()
-                    && places
-                        .iter()
-                        .any(|at| at.w_axis.truncate().distance(eye) <= limit)
-                {
+                    .flatten()
+                    .any(|at| at.w_axis.truncate().distance(eye) <= limit);
+                let whole = self.broken.contains_key(e) || places.iter().all(Option::is_some);
+                if near && whole {
+                    let places: Vec<Mat4> =
+                        places.iter().map(|p| p.unwrap_or(Mat4::ZERO)).collect();
                     let placed = Mat4::from_rotation_translation(p.rotation, p.position);
                     let nodes = loose.posed(placed, &places);
                     let flying = loose.flying();
@@ -2937,6 +2960,26 @@ fn through_on_island(p: &Prop, shape: &CollisionShape) -> bool {
 /// wreck alone. A gate has no such animation: its wreck simply shows, and
 /// the Xbox 360 video keeps its arch standing after the bomb. How far the
 /// walls lean on the way down, as a share of the way under, is inferred.
+/// The `HibernationControl` `Distance` a broken-off piece hibernates by,
+/// metres. The debris templates (those with `_DebrisPhysics`, 96) give
+/// 50 to 400 m, 47 of them 75 (from samples); which template a model's
+/// piece is made from is not traced, so the commonest is taken
+/// (invented).
+const PIECE_HIBERNATION: f32 = 75.0;
+
+/// Whether a broken-off piece at `at` has hibernated, the player at
+/// `focus`: past 1.2 x its `Distance` plus 7 m, flat, as an awake object
+/// goes to sleep ([`m2_engine::population::hibernation_awake`]). From
+/// the 360 code: a piece is an object made when its prop breaks (its
+/// `InitialVelocity` its parent's, 0x8220A9A8), not placed in the level,
+/// and an object not placed that hibernates is deleted (unless its
+/// template's `NoDelOnHibernateIfPreplaced` keeps a placed one,
+/// `HibernationControl` 0x823F17D8).
+fn piece_hibernates(at: Vec3, focus: Vec3) -> bool {
+    let flat = (at - focus).with_y(0.0).length();
+    !m2_engine::population::hibernation_awake(true, flat, PIECE_HIBERNATION)
+}
+
 const SINK_ACCEL: f32 = 2.5;
 const LEAN_LEAST: f32 = 8.0;
 const LEAN_MOST: f32 = 10.0;
@@ -3236,6 +3279,14 @@ impl Loaders {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_broken_off_piece_hibernates_past_its_distance_and_a_margin() {
+        let focus = Vec3::new(10.0, 0.0, 0.0);
+        // 1.2 x 75 + 7 = 97 m, flat: height doesn't count.
+        assert!(!super::piece_hibernates(Vec3::new(10.0, 50.0, 96.9), focus));
+        assert!(super::piece_hibernates(Vec3::new(10.0, 0.0, 97.1), focus));
+        assert!(super::piece_hibernates(Vec3::new(-90.0, 0.0, 0.0), focus));
+    }
 
     /// Models of props left far behind are freed and wait to load again;
     /// one with a prop near, or one in play (knocked loose), is kept.
