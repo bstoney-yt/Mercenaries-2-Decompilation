@@ -2784,6 +2784,39 @@ impl GpuModel {
         Ok(true)
     }
 
+    /// Replaces its geometry with `cpu`, the same model read at another
+    /// quality level (its textures already in `materials`), keeping its
+    /// state. The new geometry takes its holds on its materials before the
+    /// old one lets go of its own, so a texture both use is never freed
+    /// between: as the 360's resource manager adds the new level's
+    /// reference before it drops the old one (`ResReq_SetLevel`
+    /// 0x82847968). False, and nothing done, when it is unloaded or `cpu`
+    /// is another model.
+    pub fn swap(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        cpu: &CpuModel,
+    ) -> Result<bool, BackendError> {
+        if self.unloaded || cpu.hash != self.hash {
+            return Ok(false);
+        }
+        let fresh = Self::upload(backend, materials, cpu)?;
+        let old_pieces = std::mem::replace(&mut self.pieces, fresh.pieces);
+        let old_ids = std::mem::replace(&mut self.material_ids, fresh.material_ids);
+        self.material_names = fresh.material_names;
+        self.material_constants = fresh.material_constants;
+        for p in old_pieces {
+            backend.destroy_vertex_buffer(p.vertex_buffer)?;
+            backend.destroy_index_buffer(p.index_buffer)?;
+        }
+        for id in old_ids {
+            materials.release(backend, id)?;
+        }
+        self.surfaces.borrow_mut().clear();
+        Ok(true)
+    }
+
     /// Whether its buffers are given back ([`unload`](Self::unload)).
     pub fn is_unloaded(&self) -> bool {
         self.unloaded
@@ -2843,6 +2876,31 @@ mod tests {
         // Loaded already: a second reload does nothing.
         assert!(!m.reload(&mut backend, &mut cache, &cpu).unwrap());
         assert_eq!(backend.live_buffers().vertex, pieces);
+    }
+
+    /// A model read again at another level swaps in place: same buffer
+    /// count, its state kept, the old buffers freed, its materials held
+    /// once; refused while unloaded or for another model.
+    #[test]
+    fn a_loaded_model_swaps_its_geometry_keeping_its_state() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        let pieces = m.pieces.len();
+        m.wrecked = true;
+        let mut other = cpu.clone();
+        other.hash ^= 1;
+        assert!(!m.swap(&mut backend, &mut cache, &other).unwrap());
+        assert!(m.swap(&mut backend, &mut cache, &cpu).unwrap());
+        assert_eq!(backend.live_buffers().vertex, pieces);
+        assert_eq!(backend.live_buffers().index, pieces);
+        assert_eq!(m.material_ids().len(), cpu.materials.len());
+        assert!(m.wrecked);
+        // Unloading after a swap gives every buffer back.
+        m.unload(&mut backend, &mut cache).unwrap();
+        assert_eq!(backend.live_buffers().vertex, 0);
+        assert!(!m.swap(&mut backend, &mut cache, &cpu).unwrap());
     }
 
     // A part's DestroyMsg handler in its intact state sends it on: the
