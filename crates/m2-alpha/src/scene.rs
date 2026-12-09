@@ -1698,6 +1698,9 @@ pub struct ParkedVehicle {
     /// tracked vehicle's road wheels; a helicopter's: how far its rotors
     /// have turned, radians.
     pub rolled: f32,
+    /// Its fake wheels ([`m2_engine::fake_wheel`]), bound on its first
+    /// step (`None` until then; empty for a vehicle without any).
+    pub fake_wheels: Option<Vec<m2_engine::fake_wheel::FakeWheel>>,
     /// Shells its cannon has fired.
     pub fired: u32,
     /// Rounds its machine gun has fired.
@@ -3445,6 +3448,7 @@ impl Scene {
                 gun: 0.0,
                 aims: Vec::new(),
                 rolled: 0.0,
+                fake_wheels: None,
                 fired: 0,
                 mg_fired: 0,
                 damage: 0.0,
@@ -3480,6 +3484,7 @@ impl Scene {
                     gun: 0.0,
                     aims: Vec::new(),
                     rolled: 0.0,
+                    fake_wheels: None,
                     fired: 0,
                     mg_fired: 0,
                     damage: 0.0,
@@ -3510,6 +3515,7 @@ impl Scene {
                     gun: 0.0,
                     aims: Vec::new(),
                     rolled: 0.0,
+                    fake_wheels: None,
                     fired: 0,
                     mg_fired: 0,
                     damage: 0.0,
@@ -3978,12 +3984,15 @@ impl Scene {
                 );
                 // Its drawn wheels lift with its springs only when they
                 // are the same wheels (a trailer's springs are at its legs
-                // and one axle, `VehicleSpec::spring_wheels`; its drawn
-                // wheels then stay at rest: the 360 turns them as fake
-                // wheels, `BoneCtrlFakeWheel`, not ported).
+                // and one axle, `VehicleSpec::spring_wheels`); its fake
+                // wheels hang to the ground on their own rays
+                // (`BoneCtrlFakeWheel`, [`m2_engine::fake_wheel`]).
                 if v.spec.spring_wheels.is_none() {
                     v.spec
                         .lift_wheels(&mut nodes, &world.physics.vehicle_wheel_lift(id));
+                }
+                if let Some(fake) = v.fake_wheels.as_deref().filter(|f| !f.is_empty()) {
+                    m2_engine::fake_wheel::pose(&v.spec, fake, &mut nodes);
                 }
                 v.spec.spin_rotors(&mut nodes, v.rolled);
                 if !v.spec.tilts.is_empty() {
@@ -4696,6 +4705,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
