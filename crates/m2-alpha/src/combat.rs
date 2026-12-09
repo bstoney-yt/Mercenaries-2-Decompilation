@@ -723,18 +723,31 @@ pub const COLLAPSE_WAYS: [Vec3; 8] = [
     Vec3::new(-0.707, 0.0, -0.707),
 ];
 
-/// Whether a collapse `c` catches what is at `p` (0x823977C8): among the
-/// bodies in its world box widened [`COLLAPSE_REACH`] across and above
-/// (0x82153F58), those from which a line [`COLLAPSE_REACH`] long along
-/// one of [`COLLAPSE_WAYS`] meets the collapsing object (0x8216E330,
-/// which tests the line in the object's own frame against its shape;
-/// here against its model's box).
-pub fn collapse_catches_at(c: &CollapseBox, p: Vec3) -> bool {
+/// Whether a collapse `c` catches a person standing at `feet` whose
+/// capsule is `(radius, height)` (0x823977C8): among the bodies whose
+/// bounds meet its world box widened [`COLLAPSE_REACH`] across and above
+/// (0x82153F58, a box query, so the capsule's box, not a point), those
+/// from whose position a line [`COLLAPSE_REACH`] long along one of
+/// [`COLLAPSE_WAYS`] meets the collapsing object (0x8216E330, which tests
+/// the line in the object's own frame against its shape; here against
+/// its model's box).
+///
+/// The line starts at the body's position, its vfunc +0x3C: for a person
+/// (vtable 0x820C7E48, 0x82181BB0) the origin of their object's world
+/// transform (0x82185FE0 → 0x823F8370). Inferred: a person's object
+/// stands at their feet, as their standing capsule runs up from there
+/// (0x821771B0).
+pub fn collapse_catches_at(c: &CollapseBox, feet: Vec3, (radius, height): (f32, f32)) -> bool {
     let lo = c.world.0 - Vec3::new(COLLAPSE_REACH, 0.0, COLLAPSE_REACH);
     let hi = c.world.1 + Vec3::splat(COLLAPSE_REACH);
-    if !(p.cmpge(lo).all() && p.cmple(hi).all()) {
+    let (blo, bhi) = (
+        feet - Vec3::new(radius, 0.0, radius),
+        feet + Vec3::new(radius, height, radius),
+    );
+    if !(bhi.cmpge(lo).all() && blo.cmple(hi).all()) {
         return false;
     }
+    let p = feet;
     let (to_world, blo, bhi) = c.model;
     let to_model = to_world.inverse();
     let from = to_model.transform_point3(p);
@@ -3809,10 +3822,15 @@ impl Combat {
     fn collapse_step(&mut self, f: &mut Field<'_>) {
         let key = Some(m2_assets::name_hash("ExplosionLarge"));
         for c in std::mem::take(&mut self.collapses) {
-            let inside = |p: Vec3| collapse_catches_at(&c, p);
+            let capsule = |m: &m2_engine::on_foot::HumanMotion| {
+                (
+                    m.capsule_radius,
+                    m.capsule_height.max(2.0 * m.capsule_radius),
+                )
+            };
             for j in 0..f.people.npcs.len() {
                 let n = &f.people.npcs[j];
-                if !n.alive || !inside(n.chest()) {
+                if !n.alive || !collapse_catches_at(&c, n.character.position, capsule(&n.motion)) {
                     continue;
                 }
                 let own = self.on_person(n, key);
@@ -3831,8 +3849,11 @@ impl Combat {
                 n.hurt(COLLAPSE_DAMAGE * own, Vec3::ZERO);
                 n.knock_down_for(seconds, Vec3::ZERO);
             }
-            let her = f.player.character.position + Vec3::Y;
-            if f.player.driving.is_none() && f.player.landed && inside(her) {
+            let her = f.player.character.position;
+            if f.player.driving.is_none()
+                && f.player.landed
+                && collapse_catches_at(&c, her, capsule(&f.player.motion))
+            {
                 let hers = self.hero_damage.explosion_large;
                 let lost = self.hurt_player(f, COLLAPSE_DAMAGE * hers, None);
                 eprintln!("collapse: catches her: {lost:.0} lost");
@@ -9114,14 +9135,25 @@ mod tests {
             world: (lo, hi),
             model: (Mat4::IDENTITY, lo, hi),
         };
-        assert!(collapse_catches_at(&c, Vec3::new(-9.5, 1.0, 5.0)));
-        assert!(collapse_catches_at(&c, Vec3::new(5.0, 1.0, 5.0)));
+        // Standing on its ground, the program's default capsule.
+        let cap = (0.4, 1.8);
+        assert!(collapse_catches_at(&c, Vec3::new(-9.5, 0.0, 5.0), cap));
+        assert!(collapse_catches_at(&c, Vec3::new(5.0, 0.0, 5.0), cap));
         // Off a corner, along a diagonal: 7 m each way is 9.9 m.
-        assert!(collapse_catches_at(&c, Vec3::new(-7.0, 1.0, -7.0)));
-        assert!(!collapse_catches_at(&c, Vec3::new(-10.5, 1.0, 5.0)));
+        assert!(collapse_catches_at(&c, Vec3::new(-7.0, 0.0, -7.0), cap));
+        assert!(!collapse_catches_at(&c, Vec3::new(-10.5, 0.0, 5.0), cap));
         // On the roof's level above it: the level lines miss the box.
-        assert!(!collapse_catches_at(&c, Vec3::new(5.0, 12.0, 5.0)));
-        assert!(!collapse_catches_at(&c, Vec3::new(5.0, -0.5, 5.0)));
+        assert!(!collapse_catches_at(&c, Vec3::new(5.0, 12.0, 5.0), cap));
+        assert!(!collapse_catches_at(&c, Vec3::new(5.0, -0.5, 5.0), cap));
+        // The lines start at the feet: a low wall coming down catches
+        // those standing beside it (lines from the chest, 1.3 m up, passed
+        // over it), but not one standing on something above its top.
+        let wall = CollapseBox {
+            world: (Vec3::ZERO, Vec3::new(10.0, 1.0, 10.0)),
+            model: (Mat4::IDENTITY, Vec3::ZERO, Vec3::new(10.0, 1.0, 10.0)),
+        };
+        assert!(collapse_catches_at(&wall, Vec3::new(-2.0, 0.0, 5.0), cap));
+        assert!(!collapse_catches_at(&wall, Vec3::new(-2.0, 1.2, 5.0), cap));
     }
 
     /// Knocked down for 5 s, she stands once that is past and her body
