@@ -201,8 +201,8 @@ Five pairs of callbacks, one per link kind: `HibLink_OnAttach0..4`
 | Margin before sleeping again | 7 m (0x820D329C) | 7 m (ported 2026-12-09) |
 | Wake radius, goods (`m2-alpha` `game.rs`) | 1.2 x `Distance` | 1.2 x `Distance` (ported) |
 | `Object.GetHibernationDistance` without a record | -1 | 155 |
-| Wake timing | queued, budgeted, waits for components to be ready | same frame |
-| Attached objects | follow the parent | rider, vehicle and carried weapons kept awake by special cases |
+| Wake timing | queued, budgeted, waits for components to be ready | queued first in first out with the 1000 + 300 budget and the 0x200/0x800 watchdog (`m2-engine` `hibernation.rs`, `m2-game` `update_hibernation`, 2026-12-09); every script object counts as ready (the managers' checks are not ported) |
+| Attached objects | follow the parent | riders take their vehicle's state and carried weapons their holder's, down the chain (2026-12-09) |
 | Template `Distance` for script objects | read per template | read per template (placed-as, else the object's name) |
 | A sleeping vehicle's model | request released (`ObjModel_ReleaseTree` 0x8226D968 when its band drops to 0); the shared model and its parts' textures freed at the last holder | ported (`m2-alpha` `Scene::hibernate_vehicles`): buffers and material holds let go past 1.2 x `Distance` + 7 m, read again inside 1.2 x `Distance`; at most 4 read at once (invented, in place of the wake budget) |
 

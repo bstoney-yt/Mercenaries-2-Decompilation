@@ -1014,6 +1014,8 @@ pub struct ScriptWorld {
     /// the scripts' next look finds them awake wherever they are
     /// ([`Self::update_hibernation`]).
     fresh: Vec<u32>,
+    /// Objects waiting to wake ([`m2_engine::hibernation::WakeQueue`]).
+    pub wake_queue: m2_engine::hibernation::WakeQueue,
     /// Who may ride something: those riding at the last pass over every
     /// object ([`Self::update_hibernation`]) and those put aboard or
     /// spawned aboard since (a few may have got out). Lets the crews
@@ -1841,6 +1843,9 @@ impl ScriptWorld {
                 }
             }
         }
+        // Attached objects (a rider, a carried weapon) are left out: they
+        // take their parent's state below (`HibLink_OnAttach0..4`).
+        let mut queue = std::mem::take(&mut self.wake_queue);
         for (g, o) in &mut self.objects {
             if o.vehicle.is_some() {
                 self.riders.push(*g);
@@ -1857,12 +1862,68 @@ impl ScriptWorld {
                 || Some(*g) == self.player
                 || Some(*g) == riding
                 || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
+                || o.vehicle.is_some()
                 || self.inventory.carried.contains_key(g)
                 || fresh.contains(g)
             {
                 continue;
             }
-            o.awake = wakes;
+            // Leaving: hibernates at once. Coming in: joins the pending
+            // queue (`Hib_UpdateFrame` 0x8225AE18).
+            if sleeps {
+                o.awake = false;
+                queue.cancel(*g);
+            } else {
+                queue.request(*g);
+            }
+        }
+        // One waiting that has gone out of reach again hibernates.
+        let gone: Vec<u32> = queue
+            .pending()
+            .filter(|p| {
+                self.objects
+                    .get(p)
+                    .is_none_or(|o| flat(Vec3::from(o.position), at) > o.wake_radius())
+            })
+            .collect();
+        for p in gone {
+            queue.cancel(p);
+        }
+        // The ready ones wake, first in first out, within the frame's
+        // budget (in microseconds, inferred). Every object here is ready:
+        // the components' own checks are not ported.
+        let start = std::time::Instant::now();
+        let frame = queue.frame(|_, _| true, || start.elapsed().as_secs_f32() * 1.0e6, false);
+        for g in frame.woken {
+            if let Some(o) = self.objects.get_mut(&g) {
+                o.awake = true;
+            }
+        }
+        self.wake_queue = queue;
+        // Attached objects take their parent's state: riders their
+        // vehicle's, carried weapons their holder's.
+        let children: Vec<u32> = self
+            .riders
+            .iter()
+            .chain(self.inventory.carried.keys())
+            .copied()
+            .collect();
+        let objects = &self.objects;
+        let carried = &self.inventory.carried;
+        let follow = m2_engine::hibernation::follow_parents(
+            &children,
+            |c| {
+                objects
+                    .get(&c)
+                    .and_then(|o| o.vehicle)
+                    .or_else(|| carried.get(&c).map(|w| w.owner))
+            },
+            |r| objects.get(&r).map(|o| o.awake),
+        );
+        for (c, awake) in follow {
+            if let Some(o) = self.objects.get_mut(&c) {
+                o.awake = awake;
+            }
         }
     }
 }
@@ -6353,6 +6414,7 @@ mod tests {
             if Some(*g) == w.player
                 || Some(*g) == riding
                 || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
+                || o.vehicle.is_some()
                 || w.inventory.carried.contains_key(g)
                 || fresh.contains(g)
             {
@@ -6363,6 +6425,17 @@ mod tests {
                 o.awake = false;
             } else if !o.awake && d <= wake {
                 o.awake = true;
+            }
+        }
+        // Riders take their vehicle's state (the woken ones all fit in
+        // the budget here).
+        for r in &riders {
+            let mut root = objects[r].vehicle;
+            while let Some(v) = root.and_then(|v| objects.get(&v)?.vehicle) {
+                root = Some(v);
+            }
+            if let Some(awake) = root.and_then(|v| objects.get(&v)).map(|o| o.awake) {
+                objects.get_mut(r).unwrap().awake = awake;
             }
         }
         riders
@@ -6488,6 +6561,44 @@ mod tests {
         w.objects.get_mut(&1).unwrap().position = [68.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(7000) && w.is_awake(7001));
+    }
+
+    // Hib_UpdateFrame 0x8225AE18 and HibLink_OnAttach0..4: one coming in
+    // reach waits in the queue and wakes; a rider and a carried weapon
+    // take their parent's state, wherever they are.
+    #[test]
+    fn wakes_go_through_the_queue_and_attached_objects_follow_their_parent() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        let mut car = Object::new("car", [0.0; 3]);
+        car.hibernation_distance = Some(100);
+        car.awake = false;
+        let mut rider = Object::new("rider", [500.0, 0.0, 0.0]);
+        rider.vehicle = Some(7100);
+        rider.awake = true;
+        let gun = Object::new("gun", [900.0, 0.0, 0.0]);
+        w.objects.insert(7100, car);
+        w.objects.insert(7101, rider);
+        w.objects.insert(7102, gun);
+        w.inventory.carried.insert(
+            7102,
+            crate::inventory::Carried {
+                owner: 7101,
+                template: 0,
+                reserve: 0,
+            },
+        );
+        // She is far from the car: it sleeps, and so do its rider and his
+        // gun, though she stands by them.
+        w.objects.get_mut(&1).unwrap().position = [900.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(7100) && !w.is_awake(7101) && !w.is_awake(7102));
+        // She comes within 120 m of the car: it wakes through the queue,
+        // and they with it.
+        w.objects.get_mut(&1).unwrap().position = [110.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(w.wake_queue.is_empty());
+        assert!(w.is_awake(7100) && w.is_awake(7101) && w.is_awake(7102));
     }
 
     #[test]
