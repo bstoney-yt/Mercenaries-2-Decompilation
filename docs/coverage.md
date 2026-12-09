@@ -229,7 +229,7 @@ code.
 | Ragdoll and get-up | partial | crash toss 0x82428658; get-up not ported |
 | Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458; fire cycle, rounds and hits in [weapons.md](fidelity/weapons.md) (0x82284678, 0x82283A10, 0x82297C00, 0x82296940, 0x8228BFA8) |
 | Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 |
-| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress; minds, percepts and goals in [ai-minds.md](fidelity/ai-minds.md) (0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258, 0x822CFCB0) |
+| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress; minds, percepts and goals in [ai-minds.md](fidelity/ai-minds.md) (0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258, 0x822CFCB0); spawners ported (#1199-#1203: looks, picks, hardpoints, squads, pool caps and pick modes 5-8; [spawners.md](fidelity/spawners.md)) |
 | Pursuits and faction standing | clock ported; adjustments and skirmishes mapped ([factions.md](fidelity/factions.md)) | 0x822371F8, 0x82239AD0, 0x82238020; skirmishes 0x8223CAE8 |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
 | Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
