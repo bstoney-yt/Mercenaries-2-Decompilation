@@ -1263,6 +1263,9 @@ impl Game {
                 self.scene
                     .people
                     .set_authored_relations(&world.index.template_db.relations);
+                if self.scene.people.layer_anchors.len() != world.index.anchors.len() {
+                    self.scene.people.layer_anchors = world.index.anchors.clone();
+                }
                 if self.scene.people.spawner_slots.len() != world.index.spawner_slots.len() {
                     self.scene.people.spawner_slots = world.index.spawner_slots.clone();
                 }

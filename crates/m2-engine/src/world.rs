@@ -350,6 +350,10 @@ pub struct Templates {
     /// How near a player wakes each template that says so, by id: its
     /// `HibernationControl` `Distance` ([`crate::population::hibernation`]).
     pub hibernation: HashMap<u32, f32>,
+    /// The radius each template's AI is anchored within about where it
+    /// is made, by id: its `Anchor` `AnchorDist`
+    /// ([`crate::population::anchor_dists`]).
+    pub anchors: HashMap<u32, f32>,
     /// Each hero template's grappling hook, by id ([`crate::grapple`]).
     pub grapple: HashMap<u32, crate::grapple::Grapple>,
     /// Where each template's entrances are got in by (`DriverHatch`), by
@@ -1284,6 +1288,10 @@ impl Templates {
                 .component("HibernationControl")
                 .map(|c| crate::population::hibernation(c))
                 .unwrap_or_default(),
+            anchors: db
+                .component("Anchor")
+                .map(crate::population::anchor_dists)
+                .unwrap_or_default(),
             grapple: crate::grapple::read(&db),
             entrance_points: crate::hijack::entrance_points(&db),
             driver_points: crate::seats::read(&db),
@@ -1560,6 +1568,12 @@ pub struct WorldIndex {
     /// spawner records. An entity's second and later records have spawn
     /// entities of their own ([`crate::population::EXTRA_SPAWNERS`]).
     pub spawner_slots: HashMap<u32, crate::population::SpawnerSlot>,
+    /// The radius each placed person is anchored within about their
+    /// place, by entity: the entity's own `Anchor` record's `AnchorDist`,
+    /// else its template's ([`crate::population::anchor_dists`]; from the
+    /// 360 code, 0x822D7310 as the AI is set up). Only those that hold
+    /// (0 or more).
+    pub anchors: HashMap<u32, f32>,
     /// Every placed entity of the static layers by id: the buildings of
     /// the merged town batches are among them (see
     /// [`Model::tiny_members`](m2_assets::Model::tiny_members)).
@@ -2300,6 +2314,10 @@ impl WorldIndex {
                     .map_or(0, |s| s.path_count),
             }
         };
+        let own_anchors = layer
+            .component("Anchor")
+            .map(crate::population::anchor_dists)
+            .unwrap_or_default();
         for component in ["PopulationSimpleSpawner", "Ai", "AiPatrol"] {
             let Some(c) = layer.component(component) else {
                 continue;
@@ -2319,6 +2337,16 @@ impl WorldIndex {
                 }
                 if !seen.insert(id) {
                     continue;
+                }
+                // A person the layer places (not a spawner: whom it sends
+                // are set up from its list).
+                if component != "PopulationSimpleSpawner"
+                    && let Some(&radius) = own_anchors
+                        .get(&id)
+                        .or_else(|| templates.anchors.get(&p.parent))
+                        .filter(|r| **r >= 0.0)
+                {
+                    self.anchors.insert(id, radius);
                 }
                 self.spawns.push(spawn(id, p));
             }

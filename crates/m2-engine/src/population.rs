@@ -560,6 +560,30 @@ pub fn seat_name(hash: u32) -> String {
         .map_or_else(|| format!("{hash:08x}"), |s| (*s).to_owned())
 }
 
+/// Every `Anchor` record's `AnchorDist`, metres, by id: the radius an AI
+/// placed with one is anchored within, about where it was made.
+///
+/// From the 360 code: the component's parse (0x823ED9D8, store
+/// 0x83653630) reads `AnchorDist` and `AnchorResetDist` (each -1 when
+/// absent), six flags (`bCanScriptDisable`, `bPercieveThreat`,
+/// `bThreatIsAware`, `bEnemyShouts`, `bExplosion`, `bThreatWithinRange`)
+/// and `ThreatRange` (0). As an AI is set up (0x822D7778 -> 0x822D7310)
+/// they fill its anchor (the same one `Ai.Anchor` writes): the point and
+/// heading its place (0x822D7428), no anchor object, the radius
+/// `AnchorDist`, so a record without one (-1) holds nothing
+/// ([`crate::ai_anchor::Anchor::holds`]). Not ported: `AnchorResetDist`,
+/// the flags and `ThreatRange`, whose readers are not traced.
+pub fn anchor_dists(c: &Component<'_>) -> HashMap<u32, f32> {
+    let Some(at) = field_at(c, "AnchorDist") else {
+        return HashMap::new();
+    };
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, r)| Some((id, float(r, at)?)))
+        .collect()
+}
+
 /// Every `AiPatrol` record's `Haste`.
 pub fn haste(c: &Component<'_>) -> HashMap<u32, f32> {
     let at = field_at(c, "Haste").unwrap_or(HASTE_AT);

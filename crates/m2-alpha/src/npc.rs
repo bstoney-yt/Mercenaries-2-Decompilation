@@ -4957,6 +4957,9 @@ pub struct People {
     /// changes (its owner, group, state and chance), from the world's
     /// index ([`m2_engine::world::WorldIndex::spawner_slots`]).
     pub spawner_slots: HashMap<u32, SpawnerSlot>,
+    /// The layers' anchors by entity: the radius a placed person is held
+    /// within about their place ([`m2_engine::world::WorldIndex::anchors`]).
+    pub layer_anchors: HashMap<u32, f32>,
     /// What the scripts changed of each object's attached spawners, by
     /// the object ([`People::tweak_spawners`]).
     spawner_records: HashMap<u32, SpawnerRecord>,
@@ -7903,16 +7906,28 @@ impl People {
             npc.outfit = self.dress(kind, s);
             // Anchored by the scripts before they stood, else by their
             // spawner if it is of the type that anchors whom it sends
-            // (from the 360 code, 82243320: to its place, within 50 m).
-            npc.anchor = self.anchors.get(&s.entity).copied().or_else(|| {
-                self.spawner_slots
-                    .get(&s.entity)
-                    .filter(|slot| slot.kind == ANCHORING_SPAWNER)
-                    .map(|_| Anchor {
+            // (from the 360 code, 82243320: to its place, within 50 m),
+            // else by their layer's or template's `Anchor` (0x822D7310:
+            // to where they stand, within `AnchorDist`).
+            npc.anchor = self
+                .anchors
+                .get(&s.entity)
+                .copied()
+                .or_else(|| {
+                    self.spawner_slots
+                        .get(&s.entity)
+                        .filter(|slot| slot.kind == ANCHORING_SPAWNER)
+                        .map(|_| Anchor {
+                            at: s.position,
+                            radius: SPAWNER_RADIUS,
+                        })
+                })
+                .or_else(|| {
+                    self.layer_anchors.get(&s.entity).map(|&radius| Anchor {
                         at: s.position,
-                        radius: SPAWNER_RADIUS,
+                        radius,
                     })
-            });
+                });
             // Made in the air with a gravity scale (a paratrooper): falling
             // from where they were made, pulled that much of their
             // template's `Gravity`.
@@ -9045,6 +9060,39 @@ pub(crate) mod tests {
         assert_eq!(a.at, spawns[0].position);
         // Another type of spawner anchors nobody.
         assert_eq!(anchor_of(10), None);
+    }
+
+    // A placed soldier whose layer (or template) gives an `Anchor` is held
+    // within its `AnchorDist` of where he stands (0x822D7310); the
+    // scripts' `Ai.Anchor` comes first.
+    #[test]
+    fn a_layer_anchor_holds_a_placed_soldier_about_his_place() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let point = |entity, x| SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(10.0),
+            ..spawn(entity, "spawner", x)
+        };
+        let spawns = [point(11, 20.0), point(12, 30.0), point(13, 40.0)];
+        people.layer_anchors.insert(11, 0.0);
+        people.layer_anchors.insert(13, 5.0);
+        assert!(people.anchor(13, Some(Vec3::new(1.0, 0.0, 2.0)), 8.0));
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+        let anchor_of = |e| {
+            people
+                .npcs
+                .iter()
+                .find(|n| n.spawn == Some(e))
+                .unwrap()
+                .anchor
+        };
+        let a = anchor_of(11).expect("anchored by its layer");
+        assert_eq!((a.at, a.radius), (spawns[0].position, 0.0));
+        assert_eq!(anchor_of(12), None);
+        let s = anchor_of(13).expect("the scripts' anchor");
+        assert_eq!(s.radius, 8.0);
     }
 
     #[test]
