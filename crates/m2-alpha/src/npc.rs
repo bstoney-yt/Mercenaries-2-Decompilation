@@ -1365,6 +1365,8 @@ pub struct Npc {
     /// record may be handled again (seconds left, by record number).
     pub goals: m2_engine::ai_goals::Goals,
     handled: HashMap<u32, f32>,
+    /// Which ways things happened around him ([`m2_engine::danger`]).
+    pub danger: m2_engine::danger::DangerSectors,
     /// Time the AI's budget skipped him for, carried to his next update
     /// (the 360's mind clock, +0x1160).
     mind_clock: f32,
@@ -1936,6 +1938,7 @@ impl Npc {
             senses: m2_engine::ai_sense::SenseTable::default(),
             goals: m2_engine::ai_goals::Goals::default(),
             handled: HashMap::new(),
+            danger: Default::default(),
             mind_clock: 0.0,
             diving: false,
             plan: None,
@@ -3072,6 +3075,8 @@ impl Npc {
                 EventKind::VehicleEntry => continue,
             };
             self.handled.insert(key, ag::rehandle(heard));
+            // The percept handler notes the way to it (0x822DE528: 0.4).
+            self.danger.note(e.at - at, m2_engine::danger::NOTE);
             if self.slot.who.is_none() {
                 self.goals.scan(e.at, e.at.distance(at));
             }
@@ -3120,6 +3125,7 @@ impl Npc {
             }
         }
         self.goals.update(at, dt);
+        self.look_at_danger(at, anchored, dt);
         self.run_plan(usable, boarded);
         // Acting on the top goal: a dive off the vehicle's line.
         let react = self
@@ -3217,11 +3223,48 @@ impl Npc {
         }
     }
 
-    /// Which way he faces to scan: toward his `aimedscan` goal's point,
-    /// while it is what he acts on and he has no target.
+    /// The danger sectors' part of his mind update (0x822D9688): they
+    /// fade; at ease (inferred from mind state 0: not alert and no target)
+    /// and idling (inferred for the goal's flag +0x34), with the step
+    /// under 0.5 s and the timer run out, he is given a `face` goal at the
+    /// nearest flagged sector. A `face` goal ends once he faces its point
+    /// (inferred: within the same 0.05 rad).
+    fn look_at_danger(&mut self, at: Vec3, anchored: bool, dt: f32) {
+        use m2_engine::ai_goals::{Goal, GoalKind};
+        use m2_engine::danger;
+        self.danger.fade(dt);
+        let acting = self.goals.acting().map(|g| (g.kind, g.position));
+        if let Some((GoalKind::Face, Some(p))) = acting {
+            let d = (p - at).with_y(0.0);
+            let mut off = (d.x.atan2(d.z) - self.facing).rem_euclid(std::f32::consts::TAU);
+            if off > std::f32::consts::PI {
+                off -= std::f32::consts::TAU;
+            }
+            if off.abs() <= danger::SAME_WAY {
+                self.goals.drop_kind(GoalKind::Face);
+            }
+            return;
+        }
+        let idle = matches!(acting, None | Some((GoalKind::Idle, _)));
+        if self.alert || self.slot.who.is_some() || !idle {
+            return;
+        }
+        if dt >= danger::LONGEST_STEP || !self.danger.ready() {
+            return;
+        }
+        let faces = Vec3::new(self.facing.sin(), 0.0, self.facing.cos());
+        if let Some(p) = self.danger.look(at, faces) {
+            let g = Goal::new(GoalKind::Face, 0, danger::LOOK_PRIORITY, 1.0).at(p);
+            let _ = self.goals.post(g, anchored);
+        }
+    }
+
+    /// Which way he faces to scan: toward his `aimedscan` (or `face`)
+    /// goal's point, while it is what he acts on and he has no target.
     fn scan_facing(&self, at: Vec3) -> Option<f32> {
+        use m2_engine::ai_goals::GoalKind;
         let g = self.goals.acting()?;
-        if g.kind != m2_engine::ai_goals::GoalKind::AimedScan || self.slot.who.is_some() {
+        if !matches!(g.kind, GoalKind::AimedScan | GoalKind::Face) || self.slot.who.is_some() {
             return None;
         }
         let d = (g.position? - at).with_y(0.0);
@@ -9973,6 +10016,34 @@ pub(crate) mod tests {
         );
         assert_eq!(people.boarded, vec![(Some(42), 3, Some("Vza"))]);
         assert!(boarded_at.is_some_and(|s| s < 4.0), "{boarded_at:?}");
+    }
+
+    // A guard at ease facing north hears something to his east: his
+    // danger sector there turns him to face it (a `face` goal, 0.4), which
+    // ends once he faces it; an alert one is not turned.
+    #[test]
+    fn a_guard_at_ease_turns_to_face_what_happened() {
+        use m2_engine::ai_goals::GoalKind;
+        let at = Vec3::new(0.0, 1.0, 0.0);
+        let mut n = Npc::new(0, &rig(), at, 0.0, Brain::Post { facing: 0.0 }, Some(1));
+        n.danger
+            .note(Vec3::new(20.0, 0.0, 0.0), m2_engine::danger::NOTE);
+        n.look_at_danger(at, false, 0.1);
+        let g = *n.goals.acting().unwrap();
+        assert_eq!((g.kind, g.priority), (GoalKind::Face, 0.4));
+        assert_eq!(g.position, Some(at + Vec3::new(1000.0, 0.0, 0.0)));
+        let turn = n.scan_facing(at).unwrap();
+        assert!((turn - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{turn}");
+        n.facing = turn;
+        n.look_at_danger(at, false, 0.1);
+        assert!(n.goals.list.iter().all(|g| g.kind != GoalKind::Face));
+        // Alert, he is not turned.
+        let mut n = Npc::new(0, &rig(), at, 0.0, Brain::Post { facing: 0.0 }, Some(1));
+        n.alert = true;
+        n.danger
+            .note(Vec3::new(20.0, 0.0, 0.0), m2_engine::danger::NOTE);
+        n.look_at_danger(at, false, 0.1);
+        assert!(n.goals.acting().is_none());
     }
 
     #[test]

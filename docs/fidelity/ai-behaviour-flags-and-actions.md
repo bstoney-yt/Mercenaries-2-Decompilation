@@ -138,8 +138,38 @@ now given to these functions in the project's Ghidra database
 |---|---|---|
 | Behaviour switches | 15 bits, 14 named | 10 read |
 | Remarks from stimuli | `Spot`, `Damage`, `Destroy`, `Hijack` at 25 / 50 m | not checked |
-| Danger sectors | 8, fade 0.986, flee 50 m at 0.4 | none |
+| Danger sectors | 8, fade 0.986, `face` goal at 50 × the way, 0.4 | `m2_engine::danger`, wired into minds (2026-12-09) |
 | Mind timers | 10, 8 to 10 s | not checked |
+
+### Danger sectors, port today (2026-12-09)
+
+A re-read of 0x822D6B60 and its caller 0x822D9688 corrects the summary
+above. The order it posts is kind 4, which is **`face`** in the goal names
+(0x82B77E38). It is not a flee. Its priority is 0.4, its decay 1, and its
+point is the person's place plus 50 × the sector's way as noted (the way
+from him to what happened, not made unit). The search from his facing
+sector looks at offsets 0 to 3 either way and wraps by 7. So from sector
+0 it never reaches 7. The timer is set to 5 s after a look, and a look
+waits until it is under 0.0001. Those who note a sector:
+
+- `0x822DE380` (sighting records): 0.4.
+- `0x822DE528` (the event percepts' other kinds): 0.4.
+- `0x822E02A0` (a vehicle whose way to him is clear): 0.5.
+- `0x822DF988` (sounds while idling): the sound's strength.
+
+In the port (`m2_engine::danger`, `Npc::look_at_danger`):
+
+- Wired: every event he hears notes 0.4 toward it. At ease (not alert,
+  no target), idling, with the step under 0.5 s, he faces the nearest
+  flagged sector.
+- Inferred:
+  - mind state 0 is read as not alert and no target;
+  - the goal flag +0x34 is read as idling;
+  - the `face` goal ends once he faces its point (within 0.05 rad);
+  - only posted guards turn, since that is where the port reads a
+    facing goal.
+- Not wired: sightings, vehicles, and sharing between people (merge is
+  ported but unused).
 
 ## Port checklist
 
