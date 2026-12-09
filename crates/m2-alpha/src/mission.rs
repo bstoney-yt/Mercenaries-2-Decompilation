@@ -4529,6 +4529,13 @@ impl MissionLink {
                 if c == Command::Notify("Pg.ContractCancelled".into()) {
                     self.cancelled += 1;
                     eprintln!("mission: contract cancelled ({} so far)", self.cancelled);
+                    // Who cancelled it: the scripts' call stack.
+                    let from = std::mem::take(&mut mission.world().borrow_mut().cancelled_from);
+                    for stack in from {
+                        for frame in stack.lines() {
+                            eprintln!("mission: cancelled from {frame}");
+                        }
+                    }
                 }
             }
             if let Some(line) = tutorial(mission) {
