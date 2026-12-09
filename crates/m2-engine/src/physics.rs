@@ -3860,6 +3860,12 @@ struct Ragdoll {
     touches: u32,
     /// Its pelvis node (0xFAEFB386), the tumble's pivot.
     pelvis: Option<usize>,
+    /// Each limb's stillness, as [`bodies`](Self::bodies)
+    /// ([`Physics::rest_ragdolls`]).
+    rests: Vec<Rest>,
+    /// Each limb's body frame in its node's ([`Physics::add_asset_ragdoll`]:
+    /// the bone's bind against the node's); empty, every one the node's.
+    offsets: Vec<Mat4>,
 }
 
 /// The physics world.
@@ -4161,11 +4167,52 @@ impl Physics {
         }
     }
 
+    /// A count of what the simulation holds, for the pace log: ragdolls
+    /// (all, and with a limb awake), their limbs awake, debris awake,
+    /// vehicles, dynamic bodies awake of all, and contact pairs touching.
+    pub fn census(&self) -> String {
+        let bodies = &self.world.bodies;
+        let awake = |h: &r::RigidBodyHandle| bodies.get(*h).is_some_and(|b| !b.is_sleeping());
+        let dolls: Vec<&Ragdoll> = self.ragdolls.iter().flatten().collect();
+        let limbs_awake: usize = dolls
+            .iter()
+            .map(|d| d.bodies.iter().flatten().filter(|h| awake(h)).count())
+            .sum();
+        let dolls_awake = dolls
+            .iter()
+            .filter(|d| d.bodies.iter().flatten().any(awake))
+            .count();
+        let debris_awake = self.debris.iter().flatten().filter(|h| awake(h)).count();
+        let dynamic = bodies.iter().filter(|(_, b)| b.is_dynamic());
+        let (all, dynamic_awake) = dynamic.fold((0, 0), |(n, a), (_, b)| {
+            (n + 1, a + usize::from(!b.is_sleeping()))
+        });
+        let touching = self
+            .world
+            .narrow_phase
+            .contact_pairs()
+            .filter(|p| p.has_any_active_contact())
+            .count();
+        format!(
+            "{} ragdolls ({} awake, {} limbs awake), {} debris awake, {} vehicles, \
+             {}/{} dynamic bodies awake, {} touching pairs",
+            dolls.len(),
+            dolls_awake,
+            limbs_awake,
+            debris_awake,
+            self.vehicles.iter().flatten().count(),
+            dynamic_awake,
+            all,
+            touching,
+        )
+    }
+
     /// Advances the simulation by `dt` seconds (and brings colliders added
     /// since the last step into scene queries).
     pub fn step(&mut self, dt: f32) {
         let started = std::time::Instant::now();
         self.rest_props(dt);
+        self.rest_ragdolls(dt);
         self.step_inner(dt);
         for h in std::mem::take(&mut self.prop_sleep) {
             if let Some(b) = self.world.bodies.get_mut(h) {
@@ -4258,6 +4305,51 @@ impl Physics {
             rest_hand_off(b, still);
             true
         });
+    }
+
+    /// Ragdolls sleep as the 360's bodies do ([`Rest`]): each limb counts
+    /// the checks its centre of mass has kept within [`REST_DISTANCE`];
+    /// once every limb of an island may, rapier sleeps it, and it stays so
+    /// until something awake touches it. Rapier's own sleep, by speed, is
+    /// off for them ([`rest_hand_off`]).
+    ///
+    /// From the 360 code: a ragdoll's bodies are built by the same body
+    /// builder as a tank's chassis (0x8216A290: their angular damping
+    /// floor and speed caps, [`RAGDOLL_MAX_SPEED`]), from the rigid-body
+    /// defaults (0x82621820) that leave Havok's spatial deactivation on.
+    /// The setter that turns it off (0x82629CF0 with 1) has two callers:
+    /// the vehicle set-up (0x8218CAA8, for its own body) and 0x82160FF8
+    /// (from 0x82191010 by 0x82184290), which turns it off only for the
+    /// two bodies of each linked pair a test (0x82160EA8) picks once an
+    /// object's parts are all made. Not traced: whether such a pair is
+    /// ever a dead body's limbs; they are taken here to keep it on.
+    ///
+    /// Before, rapier's speed test kept them awake for good: a limb lying
+    /// a few centimetres off its joint is moved back each step
+    /// ([`hold_ragdolls_together`](Self::hold_ragdolls_together)) and
+    /// spins on the spot (GurCon005 after 540 s: 108 of 113 dead bodies
+    /// awake, 1,296 limbs, the physics step most of the game's tick).
+    fn rest_ragdolls(&mut self, dt: f32) {
+        let now = self.time + dt;
+        let w = &mut self.world;
+        for doll in self.ragdolls.iter_mut().flatten() {
+            doll.rests.resize(doll.bodies.len(), Rest::default());
+            for (h, rest) in doll.bodies.iter().zip(doll.rests.iter_mut()) {
+                let Some(b) = h.and_then(|h| w.bodies.get_mut(h)) else {
+                    continue;
+                };
+                if b.is_sleeping() {
+                    rest.asleep = true;
+                    rest_hand_off(b, false);
+                    continue;
+                }
+                if rest.asleep {
+                    rest.wake();
+                }
+                let still = rest.step(vec3(b.center_of_mass()), now);
+                rest_hand_off(b, still);
+            }
+        }
     }
 
     fn step_inner(&mut self, dt: f32) {
@@ -5296,6 +5388,11 @@ impl Physics {
                 let Some(b) = self.world.bodies.get_mut(lh) else {
                     continue;
                 };
+                // Asleep, its island lies still: moving it would wake it
+                // ([`rest_ragdolls`](Self::rest_ragdolls)).
+                if b.is_sleeping() {
+                    continue;
+                }
                 let here = vec3(b.translation());
                 let off = here - want;
                 if off.length() < RAGDOLL_SLACK {
@@ -7715,15 +7812,22 @@ impl Physics {
     /// where it is loaded and the skeleton has every one of its bones by
     /// name (`hashes`, the nodes' name hashes); else built from the
     /// skeleton.
+    ///
+    /// `inverse_bind`, the skeleton's (bind space to each node's), places
+    /// the game's ragdoll's bodies on their bones' binds
+    /// ([`add_asset_ragdoll`](Self::add_asset_ragdoll)); without it each
+    /// body takes its node's frame.
     pub fn add_ragdoll_named(
         &mut self,
         hashes: &[u32],
         parents: &[Option<usize>],
         nodes: &[Mat4],
+        inverse_bind: Option<&[Mat4]>,
         velocity: Vec3,
     ) -> RagdollId {
         if let Some(doll) = self.human_ragdoll.clone()
-            && let Some(id) = self.add_asset_ragdoll(&doll, hashes, parents, nodes, velocity)
+            && let Some(id) =
+                self.add_asset_ragdoll(&doll, hashes, parents, nodes, inverse_bind, velocity)
         {
             return id;
         }
@@ -7748,12 +7852,26 @@ impl Physics {
     /// third (Havok's ragdoll joint limits a cone and a plane rather than
     /// angles about axes); no linear damping (the record's +0x38 is not
     /// read by the 360's body builder).
+    ///
+    /// Each body is set on its bone's bind as its node stands: the node's
+    /// pose times `inverse_bind` (the skeleton's, bind space to the node's)
+    /// times the bone's bind. The bone's shape, centre of mass and joint
+    /// pivots and axes are all in that bind frame. For the legs and arms it
+    /// is the node's own frame; the spine's bones (pelvis, spine, chest,
+    /// head) are bound turned from their nodes, and set on their nodes'
+    /// frames their joints were built up to 0.57 m and past 100 degrees
+    /// out of place, the body fought itself for good and never lay still
+    /// (GurCon005: 108 of 113 dead bodies awake after 540 s). Inferred, not
+    /// traced: that the 360 sets the bodies this way (Havok's ragdoll is
+    /// mapped to the skeleton through the two binds); from samples, the
+    /// binds' frames.
     pub fn add_asset_ragdoll(
         &mut self,
         doll: &m2_assets::ragdoll::HumanRagdoll,
         hashes: &[u32],
         parents: &[Option<usize>],
         nodes: &[Mat4],
+        inverse_bind: Option<&[Mat4]>,
         velocity: Vec3,
     ) -> Option<RagdollId> {
         use m2_assets::ragdoll::{BoneShape, JointLimits};
@@ -7776,9 +7894,18 @@ impl Physics {
             r::InteractionTestMode::And,
         );
         let mut bodies: Vec<Option<r::RigidBodyHandle>> = vec![None; n];
+        let mut offsets = vec![Mat4::IDENTITY; n];
         let mut handles = Vec::with_capacity(doll.bones.len());
         for (bone, &node) in doll.bones.iter().zip(&node_of) {
-            let (p, q) = at[node];
+            if let Some(ib) = inverse_bind.and_then(|ib| ib.get(node)) {
+                let (_, q, t) =
+                    (*ib * Mat4::from_cols_array(&bone.bind)).to_scale_rotation_translation();
+                offsets[node] = Mat4::from_rotation_translation(q.normalize(), t);
+            }
+            let (t, q) = at[node];
+            let (_, q, p) = (Mat4::from_rotation_translation(q, t) * offsets[node])
+                .to_scale_rotation_translation();
+            let q = q.normalize();
             let body = self.world.insert_body(
                 r::RigidBodyBuilder::dynamic()
                     .pose(pose(p, q))
@@ -7895,6 +8022,8 @@ impl Physics {
                 .iter()
                 .position(|&h| h == crate::death::PELVIS_NODE)
                 .or(Some(hips)),
+            rests: Vec::new(),
+            offsets,
         }));
         Some(RagdollId(self.ragdolls.len() - 1))
     }
@@ -8071,6 +8200,8 @@ impl Physics {
             powered: None,
             touches: 0,
             pelvis: None,
+            rests: Vec::new(),
+            offsets: Vec::new(),
         }));
         RagdollId(self.ragdolls.len() - 1)
     }
@@ -8081,10 +8212,14 @@ impl Physics {
         let limb = |i: usize| {
             let b = doll.bodies[i].and_then(|h| self.world.bodies.get(h))?;
             let p = b.position();
-            Some(Mat4::from_rotation_translation(
+            let body = Mat4::from_rotation_translation(
                 Quat::from_array(p.rotation.to_array()),
                 vec3(p.translation),
-            ))
+            );
+            Some(match doll.offsets.get(i) {
+                Some(o) => body * o.inverse(),
+                None => body,
+            })
         };
         let mut out: Vec<Mat4> = Vec::with_capacity(doll.locals.len());
         for i in 0..doll.locals.len() {
@@ -10579,12 +10714,12 @@ mod tests {
             .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)))
             .collect();
         // Without the asset: the skeleton's own build, no limits.
-        let own = p.add_ragdoll_named(&hashes, &parents, &nodes, Vec3::ZERO);
+        let own = p.add_ragdoll_named(&hashes, &parents, &nodes, None, Vec3::ZERO);
         assert_eq!(p.ragdoll_joint_limits(own), Some(Vec::new()));
         p.remove_ragdoll(own);
         p.set_human_ragdoll(std::sync::Arc::new(doll.clone()));
         // Pushed over: balanced on end, a stiff leg would stand.
-        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, Vec3::new(1.5, 0.0, 0.0));
+        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, None, Vec3::new(1.5, 0.0, 0.0));
         let masses = p.ragdoll_masses(id).unwrap();
         assert_eq!(masses.iter().map(|m| m.0).collect::<Vec<_>>(), [1, 2, 3]);
         let total: f32 = masses.iter().map(|m| m.1).sum();
@@ -10610,8 +10745,110 @@ mod tests {
         assert!(now[1].w_axis.distance(now[2].w_axis) < 0.3);
         assert!(now[2].w_axis.distance(now[3].w_axis) < 0.6);
         // A skeleton without the shin's node: its own build.
-        let short = p.add_ragdoll_named(&hashes[..3], &parents[..3], &nodes[..3], Vec3::ZERO);
+        let short = p.add_ragdoll_named(&hashes[..3], &parents[..3], &nodes[..3], None, Vec3::ZERO);
         assert_eq!(p.ragdoll_joint_limits(short), Some(Vec::new()));
+    }
+
+    /// Bones bound turned from their nodes (as the spine's are: their axes
+    /// cycled, 240 degrees about (1, 1, 1)) get bodies on their binds:
+    /// the nodes read back are the nodes given, and the joints hold the
+    /// limbs where they stood. On their nodes' frames, the same leg's
+    /// joints start 0.4 m out of place.
+    #[test]
+    fn bodies_sit_on_their_bones_binds() {
+        let turn = Quat::from_axis_angle(Vec3::ONE.normalize(), 240f32.to_radians());
+        let mut doll = leg_doll();
+        for b in &mut doll.bones {
+            let bind = Mat4::from_cols_array(&b.bind);
+            b.bind = (bind * Mat4::from_quat(turn)).to_cols_array();
+        }
+        let hashes = [0x100, 0x101, 0x102, 0x103];
+        let parents = [None, Some(0), Some(1), Some(2)];
+        // The skeleton's own binds: the nodes' frames, unturned.
+        let inverse_bind: Vec<Mat4> = [1.2, 1.0, 0.9, 0.5]
+            .iter()
+            .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)).inverse())
+            .collect();
+        let nodes: Vec<Mat4> = [2.2, 2.0, 1.9, 1.5]
+            .iter()
+            .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)))
+            .collect();
+        // Each joint's error as built: the limb's pivot (its origin here)
+        // against the joint's anchor in the limb it hangs from.
+        let error = |p: &Physics, id: RagdollId| {
+            let d = p.ragdolls[id.0].as_ref().unwrap();
+            d.joints
+                .iter()
+                .map(|&(limb, on, anchor)| {
+                    let at = |i: usize| *p.world.bodies[d.bodies[i].unwrap()].position();
+                    let (o, l) = (at(on), at(limb));
+                    let want =
+                        vec3(o.translation) + Quat::from_array(o.rotation.to_array()) * anchor;
+                    (vec3(l.translation) - want).length()
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let mut p = ready();
+        p.set_human_ragdoll(std::sync::Arc::new(doll));
+        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, Some(&inverse_bind), Vec3::ZERO);
+        assert!(error(&p, id) < 1e-4, "{}", error(&p, id));
+        let back = p.ragdoll_nodes(id).unwrap();
+        for (a, b) in back[1..].iter().zip(&nodes[1..]) {
+            assert!(a.abs_diff_eq(*b, 1e-4), "{a} against {b}");
+        }
+        let unturned = p.add_ragdoll_named(&hashes, &parents, &nodes, None, Vec3::ZERO);
+        assert!(error(&p, unturned) > 0.3, "{}", error(&p, unturned));
+    }
+
+    /// A dead body of the game's ragdoll sleeps once each limb has kept
+    /// within 2 cm over six 0.2 s checks (Havok's spatial deactivation,
+    /// [`Rest`]), stays asleep with nothing touching it, and wakes when
+    /// pushed.
+    #[test]
+    fn a_dead_body_sleeps_once_still_and_wakes_when_pushed() {
+        let mut p = ready();
+        p.set_human_ragdoll(std::sync::Arc::new(leg_doll()));
+        let hashes = [0x100, 0x101, 0x102, 0x103];
+        let parents = [None, Some(0), Some(1), Some(2)];
+        let nodes: Vec<Mat4> = [1.2, 1.0, 0.9, 0.5]
+            .iter()
+            .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)))
+            .collect();
+        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, None, Vec3::new(1.0, 0.0, 0.0));
+        assert!(
+            !p.ragdoll_joint_limits(id).unwrap().is_empty(),
+            "the asset's build"
+        );
+        let asleep = |p: &Physics| {
+            let doll = p.ragdolls[id.0].as_ref().unwrap();
+            doll.bodies
+                .iter()
+                .flatten()
+                .all(|h| p.world.bodies[*h].is_sleeping())
+        };
+        // Falling and tumbling, it is awake.
+        for _ in 0..30 {
+            p.step(DT);
+        }
+        assert!(!asleep(&p));
+        let mut slept = None;
+        for i in 0..(10.0 / DT) as usize {
+            p.step(DT);
+            if asleep(&p) {
+                slept = Some(i);
+                break;
+            }
+        }
+        assert!(slept.is_some(), "still awake after 10 s");
+        let lying = p.ragdoll_nodes(id).unwrap();
+        for _ in 0..(5.0 / DT) as usize {
+            p.step(DT);
+        }
+        assert!(asleep(&p), "woke with nothing touching it");
+        assert_eq!(p.ragdoll_nodes(id).unwrap(), lying, "moved while asleep");
+        p.push_ragdoll(id, Vec3::new(0.0, 2.0, 0.0));
+        p.step(DT);
+        assert!(!asleep(&p), "a push wakes it");
     }
 
     /// From the 360 code (0x82428910): the bone nearest the point takes
@@ -10626,7 +10863,7 @@ mod tests {
             .iter()
             .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)))
             .collect();
-        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, Vec3::ZERO);
+        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, None, Vec3::ZERO);
         let v = Vec3::new(10.0, 10.0, 0.0);
         // At the shin's middle: the shin is struck.
         p.launch_ragdoll(id, v, Vec3::new(0.0, 1.3, 0.0));
@@ -10648,6 +10885,7 @@ mod tests {
             &[0x100, 0x101, 0x102, 0x103],
             &[None, Some(0), Some(1), Some(2)],
             &nodes,
+            None,
             Vec3::new(400.0, 0.0, 0.0),
         );
         p.step(DT);

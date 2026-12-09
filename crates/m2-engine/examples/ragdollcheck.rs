@@ -109,7 +109,7 @@ fn verdict(ok: bool) -> &'static str {
 fn limp(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     let mut p = ground()?;
     let id = p
-        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &d.bind, Vec3::ZERO)
+        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &d.bind, None, Vec3::ZERO)
         .ok_or("ragdoll not built")?;
     let dt = 1.0 / 60.0;
     let mut stretch = 0.0f32;
@@ -138,7 +138,7 @@ fn speed_cap(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     let lift = Mat4::from_translation(Vec3::Y * 0.6);
     let nodes: Vec<Mat4> = d.bind.iter().map(|m| lift * *m).collect();
     let id = p
-        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, Vec3::ZERO)
+        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, None, Vec3::ZERO)
         .ok_or("ragdoll not built")?;
     p.push_ragdoll(id, Vec3::new(1.0, 1.0, 0.0).normalize() * 200.0);
     let mut fastest = 0.0f32;
@@ -166,7 +166,7 @@ fn blast_launch(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     let nodes: Vec<Mat4> = d.bind.iter().map(|m| lift * *m).collect();
     let start = nodes[d.hips].w_axis.y;
     let id = p
-        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, Vec3::ZERO)
+        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, None, Vec3::ZERO)
         .ok_or("ragdoll not built")?;
     let feet = Vec3::new(0.0, 0.6, 0.0);
     let i = blast_impulse(
@@ -214,7 +214,7 @@ fn motors(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     let lift = Mat4::from_translation(Vec3::Y * 3.0);
     let nodes: Vec<Mat4> = d.bind.iter().map(|m| lift * *m).collect();
     let id = p
-        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, Vec3::ZERO)
+        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, None, Vec3::ZERO)
         .ok_or("ragdoll not built")?;
     p.power_ragdoll(id, true);
     let (mut touched_at, mut off_at) = (None, None);
@@ -239,7 +239,7 @@ fn motors(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     let lift = Mat4::from_translation(Vec3::Y * 30.0);
     let nodes: Vec<Mat4> = d.bind.iter().map(|m| lift * *m).collect();
     let id = p
-        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, Vec3::ZERO)
+        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, None, Vec3::ZERO)
         .ok_or("ragdoll not built")?;
     p.push_ragdoll(id, Vec3::Z * 8.0);
     let before = Quat::from_mat4(&p.ragdoll_nodes(id).ok_or("gone")?[d.hips]);
@@ -269,7 +269,7 @@ fn drift(d: &Doll) -> Result<(), Box<dyn std::error::Error>> {
         let lift = Mat4::from_translation(Vec3::Y * 0.6);
         let nodes: Vec<Mat4> = d.bind.iter().map(|m| lift * *m).collect();
         let id = p
-            .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, Vec3::ZERO)
+            .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, None, Vec3::ZERO)
             .ok_or("ragdoll not built")?;
         p.power_ragdoll(id, true);
         let i = blast_impulse(
