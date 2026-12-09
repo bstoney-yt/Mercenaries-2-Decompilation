@@ -8556,7 +8556,7 @@ fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
         if g.target.is_some() && input.take_pressed(Action::Use) {
             let label = g
                 .target
-                .and_then(|i| game.scene.vehicles.get(i))
+                .and_then(|(i, _)| game.scene.vehicles.get(i))
                 .map(|v| v.spec.label.clone())
                 .unwrap_or_default();
             if g.fire() {
