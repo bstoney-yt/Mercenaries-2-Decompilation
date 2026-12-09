@@ -2170,6 +2170,11 @@ pub struct Combat {
     /// The game's own effects set off since the scene last took them
     /// ([`GameFx`]).
     pub game_fx: Vec<GameFx>,
+    /// The fires burning ([`m2_engine::fire`]): the objects with an
+    /// `Ignitor` that the effects set off brought into being.
+    pub ignitors: m2_engine::fire::FireAreas,
+    /// Template ids by their names' hashes, for the effects named so.
+    fire_by_hash: Option<std::collections::HashMap<u32, u32>>,
     /// Every gun's shots' sound set and muzzle flash, by template (for
     /// the guns people carry, [`arm`](Self::arm)).
     feels: std::collections::HashMap<u32, Feel>,
@@ -2720,6 +2725,8 @@ impl Default for Combat {
             remarks: Vec::new(),
             hits: 0,
             knock_rng: m2_game::script_math::EngineRng::default(),
+            ignitors: m2_engine::fire::FireAreas::default(),
+            fire_by_hash: None,
             blasts: 0,
             blast_effects: std::collections::HashMap::new(),
             death_exit: None,
@@ -3497,6 +3504,144 @@ impl Combat {
         std::mem::take(&mut self.remarks)
     }
 
+    /// The fires the effects `asked` bring into being: each template they
+    /// set off, and what its links set off in turn, that has an `Ignitor`
+    /// (`RuntimeIgnitor_Create` 0x82404728, as the object spawns), at its
+    /// place, riding on the vehicle the effect rides on, held while a held
+    /// effect's source keeps calling.
+    pub fn start_fires(&mut self, asked: &[GameFx], t: &m2_engine::world::Templates) {
+        if t.fires.is_empty() {
+            return;
+        }
+        for fx in asked {
+            let id = match &fx.template {
+                FxTemplate::Id(id) => Some(*id),
+                FxTemplate::Name(n) => t.id(n),
+                FxTemplate::Hash(h) => self
+                    .fire_by_hash
+                    .get_or_insert_with(|| {
+                        let mut ids: Vec<(&u32, &String)> = t.names.iter().collect();
+                        // Of twins by name, the lowest id's.
+                        ids.sort_unstable_by_key(|&(&id, _)| std::cmp::Reverse(id));
+                        ids.into_iter()
+                            .map(|(&id, n)| (m2_assets::name_hash(n), id))
+                            .collect()
+                    })
+                    .get(h)
+                    .copied(),
+            };
+            let Some(id) = id else { continue };
+            for (child, offset) in crate::particles::link_tree(id, &t.links) {
+                let Some(fire) = t.fires.get(&child) else {
+                    continue;
+                };
+                let offset = fx.turn.map_or(offset, |q| q * offset);
+                // Riding on a vehicle; on anything else, where it was put.
+                let owner = fx
+                    .owner
+                    .filter(|(k, _, _)| k >> 40 == 1)
+                    .map(|(k, at, turn)| (k, at + turn * offset));
+                let hold = fx.hold.map(|k| k ^ u64::from(child));
+                let rand = self.random() + 0.5;
+                self.ignitors
+                    .start(child, fire, fx.at + offset, owner, hold, rand);
+            }
+        }
+    }
+
+    /// The fires burn what is about them (`RuntimeIgnitor_Step`
+    /// 0x8220D160, [`m2_engine::fire`]): her on foot, people and vehicles,
+    /// each scaled by the damage table's `Fire` cell for it (her `Hero`
+    /// row, a person's `ModifierKey` row, a vehicle's). A person's body is
+    /// taken as the line from feet to head, a vehicle's as its box
+    /// (inferred: the bodies' shapes are the port's). Props and buildings
+    /// don't burn yet.
+    fn burn(&mut self, f: &mut Field<'_>, dt: f32) {
+        use m2_engine::fire::{Body, FIRE_KEY, burnt};
+        {
+            let physics: &Physics = f.physics;
+            let vehicles: &[ParkedVehicle] = f.vehicles;
+            self.ignitors.step(dt, &|owner| {
+                let i = usize::try_from(owner ^ (1 << 40)).ok()?;
+                let body = vehicles
+                    .get(i)?
+                    .id
+                    .and_then(|id| physics.vehicle_transform(id))?;
+                let (_, turn, at) = body.to_scale_rotation_translation();
+                Some((at, turn))
+            });
+        }
+        if self.ignitors.areas.is_empty() || dt <= 0.0 {
+            return;
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Who {
+            Her,
+            Person(usize),
+            Vehicle(usize),
+        }
+        let along = |a: Vec3, b: Vec3, p: Vec3| {
+            let ab = b - a;
+            let s = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            a + ab * s
+        };
+        let mut hurts: Vec<(Who, f32, Vec3)> = Vec::new();
+        {
+            let physics: &Physics = f.physics;
+            let vehicles: &[ParkedVehicle] = f.vehicles;
+            let table = self.damage_table.as_ref();
+            let hers = table.map_or(1.0, |t| t.cell(m2_assets::name_hash("Hero"), FIRE_KEY));
+            for area in &self.ignitors.areas {
+                let c = area.at;
+                let mut bodies: Vec<(Who, Body, Vec3)> = Vec::new();
+                if f.player.driving.is_none() && !self.invincible {
+                    let p = f.player.character.position;
+                    bodies.push((Who::Her, Body::Human, along(p, p + Vec3::Y * 1.8, c)));
+                }
+                for (j, n) in f.people.npcs.iter().enumerate() {
+                    if n.alive {
+                        let p = n.character.position;
+                        let near = along(p, p + Vec3::Y * 1.8, c);
+                        bodies.push((Who::Person(j), Body::Human, near));
+                    }
+                }
+                for (i, v) in vehicles.iter().enumerate() {
+                    if v.wrecked {
+                        continue;
+                    }
+                    let Some(body) = v.id.and_then(|id| physics.vehicle_transform(id)) else {
+                        continue;
+                    };
+                    let (lo, hi) = v.spec.bounds;
+                    let local = body.inverse().transform_point3(c).clamp(lo, hi);
+                    bodies.push((Who::Vehicle(i), Body::Car, body.transform_point3(local)));
+                }
+                let scale = |w: Who| match w {
+                    Who::Her => hers,
+                    Who::Person(j) => self.on_person(&f.people.npcs[j], Some(FIRE_KEY)),
+                    Who::Vehicle(i) => blast_cell(table, &vehicles[i], Some(FIRE_KEY)),
+                };
+                for (w, amount) in burnt(area, bodies, None, scale, dt) {
+                    hurts.push((w, amount, c));
+                }
+            }
+        }
+        for (w, amount, at) in hurts {
+            match w {
+                Who::Her => {
+                    self.hurt_player(f, amount, Some(at));
+                }
+                Who::Person(j) => {
+                    f.people.npcs[j].hurt(amount, Vec3::ZERO);
+                }
+                Who::Vehicle(i) => {
+                    let v = &mut f.vehicles[i];
+                    self.hurt_vehicle(f.physics, v, i, amount);
+                }
+            }
+        }
+    }
+
     fn random(&mut self) -> f32 {
         self.seed ^= self.seed << 13;
         self.seed ^= self.seed >> 7;
@@ -3907,6 +4052,7 @@ impl Combat {
         }
         self.collapse_step(f);
         self.knocked_step(f, dt);
+        self.burn(f, dt);
         // Up again (revived, respawned, or put on her feet by a script):
         // her limp body goes. The state table's `Resurrect` leads from
         // `Die` and `Dead` straight to `Upright` `Idle`.
@@ -9796,6 +9942,79 @@ mod tests {
                 .iter()
                 .all(|s| matches!(s, Sound::Shot { .. }))
         );
+    }
+
+    // A `Fire Damage (Large)` (2 m, 10 to 150 a second) burns her and a
+    // soldier standing in it, from their nearest points, a second's worth
+    // in a second; one 5 m off is spared; once its life is up it burns
+    // no more (0x8220D160).
+    #[test]
+    fn a_fire_burns_those_standing_in_it() {
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut player = Player::new(0.5, 0.0, 0.0, None);
+        let mut people = People::default();
+        for x in [0.0, 5.0] {
+            people.npcs.push(Npc::new(
+                0,
+                &rig(),
+                Vec3::new(x, 0.0, 1.0),
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            ));
+        }
+        for n in &mut people.npcs {
+            n.hp = 1000.0;
+        }
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut combat = Combat::default();
+        let large = m2_engine::fire::FireTemplate {
+            ignitor: m2_engine::fire::Ignitor {
+                radius: 2.0,
+                least: 10.0,
+                most: 150.0,
+            },
+            life: Some((1.0, 0.0)),
+        };
+        combat
+            .ignitors
+            .start(7, &large, Vec3::new(0.0, 1.0, 0.0), None, None, 0.5);
+        combat.hp = 1000.0;
+        let (her, his, far) = (combat.hp, people.npcs[0].hp, people.npcs[1].hp);
+        for _ in 0..60 {
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.step(&mut field, Trigger::default(), dt);
+        }
+        // Her line from feet to head passes 0.5 m from the fire: 115 a
+        // second; his 1 m: 80 (no table: all of it).
+        let took = |a: f32, b: f32| a - b;
+        assert!(
+            (took(her, combat.hp) - 115.0).abs() < 4.0,
+            "{}",
+            took(her, combat.hp)
+        );
+        assert!((took(his, people.npcs[0].hp) - 80.0).abs() < 4.0);
+        assert_eq!(people.npcs[1].hp, far);
+        // Its life up a step later.
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        combat.step(&mut field, Trigger::default(), dt);
+        assert!(combat.ignitors.areas.is_empty());
     }
 
     #[test]

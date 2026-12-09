@@ -3185,6 +3185,10 @@ impl Game {
             state_effects(world, &mut self.combat);
         }
         let asked = std::mem::take(&mut self.combat.game_fx);
+        // The fires among what they set off ([`m2_engine::fire`]).
+        if let Some(world) = self.scene.world.as_ref() {
+            self.combat.start_fires(&asked, &world.index.template_db);
+        }
         // The camera the ambient effects are kept about (taken level: the
         // camera has no roll).
         let (eye, forward) = self.listener();

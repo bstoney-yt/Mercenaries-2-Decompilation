@@ -315,6 +315,10 @@ pub struct Templates {
     pub audibilities: HashMap<String, f32>,
     /// How much those with `Health` take, by id.
     pub durability: HashMap<u32, crate::durability::Durability>,
+    /// The fire templates (`Ignitor`), by id ([`crate::fire`]).
+    pub fires: HashMap<u32, crate::fire::FireTemplate>,
+    /// The templates with `Flammable`.
+    pub flammable: HashSet<u32>,
     /// The blasts of those with `Explosive`, by id.
     pub explosions: HashMap<u32, crate::durability::Explosion>,
     /// The compiled script (`ObjectScript`) of every template that runs
@@ -1260,6 +1264,8 @@ impl Templates {
             audibilities: crate::ai::audibilities(&db),
             durability: crate::durability::read(&db),
             explosions: crate::durability::explosions(&db),
+            fires: crate::fire::read(&db),
+            flammable: crate::fire::flammable(&db),
             hijack: crate::hijack::read(&db),
             music_sources: crate::music_source::read(&db),
             spawn_sounds,
