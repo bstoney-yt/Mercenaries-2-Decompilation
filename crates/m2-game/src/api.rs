@@ -61,10 +61,33 @@ pub const VISIBLE_RANGE: f32 = 400.0;
 /// The scripts put objects they don't want seen far under the island
 /// (about 40 km down): those below this height are hidden.
 const HIDDEN_BELOW: f32 = -1000.0;
-/// An awake object goes to sleep this far beyond its hibernation distance
-/// (metres), so one at the edge doesn't wake and sleep by turns
-/// (inferred).
-const HIBERNATION_MARGIN: f32 = 10.0;
+/// An awake object goes to sleep this far beyond its wake radius
+/// (metres), so one at the edge doesn't wake and sleep by turns (from the
+/// 360 code: 0x820D329C, 7.0).
+const HIBERNATION_MARGIN: f32 = 7.0;
+/// An object's wake radius is its hibernation `Distance` times this, in
+/// single player (from the 360 code: `Hib_RadiusFor` 0x8227A4D8, S =
+/// 1.2 at 0x820C9BB8).
+const HIBERNATION_SCALE: f32 = 1.2;
+
+/// Each template's `HibernationControl` `Distance` (a u16 at the field's
+/// offset, metres), by name in lower case (the component's record:
+/// `hibernation.md`, from the 360 code and samples).
+pub fn template_hibernation(db: &m2_assets::layer::Layer<'_>) -> HashMap<String, u16> {
+    let Some(c) = db.component("HibernationControl") else {
+        return HashMap::new();
+    };
+    let names = db.names();
+    m2_engine::population::hibernation(c)
+        .into_iter()
+        .filter_map(|(id, d)| Some((names.get(&id)?.to_ascii_lowercase(), d as u16)))
+        .collect()
+}
+
+/// The distance from `a` to `b` across the ground (x and z).
+fn flat(a: Vec3, b: Vec3) -> f32 {
+    (a - b).with_y(0.0).length()
+}
 
 /// Where the player's camera looks from and how wide it sees: the game
 /// feeds it each tick, for `Event.ObjectIsVisible`.
@@ -135,6 +158,9 @@ pub struct Object {
     /// From the 360 code: the engine keeps it per object as a 16-bit
     /// count, which `Object.GetHibernationDistance` reads back.
     pub hibernation_distance: Option<u16>,
+    /// Its template's `HibernationControl` `Distance`, once looked up
+    /// (`Some(None)`: the template has none).
+    pub template_distance: Option<Option<u16>>,
     /// Hidden by the scripts (`Object.SetVisible(o, false)`): not on
     /// screen.
     pub hidden: bool,
@@ -197,8 +223,23 @@ impl Object {
     /// How near the player must come to wake it, metres: its own
     /// distance, else [`HIBERNATION_DISTANCE`].
     pub fn hibernation_distance(&self) -> f32 {
-        self.hibernation_distance
+        self.distance()
             .map_or(HIBERNATION_DISTANCE as f32, f32::from)
+    }
+
+    /// Its `Distance`: the scripts' own, else its template's.
+    fn distance(&self) -> Option<u16> {
+        self.hibernation_distance
+            .or(self.template_distance.flatten())
+    }
+
+    /// How near the player it wakes, flat: [`HIBERNATION_SCALE`] x its
+    /// `Distance` (the scripts' or its template's); without one,
+    /// [`HIBERNATION_DISTANCE`] (invented).
+    pub fn wake_radius(&self) -> f32 {
+        self.distance().map_or(HIBERNATION_DISTANCE as f32, |d| {
+            f32::from(d) * HIBERNATION_SCALE
+        })
     }
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
@@ -573,6 +614,13 @@ pub enum Command {
     Unkillable {
         guid: u32,
         on: bool,
+    },
+    /// Whether `guid`'s body may be cleared away once dead
+    /// (`Human.SetAllowCorpseCleanup`; the verify objective keeps a
+    /// target's until it is photographed).
+    CorpseCleanup {
+        guid: u32,
+        allow: bool,
     },
     /// Play a music cue (`mu_fac_pmc_explore_01`), looped unless it is a
     /// one-shot, in place of what plays; `None` stops the music.
@@ -950,9 +998,16 @@ pub const INFINITE_RESERVE: u32 = 999;
 pub const TETHER_DIAMETER_START: f64 = 400.0;
 
 /// The scripts' view of the game, and what they asked of it.
+/// Generations of the objects' labels ([`ScriptWorld::labels_changed`]),
+/// unique across worlds.
+static LABELS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug, Default)]
 pub struct ScriptWorld {
     pub objects: HashMap<u32, Object>,
+    /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
+    /// label index while it stays ([`crate::events::World::labels_generation`]).
+    labels_generation: u64,
     /// Each object's mass as its physics reports it, kg
     /// (`Object.GetMass`), as the game last said: its vehicles'.
     pub masses: HashMap<u32, f32>,
@@ -973,6 +1028,8 @@ pub struct ScriptWorld {
     /// the scripts' next look finds them awake wherever they are
     /// ([`Self::update_hibernation`]).
     fresh: Vec<u32>,
+    /// Objects waiting to wake ([`m2_engine::hibernation::WakeQueue`]).
+    pub wake_queue: m2_engine::hibernation::WakeQueue,
     /// Who may ride something: those riding at the last pass over every
     /// object ([`Self::update_hibernation`]) and those put aboard or
     /// spawned aboard since (a few may have got out). Lets the crews
@@ -1150,6 +1207,9 @@ pub struct ScriptWorld {
     /// Templates carrying `Crusher` ([`crate::crusher`]), by name in
     /// lower case.
     pub template_crushers: HashMap<String, f32>,
+    /// Templates' `HibernationControl` `Distance` by name in lower case
+    /// ([`template_hibernation`]).
+    pub template_hibernation: HashMap<String, u16>,
     /// Templates' `NodeHealth` records by name in lower case, and the
     /// node tables built from them, by object ([`crate::node_damage`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -1410,8 +1470,17 @@ impl ScriptWorld {
         any
     }
 
+    /// Says an object's labels changed (or one came or went) outside
+    /// [`insert`](Self::insert) and [`remove_object`](Self::remove_object),
+    /// which say so themselves: the events read the labels afresh.
+    pub fn labels_changed(&mut self) {
+        self.labels_generation =
+            LABELS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Adds (or replaces) an object scripts can name.
     pub fn insert(&mut self, guid: u32, object: Object) {
+        self.labels_changed();
         if object.vehicle.is_some() {
             self.riders.push(guid);
         }
@@ -1621,6 +1690,7 @@ impl ScriptWorld {
         for w in self.inventory.weapons.remove(&who).unwrap_or_default() {
             self.inventory.carried.remove(&w);
             self.objects.remove(&w);
+            self.labels_changed();
         }
         let at = self.objects.get(&who).map_or([0.0; 3], |o| o.position);
         let (mut list, mut names) = (Vec::new(), Vec::new());
@@ -1707,6 +1777,7 @@ impl ScriptWorld {
     /// Takes object `guid` out of the world, as `Object.Remove` does: its
     /// object script hears it went, and the game is told.
     pub fn remove_object(&mut self, guid: u32) {
+        self.labels_changed();
         if self.objects.remove(&guid).is_some_and(|o| o.alive) {
             self.removed_alive.insert(guid);
         }
@@ -1783,6 +1854,23 @@ impl ScriptWorld {
             return;
         };
         let (at, riding) = (Vec3::from(her.position), her.vehicle);
+        // Each object's template `Distance`, looked up once: the template
+        // it was placed as, else the one it is named after.
+        if !self.template_hibernation.is_empty() {
+            for (g, o) in &mut self.objects {
+                if o.template_distance.is_none() {
+                    let name = self.placed_as.get(g).unwrap_or(&o.name);
+                    o.template_distance = Some(
+                        self.template_hibernation
+                            .get(&name.to_ascii_lowercase())
+                            .copied(),
+                    );
+                }
+            }
+        }
+        // Attached objects (a rider, a carried weapon) are left out: they
+        // take their parent's state below (`HibLink_OnAttach0..4`).
+        let mut queue = std::mem::take(&mut self.wake_queue);
         for (g, o) in &mut self.objects {
             if o.vehicle.is_some() {
                 self.riders.push(*g);
@@ -1791,20 +1879,76 @@ impl ScriptWorld {
             // only those need the checks of who keeps theirs (look-ups in
             // the carried weapons and the fresh spawns, which cost a 1440p
             // story tick more than all the rest of the pass).
-            let wake = o.hibernation_distance();
-            let d = Vec3::from(o.position).distance(at);
+            let wake = o.wake_radius();
+            let d = flat(Vec3::from(o.position), at);
             let sleeps = o.awake && d > wake + HIBERNATION_MARGIN;
             let wakes = !o.awake && d <= wake;
             if !(sleeps || wakes)
                 || Some(*g) == self.player
                 || Some(*g) == riding
                 || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
+                || o.vehicle.is_some()
                 || self.inventory.carried.contains_key(g)
                 || fresh.contains(g)
             {
                 continue;
             }
-            o.awake = wakes;
+            // Leaving: hibernates at once. Coming in: joins the pending
+            // queue (`Hib_UpdateFrame` 0x8225AE18).
+            if sleeps {
+                o.awake = false;
+                queue.cancel(*g);
+            } else {
+                queue.request(*g);
+            }
+        }
+        // One waiting that has gone out of reach again hibernates.
+        let gone: Vec<u32> = queue
+            .pending()
+            .filter(|p| {
+                self.objects
+                    .get(p)
+                    .is_none_or(|o| flat(Vec3::from(o.position), at) > o.wake_radius())
+            })
+            .collect();
+        for p in gone {
+            queue.cancel(p);
+        }
+        // The ready ones wake, first in first out, within the frame's
+        // budget (in microseconds, inferred). Every object here is ready:
+        // the components' own checks are not ported.
+        let start = std::time::Instant::now();
+        let frame = queue.frame(|_, _| true, || start.elapsed().as_secs_f32() * 1.0e6, false);
+        for g in frame.woken {
+            if let Some(o) = self.objects.get_mut(&g) {
+                o.awake = true;
+            }
+        }
+        self.wake_queue = queue;
+        // Attached objects take their parent's state: riders their
+        // vehicle's, carried weapons their holder's.
+        let children: Vec<u32> = self
+            .riders
+            .iter()
+            .chain(self.inventory.carried.keys())
+            .copied()
+            .collect();
+        let objects = &self.objects;
+        let carried = &self.inventory.carried;
+        let follow = m2_engine::hibernation::follow_parents(
+            &children,
+            |c| {
+                objects
+                    .get(&c)
+                    .and_then(|o| o.vehicle)
+                    .or_else(|| carried.get(&c).map(|w| w.owner))
+            },
+            |r| objects.get(&r).map(|o| o.awake),
+        );
+        for (c, awake) in follow {
+            if let Some(o) = self.objects.get_mut(&c) {
+                o.awake = awake;
+            }
         }
     }
 }
@@ -1903,6 +2047,31 @@ impl World for ScriptWorld {
     }
     fn died(&self, guid: u32) -> bool {
         !self.is_alive(guid) && !self.removed_alive.contains(&guid)
+    }
+    fn labels_generation(&self) -> Option<u64> {
+        // With the world's place, its object count and how many labels
+        // they hold, so that a world whose objects or labels were changed
+        // without saying so ([`ScriptWorld::labels_changed`]) is read
+        // afresh: counting is far cheaper than reading every label.
+        let at = std::ptr::from_ref(self) as u64;
+        let held: u64 = self
+            .objects
+            .values()
+            .map(|o| (o.labels.len() + o.label_hashes.len()) as u64)
+            .sum();
+        Some(
+            self.labels_generation
+                ^ ((self.objects.len() as u64) << 40)
+                ^ (held << 20)
+                ^ at.rotate_left(20),
+        )
+    }
+    fn death_epoch(&self) -> Option<u64> {
+        // How many objects there are, how many lie dead, and how many
+        // left play alive: a death, a removal or a newcomer moves it.
+        let dead = self.objects.values().filter(|o| !o.alive).count() as u64;
+        let n = self.objects.len() as u64;
+        Some((n << 42) ^ (dead << 21) ^ self.removed_alive.len() as u64)
     }
     fn physics_event(&self, object: u32, name: &str) -> Option<bool> {
         match name {
@@ -3552,9 +3721,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     let human = lib("Human")?;
     // Human.SetAllowCorpseCleanup(character, allow): whether the game may
     // clear its body away (the verify objective keeps a target's until it
-    // is photographed). The verify objective prints what it answers; true
-    // here (inferred), and bodies are never cleared yet.
-    add(&human, "SetAllowCorpseCleanup", |_, _, _| {
+    // is photographed). From the 360 code (0x823257E8): not allowed tags
+    // the character (0xFAF6DA61), which keeps its body out of the dead
+    // bodies' list; allowed takes the tag off. The verify objective
+    // prints what it answers; true here (inferred).
+    add(&human, "SetAllowCorpseCleanup", |w, _, a| {
+        if let (Some(guid), Some(Value::Boolean(allow))) = (id(a.first()), a.get(1)) {
+            w.commands.push(Command::CorpseCleanup {
+                guid,
+                allow: *allow,
+            });
+        }
         values([Value::Boolean(true)])
     })?;
     // Human.DoAction(character, action): a keyed action of the human state
@@ -3815,6 +3992,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             let l = l.to_string_lossy();
             if !o.labels.contains(&l) {
                 o.labels.push(l);
+                w.labels_changed();
             }
             // From the 360 code (0x82330700): true once it had a label and
             // an object.
@@ -3830,6 +4008,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             o.labels.retain(|x| *x != l);
             let h = m2_assets::name_hash(&l);
             o.label_hashes.retain(|&x| x != h);
+            w.labels_changed();
             // From the 360 code (0x823307f8): true once it had a label and
             // an object, false without.
             return values([Value::Boolean(true)]);
@@ -6288,23 +6467,35 @@ mod tests {
         let her = w.player.and_then(|p| objects.get(&p)).unwrap();
         let (at, riding) = (Vec3::from(her.position), her.vehicle);
         for (g, o) in objects.iter_mut() {
-            let wake = o.hibernation_distance();
+            let wake = o.wake_radius();
             if o.vehicle.is_some() {
                 riders.push(*g);
             }
             if Some(*g) == w.player
                 || Some(*g) == riding
                 || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
+                || o.vehicle.is_some()
                 || w.inventory.carried.contains_key(g)
                 || fresh.contains(g)
             {
                 continue;
             }
-            let d = Vec3::from(o.position).distance(at);
+            let d = flat(Vec3::from(o.position), at);
             if o.awake && d > wake + HIBERNATION_MARGIN {
                 o.awake = false;
             } else if !o.awake && d <= wake {
                 o.awake = true;
+            }
+        }
+        // Riders take their vehicle's state (the woken ones all fit in
+        // the budget here).
+        for r in &riders {
+            let mut root = objects[r].vehicle;
+            while let Some(v) = root.and_then(|v| objects.get(&v)?.vehicle) {
+                root = Some(v);
+            }
+            if let Some(awake) = root.and_then(|v| objects.get(&v)).map(|o| o.awake) {
+                objects.get_mut(r).unwrap().awake = awake;
             }
         }
         riders
@@ -6397,13 +6588,77 @@ mod tests {
         w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [300.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
-        w.update_hibernation();
-        assert!(!w.is_awake(50));
-        // It wakes at its own distance, not the usual one.
-        w.objects.get_mut(&1).unwrap().position = [290.0, 0.0, 0.0];
+        // 1.2 x 300 = 360 m, flat: height doesn't count.
+        w.objects.get_mut(&1).unwrap().position = [359.0, 500.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
+        w.objects.get_mut(&1).unwrap().position = [360.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(50));
+        // It wakes at its own radius, not the usual one.
+        w.objects.get_mut(&1).unwrap().position = [355.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(w.is_awake(50));
+    }
+
+    #[test]
+    fn an_object_wakes_by_its_templates_distance_unless_the_scripts_set_one() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        w.template_hibernation.insert("thing".into(), 50);
+        let mut o = Object::new("Thing", [0.0; 3]);
+        o.awake = false;
+        w.objects.insert(7000, o.clone());
+        w.objects.insert(7001, o);
+        w.objects.get_mut(&7001).unwrap().hibernation_distance = Some(200);
+        // 1.2 x 50 = 60 m from her: the template's wakes, so does the
+        // scripts' 240 m one.
+        w.objects.get_mut(&1).unwrap().position = [59.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(w.is_awake(7000) && w.is_awake(7001));
+        assert_eq!(w.objects[&7000].hibernation_distance(), 50.0);
+        // Past 60 + 7: the template's sleeps; the scripts' holds.
+        w.objects.get_mut(&1).unwrap().position = [68.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(7000) && w.is_awake(7001));
+    }
+
+    // Hib_UpdateFrame 0x8225AE18 and HibLink_OnAttach0..4: one coming in
+    // reach waits in the queue and wakes; a rider and a carried weapon
+    // take their parent's state, wherever they are.
+    #[test]
+    fn wakes_go_through_the_queue_and_attached_objects_follow_their_parent() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        let mut car = Object::new("car", [0.0; 3]);
+        car.hibernation_distance = Some(100);
+        car.awake = false;
+        let mut rider = Object::new("rider", [500.0, 0.0, 0.0]);
+        rider.vehicle = Some(7100);
+        rider.awake = true;
+        let gun = Object::new("gun", [900.0, 0.0, 0.0]);
+        w.objects.insert(7100, car);
+        w.objects.insert(7101, rider);
+        w.objects.insert(7102, gun);
+        w.inventory.carried.insert(
+            7102,
+            crate::inventory::Carried {
+                owner: 7101,
+                template: 0,
+                reserve: 0,
+            },
+        );
+        // She is far from the car: it sleeps, and so do its rider and his
+        // gun, though she stands by them.
+        w.objects.get_mut(&1).unwrap().position = [900.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(7100) && !w.is_awake(7101) && !w.is_awake(7102));
+        // She comes within 120 m of the car: it wakes through the queue,
+        // and they with it.
+        w.objects.get_mut(&1).unwrap().position = [110.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(w.wake_queue.is_empty());
+        assert!(w.is_awake(7100) && w.is_awake(7101) && w.is_awake(7102));
     }
 
     #[test]
@@ -7236,6 +7491,55 @@ mod tests {
         assert!(!world.borrow().objects[&50].alive);
     }
 
+    /// The events keep their label index between updates while the labels
+    /// stay; a label added, a newcomer and a removal are each seen at the
+    /// next update.
+    #[test]
+    fn the_label_index_is_kept_until_the_labels_change() {
+        use crate::events::World as _;
+        let (host, world) = setup();
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        world
+            .borrow_mut()
+            .insert(60, Object::new("VZ Soldier", [0.0; 3]));
+        world
+            .borrow_mut()
+            .insert(61, Object::new("VZ Soldier", [0.0; 3]));
+        host.lua()
+            .load(
+                r#"
+                seen = {}
+                Event.CreatePersistent(Event.ObjectDeath, { "Marked" },
+                    function(g) seen[#seen + 1] = "dead" end)
+                Object.AddLabel(60, "Marked")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = world.borrow().labels_generation();
+        events.update_shared(0.1, &world);
+        assert_eq!(world.borrow().labels_generation(), g, "nothing changed");
+        // 61 is labelled later; its death is still seen.
+        host.lua()
+            .load("Object.AddLabel(61, 'Marked') Object.Kill(61)")
+            .exec()
+            .unwrap();
+        assert_ne!(world.borrow().labels_generation(), g, "a label added");
+        events.update_shared(0.1, &world);
+        let n = |host: &crate::script::ScriptHost| {
+            host.lua().globals().get::<Table>("seen").unwrap().raw_len()
+        };
+        assert_eq!(n(&host), 1);
+        // A newcomer with the label from its template is seen too.
+        let mut o = Object::new("VZ Soldier", [0.0; 3]);
+        o.labels.push("Marked".into());
+        world.borrow_mut().insert(62, o);
+        host.lua().load("Object.Kill(62)").exec().unwrap();
+        events.update_shared(0.1, &world);
+        assert_eq!(n(&host), 2);
+    }
+
     #[test]
     fn the_wildcard_characters_stand_for_her_in_events_only() {
         // From the 360 code: GetAnyCharacter and GetAllCharacters answer
@@ -7655,6 +7959,58 @@ mod tests {
         assert_eq!(count(&host), 2);
     }
 
+    #[test]
+    fn a_landed_transport_deploys_its_passengers_then_sends_its_pilot_home() {
+        // The soldier delivery's chain (`MrxSoldierDelivery`): landed, its
+        // passengers are put out (`Ai.Deploy`, role Passenger) and the
+        // deploy's callback sends the pilot home (`MrxSupport.GoHome`:
+        // `Vehicle.GetDriver`, then a `MoveTo` for him).
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                heli = Pg.Spawn("Veyron", 0, 0, 0, 0, false, true)
+                pilot = Pg.Spawn("Veyron", 0, 0, 0, 0, false, true)
+                Vehicle.Enter(heli, pilot, "d", true)
+                for i = 1, 2 do
+                    Vehicle.Enter(heli, Pg.Spawn("Veyron", 0, 0, 0, 0, false, true), "p", true)
+                end
+                Ai.Deploy({ Vehicle = heli, Role = "Passenger", Force = true,
+                    MaintainRotorSpeed = true,
+                    Callback = function(h)
+                        local d = Vehicle.GetDriver(h)
+                        Ai.Goal({ AIGuid = d, Goal = "MoveTo", Location = { 0, 30, 500 } })
+                    end,
+                    CallbackData = { heli } })
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = |name: &str| {
+            crate::events::as_guid(&host.lua().globals().get::<Value>(name).unwrap()).unwrap()
+        };
+        let (heli, pilot) = (g("heli"), g("pilot"));
+        // The passengers get out at once, the pilot stays.
+        let deployed = world.borrow_mut().take_commands();
+        let exits = deployed
+            .iter()
+            .filter(|c| matches!(c, Command::ExitVehicle(_)))
+            .count();
+        assert_eq!(exits, 2, "{deployed:?}");
+        // The callback answers on the next tick.
+        assert!(answer_asset_loads(&world).is_empty());
+        let commands = world.borrow_mut().take_commands();
+        assert!(commands.contains(&Command::Goal {
+            guid: pilot,
+            goal: "MoveTo".into(),
+            location: Some([0.0, 30.0, 500.0]),
+            target: None,
+            haste: None,
+            path: None,
+        }));
+        // Still at the controls, as the alpha's send-home needs him.
+        assert_eq!(world.borrow().vehicle_of(pilot), Some(heli));
+    }
     #[test]
     fn spawns_get_guids_and_goals_call_back() {
         let (host, world) = setup();
@@ -8491,6 +8847,38 @@ mod tests {
             .unwrap();
         let w = world.borrow();
         assert_eq!((w.died(80), w.died(81)), (false, true));
+    }
+
+    /// The death epoch `ObjectDeath` waits on moves with a death, a
+    /// removal and a newcomer, and not otherwise.
+    #[test]
+    fn the_death_epoch_moves_when_something_dies_or_leaves() {
+        use crate::events::World as _;
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(80, Object::new("JetCon001_BunkerBuster03", [0.0; 3]));
+            w.insert(81, Object::new("VZ Soldier", [0.0; 3]));
+        }
+        let epoch = || world.borrow().death_epoch().unwrap();
+        let a = epoch();
+        assert_eq!(epoch(), a, "nothing happened");
+        host.lua()
+            .load("Object.Kill(Pg.GetGuidByName('VZ Soldier'))")
+            .exec()
+            .unwrap();
+        let b = epoch();
+        assert_ne!(b, a, "a death");
+        host.lua()
+            .load("Object.Remove(Pg.GetGuidByName('JetCon001_BunkerBuster03'))")
+            .exec()
+            .unwrap();
+        let c = epoch();
+        assert_ne!(c, b, "a removal");
+        world
+            .borrow_mut()
+            .insert(82, Object::new("VZ Soldier", [0.0; 3]));
+        assert_ne!(epoch(), c, "a newcomer");
     }
 
     #[test]
