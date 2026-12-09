@@ -18,9 +18,9 @@
 //!               callback, data) -> ordnance
 //! SpawnTargettedOrdnance(template, x, y, z, dx, dy, dz, target, fuse,
 //!               fuse value, owner, callback, data) -> ordnance
-//! ConeSpawn(template, x, y, z, dx, dy, dz, cone degrees, count, speed)
-//! SpawnCarpetBombLine(x, y, z, heading, owner, nil, count, spacing)
-//!               -> next x, next z
+//! ConeSpawn(template, x, y, z, dx, dy, dz, cone degrees, speed, count)
+//! SpawnCarpetBombLine(x, y, z, heading, owner, template, count, spacing,
+//!               vx, vy, vz) -> next x, next z
 //! SpawnDirectedObject(effect, x, y, z, dx, dy, dz) -> object
 //! EquipDesignator(owner, designation type) -> weapon
 //! ```
@@ -34,11 +34,8 @@
 //! What is inferred rather than read: a flyby starts at its altitude (the
 //! scripts give the start only as x and z); the daisy cutter puts a number
 //! before its fuse where the others put it after (the first string is
-//! taken as the fuse, and a number after it as its value); `ConeSpawn`'s
-//! count and speed are the two numbers after the cone (the cluster bomb
-//! passes 15 or 30 degrees, then a count, then 10 or 20); a carpet bomb
-//! line drops `count` "Carpet Bomb Projectile"s `spacing` metres apart
-//! along the heading and answers the point after the last.
+//! taken as the fuse, and a number after it as its value). `ConeSpawn`
+//! and `SpawnCarpetBombLine` are from the 360 code (see each).
 
 use std::collections::HashMap;
 
@@ -52,24 +49,36 @@ pub const CARPET_BOMB: &str = "Carpet Bomb Projectile";
 /// When ordnance goes off, as the strike scripts say.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fuse {
-    /// On hitting anything (`"impact"`).
+    /// On hitting anything (`"impact"`, and any name not below).
     Impact,
-    /// On coming this near to what is in its way (`"obstructed"`, 30: the
+    /// On coming this near to what is in its way, or (falling) when the
+    /// point this far ahead is under the ground (`"obstructed"`, 30: the
     /// cluster bomb opens 30 m up).
     Obstructed(f32),
     /// After flying this far (`"distance"`: the fuel air bomb).
     Distance(f32),
-    /// A fuse the game doesn't know yet, by its name.
-    Other(String, Option<f32>),
+    /// After this many seconds (`"time"`; inferred name: the code takes dt
+    /// off the value, and no script passes it).
+    Time(f32),
+    /// On coming within this far of its target (`"proximity"`, targeted
+    /// ordnance only); with its target lost, on impact.
+    Proximity(f32),
 }
 
 impl Fuse {
-    fn of(name: Option<&str>, value: Option<f32>) -> Self {
-        match (name.map(str::to_ascii_lowercase).as_deref(), value) {
-            (None | Some("impact"), _) => Fuse::Impact,
-            (Some("obstructed"), v) => Fuse::Obstructed(v.unwrap_or(0.0)),
-            (Some("distance"), Some(v)) => Fuse::Distance(v),
-            (Some(other), v) => Fuse::Other(other.to_owned(), v),
+    /// The fuse a name gives, by its first letter (from the 360 code,
+    /// `Ordnance_Spawn` 0x82391B88 and `Ordnance_SpawnTargeted`
+    /// 0x82391DA0): `d` distance, `t` time, `o` obstructed, `p` proximity
+    /// (only for targeted ordnance), anything else impact. The value is -1
+    /// when left out.
+    fn of(name: Option<&str>, value: Option<f32>, targeted: bool) -> Self {
+        let v = value.unwrap_or(-1.0);
+        match name.and_then(|n| n.chars().next()) {
+            Some('d') => Fuse::Distance(v),
+            Some('t') => Fuse::Time(v),
+            Some('o') => Fuse::Obstructed(v),
+            Some('p') if targeted => Fuse::Proximity(v),
+            _ => Fuse::Impact,
         }
     }
 }
@@ -77,8 +86,14 @@ impl Fuse {
 /// How ordnance sets off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Launch {
-    /// At this velocity (m/s), as the script gave it.
+    /// At this velocity (m/s), as the script gave it, its speed replaced
+    /// by the template's own when it has one (`Ordnance_Spawn`
+    /// 0x82391B88: the template's `ControllerVelocity` speed, when above
+    /// 0).
     Velocity([f32; 3]),
+    /// At exactly this velocity: a cone's bomblet
+    /// (`Ordnance_ConeSpawn` sets each one's speed itself).
+    Exact([f32; 3]),
     /// At its template's speed along this unit direction.
     Along([f32; 3]),
 }
@@ -208,7 +223,8 @@ fn flyby(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> 
         what,
         from,
         to,
-        speed: n(6),
+        // 200 m/s when left out (from the 360 code, 0x823158D0).
+        speed: num(a.get(6)).unwrap_or(200.0),
     });
     if let Some(Value::Function(f)) = a.get(7) {
         let data = match a.get(8) {
@@ -226,7 +242,7 @@ type Callback = (Function, Option<Table>);
 /// Reads the arguments after where and how fast: the fuse (the first
 /// string) and its value (a number after it), the owner (the first guid
 /// after the fuse), the callback and its data.
-fn after_launch(rest: &[Value]) -> (Fuse, Option<u32>, Option<Callback>) {
+fn after_launch(rest: &[Value], targeted: bool) -> (Fuse, Option<u32>, Option<Callback>) {
     let fuse_at = rest.iter().position(|v| matches!(v, Value::String(_)));
     let (name, value) = match fuse_at {
         Some(i) => (
@@ -253,7 +269,7 @@ fn after_launch(rest: &[Value]) -> (Fuse, Option<u32>, Option<Callback>) {
         };
         (f.clone(), data)
     });
-    (Fuse::of(name.as_deref(), value), owner, callback)
+    (Fuse::of(name.as_deref(), value, targeted), owner, callback)
 }
 
 /// Makes a piece of ordnance and has the game fly it.
@@ -292,7 +308,7 @@ fn spawn_ordnance(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<Mul
     let (Some(at), Some(v)) = (point(a, 1), point(a, 4)) else {
         return values([Value::Nil]);
     };
-    let (fuse, owner, callback) = after_launch(a.get(7..).unwrap_or_default());
+    let (fuse, owner, callback) = after_launch(a.get(7..).unwrap_or_default(), false);
     let guid = launch(
         w,
         what,
@@ -329,7 +345,7 @@ fn spawn_targetted(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<Mu
             })
         })
         .unwrap_or(at);
-    let (fuse, owner, callback) = after_launch(a.get(8..).unwrap_or_default());
+    let (fuse, owner, callback) = after_launch(a.get(8..).unwrap_or_default(), true);
     let guid = launch(
         w,
         what,
@@ -347,6 +363,13 @@ fn spawn_targetted(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<Mu
     values([guid_value(Some(guid))])
 }
 
+/// `Airstrike.ConeSpawn` (from the 360 code, 0x82314FB0 and
+/// `Ordnance_ConeSpawn` 0x823923B8): `count` bomblets about the direction,
+/// evenly round it with jitter. For each, `r = 0.85 + random x 0.3`: it
+/// turns `(i - 1 + r) x 2pi / count` round the direction, tilts `r x cone`
+/// from it, starts 2 m out that way and flies it at `speed x r`. The call
+/// gives the speed before the count. (The template's size, which the 360
+/// starts a big one 1.1 times out at, isn't known here.)
 fn cone_spawn(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
     let Some(what) = template_name(w, a.first()) else {
         return values([]);
@@ -358,23 +381,14 @@ fn cone_spawn(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiVa
         return values([]);
     };
     let cone = num(a.get(7)).unwrap_or(0.0).to_radians();
-    let count = num(a.get(8)).unwrap_or(1.0).max(0.0) as u32;
-    let speed = num(a.get(9)).unwrap_or(0.0);
-    // Two directions square to `d` and each other.
-    let side = unit(cross(d, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
-    let up = cross(side, d);
-    for _ in 0..count {
-        // Spread evenly over the cone's cap.
-        let cos = 1.0 - w.strikes.random() * (1.0 - cone.cos());
-        let sin = (1.0 - cos * cos).max(0.0).sqrt();
-        let turn = w.strikes.random() * std::f32::consts::TAU;
-        let (s, c) = turn.sin_cos();
-        let dir: [f32; 3] = std::array::from_fn(|i| d[i] * cos + (side[i] * c + up[i] * s) * sin);
+    let speed = num(a.get(8)).unwrap_or(0.0);
+    let count = num(a.get(9)).unwrap_or(1.0).max(0.0) as u32;
+    for (at, v) in cone_bomblets(&mut w.strikes, at, d, (cone, speed, count)) {
         launch(
             w,
             what.clone(),
             at,
-            Launch::Velocity(dir.map(|x| x * speed)),
+            Launch::Exact(v),
             Fuse::Impact,
             None,
             None,
@@ -384,6 +398,43 @@ fn cone_spawn(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiVa
     values([])
 }
 
+/// The bomblets of a cone: each one's start and velocity.
+fn cone_bomblets(
+    strikes: &mut Strikes,
+    at: [f32; 3],
+    d: [f32; 3],
+    (cone, speed, count): (f32, f32, u32),
+) -> Vec<([f32; 3], [f32; 3])> {
+    // Two directions square to `d` and each other.
+    let side = unit(cross(d, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
+    let up = cross(side, d);
+    (0..count)
+        .map(|i| {
+            let r = 0.85 + strikes.random() * 0.3;
+            let turn = (i as f32 - 1.0 + r) * std::f32::consts::TAU / count as f32;
+            let (sin, cos) = (r * cone).sin_cos();
+            let (s, c) = turn.sin_cos();
+            let way: [f32; 3] =
+                std::array::from_fn(|k| d[k] * cos + (side[k] * c + up[k] * s) * sin);
+            (
+                std::array::from_fn(|k| at[k] + way[k] * 2.0),
+                way.map(|x| x * speed * r),
+            )
+        })
+        .collect()
+}
+
+/// `Airstrike.SpawnCarpetBombLine` (from the 360 code, 0x823150D0):
+/// `(x, y, z, heading, owner, template, count, spacing, vx, vy, vz)`,
+/// by default the carpet bomb, 16 of them, 3 m apart, falling at
+/// (0, -70, 0). The line is centred on the point: bomb `i`, from
+/// `-count / 2` to `count / 2 - 1`, is `i x spacing` along the heading's
+/// side, jittered +-spacing/4 in x, +-spacing in z and up to a tenth of
+/// the fall speed up; it falls at `vy x (0.75 + random x 0.5)`, on an
+/// impact fuse. It answers x and z of the point `spacing` on along the
+/// heading, where the scripts start the next line. Inferred: which way
+/// the side points (the line is centred, so it moves it by half a spacing
+/// at most).
 fn carpet_line(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
     let Some(at) = point(a, 0) else {
         return values([]);
@@ -392,28 +443,53 @@ fn carpet_line(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiV
     // 0.01745, 0x820f8c74).
     let heading = num(a.get(3)).unwrap_or(0.0).to_radians();
     let owner = id(a.get(4));
-    let count = num(a.get(6)).unwrap_or(1.0).max(0.0) as u32;
-    let spacing = num(a.get(7)).unwrap_or(0.0);
+    let what = match a.get(5) {
+        Some(Value::Nil) | None => CARPET_BOMB.to_owned(),
+        v => template_name(w, v).unwrap_or_else(|| CARPET_BOMB.to_owned()),
+    };
+    let count = num(a.get(6)).unwrap_or(16.0).max(0.0) as i32;
+    let spacing = num(a.get(7)).unwrap_or(3.0);
+    let v = point(a, 8).unwrap_or([0.0, -70.0, 0.0]);
     let (s, c) = heading.sin_cos();
-    for k in 0..count {
-        let k = k as f32 * spacing;
+    for (at, v) in carpet_bombs(&mut w.strikes, at, (s, c), (count, spacing, v)) {
         launch(
             w,
-            CARPET_BOMB.to_owned(),
-            [at[0] + s * k, at[1], at[2] + c * k],
-            Launch::Along([0.0, -1.0, 0.0]),
+            what.clone(),
+            at,
+            Launch::Velocity(v),
             Fuse::Impact,
             None,
             owner,
             None,
         );
     }
-    let k = count as f32 * spacing;
     values([
-        Value::Number(f64::from(at[0] + s * k)),
-        Value::Number(f64::from(at[2] + c * k)),
-        Value::Number(f64::from(at[1])),
+        Value::Number(f64::from(at[0] + s * spacing)),
+        Value::Number(f64::from(at[2] + c * spacing)),
     ])
+}
+
+/// A carpet line's bombs: each one's start and velocity.
+fn carpet_bombs(
+    strikes: &mut Strikes,
+    at: [f32; 3],
+    (s, c): (f32, f32),
+    (count, spacing, v): (i32, f32, [f32; 3]),
+) -> Vec<([f32; 3], [f32; 3])> {
+    let mut rand = || strikes.random();
+    (-count / 2..count - count / 2)
+        .map(|i| {
+            let k = i as f32 * spacing;
+            let jx = (rand() * 2.0 - 1.0) * spacing * 0.25;
+            let jz = (rand() * 2.0 - 1.0) * spacing;
+            let jy = rand() * v[1].abs() * 0.1;
+            let fall = 0.75 + rand() * 0.5;
+            (
+                [at[0] + c * k + jx, at[1] + jy, at[2] - s * k + jz],
+                [v[0], v[1] * fall, v[2]],
+            )
+        })
+        .collect()
 }
 
 fn directed_object(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
@@ -563,15 +639,92 @@ mod tests {
         assert!(w.scripted.contains_key(&tank) && !w.scripted.contains_key(&jet));
     }
 
+    /// A cone of 10 at 40 m/s, 30 degrees: each bomblet at 34..46 m/s,
+    /// tilted 25.5..34.5 degrees, one per 36 degrees round, give or take a
+    /// third (0x823923B8).
     #[test]
-    fn fuses_read_as_the_scripts_write_them() {
-        assert_eq!(Fuse::of(Some("impact"), Some(2.0)), Fuse::Impact);
+    fn a_cone_spreads_its_bomblets_evenly_round() {
+        let mut strikes = Strikes::default();
+        let d = [0.0, -1.0, 0.0];
+        let b = cone_bomblets(&mut strikes, [0.0; 3], d, (30f32.to_radians(), 40.0, 10));
+        assert_eq!(b.len(), 10);
+        let mut turns = Vec::new();
+        for (at, v) in &b {
+            let speed = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((34.0..=46.0).contains(&speed), "{speed}");
+            let tilt = (-v[1] / speed).acos().to_degrees();
+            assert!((25.4..=34.6).contains(&tilt), "{tilt}");
+            let out = at.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((out - 2.0).abs() < 1e-4);
+            turns.push(v[2].atan2(v[0]).to_degrees().rem_euclid(360.0));
+        }
+        turns.sort_by(f32::total_cmp);
+        for w in turns.windows(2) {
+            assert!((w[1] - w[0] - 36.0).abs() <= 12.0 + 1e-3, "{turns:?}");
+        }
+    }
+
+    /// The speed comes before the count.
+    #[test]
+    fn cone_spawn_reads_the_speed_then_the_count() {
+        let lua = Lua::new();
+        let mut w = ScriptWorld::default();
+        let n = Value::Number;
+        let a = [
+            Value::String(lua.create_string("Cluster Bomblet").unwrap()),
+            n(0.0),
+            n(50.0),
+            n(0.0),
+            n(0.0),
+            n(-1.0),
+            n(0.0),
+            n(15.0),
+            n(20.0),
+            n(6.0),
+        ];
+        cone_spawn(&mut w, &lua, &a).unwrap();
+        assert_eq!(w.commands.len(), 6);
+    }
+
+    /// A line of 16 bombs 3 m apart is centred on its point, across the
+    /// heading, each falling at 52.5..87.5 m/s (0x823150D0).
+    #[test]
+    fn a_carpet_line_is_centred_across_its_heading() {
+        let mut strikes = Strikes::default();
+        let b = carpet_bombs(
+            &mut strikes,
+            [0.0, 100.0, 0.0],
+            (0.0, 1.0),
+            (16, 3.0, [0.0, -70.0, 0.0]),
+        );
+        assert_eq!(b.len(), 16);
+        let xs: Vec<f32> = b.iter().map(|(at, _)| at[0]).collect();
+        assert!(xs[0] < -23.0 && xs[0] > -25.0, "{xs:?}");
+        assert!(xs[15] > 20.0 && xs[15] < 22.0, "{xs:?}");
+        for (at, v) in &b {
+            assert!(at[2].abs() <= 3.0 && (100.0..=107.0).contains(&at[1]));
+            assert!((52.5..=87.5).contains(&-v[1]));
+        }
+    }
+
+    #[test]
+    fn fuses_read_by_their_first_letter() {
+        assert_eq!(Fuse::of(Some("impact"), Some(2.0), false), Fuse::Impact);
         assert_eq!(
-            Fuse::of(Some("obstructed"), Some(30.0)),
+            Fuse::of(Some("obstructed"), Some(30.0), false),
             Fuse::Obstructed(30.0)
         );
-        assert_eq!(Fuse::of(Some("distance"), Some(12.0)), Fuse::Distance(12.0));
-        assert_eq!(Fuse::of(None, None), Fuse::Impact);
+        assert_eq!(
+            Fuse::of(Some("distance"), Some(12.0), false),
+            Fuse::Distance(12.0)
+        );
+        assert_eq!(Fuse::of(Some("time"), None, false), Fuse::Time(-1.0));
+        assert_eq!(Fuse::of(Some("proximity"), Some(5.0), false), Fuse::Impact);
+        assert_eq!(
+            Fuse::of(Some("proximity"), Some(5.0), true),
+            Fuse::Proximity(5.0)
+        );
+        assert_eq!(Fuse::of(None, None, false), Fuse::Impact);
     }
 
     #[test]
