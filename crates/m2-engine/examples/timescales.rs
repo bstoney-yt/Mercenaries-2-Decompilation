@@ -16,6 +16,9 @@ use std::path::Path;
 use m2_assets::animation_table::{self as table, AnimationTable};
 use m2_engine::Install;
 
+/// A clip's rows and their `(min, max)` limits.
+type RowLimits = Vec<(usize, (f32, f32))>;
+
 fn survey(name: &str, t: &AnimationTable) {
     let Some(list) = t.column(table::ANIMATION) else {
         println!("{name}: no Animation column");
@@ -25,7 +28,7 @@ fn survey(name: &str, t: &AnimationTable) {
     let mut by_limits: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut limited = 0;
     // Each clip's limits by row: (row, limits).
-    let mut per_clip: HashMap<u32, Vec<(usize, (f32, f32))>> = HashMap::new();
+    let mut per_clip: HashMap<u32, RowLimits> = HashMap::new();
     for row in 1..t.rows() {
         let Some((min, max)) = table::time_scales(t, row) else {
             println!("{name}: no time-scale columns");
@@ -55,7 +58,7 @@ fn survey(name: &str, t: &AnimationTable) {
             "none".to_owned()
         }
     };
-    let mut mixed: Vec<(&u32, &Vec<(usize, (f32, f32))>)> = per_clip
+    let mut mixed: Vec<(&u32, &RowLimits)> = per_clip
         .iter()
         .filter(|(_, rows)| {
             let first = rows[0].1;
