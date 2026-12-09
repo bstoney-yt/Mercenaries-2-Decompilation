@@ -201,6 +201,11 @@ do. Inferred.
    same way.
 5. Reactions to a car ahead within 2 s, 50 m and 8 m of height: the
    choice table and the seven reactions above, with their animations.
+   Ported (2026-12-09): `m2-engine/src/car_ahead.rs`, run for every road
+   traffic car in `m2-alpha/src/roads.rs` (all of them have drivers
+   without a soldier record, so all pass the gate). Not ported: the
+   driver animations, and the off-road counter (the port's traffic is
+   always following its road points; it has no follower off-road flag).
 
 ## Function index
 
