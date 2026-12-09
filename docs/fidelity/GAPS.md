@@ -44,7 +44,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [U5](#u5) | PDA buttons and mouse clicks not reaching the PDA in play (last audited 2026-10-21) | Functional bug | P2 | Play check |
 | [A8](#a8) | Decoder residuals: wavelet seam steps on 14 clips, unknown header fields | Visual | P3 | Data, Ghidra |
 | [P5](#p5) | Collision materials: friction and restitution per surface not read | Behavioral | P3 | Data, Ghidra |
-| [P6](#p6) | Projectile guidance law, drag and range not established from code | Behavioral | P3 | Ghidra |
+| [P6](#p6) | Projectile guidance law and drag not established from code (expiry ported: the world box) | Behavioral | P3 | Ghidra |
 | [P7](#p7) | Props as bodies: the fake-prop mass changer, prop-to-prop and prop-to-person contacts, crash rules on island objects' bodies | Behavioral | P2 | Ghidra, footage |
 | [P8](#p8) | Fast-mover sweep: the 360's per-body anti-tunnelling cast and plane limit vs. Rapier CCD on every body | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
@@ -811,6 +811,15 @@ reported there.
    the weapons reference (`pRsuaYT7cup`) for visible paths only.
 6. **Correction:** Trace the controller (consumer traced), then implement
    its guidance, drag and expiry in one projectile step.
+   **Expiry ported (2026-12-09):** the projectile list's update
+   (0x82298E50 -> 0x822973D0 -> 0x82295DF0) moves each projectile in
+   steps of at most 0.08 s (0x82DE8B68) and sets flag 0x40000000 once it
+   is outside the world's box (0x82295BD0 -> 0x82187B78), and the list
+   removes it (0x82298CD0) without a burst. The box is ±4096 m on every
+   axis (0x82278FB0 -> 0x82279480, 0x820D74FC). There is no lifetime and
+   no range. `combat::in_world` replaces the invented 400 m (rockets,
+   rounds) and 250 m (lobbed rounds) limits. Still open: the guidance
+   law and drag.
 7. **Verification:** Deterministic flight tests against an emulator of the
    traced controller: a homing rocket on a target crossing at 20 m/s, a
    grenade-launcher round at 45 degrees, and a rifle round at 300 m.

@@ -135,7 +135,6 @@ pub const LAUNCHER_SPARE: u32 = 2 * LAUNCHER_CLIP;
 const LOB_GAP: f32 = 60.0 / 75.0;
 const LOB_SPEED: f32 = 20.0;
 const LAUNCHER_RELOAD: f32 = 2.5;
-const LOB_RANGE: f32 = 250.0;
 const LOB_FLASH: f32 = 0.45;
 
 /// The carbine's clip (its template's `iClipSize`, the HUD's 30) and the
@@ -458,7 +457,26 @@ struct CrewGun {
 /// rifle's `ReloadIdle` 49288f7f, 1.0 s; inferred, as no gun template
 /// field gives a reload time).
 const RIFLE_RELOAD: f32 = 2.0;
+/// How far her aim looks for what is under the crosshair, metres
+/// (invented). A round in flight is not limited by it ([`in_world`]).
 const RIFLE_RANGE: f32 = 400.0;
+/// Half the side of the world's box, metres: from the 360 code, the
+/// world grid is set up (0x82278FB0 -> 0x82279480) with half-extents of
+/// 4096 m (0x820D74FC) on every axis, rounded up to 256 m, about the
+/// origin.
+pub const WORLD_HALF: f32 = 4096.0;
+
+/// Whether a projectile at `at` is still in the world. From the 360
+/// code: a projectile's step (0x82295DF0, called by 0x822973D0 from the
+/// projectile list's update 0x82298E50) moves it in steps of at most
+/// 0.08 s and, once it is outside the world's box (0x82295BD0 ->
+/// 0x82187B78, inclusive on both ends), sets its flag 0x40000000, which
+/// has the list remove it (0x82298CD0) without a burst. Nothing else
+/// expires it: no lifetime and no range; a hit (0x82296940) or the sea
+/// ends it sooner.
+pub fn in_world(at: Vec3) -> bool {
+    at.abs().max_element() <= WORLD_HALF
+}
 /// What a carbine round does to crates and explosive props (theirs is
 /// the alpha's own scale, not yet the damage table's).
 const RIFLE_DAMAGE: f32 = 34.0;
@@ -7791,14 +7809,8 @@ impl Combat {
                 }
                 *at += step;
                 *flown += len;
-                if *flown > ROCKET_RANGE {
-                    if *army {
-                        armies.push(*at);
-                    }
-                    blasts.push((*at, *blast, *key));
-                    return false;
-                }
-                true
+                // Out of the world: gone, without a burst (0x82295DF0).
+                in_world(*at)
             }
             Projectile::Bullet {
                 at,
@@ -7809,7 +7821,7 @@ impl Combat {
                 let fall = shot.ammo.map_or(0.0, |a| a.gravity);
                 velocity.y -= m2_engine::physics::GRAVITY * fall * dt;
                 let step = *velocity * dt;
-                let len = step.length().min(RIFLE_RANGE - *flown).max(0.0);
+                let len = step.length();
                 let dir = step.normalize_or_zero();
                 if let Some((d, who)) = cast_shot(f.physics, f.people, *at, dir, len, None, None) {
                     bullets.push((*at, dir, d, *flown + d, who, *shot));
@@ -7818,9 +7830,9 @@ impl Combat {
                 streaks.push((*at, *at + dir * len));
                 *at += dir * len;
                 *flown += len;
-                // Its lifetime is not traced: it is gone past the rifle's
-                // reach (invented), or in the sea (0x82296940 strikes it).
-                !(*flown >= RIFLE_RANGE || f.physics.water().is_some_and(|w| at.y < w))
+                // Gone out of the world ([`in_world`]), or in the sea
+                // (0x82296940 strikes it).
+                in_world(*at) && !f.physics.water().is_some_and(|w| at.y < w)
             }
             Projectile::Round {
                 at,
@@ -7837,12 +7849,13 @@ impl Combat {
                 }
                 *at += step;
                 *flown += len;
-                // Into the sea, or never landing: it bursts there.
-                if f.physics.water().is_some_and(|w| at.y < w) || *flown > LOB_RANGE {
+                // Into the sea: it bursts there. Out of the world: gone,
+                // without a burst ([`in_world`]).
+                if f.physics.water().is_some_and(|w| at.y < w) {
                     blasts.push((*at, *blast, None));
                     return false;
                 }
-                true
+                in_world(*at)
             }
             Projectile::Charge {
                 at,
@@ -11415,6 +11428,17 @@ mod tests {
         // It struck him.
         let lost = 1000.0 - people.npcs[0].hp;
         assert!(lost > 0.0, "{lost}");
+    }
+
+    // From the 360 code (0x82295BD0 -> 0x82187B78): in the world up to
+    // and on its box's faces, 4096 m from the origin on each axis.
+    #[test]
+    fn a_projectile_is_in_the_world_up_to_its_box() {
+        assert!(in_world(Vec3::ZERO));
+        assert!(in_world(Vec3::new(4096.0, -4096.0, 4096.0)));
+        assert!(!in_world(Vec3::new(4096.5, 0.0, 0.0)));
+        assert!(!in_world(Vec3::new(0.0, 5000.0, 0.0)));
+        assert!(!in_world(Vec3::new(0.0, 0.0, -4097.0)));
     }
 
     #[test]
