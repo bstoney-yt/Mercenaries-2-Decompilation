@@ -7533,9 +7533,10 @@ fn mission_for_screenshot(
             if let Some(w) = game.scene.world.as_ref() {
                 let npcs = &game.scene.people.npcs;
                 eprintln!(
-                    "physics census: {} alive of {} people; {}",
+                    "physics census: {} alive of {} people, {} dead bodies cleared; {}",
                     npcs.iter().filter(|n| n.alive).count(),
                     npcs.len(),
+                    game.scene.people.corpses_cleared,
                     w.physics.census()
                 );
             }

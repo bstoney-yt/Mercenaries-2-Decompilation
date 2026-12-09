@@ -349,12 +349,17 @@ pub struct Templates {
     pub connect_points: HashMap<u32, Vec<crate::winch::ConnectPoint>>,
     /// Each template's `_CarWheel`s, by id ([`crate::tuning::car_wheels`]).
     pub car_wheels: HashMap<u32, Vec<crate::tuning::CarWheel>>,
+    /// Each template's `BoneCtrlFakeWheel`s, by id ([`crate::fake_wheel`]).
+    pub fake_wheels: HashMap<u32, Vec<crate::fake_wheel::FakeWheelRecord>>,
     /// The emitter each `EffectModel` template draws as a model, by its
     /// name hash.
     pub effect_models: HashMap<u32, crate::vehicle_parts::ModelEmitter>,
     /// How near a player wakes each template that says so, by id: its
     /// `HibernationControl` `Distance` ([`crate::population::hibernation`]).
     pub hibernation: HashMap<u32, f32>,
+    /// Each template's quality distances, by id, for those with a
+    /// `HibernationControl` ([`crate::population::quality_distances`]).
+    pub quality: HashMap<u32, crate::population::QualityDistances>,
     /// Each hero template's grappling hook, by id ([`crate::grapple`]).
     pub grapple: HashMap<u32, crate::grapple::Grapple>,
     /// Where each template's entrances are got in by (`DriverHatch`), by
@@ -854,6 +859,23 @@ impl Templates {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// The `BoneCtrlFakeWheel`s of template `name` (an object's own), else
+    /// of the lowest id of `model`'s templates that have them.
+    pub fn fake_wheels_for(&self, name: &str, model: u32) -> &[crate::fake_wheel::FakeWheelRecord] {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.fake_wheels.get(id))
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.fake_wheels.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.fake_wheels.get(&id))
+            })
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The `ConnectPoint`s of template `name` (an object's own), else of
     /// the lowest id of `model`'s templates that have them.
     pub fn connect_points_for(&self, name: &str, model: u32) -> &[crate::winch::ConnectPoint] {
@@ -911,6 +933,23 @@ impl Templates {
             .unwrap_or(crate::population::HIBERNATION_DEFAULT)
     }
 
+    /// The quality distances of template `name` (a vehicle's own), else of
+    /// the lowest id of `model`'s templates that have them, else the
+    /// defaults, as [`Self::hibernation_for`] finds the `Distance`.
+    pub fn quality_for(&self, name: &str, model: u32) -> crate::population::QualityDistances {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.quality.get(id).copied())
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.quality.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.quality.get(&id).copied())
+            })
+            .unwrap_or_default()
+    }
     /// The exhausts of template `name` (a vehicle's own), else of the
     /// lowest id of `model`'s templates that have them.
     pub fn exhausts_for(&self, name: &str, model: u32) -> &[crate::vehicle_parts::Exhaust] {
@@ -1294,6 +1333,7 @@ impl Templates {
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),
             car_wheels: crate::tuning::car_wheels(&db),
+            fake_wheels: crate::fake_wheel::read(&db),
             effect_models: crate::vehicle_parts::effect_models(&db)
                 .into_iter()
                 .filter_map(|(name, model, emitter, fx)| {
@@ -1308,6 +1348,10 @@ impl Templates {
             hibernation: db
                 .component("HibernationControl")
                 .map(|c| crate::population::hibernation(c))
+                .unwrap_or_default(),
+            quality: db
+                .component("HibernationControl")
+                .map(|c| crate::population::quality_distances(c))
                 .unwrap_or_default(),
             grapple: crate::grapple::read(&db),
             entrance_points: crate::hijack::entrance_points(&db),

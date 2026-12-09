@@ -1757,7 +1757,15 @@ const HOLD: f32 = 3.0;
 const PARKED_FAST: f32 = 3.0;
 /// How far a ragdoll's limb may drift off its joint before it is put
 /// back, metres.
-const RAGDOLL_SLACK: f32 = 0.02;
+///
+/// Invented, measured in game (GurCon005, 33-38 dead bodies): a corpse
+/// lying on the ground rests with its upper-body joints about 3.5 cm
+/// off (rapier's joint solve under gravity and ground contact). At 2 cm
+/// the hold moved those limbs back on nearly every step, so they never
+/// lay still and never slept (26 of 33 awake). At 10 cm 9 of 38 stay
+/// awake and no joint opens past 10.5 cm; with no hold at all 23 joints
+/// came apart by more than 30 cm.
+const RAGDOLL_SLACK: f32 = 0.10;
 
 /// The ragdoll's joint motor (from the 360 code: the human ragdoll's
 /// builder 0x8218F980 makes one Havok position motor, 0x8262D0D8, that
@@ -2516,6 +2524,10 @@ pub struct Character {
     /// The steepest slope it walks up, radians: its template's
     /// `ImpassableSlopeAngle` ([`MAX_SLOPE`] by default).
     pub slope_limit: f32,
+    /// Standing still on the ground after its last move: how far below
+    /// its middle the ground was then ([`Physics::move_character`] keeps
+    /// it where it is while that holds).
+    pub rest: Option<f32>,
 }
 
 impl Character {
@@ -2531,6 +2543,7 @@ impl Character {
             wall: None,
             hold: 0.0,
             slope_limit: MAX_SLOPE,
+            rest: None,
         }
     }
 
@@ -9141,6 +9154,24 @@ impl Physics {
             }
             vertical -= character.gravity * dt;
         }
+        // At rest: standing still on the same ground as after its last
+        // move, a move would leave it where it is (no walk, and the
+        // ground's snap holds it), so it is kept there without one. Port
+        // engineering, not the 360's: the move's casts were half of a
+        // crowd's people update (perf round 5).
+        let still = !held && jump.is_none() && walk.x == 0.0 && walk.z == 0.0;
+        if still
+            && character.grounded
+            && character.velocity.length_squared() < REST_SPEED * REST_SPEED
+            && let Some(was) = character.rest
+            && self
+                .ground_below(character)
+                .is_some_and(|d| (d - was).abs() <= REST_SAME)
+        {
+            character.velocity = Vec3::ZERO;
+            character.wall = None;
+            return;
+        }
         let desired = Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt);
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
         let mut hits: Vec<(r::ColliderHandle, Vec3, Vec3)> = Vec::new();
@@ -9214,8 +9245,32 @@ impl Physics {
         if !movement.grounded && vertical > 0.0 && moved.y < desired.y * 0.5 {
             character.velocity.y = 0.0;
         }
+        character.rest = (still
+            && movement.grounded
+            && character.velocity.length_squared() < REST_SPEED * REST_SPEED)
+            .then(|| self.ground_below(character))
+            .flatten();
+    }
+
+    /// How far below a character's middle the ground under it is, if
+    /// there is ground (not a wall) within its height and a half.
+    fn ground_below(&self, character: &Character) -> Option<f32> {
+        let from = character.centre();
+        let ray = r::Ray::new(vector(from), vector(-Vec3::Y));
+        let (_, hit) = self
+            .world
+            .query_pipeline_with_filter(walkers())
+            .cast_ray_and_get_normal(&ray, character.height * 1.5, true)?;
+        (hit.normal.y >= WALL_NORMAL_Y).then_some(hit.time_of_impact)
     }
 }
+
+/// Slower than this, m/s, a character standing still is at rest
+/// ([`Character::rest`]). Invented.
+const REST_SPEED: f32 = 0.01;
+/// The ground under a character at rest is the same while it lies within
+/// this of where it was, metres ([`Character::rest`]). Invented.
+const REST_SAME: f32 = 0.001;
 
 /// A vehicle's `PhysicsPropertyGravityScaler` `scale` as the 360 applies
 /// it: as a prop's ([`prop_gravity_scale`]), none read as 1.
@@ -10655,6 +10710,39 @@ mod tests {
         assert!(down(&p, 1.0).is_none());
     }
 
+    /// A character standing still on ground that stays is kept where it
+    /// is without a move; one walking, or whose ground went, moves.
+    #[test]
+    fn a_character_at_rest_stays_until_it_walks_or_its_ground_goes() {
+        let mut p = Physics::new();
+        let v = [
+            Vec3::new(-4.0, 0.0, -4.0),
+            Vec3::new(4.0, 0.0, -4.0),
+            Vec3::new(4.0, 0.0, 4.0),
+            Vec3::new(-4.0, 0.0, 4.0),
+        ];
+        let shape = CollisionShape::mesh_of(&v, &[[0, 2, 1], [0, 3, 2]], &[0, 0]).unwrap();
+        p.add_static(StaticKey::Cell(1), &shape, Vec3::ZERO, Quat::IDENTITY);
+        p.step(DT);
+        let mut c = Character::new(Vec3::new(0.0, 0.5, 0.0));
+        walk(&p, &mut c, Vec3::ZERO, 1.0);
+        assert!(c.grounded && c.rest.is_some(), "{c:?}");
+        let rested = c;
+        walk(&p, &mut c, Vec3::ZERO, 1.0);
+        assert_eq!(c.position, rested.position);
+        assert!(c.grounded && c.velocity == Vec3::ZERO);
+        // Walking off rest moves it, and it is no longer at rest.
+        walk(&p, &mut c, Vec3::X, 0.5);
+        assert!(c.position.x > 0.4 && c.rest.is_none(), "{c:?}");
+        walk(&p, &mut c, Vec3::ZERO, 0.5);
+        assert!(c.rest.is_some());
+        // The ground goes: it falls.
+        p.remove_static(StaticKey::Cell(1));
+        p.step(DT);
+        walk(&p, &mut c, Vec3::ZERO, 0.5);
+        assert!(!c.grounded && c.position.y < -0.5, "{c:?}");
+    }
+
     fn walk(physics: &Physics, c: &mut Character, velocity: Vec3, seconds: f32) {
         for _ in 0..(seconds / DT) as usize {
             physics.move_character(c, velocity, None, DT);
@@ -10867,6 +10955,45 @@ mod tests {
         p.push_ragdoll(id, Vec3::new(0.0, 2.0, 0.0));
         p.step(DT);
         assert!(!asleep(&p), "a push wakes it");
+    }
+
+    /// A limb resting a few centimetres off its joint (as a corpse's upper
+    /// body lies in game) is left alone, so it can lie still and sleep;
+    /// one pulled further off is put back on its joint.
+    #[test]
+    fn the_joint_hold_leaves_a_resting_limb_and_catches_one_pulled_off() {
+        let mut p = ready();
+        p.set_human_ragdoll(std::sync::Arc::new(leg_doll()));
+        let hashes = [0x100, 0x101, 0x102, 0x103];
+        let parents = [None, Some(0), Some(1), Some(2)];
+        let nodes: Vec<Mat4> = [1.2, 1.0, 0.9, 0.5]
+            .iter()
+            .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)))
+            .collect();
+        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, None, Vec3::ZERO);
+        let (limb, on, anchor) = p.ragdolls[id.0].as_ref().unwrap().joints[0];
+        let handle = |n: usize| p.ragdolls[id.0].as_ref().unwrap().bodies[n].unwrap();
+        let (lh, oh) = (handle(limb), handle(on));
+        let joint = |p: &Physics| {
+            let o = p.world.bodies[oh].position();
+            vec3(o.translation) + Quat::from_array(o.rotation.to_array()) * anchor
+        };
+        let pull = |p: &mut Physics, by: f32| {
+            let at = joint(p) + Vec3::new(by, 0.0, 0.0);
+            p.world.bodies[lh].set_translation(vector(at), true);
+        };
+        pull(&mut p, 0.05);
+        let before = vec3(p.world.bodies[lh].translation());
+        p.hold_ragdolls_together();
+        assert_eq!(
+            vec3(p.world.bodies[lh].translation()),
+            before,
+            "5 cm off: left"
+        );
+        pull(&mut p, 0.30);
+        p.hold_ragdolls_together();
+        let off = (vec3(p.world.bodies[lh].translation()) - joint(&p)).length();
+        assert!(off <= RAGDOLL_SLACK + 1e-4, "30 cm off: put back, {off}");
     }
 
     /// From the 360 code (0x82428910): the bone nearest the point takes

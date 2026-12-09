@@ -48,7 +48,7 @@ use m2_engine::ai_mover::{Mover, PROBE, Sense, Side, Spot, State as MoverState, 
 use m2_engine::population::SpawnerSlot;
 use m2_engine::stagger::{Direction, Stagger};
 use m2_engine::tuning::HandGun;
-use m2_engine::weapons::{FireHint, NpcLauncher};
+use m2_engine::weapons::{FireCycle, FireHint, NpcLauncher, Trigger};
 use m2_engine::world::{SpawnPoint, is_walker};
 use m2_engine::{AiProfile, BoundClip, Character, Gait, GpuModel, Physics, RagdollId};
 use m2_game::spawner_tweak::SpawnerRecord;
@@ -387,10 +387,15 @@ const COVER_STUCK: f32 = 6.0;
 /// Nearer than this to the cover spot counts as progress, metres
 /// (inferred).
 const COVER_PROGRESS: f32 = 0.1;
-/// They fire in bursts as their gun's `WeaponHint` has it
-/// ([`FireHint`]): rounds at its `RateOfFire` for `BurstOnLength`, then
-/// `BurstOffLength`'s pause (the close pair within [`FireHint::CLOSE`]),
-/// between its `MinFireRange` and `FireRange`. Those whose template names
+/// They fire in bursts as their gun's `WeaponHint` has it, through the
+/// 360's fire cycle ([`FireCycle`], [`FireHint::cycle`], 0x822F0098): the
+/// trigger held for a burst whose length runs straight from
+/// `BurstOnCloseLength` at `MinFireRange` to `BurstOnLength` at
+/// `FireRange` by the 3D distance, his gun firing at its `RateOfFire`
+/// meanwhile, then a pause between `BurstOffCloseLength` and
+/// `BurstOffLength` the same way, doubled while she doesn't have him in
+/// view (within 90 degrees of her camera's heading, 0x822EC720); no
+/// jitter. Those whose template names
 /// no gun fire as the "Assault Rifle" does (the AK47 stands in): 450 a
 /// minute, its `WeaponHint` below (gap round 13's dump).
 const BURST_GAP: f32 = 60.0 / 450.0;
@@ -406,12 +411,45 @@ const STAND_IN: FireHint = FireHint {
     kinds: [3, 1],
     single: false,
 };
+/// A person's fire control fires out to this share of his gun's
+/// `FireRange` (flat distance; a vehicle's gunner to 1.0 of it).
+/// From the 360 code (`FireCtl_Think` 0x822C95D8).
+pub const PERSON_REACH: f32 = 1.1;
+/// The range of a gun with no `WeaponHint`, metres (0x822C95D8,
+/// 0x820BAF98).
+pub const NO_HINT_RANGE: f32 = 80.0;
+/// Seconds a person's fire control goes on without seeing his target
+/// before it stops firing, at the aim point it last had (0x822C95D8; 5 s
+/// for others, [`crate::combat`]'s crews).
+pub const LOST_PERSON: f32 = 2.0;
+
+/// Whether a person's fire control fires at a target `flat` metres off
+/// (flat distance) with a gun of hint `hint`: nearer than
+/// [`PERSON_REACH`] x `FireRange` and farther than `MinFireRange`. From
+/// the 360 code (0x822C95D8: too far at or past it, too near at or
+/// under). Without a hint, nearer than [`NO_HINT_RANGE`] (inferred: the
+/// 80 m taken as the reach itself, not multiplied).
+pub fn reaches(hint: Option<&FireHint>, flat: f32) -> bool {
+    match hint {
+        Some(h) => flat < h.range * PERSON_REACH && flat > h.min_range,
+        None => flat < NO_HINT_RANGE,
+    }
+}
+
+/// Whether a shooter at `at` is in view of her camera `view` (its place
+/// and heading): within 90 degrees of the heading, seen from above, as
+/// 0x822F0098 asks 0x822EC720 (1.5705 rad, cosine 0 from its sine table).
+/// From the 360 code. No camera: in view.
+pub fn in_view(view: Option<(Vec3, Vec3)>, at: Vec3) -> bool {
+    view.is_none_or(|(eye, ahead)| {
+        let d = at - eye;
+        ahead.x * d.x + ahead.z * d.z > 0.0
+    })
+}
+
 /// The least pause between a soldier's rockets, seconds, where his
 /// launcher's `BurstOffLength` is shorter (invented).
 const LAUNCHER_GAP: f32 = 4.0;
-/// Each pause is this much longer or shorter at random, so soldiers who
-/// see her together don't fire together (invented).
-const PAUSE_JITTER: f32 = 0.25;
 const PAUSE: (f32, f32) = (2.0, 6.0);
 
 /// The enhanced, smarter soldiers: not the original game's. Off by
@@ -634,6 +672,18 @@ pub struct FightClips {
     /// running forward, then walking, jogging and running backward
     /// ([`FightClips::AIM_GAITS`]).
     pub aim_gaits: [Option<usize>; 7],
+    /// Aiming crouched, the legs' gaits, in the same order
+    /// ([`FightClips::CROUCH_GAITS`]).
+    pub crouch_gaits: [Option<usize>; 7],
+    /// Lying to fight, the whole body's loop ([`FightClips::PRONE`]).
+    pub prone: Option<usize>,
+    /// Going down to lie, and getting up from it, played once
+    /// ([`FightClips::PRONE_DOWN`], [`FightClips::PRONE_UP`]).
+    pub prone_down: Option<usize>,
+    pub prone_up: Option<usize>,
+    /// Aiming crouched and standing, the shuffles round to the left and
+    /// to the right ([`FightClips::CROUCH_SHUFFLES`]).
+    pub crouch_shuffles: [Option<usize>; 2],
     /// Aiming upright and standing, the shuffles round to the left and
     /// to the right ([`FightClips::AIM_SHUFFLES`]).
     pub aim_shuffles: [Option<usize>; 2],
@@ -888,6 +938,70 @@ impl FightClips {
         0xcafe_197d,
     ];
 
+    /// The crouched stance's aim movement, in [`Self::AIM_GAITS`]' order:
+    /// entries 6, 4, 2, 0, then 5, 3 and 1 of the crouched locomotion
+    /// node's handle list (0x82B4DBC0, from the 360 code), `Crouch_Aim_Idle`
+    /// (850901f6), `Crouch_Aim_WalkForward` (cdb6b2ca), `..._JogForward`
+    /// (614b2e07), `..._RunForward` (1e07933a), `..._WalkBackward`
+    /// (3a9730a0), `..._JogBackward` (23a7c407) and `..._RunBackward`
+    /// (343e06d0); the clips of their generic rifle rows (from samples,
+    /// the on-foot table; soldiers have no rows of their own for them).
+    pub const CROUCH_GAITS: [u32; 7] = [
+        0x6921_6003,
+        0x396e_42bf,
+        0x4680_24a0,
+        0x62ff_507b,
+        0x9548_27a1,
+        0x2400_9ff4,
+        0x6494_3945,
+    ];
+
+    /// Lying to fight, the `Prone` stance's `Idle` row of the stance and
+    /// action table (`6802c321`, from samples): handle a4d3c0f8, looping,
+    /// the whole body (`FullBody`); built as one clip player, as any
+    /// handle without a node of its own (0x82420A00, from the 360 code),
+    /// so no aim sweeps over it. Its clip here is the on-foot table's
+    /// generic rifle row for the handle (row 268, from samples). Inferred:
+    /// the combat mover's lying stance (0x5A86B86B, body stance 2) is the
+    /// table's `Prone`.
+    pub const PRONE: u32 = 0x8bf2_d70b;
+
+    /// Going down to lie: the combat mover's lying stance is the state
+    /// table's `GoProne` message (0x5A86B86B, the hash it asks for), which
+    /// takes `Upright` `Idle` to `Upright` `ProneTransition`, and its
+    /// `Complete` to `Prone` `Idle` (from samples, the state table). Its
+    /// row (handle f9d7a61c, `FullBody`, driven) has generic rifle clip
+    /// 479c4a51. Not ported: its root motion (the body is held still).
+    /// From `Crouched` `GoProne` goes straight to `Prone` `Idle`; the
+    /// alpha's crouched soldiers go down by this clip too (inferred).
+    pub const PRONE_DOWN: u32 = 0x479c_4a51;
+
+    /// Getting up: `Stand` takes `Prone` `Idle` to `Prone`
+    /// `UprightTransition`, `Complete` to `Upright` `Idle` (the state
+    /// table); its row (handle 83b7eec6, `FullBody`) has generic rifle
+    /// clip fa4f4753 (from samples).
+    pub const PRONE_UP: u32 = 0xfa4f_4753;
+
+    /// The crouched stance's shuffles round, standing aimed: entries 27
+    /// and 28 of the crouched node's handle list (0x82B4DBC0, from the 360
+    /// code), `Crouch_Aim_Shuffle_Left90` (84235d7e) and `..._Right90`
+    /// (407b6fa3), their generic rifle rows' clips (from samples). Both
+    /// nodes run the one standing step (0x82809D60), whose turns are the
+    /// code's own 110 and 90 degrees whatever the clip's name says, so
+    /// these play as the upright ones do ([`m2_engine::on_foot::Shuffle`]).
+    pub const CROUCH_SHUFFLES: [u32; 2] = [0x791c_c99a, 0x1d53_63b0];
+
+    /// The crouched node's aim sweeps (its entries 14 to 26,
+    /// [`m2_engine::aim_sweep::CROUCHED_STANDING`] and on): the clips of
+    /// the generic rifle rows under those handles (from samples), low, mid
+    /// and high, standing, moving, standing firing and moving firing.
+    pub const CROUCHED_SWEEPS: [[u32; 3]; 4] = [
+        [0x2793_1bc1, 0x5691_0b91, 0x0742_9b13],
+        [0xe8d1_d64c, 0x0706_e0b8, 0x6abf_e5b0],
+        [0x0da8_c5cd, 0xdd08_8cf5, 0xc65e_8717],
+        [0xcd24_1d16, 0xf588_f172, 0x2552_6b1a],
+    ];
+
     /// The upright stance's shuffles round, standing aimed: entries 27
     /// and 28 of its locomotion node's handle list (0x82B4DA98, from the
     /// 360 code), `Upright_Aim_Shuffle_Left110` (daf1c53a) and
@@ -1012,6 +1126,11 @@ impl FightClips {
             swim_out: find(Self::SWIM_OUT),
             swim_gaits: Self::SWIM_GAITS.map(find),
             aim_gaits: Self::AIM_GAITS.map(find),
+            crouch_gaits: Self::CROUCH_GAITS.map(find),
+            prone: find(Self::PRONE),
+            prone_down: find(Self::PRONE_DOWN),
+            prone_up: find(Self::PRONE_UP),
+            crouch_shuffles: Self::CROUCH_SHUFFLES.map(find),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
             getup: find(Self::GETUP),
@@ -1342,11 +1461,22 @@ impl FightClips {
 
     /// Every clip, for rebinding.
     pub fn all(&self) -> impl Iterator<Item = usize> {
-        [self.aim, self.ready, self.run_low, self.jump, self.die]
-            .into_iter()
-            .chain(self.aim_gaits)
-            .chain(self.aim_shuffles)
-            .flatten()
+        [
+            self.aim,
+            self.ready,
+            self.run_low,
+            self.jump,
+            self.die,
+            self.prone,
+            self.prone_down,
+            self.prone_up,
+        ]
+        .into_iter()
+        .chain(self.aim_gaits)
+        .chain(self.crouch_gaits)
+        .chain(self.aim_shuffles)
+        .chain(self.crouch_shuffles)
+        .flatten()
     }
 }
 
@@ -1548,8 +1678,13 @@ pub struct Npc {
     hit: bool,
     /// His way to where he is going ([`Route`]).
     pub route: Route,
-    /// Rounds left in the burst he is firing, and seconds since his last.
-    burst: u32,
+    /// His fire control's burst and pause ([`FireCycle`], 0x822F0098), and
+    /// seconds since his last round.
+    fire_cycle: FireCycle,
+    /// Whether her camera has him in view (its heading within 90 degrees
+    /// of him, seen from above: 0x822EC720), as last set by
+    /// [`People::camera`]; out of view his pauses are doubled.
+    in_view: bool,
     since_shot: f32,
     /// Running from gunfire: where to, and for how much longer.
     flee: Option<(Vec3, f32)>,
@@ -1577,6 +1712,9 @@ pub struct Npc {
     pub shooter: u32,
     /// Seconds since they died.
     dead_for: f32,
+    /// Dead and in the dead bodies' list ([`People::clean_corpses`]): it
+    /// may be cleared away.
+    listed: bool,
     /// Their body gone limp: once dead, and while knocked down.
     pub ragdoll: Option<RagdollId>,
     /// A shove not yet given to their body (m/s): they went limp, or
@@ -1813,10 +1951,14 @@ pub fn empty_rig() -> Rig {
         animator: m2_engine::Animator::default(),
         gait: Gait::Idle,
         upper: None,
+        layers: None,
         two_handed: false,
         aim: None,
         hands: Default::default(),
         sweeps: Default::default(),
+        crouched_sweeps: Default::default(),
+        crouched: false,
+        prone: false,
         sweep_upper: false,
         kick: Default::default(),
         aim_legs: false,
@@ -1957,6 +2099,7 @@ impl Npc {
             attach: crate::combat::right_attach(&rig.skeleton),
             shooter: shooter_number(at, facing),
             dead_for: 0.0,
+            listed: false,
             ragdoll: None,
             fling: None,
             launch: None,
@@ -2072,7 +2215,8 @@ impl Npc {
             cover: None,
             hit: false,
             route: Route::default(),
-            burst: 0,
+            fire_cycle: FireCycle::default(),
+            in_view: true,
             since_shot: f32::INFINITY,
             flee: None,
             anchor: None,
@@ -2224,7 +2368,7 @@ impl Npc {
         }
         self.fires = false;
         self.throws = None;
-        self.burst = 0;
+        self.fire_cycle = FireCycle::default();
         self.rig.aim = None;
         self.rig.animator.set_upper(None);
         self.rig.two_handed = false;
@@ -3036,7 +3180,10 @@ impl Npc {
 
     /// Chest height, where shots aim.
     pub fn chest(&self) -> Vec3 {
-        self.character.position + Vec3::Y * 1.3
+        // Invented: lying, his chest (where he sees and shoots from) at
+        // 0.35 m.
+        let high = if self.rig.prone { 0.35 } else { 1.3 };
+        self.character.position + Vec3::Y * high
     }
 
     /// The way his feet point: his model turns to it.
@@ -3651,6 +3798,8 @@ impl Npc {
         if hiding || covered {
             self.mover = None;
             self.step = None;
+            self.rig.crouched = false;
+            self.rig.prone = false;
         } else {
             // The 360's combat mover (`HumanCombat`'s move block,
             // [`m2_engine::ai_mover`]): it decides to stand, crouch or lie
@@ -3704,7 +3853,7 @@ impl Npc {
                 },
                 // Inferred: every soldier may ask (mind +0x7F0 bit 4).
                 may_cover: true,
-                firing: self.burst > 0,
+                firing: self.fire_cycle.burst > 0.0,
                 has_grenade: self.ai.grenades && !self.ai.flags.no_grenades,
                 grenade_pause_out: self.grenade_pause <= 0.0,
             };
@@ -3715,6 +3864,28 @@ impl Npc {
             let out = mover.tick(&sense, &mut roll);
             let (mut dest, speed) = (mover.dest, mover.speed);
             let standing = matches!(mover.state(), MoverState::Stand | MoverState::Crouch);
+            // Fighting crouched, his body plays the crouched stance's aim
+            // movement and sweeps ([`crate::scene::Rig::crouched`]).
+            self.rig.crouched = mover.state() == MoverState::Crouch;
+            // Lying, the `Prone` idle loop ([`FightClips::PRONE`]); going
+            // down and getting up, the state table's transitions, played
+            // once, standing still ([`FightClips::PRONE_DOWN`]).
+            let lying = mover.state() == MoverState::Lie && clips.prone.is_some();
+            if lying != self.rig.prone {
+                let change = if lying {
+                    clips.prone_down
+                } else {
+                    clips.prone_up
+                };
+                if let Some(clip) = change {
+                    self.rig.animator.set_upper(None);
+                    self.rig.animator.play_once(clip);
+                    self.rig.animator.seek(0.0);
+                    self.striking = self.rig.clips[clip].info.duration;
+                    self.rig.aim = None;
+                }
+            }
+            self.rig.prone = lying;
             if out.callout {
                 self.closing_in_said = true;
                 eprintln!(
@@ -3898,11 +4069,10 @@ impl Npc {
             let v = self.character.velocity;
             v.x.atan2(v.z)
         });
-        self.rig.aim_walk = if ahead {
-            self.rig.aim_walk.step(heading.map(|h| h - self.facing))
-        } else {
-            m2_engine::on_foot::AimLegs::Still
-        };
+        // The node picks forwards or backwards whether he aims or not
+        // (0x828071A8): unaimed, backwards plays its backward gait whole
+        // ([`crate::scene::Rig::hold_rifle`]).
+        self.rig.aim_walk = self.rig.aim_walk.step(heading.map(|h| h - self.facing));
         // Standing in a fight, his feet stay put while his body turns,
         // until they are past 60 degrees from it or the way he wants to
         // face (at her) is: then he shuffles round, aiming
@@ -3910,10 +4080,15 @@ impl Npc {
         // body, he would hold the rifle ready ([`AIM_ARC`]); the shuffle
         // that starts at once takes him round aimed (inferred: the 360's
         // AI holding its aim state, +0x15EC, at its target throughout).
+        // Crouched, the crouched node's own shuffles
+        // ([`FightClips::CROUCH_SHUFFLES`]), where he has both.
+        let shuffle_clips = match clips.crouch_shuffles {
+            [Some(l), Some(r)] if self.rig.crouched => [Some(l), Some(r)],
+            _ if self.rig.crouched => [None; 2],
+            _ => clips.aim_shuffles,
+        };
         let shuffles = if self.rig.sweep_clips().is_some() {
-            clips
-                .aim_shuffles
-                .map(|c| c.map(|c| (c, self.rig.clips[c].info.duration)))
+            shuffle_clips.map(|c| c.map(|c| (c, self.rig.clips[c].info.duration)))
         } else {
             [None; 2]
         };
@@ -3923,13 +4098,19 @@ impl Npc {
             shuffles,
             dt,
         );
-        if self.striking <= 0.0 {
+        if self.striking > 0.0 {
+            // A blow or a stance change playing out.
+        } else if let Some(clip) = clips.prone.filter(|_| self.rig.prone) {
+            // Lying, the one loop: no shuffle, no aim turned over it.
+            self.rig.play_gait(clip);
+            self.rig.aim = None;
+        } else {
             match shuffling {
                 Some((c, fresh, _)) => self.rig.shuffle_legs(c, fresh, &clips),
                 None => self.rig.hold_rifle(gait, &clips, carry),
             }
         }
-        if (ahead || shuffling.is_some()) && self.striking <= 0.0 {
+        if (ahead || shuffling.is_some()) && self.striking <= 0.0 && !self.rig.prone {
             self.rig.aim_along(self.feet(), Some(threat - self.chest()));
         }
         // For play checks: a gait undone before its blend was through
@@ -3953,7 +4134,8 @@ impl Npc {
         }
         self.cooldown -= dt;
         self.launcher_wait -= dt;
-        let hint = self.fire_hint();
+        self.fire_cycle.tick(dt);
+        let control = self.control_hint();
         self.choose_weapon(distance, rng, dt);
         // His launcher, when he has it up, within its range, once its
         // pause since the last is out.
@@ -3966,8 +4148,13 @@ impl Npc {
             {
                 self.launches = true;
                 self.since_shot = 0.0;
-                let pause = l.hint.off.max(LAUNCHER_GAP);
-                self.launcher_wait = pause * rng.range(1.0 - PAUSE_JITTER, 1.0 + PAUSE_JITTER);
+                // Its hint's pause at that distance, doubled out of her
+                // view (0x822F0098), no less than [`LAUNCHER_GAP`].
+                let (_, mut pause) = FireHint::cycle(Some(&l.hint), to.length());
+                if !self.in_view {
+                    pause *= 2.0;
+                }
+                self.launcher_wait = pause.max(LAUNCHER_GAP);
             }
         } else if let Some(b) = self.blocker.filter(|b| b.cleared && !seen) {
             // A blocker cleared as worth it: he shoots it, with his gun's
@@ -3978,24 +4165,31 @@ impl Npc {
                 self.since_shot = 0.0;
                 self.cooldown = self.burst_gap();
             }
-        } else if seen
+        } else if self.last_seen.is_some()
+            && self.unseen < LOST_PERSON
             && self.weapon == Some(0)
             && self.cooldown <= 0.0
             && off < self.fire_arc()
-            && distance < hint.range
-            && distance >= hint.min_range
+            && reaches(control.as_ref(), distance)
         {
-            self.fires = true;
-            self.since_shot = 0.0;
-            let close = distance < FireHint::CLOSE;
-            if self.burst == 0 {
-                self.burst = hint.rounds(self.burst_gap(), close);
-            }
-            self.burst -= 1;
-            self.cooldown = self.burst_gap();
-            if self.burst == 0 {
-                let pause = hint.burst(close).1;
-                self.cooldown += pause * rng.range(1.0 - PAUSE_JITTER, 1.0 + PAUSE_JITTER);
+            // His fire control's cycle (0x822C95D8, 0x822F0098): a burst
+            // and a pause by the 3D distance, the pause doubled while she
+            // doesn't have him in view; the trigger held through the burst,
+            // his gun firing at its own rate.
+            let pulls = !matches!(
+                self.fire_cycle
+                    .trigger(control.as_ref(), to.length(), self.in_view, false),
+                Trigger::Off
+            );
+            if pulls && self.cooldown <= 0.0 {
+                // Unseen a moment (under [`LOST_PERSON`]): at where he
+                // last saw her, as the 360's aim point stays there.
+                if !seen {
+                    self.fire_at = self.last_seen;
+                }
+                self.fires = true;
+                self.since_shot = 0.0;
+                self.cooldown = self.burst_gap();
             }
         }
         // His number stands in for the game's entity handle (invented).
@@ -4090,6 +4284,17 @@ impl Npc {
         self.gun.and_then(|g| g.hint).unwrap_or(STAND_IN)
     }
 
+    /// The hint his fire control runs on (0x822C95D8): his gun's
+    /// `WeaponHint`; `None` for a gun without one (the 360's 80 m reach and
+    /// 2 s bursts and pauses); with no gun read, [`STAND_IN`]'s (the
+    /// port's stand-in rifle).
+    fn control_hint(&self) -> Option<FireHint> {
+        match self.gun {
+            Some(g) => g.hint,
+            None => Some(STAND_IN),
+        }
+    }
+
     /// How far off his facing he fires, radians: his gun's
     /// `MaxAimAngleAi` as the 360 keeps it ([`m2_engine::weapons::ai_hand_arc`]),
     /// its registered 15 degrees with no gun read.
@@ -4159,6 +4364,8 @@ impl Npc {
 
     /// Calm again: forgets the fight.
     fn calm(&mut self) {
+        self.rig.crouched = false;
+        self.rig.prone = false;
         self.alert = false;
         self.last_seen = None;
         self.unseen = 0.0;
@@ -4953,6 +5160,52 @@ impl OffScreen {
     }
 }
 
+/// How many dead bodies the 360's debris manager lists at most.
+///
+/// From the 360 code: a death read by the debris manager's update
+/// (0x822089B0) puts the dead body in its list (0x8220A270) unless the
+/// scripts keep it (tag 0xFAF6DA61, `Human.SetAllowCorpseCleanup`) or its
+/// physics is not a person's (virtual +0xE0 of its 0x836571D4 component;
+/// `HumanPhys` answers 1). The list holds 64 (0x82B815C8). One coming
+/// into a full list trims it first; when it is still full every body in
+/// it goes (0x8220A6E8).
+pub const CORPSE_LIST: usize = 64;
+/// How many dead bodies the list is trimmed to each update.
+///
+/// Invented: the 360's trim (0x8220A578) keeps the list to a limit read
+/// at 0x83133ED8, whose writer was not found. Below the list's 64, as a
+/// limit of 64 would leave nothing to trim before the whole list goes.
+pub const CORPSE_LIMIT: usize = 32;
+/// How much more an unseen body's distance weighs in the trim.
+pub const CORPSE_UNSEEN: f32 = 1000.0;
+
+/// A listed body's weight in the trim (from the 360 code, 0x8220A3F8):
+/// one a player can see weighs -1 and is never taken; one none sees
+/// weighs its distance x [`CORPSE_UNSEEN`] (`Players_NoneSee` 0x822080C8,
+/// a 2 m sphere against each view).
+///
+/// Not ported: a seen body whose 0x8365726C component has +0x130 set and
+/// +0x308 over 3 weighs its plain distance; a body riding something
+/// weighs -1. Inferred: the distance is from the focus (the 360's
+/// 0x822669F8 is not read).
+pub fn corpse_score(seen: bool, distance: f32) -> f32 {
+    if seen { -1.0 } else { distance * CORPSE_UNSEEN }
+}
+
+/// Which listed bodies (by their place in `scores`) the trim takes over
+/// `limit` (from the 360 code, 0x8220A578): the heaviest first, never one
+/// weighing under 0.
+pub fn corpses_to_trim(scores: &[f32], limit: usize) -> Vec<usize> {
+    let over = scores.len().saturating_sub(limit);
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    order
+        .into_iter()
+        .take(over)
+        .take_while(|&i| scores[i] >= 0.0)
+        .collect()
+}
+
 /// Everyone on the island but the player.
 #[derive(Debug, Default)]
 pub struct People {
@@ -4981,6 +5234,11 @@ pub struct People {
     /// Those the scripts took out of the living world (`Ai.LivingWorld`
     /// off), by spawn entity, here or still to come.
     out_of_living_world: HashSet<u32>,
+    /// Those whose bodies the scripts keep (`Human.SetAllowCorpseCleanup`
+    /// false), by spawn entity: kept out of the dead bodies' list.
+    keep_body: HashSet<u32>,
+    /// Dead bodies cleared away ([`People::clean_corpses`]) since made.
+    pub corpses_cleared: usize,
     /// Soldiers (by spawn entity) killed: they stay dead.
     pub killed: HashSet<u32>,
     /// Spawns a mission wants soldiers at though their names don't say
@@ -5027,6 +5285,10 @@ pub struct People {
     /// Followers riding her vehicle (`Vehicle.Enter` by `MrxFollow`): out
     /// of play until they get out ([`People::board`]).
     aboard: HashSet<u32>,
+    /// Her camera: where it is and its heading, set each frame by the
+    /// game; each person is in her view when they lie within 90 degrees
+    /// of the heading, seen from above (0x822EC720). `None`: everyone is.
+    pub camera: Option<(Vec3, Vec3)>,
     /// Those aboard who came at her horn, to man her vehicle's guns
     /// ([`People::man_guns`]).
     gunners: HashSet<u32>,
@@ -7324,6 +7586,8 @@ impl People {
         self.refill(spawns, focus, dt);
         self.populate(physics, spawns, focus);
         lap.mark("people: spawning");
+        self.clean_corpses(physics, focus);
+        lap.mark("people: dead bodies");
         // Those the scripts keep from dying, as they come into play.
         for n in &mut self.npcs {
             n.unkillable = n.spawn.is_some_and(|e| self.unkillable.contains(&e));
@@ -7340,6 +7604,7 @@ impl People {
         self.scripted = scripted;
         for n in &mut self.npcs {
             n.follow_to = focus;
+            n.in_view = in_view(self.camera, n.character.position);
         }
         let mut callouts = Vec::new();
         // Each person's row of the damage table, by number.
@@ -8002,6 +8267,97 @@ impl People {
         }
     }
 
+    /// The scripts keep the body of `entity` once dead, or let it be
+    /// cleared away (`Human.SetAllowCorpseCleanup`).
+    pub fn set_corpse_cleanup(&mut self, entity: u32, allow: bool) {
+        if allow {
+            self.keep_body.remove(&entity);
+        } else {
+            self.keep_body.insert(entity);
+        }
+    }
+
+    /// The dead bodies' list, as the 360's debris manager keeps it
+    /// ([`CORPSE_LIST`]): the newly dead come in, and the list is trimmed
+    /// to [`CORPSE_LIMIT`], unseen bodies farthest from `focus` first.
+    /// Those cleared away are gone for good, as killed.
+    fn clean_corpses(&mut self, physics: &mut Physics, focus: Vec3) {
+        let mut gone = vec![false; self.npcs.len()];
+        for i in 0..self.npcs.len() {
+            let n = &self.npcs[i];
+            if n.alive || n.listed || n.spawn.is_some_and(|e| self.keep_body.contains(&e)) {
+                continue;
+            }
+            if self.listed_count(&gone) >= CORPSE_LIST {
+                self.trim_corpses(focus, &mut gone);
+                if self.listed_count(&gone) >= CORPSE_LIST {
+                    // Still full: every body in the list goes
+                    // (0x8220A6E8).
+                    for (j, n) in self.npcs.iter().enumerate() {
+                        gone[j] |= n.listed;
+                    }
+                }
+            }
+            self.npcs[i].listed = true;
+        }
+        self.trim_corpses(focus, &mut gone);
+        if !gone.contains(&true) {
+            return;
+        }
+        let (active, killed) = (&mut self.active, &mut self.killed);
+        let mut i = 0;
+        let mut cleared = 0;
+        self.npcs.retain(|n| {
+            let go = gone[i];
+            i += 1;
+            if go {
+                if let Some(doll) = n.ragdoll {
+                    physics.remove_ragdoll(doll);
+                }
+                if let Some(e) = n.spawn {
+                    active.remove(&e);
+                    killed.insert(e);
+                }
+                cleared += 1;
+            }
+            !go
+        });
+        self.corpses_cleared += cleared;
+    }
+
+    /// Bodies in the list not yet marked `gone`.
+    fn listed_count(&self, gone: &[bool]) -> usize {
+        self.npcs
+            .iter()
+            .zip(gone)
+            .filter(|(n, g)| n.listed && !**g)
+            .count()
+    }
+
+    /// Marks `gone` the bodies over [`CORPSE_LIMIT`] the trim takes
+    /// ([`corpses_to_trim`]).
+    fn trim_corpses(&self, focus: Vec3, gone: &mut [bool]) {
+        let listed: Vec<usize> = (0..self.npcs.len())
+            .filter(|&i| self.npcs[i].listed && !gone[i])
+            .collect();
+        if listed.len() <= CORPSE_LIMIT {
+            return;
+        }
+        let scores: Vec<f32> = listed
+            .iter()
+            .map(|&i| {
+                let p = self.npcs[i].character.position;
+                let seen = self
+                    .view
+                    .is_some_and(|v| v.sees(p + Vec3::Y * 0.9, VIEW_SPHERE));
+                corpse_score(seen, p.distance(focus))
+            })
+            .collect();
+        for k in corpses_to_trim(&scores, CORPSE_LIMIT) {
+            gone[listed[k]] = true;
+        }
+    }
+
     /// The scripts keep the person of spawn `entity` from dying, or let
     /// them die again (`Object.SetUnkillable`): one in play at once, one
     /// still to come when they come.
@@ -8056,6 +8412,9 @@ impl People {
     /// don't come back.
     pub fn script_kill(&mut self, physics: &mut Physics, entity: u32, gone: bool) {
         self.killed.insert(entity);
+        // Aboard a vehicle that died: they go down with it.
+        self.aboard.remove(&entity);
+        self.gunners.remove(&entity);
         if gone {
             let (npcs, active) = (&mut self.npcs, &mut self.active);
             npcs.retain(|n| {
@@ -8796,6 +9155,73 @@ pub(crate) mod tests {
         assert!((up.abs() - std::f32::consts::PI).abs() < 1e-5, "{up}");
     }
 
+    /// From the 360 code (0x8220A578): over the limit, the heaviest go
+    /// first, and a body a player sees (-1) never goes.
+    #[test]
+    fn the_corpse_trim_takes_the_farthest_unseen_first_and_never_a_seen_one() {
+        let s = [
+            corpse_score(false, 10.0),
+            corpse_score(true, 50.0),
+            corpse_score(false, 30.0),
+        ];
+        assert_eq!(s, [10_000.0, -1.0, 30_000.0]);
+        assert_eq!(corpses_to_trim(&s, 2), vec![2]);
+        assert_eq!(corpses_to_trim(&s, 1), vec![2, 0]);
+        // Only the seen one is left to take: it stays.
+        assert_eq!(corpses_to_trim(&s, 0), vec![2, 0]);
+        assert!(corpses_to_trim(&s, 3).is_empty());
+    }
+
+    /// The dead bodies' list: trimmed to the limit, a full list emptied,
+    /// and a body the scripts keep never listed.
+    #[test]
+    fn dead_bodies_are_cleared_to_the_limit_and_a_kept_one_stays() {
+        let post = || Brain::Post { facing: 0.0 };
+        let dead = |x: f32, e: u32| {
+            let mut n = Npc::new(0, &rig(), Vec3::new(x, 0.0, 0.0), 0.0, post(), Some(e));
+            n.alive = false;
+            n
+        };
+        let mut physics = Physics::new();
+        // No view: none is seen, so the farthest go first.
+        let mut people = People {
+            npcs: (0..40).map(|i| dead(i as f32, 100 + i)).collect(),
+            ..Default::default()
+        };
+        people.set_corpse_cleanup(100 + 39, false);
+        people.clean_corpses(&mut physics, Vec3::ZERO);
+        assert_eq!(
+            people.npcs.len(),
+            CORPSE_LIMIT + 1,
+            "kept body stays over the limit"
+        );
+        assert_eq!(people.corpses_cleared, 40 - 1 - CORPSE_LIMIT);
+        assert!(
+            people.npcs.iter().any(|n| n.spawn == Some(139)),
+            "the kept body"
+        );
+        assert!(
+            people
+                .npcs
+                .iter()
+                .filter(|n| n.listed)
+                .all(|n| n.character.position.x < CORPSE_LIMIT as f32)
+        );
+        assert!(people.killed.contains(&(100 + 38)), "cleared as killed");
+        // Every body seen: none can be trimmed, and the list fills; the
+        // one that finds it full empties it (0x8220A6E8).
+        let mut people = People {
+            npcs: (0..CORPSE_LIST as u32 + 1)
+                .map(|i| dead(i as f32, 100 + i))
+                .collect(),
+            view: Some(m2_engine::Frustum::everything()),
+            ..Default::default()
+        };
+        people.clean_corpses(&mut physics, Vec3::ZERO);
+        assert_eq!(people.npcs.len(), 1);
+        assert_eq!(people.corpses_cleared, CORPSE_LIST);
+    }
+
     #[test]
     fn the_nearest_fighting_soldier_of_its_faction_runs_to_raise_the_alarm() {
         let post = || Brain::Post { facing: 0.0 };
@@ -8852,10 +9278,56 @@ pub(crate) mod tests {
         assert!(people.npcs.iter().all(|n| n.alarm.is_none()));
     }
 
+    /// The crouched shuffles are their own clips, kept for rebinding.
+    #[test]
+    fn the_crouched_shuffles_are_their_own() {
+        let clips = FightClips {
+            crouch_shuffles: [Some(5), Some(6)],
+            ..FightClips::default()
+        };
+        assert_eq!(clips.all().filter(|c| [5, 6].contains(c)).count(), 2);
+        for h in FightClips::CROUCH_SHUFFLES {
+            assert!(!FightClips::AIM_SHUFFLES.contains(&h));
+        }
+    }
+
+    /// Lying to fight, the chest drops to 0.35 m and the prone loop is
+    /// kept for rebinding.
+    #[test]
+    fn a_soldier_lying_to_fight_sees_from_low() {
+        let clips = FightClips {
+            prone: Some(4),
+            prone_down: Some(8),
+            prone_up: Some(9),
+            ..FightClips::default()
+        };
+        for c in [4, 8, 9] {
+            assert!(clips.all().any(|a| a == c));
+        }
+        let three = [
+            FightClips::PRONE,
+            FightClips::PRONE_DOWN,
+            FightClips::PRONE_UP,
+        ];
+        assert!(three[0] != three[1] && three[1] != three[2] && three[0] != three[2]);
+        let mut npc = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            None,
+        );
+        assert!((npc.chest().y - 1.3).abs() < 1e-6);
+        npc.rig.prone = true;
+        assert!((npc.chest().y - 0.35).abs() < 1e-6);
+    }
+
     #[test]
     fn the_aim_gaits_are_kept_for_rebinding() {
         let clips = FightClips {
             aim_gaits: [Some(3), None, Some(5), Some(7), None, None, Some(9)],
+            crouch_gaits: [None; 7],
             ..FightClips::default()
         };
         let all: Vec<usize> = clips.all().collect();
@@ -10088,6 +10560,59 @@ pub(crate) mod tests {
         eprintln!("measure: stuck on the way to cover, gives up after {held_for:.1} s");
         assert!(n.cover_spot.is_none(), "given up");
         assert!((6.0..6.5).contains(&held_for), "{held_for}");
+    }
+
+    // A person reaches 1.1 x `FireRange` (flat), not under `MinFireRange`;
+    // 80 m with a gun that has no hint (0x822C95D8).
+    #[test]
+    fn a_person_fires_out_to_eleven_tenths_of_his_range() {
+        // The assault rifle: `FireRange` 70, `MinFireRange` 1.
+        assert!(reaches(Some(&STAND_IN), 76.0));
+        assert!(!reaches(Some(&STAND_IN), 78.0));
+        assert!(!reaches(Some(&STAND_IN), 77.0), "at 77 m: too far");
+        assert!(!reaches(Some(&STAND_IN), 1.0), "at MinFireRange: too near");
+        assert!(reaches(Some(&STAND_IN), 1.5));
+        assert!(reaches(None, 79.0) && !reaches(None, 80.0));
+    }
+
+    // The assault rifle's cycle (his stand-in hint) at 35.5 m: bursts of
+    // 0.8 s, then 5.25 s pauses, the same each time; out of her view the
+    // pause doubles (0x822F0098). Before: 9 s +-25% from 15 m on.
+    #[test]
+    fn a_soldier_pauses_by_distance_and_twice_as_long_unseen() {
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let starts = |seen: bool| {
+            let mut rng = Rng::default();
+            let post = Brain::Post { facing: 0.0 };
+            let at = Vec3::new(0.0, 1.0, 0.0);
+            let mut soldier = Npc::new(0, &rig(), at, 0.0, post, Some(1));
+            soldier.update(&physics, &mut rng, None, dt);
+            soldier.alert = true;
+            soldier.in_view = seen;
+            let mut starts = Vec::new();
+            let mut last = f32::NEG_INFINITY;
+            for n in 0..60 * 30 {
+                let here = soldier.character.position;
+                let threat = here + Vec3::new(35.5, 0.0, 0.0);
+                soldier.update(&physics, &mut rng, Some(threat), dt);
+                if std::mem::take(&mut soldier.fires) {
+                    let t = n as f32 * dt;
+                    if t - last > 0.5 {
+                        starts.push(t);
+                    }
+                    last = t;
+                }
+            }
+            starts
+        };
+        let gaps = |s: &[f32]| s.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        let seen = gaps(&starts(true));
+        assert!(seen.len() >= 3, "{seen:?}");
+        assert!(seen.iter().all(|g| (g - 6.05).abs() < 0.1), "{seen:?}");
+        let unseen = gaps(&starts(false));
+        assert!(!unseen.is_empty(), "{unseen:?}");
+        assert!(unseen.iter().all(|g| (g - 11.3).abs() < 0.1), "{unseen:?}");
     }
 
     #[test]
@@ -12054,6 +12579,15 @@ pub(crate) mod tests {
         assert_eq!(people.drops.get(&6), Some(&1.0));
         // Only once.
         assert!(!people.set_out(5, exit, false));
+
+        // Killed aboard (their helicopter died): off the aboard list,
+        // never set out and never in play.
+        people.scripted_spawn(made(9), None);
+        assert!(people.seat_made(9));
+        people.script_kill(&mut Physics::new(), 9, false);
+        assert!(!people.aboard.contains(&9));
+        assert!(people.killed.contains(&9));
+        assert!(!people.set_out(9, exit, false));
     }
 
     // `Object.Remove` of a person the scripts made (the paratrooper

@@ -2645,6 +2645,7 @@ impl MissionLink {
                 self.counts.arrived += 1;
             }
             for (pilot, home) in scene.flights.take_home() {
+                eprintln!("delivery: {pilot} flies out of sight on its way home");
                 mission.arrived(pilot, home.to_array());
             }
         }
@@ -4341,6 +4342,11 @@ impl MissionLink {
                             }
                             game.scene.people.set_unkillable(*guid, *on);
                         }
+                    }
+                    // A body the scripts keep, or let go
+                    // (`Human.SetAllowCorpseCleanup`).
+                    Command::CorpseCleanup { guid, allow } => {
+                        game.scene.people.set_corpse_cleanup(*guid, *allow);
                     }
                     // The shooting gallery holds her fire till it starts
                     // (`MrxShootingGallery`: `Human.SetFireLock`).
@@ -8562,7 +8568,25 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
             // support's recruit for the next call.
             && (!landed.contains(guid) || mission.world().borrow().vehicle_of(*guid).is_some()) =>
         {
+            eprintln!(
+                "delivery: {guid} sent home (MoveTo) to {:.1}",
+                Vec3::from(*to)
+            );
             game.scene.flights.send_home(*guid, Vec3::from(*to));
+        }
+        // Sent off from a landing but kept where it is: say why, so a run
+        // shows where the send-home chain stops.
+        Command::Goal {
+            guid,
+            goal,
+            location: Some(_),
+            ..
+        } if goal == "MoveTo" && landed.contains(guid) => {
+            eprintln!(
+                "delivery: {guid} sent off from its landing but stays (flying {}, seated {})",
+                game.scene.flights.flying(*guid),
+                mission.world().borrow().vehicle_of(*guid).is_some()
+            );
         }
         Command::Remove(guid) => game
             .scene
@@ -9497,9 +9521,13 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if fleet.reenter == Some(*guid) {
                 fleet.boarding = 1;
             }
+            // A rider of a vehicle that died ([`Mission::kill`]): no
+            // longer to be set out of it.
+            fleet.passengers.remove(guid);
             let scene = &mut game.scene;
             if let Some(world) = &mut scene.world
-                && is_spawn(world, *guid)
+                && (is_spawn(world, *guid)
+                    || scripted_person(mission, &world.index.template_db, *guid).is_some())
             {
                 scene.people.script_kill(&mut world.physics, *guid, false);
             }
@@ -10648,6 +10676,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
