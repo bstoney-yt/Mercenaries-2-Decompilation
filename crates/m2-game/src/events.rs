@@ -96,6 +96,12 @@ pub trait World {
     fn visit_labels(&self, _visit: &mut dyn FnMut(u32, &mut dyn Iterator<Item = u32>)) -> bool {
         false
     }
+    /// A number that moves whenever an object comes, goes or has its
+    /// labels changed, so the label index can be kept between updates;
+    /// `None` (a world that can't say) reads it afresh each update.
+    fn labels_generation(&self) -> Option<u64> {
+        None
+    }
     /// The game state the scripts last asked for with
     /// `Sys.RequestGameState` and the game is in (`"WaitForStreaming"`
     /// while the world streams in), if the world tracks it.
@@ -1487,6 +1493,9 @@ thread_local! {
     /// While the pending events are checked ([`LabelMemo`]): the label
     /// index, once a check has looked a label up.
     static LABELLED: RefCell<Option<Option<LabelIndex>>> = const { RefCell::new(None) };
+    /// The last update's label index and the [`World::labels_generation`]
+    /// it was read at, kept for the next while that stays.
+    static KEPT: RefCell<Option<(u64, LabelIndex)>> = const { RefCell::new(None) };
 }
 
 /// Every object's labels, read once, and what each label looked up named:
@@ -1507,6 +1516,8 @@ struct LabelIndex {
     by_label: HashMap<u32, Vec<usize>>,
     /// What each label expression named.
     found: HashMap<String, Vec<u32>>,
+    /// The [`World::labels_generation`] it was read at, if known.
+    generation: Option<u64>,
 }
 
 impl LabelIndex {
@@ -1589,7 +1600,12 @@ impl LabelMemo {
 
 impl Drop for LabelMemo {
     fn drop(&mut self) {
-        LABELLED.set(None);
+        // An index read at a known generation is kept for the next update.
+        if let Some(Some(index)) = LABELLED.take()
+            && let Some(g) = index.generation
+        {
+            KEPT.set(Some((g, index)));
+        }
     }
 }
 
@@ -1599,7 +1615,15 @@ fn labelled(world: &dyn World, label: &str) -> Vec<u32> {
     LABELLED.with_borrow_mut(|memo| match memo {
         Some(index) => {
             if index.is_none() {
-                *index = LabelIndex::of(world);
+                let generation = world.labels_generation();
+                let kept = KEPT.take().filter(|k| Some(k.0) == generation);
+                *index = match kept {
+                    Some((_, kept)) => Some(kept),
+                    None => LabelIndex::of(world).map(|mut i| {
+                        i.generation = generation;
+                        i
+                    }),
+                };
             }
             match index {
                 Some(index) => index.labelled(label),
