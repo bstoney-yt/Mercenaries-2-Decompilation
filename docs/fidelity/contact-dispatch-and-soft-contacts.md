@@ -153,13 +153,47 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
     bodies' velocities where this blend could go. It would need a
     per-pair post-solve correction.
 
+## Which bodies are soft, and a person's proxy (2026-12-09)
+
+- **Which bodies.** `Body_ReportsContacts` (0x8216D108) and 0x8216D1F8
+  test the low 5 bits of the body's collision filter info (+0x2C):
+  **layer 19**. Through the bit-10 shape kinds, they also test each
+  child shape's own filter info for layer 19. Layer 19 is where a
+  building's or prop's leaves go (`collision_layers` `BUILDING` /
+  `PROP`, seventh layer, taken by shapes with flag bit 3). The
+  world's filter has it meet layers 0, 8, 9, 11 (vehicles), 21 (a
+  person's proxy) and 22. Vehicles in leaves are ported (#1155).
+- **Who installs the soft contact.** Only 0x8216D2D0 does. It runs as a
+  rigid body is set up, and for a body that reports contacts it adds
+  the entity contact listener 0x8216CD48 (vtable 0x820C7D44), which
+  makes each contact point soft (0x8262F030). The listener is called
+  from the contact manager's point-added events (0x82641738,
+  0x8263B1D8), so only contact points between bodies the solver
+  works on are soft.
+- **A person's proxy has none.** The proxy is a phantom: its moves are
+  shape casts with its own surface solve, and it makes no contact
+  constraint for the soft property to be attached to. Neither caller
+  of the layer-19 test (0x8216CD48, 0x82176830) is on the proxy's
+  path. So on the 360 the proxy's casts meet leaves as they meet any
+  surface the filter lets through, and the alpha's person stopping
+  at a hedge as at a wall stays. Inferred: that the proxy's surface
+  solve reads no per-layer softness (no other reader of layer 19 was
+  found).
+- **Leaves' impacts (0x82176830, inferred to be a world collision
+  listener that records impact events in a list, 0x826191F0, entries
+  of 0x30).** For a contact whose other body is on layer 19, it adds
+  the contact's vector to a running sum (+0x1D4). It records an
+  impact event only when the speed into the contact is over 3 m/s
+  (0x820C7A20), with the excess over 3 as its strength. Not ported:
+  what reads the events is not traced.
+
 ## Port checklist
 
 1. Nothing to port for the two dispatch loops.
 2. Bodies that report contacts: make their contact points soft (0.003,
-   10.0). The rule is decoded (above): keep 0.3% of the solver's
-   change to the pair's velocities. Porting it waits on knowing which
-   bodies report contacts (kind 0x13 / flag bit 10) in the port.
+   10.0). The rule is decoded (above), and the bodies are leaves (layer
+   19). Ported for vehicles (#1155). A person's proxy has none
+   (above). Layers 0 and 22 are not ported.
 3. Trailer ease-back: try the armed static (0.9 until the first falling
    coefficient anywhere, then 0 for good) in the parked-settle check
    (`--parked-settle-check`, `--spawn 1265,392`), and compare with
@@ -173,4 +207,4 @@ Coverage: 7 functions newly cited (10 named; 0x8263B1D8, 0x82641738 and
 
 ## Every function (address and name)
 
-0x8262E710 `ContactProps_Find`, 0x8262E778 `ContactProps_Add`, 0x8262F030 `Contact_SetSoftContact`, 0x826207D0 `HkContactMgr_FirePointAdded`, 0x8263A818 `WorldContactListeners_Compact`, 0x8263B1D8 `WorldContactListeners_FireAdded`, 0x82641180 `EntityContactListeners_Compact`, 0x82641738 `EntityContactListeners_FireAdded`, 0x82645CD0 `HkContactMgr_FireToiPointAdded`, 0x82695DC0 `HkContactMgr_AddContactPoint`.
+0x8216D2D0 `Body_AddSoftContactListener`, 0x82176830 `CollisionEvents_OnPointAdded` (inferred), 0x826191F0 `CollisionEvents_Push`, 0x8262E710 `ContactProps_Find`, 0x8262E778 `ContactProps_Add`, 0x8262F030 `Contact_SetSoftContact`, 0x826207D0 `HkContactMgr_FirePointAdded`, 0x8263A818 `WorldContactListeners_Compact`, 0x8263B1D8 `WorldContactListeners_FireAdded`, 0x82641180 `EntityContactListeners_Compact`, 0x82641738 `EntityContactListeners_FireAdded`, 0x82645CD0 `HkContactMgr_FireToiPointAdded`, 0x82695DC0 `HkContactMgr_AddContactPoint`.
