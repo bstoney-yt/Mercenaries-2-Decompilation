@@ -85,6 +85,23 @@ pub const SWIM_FLOAT: f32 = 0.35;
 /// `SwimSprintSpeed` (0x823EAE98: 1, 2, 3 and 5; Jennifer's own are the
 /// same, and every soldier template read gives 2 to jog).
 pub const SWIM_SPEEDS: [f32; 4] = [1.0, 2.0, 3.0, 5.0];
+
+/// How far over the ground the alpha's character controller holds a
+/// person, m (`physics.rs`'s controller offset).
+pub const CONTROLLER_GAP: f32 = 0.02;
+
+/// How far a person's model is lowered in stance `stance`, m: the 360's
+/// drop ([`m2_engine::blend::stance_drop`]) less what its proxy holds them
+/// up by over the alpha's controller ([`m2_engine::blend::PROXY_KEEP`],
+/// [`CONTROLLER_GAP`]), so their feet sit as deep as on the 360.
+pub fn model_drop(stance: &str) -> f32 {
+    let drop = m2_engine::blend::stance_drop(stance);
+    if drop > 0.0 {
+        (drop - (m2_engine::blend::PROXY_KEEP - CONTROLLER_GAP)).max(0.0)
+    } else {
+        0.0
+    }
+}
 /// The jog among them: people's pace as they swim ashore (inferred: the
 /// middle pace, as hers when neither walking nor sprinting).
 pub const SWIM_SPEED: f32 = SWIM_SPEEDS[1];
@@ -2598,7 +2615,13 @@ impl Player {
         } else {
             self.lean.angle()
         };
-        Mat4::from_translation(self.character.position - Vec3::Y * sink)
+        // Her stance's drop ([`model_drop`]), on foot.
+        let drop = if self.swimming() || self.down {
+            0.0
+        } else {
+            model_drop(&self.human.stance)
+        };
+        Mat4::from_translation(self.character.position - Vec3::Y * (sink + drop))
             * Mat4::from_rotation_y(self.facing - model_yaw)
             * Mat4::from_rotation_z(lean)
     }

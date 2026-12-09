@@ -250,6 +250,42 @@ impl RunLean {
     }
 }
 
+/// The stances whose graphs the 360 lowers by [`STANCE_DROP`]: when the
+/// animation driver (0x82420A00) builds a graph for one of these it sets
+/// the post node's height (+0x34) to -0.06 m, and the locomotion node
+/// (0x828071A8) and the rider's (0x8280DB48) do the same for theirs.
+/// From the 360 code, by hash: `Upright`, `Crouched`, `Cower`,
+/// `Subdued`, `Carrying`, `Carried` and two not named (b9832ce2,
+/// 42c96259). `Prone`, `Swim`, `InAir`, `OnLadder`, `KnockedDown` and
+/// `InVehicle` are not lowered.
+pub const DROPPED_STANCES: [u32; 8] = [
+    0x12c0_7b18,
+    0xc888_6020,
+    0x1e5b_33f7,
+    0x67ea_aa1b,
+    0xe7b6_4876,
+    0xe2fc_8cb1,
+    0xb983_2ce2,
+    0x42c9_6259,
+];
+
+/// How far those stances' graphs lower the body, m (0x82B75FF0).
+pub const STANCE_DROP: f32 = 0.06;
+
+/// The 360 character proxy's keep distance, m: how far over the ground
+/// it holds the person (`HkCharProxy_Ctor` 0x8268EE90, from the 360
+/// code; [locomotion.md]). The drop takes the feet back down to it.
+pub const PROXY_KEEP: f32 = 0.05;
+
+/// The body's drop in stance `stance` ([`DROPPED_STANCES`]), m.
+pub fn stance_drop(stance: &str) -> f32 {
+    if DROPPED_STANCES.contains(&m2_assets::name_hash(stance)) {
+        STANCE_DROP
+    } else {
+        0.0
+    }
+}
+
 /// Action name hashes the blend times depend on.
 pub mod action {
     /// The upright action locomotion plays in (idle, walk, run).
@@ -377,6 +413,25 @@ mod tests {
             lean.step(dt, 5.0, -dt, false);
         }
         assert!((lean.angle() - RunLean::ANGLE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn standing_stances_lower_the_body_and_others_do_not() {
+        for s in [
+            "Upright", "Crouched", "Cower", "Subdued", "Carrying", "Carried",
+        ] {
+            assert_eq!(stance_drop(s), STANCE_DROP, "{s}");
+        }
+        for s in [
+            "Prone",
+            "Swim",
+            "InAir",
+            "OnLadder",
+            "KnockedDown",
+            "InVehicle",
+        ] {
+            assert_eq!(stance_drop(s), 0.0, "{s}");
+        }
     }
 
     #[test]
