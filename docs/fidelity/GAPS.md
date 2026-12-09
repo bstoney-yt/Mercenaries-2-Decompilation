@@ -26,7 +26,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A1](#a1) | One fixed crossfade for every animation change | Animation/movement | P1 | Data, Ghidra, footage |
 | [A2](#a2) | Clip playback rate vs. ground speed uses an invented clamp; tables' time-scale limits unread | Animation/movement | P1 | Data, Ghidra |
 | [M1](#m1) | On-foot movement starts and stops instantly, with full air control | Animation/movement | P1 | Ghidra, footage |
-| [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
+| [M2](#m2) | Gait speeds taken from `_HumanPhysics` paces; the three keys' mapping to them inferred | Behavioral | P3 | Footage |
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
 | [P2](#p2) | Explosion push on vehicles and people is a fixed invented velocity; `MaxForce` read but unused | Behavioral | P1 | Ghidra |
 | [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
@@ -101,7 +101,7 @@ the end.
 | 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | none | Not ported |
 | 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
 | 31 | Foliage push pool (10 sources) and wind | Row 16 | none | Not ported |
-| 32 | Fake wheel bones follow the wheel contact | Row 17 | none | Not ported |
+| 32 | Fake wheel bones follow the wheel contact | Row 17 | #1099 | Open PR |
 | 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | none | Check |
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | none | Not pinned |
 | 35 | Soft contacts (0.003, 10.0) | Row 20 | none | Gap |
@@ -522,6 +522,14 @@ P2
    sprint.
 6. **Correction:** Trace the fields' readers (consumer traced) and use
    their values directly.
+   **Refreshed 2026-12-09:** stale. Main reads the paces from the
+   template: `_HumanPhysics` `UprightWalkSpeed`, `UprightJogSpeed`,
+   `UprightRunSpeed` and `UprightSprintSpeed` (registered defaults
+   0x823EAE98, `crates/m2-engine/src/on_foot.rs`; Jennifer's 2, 5, 7 and
+   12 m/s in `player.rs` `JENNIFER`), and the on-ground state is handed
+   them by the 360's human physics constructor. Still inferred: that the
+   alpha's walk, run and sprint keys are those paces. Open: a footage pace
+   check.
 7. **Verification:** A unit test of the template read. An emulator test
    of the traced speed function, for Verified. A footage pace measurement
    (m/s over 5 s) before and after, as a visible check only.
