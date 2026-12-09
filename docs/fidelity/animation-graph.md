@@ -212,8 +212,27 @@ The character's class (0x82171AC0) picks one of two sets of four clips:
 
 The four clips feed a four-track blend weighted 0, 0.75, 0, 1, the last
 two through a kind-6 node, into a root. The strings `Ground` and `Water`
-sit beside this code. Traced for the structure; what it animates is
-open.
+sit beside this code. Traced for the structure.
+
+What it animates (2026-12-09):
+
+- The "class" is +0x170 of the person's controller (component
+  0x836571D4, the record whose 4 and 5 mean swimming in
+  [camera.md](camera.md)): read as a movement state. 0, 4 and 5 take the
+  first set; the code stores the name `Water` for 4 and 5. Traced.
+- The rows using this handle are `Upright` `GrappleDrag` and `InAir`
+  `Grapple` and `GrappleDrag` (from samples). So it is the grappling
+  line's graph: dragged on the ground or hanging in the air.
+- First set: handles cf4112f7, 65213f9b, bf5ec7c3, 7f92258e. Their clips
+  hold the arms out ahead at three heights, over a 2.14 s base.
+- Second set: handles 0c29aa2e, 786c14d6, d1b08a0f, 5ca01ab4. These are
+  three 1.07 s moving clips with the hands to the left, centre and right,
+  over a 3.87 s base with the hands above the head (clip 4dfa3322).
+- Clip contents are from samples (hand positions in the clips).
+- The graph's vtable (0x8206ECF0) has no update that changes weights, so
+  the 0, 0.75, 0, 1 weights stay. Traced.
+- Port: the hero's hang on the line plays the second set's base
+  (`FightClips::GRAPPLE_HANG`); the 0.75 track is not ported.
 
 ## Port today
 

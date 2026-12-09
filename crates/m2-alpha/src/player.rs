@@ -510,6 +510,10 @@ pub struct Player {
     pub launcher: bool,
     /// Down (out of health, or knocked down): she lies where she fell.
     pub down: bool,
+    /// On the grappling hook's line, being pulled in: the line moves her
+    /// ([`crate::grapple`]) and she hangs from it
+    /// ([`FightClips::GRAPPLE_HANG`]).
+    pub on_line: bool,
     /// Thrown off a vehicle (exit 3, 0x822A1B70): to be knocked down.
     pub tossed: bool,
     /// Put out of a vehicle that died under her (exit 4, 0x822A2178): to
@@ -779,6 +783,7 @@ impl Player {
             bashing: None,
             launcher: false,
             down: false,
+            on_line: false,
             tossed: false,
             knock_for: None,
             launch: None,
@@ -1370,6 +1375,21 @@ impl Player {
         if self.down {
             physics.move_character(&mut self.character, Vec3::ZERO, None, dt);
             if let Some((_, rig)) = &mut self.model {
+                rig.advance(dt);
+            }
+            self.camera(physics);
+            return;
+        }
+
+        if self.on_line {
+            // Pulled in on the grappling line: she hangs from it, the
+            // line moving her.
+            if let Some((_, rig)) = &mut self.model {
+                if let Some(hang) = self.clips.grapple_hang
+                    && rig.animator.current().map(|(c, _)| c) != Some(hang)
+                {
+                    rig.animator.play(hang);
+                }
                 rig.advance(dt);
             }
             self.camera(physics);
@@ -2789,6 +2809,35 @@ mod tests {
         );
         p.step(1.0 / 60.0);
         p
+    }
+
+    #[test]
+    fn on_the_grapple_line_the_stick_does_not_move_her() {
+        let physics = ground();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        let dt = 1.0 / 60.0;
+        for _ in 0..usize::from(SETTLED) {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert!(p.landed);
+        p.on_line = true;
+        let at = p.character.position;
+        let forward = Intent {
+            movement: Vec2::Y,
+            ..Intent::default()
+        };
+        for _ in 0..30 {
+            p.update(&physics, forward, dt);
+        }
+        assert_eq!(
+            p.character.position, at,
+            "the line moves her, not the stick"
+        );
+        p.on_line = false;
+        for _ in 0..30 {
+            p.update(&physics, forward, dt);
+        }
+        assert!(p.character.position.distance(at) > 0.1);
     }
 
     #[test]
