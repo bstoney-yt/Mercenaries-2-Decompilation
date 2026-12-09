@@ -7202,6 +7202,70 @@ impl Combat {
         }
     }
 
+    /// A rocket with a blast striking what its line met, before its blast:
+    /// its own `Damage` goes to that one thing, by its row of the damage
+    /// table for the rocket's key (`Rocket`). A person takes their cell
+    /// ([`on_person`](Self::on_person): `Human` 2, PC data), a vehicle its
+    /// row's cell ([`blast_cell`]: a `Tank` 0.2, a `Car` 1), the world's
+    /// objects theirs ([`rocket_strikes_world`](Self::rocket_strikes_world)).
+    ///
+    /// From the 360 code: the projectile's hit (0x82296940) posts this one
+    /// damage message to the object its ray struck (0x8228D270), whether
+    /// or not an `Explosive` bursts after it. A soldier's isn't to her
+    /// account.
+    fn rocket_strikes(&mut self, f: &mut Field<'_>, hit: DirectHit) {
+        let DirectHit {
+            from,
+            dir,
+            d,
+            who,
+            damage,
+            key,
+            owner,
+            army,
+        } = hit;
+        let at = from + dir * d;
+        if let Some(i) = who {
+            let hers: Vec<_> = f
+                .people
+                .npcs
+                .iter()
+                .map(|n| (n.hurt_by_her, n.killed_by_her))
+                .collect();
+            let killed =
+                self.round_on_person(f.people, i, (damage, 1.0), key, Vec3::ZERO, Some(at));
+            if army {
+                for (n, (hurt, killed)) in f.people.npcs.iter_mut().zip(hers) {
+                    (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
+                }
+            } else if killed {
+                self.remarks.push(Remark::Kill);
+            }
+            return;
+        }
+        if let Some((_, Some(id))) = f.physics.cast_ray_vehicle(from, dir, d + 0.05, owner)
+            && let Some(i) = f.vehicles.iter().position(|v| v.id == Some(id))
+        {
+            let v = &mut f.vehicles[i];
+            let cell = blast_cell(self.damage_table.as_ref(), v, key);
+            self.hit_events.push(Hit {
+                at,
+                round: self.firing,
+                kind: key.unwrap_or(0),
+                struck: Struck::Vehicle(i),
+                cell: Some(cell),
+            });
+            if damage * cell > 0.0 {
+                if let Some(body) = f.physics.vehicle_transform(id) {
+                    v.hit_parts(body, at, damage * cell);
+                }
+                self.hurt_vehicle(f.physics, v, i, damage * cell);
+            }
+            return;
+        }
+        self.rocket_strikes_world(f.physics, (from, dir, d), damage, key);
+    }
+
     /// A rocket with a blast that struck the world `d` metres along `dir`
     /// from `from`: its own `Damage` goes to the object its line struck,
     /// by that object's row of the damage table for its key (`Rocket`),
@@ -7212,8 +7276,6 @@ impl Combat {
     /// naming the node, its `Damage` from its ammo record (0x83652974),
     /// through 0x8228D270, whether or not an `Explosive` bursts after it.
     /// The port had stood in a 0.5 m sphere about the burst (invented).
-    /// Not covered here: a rocket's own damage to a person or a vehicle it
-    /// strikes (their blast cells still take the whole of it).
     fn rocket_strikes_world(
         &mut self,
         physics: &Physics,
@@ -7723,9 +7785,9 @@ impl Combat {
         let mut puffs = Vec::new();
         let mut streaks = Vec::new();
         let mut bullets = Vec::new();
-        // Rockets with a blast that struck the world: their own `Damage`
-        // goes to what they struck ([`Combat::rocket_strikes_world`]).
-        let mut world_rockets = Vec::new();
+        // Rockets with a blast that struck something: their own `Damage`
+        // goes to what they struck ([`Combat::rocket_strikes`]).
+        let mut rocket_hits = Vec::new();
         // Where soldiers' rockets and grenades burst.
         let mut armies = Vec::new();
         // Where people and vehicles are, for mines.
@@ -7806,8 +7868,17 @@ impl Combat {
                     if *army {
                         armies.push(burst);
                     }
-                    if blast.is_some() && *direct > 0.0 && who.is_none() {
-                        world_rockets.push((*at, step.normalize_or_zero(), d, *direct, *key));
+                    if blast.is_some() && *direct > 0.0 {
+                        rocket_hits.push(DirectHit {
+                            from: *at,
+                            dir: step.normalize_or_zero(),
+                            d,
+                            who,
+                            damage: *direct,
+                            key: *key,
+                            owner: *owner,
+                            army: *army,
+                        });
                     }
                     if blast.is_none() && *direct > 0.0 {
                         strikes.push(DirectHit {
@@ -7977,8 +8048,8 @@ impl Combat {
         for hit in strikes {
             self.round_strikes(f, hit);
         }
-        for (from, dir, d, damage, key) in world_rockets {
-            self.rocket_strikes_world(f.physics, (from, dir, d), damage, key);
+        for hit in rocket_hits {
+            self.rocket_strikes(f, hit);
         }
         for (from, dir, t, flown, who, shot) in bullets {
             self.bullet_hit(f, (from, dir, t), flown, who, shot);
@@ -9873,6 +9944,62 @@ mod tests {
                 .iter()
                 .all(|s| matches!(s, Sound::Shot { .. }))
         );
+    }
+
+    // 0x82296940: a rocket striking a person deals its own `Damage` to
+    // them by their row's `Rocket` cell (`Human` 2 in the PC table),
+    // and a soldier's isn't to her account.
+    #[test]
+    fn a_rocket_s_own_damage_goes_to_the_person_it_struck() {
+        let h = m2_assets::name_hash;
+        for army in [false, true] {
+            let mut physics = ground();
+            let mut player = Player::new(0.0, 0.0, -20.0, None);
+            let mut people = People::default();
+            people.npcs.push(Npc::new(
+                0,
+                &rig(),
+                Vec3::new(0.0, 1.0, 10.0),
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            ));
+            people.npcs[0].hp = 100.0;
+            let arsenal = Arsenal::default();
+            let mut vehicles = Vec::new();
+            let mut combat = Combat {
+                damage_table: Some(DamageTable::from_cells(
+                    vec![h("Human")],
+                    vec![0xed05_7225, h("Rocket")],
+                    vec![0.0, 2.0],
+                )),
+                ..Combat::default()
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.rocket_strikes(
+                &mut field,
+                super::DirectHit {
+                    from: Vec3::new(0.0, 2.0, 0.0),
+                    dir: Vec3::Z,
+                    d: 10.0,
+                    who: Some(0),
+                    damage: 30.0,
+                    key: Some(h("Rocket")),
+                    owner: None,
+                    army,
+                },
+            );
+            let n = &people.npcs[0];
+            assert_eq!(n.hp, 40.0, "30 x the Human row's Rocket 2");
+            assert_eq!(n.hurt_by_her, !army);
+        }
     }
 
     #[test]

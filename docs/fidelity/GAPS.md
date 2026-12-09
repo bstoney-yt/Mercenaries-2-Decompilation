@@ -1198,7 +1198,7 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
   truck bed.
 
 **Weapons and combat**
-- Melee shove mass; rocket offset; TOW crew ray. (A rocket's own damage now goes to the world object its line struck, as the 360's projectile hit 0x82296940 does, 2026-12-09; to people and vehicles it struck, still only their blast cells.)
+- Melee shove mass; rocket offset; TOW crew ray. (A rocket's own damage now goes to the one thing its line struck, world object, person or vehicle, by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does, 2026-12-09.)
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #754 search cap; #758.
