@@ -594,6 +594,8 @@ pub struct FightClips {
     /// Aiming crouched, the legs' gaits, in the same order
     /// ([`FightClips::CROUCH_GAITS`]).
     pub crouch_gaits: [Option<usize>; 7],
+    /// Lying to fight, the whole body's loop ([`FightClips::PRONE`]).
+    pub prone: Option<usize>,
     /// Aiming upright and standing, the shuffles round to the left and
     /// to the right ([`FightClips::AIM_SHUFFLES`]).
     pub aim_shuffles: [Option<usize>; 2],
@@ -866,6 +868,16 @@ impl FightClips {
         0x6494_3945,
     ];
 
+    /// Lying to fight, the `Prone` stance's `Idle` row of the stance and
+    /// action table (`6802c321`, from samples): handle a4d3c0f8, looping,
+    /// the whole body (`FullBody`); built as one clip player, as any
+    /// handle without a node of its own (0x82420A00, from the 360 code),
+    /// so no aim sweeps over it. Its clip here is the on-foot table's
+    /// generic rifle row for the handle (row 268, from samples). Inferred:
+    /// the combat mover's lying stance (0x5A86B86B, body stance 2) is the
+    /// table's `Prone`.
+    pub const PRONE: u32 = 0x8bf2_d70b;
+
     /// The crouched node's aim sweeps (its entries 14 to 26,
     /// [`m2_engine::aim_sweep::CROUCHED_STANDING`] and on): the clips of
     /// the generic rifle rows under those handles (from samples), low, mid
@@ -1002,6 +1014,7 @@ impl FightClips {
             swim_gaits: Self::SWIM_GAITS.map(find),
             aim_gaits: Self::AIM_GAITS.map(find),
             crouch_gaits: Self::CROUCH_GAITS.map(find),
+            prone: find(Self::PRONE),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
             getup: find(Self::GETUP),
@@ -1332,12 +1345,19 @@ impl FightClips {
 
     /// Every clip, for rebinding.
     pub fn all(&self) -> impl Iterator<Item = usize> {
-        [self.aim, self.ready, self.run_low, self.jump, self.die]
-            .into_iter()
-            .chain(self.aim_gaits)
-            .chain(self.crouch_gaits)
-            .chain(self.aim_shuffles)
-            .flatten()
+        [
+            self.aim,
+            self.ready,
+            self.run_low,
+            self.jump,
+            self.die,
+            self.prone,
+        ]
+        .into_iter()
+        .chain(self.aim_gaits)
+        .chain(self.crouch_gaits)
+        .chain(self.aim_shuffles)
+        .flatten()
     }
 }
 
@@ -1777,6 +1797,7 @@ pub fn empty_rig() -> Rig {
         sweeps: Default::default(),
         crouched_sweeps: Default::default(),
         crouched: false,
+        prone: false,
         sweep_upper: false,
         kick: Default::default(),
         aim_legs: false,
@@ -2990,7 +3011,10 @@ impl Npc {
 
     /// Chest height, where shots aim.
     pub fn chest(&self) -> Vec3 {
-        self.character.position + Vec3::Y * 1.3
+        // Invented: lying, his chest (where he sees and shoots from) at
+        // 0.35 m.
+        let high = if self.rig.prone { 0.35 } else { 1.3 };
+        self.character.position + Vec3::Y * high
     }
 
     /// The way his feet point: his model turns to it.
@@ -3606,6 +3630,7 @@ impl Npc {
             self.mover = None;
             self.step = None;
             self.rig.crouched = false;
+            self.rig.prone = false;
         } else {
             // The 360's combat mover (`HumanCombat`'s move block,
             // [`m2_engine::ai_mover`]): it decides to stand, crouch or lie
@@ -3673,6 +3698,8 @@ impl Npc {
             // Fighting crouched, his body plays the crouched stance's aim
             // movement and sweeps ([`crate::scene::Rig::crouched`]).
             self.rig.crouched = mover.state() == MoverState::Crouch;
+            // Lying, the `Prone` idle loop ([`FightClips::PRONE`]).
+            self.rig.prone = mover.state() == MoverState::Lie && clips.prone.is_some();
             if out.callout {
                 eprintln!(
                     "people: {:08x} closes in ({:08x})",
@@ -3883,13 +3910,17 @@ impl Npc {
             shuffles,
             dt,
         );
-        if self.striking <= 0.0 {
+        if let Some(clip) = clips.prone.filter(|_| self.rig.prone) {
+            // Lying, the one loop: no shuffle, no aim turned over it.
+            self.rig.play_gait(clip);
+            self.rig.aim = None;
+        } else if self.striking <= 0.0 {
             match shuffling {
                 Some((c, fresh, _)) => self.rig.shuffle_legs(c, fresh, &clips),
                 None => self.rig.hold_rifle(gait, &clips, carry),
             }
         }
-        if (ahead || shuffling.is_some()) && self.striking <= 0.0 {
+        if (ahead || shuffling.is_some()) && self.striking <= 0.0 && !self.rig.prone {
             self.rig.aim_along(self.feet(), Some(threat - self.chest()));
         }
         // For play checks: a gait undone before its blend was through
@@ -4120,6 +4151,7 @@ impl Npc {
     /// Calm again: forgets the fight.
     fn calm(&mut self) {
         self.rig.crouched = false;
+        self.rig.prone = false;
         self.alert = false;
         self.last_seen = None;
         self.unseen = 0.0;
@@ -8335,6 +8367,28 @@ pub(crate) mod tests {
         tower.hardpoints.clear();
         people.raise_alarms(std::slice::from_ref(&tower));
         assert!(people.npcs.iter().all(|n| n.alarm.is_none()));
+    }
+
+    /// Lying to fight, the chest drops to 0.35 m and the prone loop is
+    /// kept for rebinding.
+    #[test]
+    fn a_soldier_lying_to_fight_sees_from_low() {
+        let clips = FightClips {
+            prone: Some(4),
+            ..FightClips::default()
+        };
+        assert!(clips.all().any(|c| c == 4));
+        let mut npc = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            None,
+        );
+        assert!((npc.chest().y - 1.3).abs() < 1e-6);
+        npc.rig.prone = true;
+        assert!((npc.chest().y - 0.35).abs() < 1e-6);
     }
 
     #[test]

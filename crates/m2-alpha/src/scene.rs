@@ -103,6 +103,9 @@ pub struct Rig {
     /// A soldier fighting crouched (his combat mover's stance): his aim
     /// movement and sweeps are the crouched stance's where he has them.
     pub crouched: bool,
+    /// A soldier fighting lying (his combat mover's state 11): his body
+    /// plays the `Prone` stance's `Idle` clip whole, without sweeps.
+    pub prone: bool,
     /// The sweeps pose the upper body alone, standing too: a hero's, who
     /// aims in crouched ([`Rig::set_sweeps`]). The bones are the 360's
     /// ([`m2_engine::aim_sweep::part`]), the crouched gait's motion laid
@@ -796,6 +799,7 @@ impl Rig {
             sweeps: Default::default(),
             crouched_sweeps: Default::default(),
             crouched: false,
+            prone: false,
             sweep_upper: false,
             kick: Default::default(),
             aim_legs: false,
@@ -923,6 +927,7 @@ impl Rig {
             sweeps: Default::default(),
             crouched_sweeps: Default::default(),
             crouched: false,
+            prone: false,
             sweep_upper: false,
             kick: Default::default(),
             aim_legs: false,
@@ -963,6 +968,7 @@ impl Rig {
             sweeps: Default::default(),
             crouched_sweeps: Default::default(),
             crouched: false,
+            prone: false,
             sweep_upper: false,
             kick: Default::default(),
             aim_legs: false,
