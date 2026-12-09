@@ -4184,7 +4184,15 @@ impl Npc {
         let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
         // Leaning into a turn on the run, the model rolls about its z axis
         // at the feet (the 360's post node on the root bone).
-        let turned = Mat4::from_translation(self.character.position)
+        // Upright on the ground (dead too, falling by his clip), his
+        // stance's drop ([`crate::player::model_drop`]); lying, down,
+        // swimming or in the air, none.
+        let drop = if self.down.is_none() && self.swim.is_none() && self.landed {
+            crate::player::model_drop("Upright")
+        } else {
+            0.0
+        };
+        let turned = Mat4::from_translation(self.character.position - Vec3::Y * drop)
             * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y))
             * Mat4::from_rotation_z(self.lean.angle());
         if self.alive || self.clips.die.is_some() {

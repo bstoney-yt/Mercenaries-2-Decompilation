@@ -99,10 +99,13 @@ running graph, even if other columns differ.
    0x847AD822 and 0xE22B6FE7 are `InVehicle` `Idle` rows for given seats,
    0x1BEB81AA is `InVehicle` `DriveBy`, and the other two are `Upright`
    rows. From samples (the install's table).
-5. A post node (kind 10) goes over the result. For people in stance
-   `Upright` or `Crouched` doing one of eight actions (by hash; the
-   list is at 0x82420D9C onward), the post node's +0x34 is set to
-   -0.06. Traced; Inferred: a small downward offset for those poses.
+5. A post node (kind 10) goes over the result. For people in one of
+   eight stances (by hash: `Upright`, `Crouched`, `Cower`, `Subdued`,
+   `Carrying`, `Carried`, b9832ce2 and 42c96259; corrected 2026-12-09,
+   the list is of stances, not actions), the post node's +0x34 is set
+   to -0.06: the body is lowered 0.06 m, its feet taken down past the
+   proxy's 0.05 m keep distance. Traced; ported as
+   `blend::stance_drop`.
 6. **Layers.** If the row's `ActionMask` is `FullBody` (0x8D3433B6), the
    new graph alone feeds the person. Otherwise a two-track blend is built:
    - the action track, limited to the `ActionMask` partition's bones;
