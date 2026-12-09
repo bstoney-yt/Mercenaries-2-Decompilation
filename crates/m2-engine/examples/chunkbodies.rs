@@ -43,6 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut models, mut pieces, mut with_body, mut models_all) = (0, 0, 0, 0);
     let mut frictions: BTreeMap<String, usize> = BTreeMap::new();
     let mut examples = Vec::new();
+    let mut ratios: Vec<f32> = Vec::new();
     for h in hashes {
         let Ok(data) = source.model(h) else { continue };
         let Ok(model) = data.parse() else { continue };
@@ -93,11 +94,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if all {
             models_all += 1;
         }
+        // The pieces as the port builds them, with and without the
+        // model's `PHY2`: how their boxes' sizes compare.
+        let raw = Ucfx::parse(&data.base)
+            .ok()
+            .and_then(|u| u.top_level(*b"PHY2").map(<[u8]>::to_vec));
+        if let (Some(with), Some(without)) = (
+            m2_engine::Breakup::of(&model, raw.as_deref(), 0),
+            m2_engine::Breakup::of(&model, None, 0),
+        ) {
+            for (a, b) in with.pieces.pieces.iter().zip(&without.pieces.pieces) {
+                let (va, vb) = (a.extent().element_product(), b.extent().element_product());
+                if va > 0.0 && vb > 0.0 {
+                    ratios.push(va / vb);
+                }
+            }
+        }
     }
     println!(
         "models breaking into pieces {models} ({models_all} with a body on every piece); pieces {pieces}, with a PHY2 body {with_body}"
     );
     println!("their bodies' friction: {frictions:?}");
     println!("pieces without one, e.g. {examples:?}");
+    ratios.sort_by(f32::total_cmp);
+    let at = |q: f32| ratios[((ratios.len() - 1) as f32 * q) as usize];
+    if !ratios.is_empty() {
+        println!(
+            "box volume, PHY2 shapes over geometry, {} pieces: 10% {:.2}, median {:.2}, 90% {:.2}; differing over 10%: {}",
+            ratios.len(),
+            at(0.1),
+            at(0.5),
+            at(0.9),
+            ratios.iter().filter(|r| (**r - 1.0).abs() > 0.1).count()
+        );
+    }
     Ok(())
 }

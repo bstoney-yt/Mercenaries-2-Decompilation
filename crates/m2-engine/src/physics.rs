@@ -893,8 +893,9 @@ pub struct Breakup {
 }
 
 /// The body of piece `chunk` in its model's `PHY2` `p`: the first part
-/// with a body on the piece's node or one under it.
-fn chunk_body(p: &Phy2, parent: impl Fn(u16) -> Option<u16>, chunk: u16) -> Option<&Body> {
+/// with a body on the piece's node or one under it, as (its index, the
+/// node it is on).
+fn chunk_body(p: &Phy2, parent: impl Fn(u16) -> Option<u16>, chunk: u16) -> Option<(usize, u16)> {
     // Bounded: a malformed tree could loop.
     let under = |n: u16| {
         let mut at = Some(n);
@@ -909,8 +910,10 @@ fn chunk_body(p: &Phy2, parent: impl Fn(u16) -> Option<u16>, chunk: u16) -> Opti
     };
     p.parts.iter().find_map(|q| {
         let b = q.body?;
-        under(u16::try_from(q.node).ok()?)?;
-        p.bodies.get(b)
+        let node = u16::try_from(q.node).ok()?;
+        under(node)?;
+        p.bodies.get(b)?;
+        Some((b, node))
     })
 }
 
@@ -985,16 +988,34 @@ impl Breakup {
                 continue;
             }
             let half = ((hi - lo) * 0.5).max(Vec3::splat(LOOSE_HALF));
-            let shape = r::SharedShape::cuboid(half.x, half.y, half.z);
-            let body = phy2
-                .as_ref()
-                .and_then(|p| chunk_body(p, |k| model.nodes.get(usize::from(k))?.parent, n));
+            let found = phy2.as_ref().and_then(|p| {
+                let (b, node) = chunk_body(p, |k| model.nodes.get(usize::from(k))?.parent, n)?;
+                Some((p, b, node))
+            });
+            let body = found.map(|(p, b, _)| &p.bodies[b]);
+            // Its body's own shapes, each a box as a loose prop's are
+            // ([`Loose::of`]), from the body's node into the piece's;
+            // without them, a box round its geometry.
+            let shapes: Vec<_> = found
+                .map(|(p, b, node)| {
+                    let to = from_model * rest[usize::from(node)];
+                    (0..p.shapes.len())
+                        .filter(|&k| p.body_of(k) == Some(b))
+                        .filter_map(|k| shape_box(p, k, to))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let shape = if shapes.is_empty() {
+                vec![(
+                    pose((lo + hi) * 0.5, Quat::IDENTITY),
+                    r::SharedShape::cuboid(half.x, half.y, half.z),
+                )]
+            } else {
+                shapes
+            };
             pieces.push(LoosePiece {
                 node: Some(n),
-                shape: r::SharedShape::compound(vec![(
-                    pose((lo + hi) * 0.5, Quat::IDENTITY),
-                    shape,
-                )]),
+                shape: r::SharedShape::compound(shape),
                 mass: body.map_or(
                     loose_mass(8.0 * half.x * half.y * half.z * CHUNK_DENSITY),
                     |b| loose_mass(b.mass),
@@ -14481,7 +14502,9 @@ mod tests {
             shapes: Vec::new(),
         };
         let parent = |n: u16| [None, Some(0), Some(1), Some(0)][usize::from(n)];
-        let b = chunk_body(&p, parent, 1).expect("the body under it");
+        let (i, node) = chunk_body(&p, parent, 1).expect("the body under it");
+        assert_eq!((i, node), (1, 2));
+        let b = &p.bodies[i];
         assert_eq!(b.mass, 40.0);
         assert_eq!(BodyMaterial::of(b), BodyMaterial::COMMON);
         assert!(chunk_body(&p, parent, 3).is_none());
