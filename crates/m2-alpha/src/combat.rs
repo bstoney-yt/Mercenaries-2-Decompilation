@@ -7202,6 +7202,40 @@ impl Combat {
         }
     }
 
+    /// A rocket with a blast that struck the world `d` metres along `dir`
+    /// from `from`: its own `Damage` goes to the object its line struck,
+    /// by that object's row of the damage table for its key (`Rocket`),
+    /// before its blast.
+    ///
+    /// From the 360 code: the projectile's hit (0x82296940, from its step
+    /// 0x82297230) posts one damage message to the object its ray struck,
+    /// naming the node, its `Damage` from its ammo record (0x83652974),
+    /// through 0x8228D270, whether or not an `Explosive` bursts after it.
+    /// The port had stood in a 0.5 m sphere about the burst (invented).
+    /// Not covered here: a rocket's own damage to a person or a vehicle it
+    /// strikes (their blast cells still take the whole of it).
+    fn rocket_strikes_world(
+        &mut self,
+        physics: &Physics,
+        (from, dir, d): (Vec3, Vec3, f32),
+        damage: f32,
+        key: Option<u32>,
+    ) {
+        let struck = physics
+            .cast_ray_surface(from, dir, d + 0.05)
+            .and_then(|(_, _, key, _)| key);
+        if struck.is_none() {
+            return;
+        }
+        self.struck.push(Strike {
+            at: from + dir * d,
+            damage: 0.0,
+            key: struck,
+            round: damage,
+            kind: key.unwrap_or(0),
+        });
+    }
+
     /// A round landing at `at` hurts the explosive it hits, as its row of
     /// the damage table takes a `Bullet` ([`Explosive::take`]).
     fn hit_explosives_in(&mut self, explosives: &mut [Explosive], at: Vec3, damage: f32) {
@@ -7689,6 +7723,9 @@ impl Combat {
         let mut puffs = Vec::new();
         let mut streaks = Vec::new();
         let mut bullets = Vec::new();
+        // Rockets with a blast that struck the world: their own `Damage`
+        // goes to what they struck ([`Combat::rocket_strikes_world`]).
+        let mut world_rockets = Vec::new();
         // Where soldiers' rockets and grenades burst.
         let mut armies = Vec::new();
         // Where people and vehicles are, for mines.
@@ -7768,6 +7805,9 @@ impl Combat {
                     let burst = *at + step.normalize_or_zero() * d;
                     if *army {
                         armies.push(burst);
+                    }
+                    if blast.is_some() && *direct > 0.0 && who.is_none() {
+                        world_rockets.push((*at, step.normalize_or_zero(), d, *direct, *key));
                     }
                     if blast.is_none() && *direct > 0.0 {
                         strikes.push(DirectHit {
@@ -7936,6 +7976,9 @@ impl Combat {
         }
         for hit in strikes {
             self.round_strikes(f, hit);
+        }
+        for (from, dir, d, damage, key) in world_rockets {
+            self.rocket_strikes_world(f.physics, (from, dir, d), damage, key);
         }
         for (from, dir, t, flown, who, shot) in bullets {
             self.bullet_hit(f, (from, dir, t), flown, who, shot);
@@ -9072,6 +9115,40 @@ mod tests {
     /// PmcCon032 hands her the grenade launcher alone: it goes up in the
     /// launcher's place, a clip in, so it lobs its bursting rounds; a gun
     /// that fires rounds still takes the rifle's place.
+    // 0x82296940: a rocket's own `Damage` goes to the object its line
+    // struck, keyed by its `DamageKey`; one touching it but not struck
+    // takes none (the port's old 0.5 m sphere reached both).
+    #[test]
+    fn a_rocket_s_own_damage_goes_to_the_object_it_struck() {
+        use super::Combat;
+        use m2_engine::physics::CollisionShape;
+        let mut physics = m2_engine::Physics::new();
+        let wall = CollisionShape::cuboid(Vec3::new(0.5, 2.0, 2.0));
+        let (a, b) = (StaticKey::Entity(1), StaticKey::Entity(2));
+        physics.add_static(a, &wall, Vec3::new(10.0, 2.0, 0.0), Quat::IDENTITY);
+        physics.add_static(b, &wall, Vec3::new(10.0, 2.0, 4.2), Quat::IDENTITY);
+        physics.step(1.0 / 60.0);
+        let mut c = Combat::default();
+        let rocket = m2_assets::name_hash("Rocket");
+        c.rocket_strikes_world(
+            &physics,
+            (Vec3::new(0.0, 2.0, 1.9), Vec3::X, 9.5),
+            100.0,
+            Some(rocket),
+        );
+        assert_eq!(c.struck.len(), 1);
+        assert_eq!(c.struck[0].key, Some(a));
+        assert_eq!((c.struck[0].round, c.struck[0].kind), (100.0, rocket));
+        // A line that strikes nothing keyed leaves nothing.
+        c.rocket_strikes_world(
+            &physics,
+            (Vec3::new(0.0, 2.0, 30.0), Vec3::X, 9.5),
+            100.0,
+            None,
+        );
+        assert_eq!(c.struck.len(), 1);
+    }
+
     #[test]
     fn a_scripted_launcher_is_held_as_a_launcher() {
         use super::{Combat, Rifle, Rounds, Weapon};

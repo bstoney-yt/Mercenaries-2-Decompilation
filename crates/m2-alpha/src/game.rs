@@ -5623,39 +5623,23 @@ pub(crate) fn blast_strength(db: &Templates) -> (f32, f32, f32) {
     })
 }
 
-/// The RPG's frag and its rocket (`Explosion (Handheld RPG)` links
-/// `Explosion (Handheld RPG Frag)` as its `Frag`; the `RPG Rocket` is
-/// the projectile, PC data).
+/// The RPG's frag (`Explosion (Handheld RPG)` links `Explosion (Handheld
+/// RPG Frag)` as its `Frag`, PC data).
 const ROCKET_FRAG: &str = "Explosion (Handheld RPG Frag)";
-const ROCKET: &str = "RPG Rocket";
-/// How near a rocket's heart what it lands on is, metres (invented): its
-/// own `Damage` is done to what it strikes, not around.
-const ROCKET_HIT: f32 = 0.5;
 
 /// What an ordinary blast (a rocket's: combat doesn't yet tell them
 /// apart) does to what stands around it, as the data has an RPG's: its
 /// explosion (`Explosion`, 200 to nothing over 5 m), its frag (`Bullet`,
-/// 300 to 40 over 15 m) and the rocket itself on what it lands on
-/// (`Rocket`, 100, within [`ROCKET_HIT`]), each at `at`. Those the data
-/// doesn't give are left out; with none, combat's own reach and 100 to
-/// nothing.
+/// 300 to 40 over 15 m), each at `at` (the rocket's own `Damage` goes to
+/// what it struck, not about it: [`Combat::struck`], from the 360's
+/// projectile hit). Those the data doesn't give are
+/// left out; with none, combat's own reach and 100 to nothing.
 pub(crate) fn rocket_blasts(db: &Templates, at: Vec3) -> Vec<Blast> {
     let mut out: Vec<Blast> = [explosion(db, &ROCKET_BLASTS), explosion(db, &[ROCKET_FRAG])]
         .into_iter()
         .flatten()
         .map(|e| of_explosion(e, at))
         .collect();
-    if let Some(p) = db.id(ROCKET).and_then(|id| db.projectiles.get(&id)) {
-        // The rocket itself pushes nothing: a projectile, no `Explosive`.
-        out.push(Blast {
-            at,
-            radius: ROCKET_HIT,
-            damage: p.damage,
-            least: p.damage,
-            kind: p.kind,
-            push: BlastPush::none(at),
-        });
-    }
     if out.is_empty() {
         let (radius, damage, least) = blast_strength(db);
         out.push(Blast {
@@ -8004,11 +7988,10 @@ mod tests {
         let at = Vec3::new(1.0, 2.0, 3.0);
         let blasts = rocket_blasts(&db, at);
         let kinds: Vec<u32> = blasts.iter().map(|b| b.kind).collect();
-        assert_eq!(kinds, [key("Explosion"), key("Bullet"), key("Rocket")]);
+        // The rocket itself is no blast: its own `Damage` goes to what it
+        // struck (0x82296940).
+        assert_eq!(kinds, [key("Explosion"), key("Bullet")]);
         assert!(blasts.iter().all(|b| b.at == at));
-        // The rocket only on what it lands on.
-        assert_eq!(blasts[2].at_distance(0.2), 100.0);
-        assert_eq!(blasts[2].at_distance(1.0), 0.0);
         // The frag still bites at 10 m: 300 x (1 - 10 / 15), and never
         // under its 40 within reach.
         assert!((blasts[1].at_distance(10.0) - 100.0).abs() < 1e-3);
