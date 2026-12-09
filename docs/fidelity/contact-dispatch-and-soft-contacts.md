@@ -92,12 +92,42 @@ of the wheel code turned up a better lead:
   Xenia sub1. Measuring it needs Xenia to read 0x8387C0F8 on those
   frames (or the port to run once with the static armed).
 
+## Soft contacts: how far the solver read got (2026-12-09)
+
+- **The property.** `Contact_SetSoftContact` (0x8262F030) adds a
+  0x30-byte contact-point property: type 0x17 at +0, size 0x30 at +8,
+  the first value (0.003) at +0x20 and the second (10.0) at +0x24. It
+  reuses one already there. A point's property list ends at the first
+  entry whose type is under 0x17 (`ContactProps_Find`, 0x8262E710).
+- **Its consumers.** Two methods of one class (vtable slots at
+  0x82051660 and 0x82051664; no direct callers) walk a contact's
+  property list and dispatch by type:
+  - 0x8262B268: 0x17 to 0x82647AA8, 0x18 to 0x82647900, 0x1A to
+    0x82647AE8.
+  - 0x8262B330, which also passes a float (f1, inferred the step's
+    time): 0x17 to 0x826479A8, 0x18 to 0x826479A0, 0x1A to 0x82647B30.
+  - The 0x1A handlers add or subtract a vector kept at the property's
+    +0x20.
+- **The soft rule itself** is in 0x82647AA8 and 0x826479A8. Both are
+  VMX128 vector code that Ghidra leaves undecoded, so the listing has
+  gaps between the instructions it does show.
+  - What is readable of 0x826479A8: it loads only the first value
+    (+0x20, 0.003), splats it, and runs four `vsubfp` / `vmaddfp` steps
+    over rows 0x10 apart, against a constant table at 0x82E65350.
+  - The second value (10.0, +0x24) is not read there. It is presumably
+    read in 0x82647AA8, whose readable part is only the loads of that
+    same table.
+  - So the rule is not established. Reading on needs the VMX128 words
+    of 0x82647AA8 and 0x826479A8 decoded by hand.
+- Nothing ported. The port keeps Rapier's hard contacts.
+
 ## Port checklist
 
 1. Nothing to port for the two dispatch loops.
 2. Bodies that report contacts: make their contact points soft (0.003,
-   10.0) once the solver's soft-contact rule is known; for now record it
-   as a gap.
+   10.0) once the solver's soft-contact rule is known. Its consumers
+   are found (0x82647AA8 and 0x826479A8, above), but they are undecoded
+   VMX128; for now record it as a gap.
 3. Trailer ease-back: try the armed static (0.9 until the first falling
    coefficient anywhere, then 0 for good) in the parked-settle check
    (`--parked-settle-check`, `--spawn 1265,392`), and compare with
