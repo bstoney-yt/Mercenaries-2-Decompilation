@@ -1891,7 +1891,8 @@ impl Game {
                             rig.heli = None;
                             rig.pitch_range = t.pitch_up();
                         }
-                        player.chase(at, rig, intent.look, speed, dt);
+                        let velocity = physics.vehicle_velocity(id);
+                        player.chase(at, rig, intent.look, velocity, dt);
                         if let Some(t) = camera {
                             let f = at.transform_vector3(m2_math::glam::Vec3::Z);
                             player.yaw = m2_engine::pad_camera::turret_clamp(
