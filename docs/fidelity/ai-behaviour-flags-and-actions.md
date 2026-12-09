@@ -138,7 +138,7 @@ now given to these functions in the project's Ghidra database
 |---|---|---|
 | Behaviour switches | 15 bits, 14 named | 10 read |
 | Remarks from stimuli | `Spot`, `Damage`, `Destroy`, `Hijack` at 25 / 50 m | not checked |
-| Danger sectors | 8, fade 0.986, flee 50 m at 0.4 | none |
+| Danger sectors | 8, fade 0.986, flee 50 m at 0.4 | in draft #1207 |
 | Mind timers | 10, 8 to 10 s | not checked |
 
 ## Port checklist
