@@ -51,12 +51,20 @@
 //!   engine's generator, stream 1 (`0x8215E260(1)`, state `0x82B5E588`,
 //!   seeded `0x94153A94`; `m2_game::script_math::EngineRng`).
 //!
-//! **Inferred**: the body a standing person's impulse moves, and so its
-//! mass. A person's proxy (0x82176F38 constructor) reads its
-//! `_HumanPhysics` record, but the code that builds its body is VMX128
-//! and decompiles cut short, so whether that body carries the record's
-//! `Mass` (field 0, registered default 100, 0x823EAE98) was not seen.
-//! Here the change of speed is `impulse / Mass` with that 100.
+//! - **The proxy's mass** is the template's `Mass`. The person's
+//!   constructor (0x82176F38) copies `_HumanPhysics` +0 into its
+//!   character proxy's build record (stack +0x100, record +0x60, at
+//!   0x82177594). It builds the proxy from that record (0x8268EE90) and
+//!   keeps the proxy at +0x2B0. The person's mass getter (vfunc +0x60,
+//!   0x82175C60) reads it back from the proxy's +0x70. Every one of the
+//!   297 templates with the record has `Mass` 100 (the `humanphysics`
+//!   example).
+//!
+//! **Inferred**: that the shove's impulse moves a body of that mass. The
+//! impulse goes to the person's +0x38 body, skipping motion type 7
+//! (0x8216DD38, VMX128), and which body a standing person's +0x38 is was
+//! not seen. Here the change of speed is `impulse / Mass`, with the
+//! proxy's 100.
 
 use m2_math::glam::{Vec2, Vec3};
 
