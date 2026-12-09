@@ -998,9 +998,16 @@ pub const INFINITE_RESERVE: u32 = 999;
 pub const TETHER_DIAMETER_START: f64 = 400.0;
 
 /// The scripts' view of the game, and what they asked of it.
+/// Generations of the objects' labels ([`ScriptWorld::labels_changed`]),
+/// unique across worlds.
+static LABELS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug, Default)]
 pub struct ScriptWorld {
     pub objects: HashMap<u32, Object>,
+    /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
+    /// label index while it stays ([`crate::events::World::labels_generation`]).
+    labels_generation: u64,
     /// Each object's mass as its physics reports it, kg
     /// (`Object.GetMass`), as the game last said: its vehicles'.
     pub masses: HashMap<u32, f32>,
@@ -1463,8 +1470,17 @@ impl ScriptWorld {
         any
     }
 
+    /// Says an object's labels changed (or one came or went) outside
+    /// [`insert`](Self::insert) and [`remove_object`](Self::remove_object),
+    /// which say so themselves: the events read the labels afresh.
+    pub fn labels_changed(&mut self) {
+        self.labels_generation =
+            LABELS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Adds (or replaces) an object scripts can name.
     pub fn insert(&mut self, guid: u32, object: Object) {
+        self.labels_changed();
         if object.vehicle.is_some() {
             self.riders.push(guid);
         }
@@ -1674,6 +1690,7 @@ impl ScriptWorld {
         for w in self.inventory.weapons.remove(&who).unwrap_or_default() {
             self.inventory.carried.remove(&w);
             self.objects.remove(&w);
+            self.labels_changed();
         }
         let at = self.objects.get(&who).map_or([0.0; 3], |o| o.position);
         let (mut list, mut names) = (Vec::new(), Vec::new());
@@ -1760,6 +1777,7 @@ impl ScriptWorld {
     /// Takes object `guid` out of the world, as `Object.Remove` does: its
     /// object script hears it went, and the game is told.
     pub fn remove_object(&mut self, guid: u32) {
+        self.labels_changed();
         if self.objects.remove(&guid).is_some_and(|o| o.alive) {
             self.removed_alive.insert(guid);
         }
@@ -2029,6 +2047,31 @@ impl World for ScriptWorld {
     }
     fn died(&self, guid: u32) -> bool {
         !self.is_alive(guid) && !self.removed_alive.contains(&guid)
+    }
+    fn labels_generation(&self) -> Option<u64> {
+        // With the world's place, its object count and how many labels
+        // they hold, so that a world whose objects or labels were changed
+        // without saying so ([`ScriptWorld::labels_changed`]) is read
+        // afresh: counting is far cheaper than reading every label.
+        let at = std::ptr::from_ref(self) as u64;
+        let held: u64 = self
+            .objects
+            .values()
+            .map(|o| (o.labels.len() + o.label_hashes.len()) as u64)
+            .sum();
+        Some(
+            self.labels_generation
+                ^ ((self.objects.len() as u64) << 40)
+                ^ (held << 20)
+                ^ at.rotate_left(20),
+        )
+    }
+    fn death_epoch(&self) -> Option<u64> {
+        // How many objects there are, how many lie dead, and how many
+        // left play alive: a death, a removal or a newcomer moves it.
+        let dead = self.objects.values().filter(|o| !o.alive).count() as u64;
+        let n = self.objects.len() as u64;
+        Some((n << 42) ^ (dead << 21) ^ self.removed_alive.len() as u64)
     }
     fn physics_event(&self, object: u32, name: &str) -> Option<bool> {
         match name {
@@ -3949,6 +3992,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             let l = l.to_string_lossy();
             if !o.labels.contains(&l) {
                 o.labels.push(l);
+                w.labels_changed();
             }
             // From the 360 code (0x82330700): true once it had a label and
             // an object.
@@ -3964,6 +4008,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             o.labels.retain(|x| *x != l);
             let h = m2_assets::name_hash(&l);
             o.label_hashes.retain(|&x| x != h);
+            w.labels_changed();
             // From the 360 code (0x823307f8): true once it had a label and
             // an object, false without.
             return values([Value::Boolean(true)]);
@@ -7446,6 +7491,55 @@ mod tests {
         assert!(!world.borrow().objects[&50].alive);
     }
 
+    /// The events keep their label index between updates while the labels
+    /// stay; a label added, a newcomer and a removal are each seen at the
+    /// next update.
+    #[test]
+    fn the_label_index_is_kept_until_the_labels_change() {
+        use crate::events::World as _;
+        let (host, world) = setup();
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        world
+            .borrow_mut()
+            .insert(60, Object::new("VZ Soldier", [0.0; 3]));
+        world
+            .borrow_mut()
+            .insert(61, Object::new("VZ Soldier", [0.0; 3]));
+        host.lua()
+            .load(
+                r#"
+                seen = {}
+                Event.CreatePersistent(Event.ObjectDeath, { "Marked" },
+                    function(g) seen[#seen + 1] = "dead" end)
+                Object.AddLabel(60, "Marked")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = world.borrow().labels_generation();
+        events.update_shared(0.1, &world);
+        assert_eq!(world.borrow().labels_generation(), g, "nothing changed");
+        // 61 is labelled later; its death is still seen.
+        host.lua()
+            .load("Object.AddLabel(61, 'Marked') Object.Kill(61)")
+            .exec()
+            .unwrap();
+        assert_ne!(world.borrow().labels_generation(), g, "a label added");
+        events.update_shared(0.1, &world);
+        let n = |host: &crate::script::ScriptHost| {
+            host.lua().globals().get::<Table>("seen").unwrap().raw_len()
+        };
+        assert_eq!(n(&host), 1);
+        // A newcomer with the label from its template is seen too.
+        let mut o = Object::new("VZ Soldier", [0.0; 3]);
+        o.labels.push("Marked".into());
+        world.borrow_mut().insert(62, o);
+        host.lua().load("Object.Kill(62)").exec().unwrap();
+        events.update_shared(0.1, &world);
+        assert_eq!(n(&host), 2);
+    }
+
     #[test]
     fn the_wildcard_characters_stand_for_her_in_events_only() {
         // From the 360 code: GetAnyCharacter and GetAllCharacters answer
@@ -8753,6 +8847,38 @@ mod tests {
             .unwrap();
         let w = world.borrow();
         assert_eq!((w.died(80), w.died(81)), (false, true));
+    }
+
+    /// The death epoch `ObjectDeath` waits on moves with a death, a
+    /// removal and a newcomer, and not otherwise.
+    #[test]
+    fn the_death_epoch_moves_when_something_dies_or_leaves() {
+        use crate::events::World as _;
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(80, Object::new("JetCon001_BunkerBuster03", [0.0; 3]));
+            w.insert(81, Object::new("VZ Soldier", [0.0; 3]));
+        }
+        let epoch = || world.borrow().death_epoch().unwrap();
+        let a = epoch();
+        assert_eq!(epoch(), a, "nothing happened");
+        host.lua()
+            .load("Object.Kill(Pg.GetGuidByName('VZ Soldier'))")
+            .exec()
+            .unwrap();
+        let b = epoch();
+        assert_ne!(b, a, "a death");
+        host.lua()
+            .load("Object.Remove(Pg.GetGuidByName('JetCon001_BunkerBuster03'))")
+            .exec()
+            .unwrap();
+        let c = epoch();
+        assert_ne!(c, b, "a removal");
+        world
+            .borrow_mut()
+            .insert(82, Object::new("VZ Soldier", [0.0; 3]));
+        assert_ne!(epoch(), c, "a newcomer");
     }
 
     #[test]
