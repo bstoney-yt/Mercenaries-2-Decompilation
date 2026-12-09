@@ -310,6 +310,13 @@ Animation/movement · P2
 
 ### A4
 
+**Update 2026-12-09.** The five partitions (0x82412CE0's lists) and the
+blend's per-bone normalised sum are ported (`m2-engine` `partition.rs`):
+a clip laid over the legs is `UpperBody` over `LowerBody`, bones in
+neither take the reference pose. Still open: picking each row's own
+`ActionMask`/`LocomotionMask` (and `Driven`) from the table instead of
+the common pair.
+
 **Upper/lower-body layering** · Animation/movement · P2
 
 1. **Original:** *Unknown.* For recovered data we only have the column

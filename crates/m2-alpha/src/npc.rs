@@ -1737,6 +1737,7 @@ pub fn empty_rig() -> Rig {
         animator: m2_engine::Animator::default(),
         gait: Gait::Idle,
         upper: None,
+        layers: None,
         two_handed: false,
         aim: None,
         hands: Default::default(),

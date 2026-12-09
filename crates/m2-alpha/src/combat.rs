@@ -1229,6 +1229,17 @@ pub fn upper_body(skeleton: &Skeleton) -> Option<std::sync::Arc<[bool]>> {
     skeleton.upper_body(node(skeleton, RIGHT_HAND)?, node(skeleton, LEFT_HAND)?)
 }
 
+/// How a clip laid over the legs mixes with them: the 360's `UpperBody`
+/// action over the `LowerBody` locomotion (the stance table's layered
+/// rows, [`m2_engine::partition`]); for a skeleton without those bones,
+/// a hard switch at [`upper_body`].
+pub fn layers(skeleton: &Skeleton) -> Option<std::sync::Arc<m2_engine::partition::Layering>> {
+    use m2_engine::partition::Layering;
+    Layering::upper_over_lower(skeleton)
+        .or_else(|| upper_body(skeleton).map(|m| Layering::from_mask(&m)))
+        .map(std::sync::Arc::new)
+}
+
 /// The right- and left-hand nodes of a human skeleton.
 pub fn hands(skeleton: &Skeleton) -> Option<(usize, usize)> {
     Some((node(skeleton, RIGHT_HAND)?, node(skeleton, LEFT_HAND)?))
@@ -9714,6 +9725,9 @@ mod tests {
         };
         let mut r = rig();
         r.upper = Some(vec![false, false, true, true, true].into());
+        r.layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&[false, false, true, true, true]),
+        ));
         r.skeleton = std::sync::Arc::new(skeleton);
         r.two_handed = true;
         r

@@ -22,6 +22,7 @@ use m2_math::glam::{Mat4, Quat, Vec2, Vec3};
 
 use crate::assets::{AssetError, AssetSource};
 use crate::blend;
+pub use crate::partition::Layering;
 
 /// One node's local transform.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -675,13 +676,14 @@ impl Playing {
 }
 
 /// A clip the upper body plays over the rest (a rifle held while the legs
-/// run): which, how far in, which nodes it moves, and whether it plays
-/// once and holds its last frame (a throw) rather than looping.
+/// run): which, how far in, each bone's share of it and of the rest
+/// ([`Layering`], the 360's partitions), and whether it plays once and
+/// holds its last frame (a throw) rather than looping.
 #[derive(Clone, Debug)]
 struct Upper {
     clip: usize,
     time: f32,
-    mask: Arc<[bool]>,
+    layers: Arc<Layering>,
     once: bool,
 }
 
@@ -866,16 +868,16 @@ impl Animator {
         self.upper.as_ref().map(|u| u.clip)
     }
 
-    /// Plays clip `index` looped on the nodes `mask` marks (the upper
-    /// body, [`Skeleton::upper_body`]) over whatever plays; `None` stops.
-    pub fn set_upper(&mut self, clip: Option<(usize, Arc<[bool]>)>) {
+    /// Plays clip `index` looped over whatever plays, laid on by `layers`
+    /// (the action's and the locomotion's partitions); `None` stops.
+    pub fn set_upper(&mut self, clip: Option<(usize, Arc<Layering>)>) {
         match clip {
             Some((c, _)) if self.upper.as_ref().is_some_and(|u| u.clip == c && !u.once) => {}
-            Some((clip, mask)) => {
+            Some((clip, layers)) => {
                 self.upper = Some(Upper {
                     clip,
                     time: 0.0,
-                    mask,
+                    layers,
                     once: false,
                 })
             }
@@ -883,15 +885,15 @@ impl Animator {
         }
     }
 
-    /// Plays clip `clip` on the nodes `mask` marks over whatever plays,
-    /// `time` seconds in, holding its last frame past its end: a throw on
-    /// the run, timed by the one throwing (until the next
+    /// Plays clip `clip` laid on by `layers` over whatever plays, `time`
+    /// seconds in, holding its last frame past its end: a throw on the
+    /// run, timed by the one throwing (until the next
     /// [`set_upper`](Self::set_upper)).
-    pub fn upper_at(&mut self, clip: usize, mask: Arc<[bool]>, time: f32) {
+    pub fn upper_at(&mut self, clip: usize, layers: Arc<Layering>, time: f32) {
         self.upper = Some(Upper {
             clip,
             time,
-            mask,
+            layers,
             once: true,
         });
     }
@@ -980,11 +982,9 @@ impl Animator {
             } else {
                 c.sample_looped(skeleton, u.time)
             };
-            for ((local, mine), on) in pose.0.iter_mut().zip(over.0).zip(u.mask.iter()) {
-                if *on {
-                    *local = mine;
-                }
-            }
+            // The 360's two-track blend: each bone by its partitions'
+            // weights, the reference pose where neither drives it.
+            pose = u.layers.blend(&pose, &over, &skeleton.rest_pose());
         }
         pose
     }
@@ -1258,6 +1258,7 @@ mod tests {
         let b = skeleton(biped, &low);
         assert_eq!(upper(&b), vec![5, 6, 7, 8, 9, 14, 15]);
         let mask = s.upper_body(7, 9).unwrap();
+        let mask = Arc::new(Layering::from_mask(&mask));
         let mut anim = Animator::default();
         anim.set_upper(Some((3, mask.clone())));
         anim.advance(0.5);
