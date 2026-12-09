@@ -98,6 +98,25 @@ now given to these functions in the project's Ghidra database
 - Traced: **ten mind timers** (`MindTimers_Init` 0x822D7118): each
   starts at 0 with a period of **8 to 10 s** at random (the second is
   halved, 4 to 5 s); `MindTimers_Tick` 0x822D7238 counts them down.
+  They sit in the AI object at +0x1778 (periods at +0x17A0), not at the
+  mind's +0xC58: `Mind_Ctor` 0x822D82C8 passes word 0x5DE, and the
+  per-frame update 0x822D9C10 ticks +0x1778 by +0x1160.
+- Traced (2026-12-09): **what the timers gate**. `MindTimers_Emit`
+  (0x822D71A0, scale, timer index, object, kind) does nothing while its
+  timer is above 0. Otherwise it makes a point stimulus at the object
+  (`Stimulus_CreateAt` via 0x822D4E98: seen within scale x 40 m, heard
+  within 1.2 x that, kind bits `kind & 0x78 | 5`), restarts the timer
+  from its period, and rolls a new period of 8 to 10 s. So each AI
+  object sends each of these stimuli at most once per 8 to 10 s:
+  - timer 0, kind 0x18, scale 0.8: the mind's update 0x822D8890;
+  - timer 1, kind 0x58, scale 0.7: the drive step 0x822C95D8 and the
+    message handler 0x822DC468;
+  - timers 8 and 9, kinds 0x60 and 0x68, scale 0.7: the remark step
+    0x822DAA18 (8 for message 0x939E5ED5, else 9);
+  - timer 7, kind 0x48, scale 0.8: 0x822DADA0 tests and restarts it
+    itself.
+  What each kind means to the minds that sense it is not known, so the
+  port has no consumer for them.
 - The port: `m2-engine/src/ai.rs` reads ten of the switches from the
   template database; it lacks `VIP`, `NoReport`, `NoCover` and `NoHorn` and the
   unnamed bit. It has no danger sectors and does not mirror AI
@@ -139,7 +158,7 @@ now given to these functions in the project's Ghidra database
 | Behaviour switches | 15 bits, 14 named | 10 read |
 | Remarks from stimuli | `Spot`, `Damage`, `Destroy`, `Hijack` at 25 / 50 m | not checked |
 | Danger sectors | 8, fade 0.986, flee 50 m at 0.4 | none |
-| Mind timers | 10, 8 to 10 s | not ported: no reader found (2026-12-09: no function in 0x82200000-0x822FFFFF uses a timer and its period at the mind's +0xC58/+0xC80 offsets directly; they are likely read through a pointer to the block) |
+| Mind timers | 10, 8 to 10 s; each rate-limits one of the AI object's own stimuli (`MindTimers_Emit` 0x822D71A0) | not ported: the port's senses have no consumer for these stimulus kinds |
 
 ## Port checklist
 
