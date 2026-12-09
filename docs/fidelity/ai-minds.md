@@ -213,7 +213,7 @@ events ask the minds that sense them to do something.
 | Sub-kind (flags & 0x78) | Response | Evidence |
 |---|---|---|
 | 0x08 | Goal `moveto` (0x20), priority 9 | Traced |
-| 0x18 | Attitude toward the source set to 0.9 | Traced |
+| 0x18 | Sighting call: the hearer's percept of the one it names is made if need be and counts as in sight for 0.9 s (+0x64 = 0.9; 0x822DDF50 holds its visibility at full while +0x64 > 0). Sent by 0x822D8890 (timer 0, 0.8) with the target in sight. **Ported** (`SenseTable::tell_seen`) | Traced |
 | 0x20 | Goal `attack` (0x15), priority 9, decay 0.99 | Traced |
 | 0x28 | AI message 0x2E0D7E3F at 50 | Traced |
 | 0x30 | Goal `takecover` (0x16), priority 8, decay 0.98; interest `300 / (d² + 400)` | Traced |

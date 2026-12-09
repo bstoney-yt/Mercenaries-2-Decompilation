@@ -234,6 +234,9 @@ pub fn event_key(id: u32) -> u32 {
 /// within its +0x58. A plain object's record lasts 3 s
 /// ([`m2_engine::ai_sense::OBJECT_RECORD_LIFETIME`]).
 pub const HORN_HEARD_FROM: f32 = 30.0;
+/// A sighting call's loudness: heard within this times 40 m (0x822D8890's
+/// 0x820B8034).
+pub const SIGHTING_CALL_SCALE: f32 = 0.8;
 pub const HORN_SEEN_FROM: f32 = 40.0;
 
 /// Soldiers come and go within these distances of the player, metres.
@@ -1361,6 +1364,9 @@ pub struct Npc {
     /// each think between looks, as the 360 rates the records it keeps
     /// (0x822DDF50); hers by [`HER`].
     pub senses: m2_engine::ai_sense::SenseTable,
+    /// His ten stimulus timers ([`m2_engine::mind_timers`]): his
+    /// sighting call goes out at most once every 8 to 10 s.
+    pub stim_timers: m2_engine::mind_timers::MindTimers,
     /// His goals ([`m2_engine::ai_goals`]), and when each heard event's
     /// record may be handled again (seconds left, by record number).
     pub goals: m2_engine::ai_goals::Goals,
@@ -1934,6 +1940,10 @@ impl Npc {
             foe_body: None,
             lanes: m2_engine::ai_target::Lanes::default(),
             senses: m2_engine::ai_sense::SenseTable::default(),
+            stim_timers: {
+                let mut r = Rng(uid.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+                m2_engine::mind_timers::MindTimers::new(|| r.next())
+            },
             goals: m2_engine::ai_goals::Goals::default(),
             handled: HashMap::new(),
             mind_clock: 0.0,
@@ -5002,6 +5012,8 @@ pub struct People {
     pub budget: m2_engine::ai_goals::Budget,
     /// Minds the budget skipped, since the start (log).
     pub skipped: u64,
+    /// Sighting calls made, since the start (log).
+    pub sighting_calls: u64,
     pub noise: m2_engine::stimulus::Noise,
     /// Soldiers who noticed an event stimulus, by its kind (each soldier
     /// once an event), for the log and the measurement.
@@ -5998,6 +6010,53 @@ impl People {
     }
 
     /// Whether persons `i` and `j` are of armies at war.
+    /// Delivers sighting calls (0x822DE528, kind 0x18): each mind of war
+    /// but the caller that hears the call (heard within 0.8 x 40 m, seen
+    /// within 1.2 times that, through its own senses) counts the one it
+    /// names as in sight for 0.9 s
+    /// ([`m2_engine::ai_sense::SenseTable::tell_seen`]).
+    fn hear_sighting_calls(&mut self, calls: &[(usize, Vec3, u32, Vec3)]) {
+        use m2_engine::ai_sense::{Subject, sense};
+        let (heard, seen) = m2_engine::mind_timers::radii(SIGHTING_CALL_SCALE);
+        for &(from, at, who, target) in calls {
+            let mut told = 0;
+            for (j, n) in self.npcs.iter_mut().enumerate() {
+                if j == from || !n.can_war() {
+                    continue;
+                }
+                let block = n.sense_block();
+                let call = Subject {
+                    position: at,
+                    visibility: seen,
+                    audibility: heard,
+                    person: false,
+                    object: true,
+                    forgotten: false,
+                };
+                if !sense(&block, &call, false, true).is_some_and(|r| r.perceived) {
+                    continue;
+                }
+                let named = Subject {
+                    position: target,
+                    visibility: 1.0,
+                    audibility: 0.0,
+                    person: who == HER || who < VEHICLES,
+                    object: false,
+                    forgotten: false,
+                };
+                if let Some(r) = sense(&block, &named, false, false) {
+                    n.senses.tell_seen(who, r);
+                    told += 1;
+                }
+            }
+            self.sighting_calls += 1;
+            if told > 0 {
+                let side = self.npcs[from].faction.unwrap_or("no");
+                eprintln!("minds: a {side} soldier calls out his target; {told} hear it");
+            }
+        }
+    }
+
     pub fn enemies(&self, i: usize, j: usize) -> bool {
         match (self.npcs[i].faction, self.npcs[j].faction) {
             (Some(a), Some(b)) => a != b && self.hostile(i, b),
@@ -6064,6 +6123,9 @@ impl People {
         let moving = self.moving_vehicles.clone();
         let usable = self.usable_vehicles.clone();
         let mut boarded = Vec::new();
+        // Sighting calls made this update: caller, where it is heard
+        // from, whom it names and where he is.
+        let mut calls: Vec<(usize, Vec3, u32, Vec3)> = Vec::new();
         let her_driving = self.her_driving;
         self.budget.start(self.npcs.len());
         // Sight checks so far this frame, across all of them.
@@ -6105,6 +6167,8 @@ impl People {
             let n = &mut self.npcs[i];
             // Heat, each update whether he looks or not (0x822D9C10).
             n.heat.tick(n.slot.who.is_some());
+            // His stimulus timers count down each update (0x822D7238).
+            n.stim_timers.tick(dt);
             // Which lanes he looks over now (0x822DB5A8): the one in his
             // slot each think, the rest as their lane comes due.
             let due = n.lanes.tick(dt);
@@ -6174,20 +6238,24 @@ impl People {
                     .flatten();
                 // A sight line, while the frame's are not used up
                 // (0x822E8DF8); past them, unseen.
+                // Another's sighting call holds him in sight for 0.9 s
+                // whatever his own looks find (0x822DE528, 0x822DDF50).
+                let told = n.senses.told(who);
                 let mut look = || {
                     looks += 1;
                     looks <= LOOKS_PER_FRAME
                 };
                 // One his lane does not bring up now he rates as last seen.
-                let sighted = if fresh {
+                let looked = if fresh {
                     look() && n.sees_past(physics, chest, alert, body)
                 } else {
                     known.contains(&who)
                 };
+                let sighted = told || looked;
                 if sighted {
                     keep.push(who);
                 }
-                if sighted && fresh {
+                if looked && fresh {
                     // A people's or vehicle's `Audibility` is not kept here.
                     let subject = m2_engine::ai_sense::Subject {
                         position: chest,
@@ -6219,7 +6287,8 @@ impl People {
                 let in_slot = n.slot.who == Some(HER);
                 let far = n.her_sight();
                 let fresh = due[her_lane];
-                let sighted = if fresh {
+                let told = n.senses.told(HER);
+                let looked = if fresh {
                     !in_slot
                         && !n.alert
                         && {
@@ -6230,9 +6299,10 @@ impl People {
                 } else {
                     known.contains(&HER)
                 };
+                let sighted = told || looked;
                 if d <= far && sighted {
                     keep.push(HER);
-                    if fresh {
+                    if looked && fresh {
                         let subject = m2_engine::ai_sense::Subject {
                             position: t,
                             visibility: n.her_visibility,
@@ -6351,8 +6421,24 @@ impl People {
                     n.foe_body = None;
                 }
             }
+            // His sighting call (0x822D8890): with his target in sight,
+            // timer 0 lets a kind-0x18 call go out naming it (0x822D71A0).
+            // One only told of him by another's call does not pass it on
+            // (ours: whether the 360's told percept passes 0x822D5370's
+            // test is not settled).
+            let n = &mut self.npcs[i];
+            if let Some(w) = n.slot.who
+                && keep.contains(&w)
+                && !n.senses.told(w)
+                && let Some(t) = if w == HER { threat } else { n.foe_at }
+                && n.stim_timers.emit(0, self.rng.next())
+            {
+                let up = Vec3::Y * m2_engine::mind_timers::UP;
+                calls.push((i, n.character.position + up, w, t));
+            }
         }
         self.budget.end();
+        self.hear_sighting_calls(&calls);
         self.boarded.extend(boarded);
         for (i, e, d) in noticed {
             *self.noticed.entry(e.kind).or_default() += 1;
@@ -9750,6 +9836,43 @@ pub(crate) mod tests {
         people.npcs[0].alive = false;
         people.war(&physics, Some(her), 0.25);
         assert_eq!(people.take_dropped_minds(), vec![people.npcs[0].shooter]);
+    }
+
+    // 0x822D8890 / 0x822DE528: a soldier with her in sight calls her out;
+    // one who hears it, facing away, counts her as in sight for 0.9 s, and
+    // the caller's next call waits for his timer.
+    #[test]
+    fn a_soldier_who_sees_her_calls_her_out_to_one_facing_away() {
+        let physics = ground();
+        let mut people = People::default();
+        for (k, (x, facing)) in [(0.0, 0.0), (10.0, std::f32::consts::PI)]
+            .into_iter()
+            .enumerate()
+        {
+            let post = Brain::Post { facing };
+            let mut n = Npc::new(k, &rig(), Vec3::new(x, 1.0, 0.0), facing, post, Some(1));
+            n.faction = Some("Vza");
+            n.gun = Some(rifle());
+            n.soldier = true;
+            n.landed = true;
+            n.facing = facing;
+            n.character.position = Vec3::new(x, 0.0, 0.0);
+            people.npcs.push(n);
+        }
+        people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
+        let her = Vec3::new(0.0, 1.6, 30.0);
+        people.war(&physics, Some(her), 0.25);
+        assert_eq!(people.sighting_calls, 1);
+        assert!(
+            people.npcs[1].senses.told(HER),
+            "the one facing away was told"
+        );
+        people.war(&physics, Some(her), 0.25);
+        assert_eq!(people.sighting_calls, 1, "one call a timer's period");
+        for _ in 0..4 {
+            people.war(&physics, Some(her), 0.25);
+        }
+        assert!(!people.npcs[1].senses.told(HER), "0.9 s on, it has run out");
     }
 
     #[test]
