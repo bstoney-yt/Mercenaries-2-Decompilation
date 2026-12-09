@@ -29,7 +29,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
 | [P2](#p2) | Explosion push on vehicles and people is a fixed invented velocity; `MaxForce` read but unused | Behavioral | P1 | Ghidra |
-| [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
+| [U1](#u1) | Flash renderer: census done; the movies use only what is drawn, so footage checks remain | Visual | P3 | Footage |
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
 | [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
@@ -924,7 +924,22 @@ reported there.
 
 ### U1
 
-**Flash renderer coverage** · Visual discrepancy · P1
+**Flash renderer coverage** · Visual discrepancy · P3 (was P1)
+
+**Census (2026-12-09, `wad flashfeatures`).** The census covers every
+movie in `shell.wad` (16), `vz.wad` (64), `vz-patch.wad` (12),
+`Loading.wad` (3) and `English.wad` (none):
+
+- Blend modes: only multiply (mode 3), 115 placements. It is drawn.
+- `PlaceObject3` filters: none.
+- Morph shapes: 404, with 3,977 placements that set a ratio. They are
+  drawn at their ratio (`player.rs` `morphed`).
+- Gradient fills: drawn from the game's gradient textures
+  (`flash/gradient.rs`).
+
+So the features this entry listed as missing are either drawn or unused.
+What remains is a footage comparison of the menus. The text below is the
+entry as first written.
 
 1. **Original:** Recovered data: the menu, pause, loading, PDA and HUD
    pop-up movies themselves, which we parse and run. We haven't yet

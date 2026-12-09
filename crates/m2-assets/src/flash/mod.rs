@@ -24,10 +24,10 @@
 //! A mask clips what it masks to its bounds (the masks of the game's
 //! screens are rectangles).
 //!
-//! Not drawn yet: gradient strokes (drawn in their first colour),
-//! text, buttons, filters and blend modes; nothing runs the movies'
-//! ActionScript, so a sprite shows its first frame whatever its script
-//! would make of it.
+//! Not drawn: gradient strokes (drawn in their first colour), filters,
+//! and blend modes other than multiply. The game's movies use no filters
+//! and no other blend mode (`wad flashfeatures`). Text, morph shapes and
+//! the movies' ActionScript are handled in [`player`] and [`text`].
 //!
 //! # Provenance
 //!
