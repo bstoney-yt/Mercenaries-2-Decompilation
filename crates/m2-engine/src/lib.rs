@@ -42,6 +42,7 @@ pub mod camera_focus;
 pub mod camera_shake;
 pub mod car_attack;
 pub mod car_driver;
+pub mod chatter;
 pub mod chatter_lines;
 pub mod collision_layers;
 pub mod crush;
