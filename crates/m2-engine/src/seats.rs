@@ -753,6 +753,39 @@ pub fn ditch_velocity(vehicle_velocity: Vec3, out: Vec3) -> Vec3 {
     vehicle_velocity.normalize_or_zero() * 2.0 + Vec3::Y * 1.5 + out.normalize_or_zero() * 1.5
 }
 
+/// What happens to a rider just out of an entrance, by their height over
+/// the ground under them (`Rider_LeaveEntrance` 0x822A25A0,
+/// `Rider_SnapToGroundOrFall` 0x822A23F8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Leave {
+    /// [`FALL_FROM`] or more over it, or no ground found within
+    /// [`GROUND_REACH`]: a fall begins (event 0x9E33AD21 on the animation
+    /// bus; inferred a fall).
+    Fall,
+    /// Put on the ground, this far down (negative: up out of it).
+    Ground(f32),
+    /// Under [`SNAP_FROM`] over it: left where they are.
+    Stay,
+}
+
+/// A rider this far or more over the ground falls, metres.
+pub const FALL_FROM: f32 = 3.0;
+/// A rider under this over the ground is left there, metres.
+pub const SNAP_FROM: f32 = 0.1;
+/// How far down the ground is looked for, metres (0x822ED5D8).
+pub const GROUND_REACH: f32 = 1000.0;
+
+/// [`Leave`] for a rider `over` metres above the ground under them
+/// (`None`: none found).
+pub fn leave_entrance(over: Option<f32>) -> Leave {
+    match over {
+        None => Leave::Fall,
+        Some(d) if d >= FALL_FROM => Leave::Fall,
+        Some(d) if (0.0..SNAP_FROM).contains(&d) => Leave::Stay,
+        Some(d) => Leave::Ground(d),
+    }
+}
+
 /// Every vehicle template's seats and entrances, by template id.
 pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
     let mut doors = crate::vehicle_door::read(db);
@@ -1086,6 +1119,19 @@ pub fn may_switch(seated: bool, taken: bool, busy: bool) -> Result<(), SwitchRef
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 0x822A23F8: 3 m or more over the ground (or none under): a fall;
+    // 0.1 to 3 m, or below it: onto it; under 0.1 m: left.
+    #[test]
+    fn a_rider_out_of_an_entrance_falls_lands_or_stays_by_height() {
+        assert_eq!(leave_entrance(None), Leave::Fall);
+        assert_eq!(leave_entrance(Some(20.0)), Leave::Fall);
+        assert_eq!(leave_entrance(Some(3.0)), Leave::Fall);
+        assert_eq!(leave_entrance(Some(2.9)), Leave::Ground(2.9));
+        assert_eq!(leave_entrance(Some(0.1)), Leave::Ground(0.1));
+        assert_eq!(leave_entrance(Some(0.05)), Leave::Stay);
+        assert_eq!(leave_entrance(Some(-0.3)), Leave::Ground(-0.3));
+    }
 
     const DRIVER_TPL: u32 = 0x8000_63dc;
     const RIGHT_TPL: u32 = 0x8000_63dd;

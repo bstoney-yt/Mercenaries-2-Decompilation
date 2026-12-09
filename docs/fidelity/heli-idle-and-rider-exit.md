@@ -95,7 +95,7 @@ now given to these functions in the project's Ghidra database
 | What | 360 | Rust |
 |---|---|---|
 | AI helicopter idling | move, circle within 6 m of a radius, hover with random inputs every 0.5 s | none |
-| Leaving an entrance | fall from 3 m up; snap to ground from 0.1 m | not checked |
+| Leaving an entrance | fall from 3 m up; snap to ground from 0.1 m | her exit (2026-12-09): `seats::leave_entrance`; people put out still stand by the door |
 
 ## Port checklist
 

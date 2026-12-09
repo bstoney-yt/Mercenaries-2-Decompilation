@@ -7408,9 +7408,23 @@ pub(crate) fn get_out(
                 m2_engine::seats::ditch_velocity(velocity, Vec3::new(out.x, 0.0, out.z)),
             );
         } else {
-            // At the hull's height: onto the ground by the door, not onto
-            // a boulder or roof over it; at once (the ground is in).
-            player.step_out_at(place);
+            // By her height over the ground under the door
+            // (`Rider_SnapToGroundOrFall` 0x822A23F8, from 1,000 m down,
+            // [`m2_engine::seats::leave_entrance`]): 3 m or more (out of
+            // a hovering helicopter), she falls from there; else onto the
+            // ground by the door, not onto a boulder or roof over it; at
+            // once (the ground is in). Inferred: the ground is the
+            // world's fixed bodies, not the vehicle she leaves.
+            use m2_engine::seats::{GROUND_REACH, Leave, leave_entrance};
+            let over = physics
+                .cast_ray_fixed(place, Vec3::NEG_Y, GROUND_REACH)
+                .map(|(d, _)| d);
+            if leave_entrance(over) == Leave::Fall {
+                player.launch(place, Vec3::ZERO);
+                eprintln!("exit: {:.1} m up, she falls", over.unwrap_or(f32::INFINITY));
+            } else {
+                player.step_out_at(place);
+            }
         }
         let f = at.transform_vector3(Vec3::Z);
         player.facing = f.x.atan2(f.z);
