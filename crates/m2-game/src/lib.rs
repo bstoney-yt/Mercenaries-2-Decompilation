@@ -55,6 +55,7 @@ pub mod script_shell;
 pub mod script_sound;
 pub mod script_time;
 pub mod shop;
+pub mod skirmish;
 pub mod spawn_point;
 pub mod spawner_tweak;
 pub mod subtitles;

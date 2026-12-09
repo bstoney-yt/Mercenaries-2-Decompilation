@@ -207,6 +207,47 @@ def read_contracts() -> dict:
     }
 
 
+def read_autoplay() -> dict | None:
+    """The autoplay sweep's results (docs/autoplay-results.toml): each pass
+    with its counts, taken from its [[result]] rows where it has any, else
+    from its own totals."""
+    path = ROOT / "docs/autoplay-results.toml"
+    if not path.exists():
+        return None
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    rows = data.get("result", [])
+    passes = []
+    for p in data.get("pass", []):
+        mine = [r for r in rows if r.get("pass") == p.get("name")]
+        total = int(p.get("contracts", 0))
+        if mine:
+            passed = sum(1 for r in mine if r.get("result") == "pass")
+            failed = sum(1 for r in mine if r.get("result") == "fail")
+        else:
+            passed, failed = int(p.get("passed", 0)), int(p.get("failed", 0))
+        passes.append(
+            {
+                "name": p.get("name", ""),
+                "build": p.get("build", ""),
+                "state": p.get("state", ""),
+                "total": total,
+                "passed": passed,
+                "failed": failed,
+                "pending": max(0, total - passed - failed),
+                "results": sorted(
+                    (
+                        {"id": r.get("id", ""), "result": r.get("result", ""), "reason": r.get("reason", "")}
+                        for r in mine
+                    ),
+                    key=lambda r: (r["result"] != "fail", r["id"]),
+                ),
+            }
+        )
+    if not passes:
+        return None
+    return {"updated": data.get("updated"), "passes": passes}
+
+
 def read_milestones() -> list[dict]:
     path = SITE_SRC / "milestones.toml"
     data = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -740,6 +781,60 @@ def build_index(d: dict) -> str:
         f'<li><i class="sw seg-{k}"></i>{esc(STATUS_LABEL[k])} <b>{v}</b></li>' for k, v in con["by_status"].items()
     )
 
+    auto = d.get("autoplay")
+    if auto:
+        AUTO_LABEL = {"pass": "Completed", "fail": "Not completed", "pending": "Not run yet"}
+        AUTO_SEG = {"pass": "playable", "fail": "not-yet", "pending": "unknown"}
+        lines = []
+        for i, p in enumerate(auto["passes"]):
+            counts = {"pass": p["passed"], "fail": p["failed"], "pending": p["pending"]}
+            bar = "".join(
+                f'<span class="seg seg-{AUTO_SEG[k]}" style="flex:{v}" title="{esc(AUTO_LABEL[k])}: {v}"></span>'
+                for k, v in counts.items()
+                if v
+            )
+            legend = "".join(
+                f'<li><i class="sw seg-{AUTO_SEG[k]}"></i>{esc(AUTO_LABEL[k])} <b>{v}</b></li>'
+                for k, v in counts.items()
+                if v or k != "pending"
+            )
+            meta = [f"{p['total']} contracts"]
+            if p["build"]:
+                meta.append(f"build <code>{esc(p['build'])}</code>")
+            if p["state"] == "running":
+                meta.append("in progress")
+            rows = "".join(
+                f'<li><i class="sw seg-{AUTO_SEG.get(r["result"], "unknown")}"></i><code>{esc(r["id"])}</code> '
+                f"{esc(AUTO_LABEL.get(r['result'], r['result']))}"
+                + (f": {esc(r['reason'])}" if r["reason"] else "")
+                + "</li>"
+                for r in p["results"]
+            )
+            detail = (
+                f'<details class="runs"><summary>Each contract ({len(p["results"])})</summary><ul>{rows}</ul></details>'
+                if rows
+                else ""
+            )
+            lines.append(
+                f'<h3 class="pass">{esc(p["name"])} <span>{" &middot; ".join(meta)}</span></h3>'
+                f'<div class="stack{" slim" if i else ""}">{bar}</div><ul class="legend">{legend}</ul>{detail}'
+            )
+        con_card = f"""
+    <h2>Story contracts: autoplay sweep</h2>
+    <p class="disclaimer"><b>Automated testing, not playtests.</b> These results come from the autoplayer, the
+    project's test player, playing every contract by itself on the dev machine. A contract it didn't complete may
+    be the autoplayer's own fault (it can't do everything a player can), not a bug in the game.</p>
+    {''.join(lines)}
+    <p class="note">From <code>docs/autoplay-results.toml</code> (updated {esc(auto['updated'] or '')}); this card
+    refreshes on its own as results land. Hand-checked statuses: <code>docs/contracts-status.toml</code>.</p>"""
+    else:
+        con_card = f"""
+    <h2>Story contracts</h2>
+    <div class="stack">{con_bits}</div>
+    <ul class="legend">{con_legend}</ul>
+    <p class="note">{con['total']} contracts, from <code>docs/contracts-status.toml</code> (updated {esc(con['updated'] or '')}).
+    Nothing is marked playable without a recorded run: nightly autoplay, a check run or a playtest.</p>"""
+
     body = (
         hero
         + stats
@@ -771,12 +866,7 @@ def build_index(d: dict) -> str:
     {pace_chart}
     <p class="note">Functions first cited by that week's merged pull requests (docs/coverage.md, "Pace").</p>
   </article>
-  <article class="card">
-    <h2>Story contracts</h2>
-    <div class="stack">{con_bits}</div>
-    <ul class="legend">{con_legend}</ul>
-    <p class="note">{con['total']} contracts, from <code>docs/contracts-status.toml</code> (updated {esc(con['updated'] or '')}).
-    Nothing is marked playable without a recorded run: nightly autoplay, a check run or a playtest.</p>
+  <article class="card">{con_card}
   </article>
 </section>
 """
@@ -1136,6 +1226,7 @@ def main() -> int:
         "coverage_history": read_coverage_history(coverage),
         "gaps": read_gaps(),
         "contracts": read_contracts(),
+        "autoplay": read_autoplay(),
         "history": hist,
         "milestones": read_milestones(),
         "links": read_links(),

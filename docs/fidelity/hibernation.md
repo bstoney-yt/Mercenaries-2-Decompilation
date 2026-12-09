@@ -174,7 +174,8 @@ A slot (`HibGrid_AddSlot` 0x8227AEF8) holds:
   managers (two lists: 0x82F0D470 and 0x82F14EC8), hibernates attached
   objects, and releases its 0x83657D44 record (0x8225AAC0).
 - `Hib_RegisterComponentManager` 0x8225AC30 adds a manager (id at +8, under
-  0x200) to 0x82F0D470; the runtime type registry 0x82405920 registers them.
+  0x200) to 0x82F0D470; the runtime type registry 0x82405920 registers them
+  (each manager and its methods: [runtime-managers.md](runtime-managers.md)).
 - `Obj_RemoveHibernate` 0x8225ACB8 is the `Object.Remove` path: it marks the
   object (+0x1A bit 4) and hibernates it.
 
@@ -203,6 +204,7 @@ Five pairs of callbacks, one per link kind: `HibLink_OnAttach0..4`
 | Wake timing | queued, budgeted, waits for components to be ready | same frame |
 | Attached objects | follow the parent | rider, vehicle and carried weapons kept awake by special cases |
 | Template `Distance` for script objects | read per template | default only, until the templates are read |
+| A sleeping vehicle's model | request released (`ObjModel_ReleaseTree` 0x8226D968 when its band drops to 0); the shared model and its parts' textures freed at the last holder | ported (`m2-alpha` `Scene::hibernate_vehicles`): buffers and material holds let go past 1.2 x `Distance` + 7 m, read again inside 1.2 x `Distance`; at most 4 read at once (invented, in place of the wake budget) |
 
 Porting this is a contained job: one radius rule for every object (from
 the template records `m2-engine::population::hibernation` already reads),

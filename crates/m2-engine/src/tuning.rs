@@ -92,6 +92,10 @@ pub struct VehicleTuning {
     /// `ee30a43d`, name unknown: 20 for the light helicopters, 39 for the
     /// Mi-26; and `DefaultPitch`).
     pub chase: Option<(f32, f32)>,
+    /// Its `VehicleDisguiseScale` (fields 0xDAAE14B4, 0x260FFA47,
+    /// 0xF550BFA1: radius, fill and drain), if it has one: only a vehicle
+    /// that has one disguises her (0x824463F0, 0x824461D8).
+    pub disguise: Option<crate::vehicle_disguise::DisguiseScale>,
     /// A car's or a boat's driver camera's preset (its
     /// `CameraCarPresetLink`'s `PresetTemplate`'s `CameraCarPreset`).
     pub car_camera: Option<crate::pad_camera::CarPreset>,
@@ -479,6 +483,12 @@ pub struct BoatFloat {
     /// How its engine's throttle eases to the throttle asked
     /// (`EngineInertia`, kept each 1/60 s; 0x82198F08).
     pub engine_inertia: f32,
+    /// How many points each float samples the water at, across and along
+    /// (`NumSamplesPerSpringX`, `NumSamplesPerSpringZ`; 0x82199548, every
+    /// shipped boat 1 x 1): from the float inward over half the beam and
+    /// half the length, the highest water found standing
+    /// (`physics::float_hull`, 0x82199D40).
+    pub samples: (u32, u32),
 }
 
 impl BoatFloat {
@@ -521,6 +531,7 @@ impl BoatFloat {
         hit_torque: 1.0,
         ang_damp: [0.0, 0.0, 0.5],
         engine_inertia: 0.975,
+        samples: (1, 1),
     };
 
     /// Its springs at `going` of its top speed (0 to 1).
@@ -2040,6 +2051,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
     let car = Table::new(db, "_CarPhysicsV2");
     // A boat's, if it names them as the others do.
     let boat = Table::new(db, "_BoatPhysics");
+    let disguise = Table::new(db, "VehicleDisguiseScale");
     let turret = Table::new(db, "Turret");
     let camera = Table::new(db, "CameraTank");
     let links = Table::new(db, "PhysicalLink");
@@ -2393,6 +2405,15 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                                     g("AngDampYaw", d.ang_damp[2]),
                                 ],
                                 engine_inertia: g("EngineInertia", d.engine_inertia),
+                                samples: {
+                                    let n = |name: &str, d: u32| {
+                                        boat.word(r, name_hash(name)).unwrap_or(d)
+                                    };
+                                    (
+                                        n("NumSamplesPerSpringX", d.samples.0),
+                                        n("NumSamplesPerSpringZ", d.samples.1),
+                                    )
+                                },
                             }
                         },
                     };
@@ -2449,6 +2470,14 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                     };
                     b.balances().then_some(b)
                 })(),
+                disguise: disguise.of_template(id).first().map(|r| {
+                    let d = crate::vehicle_disguise::DisguiseScale::default();
+                    crate::vehicle_disguise::DisguiseScale {
+                        radius: disguise.float(r, 0xDAAE_14B4).unwrap_or(d.radius),
+                        fill: disguise.float(r, 0x260F_FA47).unwrap_or(d.fill),
+                        drain: disguise.float(r, 0xF550_BFA1).unwrap_or(d.drain),
+                    }
+                }),
                 chase: (|| {
                     let records = heli_camera.of_template(id);
                     let seat = name_hash("SeatName");

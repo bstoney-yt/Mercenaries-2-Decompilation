@@ -105,11 +105,11 @@ frame) goes like this:
    - **the entry point**: a random entry marker of the incoming cue
      (`MusicMarkers_PickEntry` 0x8282ED68, the engine's own random
      numbers);
-   - **the two fade lengths**: the entry in the `MusicTransitions` table
+   - **two fade lengths** from the entry in the `MusicTransitions` table
      for (outgoing cue, incoming cue, exit marker, entry marker)
-     (`MusicTransitions_Find` 0x8282E9A0). Without an entry: **5 s and
-     5 s**, or **0.2 s and 0.2 s** when the change is immediate
-     (constants 0x82075F5C, 0x82075F64).
+     (`MusicTransitions_Find` 0x8282E9A0), or 5 s and 5 s without one
+     (0.2 s and 0.2 s when immediate). **`MusicDeck_Switch` never reads
+     these two values back**: only the exit and entry points are kept.
    - When the change is immediate, or the cue has no exit marker, the
      exit point is now.
 3. The incoming deck loads its cue at the entry point and waits (state 4).
@@ -119,9 +119,13 @@ frame) goes like this:
    looped back to within 0.07 s of its start when the exit is 0), it
    starts the incoming deck's fade-in (`MusicDeck_StartLinked`
    0x8282E4B0) and begins its own fade-out.
-5. A fade-in raises the deck's level from 0 to 1 over its length,
-   linearly (state 2). A fade-out lowers it from 1 to 0 linearly and
-   then stops the cue (state 3). The two run at once: a crossfade.
+5. A fade-in raises the deck's level from 0 to 1 linearly (state 2). A
+   fade-out lowers it from 1 to 0 linearly and then stops the cue
+   (state 3). The two run at once: a crossfade. Both use the deck's own
+   fade length (+0x14): **1.5 s** when the player is set up (0x8282EEB8,
+   constant 0x82003D00), and **0.5 s** from the first time the deck goes
+   idle (`MusicDeck_Reset` 0x8282E570, constant 0x82001AE8). Nothing
+   else writes it, so in play every crossfade is 0.5 s.
 6. When a deck's cue ends on its own, the deck goes idle (state 1).
 
 `MusicPlayer_SetPaused` (0x8282E5E8) pauses and resumes both decks. The
@@ -144,8 +148,8 @@ marker id, entry marker id, and the two fade lengths). The byte layout
 beyond that is Open until a parser checks it against the data.
 
 **For the port.** `music.rs` starts a new cue at once. The game instead
-keeps the old cue to its next marker and crossfades over the table's
-lengths (5 s each by default). This is the most audible difference left
+keeps the old cue to its next marker and crossfades over 0.5 s (the
+`MusicTransitions` lengths are computed but never used). This is the most audible difference left
 in the music.
 
 ## Radios: the next song (Traced)
@@ -211,7 +215,7 @@ events by handle hash (the names behind the hashes are not known):
 | `SoundEvt_PlayerItemStart` / `Stop` 0x8235D510, 0x8235D660 | the player's item changes (player modes 0x8242F958) | 0x6EB5104A, 0xAD41D244, 0x907432FE |
 | `SoundEvt_Kind9Start` / `Stop` 0x8235D7A8, 0x8235D8A0 | physics code 0x82161460 | 0x2E84F595, 0xD28B2BD5, 0xC9E4D13F |
 | `SoundEvt_OnToggleMessage` 0x8235DA68 | messages 0x09F74D09 / 0xA6261E63 | 0x1A1E4729 |
-| `SoundEvt_OnItemMessage` 0x8235DBA0 | item messages | 0x4DFAB0F8 |
+| `SoundEvt_OnItemMessage` 0x8235DBA0 | animation clip events of category `sound`, `sound_surface`, `sound_weapon` (`sound_chatter` goes to chatter; [animation-events.md](animation-events.md)) | 0x4DFAB0F8 |
 | `SoundEvt_OnPairMessage` 0x8235DEA8 | messages 0x614DB965 / 0x4BE8214B | 0x61D2DF79, 0xDE626C54, 0x3CB0298A |
 | `SoundEvt_OnStateChange` 0x82360EA0 | state 2, state 5 | 0x60FEBEA0, 0xC4DBFA5C |
 | `VehicleSound_OnGearChange` 0x823684A0 | a gear change | 0x54E788B1 |
@@ -221,15 +225,16 @@ events by handle hash (the names behind the hashes are not known):
 ## Port checklist
 
 1. **Music crossfades** (the main gap):
-   - parse `MusicMarkers` and `MusicTransitions` in `m2-assets` (kinds
-     0xE8DF4D87, 0xC122545A), checking the layout above against the data;
+   - parse `MusicMarkers` in `m2-assets` (kind 0xE8DF4D87), checking
+     the layout above against the data;
    - give the music two decks; on a change, hold the old cue to its next
      exit marker, start the new one at a random entry marker, and fade
-     both linearly over the table's lengths (5 s / 5 s without an entry,
-     0.2 s / 0.2 s when immediate).
+     both linearly over 0.5 s (the deck's length; 1.5 s only before a
+     deck has first gone idle). `MusicMarkers` is needed;
+     `MusicTransitions` is not, since its lengths are never used.
 
    Measure: on a change from `explore` to `action`, the old cue keeps
-   playing to a marker and the two overlap for the table's lengths;
+   playing to a marker and the two overlap for 0.5 s;
    today the new cue cuts in at once.
 2. **Radios**: pick the next song at random, never the one just played.
 3. **Cue limit**: at most three of the same cue on one object.

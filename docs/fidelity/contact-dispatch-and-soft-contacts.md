@@ -1,0 +1,114 @@
+# Contact dispatch, soft contacts and the car contact listener
+
+This page is a deep read requested by the vehicle work. That work had
+left 0x8263B1D8 and 0x82641738 unread as possible sources of contact
+impulses, damage or sounds, and as a possible cause of the Fuel and Box
+Trailers' short ease-back ([GAPS.md](GAPS.md#p9)).
+
+Addresses are in the Xbox 360 program (base 0x82000000). Everything is
+described in our own words; no decompiler output is reproduced. Evidence
+labels are from [README.md](README.md). Names in `code font` are the
+names now given to these functions in the project's Ghidra database
+(2026-12-03, tag `contacts-2026-12-03`).
+
+## Summary
+
+- Traced: **the two addresses are only dispatch loops** in the physics
+  library. They do nothing on contact themselves:
+  - `WorldContactListeners_FireAdded` 0x8263B1D8 calls every listener in
+    the world's list (+0x174, count at +0x178), newest first.
+  - `EntityContactListeners_FireAdded` 0x82641738 does the same for one
+    body's list (+0x1F0, 16-bit count at +0x1F4).
+
+  Each loop passes the contact event to the listener's first virtual
+  function, then removes emptied slots (`WorldContactListeners_Compact`,
+  `EntityContactListeners_Compact`). Both are timed under the profiler
+  tag `TtcpAddCb`.
+- Traced: **who calls them.** Each new contact point fires the world's
+  listeners, then those of body A and body B
+  (`HkContactMgr_FirePointAdded` 0x826207D0,
+  `HkContactMgr_FireToiPointAdded` 0x82645CD0 and
+  `HkContactMgr_AddContactPoint` 0x82695DC0). If a listener marks the
+  point rejected, the contact manager removes it again. None of the
+  game's listeners below rejects a point.
+- Traced: **the game's listeners** are the only places with game
+  behaviour:
+  1. The body listener (`ContactListener_OnPair` 0x8216CD48). It is
+     added only to bodies that report contacts (kind 0x13 or flag bit 10;
+     see [physics-glue.md](physics-glue.md)). When either body of the
+     pair reports contacts, it makes the point **soft**:
+     `Contact_SetSoftContact` 0x8262F030 stores a contact-point property
+     of type 0x17 with the values **0.003** and **10.0** (constants
+     0x820D9EE4 and 0x820BAEEC), under profiler tag `TtSetSoftContact`.
+     Inferred: the first value is a force scale and the second a
+     maximum separating acceleration. The tag says "soft contact", but
+     the solver's use of the property is library code and is not read.
+  2. The car listener (`CarContact_PointAdded` 0x8219B038, vtable
+     0x820C9408). It acts only when the other body is a physics actor
+     (property 0x2001) that is not a building (kind 6) or an occluder box
+     (kind 7). Terrain has no such property, so **a car's wheels and body
+     on the ground never reach this code**.
+     - When the other actor is a car (kind 2) whose vtable +0x30 check is
+       false, and the
+       closing speed is over 1e-4 while this car moves faster than
+       sqrt(30.8642) ≈ 5.56 m/s (20 km/h), it posts physics event
+       0x39D42118 (as already recorded in
+       [vehicle-physics.md](vehicle-physics.md)).
+     - Otherwise it adds a contact-point property of type 0x18 with the
+       values 1.0 and **2.0** (0x820C77A4), ordered by which body is the
+       car (`CarContact_SetFrictionScale`, name kept from the vehicle
+       round). Inferred: a per-contact mass or friction scale between a
+       car and a loose prop.
+  3. The tank listener (`TankContact_PointAdded` 0x821A3F00) picks the
+     other body and then runs vector code that Ghidra cannot decode.
+- Traced: **no impulse, damage or sound** is applied in any of these
+  paths. Damage and sounds from hits come from the game's own event
+  queues, not from these contact callbacks.
+
+## The trailers' ease-back (GAPS P9)
+
+The contact listeners do not touch a trailer standing on the dock's
+ground, so they do not explain the 0.11-0.13 m shortfall. The same read
+of the wheel code turned up a better lead:
+
+- Traced: the per-wheel coefficient code 0x8219FB08 blends each new
+  coefficient with the previous one using one **process-wide static**
+  (0x8387C0F8, guarded by 0x8387C0FC):
+  - It is set on the first call after the game starts. It becomes
+    **0.9** (0x820D3254) when that first wheel is not braking
+    (sim +0x30 ≤ 0), otherwise 0.5.
+  - The blend is: new = (1 - s) x target + s x previous.
+  - It drops to 0 for good the first time any wheel's along-coefficient
+    target falls below the previous one.
+- Inferred: until that first fall, every wheel in the game eases its
+  slowing from its previous value (starting at 0) by 0.9 per call. That
+  is a much weaker slowing for the first steps.
+  - **Sequence matters.** If the dock trailers are among the first wheels
+    stepped after a load (as in the Xenia capture of a fresh boot),
+    their kick frames run with weak, rising slowing, and they would slide
+    farther. That is the direction of the port's shortfall. The port
+    treats the static as already 0 (`m2-engine/src/tuning.rs`, `Tyres`).
+- Open: whether the static was still 0.9 at the trailers' add frame in
+  Xenia sub1. Measuring it needs Xenia to read 0x8387C0F8 on those
+  frames (or the port to run once with the static armed).
+
+## Port checklist
+
+1. Nothing to port for the two dispatch loops.
+2. Bodies that report contacts: make their contact points soft (0.003,
+   10.0) once the solver's soft-contact rule is known; for now record it
+   as a gap.
+3. Trailer ease-back: try the armed static (0.9 until the first falling
+   coefficient anywhere, then 0 for good) in the parked-settle check
+   (`--parked-settle-check`, `--spawn 1265,392`), and compare with
+   Xenia sub1.
+
+## Measurement
+
+Coverage: 7 functions newly cited (10 named; 0x8263B1D8, 0x82641738 and
+0x826207D0 were already cited): 11,037 to 11,044 of 38,832 functions
+(28.44%). No port behaviour was changed.
+
+## Every function (address and name)
+
+0x8262E710 `ContactProps_Find`, 0x8262E778 `ContactProps_Add`, 0x8262F030 `Contact_SetSoftContact`, 0x826207D0 `HkContactMgr_FirePointAdded`, 0x8263A818 `WorldContactListeners_Compact`, 0x8263B1D8 `WorldContactListeners_FireAdded`, 0x82641180 `EntityContactListeners_Compact`, 0x82641738 `EntityContactListeners_FireAdded`, 0x82645CD0 `HkContactMgr_FireToiPointAdded`, 0x82695DC0 `HkContactMgr_AddContactPoint`.

@@ -80,7 +80,9 @@ Traced; event names confirmed by hashing:
   throw out the magazine (a `magazineA` part), one per round still in it
   for some weapons. Eject is skipped while a flag says the magazine is
   already out.
-- Two more events (0x822629D6 and 0x08E6C18E, names open) move the
+- Two more events, `weaponcreatemag` (0x822629D6) and `weapondestroymag`
+  (0x08E6C18E) (names confirmed by hashing the install's clip events,
+  [animation-events.md](animation-events.md)), move the
   weapon from the right-hand attach point (0xF450ED0D) to the left
   (0xFA761573) and back.
 
@@ -145,6 +147,75 @@ Called by the use picker. Traced:
 - If the person already carries a weapon that fires any of those, there
   is **no offer**: walking over it gives the ammunition instead.
 
+### Reach, the use prompt and the swap (round 70)
+
+Traced unless marked.
+
+**What is in reach** (`PlayerSlot_GatherPickups` 0x82440CB8, called each
+frame by the player update 0x824386F0; it used to be misnamed
+`Camera_RideDistance`). The list is rebuilt from scratch each frame:
+
+- It walks every pickup in the pickup marker store 0x836582A0. Each
+  entry carries its `Radius` and its object.
+- It skips a pickup that is in a weapon list (store 0x83656B58), that is,
+  a weapon someone carries.
+- **On foot:** a pickup is in reach when the 3D distance from her
+  position to the pickup's is under **max(`Radius`, 1 m)**. The test is
+  squared: under max(r², 1).
+- **In a vehicle** (slot +0x18): the test uses the vehicle's position, and
+  the bound is r² + ¼ × the squared diagonal of the vehicle's physics
+  bounds. That is, `Radius` plus about half the vehicle's size.
+- At most **16** go in the list (slot +0x45C, count +0x458), in the
+  store's order.
+
+**The use prompt** (`Player_PickUseAction` 0x82432F68):
+
+- Walking over: if any listed pickup is one she would take by walking
+  over it (0x8228F5E8), no weapon is offered this frame.
+- Otherwise the weapon offered is the **first** listed pickup with a
+  type-2 (equipment) record (`Pickup_FirstWeaponInReach` 0x8228F450).
+  It is the first in the list, not the nearest.
+- It is offered only when she has a usable inventory
+  (`Inventory_GetUsable`). It is kind 2 ("Equip") when
+  `Pickup_OfferWeapon` agrees, else kind 3 ("Take Ammo").
+- Together with the script action (16), the vehicle entrance and the
+  grapple target (1), the one she faces wins (0x82432CF0, as
+  `action_prompt.rs` has it).
+
+**Taking it** (`Pickup_TakeWeapon` 0x8228FE58):
+
+1. The first call, not forced and for a primary-slot weapon, only
+   records the weapon (inventory +0x18) and posts `PickupWeapon`
+   (0x8768C3B1) to her, so the pick-up animation plays. The real take
+   comes on the forced call.
+2. **Ammo instead of the weapon:**
+   - If a weapon she carries fires one of the pickup's ammunition records
+     (type 1, value above 0), she gets that ammunition (0x82285C98).
+   - The pickup's effect plays (`Pickup_SpawnEffect` 0x822905B8).
+   - The pickup is removed and `Pickup` (0x8602E37D) is posted.
+3. **The two-per-slot rule.** She counts the weapons she carries of the
+   new one's slot (0 primary, 1 secondary). With **more than one**
+   already, one must go:
+   - the one in use of that slot (inventory +0x00 or +0x04);
+   - if that slot is empty, the stowed one (+0x0C or +0x10);
+   - with neither, the take fails.
+4. **The new weapon** is a fresh spawn of the pickup's template at the
+   pickup's place. It takes over the ground weapon's rounds: +0x24 always,
+   and +0x30 unless its ammo-kind bits are set. The ground one is
+   removed.
+5. **The old weapon:**
+   - the local player or an AI drops it to the ground (0x8228F170, the
+     `Human.Inventory.DropWeapon` path);
+   - a remote player's is discarded (`Inventory_DiscardWeapon`, which
+     drops and then queues it for removal).
+6. The new one is added to her holder and put in her hand
+   (`Weapon_AddToHolder`, `Weapon_AttachInHand`).
+
+**The port.** Its reach test (`flights.rs` `within_by`) is a flat distance
+up to the pickup's reach with a 2 m height band. The 360 uses a 3D
+distance with a floor of 1 m. Its choice is the nearest weapon; the
+360's is the first in the store's order.
+
 ### A vehicle driving over a pickup (`Pickup_VehicleTake`, 0x82290430)
 
 From the vehicle's frame (0x824441E8). Traced:
@@ -196,6 +267,16 @@ The `Pickup` schema (0x823F0388): `Type` (`PickupTypeEnum`), `Radius`
 5. Reload allowed only under the clip size, with reserve, timer done,
    weapons enabled.
 6. `DisableWeapons`: clear the thrown choice and put guns away.
+7. **Reach (round 70).** A pickup is in reach when its 3D distance from
+   her is under max(`Radius`, 1 m). In a vehicle, add half the
+   vehicle's bounds diagonal. Keep at most 16, in pickup order. Offer
+   the first weapon among them, not the nearest.
+8. **Swap (round 70).**
+   - With two of the slot already, drop the one in use (else the stowed
+     one) to the ground.
+   - The new weapon keeps the ground weapon's rounds.
+   - A pickup whose ammunition fits a carried gun gives the ammunition
+     instead.
 
 ## Function index
 
@@ -237,6 +318,6 @@ The `Pickup` schema (0x823F0388): `Type` (`PickupTypeEnum`), `Radius`
 
 - The two hand-swap event names and which items attach to the left hand.
 - Table 0x83657F28 (unlimited thrown items).
-- Events 0x8602E37D, 0x0798A42D, 0xC5D6BCB4.
+- Events 0x0798A42D, 0xC5D6BCB4 (`launchflare`, a clip event).
 - Cash pickups: taken in 0x8228F5E8 (already cited) through `AddCashQty`;
   not re-traced here.

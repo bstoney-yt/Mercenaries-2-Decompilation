@@ -10,6 +10,10 @@ maps what the port does not have yet:
 - how a road driver reacts to a car close ahead: creeping, swerving,
   braking, spinning out.
 
+The path follower's reach and point search, giving up when stuck, the
+`Follow` role and how convoys and escorts are built are on
+[ai-vehicle-following.md](ai-vehicle-following.md).
+
 Addresses are in the Xbox 360 program (base 0x82000000). Everything is
 described in our own words; no decompiler output is reproduced. Evidence
 labels are from [README.md](README.md). Names in `code font` are the names
