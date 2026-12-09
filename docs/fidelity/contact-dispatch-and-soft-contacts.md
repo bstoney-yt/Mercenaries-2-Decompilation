@@ -121,13 +121,45 @@ of the wheel code turned up a better lead:
     of 0x82647AA8 and 0x826479A8 decoded by hand.
 - Nothing ported. The port keeps Rapier's hard contacts.
 
+### Hand-decoded (2026-12-09)
+
+The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
+`stvx128` `0x1xxxx1C3`, `vmulfp128` `0x14xxxx90`) and AltiVec `lvlx`
+(`0x7Cxxxx0E`, extended op 519). Read word by word, they give:
+
+- **0x82647AA8 (first pass, before the solve).** It copies four
+  16-byte rows into the static table at 0x82E65350: `[r6]`, `[r6+0x10]`,
+  `[r8]` and `[r8+0x10]`.
+- **0x826479A8 (second pass, after it).** The walker hands over the same
+  two pointers, now in r7 and r9. With `k` the property's first value
+  (0.003, splatted by `lvlx` and `vspltw`) and `1` the vector at
+  0x8200B640 (1, 1, 1, 1), each of the four rows becomes
+  `k x row + (1 - k) x saved row`. That is `saved + k (row - saved)`.
+- **So the rule:** a soft contact keeps only 0.3% of the change the
+  solver made to those rows. The rest of what it did is undone.
+  - **Inferred:** the rows are the two bodies' linear and angular
+    velocities (two 16-byte vectors at each body's pointer). Property
+    0x1A's handlers add or subtract a vector to the first of them, as a
+    surface velocity would.
+  - The second value (10.0, +0x24) is read by neither pass. Where it is
+    used, if anywhere, is not found.
+- **Who it applies to.** Contacts where either body reports contacts:
+  kind 0x13, or flag bit 10 anywhere up its tree
+  ([physics-glue.md](physics-glue.md)). Which game objects those are
+  (what kind 0x13 is) is not mapped to the port's bodies.
+- **Not ported**, for two reasons:
+  - The bodies it applies to are not identified.
+  - Rapier has no step between solving a contact and committing the
+    bodies' velocities where this blend could go. It would need a
+    per-pair post-solve correction.
+
 ## Port checklist
 
 1. Nothing to port for the two dispatch loops.
 2. Bodies that report contacts: make their contact points soft (0.003,
-   10.0) once the solver's soft-contact rule is known. Its consumers
-   are found (0x82647AA8 and 0x826479A8, above), but they are undecoded
-   VMX128; for now record it as a gap.
+   10.0). The rule is decoded (above): keep 0.3% of the solver's
+   change to the pair's velocities. Porting it waits on knowing which
+   bodies report contacts (kind 0x13 / flag bit 10) in the port.
 3. Trailer ease-back: try the armed static (0.9 until the first falling
    coefficient anywhere, then 0 for good) in the parked-settle check
    (`--parked-settle-check`, `--spawn 1265,392`), and compare with
