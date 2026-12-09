@@ -292,6 +292,10 @@ const HUMAN_WALK: f32 = 0.4;
 const HUMAN_RUN: f32 = 1.0;
 const FLEE: f32 = 5.0;
 const FLEE_TIME: f32 = 6.0;
+
+/// How far a civilian casualty's panic spreads, metres
+/// (`AIPed_FakeDead_Enter` 0x82301990).
+pub const CASUALTY_PANIC: f32 = 10.0;
 /// How far a runner who meets a wall looks along it each way, metres.
 const CLEAR: f32 = 6.0;
 /// A soldier fires within
@@ -1569,6 +1573,12 @@ pub struct Npc {
     /// A civilian casualty for the scripts' faction manager, since last
     /// taken ([`Npc::civilian_casualty`]).
     pub casualty: bool,
+    /// Down as a civilian casualty (`FakeDead`): where the hit came from,
+    /// to run from as they get up (`AIPed_FakeDead` exit, 0x82301990).
+    fake_dead: Option<Vec3>,
+    /// A casualty just now, here: those within [`CASUALTY_PANIC`] panic
+    /// ([`People::spread_casualty_panic`]).
+    casualty_at: Option<Vec3>,
     /// Whether their object's labels hold `Civ` (0xDCC8B14D), once the
     /// scripts' world has told (`None`: not known yet).
     pub civ_label: Option<bool>,
@@ -1905,6 +1915,8 @@ impl Npc {
             face_seed: uid.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             civ_meter: CIV_METER,
             casualty: false,
+            fake_dead: None,
+            casualty_at: None,
             civ_label: None,
             scared: None,
             stagger: None,
@@ -2268,7 +2280,13 @@ impl Npc {
     /// where the scripts' world has not told, the people of no faction
     /// who are not soldiers (inferred). +0xFF4 is not modelled. The call
     /// is made by the mission ([`Npc::casualty`]).
-    fn civilian_casualty(&mut self, damage: f32) {
+    ///
+    /// From the 360 code, the pedestrian brain's `FakeDead`
+    /// (`AIPed_FakeDead_Enter` 0x82301990): on entry it spreads panic to
+    /// those within 10 m ([`CASUALTY_PANIC`]); on exit the person panics.
+    /// Here they run from where the hit came from (`push` back from them;
+    /// inferred: the 360's `AIPed_Panic` takes no source).
+    fn civilian_casualty(&mut self, damage: f32, push: Vec3) {
         let civ = self
             .civ_label
             .unwrap_or(!self.soldier && self.faction.is_none());
@@ -2295,6 +2313,9 @@ impl Npc {
         );
         self.knock_down_for(seconds, Vec3::ZERO);
         self.casualty = true;
+        let at = self.character.position;
+        self.casualty_at = Some(at);
+        self.fake_dead = Some(at - push.with_y(0.0).normalize_or_zero());
     }
 
     /// Takes `damage`; at no health left, falls: true if it killed.
@@ -2320,7 +2341,7 @@ impl Npc {
         self.hurt_by_her = true;
         self.alert = self.soldier;
         self.hit = true;
-        self.civilian_casualty(damage);
+        self.civilian_casualty(damage, push);
         if self.hp <= 0.0 {
             self.alive = false;
             self.died = true;
@@ -2812,7 +2833,14 @@ impl Npc {
                 Some(Down::GettingUp(GETUP_SECONDS))
             }
             Down::Knocked(t) => Some(Down::Knocked(t - dt)),
-            Down::GettingUp(t) if t - dt <= 0.0 => None,
+            Down::GettingUp(t) if t - dt <= 0.0 => {
+                // Up from lying as a casualty: they panic (0x82301990's
+                // exit).
+                if let Some(from) = self.fake_dead.take() {
+                    self.panic(from);
+                }
+                None
+            }
             Down::GettingUp(t) => Some(Down::GettingUp(t - dt)),
             Down::Subduing(t) if t - dt <= 0.0 => {
                 if let Some(c) = clips.subdued {
@@ -6717,6 +6745,25 @@ impl People {
         self.update_with_hints(physics, spawns, focus, threat, &|_| Vec::new(), dt);
     }
 
+    /// Those within [`CASUALTY_PANIC`] of a civilian just made a casualty
+    /// panic, away from them (`AIPed_FakeDead_Enter` 0x82301990 spreads
+    /// panic within 10 m).
+    pub fn spread_casualty_panic(&mut self) {
+        let spots: Vec<(usize, Vec3)> = self
+            .npcs
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, n)| Some((i, n.casualty_at.take()?)))
+            .collect();
+        for (i, at) in spots {
+            for (j, n) in self.npcs.iter_mut().enumerate() {
+                if j != i && n.alive && n.character.position.distance(at) <= CASUALTY_PANIC {
+                    n.panic(at);
+                }
+            }
+        }
+    }
+
     /// [`update`](Self::update), their path searches meeting the
     /// `AiHintNode` points `hints` gives ([`crate::path_hints`]).
     pub fn update_with_hints(
@@ -6732,6 +6779,7 @@ impl People {
         self.pursue(dt);
         lap.mark("people: pursuit");
         self.war(physics, threat, dt);
+        self.spread_casualty_panic();
         // The stimuli age, and the noise timers run down (0x822F38D8).
         self.stimuli.age(dt);
         self.noise.decay(dt);
@@ -11376,6 +11424,48 @@ pub(crate) mod tests {
         let (first, npc) = placed(-0.5);
         assert!((0.0..0.1).contains(&first), "{first}");
         assert_eq!(npc.hp, 100.0);
+    }
+
+    // 0x82301990: a casualty spreads panic within 10 m; up again, the
+    // casualty panics too.
+    #[test]
+    fn a_civilian_casualty_panics_those_near_and_runs_once_up() {
+        let civ = |x: f32| {
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(x, 0.0, 0.0),
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(4),
+            );
+            n.hp = 1000.0;
+            n.soldier = false;
+            n.faction = None;
+            n
+        };
+        let mut people = People {
+            npcs: vec![civ(0.0), civ(8.0), civ(15.0)],
+            ..Default::default()
+        };
+        people.npcs[0].hurt(120.0, Vec3::new(0.0, 0.0, 3.0));
+        assert!(people.npcs[0].down.is_some());
+        people.spread_casualty_panic();
+        assert!(people.npcs[1].flees(), "8 m off: panics");
+        assert!(!people.npcs[2].flees(), "15 m off: calm");
+        // Up again, they run from where the hit came from (behind them).
+        let n = &mut people.npcs[0];
+        assert!(!n.flees());
+        for _ in 0..60 * 20 {
+            n.update_down(1.0 / 60.0);
+            if n.down.is_none() {
+                break;
+            }
+        }
+        assert!(n.down.is_none());
+        assert!(n.flees());
+        let (target, _) = n.flee.unwrap();
+        assert!(target.z > 0.0, "{target}");
     }
 
     /// A civilian's casualty meter (0x822D9990): hits that take it under
