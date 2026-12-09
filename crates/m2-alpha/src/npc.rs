@@ -596,6 +596,10 @@ pub struct FightClips {
     pub crouch_gaits: [Option<usize>; 7],
     /// Lying to fight, the whole body's loop ([`FightClips::PRONE`]).
     pub prone: Option<usize>,
+    /// Going down to lie, and getting up from it, played once
+    /// ([`FightClips::PRONE_DOWN`], [`FightClips::PRONE_UP`]).
+    pub prone_down: Option<usize>,
+    pub prone_up: Option<usize>,
     /// Aiming crouched and standing, the shuffles round to the left and
     /// to the right ([`FightClips::CROUCH_SHUFFLES`]).
     pub crouch_shuffles: [Option<usize>; 2],
@@ -881,6 +885,22 @@ impl FightClips {
     /// table's `Prone`.
     pub const PRONE: u32 = 0x8bf2_d70b;
 
+    /// Going down to lie: the combat mover's lying stance is the state
+    /// table's `GoProne` message (0x5A86B86B, the hash it asks for), which
+    /// takes `Upright` `Idle` to `Upright` `ProneTransition`, and its
+    /// `Complete` to `Prone` `Idle` (from samples, the state table). Its
+    /// row (handle f9d7a61c, `FullBody`, driven) has generic rifle clip
+    /// 479c4a51. Not ported: its root motion (the body is held still).
+    /// From `Crouched` `GoProne` goes straight to `Prone` `Idle`; the
+    /// alpha's crouched soldiers go down by this clip too (inferred).
+    pub const PRONE_DOWN: u32 = 0x479c_4a51;
+
+    /// Getting up: `Stand` takes `Prone` `Idle` to `Prone`
+    /// `UprightTransition`, `Complete` to `Upright` `Idle` (the state
+    /// table); its row (handle 83b7eec6, `FullBody`) has generic rifle
+    /// clip fa4f4753 (from samples).
+    pub const PRONE_UP: u32 = 0xfa4f_4753;
+
     /// The crouched stance's shuffles round, standing aimed: entries 27
     /// and 28 of the crouched node's handle list (0x82B4DBC0, from the 360
     /// code), `Crouch_Aim_Shuffle_Left90` (84235d7e) and `..._Right90`
@@ -1027,6 +1047,8 @@ impl FightClips {
             aim_gaits: Self::AIM_GAITS.map(find),
             crouch_gaits: Self::CROUCH_GAITS.map(find),
             prone: find(Self::PRONE),
+            prone_down: find(Self::PRONE_DOWN),
+            prone_up: find(Self::PRONE_UP),
             crouch_shuffles: Self::CROUCH_SHUFFLES.map(find),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
@@ -1365,6 +1387,8 @@ impl FightClips {
             self.jump,
             self.die,
             self.prone,
+            self.prone_down,
+            self.prone_up,
         ]
         .into_iter()
         .chain(self.aim_gaits)
@@ -3713,8 +3737,25 @@ impl Npc {
             // Fighting crouched, his body plays the crouched stance's aim
             // movement and sweeps ([`crate::scene::Rig::crouched`]).
             self.rig.crouched = mover.state() == MoverState::Crouch;
-            // Lying, the `Prone` idle loop ([`FightClips::PRONE`]).
-            self.rig.prone = mover.state() == MoverState::Lie && clips.prone.is_some();
+            // Lying, the `Prone` idle loop ([`FightClips::PRONE`]); going
+            // down and getting up, the state table's transitions, played
+            // once, standing still ([`FightClips::PRONE_DOWN`]).
+            let lying = mover.state() == MoverState::Lie && clips.prone.is_some();
+            if lying != self.rig.prone {
+                let change = if lying {
+                    clips.prone_down
+                } else {
+                    clips.prone_up
+                };
+                if let Some(clip) = change {
+                    self.rig.animator.set_upper(None);
+                    self.rig.animator.play_once(clip);
+                    self.rig.animator.seek(0.0);
+                    self.striking = self.rig.clips[clip].info.duration;
+                    self.rig.aim = None;
+                }
+            }
+            self.rig.prone = lying;
             if out.callout {
                 eprintln!(
                     "people: {:08x} closes in ({:08x})",
@@ -3927,11 +3968,13 @@ impl Npc {
             shuffles,
             dt,
         );
-        if let Some(clip) = clips.prone.filter(|_| self.rig.prone) {
+        if self.striking > 0.0 {
+            // A blow or a stance change playing out.
+        } else if let Some(clip) = clips.prone.filter(|_| self.rig.prone) {
             // Lying, the one loop: no shuffle, no aim turned over it.
             self.rig.play_gait(clip);
             self.rig.aim = None;
-        } else if self.striking <= 0.0 {
+        } else {
             match shuffling {
                 Some((c, fresh, _)) => self.rig.shuffle_legs(c, fresh, &clips),
                 None => self.rig.hold_rifle(gait, &clips, carry),
@@ -8440,9 +8483,19 @@ pub(crate) mod tests {
     fn a_soldier_lying_to_fight_sees_from_low() {
         let clips = FightClips {
             prone: Some(4),
+            prone_down: Some(8),
+            prone_up: Some(9),
             ..FightClips::default()
         };
-        assert!(clips.all().any(|c| c == 4));
+        for c in [4, 8, 9] {
+            assert!(clips.all().any(|a| a == c));
+        }
+        let three = [
+            FightClips::PRONE,
+            FightClips::PRONE_DOWN,
+            FightClips::PRONE_UP,
+        ];
+        assert!(three[0] != three[1] && three[1] != three[2] && three[0] != three[2]);
         let mut npc = Npc::new(
             0,
             &rig(),
