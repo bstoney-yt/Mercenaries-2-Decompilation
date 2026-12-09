@@ -1757,7 +1757,15 @@ const HOLD: f32 = 3.0;
 const PARKED_FAST: f32 = 3.0;
 /// How far a ragdoll's limb may drift off its joint before it is put
 /// back, metres.
-const RAGDOLL_SLACK: f32 = 0.02;
+///
+/// Invented, measured in game (GurCon005, 33-38 dead bodies): a corpse
+/// lying on the ground rests with its upper-body joints about 3.5 cm
+/// off (rapier's joint solve under gravity and ground contact). At 2 cm
+/// the hold moved those limbs back on nearly every step, so they never
+/// lay still and never slept (26 of 33 awake). At 10 cm 9 of 38 stay
+/// awake and no joint opens past 10.5 cm; with no hold at all 23 joints
+/// came apart by more than 30 cm.
+const RAGDOLL_SLACK: f32 = 0.10;
 
 /// The ragdoll's joint motor (from the 360 code: the human ragdoll's
 /// builder 0x8218F980 makes one Havok position motor, 0x8262D0D8, that
@@ -10867,6 +10875,45 @@ mod tests {
         p.push_ragdoll(id, Vec3::new(0.0, 2.0, 0.0));
         p.step(DT);
         assert!(!asleep(&p), "a push wakes it");
+    }
+
+    /// A limb resting a few centimetres off its joint (as a corpse's upper
+    /// body lies in game) is left alone, so it can lie still and sleep;
+    /// one pulled further off is put back on its joint.
+    #[test]
+    fn the_joint_hold_leaves_a_resting_limb_and_catches_one_pulled_off() {
+        let mut p = ready();
+        p.set_human_ragdoll(std::sync::Arc::new(leg_doll()));
+        let hashes = [0x100, 0x101, 0x102, 0x103];
+        let parents = [None, Some(0), Some(1), Some(2)];
+        let nodes: Vec<Mat4> = [1.2, 1.0, 0.9, 0.5]
+            .iter()
+            .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)))
+            .collect();
+        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, None, Vec3::ZERO);
+        let (limb, on, anchor) = p.ragdolls[id.0].as_ref().unwrap().joints[0];
+        let handle = |n: usize| p.ragdolls[id.0].as_ref().unwrap().bodies[n].unwrap();
+        let (lh, oh) = (handle(limb), handle(on));
+        let joint = |p: &Physics| {
+            let o = p.world.bodies[oh].position();
+            vec3(o.translation) + Quat::from_array(o.rotation.to_array()) * anchor
+        };
+        let pull = |p: &mut Physics, by: f32| {
+            let at = joint(p) + Vec3::new(by, 0.0, 0.0);
+            p.world.bodies[lh].set_translation(vector(at), true);
+        };
+        pull(&mut p, 0.05);
+        let before = vec3(p.world.bodies[lh].translation());
+        p.hold_ragdolls_together();
+        assert_eq!(
+            vec3(p.world.bodies[lh].translation()),
+            before,
+            "5 cm off: left"
+        );
+        pull(&mut p, 0.30);
+        p.hold_ragdolls_together();
+        let off = (vec3(p.world.bodies[lh].translation()) - joint(&p)).length();
+        assert!(off <= RAGDOLL_SLACK + 1e-4, "30 cm off: put back, {off}");
     }
 
     /// From the 360 code (0x82428910): the bone nearest the point takes
