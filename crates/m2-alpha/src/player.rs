@@ -1868,14 +1868,14 @@ impl Player {
                     rig.gait_clip(Gait::Idle)
                 };
                 rig.two_handed = carry == Carry::Aim && upper.is_some();
-                rig.animator.set_upper(upper.zip(rig.upper.clone()));
+                rig.animator.set_upper(upper.zip(rig.layers.clone()));
             } else if let Some(c) = crouched {
                 // The crouched clip carries her legs and body; moving,
                 // the aim's arms ride over it, as upright.
                 rig.gait = gait;
                 rig.play_gait(c);
                 let upper = (gait != Gait::Idle).then_some(clips.aim).flatten();
-                rig.animator.set_upper(upper.zip(rig.upper.clone()));
+                rig.animator.set_upper(upper.zip(rig.layers.clone()));
                 rig.two_handed = rig.barrel;
             } else if let Some(c) = carried {
                 rig.gait = gait;
@@ -1980,7 +1980,7 @@ impl Player {
                 if s.swapped() && self.shown != s.to {
                     swap = Some(s.to);
                 }
-                match (s.at(s.time), rig.upper.clone()) {
+                match (s.at(s.time), rig.layers.clone()) {
                     (Phase::Stow(c, t) | Phase::Equip(c, t), Some(mask)) => {
                         rig.animator.upper_at(c, mask, t);
                         rig.two_handed = false;
@@ -1989,7 +1989,7 @@ impl Player {
                 }
             }
             // A throw plays over the upper body, whatever the legs do.
-            match (self.throwing, self.throw_clip, rig.upper.clone()) {
+            match (self.throwing, self.throw_clip, rig.layers.clone()) {
                 (Some(t), Some((clip, _)), Some(mask)) if t < rig.clips[clip].info.duration => {
                     rig.animator.upper_at(clip, mask, t);
                     rig.two_handed = false;
@@ -2003,7 +2003,7 @@ impl Player {
             if let Some((clip, t)) = &mut self.reloading {
                 *t += dt;
                 let busy = self.switching.is_some() || self.throwing.is_some() || !free;
-                match rig.upper.clone() {
+                match rig.layers.clone() {
                     Some(mask) if *t < rig.clips[*clip].info.duration && !busy => {
                         rig.animator.upper_at(*clip, mask, *t);
                         rig.two_handed = false;
@@ -3422,7 +3422,10 @@ mod tests {
     #[test]
     fn getting_in_leaves_her_aim_and_carry_behind() {
         let mut rig = crate::npc::tests::rig();
-        rig.animator.set_upper(Some((0, vec![true].into())));
+        rig.animator.set_upper(Some((
+            0,
+            std::sync::Arc::new(m2_engine::partition::Layering::from_mask(&[true])),
+        )));
         rig.aim = Some(Vec3::X);
         rig.two_handed = true;
         let mut p = Player::new(0.0, 0.0, 0.0, None);

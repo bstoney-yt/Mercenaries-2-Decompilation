@@ -215,7 +215,8 @@ engine and audio rows.
 Ratings follow [FEATURES.md](FEATURES.md) and
 [GAPS.md](fidelity/GAPS.md). **Ported**: the 360's algorithm is in Rust.
 **Partial**: runs, with parts invented or open. **Missing**: no 360-based
-code.
+code. Each rating starts with one of those three words (the progress
+site reads it and refuses to build otherwise).
 
 | System | Rating | Main 360 entry points |
 |---|---|---|
@@ -230,10 +231,10 @@ code.
 | Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458; fire cycle, rounds and hits in [weapons.md](fidelity/weapons.md) (0x82284678, 0x82283A10, 0x82297C00, 0x82296940, 0x8228BFA8) |
 | Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 |
 | Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress; minds, percepts and goals in [ai-minds.md](fidelity/ai-minds.md) (0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258, 0x822CFCB0); spawners ported (#1199-#1203: looks, picks, hardpoints, squads, pool caps and pick modes 5-8; [spawners.md](fidelity/spawners.md)) |
-| Pursuits and faction standing | clock ported; adjustments and skirmishes mapped ([factions.md](fidelity/factions.md)) | 0x822371F8, 0x82239AD0, 0x82238020; skirmishes 0x8223CAE8 |
+| Pursuits and faction standing | partial: clock ported; standing runs through the game's own scripts; level and timer adjustments in draft #1204; skirmishes mapped, dormant in shipped play ([factions.md](fidelity/factions.md)) | 0x822371F8, 0x82239AD0, 0x82238020; skirmishes 0x8223CAE8 |
 | Traffic and civilians | ported | 0x822639A0, 0x82266090 |
-| Hibernation | mapped, not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
-| World streaming | mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 |
+| Hibernation | partial: wake radius (1.2 x template `Distance`, 7 m margin, flat), the pending wake queue with its budget and watchdog, and attached objects following their parent ported (#1225, #1226, #1229); vehicle models released and re-read; the components' ready checks and per-viewer radii for co-op not ported ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; hibernate 0x82259B78; cell grid 0x82279920 |
+| World streaming | partial: quality-band rule and distances ported (`population::quality_band`); read order and caps mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 |
 | Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (all 1,576 cited, goal readers and filters in [lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md); each native's engine callees in [lua-native-calls.md](fidelity/lua-native-calls.md); events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts |
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) |
