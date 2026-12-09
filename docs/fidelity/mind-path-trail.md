@@ -119,10 +119,10 @@ requests are in [ai-state-tree.md](ai-state-tree.md).
 
 | What | 360 | Rust |
 |---|---|---|
-| Trail point spacing | not closer than √0.3 m | none |
-| Corner nodes | tangent sum² ≤ 0.2 | none |
-| Tangent scale | length × 2(1 − k) | chord (authored paths) |
-| Closest point on a piece | 3-point parabola search, 20 rounds | none |
+| Trail point spacing | not closer than √0.3 m | the same (`m2-engine` `path_trail.rs`, 2026-12-09; not yet called) |
+| Corner nodes | tangent sum² ≤ 0.2 | the same (`path_trail.rs`) |
+| Tangent scale | length × 2(1 − k) | the same for trails (`path_trail.rs`); chord for authored paths |
+| Closest point on a piece | 3-point parabola search, 20 rounds | the same (`path_trail.rs`) |
 | Crowding | 1 / (1 + Σ 4/(d² + 4)) within 4 m | not checked |
 
 ## Port checklist

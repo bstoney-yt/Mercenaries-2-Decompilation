@@ -79,6 +79,7 @@ pub mod particles;
 pub mod path_curve;
 pub mod path_move;
 pub mod path_search;
+pub mod path_trail;
 pub mod physics;
 pub mod pickup;
 pub mod population;
