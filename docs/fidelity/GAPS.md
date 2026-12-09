@@ -350,6 +350,19 @@ a footage check, as the risk line below asks.
 
 ### A4
 
+**Update 2026-12-09.** The five partitions (0x82412CE0's lists) and the
+blend's per-bone normalised sum are ported (`m2-engine` `partition.rs`):
+a clip laid over the legs is `UpperBody` over `LowerBody`, bones in
+neither take the reference pose. The table's layered rows
+(`examples/layeredrows.rs`; from samples): 55 of 1,019 rows lay
+`UpperBody` over a locomotion mask, and none of them is driven, so the
+root rule never applies to a layered row. 48 use `LowerBody` (aiming idle,
+reloads, grenade throws, melee bash, fire, emotes, grapple and eight
+unnamed actions); the 7 on 0x7467CD6E are `GrabGrenade`, `HoldGrenade` and
+two unnamed actions (0x0798A42D, 0x35B0DBCF), Upright and Crouched. The
+port plays no grab or hold clip (its throw is one clip), so every
+layered clip it plays takes `UpperBody` over `LowerBody`, as the rows say.
+
 **Upper/lower-body layering** · Animation/movement · P2
 
 1. **Original:** *Unknown.* For recovered data we only have the column

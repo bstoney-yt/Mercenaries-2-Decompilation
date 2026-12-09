@@ -88,6 +88,11 @@ pub struct Rig {
     pub gait: Gait,
     /// The upper body's nodes, for clips laid over the legs.
     pub upper: Option<Arc<[bool]>>,
+    /// How a clip laid over the legs mixes with them bone by bone: the
+    /// 360's `UpperBody` over `LowerBody` partitions
+    /// ([`m2_engine::partition`]), or a hard switch at [`Self::upper`]
+    /// for a skeleton without their bones.
+    pub layers: Option<Arc<m2_engine::partition::Layering>>,
     /// The pose holds a rifle in both hands (aiming, or at the ready).
     pub two_handed: bool,
     /// Where an aimed rifle should point, model space: the pose is turned
@@ -784,6 +789,7 @@ impl Rig {
         }
         Some(Self {
             upper: crate::combat::upper_body(&skeleton),
+            layers: crate::combat::layers(&skeleton),
             two_handed: false,
             aim: None,
             hands: Default::default(),
@@ -909,6 +915,7 @@ impl Rig {
         let locomotion = Locomotion::choose(&clips);
         let mut rig = Self {
             upper: crate::combat::upper_body(&skeleton),
+            layers: crate::combat::layers(&skeleton),
             two_handed: false,
             aim: None,
             hands: Default::default(),
@@ -1089,7 +1096,7 @@ impl Rig {
             }
             None => self.set_gait(gait),
         }
-        let upper = upper.zip(self.upper.clone());
+        let upper = upper.zip(self.layers.clone());
         self.two_handed = whole.is_some() || upper.is_some();
         if carry != Carry::Aim {
             self.aim = None;
