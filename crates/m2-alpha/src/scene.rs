@@ -323,9 +323,7 @@ struct TableClips {
 /// ([`animation_table::character_clip`]), of the clips on `rig` and not
 /// another hero's. Those replace the slots and gaits; the rest keep
 /// what they were picked by (by name, by speed, or the own group's
-/// after this). Jennifer's footage-matched slot picks stay: hers are
-/// taken only where the table gives her the clip she has, and logged
-/// where it doesn't; her gaits are the table's, as everyone's. Every
+/// after this). Jennifer's are the table's too, as everyone's. Every
 /// gait is logged here, each slot by
 /// [`log_hero_clips`]: "hero clips: <hero>: <slot> <hash> from row ..."
 /// or "... from fallback ...".
@@ -416,25 +414,12 @@ fn table_clips(
             }
         )
     };
-    let jennifer = hero == Hero::Jennifer;
-    let hash = |i: Option<usize>| i.map(|i| rig.clips[i].hash);
-    // Each key's slot clip as picked by name, for Jennifer's to stay.
-    let had: HashMap<u32, Option<u32>> = npc::FightClips::TABLE_KEYS
-        .iter()
-        .zip(clips.slots())
-        .map(|(&(_, key), (_, i))| (key, hash(i)))
-        .collect();
-    // Her standing take-off was a `DieAnimatedRagdoll` clip, found by
-    // eye: there the table's rise stands, footage-matched or not.
-    // Her stand-in jump was `Swim` `EnterSwim`'s clip; the table's
-    // `InAir` `Jump` is the air's loop the state table leads to.
-    let forced =
-        |key: u32| key == npc::FightClips::TAKEOFF_STILL[0] || key == npc::FightClips::JUMP;
-    let theirs = |key: u32| {
-        let p = resolve(key)?;
-        (!jennifer || forced(key) || had.get(&key).copied().flatten() == Some(p.clip))
-            .then_some(p.clip)
-    };
+    // Jennifer's too: her slot picks by name and footage were not the
+    // 360's where the table gives her a row of her own (ready, take-off,
+    // the landings, the throw, the bashes: each her row's only clip;
+    // examples/gaitcoverage.rs), and the 360's ranking (82410A18,
+    // 82411638) takes that row.
+    let theirs = |key: u32| resolve(key).map(|p| p.clip);
     let mut picked = *clips;
     let settled = picked.by_table(rig, &theirs);
     let mut from = HashMap::new();
@@ -443,11 +428,6 @@ fn table_clips(
             (Some(p), Some(i)) if settled.contains(&i) && rig.clips[i].hash == p.clip => {
                 from.insert(slot, row(&p));
             }
-            (Some(p), _) if jennifer => eprintln!(
-                "hero clips: {hero}: {slot}: the table's {} gives {:08x}: her footage-matched pick stays",
-                row(&p),
-                p.clip
-            ),
             (Some(p), _) => eprintln!(
                 "hero clips: {hero}: {slot}: the table's {} gives {:08x}, which lacks the slot's event",
                 row(&p),
