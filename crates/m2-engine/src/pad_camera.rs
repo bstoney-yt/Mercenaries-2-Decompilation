@@ -584,8 +584,13 @@ impl CarFollow {
         let forward = [heading.sin(), heading.cos()];
         let along = forward[0] * velocity[0] + forward[1] * velocity[1];
         if !self.primed {
-            self.follow = heading;
             self.reversed = along <= CAR_REVERSED_AT_RESET;
+            // The reset (0x824BFBA8) puts the follow heading (+0x624) and
+            // its target (+0x628) at the car's heading times 1, or times
+            // -1 when it was going backwards: the angle is negated, not
+            // turned round, so backing off at heading h the view starts at
+            // -h and the spring swings it from there.
+            self.follow = if self.reversed { -heading } else { heading };
             self.primed = true;
         }
         if held {
@@ -1427,6 +1432,20 @@ mod tests {
         let mut f = CarFollow::default();
         f.step(&p, 0.0, 0.0, [0.0, -2.0], false, 1.0 / 60.0);
         assert!(f.reversed);
+        // The reset's yaw: the heading, negated when going backwards
+        // (+0x628 and +0x624 times -1). Before any spring step it is the
+        // view's yaw.
+        let back = [0.5f32.sin() * -3.0, 0.5f32.cos() * -3.0];
+        let mut r = CarFollow::default();
+        let first = r.step(&p, 0.5, 0.5, back, false, 1.0 / 60.0);
+        assert!(
+            r.reversed && near(r.follow, -0.5) && near(first, -0.5),
+            "{first}"
+        );
+        let ahead = [0.5f32.sin() * 3.0, 0.5f32.cos() * 3.0];
+        let mut r = CarFollow::default();
+        let first = r.step(&p, 0.5, 0.5, ahead, false, 1.0 / 60.0);
+        assert!(!r.reversed && near(first, 0.5), "{first}");
         // Backing on at 5 m/s, the follow heading swings round to face back.
         let mut yaw = 0.0;
         for _ in 0..900 {
