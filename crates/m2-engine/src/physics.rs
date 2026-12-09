@@ -7,9 +7,10 @@
 //! them on the main thread is quick.
 //!
 //! People move with Rapier's kinematic character controller: a capsule that
-//! slides along walls, climbs steps up to [`STEP_HEIGHT`] (loose pieces
-//! lying about too) and slopes up to [`MAX_SLOPE`], and keeps to the
-//! ground going down. Gravity and jumping are integrated here, not by the
+//! slides along walls, walks up slopes up to its slope limit
+//! ([`MAX_SLOPE`] unless its template gives one), has no step setting (a
+//! low step is walked up by the capsule's round bottom, as the 360's proxy
+//! does), and keeps to the ground going down. Gravity and jumping are integrated here, not by the
 //! solver.
 //!
 //! # Provenance
@@ -27,8 +28,7 @@ use m2_assets::physics::{Body, Physics as Phy2};
 use m2_assets::vertex::DeclUsage;
 use m2_math::glam::{Mat3, Mat4, Quat, Vec3};
 use rapier3d::control::{
-    CharacterAutostep, CharacterLength, DynamicRayCastVehicleController,
-    KinematicCharacterController, WheelTuning,
+    CharacterLength, DynamicRayCastVehicleController, KinematicCharacterController, WheelTuning,
 };
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
@@ -42,10 +42,20 @@ use rapier3d::prelude as r;
 mod winch_cable;
 pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_MASS, LINK_RADIUS, MIN_LINKS_TO_HOOK};
 
-/// Highest step a character walks up without jumping, metres.
-pub const STEP_HEIGHT: f32 = 0.5;
-/// Steepest slope a character walks up, radians (50 degrees).
-pub const MAX_SLOPE: f32 = 50.0 * std::f32::consts::PI / 180.0;
+/// Steepest slope a character walks up, radians, when its template gives
+/// none: `ImpassableSlopeAngle`'s registered 60 degrees (0x823EAE98),
+/// which `HumanPhys_Ctor` (0x82176F38) hands Havok's character proxy as
+/// its slope limit, times pi / 180.
+pub const MAX_SLOPE: f32 = 60.0 * std::f32::consts::PI / 180.0;
+/// How far the character's capsule's bottom sits above its feet, metres:
+/// none. The live 360 proxy capsule (Xenia, 2026-12-01: shape type 6,
+/// radius 0.4, its sphere centres 0.4 and 1.4 m over the person's origin,
+/// which is the model's root and the phantom's position to 0.0001 m)
+/// starts at the feet. The `r + 0.1` read at `HumanPhys_Ctor` 0x82176F38
+/// is not the shape the proxy uses (where the 0.1 goes is not traced).
+/// The proxy has no step setting, so a step is walked up by the capsule's
+/// round bottom alone.
+pub const CAPSULE_LIFT: f32 = 0.0;
 /// Downward acceleration, m/s², of what the Beta moves by its own sums
 /// rather than the physics world (characters without a template, the
 /// fight's rounds and lobs, falling crates): see [`WORLD_GRAVITY`] for the
@@ -274,11 +284,13 @@ pub struct CollisionShape {
     /// So an AI's path goes round a bush and its gunner doesn't see through
     /// one.
     ///
-    /// In the alpha they stand as a sensor that only those two kinds of query
-    /// meet (its `LEAVES` group): no body bumps into them, people walk through them,
-    /// shots pass. (The 360's filter has layer 19 meet a vehicle's layers 8, 9
-    /// and 11; what a vehicle then does in a bush isn't traced, and the alpha
-    /// keeps driving through it.) A loose prop's leaves would take layer 18
+    /// In the alpha they stand as a sensor that those two kinds of query,
+    /// the camera's clearance and people's steps meet (its `LEAVES` group):
+    /// no body bumps into them and shots pass, but people walk round them
+    /// ([`walkers`]: the 360's filter has layer 19 meet a person's proxy,
+    /// layer 21, both ways). (It has layer 19 meet a vehicle's layers 8, 9
+    /// and 11 too; what a vehicle then does in a bush isn't traced, and the
+    /// alpha keeps driving through it.) A loose prop's leaves would take layer 18
     /// (its preset has no seventh layer); they are left out.
     pub leaves: Option<r::SharedShape>,
 }
@@ -1600,6 +1612,99 @@ fn preloads(spec: &VehicleSpec, strength: impl Fn(bool) -> f32, mass_z: f32) -> 
         .collect()
 }
 
+/// The parts of a car's `_CarPhysicsV2` record that the 360's
+/// `CarSim_ApplyHandling` (0x8219BCA8) puts on it: its top speeds, its
+/// steering and its tyres, then (its tail call, 0x821A0390, on the car's
+/// drive at +0x94) its engine and gearbox. The rest of the record stays as
+/// it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CarHandling {
+    top: f32,
+    reverse_top: f32,
+    handling: Option<crate::tuning::Handling>,
+    tyres: Option<Tyres>,
+    engine: Option<EngineTuning>,
+}
+
+/// What an AI-driven car drives on: its own record copied
+/// (`CarPhysRecord_Copy` 0x8218A880) with these fields set by
+/// `CarPhysRecord_SetAiDefaults` (0x82188B08). From the 360 code; the
+/// values are the program's constants:
+///
+/// - `MaxSpeed` 200 km/h and `ReverseMaxSpeed` 50 km/h;
+/// - `SteerSpeed` 1, `SteeringInertia` -1, `HighSpeedSteerLoss` 0,
+///   `SteerMaxAngle` 1;
+/// - both axles' `Brake` 5, `EmergencyBrake` 1, `WheelFrictionFwd` 0.05
+///   and `WheelFrictionSide` 2, and `HiSpeedGrip` 1.5.
+///
+/// and, for the engine 0x821A0390 sets up from the copy: `EngineTorque`
+/// 300, `GearRatioPrimary` 5, `GearRatioReverse` 1, `GearRatio1`..`5`
+/// 2, 1.4, 1, 0.6, 0.4, `GearMinRPM` 1,000, `GearOptRPM` 5,000,
+/// `GearMaxRPM` 8,000, `GearUpshiftRPM` 7,000, `GearDownshiftRPM` 3,000,
+/// `GearSlipRPM` 2,000, both `TorqueFactor`s 1 and `ClutchDelayTime` 0.5.
+///
+/// The copy's other fields that those two read keep the car's own values
+/// (the wheels' radii and `RearToFrontTorqueDistrib`, so its drive shares
+/// come out as before). Mass, suspension and the visual steer angle are
+/// replaced in the copy too, but nothing on this path reads them.
+///
+/// Each wheel's grip cap (+0x104, the largest of its four coefficients
+/// times its `Rev180FrictionMulti` and `HiSpeedGrip`, each at least 1) is
+/// set again too. It has no counterpart here: the wheel step (0x8219FB08)
+/// keeps its coefficients over the cap and multiplies them back by it, so
+/// the cap cancels out of the coefficients the port works out directly
+/// ([`Tyres`]).
+const AI_TOP: f32 = 200.0 / 3.6;
+const AI_REVERSE_TOP: f32 = 50.0 / 3.6;
+
+impl CarHandling {
+    /// The AI copy of `self` ([`AI_TOP`]).
+    fn ai(self) -> CarHandling {
+        let handling = self.handling.unwrap_or(crate::tuning::Handling::DEFAULT);
+        let tyres = self.tyres.unwrap_or(Tyres::DEFAULT);
+        CarHandling {
+            top: AI_TOP,
+            reverse_top: AI_REVERSE_TOP,
+            handling: Some(crate::tuning::Handling {
+                steer_speed: 1.0,
+                inertia: -1.0,
+                high_speed_loss: 0.0,
+                steer_lock: 1.0,
+                ..handling
+            }),
+            tyres: Some(Tyres {
+                brake: (5.0, 5.0),
+                emergency: (1.0, 1.0),
+                rolling: (0.05, 0.05),
+                side: (2.0, 2.0),
+                high_speed_grip: 1.5,
+                ..tyres
+            }),
+            engine: self.engine.map(|e| EngineTuning {
+                torque: 300.0,
+                rpm: (1000.0, 5000.0, 8000.0),
+                upshift: 7000.0,
+                downshift: 3000.0,
+                clutch_delay: 0.5,
+                primary: 5.0,
+                gears: [2.0, 1.4, 1.0, 0.6, 0.4],
+                reverse: 1.0,
+                torque_at: (1.0, 1.0),
+                reverse_speed: AI_REVERSE_TOP,
+                slip: 2000.0,
+                ..e
+            }),
+        }
+    }
+}
+
+/// Who has a car's wheel, for [`Physics::set_driver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    Player,
+    Ai,
+}
+
 /// How a vehicle's hull slides on what it meets when driven: whether it
 /// is a car or motorbike (the game's `_CarPhysicsV2`, whose friction
 /// [`car_hull_friction`] sets each step), and its friction to start.
@@ -1870,6 +1975,12 @@ struct VehicleBody {
     hinge: Option<TurretHinge>,
     /// Held where it is ([`Physics::hold_vehicle`]): its body fixed.
     held: bool,
+    /// A car's own `_CarPhysicsV2` handling, kept while an AI driver has
+    /// it on [`AI_HANDLING`] ([`Physics::set_driver`]); `None` for
+    /// anything else.
+    own_handling: Option<CarHandling>,
+    /// On the AI handling (the 360's flag at the car's +0x15C).
+    ai_handling: bool,
     /// Each wheel's damper as the 360's wheel step runs it ([`Damper`]),
     /// in wheel order; empty for a tank.
     dampers: Vec<Damper>,
@@ -2402,6 +2513,9 @@ pub struct Character {
     /// for that one step, then clears it. Seconds of it left: the 360's
     /// step is its frame, 1/30 s ([`HOLD_STEP`]).
     pub hold: f32,
+    /// The steepest slope it walks up, radians: its template's
+    /// `ImpassableSlopeAngle` ([`MAX_SLOPE`] by default).
+    pub slope_limit: f32,
 }
 
 impl Character {
@@ -2416,15 +2530,18 @@ impl Character {
             gravity: GRAVITY,
             wall: None,
             hold: 0.0,
+            slope_limit: MAX_SLOPE,
         }
     }
 
+    /// The capsule's half length between its spheres' centres: it runs
+    /// from [`CAPSULE_LIFT`] over the feet to the full height.
     fn half_height(&self) -> f32 {
-        (self.height * 0.5 - self.radius).max(0.0)
+        ((self.height - CAPSULE_LIFT) * 0.5 - self.radius).max(0.0)
     }
 
     fn centre(&self) -> Vec3 {
-        self.position + Vec3::Y * (self.height * 0.5)
+        self.position + Vec3::Y * (CAPSULE_LIFT + (self.height - CAPSULE_LIFT) * 0.5)
     }
 }
 
@@ -3235,11 +3352,19 @@ fn stand(v: &mut VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
 }
 
 /// Floats an intact boat on its four springs as the 360 code does
-/// ([`BoatFloat`]; 0x82199548, 0x8219A390 and 0x82199EA8), still water
-/// standing at `water` under every spring (the 360 code eases each toward
-/// the highest water it samples round it; the alpha's sea has no waves).
-/// Returns the share of its springs whose bottoms are under the water.
-fn float_hull(hull: &mut Hull, b: &mut r::RigidBody, water: f32, touched: bool, dt: f32) -> f32 {
+/// ([`BoatFloat`]; 0x82199548, 0x8219A390 and 0x82199EA8) on the sea of
+/// still level `water` after `time` seconds (`None`: a still sea, for
+/// tests). Each spring eases toward the highest water it samples
+/// ([`float_water`]). Returns the share of
+/// its springs whose bottoms are under the water.
+fn float_hull(
+    hull: &mut Hull,
+    b: &mut r::RigidBody,
+    water: f32,
+    time: Option<f32>,
+    touched: bool,
+    dt: f32,
+) -> f32 {
     use crate::tuning::ease;
     // How long since its hull touched anything solid, or how long it
     // has (0x821999E0).
@@ -3373,7 +3498,10 @@ fn float_hull(hull: &mut Hull, b: &mut r::RigidBody, water: f32, touched: bool, 
     let mut deeps = 0.0;
     for (i, &(corner, lean, lift)) in hull.springs.iter().enumerate() {
         let bottom = (at + turn * corner.with_y(spring.start)).y - up.y * length;
-        let stood = hull.wet[i].map_or(water, |w| ease(w, water, f.smoothing, dt));
+        let under = time.map_or(water, |t| {
+            float_water(&hull.springs, i, f.samples, at, turn, water, t)
+        });
+        let stood = hull.wet[i].map_or(under, |w| ease(w, under, f.smoothing, dt));
         hull.wet[i] = Some(stood);
         let over = stood + lean * hull.lean + lift * hull.lift - bottom;
         let deep = if length > 1e-4 {
@@ -3427,6 +3555,53 @@ fn float_hull(hull: &mut Hull, b: &mut r::RigidBody, water: f32, touched: bool, 
     let w = vec3(b.angvel());
     b.set_angvel(vector(w - bow * (w.dot(bow) * hull.stabilise)), true);
     wet
+}
+
+/// The water float `i` of `springs` ([`Hull`]) stands in, its boat at
+/// `at` turned `turn`, on the sea of still level `level` after `time`
+/// seconds, as `Boat_HighestWaterOnGrid` (0x82199D40, from 0x82199548)
+/// finds it: the highest [`crate::sea::surface`] over a grid of `samples`
+/// points across and along, from the float inward, each step of the
+/// boat's own across and along a half of its beam or length over one
+/// fewer than the points (one point: the float's own place). Every
+/// probe is 100 m under the float, so none is refused as above the sea.
+fn float_water(
+    springs: &[(Vec3, f32, f32); 4],
+    i: usize,
+    samples: (u32, u32),
+    at: Vec3,
+    turn: Quat,
+    level: f32,
+    time: f32,
+) -> f32 {
+    let corner = springs[i].0;
+    let beam = springs[1].0.x - springs[0].0.x;
+    let length = springs[0].0.z - springs[2].0.z;
+    // Inward: port floats (low x) step to starboard, bow floats (high z)
+    // step aft.
+    let across = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+    let along = if i < 2 { -1.0 } else { 1.0 };
+    let step = |n: u32, half: f32, sign: f32, axis: Vec3| {
+        if n < 2 {
+            Vec3::ZERO
+        } else {
+            turn * axis * (half * 0.5 * sign / (n - 1) as f32)
+        }
+    };
+    let (n, m) = (samples.0.max(1), samples.1.max(1));
+    let (dx, dz) = (
+        step(n, beam, across, Vec3::X),
+        step(m, length, along, Vec3::Z),
+    );
+    let origin = at + turn * corner;
+    let mut highest = f32::MIN;
+    for a in 0..n {
+        for c in 0..m {
+            let p = origin + dx * a as f32 + dz * c as f32;
+            highest = highest.max(crate::sea::surface(level, p.x, p.z, time));
+        }
+    }
+    highest
 }
 
 /// An intact boat's velocity after the water's drag for a step `dt`, as
@@ -3623,6 +3798,16 @@ fn paths<'a>() -> r::QueryFilter<'a> {
     ))
 }
 
+/// What a person's steps meet ([`Physics::move_character`]): what
+/// [`solid`] does, and leaves. From the 360 code: the world's filter
+/// (0x82164A58, [`collision_layers::FILTER`]) has a person's proxy, layer
+/// 21, meet leaves, layer 19, and layer 19 meet 21, so a hedge or a bush
+/// stands in her way as a wall does.
+fn walkers<'a>() -> r::QueryFilter<'a> {
+    // The same groups as a path search's: leaves on top of what is solid.
+    paths()
+}
+
 /// Queries that see what a wheel stands on: everything but ragdolls,
 /// loose pieces, rubble, goods and beds.
 fn ground<'a>() -> r::QueryFilter<'a> {
@@ -3743,6 +3928,9 @@ pub struct Physics {
     /// How long it has run, seconds: the game's clock its helicopters'
     /// turbulence reads ([`turbulence`]).
     time: f32,
+    /// Whether boats' floats feel the sea's waves ([`crate::sea::surface`]);
+    /// off only in tests that measure a hull on still water.
+    waves: bool,
     /// Winches' cables ([`winch_cable`]).
     cables: Vec<Option<winch_cable::Cable>>,
 }
@@ -3772,14 +3960,9 @@ impl Default for Physics {
 impl Physics {
     pub fn new() -> Self {
         let controller = KinematicCharacterController {
-            autostep: Some(CharacterAutostep {
-                max_height: CharacterLength::Absolute(STEP_HEIGHT),
-                min_width: CharacterLength::Absolute(0.2),
-                // Loose pieces lying about (a plank, a post knocked over)
-                // are stepped over as a static of their height is: else
-                // she can't climb a piece she can't push either.
-                include_dynamic_bodies: true,
-            }),
+            // The 360's proxy has no step height (`HkCharProxy_Ctor`
+            // 0x8268EE90's settings hold none).
+            autostep: None,
             max_slope_climb_angle: MAX_SLOPE,
             min_slope_slide_angle: MAX_SLOPE,
             snap_to_ground: Some(CharacterLength::Absolute(0.3)),
@@ -3816,6 +3999,7 @@ impl Physics {
             water: None,
             inland: None,
             time: 0.0,
+            waves: true,
             cables: Vec::new(),
         }
     }
@@ -3828,6 +4012,11 @@ impl Physics {
     /// The height of the water boats float on, if there is any.
     pub fn water(&self) -> Option<f32> {
         self.water
+    }
+
+    /// How long it has run, seconds: the game's clock.
+    pub fn time(&self) -> f32 {
+        self.time
     }
 
     /// Sets the game's water heights (rivers, pools, lakes above the sea).
@@ -4208,6 +4397,7 @@ impl Physics {
         let Some(water) = self.water else {
             return;
         };
+        let time = self.waves.then_some(self.time);
         for v in self.vehicles.iter_mut().flatten() {
             let held = v.held;
             let Some(hull) = v.hull.as_mut().filter(|_| !held) else {
@@ -4233,7 +4423,7 @@ impl Physics {
             if v.wrecked {
                 continue;
             }
-            let wet = float_hull(hull, b, water, touched, dt);
+            let wet = float_hull(hull, b, water, time, touched, dt);
             if wet == 0.0 {
                 continue;
             }
@@ -5671,6 +5861,16 @@ impl Physics {
                 }
             }
         }
+        let own = CarHandling {
+            top: spec.tuning.max_speed.unwrap_or(top),
+            reverse_top: match spec.tuning.engine {
+                Some(e) if !spec.tracked => e.reverse_speed,
+                _ => (spec.tuning.max_speed.unwrap_or(top) * 0.5).min(REVERSE_SPEED),
+            },
+            handling: spec.tuning.handling.filter(|_| !spec.tracked),
+            tyres,
+            engine: (!spec.tracked).then(|| spec.tuning.engine.unwrap_or(EngineTuning::DEFAULT)),
+        };
         let id = VehicleId(self.vehicles.len());
         self.vehicles.push(Some(VehicleBody {
             controller,
@@ -5685,18 +5885,15 @@ impl Physics {
             gravity_factor,
             tracked: spec.tracked,
             bike: bike.map(|tuning| Bike { tuning, steer: 0.0 }),
-            top: spec.tuning.max_speed.unwrap_or(top),
-            reverse_top: match spec.tuning.engine {
-                Some(e) if !spec.tracked => e.reverse_speed,
-                _ => (spec.tuning.max_speed.unwrap_or(top) * 0.5).min(REVERSE_SPEED),
-            },
-            engine: (!spec.tracked).then(|| spec.tuning.engine.unwrap_or(EngineTuning::DEFAULT)),
+            top: own.top,
+            reverse_top: own.reverse_top,
+            engine: own.engine,
             tank,
             gearbox: Gearbox::default(),
             drive: 0.0,
             pulling: false,
             braking: false,
-            handling: spec.tuning.handling.filter(|_| !spec.tracked),
+            handling: own.handling,
             steering: 0.0,
             wreck: spec.wreck.clone(),
             wrecked: false,
@@ -5704,6 +5901,8 @@ impl Physics {
             turret: (turret_colliders, spec.turret_mount()),
             hinge,
             held: false,
+            own_handling: car_hull.then_some(own),
+            ai_handling: false,
             dampers,
             rest: (hull.is_none() && rotor.is_none()).then(Rest::default),
             before: Vec3::ZERO,
@@ -5861,7 +6060,7 @@ impl Physics {
                     .get(v.controller.chassis)
                     .map_or(0.0, |b| driven_rpm(b, all, &v.steers, v.steering, &e));
                 let torque = e.step(gb, dt, open, wheels, reverse);
-                let top = if gb.gear == 0 { e.reverse_speed } else { v.top };
+                let top = if gb.gear == 0 { v.reverse_top } else { v.top };
                 let ease = ((top - speed.abs()) / (0.05 * top).max(1e-3)).clamp(0.0, 1.0);
                 if gb.clutch < 0.0 && !controls.brake {
                     v.drive = e.ratio(gb.gear).abs() * torque * ease;
@@ -6335,6 +6534,52 @@ impl Physics {
             .transform_vector3(Vec3::Y)
             .normalize_or_zero();
         Some(car && up.y < 0.5 && !self.vehicle_grounded(id, true)?)
+    }
+
+    /// Sets a car's handling by who drives it, as the 360's
+    /// `CarPhys_PostStep` (0x8218A6F0) does after every physics step
+    /// (from the 360 code): an AI driver puts a car not yet on it on the
+    /// AI handling ([`AI_TOP`]); a player puts one that is on it back on
+    /// its own `_CarPhysicsV2` record. `None` (an empty driver's seat)
+    /// changes nothing, so a car an AI left stays on the AI handling until
+    /// a player drives it. Cars and motorbikes (one physics class, vtable
+    /// 0x820C8560, whose +0xD0 slot this is); boats, tanks and helicopters
+    /// have no `_CarPhysicsV2`. Returns whether it changed.
+    pub fn set_driver(&mut self, id: VehicleId, driver: Option<Driver>) -> bool {
+        let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) else {
+            return false;
+        };
+        let Some(own) = v.own_handling else {
+            return false;
+        };
+        let on = match driver {
+            Some(Driver::Ai) if !v.ai_handling => own.ai(),
+            Some(Driver::Player) if v.ai_handling => own,
+            _ => return false,
+        };
+        v.ai_handling = driver == Some(Driver::Ai);
+        v.top = on.top;
+        v.reverse_top = on.reverse_top;
+        v.handling = on.handling;
+        v.tyres = on.tyres;
+        v.engine = on.engine;
+        // 0x821A0390 also starts its gearbox over: first gear, free to
+        // change, the engine at its idle rpm (the drive's +0x4, +0x0 and
+        // +0xC, as the engine step 0x821A0528 reads them).
+        if let Some(e) = on.engine {
+            v.gearbox.gear = 1;
+            v.gearbox.clutch = 0.0;
+            v.gearbox.rpm = e.rpm.0;
+        }
+        true
+    }
+
+    /// Whether a car is on the AI handling ([`Physics::set_driver`]).
+    pub fn ai_handling(&self, id: VehicleId) -> bool {
+        self.vehicles
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|v| v.ai_handling)
     }
 
     /// Hands a helicopter's stick to an AI (`true`) or back to the
@@ -8746,9 +8991,14 @@ impl Physics {
         let desired = Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt);
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
         let mut hits: Vec<(r::ColliderHandle, Vec3, Vec3)> = Vec::new();
-        let movement = self.controller.move_shape(
+        let controller = KinematicCharacterController {
+            max_slope_climb_angle: character.slope_limit,
+            min_slope_slide_angle: character.slope_limit,
+            ..self.controller
+        };
+        let movement = controller.move_shape(
             dt,
-            &self.world.query_pipeline_with_filter(solid()),
+            &self.world.query_pipeline_with_filter(walkers()),
             &shape,
             &pose(character.centre(), Quat::IDENTITY),
             vector(desired),
@@ -8769,7 +9019,7 @@ impl Physics {
                 let ray = r::Ray::new(vector(at + n * 0.05), vector(-n));
                 let (_, hit) = self
                     .world
-                    .query_pipeline_with_filter(solid().predicate(&only))
+                    .query_pipeline_with_filter(walkers().predicate(&only))
                     .cast_ray_and_get_normal(&ray, 0.1, true)?;
                 let face = vec3(hit.normal);
                 if face.y.abs() >= WALL_NORMAL_Y {
@@ -8791,7 +9041,12 @@ impl Physics {
             (None, Some(n)) if short && flat.dot(n) < 0.0 => walls.push(n),
             _ => character.wall = None,
         }
-        let climbed = movement.grounded && moved.y > CLIMBED;
+        // Pressed into a wall that stands on the ground, the capsule's
+        // round bottom rides up its foot by a hair each tick: that is no
+        // step climbed (invented threshold, [`CLIMBED_PAST_WALL`]).
+        let climbed = movement.grounded
+            && moved.y > CLIMBED
+            && (walls.is_empty() || moved.y > CLIMBED_PAST_WALL);
         let along = if climbed || walls.is_empty() {
             Vec3::new(moved.x / dt, 0.0, moved.z / dt)
         } else {
@@ -8861,6 +9116,9 @@ pub fn top_up(change: Vec3, before: Vec3) -> Vec3 {
 const WALL_NORMAL_Y: f32 = 0.7;
 /// Risen at least this far in a grounded move, metres: a step climbed.
 const CLIMBED: f32 = 1e-3;
+/// With a wall met in the same move, risen at least this far, metres: a
+/// step climbed, not the capsule riding the wall's foot (invented).
+const CLIMBED_PAST_WALL: f32 = 0.01;
 /// A move this share of the walk or less fell short of it.
 const SHORT: f32 = 0.9;
 
@@ -8884,6 +9142,163 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_boat_float_stands_in_the_highest_water_of_its_own_grid() {
+        // A 2 m by 6 m hull: bow port, bow starboard, stern port, stern
+        // starboard.
+        let springs = [
+            (Vec3::new(-1.0, 0.0, 3.0), 0.0, 0.0),
+            (Vec3::new(1.0, 0.0, 3.0), 0.0, 0.0),
+            (Vec3::new(-1.0, 0.0, -3.0), 0.0, 0.0),
+            (Vec3::new(1.0, 0.0, -3.0), 0.0, 0.0),
+        ];
+        let (at, turn, t) = (Vec3::new(10.0, 0.0, -4.0), Quat::from_rotation_y(0.4), 2.5);
+        // One point (every shipped boat): the sea at the float's place.
+        let mut heights = [0.0; 4];
+        for (i, h) in heights.iter_mut().enumerate() {
+            let p = at + turn * springs[i].0;
+            *h = float_water(&springs, i, (1, 1), at, turn, 0.0, t);
+            assert_eq!(*h, crate::sea::surface(0.0, p.x, p.z, t));
+        }
+        // The floats stand in different water, not one height for all.
+        assert!(
+            heights.iter().any(|&h| (h - heights[0]).abs() > 0.01),
+            "{heights:?}"
+        );
+        // A grid keeps the highest of its points, the float's among them,
+        // and reaches half the beam and half the length inward.
+        let p = at + turn * springs[0].0;
+        let own = crate::sea::surface(0.0, p.x, p.z, t);
+        let grid = float_water(&springs, 0, (3, 3), at, turn, 0.0, t);
+        assert!(grid >= own);
+        let far = at + turn * Vec3::new(0.0, 0.0, 0.0);
+        let mut most = f32::MIN;
+        for a in 0..3 {
+            for c in 0..3 {
+                let q = p + turn * Vec3::new(0.5 * a as f32, 0.0, -1.5 * c as f32);
+                most = most.max(crate::sea::surface(0.0, q.x, q.z, t));
+            }
+        }
+        assert_eq!(grid, most);
+        assert!(most >= crate::sea::surface(0.0, far.x, far.z, t));
+    }
+
+    /// A ramp of `deg` degrees from x 0 (flat ground before it) and a
+    /// ledge of `h` m at x 3, and how far up each a person walking +x for
+    /// 4 s gets: the measure for the slope limit and stepping.
+    fn climb(physics_for: impl Fn() -> Physics, deg: f32, h: f32, radius: f32) -> (bool, bool) {
+        let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
+        // Up the ramp: rises 3 m.
+        let a = deg.to_radians();
+        let len = 3.0 / a.sin();
+        let ramp = CollisionShape::cuboid(Vec3::new(len * 0.5, 0.5, 5.0));
+        let mut p = physics_for();
+        p.add_static(
+            StaticKey::Cell(1),
+            &ground,
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        // Its top face from (0, 0) up to (cos, sin) x len.
+        let mid = Vec3::new(a.cos() * len * 0.5, a.sin() * len * 0.5, 0.0)
+            + Quat::from_rotation_z(a) * Vec3::new(0.0, -0.5, 0.0);
+        p.add_static(StaticKey::Cell(2), &ramp, mid, Quat::from_rotation_z(a));
+        p.step(1.0 / 60.0);
+        let mut c = Character {
+            radius,
+            ..Character::new(Vec3::new(-1.0, 0.0, 0.0))
+        };
+        let mut top: f32 = 0.0;
+        for _ in 0..240 {
+            p.move_character(&mut c, Vec3::X * 2.5, None, 1.0 / 60.0);
+            top = top.max(c.position.y);
+        }
+        let up_ramp = top > 2.5;
+        let mut q = physics_for();
+        q.add_static(
+            StaticKey::Cell(1),
+            &ground,
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        let ledge = CollisionShape::cuboid(Vec3::new(5.0, h * 0.5, 5.0));
+        q.add_static(
+            StaticKey::Cell(3),
+            &ledge,
+            Vec3::new(8.0, h * 0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        q.step(1.0 / 60.0);
+        let mut c = Character {
+            radius,
+            ..Character::new(Vec3::new(0.0, 0.0, 0.0))
+        };
+        for _ in 0..240 {
+            q.move_character(&mut c, Vec3::X * 2.5, None, 1.0 / 60.0);
+        }
+        // On it once past its edge (x 3) by more than a body's width.
+        let up_ledge = c.position.x > 3.5;
+        (up_ramp, up_ledge)
+    }
+
+    /// The steepest ramp (whole degrees) and the highest ledge (cm) a
+    /// person of capsule `radius` walks up.
+    fn limits(radius: f32) -> (u32, u32) {
+        let ramp = (5..=85)
+            .filter(|&d| climb(Physics::new, d as f32, 0.01, radius).0)
+            .max()
+            .unwrap_or(0);
+        let ledge = (1..=100)
+            .filter(|&cm| climb(Physics::new, 10.0, cm as f32 / 100.0, radius).1)
+            .max()
+            .unwrap_or(0);
+        (ramp, ledge)
+    }
+
+    /// The steepest ramp walked up is the slope limit's (60 degrees:
+    /// up 59, not 61), and with no step setting the highest ledge is what
+    /// the capsule's round bottom gets over (it was 47 cm with the
+    /// alpha's 0.5 m step). A character given its
+    /// template's 45 degrees stops short of a 50 degree ramp.
+    #[test]
+    fn the_steepest_ramp_and_highest_ledge_walked_up() {
+        let (ramp, ledge) = limits(0.35);
+        eprintln!("steepest ramp {ramp} deg, highest ledge {ledge} cm");
+        assert_eq!(ramp, 59);
+        assert!((5..=25).contains(&ledge), "{ledge}");
+        // At a hero's own capsule (`ProxyCapsuleRadius` 0.4, which the
+        // player and people take from their templates), the edge rule: a
+        // ledge whose edge meets the round bottom within the slope limit,
+        // r (1 - cos 60) = 20 cm, and no higher.
+        let (_, hers) = limits(0.4);
+        eprintln!("radius 0.4: highest ledge {hers} cm");
+        assert!((18..=21).contains(&hers), "{hers}");
+        let mut p = Physics::new();
+        let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
+        p.add_static(
+            StaticKey::Cell(1),
+            &ground,
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        let a = 50f32.to_radians();
+        let len = 3.0 / a.sin();
+        let ramp = CollisionShape::cuboid(Vec3::new(len * 0.5, 0.5, 5.0));
+        let mid = Vec3::new(a.cos() * len * 0.5, a.sin() * len * 0.5, 0.0)
+            + Quat::from_rotation_z(a) * Vec3::new(0.0, -0.5, 0.0);
+        p.add_static(StaticKey::Cell(2), &ramp, mid, Quat::from_rotation_z(a));
+        p.step(1.0 / 60.0);
+        let mut c = Character {
+            slope_limit: 45f32.to_radians(),
+            ..Character::new(Vec3::new(-1.0, 0.0, 0.0))
+        };
+        let mut top: f32 = 0.0;
+        for _ in 0..240 {
+            p.move_character(&mut c, Vec3::X * 2.5, None, 1.0 / 60.0);
+            top = top.max(c.position.y);
+        }
+        assert!(top < 1.0, "45 degrees held off 50: up {top}");
+    }
     use super::*;
 
     // A prop that is a body of its own from the start: put down asleep it
@@ -9148,6 +9563,8 @@ mod tests {
         let rolled = |wall: bool, stabilization: f32| {
             let mut p = Physics::new();
             p.set_water(0.0);
+            // On still water: the waves' own roll is not what is measured.
+            p.waves = false;
             if wall {
                 let block = CollisionShape::cuboid(Vec3::new(20.0, 5.0, 1.0));
                 p.add_static(
@@ -10476,8 +10893,10 @@ mod tests {
     #[test]
     fn climbs_a_step_but_not_a_wall() {
         let mut p = ready();
-        // A 0.4 m step from z = 5, and a 1.5 m wall from x = 5.
-        floor(&mut p, 2, 0.0, 15.0, 0.4, 10.0);
+        // A 0.15 m step from z = 5 (the 360's proxy has no step setting:
+        // its capsule's round bottom, 0.1 m up, walks a low one), and a
+        // 1.5 m wall from x = 5.
+        floor(&mut p, 2, 0.0, 15.0, 0.15, 10.0);
         let wall = CollisionShape::mesh(
             &[
                 Vec3::new(0.0, 0.0, -5.0),
@@ -10508,7 +10927,7 @@ mod tests {
         assert!(stopped <= 10, "stood {stopped} ticks");
         assert!(c.position.z > 8.0, "stopped at {}", c.position);
         assert!(
-            (c.position.y - 0.4).abs() < 0.1,
+            (c.position.y - 0.15).abs() < 0.12,
             "on the step: {}",
             c.position
         );
@@ -10516,6 +10935,29 @@ mod tests {
         let mut c = Character::new(Vec3::new(0.0, 0.0, -10.0));
         walk(&p, &mut c, Vec3::new(4.0, 0.0, 0.0), 3.0);
         assert!(c.position.x < 5.0, "through the wall: {}", c.position);
+    }
+
+    // A hedge: leaves 4 m across, 0.5 m to 2.5 m up, from z = 4, its
+    // trunk 1.5 m to one side of her way. From the 360 code: the world's
+    // filter has a person's proxy (layer 21) and leaves (layer 19) meet,
+    // so she stops at the leaves as at a wall.
+    #[test]
+    fn a_person_walks_into_leaves_not_through_them() {
+        assert!(collision_layers::meet(21, 19) && collision_layers::meet(19, 21));
+        let mut p = ready();
+        let mut hedge = CollisionShape::cuboid(Vec3::new(0.2, 1.5, 0.2));
+        hedge.leaves = Some(r::SharedShape::cuboid(2.0, 1.0, 2.0));
+        p.add_static(
+            StaticKey::Object(4),
+            &hedge,
+            Vec3::new(1.5, 1.5, 6.0),
+            Quat::IDENTITY,
+        );
+        p.step(DT);
+        let mut c = Character::new(Vec3::ZERO);
+        walk(&p, &mut c, Vec3::new(0.0, 0.0, 4.0), 3.0);
+        assert!(c.position.z < 4.0, "through the leaves: {}", c.position);
+        assert!(c.position.z > 3.0, "short of them: {}", c.position);
     }
 
     /// A car with a flat load bed 1 m up over its back half, a 40 kg
@@ -10773,10 +11215,11 @@ mod tests {
     #[test]
     fn steps_over_a_loose_piece_lying_in_the_way() {
         let mut p = ready();
-        // A plank 0.25 m thick knocked down across her way at z = 3, as
-        // a static of its height is stepped over.
-        let plank = LoosePiece::block(None, Vec3::ZERO, Vec3::new(2.0, 0.125, 0.15), 30.0);
-        let at = Mat4::from_translation(Vec3::new(0.0, 0.13, 3.0));
+        // A board 0.1 m thick knocked down across her way at z = 3, as
+        // a static of its height is stepped over (the capsule's round
+        // bottom, 0.1 m up).
+        let plank = LoosePiece::block(None, Vec3::ZERO, Vec3::new(2.0, 0.05, 0.15), 30.0);
+        let at = Mat4::from_translation(Vec3::new(0.0, 0.06, 3.0));
         let id = p.add_debris(&plank, at, Vec3::ZERO, Vec3::ZERO);
         for _ in 0..60 {
             p.step(DT);
@@ -12972,6 +13415,120 @@ mod tests {
         assert!(p.vehicle_speed(id).abs() < 0.5, "{}", p.vehicle_speed(id));
         p.remove_vehicle(id);
         assert!(p.vehicle_transform(id).is_none());
+    }
+
+    // The 360's AI copy (0x82188B08) sets these fields and keeps the
+    // record's others.
+    #[test]
+    fn the_ai_copy_sets_the_360s_constants() {
+        let own = CarHandling {
+            top: 120.0 / 3.6,
+            reverse_top: 30.0 / 3.6,
+            handling: Some(crate::tuning::Handling {
+                steer_lock: 0.6,
+                steer_speed: 3.0,
+                high_speed_loss: 0.3,
+                inertia: 0.5,
+                low_speed: 7.0,
+                ..crate::tuning::Handling::DEFAULT
+            }),
+            tyres: Some(Tyres {
+                brake: (7.0, 6.0),
+                emergency: (2.0, 2.0),
+                rolling: (0.4, 0.4),
+                side: (1.2, 1.3),
+                high_speed_grip: 0.8,
+                sway: 0.7,
+                ..Tyres::DEFAULT
+            }),
+            engine: Some(EngineTuning {
+                radius: 0.39,
+                split: 0.6,
+                ..EngineTuning::DEFAULT
+            }),
+        };
+        let ai = own.ai();
+        let e = ai.engine.expect("set");
+        assert_eq!(e.torque, 300.0);
+        assert_eq!(e.rpm, (1000.0, 5000.0, 8000.0));
+        assert_eq!((e.upshift, e.downshift, e.slip), (7000.0, 3000.0, 2000.0));
+        assert_eq!((e.clutch_delay, e.primary, e.reverse), (0.5, 5.0, 1.0));
+        assert_eq!(e.gears, [2.0, 1.4, 1.0, 0.6, 0.4]);
+        assert_eq!(e.torque_at, (1.0, 1.0));
+        // Not set by the AI copy: the wheels' radii and the drive split.
+        assert_eq!((e.radius, e.split), (0.39, 0.6));
+        assert_eq!(ai.top, 200.0 / 3.6);
+        assert_eq!(ai.reverse_top, 50.0 / 3.6);
+        let h = ai.handling.expect("set");
+        assert_eq!(
+            (h.steer_speed, h.inertia, h.high_speed_loss, h.steer_lock),
+            (1.0, -1.0, 0.0, 1.0)
+        );
+        assert_eq!(h.low_speed, 7.0);
+        let t = ai.tyres.expect("set");
+        assert_eq!(t.brake, (5.0, 5.0));
+        assert_eq!(t.emergency, (1.0, 1.0));
+        assert_eq!(t.rolling, (0.05, 0.05));
+        assert_eq!(t.side, (2.0, 2.0));
+        assert_eq!(t.high_speed_grip, 1.5);
+        assert_eq!(t.sway, 0.7);
+    }
+
+    // As 0x8218A6F0: an AI driver puts a car on the AI handling once; an
+    // empty seat leaves it there; a player puts its own record back.
+    #[test]
+    fn a_player_taking_the_wheel_gets_the_cars_own_handling_back() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        let spec = car();
+        let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let own = |p: &Physics| {
+            let v = p.vehicles[id.0].as_ref().expect("car");
+            (v.top, v.reverse_top, v.handling, v.tyres)
+        };
+        let before = own(&p);
+        assert!(!p.set_driver(id, Some(Driver::Player)));
+        assert!(!p.set_driver(id, None));
+        assert!(p.set_driver(id, Some(Driver::Ai)));
+        assert!(p.ai_handling(id));
+        assert_eq!(own(&p).0, 200.0 / 3.6);
+        assert_eq!(own(&p).3.expect("tyres").side, (2.0, 2.0));
+        assert!(!p.set_driver(id, Some(Driver::Ai)));
+        assert!(!p.set_driver(id, None));
+        assert!(p.ai_handling(id));
+        assert!(p.set_driver(id, Some(Driver::Player)));
+        assert!(!p.ai_handling(id));
+        assert_eq!(own(&p), before);
+    }
+
+    // 0x821A0390: each swap sets the engine from the record applied and
+    // starts the gearbox over (first gear, the clutch free, idle rpm).
+    #[test]
+    fn a_swap_sets_the_engine_and_starts_the_gearbox_over() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let own_engine = p.vehicles[id.0].as_ref().expect("car").engine;
+        {
+            let v = p.vehicles[id.0].as_mut().expect("car");
+            v.gearbox.gear = 3;
+            v.gearbox.clutch = 0.4;
+            v.gearbox.rpm = 6000.0;
+        }
+        assert!(p.set_driver(id, Some(Driver::Ai)));
+        let v = p.vehicles[id.0].as_ref().expect("car");
+        assert_eq!(v.engine.expect("engine").torque, 300.0);
+        assert_eq!(
+            (v.gearbox.gear, v.gearbox.clutch, v.gearbox.rpm),
+            (1, 0.0, 1000.0)
+        );
+        let v = p.vehicles[id.0].as_mut().expect("car");
+        v.gearbox.gear = 4;
+        assert!(p.set_driver(id, Some(Driver::Player)));
+        let v = p.vehicles[id.0].as_ref().expect("car");
+        assert_eq!(v.engine, own_engine);
+        let idle = own_engine.expect("engine").rpm.0;
+        assert_eq!((v.gearbox.gear, v.gearbox.rpm), (1, idle));
     }
 
     // A car whose template gives its brakes and lock slows as the 360

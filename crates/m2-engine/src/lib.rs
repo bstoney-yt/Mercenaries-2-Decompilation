@@ -15,10 +15,14 @@
 
 pub mod ai;
 pub mod ai_anchor;
+pub mod ai_board;
 pub mod ai_close;
 pub mod ai_cover;
 pub mod ai_dither;
+pub mod ai_goals;
+pub mod ai_mover;
 pub mod ai_plan;
+pub mod ai_plan_run;
 pub mod ai_sense;
 pub mod ai_target;
 pub mod aim_sweep;
@@ -35,6 +39,7 @@ pub mod blend;
 pub mod boat_attack;
 pub mod camera_blend;
 pub mod camera_focus;
+pub mod camera_shake;
 pub mod car_attack;
 pub mod car_driver;
 pub mod collision_layers;
@@ -71,6 +76,7 @@ pub mod osprey_mesh;
 pub mod pad_camera;
 pub mod part_runner;
 pub mod particles;
+pub mod path_curve;
 pub mod path_move;
 pub mod path_search;
 pub mod physics;
@@ -86,6 +92,7 @@ pub mod road_population;
 pub mod road_ring;
 pub mod run_over;
 pub mod scatter;
+pub mod sea;
 pub mod seats;
 pub mod social_use;
 pub mod sound_gears;
@@ -94,6 +101,7 @@ pub mod spawn_sound;
 pub mod stagger;
 pub mod stand_idle;
 pub mod standin;
+pub mod stimulus;
 pub mod stream;
 pub mod surface;
 pub mod tank_attack;
@@ -122,8 +130,8 @@ pub use model::{
     StateMessage,
 };
 pub use physics::{
-    Breakup, Character, CollisionShape, DebrisId, Loose, LoosePiece, Physics, RagdollId, StaticKey,
-    VehicleControls, VehicleId,
+    Breakup, Character, CollisionShape, DebrisId, Driver, Loose, LoosePiece, Physics, RagdollId,
+    StaticKey, VehicleControls, VehicleId,
 };
 pub use stream::{Frustum, World, WorldSettings, WorldStats};
 pub use technique::Technique;

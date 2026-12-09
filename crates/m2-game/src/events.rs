@@ -15,6 +15,33 @@
 //!
 //! What each kind's parameters mean is read from how the scripts call it
 //! (see `wad -- calls`); the readings are noted per kind below.
+//!
+//! **From the 360 code** ([`docs/fidelity/script-events.md`](../../../docs/fidelity/script-events.md)):
+//! - `Event.<Kind>` is the kind's index in the table at 0x82B76898
+//!   ([`KINDS`], 44 kinds, each with its channel). There is no
+//!   `TimerAbsolute` or `ObjectDamage`; any other name is nil.
+//! - `Create(kind, params, callback, data, keep)`: a kind that isn't a
+//!   number is an error; parameters its parse can't use make nothing and
+//!   answer nil. The id is channel << 16 | a 16-bit serial that skips 0
+//!   and ids in use. `keep` true keeps the event through a level load
+//!   ([`Events::drop_unkept`], 0x8230A5A8).
+//! - Callbacks run channel by channel in [`CHANNEL_ORDER`], the newest
+//!   event first in each, the posts (16) then the polled kinds (7) last
+//!   (0x8234A7D0).
+//! - `Event.Post` queues at most 60 till the next update (0x823584F8).
+//! - `TimerRelative { seconds, realTime }` counts real time with
+//!   `realTime` true, else game time (0x82355480).
+//!
+//! **Invented:** an index past the table answers nil; the GUI's four
+//! names the port fires itself ([`ENGINE_FIRED`]) stay `Event` names
+//! until the GUI's own event tables are ported; the game's own posts
+//! share the 60 cap. **Not ported:** the 360 tests each message on a bus
+//! against the channel's events, so a persistent event fires once per
+//! message, and a callback's new event on a later channel is tested the
+//! same frame; here every event is checked against the world once an
+//! update, before any callback runs. The port has no level load and no
+//! pause, so nothing calls [`Events::drop_unkept`] yet and the mission
+//! passes one clock for both.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -215,40 +242,104 @@ fn button_args(button: &str) -> (Vec<Value>, Vec<&'static str>) {
     (vec![Value::Number(0.0)], words)
 }
 
-/// The kinds the scripts use, by how often.
-pub const KINDS: [&str; 23] = [
-    "TimerRelative",
+/// The 360's event kinds, by `Event.<Kind>` index, with each one's
+/// channel (from the 360 code: the table at 0x82B76898, 12 bytes an entry:
+/// name, factory, channel). There is no `TimerAbsolute` or `ObjectDamage`.
+pub const KINDS: [(&str, u8); 44] = [
+    ("ObjectHealth", 7),
+    ("ObjectHealthLessThan", 0),
+    ("ObjectDeath", 2),
+    ("ObjectDelete", 1),
+    ("ObjectProximity", 7),
+    ("Boundary", 7),
+    ("ObjectInSeat", 4),
+    ("ObjectWinched", 9),
+    ("ObjectTowed", 10),
+    ("ObjectHibernation", 7),
+    ("ObjectIsReady", 7),
+    ("ObjectIsGrounded", 7),
+    ("ObjectPhysicsEvent", 15),
+    ("ObjectIsVisible", 7),
     // Every update, in the mission's scripts too: the support manager's
     // recruit cooldowns count with it (`SupportTimer`, which takes
     // `GuiGameTimer`, there being one), and a soldier delivery's crew is
     // free for the next call 12 s after she calls it.
-    "GuiUpdate",
-    "GuiGameTimer",
-    "ObjectHibernation",
-    "Boundary",
-    "ObjectDeath",
-    "ObjectProximity",
-    "ObjectInSeat",
-    "ScriptEvent",
-    "ObjectHealth",
-    "ContextAction",
-    "ObjectIsReady",
-    "TimerAbsolute",
-    "ObjectDamage",
-    "GameStateChange",
-    "ObjectWinched",
-    "ObjectIsVisible",
-    "ObjectDelete",
-    "HumanStateTransition",
-    "ObjectPhysicsEvent",
-    "WeaponEvent",
-    "ObjectIsGrounded",
-    "ObjectHealthLessThan",
+    ("GuiUpdate", 7),
+    ("GuiAmmoUpdate", 7),
+    ("GuiMinimapUpdate", 7),
+    ("GuiHealthUpdate", 7),
+    ("GuiVehicleHealthUpdate", 7),
+    ("GuiReticleUpdate", 7),
+    ("GuiPauseStateChange", 5),
+    ("GuiAnimateUpdate", 7),
+    ("GuiWeaponEquippedUpdate", 7),
+    ("GuiSupportMenuEnter", 5),
+    ("GuiSeatMenuEnter", 5),
+    ("GuiGameStateChange", 5),
+    ("GuiPlayerReceiveDamage", 0),
+    ("GuiVehicleNameUpdate", 4),
+    ("GuiVehicleDisguiseUpdate", 7),
+    ("GuiGameTimer", 7),
+    ("TimerRelative", 7),
+    ("GameStateChange", 5),
+    ("Player", 5),
+    ("ContextAction", 6),
+    ("AirstrikeDeliveryReady", 8),
+    ("AnimationEvent", 11),
+    ("HumanStateTransition", 14),
+    ("Minigame", 7),
+    ("HumanActionComplete", 13),
+    ("Button", 7),
+    ("Movie", 7),
+    ("HumanAnimationNearlyCompleted", 7),
+    ("ScriptEvent", 16),
+    ("WeaponEvent", 17),
 ];
 
-/// Kinds the game delivers itself through `Event.__m2_fire` (besides
-/// every `Gui...` kind), never checked against the world: not reported
-/// as unhandled.
+/// The channels in the order the frame's update goes through them (from
+/// the 360 code: 0x8234A7D0): the message buses, then the posts (16),
+/// then the polled kinds (7). Channel 3 has no kind.
+pub const CHANNEL_ORDER: [u8; 17] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 17, 16, 7];
+
+/// The polled channel and the posts' channel.
+pub const POLLED: u8 = 7;
+pub const POSTS: u8 = 16;
+
+/// How many `Event.Post`s the queue holds till the next update (from the
+/// 360 code: 0x823584F8); later ones are dropped.
+pub const POST_CAP: usize = 60;
+
+/// The index `Event.<name>` is, if the 360 has such a kind.
+pub fn kind_index(name: &str) -> Option<usize> {
+    KINDS.iter().position(|(n, _)| *n == name)
+}
+
+/// The channel of the kind named `name`.
+pub fn channel_of(name: &str) -> Option<u8> {
+    KINDS.iter().find(|(n, _)| *n == name).map(|&(_, c)| c)
+}
+
+/// The name of kind `index`.
+fn kind_name(index: usize) -> Option<&'static str> {
+    KINDS.get(index).map(|&(n, _)| n)
+}
+
+/// Where a kind's channel comes in the update: [`CHANNEL_ORDER`]'s place,
+/// and after them all for the names only the port fires
+/// ([`ENGINE_FIRED`]).
+fn channel_rank(name: &str) -> usize {
+    channel_of(name)
+        .and_then(|c| CHANNEL_ORDER.iter().position(|&o| o == c))
+        .unwrap_or(CHANNEL_ORDER.len())
+}
+
+/// Names the GUI's widgets wait on that are no `Event` kind on the 360:
+/// the engine sends them to the GUI as its own event tables (`EventType`
+/// "TogglePDA" at 0x8242E7A0, "ShowSaveIcon" at 0x8239BBD8), which
+/// `Widget:SetEventHandler` files under `WidgetManager.WidgetEventIndex`
+/// when `Event[name]` is nil. Invented: until that path is ported,
+/// `Event.<name>` is the name for these four, so the handlers are made
+/// as events and the game fires them through `Event.__m2_fire`.
 const ENGINE_FIRED: [&str; 4] = [
     "TogglePDA",
     "PlayerCashChanged",
@@ -258,11 +349,19 @@ const ENGINE_FIRED: [&str; 4] = [
 
 #[derive(Debug)]
 struct Pending {
+    /// Channel << 16 | serial, as the 360's ids.
     id: u32,
+    /// The order it was made in: the newest goes first in its channel.
+    seq: u64,
     kind: String,
     persistent: bool,
-    /// For persistent timers: when it last fired.
+    /// Made with `Create`'s last argument true: it survives a level load
+    /// ([`Events::drop_unkept`]).
+    keep: bool,
+    /// For persistent timers: when it last fired, on the game clock and
+    /// on the real one.
     last: f64,
+    last_real: f64,
     /// For conditions: whether it held at the last check, so persistent
     /// events fire as it starts to hold, not every frame.
     held: bool,
@@ -326,7 +425,10 @@ impl std::fmt::Debug for LuaHandle {
 
 #[derive(Debug, Default)]
 struct Store {
-    next_id: u32,
+    /// The last serial given (the 360's 16-bit counter at manager+0xD8).
+    serial: u16,
+    /// Events made so far, for their order.
+    made: u64,
     pending: Vec<Pending>,
     /// The pending events' values, by id ([`Live`]): a table of the
     /// scripts' state, made as the library is installed.
@@ -346,6 +448,9 @@ struct Store {
     now: f64,
     /// The game is paused: `GuiGameTimer` passes 0 ([`Events::set_game_paused`]).
     paused: bool,
+    /// Real time, seconds: the clock `TimerRelative`'s with `realTime`
+    /// true count.
+    real_now: f64,
     /// The Lua state, for the strings minigames answer with.
     lua: LuaRef,
     /// Kinds pending events were made of that [`check`] doesn't know
@@ -364,6 +469,21 @@ impl std::fmt::Debug for LuaRef {
 }
 
 impl Store {
+    /// A new event's id: its channel << 16 | the next serial, which skips
+    /// 0 and any id still in use (from the 360 code: 0x8234A610).
+    fn new_id(&mut self, channel: u8) -> u32 {
+        loop {
+            self.serial = self.serial.wrapping_add(1);
+            if self.serial == 0 {
+                continue;
+            }
+            let id = u32::from(channel) << 16 | u32::from(self.serial);
+            if !self.pending.iter().any(|p| p.id == id) && !self.deleted.contains(&id) {
+                return id;
+            }
+        }
+    }
+
     /// A pending event's values, read out of the scripts' table.
     fn live(&self, p: &Pending) -> Option<Live> {
         Live::of(self.kept.as_ref()?, p.id)
@@ -402,40 +522,61 @@ impl Events {
             s.kept = Some(lua.create_table()?);
         }
         let event = lua.create_table()?;
-        for kind in KINDS {
-            event.set(kind, kind)?;
+        // `Event.<Kind>` is the kind's index (from the 360 code: the
+        // table at 0x82B76898).
+        for (i, (kind, _)) in KINDS.iter().enumerate() {
+            event.set(*kind, i)?;
         }
         for (name, persistent) in [("Create", false), ("CreatePersistent", true)] {
             let store = Rc::clone(&self.store);
             event.set(
                 name,
                 safe_function(lua, move |lua, args| {
+                    let nil = || Ok(MultiValue::from_vec(vec![Value::Nil]));
                     let mut args = args.into_iter();
+                    // From the 360 code (0x823582A0): the kind must be a
+                    // number. Invented: one past the table makes nothing.
                     let kind = match args.next() {
-                        Some(Value::String(s)) => s.to_string_lossy(),
+                        Some(Value::Integer(i)) => usize::try_from(i).ok().map(kind_name),
+                        Some(Value::Number(n)) if n.fract() == 0.0 && n >= 0.0 => {
+                            Some(kind_name(n as usize))
+                        }
+                        Some(Value::String(s))
+                            if let Some(&n) =
+                                ENGINE_FIRED.iter().find(|n| **n == s.to_string_lossy()) =>
+                        {
+                            Some(Some(n))
+                        }
                         other => {
                             return Err(mlua::Error::runtime(format!(
-                                "Event.{name}: unknown event kind {other:?}"
+                                "Event.{name}: kind must be a number, not {other:?}"
                             )));
                         }
                     };
-                    let params = match args.next() {
-                        Some(Value::Table(t)) => t,
-                        _ => {
-                            return Err(mlua::Error::runtime(format!(
-                                "Event.{name}({kind}): parameters must be a table"
-                            )));
-                        }
+                    let Some(Some(kind)) = kind else {
+                        return nil();
+                    };
+                    let kind = kind.to_owned();
+                    // A kind's parse failing makes nothing: Create answers
+                    // nil (from the 360 code: 0x8234A610). The port's
+                    // parse is only that the parameters are a table.
+                    let Some(Value::Table(params)) = args.next() else {
+                        return nil();
                     };
                     let callback = args.next().unwrap_or(Value::Nil);
                     let data = match args.next() {
                         Some(Value::Table(t)) => Some(t),
                         _ => None,
                     };
+                    // The last argument, as a boolean (flag 0x40): kept
+                    // through a level load.
+                    let keep =
+                        !matches!(args.next(), None | Some(Value::Nil | Value::Boolean(false)));
                     let mut s = store.borrow_mut();
-                    s.next_id += 1;
-                    let id = s.next_id;
-                    let now = s.now;
+                    let id = s.new_id(channel_of(&kind).unwrap_or(0xFF));
+                    s.made += 1;
+                    let seq = s.made;
+                    let (now, real_now) = (s.now, s.real_now);
                     if crate::script::stub_args() && !kind.starts_with("Gui") {
                         let shown: Vec<String> = params
                             .clone()
@@ -455,9 +596,12 @@ impl Events {
                     }
                     s.pending.push(Pending {
                         id,
+                        seq,
                         kind,
                         persistent,
+                        keep,
                         last: now,
+                        last_real: real_now,
                         held: false,
                         held_by: BTreeSet::new(),
                         rode: std::collections::BTreeMap::new(),
@@ -511,10 +655,14 @@ impl Events {
                     let data = data.unwrap_or(Value::Nil);
                     let name = name.to_string_lossy();
                     let mut s = store.borrow_mut();
-                    if s.relay.contains(&name) {
-                        s.relayed.push((name.clone(), data.clone()));
+                    // The queue holds 60 till the next update; later
+                    // posts are dropped (from the 360 code: 0x823584F8).
+                    if s.posted.len() < POST_CAP {
+                        if s.relay.contains(&name) {
+                            s.relayed.push((name.clone(), data.clone()));
+                        }
+                        s.posted.push((name, data));
                     }
-                    s.posted.push((name, data));
                     // From the 360 code (0x82358470): true once it has a
                     // name and something to send with it, else false.
                     return Ok(MultiValue::from_vec(vec![Value::Boolean(has_data)]));
@@ -538,9 +686,11 @@ impl Events {
                 let extra: Vec<Value> = args.collect();
                 let hits: Vec<(Value, Option<Table>)> = {
                     let mut s = store.borrow_mut();
+                    // Newest first, as in each channel.
                     let hits = s
                         .pending
                         .iter()
+                        .rev()
                         .filter(|p| p.kind == kind)
                         .filter_map(|p| s.live(p))
                         .map(|h| (h.callback, h.data))
@@ -565,12 +715,17 @@ impl Events {
                 Ok(MultiValue::from_vec(vec![Value::Integer(ran)]))
             })?,
         )?;
-        // Kinds not listed (`Event.Minigame`) read as their own name, so
-        // events of them can be made and simply never fire.
+        // Any other name is nil, as on the 360, but for the names only
+        // the port fires ([`ENGINE_FIRED`]), which read as themselves.
         let meta = lua.create_table()?;
         meta.set(
             "__index",
-            lua.create_function(|_, (_, k): (Value, Value)| Ok(k))?,
+            lua.create_function(|_, (_, k): (Value, Value)| {
+                Ok(match &k {
+                    Value::String(s) if ENGINE_FIRED.iter().any(|n| *n == s.to_string_lossy()) => k,
+                    _ => Value::Nil,
+                })
+            })?,
         )?;
         event.set_metatable(Some(meta))?;
         lua.globals().set("Event", event)?;
@@ -721,8 +876,25 @@ impl Events {
     }
 
     /// Posts `name` with `data`, as `Event.Post(name, data)` does.
+    /// It shares the scripts' queue and its cap of [`POST_CAP`]
+    /// (inferred).
     pub fn post_data(&self, name: &str, data: Value) {
-        self.store.borrow_mut().posted.push((name.to_owned(), data));
+        let mut s = self.store.borrow_mut();
+        if s.posted.len() < POST_CAP {
+            s.posted.push((name.to_owned(), data));
+        }
+    }
+
+    /// A level load: deletes every event made without `Create`'s last
+    /// argument true (from the 360 code: 0x82212468 calls 0x8230A5A8
+    /// before the scripts' `LoadLevel`). Returns how many went.
+    pub fn drop_unkept(&self) -> usize {
+        let mut s = self.store.borrow_mut();
+        let gone: Vec<u32> = s.pending.iter().filter(|p| !p.keep).map(|p| p.id).collect();
+        s.pending.retain(|p| p.keep);
+        s.deleted.extend(gone.iter().copied());
+        s.forget(&gone);
+        gone.len()
     }
 
     /// Copies the scripts' own `Event.Post`s of `names` out as well, for
@@ -739,9 +911,6 @@ impl Events {
         std::mem::take(&mut self.store.borrow_mut().relayed)
     }
 
-    /// Advances game time by `dt` seconds and fires every event whose
-    /// condition holds. Callbacks run after the checks, so events they
-    /// create wait for the next update. Returns the callbacks that failed.
     /// Whether the game is paused: from the 360 code, `GuiGameTimer`
     /// passes the game's frame time (0x83133EF0), which is 0 while paused,
     /// where `GuiUpdate` and `GuiAnimateUpdate` pass the real one.
@@ -749,9 +918,13 @@ impl Events {
         self.store.borrow_mut().paused = paused;
     }
 
+    /// Advances game time by `dt` seconds and fires every event whose
+    /// condition holds. Callbacks run after the checks, so events they
+    /// create wait for the next update. Returns the callbacks that failed.
+    /// Real time passes as game time does.
     pub fn update(&self, dt: f64, world: &dyn World) -> Vec<EventError> {
         let (accepted, mut errors) = self.filter_posts();
-        let fired = self.due(dt, world, &accepted);
+        let fired = self.due(dt, dt, world, &accepted);
         errors.extend(fire(&self.store, fired));
         errors
     }
@@ -760,8 +933,20 @@ impl Events {
     /// borrowed only while the conditions are checked, so callbacks can
     /// move, spawn and kill.
     pub fn update_shared<W: World>(&self, dt: f64, world: &RefCell<W>) -> Vec<EventError> {
+        self.update_shared_clocks(dt, dt, world)
+    }
+
+    /// [`Events::update_shared`] with the game clock (`dt`: scaled, and 0
+    /// while paused) and the real one (`real_dt`) apart, as the 360's
+    /// frame clock keeps them (+0x1C and +0x20 of `*0x8313418C`).
+    pub fn update_shared_clocks<W: World>(
+        &self,
+        dt: f64,
+        real_dt: f64,
+        world: &RefCell<W>,
+    ) -> Vec<EventError> {
         let (accepted, mut errors) = self.filter_posts();
-        let fired = self.due(dt, &*world.borrow(), &accepted);
+        let fired = self.due(dt, real_dt, &*world.borrow(), &accepted);
         errors.extend(fire(&self.store, fired));
         errors
     }
@@ -807,13 +992,16 @@ impl Events {
         (accepted, errors)
     }
 
-    fn due(&self, dt: f64, world: &dyn World, accepted: &Accepted) -> Vec<Fired> {
+    fn due(&self, dt: f64, real_dt: f64, world: &dyn World, accepted: &Accepted) -> Vec<Fired> {
         // The world is borrowed and unchanged while the events are checked.
         let _memo = LabelMemo::start();
         {
             let mut s = self.store.borrow_mut();
             s.now += dt;
-            let now = s.now;
+            s.real_now += real_dt;
+            let (now, real_now) = (s.now, s.real_now);
+            // Each event's place in the order its callbacks run.
+            let mut seqs: HashMap<u32, u64> = HashMap::new();
             let posted = std::mem::take(&mut s.posted);
             s.deleted.clear();
             let mut fired = Vec::new();
@@ -826,7 +1014,8 @@ impl Events {
                 };
                 // The wildcard characters stand for her ([`with_wildcards`]).
                 with_wildcards(&mut h, &p, world);
-                let checked = check(&p, &h, (now, s.paused), &posted, accepted, world);
+                seqs.insert(p.id, p.seq);
+                let checked = check(&p, &h, (now, real_now, s.paused), &posted, accepted, world);
                 let extra = match checked {
                     Check::Fire(extra) => Some(vec![extra]),
                     Check::FireWords(mut extra, words) => {
@@ -1013,10 +1202,13 @@ impl Events {
                             // delay off the time counted, 0x82355480
                             // counts on from there), so it keeps its rate
                             // whatever the frame length.
-                            p.last = match (p.kind.as_str(), number(&h.params, 1)) {
-                                ("TimerRelative", Some(delay)) => p.last + delay,
-                                _ => now,
-                            };
+                            match (p.kind.as_str(), number(&h.params, 1)) {
+                                ("TimerRelative", Some(delay)) if real_time(&h.params) => {
+                                    p.last_real += delay;
+                                }
+                                ("TimerRelative", Some(delay)) => p.last += delay,
+                                _ => p.last = now,
+                            }
                             keep.push(p);
                         }
                     }
@@ -1038,23 +1230,15 @@ impl Events {
                 before.into_iter().filter(|id| !stay.contains(id)).collect()
             };
             s.forget(&gone);
-            // Proximities that hold at once go newest first: OilCon002's
-            // transit teleports her, and its arrival check (made as the
-            // trip began) is to end the trip before the older one that
-            // cancels it once she is 20 m from the helicopter (its
-            // `fOnComplete` deletes that one). Inferred from the scripts;
-            // the engine's own order is not read.
-            let slots: Vec<usize> = (0..fired.len())
-                .filter(|&i| fired[i].1 == "ObjectProximity")
-                .collect();
-            let mut near: Vec<Fired> = slots
-                .iter()
-                .map(|&i| std::mem::take(&mut fired[i]))
-                .collect();
-            near.sort_by_key(|f| std::cmp::Reverse(f.0));
-            for (slot, f) in slots.into_iter().zip(near) {
-                fired[slot] = f;
-            }
+            // The callbacks run channel by channel in the 360's order,
+            // newest first in each, the polled kinds last (from the 360
+            // code: 0x8234A7D0). Each event's own fires keep their order.
+            fired.sort_by_key(|f| {
+                (
+                    channel_rank(&f.1),
+                    std::cmp::Reverse(seqs.get(&f.0).copied().unwrap_or(0)),
+                )
+            });
             fired
         }
     }
@@ -1511,7 +1695,7 @@ fn health_comparison(s: &str) -> Option<(bool, bool, bool)> {
 fn check(
     p: &Pending,
     h: &Live,
-    (now, paused): (f64, bool),
+    (now, real_now, paused): (f64, f64, bool),
     posted: &[(String, Value)],
     accepted: &Accepted,
     world: &dyn World,
@@ -1519,12 +1703,21 @@ fn check(
     let no = Check::Holds(false, Vec::new());
     let id = guid_value;
     match p.kind.as_str() {
-        // { seconds }: that long after it was made (persistent: every
-        // that long).
-        "TimerRelative" => match number(&h.params, 1) {
-            Some(delay) if now - p.last >= delay => Check::Fire(Vec::new()),
-            _ => no,
-        },
+        // { seconds, realTime }: that long after it was made (persistent:
+        // every that long), on the game clock, or with `realTime` true on
+        // the real one (from the 360 code: parse 0x82355408, test
+        // 0x82355480).
+        "TimerRelative" => {
+            let (clock, last) = if real_time(&h.params) {
+                (real_now, p.last_real)
+            } else {
+                (now, p.last)
+            };
+            match number(&h.params, 1) {
+                Some(delay) if clock - last >= delay => Check::Fire(Vec::new()),
+                _ => no,
+            }
+        }
         // { object }: when it dies or is removed; passes the object. A
         // filter or label names several, each firing as it dies (a
         // Destroy objective counts its targets this way).
@@ -2060,6 +2253,14 @@ fn check(
     }
 }
 
+/// `TimerRelative`'s second parameter: whether it counts real time.
+fn real_time(params: &Table) -> bool {
+    !matches!(
+        params.raw_get::<Value>(2),
+        Ok(Value::Nil | Value::Boolean(false)) | Err(_)
+    )
+}
+
 /// Calls `f` with the event's data unpacked, then `extra`.
 fn call(f: &Function, data: Option<&Table>, extra: Vec<Value>) -> mlua::Result<()> {
     let mut args: Vec<Value> = match data {
@@ -2419,7 +2620,8 @@ mod tests {
         world.anims.push((0.75, 1, "CinematicEnd".into()));
         events.update(0.5, &world);
         events.update(0.5, &world);
-        assert_eq!(log(&host), ["start fade", "end 1"]);
+        // Both in one update, on one channel: the newest first.
+        assert_eq!(log(&host), ["end 1", "start fade"]);
         assert!(events.take_unhandled().is_empty());
     }
 
@@ -2473,9 +2675,9 @@ mod tests {
         let (host, events) = setup();
         host.lua()
             .load(
-                "Event.Create('Player', { 1, 'Human', 'Enter' }, function(a) \
+                "Event.Create(Event.Player, { 1, 'Human', 'Enter' }, function(a) \
                  table.insert(log, 'on foot ' .. a) end, { 'teleport' }) \
-                 Event.Create('Player', { 1, 'Vehicle', 'Exit' }, function() \
+                 Event.Create(Event.Player, { 1, 'Vehicle', 'Exit' }, function() \
                  table.insert(log, 'out') end)",
             )
             .exec()
@@ -2489,7 +2691,8 @@ mod tests {
         world.seats.clear();
         events.update(0.5, &world);
         events.update(0.5, &world);
-        assert_eq!(log(&host), ["on foot teleport", "out"]);
+        // Both on channel 5: the newest first.
+        assert_eq!(log(&host), ["out", "on foot teleport"]);
         assert!(events.take_unhandled().is_empty());
     }
 
@@ -2797,8 +3000,9 @@ mod tests {
                     ids[i] = Event.Create(Event.ScriptEvent, { "Go" },
                         function(self) fired = fired + self.n end, { { n = 1 } })
                 end
+                never = {}
                 for i = 1, 6000 do
-                    Event.CreatePersistent(Event.ScriptEvent, { "Never" }, function() end, {})
+                    never[i] = Event.CreatePersistent(Event.ScriptEvent, { "Never" }, function() end, {})
                 end"#,
             )
             .exec()
@@ -2817,7 +3021,7 @@ mod tests {
         let kept = events.store.borrow().kept.clone().unwrap();
         assert_eq!(kept.pairs::<Value, Value>().count(), 6000);
         host.lua()
-            .load("for id = 6001, 12000 do Event.Delete(id) end")
+            .load("for _, id in ipairs(never) do assert(Event.Delete(id)) end")
             .exec()
             .unwrap();
         assert!(events.is_empty());
@@ -2949,19 +3153,143 @@ mod tests {
     }
 
     #[test]
+    fn a_kind_is_its_index_in_the_360s_table() {
+        let (host, _events) = setup();
+        let get =
+            |k: &str| -> Value { host.lua().load(format!("return Event.{k}")).eval().unwrap() };
+        assert_eq!(get("ObjectHealth"), Value::Integer(0));
+        assert_eq!(get("TimerRelative"), Value::Integer(30));
+        assert_eq!(get("ScriptEvent"), Value::Integer(42));
+        assert_eq!(get("WeaponEvent"), Value::Integer(43));
+        assert_eq!(KINDS.len(), 44);
+        // The 360 has neither.
+        assert_eq!(get("TimerAbsolute"), Value::Nil);
+        assert_eq!(get("ObjectDamage"), Value::Nil);
+        // The GUI's own names, fired by the port, read as themselves.
+        assert!(matches!(get("TogglePDA"), Value::String(s) if s == "TogglePDA"));
+    }
+
+    #[test]
+    fn a_failed_create_answers_nil_and_ids_name_their_channel() {
+        let (host, events) = setup();
+        let ids: Vec<Value> = host
+            .lua()
+            .load(
+                "return Event.Create(Event.TimerRelative, 5, print), \
+                 Event.Create(44, {}, print), \
+                 Event.Create(Event.TimerRelative, { 5 }, print), \
+                 Event.CreatePersistent(Event.ScriptEvent, { 'Go' }, print)",
+            )
+            .eval::<MultiValue>()
+            .unwrap()
+            .into_vec();
+        assert_eq!(ids[0], Value::Nil, "parameters not a table");
+        assert_eq!(ids[1], Value::Nil, "no kind 44");
+        assert_eq!(as_id(&ids[2]), Some(7 << 16 | 1));
+        assert_eq!(as_id(&ids[3]), Some(16 << 16 | 2));
+        assert_eq!(events.len(), 2);
+        // No kind at all is an error, as the 360's check for a number.
+        assert!(
+            host.lua()
+                .load("Event.Create(Event.TimerAbsolute, { 5 }, print)")
+                .exec()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn callbacks_run_by_channel_newest_first_and_polled_kinds_last() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "local function note(s) return function() table.insert(log, s) end end \
+                 Event.Create(Event.TimerRelative, { 0 }, note('timer a')) \
+                 Event.Create(Event.ScriptEvent, { 'Go' }, note('post a')) \
+                 Event.Create(Event.ObjectDeath, { 9 }, note('death')) \
+                 Event.Create(Event.TimerRelative, { 0 }, note('timer b')) \
+                 Event.Create(Event.ScriptEvent, { 'Go' }, note('post b'))",
+            )
+            .exec()
+            .unwrap();
+        let world = TestWorld {
+            dead: vec![9],
+            ..TestWorld::default()
+        };
+        events.post("Go");
+        events.update(0.1, &world);
+        // Channel 2, then the posts (16), then the polled (7).
+        assert_eq!(
+            log(&host),
+            ["death", "post b", "post a", "timer b", "timer a"]
+        );
+    }
+
+    #[test]
+    fn the_post_queue_holds_60_till_the_next_update() {
+        let (host, events) = setup();
+        host.lua()
+            .load("for i = 1, 70 do Event.Post('Go', { i }) end")
+            .exec()
+            .unwrap();
+        assert_eq!(events.store.borrow().posted.len(), POST_CAP);
+        events.post("Late");
+        assert_eq!(events.store.borrow().posted.len(), POST_CAP);
+        events.update(0.1, &TestWorld::default());
+        events.post("Next");
+        assert_eq!(events.store.borrow().posted.len(), 1);
+    }
+
+    #[test]
+    fn a_real_time_timer_counts_while_game_time_stands() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "Event.Create(Event.TimerRelative, { 2, true }, function() table.insert(log, 'real') end) \
+                 Event.Create(Event.TimerRelative, { 2 }, function() table.insert(log, 'game') end) \
+                 Event.CreatePersistent(Event.TimerRelative, { 1, true }, function() table.insert(log, 'tick') end)",
+            )
+            .exec()
+            .unwrap();
+        let world = RefCell::new(TestWorld::default());
+        // Paused: game time stands, real time goes on.
+        for _ in 0..4 {
+            events.update_shared_clocks(0.0, 0.5, &world);
+        }
+        // At 2 s the newer (the repeating one) goes first.
+        assert_eq!(log(&host), ["tick", "tick", "real"]);
+        events.update_shared_clocks(2.0, 0.5, &world);
+        assert_eq!(log(&host), ["tick", "tick", "real", "game"]);
+    }
+
+    #[test]
+    fn a_level_load_drops_events_not_made_to_be_kept() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "Event.Create(Event.TimerRelative, { 1 }, print, {}) \
+                 Event.CreatePersistent(Event.GuiUpdate, {}, print, {}, true) \
+                 Event.CreatePersistent(Event.GuiUpdate, {}, print, {}, false)",
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(events.drop_unkept(), 2);
+        assert_eq!(events.kinds(), ["GuiUpdate"]);
+    }
+
+    #[test]
     fn unknown_kinds_are_reported_once() {
         let (host, events) = setup();
         host.lua()
             .load(
-                "Event.Create(Event.ObjectSpotted, {}, function() end)\n\
-                 Event.Create(Event.ObjectSpotted, {}, function() end)\n\
+                "Event.Create(Event.ObjectTowed, {}, function() end)\n\
+                 Event.Create(Event.ObjectTowed, {}, function() end)\n\
                  Event.Create(Event.GuiHealthUpdate, {}, function() end)",
             )
             .exec()
             .unwrap();
         let world = TestWorld::default();
         events.update(0.1, &world);
-        assert_eq!(events.take_unhandled(), ["ObjectSpotted"]);
+        assert_eq!(events.take_unhandled(), ["ObjectTowed"]);
         events.update(0.1, &world);
         assert!(events.take_unhandled().is_empty());
         assert_eq!(events.len(), 3);

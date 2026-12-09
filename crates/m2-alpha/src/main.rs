@@ -192,6 +192,10 @@ struct Options {
     /// With `--model`: degrees to turn the models (90 shows their side).
     turn: f32,
     spawn: Option<(f32, f32)>,
+    /// `--face-deg <d>` with `--screenshot` on foot: she starts facing
+    /// that way, degrees from +z towards +x (90 is +x), the camera behind
+    /// her, so a gait walks her that way.
+    face_deg: Option<f32>,
     /// Who to play (`--hero`), over the settings'.
     hero: Option<Hero>,
     /// Online co-op (`--host`, `--join <invite>`), with `--coop-local`
@@ -477,6 +481,10 @@ struct Options {
     /// With `--mission`: try every placed pickup, crate and emplaced gun
     /// as the layers put them out ([`placed::check`]), for testing.
     placed_check: bool,
+    /// Every minute of the run, and at its end, how many people were
+    /// placed in the air and how many a fall hurt or killed soon after
+    /// ([`npc::spawn_check_line`]), for testing.
+    spawn_check: bool,
     /// With `--mission`: once the scripts offer a context action whose
     /// prompt reads this (`exit`, `talk`), put her at its object and take
     /// it with the use key, logging where she is after
@@ -896,6 +904,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     format!("--hero expects mattias, jennifer or chris, not {v}")
                 })?);
             }
+            "--face-deg" => o.face_deg = Some(value()?.parse()?),
             "--spawn" => {
                 let v = value()?;
                 let (x, z) = v.split_once(',').context("--spawn expects X,Z")?;
@@ -1068,6 +1077,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--grapple" => o.grapple = true,
             "--placed-check" => o.placed_check = true,
+            "--spawn-check" => o.spawn_check = true,
             "--context" => o.context = Some(value()?),
             "--dialog-keys" => o.dialog_keys = Some(value()?),
             "--store-keys" => {
@@ -3081,6 +3091,9 @@ fn hud_info(
     info
 }
 
+/// Woken vehicles pictured in a `--screenshot` run (`-wakeN`).
+const VEHICLE_WAKE_SHOTS: usize = 8;
+
 /// How often the GPU memory line is logged, seconds of wall clock.
 const GPU_LOG_EVERY: u64 = 60;
 
@@ -3111,6 +3124,64 @@ fn log_gpu_memory(backend: &WgpuBackend, game: &Game) {
         m.materials,
         game.scene.world.as_ref().map(|w| w.stats())
     );
+    eprintln!("gpu memory by owner: {}", gpu_owners(backend, &game.scene));
+}
+
+/// Whose models hold the textures on the GPU: per owner its models, and
+/// the textures they hold and those textures' MB (a texture two owners
+/// share counts in both), then the textures no model holds.
+fn gpu_owners(backend: &WgpuBackend, scene: &scene::Scene) -> String {
+    use std::collections::HashSet;
+    let materials = &scene.materials;
+    let mut all = HashSet::new();
+    let mut owner = |name: &str, models: &mut dyn Iterator<Item = &m2_engine::GpuModel>| {
+        let mut held = HashSet::new();
+        let mut count = 0;
+        for m in models {
+            count += 1;
+            for &id in m.material_ids() {
+                held.extend(materials.material_textures_held(id).iter().copied());
+            }
+        }
+        let bytes: u64 = (held.iter())
+            .filter_map(|&h| materials.uploaded(h))
+            .filter_map(|u| backend.texture_bytes(u.handle))
+            .sum();
+        let textures = held.len();
+        all.extend(held);
+        format!(
+            "{name} {count} models, {textures} textures {:.0} MB",
+            bytes as f64 / (1024.0 * 1024.0)
+        )
+    };
+    let island = match &scene.world {
+        Some(w) => owner("island", &mut w.gpu_models()),
+        None => owner("island", &mut std::iter::empty()),
+    };
+    let props = owner("state layers", &mut scene.props.gpu_models());
+    let moving = owner("moving", &mut scene.moving_gpu_models());
+    let flights = owner("flights", &mut scene.flights.gpu_models());
+    let asleep = (scene.vehicles.iter())
+        .filter(|v| v.model.is_unloaded())
+        .count();
+    let vehicles = owner(
+        "vehicles",
+        &mut scene
+            .vehicles
+            .iter()
+            .map(|v| &v.model)
+            .filter(|m| !m.is_unloaded()),
+    );
+    let m = backend.memory();
+    let held: u64 = (all.iter())
+        .filter_map(|&h| materials.uploaded(h))
+        .filter_map(|u| backend.texture_bytes(u.handle))
+        .sum();
+    format!(
+        "{island}; {props}; {moving}; {flights}; {vehicles}, {asleep} asleep; held by none {} textures {:.0} MB",
+        m.textures.saturating_sub(all.len()),
+        m.texture_bytes.saturating_sub(held) as f64 / (1024.0 * 1024.0)
+    )
 }
 
 /// What the frames have made of pipelines, for `--pipelines-check`.
@@ -3904,6 +3975,13 @@ fn screenshot(
         let knock_tick = options
             .knock_nearest
             .map(|(s, how)| ((s * 60.0).round() as usize, how));
+        // `--face-deg`: the way she starts facing, the camera behind her.
+        if let (Some(d), Some(p)) = (options.face_deg, game.scene.player.as_mut()) {
+            let yaw = d.to_radians();
+            p.facing = yaw;
+            p.yaw = yaw;
+            eprintln!("face: she starts facing {d:.0} degrees from +z");
+        }
         // Where she was asked to start, and where she is.
         if let (Some((x, z)), Some(p)) = (options.spawn, game.scene.player.as_ref()) {
             let at = p.character.position;
@@ -6080,6 +6158,9 @@ fn mission_for_screenshot(
     let mut opened: HashSet<(u32, u32)> = HashSet::new();
     // When to picture each, which, and its number.
     let mut pickup_shots: Vec<(u32, (u32, u32), usize)> = Vec::new();
+    // Vehicles woken so far, and the pictures due (tick, vehicle, number).
+    let mut woken = 0usize;
+    let mut wake_shots: Vec<(u32, usize, usize)> = Vec::new();
     // And the satellite's view as the timing wheel comes up for each
     // call (`-satelliteN`), her PDA as she opens it (`-pdaN`), and her own
     // view two seconds after each bomb lands (`-bombN`) and eight
@@ -6763,6 +6844,11 @@ fn mission_for_screenshot(
             } else {
                 1
             });
+        }
+        // With --spawn-check, the drops from where people are placed so
+        // far, every minute.
+        if options.spawn_check && i > 0 && i % (60.0 / tick).round() as u32 == 0 {
+            eprintln!("{}", npc::spawn_check_line());
         }
         // With --placed-check, what the layers have put out is tried
         // every few seconds ([`placed::check`]).
@@ -7563,6 +7649,80 @@ fn mission_for_screenshot(
                     }
                 );
             }
+            // Sleeping vehicles woken as she nears (`-wakeN`, the first
+            // VEHICLE_WAKE_SHOTS, a second after each comes back, from 12 m
+            // off): whether each is drawn whole again, and how long its
+            // model took.
+            for (v, took) in game.scene.take_woken() {
+                let at = game.scene.vehicles.get(v).and_then(|veh| match veh.id {
+                    Some(id) => (game.scene.world.as_ref())
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map(|m| m.w_axis.truncate()),
+                    None => veh.spot.map(|(_, at, _)| at),
+                });
+                let Some(at) = at else { continue };
+                woken += 1;
+                let away = (at - game.focus()).with_y(0.0).length();
+                eprintln!(
+                    "vehicle woke: {} ({v}) {away:.0} m from her, model back in {took:.2} s",
+                    game.scene.vehicles[v].spec.label
+                );
+                if woken <= VEHICLE_WAKE_SHOTS {
+                    wake_shots.push((i + (1.0 / tick) as u32, v, woken));
+                }
+            }
+            for (_, v, n) in wake_shots
+                .iter()
+                .filter(|s| s.0 == i)
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                let veh = &game.scene.vehicles[v];
+                let at = match veh.id {
+                    Some(id) => (game.scene.world.as_ref())
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map(|m| m.w_axis.truncate()),
+                    None => veh.spot.map(|(_, at, _)| at),
+                };
+                let Some(at) = at else { continue };
+                let (label, asleep) = (veh.spec.label.clone(), veh.model.is_unloaded());
+                // From 12 m off on her side and 4 m up, kept 2 m over the
+                // ground, so a hill between doesn't fill the picture.
+                let toward = (game.focus() - at)
+                    .with_y(0.0)
+                    .try_normalize()
+                    .unwrap_or(m2_math::glam::Vec3::X);
+                let mut eye = at + toward * 12.0 + m2_math::glam::Vec3::Y * 4.0;
+                if let Some(world) = &game.scene.world {
+                    let top = eye + m2_math::glam::Vec3::Y * 300.0;
+                    if let Some((t, _)) =
+                        world
+                            .physics
+                            .cast_ray(top, m2_math::glam::Vec3::NEG_Y, 600.0)
+                    {
+                        eye.y = eye.y.max(top.y - t + 2.0);
+                    }
+                }
+                let look = at + m2_math::glam::Vec3::Y * 1.0;
+                delivery_picture(
+                    backend,
+                    game,
+                    fov,
+                    aspect,
+                    at,
+                    look,
+                    Some(eye),
+                    &picture(format!("wake{n}")),
+                )?;
+                eprintln!(
+                    "wake picture {n}: {label} at {at:.0}, {}",
+                    if asleep {
+                        "asleep again: not drawn"
+                    } else {
+                        "drawn"
+                    }
+                );
+            }
             let timing = matches!(game.support.phase, support::Phase::Timing { .. });
             if timing && !wheel_up {
                 satellite_shots += 1;
@@ -7731,6 +7891,9 @@ fn mission_for_screenshot(
     }
     if let Some(c) = &pickup_check {
         c.finish(game);
+    }
+    if options.spawn_check {
+        eprintln!("{} (run's end)", npc::spawn_check_line());
     }
     if let Some(sc) = &shop_check {
         for line in sc.summary() {
@@ -8815,16 +8978,22 @@ fn disguise_check() -> bool {
         );
         let ran_over = people.vehicle_hits.contains(&0);
         let mut d = Disguise::default();
-        let tick = |hurt| Tick {
+        let tick = |hit| Tick {
             enabled: true,
             vehicle: Some(0),
             faction: Some("Vza"),
-            honks: 0,
-            near: 0,
-            hurt_someone: hurt,
+            scale: Some(m2_engine::vehicle_disguise::DisguiseScale::default()),
+            hit,
+            ..Tick::default()
         };
-        d.update(tick(false), 1.0 / 60.0);
-        let holds = d.update(tick(ran_over), 1.0 / 60.0).is_some_and(|(_, h)| h);
+        // Disguised first: the gauge fills over its 10 s unwatched.
+        for _ in 0..660 {
+            d.update(tick(false), 1.0 / 60.0);
+        }
+        let holds = d
+            .update(tick(ran_over), 1.0 / 60.0)
+            .0
+            .is_some_and(|(_, h)| h);
         (ran_over, holds)
     };
     let mut all = true;
@@ -13669,7 +13838,7 @@ fn satellite_for_screenshot(
     }
     eprintln!(
         "satellite: the bomb {}; her health {hp:.0} -> {:.0}, people standing {alive} -> {}, \
-         script light {}, shaking {:.2} s",
+         script light {}, a shake of {:.2} s",
         if landed { "landed" } else { "never landed" },
         game.combat.hp,
         game.scene.people.npcs.iter().filter(|n| n.alive).count(),
@@ -13678,7 +13847,11 @@ fn satellite_for_screenshot(
         } else {
             "gone"
         },
-        game.support.shake.1
+        game.support
+            .shake
+            .shakes
+            .first()
+            .map_or(0.0, |s| s.duration)
     );
     Ok(())
 }

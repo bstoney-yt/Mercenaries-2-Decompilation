@@ -47,6 +47,17 @@ pub struct Spawner {
     /// spawners, whose `ActiveRadius` is 0. Taken as how near the player
     /// must be for those (unverified).
     pub far: Option<f32>,
+    /// `PathCount` (byte 99) and `PathSpacing` (64): over 0, the spawner
+    /// puts what it spawns on its path, not at its own place.
+    ///
+    /// From the 360 code: the spawner's set-up (0x82242048) keeps them
+    /// (+0x8D, +0x84, and the path at +0x38); its update (0x822413A0)
+    /// then makes `PathCount` people along the path from a random point
+    /// (0x8215E260), each `1 / PathCount` of its length on (or
+    /// `PathSpacing` metres, where that is the shorter), wrapping round
+    /// (0x8285ED38), each at the path's point there (0x8223B8C8).
+    pub path_count: u8,
+    pub path_spacing: f32,
 }
 
 impl Spawner {
@@ -389,6 +400,10 @@ const GROUP_AT: usize = 88;
 const STATE_AT: usize = 80;
 const CHANCE_NOT_ACTIVE_AT: usize = 95;
 const NAME_AT: usize = 32;
+/// `PathCount` (a byte) and `PathSpacing`, where the schema doesn't name
+/// them (read off the install, 2026-10-14/15).
+const PATH_COUNT_AT: usize = 99;
+const PATH_SPACING_AT: usize = 64;
 
 /// Every spawner record of a component, in the data's order, each with
 /// the entity carrying it: an entity may carry several (a guard tower's
@@ -411,6 +426,10 @@ pub fn spawner_records(c: &Component<'_>) -> Vec<(Spawner, SpawnerSlot)> {
     };
     let far = by_hash(FAR_HASH);
     let state = by_hash(STATE_HASH).unwrap_or(STATE_AT);
+    let (path_count, path_spacing) = (
+        at("PathCount", PATH_COUNT_AT),
+        at("PathSpacing", PATH_SPACING_AT),
+    );
     c.records()
         .unwrap_or_default()
         .into_iter()
@@ -422,6 +441,8 @@ pub fn spawner_records(c: &Component<'_>) -> Vec<(Spawner, SpawnerSlot)> {
                     active_radius: float(r, radius)?,
                     kind: word(r, kind)?,
                     far: far.and_then(|at| float(r, at)),
+                    path_count: r.get(path_count).copied().unwrap_or(0),
+                    path_spacing: float(r, path_spacing).unwrap_or(0.0),
                 },
                 SpawnerSlot {
                     owner: id,
@@ -469,6 +490,10 @@ pub fn spawners(c: &Component<'_>) -> HashMap<u32, Spawner> {
         .iter()
         .find(|f| f.name_hash == FAR_HASH)
         .map(|f| usize::from(f.offset));
+    let (path_count, path_spacing) = (
+        at("PathCount", PATH_COUNT_AT),
+        at("PathSpacing", PATH_SPACING_AT),
+    );
     c.records()
         .unwrap_or_default()
         .into_iter()
@@ -481,6 +506,8 @@ pub fn spawners(c: &Component<'_>) -> HashMap<u32, Spawner> {
                     active_radius: float(r, radius)?,
                     kind: word(r, kind)?,
                     far: far.and_then(|at| float(r, at)),
+                    path_count: r.get(path_count).copied().unwrap_or(0),
+                    path_spacing: float(r, path_spacing).unwrap_or(0.0),
                 },
             ))
         })
@@ -566,6 +593,115 @@ pub fn hibernation(c: &Component<'_>) -> HashMap<u32, f32> {
 /// code; split-screen doubles it).
 pub const HIBERNATION_DEFAULT: f32 = 100.0;
 pub const HIBERNATION_WAKE: f32 = 1.2;
+
+/// How much farther than its wake radius a player must be before an awake
+/// object goes back to sleep, metres (the 360 grid job's hysteresis,
+/// 0x820D329C, read by `HibGrid_TestCellSlots` 0x8285B030).
+pub const HIBERNATION_SLEEP_MARGIN: f32 = 7.0;
+
+/// Whether an object whose template's `HibernationControl` `Distance` is
+/// `distance` is awake next, `flat` metres (x, z) from the nearest player,
+/// `awake` now: it wakes inside 1.2 x `distance` and sleeps again only past
+/// that plus [`HIBERNATION_SLEEP_MARGIN`] (from the 360 code,
+/// `HibGrid_TestCellSlots` 0x8285B030, single player).
+pub fn hibernation_awake(awake: bool, flat: f32, distance: f32) -> bool {
+    let wake = distance * HIBERNATION_WAKE;
+    if awake {
+        flat <= wake + HIBERNATION_SLEEP_MARGIN
+    } else {
+        flat < wake
+    }
+}
+
+/// The distances, metres, inside which a template's model is asked for at
+/// its finer quality levels: `HibernationControl` `Q2Distance`,
+/// `Q1Distance` and `Q0Distance`, a byte each (record +2, +3, +4; from the
+/// 360 code, `HibernationControl_Parse` 0x823F17D8, which also gives the
+/// defaults 160, 60 and 20).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QualityDistances {
+    pub q2: f32,
+    pub q1: f32,
+    pub q0: f32,
+}
+
+impl Default for QualityDistances {
+    fn default() -> Self {
+        Self {
+            q2: 160.0,
+            q1: 60.0,
+            q0: 20.0,
+        }
+    }
+}
+
+/// Each record's [`QualityDistances`], by id. A field the component's
+/// schema lacks takes its default.
+pub fn quality_distances(c: &Component<'_>) -> HashMap<u32, QualityDistances> {
+    let d = QualityDistances::default();
+    let at = |name: &str| field_at(c, name);
+    let (q2, q1, q0) = (at("Q2Distance"), at("Q1Distance"), at("Q0Distance"));
+    let byte = |r: &[u8], at: Option<usize>, or: f32| {
+        at.and_then(|a| r.get(a).copied()).map_or(or, f32::from)
+    };
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, r)| {
+            let q = QualityDistances {
+                q2: byte(r, q2, d.q2),
+                q1: byte(r, q1, d.q1),
+                q0: byte(r, q0, d.q0),
+            };
+            (id, q)
+        })
+        .collect()
+}
+
+/// The quality band an object is in next (0 to 4), from the band it is in
+/// (`old`), the flat (x, z) and 3D distances to the nearest player,
+/// metres, its wake radius (1.2 x `HibernationControl` `Distance`), its
+/// model's bounding radius and its [`QualityDistances`]. From the 360
+/// code, `HibGrid_TestCellSlots` 0x8285B030 (single player, one viewer):
+///
+/// - past the wake radius plus [`HIBERNATION_SLEEP_MARGIN`]: 0 (asleep);
+/// - past the wake radius but inside the margin: 1 if it has a band now,
+///   else still 0;
+/// - inside the wake radius, by the 3D distance `d` against each edge
+///   (Q2, Q1, Q0, each plus the bounding radius), from the coarsest: past
+///   an edge plus the margin is that edge's band (1 past Q2, 2 past Q1, 3
+///   past Q0); inside the margin it keeps the finer band only if it is in
+///   one now, so it goes coarser only once `d` is 7 m past the edge; inside
+///   the Q0 edge it is 4.
+pub fn quality_band(old: u8, flat: f32, d: f32, wake: f32, bound: f32, q: QualityDistances) -> u8 {
+    let m = HIBERNATION_SLEEP_MARGIN;
+    if flat >= wake + m {
+        return 0;
+    }
+    if flat >= wake {
+        return u8::from(old != 0);
+    }
+    // (edge, band past it with the margin, band inside it)
+    for (edge, past) in [(q.q2, 1), (q.q1, 2), (q.q0, 3)] {
+        let edge = edge + bound;
+        if edge + m <= d {
+            return past;
+        }
+        if edge <= d {
+            return if old <= past { past } else { past + 1 };
+        }
+    }
+    4
+}
+
+/// The quality level a band asks the object's model for: 4 - band, so
+/// band 4 is level 0 (the archive's `_Q0` blocks, finest) and band 1 level
+/// 3 (`_Q3`, coarsest); `None` for band 0, which releases the model (from
+/// the 360 code, the frame update 0x8221E340 with `ObjModel_SetLevelTree`
+/// 0x8226D6B0).
+pub fn quality_level(band: u8) -> Option<u8> {
+    (1..=4).contains(&band).then(|| 4 - band)
+}
 
 /// Where the field named `name` is in a record, by its hash.
 fn field_at(c: &Component<'_>, name: &str) -> Option<usize> {
@@ -753,6 +889,58 @@ pub fn pick(entries: &[(u32, f32)], roll: f32) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// The quality band a 2 m object with the default Q distances is in,
+    /// coming nearer and going away (0x8285B030).
+    #[test]
+    fn quality_bands_follow_the_grid_job() {
+        let q = QualityDistances::default();
+        let band = |old, d| quality_band(old, d, d, 120.0, 2.0, q);
+        // A 2 m object waking 119 m off (its wake radius 120 m) is already
+        // inside Q2's edge, 162 m, so it wakes at band 2; with a 300 m wake
+        // radius it wakes at band 1 (Q3).
+        assert_eq!(band(0, 125.0), 0);
+        assert_eq!(band(0, 119.0), 2);
+        assert_eq!(quality_band(0, 299.0, 299.0, 300.0, 2.0, q), 1);
+        let near = |old, d| quality_band(old, 10.0, d, 120.0, 2.0, q);
+        assert_eq!(near(1, 161.0), 2);
+        assert_eq!(near(2, 61.0), 3);
+        assert_eq!(near(3, 21.0), 4);
+        // Going away it keeps the finer band 7 m past each edge.
+        assert_eq!(near(4, 28.9), 4);
+        assert_eq!(near(4, 29.0), 3);
+        assert_eq!(near(3, 68.9), 3);
+        assert_eq!(near(3, 69.0), 2);
+        assert_eq!(near(2, 168.9), 2);
+        assert_eq!(near(2, 169.0), 1);
+        // Inside an edge's margin from a coarser band it stays coarser.
+        assert_eq!(near(1, 165.0), 1);
+        assert_eq!(near(2, 25.0), 3);
+        // A jump from Q0 into Q2's margin lands on Q2's band.
+        assert_eq!(near(4, 165.0), 2);
+        // Past the wake radius: band 1 inside the margin if it had a band,
+        // asleep past it.
+        assert_eq!(band(3, 124.0), 1);
+        assert_eq!(band(0, 124.0), 0);
+        assert_eq!(band(1, 127.0), 0);
+        // Levels: 4 - band, none for band 0.
+        let levels: Vec<_> = (0..=4).map(quality_level).collect();
+        assert_eq!(levels, [None, Some(3), Some(2), Some(1), Some(0)]);
+    }
+
+    /// A truck's `Distance` 250: awake inside 300 m, asleep again only
+    /// past 307 m (the 360's 7 m), and between the two it stays as it was.
+    #[test]
+    fn hibernation_wakes_inside_the_radius_and_sleeps_past_the_margin() {
+        assert!(!hibernation_awake(false, 300.5, 250.0));
+        assert!(hibernation_awake(false, 299.5, 250.0));
+        assert!(hibernation_awake(true, 306.9, 250.0));
+        assert!(!hibernation_awake(true, 307.1, 250.0));
+        assert!(!hibernation_awake(false, 303.0, 250.0));
+        // Without the component: 100 m, so 120 m and 127 m.
+        assert!(hibernation_awake(false, 119.0, HIBERNATION_DEFAULT));
+        assert!(!hibernation_awake(true, 128.0, HIBERNATION_DEFAULT));
+    }
+
     #[test]
     fn weights_read_as_integers_or_floats() {
         assert_eq!(weight_of(&100u32.to_le_bytes()), 100.0);
@@ -767,6 +955,8 @@ mod tests {
             active_radius: 100.0,
             kind: 0,
             far: None,
+            path_count: 0,
+            path_spacing: 0.0,
         };
         let slot = |owner, name, state| SpawnerSlot {
             owner,
@@ -826,6 +1016,8 @@ mod tests {
             active_radius: 250.0,
             kind: 2,
             far: Some(1500.0),
+            path_count: 0,
+            path_spacing: 0.0,
         };
         assert_eq!(s.reach(), 250.0);
         s.active_radius = 0.0;

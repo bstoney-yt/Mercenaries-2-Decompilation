@@ -66,6 +66,9 @@ fn android_main(app: AndroidApp) {
         .map(|dir| Path::new(STORAGE).join(dir))
         .chain(own.clone())
         .find(|dir| Install::find(dir).is_ok());
+    // Found in the shared storage, not in the app's own folder (which needs
+    // no permission).
+    let shared = found.is_some() && found != own;
     let home = found.clone().or(own);
     if let Some(home) = &home {
         let _ = std::fs::create_dir_all(home);
@@ -82,17 +85,25 @@ fn android_main(app: AndroidApp) {
     eprintln!("all files access: {access:?}");
     match &found {
         Some(dir) => eprintln!("game found in {}", dir.display()),
-        None => {
-            eprintln!(
-                "the game was not found: put the install's data folder in {STORAGE}/{}",
-                SHARED[0]
-            );
-            if !matches!(access, Ok(true)) {
-                eprintln!("asking for all files access; open the game again after allowing it");
-                if let Err(e) = with_activity(ask_all_files_access) {
-                    eprintln!("could not open the all files access page: {e}");
-                }
-            }
+        None => eprintln!(
+            "the game was not found: put the install's data folder in {STORAGE}/{}",
+            SHARED[0]
+        ),
+    }
+    // Without all files access (a fresh install, or the switch turned
+    // off), the game's folder may still be listed and read, but files an
+    // earlier install made there (settings, saves) can't be opened, and
+    // the game would stop at the settings file. Ask, whether or not the
+    // game was found, and stop when access is refused and the game is in
+    // the shared folder:
+    // the player opens the game again after allowing it.
+    if !matches!(access, Ok(true)) {
+        eprintln!("asking for all files access; open the game again after allowing it");
+        if let Err(e) = with_activity(ask_all_files_access) {
+            eprintln!("could not open the all files access page: {e}");
+        }
+        if shared && matches!(access, Ok(false)) {
+            return;
         }
     }
     let mut args: Vec<String> = std::fs::read_to_string(ARGS_FILE)

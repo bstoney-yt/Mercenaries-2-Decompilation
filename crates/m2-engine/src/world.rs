@@ -608,6 +608,7 @@ impl Templates {
             gun: self.rifle_of(id).map(|(_, g)| g),
             launcher: self.launcher_of(id),
             cycle: None,
+            path_count: 0,
         })
     }
 
@@ -880,6 +881,25 @@ impl Templates {
             .iter()
             .find_map(|id| self.tuning.get(id).copied())
             .or_else(|| self.tuning_for_model(model))
+    }
+
+    /// The `HibernationControl` `Distance` of template `name` (a vehicle's
+    /// own), else of the lowest id of `model`'s templates that have one,
+    /// else [`crate::population::HIBERNATION_DEFAULT`]. The island's
+    /// vehicle templates give 100 to 400 m, most 200 or 250.
+    pub fn hibernation_for(&self, name: &str, model: u32) -> f32 {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.hibernation.get(id).copied())
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.hibernation.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.hibernation.get(&id).copied())
+            })
+            .unwrap_or(crate::population::HIBERNATION_DEFAULT)
     }
 
     /// The exhausts of template `name` (a vehicle's own), else of the
@@ -1497,6 +1517,10 @@ pub struct SpawnPoint {
     /// For a spawner: its `SecondsPerCycle`, how long after its last one
     /// fell it sends another.
     pub cycle: Option<f32>,
+    /// For a spawner: its `PathCount`; over 0 with a route, it puts whom
+    /// it spawns on the route, not at its own place
+    /// ([`crate::population::Spawner::path_count`]).
+    pub path_count: u8,
 }
 
 /// Passers-by on the roads (`WorldIndex::add_walkers`) have entities
@@ -2270,6 +2294,10 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map(|s| s.seconds_per_cycle),
+                path_count: own_spawners
+                    .get(&id)
+                    .or_else(|| templates.population.spawners.get(&p.parent))
+                    .map_or(0, |s| s.path_count),
             }
         };
         for component in ["PopulationSimpleSpawner", "Ai", "AiPatrol"] {
@@ -2310,6 +2338,7 @@ impl WorldIndex {
                         entity,
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
+                        path_count: spawner.path_count,
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -2455,6 +2484,8 @@ impl WorldIndex {
                         * crate::population::HIBERNATION_WAKE,
                     kind: 0,
                     far: None,
+                    path_count: 0,
+                    path_spacing: 0.0,
                 },
                 vehicles: vec![(name.to_owned(), 1.0)],
                 route: Vec::new(),
@@ -4285,6 +4316,7 @@ impl WorldIndex {
                     gun: None,
                     launcher: None,
                     cycle: None,
+                    path_count: 0,
                 });
             }
         }
