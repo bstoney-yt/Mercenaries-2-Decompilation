@@ -279,6 +279,10 @@ pub struct Release {
 #[derive(Default)]
 pub struct Flights {
     flights: Vec<Flight>,
+    /// The world's index, for which of its objects are trees: a landing
+    /// (`HeliLand`) passes through them in its spot's upper clearance
+    /// check ([`m2_engine::heli_land`]). Set by the mission each frame.
+    pub index: Option<std::sync::Arc<m2_engine::world::WorldIndex>>,
     /// Pilots sent home (`MrxSupport.GoHome`) whose helicopter has flown
     /// out of sight, and where home is ([`Flights::take_home`]).
     home: Vec<(u32, Vec3)>,
@@ -961,7 +965,11 @@ impl Flights {
         pilot.load = slung;
         pilot.airborne = airborne;
         pilot.sense(at, turn, velocity, ground, dt);
-        let mut sight = Sight { physics, own: id };
+        let mut sight = Sight {
+            physics,
+            own: id,
+            trees: self.index.as_deref(),
+        };
         let box_ = spec.hull;
         let stick = match (f.phase, f.home) {
             // Sent home from where it landed: up first (`HeliTakeoff`).
