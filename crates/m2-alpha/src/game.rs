@@ -2259,6 +2259,22 @@ impl Game {
                 &self.assaults,
                 dt,
             );
+            // Out of the world: a vehicle whose height goes past ±2,048 m
+            // is taken away, unless she drives it (`Removal_CheckHeight`
+            // 0x822569C0, [`m2_engine::seats::out_of_world`]).
+            for (i, v) in self.scene.vehicles.iter_mut().enumerate() {
+                let Some(id) = v.id else { continue };
+                let y = world.physics.vehicle_transform(id).map(|m| m.w_axis.y);
+                if driven != Some(i) && y.is_some_and(m2_engine::seats::out_of_world) {
+                    eprintln!(
+                        "removal: the {} went out of the world at y {:.0}",
+                        v.spec.label,
+                        y.unwrap_or(0.0)
+                    );
+                    v.id = None;
+                    world.physics.remove_vehicle(id);
+                }
+            }
             // A pursuit's gunships, at her.
             if let Some(p) = self.scene.player.as_ref() {
                 let her = p.character.position;
