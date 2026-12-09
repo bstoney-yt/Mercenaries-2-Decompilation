@@ -243,7 +243,9 @@ crowds). Traced:
    bands 7 / 20 / 40 m and +1 in view.
 2. Sidewalk walking, `StopAndChat` (2 m, facing, 10 s, 0.75 to 1.2 m
    apart, the 0 to 20 s and 10 s cooldowns), `StopAndIdle` (20 s), the
-   remarks at 2, 10 and 20 m.
+   remarks at 2, 10 and 20 m. (Port 2026-12-09: `StopAndChat` in
+   `m2-engine` `ped_chat.rs`, run by `npc.rs` `People::chat` for strolling
+   civilians; the `Idle` remarks are logged, not voiced.)
 3. Panic causes: impacts and shots within 20 m (forced, with the 10 s
    block); damage over 5 within clamp(0.1 × damage, 3, 15) m; object
    events within the object's size; cars at 10 m/s or more within 2 m of

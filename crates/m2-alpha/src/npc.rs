@@ -1569,6 +1569,11 @@ pub struct Npc {
     /// A civilian casualty for the scripts' faction manager, since last
     /// taken ([`Npc::civilian_casualty`]).
     pub casualty: bool,
+    /// Stopped to chat with another walker ([`m2_engine::ped_chat`]), its
+    /// step this tick, and how long till they may chat again, s.
+    chat: Option<m2_engine::ped_chat::Chat>,
+    chat_step: Option<m2_engine::ped_chat::ChatStep>,
+    chat_ready: f32,
     /// Whether their object's labels hold `Civ` (0xDCC8B14D), once the
     /// scripts' world has told (`None`: not known yet).
     pub civ_label: Option<bool>,
@@ -1905,6 +1910,9 @@ impl Npc {
             face_seed: uid.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             civ_meter: CIV_METER,
             casualty: false,
+            chat: None,
+            chat_step: None,
+            chat_ready: 0.0,
             civ_label: None,
             scared: None,
             stagger: None,
@@ -4454,6 +4462,13 @@ impl Npc {
                     }
                 }
             }
+            Brain::Wander { .. } if self.chat_step.is_some() => {
+                // Stopped to chat: keeping their gap, facing the other.
+                if let Some(s) = self.chat_step {
+                    wanted = s.ease;
+                    face = Some(s.face.x.atan2(s.face.z));
+                }
+            }
             Brain::Wander { home, target, wait } => {
                 if *wait > 0.0 {
                     *wait -= dt;
@@ -6717,6 +6732,84 @@ impl People {
         self.update_with_hints(physics, spawns, focus, threat, &|_| Vec::new(), dt);
     }
 
+    /// Walkers who meet stop to chat, and those chatting go on with it
+    /// ([`m2_engine::ped_chat`], the pedestrian brain's `StopAndChat`
+    /// 0x82302D90): civilians strolling (`Wander`, not pausing), alive,
+    /// not running or down. Inferred: the port's strolling civilians are
+    /// the 360's sidewalk walkers; the remark is logged (no chatter yet).
+    pub fn chat(&mut self, dt: f32) {
+        use m2_engine::ped_chat::{self, Chat};
+        let free = |n: &Npc| {
+            n.alive
+                && !n.soldier
+                && n.faction.is_none()
+                && n.flee.is_none()
+                && n.down.is_none()
+                && n.chat.is_none()
+                && n.chat_ready <= 0.0
+                && matches!(n.brain, Brain::Wander { wait, .. } if wait <= 0.0)
+        };
+        for n in &mut self.npcs {
+            n.chat_step = None;
+            if n.chat_ready > 0.0 {
+                n.chat_ready -= dt;
+            }
+        }
+        // Go on with the chats.
+        for i in 0..self.npcs.len() {
+            let Some(mut c) = self.npcs[i].chat else {
+                continue;
+            };
+            // Their partner by index, checked to be chatting back (the
+            // list may have changed since).
+            let me = self.npcs[i].character.position;
+            let (still, there) = match self.npcs.get(c.with) {
+                Some(o) => (
+                    o.alive
+                        && o.flee.is_none()
+                        && o.down.is_none()
+                        && o.chat.is_some_and(|x| x.with == i),
+                    o.character.position,
+                ),
+                None => (false, me),
+            };
+            let s = c.step(me, there, &mut || self.rng.next(), dt);
+            let n = &mut self.npcs[i];
+            if s.remark {
+                eprintln!("people: {:08x} chats (Idle)", n.spawn.unwrap_or(0));
+            }
+            if s.over || !still || !n.alive || n.flee.is_some() || n.down.is_some() {
+                n.chat = None;
+                n.chat_ready = ped_chat::again_after(self.rng.next());
+            } else {
+                n.chat = Some(c);
+                n.chat_step = Some(s);
+            }
+        }
+        // New chats.
+        let walkers: Vec<usize> = (0..self.npcs.len())
+            .filter(|&i| free(&self.npcs[i]))
+            .collect();
+        for (k, &a) in walkers.iter().enumerate() {
+            for &b in &walkers[k + 1..] {
+                let (na, nb) = (&self.npcs[a], &self.npcs[b]);
+                if na.chat.is_some() || nb.chat.is_some() {
+                    continue;
+                }
+                let (va, vb) = (na.character.velocity, nb.character.velocity);
+                if va.length_squared() < 0.01 || vb.length_squared() < 0.01 {
+                    continue;
+                }
+                if ped_chat::meet(na.character.position, va, nb.character.position, vb) {
+                    let ca = Chat::new(b, true, &mut || self.rng.next());
+                    let cb = Chat::new(a, false, &mut || self.rng.next());
+                    self.npcs[a].chat = Some(ca);
+                    self.npcs[b].chat = Some(cb);
+                }
+            }
+        }
+    }
+
     /// [`update`](Self::update), their path searches meeting the
     /// `AiHintNode` points `hints` gives ([`crate::path_hints`]).
     pub fn update_with_hints(
@@ -6732,6 +6825,7 @@ impl People {
         self.pursue(dt);
         lap.mark("people: pursuit");
         self.war(physics, threat, dt);
+        self.chat(dt);
         // The stimuli age, and the noise timers run down (0x822F38D8).
         self.stimuli.age(dt);
         self.noise.decay(dt);
@@ -11376,6 +11470,48 @@ pub(crate) mod tests {
         let (first, npc) = placed(-0.5);
         assert!((0.0..0.1).contains(&first), "{first}");
         assert_eq!(npc.hp, 100.0);
+    }
+
+    // 0x82302D90: two strollers coming at each other within 2 m stop and
+    // chat 10 s, then stroll on, not to chat again for at least 10 s.
+    #[test]
+    fn strollers_who_meet_stop_to_chat_then_walk_on() {
+        let stroll = |x: f32, v: f32| {
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(x, 0.0, 0.0),
+                0.0,
+                Brain::Wander {
+                    home: Vec3::ZERO,
+                    target: Vec3::new(-x * 10.0, 0.0, 0.0),
+                    wait: 0.0,
+                },
+                None,
+            );
+            n.soldier = false;
+            n.faction = None;
+            n.character.velocity = Vec3::new(v, 0.0, 0.0);
+            n
+        };
+        let mut people = People {
+            npcs: vec![stroll(-0.8, 1.0), stroll(0.8, -1.0), stroll(5.0, -1.0)],
+            ..Default::default()
+        };
+        people.chat(0.1);
+        assert!(people.npcs[0].chat.is_some() && people.npcs[1].chat.is_some());
+        assert!(people.npcs[2].chat.is_none());
+        let mut ticks = 0;
+        while people.npcs[0].chat.is_some() {
+            people.chat(0.1);
+            ticks += 1;
+            assert!(ticks < 200);
+        }
+        assert!((99..=101).contains(&ticks), "{ticks}");
+        assert!(people.npcs[1].chat.is_none());
+        assert!(people.npcs[0].chat_ready >= 10.0);
+        people.chat(0.1);
+        assert!(people.npcs[0].chat.is_none(), "not again at once");
     }
 
     /// A civilian's casualty meter (0x822D9990): hits that take it under
