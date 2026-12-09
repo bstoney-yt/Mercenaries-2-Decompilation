@@ -179,6 +179,9 @@ pub enum CategoryChange {
 /// Ambience and music.
 #[derive(Debug)]
 pub struct GameAudio {
+    /// The cue-pick total at which the tally is next logged
+    /// ([`m2_engine::audio::variation_tally`]; doubles each time).
+    tally_at: u64,
     pub out: AudioOut,
     streams: Option<Arc<Streams>>,
     music: Option<VoiceId>,
@@ -1443,6 +1446,7 @@ impl GameAudio {
             ui_playing: HashMap::new(),
             hushed: HashSet::new(),
             speaking: Vec::new(),
+            tally_at: 64,
             hero: Hero::default(),
             quiet_until: Instant::now(),
             clip_sounds: None,
@@ -3545,6 +3549,14 @@ impl GameAudio {
 
     /// Starts what finished decoding and moves the listener.
     pub fn update(&mut self, listener: Vec3, forward: Vec3) {
+        let [ordered, random, shuffled, silent, repeats] = m2_engine::audio::variation_tally();
+        let total = ordered + random + shuffled + silent;
+        if total >= self.tally_at {
+            self.tally_at = total.saturating_mul(2);
+            eprintln!(
+                "cue-variation: {total} picks: in order {ordered}, random {random}, shuffled {shuffled} (back to back {repeats}), silent {silent}"
+            );
+        }
         if let Some(rx) = &self.voices_loading
             && let Ok(v) = rx.try_recv()
         {

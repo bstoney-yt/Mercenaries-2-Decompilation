@@ -1205,6 +1205,19 @@ pub struct KeySounds {
     pub last: LastPick,
 }
 
+/// Cue picks since the start, by order ([`variation_tally`]).
+static TALLY: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Cue picks since the start ([`KeySounds::pick`]): in order, at random,
+/// shuffled, silent, and shuffled picks that repeated the cue's last
+/// sound back to back (none, by 0x82842BA8). For the run's log.
+pub fn variation_tally() -> [u64; 5] {
+    TALLY
+        .each_ref()
+        .map(|t| t.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The sound a cue played last, if any, shared by every holder of the
 /// cue (index + 1; 0 for none).
 #[derive(Debug, Default)]
@@ -1466,7 +1479,19 @@ impl KeySounds {
     /// (0x19660D, 0x3C6EF35F); where the weights fall short of it the last
     /// candidate plays (the 360 plays none; the records' weights sum to 1).
     pub fn pick(&self, pick: f32) -> Option<&SoundBuffer> {
-        let i = self.pick_index(pick)?;
+        let before = self.last.get();
+        let got = self.pick_index(pick);
+        let slot = match self.order {
+            VariationOrder::InOrder => 0,
+            VariationOrder::Random => 1,
+            VariationOrder::Shuffle => 2,
+            VariationOrder::Silent => 3,
+        };
+        TALLY[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let i = got?;
+        if self.order == VariationOrder::Shuffle && self.sounds.len() > 1 && before == Some(i) {
+            TALLY[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.last.set(i);
         self.sounds.get(i).map(|s| &s.0)
     }
