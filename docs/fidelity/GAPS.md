@@ -24,7 +24,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | Id | Gap | Class | Pri | PC check |
 |---|---|---|---|---|
 | [A1](#a1) | One fixed crossfade for every animation change | Animation/movement | P1 | Data, Ghidra, footage |
-| [A2](#a2) | Clip playback rate vs. ground speed uses an invented clamp; tables' time-scale limits unread | Animation/movement | P1 | Data, Ghidra |
+| [A2](#a2) | Clip playback rate vs. ground speed: rate rule ported, limits surveyed (2026-12-09); foot-slide metric open | Animation/movement | P1 | Data, Ghidra |
 | [M1](#m1) | On-foot movement starts and stops instantly, with full air control | Animation/movement | P1 | Ghidra, footage |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
@@ -264,6 +264,27 @@ setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it. The heli
    function, for Verified.
 8. **Risk:** Medium, because it touches every moving character. Guard it
    with the foot-slide metric across all rigs.
+
+**Update 2026-12-09 (time-scale survey):** items 1 to 4 above are out
+of date. The consumer is traced and ported (`m2_alpha::scene::gait_rate`,
+`m2_assets::animation_table::clip_rate`): from the 360 code, a moving
+gait plays at `moved / clip speed` with no clamp (82808468), and a
+standing clip at its row's rate, a per-character point between
+`MinTimeScale` and `MaxTimeScale` (82801650, 82800FB8); the invented
+0.6 to 1.4 clamp is gone. The survey
+(`crates/m2-engine/examples/timescales.rs`): of the on-foot table's 1484
+rows, 88 set limits (60 at 1.0 to 1.5, 16 at 0.8 to 1.2, 5 at 0.5 to
+1.5, 4 at 0.9 to 1.2, one each at 0.9 to 1.0, 1.5 and 2.0); the vehicle
+table's 2847 rows set none, so vehicle clips play at 1. The alpha looks
+limits up by a clip's first row (inferred), where the 360 reads the row
+its pick chose (82801508). They differ for 3 clips only: `9c02a371`
+(generic rows 36 and 37 at 0.5 to 1.5, a carried-box row without) and
+the two fidgets `a1dcef52` and `ad1cebd5` (their characters' idle rows
+without limits, their `Upright_Fidget` rows at 0.9 to 1.2). None is a
+clip the alpha plays: the fidget rows are two non-hero characters' with
+their own equipment classes. No change made; the per-row lookup would
+matter once those characters fidget. The foot-slide metric (item 7)
+is still to do.
 
 ### A3
 
