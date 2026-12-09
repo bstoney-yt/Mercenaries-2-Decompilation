@@ -1986,6 +1986,63 @@ mod tests {
         }
     }
 
+    /// A trailer's fake wheel (`BoneCtrlFakeWheel`, `crate::fake_wheel`):
+    /// node 2 its start and suspension bone, 3 its wheel bone under it, 4
+    /// a bolt on the wheel 0.3 m forward of its hub. Over a 0.15 m step it
+    /// rises 0.15 m, the wheel and bolt with it; it turns the wheel (and
+    /// bolt) about the wheel's x axis, but not a wheel the model already
+    /// rolls.
+    #[test]
+    fn a_fake_wheel_moves_its_suspension_bone_to_the_ground_and_turns_its_wheel() {
+        use crate::fake_wheel::{FakeWheel, FakeWheelRecord, pose};
+        let mut s = spec();
+        s.node_names = vec![0, 1, 2, 3, 4];
+        let hub = Vec3::new(0.9, 0.4, -2.0);
+        s.rest.extend([
+            Mat4::from_translation(hub),
+            Mat4::from_translation(hub),
+            Mat4::from_translation(hub + Vec3::Z * 0.3),
+        ]);
+        s.node_wheel.extend([None, None, None]);
+        s.node_parents = vec![None, Some(0), Some(0), Some(2), Some(3)];
+        let record = FakeWheelRecord {
+            start: 2,
+            suspension: 2,
+            wheel: 3,
+            radius: 0.4,
+            length: 0.4,
+            max_expansion_speed: 0.0,
+        };
+        let mut w = FakeWheel::bind(&record, &s).expect("its start bone");
+        assert_eq!(w.top, hub + Vec3::Y * 0.2);
+        // Settled on ground 0.15 m above where it was authored to stand.
+        for _ in 0..90 {
+            w.settle(Some(0.2 + 0.4 - 0.15), 0.0, 1.0 / 30.0);
+        }
+        let mut nodes = s.posed_nodes(&[(0.0, 0.0); 4], 0.0, 0.0, 0.0);
+        pose(&s, &[w], &mut nodes);
+        let at = |n: &Mat4| n.w_axis.truncate();
+        assert!(at(&nodes[2]).distance(hub + Vec3::Y * 0.15) < 1e-3);
+        assert!(at(&nodes[3]).distance(hub + Vec3::Y * 0.15) < 1e-3);
+        assert!(at(&nodes[4]).distance(hub + Vec3::new(0.0, 0.15, 0.3)) < 1e-3);
+        // A quarter turn about x takes the bolt from forward to down.
+        w.spin = std::f32::consts::FRAC_PI_2;
+        let mut nodes = s.posed_nodes(&[(0.0, 0.0); 4], 0.0, 0.0, 0.0);
+        pose(&s, &[w], &mut nodes);
+        let bolt = at(&nodes[4]) - at(&nodes[3]);
+        assert!(bolt.distance(Vec3::new(0.0, -0.3, 0.0)) < 1e-3, "{bolt}");
+        // The model's own wheel (node 1) already rolls: not turned again.
+        let own = FakeWheel {
+            suspension: None,
+            wheel: Some(1),
+            ..w
+        };
+        let mut nodes = s.posed_nodes(&[(0.0, 0.0); 4], 0.0, 0.0, 0.0);
+        let before = nodes[1];
+        pose(&s, &[own], &mut nodes);
+        assert_eq!(nodes[1], before);
+    }
+
     /// An M151 (MG) as its data has it (round seat-turrets): the gunner's
     /// `ControllerTurret` names turret edac857b (yaw -70..70, pitch
     /// -30..30, 100 degrees a second), whose yaw bone c9f161f3 holds the
