@@ -5413,45 +5413,67 @@ pub fn faction_of(name: &str) -> Option<&'static str> {
     .find_map(|(prefix, f)| n.starts_with(prefix).then_some(f))
 }
 
-/// Something she did to one of a faction's people, for its witnesses to
-/// tally ([`People::witness`]) and report ([`m2_game::report`]).
+/// An attitude over this is friendly (the bands' +33,
+/// `docs/fidelity/ai-minds.md`).
+pub const FRIENDLY_ABOVE: f32 = 33.0;
+
+/// Something she did to one of a faction's people or things, for its
+/// witnesses to tally ([`People::witness`]) and report
+/// ([`m2_game::report`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Infraction {
     /// The faction, as [`faction_of`] has it.
     pub faction: &'static str,
-    /// The deed event ([`m2_engine::infractions::DAMAGE`] for her vehicle
-    /// hitting them, [`m2_engine::infractions::DESTROY`] for their death).
+    /// The deed event: [`m2_engine::infractions::DAMAGE`] (her vehicle
+    /// meeting them), [`m2_engine::infractions::DESTROY`] (their death or
+    /// wreck), [`m2_engine::infractions::HIJACK`] (her taking a vehicle).
     pub event: u32,
+    /// The event's own amount (1, or a contact's
+    /// [`m2_engine::infractions::crash_amount`]).
+    pub amount: f32,
+    /// What the victim is, for the amount.
+    pub target: m2_engine::infractions::Victim,
     /// Where the victim was.
     pub at: Vec3,
-    /// The victim's spawn entity, if a layer's.
+    /// How far the deed's stimulus is perceived from, metres.
+    pub heard: f32,
+    /// The victim's spawn entity, if a layer's person.
     pub victim: Option<u32>,
     /// How many of the faction's people perceived and tallied it.
     pub witnesses: usize,
 }
 
 impl Infraction {
-    /// The kind it is tallied as (the victims are people).
-    pub fn kind(&self) -> m2_engine::infractions::Kind {
-        m2_engine::infractions::Kind::of(self.event, true)
+    /// A deed against a person: their death (heard as the death queue's
+    /// object event, from [`m2_engine::stimulus::OBJECT_EVENT_HEARD`]) or
+    /// her vehicle's hit (a person's contact of size
+    /// [`m2_engine::infractions::PERSON_CONTACT_SIZE`], heard from 50 m,
+    /// [`m2_engine::stimulus::crash_radii`]).
+    pub fn person(faction: &'static str, event: u32, at: Vec3, victim: Option<u32>) -> Self {
+        use m2_engine::{infractions as inf, stimulus as st};
+        let heard = if event == inf::DESTROY {
+            st::OBJECT_EVENT_HEARD
+        } else {
+            st::crash_radii(inf::PERSON_CONTACT_SIZE, st::CRASH_DIAGONAL).0
+        };
+        Self {
+            faction,
+            event,
+            amount: 1.0,
+            target: inf::Victim::Person,
+            at,
+            heard,
+            victim,
+            witnesses: 0,
+        }
     }
 
-    /// How far it is perceived from: a person's death as the object event
-    /// of the death queue (heard from [`m2_engine::stimulus::OBJECT_EVENT_HEARD`]),
-    /// a vehicle's hit as a person's contact of size
-    /// [`m2_engine::infractions::PERSON_CONTACT_SIZE`] (heard from 50 m,
-    /// [`m2_engine::stimulus::crash_radii`]). Inferred: the minds' own
-    /// hearing of those stimuli is taken as within their heard radius.
-    pub fn heard(&self) -> f32 {
-        if self.event == m2_engine::infractions::DESTROY {
-            m2_engine::stimulus::OBJECT_EVENT_HEARD
-        } else {
-            m2_engine::stimulus::crash_radii(
-                m2_engine::infractions::PERSON_CONTACT_SIZE,
-                m2_engine::stimulus::CRASH_DIAGONAL,
-            )
-            .0
-        }
+    /// The kind it is tallied as.
+    pub fn kind(&self) -> m2_engine::infractions::Kind {
+        m2_engine::infractions::Kind::of(
+            self.event,
+            self.target == m2_engine::infractions::Victim::Person,
+        )
     }
 }
 
@@ -6493,38 +6515,48 @@ impl People {
         }
     }
 
+    /// A deed of hers against a faction's thing (a vehicle, a building),
+    /// for its people to perceive at the next [`Self::witness`].
+    pub fn object_deed(&mut self, deed: Infraction) {
+        self.deeds.push(deed);
+    }
+
     /// Her deeds as their faction's people perceive them: each alive
-    /// member of the victim's faction within its heard radius
-    /// ([`Infraction::heard`]), and the victim if still alive, tallies it
-    /// (`AiPercept_RecordInfraction` 0x822DEFC0: the victim of the
-    /// agent's faction, the attacker of another; a person has no
-    /// `FactionValue`, so the amount is the event's, 1).
+    /// member of the victim's faction within the deed's heard radius, and
+    /// the victim if still alive, tallies it (`AiPercept_RecordInfraction`
+    /// 0x822DEFC0: the victim of the agent's faction, the attacker of
+    /// another, the amount by [`m2_engine::infractions::Deed::recorded`]).
+    /// A hijack is not held against her by those friendly to her (the
+    /// 360 skips event 2 for a percept whose attitude flags carry bit 8,
+    /// 0x82163CE0; inferred: that is the friendly band, over +33).
     pub fn witness(&mut self) {
-        use m2_engine::infractions::{Deed, Victim};
+        use m2_engine::infractions::{Deed, HIJACK};
         if !self.witness_told {
             self.witness_told = true;
             eprintln!("witness: her deeds are tallied by each witness of the victim's faction");
         }
         for mut d in std::mem::take(&mut self.deeds) {
-            let heard = d.heard();
             let deed = Deed {
                 event: d.event,
-                amount: 1.0,
-                victim: Victim::Person,
+                amount: d.amount,
+                victim: d.target,
             };
+            let mut amount = 0.0;
             for n in self.npcs.iter_mut().filter(|n| n.alive) {
                 let own = d.victim.is_some() && n.spawn == d.victim;
                 if n.faction != Some(d.faction)
-                    || !(own || n.character.position.distance(d.at) <= heard)
+                    || !(own || n.character.position.distance(d.at) <= d.heard)
+                    || (d.event == HIJACK && n.her_attitude.is_some_and(|a| a.0 > FRIENDLY_ABOVE))
                 {
                     continue;
                 }
-                if n.tally.record(deed).is_some() {
+                if let Some((_, a)) = n.tally.record(deed) {
                     d.witnesses += 1;
+                    amount = a;
                 }
             }
             eprintln!(
-                "witness: {} against {} tallied by {} of theirs",
+                "witness: {} against {} tallied by {} of theirs ({amount:.2} each)",
                 d.kind().name(),
                 faction_label(d.faction),
                 d.witnesses
@@ -6546,13 +6578,12 @@ impl People {
             // 0x822DF388), her vehicle's hits are ([`Self::traffic`]).
             if !n.alive && !n.reported_dead && (hurt || n.killed_by_her) {
                 n.reported_dead = true;
-                self.deeds.push(Infraction {
-                    faction: f,
-                    event: m2_engine::infractions::DESTROY,
-                    at: n.character.position,
-                    victim: n.spawn,
-                    witnesses: 0,
-                });
+                self.deeds.push(Infraction::person(
+                    f,
+                    m2_engine::infractions::DESTROY,
+                    n.character.position,
+                    n.spawn,
+                ));
             }
             if hurt && !n.provoked {
                 n.provoked = true;
@@ -7189,13 +7220,12 @@ impl People {
                     if her_car == Some(car)
                         && let Some(f) = n.faction
                     {
-                        deeds.push(Infraction {
-                            faction: f,
-                            event: m2_engine::infractions::DAMAGE,
-                            at: p,
-                            victim: n.spawn,
-                            witnesses: 0,
-                        });
+                        deeds.push(Infraction::person(
+                            f,
+                            m2_engine::infractions::DAMAGE,
+                            p,
+                            n.spawn,
+                        ));
                     }
                     if n.hurt(damage, push) {
                         killed += usize::from(n.soldier);
@@ -10789,6 +10819,67 @@ pub(crate) mod tests {
             m.scared_step(1.0 / 60.0);
         }
         assert!(m.face.plays(SCARED) && m.scared.is_some_and(|s| s < 0.0));
+    }
+
+    #[test]
+    fn her_deeds_against_things_count_by_their_value_and_hijacks_spare_friends() {
+        use m2_engine::infractions::{DAMAGE, DESTROY, HIJACK, Kind, Victim};
+        let mut people = People::default();
+        for x in [5.0, 10.0] {
+            let idle = Brain::Wander {
+                home: Vec3::ZERO,
+                target: Vec3::ZERO,
+                wait: 10.0,
+            };
+            let mut n = Npc::new(0, &rig(), Vec3::new(x, 0.0, 0.0), 0.0, idle, None);
+            n.faction = Some("Oil");
+            people.npcs.push(n);
+        }
+        // The second likes her.
+        people.npcs[1].her_attitude = Some(m2_engine::ai_target::Attitude(60.0));
+        let deed = |event, amount, target| Infraction {
+            faction: "Oil",
+            event,
+            amount,
+            target,
+            at: Vec3::ZERO,
+            heard: 40.0,
+            victim: None,
+            witnesses: 0,
+        };
+        let empty = Victim::Unvalued { ridden: false };
+        // An empty truck with no value: hitting it is nothing, wrecking
+        // it a fifth.
+        people.object_deed(deed(DAMAGE, 1.0, empty));
+        people.object_deed(deed(DESTROY, 1.0, empty));
+        // A building worth 1, and a hijack.
+        people.object_deed(deed(DESTROY, 1.0, Victim::Valued(1.0)));
+        people.object_deed(deed(HIJACK, 1.0, Victim::Unvalued { ridden: true }));
+        people.witness();
+        let [a, b] = &people.npcs[..] else {
+            unreachable!()
+        };
+        assert_eq!(a.tally.get(Kind::DamageObject), (0, 0.0));
+        let (n, amount) = a.tally.get(Kind::DestroyObject);
+        assert_eq!(n, 2);
+        assert!((amount - 1.2).abs() < 1e-5);
+        assert_eq!(a.tally.get(Kind::Hijack), (1, 1.0));
+        assert_eq!(b.tally.get(Kind::Hijack), (0, 0.0), "a friend lets it go");
+        assert_eq!(b.tally.get(Kind::DestroyObject).0, 2);
+        let told: Vec<_> = people
+            .take_infractions()
+            .iter()
+            .map(|i| (i.kind(), i.witnesses))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (Kind::DamageObject, 0),
+                (Kind::DestroyObject, 2),
+                (Kind::DestroyObject, 2),
+                (Kind::Hijack, 1)
+            ]
+        );
     }
 
     #[test]

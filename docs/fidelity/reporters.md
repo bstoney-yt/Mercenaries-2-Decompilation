@@ -240,7 +240,7 @@ Its default is 15 s.
 | What | 360 | Rust |
 |---|---|---|
 | Who reports | the best-scoring agent of the faction within 60 m of a player (20 m in height), with a goal priority under 10 and a tally over 1 | the same (`m2-engine` `reporters.rs`), by each agent's own tally (`infractions.rs`); the 90 m case not read |
-| What an agent tallies | the deeds it perceives (table above) | her vehicle's hits on people (event 0) and the deaths of people she killed (event 1), by each alive member of the victim's faction within the stimulus's heard radius (50 m and 40 m), and the victim; `Ai.AddInfraction` adds `SpecialEvent`s. Inferred: perceiving is taken as being within the heard radius. Objects and hijacks are not tallied yet |
+| What an agent tallies | the deeds it perceives (table above) | people: her vehicle's hits (event 0, 50 m) and those she killed (event 1, 40 m); vehicles: wrecked after her hurt (event 1, 40 m), met by her car (event 0 at the contact's amount, its heard radius), taken by her to drive (event 2, 50 m: inferred from the rider message's 50, a friendly witness over +33 lets it go, inferred band); the scripts' target buildings she brings down (event 1); by `FactionValue`, an empty vehicle without one only wrecked at x 0.2 (ridden: its template seats a crew, inferred); `Ai.AddInfraction` adds `SpecialEvent`s. Inferred: perceiving is taken as being within the heard radius |
 | When | in the frame the tally passes the threshold, one slot per faction, at most `SimultaneousReporters` at once | the same |
 | Between reports by one faction | 120 s from the start of the last report | the same |
 | Getting through | as soon as the report action starts: no travel, the reporter faces her and plays the call-in animation (state 1) | the next tick (no turn or call-in clip yet) |
@@ -255,7 +255,9 @@ Its default is 15 s.
 - Whether the minds' own perception of the contact, death and rider
   stimuli narrows them further than the heard radius (the port takes
   every member of the faction within it).
-- Deeds against objects (`FactionValue` victims) and hijacks: traced, not
-  yet tallied by the port.
+- Buildings other than the scripts' targets: the port's destruction
+  (`destruct.rs`) doesn't say whose blast or round brought one down.
+- Event 3 (the rider event's flag 0x8000000): what sets it is not read;
+  the port sends event 2 (both are `Hijack`).
 - The meaning of agent flag 0x1367 bit 7, byte 0xC6C, and the player
   state bits that allow 90 m.

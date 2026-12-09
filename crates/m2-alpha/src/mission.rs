@@ -965,6 +965,171 @@ fn vehicle_faction(m: &Mission) -> Option<&'static str> {
         .find(|f| f.eq_ignore_ascii_case(&abbrev))
 }
 
+/// The faction of the scripts' object `guid` by the faction manager's
+/// abbreviation (`MrxFactionManager.GetFactionAbbrev` of
+/// `MrxUtil.GetFaction`): `None` for a civilian's or the PMC's, or before
+/// the scripts run.
+fn object_faction(m: &Mission, guid: u32) -> Option<&'static str> {
+    let abbrev: Option<String> = m
+        .lua()
+        .load(format!(
+            "local u, f = rawget(_G, 'MrxUtil'), rawget(_G, 'MrxFactionManager') \
+             if type(u) ~= 'table' or type(f) ~= 'table' then return nil end \
+             local ok, faction = pcall(u.GetFaction, Sys.StringToGuid('{guid:#x}')) \
+             if not ok or faction == nil then return nil end \
+             local ok2, a = pcall(f.GetFactionAbbrev, faction) \
+             if ok2 and type(a) == 'string' then return a end \
+             return nil"
+        ))
+        .eval()
+        .ok()
+        .flatten();
+    let abbrev = abbrev?;
+    ["All", "Chi", "Gur", "Oil", "Pir", "Vza"]
+        .into_iter()
+        .find(|f| f.eq_ignore_ascii_case(&abbrev))
+}
+
+/// How far a rider event is perceived from, metres. Inferred: the 360
+/// makes the stimulus with no radius of its own (0x822F2EC8) and posts
+/// the rider message 0xAC892801 with 50 alongside it; that 50 is taken
+/// as the reach.
+pub const RIDER_HEARD: f32 = 50.0;
+
+/// One of her deeds against a faction's thing, for its people to tally.
+struct ObjectDeed {
+    guid: u32,
+    template: String,
+    event: u32,
+    amount: f32,
+    ridden: Option<bool>,
+    at: Vec3,
+    heard: f32,
+}
+
+/// Her deeds against the factions' vehicles this tick, for their people
+/// ([`crate::npc::People::witness`]): from the 360 code (0x822DF388,
+/// `docs/fidelity/reporters.md`),
+///
+/// - a vehicle she last hurt wrecked: event 1 (its death on the death
+///   queue), heard from [`m2_engine::stimulus::OBJECT_EVENT_HEARD`];
+/// - her car meeting one: event 0 at the contact's
+///   [`m2_engine::infractions::crash_amount`], heard as the contact is
+///   ([`m2_engine::stimulus::crash_radii`]);
+/// - her taking one to drive: event 2 (the rider event), heard from
+///   [`RIDER_HEARD`].
+///
+/// A vehicle with a `FactionValue` counts by it; one without counts as
+/// ridden while its template seats a crew (inferred: the 360 asks whether
+/// its percept carries a rider now).
+fn vehicle_deeds(game: &mut Game) -> Vec<ObjectDeed> {
+    use m2_engine::{infractions as inf, stimulus as st};
+    let mut out = Vec::new();
+    let Some(world) = game.scene.world.as_ref() else {
+        game.combat.meetings.clear();
+        return out;
+    };
+    let physics = &world.physics;
+    let at_of = |v: &crate::scene::ParkedVehicle| {
+        v.id.and_then(|id| physics.vehicle_transform(id))
+            .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO))
+    };
+    let ridden = |v: &crate::scene::ParkedVehicle| Some(!v.crew.is_empty());
+    for v in &game.scene.vehicles {
+        if let (true, Some(id), Some(g)) = (v.wrecked, v.id, v.guid)
+            && game.combat.hurt_by_her.remove(&id)
+        {
+            out.push(ObjectDeed {
+                guid: g,
+                template: v.spec.label.clone(),
+                event: inf::DESTROY,
+                amount: 1.0,
+                ridden: ridden(v),
+                at: at_of(v),
+                heard: st::OBJECT_EVENT_HEARD,
+            });
+        }
+    }
+    let driven = game.scene.player.as_ref().and_then(|p| p.driving);
+    for (struck, other, size, at) in std::mem::take(&mut game.combat.meetings) {
+        let Some(v) = game.scene.vehicles.get(struck) else {
+            continue;
+        };
+        if driven != Some(other) || driven == Some(struck) || v.wrecked {
+            continue;
+        }
+        let Some(g) = v.guid else { continue };
+        let (lo, hi) = v.spec.bounds;
+        out.push(ObjectDeed {
+            guid: g,
+            template: v.spec.label.clone(),
+            event: inf::DAMAGE,
+            amount: inf::crash_amount(size),
+            ridden: ridden(v),
+            at,
+            heard: st::crash_radii(size, (hi - lo).length()).0,
+        });
+    }
+    if driven != game.deed_seat
+        && let Some(i) = driven
+        && let Some(v) = game.scene.vehicles.get(i)
+        && let Some(g) = v.guid
+    {
+        out.push(ObjectDeed {
+            guid: g,
+            template: v.spec.label.clone(),
+            event: inf::HIJACK,
+            amount: 1.0,
+            ridden: Some(true),
+            at: at_of(v),
+            heard: RIDER_HEARD,
+        });
+    }
+    game.deed_seat = driven;
+    out
+}
+
+/// Hands deeds against the factions' things to their people: each
+/// thing's faction as the scripts have it, its `FactionValue` from its
+/// template ([`m2_engine::infractions::Victim`]).
+fn tell_object_deeds(game: &mut Game, mission: &Mission, deeds: Vec<ObjectDeed>) {
+    use m2_engine::infractions::Victim;
+    for d in deeds {
+        let Some(faction) = object_faction(mission, d.guid) else {
+            continue;
+        };
+        let value = game.scene.world.as_ref().and_then(|w| {
+            w.index
+                .template_db
+                .faction_values
+                .get(&d.template.to_ascii_lowercase())
+                .copied()
+        });
+        let target = match (value, d.ridden) {
+            (Some(v), _) => Victim::Valued(v),
+            (None, Some(ridden)) => Victim::Unvalued { ridden },
+            // A thing that is no vehicle without a value counts whole
+            // (inferred: 0x822F0DE0's percept kinds 4 and 0xC are taken
+            // as vehicles').
+            (None, None) => Victim::Valued(1.0),
+        };
+        eprintln!(
+            "witness: her deed {} against {faction}'s {} ({:#x})",
+            d.event, d.template, d.guid
+        );
+        game.scene.people.object_deed(crate::npc::Infraction {
+            faction,
+            event: d.event,
+            amount: d.amount,
+            target,
+            at: d.at,
+            heard: d.heard,
+            victim: None,
+            witnesses: 0,
+        });
+    }
+}
+
 /// Runs the callback of dialog box `seq` ([`DIALOG_BOXES`]) for option
 /// `picked`: `callback(unpack(args), picked)`, as the game's box's own
 /// `_CloseAndCallCallback` calls it.
@@ -2961,6 +3126,9 @@ impl MissionLink {
         // the best scorer near her by his own tally, a faction waiting
         // 120 s from the start of its last report
         // ([`m2_engine::reporters`], 0x822F7158).
+        let deeds = vehicle_deeds(game);
+        tell_object_deeds(game, mission, deeds);
+        game.scene.people.witness();
         for inf in game.scene.people.take_infractions() {
             eprintln!(
                 "mission: {} against {}: {} witness(es) tally it",
@@ -4024,6 +4192,7 @@ impl MissionLink {
             let ram = driving
                 .filter(|_| self.speed >= RAM_SPEED)
                 .map(|(at, _)| at);
+            let mut building_deeds = Vec::new();
             for (g, at) in &targets {
                 let props = &game.scene.props;
                 // A bomb's spot is on the ground under where it was
@@ -4051,8 +4220,26 @@ impl MissionLink {
                         Some(h) => mission.kill_by(*g, h),
                         None => mission.kill(*g),
                     }
+                    // Its death is her deed for its faction's people
+                    // (event 1, heard from 40 m), by its `FactionValue`.
+                    let template = props.get(*g).and_then(|(p, _)| {
+                        let w = game.scene.world.as_ref()?;
+                        w.index.template_db.names.get(&p.template).cloned()
+                    });
+                    if let Some(template) = template {
+                        building_deeds.push(ObjectDeed {
+                            guid: *g,
+                            template,
+                            event: m2_engine::infractions::DESTROY,
+                            amount: 1.0,
+                            ridden: None,
+                            at: props.centre(*g).unwrap_or(*at),
+                            heard: m2_engine::stimulus::OBJECT_EVENT_HEARD,
+                        });
+                    }
                 }
             }
+            tell_object_deeds(game, mission, std::mem::take(&mut building_deeds));
             game.scene.props.sturdy = sturdy;
             // A target knocked loose (shoved over by a vehicle, thrown by a
             // blast) is destroyed too.

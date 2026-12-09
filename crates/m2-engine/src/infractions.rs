@@ -41,6 +41,27 @@
 //! Inferred or invented here: the tally is kept for the player alone
 //! (the 360's subject list holds one entry, the player's side).
 
+use std::collections::HashMap;
+
+use m2_assets::Layer;
+
+/// Every template's `FactionValue` (its one float), by its name in lower
+/// case: the victim value the 360 reads from store 0x83653DC4.
+pub fn faction_values(db: &Layer<'_>) -> HashMap<String, f32> {
+    let table = crate::tuning::Table::new(db, "FactionValue");
+    let Some(field) = table.fields().first().copied() else {
+        return HashMap::new();
+    };
+    let names = db.names();
+    table
+        .templates()
+        .filter_map(|id| {
+            let v = table.float(table.of_template(id).first()?, field)?;
+            Some((names.get(&id)?.to_ascii_lowercase(), v))
+        })
+        .collect()
+}
+
 /// The kinds of deed, in the tally's order (the strings 0x823406B8
 /// pushes them by, +0x1624 onward).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
