@@ -114,7 +114,7 @@ def strip_md(s: str) -> str:
 
 def read_coverage() -> dict:
     text = (ROOT / "docs/coverage.md").read_text(encoding="utf-8")
-    out: dict = {"measured_on": None, "measured": {}, "areas": [], "systems": [], "pace": []}
+    out: dict = {"measured_on": None, "measured": {}, "areas": [], "systems": [], "pace": [], "log": []}
     m = re.search(r"measured on\s+(\d{4}-\d{2}-\d{2})", text)
     if m:
         out["measured_on"] = m.group(1)
@@ -133,6 +133,14 @@ def read_coverage() -> dict:
                     out["measured"]["recent_prs"] = num(count)
                 elif w.startswith("functions newly cited"):
                     out["measured"]["recent_new"] = num(count.split("(")[0])
+        elif head[:4] == ["date", "change", "functions newly cited", "covered after"]:
+            # The change log after the baseline: each mapping PR adds a row
+            # with the covered count after it.
+            for r in rows:
+                d = re.match(r"\d{4}-\d{2}-\d{2}", strip_md(r[0]))
+                n = re.match(r"([\d,]+)", strip_md(r[3]))
+                if d and n:
+                    out["log"].append({"date": d.group(0), "cited": num(n.group(1))})
         elif head[:4] == ["group", "functions", "covered", "share"]:
             for r in rows:
                 name = strip_md(r[0])
@@ -144,7 +152,15 @@ def read_coverage() -> dict:
         elif head[:2] == ["system", "rating"]:
             for r in rows:
                 rating = strip_md(r[1]).lower()
-                status = "missing" if rating.startswith("missing") else rating.split()[0]
+                first = re.split(r"[\s,;:(]", rating)[0]
+                # Every rating starts with its word; anything else is a
+                # table edit to fix, never silently counted as missing.
+                if first not in ("ported", "partial", "missing"):
+                    raise SystemExit(
+                        f"docs/coverage.md, Gameplay systems: rating of {strip_md(r[0])!r} must start with "
+                        f"ported, partial or missing (got {strip_md(r[1])!r})"
+                    )
+                status = first
                 out["systems"].append(
                     {
                         "system": strip_md(r[0]),
@@ -165,7 +181,66 @@ def read_coverage() -> dict:
                             "new_gameplay": num(r[3]),
                         }
                     )
+    newest_figures(out, text)
     return out
+
+
+def newest_figures(cov: dict, text: str) -> None:
+    """Keep the headline figures current without a full re-measure: the
+    covered count is the newest of the "Measured" table, the change log's
+    last "Covered after", and the area table (re-measured with its own
+    date). Mapping PRs update those as they merge."""
+    meas = cov["measured"]
+    cands = []
+    if cov["measured_on"] and meas.get("cited"):
+        cands.append((cov["measured_on"], meas["cited"], "measured table"))
+    if cov["log"]:
+        last = max(cov["log"], key=lambda r: r["date"])
+        cands.append((last["date"], last["cited"], "change log"))
+    m = re.search(r"re-measured\s+(\d{4}-\d{2}-\d{2})", section(text, "Split by area"))
+    if m and cov["areas"]:
+        cands.append((m.group(1), sum(a["cited"] for a in cov["areas"]), "area table"))
+    if not cands:
+        return
+    date, cited, source = max(cands, key=lambda c: (c[0], c[1]))
+    meas["cited"] = cited
+    cov["measured_on"] = date
+    cov["cited_source"] = source
+
+
+def read_port_queue(merged: set[int]) -> dict:
+    """The ranked port queue (docs/fidelity/GAPS.md): how many items are
+    done. An item counts as done when its "Today" cell says Done, or when
+    every pull request named in its "Open PR" cell has merged on main, so
+    the figure rises as porting PRs merge, before anyone edits the row."""
+    text = (ROOT / "docs/fidelity/GAPS.md").read_text(encoding="utf-8")
+    body = section(text, "Ranked port queue")
+    items = []
+    for table in md_tables(body):
+        head = [strip_md(c).lower() for c in table[0]]
+        if head[:2] != ["rank", "what"] or "today" not in head:
+            continue
+        i_pr = head.index("open pr") if "open pr" in head else None
+        i_today = head.index("today")
+        for r in table[1:]:
+            if len(r) <= i_today or not re.fullmatch(r"\d+", strip_md(r[0])):
+                continue
+            today = strip_md(r[i_today]).lower()
+            prs = [int(n) for n in re.findall(r"#(\d+)", r[i_pr])] if i_pr is not None else []
+            by_doc = today.startswith("done")
+            # A cell that qualifies its PRs ("#997 (blasts only)") covers
+            # only part of the item: only the row's own Done counts then.
+            whole = i_pr is not None and "(" not in r[i_pr]
+            by_prs = whole and bool(prs) and all(n in merged for n in prs)
+            items.append({"rank": int(strip_md(r[0])), "done": by_doc or by_prs, "by_prs": by_prs and not by_doc})
+    m = re.search(r"\*\*Merged since [^*]+\*\*:(.*?)(?:\n\n|$)", body, re.S)
+    merged_extra = len(re.findall(r"#\d+", m.group(1))) if m else 0
+    return {
+        "total": len(items),
+        "done": sum(1 for i in items if i["done"]),
+        "done_by_prs": sum(1 for i in items if i["by_prs"]),
+        "merged_extra": merged_extra,
+    }
 
 
 def read_gaps() -> dict:
@@ -408,6 +483,7 @@ def read_history() -> dict:
     return {
         "first_commit": first.isoformat(),
         "merged_prs": len(merges),
+        "merged_numbers": sorted({n for _, n in merges}),
         "commits": len(commits),
         "ai_share": (sum(1 for _, a in commits if a) / len(commits)) if commits else 0.0,
         "weeks": series,
@@ -620,7 +696,7 @@ NAV = [
     ("systems.html", "Systems"),
     ("timeline.html", "Timeline"),
     ("join.html", "Join"),
-    ("contribute.html", "Map functions"),
+    ("contribute.html", "Help out"),
 ]
 
 
@@ -696,6 +772,7 @@ def build_index(d: dict) -> str:
     port_total = sum(a["functions"] for a in port_areas)
     port_cited = sum(a["cited"] for a in port_areas)
     sys_c = Counter(s["status"] for s in cov["systems"])
+    pq = d["port_queue"]
     weeks = hist["weeks"]
     last4 = sum(w["prs"] for w in weeks[-4:])
 
@@ -730,7 +807,9 @@ def build_index(d: dict) -> str:
             stat(
                 "Systems ported",
                 f"{sys_c.get('ported',0)}<span class='of'> / {len(cov['systems'])}</span>",
-                f"{sys_c.get('partial',0)} partial, {sys_c.get('missing',0)} missing",
+                f"{sys_c.get('partial',0)} partial, {sys_c.get('missing',0)} missing. "
+                f"Port queue: {pq['done']} of {pq['total']} items done"
+                + (f" ({pq['done_by_prs']} by merged PRs)" if pq["done_by_prs"] else ""),
             ),
             stat("Merged pull requests", fmt(hist["merged_prs"]), f"{fmt(last4)} in the last four weeks"),
             stat(
@@ -1178,7 +1257,7 @@ def build_contribute(d: dict) -> str:
         guide_src = f'<p class="note">Rendered from <a href="{esc(repo)}/blob/main/docs/CONTRIBUTING-RE.md">docs/CONTRIBUTING-RE.md</a>.</p>'
     else:
         guide = (
-            "<h2>Helping map the 360 program</h2><p>The contributor guide for function findings is being written. "
+            "<h2>Helping finish the port</h2><p>The contributor guide for function findings is being written. "
             f'Until it lands, see the <a href="{esc(repo)}#contributing">Contributing section of the README</a> '
             f'and <a href="{esc(repo)}/blob/main/docs/coverage.md">docs/coverage.md</a> for where the open work is.</p>'
         )
@@ -1192,8 +1271,9 @@ def build_contribute(d: dict) -> str:
     return f"""
 <section class="hero small">
   <p class="eyebrow">Contribute</p>
-  <h1>Help map the program. No Rust needed.</h1>
-  <p class="lede">A good finding is an address, what the function does, and how you know. The
+  <h1>Help replace the guesses. No Rust needed.</h1>
+  <p class="lede">Mapping is done; the port still invents some values. A good finding is the
+  original's rule for one of them, or a footage measurement, and how you know. The
   <a href="systems.html">systems page</a> shows where the gaps are.</p>
 </section>
 {agents}
@@ -1227,6 +1307,7 @@ def main() -> int:
         "gaps": read_gaps(),
         "contracts": read_contracts(),
         "autoplay": read_autoplay(),
+        "port_queue": read_port_queue(set(hist["merged_numbers"])),
         "history": hist,
         "milestones": read_milestones(),
         "links": read_links(),
@@ -1248,7 +1329,7 @@ def main() -> int:
         "systems.html": ("Systems", build_systems),
         "timeline.html": ("Timeline", build_timeline),
         "join.html": ("Join", build_join),
-        "contribute.html": ("Map functions", build_contribute),
+        "contribute.html": ("Help out", build_contribute),
     }
     for name, (title, fn) in pages.items():
         (out / name).write_text(page(name, title, fn(data), data), encoding="utf-8")

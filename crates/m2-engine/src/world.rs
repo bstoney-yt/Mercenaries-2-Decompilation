@@ -313,6 +313,11 @@ pub struct Templates {
     pub stimulus_modifiers: HashMap<String, crate::ai::StimulusModifier>,
     /// Templates' `Stimulus` `Audibility`, by lower-case name.
     pub audibilities: HashMap<String, f32>,
+    /// Templates' chatter tables, by lower-case name
+    /// ([`crate::chatter_lines::chatter_sets`]).
+    pub chatter_of: HashMap<String, u32>,
+    /// The chatter tables they name, by asset hash.
+    pub chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable>,
     /// How much those with `Health` take, by id.
     pub durability: HashMap<u32, crate::durability::Durability>,
     /// The blasts of those with `Explosive`, by id.
@@ -344,6 +349,8 @@ pub struct Templates {
     pub connect_points: HashMap<u32, Vec<crate::winch::ConnectPoint>>,
     /// Each template's `_CarWheel`s, by id ([`crate::tuning::car_wheels`]).
     pub car_wheels: HashMap<u32, Vec<crate::tuning::CarWheel>>,
+    /// Each template's `BoneCtrlFakeWheel`s, by id ([`crate::fake_wheel`]).
+    pub fake_wheels: HashMap<u32, Vec<crate::fake_wheel::FakeWheelRecord>>,
     /// The emitter each `EffectModel` template draws as a model, by its
     /// name hash.
     pub effect_models: HashMap<u32, crate::vehicle_parts::ModelEmitter>,
@@ -357,6 +364,9 @@ pub struct Templates {
     /// Each template's `AnchorResetDist`, by id
     /// ([`crate::population::anchor_resets`]).
     pub anchor_resets: HashMap<u32, f32>,
+    /// Each template's quality distances, by id, for those with a
+    /// `HibernationControl` ([`crate::population::quality_distances`]).
+    pub quality: HashMap<u32, crate::population::QualityDistances>,
     /// Each hero template's grappling hook, by id ([`crate::grapple`]).
     pub grapple: HashMap<u32, crate::grapple::Grapple>,
     /// Where each template's entrances are got in by (`DriverHatch`), by
@@ -403,6 +413,10 @@ pub struct Templates {
     /// `AMX30_RUIN`), each with the model of its intact twin, whose
     /// `Health` is not 0 (round EC).
     pub ruined: HashSet<u32>,
+    /// The templates labelled `tree` (a `Label` record whose name is
+    /// 0x71246D6D), by id: what a landing spot's upper clearance check
+    /// passes through ([`crate::heli_land`]).
+    pub trees: HashSet<u32>,
     /// Each template's `Health`, by id, where it has one.
     pub health: HashMap<u32, f32>,
     /// Each person template's walk, run and sprint speeds, by id
@@ -852,6 +866,23 @@ impl Templates {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// The `BoneCtrlFakeWheel`s of template `name` (an object's own), else
+    /// of the lowest id of `model`'s templates that have them.
+    pub fn fake_wheels_for(&self, name: &str, model: u32) -> &[crate::fake_wheel::FakeWheelRecord] {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.fake_wheels.get(id))
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.fake_wheels.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.fake_wheels.get(&id))
+            })
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The `ConnectPoint`s of template `name` (an object's own), else of
     /// the lowest id of `model`'s templates that have them.
     pub fn connect_points_for(&self, name: &str, model: u32) -> &[crate::winch::ConnectPoint] {
@@ -909,6 +940,23 @@ impl Templates {
             .unwrap_or(crate::population::HIBERNATION_DEFAULT)
     }
 
+    /// The quality distances of template `name` (a vehicle's own), else of
+    /// the lowest id of `model`'s templates that have them, else the
+    /// defaults, as [`Self::hibernation_for`] finds the `Distance`.
+    pub fn quality_for(&self, name: &str, model: u32) -> crate::population::QualityDistances {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.quality.get(id).copied())
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.quality.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.quality.get(&id).copied())
+            })
+            .unwrap_or_default()
+    }
     /// The exhausts of template `name` (a vehicle's own), else of the
     /// lowest id of `model`'s templates that have them.
     pub fn exhausts_for(&self, name: &str, model: u32) -> &[crate::vehicle_parts::Exhaust] {
@@ -1182,6 +1230,19 @@ impl Templates {
         };
         let particle_table = key_table(source, crate::tuning::PARTICLE_TABLE);
         let sound_table = key_table(source, crate::tuning::SOUND_TABLE);
+        let chatter_of = crate::chatter_lines::chatter_sets(&db);
+        let chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable> = chatter_of
+            .values()
+            .copied()
+            .collect::<HashSet<u32>>()
+            .into_iter()
+            .filter_map(|h| {
+                let data = source
+                    .asset(h, m2_assets::chatter::CHATTER_TABLE_TYPE)
+                    .ok()?;
+                Some((h, m2_assets::chatter::ChatterTable::parse(&data).ok()?))
+            })
+            .collect();
         let model_of = db.hashes("ModelName");
         let engines = engine_banks(&db);
         let mut kinds: HashMap<u32, VehicleKind> = HashMap::new();
@@ -1259,12 +1320,15 @@ impl Templates {
             part_healths: crate::vehicle_damage::read(&db),
             leavings: crate::pickup::read(&db),
             ruined: ruined(&db),
+            trees: labelled(&db, TREE_LABEL),
             motions: crate::motion::read_templates(&db),
             population: crate::population::Population::read(&db),
             ai: crate::ai::read(&db),
             relations: crate::ai::relations(&db),
             stimulus_modifiers: crate::ai::stimulus_modifiers(&db),
             audibilities: crate::ai::audibilities(&db),
+            chatter_tables,
+            chatter_of,
             durability: crate::durability::read(&db),
             explosions: crate::durability::explosions(&db),
             hijack: crate::hijack::read(&db),
@@ -1276,6 +1340,7 @@ impl Templates {
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),
             car_wheels: crate::tuning::car_wheels(&db),
+            fake_wheels: crate::fake_wheel::read(&db),
             effect_models: crate::vehicle_parts::effect_models(&db)
                 .into_iter()
                 .filter_map(|(name, model, emitter, fx)| {
@@ -1298,6 +1363,10 @@ impl Templates {
             anchor_resets: db
                 .component("Anchor")
                 .map(crate::population::anchor_resets)
+                .unwrap_or_default(),
+            quality: db
+                .component("HibernationControl")
+                .map(|c| crate::population::quality_distances(c))
                 .unwrap_or_default(),
             grapple: crate::grapple::read(&db),
             entrance_points: crate::hijack::entrance_points(&db),
@@ -1380,6 +1449,31 @@ fn localized_names(db: &Layer<'_>) -> HashMap<u32, u32> {
 }
 
 /// The templates whose `Health` is 0 (its first field, an f32).
+/// `Label`'s field: the label's name hash.
+const LABEL_FIELD: u32 = 0xfd08_4cce;
+
+/// The label `tree` (`name_hash("tree")`), which the 360's landing-spot
+/// search looks for (0x822CDB60 compares 0x71246D6D).
+pub const TREE_LABEL: u32 = 0x7124_6d6d;
+
+/// The templates with a `Label` record named `label`, by id.
+fn labelled(db: &Layer<'_>, label: u32) -> HashSet<u32> {
+    let Some(c) = db.component("Label") else {
+        return HashSet::new();
+    };
+    let at = c
+        .fields
+        .iter()
+        .find(|f| f.name_hash == LABEL_FIELD)
+        .map_or(0, |f| usize::from(f.offset));
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, r)| r.get(at..at + 4) == Some(&label.to_le_bytes()[..]))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 fn ruined(db: &Layer<'_>) -> HashSet<u32> {
     db.component("Health")
         .and_then(|c| c.records())
@@ -1425,7 +1519,17 @@ const HIDDEN_BELOW: f32 = -1000.0;
 
 /// Components whose entities are never a template placement: roads,
 /// paths, regions, lights, sounds and such.
-const NOT_TEMPLATES: [&str; 16] = [
+///
+/// Not `PopulationSimpleSpawner`: a spawner may stand in a model of its
+/// own, its template's (an outpost's guard tower and the defender made on
+/// it, `_ocoutpost_guardtower`). From the 360 code: the layer loader makes
+/// each entity once with its template's physics (0x823E6AB8 ->
+/// 0x82408C30 -> the template's physics creator), its spawner one more
+/// component of it. From samples: OilCon050's two tower posts
+/// (`PointTraffic_OC_Soldiers` 0x13c335, 0x13c336) stand 7.3 m up on
+/// two of `vz_state_oc_depot`'s 26 towers, none of which had a model here,
+/// so the soldiers made there fell to their deaths over and over.
+const NOT_TEMPLATES: [&str; 15] = [
     "Road",
     "RoadIntersection",
     "Path",
@@ -1436,7 +1540,6 @@ const NOT_TEMPLATES: [&str; 16] = [
     "TerrainObject",
     "LowResTerrainObject",
     "PopulationDensity",
-    "PopulationSimpleSpawner",
     "MusicRegion",
     "MusicSource",
     "SoundAmbience",
@@ -1851,6 +1954,20 @@ impl WorldIndex {
             Some(s) if o.template == 0 => self.tree_templates.get(s).copied().unwrap_or(0),
             _ => o.template,
         }
+    }
+
+    /// Whether the static collider `key` belongs to an object whose
+    /// template is labelled `tree` ([`Templates::trees`]): a placed
+    /// object (the island's trees by their species' template), or a
+    /// state layer's.
+    pub fn is_tree(&self, key: crate::physics::StaticKey) -> bool {
+        use crate::physics::StaticKey;
+        let template = match key {
+            StaticKey::Object(i) => self.object_template(i),
+            StaticKey::Entity(e) => self.state_objects.get(&e).map_or(0, |o| o.template),
+            StaticKey::Cell(_) | StaticKey::Member(..) => 0,
+        };
+        template != 0 && self.template_db.trees.contains(&template)
     }
 
     /// Reads every entity layer in the archive.
@@ -3792,6 +3909,21 @@ mod tests {
         // Whatever else it has that isn't a prop still leaves it out.
         assert!(leaves_out("Path", true));
         assert!(leaves_out("Ai", true));
+    }
+
+    // A spawner stands in its template's model (the 360's layer loader
+    // makes every entity with its template's physics): OilCon050's OC
+    // guard towers, whose posts are 7.3 m up, are put up with their
+    // defender's spawner; a person's own components still leave theirs
+    // out.
+    #[test]
+    fn a_spawner_still_stands_in_its_templates_model() {
+        let left_out = |c: &str| {
+            (NOT_TEMPLATES.contains(&c) || NOT_PROPS.contains(&c)) && leaves_out(c, false)
+        };
+        assert!(!left_out("PopulationSimpleSpawner"));
+        assert!(left_out("Ai"));
+        assert!(left_out("PopulationDensity"));
     }
 
     #[test]
