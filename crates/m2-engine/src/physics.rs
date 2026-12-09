@@ -2544,7 +2544,15 @@ pub struct Character {
     /// The steepest slope it walks up, radians: its template's
     /// `ImpassableSlopeAngle` ([`MAX_SLOPE`] by default).
     pub slope_limit: f32,
+    /// The most force, newtons, it pushes a moving body with: its
+    /// template's `_HumanPhysics` `CharacterStrength` ([`CHARACTER_STRENGTH`]
+    /// by default), the proxy's ([`Physics::move_character`]).
+    pub strength: f32,
 }
+
+/// `CharacterStrength` where the template gives none (0x820F8C98, read by
+/// 0x823EAE98).
+pub const CHARACTER_STRENGTH: f32 = 2500.0;
 
 impl Character {
     /// A person-sized capsule standing at `position`.
@@ -2559,6 +2567,7 @@ impl Character {
             wall: None,
             hold: 0.0,
             slope_limit: MAX_SLOPE,
+            strength: CHARACTER_STRENGTH,
         }
     }
 
@@ -3934,6 +3943,10 @@ pub struct Physics {
     debris: Vec<Option<r::RigidBodyHandle>>,
     /// The last system group given out ([`Physics::new_system`]).
     next_system: u16,
+    /// People's pushes on moving bodies, met in
+    /// [`move_character`](Self::move_character) and given at the next
+    /// [`step`](Self::step): each body's impulse and where.
+    pushes: std::sync::Mutex<HashMap<r::RigidBodyHandle, (Vec3, Vec3)>>,
     /// Props that are bodies of their own from the start
     /// ([`add_prop_body`](Self::add_prop_body)): each sleeps by the 360's
     /// rule ([`Rest`]), as a tank's body does.
@@ -4027,6 +4040,7 @@ impl Physics {
             human_ragdoll: None,
             debris: Vec::new(),
             next_system: 0,
+            pushes: std::sync::Mutex::new(HashMap::new()),
             prop_rest: HashMap::new(),
             prop_before: HashMap::new(),
             prop_sleep: Vec::new(),
@@ -4202,6 +4216,7 @@ impl Physics {
     /// since the last step into scene queries).
     pub fn step(&mut self, dt: f32) {
         let started = std::time::Instant::now();
+        self.give_pushes();
         self.rest_props(dt);
         self.step_inner(dt);
         for h in std::mem::take(&mut self.prop_sleep) {
@@ -9045,6 +9060,72 @@ impl Physics {
             .map(|(_, hit)| from.y - hit.time_of_impact)
     }
 
+    /// A person walking at `walk` meets moving bodies at `hits` (each
+    /// collider, the point, and the normal back toward the person): each
+    /// such body is pushed along the walk's way into it, up to `strength`
+    /// newtons for the `dt` (kept for the next [`step`](Self::step)).
+    ///
+    /// From the 360 code: a person's proxy (0x82176F38 builds it with
+    /// 0x8268EE90) takes its `_HumanPhysics` record's `Mass` as its
+    /// character mass and `CharacterStrength` as its strength (cinfo +0x60
+    /// and +0x5C, 0x82177594 to 0x821775A4; default 2500, 0x820F8C98). Its
+    /// contact callback (0x82176830) only reports the meeting (0x82178AD8:
+    /// an impact over 1 of `0.5 m v^2`, the heavier side's mass by energy,
+    /// a body of no mass read as 15000 kg) and switches a fake prop whose
+    /// `FakeToHumanMassRatio` is exactly 0 to its own way (0x82178FB0: no
+    /// template has 0; 248 have 4, one 7), so that ratio plays no part in
+    /// the push. Inferred: the proxy's own push (Havok's library code, not
+    /// decoded) as the most force the strength gives, closing the walk's
+    /// speed into the body at the body's mass.
+    fn push_met(
+        &self,
+        strength: f32,
+        walk: Vec3,
+        hits: &[(r::ColliderHandle, Vec3, Vec3)],
+        dt: f32,
+    ) {
+        let flat = Vec3::new(walk.x, 0.0, walk.z);
+        if flat.length_squared() < 1e-6 || strength <= 0.0 {
+            return;
+        }
+        let mut pushes = self
+            .pushes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &(handle, at, n) in hits {
+            let Some(h) = self.world.colliders.get(handle).and_then(|c| c.parent()) else {
+                continue;
+            };
+            let Some(b) = self.world.bodies.get(h).filter(|b| b.is_dynamic()) else {
+                continue;
+            };
+            let way = -Vec3::new(n.x, 0.0, n.z).normalize_or_zero();
+            let closing = flat.dot(way) - vec3(b.velocity_at_point(vector(at))).dot(way);
+            if closing <= 0.0 {
+                continue;
+            }
+            let impulse = (b.mass() * closing).min(strength * dt);
+            let entry = pushes.entry(h).or_insert((Vec3::ZERO, at));
+            if impulse > entry.0.length() {
+                *entry = (way * impulse, at);
+            }
+        }
+    }
+
+    /// Gives the pushes people made since the last step ([`push_met`](Self::push_met)).
+    fn give_pushes(&mut self) {
+        let pushes = std::mem::take(
+            self.pushes
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (h, (impulse, at)) in pushes {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.apply_impulse_at_point(vector(impulse), vector(at), true);
+            }
+        }
+    }
+
     /// Moves `character` for `dt` seconds: horizontally at `walk` (m/s; its
     /// y is ignored), jumping at `jump` m/s if given while grounded, falling
     /// under gravity otherwise.
@@ -9118,6 +9199,7 @@ impl Physics {
                 Some(if flat.dot(walk) > 0.0 { -flat } else { flat })
             })
             .collect();
+        self.push_met(character.strength, walk, &hits, dt);
         let moved = vec3(movement.translation);
         character.position += moved;
         character.grounded = movement.grounded;
@@ -15029,6 +15111,43 @@ mod tests {
         let kept = run(true);
         assert!(kept > 0.98, "a fake one is felt as nothing much: {kept}");
     }
+    // 0x82176F38: a person's proxy pushes moving bodies up to its
+    // `CharacterStrength` (2500 N by default): a light box goes along
+    // with her, a heavy crate doesn't budge, and with no strength
+    // nothing moves.
+    #[test]
+    fn a_person_pushes_a_light_prop_and_not_a_heavy_one() {
+        let run = |kg: f32, strength: f32| {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 100.0);
+            let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.4), kg);
+            let prop = p.add_prop_body(
+                &piece,
+                Mat4::from_translation(Vec3::new(1.5, 0.4, 0.0)),
+                false,
+            );
+            for _ in 0..30 {
+                p.step(DT);
+            }
+            let start = p.debris_place(prop).unwrap().w_axis;
+            let mut c = Character {
+                strength,
+                ..Character::new(Vec3::new(0.0, 0.0, 0.0))
+            };
+            for _ in 0..120 {
+                p.move_character(&mut c, Vec3::X * 2.0, None, DT);
+                p.step(DT);
+            }
+            p.debris_place(prop).unwrap().w_axis.x - start.x
+        };
+        let light = run(20.0, CHARACTER_STRENGTH);
+        assert!(light > 1.5, "a 20 kg box goes with her: {light}");
+        let heavy = run(5000.0, CHARACTER_STRENGTH);
+        assert!(heavy < 0.05, "5 t doesn't budge under 2500 N: {heavy}");
+        let none = run(20.0, 0.0);
+        assert!(none < 0.05, "no strength, no push: {none}");
+    }
+
     #[test]
     fn a_car_knocks_a_loose_pole_over_and_ploughs_on() {
         let mut p = Physics::new();
