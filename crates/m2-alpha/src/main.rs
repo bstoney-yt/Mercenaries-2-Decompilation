@@ -16275,9 +16275,11 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
     }
     for (i, shout, at) in game.scene.people.take_shouts() {
         let sets = match shout {
-            // The answer's own line (event 0xDC7060F2) is not mapped to a
-            // voice set: soldiers' barks stand in.
-            npc::Shout::Alert | npc::Shout::Answer => sound::VZ_SOLDIERS,
+            npc::Shout::Line(cue) => {
+                audio.bark_line(cue, at);
+                continue;
+            }
+            npc::Shout::Alert => sound::VZ_SOLDIERS,
             npc::Shout::Flee if game.scene.people.is_woman(i) => sound::CIVILIAN_WOMEN,
             npc::Shout::Flee => sound::CIVILIANS,
         };

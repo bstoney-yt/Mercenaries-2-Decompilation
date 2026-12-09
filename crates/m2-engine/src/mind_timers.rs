@@ -41,7 +41,8 @@
 //! the event: kind 0x60 through timer 8 for 0x939E5ED5 and `Spot`
 //! (0x7962CAF5), naming the line's target; kind 0x68 through timer 9 for
 //! the closing-in callout 0xBF0C1F5D. A mind that senses kind 0x60 says
-//! line 0x5BB12A5A back about the caller, and one that senses 0x68 says
+//! line 0x5BB12A5A about the one the caller's line named (the stimulus's
+//! +0x48), and one that senses 0x68 says
 //! 0xDC7060F2, each at 50 m (0x822DE528, through 0x822D2920 with mode
 //! 0: no answer to an answer). The events are entries of the 50 chatter
 //! event kinds (table 0x831334F8, filled by 0x821A9BF8): 0xDC7060F2 is

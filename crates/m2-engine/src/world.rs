@@ -313,6 +313,11 @@ pub struct Templates {
     pub stimulus_modifiers: HashMap<String, crate::ai::StimulusModifier>,
     /// Templates' `Stimulus` `Audibility`, by lower-case name.
     pub audibilities: HashMap<String, f32>,
+    /// Templates' chatter tables, by lower-case name
+    /// ([`crate::chatter_lines::chatter_sets`]).
+    pub chatter_of: HashMap<String, u32>,
+    /// The chatter tables they name, by asset hash.
+    pub chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable>,
     /// How much those with `Health` take, by id.
     pub durability: HashMap<u32, crate::durability::Durability>,
     /// The blasts of those with `Explosive`, by id.
@@ -1179,6 +1184,19 @@ impl Templates {
         };
         let particle_table = key_table(source, crate::tuning::PARTICLE_TABLE);
         let sound_table = key_table(source, crate::tuning::SOUND_TABLE);
+        let chatter_of = crate::chatter_lines::chatter_sets(&db);
+        let chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable> = chatter_of
+            .values()
+            .copied()
+            .collect::<HashSet<u32>>()
+            .into_iter()
+            .filter_map(|h| {
+                let data = source
+                    .asset(h, m2_assets::chatter::CHATTER_TABLE_TYPE)
+                    .ok()?;
+                Some((h, m2_assets::chatter::ChatterTable::parse(&data).ok()?))
+            })
+            .collect();
         let model_of = db.hashes("ModelName");
         let engines = engine_banks(&db);
         let mut kinds: HashMap<u32, VehicleKind> = HashMap::new();
@@ -1263,6 +1281,8 @@ impl Templates {
             relations: crate::ai::relations(&db),
             stimulus_modifiers: crate::ai::stimulus_modifiers(&db),
             audibilities: crate::ai::audibilities(&db),
+            chatter_tables,
+            chatter_of,
             durability: crate::durability::read(&db),
             explosions: crate::durability::explosions(&db),
             hijack: crate::hijack::read(&db),
