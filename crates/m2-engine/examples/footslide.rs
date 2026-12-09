@@ -34,7 +34,7 @@ fn hex(s: &str) -> Result<u32, std::num::ParseIntError> {
 
 /// Mean horizontal speed of the planted foot, m/s, and the share of the
 /// samples planted.
-fn slide(skeleton: &Skeleton, clip: &BoundClip) -> (f32, f32) {
+fn slide(skeleton: &Skeleton, clip: &BoundClip) -> (f32, f32, f32) {
     let d = clip.info.duration;
     let steps = ((d * RATE) as usize).max(2);
     let dt = d / steps as f32;
@@ -77,7 +77,7 @@ fn slide(skeleton: &Skeleton, clip: &BoundClip) -> (f32, f32) {
         n += 1;
     }
     let planted = n as f32 / steps as f32;
-    (if n > 0 { sum / n as f32 } else { 0.0 }, planted)
+    (if n > 0 { sum / n as f32 } else { 0.0 }, planted, floor)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: footslide <install dir> <model>:<clip>,<clip>...")?;
     let install = Install::find(Path::new(root))?;
     let mut source = install.open_world()?;
-    println!("model\tclip\tspeed m/s\tplanted\tfoot m/s\tslide share");
+    println!("model\tclip\tspeed m/s\tplanted\tfoot m/s\tslide share\tlowest node m");
     for group in &args[1..] {
         let (model, clips) = group.split_once(':').ok_or("want <model>:<clips>")?;
         let model = hex(model)?;
@@ -99,10 +99,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{model:08x}\t{hash:08x}\tdoes not fit");
                 continue;
             };
-            let (foot, planted) = slide(&skeleton, &bound);
+            let (foot, planted, floor) = slide(&skeleton, &bound);
             let speed = bound.info.speed;
             println!(
-                "{model:08x}\t{hash:08x}\t{speed:.2}\t{planted:.2}\t{foot:.3}\t{:.3}",
+                "{model:08x}\t{hash:08x}\t{speed:.2}\t{planted:.2}\t{foot:.3}\t{:.3}\t{floor:.3}",
                 if speed > 0.1 { foot / speed } else { 0.0 }
             );
         }
