@@ -2553,6 +2553,11 @@ pub struct Character {
     pub mass: f32,
 }
 
+/// How far over and under her feet [`Physics::stand_on`] looks for what
+/// she stands on, metres (invented: the controller holds her a hair off
+/// the ground).
+const STAND_PROBE: f32 = 0.1;
+
 /// What a person's walk did to a body it met this step
 /// ([`Physics::push_met`]).
 #[derive(Clone, Copy, Debug)]
@@ -4000,6 +4005,9 @@ pub struct Physics {
     /// [`move_character`](Self::move_character) and given at the next
     /// [`step`](Self::step): each body's impulse and where.
     pushes: std::sync::Mutex<HashMap<r::RigidBodyHandle, Met>>,
+    /// People's weight on the moving bodies they stand on, given at the
+    /// next [`step`](Self::step): each body, the impulse and where.
+    weights: std::sync::Mutex<Vec<(r::RigidBodyHandle, Vec3, Vec3)>>,
     /// The bodies people were pushing at the last step: a meeting with
     /// one of them is no new contact.
     pushed: std::collections::HashSet<r::RigidBodyHandle>,
@@ -4101,6 +4109,7 @@ impl Physics {
             next_system: 0,
             pushes: std::sync::Mutex::new(HashMap::new()),
             pushed: std::collections::HashSet::new(),
+            weights: std::sync::Mutex::new(Vec::new()),
             bumps: Vec::new(),
             prop_rest: HashMap::new(),
             prop_before: HashMap::new(),
@@ -9209,6 +9218,52 @@ impl Physics {
             }
         }
         self.pushed = pushes.into_keys().collect();
+        let weights = std::mem::take(
+            self.weights
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (h, impulse, at) in weights {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.apply_impulse_at_point(vector(impulse), vector(at), true);
+            }
+        }
+    }
+
+    /// A person of `mass` kg, falling at `gravity`, standing at `feet` on
+    /// what is under them: a moving body there takes their weight for the
+    /// `dt` at the point they stand on (kept for the next
+    /// [`step`](Self::step)).
+    ///
+    /// From the 360 code: the proxy is given the `_HumanPhysics` `Mass` as
+    /// its character mass (0x82176F38, cinfo +0x60, the member the
+    /// binary's reflection names `characterMass`, 0x8200E3EC). Inferred:
+    /// what the proxy's solver (Havok library code, not decoded) does with
+    /// it, taken as that mass's weight pressed down on the body it
+    /// stands on.
+    fn stand_on(&self, feet: Vec3, mass: f32, gravity: f32, dt: f32) {
+        if mass <= 0.0 {
+            return;
+        }
+        let ray = r::Ray::new(vector(feet + Vec3::Y * STAND_PROBE), vector(Vec3::NEG_Y));
+        let Some((handle, hit)) = self
+            .world
+            .query_pipeline_with_filter(walkers())
+            .cast_ray_and_get_normal(&ray, 2.0 * STAND_PROBE, true)
+        else {
+            return;
+        };
+        let Some(h) = self.world.colliders.get(handle).and_then(|c| c.parent()) else {
+            return;
+        };
+        if !self.world.bodies.get(h).is_some_and(|b| b.is_dynamic()) {
+            return;
+        }
+        let at = feet + Vec3::Y * (STAND_PROBE - hit.time_of_impact);
+        self.weights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((h, Vec3::NEG_Y * mass * gravity * dt, at));
     }
 
     /// People's first meetings with loose props since the last call
@@ -9291,6 +9346,14 @@ impl Physics {
             })
             .collect();
         self.push_met((character.strength, character.mass), walk, &hits, dt);
+        if movement.grounded {
+            self.stand_on(
+                character.position + vec3(movement.translation),
+                character.mass,
+                character.gravity,
+                dt,
+            );
+        }
         let moved = vec3(movement.translation);
         character.position += moved;
         character.grounded = movement.grounded;
@@ -15271,6 +15334,33 @@ mod tests {
         assert!(bumps.iter().all(|b| b.debris == prop));
         assert!((bumps[0].size - 200.0).abs() < 20.0, "{bumps:?}");
         assert!(bumps[1..].iter().all(|b| b.size < bumps[0].size));
+    }
+
+    // 0x82176F38: the proxy's character mass (`_HumanPhysics` `Mass`)
+    // weighs on what it stands on: a floating platform sinks under her,
+    // at her weight over its mass; with no mass it stays.
+    #[test]
+    fn a_person_s_weight_presses_on_the_body_under_her() {
+        let run = |mass: f32| {
+            let mut p = Physics::new();
+            let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(1.0, 0.1, 1.0), 200.0);
+            let deck = p.add_prop_body(&piece, Mat4::from_translation(Vec3::Y * 5.0), false);
+            p.set_debris_gravity(deck, 0.0);
+            p.step(DT);
+            let mut c = Character {
+                mass,
+                ..Character::new(Vec3::new(0.0, 5.12, 0.0))
+            };
+            for _ in 0..20 {
+                p.move_character(&mut c, Vec3::ZERO, None, DT);
+                p.step(DT);
+            }
+            p.debris_velocity(deck).unwrap().0.y
+        };
+        let none = run(0.0);
+        assert!(none.abs() < 0.05, "no weight, no sinking: {none}");
+        let weighed = run(100.0);
+        assert!(weighed < -0.5, "100 kg on 200 kg sinks it: {weighed}");
     }
 
     #[test]
