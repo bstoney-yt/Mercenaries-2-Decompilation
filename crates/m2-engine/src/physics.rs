@@ -3881,6 +3881,11 @@ struct Ragdoll {
     offsets: Vec<Mat4>,
 }
 
+/// The landing clearance shape's height and skin, metres (from the 360
+/// code: 0x820BB468 and 0x82B43174, [`Physics::disc_meets_below`]).
+pub const LANDING_DISC_HEIGHT: f32 = 0.1;
+pub const LANDING_DISC_SKIN: f32 = 0.05;
+
 /// The physics world.
 pub struct Physics {
     world: r::PhysicsWorld,
@@ -8485,29 +8490,38 @@ impl Physics {
         out
     }
 
-    /// Whether a ball of `radius` swept from `origin` `down` metres
-    /// straight down meets anything solid but the terrain, passing
-    /// through vehicle `skip`: a landing spot's clearance. The 360's
-    /// clearance checks (0x822CE820) are Havok shape casts while its
-    /// ground is found by rays; that those casts meet no terrain is
-    /// inferred (balls as wide as the rotor swept down to 1.5 m over level
-    /// ground would always meet it).
-    pub fn sphere_meets_below(
+    /// Whether the 360's landing clearance shape at `origin`, swept
+    /// `down` metres straight down, meets anything solid, passing through
+    /// vehicle `skip`.
+    ///
+    /// From the 360 code (Round 4 of the landing-filter trace): 0x822CE820
+    /// builds the shape with 0x825FB498, a cylinder whose axis runs from
+    /// the start to 0.1 m (0x820BB468) above it, of `radius`, with a skin
+    /// of 0.05 (0x82B43174). It places the shape at the start with no turn
+    /// and casts it straight down (0x82166760 -> 0x821681F8). The cast's
+    /// filter is the drop-zone layer mask 0x502DBF6E, the same one as the
+    /// search's rays: solid shapes count, and non-solid ones (layers 4, 7,
+    /// 14, 17) don't. That matches the port's solid bodies.
+    ///
+    /// Inferred: that the terrain is on a layer the mask sees (layer 0 or
+    /// another of its layers; the terrain's layer is not traced). So the
+    /// terrain counts here, as it does for the rays.
+    pub fn disc_meets_below(
         &self,
         origin: Vec3,
         down: f32,
         radius: f32,
         skip: Option<VehicleId>,
     ) -> bool {
-        self.sphere_meets_below_except(origin, down, radius, skip, &|_| false)
+        self.disc_meets_below_except(origin, down, radius, skip, &|_| false)
             .is_some()
     }
 
-    /// [`sphere_meets_below`](Self::sphere_meets_below), passing through
-    /// the static objects `leave_out` names too (the trees a landing spot's
+    /// [`disc_meets_below`](Self::disc_meets_below), passing through the
+    /// static objects `leave_out` names too (the trees a landing spot's
     /// upper clearance check leaves out): what it meets, by its static key
     /// (`None` for a body that has none: a vehicle, a prop, debris).
-    pub fn sphere_meets_below_except(
+    pub fn disc_meets_below_except(
         &self,
         origin: Vec3,
         down: f32,
@@ -8518,17 +8532,20 @@ impl Physics {
         if down <= 0.0 {
             return None;
         }
-        let ball = r::Ball::new(radius.max(1e-3));
+        // 0.1 m tall from the start up, with its 0.05 skin.
+        let disc = r::RoundCylinder {
+            inner_shape: r::Cylinder::new(LANDING_DISC_HEIGHT * 0.5, radius.max(1e-3)),
+            border_radius: LANDING_DISC_SKIN,
+        };
         let skip_body = skip
             .and_then(|v| self.vehicles.get(v.0))
             .and_then(Option::as_ref)
             .map(|v| v.controller.chassis);
-        let not_terrain = |h: r::ColliderHandle, _: &r::Collider| match self.keys.get(&h) {
-            Some(StaticKey::Cell(_)) => false,
+        let keep = |h: r::ColliderHandle, _: &r::Collider| match self.keys.get(&h) {
             Some(&k) => !leave_out(k),
             None => true,
         };
-        let mut filter = solid().predicate(&not_terrain);
+        let mut filter = solid().predicate(&keep);
         if let Some(b) = skip_body {
             filter = filter.exclude_rigid_body(b);
         }
@@ -8537,11 +8554,12 @@ impl Physics {
             stop_at_penetration: true,
             ..Default::default()
         };
+        let centre = origin + Vec3::Y * (LANDING_DISC_HEIGHT * 0.5);
         self.world
             .cast_shape(
-                &pose(origin, Quat::IDENTITY),
+                &pose(centre, Quat::IDENTITY),
                 vector(Vec3::NEG_Y),
-                &ball,
+                &disc,
                 options,
                 filter,
             )
@@ -15013,10 +15031,13 @@ mod tests {
         assert!(p.boxes.is_empty());
     }
 
-    // A landing spot's clearance ball meets a trunk standing in it, but
-    // not the terrain under it; told to leave that object out, it passes.
+    // A landing spot's clearance disc meets a trunk standing in it, and
+    // passes it when told to leave that object out. A crate lower than
+    // where the sweep stops doesn't count: the disc is 0.1 m tall, not a
+    // ball reaching its radius below. The terrain under it counts once
+    // the sweep reaches it.
     #[test]
-    fn a_clearance_ball_can_pass_through_objects_left_out() {
+    fn a_clearance_disc_meets_what_its_sweep_reaches() {
         let mut p = Physics::new();
         let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
         p.add_static(
@@ -15032,19 +15053,36 @@ mod tests {
             Vec3::new(8.0, 7.0, 0.0),
             Quat::IDENTITY,
         );
+        let crate_ = CollisionShape::cuboid(Vec3::new(0.5, 0.5, 0.5));
+        p.add_static(
+            StaticKey::Object(4),
+            &crate_,
+            Vec3::new(-6.0, 0.5, 0.0),
+            Quat::IDENTITY,
+        );
         p.step(DT);
+        // From 16 m down to 2.5 m, 13 m wide: the trunk, not the 1 m crate.
         let top = Vec3::new(0.0, 16.0, 0.0);
         assert_eq!(
-            p.sphere_meets_below_except(top, 13.5, 13.0, None, &|_| false),
+            p.disc_meets_below_except(top, 13.5, 13.0, None, &|_| false),
             Some(Some(StaticKey::Object(9)))
         );
-        assert!(p.sphere_meets_below(top, 13.5, 13.0, None));
         assert_eq!(
-            p.sphere_meets_below_except(top, 13.5, 13.0, None, &|k| k == StaticKey::Object(9)),
+            p.disc_meets_below_except(top, 13.5, 13.0, None, &|k| k == StaticKey::Object(9)),
             None
         );
-        // Out of the ball's reach the trunk isn't met at all.
-        assert!(!p.sphere_meets_below(top, 13.5, 6.0, None));
+        // Out of the disc's reach the trunk isn't met at all.
+        assert!(!p.disc_meets_below(top, 13.5, 6.0, None));
+        // Swept on down to 0.5 m, the crate is met.
+        assert_eq!(
+            p.disc_meets_below_except(top, 15.5, 7.0, None, &|k| k == StaticKey::Object(9)),
+            Some(Some(StaticKey::Object(4)))
+        );
+        // And swept into the ground, the terrain.
+        assert_eq!(
+            p.disc_meets_below_except(Vec3::new(20.0, 2.0, 20.0), 3.0, 3.0, None, &|_| false),
+            Some(Some(StaticKey::Cell(1)))
+        );
     }
 
     #[test]

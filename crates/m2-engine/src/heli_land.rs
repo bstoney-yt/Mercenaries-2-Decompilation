@@ -21,10 +21,24 @@
 //! ([`crate::world::Templates::trees`]; the island's tree-table trees by
 //! their species' template).
 //!
+//! The clearance checks sweep a disc, not a ball (from the 360 code,
+//! Round 4 of the landing-filter trace). 0x822CE820 casts a cylinder
+//! 0.1 m tall with a 0.05 m skin straight down:
+//! - first of `InnerRadius`, from `OuterHeightTolerance` over the patch's
+//!   lowest cell down to `InnerHeightTolerance`;
+//! - then of `OuterRadius`, from `HeightMax` down to
+//!   `OuterHeightTolerance`.
+//!
+//! So a box, a fence or a dumpster lower than the tolerance under the
+//! disc doesn't count ([`crate::Physics::disc_meets_below`]). Both casts
+//! use the search's own layer mask (0x502DBF6E), which sees solid shapes.
+//!
 //! Provenance: from the 360 code, but where noted. Inferred: that the
-//! clearance casts meet no terrain ([`crate::Physics::sphere_meets_below`]),
-//! and that the body kind 6 the 360 checks covers every placed object
-//! (the kind's meaning is not traced).
+//! terrain is on a layer that mask sees. Open:
+//! - how the hit collector (vtable 0x820C7BF4) skips the bodies on its
+//!   ignore list (taken as: never counted);
+//! - what body kind 6 is, whose `tree`-labelled (0x71246D6D) entities the
+//!   upper check leaves out (taken as every placed object).
 
 use m2_math::glam::Vec3;
 
