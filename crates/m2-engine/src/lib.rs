@@ -108,6 +108,7 @@ pub mod tank_attack;
 pub mod target_record;
 pub mod technique;
 pub mod tuning;
+pub mod turret_way;
 pub mod vehicle;
 pub mod vehicle_class;
 pub mod vehicle_damage;
