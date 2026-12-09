@@ -207,7 +207,7 @@ colour of `MiniMap_Icon_Marker_B` (single player).
 
 | Native | Sites | State |
 |---|---|---|
-| `Gui.FindGuiLocation` | 2 | Missing; spec in [lua-natives.md](lua-natives.md) |
+| `Gui.FindGuiLocation` | 2 | Ported (`m2-game` `gui_location.rs`, 0x8231ABA8) |
 | `Gui.OnShellLoaded` | 1 | Xbox sign-in and profile; **Inferred:** nothing needed on the PC |
 | `_GuiInternal.MinimapAnimateObjectiveSize`, `...Sonar`, `MinimapUnanimateObjective` | 1 each | Served one level up by `Hud.Radar` in `hud.rs` |
 

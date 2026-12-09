@@ -24,8 +24,8 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | Id | Gap | Class | Pri | PC check |
 |---|---|---|---|---|
 | [A1](#a1) | One fixed crossfade for every animation change | Animation/movement | P1 | Data, Ghidra, footage |
-| [A2](#a2) | Clip playback rate vs. ground speed uses an invented clamp; tables' time-scale limits unread | Animation/movement | P1 | Data, Ghidra |
-| [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
+| [A2](#a2) | Clip playback rate vs. ground speed: rate rule ported, limits surveyed (2026-12-09); foot-slide metric open | Animation/movement | P1 | Data, Ghidra |
+| [M1](#m1) | On-foot movement starts and stops instantly, with full air control | Animation/movement | P1 | Ghidra, footage |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
 | [P2](#p2) | Explosion push ported (rigid bodies and people); untemplated blasts' force invented | Behavioral | P3 | Footage |
@@ -265,6 +265,27 @@ setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it. The heli
 8. **Risk:** Medium, because it touches every moving character. Guard it
    with the foot-slide metric across all rigs.
 
+**Update 2026-12-09 (time-scale survey):** items 1 to 4 above are out
+of date. The consumer is traced and ported (`m2_alpha::scene::gait_rate`,
+`m2_assets::animation_table::clip_rate`): from the 360 code, a moving
+gait plays at `moved / clip speed` with no clamp (82808468), and a
+standing clip at its row's rate, a per-character point between
+`MinTimeScale` and `MaxTimeScale` (82801650, 82800FB8); the invented
+0.6 to 1.4 clamp is gone. The survey
+(`crates/m2-engine/examples/timescales.rs`): of the on-foot table's 1484
+rows, 88 set limits (60 at 1.0 to 1.5, 16 at 0.8 to 1.2, 5 at 0.5 to
+1.5, 4 at 0.9 to 1.2, one each at 0.9 to 1.0, 1.5 and 2.0); the vehicle
+table's 2847 rows set none, so vehicle clips play at 1. The alpha looks
+limits up by a clip's first row (inferred), where the 360 reads the row
+its pick chose (82801508). They differ for 3 clips only: `9c02a371`
+(generic rows 36 and 37 at 0.5 to 1.5, a carried-box row without) and
+the two fidgets `a1dcef52` and `ad1cebd5` (their characters' idle rows
+without limits, their `Upright_Fidget` rows at 0.9 to 1.2). None is a
+clip the alpha plays: the fidget rows are two non-hero characters' with
+their own equipment classes. No change made; the per-row lookup would
+matter once those characters fidget. The foot-slide metric (item 7)
+is still to do.
+
 ### A3
 
 **Locomotion clip selection takes three different paths** ·
@@ -307,6 +328,25 @@ Animation/movement · P2
    emulator test of the traced key selection, for Verified.
 8. **Risk:** High for appearance, since this can replace picks Brendan has
    approved. Don't switch a pick without a footage check.
+
+**Update 2026-12-08 (gait coverage report):** the example
+`crates/m2-engine/examples/gaitcoverage.rs` resolves every gait of the
+three heroes and of the 20 `HumanAnimationSet`s (with the soldiers' blank
+one), rifle and unarmed, three ways: by root speed, by the alpha's gait
+key clip, and by the handle the 360's locomotion node names
+(`Upright_Walk_Forward`, `Upright_Jog_Forward`, `Upright_Run_Forward`,
+`Upright_Sprint_Forward`; from the 360 code, the node's list at
+0x82B4DA98) through the 360's row ranking (82410A18, 82411638, 82801508).
+Of 215 gaits, 212 agree: every key's first row names the 360's handle,
+and the alpha plays a clip of the row the 360 would pick. The 3 that
+disagree are all Jennifer's, where the alpha keeps her footage-matched
+picks over her own rifle rows: idle `01ca8a69` (listed only in Mattias's
+unarmed row 960; the table gives her row 1277), walk `067ab57f`
+(another set's unarmed row 1439; hers is row 1284, `3f845392`) and run
+`10912665` (Mattias's rifle row 976; hers is row 1285, `e34014c3`). Her
+sprint and full sprint, Mattias's and Chris's gaits, and the people's
+already come from the table. The fix (her gaits by the table) waits for
+a footage check, as the risk line below asks.
 
 ### A4
 
@@ -1001,6 +1041,14 @@ reported there.
    one ratio isn't fixed by breaking another.
 
 ### U4
+
+**Update 2026-12-09.** `AnimateText` reveals and the clock wipes run as the
+360 does (`gui_anim.rs`, `gui_runtime/clock.rs`), and the radar blips'
+size, alpha and sonar animations are ported (`radar_anim.rs`). A census
+of the 50 interface scripts (`examples/natives.rs gui hud pda`) leaves
+`Gui.FindGuiLocation` (now ported, `gui_location.rs`), `Gui.OnShellLoaded`
+(Xbox sign-in) and eight online-lobby natives unwritten. The rest of this
+entry is kept for its history.
 
 **Native HUD text animation and clock wipes** · Visual discrepancy · P2
 
