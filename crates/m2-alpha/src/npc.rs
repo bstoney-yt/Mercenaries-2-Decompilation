@@ -6997,6 +6997,7 @@ impl People {
                         &npc.rig.skeleton.name_hashes,
                         &npc.rig.skeleton.parents,
                         &world,
+                        Some(&npc.rig.skeleton.inverse_bind),
                         push,
                     );
                     // The living go down with their joint motors on, the
