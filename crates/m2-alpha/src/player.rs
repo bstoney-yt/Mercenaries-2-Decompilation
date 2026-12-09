@@ -41,16 +41,18 @@ pub const JENNIFER: HumanMotion = HumanMotion {
     capsule_height: 1.8,
     falls: on_foot::HERO_FALLS,
 };
-/// Seconds after take-off before touching the ground counts as landing.
-const MIN_AIR: f32 = 0.15;
 /// Seconds before a bash's clip ends that the gait takes over again
 /// (invented). A landing plays to its clip's end: the state table's
 /// `Complete` on the clip's end takes `JumpLandStationary` to `Idle`
 /// (Xenia: 0.49 s, the clip's length).
 const LAND_FADE: f32 = 0.1;
-/// Speeds (m/s) above which she takes off and lands on the run.
-const RUNNING_JUMP: f32 = 1.0;
-const RUNNING_LAND: f32 = 1.5;
+/// Speed (m/s) over which she changes a clip on the run (`ReloadRun`),
+/// and over which a standing landing gives way as she sets off.
+/// Invented: the 360 gates her move by the action instead (a standing
+/// landing, `JumpLandStationary`, lets her move only once it ends; #962
+/// ports that gate), and its take-off and landing picks are the state
+/// table's ([`m2_engine::human_state`]).
+const SET_OFF: f32 = 1.0;
 /// How fast she turns to face where she swims, radians per second
 /// (invented: on foot she turns as the 360 does, [`on_foot::Turn`]).
 const TURN_RATE: f32 = 10.0;
@@ -485,6 +487,13 @@ pub struct Player {
     /// ([`m2_engine::human_state`]), and whether the air's loop plays.
     human: m2_engine::human_state::HumanState,
     air_looped: bool,
+    /// The press's message was `JumpMoving` (the stick past three
+    /// quarters, [`m2_engine::human_state::jump_message`]): her take-off
+    /// is the moving one.
+    jump_moving: bool,
+    /// Off the ground since the jump's launch: only then does touching
+    /// down land her.
+    left_ground: bool,
     /// Seconds she has touched the ground while in the air's `Leap`: the
     /// landing starts once she has for one 360 step
     /// ([`m2_engine::physics::HOLD_STEP`]).
@@ -770,6 +779,8 @@ impl Player {
             jump_queued: false,
             human: m2_engine::human_state::HumanState::default(),
             air_looped: false,
+            jump_moving: false,
+            left_ground: false,
             touchdown: 0.0,
             stagger_pending: None,
             since_stagger: None,
@@ -986,7 +997,7 @@ impl Player {
     /// over her upper body. The clip's seconds, or `None` without one or
     /// without her body (nothing plays).
     pub fn start_reload(&mut self) -> Option<f32> {
-        let running = self.character.velocity.with_y(0.0).length() > RUNNING_JUMP;
+        let running = self.character.velocity.with_y(0.0).length() > SET_OFF;
         let clip = self.moves.of(self.shown.class)?.reload_clip(running)?;
         let (_, rig) = self.model.as_ref()?;
         let length = rig.clips.get(clip)?.info.duration;
@@ -1096,6 +1107,7 @@ impl Player {
         self.run_stop = RunStop::default();
         self.leap = Leap::Air(0.0);
         self.air_looped = true;
+        self.left_ground = true;
         if let (Some((_, rig)), Some(air)) = (&mut self.model, self.clips.jump) {
             rig.animator
                 .play_action(air, false, m2_engine::blend::action::JUMP);
@@ -1662,7 +1674,9 @@ impl Player {
                 // Out of a take-off the rise is the `Jump` action's.
                 let risen = matches!(self.leap, Leap::Windup(..));
                 self.air_looped = false;
-                let takeoff = if moved > RUNNING_JUMP {
+                // The take-off the state table picked on the press's
+                // message (`JumpMoving` on a push past three quarters).
+                let takeoff = if self.jump_moving {
                     clips.takeoff.or(clips.takeoff_still)
                 } else {
                     clips.takeoff_still.or(clips.takeoff)
@@ -1679,6 +1693,7 @@ impl Player {
                 };
                 eprintln!("jump: take-off at {:.2} m/s, {was}", moved);
                 self.leap = Leap::Air(0.0);
+                self.left_ground = !self.character.grounded;
                 // The original's actions for the clip, for its blend: a
                 // take-off blends in, the air `Jump` snaps.
                 use m2_engine::blend::action;
@@ -1705,9 +1720,16 @@ impl Player {
                     0.0
                 };
                 let touched = self.touchdown >= m2_engine::physics::HOLD_STEP - 1e-4;
+                if matches!(self.leap, Leap::Air(_)) && !self.character.grounded {
+                    self.left_ground = true;
+                }
                 self.leap = match self.leap {
                     Leap::Windup(..) => self.leap,
-                    Leap::Air(t) if t > MIN_AIR && self.character.grounded && touched => {
+                    // The 360's jump reaches the ground state only from
+                    // the in-air one (0x8217C9F0's `JumpInAir`, then
+                    // `InAir`, then `OnGround`): she lands once she has
+                    // left the ground since the launch.
+                    Leap::Air(_) if self.left_ground && self.character.grounded && touched => {
                         // The physics' message on touching down picks the
                         // landing by the state table; without it, by her
                         // speed as before.
@@ -1720,7 +1742,7 @@ impl Player {
                         let running = if posted {
                             self.human.is("Upright", "JumpLandMoving")
                         } else {
-                            moved > RUNNING_LAND
+                            message == human_state::message::MOVING_ON_GROUND
                         };
                         let land = if running {
                             clips.land.or(clips.land_still)
@@ -1768,7 +1790,7 @@ impl Player {
                     // A standing landing gives way when she sets off.
                     Leap::Land(t, clip)
                         if t < rig.clips[clip].info.duration
-                            && !(Some(clip) == clips.land_still && moved > RUNNING_JUMP) =>
+                            && !(Some(clip) == clips.land_still && moved > SET_OFF) =>
                     {
                         Leap::Land(t + dt, clip)
                     }
@@ -2066,6 +2088,7 @@ impl Player {
             // Whatever cut the last jump short, she starts from the idle.
             self.human = HumanState::default();
             let message = human_state::jump_message(stick_sq);
+            self.jump_moving = message == human_state::message::JUMP_MOVING;
             let states = self.moves.states.clone();
             let posted = states
                 .as_deref()
@@ -2098,6 +2121,7 @@ impl Player {
                 }
                 self.leap = Leap::Air(0.0);
                 self.air_looped = true;
+                self.left_ground = true;
                 if let (Some((_, rig)), Some(air)) = (&mut self.model, self.clips.jump) {
                     rig.animator
                         .play_action(air, false, m2_engine::blend::action::JUMP);
@@ -3396,6 +3420,27 @@ mod tests {
         q.moves = jump_moves();
         q.moves.held[0].windup = [None, None];
         assert_eq!(q.jump_step(true, false, 1.0, 0.02), (None, true));
+        // The take-off is picked by the press's message, not her speed: a
+        // full push is `JumpMoving`, half a push (0.25 squared, under
+        // 0.5625) `JumpStationary`.
+        assert!(p.jump_moving && q.jump_moving);
+        let mut r = Player::new(0.0, 0.0, 0.0, None);
+        r.character.grounded = true;
+        r.jump_step(true, false, 0.25, 0.02);
+        assert!(!r.jump_moving);
+    }
+
+    #[test]
+    fn a_jump_lands_only_after_leaving_the_ground() {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        // Launched by a take-off while the capsule still touches: not
+        // left yet; a launch (thrown, fallen off) has.
+        p.character.grounded = true;
+        p.leap = Leap::Air(0.0);
+        p.left_ground = !p.character.grounded;
+        assert!(!p.left_ground);
+        p.launch(Vec3::ZERO, Vec3::Y);
+        assert!(p.left_ground);
     }
 
     #[test]
