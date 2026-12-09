@@ -25,7 +25,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 |---|---|---|---|---|
 | [A1](#a1) | One fixed crossfade for every animation change | Animation/movement | P1 | Data, Ghidra, footage |
 | [A2](#a2) | Clip playback rate vs. ground speed: rate rule ported, limits surveyed (2026-12-09); foot-slide metric open | Animation/movement | P1 | Data, Ghidra |
-| [M1](#m1) | On-foot movement starts and stops instantly, with full air control | Animation/movement | P1 | Ghidra, footage |
+| [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
 | [P2](#p2) | Explosion push ported (rigid bodies and people); untemplated blasts' force invented | Behavioral | P3 | Footage |
