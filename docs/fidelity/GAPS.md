@@ -80,7 +80,7 @@ the end.
 | 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | A1 and A2 on main (`blend.rs`, `clip_time_scales`); A3, A4 open | Partial |
 | 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | on main (`blend::STILL`) | Done |
 | 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | none | **Inv.** `BASH_GAP` |
-| 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #997 (blasts only) | Not ported |
+| 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #997 (blasts only) | Partial: blasts in #997; rounds open |
 | 12 | Pursuers' leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m | Row 37 | #1041 | **Inv.** 900 m |
 | 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | none | **Inv.** |
 | 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | none | Doubles |
@@ -149,7 +149,7 @@ details are in the linked page.
 | 19 | Trailer ease-back: the process-wide easing static (0.9, 0.5 if braking, 0 forever after the first falling coefficient), see [P9](#p9) | 0x8219FB08, static 0x8387C0F8 | `m2-engine` `tuning.rs` (Tyres) | `--parked-settle-check` trailers within 0.02 m of Xenia sub1 | Taken as 0 |
 | 20 | Soft contacts (0.003, 10.0) on bodies that report contacts ([contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md)) | 0x8263B1D8, 0x82641738 | `m2-engine` `physics.rs` | Record as a gap until the solver's soft rule is known | Gap |
 | 21 | Forward/backward gait hysteresis table, when backward gaits are ported | 0x82807F70 | `m2-engine` `blend.rs` | Table values round-trip | Later |
-| 22 | `TransitionTable` rows parsed (two hashes, value, mode, value, hash) | table loaders | `m2-assets` | Every row of the shipped tables parses | Later |
+| 22 | `TransitionTable` rows parsed (two hashes, value, mode, value, hash) | table loaders | `m2-assets` | Every row of the shipped tables parses | Closed: the PC data ships none (kind 0x5CC0D3D4 is in none of the 5 wads; `wad types`) |
 | 23 | Report penalty: no cap on the loss (the -60 floor only limits a gain) | report script | `m2-game` `report.rs` comment | Comment only; play already right | Doc fix |
 | 24 | HUD pop-ups: read 0x82DE698C in single player in Xenia; close the Grapple fallback note | `SendEvent_ObjectiveMessage` | `m2-alpha` `gamehud.rs` | Xenia read | Open |
 | 25 | Shell arc (round 78; by visibility it belongs beside row 3): rounds with `GravityScale` bend under the world's 9.0 × scale at constant speed in sub-steps of at most 0.08 s; default scale 0 ([vehicle-weapons.md](vehicle-weapons.md)) | `Projectile_Integrate` 0x82295DF0, `Schema_ProjectilePhysics` 0x823EFEF0 | `m2-alpha` `combat.rs` (`Projectile::Rocket`), `m2-engine` `tuning.rs` default | 72 m/s level, scale 1, 60 Hz: 36.0 m drop by 200 m in 2.85 s | **Bug** shells fly straight; `tuning.rs` defaults the scale to 1 |
