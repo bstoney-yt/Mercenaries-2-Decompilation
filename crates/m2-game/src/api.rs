@@ -70,6 +70,20 @@ const HIBERNATION_MARGIN: f32 = 7.0;
 /// 1.2 at 0x820C9BB8).
 const HIBERNATION_SCALE: f32 = 1.2;
 
+/// Each template's `HibernationControl` `Distance` (a u16 at the field's
+/// offset, metres), by name in lower case (the component's record:
+/// `hibernation.md`, from the 360 code and samples).
+pub fn template_hibernation(db: &m2_assets::layer::Layer<'_>) -> HashMap<String, u16> {
+    let Some(c) = db.component("HibernationControl") else {
+        return HashMap::new();
+    };
+    let names = db.names();
+    m2_engine::population::hibernation(c)
+        .into_iter()
+        .filter_map(|(id, d)| Some((names.get(&id)?.to_ascii_lowercase(), d as u16)))
+        .collect()
+}
+
 /// The distance from `a` to `b` across the ground (x and z).
 fn flat(a: Vec3, b: Vec3) -> f32 {
     (a - b).with_y(0.0).length()
@@ -144,6 +158,9 @@ pub struct Object {
     /// From the 360 code: the engine keeps it per object as a 16-bit
     /// count, which `Object.GetHibernationDistance` reads back.
     pub hibernation_distance: Option<u16>,
+    /// Its template's `HibernationControl` `Distance`, once looked up
+    /// (`Some(None)`: the template has none).
+    pub template_distance: Option<Option<u16>>,
     /// Hidden by the scripts (`Object.SetVisible(o, false)`): not on
     /// screen.
     pub hidden: bool,
@@ -206,18 +223,23 @@ impl Object {
     /// How near the player must come to wake it, metres: its own
     /// distance, else [`HIBERNATION_DISTANCE`].
     pub fn hibernation_distance(&self) -> f32 {
-        self.hibernation_distance
+        self.distance()
             .map_or(HIBERNATION_DISTANCE as f32, f32::from)
     }
 
-    /// How near the player it wakes, flat: [`HIBERNATION_SCALE`] x its
-    /// own `Distance` when the scripts set one; [`HIBERNATION_DISTANCE`]
-    /// (invented) until the templates' own are read.
-    pub fn wake_radius(&self) -> f32 {
+    /// Its `Distance`: the scripts' own, else its template's.
+    fn distance(&self) -> Option<u16> {
         self.hibernation_distance
-            .map_or(HIBERNATION_DISTANCE as f32, |d| {
-                f32::from(d) * HIBERNATION_SCALE
-            })
+            .or(self.template_distance.flatten())
+    }
+
+    /// How near the player it wakes, flat: [`HIBERNATION_SCALE`] x its
+    /// `Distance` (the scripts' or its template's); without one,
+    /// [`HIBERNATION_DISTANCE`] (invented).
+    pub fn wake_radius(&self) -> f32 {
+        self.distance().map_or(HIBERNATION_DISTANCE as f32, |d| {
+            f32::from(d) * HIBERNATION_SCALE
+        })
     }
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
@@ -1169,6 +1191,9 @@ pub struct ScriptWorld {
     /// Templates carrying `Crusher` ([`crate::crusher`]), by name in
     /// lower case.
     pub template_crushers: HashMap<String, f32>,
+    /// Templates' `HibernationControl` `Distance` by name in lower case
+    /// ([`template_hibernation`]).
+    pub template_hibernation: HashMap<String, u16>,
     /// Templates' `NodeHealth` records by name in lower case, and the
     /// node tables built from them, by object ([`crate::node_damage`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -1802,6 +1827,20 @@ impl ScriptWorld {
             return;
         };
         let (at, riding) = (Vec3::from(her.position), her.vehicle);
+        // Each object's template `Distance`, looked up once: the template
+        // it was placed as, else the one it is named after.
+        if !self.template_hibernation.is_empty() {
+            for (g, o) in &mut self.objects {
+                if o.template_distance.is_none() {
+                    let name = self.placed_as.get(g).unwrap_or(&o.name);
+                    o.template_distance = Some(
+                        self.template_hibernation
+                            .get(&name.to_ascii_lowercase())
+                            .copied(),
+                    );
+                }
+            }
+        }
         for (g, o) in &mut self.objects {
             if o.vehicle.is_some() {
                 self.riders.push(*g);
@@ -6427,6 +6466,28 @@ mod tests {
         w.objects.get_mut(&1).unwrap().position = [355.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
+    }
+
+    #[test]
+    fn an_object_wakes_by_its_templates_distance_unless_the_scripts_set_one() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        w.template_hibernation.insert("thing".into(), 50);
+        let mut o = Object::new("Thing", [0.0; 3]);
+        o.awake = false;
+        w.objects.insert(7000, o.clone());
+        w.objects.insert(7001, o);
+        w.objects.get_mut(&7001).unwrap().hibernation_distance = Some(200);
+        // 1.2 x 50 = 60 m from her: the template's wakes, so does the
+        // scripts' 240 m one.
+        w.objects.get_mut(&1).unwrap().position = [59.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(w.is_awake(7000) && w.is_awake(7001));
+        assert_eq!(w.objects[&7000].hibernation_distance(), 50.0);
+        // Past 60 + 7: the template's sleeps; the scripts' holds.
+        w.objects.get_mut(&1).unwrap().position = [68.0, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(7000) && w.is_awake(7001));
     }
 
     #[test]

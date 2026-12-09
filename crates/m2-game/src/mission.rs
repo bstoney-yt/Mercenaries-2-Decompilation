@@ -377,6 +377,9 @@ pub struct GameData {
     /// Templates carrying `Crusher` ([`crate::crusher`]), by name in
     /// lower case.
     pub template_crushers: HashMap<String, f32>,
+    /// Templates' `HibernationControl` `Distance` by name in lower case
+    /// ([`crate::api::template_hibernation`]).
+    pub template_hibernation: HashMap<String, u16>,
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -498,6 +501,7 @@ impl GameData {
                     template_labels = labels_of(db.component("Label"));
                     data.template_cash = crate::cash::template_cash(&db);
                     data.template_crushers = crate::crusher::template_crushers(&db);
+                    data.template_hibernation = crate::api::template_hibernation(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
                     template_scripts = db.hashes("ObjectScript");
@@ -797,6 +801,7 @@ impl Mission {
             template_children,
             template_cash,
             template_crushers,
+            template_hibernation,
             template_nodes,
             template_names,
             template_drivers,
@@ -831,6 +836,7 @@ impl Mission {
             w.template_children = template_children;
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
+            w.template_hibernation = template_hibernation;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
