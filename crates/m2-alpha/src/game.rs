@@ -360,6 +360,8 @@ pub struct Game {
     /// Witnesses reporting her: guid, faction and seconds since they set
     /// off ([`crate::mission`]).
     pub reporters: Vec<(u32, &'static str, f32)>,
+    /// The AI manager's reporter slots ([`m2_engine::reporters`]).
+    pub report_slots: m2_engine::reporters::Reporters,
     /// Whether an army pursued her last frame.
     pub pursued: bool,
     /// The horn held this tick (driving), and its presses not yet taken
@@ -684,6 +686,7 @@ impl Game {
             grapple_handoff: false,
             attitude_wait: 0.0,
             reporters: Vec::new(),
+            report_slots: Default::default(),
             pursued: false,
             honking: false,
             honks: 0,

@@ -219,13 +219,13 @@ Its default is 15 s.
 
 | What | 360 | Rust |
 |---|---|---|
-| Who reports | the best-scoring agent of the faction within 60 m of a player (20 m in height), with a goal priority under 10 and a tally over 1 | the nearest live member of the faction within 80 m of the deed, not the victim (`REPORT_WITNESS`, invented) |
-| When | in the frame the tally passes the threshold, one slot per faction, at most `SimultaneousReporters` at once | as the infraction happens |
-| Between reports by one faction | 120 s from the start of the last report | none |
-| Getting through | as soon as the report action starts: no travel, the reporter faces her and plays the call-in animation (state 1) | after 4 s (`REPORT_CALL_IN`, invented) |
-| Giving up | when the reporter dies or can't report (state 2) | after 30 s (`REPORT_GIVE_UP`, invented) |
+| Who reports | the best-scoring agent of the faction within 60 m of a player (20 m in height), with a goal priority under 10 and a tally over 1 | the same (`m2-engine` `reporters.rs`, 2026-12-09); the tally is the faction's count of her infractions (inferred), the 90 m case not read |
+| When | in the frame the tally passes the threshold, one slot per faction, at most `SimultaneousReporters` at once | the same |
+| Between reports by one faction | 120 s from the start of the last report | the same |
+| Getting through | as soon as the report action starts: no travel, the reporter faces her and plays the call-in animation (state 1) | the next tick (no turn or call-in clip yet) |
+| Giving up | when the reporter dies or can't report (state 2) | when he dies (the can-report store is not read) |
 | After `Report.Completed` | the whole faction's tallies are cleared | the reporter's own tally is taken |
-| `Report.SetDelay` | sets the slot's timer | ignored |
+| `Report.SetDelay` | sets the slot's timer | the same (default 15 s) |
 | `GetInfractions` values | `{ count, amount }` | `{ 0, count x multiplier }` (`report.rs`) |
 | `Ai.AddInfraction` | `SpecialEvent` for every agent of the faction that sees the subject, plus a feeling penalty | a command to the game (`api.rs`), same arguments |
 

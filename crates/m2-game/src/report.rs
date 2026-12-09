@@ -66,6 +66,11 @@ pub struct Reports {
     /// Reporters the manager said were done or turned down, since the
     /// game last asked ([`Reports::take_ended`]): whether completed.
     pub ended: Vec<(u32, bool)>,
+    /// `Report.Init`'s `SimultaneousReporters`, `LossThreshold` and
+    /// `GoalPriority`, as given (`None` for one left out).
+    pub init: (Option<i64>, Option<f32>, Option<f32>),
+    /// `Report.SetDelay` calls since the game last asked: reporter, s.
+    pub delays: Vec<(u32, f32)>,
 }
 
 impl Reports {

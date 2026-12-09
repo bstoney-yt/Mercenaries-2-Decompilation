@@ -3515,6 +3515,11 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&report, "Init", |w, _, a| {
         if let Some(Value::Table(t)) = a.first() {
             w.reports.callback = t.get::<Option<Function>>("Callback").ok().flatten();
+            w.reports.init = (
+                t.get::<Option<i64>>("SimultaneousReporters").ok().flatten(),
+                t.get::<Option<f32>>("LossThreshold").ok().flatten(),
+                t.get::<Option<f32>>("GoalPriority").ok().flatten(),
+            );
         }
         values([])
     })?;
@@ -3538,9 +3543,18 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let g = id(a.first()).unwrap_or(0);
         values([Value::Table(w.reports.infractions(lua, g)?)])
     })?;
-    // (reporter, seconds): a reporter kept from reporting for a while (the
-    // faction manager delays a disabled one by 3 s); not used yet.
-    add(&report, "SetDelay", |_, _, _| values([]))?;
+    // (reporter, seconds; 15 by default): his slot's timer (0x82340918).
+    add(&report, "SetDelay", |w, _, a| {
+        if let Some(g) = id(a.first()) {
+            let s = match a.get(1) {
+                Some(Value::Number(n)) => *n as f32,
+                Some(Value::Integer(n)) => *n as f32,
+                _ => 15.0,
+            };
+            w.reports.delays.push((g, s));
+        }
+        values([])
+    })?;
     // Weapons as objects: a loadout of templates, each weapon with its own
     // reserve of ammunition.
     crate::links::install(&lib, &add)?;

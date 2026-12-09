@@ -986,14 +986,6 @@ fn choice_code(seq: u64, picked: i64) -> String {
 /// People this near a marker's target are listed with it, metres; story
 /// characters' spawns this near the player.
 const MARK_NEAR: f32 = 6.0;
-/// A witness this near what she did reports it, metres; he gets through
-/// this many seconds after he is offered (his call-in line, measured at
-/// 3.7 s for `OCSoldier01.Reporting.CallIn03`), and is given up on after
-/// this many if the faction manager hasn't finished with him (invented:
-/// the game's own choice of reporter and his call aren't read).
-const REPORT_WITNESS: f32 = 80.0;
-const REPORT_CALL_IN: f32 = 4.0;
-const REPORT_GIVE_UP: f32 = 30.0;
 const STORY_REACH: f32 = 450.0;
 /// The player's verify photo clips, by hero ([`Command::DoAction`]), and
 /// how long an action without a clip lasts (invented).
@@ -2963,38 +2955,101 @@ impl MissionLink {
             }
         }
         lap.mark("scripts: states");
-        // Her infractions against the factions, for their witnesses to
-        // report: the first one of a faction not already reporting, a
-        // witness of theirs near it (not the victim) is offered to the
-        // faction manager ([`m2_game::report`]).
-        let infractions = game.scene.people.take_infractions();
-        for inf in infractions {
-            let label = crate::npc::faction_label(inf.faction);
-            mission.record_infraction(label, inf.kind);
-            if inf.faction == "Vza" || game.reporters.iter().any(|r| r.1 == inf.faction) {
-                continue;
+        // Her infractions against the factions, tallied for their
+        // witnesses; then the AI manager's reporter slots pick at most one
+        // reporter a faction, the best scorer near her that is not busy,
+        // a faction waiting 120 s from the start of its last report
+        // ([`m2_engine::reporters`], 0x822F7158).
+        for inf in game.scene.people.take_infractions() {
+            mission.record_infraction(crate::npc::faction_label(inf.faction), inf.kind);
+        }
+        {
+            use m2_engine::reporters::{Candidate, NEAR_FLAT, NEAR_HEIGHT, ReportEvent};
+            let (config, delays, totals) = {
+                let mut w = mission.world().borrow_mut();
+                let totals: HashMap<String, f32> = w
+                    .reports
+                    .seen
+                    .iter()
+                    .map(|(f, k)| (f.clone(), k.values().map(|&n| n as f32).sum()))
+                    .collect();
+                (
+                    w.reports.init,
+                    std::mem::take(&mut w.reports.delays),
+                    totals,
+                )
+            };
+            let c = &mut game.report_slots.config;
+            if let Some(n) = config.0 {
+                c.simultaneous = n.max(0) as usize;
             }
-            let witness = game
+            if let Some(t) = config.1 {
+                c.loss_threshold = t;
+            }
+            if let Some(p) = config.2 {
+                c.goal_priority = p;
+            }
+            for (g, s) in delays {
+                game.report_slots.set_delay(g, s);
+            }
+            let her = game.scene.player.as_ref().map(|p| p.character.position);
+            let reporting: HashSet<u32> = game.reporters.iter().map(|r| r.0).collect();
+            let candidates: Vec<Candidate> = game
                 .scene
                 .people
                 .npcs
                 .iter()
-                .filter(|n| n.alive && n.faction == Some(inf.faction) && n.spawn != inf.victim)
+                .filter(|n| n.alive)
                 .filter_map(|n| {
-                    let d = n.character.position.distance(inf.at);
-                    (d <= REPORT_WITNESS).then_some((d, n.spawn?))
+                    let f = n.faction.filter(|&f| f != "Vza")?;
+                    let who = n.spawn.filter(|g| !reporting.contains(g))?;
+                    let total = totals
+                        .get(crate::npc::faction_label(f))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let near = her.is_some_and(|h| {
+                        let d = n.character.position - h;
+                        d.with_y(0.0).length() <= NEAR_FLAT && d.y.abs() <= NEAR_HEIGHT
+                    });
+                    Some(Candidate {
+                        who,
+                        faction: m2_assets::name_hash(f),
+                        near,
+                        priority: n.goals.top().map_or(0.0, |g| g.priority),
+                        total,
+                    })
                 })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, g)| g);
-            if let Some(g) = witness {
-                if mission.begin_report(g, label) {
-                    eprintln!(
-                        "mission: {g:#x} of {label} goes to report her ({})",
-                        inf.kind
-                    );
-                    game.reporters.push((g, inf.faction, 0.0));
-                } else {
-                    eprintln!("mission: {g:#x} of {label} was turned down as a reporter");
+                .collect();
+            let npcs = &game.scene.people.npcs;
+            let fit = |g: u32| npcs.iter().any(|n| n.spawn == Some(g) && n.alive);
+            let events = game.report_slots.update(dt, fit, &candidates);
+            for e in events {
+                match e {
+                    ReportEvent::Start { who, .. } => {
+                        let Some(f) = game
+                            .scene
+                            .people
+                            .npcs
+                            .iter()
+                            .find(|n| n.spawn == Some(who))
+                            .and_then(|n| n.faction)
+                        else {
+                            continue;
+                        };
+                        let label = crate::npc::faction_label(f);
+                        if mission.begin_report(who, label) {
+                            eprintln!("mission: {who:#x} of {label} reports her");
+                            game.reporters.push((who, f, 0.0));
+                        } else {
+                            eprintln!("mission: {who:#x} of {label} was turned down as a reporter");
+                            game.report_slots.end(who);
+                        }
+                    }
+                    ReportEvent::Lost { who } => {
+                        eprintln!("mission: reporter {who:#x} was stopped before he reported");
+                        mission.stop_report(who);
+                        game.reporters.retain(|r| r.0 != who);
+                    }
                 }
             }
         }
@@ -3083,23 +3138,15 @@ impl MissionLink {
             }
         }
         game.scene.people.set_disguise(game.disguise.holds());
-        // Reporters: each calls in, then gets through (state 1) and the
-        // faction manager's own timer finishes his report; one killed
-        // first, or that it never finishes with, is stopped (state 2).
+        // Reporters: each gets through (state 1) at the next planner pass
+        // after his report goal starts (`AiState_Report_Begin` 0x822C5078;
+        // inferred: the next tick); the faction manager's own timer
+        // finishes his report.
         let mut through = Vec::new();
-        let mut stopped = Vec::new();
         for (g, _, t) in &mut game.reporters {
             let before = *t;
             *t += dt;
-            let alive = game
-                .scene
-                .people
-                .npcs
-                .iter()
-                .any(|n| n.spawn == Some(*g) && n.alive);
-            if !alive || *t >= REPORT_GIVE_UP {
-                stopped.push(*g);
-            } else if before < REPORT_CALL_IN && *t >= REPORT_CALL_IN {
+            if before == 0.0 {
                 through.push(*g);
             }
         }
@@ -3107,13 +3154,9 @@ impl MissionLink {
             eprintln!("mission: reporter {g:#x} got through");
             mission.report_through(g);
         }
-        for g in stopped {
-            eprintln!("mission: reporter {g:#x} was stopped before he reported");
-            mission.stop_report(g);
-            game.reporters.retain(|r| r.0 != g);
-        }
         for (g, done) in mission.take_report_ends() {
             game.reporters.retain(|r| r.0 != g);
+            game.report_slots.end(g);
             eprintln!(
                 "mission: the faction manager is done with reporter {g:#x} (reported: {done})"
             );
