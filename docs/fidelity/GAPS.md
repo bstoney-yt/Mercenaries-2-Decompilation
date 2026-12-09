@@ -25,16 +25,16 @@ available, (6) Correction, (7) Verification and (8) Risk.
 |---|---|---|---|---|
 | [A1](#a1) | One fixed crossfade for every animation change | Animation/movement | P1 | Data, Ghidra, footage |
 | [A2](#a2) | Clip playback rate vs. ground speed uses an invented clamp; tables' time-scale limits unread | Animation/movement | P1 | Data, Ghidra |
-| [M1](#m1) | On-foot movement starts and stops instantly, with full air control | Animation/movement | P1 | Ghidra, footage |
+| [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
-| [P2](#p2) | Explosion push on vehicles and people is a fixed invented velocity; `MaxForce` read but unused | Behavioral | P1 | Ghidra |
+| [P2](#p2) | Explosion push ported (rigid bodies and people); untemplated blasts' force invented | Behavioral | P3 | Footage |
 | [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
-| [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
+| [M3](#m3) | On-foot camera rig ported; closest approach invented (clearance in #1056) | Visual | P3 | Footage |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
 | [A4](#a4) | Upper/lower-body split derived from the skeleton; tables' `PartitionMask` unread | Animation/movement | P2 | Data, Ghidra |
-| [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
+| [A5](#a5) | Jump ported from `_HumanPhysics`; running take-off and landing thresholds invented | Animation/movement | P3 | Ghidra, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
@@ -338,31 +338,38 @@ Animation/movement · P2
 
 ### A5
 
-**Jump and landing** · Animation/movement · P2
+**Jump and landing** · Animation/movement · P3
 
-1. **Original:** *Unknown.* `_HumanPhysics` holds more fields than the
-   three read as speeds (`crates/m2-engine/src/tuning.rs`). None has been
-   identified as jump height or gravity.
-2. **Ours:** Take-off at 4 m/s, about 0.8 m high
-   (`crates/m2-alpha/src/player.rs:27`, invented). Gravity is 9.81
-   (`crates/m2-engine/src/physics.rs:43`, assumed). The jump clips play
+1. **Original:** *Consumer traced* (refreshed 2026-12-09). The human
+   physics constructor (0x82176F38, tail from 0x82177500) hands
+   `_HumanPhysics` `JumpHeight` (+0x1c) to Havok's jumping state
+   (0x82691DC8), `MaxAirSpeed` (+0x4c) to the in-air state and `Gravity`
+   (+0x58) to the object's own gravity (+0x254); the registered defaults
+   are at 0x823EAE98 (`crates/m2-engine/src/on_foot.rs` module docs).
+2. **Ours:** The jump is ported from those fields (`on_foot.rs`):
+   Jennifer's record gives `JumpHeight` 1.0, `Gravity` 16.5 and
+   `MaxAirSpeed` 12 (`crates/m2-alpha/src/player.rs` `JENNIFER`, for a
+   player whose template isn't read). The take-off starts at the
+   take-off clip's `jump` event. The jump clips play
    as authored, feet on her origin: the 360's action driver keeps the
    root of an action whose row isn't `Driven` (weight 1, see
    [animation-events.md](animation-events.md)), and no jump row is
    (`drivenrows` example). The port's old pinned pelvis lifted her feet
    up to 0.26 m off the ground in the take-off (`jumppose` example; #1054).
-   Landing hands back 0.1 s before its clip ends (`player.rs:32`,
-   invented).
-3. **Difference:** Jump height, airtime and landing timing may differ.
-   Playtest 4 called the jump "a stiff 45-degree pose". Later rounds
-   changed it, and it hasn't been rechecked against footage since.
-4. **Likely cause:** Local to the jump, but with the same root as M1:
-   the controller's constants are invented.
-5. **Evidence:** Footage: jump arcs, which can be measured from frames
-   against objects of known size. Data: the unidentified `_HumanPhysics`
-   fields. 360 code: the character controller's jump.
-6. **Correction:** Establish jump speed and gravity from the controller
-   code, as part of M1's research. (The pinned pelvis is gone.)
+   A landing plays to its clip's end (`LAND_FADE` applies to bashes
+   only). Still invented: `MIN_AIR` 0.15 s before touching the ground
+   counts as landing, and the 1.0 / 1.5 m/s running take-off and landing
+   speeds (`RUNNING_JUMP`, `RUNNING_LAND`).
+3. **Difference:** Height and airtime follow the record: the jumping
+   state's first step (0x82691CA8) gives `sqrt(2 |g| h)` up
+   (`HumanMotion::jump_speed`). Only the thresholds above may differ.
+   Not rechecked against footage.
+4. **Likely cause:** The remaining invented thresholds above.
+5. **Evidence:** 360 code: the state switches that pick a running
+   take-off and landing, and when the in-air state hands back to the
+   ground. Footage: jump arcs against objects of known size.
+6. **Correction:** Read the running / standing picks and the landing
+   hand-back, and replace the three invented thresholds.
 7. **Verification:** Measure apex height and airtime for a standing and a
    running jump, before and after. Compare with footage measurements
    (Approximated) or with an emulator of the traced controller (Verified).
@@ -463,7 +470,7 @@ P2
 
 ### M1
 
-**Instant starts and stops, full air control** · Animation/movement · P1
+**On-foot movement** · Animation/movement · P2
 
 1. **Original:** *Mostly recovered.* The start, turn, run stop and air
    control are ported (`on_foot.rs`); the character's slope limit (60°),
@@ -471,18 +478,20 @@ P2
    [locomotion.md](locomotion.md) (2026-12-01). Earlier note: footage
    would show whether the heroes ease into and out of a run. Nothing has been measured, and footage would
    show only the visible result, not the controller's internals.
-2. **Ours:** The wanted horizontal velocity is the direction times the
-   gait speed (`crates/m2-alpha/src/player.rs:824` to `:840`).
-   `Physics::move_character` applies it as given every tick, even in the
-   air (`crates/m2-engine/src/physics.rs:2999`). The controller is
-   Rapier's kinematic capsule with a 0.5 m step and a 50-degree slope
-   limit (`physics.rs:17`, `:39`, `:41`) and a 10 rad/s turn
-   (`player.rs:37`). All three values are invented.
-3. **Difference:** Every start, stop and direction change is immediate,
-   and the character can steer freely in mid-air. The crossfades from A1
-   hide part of this and add sliding.
-4. **Likely cause:** Shared. The character controller is a conventional
-   one, not the original's.
+2. **Ours** (refreshed 2026-12-09): `crates/m2-engine/src/on_foot.rs`
+   ports the 360's human physics: turning to face the way she goes
+   (`Turn`, the record's `MaxRotation`), the build-up and drop of speed
+   against the ground state's full speed, the in-air speed cap
+   (`MaxAirSpeed`), the jump (see [A5](#a5)) and the run stop. The
+   capsule is Rapier's kinematic one with the 360's 60-degree slope
+   (`MAX_SLOPE`), no lift (`CAPSULE_LIFT` 0) and no step setting.
+   Invented still: the 10 rad/s turn while swimming
+   (`crates/m2-alpha/src/player.rs` `TURN_RATE`).
+3. **Difference:** Not measured against footage or an emulator since
+   the port. Rapier's shape cast stands in for Havok's character proxy,
+   so contact with steps and edges can differ.
+4. **Likely cause:** The proxy's own solver (Havok's) is not ported, only
+   the states that drive it.
 5. **Evidence:** 360 code: the player character's movement update, found
    through the readers of `_HumanPhysics` (`b5353104` / `5cc8c4d9` /
    `6167d5fc`). Footage: speed over time at the start and end of a run,
@@ -530,18 +539,23 @@ P2
 
 ### M3
 
-**On-foot camera** · Visual discrepancy · P1
+**On-foot camera** · Visual discrepancy · P3
 
-1. **Original:** *Unknown.* Vehicles read `CameraOffset` from their
-   templates (recovered data; the field name was matched by hash). We
-   don't know whether the on-foot camera has a template.
-2. **Ours:** Eye height 1.6 m, distance 4.0 m, closest approach 0.6 m,
-   plus shoulder offsets (`crates/m2-alpha/src/player.rs:65` to `:76`,
-   `crates/m2-alpha/src/game.rs:268` to `:277`). None of these values
-   has a recorded source, so treat them as invented.
-3. **Difference:** This sets the framing of every on-foot frame. Not
-   measured.
-4. **Likely cause:** The values were chosen by eye.
+1. **Original:** *Consumer traced* (refreshed 2026-12-09). The on-foot
+   chase camera (class 0x820F0290) places its eye and focus as a
+   quadratic blend of three offsets by its 0..1 pitch share (0x824B95D0),
+   from the standing set (0x82DE6D7C) or the aiming one (0x82DE6DC4),
+   lowered when aimed in (0x824C3158), at her place turned by the
+   camera's yaw (0x824C5520); the offsets ease 0.85 a sixtieth to her
+   stance's (0x820D2F64).
+2. **Ours:** Ported (#920, #924; `crates/m2-alpha/src/player.rs`
+   `Player::foot_rig`, `m2_engine::pad_camera::rig`): standing and level
+   it looks at 1.5 m up from 3 m back and 2.1 m up. Wall clearance is
+   the 360's (#1056, open). Invented still: the closest approach when
+   something is in the way (`CAMERA_MIN` 0.6 m).
+3. **Difference:** Only the closest approach. Not measured against
+   footage since the port.
+4. **Likely cause:** The 360's clearance rule is in #1056, not on main.
 5. **Evidence:** Footage: the hero's height and position on screen at
    rest and while aiming, at a known FOV. Data: a camera template for
    people, if there is one. 360 code: the on-foot camera update.
@@ -635,25 +649,26 @@ P2
 
 ### P2
 
-**Explosion push** · Behavioral discrepancy · P1
+**Explosion push** · Behavioral discrepancy · P3
 
-1. **Original:** Recovered data: explosion templates give `Radius`,
-   `Damage`, `MinDamage` and `MaxForce`, with names matched by hash
-   (`crates/m2-engine/src/weapons.rs:977`). *Unknown:* how the runtime
-   turns them into a push on rigid bodies, since no consumer is traced.
-   The particle force kinds were traced in the 360 code, and the Rust
-   particle step matches an emulator of it (PR #161, open). That covers
-   particles only.
-2. **Ours:** A blast that wrecks a vehicle throws it with a fixed
-   velocity change of 4 m/s outward and 6 m/s up, times its mass
-   (`crates/m2-alpha/src/combat.rs:4486`). People get a fixed push
-   (`BLAST_PUSH`, `combat.rs:506`). Blast damage to vehicles uses its own
-   falloff (`BLAST_ON_VEHICLE`, `combat.rs:538`). All three are invented.
-   `MaxForce` is read but never used.
-3. **Difference:** Every explosion throws things the same way, whatever
-   the explosive, distance or mass. Vehicles that aren't wrecked aren't
-   pushed at all.
-4. **Likely cause:** Shared. The force model was never established.
+1. **Original:** *Consumer traced* (refreshed 2026-12-09). The Havok
+   explosion action pushes a moving rigid body with five impulses up its
+   box, scaled by `MaxForce`, a falloff `max(1 - d / R, least)`, a share
+   by the box's volume, 0.004 and its `ExplosionFudge` (0x8215CBC8), the
+   change topped up per axis (0x8215BF38); a person by `MaxForce` times
+   her fudge and the falloff, 45 degrees up (0x8215CA38), launched by
+   the ragdoll controller (0x824282F8).
+2. **Ours:** Ported: `crates/m2-engine/src/durability.rs`
+   (`BlastPush::rigid_pushes`) for vehicles, props and debris
+   (`crates/m2-alpha/src/combat.rs` `blast_push_vehicle`), and
+   `crates/m2-engine/src/ragdoll_launch.rs` for people
+   (`Combat::launch_person`). A template without `MaxForce` takes the
+   schema's default 500 (0x823EF9F0, from the 360 code); the alpha's own
+   and scripted blasts, which have no template, take 300
+   (`UNTEMPLATED_FORCE`, the commonest template's; invented).
+3. **Difference:** Only for blasts that have no explosion template.
+   Not measured against footage since the port.
+4. **Likely cause:** No template for the alpha's own blasts.
 5. **Evidence:** 360 code: the explosion's effect on rigid bodies. Follow
    the readers of `MaxForce`, and check whether they share the force-kind
    code traced for particles. Data: the values per explosive.
@@ -758,11 +773,14 @@ reported there.
    Terrain cells' `PHY2` meshes carry a flags word of 10 on all 3,983,915 of their triangles (the 400 cells): no surface either.
 2. **Ours:** A model's shapes take the surface of most of its solid drawn
    area (`surface.rs:7` to `:11`, inferred). Dinghy 0xD5FBF rests 0.053 m level from the 360's rest (limit 0.05): hull/terrain contact friction and restitution not read. A terrain cell collides by its own `PHY2` mesh (the 360's ground, Xenia sub2), and each `PHY2` triangle takes the material of its nearest drawn ground triangle: **invented**. That surface only picks
-   impact effects and sounds. Friction is set per use: 0.6 for chassis
-   and turret (`crates/m2-engine/src/physics.rs:1826`, `:1835`), 0.9 for
-   wrecks (`WRECK_FRICTION`, `:952`) and dropped bodies (`:2711`), and
-   `DEBRIS_FRICTION` 0.8 (`:1314`). Restitution is left at Rapier's
-   default. All invented.
+   impact effects and sounds. A `PHY2` body's friction, restitution
+   (none), damping and speed caps (132 m/s, 3π rad/s) are the body
+   builder's (`BodyMaterial`, `crates/m2-engine/src/physics.rs`, from the
+   360 code; f471f18d), mixed as Havok mixes them; a car's hull 0
+   upright and 0.3 tipped, a boat's `HullFriction`. Invented still: a
+   model's drawn chunks that have no `PHY2` body (`BodyMaterial::DEBRIS`,
+   friction 0.8, damping 0.2) and the skeleton-built ragdoll's limbs
+   (friction 0.9).
 3. **Difference:** Wrecks, crates and debris slide and bounce the same on
    road, dirt, grass and metal. Not measured against footage.
 4. **Likely cause:** No physical material data is read, and its location
