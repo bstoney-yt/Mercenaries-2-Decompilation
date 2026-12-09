@@ -1211,7 +1211,8 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
   truck bed.
 
 **Weapons and combat**
-- Melee shove mass; rocket offset and hit radius; TOW crew ray.
+- Melee shove mass; shots' hit radius on people; TOW crew ray. (A soldier's
+  rocket now leaves his launcher's fire node, 0x8227F698.)
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #754 search cap; #758.

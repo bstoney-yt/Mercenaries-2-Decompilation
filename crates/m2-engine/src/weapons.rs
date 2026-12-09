@@ -695,6 +695,9 @@ const KINDS: [u32; 2] = [0x63e6_6df5, 0xf34f_9919];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NpcLauncher {
     pub template: u32,
+    /// Its template's model (name hash): where its rounds leave from, its
+    /// fire node as he holds it.
+    pub model: Option<u32>,
     /// Its `HomingWeapon` record: a homing launcher locks before it fires.
     pub seeker: Option<Seeker>,
     pub hint: FireHint,
@@ -712,6 +715,7 @@ impl NpcLauncher {
         matches!(w.flight(), Flight::Straight | Flight::Homing).then_some(())?;
         Some(Self {
             template: w.template,
+            model: w.model,
             seeker: w.seeker,
             hint: w.hint?,
             rate_of_fire: 60.0 / w.gap().max(1e-3),

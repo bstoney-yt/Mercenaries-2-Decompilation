@@ -723,6 +723,51 @@ pub const COLLAPSE_WAYS: [Vec3; 8] = [
     Vec3::new(-0.707, 0.0, -0.707),
 ];
 
+/// Where a soldier's rocket leaves his launcher `l`.
+///
+/// From the 360 code: a shot starts at its weapon's fire node
+/// (`Gun_ShotLoop` 0x82283A10 → 0x8227F698: the weapon record's +0x34,
+/// placed on the weapon's skeleton by 0x8241E538), a frame that would
+/// otherwise fall back to the holder's own transform. Here that node is
+/// the launcher model's muzzle marker ([`MUZZLE`]), the model held as
+/// his gun is ([`Arsenal::in_hand`]). Invented: with no model to hold,
+/// from over his shoulder (his chest and 0.4 m), as before.
+pub fn npc_launcher_muzzle(
+    arsenal: &Arsenal,
+    n: &crate::npc::Npc,
+    l: &m2_engine::weapons::NpcLauncher,
+) -> Vec3 {
+    let shoulder = n.chest() + Vec3::Y * 0.4;
+    let (nodes, _) = n.rig.posed();
+    let held = Held {
+        body: n.model_matrix(),
+        nodes: &nodes,
+        grip: (n.hand, n.attach),
+        two_handed: n.rig.two_handed,
+    };
+    launcher_muzzle(arsenal, l.model, &held).unwrap_or(shoulder)
+}
+
+/// A person holding a weapon: drawn at `body`, posed `nodes`, their right
+/// hand and its attach point, and whether both hands hold it.
+pub struct Held<'a> {
+    pub body: Mat4,
+    pub nodes: &'a [Mat4],
+    pub grip: (Option<usize>, Option<usize>),
+    pub two_handed: bool,
+}
+
+/// The muzzle of launcher model `model` (else the RPG's) as `held` holds
+/// it, if the arsenal has one and it can be placed in the hands.
+fn launcher_muzzle(arsenal: &Arsenal, model: Option<u32>, held: &Held<'_>) -> Option<Vec3> {
+    let w = model
+        .and_then(|h| arsenal.by_model.get(&h))
+        .or(arsenal.rpg.as_ref())?;
+    arsenal
+        .in_hand(w, held.body, held.nodes, held.grip, held.two_handed)
+        .map(|m| m.transform_point3(w.muzzle))
+}
+
 /// Whether a collapse `c` catches what is at `p` (0x823977C8): among the
 /// bodies in its world box widened [`COLLAPSE_REACH`] across and above
 /// (0x82153F58), those from which a line [`COLLAPSE_REACH`] long along
@@ -4661,8 +4706,8 @@ impl Combat {
     }
 
     /// A soldier's rocket from his launcher at her ([`crate::npc::Npc::launcher`]):
-    /// from over his shoulder, at its template's speed from a person's
-    /// hands, bursting as its round says. He aims at his wandered aim
+    /// from its fire node as he holds it ([`npc_launcher_muzzle`]), at its
+    /// template's speed from a person's hands, bursting as its round says. He aims at his wandered aim
     /// point ([`AimWander`]) and the rocket strays within the launcher's
     /// own cone as every gun's round does (0x82283A10, 0x822838B0). A
     /// homing one is not locked on (invented: no lock is read for
@@ -4677,7 +4722,7 @@ impl Combat {
         let Some(aim) = target else { return };
         let n = &f.people.npcs[i];
         let Some(l) = n.launcher else { return };
-        let from = n.chest() + Vec3::Y * 0.4;
+        let from = npc_launcher_muzzle(f.arsenal, n, &l);
         let distance = from.distance(aim);
         let aimed = n.aim_wander.aim(from, aim);
         let feel = l.feel;
@@ -4698,8 +4743,10 @@ impl Combat {
             .filter(|&v| v > 0.0)
             .unwrap_or(ROCKET_SPEED);
         eprintln!(
-            "rocket: a soldier fires his {:#x} at {distance:.0} m",
-            l.template
+            "rocket: a soldier fires his {:#x} at {distance:.0} m, from {:.2} m up, {:.2} m out",
+            l.template,
+            from.y - n.character.position.y,
+            (from - n.character.position).with_y(0.0).length()
         );
         let round = if homing.is_some() {
             self.scripts.fired(l.ammo.template, from)
@@ -10167,6 +10214,67 @@ mod tests {
             )
             .unwrap();
         assert_eq!(at.w_axis.x, 8.0);
+    }
+
+    // A soldier's rocket leaves his launcher's fire node as he holds it
+    // (0x8227F698); with no launcher model to hold, from over his shoulder.
+    #[test]
+    fn a_soldiers_rocket_leaves_his_launchers_muzzle() {
+        let post = crate::npc::Brain::Post { facing: 0.0 };
+        let mut n = crate::npc::Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(3.0, 0.0, 4.0),
+            0.0,
+            post,
+            Some(1),
+        );
+        n.hand = Some(0);
+        let l = crate::npc::tests::soldier_launcher();
+        assert_eq!(l.model, None);
+        let shoulder = n.chest() + Vec3::Y * 0.4;
+        assert_eq!(
+            super::npc_launcher_muzzle(&Arsenal::default(), &n, &l),
+            shoulder
+        );
+        let arsenal = Arsenal {
+            rpg: Some(WeaponModel {
+                model: crate::npc::tests::empty_model(),
+                muzzle: Vec3::Z * 0.8,
+                eject: None,
+                grip: Mat4::IDENTITY,
+                grip_hand: None,
+                grip_front: None,
+                carry: None,
+                hang: HANG_DOWN,
+            }),
+            ..Arsenal::default()
+        };
+        // Carried in his right hand at (0.3, 1.2, 0.1) on his body,
+        // turned to face +x: the muzzle 0.8 m along the hand's own +z.
+        let body = Mat4::from_rotation_translation(
+            m2_math::glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(3.0, 0.0, 4.0),
+        );
+        let nodes = [Mat4::from_translation(Vec3::new(0.3, 1.2, 0.1))];
+        let held = super::Held {
+            body,
+            nodes: &nodes,
+            grip: (Some(0), None),
+            two_handed: true,
+        };
+        let from = super::launcher_muzzle(&arsenal, None, &held).expect("held");
+        let want = body.transform_point3(Vec3::new(0.3, 1.2, 0.9));
+        assert!(from.distance(want) < 1e-5, "{from} {want}");
+        // A model the arsenal lacks: the RPG's stands in.
+        assert_eq!(
+            super::launcher_muzzle(&arsenal, Some(0x1234), &held),
+            Some(from)
+        );
+        assert_eq!(
+            super::launcher_muzzle(&Arsenal::default(), None, &held),
+            None
+        );
     }
 
     // Held in both hands, the barrel runs from the rear hand to the front

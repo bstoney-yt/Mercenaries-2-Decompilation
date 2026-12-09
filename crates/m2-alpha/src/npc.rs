@@ -9609,8 +9609,9 @@ pub(crate) mod tests {
     }
 
     /// An RPG as a soldier carries it: unguided.
-    fn soldier_launcher() -> NpcLauncher {
+    pub(crate) fn soldier_launcher() -> NpcLauncher {
         NpcLauncher {
+            model: None,
             template: 7,
             seeker: None,
             hint: FireHint {
@@ -9655,11 +9656,13 @@ pub(crate) mod tests {
             lock_time: 1.0,
         };
         let tow = NpcLauncher {
+            model: None,
             template: 1,
             seeker: Some(seeker(3)),
             ..rocket
         };
         let at = NpcLauncher {
+            model: None,
             template: 2,
             seeker: Some(seeker(1)),
             ..rocket
