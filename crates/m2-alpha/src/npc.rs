@@ -1665,6 +1665,10 @@ pub struct Npc {
     /// body. The shuffle round under way, and the body's and the wanted
     /// heading's last tick, for their rates.
     feet: Option<f32>,
+    /// His lean into a turn on the run, and the way his feet pointed last
+    /// tick ([`m2_engine::blend::RunLean`]).
+    lean: m2_engine::blend::RunLean,
+    lean_feet: Option<f32>,
     shuffle: Option<m2_engine::on_foot::Shuffle>,
     last_heads: (f32, f32),
     run_stop: m2_engine::on_foot::RunStop,
@@ -2033,6 +2037,8 @@ impl Npc {
             way: Vec2::Y,
             turning: m2_engine::on_foot::Turn::default(),
             feet: None,
+            lean: Default::default(),
+            lean_feet: None,
             shuffle: None,
             last_heads: (0.0, 0.0),
             run_stop: m2_engine::on_foot::RunStop::people(),
@@ -2955,6 +2961,27 @@ impl Npc {
     /// Chest height, where shots aim.
     pub fn chest(&self) -> Vec3 {
         self.character.position + Vec3::Y * 1.3
+    }
+
+    /// Steps his lean into a turn on the run, as the 360's locomotion node
+    /// leans everyone's ([`m2_engine::blend::RunLean`]): his heading the
+    /// way his feet point, aimed (the node's strafing) when his rig aims.
+    /// Dead, down or swimming he does not lean, and it starts afresh.
+    fn step_lean(&mut self, dt: f32) {
+        if !self.alive || self.down.is_some() || self.swim.is_some() {
+            self.lean = Default::default();
+            self.lean_feet = None;
+            return;
+        }
+        let feet = self.feet();
+        let turned = self.lean_feet.map_or(0.0, |was| {
+            (feet - was + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI
+        });
+        self.lean_feet = Some(feet);
+        let v = self.character.velocity;
+        let speed = Vec2::new(v.x, v.z).length();
+        self.lean.step(dt, speed, turned, self.rig.aim.is_some());
     }
 
     /// The way his feet point: his model turns to it.
@@ -4155,8 +4182,11 @@ impl Npc {
     /// their feet instead.
     pub fn model_matrix(&self) -> Mat4 {
         let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
+        // Leaning into a turn on the run, the model rolls about its z axis
+        // at the feet (the 360's post node on the root bone).
         let turned = Mat4::from_translation(self.character.position)
-            * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
+            * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y))
+            * Mat4::from_rotation_z(self.lean.angle());
         if self.alive || self.clips.die.is_some() {
             return turned;
         }
@@ -7014,6 +7044,9 @@ impl People {
                 npc.grenade_pause = pause;
             }
         }
+        for npc in &mut self.npcs {
+            npc.step_lean(dt);
+        }
         fight_time::time(fight_time::PATHS, || self.serve_paths(physics, hints));
         // Smarter: those near a soldier who spots her are told where she is.
         if let Some(t) = threat {
@@ -8291,6 +8324,30 @@ pub(crate) mod tests {
         tower.hardpoints.clear();
         people.raise_alarms(std::slice::from_ref(&tower));
         assert!(people.npcs.iter().all(|n| n.alarm.is_none()));
+    }
+
+    /// Running round a bend a soldier leans into it, as she does; dead he
+    /// does not.
+    #[test]
+    fn a_soldier_running_round_a_bend_leans() {
+        let mut npc = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            None,
+        );
+        let dt = 1.0 / 60.0;
+        npc.character.velocity = Vec3::new(0.0, 0.0, 5.0);
+        for _ in 0..90 {
+            npc.facing += dt;
+            npc.step_lean(dt);
+        }
+        assert!((npc.lean.angle() + m2_engine::blend::RunLean::ANGLE).abs() < 1e-6);
+        npc.alive = false;
+        npc.step_lean(dt);
+        assert_eq!(npc.lean.angle(), 0.0);
     }
 
     #[test]
