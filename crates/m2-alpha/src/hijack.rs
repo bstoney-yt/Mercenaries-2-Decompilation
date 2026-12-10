@@ -414,6 +414,37 @@ struct Seat {
     death: [Option<u32>; 2],
 }
 
+/// The `InVehicle` `Idle` handles that build the 360's seat idle
+/// sub-graph (0x82420A00, `AnimSeatIdle_Create` 0x827FDBA0) instead of
+/// one clip. From samples (the install's stance and action table, 2026-12-10):
+/// 0xE22B6FE7 on six seats (`1b217b8a`, the M151's gunner's, among
+/// them) and 0x847AD822 on five (`3a7f35d1`, the emplaced guns', among
+/// them); the drive-by's 0x1BEB81AA on seat `12531eb9`, whose three
+/// clips no vehicle table row gives.
+pub const SEAT_IDLE_HANDLES: [u32; 2] = [0x847a_d822, 0xe22b_6fe7];
+
+/// A seat's seat idle aim clips, logged as its seat is found (not
+/// played yet: which way the 360's turret yaw and pitch turn against
+/// the port's is open, [`m2_engine::seat_aim`]): where the stance and
+/// action table gives seat `link` an `InVehicle` `Idle` handle of
+/// [`SEAT_IDLE_HANDLES`], the vehicle table's clip for each of the
+/// sub-graph's three handles in animation set `set`, the seat's own row
+/// or one for any seat. All three or none.
+fn seat_aims(clips: &ClipTimes, link: Option<u32>, set: (u32, u32)) -> Option<[u32; 3]> {
+    let (actions, vehicles) = clips.tables.as_ref()?;
+    let handle = animation_table::seat_handle(actions, "InVehicle", "Idle", link)?;
+    if !SEAT_IDLE_HANDLES.contains(&handle) {
+        return None;
+    }
+    let clip = |h| {
+        animation_table::seat_handle_clip_row(vehicles, h, set, link)
+            .or_else(|| animation_table::seat_handle_clip_row(vehicles, h, set, None))
+            .map(|(c, _)| c)
+    };
+    let [a, b, c] = m2_engine::seat_aim::SEAT_IDLE.map(clip);
+    Some([a?, b?, c?])
+}
+
 /// The seated death's actions: `InVehicle` `Die`, whose `Complete` goes
 /// to `InVehicle` `Dead` (the game's human state table). Both are in the
 /// `InVehicle` stance with ragdoll mode `NONE`: she dies and stays in the
@@ -3055,6 +3086,10 @@ fn find_seat(
             "no DriverHatch: she is drawn there"
         }
     );
+    let aims = seat_aims(clips, link.map(|l| l.0), set);
+    if let Some(a) = aims {
+        eprintln!("seat: {name}: a seat idle sub-graph seat, aim clips {a:08x?}");
+    }
     Some(Seat {
         clip,
         at,
@@ -3108,6 +3143,10 @@ fn find_prop_seat(
     eprintln!(
         "seat: prop {name}: seat {seat:08x} hardpoint {hardpoint:08x?} at {at:?}, clip {clip:08x?}"
     );
+    let aims = seat_aims(clips, Some(seat), set);
+    if let Some(a) = aims {
+        eprintln!("seat: prop {name}: a seat idle sub-graph seat, aim clips {a:08x?}");
+    }
     Some(Seat {
         clip: clip?,
         at: at?,

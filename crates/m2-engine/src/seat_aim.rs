@@ -36,16 +36,30 @@
 //!   at rate 1 (0x8206E6A8), faded in over 0.1 s (0x8206E6AC) and out
 //!   over 0.3 s (0x8206E6B0)).
 //!
+//! The weapon's angles are its turret record's (store 0x83656A90): 0x82276228
+//! reads its pitch (+0x10), 0x82276388 its yaw (+0xC), as
+//! `Turret_StepPitch` 0x822749E8 and `Turret_StepYaw` 0x82274530 keep them
+//! (docs/fidelity/vehicle-weapons.md). From samples (2026-12-10): the
+//! stance and action table gives the seat idle's handles to eleven seats'
+//! `InVehicle` `Idle` (0xE22B6FE7 on six, the M151's gunner's `1b217b8a`
+//! among them; 0x847AD822 on five, the emplaced guns' `3a7f35d1` among
+//! them), whose three clips the vehicle table gives 30 times each; the
+//! drive-by's 0x1BEB81AA goes to seat `12531eb9`, but no vehicle table row
+//! gives its three clips.
+//!
 //! **Open** (not established by the code read so far, left out):
-//! what 0x82276228 and 0x82276388 measure (by their use, the weapon's
-//! pitch-like and yaw-like angles: which sign is up is not traced); the
-//! seat record's +0x18 and +0x24; which way round the step clips turn
+//! which way the turret record's yaw and pitch turn against the port's
+//! turret angles (`Turret_StepYaw` takes the aim point into the yaw
+//! bone's parent space through a per-turret axis remap, +0x5C, before
+//! its heading, so the sign is not yet pinned); the seat record's +0x18
+//! and +0x24; which way round the step clips turn
 //! the gunner relative to his seat's model; the gunner's place on the
 //! seat (+0x9C, +0xA8, set outside these functions); and the seat
 //! idle's other clips (0x32426824 and 0xDB74BCBC, the eight-track
-//! blend's partition 0x79691A2F track). The port has no drive-by action
-//! and plays a seat's one `InVehicle` `Idle` clip, so nothing calls
-//! this yet.
+//! blend's partition 0x79691A2F track). The port has no drive-by action;
+//! its seats find their seat idle clips and log them (`hijack.rs`), but
+//! still play their one `InVehicle` `Idle` clip until the sign above is
+//! traced.
 
 /// The pitch over which the three clips go from the middle one to an
 /// end one, radians (35 degrees: 0x82E6ED08 and 0x82E6ED3C).
