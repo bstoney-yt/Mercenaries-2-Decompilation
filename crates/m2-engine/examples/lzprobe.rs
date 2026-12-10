@@ -71,7 +71,7 @@ impl PilotWorld for Probe<'_> {
     }
 
     fn column(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
-        self.physics.sphere_meets_below(top, down, radius, None)
+        self.physics.disc_meets_below(top, down, radius, None)
     }
 
     fn column_past_trees(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
@@ -79,7 +79,7 @@ impl PilotWorld for Probe<'_> {
         let past = self.past_trees;
         let met = self
             .physics
-            .sphere_meets_below_except(top, down, radius, None, &|k| past && index.is_tree(k));
+            .disc_meets_below_except(top, down, radius, None, &|k| past && index.is_tree(k));
         if let Some(k) = met {
             match k {
                 Some(k) if index.is_tree(k) => self.met_tree += 1,
