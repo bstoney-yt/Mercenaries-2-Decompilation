@@ -54,6 +54,7 @@ pub mod durability;
 pub mod face_expression;
 pub mod face_graph;
 pub mod fake_wheel;
+pub mod foliage_push;
 pub mod gate;
 pub mod grapple;
 pub mod grapple_aim;
@@ -127,6 +128,7 @@ pub mod vehicle_door;
 pub mod vehicle_parts;
 pub mod weapons;
 pub mod winch;
+pub mod wind_sway;
 pub mod world;
 
 pub use ai::{AiFlags, AiProfile};
