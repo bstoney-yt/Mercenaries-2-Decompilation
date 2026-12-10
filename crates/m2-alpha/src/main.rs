@@ -6727,10 +6727,13 @@ fn mission_for_screenshot(
             )?;
             eprintln!("part-destroy-check: pictured the fortress {name}");
         }
+        // The clips' sound cues the sound took this tick, for the tally
+        // below: taking them twice would leave one side none.
+        let mut played_cues = None;
         if let Some(audio) = &mut audio {
             spans::time("sound", || {
                 mission_sounds(audio, &mut link);
-                world_sounds(audio, game, &mut was_driving, tick);
+                played_cues = Some(world_sounds(audio, game, &mut was_driving, tick));
                 audio.run_silent(tick);
             });
         }
@@ -7527,10 +7530,11 @@ fn mission_for_screenshot(
         }
         let (focus, held) = (game.focus(), game.combat.held_sound_set());
         let combat = &game.combat;
-        for c in game
-            .scene
-            .take_cues(focus, CUE_REACH, held, |t| combat.gun_sound_set(t))
-        {
+        let cues = played_cues.take().unwrap_or_else(|| {
+            game.scene
+                .take_cues(focus, CUE_REACH, held, |t| combat.gun_sound_set(t))
+        });
+        for c in cues {
             let e = heard.entry((c.category, c.name)).or_default();
             if c.hers {
                 e.0 += 1;
@@ -16297,7 +16301,14 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
 /// ambience, shouts, the fight, clip sounds, engines, rotors, strike
 /// aircraft and her remarks. The window and the offscreen runs
 /// (`--sound`) alike.
-fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut bool, dt: f32) {
+/// Returns the clips' sound cues it played, so a caller tallying them
+/// (`clip cues met`) need not take them from the scene a second time.
+fn world_sounds(
+    audio: &mut sound::GameAudio,
+    game: &mut Game,
+    was_driving: &mut bool,
+    dt: f32,
+) -> Vec<scene::Cue> {
     let (ear, facing) = game.listener();
     audio.update(ear, facing);
     // Every ambience region the listener is in asks for its ambience,
@@ -16368,6 +16379,7 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             p.speak_for(seconds);
         }
     }
+    cues
 }
 
 impl ApplicationHandler for App {
