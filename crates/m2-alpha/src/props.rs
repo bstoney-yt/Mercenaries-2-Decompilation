@@ -299,6 +299,10 @@ pub struct Props {
     pub rotor_pushes: HashMap<usize, m2_engine::foliage_push::HeliPush>,
     /// Blasts pushing plants for their life.
     pub blast_pushes: Vec<m2_engine::foliage_push::BlastSource>,
+    /// Each template's fake-physics masses, by id
+    /// ([`m2_engine::durability::FakeMass`]): a fake prop's bodies give way
+    /// to real ones ([`Physics::set_debris_fake`]).
+    pub fake_masses: HashMap<u32, m2_engine::durability::FakeMass>,
     /// Shown since their model came in, their collision (or body) not yet
     /// up: built in order within the rebuild's budget each update
     /// ([`BuildQueue`]).
@@ -954,6 +958,36 @@ impl Props {
             false => self.loose_mass(physics, entity),
         };
         mass.is_some() && self.fling(physics, entity, velocity, spin)
+    }
+
+    /// Tests: `entity` shown at `at`, its model loaded (an empty one).
+    #[cfg(test)]
+    pub(crate) fn show_for_test(&mut self, entity: u32, at: Vec3) {
+        let model = 0x7e57_0000 | entity;
+        self.shown.insert(
+            entity,
+            Prop {
+                model,
+                position: at,
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        self.models.insert(
+            model,
+            Some(PropModel {
+                gpu: crate::npc::tests::empty_model(),
+                collision: None,
+                breakup: None,
+                sent_off: None,
+                members: Vec::new(),
+                gate: None,
+                wind: None,
+            }),
+        );
     }
 
     /// Holds `entity`, standing on a scripts' vehicle's load bed, without
@@ -1672,6 +1706,11 @@ impl Props {
                 physics.set_debris_gravity(d, g);
             }
         }
+        if self.fake_masses.get(&p.template).is_some_and(|f| f.fake) {
+            for &d in &pieces {
+                physics.set_debris_fake(d);
+            }
+        }
         physics.group_debris(&pieces, placed);
         self.knocked.insert(entity, pieces);
         self.fresh_knocks.push(entity);
@@ -1702,6 +1741,11 @@ impl Props {
         if let Some(&g) = self.gravity_scales.get(&p.template) {
             for &d in &pieces {
                 physics.set_debris_gravity(d, g);
+            }
+        }
+        if self.fake_masses.get(&p.template).is_some_and(|f| f.fake) {
+            for &d in &pieces {
+                physics.set_debris_fake(d);
             }
         }
         physics.group_debris(&pieces, placed);

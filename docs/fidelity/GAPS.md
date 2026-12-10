@@ -910,16 +910,17 @@ reported there.
    - Props that come loose whole are sleeping bodies from stream-in (#740) and meet vehicles' hulls (#744).
    - The disposer's blast pool is ported (#744), without the pools' other per-update rules and without the queue for objects still in view.
    - The crash rules read the real contact (`Physics::vehicle_prop_hits` -> `Destruction::crash_body`, #753).
+   - Knocked pieces and body props meet each other (2026-12-09), except one object's own pieces: the world filter (0x824CD1A0) refuses a pair sharing a non-zero system group, each physics object takes fresh groups as it is set up (0x8216C428) and its bodies the one their record's word 6 bits 5..8 pick (0 on all but 11 bodies), and every object's sub-system id is 0 (vtable +0x104). Loose props' layer 18 meets itself and the prop layers 12, 13, 15, 16 (`physics.rs` `same_system`).
+   - The mass changer (2026-12-09): a fake physics prop's bodies give way to real moving bodies (`Physics::set_debris_fake`, Rapier dominance). The 360 has the real body feel `min(m_prop, 0.02 x m_real)` (every fake template keeps the 0.02 default), so dominance is off by at most a fiftieth of the real body's push. Inferred: a real body at rest is dominant too; goods riding a load bed are not marked.
+   - The crash rules take the island's placed objects' bodies too (`game.rs`: a met body of `World::as_bodies` is `StaticKey::Object`; refreshed 2026-12-09).
    - A body prop that breaks gives up its bodies for its wreck where it lies, and goods that came in as bodies give them up to ride a load bed.
+   - People push moving bodies (2026-12-09): a person's proxy (built by 0x82176F38) takes its `_HumanPhysics` `Mass` and `CharacterStrength` (default 2500) as its character mass and strength; here each moving body a person walks into is pushed to close the walk's speed at its mass, up to the strength for the step (`Physics::move_character` -> `push_met`). Hand-decoded VMX128: the contact callback 0x82176830 only reports the meeting (0x82178AD8, an impact event over 1 of 0.5 m v^2 with the point's velocity ω×r + v) and switches a fake prop whose `FakeToHumanMassRatio` is exactly 0 to its own way; no template has 0 (248 fake ones 4, one 7), so that ratio plays no part. Inferred: the proxy's own push rule (Havok library code, not decoded); the person's weight on what she stands on is not ported; each person takes their template's `CharacterStrength` (1000 on 254 templates, 500 on 42; the registered 2500 only where none is read).
    - Not ported:
-     - the mass changer: a body prop is felt at its full mass;
-     - prop body against prop body: knocked pieces still pass through each other and through body props;
-     - prop body against people;
-     - the crash rules on the island's placed objects' bodies: they are bodies of their own (#740, as the 360's base-layer `_PropPhysics` entities through 0x823E6AB8 -> 0x82408C30 -> 0x823FD338 -> 0x821831B0) and are pushed by vehicles and blasts, but `Destruction::crash_body` takes only props' bodies yet; #676's felt-mass and spin give-back still stand in `run_into` for island objects that are not bodies (those that break apart).
-3. **Difference:** Not measured in game yet. Expected: light fake props push a vehicle harder than on the 360 (full mass); piles of knocked pieces don't stack.
-4. **Likely cause:** The mass changer is a Havok contact modifier with no Rapier equivalent wired in. Island objects' bodies have no crash path of their own yet.
+     - #676's felt-mass and spin give-back still stand in `run_into` for island objects that are not bodies (those that break apart).
+3. **Difference:** Not measured in game yet. Expected: what people push follows the 360's strength, but its exact give (Havok's proxy solver) may differ.
+4. **Likely cause:** The proxy's solver is library code, not decoded; the strength and mass it is given are.
 5. **Evidence:** 360 code as listed. Bench: `propbench town` (#739/#740), 0 awake at rest, about 0.07 ms a step while still. Checks: `--prop-bodies-check`, `--prop-limits-check`.
-6. **Correction:** Add a contact-modification hook that scales the vehicle's side by `min(1, m_prop / m_vehicle x ratio)` for fake props. Let debris meet debris once pieces start apart. Give island objects' bodies the crash rules, then drop #676's corrections.
+6. **Correction:** Compare a push against Xenia (a café chair, a crate); apply each template's `CharacterStrength`; drop #676's corrections where island objects are bodies.
 7. **Verification:** `--prop-bodies-check` and `--prop-limits-check` in a town (`--spawn 2800,-1100`), `--cargo-check` at OilCon020 (goods that came in as bodies must ride), `--wreck-blast-check` (blasts push body props), and Xenia drives into café furniture against the port's speed loss.
 8. **Risk:** Medium. Every prop that comes loose is now a body: watch frame time in dense towns, and goods on load beds.
 
@@ -1022,6 +1023,16 @@ reported there.
    footage.
 8. **Risk:** Low. Autoplay reads prompt state, not pixels (to be
    confirmed in `autoplay.rs` before the change).
+9. **Control pictures (settled with Brendan, 2026-12-10):** prompts show
+   the game's own pictures by default, as the PC game did (its button
+   page's glyphs for `[pfire]`, `[jump]`...). The keyboard text we drew
+   under the hijack's arrow is gone unless asked for.
+   **Deliberate addition (invented):** a Key Names row (On/Off, off by
+   default) on the pause menu's Game options page, under Subtitles. With
+   it on, control words with a bound key show the key in brackets and the
+   hijack's arrow gets its keys again. The row is the page's own
+   Subtitles row copied, laid out and worked as the movie works its rows
+   (`crates/m2-alpha/src/prompt_row.rs`).
 
 ### U3
 

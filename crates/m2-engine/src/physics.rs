@@ -105,6 +105,18 @@ struct HavokFriction<'a> {
 }
 
 impl r::PhysicsHooks for HavokFriction<'_> {
+    /// Loose pieces of one object never meet each other; any others meet
+    /// by their groups ([`same_system`]).
+    fn filter_contact_pair(&self, context: &r::PairFilterContext) -> Option<r::SolverFlags> {
+        let (Some(a), Some(b)) = (
+            context.colliders.get(context.collider1),
+            context.colliders.get(context.collider2),
+        ) else {
+            return Some(r::SolverFlags::COMPUTE_RIGID_IMPULSES);
+        };
+        (!same_system(a.user_data, b.user_data)).then_some(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+
     fn modify_solver_contacts(&self, context: &mut r::ContactModificationContext) {
         let (Some(a), Some(b)) = (
             context.colliders.get(context.collider1),
@@ -131,6 +143,22 @@ impl r::PhysicsHooks for HavokFriction<'_> {
             *m.friction = mixed;
         }
     }
+}
+
+/// Whether two colliders are of one object's system group, so never meet.
+///
+/// From the 360 code: the world's group filter (0x824CD1A0) refuses a
+/// pair whose filter words (system group in the top 16 bits) share a
+/// group other than 0, before the layer table. Each physics object takes
+/// fresh groups as it is set up (0x8216C428: a world-wide counter, 1 to
+/// 0xFFFE) and keeps them through rebuilds, its bodies taking the one
+/// their record's bits 5..8 of word 6 pick (0x8216BC08 -> 0x8216C090;
+/// 0 on 16,077 of the install's 16,088 bodies, from samples). The
+/// sub-system test after it (bits 5..9) never refuses here: every
+/// physics object's sub-system id is 0 (vtable +0x104, 0x828280B0).
+/// Here a collider's `user_data` holds its group, 0 for none.
+fn same_system(a: u128, b: u128) -> bool {
+    a != 0 && a == b
 }
 
 fn vector(v: Vec3) -> r::Vector {
@@ -2780,11 +2808,19 @@ pub struct Character {
     /// The steepest slope it walks up, radians: its template's
     /// `ImpassableSlopeAngle` ([`MAX_SLOPE`] by default).
     pub slope_limit: f32,
+    /// The most force, newtons, it pushes a moving body with: its
+    /// template's `_HumanPhysics` `CharacterStrength` ([`CHARACTER_STRENGTH`]
+    /// by default), the proxy's ([`Physics::move_character`]).
+    pub strength: f32,
     /// Standing still on the ground after its last move: how far below
     /// its middle the ground was then ([`Physics::move_character`] keeps
     /// it where it is while that holds).
     pub rest: Option<f32>,
 }
+
+/// `CharacterStrength` where the template gives none (0x820F8C98, read by
+/// 0x823EAE98).
+pub const CHARACTER_STRENGTH: f32 = 2500.0;
 
 impl Character {
     /// A person-sized capsule standing at `position`.
@@ -2799,6 +2835,7 @@ impl Character {
             wall: None,
             hold: 0.0,
             slope_limit: MAX_SLOPE,
+            strength: CHARACTER_STRENGTH,
             rest: None,
         }
     }
@@ -2819,13 +2856,19 @@ impl Character {
 /// through them.
 const RAGDOLL: r::Group = r::Group::GROUP_2;
 
-/// The collision group of loose pieces: they land on the world, people
-/// and vehicles' hulls (as the 360's loose objects meet everything), but
-/// not on each other (a broken prop's pieces start touching: boxes round
-/// them overlap). Round 90's tank once sat lifted on three pieces of what
-/// it had knocked down; that was with the pieces kept tumbling, not
-/// asleep.
+/// The collision group of loose pieces and prop bodies: they land on the
+/// world, people, vehicles' hulls and each other (the 360's loose props'
+/// layer, 18, meets itself and the prop layers 12, 13, 15 and 16 in its
+/// filter, [`collision_layers::FILTER`]), except that the pieces of one
+/// object never meet each other ([`same_system`]: they start touching,
+/// boxes round them overlap). Round 90's tank once sat lifted on three
+/// pieces of what it had knocked down; that was with the pieces kept
+/// tumbling, not asleep.
 const DEBRIS: r::Group = r::Group::GROUP_3;
+
+/// The dominance group of a fake physics prop's bodies
+/// ([`Physics::set_debris_fake`]): under every other body's 0.
+const FAKE_DOMINANCE: i8 = -1;
 
 /// The collision group of vehicles' hulls and turrets.
 const VEHICLE: r::Group = r::Group::GROUP_4;
@@ -4241,6 +4284,12 @@ pub struct Physics {
     human_ragdoll: Option<std::sync::Arc<m2_assets::ragdoll::HumanRagdoll>>,
     /// Loose props' pieces, oldest first.
     debris: Vec<Option<r::RigidBodyHandle>>,
+    /// The last system group given out ([`Physics::new_system`]).
+    next_system: u16,
+    /// People's pushes on moving bodies, met in
+    /// [`move_character`](Self::move_character) and given at the next
+    /// [`step`](Self::step): each body's impulse and where.
+    pushes: std::sync::Mutex<HashMap<r::RigidBodyHandle, (Vec3, Vec3)>>,
     /// Props that are bodies of their own from the start
     /// ([`add_prop_body`](Self::add_prop_body)): each sleeps by the 360's
     /// rule ([`Rest`]), as a tank's body does.
@@ -4335,6 +4384,8 @@ impl Physics {
             sweeps: HashMap::new(),
             human_ragdoll: None,
             debris: Vec::new(),
+            next_system: 0,
+            pushes: std::sync::Mutex::new(HashMap::new()),
             prop_rest: HashMap::new(),
             prop_before: HashMap::new(),
             prop_sleep: Vec::new(),
@@ -4550,6 +4601,7 @@ impl Physics {
     /// since the last step into scene queries).
     pub fn step(&mut self, dt: f32) {
         let started = std::time::Instant::now();
+        self.give_pushes();
         self.rest_props(dt);
         self.rest_ragdolls(dt);
         self.step_inner(dt);
@@ -5064,11 +5116,7 @@ impl Physics {
             at,
             velocity,
             spin,
-            r::InteractionGroups::new(
-                DEBRIS,
-                r::Group::ALL.difference(DEBRIS),
-                r::InteractionTestMode::And,
-            ),
+            r::InteractionGroups::new(DEBRIS, r::Group::ALL, r::InteractionTestMode::And),
         );
         if gravity != 1.0
             && let Some(b) = self.debris[id.0].and_then(|h| self.world.bodies.get_mut(h))
@@ -5104,6 +5152,32 @@ impl Physics {
             && !b.is_kinematic()
         {
             b.set_gravity_scale(scale, true);
+        }
+    }
+
+    /// Marks a loose piece or prop body as a "fake physics" prop's
+    /// ([`crate::durability::FakeMass`]): every other moving body meets it
+    /// as though it had no give (Rapier's dominance, one group down).
+    ///
+    /// From the 360 code: where a fake prop's body meets a real one that
+    /// moves, the contact gets Havok's mass changer (0x82163308 ->
+    /// 0x821620F0), which has the real body feel the prop as
+    /// `min(m_prop, FakeToRealMassRatio x m_real)`. Every fake template in
+    /// the install has the ratio at its default, 0.02 (from samples, 249
+    /// records), so a real body feels at most a fiftieth of its own mass
+    /// and the prop takes nearly all of the push. Dominance gives it all
+    /// of it: the real body's loss is off by at most that fiftieth.
+    /// Inferred: two fake props meet at full mass (both in the group), and
+    /// a real body at rest is dominant too, where the 360 asks it to move.
+    pub fn set_debris_fake(&mut self, id: DebrisId) {
+        if let Some(b) = self
+            .debris
+            .get(id.0)
+            .copied()
+            .flatten()
+            .and_then(|h| self.world.bodies.get_mut(h))
+        {
+            b.set_dominance_group(FAKE_DOMINANCE);
         }
     }
 
@@ -5376,14 +5450,30 @@ impl Physics {
                 .angular_damping(piece.material.angular_damping)
                 .ccd_enabled(true),
         );
+        // A system group of its own until it is grouped with the rest of its
+        // object ([`group_debris`](Self::group_debris)).
+        let system = self.new_system();
         let collider = r::ColliderBuilder::new(piece.shape.clone())
             .mass(piece.mass)
             .friction(piece.material.friction)
             .restitution(piece.material.restitution)
-            .collision_groups(groups);
+            .collision_groups(groups)
+            .user_data(system)
+            .active_hooks(r::ActiveHooks::FILTER_CONTACT_PAIRS);
         insert_collider(&mut self.world, collider, Some(body));
         self.debris.push(Some(body));
         DebrisId(self.debris.len() - 1)
+    }
+
+    /// A fresh system group ([`same_system`]): the next of the world's
+    /// counter, 1 to 0xFFFE, as 0x8216C428 counts them.
+    fn new_system(&mut self) -> u128 {
+        self.next_system = if self.next_system >= 0xFFFE {
+            1
+        } else {
+            self.next_system + 1
+        };
+        u128::from(self.next_system)
     }
 
     /// Where a loose piece is now (its node's place, world space).
@@ -5435,8 +5525,22 @@ impl Physics {
             .iter()
             .filter_map(|d| self.debris.get(d.0).copied().flatten())
             .collect();
+        // One object: one system group, so its pieces never meet each
+        // other ([`same_system`]).
+        let system = self.new_system();
         for &b in bodies.iter() {
             self.debris_groups.insert(b, (place, bodies.clone()));
+            let colliders: Vec<_> = self
+                .world
+                .bodies
+                .get(b)
+                .map(|rb| rb.colliders().to_vec())
+                .unwrap_or_default();
+            for h in colliders {
+                if let Some(c) = self.world.colliders.get_mut(h) {
+                    c.user_data = system;
+                }
+            }
         }
     }
 
@@ -9520,6 +9624,72 @@ impl Physics {
             .map(|(_, hit)| from.y - hit.time_of_impact)
     }
 
+    /// A person walking at `walk` meets moving bodies at `hits` (each
+    /// collider, the point, and the normal back toward the person): each
+    /// such body is pushed along the walk's way into it, up to `strength`
+    /// newtons for the `dt` (kept for the next [`step`](Self::step)).
+    ///
+    /// From the 360 code: a person's proxy (0x82176F38 builds it with
+    /// 0x8268EE90) takes its `_HumanPhysics` record's `Mass` as its
+    /// character mass and `CharacterStrength` as its strength (cinfo +0x60
+    /// and +0x5C, 0x82177594 to 0x821775A4; default 2500, 0x820F8C98). Its
+    /// contact callback (0x82176830) only reports the meeting (0x82178AD8:
+    /// an impact over 1 of `0.5 m v^2`, the heavier side's mass by energy,
+    /// a body of no mass read as 15000 kg) and switches a fake prop whose
+    /// `FakeToHumanMassRatio` is exactly 0 to its own way (0x82178FB0: no
+    /// template has 0; 248 have 4, one 7), so that ratio plays no part in
+    /// the push. Inferred: the proxy's own push (Havok's library code, not
+    /// decoded) as the most force the strength gives, closing the walk's
+    /// speed into the body at the body's mass.
+    fn push_met(
+        &self,
+        strength: f32,
+        walk: Vec3,
+        hits: &[(r::ColliderHandle, Vec3, Vec3)],
+        dt: f32,
+    ) {
+        let flat = Vec3::new(walk.x, 0.0, walk.z);
+        if flat.length_squared() < 1e-6 || strength <= 0.0 {
+            return;
+        }
+        let mut pushes = self
+            .pushes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &(handle, at, n) in hits {
+            let Some(h) = self.world.colliders.get(handle).and_then(|c| c.parent()) else {
+                continue;
+            };
+            let Some(b) = self.world.bodies.get(h).filter(|b| b.is_dynamic()) else {
+                continue;
+            };
+            let way = -Vec3::new(n.x, 0.0, n.z).normalize_or_zero();
+            let closing = flat.dot(way) - vec3(b.velocity_at_point(vector(at))).dot(way);
+            if closing <= 0.0 {
+                continue;
+            }
+            let impulse = (b.mass() * closing).min(strength * dt);
+            let entry = pushes.entry(h).or_insert((Vec3::ZERO, at));
+            if impulse > entry.0.length() {
+                *entry = (way * impulse, at);
+            }
+        }
+    }
+
+    /// Gives the pushes people made since the last step ([`push_met`](Self::push_met)).
+    fn give_pushes(&mut self) {
+        let pushes = std::mem::take(
+            self.pushes
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (h, (impulse, at)) in pushes {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.apply_impulse_at_point(vector(impulse), vector(at), true);
+            }
+        }
+    }
+
     /// Moves `character` for `dt` seconds: horizontally at `walk` (m/s; its
     /// y is ignored), jumping at `jump` m/s if given while grounded, falling
     /// under gravity otherwise.
@@ -9611,6 +9781,7 @@ impl Physics {
                 Some(if flat.dot(walk) > 0.0 { -flat } else { flat })
             })
             .collect();
+        self.push_met(character.strength, walk, &hits, dt);
         let moved = vec3(movement.translation);
         character.position += moved;
         character.grounded = movement.grounded;
@@ -15806,6 +15977,104 @@ mod tests {
         p.remove_debris(a);
         p.remove_debris(b);
         assert!(p.debris_groups.is_empty());
+    }
+
+    // 0x824CD1A0 / 0x8216C428: one object's pieces share a system group
+    // and never meet; a piece of another object lands on them (the loose
+    // props' layer 18 meets itself).
+    #[test]
+    fn loose_pieces_meet_other_objects_pieces_not_their_own() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+        let crate_ = LoosePiece {
+            node: None,
+            shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
+            mass: 20.0,
+            material: BodyMaterial::DEBRIS,
+            from_model: Mat4::IDENTITY,
+        };
+        let at = |x: f32, y: f32| Mat4::from_translation(Vec3::new(x, y, 0.0));
+        // Two halves of one broken crate, overlapping by half.
+        let a = p.add_debris(&crate_, at(0.0, 0.5), Vec3::ZERO, Vec3::ZERO);
+        let b = p.add_debris(&crate_, at(0.5, 0.5), Vec3::ZERO, Vec3::ZERO);
+        p.group_debris(&[a, b], at(0.0, 0.0));
+        // Another crate's piece dropped onto a third, lone, piece.
+        let under = p.add_debris(&crate_, at(10.0, 0.5), Vec3::ZERO, Vec3::ZERO);
+        let over = p.add_debris(&crate_, at(10.0, 2.0), Vec3::ZERO, Vec3::ZERO);
+        for _ in 0..120 {
+            p.step(DT);
+        }
+        let x = |d| p.debris_place(d).unwrap().w_axis;
+        assert!(x(a).x.abs() < 0.05, "not pushed apart: {}", x(a));
+        assert!((x(b).x - 0.5).abs() < 0.05, "not pushed apart: {}", x(b));
+        assert!((x(under).y - 0.5).abs() < 0.05, "{}", x(under));
+        assert!(x(over).y > 1.4, "rests on the other piece: {}", x(over));
+    }
+
+    // 0x82163308 -> 0x821620F0: a real body meets a fake prop as at most a
+    // fiftieth of its own mass, so it falls on through one a third of its
+    // weight as fast as one that met nothing; through a real prop that
+    // heavy it loses a quarter of its speed.
+    #[test]
+    fn a_fake_prop_gives_way_to_a_real_body() {
+        let run = |fake: bool| {
+            let mut p = Physics::new();
+            let block = |kg| LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), kg);
+            let at = |x: f32, y: f32| Mat4::from_translation(Vec3::new(x, y, 0.0));
+            let real = p.add_prop_body(&block(1500.0), at(0.0, 52.0), false);
+            // Floating where it is (no pull) until the real one lands on it.
+            let prop = p.add_prop_body(&block(500.0), at(0.0, 50.0), false);
+            p.set_debris_gravity(prop, 0.0);
+            if fake {
+                p.set_debris_fake(prop);
+            }
+            let free = p.add_prop_body(&block(1500.0), at(20.0, 52.0), false);
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            let vy = |d| p.debris_velocity(d).unwrap().0.y;
+            vy(real) / vy(free)
+        };
+        let kept = run(false);
+        assert!(kept < 0.9, "a real prop takes its share: {kept}");
+        let kept = run(true);
+        assert!(kept > 0.98, "a fake one is felt as nothing much: {kept}");
+    }
+    // 0x82176F38: a person's proxy pushes moving bodies up to its
+    // `CharacterStrength` (2500 N by default): a light box goes along
+    // with her, a heavy crate doesn't budge, and with no strength
+    // nothing moves.
+    #[test]
+    fn a_person_pushes_a_light_prop_and_not_a_heavy_one() {
+        let run = |kg: f32, strength: f32| {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 100.0);
+            let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.4), kg);
+            let prop = p.add_prop_body(
+                &piece,
+                Mat4::from_translation(Vec3::new(1.5, 0.4, 0.0)),
+                false,
+            );
+            for _ in 0..30 {
+                p.step(DT);
+            }
+            let start = p.debris_place(prop).unwrap().w_axis;
+            let mut c = Character {
+                strength,
+                ..Character::new(Vec3::new(0.0, 0.0, 0.0))
+            };
+            for _ in 0..120 {
+                p.move_character(&mut c, Vec3::X * 2.0, None, DT);
+                p.step(DT);
+            }
+            p.debris_place(prop).unwrap().w_axis.x - start.x
+        };
+        let light = run(20.0, CHARACTER_STRENGTH);
+        assert!(light > 1.5, "a 20 kg box goes with her: {light}");
+        let heavy = run(5000.0, CHARACTER_STRENGTH);
+        assert!(heavy < 0.05, "5 t doesn't budge under 2500 N: {heavy}");
+        let none = run(20.0, 0.0);
+        assert!(none < 0.05, "no strength, no push: {none}");
     }
 
     #[test]
