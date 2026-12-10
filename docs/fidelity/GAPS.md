@@ -49,7 +49,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
-| [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
+| [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming depths, float height, speed and stroke rate invented | Animation/movement | P3 | Footage, Ghidra |
 
 Animation gaps A1 to A4 share one root cause. The game's animation tables
@@ -1157,6 +1157,31 @@ entry is kept for its history.
 ### U6
 
 **Flash text details** · Visual discrepancy · P3
+
+**Census (2026-12-10, `examples/flashtextcensus.rs` over all five
+archives).** Of 164,691 strings, 27 hold tags and none is HTML: they are
+speech cues (`<sigh>`) and `<faction>` stand-ins, and no string has a
+`<font color>`. Of 1,165 text fields, 110 are HTML. Their first text is
+`<p>` in all 110; 23 have one `<font color face size>` and 87 none, so
+no field colours more than one run. 7 use `<b>` and 6 use `<i>`. Three
+fonts carry kerning tables (Franklin Gothic Medium 15,000 pairs, Gunplay
+11,577, Times New Roman 2,616), now read into `Font::kerning`. In
+Flash, a field's text is kerned only when its `TextFormat.kerning` is
+set. The 23 fields that name it (searched in the decoded movies) all
+say `kerning="0"`, and no script sets it, so the port draws unkerned
+as the original does. The same `<font>` tags carry `letterSpacing`:
+2 px in 11 fields and 0 in 12. Flash adds that many of the field's
+pixels after every character, which the layout now does
+(`text::letter_spacing`; a script's plain `text` keeps the field's
+spacing). It
+had looked as if bold and italic runs inside fields were left. A
+second count says otherwise. The `<b>`/`<i>` fields are 6 distinct
+fields, some of them in more than one movie. In every one, the tag wraps
+the field's whole text (all of its characters). The field's own font is
+already the matching face: for example Gunplay italic under `<i>`,
+Franklin Gothic bold italic under `<b><i>`, and an imported
+`_bold_Font`. `Player::font_for` already draws a field in its font's
+own bold and italic face, so the text needs no per-run style.
 
 1. **Original:** Recovered data: the text fields (`DefineEditText`) and
    the Scaleform texture fonts (`DefineFont3` plus `FontTextureInfo`),
