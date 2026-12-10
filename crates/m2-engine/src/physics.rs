@@ -892,73 +892,7 @@ impl Breakup {
         if chunks.is_empty() {
             return None;
         }
-        let lod = (lod..model.info.lod_count.max(lod + 1))
-            .find(|&l| model.has_lod(l))
-            .unwrap_or(lod);
-        let rest: Vec<Mat4> = (0..model.nodes.len())
-            .map(|n| model.node_to_model(n as u16).unwrap_or(Mat4::IDENTITY))
-            .collect();
-        // The chunk a node goes with: itself, or the nearest above it.
-        let chunk_of = |n: u16| {
-            let mut at = Some(n);
-            for _ in 0..=model.nodes.len() {
-                let here = at?;
-                if chunks.contains(&here) {
-                    return Some(here);
-                }
-                at = model.nodes.get(usize::from(here))?.parent;
-            }
-            None
-        };
-        // Each chunk's geometry, in its own node's space.
-        let mut bounds: HashMap<u16, (Vec3, Vec3)> = HashMap::new();
-        for (segment, geometry) in model.lod(lod) {
-            if geometry.kind == GeometryKind::Skin {
-                continue;
-            }
-            let Some(chunk) = chunk_of(segment.node) else {
-                continue;
-            };
-            let to_chunk = rest[usize::from(chunk)].inverse() * rest[usize::from(segment.node)];
-            for group in &geometry.groups {
-                let Some(pos) = group
-                    .decl
-                    .find(DeclUsage::Position, 0)
-                    .and_then(|e| group.vertices.read(e))
-                else {
-                    continue;
-                };
-                let b = bounds
-                    .entry(chunk)
-                    .or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
-                for p in pos {
-                    let v = to_chunk.transform_point3(Vec3::new(p[0], p[1], p[2]));
-                    *b = (b.0.min(v), b.1.max(v));
-                }
-            }
-        }
-        let mut pieces = Vec::new();
-        for &n in &chunks {
-            let Some(&(lo, hi)) = bounds.get(&n) else {
-                continue;
-            };
-            let from_model = rest[usize::from(n)].inverse();
-            if !from_model.is_finite() || !lo.cmple(hi).all() || !(hi - lo).is_finite() {
-                continue;
-            }
-            let half = ((hi - lo) * 0.5).max(Vec3::splat(LOOSE_HALF));
-            let shape = r::SharedShape::cuboid(half.x, half.y, half.z);
-            pieces.push(LoosePiece {
-                node: Some(n),
-                shape: r::SharedShape::compound(vec![(
-                    pose((lo + hi) * 0.5, Quat::IDENTITY),
-                    shape,
-                )]),
-                mass: loose_mass(8.0 * half.x * half.y * half.z * CHUNK_DENSITY),
-                material: BodyMaterial::DEBRIS,
-                from_model,
-            });
-        }
+        let (pieces, rest, _) = chunk_pieces(model, &chunks, lod);
         // Points with nothing drawn on or under them: locators.
         let empty = |n: u16| {
             !model.segments.iter().any(|s| s.node == n)
@@ -975,6 +909,268 @@ impl Breakup {
             pieces: Loose::with_pieces(model, pieces, true, rest)?,
             points,
         })
+    }
+}
+
+/// A flying piece for each of `chunks` (nodes), a box round the geometry
+/// under it (but under another of them) at `lod` or the next level
+/// present, and each node's place in the model at rest.
+fn chunk_pieces(
+    model: &Model<'_>,
+    chunks: &[u16],
+    lod: u32,
+) -> (Vec<LoosePiece>, Vec<Mat4>, Vec<f32>) {
+    let lod = (lod..model.info.lod_count.max(lod + 1))
+        .find(|&l| model.has_lod(l))
+        .unwrap_or(lod);
+    let rest: Vec<Mat4> = (0..model.nodes.len())
+        .map(|n| model.node_to_model(n as u16).unwrap_or(Mat4::IDENTITY))
+        .collect();
+    // The chunk a node goes with: itself, or the nearest above it.
+    let chunk_of = |n: u16| {
+        let mut at = Some(n);
+        for _ in 0..=model.nodes.len() {
+            let here = at?;
+            if chunks.contains(&here) {
+                return Some(here);
+            }
+            at = model.nodes.get(usize::from(here))?.parent;
+        }
+        None
+    };
+    // Each chunk's geometry, in its own node's space.
+    let mut bounds: HashMap<u16, (Vec3, Vec3)> = HashMap::new();
+    for (segment, geometry) in model.lod(lod) {
+        if geometry.kind == GeometryKind::Skin {
+            continue;
+        }
+        let Some(chunk) = chunk_of(segment.node) else {
+            continue;
+        };
+        let to_chunk = rest[usize::from(chunk)].inverse() * rest[usize::from(segment.node)];
+        for group in &geometry.groups {
+            let Some(pos) = group
+                .decl
+                .find(DeclUsage::Position, 0)
+                .and_then(|e| group.vertices.read(e))
+            else {
+                continue;
+            };
+            let b = bounds
+                .entry(chunk)
+                .or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
+            for p in pos {
+                let v = to_chunk.transform_point3(Vec3::new(p[0], p[1], p[2]));
+                *b = (b.0.min(v), b.1.max(v));
+            }
+        }
+    }
+    let mut pieces = Vec::new();
+    let mut extents = Vec::new();
+    for &n in chunks {
+        let Some(&(lo, hi)) = bounds.get(&n) else {
+            continue;
+        };
+        let from_model = rest[usize::from(n)].inverse();
+        if !from_model.is_finite() || !lo.cmple(hi).all() || !(hi - lo).is_finite() {
+            continue;
+        }
+        let half = ((hi - lo) * 0.5).max(Vec3::splat(LOOSE_HALF));
+        let shape = r::SharedShape::cuboid(half.x, half.y, half.z);
+        extents.push((hi - lo).max_element());
+        pieces.push(LoosePiece {
+            node: Some(n),
+            shape: r::SharedShape::compound(vec![(pose((lo + hi) * 0.5, Quat::IDENTITY), shape)]),
+            mass: loose_mass(8.0 * half.x * half.y * half.z * CHUNK_DENSITY),
+            material: BodyMaterial::DEBRIS,
+            from_model,
+        });
+    }
+    (pieces, rest, extents)
+}
+
+/// The parts a model's state machines send off as objects of their own
+/// (`CreateObject`, [`StateActs::creates`](m2_assets::model::StateActs::creates)):
+/// each made a body or a falling point as the 360's `_DebrisPhysics`
+/// makes it.
+///
+/// From the 360 code (`StateOp_CreateObject` 0x82230030): the template
+/// the key resolves is made at the bone (the other bone when the command
+/// names one, else the part's) with the parent object and the part's node
+/// in its spawn record, so the new object is the part going off. From
+/// samples: the `DebrisTemplate`s it makes (`debris_stone_lrg`, ...)
+/// have no `ModelName` of their own. Inferred: it is drawn as the
+/// parent's part.
+///
+/// From the 360 code (`DebrisPhysics_Activate` 0x823FD540): an object
+/// with `_DebrisPhysics` whose model's largest extent is at least
+/// [`DEBRIS_BODY_MIN`] becomes a body (kind 14) of its model's `PHY2`
+/// bodies (0x821831B0), weighing its `_DebrisPhysics` `Mass` (the
+/// record's first field, -1 when not given: the bodies' own, 0x8218B728);
+/// a smaller one becomes a point on the list 0x83174FD0, which
+/// `Ballistic_Step` (0x8218B8D0) drops at [`DEBRIS_POINT_GRAVITY`] with
+/// no collision. Either starts at the speed of its `InitialVelocity`, if
+/// any (none here: the spawn gives none). Here the `PHY2` bodies under
+/// the part's node make its shape and mass; a part with none flies as a
+/// box round its geometry (invented: stone's mass, as [`Breakup`]'s).
+pub struct SentOff {
+    pieces: Loose,
+    /// Per piece: smaller than [`DEBRIS_BODY_MIN`] across (a point).
+    small: Vec<bool>,
+    /// Per piece: its shape and mass are its `PHY2` bodies'.
+    bodied: Vec<bool>,
+}
+
+/// The least largest extent (m) of a debris object's model that makes it
+/// a body; smaller, it is a falling point. From the 360 code:
+/// `DebrisPhysics_Activate` 0x823FD540 against 0x820DABDC.
+pub const DEBRIS_BODY_MIN: f32 = 0.25;
+
+/// How fast a debris point falls (m/s²): `Ballistic_Step` 0x8218B8D0
+/// takes 9.0 off its vertical speed each second.
+pub const DEBRIS_POINT_GRAVITY: f32 = 9.0;
+
+impl fmt::Debug for SentOff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentOff")
+            .field("pieces", &self.pieces)
+            .finish()
+    }
+}
+
+impl SentOff {
+    /// `model`'s parts sent off, `None` unless it has any.
+    pub fn of(model: &Model<'_>, phy2: Option<&Phy2>, lod: u32) -> Option<Self> {
+        let states = model.states.as_ref()?;
+        let mut nodes: Vec<u16> = states
+            .machines
+            .iter()
+            .flat_map(|m| &m.acts)
+            .flat_map(|a| &a.creates)
+            .map(|c| c.1)
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        if nodes.is_empty() {
+            return None;
+        }
+        let (mut pieces, rest, extents) = chunk_pieces(model, &nodes, lod);
+        let small = extents.iter().map(|&e| e < DEBRIS_BODY_MIN).collect();
+        let mut bodied = vec![false; pieces.len()];
+        if let Some(p) = phy2 {
+            // The sent part a node goes with: itself, or the nearest above.
+            let part_of = |n: u16| {
+                let mut at = Some(n);
+                for _ in 0..=model.nodes.len() {
+                    let here = at?;
+                    if nodes.contains(&here) {
+                        return Some(here);
+                    }
+                    at = model.nodes.get(usize::from(here))?.parent;
+                }
+                None
+            };
+            for (i, piece) in pieces.iter_mut().enumerate() {
+                let Some(n) = piece.node else { continue };
+                let mut boxes = Vec::new();
+                let (mut kg, mut material) = (0.0, None);
+                for (b, body) in p.bodies.iter().enumerate() {
+                    let Some(on) = p
+                        .parts
+                        .iter()
+                        .find(|q| q.body == Some(b))
+                        .and_then(|q| u16::try_from(q.node).ok())
+                        .filter(|&x| usize::from(x) < rest.len())
+                    else {
+                        continue;
+                    };
+                    if part_of(on) != Some(n) {
+                        continue;
+                    }
+                    let to = rest[usize::from(n)].inverse() * rest[usize::from(on)];
+                    boxes.extend(
+                        (0..p.shapes.len())
+                            .filter(|&k| p.body_of(k) == Some(b))
+                            .filter_map(|k| shape_box(p, k, to)),
+                    );
+                    kg += body.mass;
+                    material.get_or_insert(BodyMaterial::of(body));
+                }
+                if !boxes.is_empty() {
+                    piece.shape = r::SharedShape::compound(boxes);
+                    piece.mass = loose_mass(kg);
+                    piece.material = material.unwrap_or(BodyMaterial::DEBRIS);
+                    bodied[i] = true;
+                }
+            }
+        }
+        Some(Self {
+            pieces: Loose::with_pieces(model, pieces, true, rest)?,
+            small,
+            bodied,
+        })
+    }
+
+    /// Whether piece `i` is a falling point (smaller than
+    /// [`DEBRIS_BODY_MIN`] across), not a body.
+    pub fn is_point(&self, i: usize) -> bool {
+        self.small.get(i).copied().unwrap_or(false)
+    }
+
+    /// Piece `i`'s box sides along its node's axes, metres.
+    pub fn extent(&self, i: usize) -> Vec3 {
+        self.pieces
+            .pieces
+            .get(i)
+            .map_or(Vec3::ZERO, LoosePiece::extent)
+    }
+
+    /// Whether piece `i`'s shape and mass are its `PHY2` bodies'.
+    pub fn is_bodied(&self, i: usize) -> bool {
+        self.bodied.get(i).copied().unwrap_or(false)
+    }
+
+    /// The piece part `node` flies as, and where it starts with the model
+    /// placed at `placed`: at node `at` (the command's other bone) if
+    /// given, else its own.
+    /// `posed` is the model's nodes where it is drawn now (model space),
+    /// if it is posed (the 360 places it at the bone's current place,
+    /// 0x82426F40); else they are at rest.
+    pub fn piece(
+        &self,
+        node: u16,
+        at: Option<u16>,
+        placed: Mat4,
+        posed: Option<&[Mat4]>,
+    ) -> Option<(usize, &LoosePiece, Mat4)> {
+        let i = self
+            .pieces
+            .pieces
+            .iter()
+            .position(|q| q.node == Some(node))?;
+        let k = usize::from(at.unwrap_or(node));
+        let place = posed
+            .and_then(|p| p.get(k))
+            .or_else(|| self.pieces.rest.get(k))?;
+        Some((i, &self.pieces.pieces[i], placed * *place))
+    }
+
+    /// Each node's place in the model (as
+    /// [`GpuModel::draw_flying`](crate::GpuModel::draw_flying) takes),
+    /// piece `i` where `now` (world space) has it, the model placed at
+    /// `placed`; and which nodes go with it.
+    pub fn posed(&self, i: usize, placed: Mat4, now: Mat4) -> (Vec<Mat4>, Vec<bool>) {
+        let back = placed.inverse();
+        let piece = &self.pieces.pieces[i];
+        self.pieces
+            .rest
+            .iter()
+            .zip(&self.pieces.owner)
+            .map(|(&rest, &owner)| match owner == Some(i) {
+                true => (back * now * piece.from_model * rest, true),
+                false => (rest, false),
+            })
+            .unzip()
     }
 }
 
