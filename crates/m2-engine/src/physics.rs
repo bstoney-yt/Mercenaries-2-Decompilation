@@ -3922,6 +3922,63 @@ struct Ragdoll {
     offsets: Vec<Mat4>,
 }
 
+/// How often a fast-mover sweep looks: on one call in three (from the
+/// 360 code, 0x821A0E90's counter 0, 1, 2).
+pub const SWEEP_PERIOD: u32 = 3;
+/// How far ahead a sweep looks, as a share of a step's move (0x820F9644).
+pub const SWEEP_AHEAD: f32 = 3.75;
+/// A sweep's size: this share of its body's thinnest extent (0x820D9EDC).
+pub const SWEEP_SIZE: f32 = 0.5;
+
+/// A body's fast-mover sweep (anti-tunnelling).
+///
+/// From the 360 code. Each object rebuild (0x821831B0) gives each of its
+/// bodies a sweep (0x82183FC8 -> 0x821A0A78), sized at half the smallest
+/// side of the body's box ([`SWEEP_SIZE`]). Its update (0x821A0E90)
+/// looks on one call in three ([`SWEEP_PERIOD`]): when the body's speed x
+/// the step x [`SWEEP_AHEAD`] is over its size (and over 0), and it has
+/// moved less than 10 m (squared 100, 0x820D9F18) since it last looked,
+/// it casts from there to where it is and keeps the plane it hits, which
+/// its step (0x821A0C00) then keeps the body's next move from crossing.
+/// Otherwise it keeps nothing, and the body moves freely.
+///
+/// Inferred: Rapier's continuous collision stands in for the cast and the
+/// plane limit (vector code not decoded), switched on for a body only
+/// while its sweep's rule says it is moving fast enough to look, and
+/// decided on the same one call in three.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sweep {
+    /// Metres.
+    pub size: f32,
+    /// Calls since it last looked.
+    pub count: u32,
+}
+
+impl Sweep {
+    /// A sweep for a body whose box is `extents` (metres, each side).
+    pub fn of(extents: Vec3) -> Self {
+        Self {
+            size: SWEEP_SIZE * extents.min_element().max(0.0),
+            count: 0,
+        }
+    }
+
+    /// Whether a body moving at `speed` (m/s) over steps of `dt` seconds
+    /// is fast enough for it to look.
+    pub fn looks(&self, speed: f32, dt: f32) -> bool {
+        let ahead = speed * dt * SWEEP_AHEAD;
+        ahead > self.size && ahead > 0.0
+    }
+
+    /// One call: `Some(fast)` on the call it decides (the first, and one
+    /// in [`SWEEP_PERIOD`] after), `None` between.
+    pub fn call(&mut self, speed: f32, dt: f32) -> Option<bool> {
+        let decide = self.count == 0;
+        self.count = (self.count + 1) % SWEEP_PERIOD;
+        decide.then(|| self.looks(speed, dt))
+    }
+}
+
 /// The landing clearance shape's height and skin, metres (from the 360
 /// code: 0x820BB468 and 0x82B43174, [`Physics::disc_meets_below`]).
 pub const LANDING_DISC_HEIGHT: f32 = 0.1;
@@ -3961,6 +4018,9 @@ pub struct Physics {
     /// Whether [`hold_ragdolls_together`](Self::hold_ragdolls_together)
     /// runs (on; off only to measure what it holds).
     hold_ragdolls: bool,
+    /// The fast-mover sweep of each body made with one
+    /// ([`Physics::sweep_fast_movers`]), by body.
+    sweeps: HashMap<r::RigidBodyHandle, Sweep>,
     /// The game's human ragdoll ([`Physics::set_human_ragdoll`]): every
     /// person's bodies and joints, where loaded.
     human_ragdoll: Option<std::sync::Arc<m2_assets::ragdoll::HumanRagdoll>>,
@@ -4057,6 +4117,7 @@ impl Physics {
             vehicles: Vec::new(),
             ragdolls: Vec::new(),
             hold_ragdolls: true,
+            sweeps: HashMap::new(),
             human_ragdoll: None,
             debris: Vec::new(),
             prop_rest: HashMap::new(),
@@ -4523,6 +4584,7 @@ impl Physics {
         self.cap_debris_speeds();
         self.weigh_down_ragdolls(dt);
         self.drive_ragdolls(dt);
+        self.sweep_fast_movers(dt);
         self.world.step_with_events(
             &HavokFriction {
                 off_ragdoll: &self.off_ragdoll,
@@ -4534,6 +4596,52 @@ impl Physics {
             self.hold_ragdolls_together();
         }
         self.settle_debris();
+    }
+
+    /// Steps every body's fast-mover sweep ([`Sweep`]): a body made with
+    /// continuous collision gets a sweep the first time it is seen, sized
+    /// from its colliders' box in its own frame, and from then on its
+    /// continuous collision is on only while its sweep last found it fast.
+    fn sweep_fast_movers(&mut self, dt: f32) {
+        let w = &mut self.world;
+        self.sweeps.retain(|&h, _| w.bodies.get(h).is_some());
+        for (h, b) in w.bodies.iter_mut() {
+            if !b.is_dynamic() {
+                continue;
+            }
+            let sweep = match self.sweeps.get_mut(&h) {
+                Some(s) => s,
+                None if b.is_ccd_enabled() => {
+                    let mut out: Option<r::Aabb> = None;
+                    for &c in b.colliders() {
+                        let Some(c) = w.colliders.get(c) else {
+                            continue;
+                        };
+                        let place = c.position_wrt_parent().copied().unwrap_or_default();
+                        let a = c.shape().compute_aabb(&place);
+                        out = Some(match out {
+                            Some(o) => rapier3d::geometry::BoundingVolume::merged(&o, &a),
+                            None => a,
+                        });
+                    }
+                    let Some(a) = out else { continue };
+                    self.sweeps
+                        .entry(h)
+                        .or_insert(Sweep::of(vec3(a.maxs - a.mins)))
+                }
+                None => continue,
+            };
+            let speed = vec3(b.linvel()).length();
+            if let Some(fast) = sweep.call(speed, dt) {
+                b.enable_ccd(fast);
+            }
+        }
+    }
+
+    /// Whether body `h`'s continuous collision is on now.
+    #[cfg(test)]
+    fn ccd_on(&self, h: r::RigidBodyHandle) -> bool {
+        self.world.bodies.get(h).is_some_and(|b| b.is_ccd_enabled())
     }
 
     /// Floats boats on the water ([`set_water`](Self::set_water)) and
@@ -11592,6 +11700,48 @@ mod tests {
         assert_eq!(BodyMaterial::of(&body([0.3, 0.7, 0.3, 1.0])).friction, 0.7);
         let nan = BodyMaterial::of(&body([0.3, 0.3, f32::NAN, f32::NAN]));
         assert_eq!(nan.angular_damping, MIN_ANGULAR_DAMPING);
+    }
+
+    // The 360's sweep rule (0x821A0E90): half the thinnest side, speed x
+    // step x 3.75 over it, decided on one call in three.
+    #[test]
+    fn a_sweep_looks_when_a_step_s_move_ahead_passes_its_size() {
+        let mut s = Sweep::of(Vec3::new(0.5, 2.0, 1.0));
+        assert_eq!(s.size, 0.25);
+        // 0.25 / (3.75 / 60) = 4 m/s.
+        assert!(!s.looks(3.9, DT) && s.looks(4.1, DT));
+        assert!(!s.looks(0.0, DT));
+        assert_eq!(s.call(10.0, DT), Some(true));
+        assert_eq!(s.call(0.0, DT), None);
+        assert_eq!(s.call(0.0, DT), None);
+        assert_eq!(s.call(0.0, DT), Some(false));
+    }
+
+    // A loose piece lying still sweeps nothing; one flung fast does, and
+    // only from the call that decides.
+    #[test]
+    fn only_a_fast_piece_keeps_its_continuous_collision() {
+        let mut p = ready();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.25), 10.0);
+        let still = p.add_debris(
+            &piece,
+            Mat4::from_translation(Vec3::new(0.0, 50.0, 0.0)),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let flung = p.add_debris(
+            &piece,
+            Mat4::from_translation(Vec3::new(20.0, 50.0, 0.0)),
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::ZERO,
+        );
+        let h = |id: DebrisId| p.debris[id.0].unwrap();
+        let (hs, hf) = (h(still), h(flung));
+        assert!(p.ccd_on(hs) && p.ccd_on(hf), "made with it");
+        p.step(DT);
+        assert!(!p.ccd_on(hs), "still: off");
+        assert!(p.ccd_on(hf), "fast: on");
+        assert_eq!(p.sweeps[&hf].size, 0.25);
     }
 
     #[test]
