@@ -259,6 +259,11 @@ impl Object {
 /// Something a script asked the game to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// A load is under way (the retry's, `Pg.LoadGame("retry")`): the
+    /// world's own resets run now, before what the scripts do with the
+    /// save (from the 360 code: 0x8230C880 runs the reset 0x8230C740
+    /// before handing the scripts their data).
+    LoadReset,
     /// What a script asked of a vehicle ([`crate::vehicle_state`]).
     Vehicle(crate::vehicle_state::VehicleCommand),
     /// A hijack's own requests (`crate::hijack`).
@@ -614,6 +619,13 @@ pub enum Command {
     Unkillable {
         guid: u32,
         on: bool,
+    },
+    /// Whether `guid`'s body may be cleared away once dead
+    /// (`Human.SetAllowCorpseCleanup`; the verify objective keeps a
+    /// target's until it is photographed).
+    CorpseCleanup {
+        guid: u32,
+        allow: bool,
     },
     /// Play a music cue (`mu_fac_pmc_explore_01`), looped unless it is a
     /// one-shot, in place of what plays; `None` stops the music.
@@ -991,9 +1003,16 @@ pub const INFINITE_RESERVE: u32 = 999;
 pub const TETHER_DIAMETER_START: f64 = 400.0;
 
 /// The scripts' view of the game, and what they asked of it.
+/// Generations of the objects' labels ([`ScriptWorld::labels_changed`]),
+/// unique across worlds.
+static LABELS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug, Default)]
 pub struct ScriptWorld {
     pub objects: HashMap<u32, Object>,
+    /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
+    /// label index while it stays ([`crate::events::World::labels_generation`]).
+    labels_generation: u64,
     /// Each object's mass as its physics reports it, kg
     /// (`Object.GetMass`), as the game last said: its vehicles'.
     pub masses: HashMap<u32, f32>,
@@ -1009,6 +1028,11 @@ pub struct ScriptWorld {
     pub commands: Vec<Command>,
     /// `Debug.Printf` output, oldest first.
     pub printed: Vec<String>,
+    /// Where each `Pg.ContractCancelled` was called from, oldest first:
+    /// the Lua call stack above it, one frame a line (for the log; the
+    /// scripts' own reason for cancelling, such as a timer or an escort's
+    /// death, is in the frames' functions and lines).
+    pub cancelled_from: Vec<String>,
     next_spawn: u32,
     /// Spawned since hibernation was last updated: they start in play, so
     /// the scripts' next look finds them awake wherever they are
@@ -1456,8 +1480,17 @@ impl ScriptWorld {
         any
     }
 
+    /// Says an object's labels changed (or one came or went) outside
+    /// [`insert`](Self::insert) and [`remove_object`](Self::remove_object),
+    /// which say so themselves: the events read the labels afresh.
+    pub fn labels_changed(&mut self) {
+        self.labels_generation =
+            LABELS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Adds (or replaces) an object scripts can name.
     pub fn insert(&mut self, guid: u32, object: Object) {
+        self.labels_changed();
         if object.vehicle.is_some() {
             self.riders.push(guid);
         }
@@ -1667,6 +1700,7 @@ impl ScriptWorld {
         for w in self.inventory.weapons.remove(&who).unwrap_or_default() {
             self.inventory.carried.remove(&w);
             self.objects.remove(&w);
+            self.labels_changed();
         }
         let at = self.objects.get(&who).map_or([0.0; 3], |o| o.position);
         let (mut list, mut names) = (Vec::new(), Vec::new());
@@ -1753,6 +1787,7 @@ impl ScriptWorld {
     /// Takes object `guid` out of the world, as `Object.Remove` does: its
     /// object script hears it went, and the game is told.
     pub fn remove_object(&mut self, guid: u32) {
+        self.labels_changed();
         if self.objects.remove(&guid).is_some_and(|o| o.alive) {
             self.removed_alive.insert(guid);
         }
@@ -2023,6 +2058,31 @@ impl World for ScriptWorld {
     fn died(&self, guid: u32) -> bool {
         !self.is_alive(guid) && !self.removed_alive.contains(&guid)
     }
+    fn labels_generation(&self) -> Option<u64> {
+        // With the world's place, its object count and how many labels
+        // they hold, so that a world whose objects or labels were changed
+        // without saying so ([`ScriptWorld::labels_changed`]) is read
+        // afresh: counting is far cheaper than reading every label.
+        let at = std::ptr::from_ref(self) as u64;
+        let held: u64 = self
+            .objects
+            .values()
+            .map(|o| (o.labels.len() + o.label_hashes.len()) as u64)
+            .sum();
+        Some(
+            self.labels_generation
+                ^ ((self.objects.len() as u64) << 40)
+                ^ (held << 20)
+                ^ at.rotate_left(20),
+        )
+    }
+    fn death_epoch(&self) -> Option<u64> {
+        // How many objects there are, how many lie dead, and how many
+        // left play alive: a death, a removal or a newcomer moves it.
+        let dead = self.objects.values().filter(|o| !o.alive).count() as u64;
+        let n = self.objects.len() as u64;
+        Some((n << 42) ^ (dead << 21) ^ self.removed_alive.len() as u64)
+    }
     fn physics_event(&self, object: u32, name: &str) -> Option<bool> {
         match name {
             "gatefullyclosed" => Some(self.shut.contains(&object)),
@@ -2131,6 +2191,57 @@ pub fn arrived(world: &Shared, guid: u32, at: [f32; 3]) -> Vec<mlua::Error> {
 }
 
 impl ScriptWorld {
+    /// The script side of the engine's reset before a retry load (the 360's
+    /// 0x8230C740). From the 360 code: it stops the helicopter waves
+    /// (0x8223B390 frees the table `Pg.StartHeliWaveSpawner` wrote and
+    /// zeroes its state), and AI_ResetForLoad (0x822F8868) frees every AI
+    /// agent and cancels their pending requests (0x822FA340). Inferred: an
+    /// agent freed takes its goal with it, so no goal callback waiting on
+    /// the AI may fire into the reloaded scripts. Then the transients go
+    /// ([`ScriptWorld::remove_transients`]).
+    pub fn reset_for_load(&mut self) {
+        self.heli_waves.stop();
+        self.goal_callbacks.clear();
+        self.remove_transients();
+    }
+
+    /// Takes away every object made since the level was laid out, as the
+    /// retry's `World_RemoveTransients` (0x82211670) does; returns how
+    /// many. From the 360 code: every object whose record (0x8365808C)
+    /// has flag 0x40 at +0x1A goes to the removal queue `Object.Remove`
+    /// uses (0x822567D0 on 0x8357F9B8). The scripts' spawns set that flag
+    /// (`Pg.Spawn`, `Pg.SpawnRelative`, `Pg.SpawnFromCamera`,
+    /// `Junk.SpawnWithModel`, `Junk.SpawnHomingProjectile`, the air
+    /// strikes' spawns), as do the engine's own (riders it seats, thrown
+    /// weapons, projectiles, debris, traffic and passers-by). First, for
+    /// each player, the flag is cleared on her and on everything linked
+    /// under her, all the way down (0x82211598 walks the link table
+    /// 0x83656008, [`crate::links`]), so she and what she holds stay.
+    /// Inferred: the weapons she carries are linked under her. Here, the
+    /// objects made with a spawned guid ([`FIRST_SPAWNED`] and up) are the
+    /// flagged ones.
+    pub fn remove_transients(&mut self) -> usize {
+        let mut keep = HashSet::new();
+        let mut open: Vec<u32> = self.player.into_iter().collect();
+        while let Some(g) = open.pop() {
+            if keep.insert(g) {
+                open.extend(self.links.children(g));
+                open.extend(self.inventory.of(g).iter().copied());
+            }
+        }
+        let mut gone: Vec<u32> = self
+            .objects
+            .keys()
+            .copied()
+            .filter(|&g| g >= FIRST_SPAWNED && !keep.contains(&g))
+            .collect();
+        gone.sort_unstable();
+        for &g in &gone {
+            self.remove_object(g);
+        }
+        gone.len()
+    }
+
     /// The game searches the drop zones the scripts test from now on
     /// ([`ScriptWorld::drop_tests`], [`ScriptWorld::answer_drop_test`]).
     pub fn search_drop_zones(&mut self) {
@@ -3671,9 +3782,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     let human = lib("Human")?;
     // Human.SetAllowCorpseCleanup(character, allow): whether the game may
     // clear its body away (the verify objective keeps a target's until it
-    // is photographed). The verify objective prints what it answers; true
-    // here (inferred), and bodies are never cleared yet.
-    add(&human, "SetAllowCorpseCleanup", |_, _, _| {
+    // is photographed). From the 360 code (0x823257E8): not allowed tags
+    // the character (0xFAF6DA61), which keeps its body out of the dead
+    // bodies' list; allowed takes the tag off. The verify objective
+    // prints what it answers; true here (inferred).
+    add(&human, "SetAllowCorpseCleanup", |w, _, a| {
+        if let (Some(guid), Some(Value::Boolean(allow))) = (id(a.first()), a.get(1)) {
+            w.commands.push(Command::CorpseCleanup {
+                guid,
+                allow: *allow,
+            });
+        }
         values([Value::Boolean(true)])
     })?;
     // Human.DoAction(character, action): a keyed action of the human state
@@ -3934,6 +4053,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             let l = l.to_string_lossy();
             if !o.labels.contains(&l) {
                 o.labels.push(l);
+                w.labels_changed();
             }
             // From the 360 code (0x82330700): true once it had a label and
             // an object.
@@ -3949,6 +4069,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             o.labels.retain(|x| *x != l);
             let h = m2_assets::name_hash(&l);
             o.label_hashes.retain(|&x| x != h);
+            w.labels_changed();
             // From the 360 code (0x823307f8): true once it had a label and
             // an object, false without.
             return values([Value::Boolean(true)]);
@@ -5221,13 +5342,15 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         // saves here, so true (inferred).
         values([Value::Boolean(true)])
     })?;
-    for name in [
-        "ContractActivated",
-        "ContractCompleted",
-        "ContractCancelled",
-    ] {
+    for name in ["ContractActivated", "ContractCompleted"] {
         pg.set(name, notifier(lua, world, format!("Pg.{name}"))?)?;
     }
+    add(&pg, "ContractCancelled", |w, lua, _| {
+        w.cancelled_from.push(call_stack(lua));
+        w.commands
+            .push(Command::Notify("Pg.ContractCancelled".into()));
+        values([])
+    })?;
     add(&pg, "GetAllLandingZones", |w, lua, a| {
         let kind = num(a.first()).map_or(1, |k| k as i64);
         let t = lua.create_table()?;
@@ -6277,6 +6400,37 @@ fn collect(
 }
 
 /// A function that records `call` as a [`Command::Notify`].
+/// The Lua frames calling the native being run, innermost first, one a
+/// line: `name (source:line)`, from the 12 innermost (the port's wrapper
+/// of the native left out).
+fn call_stack(lua: &Lua) -> String {
+    let mut out = Vec::new();
+    for level in 1..=12 {
+        let Some(frame) = lua.inspect_stack(level, |d| {
+            let names = d.names();
+            let source = d.source();
+            let src = source.short_src.as_deref().unwrap_or("?");
+            // The port's own wrapper of the native is not the scripts'.
+            if src.contains("m2-wrap") {
+                return None;
+            }
+            Some(format!(
+                "{} ({}:{})",
+                names.name.as_deref().unwrap_or("?"),
+                src,
+                d.current_line().map_or(-1, |l| l as i64)
+            ))
+        }) else {
+            break;
+        };
+        out.extend(frame);
+    }
+    out.join(
+        "
+",
+    )
+}
+
 fn notifier(lua: &Lua, world: &Shared, call: String) -> mlua::Result<Function> {
     let w = Rc::clone(world);
     safe_function(lua, move |_, _| {
@@ -7202,6 +7356,32 @@ mod tests {
         assert_eq!(world.borrow().objects[&1].position, [7.0, 8.0, 9.0]);
     }
 
+    /// A contract's cancel is logged with the scripts' frames above it,
+    /// so the log says which mission rule cancelled it.
+    #[test]
+    fn a_cancel_records_where_the_scripts_called_it() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                function Contract_Cancel() Pg.ContractCancelled() end
+                function TimerRanOut() Contract_Cancel() end
+                TimerRanOut()
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let w = world.borrow();
+        assert_eq!(w.cancelled_from.len(), 1);
+        let frames: Vec<&str> = w.cancelled_from[0].lines().collect();
+        assert!(frames[0].starts_with("Contract_Cancel ("), "{frames:?}");
+        assert!(frames[1].starts_with("TimerRanOut ("), "{frames:?}");
+        assert!(
+            w.commands
+                .contains(&Command::Notify("Pg.ContractCancelled".into()))
+        );
+    }
+
     #[test]
     fn scripts_read_and_change_the_world() {
         let (host, world) = setup();
@@ -7429,6 +7609,55 @@ mod tests {
         world.borrow_mut().objects.get_mut(&1).unwrap().position = [1.0, 0.0, 1.0];
         assert!(events.update_shared(0.1, &world).is_empty());
         assert!(!world.borrow().objects[&50].alive);
+    }
+
+    /// The events keep their label index between updates while the labels
+    /// stay; a label added, a newcomer and a removal are each seen at the
+    /// next update.
+    #[test]
+    fn the_label_index_is_kept_until_the_labels_change() {
+        use crate::events::World as _;
+        let (host, world) = setup();
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        world
+            .borrow_mut()
+            .insert(60, Object::new("VZ Soldier", [0.0; 3]));
+        world
+            .borrow_mut()
+            .insert(61, Object::new("VZ Soldier", [0.0; 3]));
+        host.lua()
+            .load(
+                r#"
+                seen = {}
+                Event.CreatePersistent(Event.ObjectDeath, { "Marked" },
+                    function(g) seen[#seen + 1] = "dead" end)
+                Object.AddLabel(60, "Marked")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = world.borrow().labels_generation();
+        events.update_shared(0.1, &world);
+        assert_eq!(world.borrow().labels_generation(), g, "nothing changed");
+        // 61 is labelled later; its death is still seen.
+        host.lua()
+            .load("Object.AddLabel(61, 'Marked') Object.Kill(61)")
+            .exec()
+            .unwrap();
+        assert_ne!(world.borrow().labels_generation(), g, "a label added");
+        events.update_shared(0.1, &world);
+        let n = |host: &crate::script::ScriptHost| {
+            host.lua().globals().get::<Table>("seen").unwrap().raw_len()
+        };
+        assert_eq!(n(&host), 1);
+        // A newcomer with the label from its template is seen too.
+        let mut o = Object::new("VZ Soldier", [0.0; 3]);
+        o.labels.push("Marked".into());
+        world.borrow_mut().insert(62, o);
+        host.lua().load("Object.Kill(62)").exec().unwrap();
+        events.update_shared(0.1, &world);
+        assert_eq!(n(&host), 2);
     }
 
     #[test]
@@ -8740,6 +8969,38 @@ mod tests {
         assert_eq!((w.died(80), w.died(81)), (false, true));
     }
 
+    /// The death epoch `ObjectDeath` waits on moves with a death, a
+    /// removal and a newcomer, and not otherwise.
+    #[test]
+    fn the_death_epoch_moves_when_something_dies_or_leaves() {
+        use crate::events::World as _;
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(80, Object::new("JetCon001_BunkerBuster03", [0.0; 3]));
+            w.insert(81, Object::new("VZ Soldier", [0.0; 3]));
+        }
+        let epoch = || world.borrow().death_epoch().unwrap();
+        let a = epoch();
+        assert_eq!(epoch(), a, "nothing happened");
+        host.lua()
+            .load("Object.Kill(Pg.GetGuidByName('VZ Soldier'))")
+            .exec()
+            .unwrap();
+        let b = epoch();
+        assert_ne!(b, a, "a death");
+        host.lua()
+            .load("Object.Remove(Pg.GetGuidByName('JetCon001_BunkerBuster03'))")
+            .exec()
+            .unwrap();
+        let c = epoch();
+        assert_ne!(c, b, "a removal");
+        world
+            .borrow_mut()
+            .insert(82, Object::new("VZ Soldier", [0.0; 3]));
+        assert_ne!(epoch(), c, "a newcomer");
+    }
+
     #[test]
     fn a_gate_the_scripts_shut_is_fully_closed_until_opened() {
         let (host, world) = setup();
@@ -9269,6 +9530,63 @@ mod tests {
         assert_eq!(w.ai_states.get(&(50, "vip".into())), Some(&true));
     }
 
+    // The retry load's reset (0x8230C740): the helicopter waves stop
+    // (0x8223B390) and the AI's pending goals go with the freed agents
+    // (0x822F8868), so their callbacks never reach the reloaded scripts.
+    #[test]
+    fn a_retry_reset_stops_the_waves_and_drops_pending_goals() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                done = nil
+                local alouette = Pg.GetGuidByName('Carbine')
+                Pg.StartHeliWaveSpawner({ { WaveDelay = 5, units = { { alouette, 1 } } } })
+                local g = Pg.Spawn("Veyron", 1, 2, 3, 0.5, false, true)
+                Ai.Goal({ AIGuid = g, Goal = "MoveTo", Location = { 4, 5, 6 },
+                          Callback = function() done = true end })
+                spawned = g
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g =
+            crate::events::as_guid(&host.lua().globals().get::<Value>("spawned").unwrap()).unwrap();
+        assert!(world.borrow().heli_waves.running());
+        world.borrow_mut().reset_for_load();
+        assert!(!world.borrow().heli_waves.running());
+        assert!(goal_finished(&world, g).is_empty());
+        let done: Value = host.lua().globals().get("done").unwrap();
+        assert!(done.is_nil(), "the callback was dropped");
+    }
+
+    // `World_RemoveTransients` (0x82211670): what was spawned goes by the
+    // removal queue; she and what is linked under her stay.
+    #[test]
+    fn a_retry_reset_takes_the_spawned_but_not_her_or_what_she_holds() {
+        let (host, world) = setup();
+        crate::hijack::install(&host, &world).unwrap();
+        world.borrow_mut().player = Some(1);
+        let (car, pistol): (Value, Value) = host
+            .lua()
+            .load(
+                "local car = Pg.Spawn('Veyron', 1, 2, 3, 0.5, false, true)
+                 local _, p = Object.Attach(1, 'bone_attach_rhand', Pg.GetGuidByName('Carbine'))
+                 return car, p",
+            )
+            .eval()
+            .unwrap();
+        let car = crate::events::as_guid(&car).unwrap();
+        let pistol = crate::events::as_guid(&pistol).unwrap();
+        world.borrow_mut().take_commands();
+        world.borrow_mut().reset_for_load();
+        let w = world.borrow();
+        assert!(!w.objects.contains_key(&car), "the spawned car went");
+        assert!(w.commands.contains(&Command::Remove(car)));
+        assert!(w.objects.contains_key(&pistol), "what she holds stays");
+        assert!(w.objects.contains_key(&1), "she stays");
+        assert!(!w.commands.contains(&Command::Remove(pistol)));
+    }
     #[test]
     fn the_scripts_start_and_stop_helicopter_waves() {
         // PmcCon003's first wave: one Alouette at once, 200 m off.
