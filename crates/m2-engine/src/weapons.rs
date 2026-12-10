@@ -1253,7 +1253,14 @@ pub struct Throwable {
     /// What it becomes once it has lain long enough (the proximity mine's
     /// planted mine), and how near something must come to set that off.
     pub planted: Option<(Ammo, f32)>,
+    /// `GravityScale` (+0x2C): how much harder than the world it falls
+    /// ([`crate::physics::thrown_gravity`]); [`DEFAULT_GRAVITY_SCALE`]
+    /// unless the record says.
+    pub gravity_scale: f32,
 }
+
+/// `WeaponThrown`'s `GravityScale` where a record has none (kit.md).
+pub const DEFAULT_GRAVITY_SCALE: f32 = 2.0;
 
 impl Throwable {
     /// Its throw speed leaving her hand at `pitch` degrees (her aim plus
@@ -1763,6 +1770,10 @@ pub fn read(db: &Layer<'_>) -> Arms {
                         .filter(|&d| d != 0)
                         .and_then(model_of),
                     planted,
+                    gravity_scale: thrown
+                        .float(r, name_hash("GravityScale"))
+                        .filter(|g| g.is_finite() && *g > 0.0)
+                        .unwrap_or(DEFAULT_GRAVITY_SCALE),
                 },
             ))
         })
@@ -2340,6 +2351,7 @@ mod tests {
             detonator: None,
             detonator_model: None,
             planted: None,
+            gravity_scale: DEFAULT_GRAVITY_SCALE,
         };
         assert_eq!(t.speed_at(-90.0), 9.0);
         assert_eq!(t.speed_at(0.0), 13.0);
