@@ -144,6 +144,11 @@ impl RoadNet {
     /// The road nearest `at` (flat) within [`NEAR`], how far along it
     /// `at` is (0..1) and how far off.
     pub fn nearest(&self, at: Vec3) -> Option<(usize, f32, f32)> {
+        self.nearest_within(at, NEAR)
+    }
+
+    /// [`RoadNet::nearest`] within `reach` metres.
+    pub fn nearest_within(&self, at: Vec3, reach: f32) -> Option<(usize, f32, f32)> {
         let mut best: Option<(usize, f32, f32)> = None;
         let p = at.with_y(0.0);
         for (i, r) in self.roads.iter().enumerate() {
@@ -152,7 +157,7 @@ impl RoadNet {
                 let ab = b - a;
                 let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
                 let d = p.distance(a + ab * t);
-                if d <= NEAR && best.is_none_or(|(_, _, bd)| d < bd) {
+                if d <= reach && best.is_none_or(|(_, _, bd)| d < bd) {
                     let along = r.along[k] + (r.along[k + 1] - r.along[k]) * t;
                     best = Some((i, along / r.length.max(1e-6), d));
                 }

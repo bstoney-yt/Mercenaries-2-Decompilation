@@ -1018,6 +1018,16 @@ pub fn flash_key(key: egui::Key) -> Option<i32> {
     })
 }
 
+/// Flash's Shift (key code 16) going down or up, from whether Shift is
+/// held now (`now`) against last frame (`was`, updated). egui reports
+/// Shift only as a modifier, with no key event of its own, so without
+/// this the movies never saw it (the PDA's B, cancel, is Shift: U5 play
+/// check).
+pub fn shift_edge(was: &mut bool, now: bool) -> Option<(i32, bool)> {
+    const SHIFT: i32 = 16;
+    (std::mem::replace(was, now) != now).then_some((SHIFT, now))
+}
+
 /// A value passed between the mission's scripts and the HUD's, which run
 /// in Lua states of their own: what a table of plain values holds, and
 /// guids (functions and other userdata are left out). The states agree
@@ -2360,6 +2370,8 @@ struct Thread {
     /// set up (widget, restarts).
     pause_native: crate::pause::Native,
     pause_movie: Option<(u32, u32)>,
+    /// Our Key Names row on the pause menu's Game options page.
+    prompt_row: crate::prompt_row::PromptRow,
     /// The player's options as last told the HUD's scripts.
     options_told: Option<(bool, bool, bool, bool)>,
     /// The PDA's movement keys held ([`PDA_STICK_KEYS`]), and the stick
@@ -2548,6 +2560,7 @@ impl Thread {
             keys: Vec::new(),
             pause: false,
             pause_native: crate::pause::Native::default(),
+            prompt_row: crate::prompt_row::PromptRow::default(),
             pause_movie: None,
             options_told: None,
             pda_held: HashSet::new(),
@@ -3405,7 +3418,32 @@ impl Thread {
             let at = [(p[0] - r[0]) * w / bw, (p[1] - r[1]) * h / bh];
             m.rt.mouse_move(at);
         }
+        // Our Key Names row: the pointer over it lights it, a press on a
+        // box picks it, and the movie hears neither.
+        let mut row_press = false;
+        if swf == PAUSE_MOVIE {
+            let on = self.pause_native.key_prompts();
+            let at = m.rt.avm.mouse;
+            use crate::prompt_row::Key;
+            if state.pointer.is_some() {
+                self.prompt_row.pointer(&mut m.rt, at, false, on);
+            }
+            if state.clicks.contains(&true) {
+                match self.prompt_row.pointer(&mut m.rt, at, true, on) {
+                    Key::Pass => {}
+                    Key::Taken => row_press = true,
+                    Key::Set(on) => {
+                        row_press = true;
+                        log.push(format!("pause: Key Names {on}"));
+                        self.pause_native.set_key_prompts(on);
+                    }
+                }
+            }
+        }
         for &down in &state.clicks {
+            if row_press {
+                break;
+            }
             let at = m.rt.avm.mouse;
             log.push(format!(
                 "{swf}: mouse {} at [{:.0}, {:.0}], over {:?}",
@@ -3667,7 +3705,18 @@ impl Thread {
                     !store || m.swf == STORE_MOVIE
                 }
             }) {
-                if down {
+                if down && m.swf == PAUSE_MOVIE {
+                    // Our Key Names row takes its own keys.
+                    let on = self.pause_native.key_prompts();
+                    match self.prompt_row.key(&mut m.rt, code, on) {
+                        crate::prompt_row::Key::Pass => m.rt.key_down(code),
+                        crate::prompt_row::Key::Taken => {}
+                        crate::prompt_row::Key::Set(on) => {
+                            log.push(format!("pause: Key Names {on}"));
+                            self.pause_native.set_key_prompts(on);
+                        }
+                    }
+                } else if down {
                     m.rt.key_down(code);
                 } else {
                     m.rt.key_up(code);
@@ -3685,6 +3734,10 @@ impl Thread {
             if m.since_status >= 1.0 {
                 m.since_status = 0.0;
                 status.push((id, paused));
+            }
+            if m.swf == PAUSE_MOVIE {
+                let on = self.pause_native.key_prompts();
+                self.prompt_row.sync(&mut m.rt, on);
             }
             m.rt.sync_text();
             for line in m.rt.avm.log.drain(..) {
@@ -3979,6 +4032,7 @@ impl Thread {
             let mut screen = screen.borrow_mut();
             screen.set_camera_heading(heading);
             screen.set_pad(s.pad || FORCE_PAD.load(Ordering::Relaxed));
+            screen.set_key_prompts(s.pause_settings.key_prompts);
         }
         // The keys the texts' control words name, as the bindings are (and
         // again should they change): before any text this frame is set.
@@ -5380,6 +5434,15 @@ fn radar_map(
     ))
 }
 
+/// The pause menu's movie, read from the install (for tests driving it).
+#[cfg(test)]
+pub fn pause_library(install: &Install) -> Option<Rc<flash::Library>> {
+    let f = File::open(install.data.join("vz.wad")).ok()?;
+    let mut assets = AssetSource::new(BufReader::new(f)).ok()?;
+    let data = assets.asset(name_hash(PAUSE_MOVIE), MOVIE_TYPE).ok()?;
+    Some(Rc::new(flash::Library::new(&movie_from_asset(&data).ok()?)))
+}
+
 /// The radar movie's own map (see [`minimap::MovieMap`]), if it reads.
 fn movie_map(assets: &mut AssetSource<BufReader<File>>) -> Option<minimap::MovieMap> {
     let data = assets.asset(name_hash(RADAR_MOVIE), MOVIE_TYPE).ok()?;
@@ -6535,6 +6598,15 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_held_reaches_the_movies_as_key_16_down_then_up() {
+        let mut was = false;
+        assert_eq!(shift_edge(&mut was, false), None);
+        assert_eq!(shift_edge(&mut was, true), Some((16, true)));
+        assert_eq!(shift_edge(&mut was, true), None);
+        assert_eq!(shift_edge(&mut was, false), Some((16, false)));
+    }
 
     /// The mission's call on the PDA is made on the HUD's own PDA, as the
     /// scripts made it.
