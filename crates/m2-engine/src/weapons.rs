@@ -39,7 +39,7 @@ use crate::tuning::Table;
 /// `PhysicalLink`'s field naming the template it links (name unknown).
 const LINK: u32 = 0x5470_4554;
 /// `ControllerVelocity`'s multiple of `Velocity` when a person fires it.
-const HUMAN_BOOST: u32 = 0xf3f6_f0a9;
+pub(crate) const HUMAN_BOOST: u32 = 0xf3f6_f0a9;
 /// `ProjectilePhysics`' `DamageMinimum`, `DamageDropoffStart` and
 /// `DamageDropoffStop` (metres: the carbine round's 15 and 50 m, the
 /// shotgun's 5 and 50, the heavy machine gun's 20 and 300) and
@@ -381,6 +381,14 @@ pub struct Ammo {
     pub sticky: bool,
 }
 
+/// How fast a round leaves a person's gun, m/s: its `Velocity` times its
+/// `HumanBoost` (at least 1), with no `MaxVelocity` cap. From the 360
+/// code: `Projectile_Launch` 0x82298208 multiplies the launch speed by
+/// `HumanBoost` when a person fires it and caps it nowhere.
+pub fn person_speed(velocity: f32, human_boost: f32) -> f32 {
+    velocity * human_boost.max(1.0)
+}
+
 impl Ammo {
     /// Its speed fired by a person: `Velocity` times `HumanBoost`, no more
     /// than `MaxVelocity`.
@@ -603,9 +611,11 @@ const UI_RETICLE: u32 = 0x0e36_56d4;
 /// That the lengths are seconds is inferred from the names and values
 /// (the carbine's 0.3 s burst is 3 rounds at its 562 a minute, the
 /// minigun's 2 s 30 at 900); that a negative close length means "as far
-/// off" is inferred (it is -1 or a length, never 0); the range at which
-/// a target counts as close is not in this table and is invented
-/// ([`FireHint::CLOSE`]).
+/// off" is inferred (it is -1 or a length, never 0). From the 360 code,
+/// the AI's fire control runs each length straight from the close value
+/// at `MinFireRange` to the far one at `FireRange` ([`FireHint::cycle`],
+/// 0x822F0098); [`FireHint::burst`]'s close-or-far pair is for the
+/// examples' tables only.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FireHint {
     /// Nearest and farthest a soldier fires it at, metres (`MinFireRange`
@@ -743,10 +753,6 @@ pub struct HomingTarget {
 const AGAINST: [&str; 4] = ["ArmorNone", "ArmorLight", "ArmorMedium", "ArmorHeavy"];
 
 impl FireHint {
-    /// Within this of its target, metres, a soldier fires the close
-    /// bursts (invented: no field read gives it).
-    pub const CLOSE: f32 = 15.0;
-
     /// Template `id`'s, from the `WeaponHint` table.
     pub(crate) fn read(hint: &Table<'_>, id: u32) -> Option<Self> {
         let r = *hint.of_template(id).first()?;

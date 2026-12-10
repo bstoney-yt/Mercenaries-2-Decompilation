@@ -962,10 +962,10 @@ impl Springs {
 /// - Each wheel's coefficients are scaled by the share of the vehicle's
 ///   wheels on the ground; an axle's are its wheels' mean, a wheel off
 ///   the ground giving none.
-/// - Each step's coefficients are the new ones outright: the code eases
-///   them from the last step's (by 0.9, 0.5 braking) only until the first
-///   time one falls, which zeroes the easing for good (a static at
-///   0x8387C0F8).
+/// - Each step's coefficients are eased from the last step's (by 0.9,
+///   0.5 if the first wheel ever worked brakes) only until the first time
+///   one falls, which zeroes the easing for good (a static at
+///   0x8387C0F8; `physics.rs` `ease_axles`).
 ///
 /// A field the record leaves out takes the 360 code's own default
 /// (0x823EB210).
@@ -1978,6 +1978,13 @@ pub struct HandGun {
     /// how far off a soldier's facing he fires it
     /// ([`crate::weapons::ai_hand_arc`]).
     pub aim_ai: f32,
+    /// How fast its round flies fired by a soldier, m/s: the round's
+    /// `ControllerVelocity` `Velocity` times `HumanBoost`, no
+    /// `MaxVelocity` cap ([`crate::weapons::person_speed`]); 0 where the
+    /// round gives none.
+    pub speed: f32,
+    /// Its round's `GravityScale` (0: it flies straight).
+    pub fall: f32,
 }
 
 impl HandGun {
@@ -1995,6 +2002,8 @@ impl HandGun {
             hint: w.hint,
             pellets: w.pellets,
             aim_ai: w.aim_ai,
+            speed: crate::weapons::person_speed(w.ammo.velocity, w.ammo.human_boost),
+            fall: w.ammo.gravity,
         }
     }
 }
@@ -2005,6 +2014,7 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
     let physics = Table::new(db, "ProjectilePhysics");
     let key = Table::new(db, "DamageKey");
     let hint = Table::new(db, "WeaponHint");
+    let velocity = Table::new(db, "ControllerVelocity");
     let models = db.hashes("ModelName");
     weapon
         .templates()
@@ -2038,6 +2048,15 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
                         .float(r, name_hash("MaxAimAngleAi"))
                         .unwrap_or(15.0)
                         .to_radians(),
+                    speed: velocity.of_template(ammo).first().map_or(0.0, |&v| {
+                        crate::weapons::person_speed(
+                            velocity.float(v, name_hash("Velocity")).unwrap_or(0.0),
+                            velocity
+                                .float(v, crate::weapons::HUMAN_BOOST)
+                                .unwrap_or(1.0),
+                        )
+                    }),
+                    fall: physics.get(ammo, "GravityScale").unwrap_or(0.0),
                 },
             ))
         })
