@@ -1,0 +1,216 @@
+//! The two seated sub-graphs of the 360's animation driver that aim:
+//! the drive-by (`InVehicle` `DriveBy`, handle 0x1BEB81AA) and the seat
+//! idle a gunner's seat plays (handles 0x847AD822 and 0xE22B6FE7).
+//!
+//! Both blend three clips by the aim's pitch and scrub all three by its
+//! yaw: each clip is a sweep across the aim's yaw, held at the point
+//! the yaw gives ([`sweep_fraction`]), and the pitch weights them
+//! ([`pitch_weights`]). The seat idle also turns the gunner on the seat
+//! after the gun, stepping round with a clip of its own once the gun
+//! is more than [`SEAT_TURN_AT`] off ([`SeatTurn`]).
+//!
+//! # Provenance
+//!
+//! From the 360 code (traced 2026-12-10):
+//!
+//! - Drive-by: `AnimDriveBy_Create` 0x827FD0A8 (kind 0xF) plays the
+//!   handles 0xFD5A4121, 0xA4D614A9 and 0xACC73255 into a three-track
+//!   blend weighted 0, 1, 0 (tracks +0x5C, +0x60, +0x64). Its step
+//!   (vtable 0x8206E3C0 slot 0x40, 0x827FD6F8) reads the rider's seat
+//!   record (table 0x836572EC) +0x18 and +0x24, or, when the seat has a
+//!   controller weapon (table 0x83656A90), that weapon's 0x82276228 and
+//!   the negated 0x82276388. The first is weighted ([`pitch_weights`],
+//!   the static 0x82E6ED08 = 35 degrees), the second scrubs
+//!   ([`sweep_fraction`], 0x82E6ED34 = 45 and 0x82E6ED14 = -45
+//!   degrees). The statics are set by the initializers at 0x82A29A38 to
+//!   0x82A29A90 from the floats 35, 45 and -45 (0x820F8DC0, 0x8206E470,
+//!   0x820F9630) times the degree (0x82E6ED38, pi over 180).
+//! - Seat idle: `AnimSeatIdle_Create` 0x827FDBA0 (kind 0xE) plays the
+//!   handles 0x299DC9C3, 0xDC2A4F61 and 0x77B6E2B1 into the same kind of
+//!   blend; its step (vtable 0x8206E908 slot 0x40, 0x827FEC70) weights
+//!   them by the weapon's 0x82276228 over 35 degrees (0x82E6ED3C) and
+//!   scrubs them by the gunner's turn from the gun over -45 to 45
+//!   degrees (0x82E6ED68, 0x82E6ED48), and turns the gunner after the
+//!   gun ([`SeatTurn`]: 0x82E6ED74 = 40 degrees, 0x82E6ED6C = 82.5
+//!   degrees a second; the step clips 0x01A54C41 and 0xE10DBEA4 played
+//!   at rate 1 (0x8206E6A8), faded in over 0.1 s (0x8206E6AC) and out
+//!   over 0.3 s (0x8206E6B0)).
+//!
+//! **Open** (not established by the code read so far, left out):
+//! what 0x82276228 and 0x82276388 measure (by their use, the weapon's
+//! pitch-like and yaw-like angles: which sign is up is not traced); the
+//! seat record's +0x18 and +0x24; which way round the step clips turn
+//! the gunner relative to his seat's model; the gunner's place on the
+//! seat (+0x9C, +0xA8, set outside these functions); and the seat
+//! idle's other clips (0x32426824 and 0xDB74BCBC, the eight-track
+//! blend's partition 0x79691A2F track). The port has no drive-by action
+//! and plays a seat's one `InVehicle` `Idle` clip, so nothing calls
+//! this yet.
+
+/// The pitch over which the three clips go from the middle one to an
+/// end one, radians (35 degrees: 0x82E6ED08 and 0x82E6ED3C).
+pub const PITCH_RANGE: f32 = 35.0 * std::f32::consts::PI / 180.0;
+/// The yaw at the start of each clip, radians (-45 degrees: 0x82E6ED14
+/// and 0x82E6ED48).
+pub const SWEEP_FROM: f32 = -45.0 * std::f32::consts::PI / 180.0;
+/// The yaw at the end of each clip, radians (45 degrees: 0x82E6ED34 and
+/// 0x82E6ED68).
+pub const SWEEP_TO: f32 = 45.0 * std::f32::consts::PI / 180.0;
+/// How far the gun may get from the gunner before he steps round,
+/// radians (40 degrees: 0x82E6ED74).
+pub const SEAT_TURN_AT: f32 = 40.0 * std::f32::consts::PI / 180.0;
+/// How fast the gunner turns while stepping round, rad/s (82.5 degrees
+/// a second: 0x82E6ED6C).
+pub const SEAT_TURN_RATE: f32 = 82.5 * std::f32::consts::PI / 180.0;
+/// The step clips' fade in and out, seconds (0x8206E6AC, 0x8206E6B0).
+pub const STEP_FADE: (f32, f32) = (0.1, 0.3);
+
+/// The drive-by's clips, in the blend's track order (+0x5C, +0x60,
+/// +0x64): the one weighted for a positive pitch, the middle, the one
+/// for a negative pitch.
+pub const DRIVE_BY: [u32; 3] = [0xfd5a_4121, 0xa4d6_14a9, 0xacc7_3255];
+/// The seat idle's three clips, in the same order.
+pub const SEAT_IDLE: [u32; 3] = [0x299d_c9c3, 0xdc2a_4f61, 0x77b6_e2b1];
+/// The seat idle's step clips: the gun more than [`SEAT_TURN_AT`] one
+/// way (the turn from the gun positive) and the other.
+pub const SEAT_STEPS: [u32; 2] = [0x01a5_4c41, 0xe10d_bea4];
+
+/// The three tracks' weights for `pitch` (radians), in [`DRIVE_BY`]
+/// order: the middle one fades to the end one on the pitch's side by
+/// [`PITCH_RANGE`] (0x827FD6F8, 0x827FEC70).
+pub fn pitch_weights(pitch: f32) -> [f32; 3] {
+    let t = (pitch.abs() / PITCH_RANGE).clamp(0.0, 1.0);
+    if pitch <= 0.0 {
+        [0.0, 1.0 - t, t]
+    } else {
+        [t, 1.0 - t, 0.0]
+    }
+}
+
+/// Where each clip is held for `yaw` (radians), as a fraction of its
+/// length: [`SWEEP_FROM`] its start, [`SWEEP_TO`] its end.
+pub fn sweep_fraction(yaw: f32) -> f32 {
+    ((yaw - SWEEP_FROM) / (SWEEP_TO - SWEEP_FROM)).clamp(0.0, 1.0)
+}
+
+fn wrap(a: f32) -> f32 {
+    let a = (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU);
+    a - std::f32::consts::PI
+}
+
+/// The seat idle's turn of the gunner after the gun (0x827FEC70, its
+/// +0xAC and state +0xB0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatTurn {
+    /// The gunner's heading on the seat, radians.
+    pub heading: f32,
+    /// The step clip under way ([`SEAT_STEPS`] index), if any.
+    pub step: Option<usize>,
+}
+
+impl SeatTurn {
+    pub fn new(heading: f32) -> Self {
+        Self {
+            heading,
+            step: None,
+        }
+    }
+
+    /// The gunner's turn from the gun at heading `gun`, -pi..pi: what
+    /// scrubs the clips ([`sweep_fraction`]).
+    pub fn off(&self, gun: f32) -> f32 {
+        wrap(self.heading - gun)
+    }
+
+    /// One step of `dt` seconds with the gun at `gun`; `step_done`: the
+    /// step clip under way has played through. Returns the step clip
+    /// that starts this step, if one does.
+    ///
+    /// Not stepping: past [`SEAT_TURN_AT`] the turn from the gun starts
+    /// step 0 when positive, step 1 when negative. Stepping: the heading
+    /// turns at [`SEAT_TURN_RATE`] (down for step 0, up for step 1),
+    /// held at most [`SEAT_TURN_AT`] behind the gun; the step ends when
+    /// its clip has played or the turn is past [`SEAT_TURN_AT`] the
+    /// other way.
+    pub fn step(&mut self, gun: f32, step_done: bool, dt: f32) -> Option<usize> {
+        match self.step {
+            None => {
+                let off = self.off(gun);
+                if off > SEAT_TURN_AT {
+                    self.step = Some(0);
+                } else if off < -SEAT_TURN_AT {
+                    self.step = Some(1);
+                }
+                self.step
+            }
+            Some(s) => {
+                let sign = if s == 0 { -1.0 } else { 1.0 };
+                self.heading = wrap(self.heading + sign * SEAT_TURN_RATE * dt);
+                let mut off = self.off(gun);
+                if s == 0 && off > SEAT_TURN_AT {
+                    self.heading = wrap(gun + SEAT_TURN_AT);
+                    off = SEAT_TURN_AT;
+                } else if s == 1 && off < -SEAT_TURN_AT {
+                    self.heading = wrap(gun - SEAT_TURN_AT);
+                    off = -SEAT_TURN_AT;
+                }
+                let past = if s == 0 {
+                    off < -SEAT_TURN_AT
+                } else {
+                    off > SEAT_TURN_AT
+                };
+                if step_done || past {
+                    self.step = None;
+                }
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pitch_fades_the_middle_clip_to_the_end_on_its_side_over_35_degrees() {
+        let r = f32::to_radians;
+        assert_eq!(pitch_weights(0.0), [0.0, 1.0, 0.0]);
+        let w = pitch_weights(r(17.5));
+        assert!((w[0] - 0.5).abs() < 1e-5 && (w[1] - 0.5).abs() < 1e-5 && w[2] == 0.0);
+        assert_eq!(pitch_weights(r(-60.0)), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn the_yaw_holds_each_clip_between_minus_and_plus_45_degrees() {
+        let r = f32::to_radians;
+        assert_eq!(sweep_fraction(r(-45.0)), 0.0);
+        assert!((sweep_fraction(0.0) - 0.5).abs() < 1e-6);
+        assert_eq!(sweep_fraction(r(90.0)), 1.0);
+    }
+
+    #[test]
+    fn the_gunner_steps_round_after_a_gun_past_40_degrees() {
+        let r = f32::to_radians;
+        let mut t = SeatTurn::new(0.0);
+        // The gun 30 degrees off: he stays.
+        assert_eq!(t.step(r(30.0), false, 1.0 / 60.0), None);
+        // 50 degrees: the turn from the gun is -50, step 1 starts.
+        assert_eq!(t.step(r(50.0), false, 1.0 / 60.0), Some(1));
+        // The first step holds him 40 degrees behind the gun (at 10),
+        // then he turns at 82.5 degrees a second until the clip ends.
+        t.step(r(50.0), false, 1.0 / 60.0);
+        assert!((t.heading.to_degrees() - 10.0).abs() < 1e-3);
+        for _ in 0..29 {
+            t.step(r(50.0), false, 1.0 / 60.0);
+        }
+        assert!(
+            (t.heading.to_degrees() - 49.875).abs() < 0.01,
+            "{}",
+            t.heading.to_degrees()
+        );
+        assert_eq!(t.step, Some(1));
+        t.step(r(50.0), true, 1.0 / 60.0);
+        assert_eq!(t.step, None);
+    }
+}

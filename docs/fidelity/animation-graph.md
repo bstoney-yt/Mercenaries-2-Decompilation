@@ -186,9 +186,15 @@ Each track keeps a per-bone weight array sized to the skeleton. Traced.
 
 Traced for the structure; the meanings are Inferred:
 
-- Three idle clips (handles 0x299DC9C3, 0xDC2A4F61, 0x77B6E2B1), each
+- Three clips (handles 0x299DC9C3, 0xDC2A4F61, 0x77B6E2B1), each
   started at a random time (a random fraction × 0.5 of the clip), feed a
-  three-track blend weighted 0, 1, 0. Inferred: idle variations.
+  three-track blend weighted 0, 1, 0. They are not idle variations. The
+  step (0x827FEC70, traced 2026-12-10) weights them by the seat
+  weapon's pitch-like angle over 35 degrees. It holds all three at the
+  point of their length that the gunner's turn from the gun gives,
+  across -45 to 45 degrees. It also turns the gunner after the gun, with
+  the step clips 0x01A54C41 and 0xE10DBEA4 once the gun is past 40
+  degrees, turning at 82.5 degrees a second. See `m2_engine::seat_aim`.
 - Two pairs of clips feed two kind-6 nodes: 0x32426824 twice, and
   0xDB74BCBC twice. Inferred: left/right poses such as steering.
 - An eight-track blend combines them, one track limited to the
@@ -200,8 +206,13 @@ Traced for the structure; the meanings are Inferred:
 
 Three clips (handles 0xFD5A4121, 0xA4D614A9, 0xACC73255) feed a
 three-track blend weighted 0, 1, 0, into a root. When built, it looks up
-the person's vehicle and its weapon mount. Traced; Inferred: aim left,
-centre and right.
+the person's vehicle and its weapon mount. Traced. The step (0x827FD6F8,
+traced 2026-12-10) weights the three by a pitch-like angle over 35
+degrees (one end, middle, other end, not left, centre and right) and
+holds all three at the point the yaw-like angle gives, across -45 to 45
+degrees. The angles are the seat record's +0x18/+0x24, or the seat's
+controller weapon's. See `m2_engine::seat_aim`, which also lists what
+is still open.
 
 ### Handle 0xD6FE195E (kind 0x10)
 
@@ -223,7 +234,7 @@ open.
 | Crossfade time | 0x8241FCA8 | ported (`blend.rs`) |
 | Graph | nodes, blends, tracks, partitions | single clips crossfaded by speed (`anim.rs`) |
 | Upper/lower body layers | two tracks by `ActionMask` and `LocomotionMask`, summed per bone ([animation-events.md](animation-events.md)) | missing |
-| Special handles | five sub-graphs | missing |
+| Special handles | five sub-graphs | the drive-by's and seat idle's aim math (`seat_aim.rs`), not yet wired in; the rest missing |
 | "Complete" message | posted when the graph finishes; heard by Lua, the ladder and vehicle entry | Lua `HumanActionComplete` in `m2-game` `events.rs` |
 | Clip events | one queue, seven readers ([animation-events.md](animation-events.md)) | partial |
 
