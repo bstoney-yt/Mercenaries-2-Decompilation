@@ -122,11 +122,27 @@ By category. Traced:
   (reloads, stowing, exertions).
 - **`sound_chatter`**: goes to the chatter system (0x82253960) instead.
 
-The first three post sound event 0x4DFAB0F8 (kind 8) with the target,
-the sets, the name and the value. How that event becomes a voice (gain
-and reach) is in the sound bank's cue, not the clip; it is not traced
-here, so the port's 0.55 gain and 2 to 35 m falloff for clip sounds stay
-invented. Open.
+The first three post the sound system an event (handle 0x4DFAB0F8,
+start) naming the target, its sound set (its `SoundEffect`, the
+wildcard for none), the event's name as the event handle, and a
+parameter: the wildcard for `sound`, the ground's material for
+`sound_surface`, the primary weapon's set for `sound_weapon`; the
+material's value (+0x50) goes with a surface one. The drain looks the
+cue up in the `Sounds` table by those three keys (`SoundTable_FindCue`,
+[audio.md](audio.md)) and the cue's own record gives its level and
+reach. Traced.
+
+Ported (`m2_engine::sound_table`, `scene::cue_param`): over the
+install's on-foot clips, 804 of the 867 sound event uses find a cue
+for a hero on dirt holding a rifle (footsteps 490 of 547); the alpha's
+old lookup by name in the foley bank found at most 188 and no
+footsteps. The rest have no row (a bare `sound` category on footsteps
+asks with no ground, `fol_handCLap`, `surface`,
+`wpn_covertpistol_fire_npc`) and are silent, as on the 360. Inferred:
+the triangle's surface word stands for the material (the footstep rows'
+parameters hash as those words); the material's value is not sent; the
+others' weapons are not known, so their `sound_weapon` events ask with
+the wildcard.
 
 One clip spells its category `sound_suface`; no reader knows it, so on
 the 360 that event plays nothing. From samples and Traced.
@@ -329,7 +345,6 @@ waist and has no average.
 
 - The names of partitions 0x2CA54698, 0x897F6A17 and 0x7467CD6E, and
   what uses 0x897F6A17.
-- What the sound event 0x4DFAB0F8 does with gain and reach.
 - Who reacts to `destroyexplosiveprop`, the bare `sound` name and
   `createexplosiveprop3`, and how `AnimEvent_SpawnEffect` is reached.
 - What the camera classes do with `CameraA` and `CameraB`.

@@ -104,6 +104,7 @@ pub mod seats;
 pub mod social_use;
 pub mod sound_gears;
 pub mod sound_regions;
+pub mod sound_table;
 pub mod spawn_sound;
 pub mod stagger;
 pub mod stand_idle;

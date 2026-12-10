@@ -7525,7 +7525,10 @@ fn mission_for_screenshot(
                 tutorial_shown = shown;
             }
         }
-        for c in game.scene.take_cues(game.focus(), CUE_REACH) {
+        for c in game
+            .scene
+            .take_cues(game.focus(), CUE_REACH, game.combat.held_sound_set())
+        {
             let e = heard.entry((c.category, c.name)).or_default();
             if c.hers {
                 e.0 += 1;
@@ -16331,7 +16334,9 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             audio.ui_sound(cue);
         }
     }
-    let cues = game.scene.take_cues(ear, CUE_REACH);
+    let cues = game
+        .scene
+        .take_cues(ear, CUE_REACH, game.combat.held_sound_set());
     audio.play_cues(&cues);
     let engine = game.engine();
     audio.engine(engine, dt);
