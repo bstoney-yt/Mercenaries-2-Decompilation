@@ -367,6 +367,9 @@ pub struct Templates {
     /// (above 0; -1 is none), by its name hash: what a part sent off as
     /// that template weighs (0x823FD540 -> 0x8218B728).
     pub debris_masses: HashMap<u32, f32>,
+    /// [`explosion_fudges`](Self::explosion_fudges) by name hash: how
+    /// hard a blast pushes a part sent off as that template.
+    pub debris_fudges: HashMap<u32, f32>,
     /// Every template's name hash: a `CreateObject` key an object has no
     /// `OSMParameter` for names a template by these.
     pub name_hashes: std::sync::Arc<std::collections::HashSet<u32>>,
@@ -1323,6 +1326,10 @@ impl Templates {
                     })
                     .collect()
             },
+            debris_fudges: crate::durability::explosion_fudges(&db)
+                .into_iter()
+                .filter_map(|(id, k)| Some((m2_assets::name_hash(names.get(&id)?), k)))
+                .collect(),
             name_hashes: std::sync::Arc::new(
                 names.values().map(|n| m2_assets::name_hash(n)).collect(),
             ),

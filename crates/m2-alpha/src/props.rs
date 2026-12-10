@@ -221,6 +221,14 @@ pub struct Props {
     /// collision; [`m2_engine::DEBRIS_BODY_MIN`]), by entity: (the part's
     /// node, its piece, where it is, its velocity).
     points: HashMap<u32, Vec<(u16, usize, Mat4, Vec3)>>,
+    /// Blasts still pushing what comes within their reach ([`blast`]):
+    /// (the push, its age in seconds, the steps it has seen).
+    ///
+    /// [`blast`]: Self::blast
+    blasts: Vec<(BlastPush, f32, u32)>,
+    /// How hard a blast pushes a part sent off as each template, by name
+    /// hash (its `ExplosionFudge`).
+    pub debris_fudges: HashMap<u32, f32>,
     /// The parts sent off and flying or lying, by entity: (the part's
     /// node, its piece in [`SentOff`] order, its body).
     sent: HashMap<u32, Vec<(u16, usize, DebrisId)>>,
@@ -1460,6 +1468,19 @@ impl Props {
             })
             .chain(sent)
             .collect()
+    }
+
+    /// A blast goes off: the parts gone off as points get its push now,
+    /// and it pushes each part sent off as a body within its reach for
+    /// [`PUSH_LIFE`](m2_engine::durability::PUSH_LIFE) (those there now
+    /// are pushed by [`bodies_near`](Self::bodies_near)).
+    pub fn blast(&mut self, push: BlastPush) {
+        for points in self.points.values_mut() {
+            for (_, _, at, v) in points.iter_mut() {
+                *v = push.point(at.w_axis.truncate(), *v);
+            }
+        }
+        self.blasts.push((push, 0.0, 0));
     }
 
     /// Every piece lying knocked loose (not a body from the start).
@@ -2833,6 +2854,12 @@ impl Props {
             let Some(p) = self.shown.get(e) else { continue };
             points.retain(|x| x.2.w_axis.y > p.position.y - POINT_DEPTH);
         }
+        for b in &mut self.blasts {
+            b.1 += dt;
+            b.2 += 1;
+        }
+        self.blasts
+            .retain(|b| b.1 < m2_engine::durability::PUSH_LIFE);
         for a in self.material_anims.values_mut() {
             a.advance(dt);
         }
@@ -3124,10 +3151,19 @@ impl Props {
                     "props: {e:#x}'s part (node {node}) goes off as a falling point at node {}",
                     at.unwrap_or(node)
                 );
+                // A blast pushes the points there are in its first step;
+                // here part states come a step late, so a point made in
+                // the step after it still counts (inferred).
+                let here = start.w_axis.truncate();
+                let velocity = self
+                    .blasts
+                    .iter()
+                    .filter(|b| b.2 <= 1)
+                    .fold(Vec3::ZERO, |v, b| b.0.point(here, v));
                 self.points
                     .entry(e)
                     .or_default()
-                    .push((node, i, start, Vec3::ZERO));
+                    .push((node, i, start, velocity));
                 self.changed();
                 continue;
             }
@@ -3135,7 +3171,21 @@ impl Props {
             if let Some(kg) = kg {
                 piece.mass = kg;
             }
-            let id = physics.add_debris(&piece, start, Vec3::ZERO, Vec3::ZERO);
+            // Every blast still going whose reach it is in pushes it once
+            // (0x8215C280 takes in each new body near it for its life,
+            // 0x8215CBC8 pushes it).
+            let centre = start.transform_point3(piece.centre());
+            let half = piece.extent() * 0.5;
+            let fudge = self.debris_fudges.get(&made).copied().unwrap_or(1.0);
+            let (velocity, spin) = self
+                .blasts
+                .iter()
+                .filter(|b| centre.distance(b.0.at) - half.length() <= b.0.radius)
+                .fold((Vec3::ZERO, Vec3::ZERO), |(v, w), b| {
+                    let (dv, dw) = b.0.throw(centre - half, centre + half, fudge);
+                    (v + dv, w + dw)
+                });
+            let id = physics.add_debris(&piece, start, velocity, spin);
             eprintln!(
                 "props: {e:#x}'s part (node {node}) goes off as an object of its own at node {} \
                  ({:.0} kg, {})",
@@ -3809,6 +3859,30 @@ mod tests {
     /// nobody's way meanwhile; shut, it swings back and stands in the way
     /// again once shut. One not shown can't be opened; one never opened
     /// isn't shut.
+    /// A blast pushes the points gone off now, and goes on pushing new
+    /// pieces for a second (0x8215C560, +0x238 = 1.0).
+    #[test]
+    fn a_blast_pushes_points_and_lasts_a_second() {
+        let mut props = Props::default();
+        props.points.entry(1).or_default().push((
+            0,
+            0,
+            Mat4::from_translation(Vec3::X * 5.0),
+            Vec3::ZERO,
+        ));
+        props.blast(BlastPush {
+            at: Vec3::ZERO,
+            radius: 10.0,
+            force: 4.0,
+        });
+        let v = props.points[&1][0].3;
+        assert!(v.x > 0.0 && v.y > 0.0, "{v}");
+        props.advance(0.5);
+        assert_eq!(props.blasts.len(), 1);
+        props.advance(0.5);
+        assert!(props.blasts.is_empty());
+    }
+
     #[test]
     fn a_gate_swings_open_and_shut_out_of_the_way() {
         let mut physics = Physics::new();

@@ -5981,6 +5981,7 @@ fn blast_pickups(world: &mut World, flights: &mut crate::flights::Flights, pushe
 fn blast_loose(world: &mut World, props: &mut Props, pushes: &[BlastPush], strike: bool) {
     let fudge = |db: &Templates, t: u32| db.explosion_fudges.get(&t).copied().unwrap_or(1.0);
     for push in pushes {
+        props.blast(*push);
         for (i, _) in world.loose_near(push.at, push.radius) {
             let o = world.index.objects[i];
             let db = &world.index.template_db;
