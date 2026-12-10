@@ -164,6 +164,10 @@ pub struct Rig {
     /// posed from it over whatever else the character would play
     /// ([`crate::raw`]).
     pub scripted: Option<(Arc<m2_engine::anim::BoundClip>, f32)>,
+    /// A gunner's seat idle ([`m2_engine::seat_aim`]): three of
+    /// [`Rig::clips`], their weights, and the fraction of its length
+    /// each is held at. Posed from them over the animator's clip.
+    pub seat_blend: Option<([usize; 3], [f32; 3], f32)>,
     /// The on-foot table's rate limits of each clip that has them
     /// ([`m2_assets::animation_table::clip_time_scales`]), for
     /// [`Rig::play_rate`]. Empty when the table could not be read.
@@ -819,6 +823,7 @@ impl Rig {
             aim_clip: None,
             barrel: self.barrel,
             scripted: None,
+            seat_blend: None,
             gait: Gait::Idle,
             cues: Vec::new(),
             posted: Vec::new(),
@@ -949,6 +954,7 @@ impl Rig {
             aim_clip: None,
             barrel: true,
             scripted: None,
+            seat_blend: None,
             time_scales: Default::default(),
         };
         rig.set_gait(gait);
@@ -966,6 +972,7 @@ impl Rig {
             aim_clip: None,
             barrel: true,
             scripted: None,
+            seat_blend: None,
             hands: Default::default(),
             sweeps: Default::default(),
             crouched_sweeps: Default::default(),
@@ -1140,6 +1147,28 @@ impl Rig {
             self.aim = None;
         }
         self.animator.set_upper(upper);
+    }
+
+    /// The seat idle's blend ([`Rig::seat_blend`]): each clip held at
+    /// the same fraction of its length, the three mixed by weight.
+    pub fn seat_blend_pose(&self) -> Option<Pose> {
+        let (clips, weights, at) = self.seat_blend?;
+        let mut pose: Option<Pose> = None;
+        let mut total = 0.0;
+        for (&c, &w) in clips.iter().zip(&weights) {
+            if w <= 0.0 {
+                continue;
+            }
+            let clip = self.clips.get(c)?;
+            let mut p = clip.sample(&self.skeleton, at * clip.info.duration);
+            p.strip_root_motion(self.skeleton.root(), clip.info.pin);
+            total += w;
+            match &mut pose {
+                None => pose = Some(p),
+                Some(q) => q.blend(&p, w / total),
+            }
+        }
+        pose
     }
 
     /// The pose turned to aim along [`Rig::aim`], when aiming.
@@ -1452,7 +1481,8 @@ impl Rig {
                 pose
             }
             None => self
-                .aimed_pose()
+                .seat_blend_pose()
+                .or_else(|| self.aimed_pose())
                 .unwrap_or_else(|| self.animator.pose(&self.skeleton, &self.clips)),
         };
         let mut pose = pose;

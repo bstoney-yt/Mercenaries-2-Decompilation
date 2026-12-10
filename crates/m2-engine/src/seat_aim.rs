@@ -47,19 +47,25 @@
 //! drive-by's 0x1BEB81AA goes to seat `12531eb9`, but no vehicle table row
 //! gives its three clips.
 //!
-//! **Open** (not established by the code read so far, left out):
-//! which way the turret record's yaw and pitch turn against the port's
-//! turret angles (`Turret_StepYaw` takes the aim point into the yaw
-//! bone's parent space through a per-turret axis remap, +0x5C, before
-//! its heading, so the sign is not yet pinned); the seat record's +0x18
-//! and +0x24; which way round the step clips turn
-//! the gunner relative to his seat's model; the gunner's place on the
-//! seat (+0x9C, +0xA8, set outside these functions); and the seat
-//! idle's other clips (0x32426824 and 0xDB74BCBC, the eight-track
-//! blend's partition 0x79691A2F track). The port has no drive-by action;
-//! its seats find their seat idle clips and log them (`hijack.rs`), but
-//! still play their one `InVehicle` `Idle` clip until the sign above is
-//! traced.
+//! The sign is the port's: `Turret_Create` 0x82273428 packs a per-turret
+//! axis remap (+0x5C) from the record's `YawRotationAxis`,
+//! `YawForwardAxis`, `PitchRotationAxis` and `PitchForwardAxis`, and with
+//! their authored Y, Z, X, Z it leaves the aim point as it is; `Vec3_DirTo`
+//! 0x82855078 then gives the yaw as atan2(x, z) and the pitch as
+//! asin(y / length), as `turret_angles` in the alpha does. The gunner's
+//! heading (+0xAC) starts at 0 and turns him, and his place, about the
+//! yaw bone ([`seat_place`]).
+//!
+//! **Open** (not established by the code read so far, left out): the
+//! seat record's +0x18 and +0x24 (the drive-by's angles without a
+//! weapon); how the step clips are layered (their tracks take partition
+//! 0xDB9C23DC, faded in over 0.1 s while the aim blend fades out: the
+//! port turns the gunner for the step clip's length but does not pose
+//! the step clip); the seat idle's other clips (0x32426824 and
+//! 0xDB74BCBC, the eight-track blend's partition 0x79691A2F track). The
+//! port has no drive-by action. It plays the seat idle for her on an
+//! emplaced gun (`hijack.rs`); AI gunners and her vehicle gunner seats
+//! still play their one `InVehicle` `Idle` clip.
 
 /// The pitch over which the three clips go from the middle one to an
 /// end one, radians (35 degrees: 0x82E6ED08 and 0x82E6ED3C).
@@ -78,6 +84,8 @@ pub const SEAT_TURN_AT: f32 = 40.0 * std::f32::consts::PI / 180.0;
 pub const SEAT_TURN_RATE: f32 = 82.5 * std::f32::consts::PI / 180.0;
 /// The step clips' fade in and out, seconds (0x8206E6AC, 0x8206E6B0).
 pub const STEP_FADE: (f32, f32) = (0.1, 0.3);
+
+use m2_math::glam::{Quat, Vec3};
 
 /// The drive-by's clips, in the blend's track order (+0x5C, +0x60,
 /// +0x64): the one weighted for a positive pitch, the middle, the one
@@ -182,9 +190,116 @@ impl SeatTurn {
     }
 }
 
+/// The seat idle's pose for one step: the three clips' weights
+/// ([`pitch_weights`]) and where each is held ([`sweep_fraction`] of the
+/// gunner's turn from the gun), and the gunner's heading on the seat.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatIdlePose {
+    pub weights: [f32; 3],
+    pub sweep: f32,
+    pub heading: f32,
+}
+
+/// The seat idle sub-graph's state (0x827FEC70): the gunner's turn
+/// after the gun, and how long the step clip under way has played (it
+/// plays at rate 1, 0x8206E6A8, so its length is its time).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatIdle {
+    pub turn: SeatTurn,
+    stepped: f32,
+}
+
+impl Default for SeatIdle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SeatIdle {
+    /// The gunner facing along the seat (+0xAC starts at 0).
+    pub fn new() -> Self {
+        Self {
+            turn: SeatTurn::new(0.0),
+            stepped: 0.0,
+        }
+    }
+
+    /// One step of `dt` seconds with the turret's yaw `yaw` and pitch
+    /// `pitch` (its record's +0xC and +0x10: radians, the yaw about the
+    /// yaw bone's up axis toward +x from forward +z, the pitch up
+    /// positive, `Turret_StepYaw` 0x82274530 and `Turret_StepPitch`
+    /// 0x822749E8 through `Vec3_DirTo` 0x82855078); `steps`: the two step
+    /// clips' lengths, seconds ([`SEAT_STEPS`] order). Returns the pose
+    /// and the step clip that starts now, if one does.
+    pub fn tick(
+        &mut self,
+        yaw: f32,
+        pitch: f32,
+        steps: [f32; 2],
+        dt: f32,
+    ) -> (SeatIdlePose, Option<usize>) {
+        let done = self.turn.step.is_some_and(|s| {
+            self.stepped += dt;
+            self.stepped >= steps[s]
+        });
+        let started = self.turn.step(yaw, done, dt);
+        if started.is_some() || self.turn.step.is_none() {
+            self.stepped = 0.0;
+        }
+        (
+            SeatIdlePose {
+                weights: pitch_weights(pitch),
+                sweep: sweep_fraction(self.turn.off(yaw)),
+                heading: self.turn.heading,
+            },
+            started,
+        )
+    }
+}
+
+/// Where a gunner turned to `heading` sits, from where he sits facing
+/// along the seat (`seat`) and the turret's yaw bone (`pivot`), both in
+/// the vehicle's model space: turned about the yaw bone's upright line by
+/// `heading` (0x827FEC70 puts him at the yaw bone, flattened, less its
+/// distance along his heading; `AnimSeatIdle` 0x827FE6E8 finds the bone,
+/// the turret record's `BoneYaw`, on the vehicle).
+pub fn seat_place(seat: Vec3, pivot: Vec3, heading: f32) -> Vec3 {
+    let from = (seat - pivot).with_y(0.0);
+    let turned = Quat::from_rotation_y(heading) * from;
+    Vec3::new(pivot.x + turned.x, seat.y, pivot.z + turned.z)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_seat_idle_scrubs_by_the_turn_from_the_gun_and_steps_for_the_clip_length() {
+        let r = f32::to_radians;
+        let mut idle = SeatIdle::new();
+        let (pose, started) = idle.tick(r(-20.0), r(-35.0), [0.5, 0.5], 0.1);
+        assert_eq!(started, None);
+        // Heading 0, the gun at -20: 20 degrees off, 65 / 90 through.
+        assert!((pose.sweep - 65.0 / 90.0).abs() < 1e-5);
+        assert!(pose.weights[0] == 0.0 && pose.weights[1] < 1e-5 && pose.weights[2] > 0.99999);
+        // The gun at 60: step 1 starts and lasts its clip's 0.5 s.
+        assert_eq!(idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.1).1, Some(1));
+        for _ in 0..4 {
+            idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.1);
+            assert_eq!(idle.turn.step, Some(1));
+        }
+        idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.1);
+        assert_eq!(idle.turn.step, None);
+    }
+
+    #[test]
+    fn a_gunner_goes_round_the_yaw_bone_with_his_heading() {
+        let seat = Vec3::new(0.0, 1.0, -1.0);
+        let pivot = Vec3::new(0.0, 2.0, 0.0);
+        assert_eq!(seat_place(seat, pivot, 0.0), seat);
+        let a = seat_place(seat, pivot, std::f32::consts::FRAC_PI_2);
+        assert!((a - Vec3::new(-1.0, 1.0, 0.0)).length() < 1e-5, "{a}");
+    }
 
     #[test]
     fn the_pitch_fades_the_middle_clip_to_the_end_on_its_side_over_35_degrees() {
