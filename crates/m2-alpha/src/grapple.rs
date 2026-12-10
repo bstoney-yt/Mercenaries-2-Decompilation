@@ -79,6 +79,11 @@ pub struct Grappler {
     pub line: Line,
     /// The helicopter in her sights that the use key would hook, if any.
     pub target: Option<usize>,
+    /// Her pose's two numbers on the line, as they follow its way
+    /// ([`m2_engine::grapple_aim::Smooth`]).
+    pub smooth: m2_engine::grapple_aim::Smooth,
+    /// How far the pose's difference clip has played, seconds.
+    pub wobble: f32,
 }
 
 /// Whether `to` is within `degrees` across of the way `look` points, from
@@ -152,6 +157,58 @@ impl Grappler {
 
     /// Moves the hook on, or pulls her in, by `dt` seconds.
     pub fn tick(&mut self, game: &mut Game, dt: f32) -> Option<Outcome> {
+        let outcome = self.tick_line(game, dt);
+        self.pose(game, dt);
+        outcome
+    }
+
+    /// Her pose on the line (`AnimNodeA_Update` 0x82800308): while she is
+    /// pulled in, the line's way from her chest, turned as she faces, to
+    /// the hook picks and mixes the grapple clips; off it, none.
+    ///
+    /// From the 360 code: the angles, their targets, the following at 12
+    /// a second, the weights and the difference clip's 0.75; she is in
+    /// the air on the line, physics state 2 or 3 (`Function_8217C4A8`
+    /// sets them for a proxy off the ground), so set B plays.
+    /// Inferred: the line's two ends. The 360 measures between two of her
+    /// own physics bodies (the grapple record's links at +0x8C and
+    /// +0x84/+0x88, whose bones `Grapple_Start` picks in vector code that
+    /// does not decompile); the rope pulls the second toward the hook,
+    /// so here the way runs from her chest to the hook.
+    fn pose(&mut self, game: &mut Game, dt: f32) {
+        use m2_engine::grapple_aim::Smooth;
+        let hook = match self.line {
+            Line::Reeling { vehicle, .. } => entrance(game, vehicle),
+            _ => None,
+        };
+        let Some(p) = game.scene.player.as_mut() else {
+            return;
+        };
+        let clips = p.moves.grapple[1];
+        let Some((_, rig)) = p.model.as_mut() else {
+            return;
+        };
+        let (Some(hook), Some([a, b, c, d])) = (hook, clips) else {
+            rig.grapple_blend = None;
+            self.smooth = Smooth::default();
+            self.wobble = 0.0;
+            return;
+        };
+        let from = (
+            p.character.position + Vec3::Y * CHEST,
+            m2_math::glam::Quat::from_rotation_y(p.facing),
+        );
+        self.wobble += dt;
+        rig.grapple_blend = Some(line_blend(
+            [a, b, c, d],
+            &mut self.smooth,
+            self.wobble,
+            (from, hook),
+            dt,
+        ));
+    }
+
+    fn tick_line(&mut self, game: &mut Game, dt: f32) -> Option<Outcome> {
         match self.line {
             Line::Idle => None,
             Line::Flying {
@@ -224,6 +281,29 @@ impl Grappler {
     }
 }
 
+/// The grapple pose for one step on the line: set B's `clips` (three
+/// held, one difference) mixed by the way from `line.0` (her chest and
+/// turn) to `line.1` (the hook), the numbers following by `smooth`, the
+/// difference clip `wobble` seconds in.
+pub fn line_blend(
+    clips: [usize; 4],
+    smooth: &mut m2_engine::grapple_aim::Smooth,
+    wobble: f32,
+    line: ((Vec3, m2_math::glam::Quat), Vec3),
+    dt: f32,
+) -> crate::scene::SeatBlend {
+    use m2_engine::grapple_aim::{DIFFERENCE_WEIGHT, clip_set, line_angles, targets, weights};
+    let mode = clip_set(2).mode;
+    let (held, mix) = smooth.step(targets(line_angles(line.0, line.1), mode), dt);
+    crate::scene::SeatBlend {
+        aims: [clips[0], clips[1], clips[2]],
+        weights: weights(mix),
+        at: held,
+        step: None,
+        layers: [Some((clips[3], wobble, DIFFERENCE_WEIGHT)), None],
+    }
+}
+
 /// Her chest, where the line leaves her.
 fn her_chest(game: &Game) -> Option<Vec3> {
     game.scene
@@ -272,6 +352,34 @@ mod tests {
         let want = (to.length() - p.min) / p.reel;
         assert!((t - want).abs() < 0.06, "{t} s, want {want}");
         assert!((her.distance(to) - p.min).abs() < 1e-3);
+    }
+
+    #[test]
+    fn on_the_line_a_hook_overhead_holds_the_middle_clip() {
+        use m2_math::glam::Quat;
+        let mut smooth = m2_engine::grapple_aim::Smooth::default();
+        let chest = Vec3::new(0.0, 1.3, 0.0);
+        let b = line_blend(
+            [1, 2, 3, 4],
+            &mut smooth,
+            0.5,
+            ((chest, Quat::IDENTITY), chest + Vec3::Y * 20.0),
+            1.0 / 30.0,
+        );
+        // Straight up: square to both axes, so set B (mode 3) holds the
+        // clips three quarters in and plays the middle one alone.
+        assert_eq!(b.weights, [0.0, 1.0, 0.0]);
+        assert!((b.at - 0.75).abs() < 1e-5);
+        assert_eq!(b.layers[0], Some((4, 0.5, 0.75)));
+        // Off to her side the mix moves, after the first step by 12 a second.
+        let b = line_blend(
+            [1, 2, 3, 4],
+            &mut smooth,
+            0.5,
+            ((chest, Quat::IDENTITY), chest + Vec3::X * 20.0),
+            1.0 / 30.0,
+        );
+        assert!(b.weights[2] > 0.0 && b.weights[1] < 1.0);
     }
 
     #[test]
