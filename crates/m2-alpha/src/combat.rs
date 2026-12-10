@@ -4167,6 +4167,7 @@ impl Combat {
                     .unwrap_or(0);
             }
             if trigger.detonate {
+                f.player.start_detonate();
                 self.detonate(f);
             }
             let left = self.explosives(self.explosive);

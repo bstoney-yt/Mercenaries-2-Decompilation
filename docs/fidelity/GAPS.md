@@ -358,8 +358,10 @@ neither take the reference pose. The table's layered rows
 `UpperBody` over a locomotion mask, and none of them is driven, so the
 root rule never applies to a layered row. 48 use `LowerBody` (aiming idle,
 reloads, grenade throws, melee bash, fire, emotes, grapple and eight
-unnamed actions); the 7 on 0x7467CD6E are `GrabGrenade`, `HoldGrenade` and
-two unnamed actions (0x0798A42D, 0x35B0DBCF), Upright and Crouched. The
+unnamed actions); the 7 on 0x7467CD6E are `GrabGrenade`, `HoldGrenade`,
+setting off placed C4 (0x0798A42D, its clips with the `C4 Detonator` in
+use; ported) and one unnamed looping action (0x35B0DBCF), Upright and
+Crouched. The
 port plays no grab or hold clip (its throw is one clip), so every
 layered clip it plays takes `UpperBody` over `LowerBody`, as the rows say.
 
