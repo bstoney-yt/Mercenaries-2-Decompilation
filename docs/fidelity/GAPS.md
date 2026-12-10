@@ -72,7 +72,7 @@ the end.
 |---|---|---|---|---|
 | 1 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − start, stop))`, then `HeroMultiplier` | Row 44 | on main (`Ammo::damage_at`) | Done |
 | 2 | Headshots ×1000 for her rounds | Row 45 | #1065, #959 | None |
-| 3 | Aim assist as a sticky camera yaw pull | Row 46 | #1066 | **Inv.** |
+| 3 | Aim assist as a sticky camera yaw pull | Row 46 | #1066 | #1066 (my #1287 closed as its duplicate) |
 | 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | this round (`claude/soldier-fire-cycle`) | Ported |
 | 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | this round (`claude/soldier-reach`, on #1079) | Ported |
 | 6 | Soldiers lead a moving target (four places every 0.25 s) | Row 31 | none | Aim at her + 1.2 m |
@@ -128,10 +128,10 @@ details are in the linked page.
 
 | # | What | 360 | Port file | Test | Today |
 |---|---|---|---|---|---|
-| 1 | Player healing: 7.5 s after the last hit (4 s in survival), each tick heals 3% of the missing health (at least 1, twice in a seat), next tick max(2.5 / amount, 0.3) s later ([death.md](death.md)) | hero script 0x51728909; no engine regen | `m2-alpha` `combat.rs` (`REGEN_AFTER`, `REGEN_RATE`) | From 10 health of 100, nothing before 7.5 s; the first tick adds 2.7 and the next comes 0.93 s later | **Inv.** 4 s, then 25 a second |
-| 2 | Vehicle disguise: a horn press, a shot from the vehicle, a hit of 1.0+ it deals to a character (a run-over; corrected round 83: not a hit it takes) or an AI rider blows it to 0; refills over `GainTime` once nobody is close ([economy.md](economy.md)) | `VehDisguise_Drop` 0x824457F8 and its callers 0x8242F010, 0x82445938, 0x822FA410, 0x82446330 | swap `m2-alpha` `disguise.rs` for `m2-engine` `vehicle_disguise.rs` | Gauge reads 0 one frame after a horn press; 100 after 10 s with nobody within 30 m | **Inv.** honk costs 30, leaks 12/s within 12 m, recovers 5/s |
+| 1 | Player healing: 7.5 s after the last hit (4 s in survival), each tick heals 3% of the missing health (at least 1, twice in a seat), next tick max(2.5 / amount, 0.3) s later ([death.md](death.md)) | hero script 0x51728909; no engine regen | `m2-alpha` `combat.rs` (`REGEN_AFTER`, `REGEN_RATE`) | From 10 health of 100, nothing before 7.5 s; the first tick adds 2.7 and the next comes 0.93 s later | Ported (`combat.rs` `heal`: `REGEN_AFTER` 7.5 s, 4 s in survival) |
+| 2 | Vehicle disguise: a horn press, a shot from the vehicle, a hit of 1.0+ it deals to a character (a run-over; corrected round 83: not a hit it takes) or an AI rider blows it to 0; refills over `GainTime` once nobody is close ([economy.md](economy.md)) | `VehDisguise_Drop` 0x824457F8 and its callers 0x8242F010, 0x82445938, 0x822FA410, 0x82446330 | swap `m2-alpha` `disguise.rs` for `m2-engine` `vehicle_disguise.rs` | Gauge reads 0 one frame after a horn press; 100 after 10 s with nobody within 30 m | Ported (`disguise.rs` runs `m2_engine::vehicle_disguise`; honk, hit, shot and AI rider drop it) |
 | 3 | Sea: 20 waves, amplitude = wavelength/100, g = 9.18, all in one `Waves` constant; physics height = level + first wave ([renderer-water-trees-terrain-and-ui.md](renderer-water-trees-terrain-and-ui.md)) | 0x821D1B48, 0x821D7610, 0x821D1498 | `m2-render` `gpu/shader.rs` `WAVES`; `m2-engine` `physics.rs` sea height (PR #1062) | Wave 15's amplitude is 0.0204; buoyancy height equals level + wave 0 at three sample points | **Inv.** 8 waves |
-| 4 | Standing vs walking: stand when speed² ≤ 0.01 (0.1 m/s), fed the proxy's level velocity, not a position delta ([locomotion-node-gait-pick.md](locomotion-node-gait-pick.md)) | 0x82807F70 | `m2-engine` `blend.rs` (`STILL`), `m2-alpha` `player.rs` | `gait(paces, 0.09)` is `Still`; `gait(paces, 0.11)` is `Walk` | **Bug** `STILL` = 0.01 m/s compared to speed |
+| 4 | Standing vs walking: stand when speed² ≤ 0.01 (0.1 m/s), fed the proxy's level velocity, not a position delta ([locomotion-node-gait-pick.md](locomotion-node-gait-pick.md)) | 0x82807F70 | `m2-engine` `blend.rs` (`STILL`), `m2-alpha` `player.rs` | `gait(paces, 0.09)` is `Still`; `gait(paces, 0.11)` is `Walk` | Ported (`blend.rs` `STILL` = 0.1 m/s on speed) |
 | 5 | `ConeSpawn` reads speed, then count; bomblets go evenly round with jitter, tilt r × cone, speed × r, 2 m out ([support-strikes.md](support-strikes.md)) | `Ordnance_ConeSpawn` 0x823923B8 | `m2-game` `airstrike.rs` | Cone of 10 at 40 m/s, 30°: 10 bomblets at 34..46 m/s, tilt 25.5..34.5°, one per 36° ± 12° | **Bug** reads 40 bomblets at 10 m/s |
 | 6 | Carpet line centred on the point (i from -count/2) along the heading's side axis; defaults 16 bombs, 3 m, (0, -70, 0) | 0x823923B8 area, `SpawnCarpetBombLine` | `m2-game` `airstrike.rs` | Default line: 16 bombs, first at -24 m, last at +21 m sideways | Partly invented |
 | 7 | Laser designator locks after 1.0 s of laser time, then hands the script a target object that follows the beam until release | 0x8227F958, 0x823911F0, 0x82391090 | `m2-alpha` `support.rs` (`LASE_TIME`) | Lock fires on the 60th tick at 60 Hz, not the 90th | **Inv.** `LASE_TIME` = 1.5 s |
@@ -170,10 +170,10 @@ details are in the linked page.
 | 40 | Pin the contract payouts and retry with a scripted test: capture pays `nCash`, kill half (`EnableCashRewardHalving`), `nCashOverride` in full; a failed contract's Retry loads "retry" (round 82) | Scripts `MrxRewardData`, `MrxTaskJobVerifySet`, `MrxTaskContract` | `m2-game` `mission.rs` tests | A 10,000 bounty: 10,000 captured, 5,000 killed | Not pinned (scripts run as they are) |
 | 41 | The `Minigame` event as the engine runs it: a tap's "update" passes the seconds since the last update (the hijack's tug of war adds 1 − that per tap, so slow taps lose); a wrong button fails a press, tap or alternate test; a hold sends running updates and fails on release (round 83) ([player-hijack-and-melee.md](player-hijack-and-melee.md)) | `EvMinigame_Test` 0x82356730; script `MrxActionHijack` `HandleTapMinigame` | `m2-game` `hijack.rs` `check_minigame` | M1A2 tug of war: tapping B every 0.5 s wins its rounds, every 1.5 s loses them; pressing X during it fails the hijack | Every tap worth 1; wrong buttons ignored |
 | 42 | Bash repeat: a new press bashes as soon as she is out of the last bash action; presses during one are dropped; no other cooldown, no combo (round 83) | `Player_OnFootUse` 0x824333E0, `MeleeBash_Start` 0x8222A828 | `m2-alpha` `combat.rs` (`BASH_GAP`, `can_bash`) | Mash bash: one bash per bash clip, the next starting the frame the clip ends | **Invented**: `BASH_GAP` 0.8 s |
-| 43 | The player's rifle and machine-gun rounds fly: each leaves at `Velocity` × `HumanBoost`, started as far along as the shot overshot, and is tested for hits along each step's segment; no hitscan (round 84) ([player-weapons-aim-assist.md](player-weapons-aim-assist.md), [weapons.md](weapons.md)) | `Projectile_HitTest` 0x82296940 | `m2-alpha` `combat.rs` (`player_shoot`, `cast_shot`) | A rifle round at a soldier 100 m away lands after 100 / speed seconds, not the frame it is fired | **Bug**: hitscan |
-| 44 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − DamageDropoffStart, DamageDropoffStop))`, then `HeroMultiplier` for the player (round 84) | [weapons.md](weapons.md) (round 12) | `m2-engine` `weapons.rs` `Ammo::damage_at` | A round 10 m past the start loses 10 × `DamageDropoff`, floored at `DamageMinimum` | **Bug**: read as a share of `Damage` |
+| 43 | The player's rifle and machine-gun rounds fly: each leaves at `Velocity` × `HumanBoost`, started as far along as the shot overshot, and is tested for hits along each step's segment; no hitscan (round 84) ([player-weapons-aim-assist.md](player-weapons-aim-assist.md), [weapons.md](weapons.md)) | `Projectile_HitTest` 0x82296940 | `m2-alpha` `combat.rs` (`player_shoot`, `cast_shot`) | A rifle round at a soldier 100 m away lands after 100 / speed seconds, not the frame it is fired | Ported (her rounds fly as `Projectile::Bullet`; #1258 drops the reach) |
+| 44 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − DamageDropoffStart, DamageDropoffStop))`, then `HeroMultiplier` for the player (round 84) | [weapons.md](weapons.md) (round 12) | `m2-engine` `weapons.rs` `Ammo::damage_at` | A round 10 m past the start loses 10 × `DamageDropoff`, floored at `DamageMinimum` | Ported (`Ammo::damage_at`) |
 | 45 | Headshots: a player's round whose line passes within about 0.16 m of a person's head node (hash 0x705C4508) does ×1000 (round 84) | `Hit_IsHeadshot` 0x8228BB90 | `m2-alpha` `combat.rs` (round hits) | One pistol round through a soldier's head kills him; one in the chest does not | None |
-| 46 | Aim assist is a sticky camera yaw pull: the gun's `HumanCameraModifier` picks one of three sets (`AimAssist` 3: set 1 if horizontal close ≥ 1 and far < 0.1, set 2 if both < 0.1, else 0); strength lerp(close, far) from 5 m to 25 m × stick strength (still / moving / full stick 0.7 / 0.7 / 0.2 in set 0; 0.7 or 1.0 in the first 3 s of aiming) × fade-in over 0.25 s × fade-out over 0.5 s; yaw only; rounds are never bent (round 84) ([player-weapons-aim-assist.md](player-weapons-aim-assist.md)) | `CameraOnFoot_PickFeel` 0x824C3E98, `CameraOnFoot_Defaults` 0x824C6150, `CameraOnFoot_AimAssistStrength` 0x824C5098, `AimAssist_StickyYaw` 0x824BAB40 | `m2-engine` `weapons.rs` (`AimAssist`), `m2-alpha` `combat.rs` (`assisted_aim`), the on-foot camera | Rifle, stick still, soldier crossing at 10 m: after 0.25 s on target the camera follows 0.7 of his drift; no round leaves off the crosshair line | **Invented**: angle window drawing rounds onto the chest, 10 m to 100 m |
+| 46 | Aim assist is a sticky camera yaw pull: the gun's `HumanCameraModifier` picks one of three sets (`AimAssist` 3: set 1 if horizontal close ≥ 1 and far < 0.1, set 2 if both < 0.1, else 0); strength lerp(close, far) from 5 m to 25 m × stick strength (still / moving / full stick 0.7 / 0.7 / 0.2 in set 0; 0.7 or 1.0 in the first 3 s of aiming) × fade-in over 0.25 s × fade-out over 0.5 s; yaw only; rounds are never bent (round 84) ([player-weapons-aim-assist.md](player-weapons-aim-assist.md)) | `CameraOnFoot_PickFeel` 0x824C3E98, `CameraOnFoot_Defaults` 0x824C6150, `CameraOnFoot_AimAssistStrength` 0x824C5098, `AimAssist_StickyYaw` 0x824BAB40 | `m2-engine` `weapons.rs` (`AimAssist`), `m2-alpha` `combat.rs` (`assisted_aim`), the on-foot camera | Rifle, stick still, soldier crossing at 10 m: after 0.25 s on target the camera follows 0.7 of his drift; no round leaves off the crosshair line | #1066 |
 
 **Nothing to port** (traced, the port already matches or the scripts do
 it): faction mood never decays and bribes (economy.md); support fuel and
@@ -585,6 +585,13 @@ P2
 
 **On-foot camera** · Visual discrepancy · P1
 
+> **Status 2026-12-10: replaced.** The on-foot camera's place, look-at,
+> stance offsets and their 0.85 easing are the 360's (0x824C5520,
+> 0x824C3158; `Player::foot_rig`, #920, [camera.md](camera.md)). What is
+> left: the closest approach `CAMERA_MIN` 0.6 m (#1056 ports the wall
+> clearance) and the aim assist (#1066). The text below is the original
+> finding.
+
 1. **Original:** *Unknown.* Vehicles read `CameraOffset` from their
    templates (recovered data; the field name was matched by hash). We
    don't know whether the on-foot camera has a template.
@@ -689,6 +696,13 @@ P2
 ### P2
 
 **Explosion push** · Behavioral discrepancy · P1
+
+> **Status 2026-12-10: replaced for people and props.** `BLAST_PUSH` is
+> gone; a blast pushes by its `MaxForce` × max(1 − d/r, 0.3) along the
+> level way out with a unit lift, capped at 10 m/s level, for 1.0 s
+> (`PhysAttach_UpdateAll`, 0x8215C110; #1285 adds loose props and new
+> debris). What is left: the blast-wrecked vehicle impulse. The text below
+> is the original finding.
 
 1. **Original:** Recovered data: explosion templates give `Radius`,
    `Damage`, `MinDamage` and `MaxForce`, with names matched by hash
@@ -1174,6 +1188,12 @@ Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x
 One line per stand-in that is on `main` or in an open PR, with the PR that
 holds it. Remove a line when a PR replaces it with the 360's behavior.
 
+**Replaced since, found stale on 2026-12-10** (removed from this list):
+her healing (7.5 s, 3% of the missing health a tick); the vehicle
+disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
+test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
+range.
+
 **Replaced today by the 360's behavior** (removed from this list):
 the parked brake-and-hold rule for empty vehicles (#742, inputs cleared);
 the Y seat switch and armed-seat cycle in vehicles (#716); the engine
@@ -1181,17 +1201,14 @@ load's 3/s ease (#630); the fixed 0.6 rumble on both motors (#729); the
 binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
-- Player healing 4 s / 25 a second (`combat.rs`, queue 1).
-- Vehicle disguise model in `disguise.rs` (queue 2).
 - Eight sea waves in `shader.rs` (queue 3; #1062 replaces it).
 - Laser lock `LASE_TIME` 1.5 s (`support.rs`, queue 7).
 - Delivery helicopter flight in `flights.rs` (queue 8).
-- `STILL` 0.01 m/s standing test (`blend.rs`, queue 4; a misread, not a guess).
 - Passers-by at fixed points, `MAX_WALKERS` 24, `MAX_SOLDIERS` 48, 450/500 m (`npc.rs`, queue 35); pursuer `VANISH` 900 m (queue 37).
 - Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32).
 - HVT subdue `SUBDUE_SECONDS`, carry pose and `LOAD_REACH` (`npc.rs`, `mission.rs`, queue 38 and 39).
 - Bash repeat gap `BASH_GAP` 0.8 s (`combat.rs`, queue 42).
-- Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46).
+- Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46); #1066 replaces it).
 
 **Ragdolls and falls**
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
@@ -1218,7 +1235,7 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - No hibernation; a still rotor on driverless helicopters.
 - Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
-- Blast-wrecked vehicle impulse; `BLAST_PUSH` on people.
+- Blast-wrecked vehicle impulse (`BLAST_PUSH` on people is gone: blasts push by `MaxForce`, see P2).
 - Crates hang rigidly from a delivery helicopter; #680 crate lift onto a
   truck bed.
 
