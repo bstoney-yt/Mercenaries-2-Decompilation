@@ -398,6 +398,19 @@ pub struct Pad {
     /// and her pitch now, radians (the camera's 0..1 is found from it).
     pub camera_row: usize,
     pub pitch: f32,
+    /// The held gun's aim-assist set ([`m2_engine::weapons::AimAssist::set`];
+    /// `None`: no assist), the person it pulls toward and his point, and
+    /// the camera's place, all set before each poll; and the pull's state
+    /// ([`m2_engine::aim_assist`]).
+    pub assist_set: Option<usize>,
+    pub assist_target: Option<(u32, m2_math::glam::Vec3)>,
+    pub eye: m2_math::glam::Vec3,
+    pub assist: m2_engine::aim_assist::StickyYaw,
+    pub assist_strength: m2_engine::aim_assist::Strength,
+    /// How long she has been aiming in, seconds (0x980: from 0 as she
+    /// aims in; it runs on while she doesn't).
+    aimed_for: f32,
+    was_aiming: bool,
     /// The controller the window's events report (Android's).
     pub events: Events,
     /// The on-screen pad (a phone without a controller), read with the
@@ -682,14 +695,38 @@ impl Pad {
         let [x, y] = s.right_raw;
         let y = if self.invert { -y } else { y };
         let sens = self.sensitivity.unwrap_or(0.5);
+        let stick = cam::stick(x, y);
+        let target = self.assist_target.filter(|_| self.assist_set.is_some());
         let (yaw, step) = self.camera.step(
-            cam::stick(x, y),
+            stick,
             sens,
             self.camera_row,
             self.aiming,
-            false,
+            target.is_some(),
             dt,
         );
+        // The aim assist turns the camera's yaw on toward the target
+        // ([`m2_engine::aim_assist`], 0x824C5098).
+        if self.aiming && !self.was_aiming {
+            self.aimed_for = 0.0;
+        } else {
+            self.aimed_for += dt;
+        }
+        self.was_aiming = self.aiming;
+        let yaw = match self.assist_set {
+            Some(set) => {
+                let set = &m2_engine::aim_assist::SETS[set.min(2)];
+                let curved = [cam::curves(stick[0]).0, cam::curves(stick[1]).0];
+                let aimed = self.aiming.then_some(self.aimed_for);
+                let strength = self
+                    .assist_strength
+                    .step(set, curved, target.is_some(), aimed, dt);
+                yaw + self
+                    .assist
+                    .step(target, self.eye, self.yaw, yaw, strength, set, dt)
+            }
+            None => yaw,
+        };
         // The camera's 0..1 moved, through its offsets' angles.
         if step == 0.0 {
             return (f64::from(yaw), 0.0);

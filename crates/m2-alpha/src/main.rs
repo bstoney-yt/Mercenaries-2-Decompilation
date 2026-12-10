@@ -15452,6 +15452,23 @@ impl Running {
             self.pad.pitch = p.pitch - p.heli_lift;
             self.pad.yaw = p.yaw;
         }
+        // Her gun's aim assist: the set it picks, the person it pulls
+        // toward and where the camera is ([`m2_engine::aim_assist`]).
+        // Inferred: only the rifle slot's guns have one (the launchers'
+        // records give none).
+        self.pad.assist_set = match self.game.combat.weapon {
+            combat::Weapon::Rifle => self.game.combat.rifle.assist.map(|a| a.set()),
+            _ => None,
+        };
+        self.pad.assist_target = None;
+        if let (Some(p), Some(w)) = (
+            self.game.scene.player.as_ref(),
+            self.game.scene.world.as_ref(),
+        ) && p.driving.is_none()
+        {
+            self.pad.eye = p.eye();
+            self.pad.assist_target = combat::assist_target(&w.physics, &self.game.scene.people, p);
+        }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),
             combat::Weapon::Rpg => "RPG".to_owned(),

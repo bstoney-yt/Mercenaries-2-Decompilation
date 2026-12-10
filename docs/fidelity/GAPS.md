@@ -1191,7 +1191,6 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32).
 - HVT subdue `SUBDUE_SECONDS`, carry pose and `LOAD_REACH` (`npc.rs`, `mission.rs`, queue 38 and 39).
 - Bash repeat gap `BASH_GAP` 0.8 s (`combat.rs`, queue 42).
-- Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46).
 
 **Ragdolls and falls**
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).

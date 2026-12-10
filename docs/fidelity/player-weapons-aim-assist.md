@@ -35,7 +35,9 @@ them up and adds the aim assist, which had not been read.
   at 5 m or nearer and at its "far" strength from 25 m. The gun's record
   only picks one of three built-in strength sets. Traced. **Gap:** the
   port's `AimAssist` angle window and `assisted_aim` (rounds drawn onto a
-  soldier's chest, 10 m to 100 m) are invented and differ.
+  soldier's chest, 10 m to 100 m) were invented; now ported as the 360's
+  camera pull (`m2-engine` `aim_assist.rs`, `m2-alpha` `pad.rs`,
+  `combat::assist_target`).
 - **Lock-on is the homing lock.** The player's launchers lock vehicles
   through the homing weapon code; it is already traced and ported
   (`m2-alpha` `homing.rs`). The player has no lock-on for people. Traced.
@@ -166,7 +168,7 @@ Traced and ported; see `m2-alpha` `homing.rs` and
 | Rounds | Fly, tested per step | Hitscan `cast_shot` |
 | Falloff | Per metre past the start, floor `DamageMinimum` | Share of `Damage` (inferred) |
 | Headshot | ×1000 within ~0.16 m of the head node | None |
-| Aim assist | Camera yaw pull, three sets, 5 m to 25 m | **Invented** angle window drawing rounds, 10 m to 100 m |
+| Aim assist | Camera yaw pull, three sets, 5 m to 25 m | Ported (target screen test taken as least angle, inferred) |
 | Lock-on | Homing lock | Ported |
 
 ## Port checklist
