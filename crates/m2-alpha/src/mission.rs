@@ -3234,6 +3234,19 @@ impl MissionLink {
                 let w = mission.world().borrow();
                 crate::npc::faction_by_label(w.template_name(g)?)
             });
+            // What the scripts hold back (0x822371F8 reads the flags of
+            // `RestrictAllPursuit`, `RestrictPursuitFaction` and
+            // `RestrictPursuitType`): by the kind's index (Human, Car,
+            // Tank, Boat, Helicopter).
+            let sends = {
+                let w = mission.world().borrow();
+                let restrict = w.pursuit.restrict;
+                let index = clock
+                    .faction
+                    .and_then(|g| w.template_name(g))
+                    .and_then(m2_game::api::pursuit_faction);
+                move |kind: usize| restrict.sends(index, kind)
+            };
             // For a test run: `M2_TEST_PURSUIT=<faction label>,<level 0-2>`
             // keeps that faction's pursuit on (`VZ,0`).
             if let Ok(test) = std::env::var("M2_TEST_PURSUIT")
@@ -3249,6 +3262,8 @@ impl MissionLink {
                 let n = counts.helicopters(f, standing, clock.level.max(0) as usize);
                 (f, n)
             });
+            // No helicopter while they are held back.
+            let wanted = wanted.map(|(f, n)| (f, if sends(4) { n } else { 0 }));
             if let Some((f, n)) = wanted
                 && n > self.reinforcements.out(f) + game.gunships.out(f)
             {
@@ -3294,7 +3309,10 @@ impl MissionLink {
                 let standing = pursuit_standing(game, her);
                 let level = clock.level.max(0) as usize;
                 use crate::pursuers::Kind;
-                for kind in [Kind::Car, Kind::Tank, Kind::Boat] {
+                for (kind, index) in [(Kind::Car, 1), (Kind::Tank, 2), (Kind::Boat, 3)] {
+                    if !sends(index) {
+                        continue;
+                    }
                     let n = counts.units(f, standing, kind.table_name(), level);
                     if n > game.pursuers.out(f, kind)
                         && game.pursuers.may_send(kind, standing)
