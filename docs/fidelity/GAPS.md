@@ -914,13 +914,13 @@ reported there.
    - The mass changer (2026-12-09): a fake physics prop's bodies give way to real moving bodies (`Physics::set_debris_fake`, Rapier dominance). The 360 has the real body feel `min(m_prop, 0.02 x m_real)` (every fake template keeps the 0.02 default), so dominance is off by at most a fiftieth of the real body's push. Inferred: a real body at rest is dominant too; goods riding a load bed are not marked.
    - The crash rules take the island's placed objects' bodies too (`game.rs`: a met body of `World::as_bodies` is `StaticKey::Object`; refreshed 2026-12-09).
    - A body prop that breaks gives up its bodies for its wreck where it lies, and goods that came in as bodies give them up to ride a load bed.
+   - People push moving bodies (2026-12-09): a person's proxy (built by 0x82176F38) takes its `_HumanPhysics` `Mass` and `CharacterStrength` (default 2500) as its character mass and strength; here each moving body a person walks into is pushed to close the walk's speed at its mass, up to the strength for the step (`Physics::move_character` -> `push_met`). Hand-decoded VMX128: the contact callback 0x82176830 only reports the meeting (0x82178AD8, an impact event over 1 of 0.5 m v^2 with the point's velocity ω×r + v) and switches a fake prop whose `FakeToHumanMassRatio` is exactly 0 to its own way; no template has 0 (248 fake ones 4, one 7), so that ratio plays no part. Inferred: the proxy's own push rule (Havok library code, not decoded); the person's weight on what she stands on is not ported; every person takes the default strength (templates' `_HumanPhysics` not applied yet).
    - Not ported:
-     - prop body against people: the person's proxy contact callback (0x82176830) reads a fake prop's `FakeToHumanMassRatio` (property 0x2009, 0x82178FB0, default 4) and pushes the body, but its push is VMX128 code the decompiler truncates; here a body prop only blocks a person's steps;
      - #676's felt-mass and spin give-back still stand in `run_into` for island objects that are not bodies (those that break apart).
-3. **Difference:** Not measured in game yet. Expected: people don't push props as on the 360.
-4. **Likely cause:** The proxy's push on bodies is in VMX128 code not yet hand-decoded.
+3. **Difference:** Not measured in game yet. Expected: what people push follows the 360's strength, but its exact give (Havok's proxy solver) may differ.
+4. **Likely cause:** The proxy's solver is library code, not decoded; the strength and mass it is given are.
 5. **Evidence:** 360 code as listed. Bench: `propbench town` (#739/#740), 0 awake at rest, about 0.07 ms a step while still. Checks: `--prop-bodies-check`, `--prop-limits-check`.
-6. **Correction:** Hand-decode the proxy's push in 0x82176830 (or read it in Xenia), then let people push body props by it; drop #676's corrections where island objects are bodies.
+6. **Correction:** Compare a push against Xenia (a café chair, a crate); apply each template's `CharacterStrength`; drop #676's corrections where island objects are bodies.
 7. **Verification:** `--prop-bodies-check` and `--prop-limits-check` in a town (`--spawn 2800,-1100`), `--cargo-check` at OilCon020 (goods that came in as bodies must ride), `--wreck-blast-check` (blasts push body props), and Xenia drives into café furniture against the port's speed loss.
 8. **Risk:** Medium. Every prop that comes loose is now a body: watch frame time in dense towns, and goods on load beds.
 
