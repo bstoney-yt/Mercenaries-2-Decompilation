@@ -42,6 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use m2_engine::car_ahead::{self, Order, ReactState};
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::physics::StaticKey;
 use m2_engine::population::{DensityZone, zone_at};
@@ -99,6 +100,7 @@ struct OnRoad {
     lane: usize,
     at: Vec3,
     heading: Vec3,
+    velocity: Vec3,
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +118,9 @@ pub struct RoadTraffic {
     /// input holds ([`m2_engine::car_driver`]).
     looks: HashMap<u32, Look>,
     drivers: HashMap<u32, (CarDriver, CarInputs)>,
+    /// Each one's reaction to a car close ahead
+    /// ([`m2_engine::car_ahead`]) and the controls it last sent.
+    reactions: HashMap<u32, (ReactState, VehicleControls)>,
     /// Ones asked for, with the seconds they have taken to load.
     loading: HashMap<u32, f32>,
     /// Ones she has driven: hers now.
@@ -684,6 +689,7 @@ impl RoadTraffic {
                     lane: car.lane,
                     at: m.w_axis.truncate(),
                     heading: m.transform_vector3(Vec3::Z).with_y(0.0),
+                    velocity: physics.vehicle_velocity(v.id?),
                 })
             })
             .collect();
@@ -691,12 +697,14 @@ impl RoadTraffic {
             .and_then(|i| vehicles.get(i)?.id)
             .and_then(|id| physics.vehicle_transform(id))
             .map(|m| {
+                let id = driven.and_then(|i| vehicles.get(i)?.id);
                 (
                     m.w_axis.truncate(),
                     Some(m.transform_vector3(Vec3::Z).with_y(0.0)),
+                    id.map_or(Vec3::ZERO, |id| physics.vehicle_velocity(id)),
                 )
             })
-            .or(player.map(|p| (p, None)));
+            .or(player.map(|p| (p, None, Vec3::ZERO)));
         for (i, v) in vehicles.iter().enumerate() {
             let (Some((entity, _, _)), Some(id)) = (v.spot, v.id) else {
                 continue;
@@ -758,23 +766,24 @@ impl RoadTraffic {
                 .iter()
                 .filter(|o| o.entity != entity && o.road == car.road && o.forward == car.forward)
                 .filter(|o| o.lane == car.lane)
-                .map(|o| (o.at, o.heading))
+                .map(|o| (o.at, o.heading, o.velocity, true))
                 .chain(
                     her_car
-                        .map(|(p, h)| (p, h.unwrap_or(heading)))
+                        // On foot she has no vehicle class (0x82255118).
+                        .map(|(p, h, v)| (p, h.unwrap_or(heading), v, h.is_some()))
                         // Her, on foot or in her vehicle, in its lane: the
                         // 360 puts her on a lane of the road she is on when
                         // how far she is from its line falls in that lane's
                         // strip (0x822644E0, 0x82263C98, the strips laid
                         // out by 0x8223E508).
-                        .filter(|&(p, _)| in_lane(r, car, p)),
+                        .filter(|&(p, ..)| in_lane(r, car, p)),
                 )
-                .filter(|&(p, _)| flat(p - here).dot(forward) > 0.0)
+                .filter(|&(p, ..)| flat(p - here).dot(forward) > 0.0)
                 .min_by(|a, b| {
                     here.distance_squared(a.0)
                         .total_cmp(&here.distance_squared(b.0))
                 });
-            if let Some((p, h)) = ahead {
+            if let Some((p, h, ..)) = ahead {
                 let aligned = flat(h).normalize_or_zero().dot(forward) >= road_driver::AHEAD_COS;
                 if let Some(s) =
                     road_driver::follow(here.distance(p), speed.max(0.0), want, aligned)
@@ -816,7 +825,57 @@ impl RoadTraffic {
             if look.blocked {
                 want = 0.0;
             }
-            let controls = if want < road_driver::HOLD {
+            // A driver who is not a soldier (all road traffic: the
+            // population's drivers have no soldier record) reacts to a
+            // car close ahead (the 360's 0x822AB820), and while it does
+            // the reaction drives instead.
+            let measured =
+                ahead
+                    .filter(|_| car_ahead::reacts(false))
+                    .and_then(|(p, _, v, class)| {
+                        let to = p - here;
+                        let dir = to.normalize_or_zero();
+                        car_ahead::measure(
+                            to.length(),
+                            to.y,
+                            speed.max(0.0),
+                            v.dot(-dir),
+                            dir.dot(heading),
+                            road_side(r, car, here).unwrap_or(0.0),
+                            !class,
+                        )
+                    });
+            let (roll, pick) = (self.roll(), self.rng);
+            let (mut react, last) = self.reactions.get(&entity).copied().unwrap_or_default();
+            let order = react.step(measured.as_ref(), roll, pick);
+            if react == ReactState::default() {
+                self.reactions.remove(&entity);
+            } else {
+                self.reactions.insert(entity, (react, last));
+            }
+            let (target, want) = match order {
+                Some(Order::Drive { speed: s, side }) => (
+                    target + right_of(heading) * side,
+                    s.unwrap_or(want).min(top),
+                ),
+                _ => (target, want),
+            };
+            let controls = if let Some(Order::Keep) = order {
+                last
+            } else if let Some(Order::Hold {
+                speed: s,
+                steer,
+                brake,
+                handbrake,
+            }) = order
+            {
+                VehicleControls {
+                    throttle: if s > speed { 1.0 } else { 0.0 },
+                    steer,
+                    brake: brake > 0.0 || handbrake,
+                    ..VehicleControls::default()
+                }
+            } else if want < road_driver::HOLD {
                 VehicleControls {
                     brake: true,
                     ..VehicleControls::default()
@@ -833,6 +892,9 @@ impl RoadTraffic {
                 held.take(&input, ahead_gear);
                 held.controls()
             };
+            if let Some((_, last)) = self.reactions.get_mut(&entity) {
+                *last = controls;
+            }
             crate::traffic::drive_ai(physics, id, controls);
         }
     }
@@ -979,6 +1041,12 @@ fn in_lane(road: &Road, car: Car, p: Vec3) -> bool {
     let Some(&(from, to)) = strips.get(car.lane).or(strips.last()) else {
         return false;
     };
+    road_side(road, car, p).is_some_and(|off| (from..=to).contains(&off))
+}
+
+/// How far `p` is to the right of its road's line, the way it drives,
+/// metres (the 360's side offset from the road point, 0x82261630).
+fn road_side(road: &Road, car: Car, p: Vec3) -> Option<f32> {
     let at = flat(p);
     let best = road
         .points
@@ -991,14 +1059,11 @@ fn in_lane(road: &Road, car: Car, p: Vec3) -> bool {
             (at.distance_squared(near), near, ab.normalize_or_zero())
         })
         .min_by(|x, y| x.0.total_cmp(&y.0));
-    let Some((_, near, dir)) = best else {
-        return false;
-    };
+    let (_, near, dir) = best?;
     let dir = if car.forward { dir } else { -dir };
     // Right of the way it goes (+x of a vehicle facing +z is its left).
     let right = Vec2::new(-dir.y, dir.x);
-    let off = (at - near).dot(right);
-    (from..=to).contains(&off)
+    Some((at - near).dot(right))
 }
 
 /// Whether `at` lies off a road's ends: its nearest place on the road's
@@ -1156,6 +1221,24 @@ mod tests {
         assert!(!in_lane(&r, car(true), Vec3::new(2.0, 0.0, 50.0)));
         assert!(in_lane(&r, car(false), Vec3::new(2.0, 0.0, 50.0)));
         assert!(!in_lane(&r, car(true), Vec3::new(-6.0, 0.0, 50.0)));
+    }
+
+    // The side offset the car-ahead reactions read: right of the line,
+    // the way it drives, positive.
+    #[test]
+    fn its_side_offset_is_right_of_its_way() {
+        let r = road(1, &[(0.0, 0.0), (0.0, 100.0)]);
+        let car = |forward| Car {
+            road: 0,
+            forward,
+            next: 1,
+            lane: 0,
+        };
+        let right = right_of(Vec3::Z);
+        let off = road_side(&r, car(true), right * 2.0 + Vec3::Z * 50.0).unwrap();
+        assert!((off - 2.0).abs() < 1e-4);
+        let back = road_side(&r, car(false), right * 2.0 + Vec3::Z * 50.0).unwrap();
+        assert!((back + 2.0).abs() < 1e-4);
     }
 
     // 0x8226A438 on her road: the 110 m ring's point ahead of her, in
