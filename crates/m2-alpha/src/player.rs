@@ -43,6 +43,30 @@ pub const JENNIFER: HumanMotion = HumanMotion {
 };
 /// Seconds after take-off before touching the ground counts as landing.
 const MIN_AIR: f32 = 0.15;
+
+/// A player's feet standing unaimed: from `feet` toward the body's
+/// heading `body` by at most `rate` × `dt` (radians), the short way round,
+/// landing on it.
+///
+/// From the 360 code: the standing locomotion (`LocoNode_StepStanding`
+/// 0x82809D60, state 0, aim flag +0x15EC clear) for a player (+0x15F1,
+/// set at init 0x82804AE8 from the players' table 0x83657FA8) moves the
+/// feet's heading (+0x1584) toward the body's at +0x15A4, the template's
+/// `_HumanPhysics` +0x54 (`MaxRotationSpeed`) in radians (init), with no
+/// turn clip; other people turn round on their feet
+/// ([`on_foot::Shuffle::begin_unaimed`]).
+fn feet_follow(feet: f32, body: f32, rate: f32, dt: f32) -> f32 {
+    let mut d = (body - feet).rem_euclid(std::f32::consts::TAU);
+    if d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    }
+    let step = rate * dt;
+    if d.abs() <= step {
+        body
+    } else {
+        feet + step.copysign(d)
+    }
+}
 /// Seconds before a bash's clip ends that the gait takes over again
 /// (invented). A landing plays to its clip's end: the state table's
 /// `Complete` on the clip's end takes `JumpLandStationary` to `Idle`
@@ -478,6 +502,9 @@ pub struct Player {
     /// last step (how fast the aim turns).
     shuffle: Option<on_foot::Shuffle>,
     last_yaw: f32,
+    /// Her body's heading left where her aim was when she stopped aiming
+    /// standing, which her feet come round to ([`feet_follow`]).
+    body: Option<f32>,
     /// Playing the slide to a stop's clip ([`crate::held::Moves::run_stop`]).
     stopping: Option<usize>,
     /// In a jump, until she has landed.
@@ -774,6 +801,7 @@ impl Player {
             aim_legs: AimLegs::Still,
             shuffle: None,
             last_yaw: yaw,
+            body: None,
             leap: Leap::No,
             jump_queued: false,
             human: m2_engine::human_state::HumanState::default(),
@@ -1599,6 +1627,7 @@ impl Player {
             self.facing += d.clamp(-step, step);
             self.turn = Turn::default();
             self.shuffle = None;
+            self.body = None;
             None
         } else if self.aiming
             && self.throwing.is_none()
@@ -1607,7 +1636,8 @@ impl Player {
         {
             // Standing aimed, her feet stay put while her upper body takes
             // the aim, until it is past 60 degrees from them: then she
-            // shuffles round ([`on_foot::Shuffle`]).
+            // shuffles round ([`on_foot::Shuffle`]). Her body is the aim's.
+            self.body = Some(self.yaw);
             if self.shuffle.is_none() {
                 self.shuffle = on_foot::Shuffle::start(self.facing, self.yaw)
                     .filter(|s| shuffles[usize::from(!s.left)].is_some());
@@ -1636,10 +1666,24 @@ impl Player {
             None
         } else if aimed {
             self.shuffle = None;
+            self.body = Some(self.yaw);
             Some(self.yaw)
         } else {
             self.shuffle = None;
-            (direction.length_squared() > 0.01).then(|| direction.x.atan2(direction.z))
+            let going = (direction.length_squared() > 0.01).then(|| direction.x.atan2(direction.z));
+            if going.is_some() || !self.character.grounded {
+                self.body = None;
+            } else if let Some(body) = self.body {
+                // Standing unaimed, her feet come round to her body's heading
+                // at her `MaxRotationSpeed`, with no turn clip: she is a
+                // player (the 360's +0x15F1).
+                self.facing =
+                    feet_follow(self.facing, body, self.motion.max_rotation.to_radians(), dt);
+                if self.facing == body {
+                    self.body = None;
+                }
+            }
+            going
         };
         if let Some(target) = heading {
             let accel = if aimed {
@@ -2668,6 +2712,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn standing_unaimed_her_feet_come_round_at_her_max_rotation() {
+        let r = f32::to_radians;
+        // 700 degrees a second (hers): 90 degrees takes 8 frames at 60 Hz.
+        let rate = r(700.0);
+        let (mut feet, body, mut frames) = (0.0, r(90.0), 0);
+        while feet != body {
+            feet = feet_follow(feet, body, rate, 1.0 / 60.0);
+            frames += 1;
+        }
+        assert_eq!(frames, 8);
+        // The short way round: from 170 to -170 degrees goes up through 180.
+        let f = feet_follow(r(170.0), r(-170.0), r(60.0), 0.1);
+        assert!((f - r(176.0)).abs() < 1e-4, "{}", f.to_degrees());
+    }
 
     // 0x824C3158: aiming in, the camera's offsets ease to the aiming rig,
     // keeping 0.85 of the gap each sixtieth, not at once.
