@@ -99,7 +99,7 @@ A slot holds a list of mode layers sorted by priority (virtual +0x38):
 - `PlayerSlot_OnFlowState` 0x82439348 clears the GPS destination when
   the game flow enters `InGame` (0x57B5E35A) or three other states.
 - `PlayerSlot_CanGrappleTarget` 0x8243AF98 requires the target's
-  hardpoint 0x892CF579 and flag 0x4000000 on its record (see
+  hardpoint 0x892CF579 (`hp_grapple`) and flag 0x4000000 on its record (see
   [grapple.md](grapple.md)).
 - `PlayerSlot_CancelHijack` 0x8243DD38 spawns template 0x4D62A088, calls
   `MrxActionHijack.ActionHijackCancel` and posts to the death queue.

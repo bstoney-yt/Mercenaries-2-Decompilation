@@ -361,6 +361,32 @@ struct TableClips {
     from: HashMap<&'static str, String>,
 }
 
+/// Puts aim pose `aimed` into `pose`: standing (`over` `None`), whole;
+/// over moving legs (`over` the rig's layering and waist mask), as the
+/// stance table's layered row: the 360's `UpperBody` action over the
+/// `LowerBody` locomotion, each bone by its partition weights
+/// ([`m2_engine::partition::Layering`]), a bone in neither at its
+/// reference pose. A skeleton without those bones keeps the hard split at
+/// the waist (`upper`, invented).
+fn lay_aim(
+    pose: &mut Pose,
+    aimed: Pose,
+    over: Option<(Option<&m2_engine::partition::Layering>, Option<&[bool]>)>,
+    skeleton: &Skeleton,
+) {
+    match over {
+        Some((Some(layers), _)) => *pose = layers.blend(pose, &aimed, &skeleton.rest_pose()),
+        Some((None, Some(mask))) => {
+            for ((local, mine), on) in pose.0.iter_mut().zip(aimed.0).zip(mask.iter()) {
+                if *on {
+                    *local = mine;
+                }
+            }
+        }
+        _ => *pose = aimed,
+    }
+}
+
 /// The clips the on-foot animation table (`e00b080c`) gives `hero`, a
 /// hero holding a rifle (`set`: the template's `HumanAnimationSet`
 /// gender and character name): for each slot of `clips` and each gait
@@ -1405,16 +1431,12 @@ impl Rig {
             }
             return true;
         }
-        match self.upper.as_ref().filter(|_| moving) {
-            Some(mask) => {
-                for ((local, mine), on) in pose.0.iter_mut().zip(aimed.0).zip(mask.iter()) {
-                    if *on {
-                        *local = mine;
-                    }
-                }
-            }
-            None => *pose = aimed,
-        }
+        lay_aim(
+            pose,
+            aimed,
+            moving.then_some((self.layers.as_deref(), self.upper.as_deref())),
+            &self.skeleton,
+        );
         true
     }
 
@@ -2814,6 +2836,7 @@ impl Scene {
         self.focus = (Vec3::new(x, y, z), Vec3::new(x, y - 20.0, z + 60.0));
         self.props.physics_props = world.index.template_db.prop_physics.clone();
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
+        self.props.wind_records = world.index.template_db.wind.clone();
         self.props.fake_masses = world.index.template_db.fake_masses.clone();
         self.props.quality = world.index.template_db.quality.clone();
         self.props.create_keys = world.index.template_db.create_keys.clone();
@@ -4243,12 +4266,13 @@ impl Scene {
             self.people.view = Some(frustum);
             world.draw(backend, queue, eye, &frustum)?;
             self.props.draw(
+                backend,
                 queue,
                 &world.physics,
                 eye,
                 &frustum,
                 world.settings.object_distance,
-            );
+            )?;
         } else {
             self.draw_ground(queue);
         }
@@ -5228,6 +5252,53 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_aim_over_moving_legs_is_laid_by_the_partitions_weights() {
+        use m2_engine::anim::Local;
+        let at = |x: f32| Local {
+            translation: Vec3::new(x, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let skeleton = Skeleton {
+            name_hashes: vec![1, 2, 3],
+            parents: vec![None, Some(0), Some(1)],
+            rest: vec![at(9.0), at(9.0), at(9.0)],
+            inverse_bind: vec![Mat4::IDENTITY; 3],
+        };
+        let legs = Pose(vec![at(0.0), at(0.0), at(0.0)]);
+        let aimed = Pose(vec![at(2.0), at(2.0), at(2.0)]);
+        // Bone 0 the legs' alone, bone 1 in both, bone 2 in neither.
+        let layers = m2_engine::partition::Layering {
+            action: vec![0.0, 1.0, 0.0].into(),
+            locomotion: vec![1.0, 1.0, 0.0].into(),
+        };
+        let mask: Vec<bool> = vec![false, true, true];
+        let mut pose = legs.clone();
+        lay_aim(
+            &mut pose,
+            aimed.clone(),
+            Some((Some(&layers), Some(&mask))),
+            &skeleton,
+        );
+        let x: Vec<f32> = pose.0.iter().map(|l| l.translation.x).collect();
+        assert_eq!(x, [0.0, 1.0, 9.0]);
+        // No partitions on the skeleton: the hard split at the waist.
+        let mut pose = legs.clone();
+        lay_aim(
+            &mut pose,
+            aimed.clone(),
+            Some((None, Some(&mask))),
+            &skeleton,
+        );
+        let x: Vec<f32> = pose.0.iter().map(|l| l.translation.x).collect();
+        assert_eq!(x, [0.0, 2.0, 2.0]);
+        // Standing: the aim whole.
+        let mut pose = legs;
+        lay_aim(&mut pose, aimed, None, &skeleton);
+        assert!(pose.0.iter().all(|l| l.translation.x == 2.0));
+    }
     use m2_render::NullBackend;
 
     #[test]

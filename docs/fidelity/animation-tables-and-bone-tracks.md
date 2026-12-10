@@ -153,7 +153,7 @@ through it, under a helicopter, and during a blast.
 | Rotor, wind, fake wheel, physics-actor tracks | per-component tracks with update + apply | fake wheels ported (`m2_engine::fake_wheel`, every wheel every frame); the others not ported |
 | Transition / sequence tables | loaded as resources | not parsed |
 | Building collapse | dormant | nothing to do |
-| Foliage-push slots | 10 shared sources: people 5 m, helicopters 40 m, blasts | not found in the port |
+| Foliage-push slots | 10 shared sources: people 5 m, helicopters 40 m, blasts | `m2_engine::foliage_push` (people, helicopters; wind parts swap still/swaying sets, no sway yet) |
 
 ## Port checklist
 

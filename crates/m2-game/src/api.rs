@@ -430,6 +430,11 @@ pub enum Command {
     /// Open a gate or door (`Object.OpenGate`): PmcCon001's villa doors
     /// as the player comes near them.
     OpenGate(u32),
+    /// The `Ai.Deliver` order just given to helicopter pilot `0` is
+    /// careless: its load is dropped on the move (the order's sixth
+    /// value, the scripts' `bCareless`; 0x82311C50 reads it as a bool,
+    /// 0x822DC468 sets the goal's +0x3C by it).
+    CarelessDelivery(u32),
     /// A road junction is opened to traffic or closed (`Pg.EnableIntersection(on,
     /// object)`): ChiCon002 closes the two segments of the Maracaibo
     /// bridge it is about to bring down.
@@ -818,6 +823,99 @@ pub struct Pursuit {
     /// The engine's own pursuit, which sends the faction's units
     /// ([`PursuitClock`]).
     pub clock: PursuitClock,
+    /// What the scripts hold back from being sent
+    /// ([`PursuitRestrictions`]).
+    pub restrict: PursuitRestrictions,
+}
+
+/// The kinds of unit a pursuit sends, in the 360's order (0x8223A8C0
+/// turns the scripts' names into these: `Human`, `Car`, `Tank`, `Boat`,
+/// `Helicopter` or `Heli`).
+pub const PURSUIT_KINDS: [&str; 5] = ["Human", "Car", "Tank", "Boat", "Helicopter"];
+
+/// The six factions' order (`Faction_InitIndex` 0x82236010), by their
+/// templates' names.
+pub const PURSUIT_FACTIONS: [&str; 6] = ["Allied", "China", "Guerilla", "OC", "Pirate", "VZ"];
+
+/// A pursuit kind's index from its name (0x8223A8C0); none for others.
+pub fn pursuit_kind(name: &str) -> Option<usize> {
+    match name.to_ascii_lowercase().as_str() {
+        "human" => Some(0),
+        "car" => Some(1),
+        "tank" => Some(2),
+        "boat" => Some(3),
+        "helicopter" | "heli" => Some(4),
+        _ => None,
+    }
+}
+
+/// A faction's index from its template's name (`Faction_Index`
+/// 0x822360C0); none for others.
+pub fn pursuit_faction(name: &str) -> Option<usize> {
+    PURSUIT_FACTIONS
+        .iter()
+        .position(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// The scripts' restrictions on what a pursuit sends, as the 360 keeps
+/// them: one flag for all (0x8313414D, `Pg.RestrictAllPursuit`), one per
+/// faction (six bytes at 0x82F0BEE0, `RestrictPursuitFaction`) and one
+/// per kind of unit (five at 0x82F0BEE8, `RestrictPursuitType`), cleared
+/// by group (`ClearPursuitRestrictions`, 0x82239F58). The pursuit's send
+/// (0x822371F8) sends nothing while the first or the pursuing faction's
+/// is set, and no unit of a kind whose flag is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PursuitRestrictions {
+    pub all: bool,
+    pub factions: [bool; 6],
+    pub kinds: [bool; 5],
+}
+
+impl PursuitRestrictions {
+    /// Sets flag `i` of `flags` by the scripts' `mode`: 1 held, 0 free,
+    /// -1 every other held and this one free (0x82339BF8, 0x82339D18).
+    fn set<const N: usize>(flags: &mut [bool; N], i: usize, mode: i64) {
+        match mode {
+            -1 => {
+                *flags = [true; N];
+                flags[i] = false;
+            }
+            0 => flags[i] = false,
+            1 => flags[i] = true,
+            _ => {}
+        }
+    }
+
+    /// `RestrictPursuitFaction(faction, mode)` by the faction's index.
+    pub fn faction(&mut self, i: usize, mode: i64) {
+        Self::set(&mut self.factions, i, mode);
+    }
+
+    /// `RestrictPursuitType(kind, mode)` by the kind's index.
+    pub fn kind(&mut self, i: usize, mode: i64) {
+        Self::set(&mut self.kinds, i, mode);
+    }
+
+    /// `ClearPursuitRestrictions(all, factions, kinds)`.
+    pub fn clear(&mut self, all: bool, factions: bool, kinds: bool) {
+        if all {
+            self.all = false;
+        }
+        if factions {
+            self.factions = [false; 6];
+        }
+        if kinds {
+            self.kinds = [false; 5];
+        }
+    }
+
+    /// Whether a pursuit by faction `faction` (its index; none for one
+    /// out of the six) may send units of kind `kind` (its index).
+    pub fn sends(&self, faction: Option<usize>, kind: usize) -> bool {
+        !self.all
+            && !faction.is_some_and(|f| self.factions.get(f) == Some(&true))
+            && !self.kinds.get(kind).copied().unwrap_or(false)
+    }
 }
 
 /// The engine's pursuit, as the 360 code keeps it (its manager at
@@ -855,6 +953,10 @@ pub struct PursuitClock {
     pub max_seconds: i32,
     /// The highest level it may reach.
     pub max_level: i32,
+    /// A custom pursuit is under way (0x83134155, `SetCustomPursuit`):
+    /// the level stays where it started, and it ends when its seconds run
+    /// out.
+    pub custom: bool,
     /// The part of a second run since the last whole one.
     carry: f32,
 }
@@ -870,6 +972,7 @@ impl Default for PursuitClock {
             times: (200, 400),
             max_seconds: 700,
             max_level: 2,
+            custom: false,
             carry: 0.0,
         }
     }
@@ -912,9 +1015,10 @@ impl PursuitClock {
     }
 
     /// `SetPursuit(faction, level, force)`: starts one at `level` (1 to 3);
-    /// one under way stays unless `force`. False if it didn't start.
+    /// one under way stays unless `force`. False if it didn't start (a
+    /// custom or locked one under way, 0x82238398).
     pub fn set(&mut self, faction: u32, level: i32, force: bool) -> bool {
-        if self.locked || (self.active && !force) || level < 1 {
+        if self.custom || self.locked || (self.active && !force) || level < 1 {
             return false;
         }
         self.end();
@@ -949,7 +1053,9 @@ impl PursuitClock {
         self.locked = true;
     }
 
-    /// Runs on by `dt` seconds.
+    /// Runs on by `dt` seconds (0x82238020): a custom one ends once its
+    /// seconds are gone, any other drops a level at a time to the level
+    /// its seconds make.
     pub fn step(&mut self, dt: f32) {
         if !self.active {
             return;
@@ -961,13 +1067,128 @@ impl PursuitClock {
             return;
         }
         self.seconds -= whole as i32;
-        while self.active && self.level_of(self.seconds) < self.level {
-            if self.level == 0 {
-                self.end();
-            } else {
-                self.level -= 1;
-                self.seconds = self.start_of(self.level);
+        if self.custom {
+            if self.seconds < 1 {
+                self.level_down();
             }
+            return;
+        }
+        while self.active && self.level_of(self.seconds) < self.level {
+            self.level_down();
+        }
+    }
+
+    /// One level up (`Pursuit_LevelUp` 0x82238320): not while custom or
+    /// locked, nor from level 3 (index 2); at most its highest level, its
+    /// seconds then where that level starts.
+    pub fn level_up(&mut self) {
+        if self.custom || self.locked || self.level >= 2 {
+            return;
+        }
+        self.level = (self.level + 1).min(self.max_level);
+        self.seconds = self.start_of(self.level);
+    }
+
+    /// One level down (`Pursuit_LevelDown` 0x822382A8): a custom one is
+    /// cleared; at the lowest level it ends; else a level down, its
+    /// seconds where that level starts.
+    pub fn level_down(&mut self) {
+        if self.custom {
+            self.clear_custom();
+        } else if self.level <= 0 {
+            self.end();
+        } else {
+            self.level -= 1;
+            self.seconds = self.start_of(self.level);
+        }
+    }
+
+    /// Adds `seconds` (`Pursuit_AddSeconds` 0x822381F8; less than 0
+    /// takes them): under way and unlocked, up to the most it may have,
+    /// then a level up at a time while the seconds make a higher level.
+    pub fn add_seconds(&mut self, seconds: i32) {
+        if !self.active || self.locked {
+            return;
+        }
+        if seconds < 0 {
+            return self.take_seconds(-seconds);
+        }
+        self.seconds = (self.seconds + seconds).min(self.max_seconds);
+        while self.level_of(self.seconds) > self.level {
+            let was = self.level;
+            self.level_up();
+            // A custom one at its level never rises (the 360 would loop).
+            if self.level == was {
+                break;
+            }
+        }
+    }
+
+    /// Takes `seconds` (`Pursuit_RemoveSeconds` 0x82238168): under way
+    /// and unlocked, then a level down at a time while the seconds make
+    /// a lower level (ending it below the first).
+    pub fn take_seconds(&mut self, seconds: i32) {
+        if !self.active || self.locked {
+            return;
+        }
+        if seconds < 0 {
+            return self.add_seconds(-seconds);
+        }
+        self.seconds -= seconds;
+        while self.active && self.level_of(self.seconds) < self.level {
+            self.level_down();
+        }
+    }
+
+    /// `SetMaxPursuitLevel(level)` (0x82339F28): 1 to 3; one under way
+    /// above it comes down to it.
+    pub fn set_max_level(&mut self, level: i32) {
+        if !(1..=3).contains(&level) {
+            return;
+        }
+        self.max_level = level - 1;
+        if self.active && self.max_level < self.level {
+            self.level = self.max_level;
+        }
+    }
+
+    /// `SetMaxPursuitTime(seconds)` (0x82339FE0): above 0; one under way
+    /// with as many or more comes down to it.
+    pub fn set_max_seconds(&mut self, seconds: i32) {
+        if seconds <= 0 {
+            return;
+        }
+        self.max_seconds = seconds;
+        if self.active && seconds <= self.seconds {
+            self.seconds = seconds;
+        }
+    }
+
+    /// A custom pursuit (`Pursuit_SetCustom` 0x8223A4F8): any under way
+    /// ends; it runs at the middle level, for `seconds`, or with none (the
+    /// scripts' seconds below 0) for 100 s, locked until cleared.
+    pub fn start_custom(&mut self, faction: Option<u32>, seconds: Option<i32>) {
+        self.clear_custom();
+        self.end();
+        self.custom = true;
+        self.faction = faction;
+        self.active = true;
+        self.level = 1;
+        match seconds {
+            Some(s) => self.seconds = s,
+            None => {
+                self.seconds = 100;
+                self.locked = true;
+            }
+        }
+    }
+
+    /// `ClearCustomPursuit` (`Pursuit_ClearCustom` 0x8223A838): ends a
+    /// custom pursuit under way; any other runs on.
+    pub fn clear_custom(&mut self) {
+        if self.custom {
+            self.end();
+            self.custom = false;
         }
     }
 
@@ -3073,21 +3294,186 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         w.pursuit.level = w.pursuit.level.max(1);
         w.pursuit.faction = Some(f);
         let seconds = (!forever).then(|| num(a.get(1)).unwrap_or(0.0));
+        // The engine's clock: the middle level, its seconds or 100 s
+        // locked (0x8223A4F8).
+        w.pursuit
+            .clock
+            .start_custom(Some(f), seconds.map(|s| s as i32));
         w.commands.push(Command::Pursuit {
             faction: name,
             seconds,
         });
         values([])
     })?;
-    for clear in ["ClearPursuitLock", "ClearCustomPursuit"] {
-        add(&pg, clear, |w, _, _| {
+    // (end): true ends the pursuit (0x82237F70), false only unlocks it
+    // (0x82339230).
+    add(&pg, "ClearPursuitLock", |w, _, a| {
+        if matches!(a.first(), Some(Value::Boolean(false))) {
+            w.pursuit.clock.locked = false;
+            pursuit_follows(w);
+            return values([]);
+        }
+        w.pursuit.level = 0;
+        w.pursuit.faction = None;
+        w.pursuit.clock.end();
+        w.commands.push(Command::PursuitClear);
+        values([])
+    })?;
+    // A custom pursuit under way ends; any other runs on (0x8223A838).
+    add(&pg, "ClearCustomPursuit", |w, _, _| {
+        if w.pursuit.clock.custom || !w.pursuit.clock.active {
             w.pursuit.level = 0;
             w.pursuit.faction = None;
-            // Over (0x82339230 ends it as 0x82237F70).
-            w.pursuit.clock.end();
+            w.pursuit.clock.clear_custom();
             w.commands.push(Command::PursuitClear);
-            values([])
-        })?;
+        }
+        values([])
+    })?;
+    // (amount, start, faction): `amount` levels up or down
+    // (`Pg.AdjustPursuitLevel` 0x82339498): nothing while the pursuit is
+    // locked, nor for another faction than the one under way (false);
+    // with none under way and `start`, one at level `amount`, forced
+    // (but never for the first faction, the Allies: the 360 tests the
+    // faction's index for 0). Answers true, false, or nothing for bad
+    // arguments or an amount of 0.
+    add(&pg, "AdjustPursuitLevel", |w, _, a| {
+        values(adjust_pursuit(w, a, None, |c, n| {
+            if n > 0 {
+                (0..n).for_each(|_| c.level_up());
+            } else {
+                for _ in n..0 {
+                    if !c.active {
+                        break;
+                    }
+                    c.level_down();
+                }
+            }
+        }))
+    })?;
+    // (seconds, start, faction): as `AdjustPursuitLevel`, the seconds
+    // added or taken (`Pg.AdjustPursuitTimer` 0x82339668); with none
+    // under way and `start`, one at level 1.
+    add(&pg, "AdjustPursuitTimer", |w, _, a| {
+        values(adjust_pursuit(w, a, Some(1), |c, n| {
+            if n > 0 {
+                c.add_seconds(n)
+            } else {
+                c.take_seconds(-n)
+            }
+        }))
+    })?;
+    add(&pg, "SetMaxPursuitLevel", |w, _, a| {
+        if let Some(n) = num(a.first()) {
+            w.pursuit.clock.set_max_level(n as i32);
+            pursuit_follows(w);
+        }
+        values([])
+    })?;
+    add(&pg, "SetMaxPursuitTime", |w, _, a| {
+        if let Some(n) = num(a.first()) {
+            w.pursuit.clock.set_max_seconds(n as i32);
+            pursuit_follows(w);
+        }
+        values([])
+    })?;
+    add(&pg, "RestrictAllPursuit", |w, _, a| {
+        if let Some(Value::Boolean(b)) = a.first() {
+            w.pursuit.restrict.all = *b;
+        }
+        values([])
+    })?;
+    // (faction, mode): 1 held, 0 free, -1 all others held.
+    add(&pg, "RestrictPursuitFaction", |w, _, a| {
+        let i = id(a.first())
+            .and_then(|f| w.template_name(f))
+            .and_then(pursuit_faction);
+        if let (Some(i), Some(mode)) = (i, num(a.get(1))) {
+            w.pursuit.restrict.faction(i, mode as i64);
+        }
+        values([])
+    })?;
+    // (kind, mode): the kind by name (`"Tank"`).
+    add(&pg, "RestrictPursuitType", |w, _, a| {
+        let i = match a.first() {
+            Some(Value::String(s)) => s.to_str().ok().and_then(|s| pursuit_kind(&s)),
+            _ => None,
+        };
+        if let (Some(i), Some(mode)) = (i, num(a.get(1))) {
+            w.pursuit.restrict.kind(i, mode as i64);
+        }
+        values([])
+    })?;
+    // (all, factions, kinds): which groups to clear.
+    add(&pg, "ClearPursuitRestrictions", |w, _, a| {
+        let flag = |i: usize| matches!(a.get(i), Some(Value::Boolean(true)));
+        w.pursuit.restrict.clear(flag(0), flag(1), flag(2));
+        values([])
+    })?;
+    // The game follows the engine's clock after a native changed it: the
+    // pursuit under way for its seconds left (none while locked), or none.
+    fn pursuit_follows(w: &mut ScriptWorld) {
+        let c = w.pursuit.clock;
+        let name = c
+            .faction
+            .filter(|_| c.active)
+            .and_then(|g| w.template_name(g).map(str::to_owned));
+        match name {
+            Some(faction) => {
+                w.pursuit.level = c.shown_level();
+                w.pursuit.faction = c.faction;
+                let seconds = w.pursuit.seconds();
+                w.commands.push(Command::Pursuit { faction, seconds });
+            }
+            None => {
+                w.pursuit.level = 0;
+                w.pursuit.faction = None;
+                w.commands.push(Command::PursuitClear);
+            }
+        }
+    }
+    // The adjust natives' shared part (0x82339498, 0x82339668): `adjust`
+    // runs on the clock with the amount when the pursuit is under way.
+    // With none under way and `start`, one starts at `level` (none: the
+    // amount).
+    fn adjust_pursuit(
+        w: &mut ScriptWorld,
+        a: &[Value],
+        level: Option<i32>,
+        adjust: impl FnOnce(&mut PursuitClock, i32),
+    ) -> Vec<Value> {
+        let (Some(n), Some(Value::Boolean(start))) = (num(a.first()), a.get(1)) else {
+            return Vec::new();
+        };
+        let n = n as i32;
+        let faction = id(a.get(2));
+        let index = match faction {
+            Some(f) => match w.template_name(f).and_then(pursuit_faction) {
+                Some(i) => Some(i),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        let c = &mut w.pursuit.clock;
+        let others = c.active
+            && index.is_some()
+            && faction.and_then(|f| c.faction.map(|g| g != f)) == Some(true);
+        if c.locked || others {
+            return vec![Value::Boolean(false)];
+        }
+        if n == 0 {
+            return Vec::new();
+        }
+        if c.active {
+            adjust(c, n);
+        } else if n > 0
+            && *start
+            && let (Some(f), Some(i)) = (faction, index)
+            && i != 0
+        {
+            c.set(f, level.unwrap_or(n), true);
+        }
+        pursuit_follows(w);
+        vec![Value::Boolean(true)]
     }
     // (faction, seconds, force): the engine's pursuit restarted with that
     // many seconds left (0x823393B0 -> 0x82238570), at the level they
@@ -3745,6 +4131,11 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&report, "Init", |w, _, a| {
         if let Some(Value::Table(t)) = a.first() {
             w.reports.callback = t.get::<Option<Function>>("Callback").ok().flatten();
+            w.reports.init = (
+                t.get::<Option<i64>>("SimultaneousReporters").ok().flatten(),
+                t.get::<Option<f32>>("LossThreshold").ok().flatten(),
+                t.get::<Option<f32>>("GoalPriority").ok().flatten(),
+            );
         }
         values([])
     })?;
@@ -3768,9 +4159,18 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let g = id(a.first()).unwrap_or(0);
         values([Value::Table(w.reports.infractions(lua, g)?)])
     })?;
-    // (reporter, seconds): a reporter kept from reporting for a while (the
-    // faction manager delays a disabled one by 3 s); not used yet.
-    add(&report, "SetDelay", |_, _, _| values([]))?;
+    // (reporter, seconds; 15 by default): his slot's timer (0x82340918).
+    add(&report, "SetDelay", |w, _, a| {
+        if let Some(g) = id(a.first()) {
+            let s = match a.get(1) {
+                Some(Value::Number(n)) => *n as f32,
+                Some(Value::Integer(n)) => *n as f32,
+                _ => 15.0,
+            };
+            w.reports.delays.push((g, s));
+        }
+        values([])
+    })?;
     // Weapons as objects: a loadout of templates, each weapon with its own
     // reserve of ammunition.
     crate::links::install(&lib, &add)?;
@@ -5295,6 +5695,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             haste: num(a.get(4)),
             path: None,
         });
+        if location.is_some() && matches!(a.get(5), Some(Value::Boolean(true))) {
+            w.commands.push(Command::CarelessDelivery(guid));
+        }
         // From the 360 code (0x82311c50): false, once it has a place to go;
         // nothing without one.
         if location.is_none() {
@@ -7212,6 +7615,99 @@ mod tests {
                 Command::PursuitClear,
             ]
         );
+    }
+
+    // The scripts' adjustments (0x82339498, 0x82339668 and the clock's
+    // level and seconds steps): with level times 120 and 300 and at most
+    // 700 s, levels start at 60, 210 and 400 s.
+    #[test]
+    fn the_scripts_adjust_the_pursuit_as_the_360_does() {
+        let (host, world) = setup();
+        let run = |code: &str| host.lua().load(code).exec().unwrap();
+        run("Pg.SetPursuitLevelTimes(120, 300)\n\
+             oc, allied = Pg.GetGuidByName('OC'), Pg.GetGuidByName('Allied')\n\
+             Pg.SetPursuit(oc, 1, true)\n\
+             function at() local s = Pg.GetPursuitState() return s.Level, s.SecondsLeft end\n\
+             __up = Pg.AdjustPursuitLevel(1, false)\n\
+             __l2, __s2 = at()\n\
+             Pg.AdjustPursuitTimer(200, false)\n\
+             __l3, __s3 = at()\n\
+             __other = Pg.AdjustPursuitLevel(1, false, allied)\n\
+             Pg.AdjustPursuitTimer(-350, false)\n\
+             __l4, __s4 = at()\n\
+             Pg.SetMaxPursuitLevel(1)\n\
+             __l5 = at()\n\
+             Pg.AdjustPursuitLevel(-1, false)\n\
+             __l6 = at()\n\
+             __none = Pg.AdjustPursuitLevel(0, false)\n\
+             Pg.SetMaxPursuitLevel(3)\n\
+             Pg.AdjustPursuitLevel(2, true, oc)\n\
+             __l7 = at()\n\
+             Pg.ClearPursuitLock(true)\n\
+             Pg.AdjustPursuitLevel(2, true, allied)\n\
+             __l8 = at()\n\
+             Pg.LockPursuit(oc, 1)\n\
+             __locked = Pg.AdjustPursuitLevel(1, false)");
+        let g = host.lua().globals();
+        let int = |k: &str| g.get::<i64>(k).unwrap();
+        assert!(g.get::<bool>("__up").unwrap());
+        assert_eq!((int("__l2"), int("__s2")), (2, 210));
+        // 410 s make level 3: a level up, its seconds where it starts.
+        assert_eq!((int("__l3"), int("__s3")), (3, 400));
+        assert!(!g.get::<bool>("__other").unwrap());
+        // 50 s make level 1: a level down, to where level 2 starts, which
+        // makes level 2.
+        assert_eq!((int("__l4"), int("__s4")), (2, 210));
+        assert_eq!(int("__l5"), 1);
+        assert_eq!(int("__l6"), 0);
+        assert!(g.get::<Value>("__none").unwrap().is_nil());
+        assert_eq!(int("__l7"), 2);
+        // The Allies, the first faction, are never started this way.
+        assert_eq!(int("__l8"), 0);
+        assert!(!g.get::<bool>("__locked").unwrap());
+        drop(world);
+    }
+
+    // A custom pursuit holds its level and ends with its seconds; with
+    // none it is locked at 100 s (0x8223A4F8, 0x82238020).
+    #[test]
+    fn a_custom_pursuit_keeps_its_level_and_ends_with_its_seconds() {
+        let mut c = PursuitClock::default();
+        c.start_custom(Some(7), Some(3));
+        assert_eq!((c.level, c.seconds, c.locked), (1, 3, false));
+        c.level_up();
+        c.add_seconds(600);
+        assert_eq!(c.level, 1);
+        assert!(!c.set(7, 2, true));
+        c.take_seconds(600);
+        c.step(1.0);
+        assert!(!c.active && !c.custom);
+        c.start_custom(Some(7), None);
+        assert_eq!((c.seconds, c.locked), (100, true));
+        c.step(200.0);
+        assert!(c.active);
+        c.clear_custom();
+        assert!(!c.active);
+    }
+
+    // The restrictions' three groups (0x82339B88, 0x82339BF8,
+    // 0x82339D18, 0x82239F58) as the send reads them (0x822371F8).
+    #[test]
+    fn restrictions_hold_back_what_a_pursuit_sends() {
+        let mut r = PursuitRestrictions::default();
+        let vz = pursuit_faction("VZ");
+        assert_eq!(vz, Some(5));
+        assert!(r.sends(vz, pursuit_kind("Heli").unwrap()));
+        r.kind(pursuit_kind("Tank").unwrap(), 1);
+        assert!(!r.sends(vz, 2) && r.sends(vz, 1));
+        r.faction(3, -1);
+        assert!(!r.sends(vz, 1) && r.sends(Some(3), 1));
+        r.clear(false, true, false);
+        assert!(r.sends(vz, 1) && !r.sends(vz, 2));
+        r.all = true;
+        assert!(!r.sends(None, 0));
+        r.clear(true, true, true);
+        assert_eq!(r, PursuitRestrictions::default());
     }
 
     // The faction manager's `IncrementPursuit`: a level, then 5 s, which
