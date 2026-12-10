@@ -4096,7 +4096,10 @@ impl Npc {
             // Lying, the one loop: no shuffle, no aim turned over it;
             // firing a burst, `Prone` `FireWeapon`'s loop
             // ([`FightClips::PRONE_FIRE`]).
-            let clip = clips.prone_fire.filter(|_| self.burst > 0).unwrap_or(clip);
+            let clip = clips
+                .prone_fire
+                .filter(|_| self.fire_cycle.burst > 0.0)
+                .unwrap_or(clip);
             self.rig.play_gait(clip);
             self.rig.aim = None;
         } else {
