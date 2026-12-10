@@ -8582,8 +8582,14 @@ impl Combat {
     }
 
     /// The satellite-guided bomb landing at `at` ([`BOMB`]): a great
-    /// fireball and a column of smoke, fires left burning about it.
-    pub fn bomb(&mut self, f: &mut Field<'_>, at: Vec3) {
+    /// fireball and a column of smoke, fires left burning about it;
+    /// `push`, its blasts' push together ([`crate::destruct::together`]).
+    pub fn bomb(
+        &mut self,
+        f: &mut Field<'_>,
+        at: Vec3,
+        push: Option<m2_engine::durability::BlastPush>,
+    ) {
         self.blasts += 1;
         self.last_blast = Some(at);
         self.went_off.push(at);
@@ -8598,7 +8604,7 @@ impl Combat {
             BOMB,
             0.0,
             false,
-            (hers.explosion_large, "ExplosionLarge"),
+            (hers.explosion_large, "ExplosionLarge", push),
         );
         self.show_fx(fx::BOMB, at);
         self.harm(
@@ -8607,7 +8613,7 @@ impl Combat {
             BOMB_FRAG,
             0.0,
             true,
-            (hers.bullet_large, "BulletLarge"),
+            (hers.bullet_large, "BulletLarge", None),
         );
         self.effect(
             Effect::Fire {
@@ -8668,7 +8674,7 @@ impl Combat {
         radius: f32,
         damage: f32,
         least: f32,
-        template: Option<u32>,
+        (template, push): (Option<u32>, Option<m2_engine::durability::BlastPush>),
     ) {
         let of = template.map(Blasted::Id);
         self.blasts += 1;
@@ -8681,7 +8687,14 @@ impl Combat {
         });
         // The strikes' ordnance keys aren't read yet: an `Explosion`.
         let hers = self.hero_damage.explosion;
-        self.harm(f, at, (radius, damage), least, false, (hers, "Explosion"));
+        self.harm(
+            f,
+            at,
+            (radius, damage),
+            least,
+            false,
+            (hers, "Explosion", push),
+        );
         self.show_fx(
             if radius >= BOMB.0 {
                 fx::BOMB
@@ -8733,18 +8746,38 @@ impl Combat {
         });
         // Frag, as the satellite bomb's: a `BulletLarge`.
         let hers = self.hero_damage.bullet_large;
-        self.harm(f, at, (radius, damage), least, false, (hers, "BulletLarge"));
+        self.harm(
+            f,
+            at,
+            (radius, damage),
+            least,
+            false,
+            (hers, "BulletLarge", None),
+        );
     }
 
-    /// The bomb's final strike at `at`, after it lands.
-    pub fn final_strike(&mut self, f: &mut Field<'_>, at: Vec3) {
+    /// The bomb's final strike at `at`, after it lands; `push`, its
+    /// template's (`None` when it isn't read).
+    pub fn final_strike(
+        &mut self,
+        f: &mut Field<'_>,
+        at: Vec3,
+        push: Option<m2_engine::durability::BlastPush>,
+    ) {
         self.went_off.push(at);
         self.sounds.push(Sound::Explosion {
             at,
             of: Some(Blasted::Named(fx::FINAL)),
         });
         let hers = self.hero_damage.explosion_large;
-        self.harm(f, at, BOMB_FINAL, 0.0, false, (hers, "ExplosionLarge"));
+        self.harm(
+            f,
+            at,
+            BOMB_FINAL,
+            0.0,
+            false,
+            (hers, "ExplosionLarge", push),
+        );
         self.show_fx(fx::FINAL, at);
         self.effect(
             Effect::Fire {
@@ -8758,8 +8791,11 @@ impl Combat {
     /// Harm from a blast at `at` out to `radius` metres: `damage` at its
     /// heart, falling off to nothing at the edge; with `cover`, what
     /// stands between (the ground, walls, props) stops it. People are
-    /// thrown and those near run, vehicles hit hard enough are wrecked
-    /// and thrown, explosives within it go off. She takes `hers` of what
+    /// thrown and those near run, vehicles hit hard enough are wrecked,
+    /// every vehicle within `push`'s reach is pushed by it (the 360's
+    /// blast push, [`blast_push_vehicle`]; `None` for a blast that pushes
+    /// with another, or whose template isn't read), explosives within it
+    /// go off. She takes `hers` of what
     /// reaches her ([`HeroDamage`]), each person what the damage table's
     /// row for their `ModifierKey` gives of damage kind `key`
     /// ([`on_person`](Self::on_person): a `HumanArmor` heavy half of an
@@ -8771,7 +8807,7 @@ impl Combat {
         (radius, damage): (f32, f32),
         least: f32,
         cover: bool,
-        (hers, key): (f32, &str),
+        (hers, key, push): (f32, &str, Option<m2_engine::durability::BlastPush>),
     ) {
         // The 360's falloff (0x82291640): `max(least, damage x (1 - d /
         // radius))` within the reach, `least` the template's `MinDamage`.
@@ -8814,7 +8850,7 @@ impl Combat {
                 wrecking.push((i, centre, 1.0 - d / radius, d));
             }
         }
-        for (i, centre, near, d) in wrecking {
+        for (i, _, _, d) in wrecking {
             let v = &mut f.vehicles[i];
             let Some(id) = v.id else { continue };
             if v.wrecked {
@@ -8825,11 +8861,23 @@ impl Combat {
                 v.blast_parts(body, at, radius, |p| at_d(p) * cell);
             }
             self.hurt_vehicle(f.physics, v, i, at_d(d) * cell);
-            if v.wrecked {
-                let away = (centre - at).with_y(0.0).normalize_or(Vec3::X);
-                let push = (away * 4.0 + Vec3::Y * 6.0) * v.spec.mass * near.max(0.3) * fudge(v);
-                f.physics
-                    .push_vehicle(id, push, centre + away * -0.5 + Vec3::Y * 0.3);
+        }
+        // Every vehicle in the push's reach, whole or wrecked by it, is
+        // pushed as a templated blast pushes it ([`Self::blast_at`]'s
+        // rule, 0x8215C560 -> 0x8215CBC8): no throw of its own for a wreck
+        // beyond its death launch ([`Self::wreck`]).
+        if let Some(push) = push {
+            for v in f.vehicles.iter() {
+                let Some(id) = v.id else { continue };
+                let Some(body) = f.physics.vehicle_transform(id) else {
+                    continue;
+                };
+                let (lo, hi) = v.spec.bounds;
+                let centre = body.transform_point3((lo + hi) * 0.5);
+                let d = (centre.distance(push.at) - (hi - lo).max_element() * 0.25).max(0.0);
+                if d < push.radius {
+                    blast_push_vehicle(f.physics, v, id, body, push);
+                }
             }
         }
         self.blast_explosives(f.explosives, at, radius, at_d, key);
@@ -10252,6 +10300,91 @@ mod tests {
         combat.unkillable.clear();
         combat.hurt_vehicle(&mut physics, &mut v, 0, 5.0);
         assert!(v.wrecked);
+    }
+
+    /// What the satellite bomb's blast does to a vehicle `d` m off, whole
+    /// (health 1e6) or wrecked by it (health 10): its velocity right after.
+    fn bomb_throws(d: f32, health: f32, push: bool) -> Vec3 {
+        let mut physics = ground();
+        let spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning {
+            health: Some(health),
+            ..m2_engine::tuning::VehicleTuning::default()
+        });
+        let id = physics.add_vehicle(&spec, Vec3::new(d, 0.1, 0.0), 0.0);
+        let mut vehicles = vec![ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+        }];
+        let mut player = Player::new(500.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        let at = Vec3::ZERO;
+        // The satellite bomb's reach, and the `Explosive` schema's default
+        // `MaxForce` (0x823EF9F0, 500) as the push.
+        let push = push.then_some(m2_engine::durability::BlastPush {
+            at,
+            radius: BOMB.0,
+            force: 500.0,
+        });
+        combat.bomb(&mut field, at, push);
+        physics.vehicle_velocity(id)
+    }
+
+    /// From the 360 code: a blast pushes every vehicle in its reach by its
+    /// `MaxForce` (0x8215C560 -> 0x8215CBC8), whole or wrecked by it; a
+    /// wreck has its death launch and nothing more (the alpha's own throw
+    /// of 4 m/s out and 6 m/s up times its nearness is gone).
+    #[test]
+    fn a_bomb_pushes_every_vehicle_in_reach_whole_or_wrecked() {
+        for d in [2.0, 5.0, 10.0, 18.0] {
+            let whole = bomb_throws(d, 1e6, true);
+            let wreck = bomb_throws(d, 10.0, true);
+            eprintln!(
+                "bomb {d} m: whole level {:.2} up {:.2}; wreck level {:.2} up {:.2}",
+                whole.with_y(0.0).length(),
+                whole.y,
+                wreck.with_y(0.0).length(),
+                wreck.y
+            );
+            // Pushed away from the bomb, whole too.
+            assert!(whole.x > 0.1, "{d}: {whole}");
+            // Without its push, the wreck has only its death launch.
+            let launch = bomb_throws(d, 10.0, false);
+            assert!(
+                launch.length() > 0.0 && wreck.x > launch.x,
+                "{d}: {wreck} {launch}"
+            );
+        }
+        // Past its reach, nothing.
+        assert_eq!(bomb_throws(BOMB.0 + 5.0, 1e6, true), Vec3::ZERO);
     }
 
     #[test]

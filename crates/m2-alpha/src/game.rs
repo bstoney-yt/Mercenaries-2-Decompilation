@@ -3553,8 +3553,9 @@ impl Game {
             match impact {
                 Impact::Bomb(_) => {
                     eprintln!("support: the bomb lands at {at:.1}");
-                    self.combat.bomb(&mut field, at);
                     let blasts = bomb_blasts(&world.index.template_db, at);
+                    self.combat
+                        .bomb(&mut field, at, blasts.first().map(|b| b.push));
                     self.combat.last_push = blasts.first().map(|b| b.push);
                     if let Some(light) = blast_light(&world.index.template_db, BOMB_BLAST) {
                         self.script_lights.push(light);
@@ -3569,7 +3570,11 @@ impl Game {
                         }
                     }
                 }
-                Impact::Final(_) => self.combat.final_strike(&mut field, at),
+                Impact::Final(_) => {
+                    let push = explosion(&world.index.template_db, &[combat::fx::FINAL])
+                        .map(|e| of_explosion(e, at).push);
+                    self.combat.final_strike(&mut field, at, push);
+                }
             }
             world
                 .destroyed
@@ -3621,8 +3626,14 @@ impl Game {
             // The first is the blast itself; the rest (its frag) reach
             // further with the same push.
             if let Some(&(radius, damage, least)) = blasts.first() {
-                self.combat
-                    .blast(&mut field, at, radius, damage, least, ids.first().copied());
+                self.combat.blast(
+                    &mut field,
+                    at,
+                    radius,
+                    damage,
+                    least,
+                    (ids.first().copied(), push),
+                );
             }
             for (&(radius, damage, least), &id) in blasts.iter().zip(&ids).skip(1) {
                 self.combat
