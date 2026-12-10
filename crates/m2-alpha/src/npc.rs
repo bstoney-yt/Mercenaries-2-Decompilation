@@ -666,6 +666,8 @@ pub struct FightClips {
     /// ([`FightClips::PRONE_DOWN`], [`FightClips::PRONE_UP`]).
     pub prone_down: Option<usize>,
     pub prone_up: Option<usize>,
+    /// Lying and firing, the whole body's loop ([`FightClips::PRONE_FIRE`]).
+    pub prone_fire: Option<usize>,
     /// Aiming crouched and standing, the shuffles round to the left and
     /// to the right ([`FightClips::CROUCH_SHUFFLES`]).
     pub crouch_shuffles: [Option<usize>; 2],
@@ -972,6 +974,13 @@ impl FightClips {
     /// clip fa4f4753 (from samples).
     pub const PRONE_UP: u32 = 0xfa4f_4753;
 
+    /// Lying and firing: `Prone` `FireWeapon` (from `FireWeapon`, back to
+    /// `Prone` `Idle` on `StopFiringWeapon`; the state table), its row
+    /// handle a94e2676, looping, `FullBody`, the one clip 86bb335a for
+    /// every weapon (from samples). Not ported: `Prone` `ReloadIdle`
+    /// (ded8adaf), as the alpha's soldiers do not reload.
+    pub const PRONE_FIRE: u32 = 0x86bb_335a;
+
     /// The crouched stance's shuffles round, standing aimed: entries 27
     /// and 28 of the crouched node's handle list (0x82B4DBC0, from the 360
     /// code), `Crouch_Aim_Shuffle_Left90` (84235d7e) and `..._Right90`
@@ -1125,6 +1134,7 @@ impl FightClips {
             prone: find(Self::PRONE),
             prone_down: find(Self::PRONE_DOWN),
             prone_up: find(Self::PRONE_UP),
+            prone_fire: find(Self::PRONE_FIRE),
             crouch_shuffles: Self::CROUCH_SHUFFLES.map(find),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
@@ -1467,6 +1477,7 @@ impl FightClips {
             self.prone,
             self.prone_down,
             self.prone_up,
+            self.prone_fire,
         ]
         .into_iter()
         .chain(self.aim_gaits)
@@ -4124,7 +4135,13 @@ impl Npc {
         if self.striking > 0.0 {
             // A blow or a stance change playing out.
         } else if let Some(clip) = clips.prone.filter(|_| self.rig.prone) {
-            // Lying, the one loop: no shuffle, no aim turned over it.
+            // Lying, the one loop: no shuffle, no aim turned over it;
+            // firing a burst, `Prone` `FireWeapon`'s loop
+            // ([`FightClips::PRONE_FIRE`]).
+            let clip = clips
+                .prone_fire
+                .filter(|_| self.fire_cycle.burst > 0.0)
+                .unwrap_or(clip);
             self.rig.play_gait(clip);
             self.rig.aim = None;
         } else {
@@ -9189,12 +9206,20 @@ pub(crate) mod tests {
         for c in [4, 8, 9] {
             assert!(clips.all().any(|a| a == c));
         }
-        let three = [
+        let mut four = vec![
             FightClips::PRONE,
             FightClips::PRONE_DOWN,
             FightClips::PRONE_UP,
+            FightClips::PRONE_FIRE,
         ];
-        assert!(three[0] != three[1] && three[1] != three[2] && three[0] != three[2]);
+        four.sort_unstable();
+        four.dedup();
+        assert_eq!(four.len(), 4);
+        let firing = FightClips {
+            prone_fire: Some(10),
+            ..FightClips::default()
+        };
+        assert!(firing.all().any(|c| c == 10));
         let mut npc = Npc::new(
             0,
             &rig(),
