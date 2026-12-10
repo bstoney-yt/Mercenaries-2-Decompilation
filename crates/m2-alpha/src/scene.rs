@@ -4342,6 +4342,17 @@ impl Scene {
                     w.model.draw(queue, body * *at);
                 }
             }
+            // Setting the C4 off, the detonator is in her left hand
+            // ([`crate::combat::Combat::detonator_model`]).
+            if !player.down
+                && player.detonating.is_some()
+                && let Some(m) = fight.detonator_model()
+                && let Some(w) = self.arsenal.by_model.get(&m)
+                && let Some(node) = crate::combat::left_attach(&rig.skeleton)
+                && let Some(at) = nodes.get(node)
+            {
+                w.model.draw(queue, body * *at);
+            }
             // What she carries but doesn't hold hangs on her back (not
             // seated: it would go through the seat's back, and the one
             // she holds isn't drawn there either).
