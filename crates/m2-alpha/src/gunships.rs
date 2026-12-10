@@ -190,6 +190,8 @@ struct Gunship {
     leaving: bool,
     /// Its watch on her: her record's +0x8C.
     watch: Watch,
+    /// Where it last saw her: its idle goal once it has lost her.
+    last_seen: Option<Vec3>,
 }
 
 /// How long a pilot has gone without sensing her: her record's +0x8C,
@@ -298,6 +300,7 @@ impl Gunships {
             velocity: toward * COMING + Vec3::Y * COMING_UP,
             leaving: false,
             watch: Watch::default(),
+            last_seen: None,
         });
         self.sent += 1;
         entity
@@ -404,6 +407,9 @@ impl Gunships {
                         physics.line_clear(a, end, Some(id))
                     })
             });
+            if unseen == 0.0 {
+                g.last_seen = Some(her);
+            }
             let round_speed = v
                 .spec
                 .armed
@@ -420,6 +426,12 @@ impl Gunships {
                 if g.leaving {
                     let ahead = Vec3::new(pilot.heading.sin(), 0.0, pilot.heading.cos());
                     pilot.fly_round_to(at + ahead * 1000.0, 1.0, true, true, size, &mut sight, dt)
+                } else if lost_her(unseen) {
+                    // No target: the planner's one task left for a pilot
+                    // at the controls is `HeliIdle` (goal 54); it goes to
+                    // where it last saw her and hovers there.
+                    let goal = g.last_seen.unwrap_or(at);
+                    pilot.idle(goal, None, None, &mut rand, dt)
                 } else {
                     let target = AttackTarget {
                         at: her,
@@ -455,9 +467,36 @@ impl Gunships {
     }
 }
 
+/// Whether a pilot has lost her: her record, unrefreshed for its lifetime
+/// ([`m2_engine::ai_sense::RECORD_LIFETIME`], 30 s), is gone, so its mind
+/// has no target and `HeliAttack` (which needs one, condition 44) gives
+/// way to `HeliIdle` (conditions 6, 7, 10; goal 54; `ai-planner.md`).
+/// Inferred: the pilot's record of her lasts as a soldier's does.
+pub fn lost_her(unseen: f32) -> bool {
+    unseen >= m2_engine::ai_sense::RECORD_LIFETIME
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pilot_that_has_not_seen_her_for_30_s_idles() {
+        assert!(!lost_her(29.9));
+        assert!(lost_her(30.0));
+        let mut w = Watch::default();
+        let mut t = 0.0;
+        for _ in 0..301 {
+            t = w.tick(0.1, || false);
+        }
+        assert!(lost_her(t));
+        // Seen again at its next look: back on her.
+        let mut back = t;
+        for _ in 0..11 {
+            back = w.tick(0.1, || true);
+        }
+        assert!(!lost_her(back));
+    }
 
     // Her record's +0x8C: looked for once a second, 0 while a look found
     // her, counting up by the think while none has.
