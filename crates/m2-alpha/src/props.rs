@@ -909,6 +909,7 @@ impl Props {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
                 breakup: None,
+                sent_off: None,
                 members: Vec::new(),
                 gate: None,
             }),
