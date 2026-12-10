@@ -341,6 +341,9 @@ pub struct Bash {
     /// Laid over her legs by the row's partitions ([`Moves::bash_layers`]),
     /// else played whole.
     layered: bool,
+    /// She may still move: the human state table's action allows it
+    /// (its first word `TRUE` or `MOVEONLY`, flag +0x21).
+    moves: bool,
 }
 
 /// Where she is in a jump.
@@ -519,6 +522,9 @@ pub struct Player {
     /// A melee bash, while she bashes: she stands, facing the camera's
     /// way.
     pub bashing: Option<Bash>,
+    /// Setting off her C4: the detonate clip and seconds into it, over
+    /// her upper body ([`Player::start_detonate`]).
+    pub detonating: Option<(usize, f32)>,
     /// The launcher is up (not the rifle): it rides on her shoulder.
     pub launcher: bool,
     /// Down (out of health, or knocked down): she lies where she fell.
@@ -656,6 +662,7 @@ impl Player {
                 self.aiming = false;
                 self.throwing = None;
                 self.bashing = None;
+                self.detonating = None;
                 self.picking = None;
                 self.subduing = None;
                 self.leap = Leap::No;
@@ -794,6 +801,7 @@ impl Player {
             throwing: None,
             throw_clip: None,
             bashing: None,
+            detonating: None,
             launcher: false,
             down: false,
             tossed: false,
@@ -867,6 +875,7 @@ impl Player {
         self.jump_queued = false;
         self.throwing = None;
         self.bashing = None;
+        self.detonating = None;
         self.switching = None;
         self.picking = None;
         self.subduing = None;
@@ -976,6 +985,7 @@ impl Player {
         self.jump_queued = false;
         self.throwing = None;
         self.bashing = None;
+        self.detonating = None;
         self.picking = None;
         self.subduing = None;
         self.reloading = None;
@@ -1031,6 +1041,31 @@ impl Player {
         Some(release)
     }
 
+    /// Plays her setting off her C4 over her upper body: the detonate
+    /// action's clip for what she holds ([`crate::held::Held::detonate`]),
+    /// laid on by its row's partitions (`UpperBody` over 0x7467CD6E,
+    /// [`crate::held::Moves::detonate_layers`]). `false` without either,
+    /// or while she throws or bashes.
+    ///
+    /// From the 360 code: pressing fire with the detonator (a weapon of
+    /// kind 2) posts the detonate action to her (`Weapon_StartFire`
+    /// 0x82283070). Inferred: the charges still go off at the press, as
+    /// before; when in the clip the 360 sets them off is not traced.
+    pub fn start_detonate(&mut self) -> bool {
+        if self.throwing.is_some() || self.bashing.is_some() || self.moves.detonate_layers.is_none()
+        {
+            return false;
+        }
+        let Some(clip) = self.moves.of(self.shown.class).and_then(|h| h.detonate) else {
+            return false;
+        };
+        if let Some(c) = self.model.as_ref().and_then(|(_, r)| r.clips.get(clip)) {
+            eprintln!("anim: detonate {:08x}", c.hash);
+        }
+        self.detonating = Some((clip, 0.0));
+        true
+    }
+
     /// Starts changing the clip of what she holds: its class's
     /// `ReloadRun` on the move, else its `ReloadIdle` ([`crate::held`]),
     /// over her upper body. The clip's seconds, or `None` without one or
@@ -1076,7 +1111,19 @@ impl Player {
         // The 360's `Upright` `MeleeBash` row lays the bash on the upper
         // body over the locomotion (`UpperBody` over `LowerBody`); played
         // over her legs each tick ([`Player::step`]'s upper-body clips).
-        let layered = self.moves.bash_layers.is_some();
+        // The low bash's row is whole-body (no `MeleeBashLow` row lays it
+        // over the legs).
+        let layered = !low && self.moves.bash_layers.is_some();
+        // From the 360 code: a person's wanted move is cleared after each
+        // control message unless the action's flag +0x21 is set
+        // (`HumanPhys_OnMessage` 0x82178630). From samples: `Upright`
+        // `MeleeBash` sets it, `MeleeBashLow` does not.
+        let moves = self.moves.states.as_deref().is_some_and(|t| {
+            let action = if low { "MeleeBashLow" } else { "MeleeBash" };
+            t.stance("Upright")
+                .and_then(|s| s.action(action))
+                .is_some_and(|a| a.flag_0x21)
+        });
         if !layered {
             rig.animator.set_upper(None);
             // From its start, even when it was the last thing played.
@@ -1092,6 +1139,7 @@ impl Player {
             clip,
             low,
             layered,
+            moves,
         });
         Some(hit)
     }
@@ -1490,6 +1538,10 @@ impl Player {
         };
         // Bashing or picking a weapon up, she stands.
         let bashing = self.bashing.is_some() || self.picking.is_some() || self.subduing.is_some();
+        // A bash whose action lets her move leaves her pace to the stick.
+        let held_still = self.bashing.is_some_and(|b| !b.moves)
+            || self.picking.is_some()
+            || self.subduing.is_some();
         // The stick picks her pace, as the 360 player's does: its own
         // length, the walk key standing for its lightest push (0.25,
         // the least the 360's player control passes on); the full push
@@ -1506,7 +1558,7 @@ impl Player {
         };
         let align = Vec2::new(self.facing.sin(), self.facing.cos()).dot(self.way);
         let (picked, speed) = on_foot::pace(&self.motion, push, intent.sprint, align, self.aiming);
-        let speed = if bashing || held { 0.0 } else { speed };
+        let speed = if held_still || held { 0.0 } else { speed };
         self.pace = if speed > 0.0 { picked } else { Pace::Still };
         if held && stick.dot(self.way) < 1e-4 {
             // Dropping into the crouch with the stick not pushed the way
@@ -1515,7 +1567,7 @@ impl Player {
             self.run_stop.hurry();
         }
         let speed = self.start.step(speed, dt);
-        if !held && !bashing {
+        if !held && !held_still {
             self.way = on_foot::swing(self.way, stick, dt);
         }
         let (slide, stop) = self
@@ -2076,6 +2128,17 @@ impl Player {
             {
                 rig.animator.upper_at(b.clip, mask, b.time);
                 rig.two_handed = false;
+            }
+            // Setting off the C4, likewise.
+            if let Some((clip, t)) = &mut self.detonating {
+                *t += dt;
+                match self.moves.detonate_layers.clone() {
+                    Some(mask) if *t < rig.clips[*clip].info.duration => {
+                        rig.animator.upper_at(*clip, mask, *t);
+                        rig.two_handed = false;
+                    }
+                    _ => self.detonating = None,
+                }
             }
             // A throw plays over the upper body, whatever the legs do.
             match (self.throwing, self.throw_clip, rig.layers.clone()) {
@@ -3560,6 +3623,65 @@ mod tests {
         assert_eq!(p.start_bash(false), Some(0.3));
         assert_eq!(current(&p), before);
         assert_eq!(p.bashing.map(|b| b.layered), Some(true));
+    }
+
+    #[test]
+    fn she_moves_through_a_high_bash_and_stands_for_a_low_one() {
+        use m2_assets::human_states::{Action, HumanStates, Stance};
+        let action = |name: &str, moves: bool| Action {
+            name: name.to_owned(),
+            flag_0x21: moves,
+            ..Action::default()
+        };
+        let states = HumanStates {
+            stances: vec![Stance {
+                name: "Upright".to_owned(),
+                actions: vec![action("MeleeBash", true), action("MeleeBashLow", false)],
+            }],
+            ..HumanStates::default()
+        };
+        let rig = crate::npc::tests::rig();
+        let n = rig.skeleton.name_hashes.len();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.clips.bash = Some((1, 0.3));
+        p.clips.bash_low = Some((1, 0.3));
+        p.moves.states = Some(std::sync::Arc::new(states));
+        p.moves.bash_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&vec![true; n]),
+        ));
+        p.model = Some((crate::npc::tests::empty_model(), rig));
+        p.start_bash(false);
+        let b = p.bashing.unwrap();
+        assert!(b.moves && b.layered);
+        p.bashing = None;
+        p.start_bash(true);
+        let b = p.bashing.unwrap();
+        assert!(!b.moves && !b.layered);
+    }
+
+    #[test]
+    fn setting_off_the_c4_plays_over_her_upper_body_by_its_row() {
+        let rig = crate::npc::tests::rig();
+        let n = rig.skeleton.name_hashes.len();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.model = Some((crate::npc::tests::empty_model(), rig));
+        p.moves = crate::held::tests::moves();
+        p.shown = InHand::default();
+        // No row partitions: nothing plays.
+        assert!(!p.start_detonate());
+        p.moves.detonate_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&vec![true; n]),
+        ));
+        // The class held gets a detonate clip.
+        let class = p.shown.class;
+        let held = p.moves.held.iter_mut().find(|h| h.class == class);
+        held.expect("a rifle's moves").detonate = Some(2);
+        assert!(p.start_detonate());
+        assert_eq!(p.detonating, Some((2, 0.0)));
+        // Not while a throw is out.
+        p.detonating = None;
+        p.throwing = Some(0.1);
+        assert!(!p.start_detonate());
     }
 
     #[test]

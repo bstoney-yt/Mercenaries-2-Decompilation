@@ -658,9 +658,14 @@ pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Dr
 /// `MeleeBash`, `ReloadIdle`, `ReloadRun`, `ThrowGrenadeIdle` and
 /// `ThrowGrenadeRun`).
 pub fn action_masks(actions: &AnimationTable, stance: &str, action: &str) -> Option<(u32, u32)> {
+    action_masks_of(actions, crate::name_hash(stance), crate::name_hash(action))
+}
+
+/// [`action_masks`] by the stance's and action's hashes.
+pub fn action_masks_of(actions: &AnimationTable, stance: u32, action: u32) -> Option<(u32, u32)> {
     let row = actions.lookup_row(&[
-        ("Stance", Some(crate::name_hash(stance))),
-        ("Action", Some(crate::name_hash(action))),
+        ("Stance", Some(stance)),
+        ("Action", Some(action)),
         ("AimState", None),
         ("Tandem", None),
         ("Seat", None),
@@ -716,6 +721,29 @@ pub fn handle_clip_using(
 ) -> Option<CharacterClip> {
     handle_rows(table, handle, (in_use, ANY), who, equipment, None, fits)
 }
+
+/// As [`handle_clip_using`], with the item in use named too (`in_use`:
+/// its class and name hashes): rows such as the C4 detonator's
+/// (`InUseEquipmentName` `C4 Detonator`) name it.
+pub fn handle_clip_in_use(
+    table: &AnimationTable,
+    handle: u32,
+    who: (u32, u32),
+    equipment: u32,
+    in_use: (u32, u32),
+    fits: impl Fn(u32) -> bool,
+) -> Option<CharacterClip> {
+    handle_rows(table, handle, in_use, who, equipment, None, fits)
+}
+
+/// The stance and action table's action that sets off the C4 she has
+/// placed (its rows' clips have the `C4 Detonator` in use; the name is
+/// not recovered).
+///
+/// From the 360 code: `Weapon_StartFire` 0x82283070 posts it to the
+/// person (bus 0x8323F3C8) for a weapon whose kind (+0x26, top two bits)
+/// is 2, where kind 1 posts `GrabGrenade`.
+pub const DETONATE_ACTION: u32 = 0x0798_a42d;
 
 /// As [`action_handle`] for an action the table splits by
 /// `ActionDirection` (`direction`: the hash of `Front`, `Back`, `Left`
