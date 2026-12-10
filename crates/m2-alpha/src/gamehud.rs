@@ -1018,6 +1018,16 @@ pub fn flash_key(key: egui::Key) -> Option<i32> {
     })
 }
 
+/// Flash's Shift (key code 16) going down or up, from whether Shift is
+/// held now (`now`) against last frame (`was`, updated). egui reports
+/// Shift only as a modifier, with no key event of its own, so without
+/// this the movies never saw it (the PDA's B, cancel, is Shift: U5 play
+/// check).
+pub fn shift_edge(was: &mut bool, now: bool) -> Option<(i32, bool)> {
+    const SHIFT: i32 = 16;
+    (std::mem::replace(was, now) != now).then_some((SHIFT, now))
+}
+
 /// A value passed between the mission's scripts and the HUD's, which run
 /// in Lua states of their own: what a table of plain values holds, and
 /// guids (functions and other userdata are left out). The states agree
@@ -6535,6 +6545,15 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_held_reaches_the_movies_as_key_16_down_then_up() {
+        let mut was = false;
+        assert_eq!(shift_edge(&mut was, false), None);
+        assert_eq!(shift_edge(&mut was, true), Some((16, true)));
+        assert_eq!(shift_edge(&mut was, true), None);
+        assert_eq!(shift_edge(&mut was, false), Some((16, false)));
+    }
 
     /// The mission's call on the PDA is made on the HUD's own PDA, as the
     /// scripts made it.

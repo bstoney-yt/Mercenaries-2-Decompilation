@@ -892,73 +892,7 @@ impl Breakup {
         if chunks.is_empty() {
             return None;
         }
-        let lod = (lod..model.info.lod_count.max(lod + 1))
-            .find(|&l| model.has_lod(l))
-            .unwrap_or(lod);
-        let rest: Vec<Mat4> = (0..model.nodes.len())
-            .map(|n| model.node_to_model(n as u16).unwrap_or(Mat4::IDENTITY))
-            .collect();
-        // The chunk a node goes with: itself, or the nearest above it.
-        let chunk_of = |n: u16| {
-            let mut at = Some(n);
-            for _ in 0..=model.nodes.len() {
-                let here = at?;
-                if chunks.contains(&here) {
-                    return Some(here);
-                }
-                at = model.nodes.get(usize::from(here))?.parent;
-            }
-            None
-        };
-        // Each chunk's geometry, in its own node's space.
-        let mut bounds: HashMap<u16, (Vec3, Vec3)> = HashMap::new();
-        for (segment, geometry) in model.lod(lod) {
-            if geometry.kind == GeometryKind::Skin {
-                continue;
-            }
-            let Some(chunk) = chunk_of(segment.node) else {
-                continue;
-            };
-            let to_chunk = rest[usize::from(chunk)].inverse() * rest[usize::from(segment.node)];
-            for group in &geometry.groups {
-                let Some(pos) = group
-                    .decl
-                    .find(DeclUsage::Position, 0)
-                    .and_then(|e| group.vertices.read(e))
-                else {
-                    continue;
-                };
-                let b = bounds
-                    .entry(chunk)
-                    .or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
-                for p in pos {
-                    let v = to_chunk.transform_point3(Vec3::new(p[0], p[1], p[2]));
-                    *b = (b.0.min(v), b.1.max(v));
-                }
-            }
-        }
-        let mut pieces = Vec::new();
-        for &n in &chunks {
-            let Some(&(lo, hi)) = bounds.get(&n) else {
-                continue;
-            };
-            let from_model = rest[usize::from(n)].inverse();
-            if !from_model.is_finite() || !lo.cmple(hi).all() || !(hi - lo).is_finite() {
-                continue;
-            }
-            let half = ((hi - lo) * 0.5).max(Vec3::splat(LOOSE_HALF));
-            let shape = r::SharedShape::cuboid(half.x, half.y, half.z);
-            pieces.push(LoosePiece {
-                node: Some(n),
-                shape: r::SharedShape::compound(vec![(
-                    pose((lo + hi) * 0.5, Quat::IDENTITY),
-                    shape,
-                )]),
-                mass: loose_mass(8.0 * half.x * half.y * half.z * CHUNK_DENSITY),
-                material: BodyMaterial::DEBRIS,
-                from_model,
-            });
-        }
+        let (pieces, rest, _) = chunk_pieces(model, &chunks, lod);
         // Points with nothing drawn on or under them: locators.
         let empty = |n: u16| {
             !model.segments.iter().any(|s| s.node == n)
@@ -975,6 +909,287 @@ impl Breakup {
             pieces: Loose::with_pieces(model, pieces, true, rest)?,
             points,
         })
+    }
+}
+
+/// A flying piece for each of `chunks` (nodes), a box round the geometry
+/// under it (but under another of them) at `lod` or the next level
+/// present, and each node's place in the model at rest.
+fn chunk_pieces(
+    model: &Model<'_>,
+    chunks: &[u16],
+    lod: u32,
+) -> (Vec<LoosePiece>, Vec<Mat4>, Vec<f32>) {
+    let lod = (lod..model.info.lod_count.max(lod + 1))
+        .find(|&l| model.has_lod(l))
+        .unwrap_or(lod);
+    let rest: Vec<Mat4> = (0..model.nodes.len())
+        .map(|n| model.node_to_model(n as u16).unwrap_or(Mat4::IDENTITY))
+        .collect();
+    // The chunk a node goes with: itself, or the nearest above it.
+    let chunk_of = |n: u16| {
+        let mut at = Some(n);
+        for _ in 0..=model.nodes.len() {
+            let here = at?;
+            if chunks.contains(&here) {
+                return Some(here);
+            }
+            at = model.nodes.get(usize::from(here))?.parent;
+        }
+        None
+    };
+    // Each chunk's geometry, in its own node's space.
+    let mut bounds: HashMap<u16, (Vec3, Vec3)> = HashMap::new();
+    for (segment, geometry) in model.lod(lod) {
+        if geometry.kind == GeometryKind::Skin {
+            continue;
+        }
+        let Some(chunk) = chunk_of(segment.node) else {
+            continue;
+        };
+        let to_chunk = rest[usize::from(chunk)].inverse() * rest[usize::from(segment.node)];
+        for group in &geometry.groups {
+            let Some(pos) = group
+                .decl
+                .find(DeclUsage::Position, 0)
+                .and_then(|e| group.vertices.read(e))
+            else {
+                continue;
+            };
+            let b = bounds
+                .entry(chunk)
+                .or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
+            for p in pos {
+                let v = to_chunk.transform_point3(Vec3::new(p[0], p[1], p[2]));
+                *b = (b.0.min(v), b.1.max(v));
+            }
+        }
+    }
+    let mut pieces = Vec::new();
+    let mut extents = Vec::new();
+    for &n in chunks {
+        let Some(&(lo, hi)) = bounds.get(&n) else {
+            continue;
+        };
+        let from_model = rest[usize::from(n)].inverse();
+        if !from_model.is_finite() || !lo.cmple(hi).all() || !(hi - lo).is_finite() {
+            continue;
+        }
+        let half = ((hi - lo) * 0.5).max(Vec3::splat(LOOSE_HALF));
+        let shape = r::SharedShape::cuboid(half.x, half.y, half.z);
+        extents.push((hi - lo).max_element());
+        pieces.push(LoosePiece {
+            node: Some(n),
+            shape: r::SharedShape::compound(vec![(pose((lo + hi) * 0.5, Quat::IDENTITY), shape)]),
+            mass: loose_mass(8.0 * half.x * half.y * half.z * CHUNK_DENSITY),
+            material: BodyMaterial::DEBRIS,
+            from_model,
+        });
+    }
+    (pieces, rest, extents)
+}
+
+/// The parts a model's state machines send off as objects of their own
+/// (`CreateObject`, [`StateActs::creates`](m2_assets::model::StateActs::creates)):
+/// each made a body or a falling point as the 360's `_DebrisPhysics`
+/// makes it.
+///
+/// From the 360 code (`StateOp_CreateObject` 0x82230030): the template
+/// the key resolves is made at the bone (the other bone when the command
+/// names one, else the part's) with the parent object and the part's node
+/// in its spawn record, so the new object is the part going off. From
+/// samples: the `DebrisTemplate`s it makes (`debris_stone_lrg`, ...)
+/// have no `ModelName` of their own. Inferred: it is drawn as the
+/// parent's part.
+///
+/// From the 360 code (`DebrisPhysics_Activate` 0x823FD540): an object
+/// with `_DebrisPhysics` whose model's largest extent is at least
+/// [`DEBRIS_BODY_MIN`] becomes a body (kind 14) of its model's `PHY2`
+/// bodies (0x821831B0), weighing its `_DebrisPhysics` `Mass` (the
+/// record's first field, -1 when not given: the bodies' own, 0x8218B728);
+/// a smaller one becomes a point on the list 0x83174FD0, which
+/// `Ballistic_Step` (0x8218B8D0) drops at [`DEBRIS_POINT_GRAVITY`] with
+/// no collision. Either starts at the speed of its `InitialVelocity`, if
+/// any (none here: the spawn gives none). Here the `PHY2` bodies under
+/// the part's node make its shape and mass; a part with none flies as a
+/// box round its geometry (invented: stone's mass, as [`Breakup`]'s).
+pub struct SentOff {
+    pieces: Loose,
+    /// Per piece: smaller than [`DEBRIS_BODY_MIN`] across (a point).
+    small: Vec<bool>,
+    /// Per piece: its shape and mass are its `PHY2` bodies'.
+    bodied: Vec<bool>,
+}
+
+/// Where an object made at node `k` of a model starts, the model placed at
+/// `placed` with its nodes at `nodes` (model space): against its root
+/// node, as `StateOp_CreateObject` 0x82230030 places it ([`SentOff::piece`]).
+fn spawn_place(placed: Mat4, nodes: &[Mat4], k: usize) -> Option<Mat4> {
+    let root = nodes.first()?.inverse();
+    let at = placed * root * *nodes.get(k)?;
+    at.is_finite().then_some(at)
+}
+
+/// The least largest extent (m) of a debris object's model that makes it
+/// a body; smaller, it is a falling point. From the 360 code:
+/// `DebrisPhysics_Activate` 0x823FD540 against 0x820DABDC.
+pub const DEBRIS_BODY_MIN: f32 = 0.25;
+
+/// How fast a debris point falls (m/s²): `Ballistic_Step` 0x8218B8D0
+/// takes 9.0 off its vertical speed each second.
+pub const DEBRIS_POINT_GRAVITY: f32 = 9.0;
+
+impl fmt::Debug for SentOff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentOff")
+            .field("pieces", &self.pieces)
+            .finish()
+    }
+}
+
+impl SentOff {
+    /// `model`'s parts sent off, `None` unless it has any.
+    pub fn of(model: &Model<'_>, phy2: Option<&Phy2>, lod: u32) -> Option<Self> {
+        let states = model.states.as_ref()?;
+        let mut nodes: Vec<u16> = states
+            .machines
+            .iter()
+            .flat_map(|m| &m.acts)
+            .flat_map(|a| &a.creates)
+            .map(|c| c.1)
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        if nodes.is_empty() {
+            return None;
+        }
+        let (mut pieces, rest, extents) = chunk_pieces(model, &nodes, lod);
+        let small = extents.iter().map(|&e| e < DEBRIS_BODY_MIN).collect();
+        let mut bodied = vec![false; pieces.len()];
+        if let Some(p) = phy2 {
+            // The sent part a node goes with: itself, or the nearest above.
+            let part_of = |n: u16| {
+                let mut at = Some(n);
+                for _ in 0..=model.nodes.len() {
+                    let here = at?;
+                    if nodes.contains(&here) {
+                        return Some(here);
+                    }
+                    at = model.nodes.get(usize::from(here))?.parent;
+                }
+                None
+            };
+            for (i, piece) in pieces.iter_mut().enumerate() {
+                let Some(n) = piece.node else { continue };
+                let mut boxes = Vec::new();
+                let (mut kg, mut material) = (0.0, None);
+                for (b, body) in p.bodies.iter().enumerate() {
+                    let Some(on) = p
+                        .parts
+                        .iter()
+                        .find(|q| q.body == Some(b))
+                        .and_then(|q| u16::try_from(q.node).ok())
+                        .filter(|&x| usize::from(x) < rest.len())
+                    else {
+                        continue;
+                    };
+                    if part_of(on) != Some(n) {
+                        continue;
+                    }
+                    let to = rest[usize::from(n)].inverse() * rest[usize::from(on)];
+                    boxes.extend(
+                        (0..p.shapes.len())
+                            .filter(|&k| p.body_of(k) == Some(b))
+                            .filter_map(|k| shape_box(p, k, to)),
+                    );
+                    kg += body.mass;
+                    material.get_or_insert(BodyMaterial::of(body));
+                }
+                if !boxes.is_empty() {
+                    piece.shape = r::SharedShape::compound(boxes);
+                    piece.mass = loose_mass(kg);
+                    piece.material = material.unwrap_or(BodyMaterial::DEBRIS);
+                    bodied[i] = true;
+                }
+            }
+        }
+        Some(Self {
+            pieces: Loose::with_pieces(model, pieces, true, rest)?,
+            small,
+            bodied,
+        })
+    }
+
+    /// Whether piece `i` is a falling point (smaller than
+    /// [`DEBRIS_BODY_MIN`] across), not a body.
+    pub fn is_point(&self, i: usize) -> bool {
+        self.small.get(i).copied().unwrap_or(false)
+    }
+
+    /// Piece `i`'s box sides along its node's axes, metres.
+    pub fn extent(&self, i: usize) -> Vec3 {
+        self.pieces
+            .pieces
+            .get(i)
+            .map_or(Vec3::ZERO, LoosePiece::extent)
+    }
+
+    /// Whether piece `i`'s shape and mass are its `PHY2` bodies'.
+    pub fn is_bodied(&self, i: usize) -> bool {
+        self.bodied.get(i).copied().unwrap_or(false)
+    }
+
+    /// The piece part `node` flies as, and where it starts with the model
+    /// placed at `placed`: at node `at` (the command's other bone) if
+    /// given, else its own, taken against the root node.
+    /// `posed` is the model's nodes where it is drawn now (model space),
+    /// if it is posed; else they are at rest.
+    ///
+    /// From the 360 code (`StateOp_CreateObject` 0x82230030): the new
+    /// object's transform is the object's, times the inverse of the model
+    /// instance's current transform for its root bone slot (+0x2A4), times
+    /// the bone's (0x82426F40). 0x828563B8 inverts a transform (position
+    /// and quaternion) and 0x828564D0 composes two (labelled
+    /// `Quat_FromDir` and `Quat_FromDirUp` before). Verb 0xC20AB66F
+    /// (0x82230378) moves the root slot. From samples: 12,776 state
+    /// scripts in 1,114 models call it, each naming a bone (2,182
+    /// names), seen in the state a sent-off object starts in
+    /// (`DebrisState`). Inferred: it names the part, so the new object is
+    /// drawn with the part at its origin, as [`posed`](Self::posed) draws
+    /// it; and a whole object's root slot is its first node.
+    pub fn piece(
+        &self,
+        node: u16,
+        at: Option<u16>,
+        placed: Mat4,
+        posed: Option<&[Mat4]>,
+    ) -> Option<(usize, &LoosePiece, Mat4)> {
+        let i = self
+            .pieces
+            .pieces
+            .iter()
+            .position(|q| q.node == Some(node))?;
+        let k = usize::from(at.unwrap_or(node));
+        let start = spawn_place(placed, posed.unwrap_or(&self.pieces.rest), k)?;
+        Some((i, &self.pieces.pieces[i], start))
+    }
+
+    /// Each node's place in the model (as
+    /// [`GpuModel::draw_flying`](crate::GpuModel::draw_flying) takes),
+    /// piece `i` where `now` (world space) has it, the model placed at
+    /// `placed`; and which nodes go with it.
+    pub fn posed(&self, i: usize, placed: Mat4, now: Mat4) -> (Vec<Mat4>, Vec<bool>) {
+        let back = placed.inverse();
+        let piece = &self.pieces.pieces[i];
+        self.pieces
+            .rest
+            .iter()
+            .zip(&self.pieces.owner)
+            .map(|(&rest, &owner)| match owner == Some(i) {
+                true => (back * now * piece.from_model * rest, true),
+                false => (rest, false),
+            })
+            .unzip()
     }
 }
 
@@ -1933,6 +2148,9 @@ struct VehicleBody {
     /// ([`Physics::drive`]), which they push it with each step
     /// ([`push_axles`]).
     axles: [Axle; 2],
+    /// The coefficients its axles last drove with ([`ease_axles`]), none
+    /// before its first drive.
+    driven: [Axle; 2],
     /// How well it stands on the ground under it now ([`Tyres::footing`];
     /// 1 on the flat).
     footing: f32,
@@ -2324,6 +2542,44 @@ impl Rotor {
         }
         out
     }
+}
+
+/// How much of its last coefficients an axle keeps each step, the first
+/// time the game's wheels are worked (from the 360 code: 0x8219FB08's
+/// static 0x8387C0F8, set from 0x820D3254 and 0x820D9EDC), unless that
+/// first wheel brakes.
+pub const WHEEL_EASE: f32 = 0.9;
+pub const WHEEL_EASE_BRAKING: f32 = 0.5;
+
+/// A wheeled vehicle's axles' coefficients this step, `target` as its
+/// driver works them, eased from the ones it last drove with (`last`;
+/// 0 before its first). From the 360 code (0x8219FB08): one easing `s`
+/// for the whole game (`ease`, a static at 0x8387C0F8), set by the first
+/// wheel ever worked ([`WHEEL_EASE`], or [`WHEEL_EASE_BRAKING`] if it
+/// brakes), and 0 for good once any wheel's target along falls below its
+/// last; each coefficient is `(1 - s) x target + s x last`. Inferred: the
+/// port's axle stands for its wheels (the code works each wheel, then
+/// averages them by axle).
+fn ease_axles(
+    ease: &mut Option<f32>,
+    braking: bool,
+    last: [Axle; 2],
+    target: [Axle; 2],
+) -> [Axle; 2] {
+    let s = ease.get_or_insert(if braking {
+        WHEEL_EASE_BRAKING
+    } else {
+        WHEEL_EASE
+    });
+    let mut out = target;
+    for (o, (l, t)) in out.iter_mut().zip(last.iter().zip(&target)) {
+        if t.along < l.along {
+            *s = 0.0;
+        }
+        o.along = (1.0 - *s) * t.along + *s * l.along;
+        o.across = (1.0 - *s) * t.across + *s * l.across;
+    }
+    out
 }
 
 /// One axle's tyres as its driver works them ([`Tyres`]): its coefficient
@@ -3881,8 +4137,73 @@ struct Ragdoll {
     offsets: Vec<Mat4>,
 }
 
+/// How often a fast-mover sweep looks: on one call in three (from the
+/// 360 code, 0x821A0E90's counter 0, 1, 2).
+pub const SWEEP_PERIOD: u32 = 3;
+/// How far ahead a sweep looks, as a share of a step's move (0x820F9644).
+pub const SWEEP_AHEAD: f32 = 3.75;
+/// A sweep's size: this share of its body's thinnest extent (0x820D9EDC).
+pub const SWEEP_SIZE: f32 = 0.5;
+
+/// A body's fast-mover sweep (anti-tunnelling).
+///
+/// From the 360 code. Each object rebuild (0x821831B0) gives each of its
+/// bodies a sweep (0x82183FC8 -> 0x821A0A78), sized at half the smallest
+/// side of the body's box ([`SWEEP_SIZE`]). Its update (0x821A0E90)
+/// looks on one call in three ([`SWEEP_PERIOD`]): when the body's speed x
+/// the step x [`SWEEP_AHEAD`] is over its size (and over 0), and it has
+/// moved less than 10 m (squared 100, 0x820D9F18) since it last looked,
+/// it casts from there to where it is and keeps the plane it hits, which
+/// its step (0x821A0C00) then keeps the body's next move from crossing.
+/// Otherwise it keeps nothing, and the body moves freely.
+///
+/// Inferred: Rapier's continuous collision stands in for the cast and the
+/// plane limit (vector code not decoded), switched on for a body only
+/// while its sweep's rule says it is moving fast enough to look, and
+/// decided on the same one call in three.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sweep {
+    /// Metres.
+    pub size: f32,
+    /// Calls since it last looked.
+    pub count: u32,
+}
+
+impl Sweep {
+    /// A sweep for a body whose box is `extents` (metres, each side).
+    pub fn of(extents: Vec3) -> Self {
+        Self {
+            size: SWEEP_SIZE * extents.min_element().max(0.0),
+            count: 0,
+        }
+    }
+
+    /// Whether a body moving at `speed` (m/s) over steps of `dt` seconds
+    /// is fast enough for it to look.
+    pub fn looks(&self, speed: f32, dt: f32) -> bool {
+        let ahead = speed * dt * SWEEP_AHEAD;
+        ahead > self.size && ahead > 0.0
+    }
+
+    /// One call: `Some(fast)` on the call it decides (the first, and one
+    /// in [`SWEEP_PERIOD`] after), `None` between.
+    pub fn call(&mut self, speed: f32, dt: f32) -> Option<bool> {
+        let decide = self.count == 0;
+        self.count = (self.count + 1) % SWEEP_PERIOD;
+        decide.then(|| self.looks(speed, dt))
+    }
+}
+
+/// The landing clearance shape's height and skin, metres (from the 360
+/// code: 0x820BB468 and 0x82B43174, [`Physics::disc_meets_below`]).
+pub const LANDING_DISC_HEIGHT: f32 = 0.1;
+pub const LANDING_DISC_SKIN: f32 = 0.05;
+
 /// The physics world.
 pub struct Physics {
+    /// The wheels' easing, one for the whole game ([`ease_axles`]): unset
+    /// until the first wheeled vehicle drives.
+    wheel_ease: Option<f32>,
     world: r::PhysicsWorld,
     statics: HashMap<StaticKey, r::ColliderHandle>,
     /// What each static collider belongs to.
@@ -3912,6 +4233,9 @@ pub struct Physics {
     /// Whether [`hold_ragdolls_together`](Self::hold_ragdolls_together)
     /// runs (on; off only to measure what it holds).
     hold_ragdolls: bool,
+    /// The fast-mover sweep of each body made with one
+    /// ([`Physics::sweep_fast_movers`]), by body.
+    sweeps: HashMap<r::RigidBodyHandle, Sweep>,
     /// The game's human ragdoll ([`Physics::set_human_ragdoll`]): every
     /// person's bodies and joints, where loaded.
     human_ragdoll: Option<std::sync::Arc<m2_assets::ragdoll::HumanRagdoll>>,
@@ -3994,6 +4318,7 @@ impl Physics {
                 ..r::PhysicsWorld::default()
             },
             statics: HashMap::new(),
+            wheel_ease: None,
             keys: HashMap::new(),
             surfaces: HashMap::new(),
             path_solid: HashMap::new(),
@@ -4007,6 +4332,7 @@ impl Physics {
             vehicles: Vec::new(),
             ragdolls: Vec::new(),
             hold_ragdolls: true,
+            sweeps: HashMap::new(),
             human_ragdoll: None,
             debris: Vec::new(),
             prop_rest: HashMap::new(),
@@ -4473,6 +4799,7 @@ impl Physics {
         self.cap_debris_speeds();
         self.weigh_down_ragdolls(dt);
         self.drive_ragdolls(dt);
+        self.sweep_fast_movers(dt);
         self.world.step_with_events(
             &HavokFriction {
                 off_ragdoll: &self.off_ragdoll,
@@ -4484,6 +4811,52 @@ impl Physics {
             self.hold_ragdolls_together();
         }
         self.settle_debris();
+    }
+
+    /// Steps every body's fast-mover sweep ([`Sweep`]): a body made with
+    /// continuous collision gets a sweep the first time it is seen, sized
+    /// from its colliders' box in its own frame, and from then on its
+    /// continuous collision is on only while its sweep last found it fast.
+    fn sweep_fast_movers(&mut self, dt: f32) {
+        let w = &mut self.world;
+        self.sweeps.retain(|&h, _| w.bodies.get(h).is_some());
+        for (h, b) in w.bodies.iter_mut() {
+            if !b.is_dynamic() {
+                continue;
+            }
+            let sweep = match self.sweeps.get_mut(&h) {
+                Some(s) => s,
+                None if b.is_ccd_enabled() => {
+                    let mut out: Option<r::Aabb> = None;
+                    for &c in b.colliders() {
+                        let Some(c) = w.colliders.get(c) else {
+                            continue;
+                        };
+                        let place = c.position_wrt_parent().copied().unwrap_or_default();
+                        let a = c.shape().compute_aabb(&place);
+                        out = Some(match out {
+                            Some(o) => rapier3d::geometry::BoundingVolume::merged(&o, &a),
+                            None => a,
+                        });
+                    }
+                    let Some(a) = out else { continue };
+                    self.sweeps
+                        .entry(h)
+                        .or_insert(Sweep::of(vec3(a.maxs - a.mins)))
+                }
+                None => continue,
+            };
+            let speed = vec3(b.linvel()).length();
+            if let Some(fast) = sweep.call(speed, dt) {
+                b.enable_ccd(fast);
+            }
+        }
+    }
+
+    /// Whether body `h`'s continuous collision is on now.
+    #[cfg(test)]
+    fn ccd_on(&self, h: r::RigidBodyHandle) -> bool {
+        self.world.bodies.get(h).is_some_and(|b| b.is_ccd_enabled())
     }
 
     /// Floats boats on the water ([`set_water`](Self::set_water)) and
@@ -5990,6 +6363,7 @@ impl Physics {
             tops,
             tyres,
             axles: Axle::standing(&tyres),
+            driven: [Axle::default(); 2],
             footing: 1.0,
             last_footing: 0.0,
             gravity_factor,
@@ -6275,7 +6649,10 @@ impl Physics {
         // A wheeled vehicle's axles hold it, not Rapier's tyres (which give
         // it no grip), and its engine pushes it ([`push_axles`]).
         if let Some(axles) = tyres {
-            v.axles = axles;
+            // The first wheel's brake (its +0x30) picks the easing.
+            let braking = !controls.parked && pressed > 0.0;
+            v.axles = ease_axles(&mut self.wheel_ease, braking, v.driven, axles);
+            v.driven = v.axles;
         }
         let own = tyres.is_some() || v.tank.is_some();
         for (i, w) in v.controller.wheels_mut().iter_mut().enumerate() {
@@ -8485,29 +8862,38 @@ impl Physics {
         out
     }
 
-    /// Whether a ball of `radius` swept from `origin` `down` metres
-    /// straight down meets anything solid but the terrain, passing
-    /// through vehicle `skip`: a landing spot's clearance. The 360's
-    /// clearance checks (0x822CE820) are Havok shape casts while its
-    /// ground is found by rays; that those casts meet no terrain is
-    /// inferred (balls as wide as the rotor swept down to 1.5 m over level
-    /// ground would always meet it).
-    pub fn sphere_meets_below(
+    /// Whether the 360's landing clearance shape at `origin`, swept
+    /// `down` metres straight down, meets anything solid, passing through
+    /// vehicle `skip`.
+    ///
+    /// From the 360 code (Round 4 of the landing-filter trace): 0x822CE820
+    /// builds the shape with 0x825FB498, a cylinder whose axis runs from
+    /// the start to 0.1 m (0x820BB468) above it, of `radius`, with a skin
+    /// of 0.05 (0x82B43174). It places the shape at the start with no turn
+    /// and casts it straight down (0x82166760 -> 0x821681F8). The cast's
+    /// filter is the drop-zone layer mask 0x502DBF6E, the same one as the
+    /// search's rays: solid shapes count, and non-solid ones (layers 4, 7,
+    /// 14, 17) don't. That matches the port's solid bodies.
+    ///
+    /// Inferred: that the terrain is on a layer the mask sees (layer 0 or
+    /// another of its layers; the terrain's layer is not traced). So the
+    /// terrain counts here, as it does for the rays.
+    pub fn disc_meets_below(
         &self,
         origin: Vec3,
         down: f32,
         radius: f32,
         skip: Option<VehicleId>,
     ) -> bool {
-        self.sphere_meets_below_except(origin, down, radius, skip, &|_| false)
+        self.disc_meets_below_except(origin, down, radius, skip, &|_| false)
             .is_some()
     }
 
-    /// [`sphere_meets_below`](Self::sphere_meets_below), passing through
-    /// the static objects `leave_out` names too (the trees a landing spot's
+    /// [`disc_meets_below`](Self::disc_meets_below), passing through the
+    /// static objects `leave_out` names too (the trees a landing spot's
     /// upper clearance check leaves out): what it meets, by its static key
     /// (`None` for a body that has none: a vehicle, a prop, debris).
-    pub fn sphere_meets_below_except(
+    pub fn disc_meets_below_except(
         &self,
         origin: Vec3,
         down: f32,
@@ -8518,17 +8904,20 @@ impl Physics {
         if down <= 0.0 {
             return None;
         }
-        let ball = r::Ball::new(radius.max(1e-3));
+        // 0.1 m tall from the start up, with its 0.05 skin.
+        let disc = r::RoundCylinder {
+            inner_shape: r::Cylinder::new(LANDING_DISC_HEIGHT * 0.5, radius.max(1e-3)),
+            border_radius: LANDING_DISC_SKIN,
+        };
         let skip_body = skip
             .and_then(|v| self.vehicles.get(v.0))
             .and_then(Option::as_ref)
             .map(|v| v.controller.chassis);
-        let not_terrain = |h: r::ColliderHandle, _: &r::Collider| match self.keys.get(&h) {
-            Some(StaticKey::Cell(_)) => false,
+        let keep = |h: r::ColliderHandle, _: &r::Collider| match self.keys.get(&h) {
             Some(&k) => !leave_out(k),
             None => true,
         };
-        let mut filter = solid().predicate(&not_terrain);
+        let mut filter = solid().predicate(&keep);
         if let Some(b) = skip_body {
             filter = filter.exclude_rigid_body(b);
         }
@@ -8537,11 +8926,12 @@ impl Physics {
             stop_at_penetration: true,
             ..Default::default()
         };
+        let centre = origin + Vec3::Y * (LANDING_DISC_HEIGHT * 0.5);
         self.world
             .cast_shape(
-                &pose(origin, Quat::IDENTITY),
+                &pose(centre, Quat::IDENTITY),
                 vector(Vec3::NEG_Y),
-                &ball,
+                &disc,
                 options,
                 filter,
             )
@@ -9350,6 +9740,39 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    // 0x8219FB08's static 0x8387C0F8: the first wheels worked ease up
+    // from nothing by 0.9 a step (0.5 braking), until a target falls,
+    // which ends the easing for the rest of the game.
+    #[test]
+    fn the_wheels_ease_until_a_coefficient_first_falls() {
+        let a = |along: f32, across: f32| Axle {
+            along,
+            across,
+            hold: false,
+        };
+        let close = |x: f32, y: f32| assert!((x - y).abs() < 1e-6, "{x} {y}");
+        let mut ease = None;
+        let target = [a(1.5, 2.0), a(1.2, 2.0)];
+        let one = super::ease_axles(&mut ease, false, [Axle::default(); 2], target);
+        assert_eq!(ease, Some(super::WHEEL_EASE));
+        close(one[0].along, 0.15);
+        close(one[1].across, 0.2);
+        let two = super::ease_axles(&mut ease, false, one, target);
+        close(two[0].along, 0.15 * 0.9 + 0.15);
+        // A target below the last: no easing from then on, for anyone.
+        let fell = [a(0.1, 2.0), a(1.2, 2.0)];
+        let three = super::ease_axles(&mut ease, false, two, fell);
+        assert_eq!(ease, Some(0.0));
+        close(three[0].along, 0.1);
+        close(three[1].along, 1.2);
+        let other = super::ease_axles(&mut ease, false, [Axle::default(); 2], target);
+        close(other[0].along, 1.5);
+        // Set by a braking first wheel, it keeps half.
+        let mut ease = None;
+        super::ease_axles(&mut ease, true, [Axle::default(); 2], target);
+        assert_eq!(ease, Some(super::WHEEL_EASE_BRAKING));
+    }
+
     #[test]
     fn each_boat_float_stands_in_the_highest_water_of_its_own_grid() {
         // A 2 m by 6 m hull: bow port, bow starboard, stern port, stern
@@ -9508,6 +9931,25 @@ mod tests {
         assert!(top < 1.0, "45 degrees held off 50: up {top}");
     }
     use super::*;
+
+    /// A part made at a bone starts at the object's place times the
+    /// root's inverse times the bone's (0x82230030): a root swung a
+    /// quarter turn and moved is taken back out.
+    #[test]
+    fn a_sent_part_starts_at_its_bone_against_the_root() {
+        let placed = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0));
+        let root = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::Y,
+        );
+        let bone = root * Mat4::from_translation(Vec3::Z * 2.0);
+        let at = spawn_place(placed, &[root, bone], 1).unwrap();
+        assert!(at.abs_diff_eq(placed * Mat4::from_translation(Vec3::Z * 2.0), 1e-5));
+        // At rest, the root at the origin: just the bone.
+        let at = spawn_place(placed, &[Mat4::IDENTITY, bone], 1).unwrap();
+        assert!(at.abs_diff_eq(placed * bone, 1e-5));
+        assert!(spawn_place(placed, &[Mat4::IDENTITY], 3).is_none());
+    }
 
     // A prop that is a body of its own from the start: put down asleep it
     // stays asleep; put down awake on the ground it falls still and sleeps
@@ -11492,6 +11934,48 @@ mod tests {
         assert_eq!(BodyMaterial::of(&body([0.3, 0.7, 0.3, 1.0])).friction, 0.7);
         let nan = BodyMaterial::of(&body([0.3, 0.3, f32::NAN, f32::NAN]));
         assert_eq!(nan.angular_damping, MIN_ANGULAR_DAMPING);
+    }
+
+    // The 360's sweep rule (0x821A0E90): half the thinnest side, speed x
+    // step x 3.75 over it, decided on one call in three.
+    #[test]
+    fn a_sweep_looks_when_a_step_s_move_ahead_passes_its_size() {
+        let mut s = Sweep::of(Vec3::new(0.5, 2.0, 1.0));
+        assert_eq!(s.size, 0.25);
+        // 0.25 / (3.75 / 60) = 4 m/s.
+        assert!(!s.looks(3.9, DT) && s.looks(4.1, DT));
+        assert!(!s.looks(0.0, DT));
+        assert_eq!(s.call(10.0, DT), Some(true));
+        assert_eq!(s.call(0.0, DT), None);
+        assert_eq!(s.call(0.0, DT), None);
+        assert_eq!(s.call(0.0, DT), Some(false));
+    }
+
+    // A loose piece lying still sweeps nothing; one flung fast does, and
+    // only from the call that decides.
+    #[test]
+    fn only_a_fast_piece_keeps_its_continuous_collision() {
+        let mut p = ready();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.25), 10.0);
+        let still = p.add_debris(
+            &piece,
+            Mat4::from_translation(Vec3::new(0.0, 50.0, 0.0)),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let flung = p.add_debris(
+            &piece,
+            Mat4::from_translation(Vec3::new(20.0, 50.0, 0.0)),
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::ZERO,
+        );
+        let h = |id: DebrisId| p.debris[id.0].unwrap();
+        let (hs, hf) = (h(still), h(flung));
+        assert!(p.ccd_on(hs) && p.ccd_on(hf), "made with it");
+        p.step(DT);
+        assert!(!p.ccd_on(hs), "still: off");
+        assert!(p.ccd_on(hf), "fast: on");
+        assert_eq!(p.sweeps[&hf].size, 0.25);
     }
 
     #[test]
@@ -15013,10 +15497,13 @@ mod tests {
         assert!(p.boxes.is_empty());
     }
 
-    // A landing spot's clearance ball meets a trunk standing in it, but
-    // not the terrain under it; told to leave that object out, it passes.
+    // A landing spot's clearance disc meets a trunk standing in it, and
+    // passes it when told to leave that object out. A crate lower than
+    // where the sweep stops doesn't count: the disc is 0.1 m tall, not a
+    // ball reaching its radius below. The terrain under it counts once
+    // the sweep reaches it.
     #[test]
-    fn a_clearance_ball_can_pass_through_objects_left_out() {
+    fn a_clearance_disc_meets_what_its_sweep_reaches() {
         let mut p = Physics::new();
         let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
         p.add_static(
@@ -15032,19 +15519,36 @@ mod tests {
             Vec3::new(8.0, 7.0, 0.0),
             Quat::IDENTITY,
         );
+        let crate_ = CollisionShape::cuboid(Vec3::new(0.5, 0.5, 0.5));
+        p.add_static(
+            StaticKey::Object(4),
+            &crate_,
+            Vec3::new(-6.0, 0.5, 0.0),
+            Quat::IDENTITY,
+        );
         p.step(DT);
+        // From 16 m down to 2.5 m, 13 m wide: the trunk, not the 1 m crate.
         let top = Vec3::new(0.0, 16.0, 0.0);
         assert_eq!(
-            p.sphere_meets_below_except(top, 13.5, 13.0, None, &|_| false),
+            p.disc_meets_below_except(top, 13.5, 13.0, None, &|_| false),
             Some(Some(StaticKey::Object(9)))
         );
-        assert!(p.sphere_meets_below(top, 13.5, 13.0, None));
         assert_eq!(
-            p.sphere_meets_below_except(top, 13.5, 13.0, None, &|k| k == StaticKey::Object(9)),
+            p.disc_meets_below_except(top, 13.5, 13.0, None, &|k| k == StaticKey::Object(9)),
             None
         );
-        // Out of the ball's reach the trunk isn't met at all.
-        assert!(!p.sphere_meets_below(top, 13.5, 6.0, None));
+        // Out of the disc's reach the trunk isn't met at all.
+        assert!(!p.disc_meets_below(top, 13.5, 6.0, None));
+        // Swept on down to 0.5 m, the crate is met.
+        assert_eq!(
+            p.disc_meets_below_except(top, 15.5, 7.0, None, &|k| k == StaticKey::Object(9)),
+            Some(Some(StaticKey::Object(4)))
+        );
+        // And swept into the ground, the terrain.
+        assert_eq!(
+            p.disc_meets_below_except(Vec3::new(20.0, 2.0, 20.0), 3.0, 3.0, None, &|_| false),
+            Some(Some(StaticKey::Cell(1)))
+        );
     }
 
     #[test]
