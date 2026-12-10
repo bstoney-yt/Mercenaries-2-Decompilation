@@ -36,7 +36,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A4](#a4) | Done: clips laid over the legs blend by the 360's `UpperBody`/`LowerBody` partitions (`m2_engine::partition`) | Animation/movement | Done | Data, Ghidra |
 | [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
-| [A7](#a7) | `Driven` rows traced; soldiers' staggers and prone drop now move by their clip's root (2026-12-10); the hero's driven rows, side-steps and dives still stripped | Unknown | P2 | Ghidra, footage |
+| [A7](#a7) | `Driven` rows traced; soldiers' staggers, prone drop and side-steps now move by their clip's root (2026-12-10); the hero's driven rows and dives still stripped | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
 | [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
 | [U3](#u3) | Aspect ratios: two scaling paths (Flash "show all" and widget correction) never compared across ratios | Visual | P2 | Footage |
@@ -497,8 +497,10 @@ root 0.8 to 2.2 m (`examples/clips.rs`). Going down to lie
 (`ProneTransition`, clip 479c4a51) is driven the same way; its root ends
 where it began (0 m net), so it shows little. Getting up (`Prone`
 `UprightTransition`) is not a driven row. Still stripped: the hero's
-driven rows, the soldiers' side-steps and dives (no clip wired or no
-sender), and `DieAnimatedRagdoll`.
+The soldiers' side-steps play their rifle clips (4dd724db, 0405b4ee),
+driven: 0.76 m in 0.47 s, in place of the invented 2 m step at
+`CombatSpeed`. Still stripped: the hero's driven rows, the dives (no
+sender) and `DieAnimatedRagdoll`.
 
 ### A8
 

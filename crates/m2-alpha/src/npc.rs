@@ -666,6 +666,9 @@ pub struct FightClips {
     /// ([`FightClips::PRONE_DOWN`], [`FightClips::PRONE_UP`]).
     pub prone_down: Option<usize>,
     pub prone_up: Option<usize>,
+    /// The side-steps, to the left and to the right, played once and
+    /// driven ([`FightClips::SIDE_STEPS`]).
+    pub side_steps: [Option<usize>; 2],
     /// Aiming crouched and standing, the shuffles round to the left and
     /// to the right ([`FightClips::CROUCH_SHUFFLES`]).
     pub crouch_shuffles: [Option<usize>; 2],
@@ -967,6 +970,15 @@ impl FightClips {
     /// clip fa4f4753 (from samples).
     pub const PRONE_UP: u32 = 0xfa4f_4753;
 
+    /// The side-steps, to the left and to the right: the combat mover's
+    /// `SideStep` state ([`m2_engine::ai_mover`]) asks for
+    /// `Upright` `SideStepLeft` or `SideStepRight`, whose rows (handles
+    /// ca9ca530 and b68489d7, `Driven` `gravity`) have rifle clips
+    /// 4dd724db and 0405b4ee (from samples, the state and on-foot
+    /// tables). Each lasts 0.47 s and carries the root 0.76 m
+    /// (`examples/clips.rs`).
+    pub const SIDE_STEPS: [u32; 2] = [0x4dd7_24db, 0x0405_b4ee];
+
     /// The crouched stance's shuffles round, standing aimed: entries 27
     /// and 28 of the crouched node's handle list (0x82B4DBC0, from the 360
     /// code), `Crouch_Aim_Shuffle_Left90` (84235d7e) and `..._Right90`
@@ -1115,6 +1127,7 @@ impl FightClips {
             prone: find(Self::PRONE),
             prone_down: find(Self::PRONE_DOWN),
             prone_up: find(Self::PRONE_UP),
+            side_steps: Self::SIDE_STEPS.map(find),
             crouch_shuffles: Self::CROUCH_SHUFFLES.map(find),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
@@ -1461,6 +1474,7 @@ impl FightClips {
         .chain(self.crouch_gaits)
         .chain(self.aim_shuffles)
         .chain(self.crouch_shuffles)
+        .chain(self.side_steps)
         .flatten()
     }
 }
@@ -3936,15 +3950,25 @@ impl Npc {
                 self.throws = Some(at);
             }
             if let Some(side) = out.side_step {
-                // Invented: the side-step action's clip is not wired, so he
-                // steps the probe's 2 m at his `CombatSpeed`.
-                let target = side_point(at, side_axis, side);
+                // The side's clip, played once and driven: its root moves
+                // him ([`FightClips::SIDE_STEPS`], [`Self::driven_now`]).
+                // A rig without it doesn't step.
+                let clip = clips.side_steps[usize::from(side == Side::Right)];
                 eprintln!(
-                    "people: {:08x} side-steps {side:?}",
-                    self.spawn.unwrap_or(u32::MAX)
+                    "people: {:08x} side-steps {side:?}{}",
+                    self.spawn.unwrap_or(u32::MAX),
+                    if clip.is_none() { " (no clip)" } else { "" }
                 );
-                let fast = self.push(self.ai.combat_speed).max(0.1);
-                self.step = Some((target, PROBE / fast + 0.5));
+                if let Some(clip) = clip {
+                    self.rig.animator.set_upper(None);
+                    self.rig.animator.play_once(clip);
+                    self.rig.animator.seek(0.0);
+                    let length = self.rig.clips[clip].info.duration;
+                    self.striking = length;
+                    self.rig.aim = None;
+                    self.driven = Some((at, clip));
+                    self.step = Some((at, length));
+                }
             }
             if smart.enabled && smart.flank && standing && seen && dest.distance(at) < 1e-3 {
                 // Smarter (the alpha's own): his own side of her, by his
@@ -3957,13 +3981,11 @@ impl Npc {
                     dest = post;
                 }
             }
-            if let Some((target, left)) = &mut self.step {
+            if let Some((_, left)) = &mut self.step {
+                // Stepping aside: the clip moves him, while it plays.
                 *left -= dt;
-                let target = *target;
-                if *left <= 0.0 || (target - at).with_y(0.0).length() < 0.3 {
+                if *left <= 0.0 {
                     self.step = None;
-                } else {
-                    wanted = self.steer_to(target, self.push(self.ai.combat_speed), dt);
                 }
             } else if (dest - at).with_y(0.0).length() > MOVER_THERE {
                 wanted = self.steer_to(dest, self.push(speed), dt);
@@ -9117,6 +9139,22 @@ pub(crate) mod tests {
         tower.hardpoints.clear();
         people.raise_alarms(std::slice::from_ref(&tower));
         assert!(people.npcs.iter().all(|n| n.alarm.is_none()));
+    }
+
+    /// The side-steps are the rifle rows' clips, left then right, kept
+    /// for rebinding and not shared with any other action.
+    #[test]
+    fn the_side_steps_are_their_own_clips() {
+        let clips = FightClips {
+            side_steps: [Some(7), Some(8)],
+            ..FightClips::default()
+        };
+        assert_eq!(clips.all().filter(|c| [7, 8].contains(c)).count(), 2);
+        assert_eq!(FightClips::SIDE_STEPS, [0x4dd7_24db, 0x0405_b4ee]);
+        for h in FightClips::SIDE_STEPS {
+            assert!(![FightClips::PRONE_DOWN, FightClips::PRONE_UP].contains(&h));
+            assert!(!FightClips::AIM_SHUFFLES.contains(&h));
+        }
     }
 
     /// The crouched shuffles are their own clips, kept for rebinding.
