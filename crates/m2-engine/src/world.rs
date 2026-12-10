@@ -431,6 +431,9 @@ pub struct Templates {
     /// Each person template's swimming speeds (walk, jog, run, sprint), by
     /// id ([`crate::tuning::human_swim_speeds`]).
     pub swim_speeds: HashMap<u32, [f32; 4]>,
+    /// Each person template's carry paces (walk, jog), by id
+    /// ([`crate::tuning::human_carry_paces`]).
+    pub carry_paces: HashMap<u32, [f32; 2]>,
     /// Each person template's jump, gravity, turn and paces, by id
     /// ([`crate::tuning::human_motion`]).
     pub human_motion: HashMap<u32, crate::on_foot::HumanMotion>,
@@ -731,6 +734,14 @@ impl Templates {
         self.ids(name)
             .iter()
             .find_map(|id| self.swim_speeds.get(id).copied())
+    }
+
+    /// Template `name`'s `CarryWalkSpeed` and `CarryJogSpeed`, whatever
+    /// its case.
+    pub fn carry_paces(&self, name: &str) -> Option<[f32; 2]> {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.carry_paces.get(id).copied())
     }
 
     /// Template `name`'s `TossGetupSeconds`, whatever its case.
@@ -1419,6 +1430,7 @@ impl Templates {
             health: crate::tuning::healths(&db),
             speeds: crate::tuning::human_speeds(&db),
             swim_speeds: crate::tuning::human_swim_speeds(&db),
+            carry_paces: crate::tuning::human_carry_paces(&db),
             human_motion: crate::tuning::human_motion(&db),
             toss_getup: crate::tuning::toss_getup_seconds(&db),
             cover_hints: crate::tuning::cover_hints(&db),
