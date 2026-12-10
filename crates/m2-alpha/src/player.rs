@@ -44,6 +44,17 @@ pub const JENNIFER: HumanMotion = HumanMotion {
 /// Seconds after take-off before touching the ground counts as landing.
 const MIN_AIR: f32 = 0.15;
 
+/// How far the body's heading `body` is from the feet's `feet`, the
+/// short way round (radians, -pi..pi).
+fn feet_off(feet: f32, body: f32) -> f32 {
+    let d = (body - feet).rem_euclid(std::f32::consts::TAU);
+    if d > std::f32::consts::PI {
+        d - std::f32::consts::TAU
+    } else {
+        d
+    }
+}
+
 /// A player's feet standing unaimed: from `feet` toward the body's
 /// heading `body` by at most `rate` × `dt` (radians), the short way round,
 /// landing on it.
@@ -56,10 +67,7 @@ const MIN_AIR: f32 = 0.15;
 /// turn clip; other people turn round on their feet
 /// ([`on_foot::Shuffle::begin_unaimed`]).
 fn feet_follow(feet: f32, body: f32, rate: f32, dt: f32) -> f32 {
-    let mut d = (body - feet).rem_euclid(std::f32::consts::TAU);
-    if d > std::f32::consts::PI {
-        d -= std::f32::consts::TAU;
-    }
+    let d = feet_off(feet, body);
     let step = rate * dt;
     if d.abs() <= step {
         body
@@ -2017,8 +2025,10 @@ impl Player {
                         aiming: false,
                         held: false,
                         has_settled: settled.is_some(),
-                        // Not aiming, her aim rests ahead of her (inferred).
-                        aim_yaw: 0.0,
+                        // The 360's +0x1580, her feet's heading off her
+                        // body's: while they come round to it after aiming
+                        // ([`feet_follow`]) she is out of the second idle.
+                        aim_yaw: self.body.map_or(0.0, |b| feet_off(self.facing, b)),
                         fidget_done: fidget.is_none() || self.fidgeted >= fidget_length,
                     };
                     if let Some(to) = self.stand.step(dt, person, roll) {
@@ -2724,6 +2734,21 @@ mod tests {
             frames += 1;
         }
         assert_eq!(frames, 8);
+        // More than 2 degrees apart takes her out of her second idle (the
+        // 360's state 3 exit, 0x82003CF4).
+        let mut stand = m2_engine::stand_idle::StandIdle::new(0.5);
+        stand.state = m2_engine::stand_idle::Standing::Settled;
+        stand.settle_in = 0.0;
+        let person = |off: f32| m2_engine::stand_idle::Person {
+            has_settled: true,
+            aim_yaw: off,
+            ..Default::default()
+        };
+        assert_eq!(stand.step(0.01, person(feet_off(0.0, r(1.0))), 0.5), None);
+        assert_eq!(
+            stand.step(0.01, person(feet_off(0.0, r(30.0))), 0.5),
+            Some(m2_engine::stand_idle::Standing::Idle)
+        );
         // The short way round: from 170 to -170 degrees goes up through 180.
         let f = feet_follow(r(170.0), r(-170.0), r(60.0), 0.1);
         assert!((f - r(176.0)).abs() < 1e-4, "{}", f.to_degrees());
