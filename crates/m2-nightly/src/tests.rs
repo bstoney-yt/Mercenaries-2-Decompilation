@@ -389,6 +389,7 @@ fn stale_locks_are_dead_pids_or_old() {
         pid: 9,
         started_unix: 1000,
         purpose: "x".into(),
+        slot: None,
     };
     let alive = vec![("m2-nightly.exe".to_string(), 9)];
     assert!(!is_stale(&o, &alive, 2000, 3600));
@@ -1027,5 +1028,141 @@ stop: pass\n\
         assert!(r.contains("❌ FAIL") && r.contains("- **b**: FAIL (7.2 min): never saw `B`"));
         let r = report("0123", &[], Some("not run: busy"), "x");
         assert!(r.contains("NOT RUN") && r.contains("not run: busy"));
+    }
+}
+
+// ---- GPU slots -----------------------------------------------------------------
+
+mod slots {
+    use crate::check::allowed_slots;
+    use crate::gpu::*;
+    use std::path::Path;
+
+    const VM: Slots = Slots {
+        count: 2,
+        legacy: 1,
+    };
+
+    fn game(pid: u32, cmdline: &str) -> GameProc {
+        GameProc {
+            name: "m2-alpha.exe".into(),
+            pid,
+            cmdline: cmdline.into(),
+        }
+    }
+
+    #[test]
+    fn the_legacy_slot_keeps_gpu_lock() {
+        let l = Path::new(r"C:\x\gpu.lock");
+        assert_eq!(VM.lock_path(l, 1), l);
+        assert_eq!(VM.lock_path(l, 0), Path::new(r"C:\x\gpu0.lock"));
+        assert_eq!(Slots::ONE.lock_path(l, 0), l);
+    }
+
+    #[test]
+    fn one_gpu_passes_no_gpu_argument() {
+        assert!(Slots::ONE.alpha_args(0).is_empty());
+        assert_eq!(VM.alpha_args(0), vec!["--gpu", "0"]);
+        assert_eq!(Slots::ONE.order(true), vec![0]);
+        assert_eq!(VM.order(true), vec![1, 0]);
+        assert_eq!(VM.order(false), vec![0, 1]);
+    }
+
+    #[test]
+    fn checks_keep_off_the_nightlys_gpu_in_the_window() {
+        assert_eq!(allowed_slots(&VM, false), vec![0, 1]);
+        assert_eq!(allowed_slots(&VM, true), vec![0]);
+        assert!(allowed_slots(&Slots::ONE, true).is_empty());
+    }
+
+    #[test]
+    fn nvidia_smi_lists_parse() {
+        let g = parse_gpus("0, 00000000:06:00.0, No\n1, 00000000:08:00.0, Yes\n");
+        assert_eq!(g.len(), 2);
+        assert!(g[1].display && !g[0].display);
+        assert_eq!(Slots::from_gpus(&g), VM);
+        assert_eq!(Slots::from_gpus(&g[..1]), Slots::ONE);
+        let apps = parse_apps(
+            "00000000:08:00.0, 7620, C:\\Windows\\explorer.exe\n00000000:06:00.0, 11188\nbad line\n",
+            &g,
+        );
+        assert_eq!(apps, vec![(7620, 1), (11188, 0)]);
+    }
+
+    #[test]
+    fn a_game_counts_against_its_gpu() {
+        let apps = vec![(30, 0)];
+        // --gpu names the slot.
+        assert_eq!(
+            slot_of(
+                &game(10, r#""m2-alpha.exe" --gpu 0 --install "C:\g""#),
+                &apps,
+                &VM
+            ),
+            0
+        );
+        assert_eq!(slot_of(&game(11, "m2-alpha.exe --gpu=1"), &apps, &VM), 1);
+        // A name, or none: nvidia-smi's GPU, else the default pick's.
+        assert_eq!(
+            slot_of(&game(30, "m2-alpha.exe --gpu A2000"), &apps, &VM),
+            0
+        );
+        assert_eq!(slot_of(&game(31, "m2-alpha.exe --mission"), &apps, &VM), 1);
+        assert_eq!(
+            slot_of(&game(31, "m2-alpha.exe --gpu 0"), &apps, &Slots::ONE),
+            0
+        );
+        let procs = vec![game(10, "x --gpu 0"), game(31, "x")];
+        assert_eq!(busy_on(&procs, &apps, &VM, 0).len(), 1);
+        assert_eq!(busy_on(&procs, &apps, &VM, 1)[0].pid, 31);
+    }
+
+    #[test]
+    fn process_lines_parse() {
+        let p = parse_proc_lines(
+            "12\tm2-alpha.exe\t\"C:\\a b\\m2-alpha.exe\" --gpu 1\n13\tSystem\t\nx\ty\n",
+        );
+        assert_eq!(p.len(), 2);
+        assert_eq!(arg_slot(&p[0].cmdline), Some(1));
+        assert_eq!(p[1].cmdline, "");
+    }
+
+    #[test]
+    fn two_holders_get_the_two_gpus() {
+        let dir = std::env::temp_dir().join(format!("m2-nightly-slots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("gpu.lock");
+        let order = VM.order(false);
+        let (a, la) = take_slot(&legacy, &VM, &order, "a", 3600, &[])
+            .unwrap()
+            .unwrap();
+        let (b, lb) = take_slot(&legacy, &VM, &order, "b", 3600, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!((a, b), (0, 1));
+        assert!(legacy.exists() && dir.join("gpu0.lock").exists());
+        // A caller that only knows gpu.lock is refused while slot 1 is held.
+        assert!(try_lock(&legacy, "old", 3600).unwrap().is_err());
+        let why = take_slot(&legacy, &VM, &order, "c", 3600, &[])
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            why.contains("GPU 0: lock held (a)") && why.contains("GPU 1"),
+            "{why}"
+        );
+        let text = std::fs::read_to_string(dir.join("gpu0.lock")).unwrap();
+        assert!(text.contains("\"slot\":0"), "{text}");
+        drop(la);
+        drop(lb);
+        assert!(!legacy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_lock_file_without_a_slot_still_reads() {
+        let o: Owner =
+            serde_json::from_str(r#"{"pid":7384,"started_unix":1796872293,"purpose":"pr-check"}"#)
+                .unwrap();
+        assert_eq!(o.slot, None);
     }
 }
