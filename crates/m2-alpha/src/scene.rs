@@ -344,9 +344,9 @@ struct TableClips {
 /// ([`animation_table::character_clip`]), of the clips on `rig` and not
 /// another hero's. Those replace the slots and gaits; the rest keep
 /// what they were picked by (by name, by speed, or the own group's
-/// after this). Jennifer's footage-matched picks stay: hers are taken
-/// only where the table gives her the clip she has, and logged where it
-/// doesn't. Every gait is logged here, each slot by
+/// after this). Jennifer's footage-matched slot picks stay: hers are
+/// taken only where the table gives her the clip she has, and logged
+/// where it doesn't; her gaits are the table's. Every gait is logged here, each slot by
 /// [`log_hero_clips`]: "hero clips: <hero>: <slot> <hash> from row ..."
 /// or "... from fallback ...".
 ///
@@ -485,19 +485,16 @@ fn table_clips(
     for (gait, key) in GAIT_KEYS {
         let g = format!("{gait:?}").to_lowercase();
         let was = rig.gait_clip(gait).map(|i| rig.clips[i].hash);
+        // Every hero's gaits by the table, Jennifer's too: her own rifle
+        // rows (1277 idle 62646147, 1284 walk 3f845392, 1285 run
+        // e34014c3) hold the rifle in both hands as her sprint does.
+        // Her speed picks they replace were two unarmed clips (idle
+        // 01ca8a69, walk 067ab57f) and Mattias's run (10912665).
         match resolve(key).and_then(|p| Some((p, index(p.clip)?))) {
-            // The 360's sprint has no footage-matched pick of hers: the
-            // table's stands.
-            Some((p, i)) if !jennifer || was == Some(p.clip) || gait == Gait::FullSprint => {
+            Some((p, i)) => {
                 eprintln!("hero clips: {hero}: {g} {:08x} from {}", p.clip, row(&p));
                 gaits.push((gait, i));
             }
-            Some((p, _)) => eprintln!(
-                "hero clips: {hero}: {g} {} from fallback (by speed; the table's {} gives {:08x}: her footage-matched pick stays)",
-                shown(was),
-                row(&p),
-                p.clip
-            ),
             None => eprintln!(
                 "hero clips: {hero}: {g} {} from fallback (by speed; the table gives nothing for {key:08x})",
                 shown(was)

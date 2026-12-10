@@ -348,6 +348,20 @@ sprint and full sprint, Mattias's and Chris's gaits, and the people's
 already come from the table. The fix (her gaits by the table) waits for
 a footage check, as the risk line below asks.
 
+**Update 2026-12-10.** Jennifer's gaits now come from the table too, so
+215 of 215 agree. The clip measurements (`examples/clips.rs`, her
+skeleton) show what changes. Her table idle `62646147` (3.34 s) and walk
+`3f845392` (1.00 s, 1.55 m/s) hold the rifle in both hands (hands 0.38
+m apart), as her table sprint does. The picks they replace were unarmed:
+idle `01ca8a69` (2.57 s, hands 0.49 m apart at her sides) and walk
+`067ab57f` (1.50 s, 0.93 m/s, hands 0.73 m apart). Her table run
+`e34014c3` has the same length (0.67 s) and speed (4.65 m/s) as
+Mattias's `10912665`, which it replaces; her left hand sits 0.08 m above
+the hips instead of 0.30 m. Ported on the 360's table, as the project's
+rule puts the 360 first. A footage confirmation is still open: this
+thread may not view frames (they stay on the LAN), and playtesting will
+show it.
+
 ### A4
 
 **Update 2026-12-09.** The five partitions (0x82412CE0's lists) and the
