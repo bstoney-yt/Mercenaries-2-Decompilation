@@ -3331,6 +3331,17 @@ impl Npc {
         self.civ_label == Some(true)
     }
 
+    /// The standing mode's clip this step at `gait` ([`Self::stand_still`]),
+    /// and whether he is a soldier at ease: calm people (not civilians,
+    /// [`Self::loose`]) and soldiers with no foe stand in it; anyone else
+    /// with a foe starts its waits again.
+    fn stand_step(&mut self, gait: Gait, dt: f32) -> (Option<usize>, bool) {
+        let at_ease = self.soldier && self.foe_at.is_none();
+        let calm = !self.soldier && self.foe_at.is_none() && !self.loose();
+        let clip = self.stand_still((at_ease || calm) && gait == Gait::Idle, dt);
+        (clip, at_ease)
+    }
+
     /// Standing calm (`still`): the 360's standing mode's second idle
     /// after 3 s and its fidget every 15 to 30 s ([`m2_engine::stand_idle`],
     /// 0x82809D60 states 0, 3 and 4), as hers in [`crate::player`]: the
@@ -5025,11 +5036,32 @@ impl Npc {
         // ([`loco_gait`](crate::scene::loco_gait)); a civilian's loose
         // movement node from its three ([`Self::gait_paces`]).
         let gait = crate::scene::loco_gait(self.gait_paces(), moved);
-        if self.soldier || self.foe_at.is_some() {
+        // A soldier at ease (no foe) stands in the same standing mode:
+        // his clips by the rifle he holds ([`Rig::for_character`]).
+        let (standing, at_ease) = self.stand_step(gait, dt);
+        if let Some(c) = standing.filter(|_| at_ease) {
+            let fresh = self.rig.animator.current().is_none_or(|(i, _)| i != c);
+            self.rig.shuffling = false;
+            self.rig.aim_legs = false;
+            self.rig.aim = None;
+            self.rig.gait = gait;
+            self.rig.play_gait(c);
+            self.rig.animator.set_upper(None);
+            // Both hands on it, as his ready idle (a pistol in one).
+            self.rig.two_handed = self.rig.barrel;
+            if fresh {
+                self.rig.animator.restart();
+                if STAND_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!(
+                        "anim: soldier at ease {:?} (clip {:08x})",
+                        self.stand.state, self.rig.clips[c].hash
+                    );
+                }
+            }
+        } else if self.soldier || self.foe_at.is_some() {
             let clips = self.clips;
             self.rig.hold_rifle(gait, &clips, Carry::Ready);
-            self.stand_still(false, dt);
-        } else if let Some(c) = self.stand_still(gait == Gait::Idle && !self.loose(), dt) {
+        } else if let Some(c) = standing {
             // Calm and standing: the second idle or the fidget, a clip of
             // the locomotion node's as its gaits are, from its start.
             let fresh = self.rig.animator.current().is_none_or(|(i, _)| i != c);
@@ -9647,6 +9679,24 @@ pub(crate) mod tests {
 
     pub(crate) fn rig() -> Rig {
         super::empty_rig()
+    }
+
+    #[test]
+    fn a_soldier_at_ease_settles_too_but_not_with_a_foe() {
+        let brain = Brain::Post { facing: 0.0 };
+        let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        npc.soldier = true;
+        npc.rig.standing = [Some(3), None];
+        let dt = 1.0 / 60.0;
+        for _ in 0..181 {
+            npc.stand_step(Gait::Idle, dt);
+        }
+        assert_eq!(npc.stand_step(Gait::Idle, dt), (Some(3), true));
+        // A foe: back to the rifle ready, the waits started again.
+        npc.foe_at = Some(Vec3::ZERO);
+        assert_eq!(npc.stand_step(Gait::Idle, dt), (None, false));
+        npc.foe_at = None;
+        assert_eq!(npc.stand_step(Gait::Idle, dt), (None, true));
     }
 
     #[test]
