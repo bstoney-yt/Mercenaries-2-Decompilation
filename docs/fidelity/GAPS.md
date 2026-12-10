@@ -48,6 +48,8 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P7](#p7) | Props as bodies: the fake-prop mass changer, prop-to-prop and prop-to-person contacts, crash rules on island objects' bodies | Behavioral | P2 | Ghidra, footage |
 | [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
+| [I1](#i1) | Layer `Anchor` component: `AnchorDist` ported; `AnchorResetDist` and the threat-release bits unread | Behavioral | P2 | Ghidra, data |
+| [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
 | [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming depths, float height, speed and stroke rate invented | Animation/movement | P3 | Footage, Ghidra |
@@ -1265,7 +1267,7 @@ own bold and italic face, so the text needs no per-run style.
 
 **Layer anchors** · Behavioral discrepancy · P2
 
-Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778) is not ported: AnchorDist, AnchorResetDist and the threat-release bits (bCanScriptDisable, bPercieveThreat, bEnemyShouts, bExplosion, bThreatWithinRange, ThreatRange) are not read. Only the script `Ai.Anchor` and the spawner anchor exist (m2_engine::ai_anchor).
+Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778). **Ported (2026-12-09):** `AnchorDist` anchors a placed person about their place (`population::anchor_dists`, `WorldIndex::anchors`, the entity's own record else its template's; 1,099 layer records in 196 layers, 553 template records; most 0, which holds the spot). The scripts' `Ai.Anchor` and a type-3 spawner's anchor come first. **`AnchorResetDist` ported (2026-12-09):** the anchor update (0x822D7498) moves an anchor with no anchor object to where its AI stands once the AI is that far from it (squared, three axes). Layer and template anchors carry it (`population::anchor_resets`, `Anchor::reset`); 0 means the anchor follows the AI. The same update sets the off bit 0x40 when `bCanScriptDisable` (0x20) and a script request (0x80) are both set, and re-anchors while 0x822B1780 holds (not traced). **Still open:** the six flags (bCanScriptDisable, bPercieveThreat, bThreatIsAware, bEnemyShouts, bExplosion, bThreatWithinRange) and `ThreatRange` are stored by 0x822D7310 at the anchor's +0x18..+0x20, but every reader of the flag byte found (+0x7C4: 0x822B1BD0, 0x822D0188, 0x822D7D50, 0x822D9C10, 0x82313CF0) tests only bit 0x40 (anchor off); their readers are not traced, so an anchored person is never released by a threat here. Every record in the install has the flags clear and `ThreatRange` 0, so no authored anchor asks for it.
 
 ## Still invented (2026-12-01)
 

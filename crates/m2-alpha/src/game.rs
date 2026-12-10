@@ -1313,6 +1313,10 @@ impl Game {
                 self.scene
                     .people
                     .set_authored_relations(&world.index.template_db.relations);
+                if self.scene.people.layer_anchors.len() != world.index.anchors.len() {
+                    self.scene.people.layer_anchors = world.index.anchors.clone();
+                    self.scene.people.layer_anchor_resets = world.index.anchor_resets.clone();
+                }
                 self.scene.people.set_chatter(&world.index.template_db);
                 self.scene.people.her_word =
                     Some(m2_assets::name_hash(self.scene.hero.base_template()));

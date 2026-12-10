@@ -360,6 +360,13 @@ pub struct Templates {
     /// How near a player wakes each template that says so, by id: its
     /// `HibernationControl` `Distance` ([`crate::population::hibernation`]).
     pub hibernation: HashMap<u32, f32>,
+    /// The radius each template's AI is anchored within about where it
+    /// is made, by id: its `Anchor` `AnchorDist`
+    /// ([`crate::population::anchor_dists`]).
+    pub anchors: HashMap<u32, f32>,
+    /// Each template's `AnchorResetDist`, by id
+    /// ([`crate::population::anchor_resets`]).
+    pub anchor_resets: HashMap<u32, f32>,
     /// Each template's quality distances, by id, for those with a
     /// `HibernationControl` ([`crate::population::quality_distances`]).
     pub quality: HashMap<u32, crate::population::QualityDistances>,
@@ -1414,6 +1421,14 @@ impl Templates {
                 .component("HibernationControl")
                 .map(|c| crate::population::hibernation(c))
                 .unwrap_or_default(),
+            anchors: db
+                .component("Anchor")
+                .map(crate::population::anchor_dists)
+                .unwrap_or_default(),
+            anchor_resets: db
+                .component("Anchor")
+                .map(crate::population::anchor_resets)
+                .unwrap_or_default(),
             quality: db
                 .component("HibernationControl")
                 .map(|c| crate::population::quality_distances(c))
@@ -1729,6 +1744,15 @@ pub struct WorldIndex {
     /// spawner records. An entity's second and later records have spawn
     /// entities of their own ([`crate::population::EXTRA_SPAWNERS`]).
     pub spawner_slots: HashMap<u32, crate::population::SpawnerSlot>,
+    /// The radius each placed person is anchored within about their
+    /// place, by entity: the entity's own `Anchor` record's `AnchorDist`,
+    /// else its template's ([`crate::population::anchor_dists`]; from the
+    /// 360 code, 0x822D7310 as the AI is set up). Only those that hold
+    /// (0 or more).
+    pub anchors: HashMap<u32, f32>,
+    /// For each of [`anchors`](Self::anchors), its record's
+    /// `AnchorResetDist` ([`crate::population::anchor_resets`]).
+    pub anchor_resets: HashMap<u32, f32>,
     /// Every placed entity of the static layers by id: the buildings of
     /// the merged town batches are among them (see
     /// [`Model::tiny_members`](m2_assets::Model::tiny_members)).
@@ -2480,6 +2504,14 @@ impl WorldIndex {
                     .map_or(0, |s| s.path_count),
             }
         };
+        let own_anchors = layer
+            .component("Anchor")
+            .map(crate::population::anchor_dists)
+            .unwrap_or_default();
+        let own_resets = layer
+            .component("Anchor")
+            .map(crate::population::anchor_resets)
+            .unwrap_or_default();
         for component in ["PopulationSimpleSpawner", "Ai", "AiPatrol"] {
             let Some(c) = layer.component(component) else {
                 continue;
@@ -2499,6 +2531,25 @@ impl WorldIndex {
                 }
                 if !seen.insert(id) {
                     continue;
+                }
+                // A person the layer places (not a spawner: whom it sends
+                // are set up from its list).
+                // Its own record, else its template's: the radius and its
+                // reset distance from the same one.
+                let record = match own_anchors.get(&id) {
+                    Some(&r) => Some((r, own_resets.get(&id).copied())),
+                    None => templates
+                        .anchors
+                        .get(&p.parent)
+                        .map(|&r| (r, templates.anchor_resets.get(&p.parent).copied())),
+                };
+                if component != "PopulationSimpleSpawner"
+                    && let Some((radius, reset)) = record.filter(|(r, _)| *r >= 0.0)
+                {
+                    self.anchors.insert(id, radius);
+                    if let Some(reset) = reset {
+                        self.anchor_resets.insert(id, reset);
+                    }
                 }
                 self.spawns.push(spawn(id, p));
             }
