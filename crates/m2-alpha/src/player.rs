@@ -477,6 +477,10 @@ pub struct Player {
     /// Standing aimed: a shuffle round under way, and the camera's yaw
     /// last step (how fast the aim turns).
     shuffle: Option<on_foot::Shuffle>,
+    /// Her lean into a turn on the run, and her facing last step
+    /// ([`m2_engine::blend::RunLean`]).
+    lean: m2_engine::blend::RunLean,
+    lean_facing: f32,
     last_yaw: f32,
     /// Playing the slide to a stop's clip ([`crate::held::Moves::run_stop`]).
     stopping: Option<usize>,
@@ -773,6 +777,8 @@ impl Player {
             was_aiming: false,
             aim_legs: AimLegs::Still,
             shuffle: None,
+            lean: Default::default(),
+            lean_facing: yaw,
             last_yaw: yaw,
             leap: Leap::No,
             jump_queued: false,
@@ -1660,6 +1666,13 @@ impl Player {
         }
 
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();
+        // Turning on the run she leans into the turn, as the 360's
+        // locomotion node ([`m2_engine::blend::RunLean`]).
+        let turned = (self.facing - self.lean_facing + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        self.lean_facing = self.facing;
+        self.lean.step(dt, moved, turned, aimed);
         let look = self.aim_forward();
         if let Some(t) = &mut self.throwing {
             *t += dt;
@@ -2642,8 +2655,16 @@ impl Player {
         // Swimming, her model hangs [`SWIM_FLOAT`] under the swim shape's
         // bottom, which floats at the surface.
         let sink = if self.swimming() { SWIM_FLOAT } else { 0.0 };
+        // Her lean on the run rolls the model about its z axis, at her
+        // feet (the 360's post node on the root bone), on foot only.
+        let lean = if self.swimming() || self.down {
+            0.0
+        } else {
+            self.lean.angle()
+        };
         Mat4::from_translation(self.character.position - Vec3::Y * sink)
             * Mat4::from_rotation_y(self.facing - model_yaw)
+            * Mat4::from_rotation_z(lean)
     }
 }
 

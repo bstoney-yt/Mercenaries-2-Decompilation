@@ -60,7 +60,10 @@ both are now created.
   - The lean (`LocoNode_UpdateLean` 0x82806D00): a turn rate of at
     least 0.1 rad/s at a speed of 1.5 m/s or more, held for 0.25 s in
     one direction. It moves at 4/s towards ±1, and back at 2/s. Its
-    scale (0x82DE8810) is 0 in the shipped data, so it has no effect.
+    scale (0x82DE8810) reads 0 in the image but a static initializer
+    (0x82906508) sets it to 3 x π/180, so the lean is **3°**, rolling the
+    root bone about the model's z axis (post node solve 0x828025F0).
+    Ported as `blend::RunLean` (2026-12-09).
 - Traced: **forward and backward have hysteresis**; the gaits do not.
   The leg angle, in degrees (π/180 from 0x82A2A2A8):
 
