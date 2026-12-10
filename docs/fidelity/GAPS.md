@@ -38,7 +38,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
-| [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
+| [P4](#p4) | Helicopter, boat and motorbike motion: 360 steps ported; fallbacks for templates without a block invented | Behavioral | P3 | Footage |
 | [U3](#u3) | Aspect ratios: two scaling paths (Flash "show all" and widget correction) never compared across ratios | Visual | P2 | Footage |
 | [U4](#u4) | Native HUD text animation and clock wipes drawn whole | Visual | P2 | Data, footage |
 | [U5](#u5) | PDA buttons and mouse clicks not reaching the PDA in play (last audited 2026-10-21) | Functional bug | P2 | Play check |
@@ -795,6 +795,18 @@ reported there.
    and bike lean may all differ from the original.
 4. **Likely cause:** Shared with P1. These are conventional responses fed
    the original's parameters.
+   **Refreshed 2026-12-09:** items 1-2 are stale. Main runs the 360's
+   steps over these fields (`crates/m2-engine/src/physics.rs`): the
+   rotor's spin-up and wind-down (0x821A2150), lift fading out above
+   500 m and the still-yaw damping (0x821A25E0), the boat's engine, drag
+   and float springs from `_BoatPhysics` with the record's defaults
+   (0x823EA868, `BoatFloat`), a wrecked boat with no boat action sinking,
+   and the bike's balance from its `Bike*` fields (`BikeTuning`). The
+   easing constants named above are gone. Still invented: the fallbacks
+   for a vehicle whose template has no block (`BOAT_TOP`, the Scooter's
+   record as `BIKE`), a boat or helicopter never sleeping, and
+   `PLANE_SPEED`, which now only times the boat screenshot of the
+   autoplay picture run. Open: footage checks of turn, climb and planing.
 5. **Evidence:** Data: the template blocks (we have these). 360 code: each
    kind's step, from the readers of its fields. Footage: the Avenger and
    Osprey reference (`falBXvRXBAU`), the boat rides in the first mission,
@@ -958,6 +970,7 @@ reported there.
 5. **Evidence:** 360 code as listed; Xenia sub1, wheels2 and axle1 logs. `springs:` log lines (per spring and per step) for the watched vehicles.
 6. **Correction:** read 0x8219FE80 / 0x8219FB08 for a car with nobody at the wheel, or have Xenia log 0x821A08D8's arguments on a trailer's kick frames.
 7. **Verification:** `--parked-settle-check` at the dock (`--spawn 1265,392`), against sub1's rest poses.
+   **Parked (2026-12-09):** waits on a Xenia reading of 0x821A08D8's arguments on a trailer's kick frames. The 360 code read so far (0x8219FB08, 0x8219FE80: the axle's friction and brake coefficients, and the process-wide easing static 0x8387C0F8) can't settle the empty car's values alone, and Xenia work is paused.
 8. **Risk:** Low. It changes how far parked vehicles ease after they are added.
 
 ## UI
