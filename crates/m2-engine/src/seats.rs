@@ -453,6 +453,56 @@ impl VehicleSeats {
             .filter(|r| r.can_exit)
             .find_map(|r| self.entrance(r.link_name))
     }
+
+    /// The seat the `k`-th passenger seated by the scripts (`Vehicle.Enter`
+    /// with `p`, or a template's passenger `Rider`) takes: the passenger
+    /// seats in link order, the `k`-th, round again past the last.
+    /// Inferred: the 360 seats each in the first free passenger seat, and
+    /// the scripts' riders are seated one after another.
+    pub fn passenger_seat(&self, k: usize) -> Option<usize> {
+        let seats: Vec<usize> = (0..self.seats.len())
+            .filter(|&i| self.seats[i].role() == Role::Passenger)
+            .collect();
+        (!seats.is_empty()).then(|| seats[k % seats.len()])
+    }
+}
+
+/// Below this height over the ground a rider set out of a seat is left
+/// where they are, m (0x822A23F8, 0x820BB468).
+pub const SET_DOWN_LEAVE: f32 = 0.1;
+/// At or above this height over the ground a rider set out of a seat
+/// falls, m (0x822A23F8, 0x820C7A20).
+pub const SET_DOWN_FALL: f32 = 3.0;
+
+/// What becomes of a rider put out of a seat at height `y`, the ground
+/// under them at `ground` (none found: `None`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SetDown {
+    /// Left standing where they were put.
+    Stay,
+    /// Put on the ground, at that height.
+    Ground(f32),
+    /// They fall (the 360 posts the fall, event 0x9E33AD21).
+    Fall,
+}
+
+/// From the 360 code (`Rider_SnapToGroundOrFall`, 0x822A23F8, run as a
+/// rider is set out at an exit): no ground under them, or [`SET_DOWN_FALL`]
+/// or more over it, they fall; [`SET_DOWN_LEAVE`] up to that, or under the
+/// ground (below 0, 0x820BAF14), they are put on it; between 0 and
+/// [`SET_DOWN_LEAVE`] over it they stay.
+pub fn set_down(y: f32, ground: Option<f32>) -> SetDown {
+    let Some(g) = ground else {
+        return SetDown::Fall;
+    };
+    let above = y - g;
+    if above >= SET_DOWN_FALL {
+        SetDown::Fall
+    } else if (0.0..SET_DOWN_LEAVE).contains(&above) {
+        SetDown::Stay
+    } else {
+        SetDown::Ground(g)
+    }
 }
 
 /// Whether an entrance at `at` with `use_distance` is gathered for her at
@@ -1440,6 +1490,41 @@ mod tests {
             flags: Default::default(),
             camera: None,
         }
+    }
+
+    #[test]
+    fn a_rider_set_out_stays_lands_or_falls_by_height() {
+        // 0x822A23F8: 0.1 and 3 m over the ground are the bounds.
+        assert_eq!(set_down(10.05, Some(10.0)), SetDown::Stay);
+        assert_eq!(set_down(10.1, Some(10.0)), SetDown::Ground(10.0));
+        assert_eq!(set_down(12.9, Some(10.0)), SetDown::Ground(10.0));
+        assert_eq!(set_down(13.0, Some(10.0)), SetDown::Fall);
+        // Under the ground: put on it. No ground: a fall.
+        assert_eq!(set_down(9.5, Some(10.0)), SetDown::Ground(10.0));
+        assert_eq!(set_down(9.5, None), SetDown::Fall);
+        // A soldier delivery's riders before this: made 36 m up.
+        assert_eq!(set_down(46.07, Some(10.0)), SetDown::Fall);
+    }
+
+    #[test]
+    fn the_scripts_passengers_take_the_passenger_seats_in_turn() {
+        let v = VehicleSeats {
+            seats: vec![
+                seat("seat_driver", true, &[("entrance_left", true, true)]),
+                seat("seat_p1", false, &[("entrance_left", true, true)]),
+                seat("seat_p2", false, &[("entrance_right", true, true)]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(v.passenger_seat(0), Some(1));
+        assert_eq!(v.passenger_seat(1), Some(2));
+        // More riders than seats: round again.
+        assert_eq!(v.passenger_seat(2), Some(1));
+        let none = VehicleSeats {
+            seats: vec![seat("seat_driver", true, &[])],
+            ..Default::default()
+        };
+        assert_eq!(none.passenger_seat(0), None);
     }
 
     /// The M151 .50 Cal's seats as read (round 1, `seats_by_vehicle`):
