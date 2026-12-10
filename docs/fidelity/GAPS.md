@@ -33,7 +33,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
 | [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
-| [A4](#a4) | Upper/lower-body split derived from the skeleton; tables' `PartitionMask` unread | Animation/movement | P2 | Data, Ghidra |
+| [A4](#a4) | Partitions ported (`partition.rs`); layered clips and soldiers' moving aim take `UpperBody` over `LowerBody`; no twist bone in the 360 (sweeps); the waist twist is only the no-sweep fallback | Animation/movement | P2 | Data, Ghidra |
 | [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
@@ -364,6 +364,17 @@ use; ported) and one unnamed looping action (0x35B0DBCF), Upright and
 Crouched. The
 port plays no grab or hold clip (its throw is one clip), so every
 layered clip it plays takes `UpperBody` over `LowerBody`, as the rows say.
+
+**Update 2026-12-10.** People aiming over moving legs (the generic rifle
+sweeps, not a hero's own) now lay the sweep the same way, `UpperBody`
+over `LowerBody` by bone weight (`scene.rs` `lay_aim`), instead of the
+hard switch at the derived waist; the row (aiming while moving) is one of
+the 48 `LowerBody` rows. There is no aim twist bone in the 360: the
+locomotion node poses every aim by holding its sweep clips at the yaw's
+point (`m2-engine` `aim_sweep.rs`, 0x8280AED8), for people and heroes
+alike. The port's waist twist (`Rig::point`) runs only for a rig without
+the sweep clips, as a fallback (invented), as does the hard split for a
+skeleton without the partitions' bones.
 
 **Upper/lower-body layering** · Animation/movement · P2
 
