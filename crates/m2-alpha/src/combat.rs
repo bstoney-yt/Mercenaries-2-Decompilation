@@ -101,6 +101,9 @@ static ATTACH_FRAME: AtomicBool = AtomicBool::new(true);
 pub fn use_attach_frame(on: bool) {
     ATTACH_FRAME.store(on, Ordering::Relaxed);
 }
+/// How high over her feet the soldiers' threat point is, metres (where
+/// they aim).
+pub const TARGET_HEIGHT: f32 = 1.2;
 /// Muzzle marker node of the weapon models.
 pub const MUZZLE: u32 = 0xb148_6ef3;
 /// The node spent cases fly from, `hp_shelleject`: every gun template's
@@ -4077,9 +4080,11 @@ impl Combat {
 
     /// Where she is a target: her chest, or `None` while down, flying or
     /// not yet landed.
+    /// Her threat point ([`TARGET_HEIGHT`] over her feet), while she is
+    /// on foot in play and not down.
     pub fn target(&self, field_player: &Player, playing: bool) -> Option<Vec3> {
         (playing && field_player.landed && self.down <= 0.0)
-            .then(|| field_player.character.position + Vec3::Y * 1.2)
+            .then(|| field_player.character.position + Vec3::Y * TARGET_HEIGHT)
     }
 
     /// One fixed tick: her weapons, the soldiers' shots, projectiles,
