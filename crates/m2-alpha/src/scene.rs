@@ -77,9 +77,21 @@ pub struct Sweeps {
     pub fire: Option<[[usize; 3]; 2]>,
 }
 
-/// [`Rig::seat_blend`]: three aim clips, their weights, where they are
-/// held (a fraction of each one's length), and the legs' step clip.
-pub type SeatBlend = ([usize; 3], [f32; 3], f32, Option<(usize, f32, f32)>);
+/// [`Rig::seat_blend`]: a gunner's seat idle pose ([`m2_engine::seat_aim`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatBlend {
+    /// The three aim clips (of [`Rig::clips`]) and their weights.
+    pub aims: [usize; 3],
+    pub weights: [f32; 3],
+    /// Where each aim clip is held, a fraction of its length.
+    pub at: f32,
+    /// The legs' step clip: clip, seconds in, its share of the
+    /// `LowerBody` partition's bones.
+    pub step: Option<(usize, f32, f32)>,
+    /// The additive layers (fidget, firing): clip, seconds in, weight;
+    /// each laid on as its motion from its first frame.
+    pub layers: [Option<(usize, f32, f32)>; 2],
+}
 
 /// A skinned model's skeleton, the clips that fit it, and what it plays.
 /// Clones share the skeleton and clips, each with its own animator.
@@ -1156,9 +1168,16 @@ impl Rig {
     }
 
     /// The seat idle's blend ([`Rig::seat_blend`]): each clip held at
-    /// the same fraction of its length, the three mixed by weight.
+    /// the same fraction of its length, the three mixed by weight, the
+    /// legs taken to the step clip, then the additive layers laid on.
     pub fn seat_blend_pose(&self) -> Option<Pose> {
-        let (clips, weights, at, step) = self.seat_blend?;
+        let SeatBlend {
+            aims: clips,
+            weights,
+            at,
+            step,
+            layers,
+        } = self.seat_blend?;
         let mut pose: Option<Pose> = None;
         let mut total = 0.0;
         for (&c, &w) in clips.iter().zip(&weights) {
@@ -1184,6 +1203,16 @@ impl Rig {
                     .unwrap_or_default();
             for ((a, b), k) in pose.0.iter_mut().zip(&legs.0).zip(&lower) {
                 *a = a.lerp(b, k * w);
+            }
+        }
+        for (c, t, w) in layers.into_iter().flatten().filter(|l| l.2 > 0.0) {
+            let clip = self.clips.get(c)?;
+            let mut moved = clip.sample(&self.skeleton, t.min(clip.info.duration));
+            let mut from = clip.sample(&self.skeleton, 0.0);
+            moved.strip_root_motion(self.skeleton.root(), clip.info.pin);
+            from.strip_root_motion(self.skeleton.root(), clip.info.pin);
+            for ((a, m), r) in pose.0.iter_mut().zip(&moved.0).zip(&from.0) {
+                *a = a.layered(m, r, w);
             }
         }
         Some(pose)

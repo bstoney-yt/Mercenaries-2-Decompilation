@@ -61,9 +61,9 @@
 //! weapon); whether a track's fade is linear (the port takes it so from
 //! its rate, 1 over the fade time, 0x827FA620 and 0x827FA6F0); a step
 //! that starts while the last one still fades out (the port replaces
-//! it); the seat idle's other clips (0x32426824 and 0xDB74BCBC, each a
-//! pair of samplers on the eight-track blend's tracks +0x74 and +0x78,
-//! flagged by 0x827FA550, the second faded out from the start). The
+//! it); the order in which a difference is laid on (the port's
+//! `Local::layered`, as the alpha's other additive layers: the 360's
+//! helpers 0x82193548 and 0x82193E78 are vector code not decoded). The
 //! port has no drive-by action. It plays the seat idle (`hijack.rs`) for
 //! her on an emplaced gun and in a vehicle's gunner seat, and for AI
 //! riders in a seat idle seat: a vehicle's gunners by their seat's turret
@@ -98,6 +98,11 @@ use m2_math::glam::{Quat, Vec3};
 pub const DRIVE_BY: [u32; 3] = [0xfd5a_4121, 0xa4d6_14a9, 0xacc7_3255];
 /// The seat idle's three clips, in the same order.
 pub const SEAT_IDLE: [u32; 3] = [0x299d_c9c3, 0xdc2a_4f61, 0x77b6_e2b1];
+/// The seat idle's two additive layers ([`SeatIdle::layers`]): the
+/// fidget, always on, and the firing clip, on while the gun fires.
+pub const SEAT_LAYERS: [u32; 2] = [0x3242_6824, 0xdb74_bcbc];
+/// How fast the firing layer fades in and out, seconds (0x8200A984).
+pub const FIRE_FADE: f32 = 0.1;
 /// The seat idle's step clips: the gun more than [`SEAT_TURN_AT`] one
 /// way (the turn from the gun positive) and the other.
 pub const SEAT_STEPS: [u32; 2] = [0x01a5_4c41, 0xe10d_bea4];
@@ -235,6 +240,9 @@ pub struct SeatIdle {
     pub turn: SeatTurn,
     stepped: f32,
     layer: Option<StepLayer>,
+    /// The fidget's time, and the firing clip's time and weight.
+    fidget: f32,
+    fire: (f32, f32),
 }
 
 impl Default for SeatIdle {
@@ -250,6 +258,8 @@ impl SeatIdle {
             turn: SeatTurn::new(0.0),
             stepped: 0.0,
             layer: None,
+            fidget: 0.0,
+            fire: (0.0, 0.0),
         }
     }
 
@@ -311,6 +321,51 @@ impl SeatIdle {
     }
 }
 
+impl SeatIdle {
+    /// The seat idle's additive layers for one step of `dt` seconds
+    /// ([`SEAT_LAYERS`] order), each its clip's time and weight, laid over
+    /// the pose as the clip's motion from its own first frame (0x827FEC70,
+    /// 0x827FDBA0):
+    ///
+    /// - each is a difference node (`AnimPair` 0x8280FD50, evaluated at
+    ///   0x8280FC28) of two samplers of the clip, the first played on and
+    ///   the second never moved from its start, on a track of mode 1
+    ///   (0x827FA550), which the blend adds after its other tracks
+    ///   (`AnimBlend_Evaluate` 0x827F9C28);
+    /// - the fidget (`lengths[0]`) plays every step at rate 1, looping
+    ///   (the advance's flag 1, `AnimSampler_Advance` 0x8280F398), weight
+    ///   1;
+    /// - the firing clip (`lengths[1]`) plays and fades in over
+    ///   [`FIRE_FADE`] while `firing` (the gun's weapon flag 0x08 at its
+    ///   trigger record's +0x26, set by `Weapon_StartFire` 0x82283260 and
+    ///   cleared by `Weapon_StopFire` 0x82283560), fades out over the
+    ///   same and holds its time otherwise; it starts off.
+    ///
+    /// A clip the seat has none of gives `None`.
+    pub fn layers(
+        &mut self,
+        lengths: [Option<f32>; 2],
+        firing: bool,
+        dt: f32,
+    ) -> [Option<(f32, f32)>; 2] {
+        let wrap = |t: f32, l: f32| if l > 0.0 { t.rem_euclid(l) } else { 0.0 };
+        let fidget = lengths[0].map(|l| {
+            self.fidget = wrap(self.fidget + dt, l);
+            (self.fidget, 1.0)
+        });
+        let fire = lengths[1].map(|l| {
+            let (t, w) = self.fire;
+            self.fire = if firing {
+                (wrap(t + dt, l), (w + dt / FIRE_FADE).min(1.0))
+            } else {
+                (t, (w - dt / FIRE_FADE).max(0.0))
+            };
+            self.fire
+        });
+        [fidget, fire]
+    }
+}
+
 /// Where a gunner turned to `heading` sits, from where he sits facing
 /// along the seat (`seat`) and the turret's yaw bone (`pivot`), both in
 /// the vehicle's model space: turned about the yaw bone's upright line by
@@ -369,6 +424,27 @@ mod tests {
             last = idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.05).0.step;
         }
         assert_eq!(last, None);
+    }
+
+    #[test]
+    fn the_fidget_loops_and_the_firing_clip_fades_with_the_trigger() {
+        let mut idle = SeatIdle::new();
+        let [f, w] = idle.layers([Some(1.0), Some(0.5)], false, 0.05);
+        assert_eq!(f, Some((0.05, 1.0)));
+        assert_eq!(w, Some((0.0, 0.0)));
+        for _ in 0..20 {
+            idle.layers([Some(1.0), Some(0.5)], false, 0.05);
+        }
+        // 21 steps of 0.05 s on a 1 s clip: 0.05 in again.
+        let [f, _] = idle.layers([Some(1.0), None], false, 0.0);
+        assert!((f.unwrap().0 - 0.05).abs() < 1e-4, "{f:?}");
+        let [_, w] = idle.layers([None, Some(0.5)], true, 0.05);
+        assert!((w.unwrap().1 - 0.5).abs() < 1e-5);
+        let [_, w] = idle.layers([None, Some(0.5)], true, 0.05);
+        assert_eq!(w.map(|w| w.1), Some(1.0));
+        let [_, w] = idle.layers([None, Some(0.5)], false, 0.05);
+        let (t, wt) = w.unwrap();
+        assert!((t - 0.1).abs() < 1e-5 && (wt - 0.5).abs() < 1e-5);
     }
 
     #[test]

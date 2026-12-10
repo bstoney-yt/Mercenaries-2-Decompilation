@@ -390,26 +390,30 @@ pub struct Rider {
 fn rider_place(
     rig: &mut crate::scene::Rig,
     idle: Option<&mut m2_engine::seat_aim::SeatIdle>,
+    aims: Option<SeatAims>,
     seat_at: Vec3,
     aim: Option<(Vec3, (f32, f32))>,
     dt: f32,
 ) -> Mat4 {
     rig.seat_blend = None;
-    match idle.filter(|_| rig.clips.len() == 6) {
-        Some(idle) => {
-            let (pivot, (yaw, pitch)) = aim.unwrap_or((seat_at, (0.0, 0.0)));
-            let lengths = [rig.clips[4].info.duration, rig.clips[5].info.duration];
-            let (pose, _) = idle.tick(yaw, pitch, lengths, dt);
-            rig.animator.play(2);
-            rig.animator.seek(pose.sweep * rig.clips[2].info.duration);
-            let step = pose.step.map(|l| (4 + l.clip, l.time, l.weight));
-            rig.seat_blend = Some(([1, 2, 3], pose.weights, pose.sweep, step));
-            Mat4::from_translation(m2_engine::seat_aim::seat_place(
-                seat_at,
-                pivot,
-                pose.heading,
-            )) * Mat4::from_rotation_y(pose.heading)
-                * Mat4::from_translation(seat_offset(rig, 2))
+    let clips = aims.filter(|_| rig.clips.len() >= 6).map(|a| {
+        let find = |h: u32| {
+            rig.clips
+                .iter()
+                .skip(6)
+                .position(|c| c.hash == h)
+                .map(|i| i + 6)
+        };
+        SeatIdleClips {
+            aims: [1, 2, 3],
+            steps: [4, 5],
+            layers: a.layers.map(|l| l.and_then(find)),
+        }
+    });
+    match idle.zip(clips) {
+        Some((idle, clips)) => {
+            let gun = aim.unwrap_or((seat_at, (0.0, 0.0)));
+            seat_idle_frame(rig, idle, clips, seat_at, gun, false, dt).0
         }
         None => {
             rig.advance(dt);
@@ -491,6 +495,7 @@ fn seat_aims(clips: &ClipTimes, link: Option<u32>, set: (u32, u32)) -> Option<Se
     Some(SeatAims {
         aims: [a?, b?, c?],
         steps: [d?, e?],
+        layers: m2_engine::seat_aim::SEAT_LAYERS.map(clip),
     })
 }
 
@@ -501,6 +506,54 @@ struct SeatAims {
     aims: [u32; 3],
     /// The two step clips, [`m2_engine::seat_aim::SEAT_STEPS`] order.
     steps: [u32; 2],
+    /// The fidget and firing layers' clips, where the seat has them
+    /// ([`m2_engine::seat_aim::SEAT_LAYERS`]).
+    layers: [Option<u32>; 2],
+}
+
+/// A seat idle's clips as indices into the rig's clips.
+#[derive(Clone, Copy, Debug)]
+struct SeatIdleClips {
+    aims: [usize; 3],
+    steps: [usize; 2],
+    layers: [Option<usize>; 2],
+}
+
+/// Poses `rig` by the seat idle `state` for one step of `dt` seconds
+/// ([`m2_engine::seat_aim`]): the aim clips by the turret's `angles`
+/// (yaw, pitch), the step clip on the legs, the fidget and (while
+/// `firing`) the firing layer, and gives where the clip goes on the
+/// seat: turned by the gunner's heading about the yaw bone at `pivot`
+/// from his place `seat_at`. Also the step clip that starts now, if any.
+fn seat_idle_frame(
+    rig: &mut crate::scene::Rig,
+    state: &mut m2_engine::seat_aim::SeatIdle,
+    clips: SeatIdleClips,
+    seat_at: Vec3,
+    (pivot, (yaw, pitch)): (Vec3, (f32, f32)),
+    firing: bool,
+    dt: f32,
+) -> (Mat4, Option<usize>) {
+    let length = |c: usize| rig.clips[c].info.duration;
+    let (pose, started) = state.tick(yaw, pitch, clips.steps.map(length), dt);
+    let layers = state.layers(clips.layers.map(|c| c.map(length)), firing, dt);
+    let middle = clips.aims[1];
+    rig.animator.play(middle);
+    rig.animator.seek(pose.sweep * length(middle));
+    rig.seat_blend = Some(crate::scene::SeatBlend {
+        aims: clips.aims,
+        weights: pose.weights,
+        at: pose.sweep,
+        step: pose.step.map(|l| (clips.steps[l.clip], l.time, l.weight)),
+        layers: [0, 1].map(|k| clips.layers[k].zip(layers[k]).map(|(c, (t, w))| (c, t, w))),
+    });
+    let at = m2_engine::seat_aim::seat_place(seat_at, pivot, pose.heading);
+    (
+        Mat4::from_translation(at)
+            * Mat4::from_rotation_y(pose.heading)
+            * Mat4::from_translation(seat_offset(rig, middle)),
+        started,
+    )
 }
 
 /// The seated death's actions: `InVehicle` `Die`, whose `Complete` goes
@@ -1228,6 +1281,11 @@ impl Hijacks {
                 .collect();
             if let Some(more) = more {
                 clips.extend(more);
+                for h in a.layers.into_iter().flatten() {
+                    if let Some(c) = self.rider_bind(game, h, kind) {
+                        clips.push(c);
+                    }
+                }
             }
         }
         clips
@@ -1375,7 +1433,15 @@ impl Hijacks {
                 ))
             });
             let r = &mut riders[index];
-            r.frame = at * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat.at, aim, dt);
+            r.frame = at
+                * rider_place(
+                    &mut r.rig,
+                    r.seat_idle.as_mut(),
+                    seat.aims,
+                    seat.at,
+                    aim,
+                    dt,
+                );
             tally.drawn += 1;
         }
         // A vehicle gone (or its index reused) takes its riders' looks.
@@ -1516,7 +1582,15 @@ impl Hijacks {
                 }
             };
             let r = &mut riders[index];
-            r.frame = at * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat.at, None, dt);
+            r.frame = at
+                * rider_place(
+                    &mut r.rig,
+                    r.seat_idle.as_mut(),
+                    seat.aims,
+                    seat.at,
+                    None,
+                    dt,
+                );
             let ahead = r.frame.transform_vector3(Vec3::Z);
             spots.push((
                 rider,
@@ -1647,6 +1721,7 @@ impl Hijacks {
             ))
         });
         let idle_key = (key.0, i as u32, ride.unwrap_or(0));
+        let firing = game.combat.fire_held;
         if self
             .manned_idle
             .as_ref()
@@ -1656,11 +1731,10 @@ impl Hijacks {
             self.manned_idle = None;
         }
         let seated = her_seat.filter(shown).and_then(|seat| {
-            let idle = seat.aims.filter(|_| ride.is_some()).and_then(|a| {
-                let [x, y, z] = a.aims.map(|c| bind(game, c));
-                let [s0, s1] = a.steps.map(|c| bind(game, c));
-                Some(([x?, y?, z?], [s0?, s1?]))
-            });
+            let idle = seat
+                .aims
+                .filter(|_| ride.is_some())
+                .and_then(|a| bind_seat_idle(game, a));
             let swept = seat.sweep.filter(|_| steering).and_then(|c| bind(game, c));
             let steered = steer_clip(&seat).and_then(|c| bind(game, c));
             let death = dead_for.map(|_| seat.death.map(|c| c.and_then(|c| bind(game, c))));
@@ -1698,31 +1772,13 @@ impl Hijacks {
                 _ => rig.animator.play_action(index, false, IDLE_ACTION),
             }
             let mut place = None;
-            if let (None, Some((aims, steps))) = (dying, idle) {
-                let (pivot, (yaw, pitch)) = gun.unwrap_or((seat.at, (0.0, 0.0)));
+            if let (None, Some(clips)) = (dying, idle) {
+                let gun = gun.unwrap_or((seat.at, (0.0, 0.0)));
                 let state = match &mut self.manned_idle {
                     Some((_, st)) => st,
                     slot => &mut slot.insert((idle_key, Default::default())).1,
                 };
-                let lengths = steps.map(|s| rig.clips[s].info.duration);
-                let (pose, _) = state.tick(yaw, pitch, lengths, dt);
-                rig.animator.play(aims[1]);
-                rig.animator
-                    .seek(pose.sweep * rig.clips[aims[1]].info.duration);
-                rig.seat_blend = Some((
-                    aims,
-                    pose.weights,
-                    pose.sweep,
-                    pose.step.map(|l| (steps[l.clip], l.time, l.weight)),
-                ));
-                place = Some(
-                    Mat4::from_translation(m2_engine::seat_aim::seat_place(
-                        seat.at,
-                        pivot,
-                        pose.heading,
-                    )) * Mat4::from_rotation_y(pose.heading)
-                        * Mat4::from_translation(seat_offset(rig, aims[1])),
-                );
+                place = Some(seat_idle_frame(rig, state, clips, seat.at, gun, firing, dt).0);
             } else {
                 rig.animator.advance(dt);
             }
@@ -1806,11 +1862,11 @@ impl Hijacks {
         };
         // A seat idle seat with all its clips and a turret that turns
         // about a yaw bone: the 360's seat idle (0x827FEC70).
-        let idle = seat.aims.zip(aim).and_then(|(a, (pivot, angles))| {
-            let [x, y, z] = a.aims.map(|c| bind(game, c));
-            let [s0, s1] = a.steps.map(|c| bind(game, c));
-            Some(([x?, y?, z?], [s0?, s1?], pivot, angles))
-        });
+        let idle = seat
+            .aims
+            .zip(aim)
+            .and_then(|(a, gun)| Some((bind_seat_idle(game, a)?, gun)));
+        let firing = game.combat.fire_held;
         let Some(p) = game.scene.player.as_mut() else {
             return false;
         };
@@ -1822,32 +1878,19 @@ impl Hijacks {
             // held by her turn from the gun, and she goes round the yaw
             // bone by her own heading, which trails the gun by up to 40
             // degrees and steps round after it (m2_engine::seat_aim).
-            Some((aims, steps, pivot, (yaw, pitch))) => {
+            Some((clips, gun)) => {
                 let state = match &mut self.manned_idle {
                     Some((k, st)) if *k == key => st,
                     slot => &mut slot.insert((key, Default::default())).1,
                 };
-                let lengths = steps.map(|s| rig.clips[s].info.duration);
-                let (pose, started) = state.tick(yaw, pitch, lengths, dt);
+                let (place, started) = seat_idle_frame(rig, state, clips, seat.at, gun, firing, dt);
                 if let Some(s) = started {
                     eprintln!(
                         "seat: she steps round after the gun (step clip {:08x})",
                         m2_engine::seat_aim::SEAT_STEPS[s]
                     );
                 }
-                rig.animator.play(aims[1]);
-                rig.animator
-                    .seek(pose.sweep * rig.clips[aims[1]].info.duration);
-                rig.seat_blend = Some((
-                    aims,
-                    pose.weights,
-                    pose.sweep,
-                    pose.step.map(|l| (steps[l.clip], l.time, l.weight)),
-                ));
-                let at_seat = m2_engine::seat_aim::seat_place(seat.at, pivot, pose.heading);
-                Mat4::from_translation(at_seat)
-                    * Mat4::from_rotation_y(pose.heading)
-                    * Mat4::from_translation(seat_offset(rig, aims[1]))
+                place
             }
             None => {
                 rig.animator.play(index);
@@ -3424,6 +3467,18 @@ fn clip_start_offset(rig: &crate::scene::Rig, clip: usize) -> Vec3 {
 
 /// Clip `hash` on her rig (read from the archive the first time): its
 /// index in her rig's clips.
+/// Her rig's indices of a seat idle's clips ([`bind`]): all the aim and
+/// step clips, or `None`; each layer clip where it binds.
+fn bind_seat_idle(game: &mut Game, a: SeatAims) -> Option<SeatIdleClips> {
+    let [x, y, z] = a.aims.map(|c| bind(game, c));
+    let [s0, s1] = a.steps.map(|c| bind(game, c));
+    Some(SeatIdleClips {
+        aims: [x?, y?, z?],
+        steps: [s0?, s1?],
+        layers: a.layers.map(|l| l.and_then(|c| bind(game, c))),
+    })
+}
+
 fn bind(game: &mut Game, hash: u32) -> Option<usize> {
     let index = match game
         .scene
