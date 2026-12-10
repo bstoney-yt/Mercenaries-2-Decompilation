@@ -43,6 +43,13 @@ pub struct HumanMotion {
     pub capsule_height: f32,
     /// The falls that hurt ([`fall_impact`]).
     pub falls: FallLimits,
+    /// `Mass`, kg, and `CharacterStrength`, newtons: the character mass
+    /// and strength the person's proxy is given (0x82176F38 puts record
+    /// +0x0 and +0x18 at cinfo +0x60 and +0x5C). Every person template
+    /// gives a strength of 500 (42) or 1000 (254), none the registered
+    /// 2500 (from samples).
+    pub mass: f32,
+    pub strength: f32,
 }
 
 /// The fastest a clip moves a driven character, m/s
@@ -191,7 +198,11 @@ impl HumanPhysics {
 
     /// The fields [`HumanMotion`] takes, as it takes them.
     pub fn motion(&self) -> HumanMotion {
-        HumanMotion::from_fields(FIELDS.map(|n| self.field(n)))
+        HumanMotion {
+            mass: self.mass(),
+            strength: self.strength(),
+            ..HumanMotion::from_fields(FIELDS.map(|n| self.field(n)))
+        }
     }
 }
 
@@ -399,6 +410,8 @@ impl Default for HumanMotion {
             capsule_radius: 0.4,
             capsule_height: 1.8,
             falls: FallLimits::default(),
+            mass: 100.0,
+            strength: crate::physics::CHARACTER_STRENGTH,
         }
     }
 }
@@ -445,6 +458,7 @@ impl HumanMotion {
                 damage_light: f[14],
                 damage_heavy: f[15],
             },
+            ..Self::default()
         }
     }
 
@@ -885,6 +899,7 @@ mod tests {
             capsule_radius: 0.4,
             capsule_height: 1.8,
             falls: HERO_FALLS,
+            ..HumanMotion::default()
         }
     }
 
@@ -926,6 +941,21 @@ mod tests {
         assert!((up.y + 9.8 * dt).abs() < 1e-4, "{up}");
         let rising = driven_velocity(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, dt, true, 3.0, 9.8);
         assert_eq!(rising.y, 0.0);
+    }
+
+    // 0x82176F38: the proxy takes the record's `Mass` and
+    // `CharacterStrength`; a soldier's 1000 replaces the registered 2500.
+    #[test]
+    fn a_template_s_strength_and_mass_reach_its_motion() {
+        let mut p = HumanPhysics::default();
+        assert_eq!(p.motion().strength, 2500.0);
+        assert_eq!(p.motion().mass, 100.0);
+        let i = |n: &str| HUMAN_PHYSICS.iter().position(|f| f.0 == n).unwrap();
+        p.values[i("CharacterStrength")] = 1000.0;
+        p.values[i("Mass")] = 90.0;
+        let m = p.motion();
+        assert_eq!((m.strength, m.mass), (1000.0, 90.0));
+        assert_eq!(m.jump_height, 1.5);
     }
 
     /// The registered record: 33 fields, the ones [`HumanMotion`] reads

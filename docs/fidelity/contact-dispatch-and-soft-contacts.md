@@ -236,10 +236,11 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
    (prop), Inferred as the prop felt at half its mass. Port once the
    physics has a per-contact mass scale (the same need as `FakeMass`
    on real bodies, GAPS P7).
-3. Trailer ease-back: try the armed static (0.9 until the first falling
-   coefficient anywhere, then 0 for good) in the parked-settle check
-   (`--parked-settle-check`, `--spawn 1265,392`), and compare with
-   Xenia sub1.
+3. Trailer ease-back: the armed static is ported (`physics.rs`
+   `ease_axles`: 0.9, 0.5 if the first wheel brakes, 0 for good after the
+   first falling coefficient). Still to do: run the parked-settle check
+   (`--parked-settle-check`, `--spawn 1265,392`) and compare with Xenia
+   sub1.
 
 ## Measurement
 

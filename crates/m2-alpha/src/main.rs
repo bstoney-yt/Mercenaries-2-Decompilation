@@ -110,6 +110,7 @@ mod photo;
 mod pickup_marker;
 mod placed;
 mod player;
+mod prompt_row;
 mod props;
 mod puppet;
 mod pursuers;
@@ -6727,10 +6728,13 @@ fn mission_for_screenshot(
             )?;
             eprintln!("part-destroy-check: pictured the fortress {name}");
         }
+        // The clips' sound cues the sound took this tick, for the tally
+        // below: taking them twice would leave one side none.
+        let mut played_cues = None;
         if let Some(audio) = &mut audio {
             spans::time("sound", || {
                 mission_sounds(audio, &mut link);
-                world_sounds(audio, game, &mut was_driving, tick);
+                played_cues = Some(world_sounds(audio, game, &mut was_driving, tick));
                 audio.run_silent(tick);
             });
         }
@@ -7525,7 +7529,13 @@ fn mission_for_screenshot(
                 tutorial_shown = shown;
             }
         }
-        for c in game.scene.take_cues(game.focus(), CUE_REACH) {
+        let (focus, held) = (game.focus(), game.combat.held_sound_set());
+        let combat = &game.combat;
+        let cues = played_cues.take().unwrap_or_else(|| {
+            game.scene
+                .take_cues(focus, CUE_REACH, held, |t| combat.gun_sound_set(t))
+        });
+        for c in cues {
             let e = heard.entry((c.category, c.name)).or_default();
             if c.hers {
                 e.0 += 1;
@@ -15112,7 +15122,9 @@ impl Running {
             });
             // With the keyboard, which keys the arrow means (playtest 12:
             // no tap of 9 rounds reached the scripts).
-            if v.running && !self.input.pad() {
+            // Only with the Key Names setting (ours): the game shows its
+            // icon alone.
+            if v.running && !self.input.pad() && config.options.key_prompts {
                 info.hijack_keys = v
                     .prompts
                     .first()
@@ -15451,6 +15463,7 @@ impl Running {
             // camera's own ([`m2_engine::pad_camera::HeliFollow`]).
             self.pad.pitch = p.pitch - p.heli_lift;
             self.pad.yaw = p.yaw;
+            self.pad.assist_target = !p.look_targets.is_empty();
         }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),
@@ -16292,7 +16305,14 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
 /// ambience, shouts, the fight, clip sounds, engines, rotors, strike
 /// aircraft and her remarks. The window and the offscreen runs
 /// (`--sound`) alike.
-fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut bool, dt: f32) {
+/// Returns the clips' sound cues it played, so a caller tallying them
+/// (`clip cues met`) need not take them from the scene a second time.
+fn world_sounds(
+    audio: &mut sound::GameAudio,
+    game: &mut Game,
+    was_driving: &mut bool,
+    dt: f32,
+) -> Vec<scene::Cue> {
     let (ear, facing) = game.listener();
     audio.update(ear, facing);
     // Every ambience region the listener is in asks for its ambience,
@@ -16331,7 +16351,11 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             audio.ui_sound(cue);
         }
     }
-    let cues = game.scene.take_cues(ear, CUE_REACH);
+    let cues = game
+        .scene
+        .take_cues(ear, CUE_REACH, game.combat.held_sound_set(), |t| {
+            game.combat.gun_sound_set(t)
+        });
     audio.play_cues(&cues);
     let engine = game.engine();
     audio.engine(engine, dt);
@@ -16359,6 +16383,7 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             p.speak_for(seconds);
         }
     }
+    cues
 }
 
 impl ApplicationHandler for App {

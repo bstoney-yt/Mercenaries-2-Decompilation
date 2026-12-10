@@ -37,7 +37,8 @@ impl Local {
         Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
     }
 
-    fn lerp(&self, other: &Self, t: f32) -> Self {
+    /// Blends toward `other` by `t` (0 keeps `self`).
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
         Self {
             translation: self.translation.lerp(other.translation, t),
             rotation: self.rotation.slerp(other.rotation, t).normalize(),
