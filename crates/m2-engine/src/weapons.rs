@@ -1282,6 +1282,9 @@ pub struct Throwable {
     pub cook: bool,
     /// What sets it off (`TriggerTemplate`: C4's detonator).
     pub detonator: Option<u32>,
+    /// The detonator's model (its template's), held up as she sets the
+    /// charges off.
+    pub detonator_model: Option<u32>,
     /// What it becomes once it has lain long enough (the proximity mine's
     /// planted mine), and how near something must come to set that off.
     pub planted: Option<(Ammo, f32)>,
@@ -1496,6 +1499,7 @@ impl Arms {
             .filter_map(|w| w.model)
             .chain(self.throwables.values().filter_map(|t| t.model))
             .chain(self.throwables.values().filter_map(|t| t.ammo.model))
+            .chain(self.throwables.values().filter_map(|t| t.detonator_model))
             .collect();
         m.sort_unstable();
         m.dedup();
@@ -1789,6 +1793,10 @@ pub fn read(db: &Layer<'_>) -> Arms {
                     detonator: thrown
                         .word(r, name_hash("TriggerTemplate"))
                         .filter(|&d| d != 0),
+                    detonator_model: thrown
+                        .word(r, name_hash("TriggerTemplate"))
+                        .filter(|&d| d != 0)
+                        .and_then(model_of),
                     planted,
                 },
             ))
@@ -2375,6 +2383,7 @@ mod tests {
             throw_angle: 20.0,
             cook: true,
             detonator: None,
+            detonator_model: None,
             planted: None,
         };
         assert_eq!(t.speed_at(-90.0), 9.0);

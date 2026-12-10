@@ -342,6 +342,13 @@ The `Pickup` schema (0x823F0388): `Type` (`PickupTypeEnum`), `Radius`
   which posts on queue 0x83235520; `Function_822806F0` sets off every
   charge of hers in the C4 store 0x83656260).
 
+- **Detonator in hand:** entering `TriggerDetonator` (0x0798A42D),
+  `WeaponUser_OnState` shows her detonator item and attaches it to the
+  left hand's attach point (0xFA761573). Ported: the C4's
+  `TriggerTemplate` model (`Throwable::detonator_model`) is drawn there
+  while the detonate clip plays. When the 360 hides it again is not
+  traced; the port stops drawing it as the clip ends.
+
 ## Still open
 
 - The two hand-swap event names and which items attach to the left hand.

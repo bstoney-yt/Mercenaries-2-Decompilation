@@ -7819,6 +7819,18 @@ impl Combat {
         }
     }
 
+    /// The model of the detonator she holds up in her left hand while she
+    /// sets the C4 off (`TriggerDetonator`), if her C4 has one.
+    ///
+    /// From the 360 code (`WeaponUser_OnState` 0x82280FF8): entering the
+    /// action 0x0798A42D (`TriggerDetonator`), her detonator item (the
+    /// inventory's kind-2 weapon) is shown (its renderable's +0x10 bit 1
+    /// cleared) and attached to the left hand's attach point 0xFA761573
+    /// by an identity offset (store 0x83656008).
+    pub fn detonator_model(&self) -> Option<u32> {
+        self.throwables.get(1)?.as_ref()?.detonator_model
+    }
+
     /// What `createexplosiveprop` puts in her hand: the explosive she
     /// throws now (none for the designator, which is drawn as a weapon).
     fn item_to_hold(&self) -> Option<HeldItem> {
@@ -12375,6 +12387,7 @@ mod tests {
             throw_angle: 0.0,
             cook,
             detonator,
+            detonator_model: None,
             planted: None,
         };
         let mut combat = Combat::default();
@@ -12401,6 +12414,12 @@ mod tests {
         // The designator is drawn as a weapon, not an item in hand.
         combat.throwing_designator = true;
         assert_eq!(combat.item_to_hold(), None);
+        // Her C4's detonator model is the one held up to set it off.
+        assert_eq!(combat.detonator_model(), None);
+        if let Some(Some(c4)) = combat.throwables.get_mut(1) {
+            c4.detonator_model = Some(9);
+        }
+        assert_eq!(combat.detonator_model(), Some(9));
         // Her stock pays for it once, as it appears in her hand.
         combat.charges = 2;
         combat.take_due_ammo();
@@ -12452,6 +12471,7 @@ mod tests {
                 throw_angle: 0.0,
                 cook: false,
                 detonator: None,
+                detonator_model: None,
                 planted: None,
             },
             None,
