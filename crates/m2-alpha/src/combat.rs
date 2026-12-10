@@ -587,8 +587,25 @@ impl Default for HeroDamage {
     }
 }
 
-/// People are hit within this distance of the line from shins to head.
-const BODY_RADIUS: f32 = 0.3;
+/// What a round meets of a person on their feet: their `HumanPhys`
+/// proxy capsule, from their feet to `ProxyCapsuleHeight`,
+/// `ProxyCapsuleRadius` round (their template's; the registered defaults
+/// are 0.4 and 1.8).
+///
+/// From the 360 code: a round's ray (`Projectile` submit 0x822973D0, mask
+/// 0x223F6FDA, 0x222F6FDA without the ragdoll layer under a world flag)
+/// sees both the proxy's layer (21) and the ragdoll's (20), and its hit
+/// test (`Projectile_HitTest` 0x82296940) takes a hit on a kind-1
+/// (`HumanPhys`) object's body. While a person stands, only the proxy is
+/// in the world: the ragdoll's start (0x82427828) suspends the person's
+/// physics (its +0x20, 0x821819E8: each body out of the world) and puts
+/// the ragdoll's in (+0x1C, 0x821818D8: each body in), and its stop
+/// (0x824279F8) does the reverse. Not ported: the crouched capsule
+/// (`ProxyCapsuleCrouchHeight`).
+fn shot_body(n: &crate::npc::Npc) -> m2_engine::gunner_aim::PersonBody {
+    let (radius, height) = (n.motion.capsule_radius, n.motion.capsule_height);
+    m2_engine::gunner_aim::PersonBody::standing(n.character.position, radius, height)
+}
 /// What she loses put out of a vehicle sunk under her ([`Combat::sank_out`]).
 pub const SANK_OUT: f32 = 100.0;
 /// Her healing without the scripts, as the hero script (module
@@ -4156,7 +4173,6 @@ impl Combat {
                 cooling: self.reload > 0.0,
                 throwing: self.throw_in.is_some(),
                 bashing: self.bash_in.is_some(),
-                to_throw: self.to_throw,
             })
         })
         .flatten();
@@ -4551,7 +4567,14 @@ impl Combat {
             }
             // From the 360 code (0x82284FA0): a gun's clip short of full,
             // rounds to spare, its shot timer run out, and her hands free:
-            // nothing thrown in them, not mid-throw or blow. A hand-held
+            // not mid-throw or blow. The gate reads only the gun in her
+            // hands and its holder (the gun's flags +0x26/+0x32, timer
+            // +0x2C, clip +0x30 against its template's +0x1C, the
+            // holder's +0x2C bits 0x10 and 0x20); a smoke the scripts
+            // handed her (`EquipDesignator`, 0x82290898) is a weapon of
+            // its own, so it holds back no reload of the rifle she has
+            // taken up and fires (OilCon050, nightly 2026-12-10: a smoke
+            // waiting to be thrown kept her empty rifle unloaded). A hand-held
             // gun's reload is her animation's (0x82285548, flag 0x1000):
             // the caller plays her class's reload clip and the change
             // lasts as long as it. Inferred: with no clip to play it
@@ -4561,8 +4584,7 @@ impl Combat {
                 && (trigger.reload || r.clip == 0)
                 && self.reload <= 0.0
                 && self.throw_in.is_none()
-                && self.bash_in.is_none()
-                && !self.to_throw =>
+                && self.bash_in.is_none() =>
             {
                 self.changing = Some(0.0);
                 self.sounds.push(Sound::Reload { set });
@@ -9405,9 +9427,8 @@ fn cast_shot(
         if Some(i) == skip || !n.alive || !n.landed {
             continue;
         }
-        let a = n.character.position + Vec3::Y * 0.25;
-        let seg = Vec3::Y * 1.45;
-        if let Some(t) = ray_capsule(origin, dir, a, seg, BODY_RADIUS)
+        let body = shot_body(n);
+        if let Some(t) = ray_capsule(origin, dir, body.a, body.b - body.a, body.radius)
             && t <= far
             && best.is_none_or(|b| t < b.0)
         {
@@ -12271,6 +12292,23 @@ mod tests {
         assert_eq!(combat.launcher_rounds.map(|r| r.clip), Some(size));
     }
 
+    /// A smoke the scripts handed her, still to be thrown, is a weapon of
+    /// its own (0x82290898): the rifle she has taken up and emptied
+    /// changes its clip all the same (0x82284FA0 reads only the gun in
+    /// her hands), and the smoke is still hers to throw.
+    #[test]
+    fn a_smoke_waiting_to_be_thrown_holds_back_no_reload() {
+        let mut combat = Combat::default();
+        combat.carbine_only();
+        combat.take_ammo(Weapon::Rifle, 45);
+        combat.rifle_rounds.clip = 0;
+        combat.reload = 0.0;
+        combat.to_throw = true;
+        assert!(combat.change_clip(Trigger::default(), true, 0.1));
+        assert!(combat.changing.is_some());
+        assert!(combat.to_throw);
+    }
+
     #[test]
     fn the_rifle_changes_clips_when_asked_or_empty() {
         let mut combat = Combat::default();
@@ -12284,15 +12322,10 @@ mod tests {
         // Not while driving.
         assert!(!combat.change_clip(ask, false, 0.1));
         assert!(combat.changing.is_none());
-        // Nor (360 code, 0x82284FA0) before its shot timer has run out,
-        // nor with a designator in her hand to throw.
+        // Nor (360 code, 0x82284FA0) before its shot timer has run out.
         combat.reload = 0.05;
         assert!(!combat.change_clip(ask, true, 0.1));
         combat.reload = 0.0;
-        combat.to_throw = true;
-        assert!(!combat.change_clip(ask, true, 0.1));
-        combat.put_weapons_away();
-        assert!(!combat.to_throw);
         // Started: her reload clip is played for it (playtest 8).
         assert!(combat.change_clip(ask, true, 0.1));
         assert!(combat.changing.is_some());
@@ -12713,6 +12746,45 @@ mod tests {
         assert_eq!(who, Some(1));
         assert!(d > 9.0, "{d}");
     }
+    // A round meets a standing person's proxy capsule (0x82296940, the
+    // ragdoll's bodies out of the world while they stand): 0.4 m round,
+    // feet to 1.8 m, by default; their template's when it has one.
+    #[test]
+    fn a_round_meets_a_standing_persons_proxy_capsule() {
+        let physics = Physics::new();
+        let mut people = People::default();
+        let post = crate::npc::Brain::Post { facing: 0.0 };
+        let mut n = crate::npc::Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(0.0, 0.0, 10.0),
+            0.0,
+            post,
+            Some(1),
+        );
+        n.landed = true;
+        people.npcs.push(n);
+        let hit = |from: Vec3| {
+            cast_shot(&physics, &people, from, Vec3::Z, 30.0, None, None).and_then(|h| h.1)
+        };
+        // 0.35 m off his middle: within 0.4 (the old 0.3 missed it).
+        assert_eq!(hit(Vec3::new(0.35, 1.0, 0.0)), Some(0));
+        assert_eq!(hit(Vec3::new(0.45, 1.0, 0.0)), None);
+        // Over his head (1.75 m) it still meets the top of the capsule.
+        assert_eq!(hit(Vec3::new(0.0, 1.75, 0.0)), Some(0));
+        assert_eq!(hit(Vec3::new(0.0, 1.85, 0.0)), None);
+        // A template's thinner capsule.
+        let motion = m2_engine::on_foot::HumanMotion {
+            capsule_radius: 0.25,
+            ..Default::default()
+        };
+        people.npcs[0].motion = motion;
+        let hit = |from: Vec3| {
+            cast_shot(&physics, &people, from, Vec3::Z, 30.0, None, None).and_then(|h| h.1)
+        };
+        assert_eq!(hit(Vec3::new(0.35, 1.0, 0.0)), None);
+    }
+
     /// PmcCon001 hands her an Assault Rifle, not the first contract's
     /// carbine: it is the gun in the rifle's place, one clip in and none
     /// spare until the scripts give her its reserve; nothing else.
@@ -13053,7 +13125,6 @@ pub struct ReloadGates {
     pub cooling: bool,
     pub throwing: bool,
     pub bashing: bool,
-    pub to_throw: bool,
 }
 
 /// The first gate that keeps an empty clip from being changed
@@ -13068,7 +13139,6 @@ pub fn reload_held_back(g: ReloadGates) -> Option<&'static str> {
         (g.cooling, "the gun's timer still running"),
         (g.throwing, "a throw under way"),
         (g.bashing, "a blow under way"),
-        (g.to_throw, "a designator to throw"),
     ]
     .into_iter()
     .find_map(|(held, why)| held.then_some(why))
@@ -13087,7 +13157,7 @@ mod reload_held_back_tests {
         assert_eq!(reload_held_back(open), None);
         let both = ReloadGates {
             designator: true,
-            to_throw: true,
+            bashing: true,
             ..open
         };
         assert_eq!(reload_held_back(both), Some("a designator in her hands"));

@@ -3809,31 +3809,19 @@ impl Thread {
         shown: &impl Fn(&&DrawItem) -> bool,
         log: &mut Vec<String>,
     ) {
-        let mut rects: HashMap<u32, ([f32; 4], bool)> = HashMap::new();
+        let mut rects: HashMap<u32, [f32; 4]> = HashMap::new();
         for item in items.iter().filter(shown) {
-            if let DrawItem::Flash {
-                widget,
-                rect,
-                fullscreen,
-                ..
-            } = item
-            {
-                rects.insert(*widget, (*rect, *fullscreen));
+            if let DrawItem::Flash { widget, rect, .. } = item {
+                rects.insert(*widget, *rect);
             }
         }
         let movies = self.movies.borrow();
         for (id, m) in &mut self.flash {
-            let at = rects.get(id).copied();
-            let rect = at.map(|(r, _)| r);
-            let triangles = match at {
-                Some((r, fit)) => {
+            let rect = rects.get(id).copied();
+            let triangles = match rect {
+                Some(r) => {
                     let mut out = Vec::new();
                     let mut want = Vec::new();
-                    let r = if fit {
-                        show_all(r, m.rt.player.lib.size)
-                    } else {
-                        r
-                    };
                     flash_prims(m, &movies, r, &mut out, &mut want);
                     out.len()
                 }
@@ -4908,24 +4896,14 @@ impl Thread {
                     minimap(&view, state, &self.zones, &self.roads, out, want);
                 }
             }
-            DrawItem::Flash {
-                widget,
-                rect,
-                fullscreen,
-                ..
-            } => {
+            DrawItem::Flash { widget, rect, .. } => {
                 if let Some(m) = self.flash.get(widget) {
-                    // The pause menu fills the screen, its stage stretched
-                    // across (the PC footage: its 850 x 720 stage spans
-                    // the 1280 x 720 picture, 1.5 times wider than high).
-                    let fit = *fullscreen && m.swf != PAUSE_MOVIE;
-                    let rect = if fit {
-                        show_all(*rect, m.rt.player.lib.size)
-                    } else {
-                        *rect
-                    };
-                    m.drawn.set(Some(rect));
-                    flash_prims(m, &self.movies.borrow(), rect, out, want);
+                    // Every movie's stage is stretched over its widget's
+                    // box ([`flash_prims`]), the pause menu's 850 x 720
+                    // across the whole 1280 x 720 picture as the PC
+                    // footage shows.
+                    m.drawn.set(Some(*rect));
+                    flash_prims(m, &self.movies.borrow(), *rect, out, want);
                 }
             }
             // Not drawn yet (see the module docs).
@@ -5645,10 +5623,7 @@ fn movie_name(file: &str) -> String {
 }
 
 /// A movie's triangles stretched over the widget's box `rect` (screen
-/// points), as Scaleform fits a movie to its widget; each a quad with its
-/// last corner doubled. A fullscreen widget's movie (but the pause menu's)
-/// is drawn in [`show_all`]'s box, keeping its stage's shape, centred, as
-/// Scaleform's default "show all" scale mode does.
+/// points), each a quad with its last corner doubled ([`exact_fit`]).
 fn flash_prims(
     m: &FlashMovie,
     movies: &Movies,
@@ -5660,14 +5635,7 @@ fn flash_prims(
     if mw <= 0.0 || mh <= 0.0 {
         return;
     }
-    let matrix = flash::Matrix {
-        a: (rect[2] - rect[0]) / mw,
-        b: 0.0,
-        c: 0.0,
-        d: (rect[3] - rect[1]) / mh,
-        tx: rect[0],
-        ty: rect[1],
-    };
+    let matrix = exact_fit(rect, [mw, mh]);
     let empty = flash::FontBook::default();
     let fonts = movies.fonts.as_ref().unwrap_or(&empty);
     let mut triangles = Vec::new();
@@ -5675,14 +5643,23 @@ fn flash_prims(
     triangle_prims(&triangles, out, want);
 }
 
-/// The largest box of the stage's shape `size` centred in `rect`.
-fn show_all(rect: [f32; 4], size: [f32; 2]) -> [f32; 4] {
-    let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
-    let scale = (w / size[0]).min(h / size[1]);
-    let (sw, sh) = (size[0] * scale, size[1] * scale);
-    let x = rect[0] + (w - sw) / 2.0;
-    let y = rect[1] + (h - sh) / 2.0;
-    [x, y, x + sw, y + sh]
+/// The stage `size` stretched over `rect`, whatever its shape: Flash's
+/// "exact fit" scale mode, which the 360 sets on every movie the game
+/// loads (from the 360 code: `GuiMovie_Update` 0x823831F0 calls the new
+/// movie view's +0x58 with 2, the slot Scaleform's `Stage.scaleMode`
+/// setter calls, 0x827654B8, whose getter, 0x827651B8, names 2
+/// "exactFit"; no movie of the game sets `Stage.scaleMode`). Before,
+/// fullscreen movies kept their stage's shape ("show all", inferred),
+/// which left the 850 x 720 menus pillarboxed at 16:9.
+fn exact_fit(rect: [f32; 4], size: [f32; 2]) -> flash::Matrix {
+    flash::Matrix {
+        a: (rect[2] - rect[0]) / size[0],
+        b: 0.0,
+        c: 0.0,
+        d: (rect[3] - rect[1]) / size[1],
+        tx: rect[0],
+        ty: rect[1],
+    }
 }
 
 thread_local! {
@@ -6762,16 +6739,38 @@ mod tests {
         assert_eq!(as_guid(&t.get::<Value>("vPlayer").unwrap()), Some(1));
     }
 
+    /// Every movie's stage meets its box's corners at every screen
+    /// shape (U3's five resolutions): the 850 x 720 menus and the
+    /// 1280 x 720 HUD alike.
     #[test]
-    fn a_fullscreen_movie_keeps_its_shape() {
-        assert_eq!(
-            show_all([0.0, 0.0, 1280.0, 720.0], [640.0, 480.0]),
-            [160.0, 0.0, 1120.0, 720.0]
-        );
-        assert_eq!(
-            show_all([0.0, 0.0, 1280.0, 720.0], [1280.0, 720.0]),
-            [0.0, 0.0, 1280.0, 720.0]
-        );
+    fn a_movie_is_stretched_over_its_box_at_every_screen_shape() {
+        for (w, h) in [
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (1920.0, 1200.0),
+            (1024.0, 768.0),
+        ] {
+            for stage in [[850.0, 720.0], [1280.0, 720.0], [640.0, 480.0]] {
+                let m = exact_fit([0.0, 0.0, w, h], stage);
+                let near = |a: [f32; 2], b: [f32; 2]| {
+                    assert!(
+                        (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3,
+                        "{a:?} against {b:?}: {stage:?} at {w}x{h}"
+                    );
+                };
+                near(m.apply([0.0, 0.0]), [0.0, 0.0]);
+                near(m.apply(stage), [w, h]);
+                // The stage's middle at the screen's middle.
+                near(
+                    m.apply([stage[0] / 2.0, stage[1] / 2.0]),
+                    [w / 2.0, h / 2.0],
+                );
+            }
+        }
+        // A widget's own box: its corners, not the screen's.
+        let m = exact_fit([100.0, 50.0, 300.0, 150.0], [400.0, 100.0]);
+        assert_eq!(m.apply([400.0, 100.0]), [300.0, 150.0]);
     }
 
     #[test]

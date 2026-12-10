@@ -33,13 +33,13 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
 | [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
-| [A4](#a4) | Upper/lower-body split derived from the skeleton; tables' `PartitionMask` unread | Animation/movement | P2 | Data, Ghidra |
+| [A4](#a4) | Partitions ported (`partition.rs`); layered clips and soldiers' moving aim take `UpperBody` over `LowerBody`; no twist bone in the 360 (sweeps); the waist twist is only the no-sweep fallback | Animation/movement | P2 | Data, Ghidra |
 | [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
 | [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
-| [U3](#u3) | Aspect ratios: two scaling paths (Flash "show all" and widget correction) never compared across ratios | Visual | P2 | Footage |
+| [U3](#u3) | Movie fit is the 360's "exact fit" for every movie, loading screen included (2026-12-10); left: a play check at other ratios | Visual | P3 | Footage |
 | [U4](#u4) | Native HUD text animation and clock wipes drawn whole | Visual | P2 | Data, footage |
 | [U5](#u5) | PDA buttons and mouse clicks not reaching the PDA in play (last audited 2026-10-21) | Functional bug | P2 | Play check |
 | [A8](#a8) | Decoder residuals: wavelet seam steps on 14 clips, unknown header fields | Visual | P3 | Data, Ghidra |
@@ -49,7 +49,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
-| [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
+| [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming depths, float height, speed and stroke rate invented | Animation/movement | P3 | Footage, Ghidra |
 
 Animation gaps A1 to A4 share one root cause. The game's animation tables
@@ -364,6 +364,17 @@ use; ported) and one unnamed looping action (0x35B0DBCF), Upright and
 Crouched. The
 port plays no grab or hold clip (its throw is one clip), so every
 layered clip it plays takes `UpperBody` over `LowerBody`, as the rows say.
+
+**Update 2026-12-10.** People aiming over moving legs (the generic rifle
+sweeps, not a hero's own) now lay the sweep the same way, `UpperBody`
+over `LowerBody` by bone weight (`scene.rs` `lay_aim`), instead of the
+hard switch at the derived waist; the row (aiming while moving) is one of
+the 48 `LowerBody` rows. There is no aim twist bone in the 360: the
+locomotion node poses every aim by holding its sweep clips at the yaw's
+point (`m2-engine` `aim_sweep.rs`, 0x8280AED8), for people and heroes
+alike. The port's waist twist (`Rig::point`) runs only for a rig without
+the sweep clips, as a fallback (invented), as does the hard split for a
+skeleton without the partitions' bones.
 
 **Upper/lower-body layering** · Animation/movement · P2
 
@@ -1072,6 +1083,26 @@ reported there.
 8. **Risk:** Low. Guard it with all five resolutions on every change, so
    one ratio isn't fixed by breaking another.
 
+**Update 2026-12-10.** The movie fit is now known from the 360 code.
+`GuiMovie_Update` (0x823831F0) sets every movie the game loads to scale
+mode 2 through the view's +0x58 slot. Scaleform's `Stage.scaleMode`
+setter (0x827654B8) uses the same slot, and its getter (0x827651B8)
+names mode 2 "exactFit". No movie of the game sets `Stage.scaleMode`
+(a search of the decoded movies). So every movie is stretched over its
+widget's box at any screen shape, and "show all" was wrong. The PC
+pause-menu footage already showed that stretch. The port now does this
+for every movie (`gamehud::exact_fit`, tested at the five resolutions
+above). Stages by size: 40 movies 1280 x 720 (no change at 16:9), 10
+menus 850 x 720 (at 16:9 these were pillarboxed 850 px wide with 215 px
+bars and now fill the screen), one 640 x 480 and four 550 x 400. Native
+widgets keep their anchor correction, so at ratios other than 16:9 the
+Flash movies stretch while the native boxes keep their shape, as the
+360 code has it. The loading screen follows the same rule. The
+loading states' entry (0x82370208) builds it with the Flash widgets'
+own constructor (0x82382D50) and loads `loadingscreen_standalone`
+into it, so `GuiMovie_Update` stretches it too. Its black bars are
+gone (`loading::stage_matrix`).
+
 ### U4
 
 **Update 2026-12-09.** `AnimateText` reveals and the clock wipes run as the
@@ -1157,6 +1188,31 @@ entry is kept for its history.
 ### U6
 
 **Flash text details** · Visual discrepancy · P3
+
+**Census (2026-12-10, `examples/flashtextcensus.rs` over all five
+archives).** Of 164,691 strings, 27 hold tags and none is HTML: they are
+speech cues (`<sigh>`) and `<faction>` stand-ins, and no string has a
+`<font color>`. Of 1,165 text fields, 110 are HTML. Their first text is
+`<p>` in all 110; 23 have one `<font color face size>` and 87 none, so
+no field colours more than one run. 7 use `<b>` and 6 use `<i>`. Three
+fonts carry kerning tables (Franklin Gothic Medium 15,000 pairs, Gunplay
+11,577, Times New Roman 2,616), now read into `Font::kerning`. In
+Flash, a field's text is kerned only when its `TextFormat.kerning` is
+set. The 23 fields that name it (searched in the decoded movies) all
+say `kerning="0"`, and no script sets it, so the port draws unkerned
+as the original does. The same `<font>` tags carry `letterSpacing`:
+2 px in 11 fields and 0 in 12. Flash adds that many of the field's
+pixels after every character, which the layout now does
+(`text::letter_spacing`; a script's plain `text` keeps the field's
+spacing). It
+had looked as if bold and italic runs inside fields were left. A
+second count says otherwise. The `<b>`/`<i>` fields are 6 distinct
+fields, some of them in more than one movie. In every one, the tag wraps
+the field's whole text (all of its characters). The field's own font is
+already the matching face: for example Gunplay italic under `<i>`,
+Franklin Gothic bold italic under `<b><i>`, and an imported
+`_bold_Font`. `Player::font_for` already draws a field in its font's
+own bold and italic face, so the text needs no per-run style.
 
 1. **Original:** Recovered data: the text fields (`DefineEditText`) and
    the Scaleform texture fonts (`DefineFont3` plus `FontTextureInfo`),
