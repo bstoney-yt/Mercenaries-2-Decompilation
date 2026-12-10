@@ -41,8 +41,8 @@ and knockdown are in the port's `m2-engine` `melee.rs`.
   press is worth a full point however slowly the player taps.
 - **No melee combos.** Each new press of the bash button sends one bash.
   The bash is refused only while the attacker is already in a bash
-  action. There is no other cooldown and no chain. Traced. **Gap:** the
-  port waits an invented 0.8 s (`BASH_GAP`) between bashes.
+  action. There is no other cooldown and no chain. Traced. Ported
+  (`combat.rs` `takes_bash`; the invented 0.8 s `BASH_GAP` is gone).
 - **Melee damage and knockdown** are as the port has them. The damage is
   the struck object's `MeleeBash` cell of the damage table. A person hit
   is shoved and knocked down for `BashKnockdownSeconds` (6 s) spread by
@@ -190,7 +190,7 @@ can start as soon as the last one's action ends.
 | Wrong button in a tap or alternate test | Fails | Ignored |
 | Hold test | Running updates; fails on release | Success only |
 | Stick-turn test `r` | Present | Missing (no shipped hijack found using it) |
-| Bash repeat | Refused only during a bash action | **Invented** `BASH_GAP` 0.8 s |
+| Bash repeat | Refused only during a bash action | Same (`takes_bash`) |
 | Bash damage, shove, knockdown | Damage table, `Bash` record, 0x82423848 | Ported (`melee.rs`) |
 
 ## Port checklist
