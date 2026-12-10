@@ -110,6 +110,7 @@ mod photo;
 mod pickup_marker;
 mod placed;
 mod player;
+mod prompt_row;
 mod props;
 mod puppet;
 mod pursuers;
@@ -15117,7 +15118,9 @@ impl Running {
             });
             // With the keyboard, which keys the arrow means (playtest 12:
             // no tap of 9 rounds reached the scripts).
-            if v.running && !self.input.pad() {
+            // Only with the Key Names setting (ours): the game shows its
+            // icon alone.
+            if v.running && !self.input.pad() && config.options.key_prompts {
                 info.hijack_keys = v
                     .prompts
                     .first()
