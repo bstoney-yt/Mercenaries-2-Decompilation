@@ -375,6 +375,46 @@ pub struct Rider {
     /// Model to world: the clip's origin on the seat, with the vehicle's
     /// whole turn.
     pub frame: Mat4,
+    /// On a seat idle seat whose clips all bound (their rig's clips then
+    /// the seated one, the three aim clips and the two step clips): the
+    /// 360's seat idle ([`rider_place`]).
+    pub seat_idle: Option<m2_engine::seat_aim::SeatIdle>,
+}
+
+/// Where a rider's clip goes on its seat (the vehicle's or prop's model
+/// space), posing their rig. On a seat idle seat ([`Rider::seat_idle`]):
+/// the aim clips by the turret's angles (`aim`: its yaw bone's place and
+/// its yaw and pitch, from [`m2_engine::VehicleSpec::aimer_of_seat`]; a
+/// gun no one turns stands at rest, angles 0), as her own seat idle
+/// ([`Hijacks::seat_manned`]). Otherwise the seated clip, as before.
+fn rider_place(
+    rig: &mut crate::scene::Rig,
+    idle: Option<&mut m2_engine::seat_aim::SeatIdle>,
+    seat_at: Vec3,
+    aim: Option<(Vec3, (f32, f32))>,
+    dt: f32,
+) -> Mat4 {
+    rig.seat_blend = None;
+    match idle.filter(|_| rig.clips.len() == 6) {
+        Some(idle) => {
+            let (pivot, (yaw, pitch)) = aim.unwrap_or((seat_at, (0.0, 0.0)));
+            let lengths = [rig.clips[4].info.duration, rig.clips[5].info.duration];
+            let (pose, _) = idle.tick(yaw, pitch, lengths, dt);
+            rig.animator.play(2);
+            rig.animator.seek(pose.sweep * rig.clips[2].info.duration);
+            rig.seat_blend = Some(([1, 2, 3], pose.weights, pose.sweep));
+            Mat4::from_translation(m2_engine::seat_aim::seat_place(
+                seat_at,
+                pivot,
+                pose.heading,
+            )) * Mat4::from_rotation_y(pose.heading)
+                * Mat4::from_translation(seat_offset(rig, 2))
+        }
+        None => {
+            rig.advance(dt);
+            Mat4::from_translation(seat_at + seat_offset(rig, 0))
+        }
+    }
 }
 
 /// How the riders of the vehicles near her came out, for the log: seats
@@ -1150,6 +1190,48 @@ impl Hijacks {
     /// driver of what she drives and the vehicle a hijack plays on (its
     /// crewman is out on foot). Their kinds load as people's do; until
     /// then they aren't drawn.
+    /// Clip `hash` bound to the skeleton of people kind `kind`, loaded
+    /// once ([`Hijacks::rider_clips`]).
+    fn rider_bind(
+        &mut self,
+        game: &mut Game,
+        hash: u32,
+        kind: usize,
+    ) -> Option<m2_engine::BoundClip> {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.rider_clips.entry(hash) {
+            e.insert(load(game, hash));
+        }
+        let k = &game.scene.people.kinds[kind];
+        self.rider_clips[&hash]
+            .clone()
+            .and_then(|c| bind_rider(hash, c, &k.rig.skeleton, &k.role))
+    }
+
+    /// A rider's rig's clips on `seat`: the seated clip `bound`, then,
+    /// on a seat idle seat whose five clips all bind, those
+    /// ([`Rider::seat_idle`]).
+    fn rider_rig_clips(
+        &mut self,
+        game: &mut Game,
+        seat: &Seat,
+        kind: usize,
+        bound: m2_engine::BoundClip,
+    ) -> Vec<m2_engine::BoundClip> {
+        let mut clips = vec![bound];
+        if let Some(a) = seat.aims {
+            let more: Option<Vec<_>> = a
+                .aims
+                .iter()
+                .chain(&a.steps)
+                .map(|&h| self.rider_bind(game, h, kind))
+                .collect();
+            if let Some(more) = more {
+                clips.extend(more);
+            }
+        }
+        clips
+    }
+
     fn seat_riders(&mut self, game: &mut Game, dt: f32) {
         let mut riders = std::mem::take(&mut game.scene.riders);
         let mut tally = RiderTally::default();
@@ -1239,8 +1321,10 @@ impl Hijacks {
                         tally.no_clip += 1;
                         continue;
                     };
+                    let clips = self.rider_rig_clips(game, &seat, kind, bound);
+                    let k = &game.scene.people.kinds[kind];
                     let mut rig = crate::scene::Rig {
-                        clips: std::sync::Arc::new(vec![bound]),
+                        clips: std::sync::Arc::new(clips),
                         locomotion: None,
                         animator: Default::default(),
                         cues: Vec::new(),
@@ -1268,6 +1352,7 @@ impl Hijacks {
                         rig,
                         outfit,
                         frame: Mat4::IDENTITY,
+                        seat_idle: Some(Default::default()),
                     });
                     riders.len() - 1
                 }
@@ -1281,9 +1366,15 @@ impl Hijacks {
             else {
                 continue;
             };
+            let v = &game.scene.vehicles[i];
+            let aim = v.spec.aimer_of_seat(hash).and_then(|k| {
+                Some((
+                    v.spec.aimers[k].yaw_pivot?,
+                    v.aims.get(k).copied().unwrap_or_default(),
+                ))
+            });
             let r = &mut riders[index];
-            r.rig.advance(dt);
-            r.frame = at * Mat4::from_translation(seat.at + seat_offset(&r.rig, 0));
+            r.frame = at * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat.at, aim, dt);
             tally.drawn += 1;
         }
         // A vehicle gone (or its index reused) takes its riders' looks.
@@ -1317,9 +1408,9 @@ impl Hijacks {
     /// [`Scene::prop_crews`]: crate::scene::Scene::prop_crews
     /// [`Scene::prop_rider_spots`]: crate::scene::Scene::prop_rider_spots
     fn seat_prop_riders(&mut self, game: &mut Game, dt: f32) {
-        let State::Ready(loaded) = &self.state else {
+        if !matches!(self.state, State::Ready(_)) {
             return;
-        };
+        }
         let here = game.focus();
         let mut riders = std::mem::take(&mut game.scene.riders);
         let mut wanted: Vec<(u32, u32, u32, String, Mat4, u32)> = Vec::new();
@@ -1343,6 +1434,9 @@ impl Hijacks {
             let template = game.scene.props.get(g).map_or(0, |(p, _)| p.template);
             let key = (model, template, hash);
             if !self.prop_seats.contains_key(&key) {
+                let State::Ready(loaded) = &self.state else {
+                    return;
+                };
                 let seat =
                     find_prop_seat(game, &mut self.points, &loaded.clips, model, template, hash);
                 eprintln!("rider: prop {g:#x} model {model:08x} seat {hash:08x}: {seat:?}");
@@ -1381,8 +1475,10 @@ impl Hijacks {
                         self.rider_unbound.insert((seat.clip, kind));
                         continue;
                     };
+                    let clips = self.rider_rig_clips(game, &seat, kind, bound);
+                    let k = &game.scene.people.kinds[kind];
                     let mut rig = crate::scene::Rig {
-                        clips: std::sync::Arc::new(vec![bound]),
+                        clips: std::sync::Arc::new(clips),
                         locomotion: None,
                         animator: Default::default(),
                         cues: Vec::new(),
@@ -1413,13 +1509,13 @@ impl Hijacks {
                         rig,
                         outfit,
                         frame: Mat4::IDENTITY,
+                        seat_idle: Some(Default::default()),
                     });
                     riders.len() - 1
                 }
             };
             let r = &mut riders[index];
-            r.rig.advance(dt);
-            r.frame = at * Mat4::from_translation(seat.at + seat_offset(&r.rig, 0));
+            r.frame = at * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat.at, None, dt);
             let ahead = r.frame.transform_vector3(Vec3::Z);
             spots.push((
                 rider,
@@ -1538,7 +1634,32 @@ impl Hijacks {
         let down = game.scene.player.as_ref().is_some_and(|p| p.down);
         self.seated_dead = down.then(|| self.seated_dead.map_or(0.0, |t| t + dt));
         let dead_for = self.seated_dead;
+        // In a gunner's seat of the seat idle (not the driver's): its
+        // clips, and the turret her seat aims, as an AI gunner's
+        // ([`rider_place`]).
+        let gun = ride.and_then(|s| {
+            let v = &game.scene.vehicles[i];
+            let k = v.spec.aimer_of_seat(s)?;
+            Some((
+                v.spec.aimers[k].yaw_pivot?,
+                v.aims.get(k).copied().unwrap_or_default(),
+            ))
+        });
+        let idle_key = (key.0, i as u32, ride.unwrap_or(0));
+        if self
+            .manned_idle
+            .as_ref()
+            .is_some_and(|(k, _)| *k != idle_key)
+            || ride.is_none()
+        {
+            self.manned_idle = None;
+        }
         let seated = her_seat.filter(shown).and_then(|seat| {
+            let idle = seat.aims.filter(|_| ride.is_some()).and_then(|a| {
+                let [x, y, z] = a.aims.map(|c| bind(game, c));
+                let [s0, s1] = a.steps.map(|c| bind(game, c));
+                Some(([x?, y?, z?], [s0?, s1?]))
+            });
             let swept = seat.sweep.filter(|_| steering).and_then(|c| bind(game, c));
             let steered = steer_clip(&seat).and_then(|c| bind(game, c));
             let death = dead_for.map(|_| seat.death.map(|c| c.and_then(|c| bind(game, c))));
@@ -1575,7 +1696,30 @@ impl Hijacks {
                 }
                 _ => rig.animator.play_action(index, false, IDLE_ACTION),
             }
-            rig.animator.advance(dt);
+            let mut place = None;
+            if let (None, Some((aims, steps))) = (dying, idle) {
+                let (pivot, (yaw, pitch)) = gun.unwrap_or((seat.at, (0.0, 0.0)));
+                let state = match &mut self.manned_idle {
+                    Some((_, st)) => st,
+                    slot => &mut slot.insert((idle_key, Default::default())).1,
+                };
+                let lengths = steps.map(|s| rig.clips[s].info.duration);
+                let (pose, _) = state.tick(yaw, pitch, lengths, dt);
+                rig.animator.play(aims[1]);
+                rig.animator
+                    .seek(pose.sweep * rig.clips[aims[1]].info.duration);
+                rig.seat_blend = Some((aims, pose.weights, pose.sweep));
+                place = Some(
+                    Mat4::from_translation(m2_engine::seat_aim::seat_place(
+                        seat.at,
+                        pivot,
+                        pose.heading,
+                    )) * Mat4::from_rotation_y(pose.heading)
+                        * Mat4::from_translation(seat_offset(rig, aims[1])),
+                );
+            } else {
+                rig.animator.advance(dt);
+            }
             let forward = rig
                 .locomotion
                 .as_ref()
@@ -1585,8 +1729,10 @@ impl Hijacks {
             // Her clip's space is the vehicle's, its origin on the seat
             // (her model's axes the vehicle's, as the hijack clips'),
             // with the vehicle's whole turn.
-            let frame =
-                at * Mat4::from_translation(seat.at + seat_offset(rig, dying.unwrap_or(index)));
+            let frame = at
+                * place.unwrap_or_else(|| {
+                    Mat4::from_translation(seat.at + seat_offset(rig, dying.unwrap_or(index)))
+                });
             p.seat_frame = Some(frame);
             p.character.position = frame.transform_point3(Vec3::ZERO);
             p.character.velocity = Vec3::ZERO;
@@ -2706,6 +2852,7 @@ fn draw_hijackee(a: &mut Active, game: &mut Game, dt: f32) {
         frame: at * Mat4::from_translation(off),
         prop: None,
         guid: None,
+        seat_idle: None,
     });
 }
 

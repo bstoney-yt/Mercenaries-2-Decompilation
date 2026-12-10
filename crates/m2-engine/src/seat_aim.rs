@@ -63,9 +63,13 @@
 //! port turns the gunner for the step clip's length but does not pose
 //! the step clip); the seat idle's other clips (0x32426824 and
 //! 0xDB74BCBC, the eight-track blend's partition 0x79691A2F track). The
-//! port has no drive-by action. It plays the seat idle for her on an
-//! emplaced gun (`hijack.rs`); AI gunners and her vehicle gunner seats
-//! still play their one `InVehicle` `Idle` clip.
+//! port has no drive-by action. It plays the seat idle (`hijack.rs`) for
+//! her on an emplaced gun and in a vehicle's gunner seat, and for AI
+//! riders in a seat idle seat: a vehicle's gunners by their seat's turret
+//! angles, the emplaced guns' crews at rest (no one turns those guns in
+//! the port, so their angles are 0). A vehicle's gunner on a turret that
+//! rides the main turret is placed by the vehicle's body, as all the
+//! port's riders are.
 
 /// The pitch over which the three clips go from the middle one to an
 /// end one, radians (35 degrees: 0x82E6ED08 and 0x82E6ED3C).
