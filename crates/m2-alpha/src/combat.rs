@@ -135,7 +135,6 @@ pub const LAUNCHER_SPARE: u32 = 2 * LAUNCHER_CLIP;
 const LOB_GAP: f32 = 60.0 / 75.0;
 const LOB_SPEED: f32 = 20.0;
 const LAUNCHER_RELOAD: f32 = 2.5;
-const LOB_RANGE: f32 = 250.0;
 const LOB_FLASH: f32 = 0.45;
 
 /// The carbine's clip (its template's `iClipSize`, the HUD's 30) and the
@@ -340,30 +339,21 @@ impl Rifle {
 /// passenger, or a gunner whose seat has none).
 pub const NO_GUN: usize = usize::MAX;
 
-/// A gunner's wait after a round `gap` seconds from the last, and the
-/// rounds then left in his burst (`left` before it), as soldiers fire
-/// ([`m2_engine::weapons::FireHint`]): bursts of its length, the pause
-/// after each. Without a hint, round after round.
-fn gunner_burst(
-    hint: Option<m2_engine::weapons::FireHint>,
-    gap: f32,
-    close: bool,
-    left: u32,
-) -> (f32, u32) {
-    let Some(h) = hint else {
-        return (gap, 0);
-    };
-    let left = if left == 0 {
-        h.rounds(gap, close)
-    } else {
-        left
-    } - 1;
-    let wait = if left == 0 {
-        gap + h.burst(close).1
-    } else {
-        gap
-    };
-    (wait, left)
+/// Whether an AI gunner holds his trigger this frame, as soldiers fire:
+/// his fire control's cycle ([`m2_engine::weapons::FireCycle`],
+/// 0x822F0098) for a target `dist` metres off (3D), the pause doubled
+/// while he is out of her view (`seen` false); without a hint, 2 s and
+/// 2 s. His gun fires at its own rate while it is held.
+fn gunner_pulls(
+    cycle: &mut m2_engine::weapons::FireCycle,
+    hint: Option<&m2_engine::weapons::FireHint>,
+    dist: f32,
+    seen: bool,
+) -> bool {
+    !matches!(
+        cycle.trigger(hint, dist, seen, false),
+        m2_engine::weapons::Trigger::Off
+    )
 }
 
 /// An AI pilot's gun's timers: its fire cycle and burst (its mind's
@@ -398,6 +388,16 @@ pub fn armed_seats(v: &ParkedVehicle) -> Vec<u32> {
 /// How often an army's vehicle's gun looks for a target, seconds (as a
 /// soldier does, `npc::LOOK_EVERY`; inferred).
 const CREW_LOOK: f32 = 0.2;
+/// Seconds a vehicle gunner's fire control goes on at its last aim point
+/// without seeing its target (0x822C95D8: 5 s for others than a person,
+/// [`crate::npc::LOST_PERSON`] for a person).
+const CREW_LOST: f32 = 5.0;
+
+/// Whether a crew still holds its aim point after `unseen` seconds
+/// without seeing its target ([`CREW_LOST`]).
+fn crew_holds(unseen: f32) -> bool {
+    unseen < CREW_LOST
+}
 
 /// Vehicle `v`'s armed seat `seat`'s wire-guided weapon, if one: its
 /// `HomingWeapon` record and its round's `HomingProjectile`.
@@ -448,8 +448,11 @@ struct CrewGun {
     /// Its watch on that one's motion.
     watch: m2_engine::gunner_aim::Watch,
     look: f32,
+    /// Seconds its target has gone unseen while it keeps the last aim
+    /// point ([`CREW_LOST`]).
+    unseen: f32,
     wait: f32,
-    burst: u32,
+    cycle: m2_engine::weapons::FireCycle,
     clip: m2_engine::weapons::AiClip,
 }
 
@@ -458,7 +461,26 @@ struct CrewGun {
 /// rifle's `ReloadIdle` 49288f7f, 1.0 s; inferred, as no gun template
 /// field gives a reload time).
 const RIFLE_RELOAD: f32 = 2.0;
+/// How far her aim looks for what is under the crosshair, metres
+/// (invented). A round in flight is not limited by it ([`in_world`]).
 const RIFLE_RANGE: f32 = 400.0;
+/// Half the side of the world's box, metres: from the 360 code, the
+/// world grid is set up (0x82278FB0 -> 0x82279480) with half-extents of
+/// 4096 m (0x820D74FC) on every axis, rounded up to 256 m, about the
+/// origin.
+pub const WORLD_HALF: f32 = 4096.0;
+
+/// Whether a projectile at `at` is still in the world. From the 360
+/// code: a projectile's step (0x82295DF0, called by 0x822973D0 from the
+/// projectile list's update 0x82298E50) moves it in steps of at most
+/// 0.08 s and, once it is outside the world's box (0x82295BD0 ->
+/// 0x82187B78, inclusive on both ends), sets its flag 0x40000000, which
+/// has the list remove it (0x82298CD0) without a burst. Nothing else
+/// expires it: no lifetime and no range; a hit (0x82296940) or the sea
+/// ends it sooner.
+pub fn in_world(at: Vec3) -> bool {
+    at.abs().max_element() <= WORLD_HALF
+}
 /// What a carbine round does to crates and explosive props (theirs is
 /// the alpha's own scale, not yet the damage table's).
 const RIFLE_DAMAGE: f32 = 34.0;
@@ -1227,6 +1249,17 @@ impl Arsenal {
 /// over the legs.
 pub fn upper_body(skeleton: &Skeleton) -> Option<std::sync::Arc<[bool]>> {
     skeleton.upper_body(node(skeleton, RIGHT_HAND)?, node(skeleton, LEFT_HAND)?)
+}
+
+/// How a clip laid over the legs mixes with them: the 360's `UpperBody`
+/// action over the `LowerBody` locomotion (the stance table's layered
+/// rows, [`m2_engine::partition`]); for a skeleton without those bones,
+/// a hard switch at [`upper_body`].
+pub fn layers(skeleton: &Skeleton) -> Option<std::sync::Arc<m2_engine::partition::Layering>> {
+    use m2_engine::partition::Layering;
+    Layering::upper_over_lower(skeleton)
+        .or_else(|| upper_body(skeleton).map(|m| Layering::from_mask(&m)))
+        .map(std::sync::Arc::new)
 }
 
 /// The right- and left-hand nodes of a human skeleton.
@@ -2400,8 +2433,8 @@ pub struct Combat {
     /// crews'), for the `--homing-check` log.
     pub homing_fired: u32,
     gunner_wait: Vec<f32>,
-    /// Rounds left in each such gunner's burst.
-    gunner_burst: Vec<u32>,
+    /// Each such gunner's fire cycle ([`gunner_pulls`]).
+    gunner_cycle: Vec<m2_engine::weapons::FireCycle>,
     /// Each such gunner's clip ([`m2_engine::weapons::AiClip`]).
     gunner_clips: Vec<m2_engine::weapons::AiClip>,
     /// What AI pilots ask their guns to fire at this frame
@@ -2829,7 +2862,7 @@ impl Default for Combat {
             homing_check: false,
             homing_fired: 0,
             gunner_wait: Vec::new(),
-            gunner_burst: Vec::new(),
+            gunner_cycle: Vec::new(),
             gunner_clips: Vec::new(),
             pilot_shots: Vec::new(),
             pilot_view: None,
@@ -3040,6 +3073,15 @@ pub fn explosives(index: &m2_engine::WorldIndex) -> Vec<Explosive> {
 }
 
 impl Combat {
+    /// Drops every round, rocket and grenade in flight, as a load does
+    /// (from the 360 code: the reset 0x8230C740 sends the round pool's
+    /// list, `World_ClearRemovalList` 0x822975E0, to removal): how many.
+    pub fn drop_rounds(&mut self) -> usize {
+        let n = self.projectiles.len();
+        self.projectiles.clear();
+        n
+    }
+
     /// The `WeaponHint`s of the guns she carries: her rifle's, and the
     /// launcher's while she has one. Soldiers rate her threat by every
     /// weapon in her inventory, carried or in her hands (0x822EC1B8 walks
@@ -3917,6 +3959,9 @@ impl Combat {
     /// One fixed tick: her weapons, the soldiers' shots, projectiles,
     /// health and effects.
     pub fn step(&mut self, f: &mut Field<'_>, trigger: Trigger, dt: f32) {
+        // Civilians worn down to a casualty last frame go down now
+        // (0x822D9C10), by the knockdowns' stream.
+        f.people.casualties_down(&mut self.knock_rng);
         // Locked, the trigger does nothing (and a burst stops).
         let trigger = if self.fire_lock {
             Trigger {
@@ -4031,6 +4076,11 @@ impl Combat {
         // A clip changed starts her reload clip over her upper body, and
         // the rifle's change lasts as long as it (playtest 8: only the
         // reload's sound was heard).
+        // Her clips' events, read by name as the 360's weapon handler
+        // (0x82280930) and the game loop's melee check (0x8222B1A0) read
+        // the event queue.
+        let posted = f.player.take_events();
+        let heard = |name: &str| posted.iter().any(|p| p.eq_ignore_ascii_case(name));
         // Not while the scripts keep her weapons away (0x82284FA0: her
         // flag 0x10, `Human.DisableWeapons`).
         if self.change_clip(trigger, on_foot && !f.player.holstered, dt)
@@ -4039,27 +4089,43 @@ impl Combat {
         {
             self.changing = Some(length);
         }
-        // A grenade leaves her hand at its moment in the throw; knocked
-        // down or in a vehicle by then, she never let go.
-        if let Some(t) = &mut self.throw_in {
-            *t -= dt;
-            if *t <= 0.0 {
+        // `reloadweapon`: the reload is done (0x822853F8), when her clip
+        // says so; a clip without it finishes at its end.
+        if self.changing.is_some() && heard("reloadweapon") {
+            eprintln!("event: reloadweapon, her reload is done");
+            self.changing = Some(0.0);
+            self.change_clip(Trigger::default(), on_foot, 0.0);
+        }
+        // `releasegrenade`: the grenade leaves her hand; knocked down or in
+        // a vehicle by then, she never let go. A throw whose clip ended
+        // without it never lets go either.
+        if self.throw_in.is_some() {
+            if heard("releasegrenade") {
+                eprintln!("event: releasegrenade, the throw lets go");
                 self.throw_in = None;
                 if on_foot {
                     let hand = Self::right_hand(f);
                     self.throw(f, hand);
                 }
+            } else if f.player.throwing.is_none() {
+                self.throw_in = None;
             }
         }
-        // A bash's blow lands at its moment in the clip.
-        if let Some((t, low)) = &mut self.bash_in {
-            *t -= dt;
-            if *t <= 0.0 {
-                let low = *low;
+        // `meleebash` / `MeleeBashLow`: the blow lands, high or low.
+        if let Some((_, low)) = self.bash_in {
+            let high = heard("meleebash");
+            let down = heard("MeleeBashLow");
+            if high || down {
+                eprintln!(
+                    "event: {}, the bash lands",
+                    if down { "MeleeBashLow" } else { "meleebash" }
+                );
                 self.bash_in = None;
                 if on_foot {
-                    self.bash(f, low);
+                    self.bash(f, down || (low && !high));
                 }
+            } else if f.player.bashing.is_none() {
+                self.bash_in = None;
             }
         }
         let throwing = self.throw_in.is_some() || f.player.throwing.is_some();
@@ -5224,6 +5290,7 @@ impl Combat {
             &rig.skeleton.name_hashes,
             &rig.skeleton.parents,
             &world,
+            Some(&rig.skeleton.inverse_bind),
             f.player
                 .launch
                 .take()
@@ -5607,6 +5674,7 @@ impl Combat {
                         &rig.skeleton.name_hashes,
                         &rig.skeleton.parents,
                         &world,
+                        Some(&rig.skeleton.inverse_bind),
                         Vec3::ZERO,
                     );
                     f.player.ragdoll = Some(id);
@@ -6143,7 +6211,7 @@ impl Combat {
     /// nearest of those fighting her within its first weapon's
     /// `WeaponHint` range, at the turret's speeds and within its arc, and
     /// fires once he is inside its arc and tilt, in the bursts its `WeaponHint`
-    /// gives soldiers ([`gunner_burst`]), each round strayed in the
+    /// gives soldiers ([`gunner_pulls`]), each round strayed in the
     /// weapon's own cone ([`Combat::fire_mount`]).
     ///
     /// Provenance: from the 360 code, an AI rider's attack behaviour
@@ -6161,14 +6229,14 @@ impl Combat {
     fn gunners_fire(&mut self, f: &mut Field<'_>, dt: f32) {
         let Some(i) = f.player.driving.filter(|&i| i < f.vehicles.len()) else {
             self.gunner_wait.clear();
-            self.gunner_burst.clear();
+            self.gunner_cycle.clear();
             self.gunner_clips.clear();
             return;
         };
         let seats = armed_seats(&f.vehicles[i]);
         let riders = f.people.gunners().min(seats.len().saturating_sub(1));
         self.gunner_wait.resize(riders, 0.0);
-        self.gunner_burst.resize(riders, 0);
+        self.gunner_cycle.resize(riders, Default::default());
         self.gunner_clips.resize(riders, Default::default());
         let Some(body) = f.vehicles[i]
             .id
@@ -6184,8 +6252,11 @@ impl Combat {
             .filter(|n| n.alive && n.faction.is_some_and(|x| f.people.fights_for(x)))
             .map(|n| n.character.position + Vec3::Y * 1.2)
             .collect();
+        // Her gunners ride with her: in her view as her vehicle is.
+        let seen = crate::npc::in_view(self.pilot_view, centre);
         for k in 0..riders {
             self.gunner_wait[k] -= dt;
+            self.gunner_cycle[k].tick(dt);
             self.gunner_clips[k].tick(dt);
             let seat = k + 1;
             if seat == self.seat {
@@ -6233,13 +6304,13 @@ impl Combat {
             if !laid || self.gunner_wait[k] > 0.0 || !self.gunner_clips[k].gunner_empty(size) {
                 continue;
             }
-            let to = at - centre;
-            let close = to.length() < m2_engine::weapons::FireHint::CLOSE;
+            let dist = at.distance(centre);
+            if !gunner_pulls(&mut self.gunner_cycle[k], hint.as_ref(), dist, seen) {
+                continue;
+            }
             if self.fire_mount(f, i, seat, 0, Some(at)).is_some() {
                 self.gunner_clips[k].shot(size);
-                let (wait, burst) = gunner_burst(hint, gap, close, self.gunner_burst[k]);
-                self.gunner_wait[k] = wait;
-                self.gunner_burst[k] = burst;
+                self.gunner_wait[k] = gap;
                 self.gunner_rounds += 1;
             }
         }
@@ -6333,11 +6404,14 @@ impl Combat {
                 let aimer = v.spec.aimer_of_seat(mount);
                 let gun = self.crews.entry((i, seat)).or_default();
                 gun.wait -= dt;
+                gun.cycle.tick(dt);
                 gun.clip.tick(dt);
                 gun.look -= dt;
                 if gun.look <= 0.0 {
                     gun.look = CREW_LOOK;
                     let current = gun.at.map(|a| a.distance(centre));
+                    let held = gun.at.filter(|_| gun.slot.who.is_some());
+                    let held_slot = gun.slot;
                     gun.at = None;
                     let mut best = gun.slot;
                     let seen = f.people.foes_of(side, centre);
@@ -6370,6 +6444,17 @@ impl Combat {
                                 gun.at = Some(at);
                             }
                         }
+                    }
+                    // Its target out of sight: it keeps the aim point it
+                    // had, firing there, until [`CREW_LOST`] has gone by
+                    // (0x822C95D8).
+                    match (gun.at, held) {
+                        (None, Some(at)) if crew_holds(gun.unseen + CREW_LOOK) => {
+                            gun.unseen += CREW_LOOK;
+                            gun.at = Some(at);
+                            best = held_slot;
+                        }
+                        _ => gun.unseen = 0.0,
                     }
                     if gun.slot.who != best.who {
                         gun.watch = Default::default();
@@ -6430,7 +6515,7 @@ impl Combat {
                         |o, d, r| f.physics.cast_ray_past(o, d, r, own).map(|h| h.0),
                     );
                 }
-                let (wait, left, empty) = (gun.wait, gun.burst, gun.clip.gunner_empty(size));
+                let (wait, empty) = (gun.wait, gun.clip.gunner_empty(size));
                 let v = &mut f.vehicles[i];
                 let laid = match aimer {
                     Some(a) => {
@@ -6448,6 +6533,13 @@ impl Combat {
                     }
                 };
                 if !laid || wait > 0.0 || !empty {
+                    continue;
+                }
+                // Its fire control's cycle: bursts and pauses by the
+                // distance, the pause doubled out of her view.
+                let seen = crate::npc::in_view(self.pilot_view, centre);
+                let gun = self.crews.entry((i, seat)).or_default();
+                if !gunner_pulls(&mut gun.cycle, hint.as_ref(), at.distance(centre), seen) {
                     continue;
                 }
                 // ... and it holds its fire until locked, each missile
@@ -6473,8 +6565,6 @@ impl Combat {
                     self.homing_fired += 1;
                     eprintln!("homing: a crew's gun locked on her vehicle fires");
                 }
-                let to = at - centre;
-                let close = to.length() < m2_engine::weapons::FireHint::CLOSE;
                 self.crew_firing = true;
                 let fired = self.fire_mount(f, i, seat, 0, Some(at)).is_some();
                 self.crew_firing = false;
@@ -6482,9 +6572,7 @@ impl Combat {
                     f.people.war_tally.0 += 1;
                     let gun = self.crews.entry((i, seat)).or_default();
                     gun.clip.shot(size);
-                    let (wait, burst) = gunner_burst(hint, gap, close, left);
-                    gun.wait = wait;
-                    gun.burst = burst;
+                    gun.wait = gap;
                 }
             }
         }
@@ -7904,14 +7992,8 @@ impl Combat {
                 }
                 *at += step;
                 *flown += len;
-                if *flown > ROCKET_RANGE {
-                    if *army {
-                        armies.push(*at);
-                    }
-                    blasts.push((*at, *blast, *key));
-                    return false;
-                }
-                true
+                // Out of the world: gone, without a burst (0x82295DF0).
+                in_world(*at)
             }
             Projectile::Bullet {
                 at,
@@ -7922,7 +8004,7 @@ impl Combat {
                 let fall = shot.ammo.map_or(0.0, |a| a.gravity);
                 velocity.y -= m2_engine::physics::GRAVITY * fall * dt;
                 let step = *velocity * dt;
-                let len = step.length().min(RIFLE_RANGE - *flown).max(0.0);
+                let len = step.length();
                 let dir = step.normalize_or_zero();
                 if let Some((d, who)) = cast_shot(f.physics, f.people, *at, dir, len, None, None) {
                     bullets.push((*at, dir, d, *flown + d, who, *shot));
@@ -7931,9 +8013,9 @@ impl Combat {
                 streaks.push((*at, *at + dir * len));
                 *at += dir * len;
                 *flown += len;
-                // Its lifetime is not traced: it is gone past the rifle's
-                // reach (invented), or in the sea (0x82296940 strikes it).
-                !(*flown >= RIFLE_RANGE || f.physics.water().is_some_and(|w| at.y < w))
+                // Gone out of the world ([`in_world`]), or in the sea
+                // (0x82296940 strikes it).
+                in_world(*at) && !f.physics.water().is_some_and(|w| at.y < w)
             }
             Projectile::Army {
                 at,
@@ -7984,12 +8066,13 @@ impl Combat {
                 }
                 *at += step;
                 *flown += len;
-                // Into the sea, or never landing: it bursts there.
-                if f.physics.water().is_some_and(|w| at.y < w) || *flown > LOB_RANGE {
+                // Into the sea: it bursts there. Out of the world: gone,
+                // without a burst ([`in_world`]).
+                if f.physics.water().is_some_and(|w| at.y < w) {
                     blasts.push((*at, *blast, None));
                     return false;
                 }
-                true
+                in_world(*at)
             }
             Projectile::Charge {
                 at,
@@ -9864,6 +9947,9 @@ mod tests {
         };
         let mut r = rig();
         r.upper = Some(vec![false, false, true, true, true].into());
+        r.layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&[false, false, true, true, true]),
+        ));
         r.skeleton = std::sync::Arc::new(skeleton);
         r.two_handed = true;
         r
@@ -10120,6 +10206,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
@@ -10507,6 +10594,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
@@ -10627,6 +10715,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
@@ -10719,6 +10808,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
@@ -11699,6 +11789,17 @@ mod tests {
         assert!(lost > 0.0, "{lost}");
     }
 
+    // From the 360 code (0x82295BD0 -> 0x82187B78): in the world up to
+    // and on its box's faces, 4096 m from the origin on each axis.
+    #[test]
+    fn a_projectile_is_in_the_world_up_to_its_box() {
+        assert!(in_world(Vec3::ZERO));
+        assert!(in_world(Vec3::new(4096.0, -4096.0, 4096.0)));
+        assert!(!in_world(Vec3::new(4096.5, 0.0, 0.0)));
+        assert!(!in_world(Vec3::new(0.0, 5000.0, 0.0)));
+        assert!(!in_world(Vec3::new(0.0, 0.0, -4097.0)));
+    }
+
     #[test]
     fn a_lobbed_round_comes_down_where_it_is_aimed() {
         let g = m2_engine::physics::GRAVITY;
@@ -12178,33 +12279,74 @@ mod tests {
     }
 
     #[test]
-    fn gunners_fire_their_weapons_bursts() {
-        // The carbine's hint: 0.3 s bursts, 4.5 s pauses; 562 a minute.
+    fn a_crew_keeps_its_aim_point_five_seconds_unseen() {
+        // Looked for every 0.2 s: it lets go once 5 s have gone by.
+        let mut unseen = 0.0;
+        let mut held = 0;
+        while crew_holds(unseen + CREW_LOOK) {
+            unseen += CREW_LOOK;
+            held += 1;
+        }
+        // 24 or 25 looks held, by rounding: under 5 s, never past it.
+        assert!((24..=25).contains(&held), "{held} {unseen}");
+        assert!(unseen < CREW_LOST && unseen > CREW_LOST - CREW_LOOK - 1e-3);
+    }
+
+    #[test]
+    fn gunners_fire_in_the_360s_cycle_by_distance_and_view() {
+        // The assault rifle's hint: 0.8 s bursts both ends, pauses 1.5 s
+        // at 1 m to 9 s at 70 m; 450 a minute.
         let hint = m2_engine::weapons::FireHint {
             min_range: 1.0,
             range: 70.0,
-            angle: 0,
-            on: 0.3,
-            off: 4.5,
-            on_close: -1.0,
-            off_close: 0.75,
+            angle: 2,
+            on: 0.8,
+            off: 9.0,
+            on_close: 0.8,
+            off_close: 1.5,
             against: [3, 1, 0, 0],
             kinds: [3, 1],
             single: false,
         };
-        let gap = 60.0 / 562.0;
-        let mut left = 0;
-        let mut waits = Vec::new();
-        for _ in 0..4 {
-            let (w, l) = gunner_burst(Some(hint), gap, false, left);
-            waits.push(w);
-            left = l;
-        }
-        // Three rounds a burst, then the pause.
-        assert!((waits[0] - gap).abs() < 1e-6 && (waits[1] - gap).abs() < 1e-6);
-        assert!((waits[2] - (gap + 4.5)).abs() < 1e-5);
-        assert!((waits[3] - gap).abs() < 1e-6);
-        assert_eq!(gunner_burst(None, gap, false, 0), (gap, 0));
+        let gap = 60.0 / 450.0;
+        // 20 s at 60 a second: the times each burst starts and the rounds.
+        let run = |dist: f32, seen: bool| {
+            let mut cycle = m2_engine::weapons::FireCycle::default();
+            let (mut wait, mut rounds, mut starts) = (0.0f32, 0, Vec::new());
+            let mut held = false;
+            for n in 0..1200 {
+                let dt = 1.0 / 60.0;
+                cycle.tick(dt);
+                wait -= dt;
+                let pulls = gunner_pulls(&mut cycle, Some(&hint), dist, seen);
+                if pulls && !held {
+                    starts.push(n as f32 * dt);
+                }
+                held = pulls;
+                if pulls && wait <= 0.0 {
+                    rounds += 1;
+                    wait = gap;
+                }
+            }
+            (starts, rounds)
+        };
+        // 35.5 m, in view: t = 0.5, a 0.8 s burst and a 5.25 s pause.
+        let (starts, rounds) = run(35.5, true);
+        assert!((starts[1] - starts[0] - 6.05).abs() < 0.05, "{starts:?}");
+        assert_eq!(starts.len(), 4);
+        // Six or seven rounds a 0.8 s burst at 450 a minute, the same
+        // every time (no jitter).
+        assert!((24..=28).contains(&rounds), "{rounds}");
+        // Out of her view the pause doubles: 0.8 + 10.5.
+        let (starts, _) = run(35.5, false);
+        assert!((starts[1] - starts[0] - 11.3).abs() < 0.05, "{starts:?}");
+        // Close in, the close pause: at 1 m, 0.8 + 1.5.
+        let (starts, _) = run(1.0, true);
+        assert!((starts[1] - starts[0] - 2.3).abs() < 0.05, "{starts:?}");
+        // No hint: 2 s and 2 s.
+        let mut c = m2_engine::weapons::FireCycle::default();
+        assert!(gunner_pulls(&mut c, None, 30.0, true));
+        assert_eq!(c.cycle, 4.0);
     }
 
     #[test]
