@@ -25,6 +25,7 @@ pub mod ai_plan;
 pub mod ai_plan_run;
 pub mod ai_sense;
 pub mod ai_target;
+pub mod aim_assist;
 pub mod aim_sweep;
 pub mod alarm_goal;
 pub mod ambience;
