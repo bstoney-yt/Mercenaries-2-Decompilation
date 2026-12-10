@@ -588,6 +588,14 @@ P2
    sprint.
 6. **Correction:** Trace the fields' readers (consumer traced) and use
    their values directly.
+   **Refreshed 2026-12-09:** stale. Main reads the paces from the
+   template: `_HumanPhysics` `UprightWalkSpeed`, `UprightJogSpeed`,
+   `UprightRunSpeed` and `UprightSprintSpeed` (registered defaults
+   0x823EAE98, `crates/m2-engine/src/on_foot.rs`; Jennifer's 2, 5, 7 and
+   12 m/s in `player.rs` `JENNIFER`), and the on-ground state is handed
+   them by the 360's human physics constructor. Still inferred: that the
+   alpha's walk, run and sprint keys are those paces. Open: a footage pace
+   check.
 7. **Verification:** A unit test of the template read. An emulator test
    of the traced speed function, for Verified. A footage pace measurement
    (m/s over 5 s) before and after, as a visible check only.
