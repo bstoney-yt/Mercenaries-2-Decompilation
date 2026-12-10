@@ -579,8 +579,25 @@ impl Default for HeroDamage {
     }
 }
 
-/// People are hit within this distance of the line from shins to head.
-const BODY_RADIUS: f32 = 0.3;
+/// What a round meets of a person on their feet: their `HumanPhys`
+/// proxy capsule, from their feet to `ProxyCapsuleHeight`,
+/// `ProxyCapsuleRadius` round (their template's; the registered defaults
+/// are 0.4 and 1.8).
+///
+/// From the 360 code: a round's ray (`Projectile` submit 0x822973D0, mask
+/// 0x223F6FDA, 0x222F6FDA without the ragdoll layer under a world flag)
+/// sees both the proxy's layer (21) and the ragdoll's (20), and its hit
+/// test (`Projectile_HitTest` 0x82296940) takes a hit on a kind-1
+/// (`HumanPhys`) object's body. While a person stands, only the proxy is
+/// in the world: the ragdoll's start (0x82427828) suspends the person's
+/// physics (its +0x20, 0x821819E8: each body out of the world) and puts
+/// the ragdoll's in (+0x1C, 0x821818D8: each body in), and its stop
+/// (0x824279F8) does the reverse. Not ported: the crouched capsule
+/// (`ProxyCapsuleCrouchHeight`).
+fn shot_body(n: &crate::npc::Npc) -> m2_engine::gunner_aim::PersonBody {
+    let (radius, height) = (n.motion.capsule_radius, n.motion.capsule_height);
+    m2_engine::gunner_aim::PersonBody::standing(n.character.position, radius, height)
+}
 /// What she loses put out of a vehicle sunk under her ([`Combat::sank_out`]).
 pub const SANK_OUT: f32 = 100.0;
 /// Her healing without the scripts, as the hero script (module
@@ -8920,9 +8937,8 @@ fn cast_shot(
         if Some(i) == skip || !n.alive || !n.landed {
             continue;
         }
-        let a = n.character.position + Vec3::Y * 0.25;
-        let seg = Vec3::Y * 1.45;
-        if let Some(t) = ray_capsule(origin, dir, a, seg, BODY_RADIUS)
+        let body = shot_body(n);
+        if let Some(t) = ray_capsule(origin, dir, body.a, body.b - body.a, body.radius)
             && t <= far
             && best.is_none_or(|b| t < b.0)
         {
@@ -11882,6 +11898,45 @@ mod tests {
         assert_eq!(who, Some(1));
         assert!(d > 9.0, "{d}");
     }
+    // A round meets a standing person's proxy capsule (0x82296940, the
+    // ragdoll's bodies out of the world while they stand): 0.4 m round,
+    // feet to 1.8 m, by default; their template's when it has one.
+    #[test]
+    fn a_round_meets_a_standing_persons_proxy_capsule() {
+        let physics = Physics::new();
+        let mut people = People::default();
+        let post = crate::npc::Brain::Post { facing: 0.0 };
+        let mut n = crate::npc::Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(0.0, 0.0, 10.0),
+            0.0,
+            post,
+            Some(1),
+        );
+        n.landed = true;
+        people.npcs.push(n);
+        let hit = |from: Vec3| {
+            cast_shot(&physics, &people, from, Vec3::Z, 30.0, None, None).and_then(|h| h.1)
+        };
+        // 0.35 m off his middle: within 0.4 (the old 0.3 missed it).
+        assert_eq!(hit(Vec3::new(0.35, 1.0, 0.0)), Some(0));
+        assert_eq!(hit(Vec3::new(0.45, 1.0, 0.0)), None);
+        // Over his head (1.75 m) it still meets the top of the capsule.
+        assert_eq!(hit(Vec3::new(0.0, 1.75, 0.0)), Some(0));
+        assert_eq!(hit(Vec3::new(0.0, 1.85, 0.0)), None);
+        // A template's thinner capsule.
+        let motion = m2_engine::on_foot::HumanMotion {
+            capsule_radius: 0.25,
+            ..Default::default()
+        };
+        people.npcs[0].motion = motion;
+        let hit = |from: Vec3| {
+            cast_shot(&physics, &people, from, Vec3::Z, 30.0, None, None).and_then(|h| h.1)
+        };
+        assert_eq!(hit(Vec3::new(0.35, 1.0, 0.0)), None);
+    }
+
     /// PmcCon001 hands her an Assault Rifle, not the first contract's
     /// carbine: it is the gun in the rifle's place, one clip in and none
     /// spare until the scripts give her its reserve; nothing else.
