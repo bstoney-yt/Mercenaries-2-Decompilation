@@ -177,8 +177,9 @@ pub trait PilotWorld {
     /// `half` turned `turn` goes from `origin` before it meets something
     /// (1 if nothing).
     fn sweep(&mut self, origin: Vec3, turn: Quat, half: Vec3, way: Vec3, max: f32) -> f32;
-    /// Whether a ball of `radius` swept from `top` down `down` metres
-    /// meets anything ([`crate::heli_land`]'s clearance checks).
+    /// Whether the landing clearance disc of `radius` (0.1 m tall)
+    /// swept from `top` down `down` metres meets anything
+    /// ([`crate::heli_land`]'s clearance checks).
     fn column(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
         let _ = (top, down, radius);
         false
@@ -233,13 +234,13 @@ impl PilotWorld for Sight<'_> {
 
     fn column(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
         self.physics
-            .sphere_meets_below(top, down, radius, Some(self.own))
+            .disc_meets_below(top, down, radius, Some(self.own))
     }
 
     fn column_past_trees(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
         let trees = self.trees;
         self.physics
-            .sphere_meets_below_except(top, down, radius, Some(self.own), &|k| {
+            .disc_meets_below_except(top, down, radius, Some(self.own), &|k| {
                 trees.is_some_and(|i| i.is_tree(k))
             })
             .is_some()
