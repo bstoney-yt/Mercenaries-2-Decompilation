@@ -4293,17 +4293,22 @@ impl Scene {
             // designator is. Her rifle is her own or the carbine
             // ([`crate::combat::Rifle`]).
             // An explosive her clip put in her hand sits on its attach
-            // point ([`crate::combat::HeldItem`]); without one, a throw
-            // shows the grenade in her right hand until it goes.
+            // point ([`crate::combat::HeldItem`]) and her weapon stays in
+            // her hands: from the 360 code, the weapons a person shows
+            // follow the action's flag +0x20 (`Inventory_SyncHeldState`
+            // 0x82280EF0), which the grab, hold and throw rows leave
+            // clear. Without one, a throw shows the grenade in her right
+            // hand in her weapon's place until it goes (the port's own).
             let held = fight.held_item();
             let weapon = match (player.throwing, fight.weapon) {
                 _ if fight.designator => self.arsenal.designator.as_ref(),
-                _ if held.is_some() => None,
-                (Some(_), _) if fight.grenade_in_hand() => self.arsenal.grenade.as_ref(),
-                (Some(_), _) => None,
-                (None, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
-                (None, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
-                (None, Weapon::GrenadeLauncher) => self.arsenal.of_gun(&fight.launcher),
+                (Some(_), _) if held.is_none() && fight.grenade_in_hand() => {
+                    self.arsenal.grenade.as_ref()
+                }
+                (Some(_), _) if held.is_none() => None,
+                (_, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
+                (_, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
+                (_, Weapon::GrenadeLauncher) => self.arsenal.of_gun(&fight.launcher),
             };
             if !player.down
                 && !player.seated
@@ -4341,7 +4346,7 @@ impl Scene {
             // seated: it would go through the seat's back, and the one
             // she holds isn't drawn there either).
             let holding =
-                !fight.designator && player.throwing.is_none() && held.is_none() && !player.down;
+                !fight.designator && (player.throwing.is_none() || held.is_some()) && !player.down;
             let slung = if player.seated || player.weapons_away() {
                 [None; 2]
             } else {

@@ -2374,6 +2374,9 @@ pub struct Combat {
     /// The explosive in her hand, from her clip's `createexplosiveprop`
     /// until it is thrown ([`HeldItem`]).
     held_item: Option<HeldItem>,
+    /// The explosive she is throwing is still to be taken from her stock:
+    /// the 360 takes it as it appears in her hand ([`HeldItem`]).
+    ammo_due: bool,
     /// The last rocket: from the launcher, towards what the crosshair was on.
     pub last_launch: Option<(Vec3, Vec3)>,
     /// Blasts about to go off (something explosive destroyed): where,
@@ -2860,6 +2863,7 @@ impl Default for Combat {
             charge_guids: std::collections::HashMap::new(),
             throwing_designator: false,
             held_item: None,
+            ammo_due: false,
             last_launch: None,
             fuses: Vec::new(),
             fires: Vec::new(),
@@ -4139,6 +4143,9 @@ impl Combat {
         // and is gone once none of those is under way.
         if on_foot && self.held_item.is_none() && heard("createexplosiveprop") {
             self.held_item = self.item_to_hold();
+            if self.held_item.is_some() {
+                self.take_due_ammo();
+            }
             eprintln!(
                 "event: createexplosiveprop, {:?} in her hand",
                 self.held_item
@@ -4150,7 +4157,9 @@ impl Combat {
                 && f.player.throwing.is_none()
                 && f.player.grabbing.is_none())
         {
+            // Let go of before it appeared: none taken.
             self.held_item = None;
+            self.ammo_due = false;
         }
         // `releasegrenade`: the grenade leaves her hand; knocked down or in
         // a vehicle by then, she never let go. A throw whose clip ended
@@ -4273,7 +4282,8 @@ impl Combat {
                     self.to_throw = false;
                     self.throwing_designator = true;
                 } else {
-                    *self.explosives_mut(self.explosive) -= 1;
+                    // Taken as it appears in her hand, or as it goes.
+                    self.ammo_due = true;
                 }
                 self.reload = THROW_GAP;
                 // Taken in hand first where she has the grab; without
@@ -7797,6 +7807,18 @@ impl Combat {
         self.held_item
     }
 
+    /// Takes the explosive she is throwing from her stock, if not yet.
+    ///
+    /// From the 360 code: `Thrown_SpawnInHand` (0x8227F1C8) takes one from
+    /// the weapon's count (+0x24) as it spawns the item in her hand; a
+    /// throw let go of before then takes none.
+    fn take_due_ammo(&mut self) {
+        if std::mem::take(&mut self.ammo_due) {
+            let n = self.explosives_mut(self.explosive);
+            *n = n.saturating_sub(1);
+        }
+    }
+
     /// What `createexplosiveprop` puts in her hand: the explosive she
     /// throws now (none for the designator, which is drawn as a weapon).
     fn item_to_hold(&self) -> Option<HeldItem> {
@@ -7815,8 +7837,10 @@ impl Combat {
     /// A grenade thrown towards the crosshair, from `hand` (else from
     /// in front of her head).
     fn throw(&mut self, f: &mut Field<'_>, hand: Option<Vec3>) {
-        // What was in her hand is what goes.
+        // What was in her hand is what goes (taken now if it never
+        // appeared there).
         self.held_item = None;
+        self.take_due_ammo();
         self.fired.grenades += 1;
         let (_, dir) = Self::aim_ray(f.player);
         let from = hand
@@ -12377,6 +12401,14 @@ mod tests {
         // The designator is drawn as a weapon, not an item in hand.
         combat.throwing_designator = true;
         assert_eq!(combat.item_to_hold(), None);
+        // Her stock pays for it once, as it appears in her hand.
+        combat.charges = 2;
+        combat.take_due_ammo();
+        assert_eq!(combat.charges, 2);
+        combat.ammo_due = true;
+        combat.take_due_ammo();
+        combat.take_due_ammo();
+        assert_eq!(combat.charges, 1);
     }
 
     #[test]
