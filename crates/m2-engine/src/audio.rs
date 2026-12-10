@@ -1196,6 +1196,20 @@ pub struct KeySounds {
     /// negative for a loop, [`m2_assets::voice::PlainCue::seconds`]);
     /// `None` where no cue list entry says (a bank's or a block's sounds).
     pub looped: Option<bool>,
+    /// For a cue record's sounds: how its starts pick among them
+    /// ([`KeySounds::start`]).
+    pub variants: Option<Variants>,
+}
+
+/// A cue record's variants as [`KeySounds`] holds them: the record (its
+/// mode and weights), which of `sounds` each variant is (`None` for one
+/// whose sound is not there), and the record's memory between starts,
+/// shared by every copy (the 360 keeps one per cue).
+#[derive(Clone, Debug)]
+pub struct Variants {
+    pub record: m2_assets::voice::Record,
+    pub sound: Vec<Option<usize>>,
+    pub memory: Arc<std::sync::Mutex<m2_assets::voice::VariantMemory>>,
 }
 
 impl KeySounds {
@@ -1227,24 +1241,27 @@ impl KeySounds {
             banks.sort_unstable();
             banks.dedup();
             let library = SoundLibrary::load_banks(source, &banks);
-            let sounds: Vec<(SoundBuffer, f32)> = record
+            let mut sounds: Vec<(SoundBuffer, f32)> = Vec::new();
+            let sound = record
                 .variants
                 .iter()
-                .filter_map(|&(bank, i, weight)| {
+                .map(|&(bank, i, weight)| {
                     let (_, list) = library.bank_hash(bank)?;
-                    Some((list.get(i as usize)?.clone(), weight.max(0.0)))
+                    let s = list.get(i as usize).filter(|s| s.frames() > 0)?;
+                    sounds.push((s.clone(), weight.max(0.0)));
+                    Some(sounds.len() - 1)
                 })
-                .filter(|(s, _)| s.frames() > 0)
                 .collect();
             if sounds.is_empty() {
                 continue;
             }
             let falloff = Falloff::of(record);
             let how = format!(
-                "cue of table {:08x}: {} of its {} variants (banks {}), volume {:.2}, heard {:.0} to {:.0} m",
+                "cue of table {:08x}: {} of its {} variants ({:?}; banks {}), volume {:.2}, heard {:.0} to {:.0} m",
                 t.hash,
                 sounds.len(),
                 record.variants.len(),
+                record.variation,
                 banks
                     .iter()
                     .map(|b| format!("{b:08x}"))
@@ -1267,6 +1284,11 @@ impl KeySounds {
                 falloff,
                 how,
                 looped,
+                variants: Some(Variants {
+                    record: record.clone(),
+                    sound,
+                    memory: Default::default(),
+                }),
             });
         }
         if let Some(found) = tables
@@ -1284,6 +1306,7 @@ impl KeySounds {
                 .collect();
             (!sounds.is_empty()).then(|| Self {
                 start: None,
+                variants: None,
                 how: format!(
                     "{how}: {} sounds ({}), each alike",
                     sounds.len(),
@@ -1380,6 +1403,7 @@ impl KeySounds {
         (!sounds.is_empty()).then(|| Self {
             start: None,
             looped: None,
+            variants: None,
             how: format!(
                 "mixed cue: {} of its {} tracks ({}), {} takes of {:.2} s, peak {peak:.2} of full scale",
                 layers.len(),
@@ -1408,6 +1432,25 @@ impl KeySounds {
             .iter()
             .map(|(s, _)| s.punch())
             .fold(0.0, f32::max)
+    }
+
+    /// What a start plays, for `draw` evenly in 0 to 1: a cue record's
+    /// sounds by the record's mode ([`m2_assets::voice::Record::pick_variant`]:
+    /// in order, at random by weight, or shuffled without repeating the
+    /// last), remembered between starts; else [`pick`](Self::pick). A
+    /// variant whose sound is not there falls back to `pick`.
+    pub fn start(&self, draw: f32) -> Option<&SoundBuffer> {
+        if let Some(v) = &self.variants {
+            let mut memory = v.memory.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = v
+                .record
+                .pick_variant(&mut memory, draw)
+                .and_then(|k| v.sound.get(k).copied().flatten())
+            {
+                return self.sounds.get(i).map(|s| &s.0);
+            }
+        }
+        self.pick(draw)
     }
 
     /// One of its sounds, `pick` (0 to 1) choosing by weight.
@@ -2193,6 +2236,7 @@ mod tests {
             falloff: None,
             how: String::new(),
             looped: None,
+            variants: None,
         };
         assert_eq!(key.pick(0.0).map(|s| s.hash), Some(1));
         assert_eq!(key.pick(0.2).map(|s| s.hash), Some(1));
@@ -2206,6 +2250,48 @@ mod tests {
         assert_eq!(alike.pick(0.1).map(|s| s.hash), Some(1));
         assert_eq!(alike.pick(0.9).map(|s| s.hash), Some(2));
         assert!(KeySounds::default().pick(0.5).is_none());
+    }
+
+    #[test]
+    fn a_cue_starts_its_sounds_in_the_order_its_record_names() {
+        use m2_assets::voice::{Record, StartDraw, Variation};
+        // A record of three variants played in order (the 360's mode 0),
+        // the second's sound not there.
+        let sound = |hash| SoundBuffer {
+            hash,
+            ..tone(22050, 10)
+        };
+        let record = Record {
+            cue: 1,
+            volume: 1.0,
+            min_distance: 0.0,
+            max_distance: 0.0,
+            start: StartDraw::FLAT,
+            positional: false,
+            exponent: 1.0,
+            variants: vec![(0, 0, 0.2), (0, 1, 0.3), (0, 2, 0.5)],
+            variation: Variation::InOrder,
+        };
+        let key = KeySounds {
+            sounds: vec![(sound(10), 0.2), (sound(30), 0.5)],
+            variants: Some(Variants {
+                record,
+                sound: vec![Some(0), None, Some(1)],
+                memory: Default::default(),
+            }),
+            ..KeySounds::default()
+        };
+        // Every copy shares the record's memory, as the 360's one word a cue.
+        let copy = key.clone();
+        let started: Vec<u32> = (0..4)
+            .map(|k| {
+                let k = if k % 2 == 0 { &key } else { &copy };
+                k.start(0.0).map_or(0, |s| s.hash)
+            })
+            .collect();
+        // The first; the second's missing sound by weight (draw 0: the
+        // first); the third; round again to the first.
+        assert_eq!(started, [10, 10, 30, 10]);
     }
 
     #[test]

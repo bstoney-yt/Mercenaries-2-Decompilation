@@ -1688,9 +1688,11 @@ impl GameAudio {
             eprintln!("ui sound: {cue} not found");
             return;
         }
+        // By the cue record's mode ([`KeySounds::start`]).
         let pick = self.random();
-        let i = ((pick * found.sounds.len() as f32) as usize).min(found.sounds.len() - 1);
-        let buffer = found.sounds[i].0.clone();
+        let Some(buffer) = found.start(pick).cloned() else {
+            return;
+        };
         let looped = named_loop(cue);
         eprintln!(
             "ui sound: {cue} ({:.2} s{}, the world's: {})",
@@ -1763,7 +1765,7 @@ impl GameAudio {
             }
         };
         let pick = self.random();
-        let Some(buffer) = found.pick(pick).cloned() else {
+        let Some(buffer) = found.start(pick).cloned() else {
             return;
         };
         let (gain, pitch) = found.started(self.random(), self.random());
@@ -1798,7 +1800,7 @@ impl GameAudio {
         for (guid, key) in waiting {
             self.on_objects.remove(&(guid, key));
             if let (Some(Some(found)), Some(place)) = (self.keys.get(&key).cloned(), at(guid))
-                && let Some(buffer) = found.pick(self.random()).cloned()
+                && let Some(buffer) = found.start(self.random()).cloned()
             {
                 let (gain, pitch) = found.started(self.random(), self.random());
                 let mut play = Play {
@@ -3964,6 +3966,7 @@ mod tests {
             positional: false,
             exponent: 1.0,
             variants: vec![(table, stream, 1.0)],
+            variation: m2_assets::voice::Variation::Single,
         };
         m2_assets::CueTable {
             hash: table,

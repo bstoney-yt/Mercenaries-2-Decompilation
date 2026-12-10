@@ -97,7 +97,7 @@ the end.
 | 25 | PIT manoeuvre timer and axle gains | Row 11 | none | Not ported |
 | 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | none | Not ported |
-| 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | none | Check |
+| 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | claude/sound-variation-modes (modes: record byte 0x2e, `Record::pick_variant`, `KeySounds::start`; 1,123 random, 286 shuffled, 23 in order) | Modes ported for world and HUD cues; voice-line groups and category checks open |
 | 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | none | Not ported |
 | 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
 | 31 | Foliage push pool (10 sources) and wind | Row 16 | none | Not ported |

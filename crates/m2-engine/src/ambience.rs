@@ -247,6 +247,7 @@ mod tests {
             positional: true,
             exponent: 1.0,
             variants,
+            variation: m2_assets::voice::Variation::Random,
         }
     }
 
