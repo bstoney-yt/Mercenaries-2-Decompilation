@@ -3239,6 +3239,18 @@ impl Npc {
         }
     }
 
+    /// Whether their upright stance is the 360's loose movement node: a
+    /// civilian's (their labels hold `Civ`). From the 360 code: the
+    /// stance builder (0x8241F878) gives `Upright` the loose movement
+    /// compound (`AnimLooseMovement_Create` 0x8280C7D8) in place of the
+    /// shared locomotion node when the driver's +0xC2 is set, which its
+    /// init (0x8241F360) sets for an entity holding the label 0xDCC8B14D
+    /// (`Civ`). That node has no standing mode of fidgets, second idle or
+    /// turns round (its step 0x8280D6E8: moving, or still).
+    fn loose(&self) -> bool {
+        self.civ_label == Some(true)
+    }
+
     /// Standing calm (`still`): the 360's standing mode's second idle
     /// after 3 s and its fidget every 15 to 30 s ([`m2_engine::stand_idle`],
     /// 0x82809D60 states 0, 3 and 4), as hers in [`crate::player`]: the
@@ -4909,7 +4921,7 @@ impl Npc {
             let clips = self.clips;
             self.rig.hold_rifle(gait, &clips, Carry::Ready);
             self.stand_still(false, dt);
-        } else if let Some(c) = self.stand_still(gait == Gait::Idle, dt) {
+        } else if let Some(c) = self.stand_still(gait == Gait::Idle && !self.loose(), dt) {
             // Calm and standing: the second idle or the fidget, a clip of
             // the locomotion node's as its gaits are, from its start.
             let fresh = self.rig.animator.current().is_none_or(|(i, _)| i != c);
@@ -9412,6 +9424,10 @@ pub(crate) mod tests {
     fn standing_calm_they_settle_into_their_second_idle_after_three_seconds() {
         let brain = Brain::Post { facing: 0.0 };
         let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        // A civilian's loose movement node has no standing mode.
+        npc.civ_label = Some(true);
+        assert!(npc.loose());
+        npc.civ_label = Some(false);
         // Their second idle is clip 3; no fidget of their own.
         npc.rig.standing = [Some(3), None];
         let dt = 1.0 / 60.0;
