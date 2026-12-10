@@ -2039,6 +2039,8 @@ enum Projectile {
         blast: Option<Blast>,
         /// A soldier's, as a rocket's.
         army: bool,
+        /// Its pull, m/s² ([`m2_engine::physics::thrown_gravity`]).
+        fall: f32,
     },
     /// Her rifle's round: it flies at its speed, each step testing the
     /// line it flew, and strikes what it meets ([`Combat::bullet_hit`]).
@@ -2081,6 +2083,8 @@ enum Projectile {
         blast: Option<Blast>,
         timer: f32,
         mine: Option<Mine>,
+        /// Its pull while it flies ([`m2_engine::physics::thrown_gravity`]).
+        fall: f32,
     },
 }
 
@@ -5086,7 +5090,16 @@ impl Combat {
         let n = &f.people.npcs[i];
         let from = n.character.position + Vec3::Y * 1.8;
         eprintln!("grenade: a soldier throws from {from:.1} at {at:.1}");
-        let gravity = m2_engine::physics::GRAVITY;
+        // His grenade falls as a thrown item does (0x82299110): the world's
+        // pull and its template's `GravityScale`; he aims his lob with it.
+        let scale = self
+            .throwables
+            .first()
+            .and_then(Option::as_ref)
+            .map_or(m2_engine::weapons::DEFAULT_GRAVITY_SCALE, |t| {
+                t.gravity_scale
+            });
+        let gravity = m2_engine::physics::thrown_gravity(scale);
         // The low lob, else the high one where the low one would meet
         // something on the way (the cover he throws from: playtest
         // 2026-11-14's grenades went off at the throwers' feet, behind
@@ -5113,6 +5126,7 @@ impl Combat {
             fuse: FUSE,
             blast,
             army: true,
+            fall: gravity,
         });
     }
 
@@ -8082,6 +8096,7 @@ impl Combat {
                     blast: planted.burst(),
                     planted: planted.template,
                 }),
+                fall: m2_engine::physics::thrown_gravity(t.gravity_scale),
             });
         } else {
             self.projectiles.push(Projectile::Grenade {
@@ -8090,6 +8105,7 @@ impl Combat {
                 fuse: timer.unwrap_or(FUSE),
                 blast: t.ammo.burst(),
                 army: false,
+                fall: m2_engine::physics::thrown_gravity(t.gravity_scale),
             });
         }
     }
@@ -8464,9 +8480,10 @@ impl Combat {
                 blast,
                 timer,
                 mine,
+                fall,
             } => {
                 if !*stuck {
-                    velocity.y -= m2_engine::physics::GRAVITY * dt;
+                    velocity.y -= *fall * dt;
                     let step = *velocity * dt;
                     if let Some((d, _)) = f.physics.cast_ray(*at, step, step.length()) {
                         // It sticks (C4) or settles (a mine) where it lands.
@@ -8507,8 +8524,9 @@ impl Combat {
                 fuse,
                 blast,
                 army,
+                fall,
             } => {
-                velocity.y -= m2_engine::physics::GRAVITY * dt;
+                velocity.y -= *fall * dt;
                 let step = *velocity * dt;
                 if let Some((d, normal)) = f.physics.cast_ray(*at, step, step.length()) {
                     *at += step.normalize_or_zero() * (d - 0.05).max(0.0);
@@ -12651,6 +12669,7 @@ mod tests {
             detonator,
             detonator_model: None,
             planted: None,
+            gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
         };
         let mut combat = Combat::default();
         combat.set_thrown(
@@ -12735,6 +12754,7 @@ mod tests {
                 detonator: None,
                 detonator_model: None,
                 planted: None,
+                gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
             },
             None,
             None,
@@ -13298,6 +13318,7 @@ mod tests {
             blast: None,
             timer: f32::INFINITY,
             mine,
+            fall: 0.0,
         };
         let mine = Mine {
             arm: 1.0,
@@ -13340,6 +13361,7 @@ mod tests {
                 blast: None,
                 planted: 0x8000_6b6c,
             }),
+            fall: 0.0,
         };
         combat.projectiles.push(mine(1, -0.5));
         combat.projectiles.push(mine(2, 4.0));
