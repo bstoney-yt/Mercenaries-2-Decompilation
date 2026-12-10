@@ -2814,6 +2814,7 @@ impl Scene {
         self.focus = (Vec3::new(x, y, z), Vec3::new(x, y - 20.0, z + 60.0));
         self.props.physics_props = world.index.template_db.prop_physics.clone();
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
+        self.props.fake_masses = world.index.template_db.fake_masses.clone();
         self.props.quality = world.index.template_db.quality.clone();
         self.props.create_keys = world.index.template_db.create_keys.clone();
         self.props.template_hashes = world.index.template_db.name_hashes.clone();
