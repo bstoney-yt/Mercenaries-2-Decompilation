@@ -51,7 +51,7 @@ use std::collections::HashMap;
 
 use m2_engine::physics::{CableId, LINK_MASS, LINK_RADIUS, frame_steps};
 use m2_engine::winch::{
-    Change, ConnectPoint, MAGNET_WAIT, MagnetCandidate, Winch, WinchParams, WinchState,
+    Change, ConnectPoint, DEPLOY_RAY, MAGNET_WAIT, MagnetCandidate, Winch, WinchParams, WinchState,
 };
 use m2_engine::{Physics, VehicleId};
 use m2_math::glam::Vec3;
@@ -187,6 +187,7 @@ impl Winches {
         let (n, each) = frame_steps(dt);
         for _ in 0..n {
             for (&id, w) in &mut self.by_vehicle {
+                w.winch.ground_below = ground_below(physics, id, w);
                 let c = w.winch.step_state(each);
                 apply(physics, id, w, c);
                 if let Some(taken) = magnet(physics, id, w, cargo) {
@@ -208,6 +209,25 @@ impl Winches {
         self.by_vehicle.retain(|&id, _| live(id));
         self.seen.retain(|&id| live(id));
     }
+}
+
+/// 0x821962B8's ray before its first links go out: anything solid but the
+/// helicopter itself from [`DEPLOY_RAY`]'s 0.1 m above its bone to 1.0 m
+/// below it. Cast only while no link is out and it would pay out.
+fn ground_below(physics: &Physics, id: VehicleId, w: &HeliWinch) -> bool {
+    if w.winch.links > 0 || !matches!(w.winch.state, WinchState::Deployed | WinchState::Deploying) {
+        return false;
+    }
+    let Some(bone) = physics
+        .vehicle_transform(id)
+        .map(|t| t.transform_point3(w.at))
+    else {
+        return false;
+    };
+    let (above, below) = DEPLOY_RAY;
+    physics
+        .cast_ray_past(bone + Vec3::Y * above, Vec3::NEG_Y, above + below, id)
+        .is_some()
 }
 
 /// 0x82197710's own test before it looks.
@@ -403,6 +423,39 @@ mod tests {
         ws.set_state(id, WinchState::Deploying);
         ws.step(&mut p, 1.0 / 20.0, &[]);
         assert_eq!(p.cable_links(ws.by_vehicle[&id].cable.unwrap()), 4);
+    }
+
+    /// A helicopter's winch, its bone 1 m under it (39 m up), set to
+    /// deploy over flat ground whose top is `clear` metres under the
+    /// bone; its state and links out after a second.
+    fn deploy_over_ground(clear: f32) -> (Option<WinchState>, usize) {
+        let mut p = Physics::new();
+        let id = heli(&mut p);
+        let top = 39.0 - clear;
+        p.add_static(
+            m2_engine::StaticKey::Object(1),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(20.0, 0.5, 20.0)),
+            Vec3::new(0.0, top - 0.5, 0.0),
+            m2_math::glam::Quat::IDENTITY,
+        );
+        p.step_frame(1.0 / 60.0);
+        let mut ws = Winches::default();
+        ws.add(id, params(), Vec3::new(0.0, -1.0, 0.0));
+        ws.by_vehicle.get_mut(&id).unwrap().winch.press_deploy();
+        for _ in 0..60 {
+            ws.step(&mut p, 1.0 / 60.0, &[]);
+            p.step_frame(1.0 / 60.0);
+        }
+        (ws.state(id), ws.by_vehicle[&id].winch.links)
+    }
+
+    // 0x821962B8: the ray from 0.1 m above the bone to 1.0 m below it.
+    #[test]
+    fn a_winch_over_the_ground_stays_in_and_one_clear_of_it_pays_out() {
+        assert_eq!(deploy_over_ground(0.8), (Some(WinchState::Retracted), 0));
+        let (state, links) = deploy_over_ground(1.2);
+        assert_ne!(state, Some(WinchState::Retracted));
+        assert!(links > 2, "{links} links out");
     }
 
     #[test]
