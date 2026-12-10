@@ -12390,6 +12390,7 @@ mod tests {
             detonator,
             detonator_model: None,
             planted: None,
+            gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
         };
         let mut combat = Combat::default();
         combat.set_thrown(
