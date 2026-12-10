@@ -108,6 +108,23 @@ fn arrived(t: f32, in_place: bool) -> bool {
     t >= ARRIVAL_CAP || (t >= ARRIVAL_MIN && in_place)
 }
 
+/// How many passers-by may be out: the density zone's people count, and
+/// none new while a pursuit is on (`pursuit`). From the 360 code:
+/// `Population_TopUp` 0x82266090 sets the people wanted to 0 while its
+/// pursuit flag (0x82F0BF08) is set, so no passer-by comes out; those out
+/// are left to the despawn passes. Outside every zone the port keeps none
+/// (the 360's 2 is rank 13's, with its rings).
+fn walker_cap(zone: Option<&m2_engine::population::DensityZone>, pursuit: bool) -> usize {
+    if pursuit {
+        0
+    } else {
+        // Outside every zone, 2 (0x82233B88).
+        zone.map_or(m2_engine::road_population::DEFAULT_WANTED as usize, |z| {
+            z.people as usize
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Game {
     pub scene: Scene,
@@ -367,6 +384,11 @@ pub struct Game {
     /// Witnesses reporting her: guid, faction and seconds since they set
     /// off ([`crate::mission`]).
     pub reporters: Vec<(u32, &'static str, f32)>,
+    /// The vehicle she drove at the last look for her deeds: taking
+    /// another is a hijack for its faction ([`crate::mission`]).
+    pub deed_seat: Option<usize>,
+    /// The AI manager's reporter slots ([`m2_engine::reporters`]).
+    pub report_slots: m2_engine::reporters::Reporters,
     /// Whether an army pursued her last frame.
     pub pursued: bool,
     /// The horn held this tick (driving), and its presses not yet taken
@@ -693,6 +715,8 @@ impl Game {
             grapple_handoff: false,
             attitude_wait: 0.0,
             reporters: Vec::new(),
+            deed_seat: None,
+            report_slots: Default::default(),
             pursued: false,
             honking: false,
             honks: 0,
@@ -1289,6 +1313,10 @@ impl Game {
                 self.scene
                     .people
                     .set_authored_relations(&world.index.template_db.relations);
+                if self.scene.people.layer_anchors.len() != world.index.anchors.len() {
+                    self.scene.people.layer_anchors = world.index.anchors.clone();
+                    self.scene.people.layer_anchor_resets = world.index.anchor_resets.clone();
+                }
                 self.scene.people.set_chatter(&world.index.template_db);
                 self.scene.people.her_word =
                     Some(m2_assets::name_hash(self.scene.hero.base_template()));
@@ -1296,11 +1324,13 @@ impl Game {
                     self.scene.people.spawner_slots = world.index.spawner_slots.clone();
                 }
                 let zones = world.index.zones.iter().filter(|z| layer_in(z.layer));
-                self.scene.people.walker_cap =
-                    m2_engine::population::zone_at(zones, focus.x, focus.z)
-                        .map_or(m2_engine::road_population::DEFAULT_WANTED as usize, |z| {
-                            z.people as usize
-                        });
+                // While a pursuit is on, no passer-by comes out
+                // (0x82266090: the people wanted is 0); those out stay.
+                let pursuit = !self.scene.people.pursuit.is_empty();
+                self.scene.people.walker_cap = walker_cap(
+                    m2_engine::population::zone_at(zones, focus.x, focus.z),
+                    pursuit,
+                );
             }
             // Her camera, as the upkeep measures and sees from it.
             let (fov, aspect) = self.lens;
@@ -2571,6 +2601,7 @@ impl Game {
             }
             // Vehicles running into each other hurt each other and the
             // parts where they met.
+            self.combat.driven = self.scene.player.as_ref().and_then(|p| p.driving);
             let crashes = self
                 .combat
                 .vehicle_crashes(&mut world.physics, &mut self.scene.vehicles);
@@ -2952,6 +2983,8 @@ impl Game {
                 })
                 .unzip();
             self.scene.people.vehicles_near(&cars);
+            let driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            self.scene.people.her_car = which.iter().position(|&i| Some(i) == driven);
             let run_over = self
                 .scene
                 .people
@@ -2966,6 +2999,18 @@ impl Game {
             }
         }
         split("game: people");
+        // Whether her seat lets her be hurt (`bIsPlayerVulnerable`,
+        // [`m2_engine::seats::shields_player`]).
+        self.combat.her_seat_vulnerable = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| {
+                let v = self.scene.vehicles.get(i)?;
+                her_seat_of(v, self.ride.filter(|r| r.0 == i).map(|r| r.1))
+            })
+            .is_some_and(|s| s.flags.player_vulnerable);
         let scene = &mut self.scene;
         if self.on_foot
             && let (Some(world), Some(player)) = (&mut scene.world, &mut scene.player)
@@ -4253,10 +4298,13 @@ impl Game {
         };
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
-            if v.wrecked || v.spec.is_boat() || self.sunk.contains(&i) {
+            if v.spec.is_boat() {
                 continue;
             }
-            let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id)) else {
+            let Some(id) = v.id else {
+                continue;
+            };
+            let Some(at) = world.physics.vehicle_transform(id) else {
                 continue;
             };
             let (lo, hi) = v.spec.bounds;
@@ -4276,10 +4324,17 @@ impl Game {
             // middle.
             let middle = at.transform_point3((lo + hi) * 0.5);
             let clock = world.physics.time();
-            if !m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
-                continue;
+            let share = if m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
+                submerged_share(bottom, top, sea)
+            } else {
+                0.0
+            };
+            // A helicopter's rotor reads the same share (its water
+            // action's, 0x821A2010: over a quarter, it is in the water).
+            if v.spec.is_helicopter() {
+                world.physics.set_rotor_water(id, share);
             }
-            if submerged_share(bottom, top, sea) < SINK_SHARE {
+            if v.wrecked || self.sunk.contains(&i) || share < SINK_SHARE {
                 continue;
             }
             let t = self.in_water.entry(i).or_insert(0.0);
@@ -4509,7 +4564,7 @@ impl Game {
                 .or_default()
                 .step(&mut props.foliage, ground, spin);
         }
-        let swapped = props.blow(&props.foliage.clone());
+        let swapped = props.blow(&props.foliage.clone(), dt);
         if swapped > 0 && std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
             eprintln!(
                 "foliage: {swapped} plants swapped sets; {} push sources",
@@ -8098,6 +8153,30 @@ mod tests {
         game.scene.chunks = vec![chunk; 3];
         game.reset_for_load();
         assert!(game.scene.chunks.is_empty());
+    }
+
+    // A pursuit on: no new passers-by, whatever the zone wants (0x82266090).
+    #[test]
+    fn no_passers_by_come_out_during_a_pursuit() {
+        let zone = m2_engine::population::DensityZone {
+            entity: 1,
+            name: "z".into(),
+            layer: 0,
+            static_layer: true,
+            outline: Vec::new(),
+            vehicles: 6,
+            people: 8,
+            vehicle_list: 0,
+            people_list: 0,
+            priority: 0,
+            faction: 0,
+        };
+        assert_eq!(super::walker_cap(Some(&zone), false), 8);
+        assert_eq!(super::walker_cap(Some(&zone), true), 0);
+        assert_eq!(
+            super::walker_cap(None, false),
+            m2_engine::road_population::DEFAULT_WANTED as usize
+        );
     }
 
     // The bed test's log line says where a load stands in the vehicle's
