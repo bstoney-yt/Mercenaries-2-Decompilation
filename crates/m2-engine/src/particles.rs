@@ -1530,6 +1530,16 @@ impl Particles {
         });
     }
 
+    /// Drops every running effect, its particles with it: how many ran.
+    /// A load resets the effects library so (from the 360 code: the reset
+    /// 0x8230C740 calls the library's slot 9, 0x83133E7C; inferred: it
+    /// drops the running effects).
+    pub fn clear(&mut self) -> usize {
+        let n = self.instances.len();
+        self.instances.clear();
+        n
+    }
+
     /// Particles alive.
     pub fn live(&self) -> usize {
         self.instances.iter().map(|i| i.particles.len()).sum()
