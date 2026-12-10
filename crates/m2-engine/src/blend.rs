@@ -85,8 +85,11 @@
 //! The beta has no sprint clip bound, so its [`LocoGait::Sprint`] plays the
 //! run's (not from the original).
 //!
-//! **Not ported**: the backward mode's gaits, the node's lean and the
-//! turn-in-place clips of the standing mode, and the carry gaits (the
+//! The standing mode's turns round on the spot are in
+//! [`crate::on_foot::Shuffle`] (aimed and, for people who are not
+//! players, not aimed). **Not ported**: the backward mode's gaits, the
+//! node's lean, a player's unaimed feet following the body at
+//! `MaxRotationSpeed`, and the carry gaits (the
 //! node's second set, picked by a flag in the human state, with its own
 //! threshold halfway between `CarryWalkSpeed` and `CarryJogSpeed`).
 
