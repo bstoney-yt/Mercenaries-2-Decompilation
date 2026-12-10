@@ -25,8 +25,9 @@
 //! screens are rectangles).
 //!
 //! Not drawn: gradient strokes (drawn in their first colour), filters,
-//! and blend modes other than multiply. The game's movies use no filters
-//! and no other blend mode (`wad flashfeatures`). Text, morph shapes and
+//! and blend modes other than multiply. The game's movies use none of
+//! them: no filters and no other blend mode (`wad flashfeatures`), and no
+//! gradient stroke (counted 2026-12-10). Text, morph shapes and
 //! the movies' ActionScript are handled in [`player`] and [`text`].
 //!
 //! # Provenance

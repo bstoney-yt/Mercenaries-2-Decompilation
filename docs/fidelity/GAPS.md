@@ -936,6 +936,10 @@ movie in `shell.wad` (16), `vz.wad` (64), `vz-patch.wad` (12),
   drawn at their ratio (`player.rs` `morphed`).
 - Gradient fills: drawn from the game's gradient textures
   (`flash/gradient.rs`).
+- Gradient strokes (a `DefineShape4` line style with a gradient fill,
+  drawn in its first colour): none in any movie, shapes and morph shapes
+  alike (counted 2026-12-10 by instrumenting the line-style reader for
+  `flashfeatures`; not committed).
 
 So the features this entry listed as missing are either drawn or unused.
 What remains is a footage comparison of the menus. The text below is the
