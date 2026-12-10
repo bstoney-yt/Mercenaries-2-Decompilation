@@ -39,7 +39,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
 | [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
-| [U3](#u3) | Movie fit is the 360's "exact fit" (2026-12-10); left: loading screens' own fit, and a play check at other ratios | Visual | P3 | Footage |
+| [U3](#u3) | Movie fit is the 360's "exact fit" for every movie, loading screen included (2026-12-10); left: a play check at other ratios | Visual | P3 | Footage |
 | [U4](#u4) | Native HUD text animation and clock wipes drawn whole | Visual | P2 | Data, footage |
 | [U5](#u5) | PDA buttons and mouse clicks not reaching the PDA in play (last audited 2026-10-21) | Functional bug | P2 | Play check |
 | [A8](#a8) | Decoder residuals: wavelet seam steps on 14 clips, unknown header fields | Visual | P3 | Data, Ghidra |
@@ -1086,9 +1086,11 @@ menus 850 x 720 (at 16:9 these were pillarboxed 850 px wide with 215 px
 bars and now fill the screen), one 640 x 480 and four 550 x 400. Native
 widgets keep their anchor correction, so at ratios other than 16:9 the
 Flash movies stretch while the native boxes keep their shape, as the
-360 code has it. Not covered: the loading screen's movie
-(`loading.rs`, still drawn with its shape kept) goes through another
-path, not traced.
+360 code has it. The loading screen follows the same rule. The
+loading states' entry (0x82370208) builds it with the Flash widgets'
+own constructor (0x82382D50) and loads `loadingscreen_standalone`
+into it, so `GuiMovie_Update` stretches it too. Its black bars are
+gone (`loading::stage_matrix`).
 
 ### U4
 
