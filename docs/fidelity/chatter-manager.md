@@ -71,8 +71,11 @@ constants in the code; each one named below matched exactly.
   removal queue 0x8357F9B8, unless the player is driving it
   (`Removal_CheckHeight` 0x822569C0).
 - The port: barks play through the sound system without a chatter
-  manager; no 50 m range, no priority order, no line waits, no target
-  words. The PC build has its own vsync setting.
+  manager; no priority order and no line waits. Sighting remarks, the
+  closing-in callout and their answers choose their line from the
+  speaker's chatter table by event and keys (`m2_engine::chatter_lines`;
+  target words `Merc`, `Hero`, hero name, `Soldier` and the vehicle
+  classes, stance, speaker tag) and are heard only within their radius. The PC build has its own vsync setting.
 
 ## Target words (`Chatter_TargetMatches`, recovered code)
 

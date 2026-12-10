@@ -35,6 +35,8 @@ fn config(name: &str, contracts: &[&str]) -> NightConfig {
         stuck_check_seconds: 1,
         keep_pictures: false,
         state: Some(root.join("last-played.json")),
+        slots: m2_nightly::gpu::Slots::ONE,
+        slot: None,
     }
 }
 

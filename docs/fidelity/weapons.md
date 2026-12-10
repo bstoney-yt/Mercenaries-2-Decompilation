@@ -31,8 +31,9 @@ The port's versions are `m2-engine` `weapons.rs`, `durability.rs` and
 - **Every round is a flying object.** The 360 has no hitscan. A round
   leaves at `Velocity` x `HumanBoost` when a person fires it, starts as
   far along as the time the shot overshot, and is tested for hits every
-  step along the line it flew. The port strikes rifle and machine-gun
-  rounds along the line at once.
+  step along the line it flew. The port flies her rounds (row 43) and
+  soldiers' hand-gun rounds (`Projectile::Army`, the gun's round's
+  `Velocity` x `HumanBoost`); the late start by overshoot is not ported.
 - **The drop over range is per metre.** A round's damage is
   `max(DamageMinimum, Damage - DamageDropoff x min(d - DamageDropoffStart,
   DamageDropoffStop))` for d metres flown past `DamageDropoffStart`. The
@@ -114,6 +115,17 @@ A gun has two records:
   holder's animation sends its event (message 0x68C8D46E, through
   `WeaponUser_OnMessage` 0x82280930 to 0x822853F8). The clip's length is
   the reload's length.
+- **Sooner at `weaponshowmag`** (2026-12-10). The same handler takes the
+  clip event `weaponshowmag` (0x019FE797) to `Weapon_StartReload`
+  0x82285548 with its "instant" argument set, which fills the clip and
+  clears the reloading flag (0x80) there and then. A reload clip with that
+  event ends the reload at it: the rifle's `ReloadIdle` at 0.51 s of 1.00 s,
+  `ReloadRun` at 0.63 s; the pistol's clips have none (1.00 s at
+  `reloadweapon`); the rocket class's has both at 1.10 s (`heroactions`
+  example). Traced.
+- Launchers reload as the rifle does, through the rocket class's reload
+  clip (flag 0x1000, hand-held). Ported 2026-12-10; the port's 2.5 s was
+  invented. Inferred: with no clip to play, the reload finishes at once.
 - The clip is filled to `iClipSize`. A spare clip is used up, unless the
   ammunition is unlimited: the template's +0x1E is -1, or the holder is in
   the unlimited-ammunition store 0x83657F28.
@@ -188,7 +200,12 @@ A gun has two records:
 1. The struck body is pushed with strength 40 at the hit point along the
    round's direction (queue 0x8319C8B8).
 2. A shape of surface kind 19 lets the round through: no damage. That
-   kind 19 is glass is inferred.
+   kind 19 is glass is inferred. Traced (2026-12-09): the kind is the low
+   5 bits of the struck part's material index (0x8216EE88): the part's
+   own entry when its shape has a per-part material list, else the
+   shape's default at +0x2C, else 24 with no material data. Which index
+   names glass is not settled: the port's `PHY2` shapes carry no
+   material (see `m2-engine/src/surface.rs`).
 3. If the damage table's cell for this round is over 0, the round is held
    at the hit point, 0.05 m off the surface, for the impact effect.
 4. Headshot: x1000 (above).

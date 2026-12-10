@@ -111,6 +111,10 @@ m2-alpha [options]
   --config <file>        settings file (default m2-alpha.toml)
   --size <w>x<h>         window size
   --vsync on|off
+  --gpu <n|name>         draw with this GPU: n counts the cards in PCI bus
+                         order (nvidia-smi's numbers), a name matches part
+                         of the card's name (else M2_GPU, else wgpu's
+                         pick); the card used is logged as a gpu: line
   --display windowed|borderless|exclusive
                          how the window is shown ([window] mode): a window
                          of --size; fullscreen at the monitor's own mode;
