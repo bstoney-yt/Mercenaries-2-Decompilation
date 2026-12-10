@@ -33,7 +33,8 @@ now given to these functions in the project's Ghidra database
 - **The pursuit** clock is ported (`api.rs` `PursuitClock`). Missing are
   the level and timer adjustments, the custom pursuit and the
   restrictions. Traced.
-- **Skirmishes** are missing from the port. The engine pairs two squad
+- **Skirmishes** are ported (`m2-game` `skirmish.rs`, #966), dormant as
+  in shipped play. The engine pairs two squad
   points of hostile factions within 100 m, spawns each squad in a grid
   formation at 5 m spacing, and orders each person to their spot. The
   skirmish ends when everyone in it has died, gone or been taken off.
@@ -238,7 +239,7 @@ The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
 | Custom pursuit | lists by kind, 100 s held when seconds < 0 | the clock's middle level, 100 s locked when seconds < 0; its units sent by the ordinary table, not its lists |
 | Restrictions | three flag groups | ported (`PursuitRestrictions`, read by the send); no game script calls them |
 | `ClearPursuitLock(false)` | only unlocks (0x82339230) | ported |
-| Skirmishes | pairing, grid spawn, `moveto` orders | missing |
+| Skirmishes | pairing, grid spawn, `moveto` orders | ported, dormant as in shipped play (`m2-game` `skirmish.rs`, #966) |
 | Support menu, prices, fuel | scripts | the game's scripts |
 | Strike natives | `Airstrike.*` | ported except `SpawnPlaneNew`, `FindExitPoint` |
 
