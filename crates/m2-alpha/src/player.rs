@@ -999,6 +999,15 @@ impl Player {
         Some(length)
     }
 
+    /// The names of her clips' events posted since last asked, for the
+    /// weapon and melee handlers.
+    pub fn take_events(&mut self) -> Vec<String> {
+        self.model
+            .as_mut()
+            .map(|(_, rig)| std::mem::take(&mut rig.posted))
+            .unwrap_or_default()
+    }
+
     /// Whether she is free to bash: not throwing, bashing or in a jump.
     pub fn can_bash(&self) -> bool {
         self.throwing.is_none() && self.bashing.is_none() && self.leap == Leap::No

@@ -139,6 +139,10 @@ pub struct Rig {
     pub aim_clock: f32,
     /// The clips' events met and not yet taken: (clip, event).
     pub cues: Vec<(usize, usize)>,
+    /// The names of the clips' events met and not yet read by the weapon
+    /// and melee handlers (the 360's event queue 0x83209A20, at most
+    /// [`EVENTS_QUEUED`]; its readers match by name).
+    pub posted: Vec<String>,
     /// A hero's: the name hashes of the clips of the hero's own group.
     pub own: Arc<HashSet<u32>>,
     /// A hero's: the name hashes of the clips only in the other heroes'
@@ -169,6 +173,9 @@ pub struct Rig {
 /// Most clip events a rig keeps for the taking (older ones are dropped:
 /// nobody took them).
 const CUES_KEPT: usize = 16;
+/// The event queue's size (0x83209A20): more are dropped until it is
+/// read.
+const EVENTS_QUEUED: usize = 256;
 
 /// For `hero`: the name hashes of the clips in blocks everyone shares or
 /// in the hero's own group, and of those in the own group.
@@ -754,6 +761,7 @@ impl Rig {
                 skeleton: Arc::new(skeleton),
                 animator: Animator::default(),
                 cues: Vec::new(),
+                posted: Vec::new(),
                 ..self.clone()
             });
         }
@@ -828,6 +836,7 @@ impl Rig {
             scripted: None,
             gait: Gait::Idle,
             cues: Vec::new(),
+            posted: Vec::new(),
             time_scales: self.time_scales.clone(),
         })
     }
@@ -948,6 +957,7 @@ impl Rig {
             animator: Animator::default(),
             gait,
             cues: Vec::new(),
+            posted: Vec::new(),
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
@@ -985,6 +995,7 @@ impl Rig {
             aim_clock: 0.0,
             animator: Animator::default(),
             cues: Vec::new(),
+            posted: Vec::new(),
             ..self.clone()
         };
         rig.set_gait(Gait::Idle);
@@ -1005,7 +1016,15 @@ impl Rig {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        let met = self.cues.len();
         self.animator.events_ahead(dt, &self.clips, &mut self.cues);
+        for &(c, e) in &self.cues[met..] {
+            if self.posted.len() < EVENTS_QUEUED
+                && let Some(ev) = self.clips.get(c).and_then(|c| c.clip.events.get(e))
+            {
+                self.posted.push(ev.name.clone());
+            }
+        }
         let over = self.cues.len().saturating_sub(CUES_KEPT);
         self.cues.drain(..over);
         self.animator.advance(dt);
@@ -3995,6 +4014,8 @@ impl Scene {
             let at = n.character.position + Vec3::Y;
             let heard = n.alive && at.distance(listener) <= reach;
             take(&mut n.rig, at, false, heard);
+            // No handler reads theirs yet.
+            n.rig.posted.clear();
         }
         out
     }
