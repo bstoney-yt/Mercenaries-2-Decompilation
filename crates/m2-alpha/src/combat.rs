@@ -3094,6 +3094,12 @@ impl Combat {
         }
     }
 
+    /// The sound set of gun template `template` (its `SoundEffect`), if
+    /// read: a soldier's gun, for his clips' `sound_weapon` events.
+    pub fn gun_sound_set(&self, template: u32) -> Option<u32> {
+        self.feels.get(&template).and_then(|f| f.sound_set)
+    }
+
     /// The `WeaponHint`s of the guns she carries: her rifle's, and the
     /// launcher's while she has one. Soldiers rate her threat by every
     /// weapon in her inventory, carried or in her hands (0x822EC1B8 walks

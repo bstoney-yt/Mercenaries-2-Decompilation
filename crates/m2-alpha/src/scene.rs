@@ -4096,8 +4096,15 @@ impl Scene {
     /// the others' are dropped.
     ///
     /// `weapon` is the sound set of the weapon in her hands
-    /// ([`cue_param`]); the others' weapons are not known here.
-    pub fn take_cues(&mut self, listener: Vec3, reach: f32, weapon: Option<u32>) -> Vec<Cue> {
+    /// ([`cue_param`]); `gun_set` gives a soldier's gun's, by its
+    /// template (one handed none, the stand-in rifle's: none known).
+    pub fn take_cues(
+        &mut self,
+        listener: Vec3,
+        reach: f32,
+        weapon: Option<u32>,
+        gun_set: impl Fn(u32) -> Option<u32>,
+    ) -> Vec<Cue> {
         use m2_assets::animation_table::ANY;
         let world = self.world.as_ref();
         // A template's sound set, the wildcard for none.
@@ -4121,34 +4128,35 @@ impl Scene {
                 .map_or(0, |(.., surface)| surface)
         };
         let mut out = Vec::new();
-        let mut take = |rig: &mut Rig, feet: Vec3, hers: bool, heard: bool, set: u32| {
-            let at = feet + Vec3::Y;
-            for (c, e) in rig.cues.drain(..) {
-                let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
-                    continue;
-                };
-                if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
-                    let surface = ev.category.eq_ignore_ascii_case("sound_surface");
-                    out.push(Cue {
-                        name: ev.name.clone(),
-                        category: ev.category.clone(),
-                        at,
-                        hers,
-                        set,
-                        param: cue_param(
-                            &ev.category,
-                            if surface { ground(feet) } else { 0 },
-                            weapon.filter(|_| hers),
-                        ),
-                    });
+        let mut take =
+            |rig: &mut Rig, feet: Vec3, hers: bool, heard: bool, set: u32, weapon: Option<u32>| {
+                let at = feet + Vec3::Y;
+                for (c, e) in rig.cues.drain(..) {
+                    let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
+                        continue;
+                    };
+                    if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
+                        let surface = ev.category.eq_ignore_ascii_case("sound_surface");
+                        out.push(Cue {
+                            name: ev.name.clone(),
+                            category: ev.category.clone(),
+                            at,
+                            hers,
+                            set,
+                            param: cue_param(
+                                &ev.category,
+                                if surface { ground(feet) } else { 0 },
+                                weapon,
+                            ),
+                        });
+                    }
                 }
-            }
-        };
+            };
         let hero = self.hero.template();
         if let Some(p) = &mut self.player
             && let Some((_, rig)) = &mut p.model
         {
-            take(rig, p.character.position, true, true, set_of(hero));
+            take(rig, p.character.position, true, true, set_of(hero), weapon);
         }
         for n in &mut self.people.npcs {
             let feet = n.character.position;
@@ -4158,7 +4166,8 @@ impl Scene {
                 .kinds
                 .get(n.kind)
                 .map_or(ANY, |k| set_of(&k.role));
-            take(&mut n.rig, feet, false, heard, set);
+            let gun = n.gun.as_ref().and_then(|g| gun_set(g.template));
+            take(&mut n.rig, feet, false, heard, set, gun);
             // No handler reads theirs yet.
             n.rig.posted.clear();
         }

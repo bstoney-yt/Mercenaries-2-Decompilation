@@ -141,9 +141,10 @@ footsteps. The rest have no row (a bare `sound` category on footsteps
 asks with no ground, `fol_handCLap`, `surface`,
 `wpn_covertpistol_fire_npc`) and are silent, as on the 360. Inferred:
 the triangle's surface word stands for the material (the footstep rows'
-parameters hash as those words); the material's value is not sent; the
-others' weapons are not known, so their `sound_weapon` events ask with
-the wildcard.
+parameters hash as those words); the material's value is not sent. A
+soldier's `sound_weapon` events ask with his gun template's set (a
+soldier handed no gun, whose stand-in rifle has no template here, asks
+with the wildcard).
 
 One clip spells its category `sound_suface`; no reader knows it, so on
 the 360 that event plays nothing. From samples and Traced.
