@@ -3861,7 +3861,11 @@ impl Loaders {
                                 .and_then(|data| {
                                     let mut cpu = CpuModel::from_data(&data, 0)?;
                                     let parsed = data.parse()?;
-                                    cpu.breakup = Breakup::of(&parsed, 0).map(Arc::new);
+                                    // Its pieces' bodies are the model's own `PHY2`'s.
+                                    let phy2 = m2_assets::ucfx::Ucfx::parse(&data.base)
+                                        .ok()
+                                        .and_then(|u| u.top_level(*b"PHY2"));
+                                    cpu.breakup = Breakup::of(&parsed, phy2, 0).map(Arc::new);
                                     cpu.sent_off =
                                         CpuModel::sent_off_of(&data, &parsed, 0).map(Arc::new);
                                     cpu.decode_textures_at(source, MODEL_TEXTURE_WIDTH, level);

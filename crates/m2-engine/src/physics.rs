@@ -631,8 +631,9 @@ impl BodyMaterial {
         angular_damping: MIN_ANGULAR_DAMPING,
     };
 
-    /// How a loose piece not made from a `PHY2` body (a gate's chunk)
-    /// slows in the air and slides. Invented.
+    /// How a loose piece not made from a `PHY2` body (one of the few
+    /// broken-off pieces whose model has none for it) slows in the air and
+    /// slides. Invented.
     const DEBRIS: Self = Self {
         friction: 0.8,
         restitution: 0.0,
@@ -917,11 +918,48 @@ impl Loose {
 /// flying as a box round its geometry, the rest drawn wrecked; and the
 /// points its breaking names besides, empty ones (where the videos show
 /// fires burning and smoke rising).
+///
+/// From the 360 code: each piece goes off as an object of the model's
+/// `DebrisTemplate` (`CreateObject`, 0x82230030), handed the model's
+/// physics resource and the piece's node. A piece 0.25 m or more across
+/// (0x823FD540, 0x820DABDC) gets a debris body (class 0x820C86A8): the
+/// common builder (0x82182848, 0x8216C570 down to the `PHY2` body
+/// builder 0x8216A290) makes it from the model's own `PHY2`, so it slides
+/// as its body record says ([`BodyMaterial::of`]), its mass the record's
+/// unless the template's `_DebrisPhysics` `Mass` is set (-1 by default,
+/// keeping it; 0x8218B728). From samples: 12,643 of the 12,867 pieces of
+/// the 1,114 models that break up have such a body, every one 0.3.
+/// Not ported: pieces under 0.25 m (the 360 flies them without a body).
 #[derive(Clone, Debug)]
 pub struct Breakup {
     pub pieces: Loose,
     /// Model space.
     pub points: Vec<Vec3>,
+}
+
+/// The body of piece `chunk` in its model's `PHY2` `p`: the first part
+/// with a body on the piece's node or one under it, as (its index, the
+/// node it is on).
+fn chunk_body(p: &Phy2, parent: impl Fn(u16) -> Option<u16>, chunk: u16) -> Option<(usize, u16)> {
+    // Bounded: a malformed tree could loop.
+    let under = |n: u16| {
+        let mut at = Some(n);
+        for _ in 0..=p.parts.len().max(64) {
+            let here = at?;
+            if here == chunk {
+                return Some(());
+            }
+            at = parent(here);
+        }
+        None
+    };
+    p.parts.iter().find_map(|q| {
+        let b = q.body?;
+        let node = u16::try_from(q.node).ok()?;
+        under(node)?;
+        p.bodies.get(b)?;
+        Some((b, node))
+    })
 }
 
 /// The least a broken-off piece's box measures along its longest side
@@ -939,14 +977,16 @@ const CHUNK_DENSITY: f32 = 1200.0;
 
 impl Breakup {
     /// How `model` breaks apart, its pieces' boxes round their geometry at
-    /// `lod` (or the next level present); `None` unless it has pieces.
-    pub fn of(model: &Model<'_>, lod: u32) -> Option<Self> {
+    /// `lod` (or the next level present), each with its body in `phy2`
+    /// (the model's) where it has one; `None` unless it has pieces.
+    pub fn of(model: &Model<'_>, phy2: Option<&[u8]>, lod: u32) -> Option<Self> {
         let states = model.states.as_ref()?;
+        let phy2 = phy2.and_then(|d| Phy2::parse(d).ok());
         let chunks = states.chunks(&model.nodes);
         if chunks.is_empty() {
             return None;
         }
-        let (pieces, rest, _) = chunk_pieces(model, &chunks, lod);
+        let (pieces, rest, _) = chunk_pieces(model, &chunks, phy2.as_ref(), lod);
         // Points with nothing drawn on or under them: locators.
         let empty = |n: u16| {
             !model.segments.iter().any(|s| s.node == n)
@@ -972,6 +1012,7 @@ impl Breakup {
 fn chunk_pieces(
     model: &Model<'_>,
     chunks: &[u16],
+    phy2: Option<&Phy2>,
     lod: u32,
 ) -> (Vec<LoosePiece>, Vec<Mat4>, Vec<f32>) {
     let lod = (lod..model.info.lod_count.max(lod + 1))
@@ -1030,13 +1071,40 @@ fn chunk_pieces(
             continue;
         }
         let half = ((hi - lo) * 0.5).max(Vec3::splat(LOOSE_HALF));
-        let shape = r::SharedShape::cuboid(half.x, half.y, half.z);
         extents.push((hi - lo).max_element());
+        let found = phy2.and_then(|p| {
+            let (b, node) = chunk_body(p, |k| model.nodes.get(usize::from(k))?.parent, n)?;
+            Some((p, b, node))
+        });
+        let body = found.map(|(p, b, _)| &p.bodies[b]);
+        // Its body's own shapes, each a box as a loose prop's are
+        // ([`Loose::of`]), from the body's node into the piece's;
+        // without them, a box round its geometry.
+        let shapes: Vec<_> = found
+            .map(|(p, b, node)| {
+                let to = from_model * rest[usize::from(node)];
+                (0..p.shapes.len())
+                    .filter(|&k| p.body_of(k) == Some(b))
+                    .filter_map(|k| shape_box(p, k, to))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let shape = if shapes.is_empty() {
+            vec![(
+                pose((lo + hi) * 0.5, Quat::IDENTITY),
+                r::SharedShape::cuboid(half.x, half.y, half.z),
+            )]
+        } else {
+            shapes
+        };
         pieces.push(LoosePiece {
             node: Some(n),
-            shape: r::SharedShape::compound(vec![(pose((lo + hi) * 0.5, Quat::IDENTITY), shape)]),
-            mass: loose_mass(8.0 * half.x * half.y * half.z * CHUNK_DENSITY),
-            material: BodyMaterial::DEBRIS,
+            shape: r::SharedShape::compound(shape),
+            mass: body.map_or(
+                loose_mass(8.0 * half.x * half.y * half.z * CHUNK_DENSITY),
+                |b| loose_mass(b.mass),
+            ),
+            material: body.map_or(BodyMaterial::DEBRIS, BodyMaterial::of),
             from_model,
         });
     }
@@ -1117,7 +1185,7 @@ impl SentOff {
         if nodes.is_empty() {
             return None;
         }
-        let (mut pieces, rest, extents) = chunk_pieces(model, &nodes, lod);
+        let (mut pieces, rest, extents) = chunk_pieces(model, &nodes, None, lod);
         let small = extents.iter().map(|&e| e < DEBRIS_BODY_MIN).collect();
         let mut bodied = vec![false; pieces.len()];
         if let Some(p) = phy2 {
@@ -15895,6 +15963,48 @@ mod tests {
         // A model that shows everything: only the leaves go through.
         assert!(standing(&p, 2, &[]));
         assert!(!standing(&p, 1, &[]));
+    }
+
+    #[test]
+    fn a_broken_off_piece_takes_its_models_body_on_or_under_its_node() {
+        use m2_assets::physics::{Body, Part};
+        let part = |node: u32, body: Option<usize>| Part {
+            position: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            node_hash: 0,
+            node,
+            body,
+            shape: None,
+            unk_link: 0,
+            parent: None,
+            first_child: None,
+            next_sibling: None,
+        };
+        let body = |mass: f32| Body {
+            inertia: [1.0; 9],
+            centre_of_mass: [0.0; 3],
+            mass,
+            unk: [0.3; 4],
+            unk_words: [0; 8],
+        };
+        // Nodes: 0 the root, 1 a piece, 2 under it with the piece's body,
+        // 3 a piece with none.
+        let p = Phy2 {
+            version: 0x39,
+            model: 0,
+            unk_0x14: [0; 3],
+            constraints: Vec::new(),
+            parts: vec![part(0, Some(0)), part(2, Some(1))],
+            bodies: vec![body(900.0), body(40.0)],
+            shapes: Vec::new(),
+        };
+        let parent = |n: u16| [None, Some(0), Some(1), Some(0)][usize::from(n)];
+        let (i, node) = chunk_body(&p, parent, 1).expect("the body under it");
+        assert_eq!((i, node), (1, 2));
+        let b = &p.bodies[i];
+        assert_eq!(b.mass, 40.0);
+        assert_eq!(BodyMaterial::of(b), BodyMaterial::COMMON);
+        assert!(chunk_body(&p, parent, 3).is_none());
     }
 
     #[test]
