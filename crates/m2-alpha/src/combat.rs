@@ -101,6 +101,9 @@ static ATTACH_FRAME: AtomicBool = AtomicBool::new(true);
 pub fn use_attach_frame(on: bool) {
     ATTACH_FRAME.store(on, Ordering::Relaxed);
 }
+/// How high over her feet the soldiers' threat point is, metres (where
+/// they aim).
+pub const TARGET_HEIGHT: f32 = 1.2;
 /// Muzzle marker node of the weapon models.
 pub const MUZZLE: u32 = 0xb148_6ef3;
 /// The node spent cases fly from, `hp_shelleject`: every gun template's
@@ -2218,6 +2221,9 @@ pub struct Combat {
     /// The scripts made her invincible (while the screen fades, at the
     /// fanfare): nothing hurts her.
     pub invincible: bool,
+    /// The seat she rides in is `bIsPlayerVulnerable`: riding, she is hurt
+    /// only then ([`Combat::seat_shields_her`]). Set by the game each step.
+    pub her_seat_vulnerable: bool,
     /// Knocked down: lying limp until she gets up ([`KnockedHer`]).
     pub knocked: Option<KnockedHer>,
     /// Buildings come down since the last step, by their world boxes, for
@@ -2605,6 +2611,28 @@ pub struct Combat {
     /// The emplaced gun she mans, if any ([`crate::placed`]): fire fires
     /// it, and nothing she carries.
     pub manned: Option<Manned>,
+    /// Vehicles whose last hurt was hers (her rounds, blasts or car): a
+    /// wreck of one is her deed for its faction's witnesses (the 360's
+    /// death event names the killer, 0x8217D8A0).
+    pub hurt_by_her: std::collections::HashSet<VehicleId>,
+    /// Whose the vehicle damage dealt now is ([`Blame`]).
+    blame: Blame,
+    /// The scene vehicle she drives, set by the game before the crashes.
+    pub driven: Option<usize>,
+    /// Vehicles meeting at a crash's size or more since last taken: (the
+    /// struck, the other, the size, where), for her deeds
+    /// ([`m2_engine::infractions::crash_amount`]).
+    pub meetings: Vec<(usize, usize, f32, Vec3)>,
+}
+
+/// Whose vehicle damage is: hers, not hers (the armies'), or left as the
+/// vehicle last had it (burning down, its parts' blasts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Blame {
+    #[default]
+    Hers,
+    NotHers,
+    Keep,
 }
 
 /// An emplaced gun she mans (`Emplaced MG (VZ)`): its template's
@@ -2843,6 +2871,7 @@ impl Default for Combat {
             weapon: Weapon::Rifle,
             down: 0.0,
             invincible: false,
+            her_seat_vulnerable: false,
             knocked: None,
             collapses: Vec::new(),
             toss_getup: m2_engine::melee::TOSS_GETUP_SECONDS,
@@ -2991,6 +3020,10 @@ impl Default for Combat {
             impact_kinds: std::collections::BTreeMap::new(),
             tally: Tally::default(),
             hurts: Vec::new(),
+            hurt_by_her: Default::default(),
+            blame: Blame::Hers,
+            driven: None,
+            meetings: Vec::new(),
         }
     }
 }
@@ -4073,9 +4106,11 @@ impl Combat {
 
     /// Where she is a target: her chest, or `None` while down, flying or
     /// not yet landed.
+    /// Her threat point ([`TARGET_HEIGHT`] over her feet), while she is
+    /// on foot in play and not down.
     pub fn target(&self, field_player: &Player, playing: bool) -> Option<Vec3> {
         (playing && field_player.landed && self.down <= 0.0)
-            .then(|| field_player.character.position + Vec3::Y * 1.2)
+            .then(|| field_player.character.position + Vec3::Y * TARGET_HEIGHT)
     }
 
     /// One fixed tick: her weapons, the soldiers' shots, projectiles,
@@ -5317,7 +5352,9 @@ impl Combat {
             self.tally.rounds_on_her += u32::from(lost > 0.0);
         }
         if let Some((t, None)) = hit {
+            self.blame = Blame::NotHers;
             self.round_on_vehicle(f, (at, dir, t), npc_round_on_vehicle(gun), None);
+            self.blame = Blame::Hers;
             if self.round_into_her_car(f, (at, dir, t), gun) {
                 let damage = self.npc_round(gun);
                 self.firing = gun.map_or(0, |g| g.template);
@@ -5930,6 +5967,13 @@ impl Combat {
         }
     }
 
+    /// Whether her seat keeps her from every hit but a crusher's: she
+    /// rides, and the seat is not `bIsPlayerVulnerable`
+    /// ([`m2_engine::seats::shields_player`], from the 360 code).
+    fn seat_shields_her(&self, f: &Field<'_>) -> bool {
+        f.player.driving.is_some() && !self.her_seat_vulnerable
+    }
+
     /// `damage` done to her from `from`: the health she lost.
     fn hurt_player(&mut self, f: &mut Field<'_>, damage: f32, from: Option<Vec3>) -> f32 {
         self.hurt_player_as(f, damage, from, false)
@@ -5951,6 +5995,11 @@ impl Combat {
         crushed: bool,
     ) -> f32 {
         if self.down > 0.0 || self.invincible {
+            return 0.0;
+        }
+        // Riding, only a crusher or a `bIsPlayerVulnerable` seat lets a hit
+        // through (0x822889F8).
+        if !crushed && self.seat_shields_her(f) {
             return 0.0;
         }
         let damage = self.survival_damage(damage, from.is_some(), crushed);
@@ -6370,7 +6419,7 @@ impl Combat {
                     // A crew's round on her, on foot, as a soldier's is:
                     // near enough its line and nothing before her.
                     if self.crew_firing
-                        && f.player.driving.is_none()
+                        && !self.seat_shields_her(f)
                         && let Some(her) = self.target(f.player, true)
                     {
                         let along = (her - from).dot(aim).max(0.0);
@@ -7234,7 +7283,9 @@ impl Combat {
                 continue;
             };
             if !v.wrecked && v.damage > 0.0 && v.most_health() - v.damage <= below {
+                self.blame = Blame::Keep;
                 self.hurt_vehicle(f.physics, v, i, BURN_DOWN * dt);
+                self.blame = Blame::Hers;
                 // Burning down is no one's hit.
                 v.hit -= BURN_DOWN * dt / v.most_health().max(1e-3);
             }
@@ -7367,7 +7418,9 @@ impl Combat {
             // The wreck she rode spares her: thrown clear of it, she took
             // nothing from its blasts in Xenia (rounds 2-3).
             self.spare_her = self.rider_of == Some(i);
+            self.blame = Blame::Keep;
             self.explode_keyed(f, at, Some(b), b.key);
+            self.blame = Blame::Hers;
             self.spare_her = false;
         }
     }
@@ -7448,6 +7501,8 @@ impl Combat {
                 continue;
             }
             self.crashes.push((at, size));
+            self.meetings.push((i, j, size, at));
+            self.meetings.push((j, i, size, at));
             for (struck, other) in [(i, j), (j, i)] {
                 if vehicles[struck].wrecked {
                     continue;
@@ -7468,7 +7523,13 @@ impl Combat {
                 if let Some(body) = v.id.and_then(|id| physics.vehicle_transform(id)) {
                     v.hit_parts(body, at, damage);
                 }
+                self.blame = if self.driven == Some(other) || self.driven == Some(struck) {
+                    Blame::Hers
+                } else {
+                    Blame::NotHers
+                };
                 self.hurt_vehicle(physics, v, struck, damage);
+                self.blame = Blame::Hers;
                 out.push((struck, other, closing, damage, at));
             }
         }
@@ -7549,7 +7610,13 @@ impl Combat {
                 if let Some(body) = physics.vehicle_transform(a) {
                     v.hit_parts(body, at, damage);
                 }
+                self.blame = if self.driven == Some(i) {
+                    Blame::Hers
+                } else {
+                    Blame::NotHers
+                };
                 self.hurt_vehicle(physics, v, i, damage);
+                self.blame = Blame::Hers;
             }
             out.push((i, key, closing, damage));
         }
@@ -7578,6 +7645,17 @@ impl Combat {
     ) {
         if v.wrecked {
             return;
+        }
+        if let Some(id) = v.id {
+            match self.blame {
+                Blame::Hers => {
+                    self.hurt_by_her.insert(id);
+                }
+                Blame::NotHers => {
+                    self.hurt_by_her.remove(&id);
+                }
+                Blame::Keep => {}
+            }
         }
         // Unkillable: never past its health less the floor (0x822889F8).
         let damage = if v.guid.is_some_and(|g| self.unkillable.contains(&g)) {
@@ -7727,7 +7805,11 @@ impl Combat {
                 } else {
                     Round::Bullet
                 };
+                if army {
+                    self.blame = Blame::NotHers;
+                }
                 self.round_on_vehicle(f, (from, dir, d), (damage, round), owner);
+                self.blame = Blame::Hers;
                 let on_props = RIFLE_DAMAGE * damage / CARBINE_ROUND;
                 self.hit_explosives_in(f.explosives, at, on_props);
                 let struck = self.strike_world(f.physics, from, dir, d);
@@ -8379,12 +8461,12 @@ impl Combat {
         // Rockets with a blast that struck something: their own `Damage`
         // goes to what they struck ([`Combat::rocket_strikes`]).
         let mut rocket_hits = Vec::new();
-        // Soldiers' rounds that landed, and where she is to them: on foot
-        // (in a vehicle, only what goes on into her car hits her).
+        // Soldiers' rounds that landed, and where she is to them: unless
+        // her seat shields her ([`Combat::seat_shields_her`]; shielded,
+        // only what goes on into her car hits her).
         let mut landed = Vec::new();
-        let her = self
-            .target(f.player, true)
-            .filter(|_| f.player.driving.is_none());
+        let shielded = self.seat_shields_her(f);
+        let her = self.target(f.player, true).filter(|_| !shielded);
         // Where soldiers' rockets and grenades burst.
         let mut armies = Vec::new();
         // Where people and vehicles are, for mines.
@@ -8694,7 +8776,11 @@ impl Combat {
                 .iter()
                 .map(|n| (n.hurt_by_her, n.killed_by_her))
                 .collect();
+            if army {
+                self.blame = Blame::NotHers;
+            }
             self.explode_keyed(f, at, blast, key);
+            self.blame = Blame::Hers;
             if army {
                 for (n, (hurt, killed)) in f.people.npcs.iter_mut().zip(hers) {
                     (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
@@ -10875,7 +10961,18 @@ mod tests {
         let most = v.most_health();
         let mut combat = Combat::default();
         combat.unkillable.insert(0x4000_0010);
-        combat.hurt_vehicle(&mut physics, &mut v, 0, most * 0.5);
+        // The armies' hurt is not hers; hers is, and burning down keeps
+        // whose it was.
+        combat.blame = Blame::NotHers;
+        combat.hurt_vehicle(&mut physics, &mut v, 0, 1.0);
+        assert!(!combat.hurt_by_her.contains(&id));
+        combat.blame = Blame::Hers;
+        combat.hurt_vehicle(&mut physics, &mut v, 0, most * 0.5 - 1.0);
+        assert!(combat.hurt_by_her.contains(&id));
+        combat.blame = Blame::Keep;
+        combat.hurt_vehicle(&mut physics, &mut v, 0, 0.0);
+        assert!(combat.hurt_by_her.contains(&id));
+        combat.blame = Blame::Hers;
         assert!((v.damage - most * 0.5).abs() < 1e-3, "hurt");
         combat.hurt_vehicle(&mut physics, &mut v, 0, most * 10.0);
         assert!(!v.wrecked);
@@ -12026,6 +12123,53 @@ mod tests {
     #[test]
     fn the_survival_check_passes() {
         assert!(super::survival_check());
+    }
+
+    /// From the 360 code (0x822889F8): riding, a hit does nothing unless
+    /// her seat is `bIsPlayerVulnerable`; a crusher's gets through all the
+    /// same; on foot every hit lands.
+    #[test]
+    fn riding_keeps_her_from_hits_but_in_a_vulnerable_seat() {
+        let mut physics = Physics::new();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut explosives = [];
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut explosives,
+        };
+        let fresh = || Combat {
+            hp: 100.0,
+            max_hp: 120.0,
+            ..Combat::default()
+        };
+        field.player.driving = Some(0);
+        let mut seated = fresh();
+        assert_eq!(seated.hurt_player(&mut field, 10.0, Some(Vec3::ZERO)), 0.0);
+        assert_eq!(seated.hp, 100.0);
+        assert!(seated.hurts.is_empty());
+        let mut open = Combat {
+            her_seat_vulnerable: true,
+            ..fresh()
+        };
+        assert_eq!(open.hurt_player(&mut field, 10.0, Some(Vec3::ZERO)), 10.0);
+        let mut crushed = fresh();
+        assert_eq!(
+            crushed.hurt_player_crushed(&mut field, 10.0, Vec3::ZERO),
+            10.0
+        );
+        field.player.driving = None;
+        let mut walking = fresh();
+        assert_eq!(
+            walking.hurt_player(&mut field, 10.0, Some(Vec3::ZERO)),
+            10.0
+        );
     }
 
     #[test]
