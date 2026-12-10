@@ -1023,6 +1023,11 @@ pub struct ScriptWorld {
     pub commands: Vec<Command>,
     /// `Debug.Printf` output, oldest first.
     pub printed: Vec<String>,
+    /// Where each `Pg.ContractCancelled` was called from, oldest first:
+    /// the Lua call stack above it, one frame a line (for the log; the
+    /// scripts' own reason for cancelling, such as a timer or an escort's
+    /// death, is in the frames' functions and lines).
+    pub cancelled_from: Vec<String>,
     next_spawn: u32,
     /// Spawned since hibernation was last updated: they start in play, so
     /// the scripts' next look finds them awake wherever they are
@@ -5281,13 +5286,15 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         // saves here, so true (inferred).
         values([Value::Boolean(true)])
     })?;
-    for name in [
-        "ContractActivated",
-        "ContractCompleted",
-        "ContractCancelled",
-    ] {
+    for name in ["ContractActivated", "ContractCompleted"] {
         pg.set(name, notifier(lua, world, format!("Pg.{name}"))?)?;
     }
+    add(&pg, "ContractCancelled", |w, lua, _| {
+        w.cancelled_from.push(call_stack(lua));
+        w.commands
+            .push(Command::Notify("Pg.ContractCancelled".into()));
+        values([])
+    })?;
     add(&pg, "GetAllLandingZones", |w, lua, a| {
         let kind = num(a.first()).map_or(1, |k| k as i64);
         let t = lua.create_table()?;
@@ -6337,6 +6344,37 @@ fn collect(
 }
 
 /// A function that records `call` as a [`Command::Notify`].
+/// The Lua frames calling the native being run, innermost first, one a
+/// line: `name (source:line)`, from the 12 innermost (the port's wrapper
+/// of the native left out).
+fn call_stack(lua: &Lua) -> String {
+    let mut out = Vec::new();
+    for level in 1..=12 {
+        let Some(frame) = lua.inspect_stack(level, |d| {
+            let names = d.names();
+            let source = d.source();
+            let src = source.short_src.as_deref().unwrap_or("?");
+            // The port's own wrapper of the native is not the scripts'.
+            if src.contains("m2-wrap") {
+                return None;
+            }
+            Some(format!(
+                "{} ({}:{})",
+                names.name.as_deref().unwrap_or("?"),
+                src,
+                d.current_line().map_or(-1, |l| l as i64)
+            ))
+        }) else {
+            break;
+        };
+        out.extend(frame);
+    }
+    out.join(
+        "
+",
+    )
+}
+
 fn notifier(lua: &Lua, world: &Shared, call: String) -> mlua::Result<Function> {
     let w = Rc::clone(world);
     safe_function(lua, move |_, _| {
@@ -7260,6 +7298,32 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(world.borrow().objects[&1].position, [7.0, 8.0, 9.0]);
+    }
+
+    /// A contract's cancel is logged with the scripts' frames above it,
+    /// so the log says which mission rule cancelled it.
+    #[test]
+    fn a_cancel_records_where_the_scripts_called_it() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                function Contract_Cancel() Pg.ContractCancelled() end
+                function TimerRanOut() Contract_Cancel() end
+                TimerRanOut()
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let w = world.borrow();
+        assert_eq!(w.cancelled_from.len(), 1);
+        let frames: Vec<&str> = w.cancelled_from[0].lines().collect();
+        assert!(frames[0].starts_with("Contract_Cancel ("), "{frames:?}");
+        assert!(frames[1].starts_with("TimerRanOut ("), "{frames:?}");
+        assert!(
+            w.commands
+                .contains(&Command::Notify("Pg.ContractCancelled".into()))
+        );
     }
 
     #[test]
