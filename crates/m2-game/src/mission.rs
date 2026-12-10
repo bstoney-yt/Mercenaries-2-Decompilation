@@ -2327,6 +2327,17 @@ impl Mission {
         }
     }
 
+    /// The object up again with `health`, as `Object.Revive` has it (from
+    /// the 360 code: the native, 0x8222C9B8 under it, marks it alive with
+    /// its health): until then a death watch on it (`ObjectDeath`) finds
+    /// it dead at once, and its next death is no death to the scripts.
+    pub fn revive(&mut self, guid: u32, health: f32) {
+        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
+            o.alive = true;
+            o.health = health;
+        }
+    }
+
     pub fn kill(&mut self, guid: u32) {
         let mut died = false;
         if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
@@ -4739,6 +4750,51 @@ mod tests {
         // An object with no script of its own: nothing is called.
         m.object_state_changed(0x999, 1, 2);
         assert_eq!(g.get::<u32>("states").unwrap(), 1);
+    }
+
+    // Revived (the alpha standing her up when no `Object.Revive` came),
+    // her death watches wait for her next death, and that death counts
+    // (GurCon002, nightly 2026-12-10: left dead, the delivery objective's
+    // watch on her cancelled the contract at once).
+    #[test]
+    fn a_revived_player_is_no_death_until_she_dies_again() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let g = m.lua().globals();
+        m.lua()
+            .load(
+                r#"
+                deaths, later = 0, 0
+                Event.CreatePersistent(Event.ObjectDeath, { Player.GetCharacter(1) },
+                    function() deaths = deaths + 1 end, {})
+                "#,
+            )
+            .exec()
+            .unwrap();
+        m.tick(0.25);
+        m.kill(PLAYER);
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 1);
+        m.revive(PLAYER, 100.0);
+        assert!(crate::events::World::is_alive(&*m.world.borrow(), PLAYER));
+        m.lua()
+            .load(
+                r#"
+                Event.Create(Event.ObjectDeath, { Player.GetAnyCharacter() },
+                    function() later = later + 1 end, {})
+                "#,
+            )
+            .exec()
+            .unwrap();
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("later").unwrap(), 0);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 1);
+        m.kill(PLAYER);
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("later").unwrap(), 1);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 2);
     }
 
     // The satellite bomb's square (`MrxSupport.BlipAircraft`): put on the

@@ -4034,6 +4034,14 @@ impl MissionLink {
             game.combat.scripted_health = true;
             if std::mem::take(&mut game.combat.revived) {
                 mission.player_died();
+                // Stood up by the alpha (no revive from the scripts in
+                // time): her object lives again, as their `Object.Revive`
+                // would have it. Left dead, every later death watch on her
+                // fired at once (GurCon002, nightly 2026-12-10: the
+                // cathedral delivery's `ObjectDeath` on her cancelled the
+                // contract 3 s after it began) and her later deaths never
+                // reached the scripts.
+                mission.revive(PLAYER, game.combat.hp);
             }
             // Dead with the clamp off: her object dies, and the scripts'
             // `PlayerDied` takes it from there ([`crate::death`]).
