@@ -113,9 +113,153 @@ aircraft vanish at its path's last point.
 `AirstrikePlane_ScriptInfo` (0x82355B88) gives the scripts a plane's
 position, its heading in degrees and its record's count (+8).
 
+## Helicopter and boat check (round 79)
+
+Round 79 (2026-12-03) checked both flight models against the port
+again, part by part, and named the step functions (tag
+`r79-2026-12-03`). The port's `physics.rs` (`Rotor::spin`, `Rotor::fly`,
+`float_hull`, `boat_drag`) follows the 360 in everything below except
+the two items marked **Gap**.
+
+### Helicopter
+
+- **Inputs** (`HeliPhys_OnInput` 0x8218C018). The four stick values
+  arrive as messages:
+  - 0xE6FA6B1B: lift, +0x28;
+  - 0x30FBBF64: yaw, +0x2C;
+  - 0x330850A1: ahead, +0x30;
+  - 0x11C78A3C: sideways, +0x34;
+  - 0x6C5F1491: clears all four.
+
+  A non-zero value wakes the body. Traced.
+- **The step** (`HeliSim_Step` 0x821A38F0). It runs only when time
+  passes. In order:
+  1. the AI wobble (0x821A1DC0);
+  2. the rotor (`HeliSim_SpinRotor` 0x821A2150);
+  3. the state and the air/ground timers (`HeliSim_UpdateState`
+     0x821A2010);
+  4. the tilt (0x821A2C28), only while the rotor turns at all;
+  5. lift, pull and yaw (0x821A25E0);
+  6. turbulence (0x821A2F00).
+
+  Traced. The port runs the same order.
+- **Rotor.** The rates are 0.25 a second up, and these shares kept each
+  1/60 s:
+  - 0.99, or 0.95 under 0.1 of full speed, idling on the ground;
+  - 0.975 with the descent held;
+  - 0.925 wrecked.
+
+  The port has all of these. Two more cases, Traced:
+  - **State 2** keeps 0.99 a 1/60 s whatever the stick says. Round 80:
+    nothing sets it. The state (+0x44) is written only by `HeliSim_Init`
+    0x821A3278 (0) and `HeliSim_UpdateState` (0, 1 or 3), and a sweep of
+    the whole program for a store of the number 2 at +0x44 finds no
+    helicopter code. Traced: state 2 is dead in the shipped game, so
+    there is nothing to port.
+  - **A lift input of exactly 5.0** sets the rotor straight to 0.95. Lift
+    needs a full rotor, so this holds the blades turning without
+    climbing. Round 80: only the AI's idle helicopter sends it (see
+    below).
+- **Who sends which lift (round 80).** Eleven places build the lift
+  message (0xE6FA6B1B). Apart from the stick handler itself
+  (`HeliPhys_OnInput`) and a second vehicle class's copy (0x8218DB60),
+  they are:
+  - **The player** (`HeliInputCtl_Update` 0x824307C0): the two lift
+    triggers' difference, held to -1..1.
+  - **An idle AI helicopter** (`TaskHeliIdle_Think` 0x822AF0E0): its
+    other three sticks at 0, and a lift of **-1**, so a helicopter that
+    sits idle on the ground spins its rotor down. The lift is **5.0**
+    instead in two cases:
+    - its goal's `MaintainRotorSpeed` is true (goal kind 0x11, read by
+      `lua_ParseGoal_Kind11` 0x8230E700 into the goal's +0x1C byte);
+    - it is in a world list of kind-3 entries (the list at +0x11400 of
+      the world record) whose entry has its +0x38 top bit set
+      (`Heli_FindHoldEntry` 0x822C2488). What that list holds is Open.
+      A helicopter that was in the list and has left it ends the task.
+  - **Takeoff** (`TaskHeliTakeoff_Think` 0x822AF2F8): lift 1.0 until it
+    is 10 m up, then 0.
+  - **Hover and flying to a point** (`Heli_LiftToHeight` 0x822D3288,
+    `Heli_FlyToPoint` 0x822D3798, `HeliIdle_HoverStep` 0x822AEC78): a
+    height controller. The lift is 0.5 × the height error plus 25 × the
+    error's change, held to -1..1. A flag (+0xD0 bit 0x40) scales it by
+    +0xC4. The idle hover adds a random lift and sideways stick in
+    -0.5..0.5 and -1..1 every 0.5 s.
+  - **Landing** (`Heli_LandDescent` 0x822D4848): -1 under 0.2 m.
+    Higher up, -(0.1 + min(((h - 0.2) × 0.1)², 0.9)), at most -0.5.
+    `TaskHeliLand_Think` 0x822AF3D8 ends with lift -1.
+
+  Gap: the port has no 5.0 case. An AI helicopter told to keep its rotor
+  turning (`MaintainRotorSpeed`) should sit at 0.95 spin and not climb.
+  GAPS row 34. Traced.
+- **Gap: in the water.** `HeliSim_UpdateState` puts the helicopter in
+  state 3 when its physics actor's water value (+0x50) is over **0.25**.
+  That value is written by the water action from the share of its hull
+  points under the water (`Water_ActionStep` 0x821A7608, 0x821A7ED0). In
+  state 3:
+  - the rotor winds down at 0.925 a 1/60 s, as if wrecked;
+  - the lift-and-pull step (0x821A25E0) does nothing.
+
+  So a helicopter that settles more than a quarter into the sea drops
+  its rotor and cannot climb out. It falls to state 0 once the rotor
+  stops. Traced. The port has no state 3: its rotor keeps turning in
+  the water.
+- **Tilt to move, yaw rate, ceiling, bank.** These are the VMX steps the
+  port already reconstructs: the roll and pitch asked from stick and
+  speed; the yaw rate blended from `LowSpeedYawRate` to `YawRate` and
+  down by `HighSpeedYawLoss`; lift fading from 500 m over 100 m; the bank
+  share (`HeliSim_BankShare` 0x821A3210). The scalar parts re-read this
+  round agree:
+  - bank = clamp((speed − `BankSpeedLimit`) / (`MaxSpeedFwd` −
+    `BankSpeedLimit`), 0, 1) × `MaxRollBank`;
+  - only while the sideways and yaw inputs do not oppose (their product
+    > −1e-4).
+
+  The VMX parts were not re-derived.
+- **Landing.** The player's helicopter has no landing logic of its own.
+  Touching anything starts the ground timer (contacts counted by
+  0x821A2010). After 0.5 s on the ground with no climb held, the rotor
+  winds down. AI landings are `heli_land.rs`. Traced.
+
+### Boat
+
+- **Thrust, turning, planing.** Engine, brake, helm, lean, bow lift, the
+  low-speed and high-speed spring sets, the drag and the handbrake all
+  match the port (`Boat_InitSim` 0x82198FF8 copies the record;
+  `Boat_PlaceFloats` 0x82199328; `Boat_SampleWater` 0x82199548;
+  `Boat_FloatSprings` 0x82199EA8; `Boat_Steer` 0x8219A390).
+  - Planing: each float has a slow and a fast point (record heights
+    +0x74 and +0x7C), blended by speed ÷ `MaxSpeed`. The spring
+    strengths and lengths blend the same way.
+- **Gap: the water a float stands in.** For each of its four floats the
+  boat lays a grid of `NumSamplesPerSpringX` × `NumSamplesPerSpringZ`
+  points. Both counts default to 1. The grid starts at the float and
+  spans half the beam and half the length inward. The float takes the
+  highest water found at any point (`Boat_HighestWaterOnGrid`
+  0x82199D40, 0.05 m probe), then eases towards it
+  (`SpringWaterSmoothing`). The port gives all four floats one height.
+- **Gap: the water height itself** (`Water_HeightAt` 0x821D15A0, which
+  the floats and the water action's hull points use).
+  - It finds the water body under the point (0x821D28D8).
+  - It refuses a point more than the summed amplitude (0.8022 m) above
+    the level.
+  - It then adds waves in table order **while the next wave's amplitude
+    is over 0.05 m**. That is the first five waves (wavelengths 14.52,
+    12.24, 6.54, 6.06 and 5.04 m), up to 0.444 m in all.
+  - Each wave adds −A cos(k (sin a x + cos a z) − ω t).
+  - A caller can ask for one more term (`WaterSurf_HeightAt`, a moving
+    surface); boats and hull points do not.
+
+  `Water_SampleHeight` 0x821D1498, with the first wave only, is just
+  the cheap gate of `Water_IsBelowSurface`. Traced. The sea-waves port
+  (`sea.rs` `height`, PR #1062) uses the first wave for buoyancy. It
+  should use five.
+- The record's `ShallowDepth`, `ShallowLinDamp`, `fShallowAngDamp` and
+  `FlipOnLandEnable` are read by the schema. Their consumers were not
+  found this round (Open).
+
 ## Port checklist
 
-1. Helicopters and boats: nothing to add. No damage spin exists. Waves
+1. Helicopters and boats (round 79): see the gaps above and the port queue in [GAPS.md](GAPS.md) rows 28 to 30, and row 34 (round 80: the 5.0 lift). Before round 79 this read: nothing to add. No damage spin exists. Waves
    or inland water would use the highest-water grid.
 2. Strike planes:
    - fly the Hermite curve through the path, two segments at a time, at
@@ -132,6 +276,31 @@ position, its heading in degrees and its record's count (+8).
 
 | Address | Name | What it does |
 |---|---|---|
+| 0x8218C018 | `HeliPhys_OnInput` | Stick messages |
+| 0x821A38F0 | `HeliSim_Step` | The helicopter step's order |
+| 0x821A2150 | `HeliSim_SpinRotor` | Rotor spin rates |
+| 0x821A2010 | `HeliSim_UpdateState` | State (3 = in the water), air/ground timers |
+| 0x821A3278 | `HeliSim_Init` | Zeroes the sim; the only other writer of the state |
+| 0x824307C0 | `HeliInputCtl_Update` | Player lift: trigger difference, -1..1 |
+| 0x822AF0E0 | `TaskHeliIdle_Think` | Idle lift -1, or 5.0 to keep the rotor turning |
+| 0x822C2488 | `Heli_FindHoldEntry` | World list entry for this helicopter, its flag |
+| 0x8230E700 | `lua_ParseGoal_Kind11` | `MaintainRotorSpeed` into the goal's +0x1C |
+| 0x822AF2F8 | `TaskHeliTakeoff_Think` | Lift 1 until 10 m up |
+| 0x822D3288 | `Heli_LiftToHeight` | Height controller, 0.5 and 25 |
+| 0x822D3798 | `Heli_FlyToPoint` | Fly to a point: steer, speed, height |
+| 0x822AEC78 | `HeliIdle_HoverStep` | Idle hover: random lift and slide every 0.5 s |
+| 0x822D4848 | `Heli_LandDescent` | Landing lift by height |
+| 0x822AF3D8 | `TaskHeliLand_Think` | Landing task; ends with lift -1 |
+| 0x821A3210 | `HeliSim_BankShare` | Bank into a slide |
+| 0x821A7608 | `Water_ActionStep` | Water value on the actor (+0x50) |
+| 0x82198FF8 | `Boat_InitSim` | Record into the boat sim |
+| 0x82199328 | `Boat_PlaceFloats` | Slow and fast float points |
+| 0x82199548 | `Boat_SampleWater` | Grid per float, eased |
+| 0x82199D40 | `Boat_HighestWaterOnGrid` | Highest water on the grid |
+| 0x82199EA8 | `Boat_FloatSprings` | Float springs |
+| 0x8219A390 | `Boat_Steer` | Helm |
+| 0x821D15A0 | `Water_HeightAt` | Level + first five waves |
+| 0x823EA868 | (boat schema) | `NumSamplesPerSpringX/Z`, `Shallow*` |
 | 0x823927D8 | `AirstrikePlane_Step` | State switch |
 | 0x82393FC0 | `AirstrikePlane_FlyCurve` | Hermite curve, bank |
 | 0x82394890 | `AirstrikePlane_FlyStraight` | Straight, drops |

@@ -81,6 +81,7 @@ motor on, 0x4 blocked).
   the chain (`Turret_SetChainFlag` 0x82273BE8). When locked it turns on
   the motor of the turret that drives each bone (`Turret_MotorOnForBone`
   0x822742D0, `Turret_SetMotor` 0x82274420).
+- How fast a turret turns and tilts each frame: [vehicle-weapons.md](vehicle-weapons.md).
 - `Turret_DriveBones` 0x82272688 turns the yaw and pitch bones by the
   angles about each bone's axis (VMX code, partly undecompiled).
 - `Turret_ReleaseConstraints` 0x822737C8 and

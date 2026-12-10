@@ -56,6 +56,11 @@ spawn routine 0x82405920; the address search can miss other forms.
 `population.rs`'s reading of the two counts (vehicles, people) stays
 Inferred from samples.
 
+Round 81: answered. `Population_ZoneCounts` 0x82233B88 reads the zone's
++0x24 (vehicles) and +0x28 (people) for each viewer, and
+`Population_TopUp` 0x82266090 spawns passers-by to the people count. See
+[population-density.md](population-density.md). Traced.
+
 ## The brain (`AIPed_Create` 0x823041C8)
 
 A pedestrian brain is a small state machine. Traced: its parts are
@@ -219,6 +224,23 @@ Traced:
   table 0x83657304 +0x38.
 - It ends after 3 s if the person is not limp, or after the picked time.
 - On exit, the person panics.
+
+**Casualty meter** (0x822D9990, from the damage handler 0x82289650).
+Traced:
+
+- People labelled `Civ` get a 100 meter (+0x1754, 0x822D7D50).
+- Each hit takes its amount off while the person is not limp (state
+  record `full`), the meter is at least 1, and +0xFF4 is 0. +0xFF4 is
+  the vehicle the person rides, with the seat at +0xFF8 (0x822D2E80,
+  0x822EBF58), so riders are spared.
+- Under 1 it raises the knockdown request (+0x17DD bit 3) and calls
+  `ResolveCivCasualty(nil, nil, attacker)` (two nils, then the attacker
+  from 0x822F1FB0). The script reads only the attacker, and only whether
+  it is a player's character.
+- The controller's next update (0x822D9C10) knocks them down for
+  0x82423848(5, false): `5 * (1 + 0.4 * (r - 0.5))`, at least 1e-4. `r`
+  is one draw of the engine's stream 1 (0x8215E260(1), seeded
+  0x94153A94).
 
 **Watch panic** (`WatchPanic` step 0x82302948). The person turns to face
 the one panicking (at least 0.1 m away) for its 4 to 6 s. Traced.

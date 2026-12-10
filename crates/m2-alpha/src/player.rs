@@ -40,14 +40,22 @@ pub const JENNIFER: HumanMotion = HumanMotion {
     capsule_radius: 0.4,
     capsule_height: 1.8,
     falls: on_foot::HERO_FALLS,
+    mass: 100.0,
+    strength: m2_engine::physics::CHARACTER_STRENGTH,
 };
 /// Seconds after take-off before touching the ground counts as landing.
 const MIN_AIR: f32 = 0.15;
-/// Seconds before a bash's clip ends that the gait takes over again
-/// (invented). A landing plays to its clip's end: the state table's
-/// `Complete` on the clip's end takes `JumpLandStationary` to `Idle`
-/// (Xenia: 0.49 s, the clip's length).
-const LAND_FADE: f32 = 0.1;
+/// An action clip that doesn't loop hands back to her gait when it ends,
+/// as a landing does: from the 360 code, the human animation driver posts
+/// `Complete` (0xB6741F78) when the graph reports a non-looping action
+/// clip has reached its end, and the state table's `Complete` takes the
+/// action to `Idle` (Xenia: `JumpLandStationary` 0.49 s, the clip's
+/// length); the fade into the gait is then the blend table's
+/// ([`m2_engine::blend::time`], 0x8241FCA8: 0.2 s from a bash). A bash, a
+/// subdue and a weapon pickup are such actions.
+fn action_done(t: f32, length: f32) -> bool {
+    t >= length
+}
 /// Speeds (m/s) above which she takes off and lands on the run.
 const RUNNING_JUMP: f32 = 1.0;
 const RUNNING_LAND: f32 = 1.5;
@@ -64,14 +72,12 @@ const FLOOR_SAME: f32 = 0.25;
 /// in-air states (0x82171330, 0x82171270) switch to swimming when
 /// `feet + 0.5 x height <= water` (the half height kept at the
 /// character input's +8, 0x821778F4), 0.9 m for the 1.8 m capsule every
-/// hero and soldier has. She stands again where it is shallower than
-/// [`SWIM_STOP`] (invented: the 360 leaves the water once her swimming
-/// shape is pushed up more than its radius out of it, 0x821715F8, and that
-/// shape's place on her is not read, so the alpha floats her at
-/// [`SWIM_FLOAT`] and stands her up a little shallower than she starts,
-/// so the shore's slope doesn't flick her in and out).
+/// hero and soldier has. She stands again once the ground holds her swim
+/// shape's bottom more than its radius over the water: the swim state
+/// (0x821715F8) keeps `ProxyCapsuleRadius` at its +0xC (0x821771C4,
+/// 0x821777FC), and its full speed, the most it pulls her to the surface
+/// at, at its +8 (0x82177830).
 pub const SWIM_START: f32 = 0.9;
-pub const SWIM_STOP: f32 = 0.85;
 /// How far her model's origin hangs under the surface while she swims
 /// (drawn so; the 360 floats the swim shape's bottom at the surface),
 /// metres: the stroke's body lies flat (its highest node only 0.11 m
@@ -85,6 +91,23 @@ pub const SWIM_FLOAT: f32 = 0.35;
 /// `SwimSprintSpeed` (0x823EAE98: 1, 2, 3 and 5; Jennifer's own are the
 /// same, and every soldier template read gives 2 to jog).
 pub const SWIM_SPEEDS: [f32; 4] = [1.0, 2.0, 3.0, 5.0];
+
+/// Her `CarryWalkSpeed` and `CarryJogSpeed` when her template gives
+/// none: `_HumanPhysics`'s registered defaults (0x823EAE98: 1.5 and 2.9).
+pub const CARRY_PACES: [f32; 2] = [1.5, 2.9];
+
+/// The gait whose carry clip she plays moving `moved` m/s carrying
+/// someone ([`m2_engine::blend::carry_gait`]): standing, the walk, or the
+/// jog ([`crate::held::Moves::carry_clip`] plays its one clip for the jog
+/// and up).
+fn carry_gait(paces: [f32; 2], moved: f32) -> Gait {
+    use m2_engine::blend::LocoGait;
+    match m2_engine::blend::carry_gait(paces, moved) {
+        LocoGait::Still => Gait::Idle,
+        LocoGait::Walk => Gait::Walk,
+        _ => Gait::Run,
+    }
+}
 /// The jog among them: people's pace as they swim ashore (inferred: the
 /// middle pace, as hers when neither walking nor sprinting).
 pub const SWIM_SPEED: f32 = SWIM_SPEEDS[1];
@@ -266,6 +289,9 @@ pub struct Intent {
     pub honk: bool,
     /// Camera turn, radians: (yaw, pitch).
     pub look: Vec2,
+    /// How far over the look stick is, 0..1, for the aim assist
+    /// ([`m2_engine::aim_assist::AimAssist::strength`]).
+    pub look_stick: f32,
     /// Weapons.
     pub trigger: Trigger,
 }
@@ -301,11 +327,21 @@ impl Intent {
             right_vehicle: input.take_pressed(Action::Reset),
             honk: input.held(Action::Melee),
             look,
+            // Invented: the mouse has no stick; moving, it counts as the
+            // stick part way over (0.5), still as the stick at rest.
+            look_stick: if input.look_stick > 0.0 {
+                input.look_stick
+            } else if dx != 0.0 || dy != 0.0 {
+                0.5
+            } else {
+                0.0
+            },
             trigger: Trigger {
                 fire: input.held(Action::Fire),
                 reload: input.take_pressed(Action::Reload),
                 aim: input.held(Action::Aim),
                 throw: input.take_pressed(Action::Throw),
+                throw_held: input.held(Action::Throw),
                 next_explosive: input.take_pressed(Action::Explosive),
                 detonate: input.take_pressed(Action::Detonate),
                 seat: input.take_pressed(Action::Seat),
@@ -332,6 +368,12 @@ pub struct Bash {
     pub time: f32,
     clip: usize,
     pub low: bool,
+    /// Laid over her legs by the row's partitions ([`Moves::bash_layers`]),
+    /// else played whole.
+    layered: bool,
+    /// She may still move: the human state table's action allows it
+    /// (its first word `TRUE` or `MOVEONLY`, flag +0x21).
+    moves: bool,
 }
 
 /// Where she is in a jump.
@@ -348,6 +390,33 @@ enum Leap {
     Air(f32),
     /// Landed this many seconds ago, playing the landing clip.
     Land(f32, usize),
+}
+/// How far from the one she subdues she stands, metres. From the 360
+/// code: `Subdue_Start` 0x8225BE88 places the taker 1 m clear around the
+/// target (`HumanSM_PlaceClearAround` 0x8225C530).
+pub const SUBDUE_CLEAR: f32 = 1.0;
+
+/// A grab clip, a hold clip and their layering.
+type GrabClips = (usize, usize, std::sync::Arc<m2_engine::partition::Layering>);
+
+/// [`Player::grab_clips`] from her `moves`, holding `class`, aiming or not.
+fn grab_clips_of(moves: &Moves, class: u32, aiming: bool) -> Option<GrabClips> {
+    let h = moves.of(class)?;
+    let crouched = aiming && !h.crouch.is_empty();
+    let pick = |k: usize| Some((h.grab[k]?, h.hold[k]?));
+    let (grab, hold) = if crouched {
+        pick(1).or_else(|| pick(0))
+    } else {
+        pick(0)
+    }?;
+    Some((grab, hold, moves.grab_layers.clone()?))
+}
+
+/// Whether a grenade `t` seconds into a grab of `grab_len` seconds goes
+/// with the button `held` or not ([`Player::grab_step`]): once the grab is
+/// over, as soon as the button is up.
+pub fn grab_goes(t: f32, grab_len: f32, held: bool) -> bool {
+    t >= grab_len && !held
 }
 
 /// The player character.
@@ -420,7 +489,12 @@ pub struct Player {
     /// Where the camera may look as she aims in: the aim points (0.875 m
     /// up) of the people in her view with a clear line to them, which
     /// the game gathers each step ([`Player::auto_look`]).
-    pub look_targets: Vec<Vec3>,
+    pub look_targets: Vec<(u32, Vec3)>,
+    /// The on-foot camera's aim assist ([`m2_engine::aim_assist`]) and
+    /// the held gun's set (its `HumanCameraModifier`'s pick, set by the
+    /// game each frame; 0 with none).
+    pub aim_assist: m2_engine::aim_assist::AimAssist,
+    pub assist_set: usize,
     /// The camera's lock on aiming in: the target's point, and how much
     /// of its pull on yaw and pitch is left ([`Player::auto_look`]).
     look_lock: Option<(Vec3, f32, f32)>,
@@ -441,6 +515,9 @@ pub struct Player {
     /// Her swimming speeds, the same way: her template's `SwimWalkSpeed`,
     /// `SwimJogSpeed` and `SwimRunSpeed` ([`m2_engine::tuning::SWIM_SPEEDS`]).
     pub swim_speeds: [f32; 3],
+    /// Her template's `CarryWalkSpeed` and `CarryJogSpeed`, m/s: the paces
+    /// her carry gaits are picked by ([`m2_engine::blend::carry_gait`]).
+    pub carry_paces: [f32; 2],
     /// Her full swimming speed, m/s: the larger of her template's
     /// `SwimRunSpeed` and `SwimSprintSpeed`.
     pub swim_full: f32,
@@ -506,6 +583,12 @@ pub struct Player {
     /// A melee bash, while she bashes: she stands, facing the camera's
     /// way.
     pub bashing: Option<Bash>,
+    /// Setting off her C4: the detonate clip and seconds into it, over
+    /// her upper body ([`Player::start_detonate`]).
+    pub detonating: Option<(usize, f32)>,
+    /// A grenade taken in hand to throw: seconds since the grab began
+    /// ([`Player::start_grab`]).
+    pub grabbing: Option<f32>,
     /// The launcher is up (not the rifle): it rides on her shoulder.
     pub launcher: bool,
     /// Down (out of health, or knocked down): she lies where she fell.
@@ -570,6 +653,9 @@ pub struct Player {
     pub binoculars: Option<Binoculars>,
     /// Picking a weapon up: the clip and seconds in (she stands).
     pub picking: Option<(usize, f32)>,
+    /// Subduing someone ([`Player::start_subdue`]): her `Upright`
+    /// `SubdueAttacker` clip and seconds in (she stands).
+    pub subduing: Option<(usize, f32)>,
     /// Changing the clip ([`Player::start_reload`]): the clip and seconds
     /// in, over her upper body.
     pub reloading: Option<(usize, f32)>,
@@ -604,16 +690,17 @@ impl Player {
     /// Swims her when the water under her is out of her depth
     /// ([`SWIM_START`]), `direction` the way she is told to go: she floats
     /// at the surface ([`SWIM_FLOAT`]), goes at her swimming speed for her pace ([`Player::swim_speeds`]) and plays
-    /// the stroke, her weapon away. Where it shallows again
-    /// ([`SWIM_STOP`]) she stands up with the climb-out. True while she
+    /// the stroke, her weapon away. Where the ground lifts her out again
+    /// (its rule at [`SWIM_START`]) she stands up with the climb-out. True while she
     /// swims: the rest of the step (running, jumping, aiming) is left
     /// out.
     ///
     /// From samples (the on-foot tables): the `Swim` stance's `EnterSwim`
     /// handle (cca02d6b) gives the looped stroke c846e6fd, which the
     /// transition table enters from any handle; `Upright` `ExitSwim`
-    /// (e5653a8b) gives the climb-out 97c840ed. The depths, speed and
-    /// the stroke's rate when still are invented. The water is the sea or,
+    /// (e5653a8b) gives the climb-out 97c840ed. From the 360 code: the
+    /// depths and speeds ([`SWIM_START`]). Invented: the stroke's rate when
+    /// still. The water is the sea or,
     /// higher, the game's water heights there (rivers, pools, lakes:
     /// [`Physics::water_at`]).
     fn update_swim(&mut self, physics: &Physics, direction: Vec3, speed: f32, dt: f32) -> bool {
@@ -640,7 +727,10 @@ impl Player {
                 self.aiming = false;
                 self.throwing = None;
                 self.bashing = None;
+                self.detonating = None;
+                self.grabbing = None;
                 self.picking = None;
+                self.subduing = None;
                 self.leap = Leap::No;
             }
             // Out when the ground holds the swim shape more than its
@@ -743,6 +833,8 @@ impl Player {
             driving: None,
             aiming: false,
             look_targets: Vec::new(),
+            aim_assist: Default::default(),
+            assist_set: 0,
             look_lock: None,
             look_was_aiming: false,
             look_limits: None,
@@ -751,6 +843,7 @@ impl Player {
             clips: FightClips::default(),
             speeds: SPEEDS,
             swim_speeds: [SWIM_SPEEDS[0], SWIM_SPEEDS[1], SWIM_SPEEDS[2]],
+            carry_paces: CARRY_PACES,
             swim_full: SWIM_SPEEDS[2].max(SWIM_SPEEDS[3]),
             motion: JENNIFER,
             turn: Turn::default(),
@@ -777,6 +870,8 @@ impl Player {
             throwing: None,
             throw_clip: None,
             bashing: None,
+            detonating: None,
+            grabbing: None,
             launcher: false,
             down: false,
             tossed: false,
@@ -809,6 +904,7 @@ impl Player {
             stand: m2_engine::stand_idle::StandIdle::new(0.5),
             fidgeted: 0.0,
             picking: None,
+            subduing: None,
             reloading: None,
             binoculars: None,
             swim: None,
@@ -821,6 +917,7 @@ impl Player {
     pub fn set_motion(&mut self, motion: HumanMotion) {
         self.motion = motion;
         self.character.gravity = motion.gravity;
+        self.character.strength = motion.strength;
         // Her template's standing capsule, feet to the full height.
         self.character.radius = motion.capsule_radius;
         self.character.height = motion.capsule_height.max(2.0 * motion.capsule_radius);
@@ -849,8 +946,11 @@ impl Player {
         self.jump_queued = false;
         self.throwing = None;
         self.bashing = None;
+        self.detonating = None;
+        self.grabbing = None;
         self.switching = None;
         self.picking = None;
+        self.subduing = None;
         self.reloading = None;
         // The rifle's clips are the ones just given: another class held
         // takes its own.
@@ -911,6 +1011,36 @@ impl Player {
         true
     }
 
+    /// Starts subduing someone lying at `target`, as the 360's
+    /// `Subdue_Start` (0x8225BE88) does the taker's side: she turns to
+    /// face them (`HumanSM_FaceToward` 0x8225BD58), stands clear of them
+    /// at [`SUBDUE_CLEAR`] (`HumanSM_PlaceClearAround` 0x8225C530), and
+    /// plays her `Upright` `SubdueAttacker` clip whole. The seconds it
+    /// lasts, which the subdue lasts (`Subdue_Finish` 0x8225C070 runs as
+    /// it ends); `None` without the clip. Not while she carries someone.
+    pub fn start_subdue(&mut self, target: Vec3) -> Option<f32> {
+        if self.carrying || self.driving.is_some() {
+            return None;
+        }
+        let away = (self.character.position - target) * Vec3::new(1.0, 0.0, 1.0);
+        let away = away
+            .try_normalize()
+            .unwrap_or_else(|| -Vec3::new(self.facing.sin(), 0.0, self.facing.cos()));
+        let at = target + away * SUBDUE_CLEAR;
+        self.character.position.x = at.x;
+        self.character.position.z = at.z;
+        self.facing = (-away.x).atan2(-away.z);
+        let clip = self.clips.subdue?;
+        let (_, rig) = self.model.as_mut()?;
+        rig.animator.set_upper(None);
+        rig.animator.play_once(clip);
+        rig.animator.seek(0.0);
+        rig.two_handed = false;
+        let length = rig.clips[clip].info.duration;
+        self.subduing = Some((clip, 0.0));
+        Some(length)
+    }
+
     /// Leaves what she does on foot behind for a vehicle's clips (in a
     /// seat, or hijacking one), which only [`update`](Self::update)
     /// would otherwise end: the weapon's pose over her upper body (a
@@ -927,7 +1057,10 @@ impl Player {
         self.jump_queued = false;
         self.throwing = None;
         self.bashing = None;
+        self.detonating = None;
+        self.grabbing = None;
         self.picking = None;
+        self.subduing = None;
         self.reloading = None;
         // A switch under way is over: she holds what the fight has up.
         if self.switching.take().is_some() {
@@ -981,6 +1114,91 @@ impl Player {
         Some(release)
     }
 
+    /// The grab and hold clips for what she holds, and their layering.
+    ///
+    /// Aimed in she is `Crouched` (as her crouched clips have it): its
+    /// rows' clips, where she has them (from samples: `Crouched`
+    /// `GrabGrenade` and `HoldGrenade` lay `UpperBody` over 0x7467CD6E,
+    /// as `Upright`'s do).
+    fn grab_clips(&self) -> Option<(usize, usize, std::sync::Arc<m2_engine::partition::Layering>)> {
+        let h = self.moves.of(self.shown.class)?;
+        let crouched = self.aiming && !h.crouch.is_empty();
+        let pick = |k: usize| Some((h.grab[k]?, h.hold[k]?));
+        let (grab, hold) = if crouched {
+            pick(1).or_else(|| pick(0))
+        } else {
+            pick(0)
+        }?;
+        Some((grab, hold, self.moves.grab_layers.clone()?))
+    }
+
+    /// Takes a grenade in hand as the throw button goes down: the grab
+    /// plays over her upper body, then the hold, looped, while the button
+    /// stays down ([`Player::grab_step`]). `false` without the clips, or
+    /// while she throws, bashes or already holds one (the throw then goes
+    /// at the press, as before).
+    ///
+    /// From the 360 code: a new press of the grenade button starts the
+    /// weapon's fire (`Player_OnFootUse` 0x824333E0), which for a thrown
+    /// weapon posts `GrabGrenade` (`Weapon_StartFire` 0x82283070).
+    pub fn start_grab(&mut self) -> bool {
+        if self.throwing.is_some()
+            || self.bashing.is_some()
+            || self.grabbing.is_some()
+            || self.grab_clips().is_none()
+        {
+            return false;
+        }
+        self.grabbing = Some(0.0);
+        true
+    }
+
+    /// Whether the grenade in hand goes now: the grab is over and the
+    /// button (`held`) is up. Clears the grab when it does, or when the
+    /// grab was cut short (`None` then: nothing in hand).
+    ///
+    /// From the 360 code: letting go of the button stops the fire
+    /// (`Weapon_StopFire` 0x822832F8), which throws at once when the hold
+    /// has begun (the hold sets the weapon's +0x2C bit 0x40,
+    /// `WeaponUser_OnState` 0x82280FF8); let go during the grab, the
+    /// throw starts as the grab ends. The throw's way and speed are taken
+    /// from her aim as the button comes up (`Throw_Velocity` 0x82432A78).
+    pub fn grab_step(&mut self, held: bool) -> Option<bool> {
+        let t = self.grabbing?;
+        let (grab, _, _) = self.grab_clips()?;
+        let (_, rig) = self.model.as_ref()?;
+        if grab_goes(t, rig.clips.get(grab)?.info.duration, held) {
+            self.grabbing = None;
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    /// Plays her setting off her C4 over her upper body: the detonate
+    /// action's clip for what she holds ([`crate::held::Held::detonate`]),
+    /// laid on by its row's partitions (`UpperBody` over 0x7467CD6E,
+    /// [`crate::held::Moves::detonate_layers`]). `false` without either,
+    /// or while she throws or bashes.
+    ///
+    /// From the 360 code: pressing fire with the detonator (a weapon of
+    /// kind 2) posts the detonate action to her (`Player_WeaponButtons`
+    /// 0x824367E0); the charges go off at the clip's `fireweapon` event
+    /// ([`crate::combat`]).
+    pub fn start_detonate(&mut self) -> bool {
+        if self.throwing.is_some() || self.bashing.is_some() || self.moves.detonate_layers.is_none()
+        {
+            return false;
+        }
+        let Some(clip) = self.moves.of(self.shown.class).and_then(|h| h.detonate) else {
+            return false;
+        };
+        if let Some(c) = self.model.as_ref().and_then(|(_, r)| r.clips.get(clip)) {
+            eprintln!("anim: detonate {:08x}", c.hash);
+        }
+        self.detonating = Some((clip, 0.0));
+        true
+    }
+
     /// Starts changing the clip of what she holds: its class's
     /// `ReloadRun` on the move, else its `ReloadIdle` ([`crate::held`]),
     /// over her upper body. The clip's seconds, or `None` without one or
@@ -999,6 +1217,15 @@ impl Player {
         Some(length)
     }
 
+    /// The names of her clips' events posted since last asked, for the
+    /// weapon and melee handlers.
+    pub fn take_events(&mut self) -> Vec<String> {
+        self.model
+            .as_mut()
+            .map(|(_, rig)| std::mem::take(&mut rig.posted))
+            .unwrap_or_default()
+    }
+
     /// Whether she is free to bash: not throwing, bashing or in a jump.
     pub fn can_bash(&self) -> bool {
         self.throwing.is_none() && self.bashing.is_none() && self.leap == Leap::No
@@ -1014,18 +1241,38 @@ impl Player {
             self.clips.bash
         }?;
         let (_, rig) = self.model.as_mut()?;
-        rig.animator.set_upper(None);
-        // From its start, even when it was the last thing played.
-        let again = rig.animator.current().is_some_and(|(c, _)| c == clip);
-        rig.animator.play_once(clip);
-        if again {
-            rig.animator.seek(0.0);
+        // The 360's `Upright` `MeleeBash` row lays the bash on the upper
+        // body over the locomotion (`UpperBody` over `LowerBody`); played
+        // over her legs each tick ([`Player::step`]'s upper-body clips).
+        // The low bash's row is whole-body (no `MeleeBashLow` row lays it
+        // over the legs).
+        let layered = !low && self.moves.bash_layers.is_some();
+        // From the 360 code: a person's wanted move is cleared after each
+        // control message unless the action's flag +0x21 is set
+        // (`HumanPhys_OnMessage` 0x82178630). From samples: `Upright`
+        // `MeleeBash` sets it, `MeleeBashLow` does not.
+        let moves = self.moves.states.as_deref().is_some_and(|t| {
+            let action = if low { "MeleeBashLow" } else { "MeleeBash" };
+            t.stance("Upright")
+                .and_then(|s| s.action(action))
+                .is_some_and(|a| a.flag_0x21)
+        });
+        if !layered {
+            rig.animator.set_upper(None);
+            // From its start, even when it was the last thing played.
+            let again = rig.animator.current().is_some_and(|(c, _)| c == clip);
+            rig.animator.play_once(clip);
+            if again {
+                rig.animator.seek(0.0);
+            }
         }
         rig.two_handed = false;
         self.bashing = Some(Bash {
             time: 0.0,
             clip,
             low,
+            layered,
+            moves,
         });
         Some(hit)
     }
@@ -1227,8 +1474,7 @@ impl Player {
             self.look_lock = self
                 .look_targets
                 .iter()
-                .copied()
-                .map(|p| (p, (p - eye).normalize_or_zero().dot(view)))
+                .map(|&(_, p)| (p, (p - eye).normalize_or_zero().dot(view)))
                 .filter(|&(_, d)| d > LOOK_LOCK_COS)
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(p, _)| (p, 1.0, 1.0));
@@ -1273,6 +1519,40 @@ impl Player {
         self.look_lock = Some((at, yaw_k, pitch_k));
     }
 
+    /// The aim assist's pull on the on-foot camera's yaw this frame,
+    /// radians, for her own `turn` and a look stick `stick` over
+    /// ([`m2_engine::aim_assist::AimAssist::step`]). Not driving, on a
+    /// ladder or manning a gun (the on-foot camera's only).
+    ///
+    /// Inferred: the camera's target (+0x984, read by 0x824C5200) is the
+    /// person the auto-look's scan picks (0x824C42E0, the people in
+    /// [`Player::look_targets`]), here the one nearest the view's middle
+    /// by angle, as [`Player::auto_look`] takes it; each frame afresh.
+    fn sticky_yaw(&mut self, turn: f32, stick: f32, dt: f32) -> f32 {
+        if self.driving.is_some() || self.ladder.is_some() || dt <= 0.0 {
+            self.aim_assist = Default::default();
+            return 0.0;
+        }
+        let eye = self.eye();
+        let view = self.camera_forward();
+        let target = self
+            .look_targets
+            .iter()
+            .map(|&(id, p)| (id, p, (p - eye).normalize_or_zero().dot(view)))
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(id, p, _)| (id, p));
+        self.aim_assist.step(
+            self.assist_set,
+            target,
+            eye,
+            self.yaw,
+            turn,
+            stick,
+            self.aiming,
+            dt,
+        )
+    }
+
     fn pitch_limits(&self) -> [f32; 2] {
         use m2_engine::pad_camera::{AIMING, pitch_at};
         if let Some(limits) = self.look_limits {
@@ -1299,7 +1579,8 @@ impl Player {
                 rig.step_lip(dt);
             }
         }
-        self.yaw += intent.look.x;
+        let pull = self.sticky_yaw(intent.look.x, intent.look_stick, dt);
+        self.yaw += intent.look.x + pull;
         self.pitch =
             (self.pitch + intent.look.y).clamp(self.pitch_limits()[0], self.pitch_limits()[1]);
         self.auto_look(intent.look, dt);
@@ -1423,7 +1704,11 @@ impl Player {
             }
         };
         // Bashing or picking a weapon up, she stands.
-        let bashing = self.bashing.is_some() || self.picking.is_some();
+        let bashing = self.bashing.is_some() || self.picking.is_some() || self.subduing.is_some();
+        // A bash whose action lets her move leaves her pace to the stick.
+        let held_still = self.bashing.is_some_and(|b| !b.moves)
+            || self.picking.is_some()
+            || self.subduing.is_some();
         // The stick picks her pace, as the 360 player's does: its own
         // length, the walk key standing for its lightest push (0.25,
         // the least the 360's player control passes on); the full push
@@ -1440,7 +1725,7 @@ impl Player {
         };
         let align = Vec2::new(self.facing.sin(), self.facing.cos()).dot(self.way);
         let (picked, speed) = on_foot::pace(&self.motion, push, intent.sprint, align, self.aiming);
-        let speed = if bashing || held { 0.0 } else { speed };
+        let speed = if held_still || held { 0.0 } else { speed };
         self.pace = if speed > 0.0 { picked } else { Pace::Still };
         if held && stick.dot(self.way) < 1e-4 {
             // Dropping into the crouch with the stick not pushed the way
@@ -1449,7 +1734,7 @@ impl Player {
             self.run_stop.hurry();
         }
         let speed = self.start.step(speed, dt);
-        if !held && !bashing {
+        if !held && !held_still {
             self.way = on_foot::swing(self.way, stick, dt);
         }
         let (slide, stop) = self
@@ -1631,9 +1916,10 @@ impl Player {
                     h.crouch.iter().find(|(g, b, _)| *g == gait && *b == back)
                 })
                 .map(|&(_, _, c)| c);
-            // Carrying someone she is `Carrying`: its gait's clip, whole.
+            // Carrying someone she is `Carrying`: its gait's clip, whole,
+            // the gait by the carry paces ([`carry_gait`]).
             let carried = (self.carrying && !self.aiming)
-                .then(|| self.moves.carry_clip(gait))
+                .then(|| self.moves.carry_clip(carry_gait(self.carry_paces, moved)))
                 .flatten();
             // The jump: a take-off (on the run or standing), the air,
             // and a landing.
@@ -1654,10 +1940,10 @@ impl Player {
                         _ => 0.0,
                     }
                 );
-                let hips = rig
-                    .gait_clip(Gait::Idle)
-                    .map_or(1.0, |i| rig.clips[i].info.hips);
-                rig.animator.play_leveled(clip, hips, act);
+                // As the clip is authored: the 360's action driver keeps
+                // the root of an action that isn't `Driven`, so the
+                // take-off crouches with her feet on the ground.
+                rig.animator.play_action(clip, true, act);
             } else if jump.is_some() {
                 // Out of a take-off the rise is the `Jump` action's.
                 let risen = matches!(self.leap, Leap::Windup(..));
@@ -1689,12 +1975,8 @@ impl Player {
                     None => clips.jump.map(|c| (c, action::JUMP)),
                 };
                 if let Some((clip, act)) = played {
-                    // At the height she stands at, so the take-off's
-                    // crouch doesn't sink her.
-                    let hips = rig
-                        .gait_clip(Gait::Idle)
-                        .map_or(1.0, |i| rig.clips[i].info.hips);
-                    rig.animator.play_leveled(clip, hips, act);
+                    // As the clip is authored, as for the wind-up above.
+                    rig.animator.play_action(clip, true, act);
                 }
             } else {
                 let states = self.moves.states.clone();
@@ -1810,16 +2092,23 @@ impl Player {
             } else {
                 Carry::Low
             };
-            // A bash plays whole, once, then the gait takes over again.
+            // A bash plays once (whole, or over her legs), then the gait
+            // takes over again.
             if let Some(b) = &mut self.bashing {
                 b.time += dt;
-                if b.time + LAND_FADE >= rig.clips[b.clip].info.duration {
+                if action_done(b.time, rig.clips[b.clip].info.duration) {
                     self.bashing = None;
+                }
+            }
+            if let Some((clip, t)) = &mut self.subduing {
+                *t += dt;
+                if action_done(*t, rig.clips[*clip].info.duration) {
+                    self.subduing = None;
                 }
             }
             if let Some((clip, t)) = &mut self.picking {
                 *t += dt;
-                if *t + LAND_FADE >= rig.clips[*clip].info.duration {
+                if action_done(*t, rig.clips[*clip].info.duration) {
                     self.picking = None;
                     // The weapon picked up is in her hands as it ends: no
                     // switch to play (inferred).
@@ -1852,7 +2141,11 @@ impl Player {
             // The aim reference keeps time with a shuffle round alone
             // ([`Rig::shuffling`]).
             rig.shuffling = shuffling.is_some();
-            if self.bashing.is_some() || self.picking.is_some() || self.stopping.is_some() {
+            if self.bashing.is_some_and(|b| !b.layered)
+                || self.picking.is_some()
+                || self.subduing.is_some()
+                || self.stopping.is_some()
+            {
                 rig.two_handed = false;
             } else if let Some((c, _, fresh)) = shuffling {
                 // The shuffle round plays whole, the rifle aimed.
@@ -1872,14 +2165,14 @@ impl Player {
                     rig.gait_clip(Gait::Idle)
                 };
                 rig.two_handed = carry == Carry::Aim && upper.is_some();
-                rig.animator.set_upper(upper.zip(rig.upper.clone()));
+                rig.animator.set_upper(upper.zip(rig.layers.clone()));
             } else if let Some(c) = crouched {
                 // The crouched clip carries her legs and body; moving,
                 // the aim's arms ride over it, as upright.
                 rig.gait = gait;
                 rig.play_gait(c);
                 let upper = (gait != Gait::Idle).then_some(clips.aim).flatten();
-                rig.animator.set_upper(upper.zip(rig.upper.clone()));
+                rig.animator.set_upper(upper.zip(rig.layers.clone()));
                 rig.two_handed = rig.barrel;
             } else if let Some(c) = carried {
                 rig.gait = gait;
@@ -1900,6 +2193,7 @@ impl Player {
                     && !self.aiming
                     && self.bashing.is_none()
                     && self.picking.is_none()
+                    && self.subduing.is_none()
                     && self.throwing.is_none()
                     && self.switching.is_none()
                     && self.reloading.is_none()
@@ -1961,7 +2255,10 @@ impl Player {
             // A weapon switch: what she holds goes away over her upper
             // body, then the next comes up ([`crate::held`]); her pose
             // takes the new class's clips between the two.
-            let free = self.bashing.is_none() && self.picking.is_none() && self.throwing.is_none();
+            let free = self.bashing.is_none()
+                && self.picking.is_none()
+                && self.subduing.is_none()
+                && self.throwing.is_none();
             if self.switching.is_none() && self.in_hand != self.shown && free && swap.is_none() {
                 let s = Switch::new(&self.moves, self.shown, self.in_hand, gait != Gait::Idle)
                     .timed(|c| rig.clips[c].info.duration);
@@ -1984,7 +2281,7 @@ impl Player {
                 if s.swapped() && self.shown != s.to {
                     swap = Some(s.to);
                 }
-                match (s.at(s.time), rig.upper.clone()) {
+                match (s.at(s.time), rig.layers.clone()) {
                     (Phase::Stow(c, t) | Phase::Equip(c, t), Some(mask)) => {
                         rig.animator.upper_at(c, mask, t);
                         rig.two_handed = false;
@@ -1992,8 +2289,45 @@ impl Player {
                     (Phase::Done, _) | (_, None) => switched = true,
                 }
             }
+            // A bash on the upper body, the legs standing as the
+            // locomotion has them.
+            if let Some(b) = self.bashing.filter(|b| b.layered)
+                && let Some(mask) = self.moves.bash_layers.clone()
+            {
+                rig.animator.upper_at(b.clip, mask, b.time);
+                rig.two_handed = false;
+            }
+            // A grenade in hand: the grab, then the hold looped.
+            if let Some(t) = &mut self.grabbing {
+                *t += dt;
+                let t = *t;
+                match grab_clips_of(&self.moves, self.shown.class, self.aiming) {
+                    Some((grab, hold, mask)) => {
+                        let grab_len = rig.clips[grab].info.duration;
+                        let hold_len = rig.clips[hold].info.duration.max(1e-3);
+                        if t < grab_len {
+                            rig.animator.upper_at(grab, mask, t);
+                        } else {
+                            rig.animator.upper_at(hold, mask, (t - grab_len) % hold_len);
+                        }
+                        rig.two_handed = false;
+                    }
+                    None => self.grabbing = None,
+                }
+            }
+            // Setting off the C4, likewise.
+            if let Some((clip, t)) = &mut self.detonating {
+                *t += dt;
+                match self.moves.detonate_layers.clone() {
+                    Some(mask) if *t < rig.clips[*clip].info.duration => {
+                        rig.animator.upper_at(*clip, mask, *t);
+                        rig.two_handed = false;
+                    }
+                    _ => self.detonating = None,
+                }
+            }
             // A throw plays over the upper body, whatever the legs do.
-            match (self.throwing, self.throw_clip, rig.upper.clone()) {
+            match (self.throwing, self.throw_clip, rig.layers.clone()) {
                 (Some(t), Some((clip, _)), Some(mask)) if t < rig.clips[clip].info.duration => {
                     rig.animator.upper_at(clip, mask, t);
                     rig.two_handed = false;
@@ -2007,7 +2341,7 @@ impl Player {
             if let Some((clip, t)) = &mut self.reloading {
                 *t += dt;
                 let busy = self.switching.is_some() || self.throwing.is_some() || !free;
-                match rig.upper.clone() {
+                match rig.layers.clone() {
                     Some(mask) if *t < rig.clips[*clip].info.duration && !busy => {
                         rig.animator.upper_at(*clip, mask, *t);
                         rig.two_handed = false;
@@ -2589,6 +2923,24 @@ impl Player {
 
 #[cfg(test)]
 mod tests {
+    // `Subdue_Start` (0x8225BE88): she stands 1 m clear of the one she
+    // subdues, facing them; without her clip there is no clip time, and
+    // carrying someone she can't.
+    #[test]
+    fn she_subdues_from_a_metre_facing_them() {
+        let mut p = Player::new(3.0, 0.0, 0.0, None);
+        let target = Vec3::new(0.0, 0.0, 0.0);
+        assert_eq!(p.start_subdue(target), None);
+        let at = p.character.position;
+        assert!((Vec3::new(at.x, 0.0, at.z) - Vec3::X * SUBDUE_CLEAR).length() < 1e-5);
+        let ahead = Vec3::new(p.facing.sin(), 0.0, p.facing.cos());
+        assert!((ahead + Vec3::X).length() < 1e-5, "{ahead}");
+        let mut c = Player::new(3.0, 0.0, 0.0, None);
+        c.carrying = true;
+        assert_eq!(c.start_subdue(target), None);
+        assert!((c.character.position.x - 3.0).abs() < 1e-5);
+    }
+
     use super::*;
 
     // 0x824C3158: aiming in, the camera's offsets ease to the aiming rig,
@@ -2646,7 +2998,7 @@ mod tests {
         let off = 3f32.to_radians();
         let target = eye + Vec3::new(off.sin(), 0.05, off.cos()) * 20.0;
         let far_off = eye + Vec3::new(1.0, 0.0, 0.3) * 20.0;
-        p.look_targets = vec![far_off, target];
+        p.look_targets = vec![(1, far_off), (2, target)];
         p.aiming = true;
         p.auto_look(Vec2::ZERO, 1.0 / 60.0);
         assert!((p.yaw - off).abs() < 0.02, "{}", p.yaw);
@@ -2662,6 +3014,40 @@ mod tests {
         p.aiming = false;
         p.auto_look(Vec2::ZERO, 1.0 / 60.0);
         assert!(p.look_lock.is_none());
+    }
+
+    // 0x824BAB40 / 0x824C5098: on foot, a soldier crossing the view is
+    // followed by the camera's yaw, 0.7 of his drift with a rifle (set 0)
+    // and the stick still, 0.2 with it full over. (60 m off, so the eye's
+    // own swing as the camera turns moves his bearing only a little.)
+    #[test]
+    fn the_camera_follows_a_soldier_crossing_the_crosshair() {
+        for (stick, share) in [(0.0, 0.7), (1.0, 0.2)] {
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+            let dt = 1.0 / 60.0;
+            let mut x = 0.0f32;
+            let (mut turned, mut drift) = (0.0, 0.0);
+            for _ in 0..60 {
+                let eye = p.eye();
+                let before = (x - eye.x).atan2(60.0 - eye.z);
+                x += 6.0 * dt;
+                let after = (x - eye.x).atan2(60.0 - eye.z);
+                p.look_targets = vec![(5, Vec3::new(x, eye.y, 60.0))];
+                let yaw = p.yaw;
+                let pull = p.sticky_yaw(0.0, stick, dt);
+                p.yaw += pull;
+                (turned, drift) = (p.yaw - yaw, after - before);
+            }
+            let r = turned / drift;
+            assert!((r - share).abs() < 0.04, "stick {stick}: {r}");
+        }
+        // Driving: none.
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.driving = Some(0);
+        p.look_targets = vec![(5, Vec3::new(1.0, 1.5, 10.0))];
+        assert_eq!(p.sticky_yaw(0.0, 0.0, 1.0 / 60.0), 0.0);
     }
 
     #[test]
@@ -3332,6 +3718,16 @@ mod tests {
         assert_eq!(p.face.weight(FLAP), 0.0);
     }
 
+    /// A bash hands back to her gait when its clip ends (the 360's
+    /// `Complete`), not a tenth of a second before: her rifle `MeleeBash`
+    /// (0.87 s) is still hers at 0.80 s.
+    #[test]
+    fn an_action_plays_to_its_clips_end() {
+        assert!(!action_done(0.80, 0.87));
+        assert!(!action_done(0.86, 0.87));
+        assert!(action_done(0.87, 0.87));
+    }
+
     #[test]
     fn she_staggers_by_a_bash_and_a_blast_but_not_a_bullet() {
         use m2_engine::stagger::{Direction, EXPLOSION, Event, Stagger};
@@ -3424,9 +3820,141 @@ mod tests {
     }
 
     #[test]
+    fn a_bash_with_the_rows_partitions_leaves_her_legs_to_the_locomotion() {
+        let rig = crate::npc::tests::rig();
+        let n = rig.skeleton.name_hashes.len();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.clips.bash = Some((1, 0.3));
+        p.model = Some((crate::npc::tests::empty_model(), rig.clone()));
+        // Whole-body (no partitions): the bash replaces what plays.
+        assert_eq!(p.start_bash(false), Some(0.3));
+        let current = |p: &Player| p.model.as_ref().unwrap().1.animator.current();
+        assert_eq!(current(&p).map(|c| c.0), Some(1));
+        assert_eq!(p.bashing.map(|b| b.layered), Some(false));
+        // With the `Upright` `MeleeBash` row's partitions it doesn't: the
+        // locomotion keeps playing under it.
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.clips.bash = Some((1, 0.3));
+        p.moves.bash_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&vec![true; n]),
+        ));
+        p.model = Some((crate::npc::tests::empty_model(), rig));
+        let before = current(&p);
+        assert_eq!(p.start_bash(false), Some(0.3));
+        assert_eq!(current(&p), before);
+        assert_eq!(p.bashing.map(|b| b.layered), Some(true));
+    }
+
+    #[test]
+    fn she_moves_through_a_high_bash_and_stands_for_a_low_one() {
+        use m2_assets::human_states::{Action, HumanStates, Stance};
+        let action = |name: &str, moves: bool| Action {
+            name: name.to_owned(),
+            flag_0x21: moves,
+            ..Action::default()
+        };
+        let states = HumanStates {
+            stances: vec![Stance {
+                name: "Upright".to_owned(),
+                actions: vec![action("MeleeBash", true), action("MeleeBashLow", false)],
+            }],
+            ..HumanStates::default()
+        };
+        let rig = crate::npc::tests::rig();
+        let n = rig.skeleton.name_hashes.len();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.clips.bash = Some((1, 0.3));
+        p.clips.bash_low = Some((1, 0.3));
+        p.moves.states = Some(std::sync::Arc::new(states));
+        p.moves.bash_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&vec![true; n]),
+        ));
+        p.model = Some((crate::npc::tests::empty_model(), rig));
+        p.start_bash(false);
+        let b = p.bashing.unwrap();
+        assert!(b.moves && b.layered);
+        p.bashing = None;
+        p.start_bash(true);
+        let b = p.bashing.unwrap();
+        assert!(!b.moves && !b.layered);
+    }
+
+    #[test]
+    fn aimed_in_the_crouch_she_grabs_with_the_crouched_rows_clips() {
+        let mut moves = crate::held::tests::moves();
+        moves.grab_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&[true]),
+        ));
+        let class = InHand::default().class;
+        let h = moves.held.iter_mut().find(|h| h.class == class).unwrap();
+        h.grab = [Some(1), Some(3)];
+        h.hold = [Some(2), Some(4)];
+        h.crouch = vec![(Gait::Idle, false, 9)];
+        assert_eq!(
+            grab_clips_of(&moves, class, false).map(|c| (c.0, c.1)),
+            Some((1, 2))
+        );
+        assert_eq!(
+            grab_clips_of(&moves, class, true).map(|c| (c.0, c.1)),
+            Some((3, 4))
+        );
+        // Without the crouched rows' clips, the upright ones.
+        let h = moves.held.iter_mut().find(|h| h.class == class).unwrap();
+        h.grab[1] = None;
+        assert_eq!(
+            grab_clips_of(&moves, class, true).map(|c| (c.0, c.1)),
+            Some((1, 2))
+        );
+    }
+
+    #[test]
+    fn a_grenade_in_hand_goes_once_the_grab_is_over_and_the_button_is_up() {
+        // Let go during the grab: it waits for the grab's end.
+        assert!(!grab_goes(0.2, 0.5, false));
+        // Still held past the grab: she holds it ready.
+        assert!(!grab_goes(2.0, 0.5, true));
+        // Let go after it: it goes.
+        assert!(grab_goes(0.5, 0.5, false));
+        // Without the clips the throw goes at the press, as before.
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.model = Some((crate::npc::tests::empty_model(), crate::npc::tests::rig()));
+        p.moves = crate::held::tests::moves();
+        assert!(!p.start_grab());
+        assert_eq!(p.grab_step(false), None);
+    }
+
+    #[test]
+    fn setting_off_the_c4_plays_over_her_upper_body_by_its_row() {
+        let rig = crate::npc::tests::rig();
+        let n = rig.skeleton.name_hashes.len();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.model = Some((crate::npc::tests::empty_model(), rig));
+        p.moves = crate::held::tests::moves();
+        p.shown = InHand::default();
+        // No row partitions: nothing plays.
+        assert!(!p.start_detonate());
+        p.moves.detonate_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&vec![true; n]),
+        ));
+        // The class held gets a detonate clip.
+        let class = p.shown.class;
+        let held = p.moves.held.iter_mut().find(|h| h.class == class);
+        held.expect("a rifle's moves").detonate = Some(2);
+        assert!(p.start_detonate());
+        assert_eq!(p.detonating, Some((2, 0.0)));
+        // Not while a throw is out.
+        p.detonating = None;
+        p.throwing = Some(0.1);
+        assert!(!p.start_detonate());
+    }
+
+    #[test]
     fn getting_in_leaves_her_aim_and_carry_behind() {
         let mut rig = crate::npc::tests::rig();
-        rig.animator.set_upper(Some((0, vec![true].into())));
+        rig.animator.set_upper(Some((
+            0,
+            std::sync::Arc::new(m2_engine::partition::Layering::from_mask(&[true])),
+        )));
         rig.aim = Some(Vec3::X);
         rig.two_handed = true;
         let mut p = Player::new(0.0, 0.0, 0.0, None);
