@@ -139,6 +139,10 @@ pub struct Rig {
     pub aim_clock: f32,
     /// The clips' events met and not yet taken: (clip, event).
     pub cues: Vec<(usize, usize)>,
+    /// The names of the clips' events met and not yet read by the weapon
+    /// and melee handlers (the 360's event queue 0x83209A20, at most
+    /// [`EVENTS_QUEUED`]; its readers match by name).
+    pub posted: Vec<String>,
     /// A hero's: the name hashes of the clips of the hero's own group.
     pub own: Arc<HashSet<u32>>,
     /// A hero's: the name hashes of the clips only in the other heroes'
@@ -169,6 +173,9 @@ pub struct Rig {
 /// Most clip events a rig keeps for the taking (older ones are dropped:
 /// nobody took them).
 const CUES_KEPT: usize = 16;
+/// The event queue's size (0x83209A20): more are dropped until it is
+/// read.
+const EVENTS_QUEUED: usize = 256;
 
 /// For `hero`: the name hashes of the clips in blocks everyone shares or
 /// in the hero's own group, and of those in the own group.
@@ -337,9 +344,8 @@ struct TableClips {
 /// ([`animation_table::character_clip`]), of the clips on `rig` and not
 /// another hero's. Those replace the slots and gaits; the rest keep
 /// what they were picked by (by name, by speed, or the own group's
-/// after this). Jennifer's footage-matched picks stay: hers are taken
-/// only where the table gives her the clip she has, and logged where it
-/// doesn't. Every gait is logged here, each slot by
+/// after this). Jennifer's are the table's too, as everyone's. Every
+/// gait is logged here, each slot by
 /// [`log_hero_clips`]: "hero clips: <hero>: <slot> <hash> from row ..."
 /// or "... from fallback ...".
 ///
@@ -429,25 +435,12 @@ fn table_clips(
             }
         )
     };
-    let jennifer = hero == Hero::Jennifer;
-    let hash = |i: Option<usize>| i.map(|i| rig.clips[i].hash);
-    // Each key's slot clip as picked by name, for Jennifer's to stay.
-    let had: HashMap<u32, Option<u32>> = npc::FightClips::TABLE_KEYS
-        .iter()
-        .zip(clips.slots())
-        .map(|(&(_, key), (_, i))| (key, hash(i)))
-        .collect();
-    // Her standing take-off was a `DieAnimatedRagdoll` clip, found by
-    // eye: there the table's rise stands, footage-matched or not.
-    // Her stand-in jump was `Swim` `EnterSwim`'s clip; the table's
-    // `InAir` `Jump` is the air's loop the state table leads to.
-    let forced =
-        |key: u32| key == npc::FightClips::TAKEOFF_STILL[0] || key == npc::FightClips::JUMP;
-    let theirs = |key: u32| {
-        let p = resolve(key)?;
-        (!jennifer || forced(key) || had.get(&key).copied().flatten() == Some(p.clip))
-            .then_some(p.clip)
-    };
+    // Jennifer's too: her slot picks by name and footage were not the
+    // 360's where the table gives her a row of her own (ready, take-off,
+    // the landings, the throw, the bashes: each her row's only clip;
+    // examples/gaitcoverage.rs), and the 360's ranking (82410A18,
+    // 82411638) takes that row.
+    let theirs = |key: u32| resolve(key).map(|p| p.clip);
     let mut picked = *clips;
     let settled = picked.by_table(rig, &theirs);
     let mut from = HashMap::new();
@@ -456,11 +449,6 @@ fn table_clips(
             (Some(p), Some(i)) if settled.contains(&i) && rig.clips[i].hash == p.clip => {
                 from.insert(slot, row(&p));
             }
-            (Some(p), _) if jennifer => eprintln!(
-                "hero clips: {hero}: {slot}: the table's {} gives {:08x}: her footage-matched pick stays",
-                row(&p),
-                p.clip
-            ),
             (Some(p), _) => eprintln!(
                 "hero clips: {hero}: {slot}: the table's {} gives {:08x}, which lacks the slot's event",
                 row(&p),
@@ -479,18 +467,22 @@ fn table_clips(
         let g = format!("{gait:?}").to_lowercase();
         let was = rig.gait_clip(gait).map(|i| rig.clips[i].hash);
         match resolve(key).and_then(|p| Some((p, index(p.clip)?))) {
-            // The 360's sprint has no footage-matched pick of hers: the
-            // table's stands.
-            Some((p, i)) if !jennifer || was == Some(p.clip) || gait == Gait::FullSprint => {
+            // Hers too: her footage-matched idle, walk and run were other
+            // characters' rows' clips (Mattias's unarmed idle and rifle
+            // jog, another set's unarmed walk), where the 360's ranking
+            // (82410A18, 82411638) gives her her own rifle rows
+            // (examples/gaitcoverage.rs).
+            Some((p, i)) => {
+                if was != Some(p.clip) {
+                    eprintln!(
+                        "hero clips: {hero}: {g}: the table's {:08x} replaces {}",
+                        p.clip,
+                        shown(was)
+                    );
+                }
                 eprintln!("hero clips: {hero}: {g} {:08x} from {}", p.clip, row(&p));
                 gaits.push((gait, i));
             }
-            Some((p, _)) => eprintln!(
-                "hero clips: {hero}: {g} {} from fallback (by speed; the table's {} gives {:08x}: her footage-matched pick stays)",
-                shown(was),
-                row(&p),
-                p.clip
-            ),
             None => eprintln!(
                 "hero clips: {hero}: {g} {} from fallback (by speed; the table gives nothing for {key:08x})",
                 shown(was)
@@ -754,6 +746,7 @@ impl Rig {
                 skeleton: Arc::new(skeleton),
                 animator: Animator::default(),
                 cues: Vec::new(),
+                posted: Vec::new(),
                 ..self.clone()
             });
         }
@@ -828,6 +821,7 @@ impl Rig {
             scripted: None,
             gait: Gait::Idle,
             cues: Vec::new(),
+            posted: Vec::new(),
             time_scales: self.time_scales.clone(),
         })
     }
@@ -948,6 +942,7 @@ impl Rig {
             animator: Animator::default(),
             gait,
             cues: Vec::new(),
+            posted: Vec::new(),
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
@@ -985,6 +980,7 @@ impl Rig {
             aim_clock: 0.0,
             animator: Animator::default(),
             cues: Vec::new(),
+            posted: Vec::new(),
             ..self.clone()
         };
         rig.set_gait(Gait::Idle);
@@ -1005,7 +1001,15 @@ impl Rig {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        let met = self.cues.len();
         self.animator.events_ahead(dt, &self.clips, &mut self.cues);
+        for &(c, e) in &self.cues[met..] {
+            if self.posted.len() < EVENTS_QUEUED
+                && let Some(ev) = self.clips.get(c).and_then(|c| c.clip.events.get(e))
+            {
+                self.posted.push(ev.name.clone());
+            }
+        }
         let over = self.cues.len().saturating_sub(CUES_KEPT);
         self.cues.drain(..over);
         self.animator.advance(dt);
@@ -3995,6 +3999,8 @@ impl Scene {
             let at = n.character.position + Vec3::Y;
             let heard = n.alive && at.distance(listener) <= reach;
             take(&mut n.rig, at, false, heard);
+            // No handler reads theirs yet.
+            n.rig.posted.clear();
         }
         out
     }

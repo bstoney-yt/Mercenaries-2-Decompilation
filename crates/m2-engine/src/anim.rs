@@ -927,10 +927,9 @@ impl Animator {
             let Some(c) = clips.get(clip) else {
                 return;
             };
-            for (i, e) in c.clip.events.iter().enumerate() {
-                if passes(e.time, c.info.duration, time, dt, looped) {
-                    out.push((clip, i));
-                }
+            let times: Vec<f32> = c.clip.events.iter().map(|e| e.time).collect();
+            for i in collect_events(&times, c.info.duration, time, dt, looped) {
+                out.push((clip, i));
             }
         };
         if let Some(c) = self.current {
@@ -1020,6 +1019,31 @@ impl Animator {
     }
 }
 
+/// The most events a clip player posts in one step (0x8240EE60).
+pub const EVENTS_PER_STEP: usize = 16;
+
+/// The events (indices into `times`) a clip `duration` long posts in the
+/// `dt` seconds of play from `from` (`Anim_CollectEvents` 0x8240EE60):
+/// those with `from <= time < from + dt`, the window wrapped into a looped
+/// clip and running on into its next lap; a looped clip stepped a whole
+/// lap or more posts each event once. At most [`EVENTS_PER_STEP`].
+pub fn collect_events(
+    times: &[f32],
+    duration: f32,
+    from: f32,
+    dt: f32,
+    looped: bool,
+) -> Vec<usize> {
+    let all = looped && duration > 1e-3 && dt >= duration;
+    times
+        .iter()
+        .enumerate()
+        .filter(|&(_, &at)| dt > 0.0 && (all || passes(at, duration, from, dt, looped)))
+        .map(|(i, _)| i)
+        .take(EVENTS_PER_STEP)
+        .collect()
+}
+
 /// Whether an event `at` seconds into a clip `duration` long falls in the
 /// `dt` seconds of play from `from`: in any round of a looped clip.
 fn passes(at: f32, duration: f32, from: f32, dt: f32, looped: bool) -> bool {
@@ -1037,6 +1061,25 @@ fn passes(at: f32, duration: f32, from: f32, dt: f32, looped: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    // The handoff's measure: an event at 0.5 s of a 1 s looped clip fires
+    // in the step from 0.5 (not the one ending there), and again a lap on.
+    #[test]
+    fn an_event_fires_from_its_time_and_again_next_lap() {
+        let e = [0.5f32];
+        assert!(collect_events(&e, 1.0, 0.4, 0.1, true).is_empty());
+        assert_eq!(collect_events(&e, 1.0, 0.5, 0.1, true), [0]);
+        assert_eq!(collect_events(&e, 1.0, 1.5, 0.1, true), [0]);
+        // At most sixteen a step, each once for a whole lap.
+        let many: Vec<f32> = (0..20).map(|k| k as f32 * 0.04).collect();
+        assert_eq!(
+            collect_events(&many, 1.0, 0.0, 2.5, true).len(),
+            EVENTS_PER_STEP
+        );
+        // Not looped: nothing past its end.
+        assert!(collect_events(&e, 1.0, 1.2, 0.5, false).is_empty());
+    }
+
     use super::*;
 
     #[test]

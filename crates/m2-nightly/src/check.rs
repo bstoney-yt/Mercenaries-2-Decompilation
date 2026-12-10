@@ -399,6 +399,9 @@ pub struct Env {
     /// More paths to hide in posted lines (e.g. the checkout).
     pub hide: Vec<PathBuf>,
     pub poll: Duration,
+    /// Put before m2-alpha's own arguments: `--gpu <slot>` with more than
+    /// one GPU ([`gpu::Slots::alpha_args`]).
+    pub gpu_args: Vec<String>,
 }
 
 impl Env {
@@ -429,7 +432,8 @@ fn spawn(env: &Env, spec: &Spec, dir: &Path) -> anyhow::Result<Child> {
     let log = File::create(dir.join(format!("{}.log", spec.name)))?;
     let err = File::create(dir.join(format!("{}.err", spec.name)))?;
     let mut cmd = Command::new(&env.exe);
-    cmd.args(alpha_args(spec, &env.install, dir))
+    cmd.args(&env.gpu_args)
+        .args(alpha_args(spec, &env.install, dir))
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(log)
@@ -575,23 +579,47 @@ pub struct GpuWait {
     pub wait: Duration,
     pub poll: Duration,
     pub stale_seconds: u64,
+    /// The GPU slots; `lock` is the legacy slot's lock file.
+    pub slots: gpu::Slots,
 }
 
-/// Takes the GPU lock once the night window is clear of the whole run
-/// and no other game holds the slot; `Err` says why it gave up.
-pub fn take_gpu(w: &GpuWait, purpose: &str, run_minutes: f64) -> Result<gpu::Lock, String> {
+/// The slots a check may take now, in the order tried: all of them (the
+/// legacy one last, so a caller that only knows `gpu.lock` is kept
+/// waiting least), or, when the run would reach the quiet window, all but
+/// the legacy one, which the nightly autoplay holds then.
+pub fn allowed_slots(slots: &gpu::Slots, reaches_quiet: bool) -> Vec<usize> {
+    let all = slots.order(false);
+    if reaches_quiet {
+        all.into_iter().filter(|&s| s != slots.legacy).collect()
+    } else {
+        all
+    }
+}
+
+/// Takes a GPU slot's lock once no other game runs on that GPU and, for
+/// the legacy slot, the night window is clear of the whole run; `Err`
+/// says why it gave up. Returns the slot taken and its lock.
+pub fn take_gpu(
+    w: &GpuWait,
+    purpose: &str,
+    run_minutes: f64,
+) -> Result<(usize, gpu::Lock), String> {
     let t0 = Instant::now();
     let mut said = String::new();
     loop {
-        let why = if let Some((from, to)) = w.quiet
-            && touches_quiet(
+        let quiet = w.quiet.is_some_and(|(from, to)| {
+            touches_quiet(
                 local_minute(gpu::now_unix(), w.utc_offset_minutes),
                 run_minutes,
                 from,
                 to,
-            ) {
+            )
+        });
+        let order = allowed_slots(&w.slots, quiet);
+        let why = if order.is_empty() {
             "the run would reach the nightly autoplay window".to_string()
-        } else {
+        } else if w.slots.count <= 1 {
+            // One GPU: exactly the old rule (any game holds the slot).
             match gpu::try_lock(&w.lock, purpose, w.stale_seconds) {
                 Err(e) => format!("the GPU lock can't be read: {e}"),
                 Ok(Err(o)) => format!("the GPU lock is held ({})", o.purpose),
@@ -599,10 +627,19 @@ pub fn take_gpu(w: &GpuWait, purpose: &str, run_minutes: f64) -> Result<gpu::Loc
                     let procs = gpu::processes();
                     let held = gpu::busy(&procs, &w.busy);
                     if held.is_empty() {
-                        return Ok(lock);
+                        return Ok((0, lock));
                     }
                     format!("{} is running", held[0].0)
                 }
+            }
+        } else {
+            match gpu::take_slot(&w.lock, &w.slots, &order, purpose, w.stale_seconds, &w.busy) {
+                Err(e) => format!("a GPU lock can't be read: {e}"),
+                Ok(Ok(taken)) => return Ok(taken),
+                Ok(Err(why)) if quiet => {
+                    format!("{why} (GPU {} is the nightly's)", w.slots.legacy)
+                }
+                Ok(Err(why)) => why,
             }
         };
         if why != said {

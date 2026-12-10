@@ -682,6 +682,11 @@ pub struct FightClips {
     pub fall_light: Option<usize>,
     pub fall_heavy: Option<usize>,
     pub subdued: Option<usize>,
+    /// The two sides of a subdue: the taker's `Upright` `SubdueAttacker`
+    /// and the one taken's `KnockedDown` `SubdueDefender`
+    /// ([`FightClips::SUBDUE`], [`FightClips::SUBDUE_DEFENDER`]).
+    pub subdue: Option<usize>,
+    pub subdue_defender: Option<usize>,
 }
 
 /// The clips of the 14 directions a person dies in on foot
@@ -1031,6 +1036,11 @@ impl FightClips {
     pub const FALL_LIGHT: u32 = 0x580a_a328;
     pub const FALL_HEAVY: u32 = 0x1897_ecf1;
     pub const SUBDUED: u32 = 0xf550_757d;
+    /// `Upright` `SubdueAttacker` (handle 1f5c7822) and `KnockedDown`
+    /// `SubdueDefender` (f2a2998a): from samples, each handle's one
+    /// on-foot row (anyone, anything held) gives one clip.
+    pub const SUBDUE: u32 = 0x450c_1354;
+    pub const SUBDUE_DEFENDER: u32 = 0x8a67_3369;
     /// Jennifer's running take-offs (0.93 s, 3.6 m/s), then the
     /// resident's; standing (0.37 s).
     pub const TAKEOFF: [u32; 4] = [0xdaf7_966f, 0x4fdb_3497, 0x0e18_b683, 0x47af_6321];
@@ -1122,6 +1132,8 @@ impl FightClips {
             fall_light: find(Self::FALL_LIGHT),
             fall_heavy: find(Self::FALL_HEAVY),
             subdued: find(Self::SUBDUED),
+            subdue: find(Self::SUBDUE),
+            subdue_defender: find(Self::SUBDUE_DEFENDER),
         }
     }
 
@@ -1601,6 +1613,11 @@ pub struct Npc {
     /// have widened his gun's cone by: as the 360's AI aims and fires
     /// ([`m2_engine::weapons::AimWander`], [`m2_engine::weapons::Bloom`]).
     pub aim_wander: m2_engine::weapons::AimWander,
+    /// His fire control's watch on his target's motion, for the lead
+    /// (0x822C95D8, [`m2_engine::gunner_aim::Watch`]), and whether it is
+    /// her it watches (a new target starts it afresh).
+    pub lead: m2_engine::gunner_aim::Watch,
+    pub lead_on_her: bool,
     pub bloom: m2_engine::weapons::Bloom,
     /// The pace their walking picked this tick ([`m2_engine::on_foot::pace`]):
     /// what the 360 keeps in bits 0x3800 of the character record's +0x3C
@@ -1738,6 +1755,10 @@ pub struct Npc {
     /// A civilian casualty for the scripts' faction manager, since last
     /// taken ([`Npc::civilian_casualty`]).
     pub casualty: bool,
+    /// Worn down to a casualty and not yet knocked down for it: the
+    /// controller's request (+0x17DD bit 3) its next update acts on
+    /// ([`People::casualties_down`]).
+    casualty_down: bool,
     /// Whether their object's labels hold `Civ` (0xDCC8B14D), once the
     /// scripts' world has told (`None`: not known yet).
     pub civ_label: Option<bool>,
@@ -1929,6 +1950,7 @@ pub fn empty_rig() -> Rig {
         shuffling: false,
         aim_clock: 0.0,
         cues: Vec::new(),
+        posted: Vec::new(),
         own: Default::default(),
         foreign: Default::default(),
         theirs: Default::default(),
@@ -2086,6 +2108,7 @@ impl Npc {
             face_seed: uid.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             civ_meter: CIV_METER,
             casualty: false,
+            casualty_down: false,
             civ_label: None,
             scared: None,
             stagger: None,
@@ -2150,6 +2173,8 @@ impl Npc {
             alert: false,
             fires: false,
             aim_wander: Default::default(),
+            lead: Default::default(),
+            lead_on_her: true,
             bloom: Default::default(),
             pace_now: m2_engine::on_foot::Pace::Still,
             rammed: 0.0,
@@ -2437,24 +2462,27 @@ impl Npc {
 
     /// A civilian hit for `damage`: their casualty meter runs down, and
     /// once it drops under 1 they count as a civilian casualty and are
-    /// knocked down for about 5 s (never halved).
+    /// asked to be knocked down ([`People::casualties_down`]).
     ///
     /// From the 360 code: an AI person whose labels hold `Civ` (0xDCC8B14D)
     /// has its controller's +0x17DC bit 0 set (0x822D7D50) and +0x1754 set
     /// to 100 (0x820D9F18). Each damage event (0x82289650 → 0x822D9990)
-    /// takes its amount from that meter while the person is not limp
-    /// (`FULL`), the meter is at least 1 and the controller's +0xFF4 is
-    /// clear. When it falls under 1 the engine calls the faction manager's
-    /// script (`MrxFactionManager`, hash 0xB2CEC5F5) `ResolveCivCasualty`
-    /// (0x823094F0, three arguments from the damage), and the
-    /// controller's update (0x822D9C10)
-    /// knocks them down (`KnockDown`, time down 0x82423848(5.0, not
-    /// disguised)) unless they are already limp.
+    /// takes its amount from that meter while the person is not limp (the
+    /// state record, table 0x83657B94, is not `full`), the meter is at
+    /// least 1 and the controller's +0xFF4 is 0. +0xFF4 is the vehicle
+    /// they ride (it is what the driver test 0x822D2E80 and the seat check
+    /// 0x822EBF58 are given, with the seat at +0xFF8), so riders' meters
+    /// stay whole; the port takes riders out of `npcs` while aboard
+    /// ([`People::board`]), so everyone here has it 0. When the meter falls
+    /// under 1 the request bit (+0x17DD, bits 3 and 4 cleared, 3 set) is
+    /// raised and the faction manager's script (`MrxFactionManager`, hash
+    /// 0xB2CEC5F5) gets `ResolveCivCasualty(nil, nil, attacker)`
+    /// (0x823094F0; two nils pushed, then the damage's attacker,
+    /// 0x822F1FB0). The call is made by the mission ([`Npc::casualty`]).
     /// The meter is theirs whose object's labels hold `Civ` as the 360
     /// finds it (the object's labels, table 0x83653C4C; [`Npc::civ_label`]);
     /// where the scripts' world has not told, the people of no faction
-    /// who are not soldiers (inferred). +0xFF4 is not modelled. The call
-    /// is made by the mission ([`Npc::casualty`]).
+    /// who are not soldiers (inferred).
     fn civilian_casualty(&mut self, damage: f32) {
         let civ = self
             .civ_label
@@ -2469,18 +2497,7 @@ impl Npc {
         if self.civ_meter >= 1.0 || self.hp <= 0.0 {
             return;
         }
-        let seed = &mut self.face_seed;
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
-        let r = (*seed >> 40) as f32 / (1u64 << 24) as f32;
-        let seconds =
-            m2_engine::melee::knockdown_seconds(m2_engine::durability::KNOCKDOWN_SECONDS, false, r);
-        eprintln!(
-            "people: {:08x} civilian casualty: down {seconds:.1} s",
-            self.spawn.unwrap_or(0)
-        );
-        self.knock_down_for(seconds, Vec3::ZERO);
+        self.casualty_down = true;
         self.casualty = true;
     }
 
@@ -2943,14 +2960,21 @@ impl Npc {
         }
     }
 
-    /// Subdued where they lie (the player's `Subdue`): false if they
-    /// aren't down to be.
-    pub fn subdue(&mut self) -> bool {
-        if !matches!(self.down, Some(Down::Falling(_) | Down::Knocked(_))) {
+    /// Subdued where they lie (the player's `Subdue`), over `seconds`
+    /// (how long her `SubdueAttacker` clip lasts: from the 360 code,
+    /// `Subdue_Finish` 0x8225C070 runs when it ends; without it,
+    /// [`SUBDUE_SECONDS`], invented): false if they aren't lying down
+    /// (`Subdue_Start` 0x8225BE88 takes only `KnockedDown` `Idle`).
+    pub fn subdue(&mut self, seconds: Option<f32>) -> bool {
+        if !matches!(self.down, Some(Down::Knocked(_))) {
             return false;
         }
-        self.down = Some(Down::Subduing(SUBDUE_SECONDS));
+        self.down = Some(Down::Subduing(seconds.unwrap_or(SUBDUE_SECONDS)));
         // `KnockedDown` `SubdueDefender` is a clip's (mode `NONE`).
+        if let Some(c) = self.clips.subdue_defender {
+            self.rig.animator.play_once(c);
+            self.rig.animator.seek(0.0);
+        }
         self.rise = true;
         true
     }
@@ -3490,6 +3514,20 @@ impl Npc {
     /// in a fight, where he keeps turning to her), and nothing static
     /// between, all the way to it (the car she sits in is no static
     /// surface, so it does not hide her).
+    /// Whether he saw her at his last look (the port looks every
+    /// [`LOOK_EVERY`] s; the 360's fire control leads a target seen within
+    /// 0.1 s, which the port's looks can't tell apart: inferred).
+    pub fn just_saw(&self) -> bool {
+        self.last_seen.is_some() && self.unseen < LOOK_EVERY * 1.5
+    }
+
+    /// He sees her at `at` this moment.
+    #[cfg(test)]
+    pub fn saw_for_test(&mut self, at: Vec3) {
+        self.last_seen = Some(at);
+        self.unseen = 0.0;
+    }
+
     pub fn sees(&self, physics: &Physics, target: Vec3, any_way: bool) -> bool {
         self.sees_past(physics, target, any_way, None)
     }
@@ -7976,6 +8014,30 @@ impl People {
         }
     }
 
+    /// Knocks down the civilians worn down to a casualty since the last
+    /// update, unless limp or dead by now: the controller's update
+    /// (0x822D9C10) on the request bit, `KnockDown` for
+    /// 0x82423848(5, not a player): about 5 s spread by one draw of the
+    /// engine's random numbers `rng` (stream 1, 0x8215E260(1), the stream
+    /// the other knockdowns draw from).
+    pub fn casualties_down(&mut self, rng: &mut m2_game::script_math::EngineRng) {
+        for n in &mut self.npcs {
+            if !std::mem::take(&mut n.casualty_down) || !n.alive || n.ragdoll.is_some() {
+                continue;
+            }
+            let seconds = m2_engine::melee::knockdown_seconds(
+                m2_engine::durability::KNOCKDOWN_SECONDS,
+                false,
+                rng.unit(),
+            );
+            eprintln!(
+                "people: {:08x} civilian casualty: down {seconds:.1} s",
+                n.spawn.unwrap_or(0)
+            );
+            n.knock_down_for(seconds, Vec3::ZERO);
+        }
+    }
+
     /// The person the scripts made as `entity` ([`People::scripted_spawn`])
     /// is seated at once, before they came into play (a soldier
     /// delivery's riders, made with their helicopter in the air): aboard
@@ -9918,6 +9980,8 @@ pub(crate) mod tests {
             hint: None,
             pellets: 1,
             aim_ai: 15f32.to_radians(),
+            speed: 0.0,
+            fall: 0.0,
         };
         people.add_kind(kind("Carmona", true));
         people.add_kind(PersonKind {
@@ -10278,6 +10342,8 @@ pub(crate) mod tests {
             hint: None,
             pellets: 1,
             aim_ai: 15f32.to_radians(),
+            speed: 0.0,
+            fall: 0.0,
         }
     }
 
@@ -12470,9 +12536,18 @@ pub(crate) mod tests {
         n.soldier = false;
         n.faction = None;
         n.hurt(60.0, Vec3::ZERO);
-        assert!(n.down.is_none());
+        assert!(n.down.is_none() && !n.casualty);
         n.hurt(39.5, Vec3::ZERO);
-        assert!(n.down.is_some(), "{}", n.civ_meter);
+        // A casualty at once; knocked down on the next update, by the
+        // engine's stream.
+        assert!(n.casualty && n.casualty_down && n.down.is_none());
+        let mut people = People::default();
+        people.npcs.push(n);
+        let mut rng = m2_game::script_math::EngineRng::default();
+        people.casualties_down(&mut rng);
+        let n = &people.npcs[0];
+        assert!(n.down.is_some() && !n.casualty_down, "{}", n.civ_meter);
+        assert!(n.knocked_for.is_some_and(|s| (4.0..=6.0).contains(&s)));
         let mut s = Npc::new(
             0,
             &rig(),
@@ -12484,7 +12559,7 @@ pub(crate) mod tests {
         s.hp = 1000.0;
         s.soldier = true;
         s.hurt(200.0, Vec3::ZERO);
-        assert!(s.down.is_none());
+        assert!(s.down.is_none() && !s.casualty_down);
     }
 
     /// A path spawner's person starts on its route's curve: at the ends
@@ -12714,13 +12789,20 @@ pub(crate) mod tests {
         assert_eq!(n.human_state(), "KnockedDown.Getup");
         step(&mut n, GETUP_SECONDS + 0.1, &mut rng);
         assert_eq!(n.human_state(), "Upright.Idle");
-        // Standing, he can't be subdued; down, he can, for good.
-        assert!(!n.subdue());
+        // Standing, he can't be subdued, nor while he falls (the 360
+        // takes only `KnockedDown` `Idle`); lying, he can, for good, for
+        // as long as her `SubdueAttacker` clip lasts.
+        assert!(!n.subdue(None));
         n.knock_down();
+        assert!(!n.subdue(None));
         step(&mut n, FALL_SECONDS + 0.1, &mut rng);
-        assert!(n.subdue());
+        assert!(n.subdue(Some(2.5)));
         assert_eq!(n.human_state(), "KnockedDown.SubdueDefender");
-        step(&mut n, SUBDUE_SECONDS + KNOCKED_SECONDS + 1.0, &mut rng);
+        step(&mut n, 2.4, &mut rng);
+        assert_eq!(n.human_state(), "KnockedDown.SubdueDefender");
+        step(&mut n, 0.2, &mut rng);
+        assert_eq!(n.human_state(), "Subdued.Idle");
+        step(&mut n, KNOCKED_SECONDS + 1.0, &mut rng);
         assert_eq!(n.human_state(), "Subdued.Idle");
         // Carried, and put down again.
         assert!(n.carry(true));

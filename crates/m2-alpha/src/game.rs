@@ -298,6 +298,10 @@ pub struct Game {
     /// name ([`crate::ride`]); while she rides any other, or none is
     /// given, she sits at the wheel.
     pub ride: Option<(usize, u32)>,
+    /// The vehicle and seat she asked to stow the prisoner she carries
+    /// in, with the use key at its entrance (`StowHvt`), for the mission
+    /// to seat them ([`crate::ride::stow_seat`]).
+    pub stow: Option<(usize, u32)>,
     /// Her getting in or out by the clips, under way ([`crate::boarding`]).
     pub boarding: Option<crate::boarding::Boarding>,
     /// A helicopter's bail-out prompt ([`crate::action_prompt::ExitConfirm`]).
@@ -669,6 +673,7 @@ impl Game {
             social: Default::default(),
             climb: None,
             ride: None,
+            stow: None,
             boarding: None,
             exit_confirm: Default::default(),
             seat_locks: [true; 3],
@@ -1697,6 +1702,20 @@ impl Game {
                                 log_entry(physics, v, player, entrance, b.as_ref());
                                 Some((i, b?, entrance))
                             });
+                            // Carrying a prisoner, she doesn't get in: the use
+                            // key at an entrance with a free seat stows them
+                            // there (`StowHvt`, 0x824333E0), else does nothing.
+                            let boarding = match boarding {
+                                Some((i, _, entrance)) if player.carrying => {
+                                    let v = &scene.vehicles[i];
+                                    self.stow =
+                                        crate::ride::stow_seat(crate::ride::Ride::of(v), entrance)
+                                            .map(|seat| (i, seat));
+                                    eprintln!("enter: she stows her prisoner: {:?}", self.stow);
+                                    None
+                                }
+                                other => other,
+                            };
                             // Swimming 3 m or more off a dive entrance, she
                             // dives for it (0x8229F890).
                             let dive = boarding.as_ref().and_then(|(i, _, entrance)| {
@@ -3628,21 +3647,71 @@ impl Game {
         Some(SaveGame::of(self.scene.hero))
     }
 
-    /// The world's part of a load, as the 360 does it before the scripts
-    /// are handed their data (from the 360 code: `0x8230C740` puts every
-    /// player out of her seat, `0x822A1280`, and leaves the rest to the
-    /// scripts' `LoadSingleton`): she is put on foot where she is.
+    /// The world's part of a load, the retry's included, as the 360 does
+    /// it before the scripts are handed their data (from the 360 code:
+    /// the reset 0x8230C740, in its order): the pursuit given up
+    /// (0x82236410 restores its defaults), her camera's modifiers zeroed
+    /// (`Camera_ResetModifiers` 0x824BB868), she is put on foot where she
+    /// is and out of survival mode (0x822A1280, 0x8243AED8), the rounds in
+    /// flight dropped (`World_ClearRemovalList` 0x822975E0) and the
+    /// effects with them (the library's reset). The rest is the scripts'
+    /// `LoadSingleton`. The AI agents' reset (0x822F8868), the helicopter
+    /// waves (0x8223B390) and the scripts' spawns among the transients
+    /// (`World_RemoveTransients` 0x82211670) are the script side's
+    /// (`ScriptWorld::reset_for_load`); its removals reach here as
+    /// `Command::Remove` ahead of this. Not ported: the engine's own
+    /// transients here (traffic, passers-by, debris). Logs what went.
     pub fn reset_for_load(&mut self) {
-        let Some(player) = &mut self.scene.player else {
-            return;
-        };
-        if player.driving.take().is_some() {
-            let at = player.character.position;
-            player.drop_at(at);
+        let chased = self.scene.people.pursuit.len();
+        self.scene.people.pursuit.clear();
+        self.support.shake.reset();
+        self.support.shake_at.clear();
+        self.shake_view = Default::default();
+        let seated = self
+            .scene
+            .player
+            .as_ref()
+            .is_some_and(|p| p.driving.is_some());
+        if let Some(player) = &mut self.scene.player {
+            if player.driving.take().is_some() {
+                let at = player.character.position;
+                player.drop_at(at);
+            }
+            player.chase_target = None;
+            self.ride = None;
+            self.on_foot = true;
         }
-        player.chase_target = None;
-        self.ride = None;
-        self.on_foot = true;
+        let survival = std::mem::take(&mut self.combat.survival);
+        self.combat.survival_beat = false;
+        let rounds = self.combat.drop_rounds();
+        let effects = self
+            .scene
+            .particles
+            .as_mut()
+            .map_or(0, crate::particles::ParticleDraw::drop_all);
+        eprintln!(
+            "load reset: {chased} pursuits given up, camera modifiers zeroed, seated {seated}, \
+             survival {survival}, {rounds} rounds and {effects} effects dropped"
+        );
+    }
+
+    /// The entrance of vehicle `guid` nearest `her` that has a seat free
+    /// for a prisoner ([`crate::ride::stow_seat`]), and the vehicle's
+    /// centre, world space (for the checks that drive her).
+    pub fn stow_entrance(&self, guid: u32, her: Vec3) -> Option<(Vec3, Vec3)> {
+        let w = self.scene.world.as_ref()?;
+        let v = self.scene.vehicles.iter().find(|v| v.guid == Some(guid))?;
+        let at = w.physics.vehicle_transform(v.id?)?;
+        let door = v
+            .spec
+            .entrances
+            .iter()
+            .filter(|(e, _)| {
+                crate::ride::stow_seat(crate::ride::Ride::of(v), Some(e.name)).is_some()
+            })
+            .map(|(_, local)| at.transform_point3(*local))
+            .min_by(|a, b| a.distance(her).total_cmp(&b.distance(her)))?;
+        Some((door, at.w_axis.truncate()))
     }
 
     /// Parking is finished: every vehicle loaded is parked, or the search
@@ -3708,23 +3777,30 @@ impl Game {
                 &[],
                 None,
             )
-            .map(|(i, entrance)| {
+            .and_then(|(i, entrance)| {
                 let db = &w.index.template_db;
                 let v = &self.scene.vehicles[i];
                 let spec = &v.spec;
-                let action = crate::action_prompt::vehicle_action(&approach(
-                    db,
-                    &self.scene.people,
-                    v,
-                    entrance,
-                ));
+                // Carrying a prisoner: `StowHvt` where a seat is free, else
+                // nothing (`Player_PickUseAction` 0x82432F68).
+                let action = if p.carrying {
+                    crate::ride::stow_seat(crate::ride::Ride::of(v), entrance)?;
+                    crate::action_prompt::Action::StowHvt
+                } else {
+                    crate::action_prompt::vehicle_action(&approach(
+                        db,
+                        &self.scene.people,
+                        v,
+                        entrance,
+                    ))
+                };
                 let key = db.localized_keys(&spec.label, spec.model).first().copied();
-                (
+                Some((
                     vehicle_name(db, strings, &spec.label, spec.model),
                     action.kind(),
                     action.text(key),
                     entrance_place(&w.physics, v, entrance),
-                )
+                ))
             }),
             _ => None,
         };
