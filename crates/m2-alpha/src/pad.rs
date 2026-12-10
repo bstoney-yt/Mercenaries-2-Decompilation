@@ -394,6 +394,11 @@ pub struct Pad {
     pub heli_camera: m2_engine::pad_camera::HeliLook,
     /// She is aiming in: the camera's aimed presets.
     pub aiming: bool,
+    /// The aim assist has someone in view to pull toward (0x824C42E0's
+    /// candidates, [`crate::player::Player::look_targets`]): the base
+    /// ramp's target ([`m2_engine::pad_camera::LookCamera::step`]).
+    /// Inferred: that 0x824C5200's flag for the ramp is this.
+    pub assist_target: bool,
     /// The held item's camera row ([`m2_engine::pad_camera::camera_row`]),
     /// and her pitch now, radians (the camera's 0..1 is found from it).
     pub camera_row: usize,
@@ -615,6 +620,14 @@ impl Pad {
         ] {
             input.set_stick_push(action, push > PUSH);
         }
+        // The stick's length the aim assist reads on foot (0x824C5098).
+        input.look_stick = if mode == Mode::OnFoot && self.turret_tuning.is_none() {
+            let [x, y] = s.right_raw;
+            let [x, y] = m2_engine::pad_camera::stick(x, y);
+            x.hypot(y)
+        } else {
+            0.0
+        };
         // Look. On foot as the 360's camera turns ([`look_on_foot`]);
         // elsewhere squared, so small pushes aim finely.
         if let Some(t) = self.turret_tuning {
@@ -687,7 +700,7 @@ impl Pad {
             sens,
             self.camera_row,
             self.aiming,
-            false,
+            self.assist_target,
             dt,
         );
         // The camera's 0..1 moved, through its offsets' angles.
