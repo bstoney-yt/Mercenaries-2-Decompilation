@@ -1755,17 +1755,6 @@ const HOLD: f32 = 3.0;
 /// Left to itself, a tank rolling faster than this (m/s) slows at
 /// [`HOLD`], then holds with every wheel as hard as the handbrake.
 const PARKED_FAST: f32 = 3.0;
-/// How far a ragdoll's limb may drift off its joint before it is put
-/// back, metres.
-///
-/// Invented, measured in game (GurCon005, 33-38 dead bodies): a corpse
-/// lying on the ground rests with its upper-body joints about 3.5 cm
-/// off (rapier's joint solve under gravity and ground contact). At 2 cm
-/// the hold moved those limbs back on nearly every step, so they never
-/// lay still and never slept (26 of 33 awake). At 10 cm 9 of 38 stay
-/// awake and no joint opens past 10.5 cm; with no hold at all 23 joints
-/// came apart by more than 30 cm.
-const RAGDOLL_SLACK: f32 = 0.10;
 
 /// The ragdoll's joint motor (from the 360 code: the human ragdoll's
 /// builder 0x8218F980 makes one Havok position motor, 0x8262D0D8, that
@@ -3857,9 +3846,6 @@ struct Ragdoll {
     bodies: Vec<Option<r::RigidBodyHandle>>,
     /// The roots follow the first limb: (root, limb, root from limb).
     roots: Vec<(usize, usize, Mat4)>,
-    /// Each limb's joint: (limb, the limb it hangs from, where in that
-    /// limb), parents first.
-    joints: Vec<(usize, usize, Vec3)>,
     /// The joints' handles, where they carry limits (a ragdoll built from
     /// the game's, [`Physics::add_asset_ragdoll`]).
     joint_handles: Vec<r::ImpulseJointHandle>,
@@ -3914,9 +3900,6 @@ pub struct Physics {
     controller: KinematicCharacterController,
     vehicles: Vec<Option<VehicleBody>>,
     ragdolls: Vec<Option<Ragdoll>>,
-    /// Whether [`hold_ragdolls_together`](Self::hold_ragdolls_together)
-    /// runs (on; off only to measure what it holds).
-    hold_ragdolls: bool,
     /// The game's human ragdoll ([`Physics::set_human_ragdoll`]): every
     /// person's bodies and joints, where loaded.
     human_ragdoll: Option<std::sync::Arc<m2_assets::ragdoll::HumanRagdoll>>,
@@ -4011,7 +3994,6 @@ impl Physics {
             controller,
             vehicles: Vec::new(),
             ragdolls: Vec::new(),
-            hold_ragdolls: true,
             human_ragdoll: None,
             debris: Vec::new(),
             prop_rest: HashMap::new(),
@@ -4343,9 +4325,8 @@ impl Physics {
     /// ever a dead body's limbs; they are taken here to keep it on.
     ///
     /// Before, rapier's speed test kept them awake for good: a limb lying
-    /// a few centimetres off its joint is moved back each step
-    /// ([`hold_ragdolls_together`](Self::hold_ragdolls_together)) and
-    /// spins on the spot (GurCon005 after 540 s: 108 of 113 dead bodies
+    /// a few centimetres off its joint was moved back each step (by a
+    /// joint hold since removed) and spun on the spot (GurCon005 after 540 s: 108 of 113 dead bodies
     /// awake, 1,296 limbs, the physics step most of the game's tick).
     fn rest_ragdolls(&mut self, dt: f32) {
         let now = self.time + dt;
@@ -4485,9 +4466,6 @@ impl Physics {
             &(),
         );
         self.cap_ragdoll_speeds();
-        if self.hold_ragdolls {
-            self.hold_ragdolls_together();
-        }
         self.settle_debris();
     }
 
@@ -5258,12 +5236,6 @@ impl Physics {
         }
     }
 
-    /// Turns the invented joint hold ([`hold_ragdolls_together`](Self::hold_ragdolls_together))
-    /// on or off, to measure what it holds (on by default).
-    pub fn set_hold_ragdolls(&mut self, on: bool) {
-        self.hold_ragdolls = on;
-    }
-
     /// Whether ragdoll `id`'s joint motors are on.
     pub fn ragdoll_powered(&self, id: RagdollId) -> Option<bool> {
         Some(self.ragdolls.get(id.0)?.as_ref()?.powered.is_some())
@@ -5378,50 +5350,6 @@ impl Physics {
                 if let Some(b) = self.world.bodies.get_mut(h) {
                     let push = spin_push(axis, pivot, vec3(b.center_of_mass()), b.mass(), dt);
                     b.apply_impulse(vector(push), true);
-                }
-            }
-        }
-    }
-
-    /// Puts each limb back on its joint where the solver let it drift (a
-    /// hard landing or a car can pull joints apart), and takes away the
-    /// speed it was drifting off with.
-    ///
-    /// Invented, a workaround for rapier's solver: the 360 has no such
-    /// correction (its limp body's update, 0x82190470, moves no bone);
-    /// Havok's solver holds its joints alone. Without it rapier lets a
-    /// thrown body's joints drift apart by metres.
-    fn hold_ragdolls_together(&mut self) {
-        for doll in self.ragdolls.iter().flatten() {
-            for &(limb, on, anchor) in &doll.joints {
-                let (Some(lh), Some(oh)) = (doll.bodies[limb], doll.bodies[on]) else {
-                    continue;
-                };
-                let Some(parent) = self.world.bodies.get(oh) else {
-                    continue;
-                };
-                let p = parent.position();
-                let want = vec3(p.translation) + Quat::from_array(p.rotation.to_array()) * anchor;
-                let parent_v = vec3(parent.linvel());
-                let Some(b) = self.world.bodies.get_mut(lh) else {
-                    continue;
-                };
-                // Asleep, its island lies still: moving it would wake it
-                // ([`rest_ragdolls`](Self::rest_ragdolls)).
-                if b.is_sleeping() {
-                    continue;
-                }
-                let here = vec3(b.translation());
-                let off = here - want;
-                if off.length() < RAGDOLL_SLACK {
-                    continue;
-                }
-                b.set_translation(vector(want), true);
-                let dir = off.normalize();
-                let v = vec3(b.linvel());
-                let apart = (v - parent_v).dot(dir);
-                if apart > 0.0 {
-                    b.set_linvel(vector(v - dir * apart), true);
                 }
             }
         }
@@ -7950,7 +7878,7 @@ impl Physics {
             insert_collider(
                 &mut self.world,
                 shape
-                    .mass(bone.mass)
+                    .mass(bone.built_mass())
                     .friction(bone.friction)
                     .collision_groups(groups),
                 Some(body),
@@ -7959,7 +7887,6 @@ impl Physics {
             handles.push(body);
         }
         let bind = |b: usize| Mat4::from_cols_array(&doll.bones[b].bind);
-        let mut joints = Vec::new();
         let mut joint_handles = Vec::new();
         for j in &doll.joints {
             // The holding bone (the joint's owner) and the one it holds to.
@@ -8003,7 +7930,6 @@ impl Physics {
                 handles[owner],
                 joint,
             ));
-            joints.push((node_of[owner], node_of[other], anchor));
         }
         let locals = (0..n)
             .map(|i| match parents[i].filter(|&p| p < n) {
@@ -8028,7 +7954,6 @@ impl Physics {
             locals,
             bodies,
             roots,
-            joints,
             joint_handles,
             age: 0.0,
             powered: None,
@@ -8044,6 +7969,28 @@ impl Physics {
             offsets,
         }));
         Some(RagdollId(self.ragdolls.len() - 1))
+    }
+
+    /// How far apart the two ends of ragdoll `id`'s most separated joint
+    /// are, metres: each joint's pivot as its first body carries it
+    /// against as its second does (0 where every joint holds).
+    pub fn ragdoll_joint_gap(&self, id: RagdollId) -> Option<f32> {
+        let doll = self.ragdolls.get(id.0)?.as_ref()?;
+        let mut worst = 0.0f32;
+        for &h in &doll.joint_handles {
+            let j = self.world.impulse_joints.get(h)?;
+            let at = |b: r::RigidBodyHandle, f: &r::Pose| -> Option<Vec3> {
+                let p = self.world.bodies.get(b)?.position();
+                Some(
+                    vec3(p.translation)
+                        + Quat::from_array(p.rotation.to_array()) * vec3(f.translation),
+                )
+            };
+            let a = at(j.body1(), &j.data.local_frame1)?;
+            let b = at(j.body2(), &j.data.local_frame2)?;
+            worst = worst.max(a.distance(b));
+        }
+        Some(worst)
     }
 
     /// The limits of ragdoll `id`'s joints, radians, about each joint's
@@ -8116,7 +8063,6 @@ impl Physics {
             r::InteractionTestMode::And,
         );
         let mut bodies: Vec<Option<r::RigidBodyHandle>> = vec![None; n];
-        let mut joints = Vec::new();
         // Parents come before their children.
         for i in 0..n {
             let Some(parent) = parents[i].filter(|&p| p < n) else {
@@ -8178,7 +8124,6 @@ impl Physics {
             });
             if let Some((a, other)) = on.and_then(|a| Some((a, bodies[a]?))) {
                 let anchor = at[a].1.inverse() * (p - at[a].0);
-                joints.push((i, a, anchor));
                 self.world.insert_impulse_joint(
                     other,
                     body,
@@ -8212,7 +8157,6 @@ impl Physics {
             locals,
             bodies,
             roots,
-            joints,
             joint_handles: Vec::new(),
             age: 0.0,
             powered: None,
@@ -10847,7 +10791,7 @@ mod tests {
         let masses = p.ragdoll_masses(id).unwrap();
         assert_eq!(masses.iter().map(|m| m.0).collect::<Vec<_>>(), [1, 2, 3]);
         let total: f32 = masses.iter().map(|m| m.1).sum();
-        assert!((total - doll.mass()).abs() < 1e-3, "{total}");
+        assert!((total - doll.built_mass()).abs() < 1e-3, "{total}");
         assert!((masses[2].1 - 17.4).abs() < 1e-3);
         let r = |v: f32| v.to_radians();
         let limits = p.ragdoll_joint_limits(id).unwrap();
@@ -10897,21 +10841,8 @@ mod tests {
             .iter()
             .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)))
             .collect();
-        // Each joint's error as built: the limb's pivot (its origin here)
-        // against the joint's anchor in the limb it hangs from.
-        let error = |p: &Physics, id: RagdollId| {
-            let d = p.ragdolls[id.0].as_ref().unwrap();
-            d.joints
-                .iter()
-                .map(|&(limb, on, anchor)| {
-                    let at = |i: usize| *p.world.bodies[d.bodies[i].unwrap()].position();
-                    let (o, l) = (at(on), at(limb));
-                    let want =
-                        vec3(o.translation) + Quat::from_array(o.rotation.to_array()) * anchor;
-                    (vec3(l.translation) - want).length()
-                })
-                .fold(0.0f32, f32::max)
-        };
+        // Each joint's error as built: its two ends apart.
+        let error = |p: &Physics, id: RagdollId| p.ragdoll_joint_gap(id).unwrap();
         let mut p = ready();
         p.set_human_ragdoll(std::sync::Arc::new(doll));
         let id = p.add_ragdoll_named(&hashes, &parents, &nodes, Some(&inverse_bind), Vec3::ZERO);
@@ -10973,45 +10904,6 @@ mod tests {
         p.push_ragdoll(id, Vec3::new(0.0, 2.0, 0.0));
         p.step(DT);
         assert!(!asleep(&p), "a push wakes it");
-    }
-
-    /// A limb resting a few centimetres off its joint (as a corpse's upper
-    /// body lies in game) is left alone, so it can lie still and sleep;
-    /// one pulled further off is put back on its joint.
-    #[test]
-    fn the_joint_hold_leaves_a_resting_limb_and_catches_one_pulled_off() {
-        let mut p = ready();
-        p.set_human_ragdoll(std::sync::Arc::new(leg_doll()));
-        let hashes = [0x100, 0x101, 0x102, 0x103];
-        let parents = [None, Some(0), Some(1), Some(2)];
-        let nodes: Vec<Mat4> = [1.2, 1.0, 0.9, 0.5]
-            .iter()
-            .map(|&y| Mat4::from_translation(Vec3::new(0.0, y, 0.0)))
-            .collect();
-        let id = p.add_ragdoll_named(&hashes, &parents, &nodes, None, Vec3::ZERO);
-        let (limb, on, anchor) = p.ragdolls[id.0].as_ref().unwrap().joints[0];
-        let handle = |n: usize| p.ragdolls[id.0].as_ref().unwrap().bodies[n].unwrap();
-        let (lh, oh) = (handle(limb), handle(on));
-        let joint = |p: &Physics| {
-            let o = p.world.bodies[oh].position();
-            vec3(o.translation) + Quat::from_array(o.rotation.to_array()) * anchor
-        };
-        let pull = |p: &mut Physics, by: f32| {
-            let at = joint(p) + Vec3::new(by, 0.0, 0.0);
-            p.world.bodies[lh].set_translation(vector(at), true);
-        };
-        pull(&mut p, 0.05);
-        let before = vec3(p.world.bodies[lh].translation());
-        p.hold_ragdolls_together();
-        assert_eq!(
-            vec3(p.world.bodies[lh].translation()),
-            before,
-            "5 cm off: left"
-        );
-        pull(&mut p, 0.30);
-        p.hold_ragdolls_together();
-        let off = (vec3(p.world.bodies[lh].translation()) - joint(&p)).length();
-        assert!(off <= RAGDOLL_SLACK + 1e-4, "30 cm off: put back, {off}");
     }
 
     /// From the 360 code (0x82428910): the bone nearest the point takes
@@ -11171,7 +11063,11 @@ mod tests {
         {
             let doll = p.ragdolls[id.0].as_ref().unwrap();
             let limbs = doll.bodies.iter().flatten().count();
-            assert_eq!(doll.joints.len(), limbs - 1, "every limb but one joined");
+            assert_eq!(
+                p.world.impulse_joints.len(),
+                limbs - 1,
+                "every limb but one joined"
+            );
         }
         for k in 0..240 {
             if k == 60 {
