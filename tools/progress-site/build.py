@@ -696,7 +696,7 @@ NAV = [
     ("systems.html", "Systems"),
     ("timeline.html", "Timeline"),
     ("join.html", "Join"),
-    ("contribute.html", "Map functions"),
+    ("contribute.html", "Help out"),
 ]
 
 
@@ -1257,7 +1257,7 @@ def build_contribute(d: dict) -> str:
         guide_src = f'<p class="note">Rendered from <a href="{esc(repo)}/blob/main/docs/CONTRIBUTING-RE.md">docs/CONTRIBUTING-RE.md</a>.</p>'
     else:
         guide = (
-            "<h2>Helping map the 360 program</h2><p>The contributor guide for function findings is being written. "
+            "<h2>Helping finish the port</h2><p>The contributor guide for function findings is being written. "
             f'Until it lands, see the <a href="{esc(repo)}#contributing">Contributing section of the README</a> '
             f'and <a href="{esc(repo)}/blob/main/docs/coverage.md">docs/coverage.md</a> for where the open work is.</p>'
         )
@@ -1271,8 +1271,9 @@ def build_contribute(d: dict) -> str:
     return f"""
 <section class="hero small">
   <p class="eyebrow">Contribute</p>
-  <h1>Help map the program. No Rust needed.</h1>
-  <p class="lede">A good finding is an address, what the function does, and how you know. The
+  <h1>Help replace the guesses. No Rust needed.</h1>
+  <p class="lede">Mapping is done; the port still invents some values. A good finding is the
+  original's rule for one of them, or a footage measurement, and how you know. The
   <a href="systems.html">systems page</a> shows where the gaps are.</p>
 </section>
 {agents}
@@ -1328,7 +1329,7 @@ def main() -> int:
         "systems.html": ("Systems", build_systems),
         "timeline.html": ("Timeline", build_timeline),
         "join.html": ("Join", build_join),
-        "contribute.html": ("Map functions", build_contribute),
+        "contribute.html": ("Help out", build_contribute),
     }
     for name, (title, fn) in pages.items():
         (out / name).write_text(page(name, title, fn(data), data), encoding="utf-8")

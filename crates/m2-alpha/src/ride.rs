@@ -93,6 +93,19 @@ pub fn car_or_truck(labels: &[u32]) -> bool {
         .any(|l| labels.contains(&m2_assets::name_hash(l)))
 }
 
+/// The seat entrance `entrance` of `ride` would give a prisoner she
+/// carries, if one is free: from the 360 code, `Player_PickUseAction`
+/// (0x82432F68) offers `StowHvt` only where `Entrance_FreeSeat`
+/// (0x822A6A90) finds one, and a held seat is never taken from its rider
+/// for it. Its seat's name; `None` without one free (or without seat
+/// data). Not ported: a slotless seat counts only when flagged 0x200000.
+pub fn stow_seat(ride: Ride<'_>, entrance: Option<u32>) -> Option<u32> {
+    let s = ride.seating?;
+    let taken = |i: usize| ride.rider(s.seats[i].name).is_some();
+    let i = seats::seat_for_entrance(&s.seats, entrance?, taken)?;
+    Some(s.seats[i].name)
+}
+
 /// Where she sits getting into `ride` by `entrance` (`None`: a vehicle
 /// without entrance data), as the module's rules have it; `None` if the
 /// entrance gives her no seat. `car_or_truck` as [`car_or_truck`]; `people`
@@ -350,6 +363,37 @@ mod tests {
         assert_eq!(b.seat, Some(name_hash("seat_driver")));
         assert_eq!(b.out, [Some(name_hash("seat_driver"))]);
         assert_eq!(b.slid_from, None);
+    }
+
+    // A prisoner is stowed only in a seat no one holds (`Entrance_FreeSeat`
+    // 0x822A6A90): never a hijack, and not without seat data.
+    #[test]
+    fn a_prisoner_is_stowed_only_in_a_free_seat() {
+        let stow = |riders: &[(String, String)], e: &str| {
+            let s = m151();
+            stow_seat(
+                Ride {
+                    seating: Some(&s),
+                    crew: riders,
+                },
+                Some(name_hash(e)),
+            )
+        };
+        assert_eq!(
+            stow(&[], "entrance_gunner"),
+            Some(name_hash("seat_gunner_rearcenter"))
+        );
+        let gunner = crew(&[("seat_gunner_rearcenter", "VZ Soldier")]);
+        assert_eq!(stow(&gunner, "entrance_gunner"), None);
+        // Her way in would put the foe out; a prisoner's isn't.
+        let foe = crew(&[("seat_driver", "VZ Soldier")]);
+        assert!(enter(&m151(), &foe, "entrance_driver").is_some());
+        assert_eq!(stow(&foe, "entrance_driver"), None);
+        let bare = Ride {
+            seating: None,
+            crew: &[],
+        };
+        assert_eq!(stow_seat(bare, None), None);
     }
 
     #[test]
