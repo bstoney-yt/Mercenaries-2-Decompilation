@@ -162,6 +162,9 @@ pub struct Hud {
     pub pause_captured: Vec<crate::input::Control>,
     /// The pad, for the pause menu's joystick screen.
     pub pause_pad: crate::pause::PadReport,
+    /// Shift was held at the last frame fed to the HUD's movies
+    /// ([`crate::gamehud::shift_edge`]).
+    shift: bool,
 }
 
 impl std::fmt::Debug for Hud {
@@ -208,6 +211,7 @@ impl Hud {
             pause_settings: crate::pause::Settings::default(),
             pause_captured: Vec::new(),
             pause_pad: crate::pause::PadReport::default(),
+            shift: false,
         }
     }
 
@@ -282,6 +286,19 @@ impl Hud {
                     _ => None,
                 })
                 .collect();
+            // Shift comes only as a modifier change, never a key event.
+            // Focus lost lets it go (egui-winit clears its modifiers then
+            // without a change event).
+            for e in &input.events {
+                let now = match e {
+                    egui::Event::ModifiersChanged(m) => m.shift,
+                    egui::Event::WindowFocused(false) => false,
+                    _ => continue,
+                };
+                state
+                    .keys
+                    .extend(crate::gamehud::shift_edge(&mut self.shift, now));
+            }
         }
         if self.wait {
             game.update_and_wait(&self.ctx, state, Duration::from_secs(10));
