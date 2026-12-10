@@ -2353,6 +2353,9 @@ pub struct Combat {
     /// `Airstrike.EquipDesignator`): the throw key throws it in place of
     /// a grenade.
     pub to_throw: bool,
+    /// Why her empty rifle's reload is held back while she pulls the
+    /// trigger, as last logged ([`reload_held_back`]).
+    pub held_back: Option<&'static str>,
     /// A grenade is in her hand, waiting on the button to come up
     /// ([`crate::player::Player::start_grab`]).
     pub grab_pending: bool,
@@ -2853,6 +2856,7 @@ impl Default for Combat {
             grenades: MAX_GRENADES,
             designator: false,
             to_throw: false,
+            held_back: None,
             grab_pending: false,
             detonate_pending: false,
             thrown: Vec::new(),
@@ -4133,6 +4137,35 @@ impl Combat {
         let heard = |name: &str| posted.iter().any(|p| p.eq_ignore_ascii_case(name));
         // Not while the scripts keep her weapons away (0x82284FA0: her
         // flag 0x10, `Human.DisableWeapons`).
+        // An empty rifle, rounds to spare and the trigger pulled, but no
+        // reload under way: say once what holds it back (OilCon050,
+        // nightly 2026-12-10: 220 s aimed at a soldier 3 m off, 150
+        // rounds, none fired and no reload begun).
+        let held_back = (self.weapon == Weapon::Rifle
+            && trigger.fire
+            && self.rifle_rounds.clip == 0
+            && self.rifle_rounds.stored > 0
+            && self.changing.is_none())
+        .then(|| {
+            reload_held_back(ReloadGates {
+                landed: f.player.landed,
+                driving: f.player.driving.is_some(),
+                down: self.down > 0.0,
+                holstered: f.player.holstered,
+                designator: self.designator,
+                cooling: self.reload > 0.0,
+                throwing: self.throw_in.is_some(),
+                bashing: self.bash_in.is_some(),
+                to_throw: self.to_throw,
+            })
+        })
+        .flatten();
+        if held_back != self.held_back {
+            if let Some(why) = held_back {
+                eprintln!("combat: her empty rifle's reload is held back: {why}");
+            }
+            self.held_back = held_back;
+        }
         if self.change_clip(trigger, on_foot && !f.player.holstered, dt)
             && let Some(length) = f.player.start_reload()
             && self.changing.is_some()
@@ -13006,5 +13039,58 @@ mod tests {
             rate(&combat, 100.0),
             "a gun with no hint adds nothing"
         );
+    }
+}
+
+/// What her reload's gates read ([`reload_held_back`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReloadGates {
+    pub landed: bool,
+    pub driving: bool,
+    pub down: bool,
+    pub holstered: bool,
+    pub designator: bool,
+    pub cooling: bool,
+    pub throwing: bool,
+    pub bashing: bool,
+    pub to_throw: bool,
+}
+
+/// The first gate that keeps an empty clip from being changed
+/// ([`Combat::change_clip`]'s, 0x82284FA0's): none when all are open.
+pub fn reload_held_back(g: ReloadGates) -> Option<&'static str> {
+    [
+        (!g.landed, "not landed"),
+        (g.driving, "in a vehicle"),
+        (g.down, "down"),
+        (g.holstered, "weapons away"),
+        (g.designator, "a designator in her hands"),
+        (g.cooling, "the gun's timer still running"),
+        (g.throwing, "a throw under way"),
+        (g.bashing, "a blow under way"),
+        (g.to_throw, "a designator to throw"),
+    ]
+    .into_iter()
+    .find_map(|(held, why)| held.then_some(why))
+}
+
+#[cfg(test)]
+mod reload_held_back_tests {
+    use super::{ReloadGates, reload_held_back};
+
+    #[test]
+    fn the_first_closed_gate_is_named() {
+        let open = ReloadGates {
+            landed: true,
+            ..ReloadGates::default()
+        };
+        assert_eq!(reload_held_back(open), None);
+        let both = ReloadGates {
+            designator: true,
+            to_throw: true,
+            ..open
+        };
+        assert_eq!(reload_held_back(both), Some("a designator in her hands"));
+        assert_eq!(reload_held_back(ReloadGates::default()), Some("not landed"));
     }
 }
