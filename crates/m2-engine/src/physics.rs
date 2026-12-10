@@ -1021,6 +1021,15 @@ pub struct SentOff {
     bodied: Vec<bool>,
 }
 
+/// Where an object made at node `k` of a model starts, the model placed at
+/// `placed` with its nodes at `nodes` (model space): against its root
+/// node, as `StateOp_CreateObject` 0x82230030 places it ([`SentOff::piece`]).
+fn spawn_place(placed: Mat4, nodes: &[Mat4], k: usize) -> Option<Mat4> {
+    let root = nodes.first()?.inverse();
+    let at = placed * root * *nodes.get(k)?;
+    at.is_finite().then_some(at)
+}
+
 /// The least largest extent (m) of a debris object's model that makes it
 /// a body; smaller, it is a falling point. From the 360 code:
 /// `DebrisPhysics_Activate` 0x823FD540 against 0x820DABDC.
@@ -1132,10 +1141,21 @@ impl SentOff {
 
     /// The piece part `node` flies as, and where it starts with the model
     /// placed at `placed`: at node `at` (the command's other bone) if
-    /// given, else its own.
+    /// given, else its own, taken against the root node.
     /// `posed` is the model's nodes where it is drawn now (model space),
-    /// if it is posed (the 360 places it at the bone's current place,
-    /// 0x82426F40); else they are at rest.
+    /// if it is posed; else they are at rest.
+    ///
+    /// From the 360 code (`StateOp_CreateObject` 0x82230030): the new
+    /// object's transform is the object's, times the inverse of the model
+    /// instance's current transform for its root bone slot (+0x2A4), times
+    /// the bone's (0x82426F40). 0x828563B8 inverts a transform (position
+    /// and quaternion) and 0x828564D0 composes two (labelled
+    /// `Quat_FromDir` and `Quat_FromDirUp` before). Verb 0xC20AB66F
+    /// (0x82230378) moves the root slot; in the data it comes in the
+    /// state a sent-off object starts in, naming its part (from samples:
+    /// 1,114 models), so the new object is drawn with the part at its
+    /// origin, as [`posed`](Self::posed) draws it. Inferred: a parent's
+    /// root slot is its first node (no state of a whole object moves it).
     pub fn piece(
         &self,
         node: u16,
@@ -1149,10 +1169,8 @@ impl SentOff {
             .iter()
             .position(|q| q.node == Some(node))?;
         let k = usize::from(at.unwrap_or(node));
-        let place = posed
-            .and_then(|p| p.get(k))
-            .or_else(|| self.pieces.rest.get(k))?;
-        Some((i, &self.pieces.pieces[i], placed * *place))
+        let start = spawn_place(placed, posed.unwrap_or(&self.pieces.rest), k)?;
+        Some((i, &self.pieces.pieces[i], start))
     }
 
     /// Each node's place in the model (as
@@ -9912,6 +9930,25 @@ mod tests {
         assert!(top < 1.0, "45 degrees held off 50: up {top}");
     }
     use super::*;
+
+    /// A part made at a bone starts at the object's place times the
+    /// root's inverse times the bone's (0x82230030): a root swung a
+    /// quarter turn and moved is taken back out.
+    #[test]
+    fn a_sent_part_starts_at_its_bone_against_the_root() {
+        let placed = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0));
+        let root = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::Y,
+        );
+        let bone = root * Mat4::from_translation(Vec3::Z * 2.0);
+        let at = spawn_place(placed, &[root, bone], 1).unwrap();
+        assert!(at.abs_diff_eq(placed * Mat4::from_translation(Vec3::Z * 2.0), 1e-5));
+        // At rest, the root at the origin: just the bone.
+        let at = spawn_place(placed, &[Mat4::IDENTITY, bone], 1).unwrap();
+        assert!(at.abs_diff_eq(placed * bone, 1e-5));
+        assert!(spawn_place(placed, &[Mat4::IDENTITY], 3).is_none());
+    }
 
     // A prop that is a body of its own from the start: put down asleep it
     // stays asleep; put down awake on the ground it falls still and sleeps
