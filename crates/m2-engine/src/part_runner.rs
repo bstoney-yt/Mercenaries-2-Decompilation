@@ -23,9 +23,11 @@
 //!   (`CollapseFireState`, its burnt material's cue) 3 to 12 s later, and
 //!   is destroyed 3 to 4.1 s after that.
 //!
-//! - `CreateObject` naming `DebrisTemplate` sends a part off as an object
-//!   of its own (the template's debris template), its machine starting in
-//!   the state named: a burning palm's leaves in `FireDebrisState`, their
+//! - `CreateObject` (0x82230030) sends a part off as an object of its
+//!   own, made of the template its key names (the object's
+//!   `OSMParameter` of that name, else the template so named), its
+//!   machine starting in the state named; a key that names neither makes
+//!   nothing, and the part stays ([`Runner::with_keys`]). For example: a burning palm's leaves in `FireDebrisState`, their
 //!   embers (`0xE4AF6CDC`) and burning leaf (`0x602D65D7`); a palm shot
 //!   down's in `DebrisState`. Their changes are the new objects'
 //!   ([`Change::sent_off`]).
@@ -69,6 +71,36 @@ pub struct Runner {
     now: f32,
     seed: u32,
     changes: Vec<Change>,
+    /// The template keys a `CreateObject` can make something of
+    /// ([`Runner::with_keys`]); `None`: every key.
+    keys: Option<Keys>,
+}
+
+/// Which template keys resolve ([`Runner::with_keys`]).
+#[derive(Clone)]
+struct Keys(std::sync::Arc<dyn Fn(u32) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keys")
+    }
+}
+
+/// Each template's `OSMParameter` names, by id: the `CreateObject` keys
+/// its objects resolve of their own (beside the templates' own names).
+pub fn create_keys(db: &m2_assets::Layer<'_>) -> std::collections::HashMap<u32, Vec<u32>> {
+    let osm = crate::tuning::Table::new(db, "OSMParameter");
+    let name = m2_assets::name_hash("Name");
+    osm.templates()
+        .map(|id| {
+            let keys = osm
+                .of_template(id)
+                .iter()
+                .filter_map(|r| osm.word(r, name))
+                .collect();
+            (id, keys)
+        })
+        .collect()
 }
 
 /// How deep a chain of states set by states may go (a guard against a
@@ -105,7 +137,19 @@ impl Runner {
             now: 0.0,
             seed: seed | 1,
             changes: Vec::new(),
+            keys: None,
         }
+    }
+
+    /// Only the `CreateObject`s whose template key `makes` says resolves
+    /// send their part off: on the 360 the key is looked up in the
+    /// object's `OSMParameter`s, then as a template's own name, and a key
+    /// that is neither spawns nothing (0x82230030 returns when the spawn
+    /// gives no object). [`create_keys`] gives what an object's template
+    /// resolves.
+    pub fn with_keys(mut self, makes: impl Fn(u32) -> bool + Send + Sync + 'static) -> Self {
+        self.keys = Some(Keys(std::sync::Arc::new(makes)));
+        self
     }
 
     /// A random fraction, 0 to 1 (xorshift).
@@ -184,7 +228,10 @@ impl Runner {
                 self.deliver_to(other, message, depth + 1);
             }
         }
-        for &(to, node) in &acts.creates {
+        for &(to, node, key, _) in &acts.creates {
+            if self.keys.as_ref().is_some_and(|k| !(k.0)(key)) {
+                continue;
+            }
             if let Some(other) = self.by_node(node) {
                 self.machines[other].sent_off = true;
                 self.enter(other, to, depth + 1);
@@ -384,7 +431,7 @@ mod tests {
                 (
                     COLLAPSE_FIRE,
                     StateActs {
-                        creates: vec![(FIRE_DEBRIS, 14)],
+                        creates: vec![(FIRE_DEBRIS, 14, m2_assets::model::DEBRIS_TEMPLATE, None)],
                         ..Default::default()
                     },
                 ),
@@ -418,6 +465,49 @@ mod tests {
                 },
             ]
         );
+    }
+
+    // A `CreateObject` whose key the object can't resolve makes nothing:
+    // the part stays where it is (0x82230030 gets no object).
+    #[test]
+    fn a_key_nothing_resolves_sends_no_part_off() {
+        const FIRE_DEBRIS: u32 = 0x4c88_281b;
+        let trunk = machine(
+            1,
+            vec![
+                (
+                    PRISTINE,
+                    StateActs {
+                        on: vec![(0x3d0d_4c99, COLLAPSE_FIRE)],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    COLLAPSE_FIRE,
+                    StateActs {
+                        creates: vec![(FIRE_DEBRIS, 14, 0x4e68_d76d, None)],
+                        ..Default::default()
+                    },
+                ),
+            ],
+        );
+        let leaf = machine(
+            14,
+            vec![
+                (PRISTINE, StateActs::default()),
+                (FIRE_DEBRIS, StateActs::default()),
+            ],
+        );
+        let states = PartStates {
+            machines: vec![trunk, leaf],
+            ..Default::default()
+        };
+        let mut r = Runner::new(&states, u32::from, 3).with_keys(|k| k == 7);
+        r.deliver(0x3d0d_4c99);
+        assert_eq!(r.take_changes().len(), 1);
+        let mut r = Runner::new(&states, u32::from, 3).with_keys(|k| k == 0x4e68_d76d);
+        r.deliver(0x3d0d_4c99);
+        assert_eq!(r.take_changes().len(), 2);
     }
 
     // One part told a message by name (a building's node destroyed by the

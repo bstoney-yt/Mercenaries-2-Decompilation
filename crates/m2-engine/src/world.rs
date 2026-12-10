@@ -360,6 +360,12 @@ pub struct Templates {
     /// Each template's quality distances, by id, for those with a
     /// `HibernationControl` ([`crate::population::quality_distances`]).
     pub quality: HashMap<u32, crate::population::QualityDistances>,
+    /// Each template's `OSMParameter` names, by id: the `CreateObject`
+    /// keys its objects resolve ([`crate::part_runner::create_keys`]).
+    pub create_keys: HashMap<u32, Vec<u32>>,
+    /// Every template's name hash: a `CreateObject` key an object has no
+    /// `OSMParameter` for names a template by these.
+    pub name_hashes: std::sync::Arc<std::collections::HashSet<u32>>,
     /// Each hero template's grappling hook, by id ([`crate::grapple`]).
     pub grapple: HashMap<u32, crate::grapple::Grapple>,
     /// Where each template's entrances are got in by (`DriverHatch`), by
@@ -1301,6 +1307,10 @@ impl Templates {
                 .collect(),
             infos,
             piece_masses: crate::durability::piece_masses(&db, &names),
+            create_keys: crate::part_runner::create_keys(&db),
+            name_hashes: std::sync::Arc::new(
+                names.values().map(|n| m2_assets::name_hash(n)).collect(),
+            ),
             explosion_fudges: crate::durability::explosion_fudges(&db),
             names: names
                 .into_iter()

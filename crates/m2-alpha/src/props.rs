@@ -139,6 +139,12 @@ pub struct Props {
     /// Each template's quality distances (its `HibernationControl`
     /// `Q2`/`Q1`/`Q0Distance`), by id; the defaults for the rest.
     pub quality: HashMap<u32, QualityDistances>,
+    /// Each template's `OSMParameter` names, by id, and every template's
+    /// name hash: the `CreateObject` keys an object resolves
+    /// ([`m2_engine::part_runner::Runner::with_keys`]). Both empty: every
+    /// key resolves.
+    pub create_keys: HashMap<u32, Vec<u32>>,
+    pub template_hashes: std::sync::Arc<HashSet<u32>>,
     /// Set (`M2_WHOLE_PROP_MODELS`): every model is read whole, as before
     /// the quality bands, for A/B runs.
     pub whole_models: bool,
@@ -2832,6 +2838,29 @@ impl Props {
         }
     }
 
+    /// `entity`'s part machines, its `CreateObject`s making only what its
+    /// template's keys resolve (on the 360, its `OSMParameter` of that
+    /// name, else a template so named; 0x82230030).
+    fn runner(
+        &self,
+        entity: u32,
+        machines: &m2_assets::model::PartStates,
+        name: impl Fn(u16) -> u32,
+    ) -> m2_engine::part_runner::Runner {
+        let runner = m2_engine::part_runner::Runner::new(machines, name, entity);
+        if self.template_hashes.is_empty() {
+            return runner;
+        }
+        let own = self
+            .shown
+            .get(&entity)
+            .and_then(|p| self.create_keys.get(&p.template))
+            .cloned()
+            .unwrap_or_default();
+        let named = self.template_hashes.clone();
+        runner.with_keys(move |k| own.contains(&k) || named.contains(&k))
+    }
+
     /// `entity` was destroyed: its model's part machines take `message`
     /// (`DestroyMsg`, or the fire-destroy message from an explosion) and
     /// run on from there ([`m2_engine::part_runner`]). Nothing for a model
@@ -2847,7 +2876,7 @@ impl Props {
         };
         let (machines, names) = &*states;
         let name = |n: u16| names.get(usize::from(n)).copied().unwrap_or(0);
-        let mut runner = m2_engine::part_runner::Runner::new(machines, name, entity);
+        let mut runner = self.runner(entity, machines, name);
         runner.deliver(message);
         self.part_changes
             .extend(runner.take_changes().into_iter().map(|c| (entity, c)));
@@ -2881,10 +2910,8 @@ impl Props {
             };
             let (machines, names) = &*states;
             let name = |n: u16| names.get(usize::from(n)).copied().unwrap_or(0);
-            self.part_runners.insert(
-                entity,
-                m2_engine::part_runner::Runner::new(machines, name, entity),
-            );
+            let runner = self.runner(entity, machines, name);
+            self.part_runners.insert(entity, runner);
         }
         self.kept_runners.insert(entity);
         let Some(r) = self.part_runners.get_mut(&entity) else {
