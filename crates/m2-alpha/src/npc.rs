@@ -1749,6 +1749,9 @@ pub struct Npc {
     /// since their last stagger began ([`m2_engine::stagger`]).
     stagger: Option<usize>,
     since_stagger: Option<f32>,
+    /// Where they stood as a driven stagger began (the 360's +0x1E4): its
+    /// clip's root moves them from there ([`driven_walk`]).
+    driven_from: Option<Vec3>,
     /// The thing they are using or going to use, and where they are at
     /// with it ([`crate::social`]).
     using: Option<(UseJob, UsePhase)>,
@@ -1905,6 +1908,17 @@ pub const VEHICLE_HIT_GIVES_AWAY: f32 = 1.0;
 
 /// A rig with no skeleton and no clips: a stand-in for checks that run
 /// people without their models (`--disguise-check`).
+/// The walk a driven action asks of the body this step: toward `start`,
+/// where they stood as it began, moved by `motion`, its clip's root
+/// motion so far turned into the world
+/// ([`m2_engine::anim::BoundClip::root_motion`]), at most 30 m/s
+/// (`HumanPhys_DrivenVelocity` 0x82179F40,
+/// [`m2_engine::on_foot::driven_velocity`]). Level: the capsule falls as
+/// usual, which the `gravity` rows ask for.
+fn driven_walk(start: Vec3, motion: Vec3, position: Vec3, dt: f32) -> Vec3 {
+    m2_engine::on_foot::driven_velocity(start, motion, position, dt, false, 0.0, 0.0).with_y(0.0)
+}
+
 pub fn empty_rig() -> Rig {
     Rig {
         skeleton: std::sync::Arc::new(m2_engine::Skeleton::from_nodes(&[])),
@@ -2090,6 +2104,7 @@ impl Npc {
             scared: None,
             stagger: None,
             since_stagger: None,
+            driven_from: None,
             using: None,
             use_meter: Default::default(),
             shouted: false,
@@ -2647,6 +2662,10 @@ impl Npc {
         );
         self.stagger = Some(clip);
         self.since_stagger = Some(0.0);
+        // The short and long staggers' rows are driven (`gravity`), the
+        // one in place's is not (from samples, the state table).
+        self.driven_from = (pick.stagger != m2_engine::stagger::Stagger::InPlace)
+            .then_some(self.character.position);
     }
 
     /// The thing they use or are on their way to, and its seat.
@@ -2855,8 +2874,10 @@ impl Npc {
     }
 
     /// One step of a stagger: true while its clip plays, when they do
-    /// nothing else (a whole-body action).
-    fn update_stagger(&mut self, dt: f32) -> bool {
+    /// nothing else (a whole-body action). A driven one moves them by its
+    /// clip's root ([`driven_walk`]), through their capsule, so walls
+    /// still stop them, and they fall as they go (the rows' `gravity`).
+    fn update_stagger(&mut self, physics: &Physics, dt: f32) -> bool {
         if let Some(s) = &mut self.since_stagger {
             *s += dt;
         }
@@ -2871,9 +2892,19 @@ impl Npc {
             .is_none_or(|(c, at)| c != clip || at + 1e-3 >= self.rig.clips[c].info.duration)
         {
             self.stagger = None;
+            self.driven_from = None;
             return false;
         }
-        self.character.velocity = Vec3::ZERO;
+        match (self.driven_from, self.rig.animator.current()) {
+            (Some(start), Some((c, at))) => {
+                let motion = self.rig.clips[c].root_motion(&self.rig.skeleton, at);
+                let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
+                let turn = Quat::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
+                let walk = driven_walk(start, turn * motion, self.character.position, dt);
+                physics.move_character(&mut self.character, walk, None, dt);
+            }
+            _ => self.character.velocity = Vec3::ZERO,
+        }
         true
     }
 
@@ -4544,7 +4575,7 @@ impl Npc {
         if swims {
             return;
         }
-        if self.update_stagger(dt) {
+        if self.update_stagger(physics, dt) {
             return;
         }
         if self.update_use(dt) {
@@ -11613,6 +11644,31 @@ pub(crate) mod tests {
         assert_eq!(n.face, before);
     }
 
+    /// A driven stagger's step takes them where its clip's root has gone
+    /// since it began, wherever they are now, no faster than 30 m/s; the
+    /// up of the root is left to their fall.
+    #[test]
+    fn a_driven_stagger_moves_them_by_its_clip_s_root() {
+        let dt = 1.0 / 30.0;
+        let start = Vec3::new(5.0, 0.0, 5.0);
+        // 0.3 m back so far, 0.1 m of it still to go.
+        let walk = driven_walk(
+            start,
+            Vec3::new(0.0, 0.2, -0.3),
+            Vec3::new(5.0, 0.0, 4.8),
+            dt,
+        );
+        assert!(
+            (walk - Vec3::new(0.0, 0.0, -0.1 / (dt + 1e-4))).length() < 1e-3,
+            "{walk}"
+        );
+        // One step of it there exactly.
+        let moved = Vec3::new(5.0, 0.0, 4.8) + walk * dt;
+        assert!((moved.z - 4.7).abs() < 1e-3, "{moved}");
+        let far = driven_walk(start, Vec3::new(10.0, 0.0, 0.0), start, dt);
+        assert!((far.length() - m2_engine::on_foot::DRIVEN_MOST).abs() < 1e-3);
+    }
+
     /// Each of the three staggers has its four directions, once each.
     #[test]
     fn the_stagger_clips_are_the_tables_twelve_rows() {
@@ -11645,7 +11701,7 @@ pub(crate) mod tests {
         assert!(n.alive);
         assert!(n.stagger.is_none() && n.since_stagger.is_none());
         assert!(n.last_hit.is_none());
-        assert!(!n.update_stagger(0.1));
+        assert!(!n.update_stagger(&ground(), 0.1));
         // A blast's, too: hurt as by anything, and no stagger without
         // the clip.
         assert!(!n.hurt_by_blast(
