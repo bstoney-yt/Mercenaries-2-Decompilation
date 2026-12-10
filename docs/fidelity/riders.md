@@ -271,7 +271,8 @@ The rest are named by system and not described here yet:
   `Player_UseKeyRide`, 0x82432838 `Player_SeatFromEntrance`, 0x822F7B30
   `Player_RideSnapshot`.
 - Camera: 0x8242E108, 0x82430480 (riding camera constructors), 0x82440798,
-  0x82440CB8, 0x82441790.
+  0x82441790. (0x82440CB8, once listed here, is `PlayerSlot_GatherPickups`,
+  see [kit.md](kit.md).)
 - Co-op and network: 0x8245A410, 0x8245B220 (`SafeExit`), 0x82457CA8,
   0x82473C30, 0x824B2360, 0x824B2760, 0x824B38D8, 0x824B96E0, 0x824B99D0.
 - Small readers: 0x8220A3F8, 0x8223E6F8 (seat by name), 0x822439C0,

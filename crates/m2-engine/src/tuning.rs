@@ -92,6 +92,10 @@ pub struct VehicleTuning {
     /// `ee30a43d`, name unknown: 20 for the light helicopters, 39 for the
     /// Mi-26; and `DefaultPitch`).
     pub chase: Option<(f32, f32)>,
+    /// Its `VehicleDisguiseScale` (fields 0xDAAE14B4, 0x260FFA47,
+    /// 0xF550BFA1: radius, fill and drain), if it has one: only a vehicle
+    /// that has one disguises her (0x824463F0, 0x824461D8).
+    pub disguise: Option<crate::vehicle_disguise::DisguiseScale>,
     /// A car's or a boat's driver camera's preset (its
     /// `CameraCarPresetLink`'s `PresetTemplate`'s `CameraCarPreset`).
     pub car_camera: Option<crate::pad_camera::CarPreset>,
@@ -479,6 +483,12 @@ pub struct BoatFloat {
     /// How its engine's throttle eases to the throttle asked
     /// (`EngineInertia`, kept each 1/60 s; 0x82198F08).
     pub engine_inertia: f32,
+    /// How many points each float samples the water at, across and along
+    /// (`NumSamplesPerSpringX`, `NumSamplesPerSpringZ`; 0x82199548, every
+    /// shipped boat 1 x 1): from the float inward over half the beam and
+    /// half the length, the highest water found standing
+    /// (`physics::float_hull`, 0x82199D40).
+    pub samples: (u32, u32),
 }
 
 impl BoatFloat {
@@ -521,6 +531,7 @@ impl BoatFloat {
         hit_torque: 1.0,
         ang_damp: [0.0, 0.0, 0.5],
         engine_inertia: 0.975,
+        samples: (1, 1),
     };
 
     /// Its springs at `going` of its top speed (0 to 1).
@@ -951,10 +962,10 @@ impl Springs {
 /// - Each wheel's coefficients are scaled by the share of the vehicle's
 ///   wheels on the ground; an axle's are its wheels' mean, a wheel off
 ///   the ground giving none.
-/// - Each step's coefficients are the new ones outright: the code eases
-///   them from the last step's (by 0.9, 0.5 braking) only until the first
-///   time one falls, which zeroes the easing for good (a static at
-///   0x8387C0F8).
+/// - Each step's coefficients are eased from the last step's (by 0.9,
+///   0.5 if the first wheel ever worked brakes) only until the first time
+///   one falls, which zeroes the easing for good (a static at
+///   0x8387C0F8; `physics.rs` `ease_axles`).
 ///
 /// A field the record leaves out takes the 360 code's own default
 /// (0x823EB210).
@@ -1836,6 +1847,29 @@ pub fn human_swim_speeds(db: &Layer<'_>) -> HashMap<u32, [f32; 4]> {
         .collect()
 }
 
+/// Every person template's `_HumanPhysics` `CarryWalkSpeed` and
+/// `CarryJogSpeed`, m/s, by id, where both are given and above 0 (the
+/// paces its locomotion node picks the carry gaits by,
+/// [`crate::blend::carry_gait`]).
+pub fn human_carry_paces(db: &Layer<'_>) -> HashMap<u32, [f32; 2]> {
+    let physics = Table::new(db, "_HumanPhysics");
+    let fields = [name_hash("CarryWalkSpeed"), name_hash("CarryJogSpeed")];
+    physics
+        .records
+        .keys()
+        .filter_map(|&id| {
+            let record = physics.of_template(id).first()?;
+            let mut out = [0.0; 2];
+            for (o, field) in out.iter_mut().zip(fields) {
+                *o = f32::from_bits(physics.word(record, field)?);
+            }
+            out.iter()
+                .all(|v| v.is_normal() && *v > 0.0)
+                .then_some((id, out))
+        })
+        .collect()
+}
+
 /// Every person template's `HumanAnimationSet`: its `Gender` and
 /// `CharacterName` (name hashes: Mattias's `Hero` and `mattias`), which
 /// pick the character's rows of the on-foot animation table
@@ -1888,14 +1922,29 @@ fn turret_look(table: &Table<'_>, r: &[u8]) -> Option<crate::pad_camera::TurretL
     })
 }
 
-pub fn camera_modifiers(db: &Layer<'_>) -> HashMap<u32, (u32, f32)> {
+/// Each item template's `HumanCameraModifier`: its `RotationSpeed`
+/// category and `YawSpeed` ([`crate::pad_camera::camera_row`]), and the
+/// aim-assist set it picks ([`crate::aim_assist::pick`]; set 0 when the
+/// record has no `AimAssist`).
+pub fn camera_modifiers(db: &Layer<'_>) -> HashMap<u32, (u32, f32, usize)> {
     let table = Table::new(db, "HumanCameraModifier");
     let (category, yaw) = (name_hash("RotationSpeed"), name_hash("YawSpeed"));
+    let assist = name_hash("AimAssist");
+    let close = name_hash("HorizontalAimAssistClose");
+    let far = name_hash("HorizontalAimAssistFar");
     table
         .templates()
         .filter_map(|t| {
             let r = table.of_template(t).first()?;
-            Some((t, (table.word(r, category)?, table.float(r, yaw)?)))
+            let set = match (
+                table.word(r, assist),
+                table.float(r, close),
+                table.float(r, far),
+            ) {
+                (Some(a), Some(c), Some(f)) => crate::aim_assist::pick(a, c, f),
+                _ => 0,
+            };
+            Some((t, (table.word(r, category)?, table.float(r, yaw)?, set)))
         })
         .collect()
 }
@@ -1952,6 +2001,13 @@ pub struct HandGun {
     /// how far off a soldier's facing he fires it
     /// ([`crate::weapons::ai_hand_arc`]).
     pub aim_ai: f32,
+    /// How fast its round flies fired by a soldier, m/s: the round's
+    /// `ControllerVelocity` `Velocity` times `HumanBoost`, no
+    /// `MaxVelocity` cap ([`crate::weapons::person_speed`]); 0 where the
+    /// round gives none.
+    pub speed: f32,
+    /// Its round's `GravityScale` (0: it flies straight).
+    pub fall: f32,
 }
 
 impl HandGun {
@@ -1969,6 +2025,8 @@ impl HandGun {
             hint: w.hint,
             pellets: w.pellets,
             aim_ai: w.aim_ai,
+            speed: crate::weapons::person_speed(w.ammo.velocity, w.ammo.human_boost),
+            fall: w.ammo.gravity,
         }
     }
 }
@@ -1979,6 +2037,7 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
     let physics = Table::new(db, "ProjectilePhysics");
     let key = Table::new(db, "DamageKey");
     let hint = Table::new(db, "WeaponHint");
+    let velocity = Table::new(db, "ControllerVelocity");
     let models = db.hashes("ModelName");
     weapon
         .templates()
@@ -2012,6 +2071,15 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
                         .float(r, name_hash("MaxAimAngleAi"))
                         .unwrap_or(15.0)
                         .to_radians(),
+                    speed: velocity.of_template(ammo).first().map_or(0.0, |&v| {
+                        crate::weapons::person_speed(
+                            velocity.float(v, name_hash("Velocity")).unwrap_or(0.0),
+                            velocity
+                                .float(v, crate::weapons::HUMAN_BOOST)
+                                .unwrap_or(1.0),
+                        )
+                    }),
+                    fall: physics.get(ammo, "GravityScale").unwrap_or(0.0),
                 },
             ))
         })
@@ -2040,6 +2108,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
     let car = Table::new(db, "_CarPhysicsV2");
     // A boat's, if it names them as the others do.
     let boat = Table::new(db, "_BoatPhysics");
+    let disguise = Table::new(db, "VehicleDisguiseScale");
     let turret = Table::new(db, "Turret");
     let camera = Table::new(db, "CameraTank");
     let links = Table::new(db, "PhysicalLink");
@@ -2393,6 +2462,15 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                                     g("AngDampYaw", d.ang_damp[2]),
                                 ],
                                 engine_inertia: g("EngineInertia", d.engine_inertia),
+                                samples: {
+                                    let n = |name: &str, d: u32| {
+                                        boat.word(r, name_hash(name)).unwrap_or(d)
+                                    };
+                                    (
+                                        n("NumSamplesPerSpringX", d.samples.0),
+                                        n("NumSamplesPerSpringZ", d.samples.1),
+                                    )
+                                },
                             }
                         },
                     };
@@ -2449,6 +2527,14 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                     };
                     b.balances().then_some(b)
                 })(),
+                disguise: disguise.of_template(id).first().map(|r| {
+                    let d = crate::vehicle_disguise::DisguiseScale::default();
+                    crate::vehicle_disguise::DisguiseScale {
+                        radius: disguise.float(r, 0xDAAE_14B4).unwrap_or(d.radius),
+                        fill: disguise.float(r, 0x260F_FA47).unwrap_or(d.fill),
+                        drain: disguise.float(r, 0xF550_BFA1).unwrap_or(d.drain),
+                    }
+                }),
                 chase: (|| {
                     let records = heli_camera.of_template(id);
                     let seat = name_hash("SeatName");

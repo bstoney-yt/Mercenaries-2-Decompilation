@@ -196,29 +196,33 @@ clock object at `*0x8313418C` holds them:
 
 ## The port today
 
-| What | 360 | Rust (`m2-game` `events.rs`) |
-|---|---|---|
-| `Event.<Kind>` | the kind's index, 0 to 43 | the kind's name (a string) |
-| Kinds | 44 (table above) | 23 checked, plus `Gui*` and four fired by the game; also `TimerAbsolute` and `ObjectDamage`, which the 360 does not have |
-| Create with an unusable kind or parameters | returns nil | raises a script error |
-| Create's last boolean argument | the event survives a level load (flag 0x40) | ignored |
-| Order callbacks run in a frame | by channel in the order above, newest first in each channel, polled kinds last | in creation order (oldest first); only `ObjectProximity` is sorted newest first (inferred from the scripts) |
-| `Event.Post` | 60 a frame, read the next update | no limit |
-| Persistent event and several messages in one frame | fires once for each (not `ScriptEvent`) | checks world state each frame instead of reading messages |
-| `TimerRelative` second parameter | true: counts real time | ignored |
-| Event ids | channel << 16 \| serial | 1, 2, 3, ... |
+`m2-game` `events.rs` follows the 360 in these:
 
-Porting this means:
+- `Event.<Kind>` is the kind's index from the table above; any other
+  name is nil, so `TimerAbsolute` and `ObjectDamage` are gone.
+- A kind that isn't a number is an error; parameters that aren't a table
+  make nothing and `Create` answers nil.
+- Ids are channel << 16 | serial.
+- Callbacks run channel by channel in the order above, newest first in
+  each channel, the posts then the polled kinds last.
+- `Event.Post` holds 60 a frame.
+- `TimerRelative`'s second parameter true counts real time.
+- Create's last argument true keeps the event through a level load
+  (`Events::drop_unkept`).
 
-- one update that walks the kinds in channel order, newest first;
-- integer kind constants;
-- nil from a failed Create;
-- the 60-post cap;
-- the real-time timer;
-- dropping events without the keep flag on a level load.
+Still different:
 
-The per-kind tests the port already reads from the 360 code stay as they
-are.
+- Invented: an index past the table answers nil, and the GUI's four
+  names the port fires itself (`TogglePDA`, `PlayerCashChanged`,
+  `ShowSaveIcon`, `HideSaveIcon`) stay `Event` names. On the 360 they
+  are the engine's own GUI event tables (`EventType`), which
+  `Widget:SetEventHandler` files under `WidgetManager.WidgetEventIndex`.
+- The port checks each event against the world once an update before
+  any callback runs. The 360 tests each bus message, so a persistent
+  event fires once per message, and an event a callback makes on a
+  later channel is tested the same frame.
+- The port has no level load and no pause yet: nothing calls
+  `drop_unkept`, and the mission passes one clock for both timers.
 
 ## Still open
 

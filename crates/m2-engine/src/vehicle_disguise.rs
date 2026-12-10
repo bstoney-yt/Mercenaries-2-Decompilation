@@ -208,6 +208,20 @@ impl VehicleDisguise {
         self.disguised = false;
     }
 
+    /// 0x824457F8 called from outside the tick: a horn press (0x8242F010),
+    /// a hit of 1.0 or more on her vehicle (0x82445938), a shot from it
+    /// (0x822FA410). Its end is told at once, as the tick tells its own.
+    pub fn drop_now(&mut self) -> Vec<DisguiseEvent> {
+        let mut out = Vec::new();
+        let was = self.disguised;
+        self.drop_disguise(&mut out);
+        if was {
+            self.since_ended = 0.0;
+            out.push(DisguiseEvent::Changed(false));
+        }
+        out
+    }
+
     /// 0x82445C38: one tick of `dt`; `in_disguise_vehicle`: she drives a
     /// vehicle with no AI aboard (0x824463F0's test).
     pub fn tick(&mut self, dt: f32, in_disguise_vehicle: bool) -> Vec<DisguiseEvent> {

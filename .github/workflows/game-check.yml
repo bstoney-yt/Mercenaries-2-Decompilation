@@ -3,10 +3,13 @@ name: Game check
 # Runs a pull request's in-game checks on the dev VM (the self-hosted
 # runner labelled mercs2-dev), unattended: each fenced `game-check` block
 # in the PR body names an m2-alpha run and the log lines that pass or fail
-# it (docs/game-check.md). The run waits for the GPU lock
-# (C:\Claude\scratch\gpu.lock), keeps clear of the nightly autoplay window
-# (01:00-07:00 VM time), and posts one PR comment, updated in place, with
-# PASS/FAIL and the matched lines only. Logs and pictures stay on the VM.
+# it (docs/game-check.md). The run waits for a free GPU slot (one per GPU:
+# C:\Claude\scratch\gpu.lock and gpu<n>.lock, see docs/game-check.md) and
+# runs the game pinned to that GPU (--gpu), keeps off the nightly
+# autoplay's GPU in its window (01:00-07:00 VM time), and posts one PR
+# comment, updated in place, with PASS/FAIL and the matched lines only.
+# Logs and pictures stay on the VM. Two runner instances (mercs2-dev and
+# mercs2-dev-2) take two PRs' checks at once, each with its own build.
 #
 # Starts when the `game-check` label is put on a PR, again on each push
 # while the label is on, or by hand (Actions tab, PR number). Only
@@ -38,19 +41,33 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
        contains(github.event.pull_request.labels.*.name, 'game-check') &&
        (github.event.action != 'labeled' || github.event.label.name == 'game-check'))
-    runs-on: [self-hosted, Windows, X64, mercs2-dev]
+    # gpu-slots: the dev VM's runner instances that run slot-aware checks
+    # (mercs2-dev and mercs2-dev-2). A branch whose workflow still says
+    # mercs2-dev only reaches the first, so an older check never shares a
+    # build folder with a newer one.
+    runs-on: [self-hosted, Windows, X64, gpu-slots]
     timeout-minutes: 600
     env:
       CARGO_TERM_COLOR: always
       PR: ${{ github.event.pull_request.number || inputs.pr }}
       REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      # Kept between runs, so builds are incremental.
-      CARGO_TARGET_DIR: C:\Claude\scratch\target-gamecheck
       CHK: C:\Claude\scratch\bugfix\chk
+      # Every check on Vulkan: a Direct3D 12 run on the RTX A2000 panicked
+      # at start (PR #1155); every other check ran on Vulkan.
+      WGPU_BACKEND: vulkan
     # As in release.yml, the steps run in cmd (the runner's account may not
     # run PowerShell scripts), and each line exits on failure.
     steps:
+      # Each runner instance its own target dir (kept between runs, so builds
+      # are incremental), so two checks at once neither share a build lock
+      # nor overwrite (or stop) each other's game.
+      - name: Pick the build folder
+        shell: cmd
+        run: |
+          if /i "%RUNNER_NAME%"=="mercs2-dev" (set T=C:\Claude\scratch\target-gamecheck) else (set T=C:\Claude\scratch\target-gamecheck-%RUNNER_NAME%)
+          echo build folder %T%
+          >> %GITHUB_ENV% echo CARGO_TARGET_DIR=%T%
       - name: Read the PR
         shell: cmd
         run: |
