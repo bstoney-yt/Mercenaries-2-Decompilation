@@ -73,8 +73,14 @@ now given to these functions in the project's Ghidra database
   - The weapon is hung on its slot's hand hardpoint (slot record +0x0C,
     mount +0x10), its body told (virtual +0x20), its holder set, and
     `Equip` posted.
-  - Inferred: flag 0x40 marks a weapon held for a moment, with the
-    secondary it replaced kept to come back.
+  - Traced (2026-12-09): only `Weapon_GiveTemporary` (0x82290898) sets
+    list flag 0x40. It makes a weapon from a template at the person, sets
+    0x40 (and 0x20 when asked), and puts it in the hand. Its callers are
+    `Airstrike.EquipDesignator` (0x823156E0), the inventory event handler
+    0x82280FF8, and a network reader (0x824A1130). So the weapons that
+    carry 0x40 are the ones the game hands over for a moment, the air
+    strike designators among them. The port already treats a designator
+    as a mode that leaves her weapons alone, which has the same effect.
 - Traced: **hanging back or throwing away**
   (`Weapon_RestowOrDiscard` 0x82290E90).
   - A weapon with flag 0x40 and without 0x20 is discarded
@@ -121,7 +127,7 @@ now given to these functions in the project's Ghidra database
 | Round pool trim | over 50 rounds: one in use over 200 ticks removed per tick | no pool |
 | Seeker targets | lowest threshold per kind; 50 seekers, 100 targets | not checked |
 | Target switch | a new best waits `+0x10 / range` before it is taken | not checked |
-| Temporary secondary | flag 0x40: old secondary kept at +0x14 | not checked |
+| Temporary secondary | flag 0x40: old secondary kept at +0x14 | checked 2026-12-09: designators are a separate mode in the port; her secondary is never replaced |
 
 ## Port checklist
 
