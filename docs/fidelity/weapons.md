@@ -189,7 +189,12 @@ A gun has two records:
 1. The struck body is pushed with strength 40 at the hit point along the
    round's direction (queue 0x8319C8B8).
 2. A shape of surface kind 19 lets the round through: no damage. That
-   kind 19 is glass is inferred.
+   kind 19 is glass is inferred. Traced (2026-12-09): the kind is the low
+   5 bits of the struck part's material index (0x8216EE88): the part's
+   own entry when its shape has a per-part material list, else the
+   shape's default at +0x2C, else 24 with no material data. Which index
+   names glass is not settled: the port's `PHY2` shapes carry no
+   material (see `m2-engine/src/surface.rs`).
 3. If the damage table's cell for this round is over 0, the round is held
    at the hit point, 0.05 m off the surface, for the impact effect.
 4. Headshot: x1000 (above).
