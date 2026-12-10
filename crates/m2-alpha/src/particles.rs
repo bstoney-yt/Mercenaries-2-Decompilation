@@ -401,11 +401,15 @@ impl ParticleDraw {
                     );
                 }
                 let key = fx.hold.map(|k| k ^ u64::from(child));
+                let room = m2_engine::lights::pool_takes(self.flashes.len());
                 match key.and_then(|key| self.flashes.iter_mut().find(|f| f.key == Some(key))) {
                     Some(f) => {
                         f.at = at;
                         f.since_call = 0.0;
                     }
+                    // The world's light pool is full: refused, as the
+                    // 360's 257th light is ([`m2_engine::lights::LIGHT_POOL`]).
+                    None if !room => {}
                     None => self.flashes.push(Flash {
                         at,
                         spec: spec.clone(),
@@ -513,6 +517,15 @@ impl ParticleDraw {
             return 0;
         };
         self.sim.stop_owned(owner, &|e| effects.contains(&e))
+    }
+
+    /// Drops every effect and the lights they lit, as a load does
+    /// ([`Particles::clear`]): how many effects ran.
+    pub fn drop_all(&mut self) -> usize {
+        self.owned.clear();
+        self.flashes.clear();
+        self.held_asks.clear();
+        self.sim.clear()
     }
 
     /// Moves the effects riding on objects to where `place` says their
