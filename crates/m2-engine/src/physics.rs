@@ -105,6 +105,18 @@ struct HavokFriction<'a> {
 }
 
 impl r::PhysicsHooks for HavokFriction<'_> {
+    /// Loose pieces of one object never meet each other; any others meet
+    /// by their groups ([`same_system`]).
+    fn filter_contact_pair(&self, context: &r::PairFilterContext) -> Option<r::SolverFlags> {
+        let (Some(a), Some(b)) = (
+            context.colliders.get(context.collider1),
+            context.colliders.get(context.collider2),
+        ) else {
+            return Some(r::SolverFlags::COMPUTE_RIGID_IMPULSES);
+        };
+        (!same_system(a.user_data, b.user_data)).then_some(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+
     fn modify_solver_contacts(&self, context: &mut r::ContactModificationContext) {
         let (Some(a), Some(b)) = (
             context.colliders.get(context.collider1),
@@ -131,6 +143,22 @@ impl r::PhysicsHooks for HavokFriction<'_> {
             *m.friction = mixed;
         }
     }
+}
+
+/// Whether two colliders are of one object's system group, so never meet.
+///
+/// From the 360 code: the world's group filter (0x824CD1A0) refuses a
+/// pair whose filter words (system group in the top 16 bits) share a
+/// group other than 0, before the layer table. Each physics object takes
+/// fresh groups as it is set up (0x8216C428: a world-wide counter, 1 to
+/// 0xFFFE) and keeps them through rebuilds, its bodies taking the one
+/// their record's bits 5..8 of word 6 pick (0x8216BC08 -> 0x8216C090;
+/// 0 on 16,077 of the install's 16,088 bodies, from samples). The
+/// sub-system test after it (bits 5..9) never refuses here: every
+/// physics object's sub-system id is 0 (vtable +0x104, 0x828280B0).
+/// Here a collider's `user_data` holds its group, 0 for none.
+fn same_system(a: u128, b: u128) -> bool {
+    a != 0 && a == b
 }
 
 fn vector(v: Vec3) -> r::Vector {
@@ -2819,12 +2847,14 @@ impl Character {
 /// through them.
 const RAGDOLL: r::Group = r::Group::GROUP_2;
 
-/// The collision group of loose pieces: they land on the world, people
-/// and vehicles' hulls (as the 360's loose objects meet everything), but
-/// not on each other (a broken prop's pieces start touching: boxes round
-/// them overlap). Round 90's tank once sat lifted on three pieces of what
-/// it had knocked down; that was with the pieces kept tumbling, not
-/// asleep.
+/// The collision group of loose pieces and prop bodies: they land on the
+/// world, people, vehicles' hulls and each other (the 360's loose props'
+/// layer, 18, meets itself and the prop layers 12, 13, 15 and 16 in its
+/// filter, [`collision_layers::FILTER`]), except that the pieces of one
+/// object never meet each other ([`same_system`]: they start touching,
+/// boxes round them overlap). Round 90's tank once sat lifted on three
+/// pieces of what it had knocked down; that was with the pieces kept
+/// tumbling, not asleep.
 const DEBRIS: r::Group = r::Group::GROUP_3;
 
 /// The collision group of vehicles' hulls and turrets.
@@ -4241,6 +4271,8 @@ pub struct Physics {
     human_ragdoll: Option<std::sync::Arc<m2_assets::ragdoll::HumanRagdoll>>,
     /// Loose props' pieces, oldest first.
     debris: Vec<Option<r::RigidBodyHandle>>,
+    /// The last system group given out ([`Physics::new_system`]).
+    next_system: u16,
     /// Props that are bodies of their own from the start
     /// ([`add_prop_body`](Self::add_prop_body)): each sleeps by the 360's
     /// rule ([`Rest`]), as a tank's body does.
@@ -4335,6 +4367,7 @@ impl Physics {
             sweeps: HashMap::new(),
             human_ragdoll: None,
             debris: Vec::new(),
+            next_system: 0,
             prop_rest: HashMap::new(),
             prop_before: HashMap::new(),
             prop_sleep: Vec::new(),
@@ -5064,11 +5097,7 @@ impl Physics {
             at,
             velocity,
             spin,
-            r::InteractionGroups::new(
-                DEBRIS,
-                r::Group::ALL.difference(DEBRIS),
-                r::InteractionTestMode::And,
-            ),
+            r::InteractionGroups::new(DEBRIS, r::Group::ALL, r::InteractionTestMode::And),
         );
         if gravity != 1.0
             && let Some(b) = self.debris[id.0].and_then(|h| self.world.bodies.get_mut(h))
@@ -5376,14 +5405,30 @@ impl Physics {
                 .angular_damping(piece.material.angular_damping)
                 .ccd_enabled(true),
         );
+        // A system group of its own until it is grouped with the rest of its
+        // object ([`group_debris`](Self::group_debris)).
+        let system = self.new_system();
         let collider = r::ColliderBuilder::new(piece.shape.clone())
             .mass(piece.mass)
             .friction(piece.material.friction)
             .restitution(piece.material.restitution)
-            .collision_groups(groups);
+            .collision_groups(groups)
+            .user_data(system)
+            .active_hooks(r::ActiveHooks::FILTER_CONTACT_PAIRS);
         insert_collider(&mut self.world, collider, Some(body));
         self.debris.push(Some(body));
         DebrisId(self.debris.len() - 1)
+    }
+
+    /// A fresh system group ([`same_system`]): the next of the world's
+    /// counter, 1 to 0xFFFE, as 0x8216C428 counts them.
+    fn new_system(&mut self) -> u128 {
+        self.next_system = if self.next_system >= 0xFFFE {
+            1
+        } else {
+            self.next_system + 1
+        };
+        u128::from(self.next_system)
     }
 
     /// Where a loose piece is now (its node's place, world space).
@@ -5435,8 +5480,22 @@ impl Physics {
             .iter()
             .filter_map(|d| self.debris.get(d.0).copied().flatten())
             .collect();
+        // One object: one system group, so its pieces never meet each
+        // other ([`same_system`]).
+        let system = self.new_system();
         for &b in bodies.iter() {
             self.debris_groups.insert(b, (place, bodies.clone()));
+            let colliders: Vec<_> = self
+                .world
+                .bodies
+                .get(b)
+                .map(|rb| rb.colliders().to_vec())
+                .unwrap_or_default();
+            for h in colliders {
+                if let Some(c) = self.world.colliders.get_mut(h) {
+                    c.user_data = system;
+                }
+            }
         }
     }
 
@@ -15798,6 +15857,38 @@ mod tests {
         p.remove_debris(a);
         p.remove_debris(b);
         assert!(p.debris_groups.is_empty());
+    }
+
+    // 0x824CD1A0 / 0x8216C428: one object's pieces share a system group
+    // and never meet; a piece of another object lands on them (the loose
+    // props' layer 18 meets itself).
+    #[test]
+    fn loose_pieces_meet_other_objects_pieces_not_their_own() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+        let crate_ = LoosePiece {
+            node: None,
+            shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
+            mass: 20.0,
+            material: BodyMaterial::DEBRIS,
+            from_model: Mat4::IDENTITY,
+        };
+        let at = |x: f32, y: f32| Mat4::from_translation(Vec3::new(x, y, 0.0));
+        // Two halves of one broken crate, overlapping by half.
+        let a = p.add_debris(&crate_, at(0.0, 0.5), Vec3::ZERO, Vec3::ZERO);
+        let b = p.add_debris(&crate_, at(0.5, 0.5), Vec3::ZERO, Vec3::ZERO);
+        p.group_debris(&[a, b], at(0.0, 0.0));
+        // Another crate's piece dropped onto a third, lone, piece.
+        let under = p.add_debris(&crate_, at(10.0, 0.5), Vec3::ZERO, Vec3::ZERO);
+        let over = p.add_debris(&crate_, at(10.0, 2.0), Vec3::ZERO, Vec3::ZERO);
+        for _ in 0..120 {
+            p.step(DT);
+        }
+        let x = |d| p.debris_place(d).unwrap().w_axis;
+        assert!(x(a).x.abs() < 0.05, "not pushed apart: {}", x(a));
+        assert!((x(b).x - 0.5).abs() < 0.05, "not pushed apart: {}", x(b));
+        assert!((x(under).y - 0.5).abs() < 0.05, "{}", x(under));
+        assert!(x(over).y > 1.4, "rests on the other piece: {}", x(over));
     }
 
     #[test]
