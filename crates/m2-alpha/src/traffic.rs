@@ -896,6 +896,7 @@ mod tests {
             centring: Vec::new(),
             gun_rate: 0.0,
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,
