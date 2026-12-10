@@ -384,6 +384,9 @@ pub struct GameData {
     /// Templates carrying `Crusher` ([`crate::crusher`]), by name in
     /// lower case.
     pub template_crushers: HashMap<String, f32>,
+    /// Templates' `HibernationControl` `Distance` by name in lower case
+    /// ([`crate::api::template_hibernation`]).
+    pub template_hibernation: HashMap<String, u16>,
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -505,6 +508,7 @@ impl GameData {
                     template_labels = labels_of(db.component("Label"));
                     data.template_cash = crate::cash::template_cash(&db);
                     data.template_crushers = crate::crusher::template_crushers(&db);
+                    data.template_hibernation = crate::api::template_hibernation(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
                     template_scripts = db.hashes("ObjectScript");
@@ -810,6 +814,7 @@ impl Mission {
             template_children,
             template_cash,
             template_crushers,
+            template_hibernation,
             template_nodes,
             template_names,
             template_drivers,
@@ -845,6 +850,7 @@ impl Mission {
             w.template_children = template_children;
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
+            w.template_hibernation = template_hibernation;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
@@ -1102,8 +1108,9 @@ impl Mission {
     /// (`Pg.LoadGame("retry")`): as the 360's 0x8230C880 does, its data is
     /// compiled as `"return " .. data` and handed to the bootstrap's
     /// `LoadSingleton` in the running scripts, `Pg.LoadIsRetry` answering
-    /// true. Not done here (unknown in the 360's 0x8230C740, which runs
-    /// first): the engine's own resets before the load. Whether it ran.
+    /// true. The engine's own resets (the 360's 0x8230C740, which runs
+    /// first) go to the game ahead of it ([`Command::LoadReset`]). Whether
+    /// it ran.
     fn answer_retry_load(&mut self) -> bool {
         let text = {
             let mut w = self.world.borrow_mut();
@@ -1115,6 +1122,13 @@ impl Mission {
         let Some(text) = text else {
             return false;
         };
+        // The world's resets first, then the scripts' load: the game takes
+        // the commands in order.
+        {
+            let mut w = self.world.borrow_mut();
+            w.reset_for_load();
+            w.commands.push(Command::LoadReset);
+        }
         let lua = self.host.lua();
         let loaded = lua
             .globals()
@@ -2336,6 +2350,45 @@ impl Mission {
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
+            self.riders_go_down(guid);
+        }
+    }
+
+    /// Vehicle `vehicle` died: those seated in it go down with it. From
+    /// the 360 code (the rider system's death handler, 0x822A5D98, on the
+    /// death queue 0x831B21C0): each rider of the dead object is pulled
+    /// out of their seat (0x822A1280: at the seat's exit, then set down or
+    /// falling) and, unless it is the character the player controls, sent
+    /// to the kill queue (0x831AD128, the queue `Object.Kill`'s state
+    /// machine op takes: 0x82231AD0), with no killer. The player is dealt
+    /// a damage event instead (0x82155680 on 0x8318C480; not ported here).
+    /// A dead rider (the object itself seated) is pulled out too. The game
+    /// is told of each death ([`Command::Kill`]).
+    fn riders_go_down(&mut self, vehicle: u32) {
+        let riders: Vec<u32> = {
+            let mut w = self.world.borrow_mut();
+            if let Some(o) = w.objects.get_mut(&vehicle) {
+                o.vehicle = None;
+            }
+            let mut riders: Vec<u32> = w
+                .objects
+                .iter()
+                .filter(|&(&g, o)| o.vehicle == Some(vehicle) && g != PLAYER)
+                .map(|(&g, _)| g)
+                .collect();
+            riders.sort_unstable();
+            for g in &riders {
+                if let Some(o) = w.objects.get_mut(g) {
+                    o.vehicle = None;
+                    o.not_driving = false;
+                    o.seated_instantly = false;
+                }
+                w.commands.push(crate::api::Command::Kill(*g));
+            }
+            riders
+        };
+        for g in riders {
+            self.kill(g);
         }
     }
 
@@ -2449,6 +2502,7 @@ impl Mission {
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
+            self.riders_go_down(guid);
         }
     }
 
@@ -3727,6 +3781,33 @@ mod tests {
         );
     }
 
+    // The retry load hands the game its resets (0x8230C740) before the
+    // scripts' load, so they come first among the commands.
+    #[test]
+    fn a_retry_load_sends_the_world_reset_first() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        assert!(!m.answer_retry_load(), "nothing asked");
+        {
+            let mut w = m.world.borrow_mut();
+            w.retry_save = Some("{}".into());
+            w.retry_load = true;
+            w.heli_waves.start(vec![crate::heliwaves::Wave {
+                count: 1,
+                delay: 5.0,
+                distance: 200.0,
+                units: vec![(1, 1)],
+            }]);
+            assert!(w.heli_waves.running());
+        }
+        let before = m.world.borrow().commands.len();
+        assert!(m.answer_retry_load());
+        let w = m.world.borrow();
+        assert_eq!(w.commands.get(before), Some(&Command::LoadReset));
+        assert!(!w.heli_waves.running(), "the waves stop (0x8223B390)");
+        drop(w);
+        assert!(!m.answer_retry_load(), "once");
+    }
+
     /// An island tree no layer places becomes an object of its template's
     /// script as it burns, which then hears its states: the palms' script
     /// plays its burnt material animation on `FireDebrisState`.
@@ -4588,6 +4669,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn riders_go_down_with_the_vehicle_they_sit_in() {
+        // From the 360 code (0x822A5D98): a vehicle's death pulls its
+        // riders out and kills them, all but the player.
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let (heli, pilot, soldier, walker) = {
+            let mut w = m.world.borrow_mut();
+            let heli = w.spawn("UH1 Transport".into(), [0.0; 3], 0.0);
+            let pilot = w.spawn("Pilot".into(), [0.0; 3], 0.0);
+            let soldier = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            let walker = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            for g in [pilot, soldier, PLAYER] {
+                if let Some(o) = w.objects.get_mut(&g) {
+                    o.vehicle = Some(heli);
+                }
+            }
+            w.objects.get_mut(&soldier).unwrap().not_driving = true;
+            w.take_commands();
+            (heli, pilot, soldier, walker)
+        };
+        m.kill(heli);
+        let w = m.world.borrow();
+        for g in [pilot, soldier] {
+            assert!(!w.objects[&g].alive, "{g:#x} dies with it");
+            assert_eq!(w.objects[&g].vehicle, None);
+        }
+        assert!(w.objects[&walker].alive, "one not aboard lives");
+        if let Some(her) = w.objects.get(&PLAYER) {
+            assert!(her.alive, "the player is not killed by it");
+        }
+        let kills: Vec<_> = w
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::api::Command::Kill(g) => Some(*g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kills, [pilot, soldier]);
+    }
     #[test]
     fn a_death_and_a_state_change_reach_the_objects_script_once() {
         let mut crate_ = villa_tank();
