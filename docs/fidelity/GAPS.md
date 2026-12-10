@@ -50,7 +50,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
-| [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick and drawn height from the 360; the people's shore pick invented | Animation/movement | P3 | Footage, Ghidra |
+| [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
 
 Animation gaps A1 to A4 share one root cause. The game's animation tables
 hold transition, time-scale and layering data that our runtime does not
@@ -615,7 +615,7 @@ P2
 
 ### M4
 
-**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Still invented: which point the people make for and their `SwimJogSpeed` pace there, and where a person put out of a boat starts. The record below is the 2026-10-26 audit.
+**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Where people swim (2026-12-10): no AI code looks for a shore; the path planner lifts points under the water to its surface (0x822E4120), so a swimmer goes on to their task's goal (`Npc::swim_goal`). Still inferred: the straight way there (the planner's probes round obstacles are not ported). The record below is the 2026-10-26 audit.
 
 **Swimming** · Animation/movement · P3
 

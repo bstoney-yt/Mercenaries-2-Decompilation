@@ -4317,7 +4317,7 @@ fn screenshot(
                         "{:.2} m under the surface",
                         s - n.model_matrix().w_axis.y
                     )),
-                    n.swim.and_then(|s| s.shore),
+                    n.swim.and_then(|s| s.goal),
                     if n.swimming() {
                         "swimming"
                     } else {
