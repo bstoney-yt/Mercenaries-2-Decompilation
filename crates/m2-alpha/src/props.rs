@@ -1991,6 +1991,14 @@ impl Props {
         ))
     }
 
+    /// The collision shape of `entity`'s model (its own space; its
+    /// [`model_box`](Self::model_box)'s frame), kept after its static is
+    /// taken out of the world.
+    pub fn collision_of(&self, entity: u32) -> Option<CollisionShape> {
+        let p = self.shown.get(&entity)?;
+        self.models.get(&p.model)?.as_ref()?.collision.clone()
+    }
+
     pub fn world_box(&self, entity: u32) -> Option<(Vec3, Vec3)> {
         let p = self.shown.get(&entity)?;
         let m = self.models.get(&p.model)?.as_ref()?;

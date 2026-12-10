@@ -713,12 +713,24 @@ fn body_height(n: &crate::npc::Npc) -> f32 {
 /// the damage table here (the alpha's own: their 100 health, one blow).
 const BASH_BREAK: f32 = 100.0;
 const BASH_GAP: f32 = 0.8;
-/// A collapsing building: its world box (least, most) and its model's
-/// box (model to world, least and most in the model).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A collapsing building: its world box (least, most), its model's box
+/// (model to world, least and most in the model) and its model's
+/// collision shape, in the model's space, if it has one.
+#[derive(Clone)]
 pub struct CollapseBox {
     pub world: (Vec3, Vec3),
     pub model: (Mat4, Vec3, Vec3),
+    pub shape: Option<m2_engine::CollisionShape>,
+}
+
+impl std::fmt::Debug for CollapseBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CollapseBox")
+            .field("world", &self.world)
+            .field("model", &self.model)
+            .field("shape", &self.shape.as_ref().map(|s| s.triangles))
+            .finish()
+    }
 }
 
 /// The eight ways a collapse looks along from each body it found, level:
@@ -741,8 +753,9 @@ pub const COLLAPSE_WAYS: [Vec3; 8] = [
 /// (0x82153F58, a box query, so the capsule's box, not a point), those
 /// from whose position a line [`COLLAPSE_REACH`] long along one of
 /// [`COLLAPSE_WAYS`] meets the collapsing object (0x8216E330, which tests
-/// the line in the object's own frame against its shape; here against
-/// its model's box).
+/// the line in the object's own frame against its shape: here its
+/// model's collision shape, kept from before it came down; a model with
+/// none, its box).
 ///
 /// The line starts at the body's position, its vfunc +0x3C: for a person
 /// (vtable 0x820C7E48, 0x82181BB0) the origin of their object's world
@@ -765,7 +778,10 @@ pub fn collapse_catches_at(c: &CollapseBox, feet: Vec3, (radius, height): (f32, 
     let from = to_model.transform_point3(p);
     COLLAPSE_WAYS.iter().any(|&way| {
         let d = to_model.transform_vector3(way * COLLAPSE_REACH);
-        segment_meets_box(from, d, blo, bhi)
+        match &c.shape {
+            Some(shape) => shape.segment_meets(from, d),
+            None => segment_meets_box(from, d, blo, bhi),
+        }
     })
 }
 
@@ -3934,6 +3950,15 @@ impl Combat {
     /// are hurt and knocked down at the next step
     /// ([`Combat::collapse_step`]).
     pub fn collapse_catches(&mut self, b: CollapseBox) {
+        eprintln!(
+            "collapse: catch test against its {}",
+            b.shape
+                .as_ref()
+                .map_or("model's box".to_owned(), |s| format!(
+                    "collision shape ({} triangles)",
+                    s.triangles
+                ))
+        );
         self.collapses.push(b);
     }
 
@@ -9601,6 +9626,33 @@ mod tests {
         assert_eq!(c.second, None);
     }
 
+    /// The lines meet the building's own shape where it has one
+    /// (0x8216E330): a thin wall whose model's box runs 10 m beyond it
+    /// catches those near the wall, not those near the box's far end.
+    #[test]
+    fn a_collapse_meets_the_buildings_own_shape() {
+        use super::{CollapseBox, collapse_catches_at};
+        let (lo, hi) = (Vec3::new(-0.5, -4.0, -5.0), Vec3::new(9.5, 4.0, 5.0));
+        let wall = m2_engine::CollisionShape::cuboid(Vec3::new(0.5, 4.0, 5.0));
+        let c = CollapseBox {
+            world: (lo, hi),
+            model: (Mat4::IDENTITY, lo, hi),
+            shape: Some(wall),
+        };
+        let boxed = CollapseBox {
+            shape: None,
+            ..c.clone()
+        };
+        let cap = (0.4, 1.8);
+        let far_end = Vec3::new(15.0, 0.0, 0.0);
+        assert!(collapse_catches_at(&boxed, far_end, cap));
+        assert!(!collapse_catches_at(&c, far_end, cap));
+        let near_wall = Vec3::new(-8.0, 0.0, 0.0);
+        assert!(collapse_catches_at(&c, near_wall, cap));
+        // Standing in it counts.
+        assert!(collapse_catches_at(&c, Vec3::new(0.0, 0.0, 0.0), cap));
+    }
+
     /// A collapse catches what is within 10 m of the building along one
     /// of its eight level ways, at the building's height: beside it, yes;
     /// 10.5 m off, or above its roof, no.
@@ -9611,6 +9663,7 @@ mod tests {
         let c = CollapseBox {
             world: (lo, hi),
             model: (Mat4::IDENTITY, lo, hi),
+            shape: None,
         };
         // Standing on its ground, the program's default capsule.
         let cap = (0.4, 1.8);
@@ -9628,6 +9681,7 @@ mod tests {
         let wall = CollapseBox {
             world: (Vec3::ZERO, Vec3::new(10.0, 1.0, 10.0)),
             model: (Mat4::IDENTITY, Vec3::ZERO, Vec3::new(10.0, 1.0, 10.0)),
+            shape: None,
         };
         assert!(collapse_catches_at(&wall, Vec3::new(-2.0, 0.0, 5.0), cap));
         assert!(!collapse_catches_at(&wall, Vec3::new(-2.0, 1.2, 5.0), cap));
