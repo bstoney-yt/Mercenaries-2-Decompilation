@@ -29,9 +29,9 @@ Ask, and continue with whichever path fits:
 
 | They have | You can do |
 |---|---|
-| A GitHub account only | Mapping notes and docs; no game runs |
+| A GitHub account only | Footage measurements and docs; no game runs |
 | The PC game installed | Build, run and test the Beta, fix bugs |
-| Ghidra and their own copy of the Xbox 360 version | Map functions: find what original code does |
+| Ghidra and their own copy of the Xbox 360 version | Trace the original's rule for a value on the "Still invented" list |
 
 Code changes need the PC game to verify in play. Function findings need no
 Rust at all.

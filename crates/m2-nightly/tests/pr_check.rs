@@ -15,6 +15,7 @@ fn env(tag: &str) -> Env {
         out,
         hide: Vec::new(),
         poll: Duration::from_millis(50),
+        gpu_args: Vec::new(),
     }
 }
 
@@ -89,6 +90,7 @@ fn the_gpu_is_not_taken_while_its_lock_is_held() {
         wait: Duration::from_millis(200),
         poll: Duration::from_millis(50),
         stale_seconds: 3600,
+        slots: m2_nightly::gpu::Slots::ONE,
     };
     let held = take_gpu(&w, "first", 1.0).expect("free");
     let why = take_gpu(&w, "second", 1.0).unwrap_err();

@@ -84,8 +84,8 @@ Related pages:
 5. Vehicles: up to 10 a frame through the ring placer (0x8226ADB0).
 6. People: up to 10 a frame through `SpawnTimer_Far` 0x8226A968, 2 at
    most a call, for each viewer not in a boat or flying (states 7 and 8),
-   unless its value at 0x82F0ED34 is under 15. Inferred: that value is a
-   speed.
+   or one that is but under 15 m up: 0x82F0ED34 is the viewer's height
+   above the ground, which 0x822644E0 writes from Ground_HeightAt.
 7. Any vehicles still short go through `SpawnTimer_Cycle` 0x8226ABE8, 2
    at most.
 8. Any people still short go through `SpawnTimer_Near` 0x8226AAD0, 2 at
@@ -96,13 +96,28 @@ Related pages:
 Traced, from the two people timers. Only viewers 0 and 1 have rings.
 
 - **Far** (`SpawnTimer_Far`): its clock gains the frame time. Past 0.1 s
-  it asks the ring placer (0x8226A438) for points 62 + 8 × random metres
-  away. One side is picked a quarter of the time and the other three
-  quarters (a random 0 to 3, held to 1). The clock then restarts at
-  -0.25 × random s, or -2 × random s in the sparse mode.
-- **Near** (`SpawnTimer_Near`): past 0.5 s it asks for points 8 m away
-  on side 1. It restarts at -0.25 × random s, or -1 × random s in the
-  sparse mode.
+  it asks the ring placer (0x8226A438) for people 62 + 8 × random metres
+  out along the roads, on the ring structure at 0x8362C000 (the network
+  flooded from her road by 0x822644E0, as for vehicles; for a viewer
+  afloat or flying, `ViewProbe_Far` 0x82265C58 floods it instead from the
+  road nearest a probe 100, 125, 175 or 200 m ahead). The random 0 to 3,
+  held to 1, is the most to place (r4): none a quarter of the time. The
+  clock then restarts at -0.25 × random s, or -2 × random s when sparse.
+- **Near** (`SpawnTimer_Near`): past 0.5 s it asks for one, 8 m along the
+  ring structure at 0x8362E430. `ViewProbe_Near` 0x822659F0 builds that
+  from the road nearest (within 40 m) a point 50 m out from her along
+  her camera's look, turned by an angle argument not read. It restarts at
+  -0.25 × random s, or -1 × random s when sparse.
+- **The placer** (0x8226A438, flags 0xA, r8 0): for each point where the
+  ring meets a road, a counter 0 to 3 turned each point (0x8380ECD0)
+  picks the way (bit 2) and the road's first walkway lane (kind 1). A
+  group of `rand % 2 + 1` comes out there (0x8226C618), its members 1.5 +
+  2 × random metres apart. Each spot must be 35 m or more flat from every
+  player and no more than 400, no more than 8 m above the nearest, seen
+  by a player with a 5 m ball (0x8226BF00 mode 3), kept by the keep test
+  (kind 0), 20 m or more from every player, and its box clear
+  (0x8226BD10). Its template comes from the people list of the zone at
+  the spot (0x82233A30, 0x82249B90).
 
 ## Where they go
 
@@ -174,9 +189,9 @@ port's `pursuers.rs` already follows it.
 | What | 360 | Port today |
 |---|---|---|
 | Vehicles wanted | Zone +0x24; 2 outside; doubled in a vehicle when dense and no pursuit | Same (`road_population::wanted`'s pursuit flag) |
-| People wanted | Zone +0x28; 2 outside; 0 during a pursuit | `walker_cap` = zone count (0 outside), 0 during a pursuit; at most 24 (invented) |
-| Where people come out | 62 to 70 m every 0.1 s, 8 m every 0.5 s | Fixed points every `WALKER_EVERY` m along roads (invented) |
-| Where people go | Kept within 50 m, taken beyond 100 m, unseen between | 450 m and 500 m for everyone (invented) |
+| People wanted | Zone +0x28; 2 outside; 0 during a pursuit | `walker_cap` = zone count (2 outside), 0 during a pursuit; at most 24 (invented) |
+| Where people come out | 62 to 70 m every 0.1 s, 8 m every 0.5 s | Fixed points every `WALKER_EVERY` m along roads (invented), in play within 70 m, beyond 50 m only in view (inferred) |
+| Where people go | Kept within 50 m, taken beyond 100 m, unseen between | Same for walkers (`population::person_goes`, two a pass); others 450 m and 500 m |
 | Soldiers out | Spawners and pursuit, no global cap found | `MAX_SOLDIERS` 48 (invented) |
 | Pursuit sends | One a type every 5 s, by her state | Ported (`pursuers.rs`; men not sent: no table asks) |
 | Pursuer leash | 200 m, 400 m air and sea | `VANISH` 900 m (invented) |
@@ -187,7 +202,13 @@ port's `pursuers.rs` already follows it.
    outside zones) by placing them on the far ring (62 to 70 m, every
    0.1 s) and the near ring (8 m, every 0.5 s), at most 10 a frame. Take
    them past 100 m, or past 50 m when no player sees them. Replace the
-   fixed walkers and `MAX_WALKERS`. GAPS row 35.
+   fixed walkers and `MAX_WALKERS`. GAPS row 35. Ported: the keep test
+   (#1085), the timers, rings and placer (`population::PeopleTimers`,
+   `person_spot`; `m2-alpha` `roads.rs` `place_people`), and the
+   people's clear-box test (the vehicles' box, 4 × 2 m, 0.2 to 3 m up,
+   along the walkway). The placer clears the request's +0x4B at each
+   ring point (0x8226A438), so 0x8226BD10 tests the box once there,
+   before 0x8226C618 spreads the group; making a person sets +0x4B.
 2. During a pursuit, no new passers-by, and no doubling of traffic.
    `road_population::wanted` takes a pursuit flag. GAPS row 36.
 3. Pursuers: the 200 m leash (400 m air and sea) and the 100 m unseen
@@ -195,8 +216,8 @@ port's `pursuers.rs` already follows it.
 
 ## Open
 
-- What the near ring's side 1 and the far ring's side 0 mean (ahead or
-  behind).
+- The near probe's angle (`ViewProbe_UpdateNear` 0x822659C4 passes it).
+- What 0x82249B90 gives for a spot outside every zone (list 0).
 - Which list each despawn pass walks (vehicles, people, or both).
 - Where `Pursuit_SpawnMan` places men.
 - What the value at 0x82F0ED34 is (Inferred: speed).

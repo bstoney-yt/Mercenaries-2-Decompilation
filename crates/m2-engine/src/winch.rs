@@ -44,6 +44,10 @@
 //!   points their hardpoints (store 0x83652244) nearest the hook. The
 //!   player has no hook button: her two buttons (0x82198118) pay out,
 //!   reel in and drop; the magnet hooks.
+//! - **Deploying near the ground** (0x821962B8, before the first links
+//!   only): a ray from 0.1 m above the bone to 1.0 m below it
+//!   ([`DEPLOY_RAY`]), passing the helicopter. A hit sends the winch back
+//!   to retracted and nothing goes out ([`Winch::ground_below`]).
 //! - 0x824AFFD8 and 0x824B0440 are the network apply and encode of a
 //!   winch's state (state, cargo flag, cargo handle), and 0x82458DB8 the
 //!   co-op pass: not single-player input.
@@ -51,8 +55,9 @@
 //! Not ported here: when +0x168 (seconds empty) starts again from 0, the
 //! links' bodies and their physics (0x821962B8,
 //! 0x82196BB8, read through VMX), the attach and the hook (0x82195C30,
-//! 0x82196238), the sounds each change plays (0x82174F88), the ground
-//! check that stops a winch deploying near the ground (0x82167400).
+//! 0x82196238), and the sounds each change plays (0x82174F88). The hook
+//! model's own bounds for the deploy ray (resource 0x42740E1B) are not
+//! read: its defaults are used ([`DEPLOY_RAY`]).
 
 use std::collections::HashMap;
 
@@ -263,7 +268,18 @@ pub struct Winch {
     pub stretched: f32,
     /// Cargo is on it (+0x170).
     pub cargo: bool,
+    /// Something lies within [`DEPLOY_RAY`] under its bone now: set by
+    /// its owner each step before [`step_state`](Self::step_state) while
+    /// no link is out. Paying out its first links then sends it back to
+    /// retracted instead (0x821962B8).
+    pub ground_below: bool,
 }
+
+/// The ray 0x821962B8 casts before its first links go out: from this far
+/// above the winch's bone (0.1 m) straight down to this far below it
+/// (0.4 m plus the hook model's two bounds, |0.3| + |-0.3| by default:
+/// 1.0 m).
+pub const DEPLOY_RAY: (f32, f32) = (0.1, 1.0);
 
 impl Winch {
     /// 0x821952E8.
@@ -281,6 +297,7 @@ impl Winch {
             end: 0.0,
             stretched: 0.0,
             cargo: false,
+            ground_below: false,
         }
     }
 
@@ -288,6 +305,12 @@ impl Winch {
         // 0x821962B8: no more than the rest; the first goes out as two.
         let mut n = n.min(self.max_links - self.links);
         if n == 0 {
+            return;
+        }
+        // Before the first links go out, the ground ray: something
+        // under the bone sends it back to retracted, nothing out.
+        if self.links == 0 && self.ground_below {
+            self.state = WinchState::Retracted;
             return;
         }
         if n < 2 && self.links == 0 {
@@ -572,6 +595,38 @@ mod tests {
         // Too few links out, or cargo on.
         w.links = 6;
         assert_eq!(magnet(&w, 2.5, 1.0, hook, winch, &under), None);
+    }
+
+    // 0x821962B8: with the ground under the bone, paying out its first
+    // links sends it back to retracted with nothing out; once links are
+    // out the ray isn't cast again.
+    #[test]
+    fn it_wont_pay_out_its_first_links_onto_the_ground() {
+        let dt = 1.0 / 60.0;
+        let mut w = heli();
+        w.ground_below = true;
+        w.press_deploy();
+        let mut added = 0;
+        for _ in 0..30 {
+            added += w.step(dt, false).add;
+        }
+        assert_eq!((w.state, w.links, added), (WinchState::Retracted, 0, 0));
+        // Set deployed by a script: the same.
+        w.state = WinchState::Deployed;
+        assert_eq!(w.step(dt, false).add, 0);
+        assert_eq!(w.state, WinchState::Retracted);
+        // Clear of the ground it pays out, and the ground coming up under
+        // it after that changes nothing.
+        w.ground_below = false;
+        w.press_deploy();
+        while w.links == 0 {
+            w.step(dt, false);
+        }
+        w.ground_below = true;
+        for _ in 0..30 {
+            w.step(dt, false);
+        }
+        assert!(w.links > 2 && w.state != WinchState::Retracted);
     }
 
     #[test]
