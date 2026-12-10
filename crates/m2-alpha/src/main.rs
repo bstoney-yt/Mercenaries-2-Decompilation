@@ -6667,7 +6667,34 @@ fn mission_for_screenshot(
                                 "verify-check: put 5 m from the extraction helicopter {heli:#x} at {there:.1}"
                             );
                             extraction = 3;
+                            extraction_seen = 0.0;
                         }
+                    }
+                }
+                // By it, carrying the prisoner: a metre out from its
+                // nearest entrance with a seat free, facing it, the use key
+                // stows them (`StowHvt`), asked each second.
+                3 => {
+                    extraction_seen += tick;
+                    let her = game.scene.player.as_ref().filter(|p| p.carrying);
+                    if extraction_seen >= 1.0
+                        && let Some(her) = her.map(|p| p.character.position)
+                        && let Some((heli, _)) =
+                            link.labelled("ExtractionHelicopter").first().copied()
+                        && let Some((door, centre)) = game.stow_entrance(heli, her)
+                        && let Some(p) = game.scene.player.as_mut()
+                    {
+                        extraction_seen = 0.0;
+                        let out = (door - centre)
+                            .with_y(0.0)
+                            .normalize_or(m2_math::glam::Vec3::X);
+                        p.drop_at(door + out);
+                        p.yaw = (-out.x).atan2(-out.z);
+                        p.facing = p.yaw;
+                        intent.use_pressed = true;
+                        eprintln!(
+                            "verify-check: at the extraction helicopter's door {door:.1}, use"
+                        );
                     }
                 }
                 _ => {}
@@ -7528,6 +7555,18 @@ fn mission_for_screenshot(
                 game.scene.vehicles.len(),
                 spans::describe(&spans::take(), ticks_a_minute as f32, 20)
             );
+            // What the physics holds (`physics census:`): the dead bodies
+            // still awake were most of a crowded tick (GurCon005).
+            if let Some(w) = game.scene.world.as_ref() {
+                let npcs = &game.scene.people.npcs;
+                eprintln!(
+                    "physics census: {} alive of {} people, {} dead bodies cleared; {}",
+                    npcs.iter().filter(|n| n.alive).count(),
+                    npcs.len(),
+                    game.scene.people.corpses_cleared,
+                    w.physics.census()
+                );
+            }
             pace_since = Instant::now();
         }
         if auto.is_some() {
@@ -16264,6 +16303,10 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
     }
     for (i, shout, at) in game.scene.people.take_shouts() {
         let sets = match shout {
+            npc::Shout::Line(cue) => {
+                audio.bark_line(cue, at);
+                continue;
+            }
             npc::Shout::Alert => sound::VZ_SOLDIERS,
             npc::Shout::Flee if game.scene.people.is_woman(i) => sound::CIVILIAN_WOMEN,
             npc::Shout::Flee => sound::CIVILIANS,
