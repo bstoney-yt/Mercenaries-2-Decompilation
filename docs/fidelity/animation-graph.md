@@ -227,8 +227,23 @@ The character's class (0x82171AC0) picks one of two sets of four clips:
 
 The four clips feed a four-track blend weighted 0, 0.75, 0, 1, the last
 two through a kind-6 node, into a root. The strings `Ground` and `Water`
-sit beside this code. Traced for the structure; what it animates is
-open.
+sit beside this code. Traced 2026-12-10: the stance and action table
+gives the handle to the `Grapple` action, so this is the grapple's aim.
+Its step (`AnimNodeA_Update` 0x82800308) runs while the person's grapple
+record is on. It aims along the line between the record's +0x34 and
++0x54 transforms:
+
+- two angles against the +0x34 transform's x and z axes give one number
+  that holds all three clips at a point of their length and another
+  that mixes them;
+- both follow their targets at 12 per second;
+- the fourth clip is an additive difference at weight 0.75.
+
+The physics proxy's ground state picks the clip set and swaps the two
+numbers; on the line she is in the air, so set B plays. The two
+transforms are two of her own physics bodies, chosen in vector code; the
+port measures from her chest to the hook (Inferred). See
+`m2_engine::grapple_aim` and `m2-alpha` `grapple.rs`.
 
 ## Port today
 

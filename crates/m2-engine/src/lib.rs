@@ -56,6 +56,7 @@ pub mod face_graph;
 pub mod fake_wheel;
 pub mod gate;
 pub mod grapple;
+pub mod grapple_aim;
 pub mod gun_sounds;
 pub mod gunner_aim;
 pub mod hand_ik;
