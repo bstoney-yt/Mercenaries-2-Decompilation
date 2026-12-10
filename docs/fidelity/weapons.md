@@ -149,8 +149,17 @@ A gun has two records:
     the water's damage key 0x5DA4C94E;
   - then a ray against the world.
 - The body falls by `GravityScale` (`ProjectilePhysics` +0x18, passed when
-  the body is made, 0x822980C8). Drag and range are not in this path. A
-  round's lifetime is not traced.
+  the body is made, 0x822980C8). Drag and range are not in this path.
+- **Where a flight ends** (traced 2026-12-10): a round has no range or
+  lifetime. The flight loop (0x82298E50) removes it (0x82298CD0) after a
+  hit, or once its place leaves the map's box: 0x82296660 sets flag
+  0x40000000 at +0x9C when `Map_PointInBoundsAndZones` (0x82295BD0)
+  fails for it. Its radius there (+0x88) is 0 from the constructor
+  (0x822962F8), so the players' zones never count; the spawn tests its
+  start with radius -1. The box is the world cell grid's (0x836321FC to
+  0x83632210). The round pool's trim (over 50 rounds, one past 200 ticks)
+  is the only other end. The port takes the box as the island's 8000 m
+  square (`combat.rs` `round_reach`; its heights are not read).
 
 ## A hit
 
@@ -308,8 +317,8 @@ names).
 
 ## Still open
 
-- Who reads `MinVelocity`, `Accel` and `AccelTime`, and what ends a
-  round's flight (lifetime or range).
+- Who reads `MinVelocity`, `Accel` and `AccelTime`. (What ends a
+  round's flight is settled above: a hit or the map's box.)
 - Which rounds count against the 75 and 30 limits.
 - The friendly-fire rule in `Hit_Apply`. The faction is compared, but the
   outcome in 0x82287CF8 is not read.

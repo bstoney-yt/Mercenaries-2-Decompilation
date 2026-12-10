@@ -462,7 +462,6 @@ struct CrewGun {
 /// rifle's `ReloadIdle` 49288f7f, 1.0 s; inferred, as no gun template
 /// field gives a reload time).
 const RIFLE_RELOAD: f32 = 2.0;
-const RIFLE_RANGE: f32 = 400.0;
 /// What a carbine round does to crates and explosive props (theirs is
 /// the alpha's own scale, not yet the damage table's).
 const RIFLE_DAMAGE: f32 = 34.0;
@@ -505,9 +504,47 @@ const MG_GAP: f32 = 60.0 / DEFAULT_RATE_OF_FIRE;
 /// AMX-30's linked machine gun fires 450 rounds a minute (its template).
 const TANK_MG_GAP: f32 = 60.0 / 450.0;
 const MG_DAMAGE: f32 = 10.0;
-/// How far a vehicle's machine-gun round is traced, metres (invented: a
-/// round's reach isn't a field; the bullets' own falloff applies).
-const MG_RANGE: f32 = 500.0;
+/// How far a round flies from `from` along `dir` before it leaves the
+/// map, metres. From the 360 code: a round has no range or lifetime of
+/// its own. Its flight (0x82298E50) ends when it strikes something
+/// (0x82297230) or when its place leaves the map's box (0x82296660 sets
+/// flag 0x40000000 at +0x9C through `Map_PointInBoundsAndZones`
+/// 0x82295BD0; the round's radius there, +0x88, is 0 from its constructor
+/// 0x822962F8, so only the box counts), and the spawn refuses a round made
+/// outside it (radius -1). The box is the world cell grid's (0x836321FC to
+/// 0x83632210); taken here as the island's [`ISLAND`] square round the
+/// origin, whose 20 cells of 400 m it covers (inferred: the box's corners
+/// are not read from the data, and its heights are unknown, so a round
+/// going straight up is held to the island's diagonal).
+///
+/// [`ISLAND`]: m2_engine::world::ISLAND
+fn round_reach(from: Vec3, dir: Vec3) -> f32 {
+    let half = m2_engine::world::ISLAND * 0.5;
+    if !inside_map(from) {
+        return 0.0;
+    }
+    let mut reach = ROUND_FLIGHT_MOST;
+    for (p, d) in [(from.x, dir.x), (from.z, dir.z)] {
+        if d > 1e-6 {
+            reach = reach.min((half - p) / d);
+        } else if d < -1e-6 {
+            reach = reach.min((-half - p) / d);
+        }
+    }
+    reach.max(0.0)
+}
+
+/// The furthest a flying round goes, metres: the island's diagonal, for
+/// one that never leaves the map's square (straight up with no fall; the
+/// box's heights are not read). Inferred.
+const ROUND_FLIGHT_MOST: f32 = m2_engine::world::ISLAND * std::f32::consts::SQRT_2;
+
+/// Whether `at` lies within the map's box, as a round's flight tests it
+/// ([`round_reach`]): the island's square, edges in.
+fn inside_map(at: Vec3) -> bool {
+    let half = m2_engine::world::ISLAND * 0.5;
+    at.x.abs() <= half && at.z.abs() <= half
+}
 
 /// How far gunners riding with her shoot when their weapon gives no
 /// `WeaponHint`, metres: the fire controller's range without a hint
@@ -4215,8 +4252,8 @@ impl Combat {
         own: Option<VehicleId>,
     ) -> Vec3 {
         let (eye, dir) = Self::aim_ray(player);
-        let far =
-            cast_shot(physics, people, eye, dir, MG_RANGE, None, own).map_or(MG_RANGE, |h| h.0);
+        let reach = round_reach(eye, dir);
+        let far = cast_shot(physics, people, eye, dir, reach, None, own).map_or(reach, |h| h.0);
         eye + dir * far
     }
 
@@ -4228,7 +4265,15 @@ impl Combat {
         player: &Player,
     ) -> Option<(f32, Option<usize>)> {
         let (from, dir) = Self::aim_ray(player);
-        cast_shot(physics, people, from, dir, RIFLE_RANGE, None, None)
+        cast_shot(
+            physics,
+            people,
+            from,
+            dir,
+            round_reach(from, dir),
+            None,
+            None,
+        )
     }
 
     /// A weapon's muzzle in her hands, or her chest.
@@ -4393,9 +4438,10 @@ impl Combat {
                 return;
             }
         }
-        let hit = cast_shot(f.physics, f.people, from, aim, MG_RANGE, None, None);
-        let to = hit.map_or(from + aim * MG_RANGE, |h| from + aim * h.0);
-        let damage = ammo.damage_at(hit.map_or(MG_RANGE, |h| h.0));
+        let reach = round_reach(from, aim);
+        let hit = cast_shot(f.physics, f.people, from, aim, reach, None, None);
+        let to = hit.map_or(from + aim * reach, |h| from + aim * h.0);
+        let damage = ammo.damage_at(hit.map_or(reach, |h| h.0));
         let on_props = RIFLE_DAMAGE * damage / CARBINE_ROUND;
         if let Some((t, None)) = hit {
             self.round_on_vehicle(f, (from, aim, t), (damage, round), None);
@@ -4471,12 +4517,14 @@ impl Combat {
             self.bloom.shot(&feel);
             let (a, b) = (self.random(), self.random());
             let dir = m2_engine::weapons::stray_360(aim, cone, feel.center_bias(), a, b);
-            let dir = assist.map_or(dir, |s| assisted_aim(&s, f.people, eye, dir, RIFLE_RANGE));
+            let reach = round_reach(eye, dir);
+            let dir = assist.map_or(dir, |s| assisted_aim(&s, f.people, eye, dir, reach));
+            let reach = round_reach(eye, dir);
             // Where the crosshair's line meets something: the round is
             // re-aimed from the muzzle through it and flies there at its
             // speed (the 360 has no hitscan: 0x82298208, 0x82297230).
-            let hit = cast_shot(f.physics, f.people, eye, dir, RIFLE_RANGE, None, None);
-            let to = hit.map_or(eye + dir * RIFLE_RANGE, |h| eye + dir * h.0);
+            let hit = cast_shot(f.physics, f.people, eye, dir, reach, None, None);
+            let to = hit.map_or(eye + dir * reach, |h| eye + dir * h.0);
             first.get_or_insert(to);
             let way = (to - from).normalize_or(dir);
             self.projectiles.push(Projectile::Bullet {
@@ -4494,7 +4542,7 @@ impl Combat {
                 self.effect(Effect::Tracer { from, to }, 0.05);
             }
         }
-        let to = first.unwrap_or(eye + aim * RIFLE_RANGE);
+        let to = first.unwrap_or(eye + aim * round_reach(eye, aim));
         if self.rifle.pellets <= 1 {
             self.effect(Effect::Tracer { from, to }, 0.07);
         }
@@ -5859,8 +5907,9 @@ impl Combat {
                 for k in 0..w.pellets.max(1) {
                     let line = aim;
                     let aim = if k == 0 { one } else { stray(self) };
-                    let hit = cast_shot(f.physics, f.people, from, aim, MG_RANGE, None, Some(id));
-                    let to = hit.map_or(from + aim * MG_RANGE, |h| from + aim * h.0);
+                    let reach = round_reach(from, aim);
+                    let hit = cast_shot(f.physics, f.people, from, aim, reach, None, Some(id));
+                    let to = hit.map_or(from + aim * reach, |h| from + aim * h.0);
                     self.log_round(
                         f.physics,
                         &format!("mount {i}/{seat_ix}/{priority} {}", w.name),
@@ -5870,7 +5919,7 @@ impl Combat {
                         hit.map(|_| to),
                     );
                     self.effect(Effect::Tracer { from, to }, 0.07);
-                    let damage = ammo.damage_at(hit.map_or(MG_RANGE, |h| h.0));
+                    let damage = ammo.damage_at(hit.map_or(reach, |h| h.0));
                     let on_props = RIFLE_DAMAGE * damage / CARBINE_ROUND;
                     if let Some((d, Some(j))) = hit
                         && self.round_on_person(
@@ -6677,8 +6726,9 @@ impl Combat {
             // Its round strays as every gun's does ([`Combat::mount_stray`]).
             let line = aim;
             let aim = self.mount_stray((i, usize::MAX, 1), &w.feel, w.gap(), aim);
-            let hit = cast_shot(f.physics, f.people, from, aim, MG_RANGE, None, Some(id));
-            let to = hit.map_or(from + aim * MG_RANGE, |h| from + aim * h.0);
+            let reach = round_reach(from, aim);
+            let hit = cast_shot(f.physics, f.people, from, aim, reach, None, Some(id));
+            let to = hit.map_or(from + aim * reach, |h| from + aim * h.0);
             self.log_round(
                 f.physics,
                 &format!("coax {}", w.name),
@@ -6688,7 +6738,7 @@ impl Combat {
                 hit.map(|_| to),
             );
             self.effect(Effect::Tracer { from, to }, 0.07);
-            let damage = ammo.damage_at(hit.map_or(MG_RANGE, |h| h.0));
+            let damage = ammo.damage_at(hit.map_or(reach, |h| h.0));
             if let Some((d, Some(j))) = hit
                 && self.round_on_person(
                     f.people,
@@ -6721,8 +6771,9 @@ impl Combat {
             } else {
                 self.reload = MG_GAP;
             }
-            let hit = cast_shot(f.physics, f.people, from, aim, MG_RANGE, None, Some(id));
-            let to = hit.map_or(from + aim * MG_RANGE, |h| from + aim * h.0);
+            let reach = round_reach(from, aim);
+            let hit = cast_shot(f.physics, f.people, from, aim, reach, None, Some(id));
+            let to = hit.map_or(from + aim * reach, |h| from + aim * h.0);
             self.effect(Effect::Tracer { from, to }, 0.07);
             // A vehicle's machine gun with no template read: the alpha's
             // own flash and the rifle's shot.
@@ -7846,8 +7897,8 @@ impl Combat {
                 let fall = shot.ammo.map_or(0.0, |a| a.gravity);
                 velocity.y -= m2_engine::physics::GRAVITY * fall * dt;
                 let step = *velocity * dt;
-                let len = step.length().min(RIFLE_RANGE - *flown).max(0.0);
                 let dir = step.normalize_or_zero();
+                let len = step.length().min(round_reach(*at, dir)).max(0.0);
                 if let Some((d, who)) = cast_shot(f.physics, f.people, *at, dir, len, None, None) {
                     bullets.push((*at, dir, d, *flown + d, who, *shot));
                     return false;
@@ -7855,9 +7906,12 @@ impl Combat {
                 streaks.push((*at, *at + dir * len));
                 *at += dir * len;
                 *flown += len;
-                // Its lifetime is not traced: it is gone past the rifle's
-                // reach (invented), or in the sea (0x82296940 strikes it).
-                !(*flown >= RIFLE_RANGE || f.physics.water().is_some_and(|w| at.y < w))
+                // It flies on until it leaves the map's box
+                // ([`round_reach`], 0x82296660), or strikes the sea
+                // (0x82296940).
+                !(*flown >= ROUND_FLIGHT_MOST
+                    || !inside_map(*at + dir * 0.01)
+                    || f.physics.water().is_some_and(|w| at.y < w))
             }
             Projectile::Round {
                 at,
@@ -11881,6 +11935,44 @@ mod tests {
         let (d, who) = hit(Some(0)).expect("the next one");
         assert_eq!(who, Some(1));
         assert!(d > 9.0, "{d}");
+    }
+    // A round has no range of its own (360: its flight ends on a hit or
+    // past the map's box, 0x82296660): it reaches the island's edge along
+    // its way, nothing from outside, and a soldier 600 m off (past the old
+    // 400 m rifle and 500 m gun caps) is met.
+    #[test]
+    fn a_round_flies_to_the_maps_edge() {
+        let half = m2_engine::world::ISLAND * 0.5;
+        assert!((round_reach(Vec3::ZERO, Vec3::X) - half).abs() < 1e-3);
+        let near_edge = Vec3::new(half - 100.0, 0.0, 0.0);
+        assert!((round_reach(near_edge, Vec3::X) - 100.0).abs() < 1e-2);
+        assert!((round_reach(near_edge, -Vec3::X) - (2.0 * half - 100.0)).abs() < 1e-2);
+        let corner = Vec3::new(1.0, 0.0, 1.0).normalize();
+        assert!((round_reach(Vec3::ZERO, corner) - half * std::f32::consts::SQRT_2).abs() < 1e-2);
+        assert_eq!(round_reach(Vec3::Y, Vec3::Y), ROUND_FLIGHT_MOST);
+        assert_eq!(round_reach(Vec3::new(half + 1.0, 0.0, 0.0), -Vec3::X), 0.0);
+        assert!(inside_map(Vec3::new(half, 50.0, -half)));
+        assert!(!inside_map(Vec3::new(0.0, 0.0, half + 0.1)));
+
+        let physics = Physics::new();
+        let mut people = People::default();
+        let post = crate::npc::Brain::Post { facing: 0.0 };
+        let mut n = crate::npc::Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(0.0, 0.0, 600.0),
+            0.0,
+            post,
+            Some(1),
+        );
+        n.landed = true;
+        people.npcs.push(n);
+        let eye = Vec3::new(0.0, 1.2, 0.0);
+        let reach = round_reach(eye, Vec3::Z);
+        let (d, who) =
+            cast_shot(&physics, &people, eye, Vec3::Z, reach, None, None).expect("met at 600 m");
+        assert_eq!(who, Some(0));
+        assert!(d > 598.0 && d <= 600.5, "{d}");
     }
     /// PmcCon001 hands her an Assault Rifle, not the first contract's
     /// carbine: it is the gun in the rifle's place, one clip in and none
