@@ -80,9 +80,6 @@ pub const SWIM_SPEEDS: [f32; 4] = [1.0, 2.0, 3.0, 5.0];
 /// The jog among them: people's pace as they swim ashore (inferred: the
 /// middle pace, as hers when neither walking nor sprinting).
 pub const SWIM_SPEED: f32 = SWIM_SPEEDS[1];
-/// The stroke's rate while she floats still (the `Swim` stance's `Idle`
-/// gives no clip of its own). Invented.
-pub const SWIM_STILL_RATE: f32 = 0.35;
 /// Camera: the closest it gets when something is in the way (invented).
 /// Where it sits and what it looks at on foot are the 360's
 /// ([`Player::foot_rig`]).
@@ -434,9 +431,10 @@ pub struct Player {
     pub clips: FightClips,
     /// Walking, running and sprinting speeds, m/s.
     pub speeds: [f32; 3],
-    /// Her swimming speeds, the same way: her template's `SwimWalkSpeed`,
-    /// `SwimJogSpeed` and `SwimRunSpeed` ([`m2_engine::tuning::SWIM_SPEEDS`]).
-    pub swim_speeds: [f32; 3],
+    /// Her swimming speeds: her template's `SwimWalkSpeed`, `SwimJogSpeed`,
+    /// `SwimRunSpeed` and `SwimSprintSpeed` ([`m2_engine::tuning::SWIM_SPEEDS`]);
+    /// the first three by pace, all four pick her stroke.
+    pub swim_speeds: [f32; 4],
     /// Her full swimming speed, m/s: the larger of her template's
     /// `SwimRunSpeed` and `SwimSprintSpeed`.
     pub swim_full: f32,
@@ -612,8 +610,9 @@ impl Player {
     /// handle (cca02d6b) gives the looped stroke c846e6fd, which the
     /// transition table enters from any handle; `Upright` `ExitSwim`
     /// (e5653a8b) gives the climb-out 97c840ed. From the 360 code: the
-    /// depths and speeds ([`SWIM_START`]). Invented: the stroke's rate when
-    /// still. The water is the sea or,
+    /// depths and speeds ([`SWIM_START`]), and the stroke picked and
+    /// played as a gait is ([`crate::npc::FightClips::swim_clip`]). The
+    /// water is the sea or,
     /// higher, the game's water heights there (rivers, pools, lakes:
     /// [`Physics::water_at`]).
     fn update_swim(&mut self, physics: &Physics, direction: Vec3, speed: f32, dt: f32) -> bool {
@@ -709,7 +708,7 @@ impl Player {
         if let Some((_, rig)) = &mut self.model {
             rig.animator.set_upper(None);
             rig.two_handed = false;
-            let rate = match self.clips.swim_clip(rig, moved) {
+            let rate = match self.clips.swim_clip(rig, self.swim_speeds, moved, 0) {
                 Some((clip, rate)) => {
                     if rig.animator.current().map(|c| c.0) != Some(clip) {
                         eprintln!(
@@ -768,7 +767,7 @@ impl Player {
             scope: None,
             clips: FightClips::default(),
             speeds: SPEEDS,
-            swim_speeds: [SWIM_SPEEDS[0], SWIM_SPEEDS[1], SWIM_SPEEDS[2]],
+            swim_speeds: SWIM_SPEEDS,
             swim_full: on_foot::swim::swim_full(SWIM_SPEEDS[2], SWIM_SPEEDS[3]),
             motion: JENNIFER,
             turn: Turn::default(),
@@ -3057,7 +3056,7 @@ mod tests {
         physics.set_water(12.0);
         let mut p = Player::new(0.0, 0.0, std::f32::consts::FRAC_PI_2, None);
         // Jennifer's `SwimWalkSpeed`, `SwimJogSpeed` and `SwimRunSpeed`.
-        p.swim_speeds = [1.0, 2.0, 3.0];
+        p.swim_speeds = [1.0, 2.0, 3.0, 5.0];
         let dt = 1.0 / 60.0;
         for _ in 0..usize::from(SETTLED) {
             p.update(&physics, Intent::default(), dt);

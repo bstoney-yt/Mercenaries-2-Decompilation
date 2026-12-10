@@ -566,11 +566,10 @@ pub struct PersonKind {
     pub gun: Option<HandGun>,
     pub model: GpuModel,
     pub rig: Rig,
-    /// How fast they swim ashore and their full swimming speed, m/s:
-    /// their template's `SwimJogSpeed` and the larger of its
-    /// `SwimRunSpeed` and `SwimSprintSpeed`, as the 360 takes it
-    /// ([`m2_engine::on_foot::swim::swim_full`]); `None` for a role's.
-    pub swim: Option<(f32, f32)>,
+    /// Their template's four swimming paces, m/s (`SwimWalkSpeed`,
+    /// `SwimJogSpeed`, `SwimRunSpeed`, `SwimSprintSpeed`); `None` for a
+    /// role's.
+    pub swim: Option<[f32; 4]>,
     /// Their template's `_HumanPhysics` paces and turn
     /// ([`m2_engine::on_foot::HumanMotion`]); `None` keeps the program's
     /// defaults.
@@ -1003,31 +1002,42 @@ impl FightClips {
     /// by [`Rig::their_clip`].
     pub const AIM_SHUFFLES: [u32; 2] = [0x6af4_b7e3, 0x14df_b49d];
 
-    /// The swim clip for moving at `moved` m/s and its rate: the gait
-    /// whose own root speed is nearest, played to match it (within a
-    /// quarter either way); floating still, the still one at its own rate.
-    /// Without the gaits, the old stroke ([`Self::swim`]), slowed still.
-    pub fn swim_clip(&self, rig: &Rig, moved: f32) -> Option<(usize, f32)> {
-        let speed = |i: usize| rig.clips[i].info.speed;
-        let Some(&gait) = self.swim_gaits.iter().flatten().min_by(|&&a, &&b| {
-            (speed(a) - moved)
-                .abs()
-                .total_cmp(&(speed(b) - moved).abs())
-        }) else {
-            let clip = self.swim?;
-            let own = speed(clip).max(0.1);
-            return Some((
-                clip,
-                (moved / own).clamp(crate::player::SWIM_STILL_RATE, 2.5),
-            ));
-        };
-        let own = speed(gait);
-        let rate = if own > 0.1 {
-            (moved / own).clamp(0.75, 1.25)
-        } else {
-            1.0
-        };
-        Some((gait, rate))
+    /// The swim clip for moving at `moved` m/s and its rate, for a
+    /// person of swimming `paces` numbered `id` (for the table rates).
+    ///
+    /// From the 360 code: the `Swim` stance's locomotion node (built for
+    /// 0x614DB965 by 0x8241F878, vtable 0x8206D340) is of the upright
+    /// node's class but sets its gait thresholds by its own slot +0x54
+    /// (0x827F9920), from the `_HumanPhysics` record's swim paces
+    /// (+0x30..+0x3C) where the upright one (0x828070D0) takes +0x20..+0x2C:
+    /// halfway from walk to jog, from jog to run, and from run to sprint
+    /// (none when the sprint is no faster). The shared picker (0x82807F70)
+    /// then picks the stroke as the upright gait is picked
+    /// ([`m2_engine::blend::gait`]): still at a level 0.1 m/s or less, and
+    /// the node's run and sprint are one stroke ([`Self::SWIM_GAITS`]).
+    /// It plays as a gait plays ([`crate::scene::gait_rate`]): moving, at
+    /// `moved` over the clip's own speed; still, at its on-foot table
+    /// rate. Inferred: without that gait's clip, the old stroke
+    /// ([`Self::swim`]) at the same rate.
+    pub fn swim_clip(
+        &self,
+        rig: &Rig,
+        paces: [f32; 4],
+        moved: f32,
+        id: u32,
+    ) -> Option<(usize, f32)> {
+        let slot = swim_stroke(paces, moved);
+        let clip = self.swim_gaits[slot].or(self.swim)?;
+        let gait = if slot == 0 { Gait::Idle } else { Gait::Walk };
+        let hash = rig.clips[clip].hash;
+        let rate = crate::scene::gait_rate(
+            gait,
+            Some(rig.clips[clip].info.speed),
+            moved,
+            Some((hash, rig.time_scales.get(&hash).copied())),
+            id,
+        );
+        Some((clip, rate))
     }
     /// Down on the ground, getting up, and subdued: the on-foot tables'
     /// `KnockedDown` `Idle` (handle 8cf722a8), `KnockedDown` `Getup`
@@ -1808,6 +1818,9 @@ pub struct Npc {
     /// Their full swimming speed, m/s: the stick's whole way
     /// ([`m2_engine::on_foot::swim::swim_full`]).
     pub swim_full: f32,
+    /// Their four swimming paces, m/s, which pick the stroke
+    /// ([`FightClips::swim_clip`]).
+    pub swim_paces: [f32; 4],
     /// Cover from her: the threat he wants cover from (asked of the cover
     /// service this tick, [`People::find_cover`]), the spot it gave and
     /// its hint's `CoverAnimation`, and seconds until he may ask again
@@ -1871,6 +1884,19 @@ pub struct Npc {
     /// Seconds a bash fells them for, fall and all
     /// ([`m2_engine::melee::knockdown_seconds`]); `None`: the alpha's own.
     knocked_for: Option<f32>,
+}
+
+/// Which of the `Swim` node's strokes ([`FightClips::SWIM_GAITS`]: still,
+/// walk, jog, run and sprint) a swimmer of `paces` takes moving `moved`
+/// m/s ([`FightClips::swim_clip`]).
+pub fn swim_stroke(paces: [f32; 4], moved: f32) -> usize {
+    use m2_engine::blend::LocoGait;
+    match m2_engine::blend::gait(paces, moved) {
+        LocoGait::Still => 0,
+        LocoGait::Walk => 1,
+        LocoGait::Jog => 2,
+        LocoGait::Run | LocoGait::Sprint => 3,
+    }
 }
 
 /// The full swimming speed of a person whose template gives none: the
@@ -2238,6 +2264,7 @@ impl Npc {
             swim: None,
             swim_speed: crate::player::SWIM_SPEED,
             swim_full: default_swim_full(),
+            swim_paces: crate::player::SWIM_SPEEDS,
             cover_ask: None,
             cover_spot: None,
             cover_best: f32::INFINITY,
@@ -2403,7 +2430,10 @@ impl Npc {
         self.rig.animator.set_upper(None);
         self.rig.two_handed = false;
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();
-        let rate = match self.clips.swim_clip(&self.rig, moved) {
+        let rate = match self
+            .clips
+            .swim_clip(&self.rig, self.swim_paces, moved, self.shooter)
+        {
             Some((clip, rate)) => {
                 self.rig.animator.play(clip);
                 rate
@@ -7549,13 +7579,14 @@ impl People {
                 self.her_visibility.unwrap_or(ON_FOOT_VISIBILITY),
                 self.her_audibility,
             );
-            let (swim_speed, swim_full) = self
+            let paces = self
                 .kinds
                 .get(npc.kind)
                 .and_then(|k| k.swim)
-                .unwrap_or((crate::player::SWIM_SPEED, default_swim_full()));
-            npc.swim_speed = swim_speed;
-            npc.swim_full = swim_full;
+                .unwrap_or(crate::player::SWIM_SPEEDS);
+            npc.swim_speed = paces[1];
+            npc.swim_full = m2_engine::on_foot::swim::swim_full(paces[2], paces[3]);
+            npc.swim_paces = paces;
             npc.motion = self
                 .kinds
                 .get(npc.kind)
@@ -12674,6 +12705,25 @@ pub(crate) mod tests {
     // him, read an infinite depth and was put into the water under the
     // beach. Swimming starts only with the water half his height over
     // his feet (0x82171330).
+    // The stroke is picked by the swimming paces as a gait is by the
+    // upright ones (the Swim node's own thresholds, 0x827F9920): with the
+    // program's paces (1, 2, 3, 5) still to 0.1 m/s, the walk below 1.5,
+    // the jog below 2.5, then the run, and the sprint (the same stroke)
+    // from 4.
+    #[test]
+    fn the_stroke_is_picked_by_the_swimming_paces() {
+        let paces = crate::player::SWIM_SPEEDS;
+        let picks: Vec<usize> = [0.0, 0.1, 0.2, 1.49, 1.5, 2.49, 2.5, 3.99, 4.0, 6.0]
+            .iter()
+            .map(|&v| swim_stroke(paces, v))
+            .collect();
+        assert_eq!(picks, [0, 0, 1, 1, 2, 2, 3, 3, 3, 3]);
+        // Her old upright paces would have picked the jog at 2 m/s, not
+        // her swimming walk-to-jog line: the swim's are its own.
+        assert_eq!(swim_stroke([1.2, 2.5, 5.0, -1.0], 1.6), 1);
+        assert_eq!(swim_stroke(paces, 1.6), 2);
+    }
+
     #[test]
     fn no_ground_under_him_high_over_the_sea_is_not_swimming() {
         let mut physics = Physics::new();

@@ -3062,7 +3062,7 @@ impl Scene {
             motion.jump_speed(),
             motion.max_rotation
         );
-        let swim_speeds = [swim[0], swim[1], swim[2]];
+        let swim_speeds = swim;
         let swim_full = m2_engine::on_foot::swim::swim_full(swim[2], swim[3]);
         // The weapons already loaded were held by the last body's
         // skeleton.
@@ -3824,12 +3824,8 @@ impl Scene {
                     .filter(|_| named)
                     .and_then(|db| db.own_rifle(&p.role))
                     .map(|(name, gun)| (name.to_owned(), gun));
-                // Their template's own swimming pace ashore (its
-                // `SwimJogSpeed`, the middle of its paces, as hers is).
-                let swim = db
-                    .filter(|_| named)
-                    .and_then(|db| db.swim_speeds(&p.role))
-                    .map(|s| (s[1], m2_engine::on_foot::swim::swim_full(s[2], s[3])));
+                // Their template's own swimming paces.
+                let swim = db.filter(|_| named).and_then(|db| db.swim_speeds(&p.role));
                 match template {
                     Some(rig) => {
                         eprintln!(
