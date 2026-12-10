@@ -344,9 +344,8 @@ struct TableClips {
 /// ([`animation_table::character_clip`]), of the clips on `rig` and not
 /// another hero's. Those replace the slots and gaits; the rest keep
 /// what they were picked by (by name, by speed, or the own group's
-/// after this). Jennifer's footage-matched picks stay: hers are taken
-/// only where the table gives her the clip she has, and logged where it
-/// doesn't. Every gait is logged here, each slot by
+/// after this). Jennifer's are the table's too, as everyone's. Every
+/// gait is logged here, each slot by
 /// [`log_hero_clips`]: "hero clips: <hero>: <slot> <hash> from row ..."
 /// or "... from fallback ...".
 ///
@@ -436,25 +435,12 @@ fn table_clips(
             }
         )
     };
-    let jennifer = hero == Hero::Jennifer;
-    let hash = |i: Option<usize>| i.map(|i| rig.clips[i].hash);
-    // Each key's slot clip as picked by name, for Jennifer's to stay.
-    let had: HashMap<u32, Option<u32>> = npc::FightClips::TABLE_KEYS
-        .iter()
-        .zip(clips.slots())
-        .map(|(&(_, key), (_, i))| (key, hash(i)))
-        .collect();
-    // Her standing take-off was a `DieAnimatedRagdoll` clip, found by
-    // eye: there the table's rise stands, footage-matched or not.
-    // Her stand-in jump was `Swim` `EnterSwim`'s clip; the table's
-    // `InAir` `Jump` is the air's loop the state table leads to.
-    let forced =
-        |key: u32| key == npc::FightClips::TAKEOFF_STILL[0] || key == npc::FightClips::JUMP;
-    let theirs = |key: u32| {
-        let p = resolve(key)?;
-        (!jennifer || forced(key) || had.get(&key).copied().flatten() == Some(p.clip))
-            .then_some(p.clip)
-    };
+    // Jennifer's too: her slot picks by name and footage were not the
+    // 360's where the table gives her a row of her own (ready, take-off,
+    // the landings, the throw, the bashes: each her row's only clip;
+    // examples/gaitcoverage.rs), and the 360's ranking (82410A18,
+    // 82411638) takes that row.
+    let theirs = |key: u32| resolve(key).map(|p| p.clip);
     let mut picked = *clips;
     let settled = picked.by_table(rig, &theirs);
     let mut from = HashMap::new();
@@ -463,11 +449,6 @@ fn table_clips(
             (Some(p), Some(i)) if settled.contains(&i) && rig.clips[i].hash == p.clip => {
                 from.insert(slot, row(&p));
             }
-            (Some(p), _) if jennifer => eprintln!(
-                "hero clips: {hero}: {slot}: the table's {} gives {:08x}: her footage-matched pick stays",
-                row(&p),
-                p.clip
-            ),
             (Some(p), _) => eprintln!(
                 "hero clips: {hero}: {slot}: the table's {} gives {:08x}, which lacks the slot's event",
                 row(&p),
@@ -486,18 +467,22 @@ fn table_clips(
         let g = format!("{gait:?}").to_lowercase();
         let was = rig.gait_clip(gait).map(|i| rig.clips[i].hash);
         match resolve(key).and_then(|p| Some((p, index(p.clip)?))) {
-            // The 360's sprint has no footage-matched pick of hers: the
-            // table's stands.
-            Some((p, i)) if !jennifer || was == Some(p.clip) || gait == Gait::FullSprint => {
+            // Hers too: her footage-matched idle, walk and run were other
+            // characters' rows' clips (Mattias's unarmed idle and rifle
+            // jog, another set's unarmed walk), where the 360's ranking
+            // (82410A18, 82411638) gives her her own rifle rows
+            // (examples/gaitcoverage.rs).
+            Some((p, i)) => {
+                if was != Some(p.clip) {
+                    eprintln!(
+                        "hero clips: {hero}: {g}: the table's {:08x} replaces {}",
+                        p.clip,
+                        shown(was)
+                    );
+                }
                 eprintln!("hero clips: {hero}: {g} {:08x} from {}", p.clip, row(&p));
                 gaits.push((gait, i));
             }
-            Some((p, _)) => eprintln!(
-                "hero clips: {hero}: {g} {} from fallback (by speed; the table's {} gives {:08x}: her footage-matched pick stays)",
-                shown(was),
-                row(&p),
-                p.clip
-            ),
             None => eprintln!(
                 "hero clips: {hero}: {g} {} from fallback (by speed; the table gives nothing for {key:08x})",
                 shown(was)
