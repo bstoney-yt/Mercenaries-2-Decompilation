@@ -165,6 +165,10 @@ pub struct Moves {
     /// Carrying someone: standing, walking and running, the `Carrying`
     /// locomotion node's gaits ([`hero_action::CARRY_GAITS`]).
     pub carrying: [Option<usize>; 3],
+    /// How her `Upright` `MeleeBash` lies over her legs: the row's
+    /// `ActionMask` over its `LocomotionMask` ([`table::action_masks`]);
+    /// `None` for a whole-body row or a rig without the partitions.
+    pub bash_layers: Option<std::sync::Arc<m2_engine::partition::Layering>>,
     /// The human state table, if the archive has it: which stance and
     /// action each message leads to ([`m2_engine::human_state`]).
     pub states: Option<std::sync::Arc<m2_assets::human_states::HumanStates>>,
@@ -506,6 +510,14 @@ pub fn resolve(
             let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
             index(p.clip)
         }),
+        bash_layers: table::action_masks(actions, "Upright", "MeleeBash")
+            .filter(|&(a, _)| a != m2_engine::partition::FULL_BODY)
+            .and_then(|(a, l)| {
+                let driven =
+                    table::action_driven(actions, "Upright", "MeleeBash") != table::Driven::No;
+                m2_engine::partition::Layering::new(&rig.skeleton, a, l, driven)
+            })
+            .map(std::sync::Arc::new),
         states: None,
     }
 }
@@ -554,6 +566,7 @@ mod tests {
             run_stop: None,
             knockdown: None,
             carrying: [Some(20), Some(21), Some(22)],
+            bash_layers: None,
             states: None,
         }
     }

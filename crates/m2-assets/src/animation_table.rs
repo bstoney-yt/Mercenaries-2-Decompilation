@@ -644,6 +644,38 @@ pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Dr
     }
 }
 
+/// The partitions a character in `stance` doing `action` lays its action
+/// and its locomotion on: the stance and action table's `ActionMask` and
+/// `LocomotionMask` cells (record +0x30 and +0x34) of the row
+/// [`action_handle`] reads, as name hashes; `None` without a row or
+/// either cell ([`m2_engine`'s `partition`] turns them into weights).
+///
+/// From the 360 code: a row whose `ActionMask` is not `FullBody` is
+/// played as two tracks, the action on its `ActionMask` bones and the
+/// locomotion on its `LocomotionMask` bones (`AnimDriver_Update`
+/// 0x82420A00). From samples: 55 of the 1,019 rows are `UpperBody`, 48
+/// of them over `LowerBody` (among them `Upright` and `Crouched`
+/// `MeleeBash`, `ReloadIdle`, `ReloadRun`, `ThrowGrenadeIdle` and
+/// `ThrowGrenadeRun`).
+pub fn action_masks(actions: &AnimationTable, stance: &str, action: &str) -> Option<(u32, u32)> {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(crate::name_hash(stance))),
+        ("Action", Some(crate::name_hash(action))),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", None),
+    ])?;
+    let cell = |name: &str| {
+        actions
+            .cell(row, actions.column(name)?)
+            .filter(|&v| v != ANY)
+    };
+    Some((cell("ActionMask")?, cell("LocomotionMask")?))
+}
+
 /// As [`handle_clip`], but a handle no row of the on-foot table gives
 /// plays the table's stand-in clip ([`NO_ANIMATION`]) where it `fits`.
 ///
@@ -885,6 +917,50 @@ mod tests {
         }
         nodes.push(UcfxNode::Leaf(*b"VALU", valu));
         ucfx(&nodes)
+    }
+
+    #[test]
+    fn a_rows_masks_are_its_action_and_locomotion_partitions() {
+        let cols: Vec<(&str, u16)> = [
+            "Stance",
+            "Action",
+            "AimState",
+            "Tandem",
+            "Seat",
+            "Target",
+            "ActionDirection",
+            "DamageDirection",
+            "ActionMask",
+            "LocomotionMask",
+        ]
+        .iter()
+        .map(|&c| (c, 4))
+        .collect();
+        let (upright, bash, idle) = (
+            name_hash("Upright"),
+            name_hash("MeleeBash"),
+            name_hash("Emote"),
+        );
+        let (upper, lower, full) = (0x7969_1a2f, 0xdb9c_23dc, 0x8d34_33b6);
+        let t = AnimationTable::parse(&table(
+            &cols,
+            &[
+                &[ANY; 10],
+                &[upright, bash, ANY, ANY, ANY, ANY, ANY, ANY, upper, lower],
+                &[upright, idle, ANY, ANY, ANY, ANY, ANY, ANY, full, ANY],
+            ],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            action_masks(&t, "Upright", "MeleeBash"),
+            Some((upper, lower))
+        );
+        // A whole-body row names no locomotion partition.
+        assert_eq!(action_masks(&t, "Upright", "Emote"), None);
+        // A stance and action without a row of their own fall to the
+        // catch-all, which names neither.
+        assert_eq!(action_masks(&t, "Crouched", "MeleeBash"), None);
     }
 
     fn tables() -> (AnimationTable, AnimationTable) {
