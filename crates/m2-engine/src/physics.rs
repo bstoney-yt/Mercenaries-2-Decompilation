@@ -1151,11 +1151,12 @@ impl SentOff {
     /// the bone's (0x82426F40). 0x828563B8 inverts a transform (position
     /// and quaternion) and 0x828564D0 composes two (labelled
     /// `Quat_FromDir` and `Quat_FromDirUp` before). Verb 0xC20AB66F
-    /// (0x82230378) moves the root slot; in the data it comes in the
-    /// state a sent-off object starts in, naming its part (from samples:
-    /// 1,114 models), so the new object is drawn with the part at its
-    /// origin, as [`posed`](Self::posed) draws it. Inferred: a parent's
-    /// root slot is its first node (no state of a whole object moves it).
+    /// (0x82230378) moves the root slot. From samples: 12,776 state
+    /// scripts in 1,114 models call it, each naming a bone (2,182
+    /// names), seen in the state a sent-off object starts in
+    /// (`DebrisState`). Inferred: it names the part, so the new object is
+    /// drawn with the part at its origin, as [`posed`](Self::posed) draws
+    /// it; and a whole object's root slot is its first node.
     pub fn piece(
         &self,
         node: u16,
