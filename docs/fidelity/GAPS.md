@@ -1142,7 +1142,7 @@ Flash, a field's text is kerned only when its `TextFormat.kerning` is
 set, and no script or field of the game says `kerning`, so the port
 draws unkerned as the original should. What Scaleform does with
 `TextFormat.kerning` unset is not traced; footage would settle it. It
-had looked as if bold and italic runs inside a field. A
+had looked as if bold and italic runs inside fields were left. A
 second count says otherwise. The `<b>`/`<i>` fields are 6 distinct
 fields, some of them in more than one movie. In every one, the tag wraps
 the field's whole text (all of its characters). The field's own font is
