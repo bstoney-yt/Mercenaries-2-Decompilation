@@ -76,10 +76,10 @@
 //!
 //! **Inferred**: that the pause menu's 0 to 100 is the camera sensitivity
 //! times 100 (50 is 0.5, as the start value; the profile's
-//! `gameSensitivity` is saved, but its use was not traced). **Not
-//! ported**: aim assist, so the ramp's target is always 1 and the yaw's
+//! `gameSensitivity` is saved, but its use was not traced). The yaw's
 //! aim-assist correction (0x824C5098, by the target's pull, 0x824BAB40)
-//! nothing; the offsets' easing between stances.
+//! is [`crate::aim_assist`], added to the turn by the caller. **Not
+//! ported**: the offsets' easing between stances.
 
 /// A stance's camera offsets, (y, z) in the camera's frame: its place
 /// and the point it looks at, low, middle and high.

@@ -999,9 +999,6 @@ const STORY_REACH: f32 = 450.0;
 /// how long an action without a clip lasts (invented).
 const VERIFY_CLIPS: [u32; 3] = [0x5ae2_cef2, 0x0053_81c4, 0xb448_382e];
 const ACTION_SECONDS: f32 = 2.0;
-/// How near the extraction helicopter she loads a prisoner, metres
-/// (invented).
-const LOAD_REACH: f32 = 8.0;
 
 /// A marker the scripts put up, over one of their objects.
 #[derive(Clone, Debug, PartialEq)]
@@ -2831,8 +2828,25 @@ impl MissionLink {
                     .iter_mut()
                     .find(|n| n.spawn == Some(g))
                 {
-                    if text.eq_ignore_ascii_case("[ContextAction.Subdue]") && n.subdue() {
-                        eprintln!("mission: she subdues {g:#x}");
+                    // The subdue lasts her `SubdueAttacker` clip, she faces
+                    // them from 1 m (`Subdue_Start` 0x8225BE88), and only
+                    // one lying down, by her with no one on her shoulder.
+                    let lying = n
+                        .down
+                        .is_some_and(|d| matches!(d, crate::npc::Down::Knocked(_)));
+                    let free = game
+                        .scene
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| !p.carrying && p.driving.is_none());
+                    if text.eq_ignore_ascii_case("[ContextAction.Subdue]") && lying && free {
+                        let at = n.character.position;
+                        let seconds = game.scene.player.as_mut().and_then(|p| p.start_subdue(at));
+                        n.subdue(seconds);
+                        eprintln!(
+                            "mission: she subdues {g:#x} ({})",
+                            seconds.map_or("no clip: 1 s".to_owned(), |s| format!("{s:.2} s clip"))
+                        );
                     } else if text.eq_ignore_ascii_case("[ContextAction.Carry]") && n.carry(true) {
                         eprintln!("mission: she picks {g:#x} up");
                     }
@@ -2856,13 +2870,14 @@ impl MissionLink {
                 n.facing = facing + std::f32::consts::PI;
             }
         }
-        // Carrying a prisoner to the extraction helicopter (the verify
-        // objective's `ExtractionHelicopter`, landed for her): within
-        // [`LOAD_REACH`] of it she loads them aboard, the seat event the
-        // objective waits on (`ObjectInSeat { target, "ExtractionHelicopter",
-        // "a", "e" }`), and they leave with it. Inferred: no script seats
-        // the prisoner, so the engine does it; the reach is invented.
-        if let Some(her) = game.scene.player.as_ref().map(|p| p.character.position)
+        // Stowing the prisoner she carries (the verify objective's HVT): the
+        // use key at a vehicle's entrance with a free seat (`StowHvt`, from
+        // the 360 code: `Player_PickUseAction` 0x82432F68, `Player_OnFootUse`
+        // 0x824333E0) seats them there, the seat event the objective waits
+        // on (`ObjectInSeat { target, "ExtractionHelicopter", "a", "e" }`),
+        // and they leave with it. Not ported: a prisoner riding any other
+        // vehicle (they are seated in it for the scripts, and no longer drawn).
+        if let Some((i, _seat)) = game.stow.take()
             && let Some(k) = game
                 .scene
                 .people
@@ -2870,12 +2885,9 @@ impl MissionLink {
                 .iter()
                 .position(|n| n.down == Some(crate::npc::Down::Carried))
             && let Some(g) = game.scene.people.npcs[k].spawn
-            && let Some((heli, _)) = mission
-                .labelled("ExtractionHelicopter")
-                .into_iter()
-                .find(|(_, at)| Vec3::from(*at).distance(her) <= LOAD_REACH)
+            && let Some(heli) = game.scene.vehicles.get(i).and_then(|v| v.guid)
         {
-            eprintln!("mission: she loads {g:#x} into the extraction helicopter {heli:#x}");
+            eprintln!("mission: she stows {g:#x} in {heli:#x}");
             game.scene.people.npcs.remove(k);
             // Gone with it: their spawn places nobody again.
             game.scene.people.killed.insert(g);
@@ -2920,8 +2932,11 @@ impl MissionLink {
         // engine calls it; the script charges the player's casualties
         // (`ChargeCivCasualty`: the collateral penalty, its cash, the
         // `CollateralDamage` event, the tutorial and the heroes' lines).
-        // Inferred: the cause is nil and the killer her when she hurt
-        // them, as for `ObjectDeath`.
+        // The engine pushes two nils and then the damage's attacker
+        // (0x822D9990, 0x822F1FB0); the script reads only the third, and
+        // only whether it is a player's character. Inferred: the
+        // attacker is her when she hurt them, else nil (someone else's
+        // casualty charges nothing either way).
         {
             let civ = m2_assets::name_hash("Civ");
             let w = mission.world().borrow();
@@ -2947,7 +2962,7 @@ impl MissionLink {
                 "nil".to_owned()
             };
             let call = format!(
-                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty({g}, nil, {killer}) return true end return false"
+                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty(nil, nil, {killer}) return true end return false"
             );
             match mission.lua().load(call).eval::<bool>() {
                 Ok(ran) => eprintln!(
@@ -4287,6 +4302,12 @@ impl MissionLink {
                         );
                         game.combat.revive_hp = Some(*health);
                     }
+                    // A retry load: the world's resets, ahead of what the
+                    // scripts do with the save (0x8230C740).
+                    Command::LoadReset => {
+                        eprintln!("mission: load reset");
+                        game.reset_for_load();
+                    }
                     Command::SurvivalMode { on, beat } => {
                         eprintln!("mission: survival mode {on}");
                         if *on != game.combat.survival {
@@ -4529,6 +4550,13 @@ impl MissionLink {
                 if c == Command::Notify("Pg.ContractCancelled".into()) {
                     self.cancelled += 1;
                     eprintln!("mission: contract cancelled ({} so far)", self.cancelled);
+                    // Who cancelled it: the scripts' call stack.
+                    let from = std::mem::take(&mut mission.world().borrow_mut().cancelled_from);
+                    for stack in from {
+                        for frame in stack.lines() {
+                            eprintln!("mission: cancelled from {frame}");
+                        }
+                    }
                 }
             }
             if let Some(line) = tutorial(mission) {

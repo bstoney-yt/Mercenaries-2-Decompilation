@@ -16,6 +16,7 @@
 //! Clean-room. Written against wgpu's public API and general rendering
 //! practice; nothing here comes from the original executable.
 
+pub mod pick;
 mod post;
 mod shader;
 mod shadow;
@@ -3034,15 +3035,60 @@ async fn open(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), BackendError> {
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: surface,
-            apply_limit_buckets: false,
-        })
-        .await
-        .map_err(device_error)?;
+    let chosen = pick::choice();
+    let adapter = match &chosen {
+        // `--gpu` / `M2_GPU`: that adapter, or an error naming the ones
+        // there are (a check pinned to a GPU must not quietly run on
+        // another).
+        Some(sel) => {
+            let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+            let cands: Vec<pick::Candidate> = adapters
+                .iter()
+                .map(|a| {
+                    let i = a.get_info();
+                    pick::Candidate {
+                        name: i.name,
+                        pci_bus_id: i.device_pci_bus_id,
+                        backend: format!("{:?}", i.backend),
+                        cpu: i.device_type == wgpu::DeviceType::Cpu,
+                        usable: surface.is_none_or(|s| a.is_surface_supported(s)),
+                    }
+                })
+                .collect();
+            let i = pick::pick(&cands, &pick::Selector::parse(sel))
+                .map_err(|e| BackendError::Device(format!("--gpu {sel}: {e}")))?;
+            adapters
+                .into_iter()
+                .nth(i)
+                .ok_or_else(|| BackendError::Device("adapter list changed".into()))?
+        }
+        None => instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: surface,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(device_error)?,
+    };
+    {
+        let i = adapter.get_info();
+        eprintln!(
+            "gpu: using {} ({:?}, bus {}){}",
+            i.name,
+            i.backend,
+            if i.device_pci_bus_id.is_empty() {
+                "?"
+            } else {
+                i.device_pci_bus_id.as_str()
+            },
+            chosen.map_or_else(
+                || " (default pick)".to_string(),
+                |s| format!(" (chosen by --gpu {s})")
+            )
+        );
+    }
     // The materials' texture array as long as the adapter allows (a phone
     // may allow fewer than MAX_TEXTURES; asking for more fails the device).
     let textures = texture_capacity(adapter.limits().max_binding_array_elements_per_shader_stage);

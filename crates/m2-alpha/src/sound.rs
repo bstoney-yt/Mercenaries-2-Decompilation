@@ -296,6 +296,9 @@ pub struct GameAudio {
     /// Which cue each gun's sound set fires with (the `Sounds` table),
     /// and the shot cues heard so far (each logged once).
     gun_cues: GunCues,
+    /// The `Sounds` table whole, for the clips' sound events
+    /// ([`m2_engine::sound_table`]).
+    sound_table: m2_engine::sound_table::SoundTable,
     shots_heard: HashSet<u32>,
     /// Each gun cue's punch ([`KeySounds::punch`]), once measured.
     punches: HashMap<u32, f32>,
@@ -1481,6 +1484,12 @@ impl GameAudio {
             key_tables: Arc::default(),
             key_waiting: Vec::new(),
             ui_key_waiting: Vec::new(),
+            sound_table: install
+                .and_then(|install| install.open_world().ok())
+                .and_then(|mut source| {
+                    m2_engine::sound_table::SoundTable::from_source(&mut source).ok()
+                })
+                .unwrap_or_default(),
             gun_cues: install.map_or_else(GunCues::default, |install| {
                 match GunCues::read(install) {
                     Ok(c) => {
@@ -1844,7 +1853,28 @@ impl GameAudio {
 
     /// Plays what the clips' sound events ask for, where they happen (a
     /// few a tick at most); events no sound answers stay silent.
+    ///
+    /// From the 360 code: a clip's sound event becomes a sound system
+    /// event (`SoundEvt_OnItemMessage` 0x8235DBA0, handle 0x4DFAB0F8)
+    /// naming the person's sound set, the event's name as its handle and
+    /// a parameter ([`Cue::param`]); its cue is the `Sounds` table's
+    /// ([`m2_engine::sound_table`]), played as the cue's record has it.
+    /// Without the table (no install read), the alpha's own lookup by
+    /// name among the foley bank's sounds stands in.
     pub fn play_cues(&mut self, cues: &[Cue]) {
+        if !self.sound_table.is_empty() {
+            for cue in cues.iter().take(CUES_AT_ONCE) {
+                let handle = name_hash(&cue.name);
+                match self.sound_table.find(cue.set, handle, cue.param) {
+                    Some(key) => self.play_key(key, cue.at),
+                    None => eprintln!(
+                        "sound: clip {} {} (set {:08x}, param {:08x}): no row, silent",
+                        cue.category, cue.name, cue.set, cue.param
+                    ),
+                }
+            }
+            return;
+        }
         if let Some(rx) = &self.clip_sounds_loading
             && let Ok(c) = rx.try_recv()
         {
