@@ -1576,6 +1576,50 @@ pub struct Cue {
     pub category: String,
     pub at: Vec3,
     pub hers: bool,
+    /// The person's sound set (their template's `SoundEffect`), the
+    /// wildcard for none.
+    pub set: u32,
+    /// The `Sounds` table parameter the category gives it
+    /// ([`cue_param`]).
+    pub param: u32,
+}
+
+/// The `Sounds` table parameter a clip's sound event of `category` asks
+/// with: for `sound_surface`, what the ground under the person is made of
+/// (`ground`, a surface word); for `sound_weapon`, the sound set of the
+/// weapon in their hands (`weapon`); for `sound`, any.
+///
+/// From the 360 code (`SoundEvt_OnItemMessage` 0x8235DBA0): the surface
+/// one is the material of the person's body, else of the ground a probe
+/// finds (0x8235E600); the weapon one is the primary weapon's
+/// `SoundEffect` set; a missing set is the wildcard. Inferred: the
+/// port's surface word of the triangle under them stands for the
+/// material (the table's footstep parameters hash as those words:
+/// `TERRAIN_DIRT`, `ASPHALT`, ...). The material's own value (+0x50) the
+/// 360 sends with it is not read.
+pub fn cue_param(category: &str, ground: u32, weapon: Option<u32>) -> u32 {
+    use m2_assets::animation_table::ANY;
+    match category.to_ascii_lowercase().as_str() {
+        "sound_surface" => ground,
+        "sound_weapon" => weapon.filter(|&s| s != 0).unwrap_or(ANY),
+        _ => ANY,
+    }
+}
+
+#[cfg(test)]
+mod cue_tests {
+    use super::cue_param;
+    use m2_assets::animation_table::ANY;
+
+    #[test]
+    fn a_clip_sound_asks_by_its_ground_its_weapon_or_nothing() {
+        let dirt = m2_assets::name_hash("TERRAIN_DIRT");
+        assert_eq!(cue_param("sound_surface", dirt, Some(7)), dirt);
+        assert_eq!(cue_param("sound_weapon", dirt, Some(7)), 7);
+        assert_eq!(cue_param("sound_weapon", dirt, None), ANY);
+        assert_eq!(cue_param("sound", dirt, Some(7)), ANY);
+        assert_eq!(cue_param("Sound_Surface", 0, None), 0);
+    }
 }
 
 /// The most an aiming upper body twists at the waist from the legs,
@@ -2771,6 +2815,10 @@ impl Scene {
         self.props.physics_props = world.index.template_db.prop_physics.clone();
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
         self.props.quality = world.index.template_db.quality.clone();
+        self.props.create_keys = world.index.template_db.create_keys.clone();
+        self.props.template_hashes = world.index.template_db.name_hashes.clone();
+        self.props.debris_masses = world.index.template_db.debris_masses.clone();
+        self.props.debris_fudges = world.index.template_db.debris_fudges.clone();
         self.props.whole_models = std::env::var_os("M2_WHOLE_PROP_MODELS").is_some();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
         self.world = Some(world);
@@ -4071,32 +4119,80 @@ impl Scene {
     /// The sound events the clips have met since last asked: the
     /// player's, and those of the living within `reach` of `listener`;
     /// the others' are dropped.
-    pub fn take_cues(&mut self, listener: Vec3, reach: f32) -> Vec<Cue> {
-        let mut out = Vec::new();
-        let mut take = |rig: &mut Rig, at: Vec3, hers: bool, heard: bool| {
-            for (c, e) in rig.cues.drain(..) {
-                let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
-                    continue;
-                };
-                if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
-                    out.push(Cue {
-                        name: ev.name.clone(),
-                        category: ev.category.clone(),
-                        at,
-                        hers,
-                    });
-                }
-            }
+    ///
+    /// `weapon` is the sound set of the weapon in her hands
+    /// ([`cue_param`]); `gun_set` gives a soldier's gun's, by its
+    /// template (one handed none, the stand-in rifle's: none known).
+    pub fn take_cues(
+        &mut self,
+        listener: Vec3,
+        reach: f32,
+        weapon: Option<u32>,
+        gun_set: impl Fn(u32) -> Option<u32>,
+    ) -> Vec<Cue> {
+        use m2_assets::animation_table::ANY;
+        let world = self.world.as_ref();
+        // A template's sound set, the wildcard for none.
+        let set_of = |template: &str| {
+            world
+                .and_then(|w| {
+                    let db = &w.index.template_db;
+                    db.spawn_sounds.get(&db.id(template)?)
+                })
+                .map(|s| s.set)
+                .filter(|&s| s != 0)
+                .unwrap_or(ANY)
         };
+        // What the ground under `feet` is made of (0 for none known).
+        let ground = |feet: Vec3| {
+            world
+                .and_then(|w| {
+                    w.physics
+                        .cast_ray_surface(feet + Vec3::Y * 0.5, Vec3::NEG_Y, 2.0)
+                })
+                .map_or(0, |(.., surface)| surface)
+        };
+        let mut out = Vec::new();
+        let mut take =
+            |rig: &mut Rig, feet: Vec3, hers: bool, heard: bool, set: u32, weapon: Option<u32>| {
+                let at = feet + Vec3::Y;
+                for (c, e) in rig.cues.drain(..) {
+                    let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
+                        continue;
+                    };
+                    if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
+                        let surface = ev.category.eq_ignore_ascii_case("sound_surface");
+                        out.push(Cue {
+                            name: ev.name.clone(),
+                            category: ev.category.clone(),
+                            at,
+                            hers,
+                            set,
+                            param: cue_param(
+                                &ev.category,
+                                if surface { ground(feet) } else { 0 },
+                                weapon,
+                            ),
+                        });
+                    }
+                }
+            };
+        let hero = self.hero.template();
         if let Some(p) = &mut self.player
             && let Some((_, rig)) = &mut p.model
         {
-            take(rig, p.character.position + Vec3::Y, true, true);
+            take(rig, p.character.position, true, true, set_of(hero), weapon);
         }
         for n in &mut self.people.npcs {
-            let at = n.character.position + Vec3::Y;
-            let heard = n.alive && at.distance(listener) <= reach;
-            take(&mut n.rig, at, false, heard);
+            let feet = n.character.position;
+            let heard = n.alive && (feet + Vec3::Y).distance(listener) <= reach;
+            let set = self
+                .people
+                .kinds
+                .get(n.kind)
+                .map_or(ANY, |k| set_of(&k.role));
+            let gun = n.gun.as_ref().and_then(|g| gun_set(g.template));
+            take(&mut n.rig, feet, false, heard, set, gun);
             // No handler reads theirs yet.
             n.rig.posted.clear();
         }
@@ -4309,13 +4405,23 @@ impl Scene {
             // hand until it goes; calling a support strike, the
             // designator is. Her rifle is her own or the carbine
             // ([`crate::combat::Rifle`]).
+            // An explosive her clip put in her hand sits on its attach
+            // point ([`crate::combat::HeldItem`]) and her weapon stays in
+            // her hands: from the 360 code, the weapons a person shows
+            // follow the action's flag +0x20 (`Inventory_SyncHeldState`
+            // 0x82280EF0), which the grab, hold and throw rows leave
+            // clear. Without one, a throw shows the grenade in her right
+            // hand in her weapon's place until it goes (the port's own).
+            let held = fight.held_item();
             let weapon = match (player.throwing, fight.weapon) {
                 _ if fight.designator => self.arsenal.designator.as_ref(),
-                (Some(_), _) if fight.grenade_in_hand() => self.arsenal.grenade.as_ref(),
-                (Some(_), _) => None,
-                (None, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
-                (None, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
-                (None, Weapon::GrenadeLauncher) => self.arsenal.of_gun(&fight.launcher),
+                (Some(_), _) if held.is_none() && fight.grenade_in_hand() => {
+                    self.arsenal.grenade.as_ref()
+                }
+                (Some(_), _) if held.is_none() => None,
+                (_, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
+                (_, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
+                (_, Weapon::GrenadeLauncher) => self.arsenal.of_gun(&fight.launcher),
             };
             if !player.down
                 && !player.seated
@@ -4331,10 +4437,40 @@ impl Scene {
             {
                 w.model.draw(queue, at);
             }
+            if !player.down
+                && let Some(item) = held
+                && let Some(node) = if item.left {
+                    crate::combat::left_attach(&rig.skeleton)
+                } else {
+                    crate::combat::right_attach(&rig.skeleton)
+                }
+                && let Some(at) = nodes.get(node)
+            {
+                let model = match item.what {
+                    crate::combat::Flying::Charge(Some(m)) => self.arsenal.by_model.get(&m),
+                    _ => None,
+                }
+                .or(self.arsenal.grenade.as_ref());
+                if let Some(w) = model {
+                    w.model.draw(queue, body * *at);
+                }
+            }
+            // Setting the C4 off, the detonator is in her left hand
+            // ([`crate::combat::Combat::detonator_model`]).
+            if !player.down
+                && player.detonating.is_some()
+                && let Some(m) = fight.detonator_model()
+                && let Some(w) = self.arsenal.by_model.get(&m)
+                && let Some(node) = crate::combat::left_attach(&rig.skeleton)
+                && let Some(at) = nodes.get(node)
+            {
+                w.model.draw(queue, body * *at);
+            }
             // What she carries but doesn't hold hangs on her back (not
             // seated: it would go through the seat's back, and the one
             // she holds isn't drawn there either).
-            let holding = !fight.designator && player.throwing.is_none() && !player.down;
+            let holding =
+                !fight.designator && (player.throwing.is_none() || held.is_some()) && !player.down;
             let slung = if player.seated || player.weapons_away() {
                 [None; 2]
             } else {

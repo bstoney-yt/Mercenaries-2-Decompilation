@@ -125,8 +125,8 @@ pub fn eject_node(model: &m2_assets::model::Model) -> Option<Vec3> {
 /// The grenade launcher (its template, `Grenade Launcher`): 75 rounds a
 /// minute from a clip of 6; its round (`GL Projectile`) flies at 20 m/s
 /// under the whole of gravity and bursts where it lands (`SpawnOnDeath`
-/// an `Explosion (Grenade)`). A clip takes this long to load, seconds
-/// (invented), and a round that never lands bursts this far out, metres.
+/// an `Explosion (Grenade)`). A round that never lands bursts this far
+/// out, metres.
 pub const LAUNCHER_CLIP: u32 = 6;
 /// Rounds the grenade launcher keeps beyond its clip: its reserve is
 /// "very limited" (the wiki), and taken up it comes with 3 clips, the
@@ -134,7 +134,6 @@ pub const LAUNCHER_CLIP: u32 = 6;
 pub const LAUNCHER_SPARE: u32 = 2 * LAUNCHER_CLIP;
 const LOB_GAP: f32 = 60.0 / 75.0;
 const LOB_SPEED: f32 = 20.0;
-const LAUNCHER_RELOAD: f32 = 2.5;
 const LOB_FLASH: f32 = 0.45;
 
 /// The carbine's clip (its template's `iClipSize`, the HUD's 30) and the
@@ -456,11 +455,6 @@ struct CrewGun {
     clip: m2_engine::weapons::AiClip,
 }
 
-/// Seconds a clip takes to change when she has no reload clip to play
-/// (invented); with one, the change lasts as long as it (playtest 8: the
-/// rifle's `ReloadIdle` 49288f7f, 1.0 s; inferred, as no gun template
-/// field gives a reload time).
-const RIFLE_RELOAD: f32 = 2.0;
 /// How far her aim looks for what is under the crosshair, metres
 /// (invented). A round in flight is not limited by it ([`in_world`]).
 const RIFLE_RANGE: f32 = 400.0;
@@ -1870,6 +1864,29 @@ pub struct Refill {
     pub grenades: u32,
 }
 
+/// An explosive in her hand, to draw: what it is, and whether on her
+/// left hand's attach point (0xFA761573) rather than the right's
+/// (0xF450ED0D).
+///
+/// From the 360 code (`Thrown_SpawnInHand` 0x8227F1C8, called by the
+/// weapon handler 0x82280930 on a clip's `createexplosiveprop` event):
+/// with nothing in her hand yet and a thrown weapon chosen, the weapon's
+/// template is spawned at her, attached to the attach point by an identity
+/// offset (store 0x83656008, key 0xFA761573 when the weapon record's
+/// +0x30 has bit 0x40, `bCook`, else 0xF450ED0D) and kept as her item in
+/// hand (weapon user +0x1C). The throw (`Weapon_Fire` 0x82284678) hands
+/// that same object on as the thing thrown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldItem {
+    pub what: Flying,
+    pub left: bool,
+}
+
+/// The left hand's weapon attach point.
+pub fn left_attach(skeleton: &Skeleton) -> Option<usize> {
+    node(skeleton, LEFT_ATTACH)
+}
+
 /// What flies, to draw: a rocket, a thrown grenade or a launched round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flying {
@@ -2051,6 +2068,9 @@ pub struct Trigger {
     /// Aim held.
     pub aim: bool,
     pub throw: bool,
+    /// The throw button still down: a grenade in hand is held ready
+    /// until it comes up ([`crate::player::Player::grab_step`]).
+    pub throw_held: bool,
     /// A melee bash.
     pub melee: bool,
     pub select: Option<Weapon>,
@@ -2337,6 +2357,12 @@ pub struct Combat {
     /// `Airstrike.EquipDesignator`): the throw key throws it in place of
     /// a grenade.
     pub to_throw: bool,
+    /// A grenade is in her hand, waiting on the button to come up
+    /// ([`crate::player::Player::start_grab`]).
+    pub grab_pending: bool,
+    /// Her detonate clip plays: the charges go off at its `fireweapon`
+    /// event ([`crate::player::Player::start_detonate`]).
+    detonate_pending: bool,
     /// Designators thrown: the scripts' guid once they have it, where it
     /// is, how it flies and seconds since it left her hand.
     pub thrown: Vec<Thrown>,
@@ -2345,6 +2371,12 @@ pub struct Combat {
     pub charge_guids: std::collections::HashMap<u32, u32>,
     /// The next throw is the designator's.
     throwing_designator: bool,
+    /// The explosive in her hand, from her clip's `createexplosiveprop`
+    /// until it is thrown ([`HeldItem`]).
+    held_item: Option<HeldItem>,
+    /// The explosive she is throwing is still to be taken from her stock:
+    /// the 360 takes it as it appears in her hand ([`HeldItem`]).
+    ammo_due: bool,
     /// The last rocket: from the launcher, towards what the crosshair was on.
     pub last_launch: Option<(Vec3, Vec3)>,
     /// Blasts about to go off (something explosive destroyed): where,
@@ -2825,9 +2857,13 @@ impl Default for Combat {
             grenades: MAX_GRENADES,
             designator: false,
             to_throw: false,
+            grab_pending: false,
+            detonate_pending: false,
             thrown: Vec::new(),
             charge_guids: std::collections::HashMap::new(),
             throwing_designator: false,
+            held_item: None,
+            ammo_due: false,
             last_launch: None,
             fuses: Vec::new(),
             fires: Vec::new(),
@@ -3082,6 +3118,22 @@ impl Combat {
         let n = self.projectiles.len();
         self.projectiles.clear();
         n
+    }
+
+    /// The sound set of the weapon in her hands (its template's
+    /// `SoundEffect`), if it has one: what her clips' `sound_weapon`
+    /// events ask the `Sounds` table with ([`crate::scene::cue_param`]).
+    pub fn held_sound_set(&self) -> Option<u32> {
+        match self.weapon {
+            Weapon::Rifle => self.rifle.feel.sound_set,
+            _ => self.launcher.feel.sound_set,
+        }
+    }
+
+    /// The sound set of gun template `template` (its `SoundEffect`), if
+    /// read: a soldier's gun, for his clips' `sound_weapon` events.
+    pub fn gun_sound_set(&self, template: u32) -> Option<u32> {
+        self.feels.get(&template).and_then(|f| f.sound_set)
     }
 
     /// The `WeaponHint`s of the guns she carries: her rifle's, and the
@@ -4091,12 +4143,39 @@ impl Combat {
         {
             self.changing = Some(length);
         }
-        // `reloadweapon`: the reload is done (0x822853F8), when her clip
-        // says so; a clip without it finishes at its end.
-        if self.changing.is_some() && heard("reloadweapon") {
-            eprintln!("event: reloadweapon, her reload is done");
-            self.changing = Some(0.0);
-            self.change_clip(Trigger::default(), on_foot, 0.0);
+        // The reload is done when her clip says so (a clip with neither
+        // event finishes at its end). From the 360 code (0x82280930):
+        // `reloadweapon` (message 0x68C8D46E) finishes it (0x822853F8);
+        // `weaponshowmag` (0x019FE797), the new magazine shown, starts an
+        // instant reload (0x82285548 with its second argument set), which
+        // fills the clip and clears the reloading flag there and then, so
+        // the rest of the clip plays with her gun ready.
+        if self.changing.is_some() && (heard("weaponshowmag") || heard("reloadweapon")) {
+            eprintln!("event: her reload is done ({posted:?})");
+            self.clip_changed();
+        }
+        // `createexplosiveprop`: the explosive appears in her hand
+        // ([`HeldItem`]); it stays there while she grabs, holds or throws,
+        // and is gone once none of those is under way.
+        if on_foot && self.held_item.is_none() && heard("createexplosiveprop") {
+            self.held_item = self.item_to_hold();
+            if self.held_item.is_some() {
+                self.take_due_ammo();
+            }
+            eprintln!(
+                "event: createexplosiveprop, {:?} in her hand",
+                self.held_item
+            );
+        }
+        if !on_foot
+            || (self.throw_in.is_none()
+                && !self.grab_pending
+                && f.player.throwing.is_none()
+                && f.player.grabbing.is_none())
+        {
+            // Let go of before it appeared: none taken.
+            self.held_item = None;
+            self.ammo_due = false;
         }
         // `releasegrenade`: the grenade leaves her hand; knocked down or in
         // a vehicle by then, she never let go. A throw whose clip ended
@@ -4111,6 +4190,26 @@ impl Combat {
                 }
             } else if f.player.throwing.is_none() {
                 self.throw_in = None;
+            }
+        }
+        // The detonate clip's weapon event fires the detonator, which sets
+        // the charges off (0x82280930 fires the weapon in use on
+        // `fireweapon` or `releasegrenade`; `Weapon_Fire` 0x82284678 posts
+        // the detonation for a weapon of kind 2). A clip that ends without
+        // one sets them off at its end (invented).
+        if self.detonate_pending {
+            let fired = heard("fireweapon") || heard("releasegrenade");
+            if fired || f.player.detonating.is_none() {
+                eprintln!(
+                    "event: {}, the charges go off",
+                    if fired {
+                        "fireweapon"
+                    } else {
+                        "detonate clip over"
+                    }
+                );
+                self.detonate_pending = false;
+                self.detonate(f);
             }
         }
         // `meleebash` / `MeleeBashLow`: the blow lands, high or low.
@@ -4168,22 +4267,50 @@ impl Combat {
                     .find(|&i| self.throwables[i].is_some() && self.explosives(i) > 0)
                     .unwrap_or(0);
             }
-            if trigger.detonate {
-                self.detonate(f);
+            if trigger.detonate && !self.detonate_pending {
+                if f.player.start_detonate() {
+                    self.detonate_pending = true;
+                } else {
+                    self.detonate(f);
+                }
+            }
+            // The grenade in hand goes as the button comes up.
+            if self.grab_pending {
+                match f.player.grab_step(trigger.throw_held) {
+                    Some(true) => {
+                        self.grab_pending = false;
+                        match f.player.start_throw() {
+                            Some(release) => self.throw_in = Some(release),
+                            None => self.throw(f, None),
+                        }
+                    }
+                    Some(false) => {}
+                    None => self.grab_pending = false,
+                }
             }
             let left = self.explosives(self.explosive);
-            if trigger.throw && self.reload <= 0.0 && (self.to_throw || left > 0) {
+            if trigger.throw
+                && !self.grab_pending
+                && self.reload <= 0.0
+                && (self.to_throw || left > 0)
+            {
                 if self.to_throw {
                     self.to_throw = false;
                     self.throwing_designator = true;
                 } else {
-                    *self.explosives_mut(self.explosive) -= 1;
+                    // Taken as it appears in her hand, or as it goes.
+                    self.ammo_due = true;
                 }
                 self.reload = THROW_GAP;
-                // Without her throw clip, it goes at once.
-                match f.player.start_throw() {
-                    Some(release) => self.throw_in = Some(release),
-                    None => self.throw(f, None),
+                // Taken in hand first where she has the grab; without
+                // her throw clip, it goes at once.
+                if f.player.start_grab() {
+                    self.grab_pending = true;
+                } else {
+                    match f.player.start_throw() {
+                        Some(release) => self.throw_in = Some(release),
+                        None => self.throw(f, None),
+                    }
                 }
             }
             if trigger.melee && self.reload <= 0.0 && f.player.can_bash() {
@@ -4360,26 +4487,28 @@ impl Combat {
             })
     }
 
-    /// The rifle's clip: changed when she asks or once it is empty (as the
-    /// game does), while she holds it on foot with rounds to spare; put
-    /// away or out of her hands, the change starts over next time. True
-    /// when a change (the rifle's, or the launcher's) starts this tick.
+    /// The clip of the gun in her hands, the rifle's or the launcher's:
+    /// changed when she asks or once it is empty, while she holds it on
+    /// foot with rounds to spare; put away or out of her hands, the change
+    /// starts over next time. True when a change starts this tick; it ends
+    /// when her reload clip's event says so ([`Self::clip_changed`]) or
+    /// that clip ends, at once when no clip plays.
     fn change_clip(&mut self, trigger: Trigger, on_foot: bool, dt: f32) -> bool {
-        // The launcher reloads on R too, its magazine part spent
-        // (playtest 4: only once empty).
-        if on_foot
-            && trigger.reload
-            && self.weapon == self.launcher.slot()
-            && self.reload <= 0.0
-            && let Some(r) = self.launcher_rounds.as_mut()
-            && let Some(full) = topped_up(*r, self.launcher.clip.max(1))
-        {
-            *r = full;
-            self.reload = LAUNCHER_RELOAD;
-            return true;
-        }
-        let r = self.rifle_rounds;
-        let holding = on_foot && self.weapon == Weapon::Rifle && !self.designator;
+        let launcher = self.weapon == self.launcher.slot();
+        let (r, size, set) = if launcher {
+            let Some(r) = self.launcher_rounds else {
+                self.changing = None;
+                return false;
+            };
+            (r, self.launcher.clip.max(1), self.launcher.feel.sound_set)
+        } else {
+            (
+                self.rifle_rounds,
+                self.rifle.clip,
+                self.rifle.feel.sound_set,
+            )
+        };
+        let holding = on_foot && (launcher || self.weapon == Weapon::Rifle) && !self.designator;
         if !holding {
             self.changing = None;
             return false;
@@ -4388,30 +4517,50 @@ impl Combat {
             Some(t) => {
                 *t -= dt;
                 if *t <= 0.0 {
-                    self.changing = None;
-                    self.rifle_rounds = Rounds::of(r.total(), self.rifle.clip);
+                    self.clip_changed();
                 }
             }
             // From the 360 code (0x82284FA0): a gun's clip short of full,
             // rounds to spare, its shot timer run out, and her hands free:
-            // nothing thrown in them, not mid-throw or blow.
+            // nothing thrown in them, not mid-throw or blow. A hand-held
+            // gun's reload is her animation's (0x82285548, flag 0x1000):
+            // the caller plays her class's reload clip and the change
+            // lasts as long as it. Inferred: with no clip to play it
+            // finishes at once, as the 360's reloads that play nothing do.
             None if r.stored > 0
-                && r.clip < self.rifle.clip
+                && r.clip < size
                 && (trigger.reload || r.clip == 0)
                 && self.reload <= 0.0
                 && self.throw_in.is_none()
                 && self.bash_in.is_none()
                 && !self.to_throw =>
             {
-                self.changing = Some(RIFLE_RELOAD);
-                self.sounds.push(Sound::Reload {
-                    set: self.rifle.feel.sound_set,
-                });
+                self.changing = Some(0.0);
+                self.sounds.push(Sound::Reload { set });
                 return true;
             }
             None => {}
         }
         false
+    }
+
+    /// The change of clip is done (`Gun_ReloadDone` 0x82285118): the gun
+    /// in her hands has a full clip from its spare rounds, and she may
+    /// fire again (its reloading flag 0x80 cleared).
+    fn clip_changed(&mut self) {
+        self.changing = None;
+        if self.weapon == self.launcher.slot() {
+            let size = self.launcher.clip.max(1);
+            if let Some(r) = self.launcher_rounds.as_mut()
+                && let Some(full) = topped_up(*r, size)
+            {
+                *r = full;
+            }
+        } else if self.weapon == Weapon::Rifle
+            && let Some(full) = topped_up(self.rifle_rounds, self.rifle.clip)
+        {
+            self.rifle_rounds = full;
+        }
     }
 
     /// Fires the emplaced gun she mans ([`Manned`]): a round of its
@@ -5724,23 +5873,15 @@ impl Combat {
     }
 
     fn spend_launcher_round(&mut self) -> bool {
-        let clip = self.launcher.clip.max(1);
         let Some(rounds) = self.launcher_rounds.as_mut() else {
             return false;
         };
+        // Spent, its clip is changed as the rifle's is ([`Self::change_clip`]).
         if rounds.clip == 0 {
-            if rounds.stored > 0 {
-                *rounds = Rounds::of(rounds.stored, clip);
-                self.reload = LAUNCHER_RELOAD;
-            }
             return false;
         }
         rounds.clip -= 1;
         self.reload = self.launcher.gap;
-        if rounds.clip == 0 && rounds.stored > 0 {
-            *rounds = Rounds::of(rounds.stored, clip);
-            self.reload = self.reload.max(LAUNCHER_RELOAD);
-        }
         true
     }
 
@@ -7676,9 +7817,58 @@ impl Combat {
         self.throw_in.is_some()
     }
 
+    /// The explosive in her hand from her clip's `createexplosiveprop`
+    /// until it goes ([`HeldItem`]).
+    pub fn held_item(&self) -> Option<HeldItem> {
+        self.held_item
+    }
+
+    /// Takes the explosive she is throwing from her stock, if not yet.
+    ///
+    /// From the 360 code: `Thrown_SpawnInHand` (0x8227F1C8) takes one from
+    /// the weapon's count (+0x24) as it spawns the item in her hand; a
+    /// throw let go of before then takes none.
+    fn take_due_ammo(&mut self) {
+        if std::mem::take(&mut self.ammo_due) {
+            let n = self.explosives_mut(self.explosive);
+            *n = n.saturating_sub(1);
+        }
+    }
+
+    /// The model of the detonator she holds up in her left hand while she
+    /// sets the C4 off (`TriggerDetonator`), if her C4 has one.
+    ///
+    /// From the 360 code (`WeaponUser_OnState` 0x82280FF8): entering the
+    /// action 0x0798A42D (`TriggerDetonator`), her detonator item (the
+    /// inventory's kind-2 weapon) is shown (its renderable's +0x10 bit 1
+    /// cleared) and attached to the left hand's attach point 0xFA761573
+    /// by an identity offset (store 0x83656008).
+    pub fn detonator_model(&self) -> Option<u32> {
+        self.throwables.get(1)?.as_ref()?.detonator_model
+    }
+
+    /// What `createexplosiveprop` puts in her hand: the explosive she
+    /// throws now (none for the designator, which is drawn as a weapon).
+    fn item_to_hold(&self) -> Option<HeldItem> {
+        if self.throwing_designator {
+            return None;
+        }
+        let t = self.throwables.get(self.explosive)?.as_ref()?;
+        let what = if t.detonator.is_some() || t.planted.is_some() {
+            Flying::Charge(t.ammo.model.or(t.model))
+        } else {
+            Flying::Grenade
+        };
+        Some(HeldItem { what, left: t.cook })
+    }
+
     /// A grenade thrown towards the crosshair, from `hand` (else from
     /// in front of her head).
     fn throw(&mut self, f: &mut Field<'_>, hand: Option<Vec3>) {
+        // What was in her hand is what goes (taken now if it never
+        // appeared there).
+        self.held_item = None;
+        self.take_due_ammo();
         self.fired.grenades += 1;
         let (_, dir) = Self::aim_ray(f.player);
         let from = hand
@@ -8582,8 +8772,14 @@ impl Combat {
     }
 
     /// The satellite-guided bomb landing at `at` ([`BOMB`]): a great
-    /// fireball and a column of smoke, fires left burning about it.
-    pub fn bomb(&mut self, f: &mut Field<'_>, at: Vec3) {
+    /// fireball and a column of smoke, fires left burning about it;
+    /// `push`, its blasts' push together ([`crate::destruct::together`]).
+    pub fn bomb(
+        &mut self,
+        f: &mut Field<'_>,
+        at: Vec3,
+        push: Option<m2_engine::durability::BlastPush>,
+    ) {
         self.blasts += 1;
         self.last_blast = Some(at);
         self.went_off.push(at);
@@ -8598,7 +8794,7 @@ impl Combat {
             BOMB,
             0.0,
             false,
-            (hers.explosion_large, "ExplosionLarge"),
+            (hers.explosion_large, "ExplosionLarge", push),
         );
         self.show_fx(fx::BOMB, at);
         self.harm(
@@ -8607,7 +8803,7 @@ impl Combat {
             BOMB_FRAG,
             0.0,
             true,
-            (hers.bullet_large, "BulletLarge"),
+            (hers.bullet_large, "BulletLarge", None),
         );
         self.effect(
             Effect::Fire {
@@ -8668,7 +8864,7 @@ impl Combat {
         radius: f32,
         damage: f32,
         least: f32,
-        template: Option<u32>,
+        (template, push): (Option<u32>, Option<m2_engine::durability::BlastPush>),
     ) {
         let of = template.map(Blasted::Id);
         self.blasts += 1;
@@ -8681,7 +8877,14 @@ impl Combat {
         });
         // The strikes' ordnance keys aren't read yet: an `Explosion`.
         let hers = self.hero_damage.explosion;
-        self.harm(f, at, (radius, damage), least, false, (hers, "Explosion"));
+        self.harm(
+            f,
+            at,
+            (radius, damage),
+            least,
+            false,
+            (hers, "Explosion", push),
+        );
         self.show_fx(
             if radius >= BOMB.0 {
                 fx::BOMB
@@ -8733,18 +8936,38 @@ impl Combat {
         });
         // Frag, as the satellite bomb's: a `BulletLarge`.
         let hers = self.hero_damage.bullet_large;
-        self.harm(f, at, (radius, damage), least, false, (hers, "BulletLarge"));
+        self.harm(
+            f,
+            at,
+            (radius, damage),
+            least,
+            false,
+            (hers, "BulletLarge", None),
+        );
     }
 
-    /// The bomb's final strike at `at`, after it lands.
-    pub fn final_strike(&mut self, f: &mut Field<'_>, at: Vec3) {
+    /// The bomb's final strike at `at`, after it lands; `push`, its
+    /// template's (`None` when it isn't read).
+    pub fn final_strike(
+        &mut self,
+        f: &mut Field<'_>,
+        at: Vec3,
+        push: Option<m2_engine::durability::BlastPush>,
+    ) {
         self.went_off.push(at);
         self.sounds.push(Sound::Explosion {
             at,
             of: Some(Blasted::Named(fx::FINAL)),
         });
         let hers = self.hero_damage.explosion_large;
-        self.harm(f, at, BOMB_FINAL, 0.0, false, (hers, "ExplosionLarge"));
+        self.harm(
+            f,
+            at,
+            BOMB_FINAL,
+            0.0,
+            false,
+            (hers, "ExplosionLarge", push),
+        );
         self.show_fx(fx::FINAL, at);
         self.effect(
             Effect::Fire {
@@ -8758,8 +8981,11 @@ impl Combat {
     /// Harm from a blast at `at` out to `radius` metres: `damage` at its
     /// heart, falling off to nothing at the edge; with `cover`, what
     /// stands between (the ground, walls, props) stops it. People are
-    /// thrown and those near run, vehicles hit hard enough are wrecked
-    /// and thrown, explosives within it go off. She takes `hers` of what
+    /// thrown and those near run, vehicles hit hard enough are wrecked,
+    /// every vehicle within `push`'s reach is pushed by it (the 360's
+    /// blast push, [`blast_push_vehicle`]; `None` for a blast that pushes
+    /// with another, or whose template isn't read), explosives within it
+    /// go off. She takes `hers` of what
     /// reaches her ([`HeroDamage`]), each person what the damage table's
     /// row for their `ModifierKey` gives of damage kind `key`
     /// ([`on_person`](Self::on_person): a `HumanArmor` heavy half of an
@@ -8771,7 +8997,7 @@ impl Combat {
         (radius, damage): (f32, f32),
         least: f32,
         cover: bool,
-        (hers, key): (f32, &str),
+        (hers, key, push): (f32, &str, Option<m2_engine::durability::BlastPush>),
     ) {
         // The 360's falloff (0x82291640): `max(least, damage x (1 - d /
         // radius))` within the reach, `least` the template's `MinDamage`.
@@ -8814,7 +9040,7 @@ impl Combat {
                 wrecking.push((i, centre, 1.0 - d / radius, d));
             }
         }
-        for (i, centre, near, d) in wrecking {
+        for (i, _, _, d) in wrecking {
             let v = &mut f.vehicles[i];
             let Some(id) = v.id else { continue };
             if v.wrecked {
@@ -8825,11 +9051,23 @@ impl Combat {
                 v.blast_parts(body, at, radius, |p| at_d(p) * cell);
             }
             self.hurt_vehicle(f.physics, v, i, at_d(d) * cell);
-            if v.wrecked {
-                let away = (centre - at).with_y(0.0).normalize_or(Vec3::X);
-                let push = (away * 4.0 + Vec3::Y * 6.0) * v.spec.mass * near.max(0.3) * fudge(v);
-                f.physics
-                    .push_vehicle(id, push, centre + away * -0.5 + Vec3::Y * 0.3);
+        }
+        // Every vehicle in the push's reach, whole or wrecked by it, is
+        // pushed as a templated blast pushes it ([`Self::blast_at`]'s
+        // rule, 0x8215C560 -> 0x8215CBC8): no throw of its own for a wreck
+        // beyond its death launch ([`Self::wreck`]).
+        if let Some(push) = push {
+            for v in f.vehicles.iter() {
+                let Some(id) = v.id else { continue };
+                let Some(body) = f.physics.vehicle_transform(id) else {
+                    continue;
+                };
+                let (lo, hi) = v.spec.bounds;
+                let centre = body.transform_point3((lo + hi) * 0.5);
+                let d = (centre.distance(push.at) - (hi - lo).max_element() * 0.25).max(0.0);
+                if d < push.radius {
+                    blast_push_vehicle(f.physics, v, id, body, push);
+                }
             }
         }
         self.blast_explosives(f.explosives, at, radius, at_d, key);
@@ -10252,6 +10490,91 @@ mod tests {
         combat.unkillable.clear();
         combat.hurt_vehicle(&mut physics, &mut v, 0, 5.0);
         assert!(v.wrecked);
+    }
+
+    /// What the satellite bomb's blast does to a vehicle `d` m off, whole
+    /// (health 1e6) or wrecked by it (health 10): its velocity right after.
+    fn bomb_throws(d: f32, health: f32, push: bool) -> Vec3 {
+        let mut physics = ground();
+        let spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning {
+            health: Some(health),
+            ..m2_engine::tuning::VehicleTuning::default()
+        });
+        let id = physics.add_vehicle(&spec, Vec3::new(d, 0.1, 0.0), 0.0);
+        let mut vehicles = vec![ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+        }];
+        let mut player = Player::new(500.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        let at = Vec3::ZERO;
+        // The satellite bomb's reach, and the `Explosive` schema's default
+        // `MaxForce` (0x823EF9F0, 500) as the push.
+        let push = push.then_some(m2_engine::durability::BlastPush {
+            at,
+            radius: BOMB.0,
+            force: 500.0,
+        });
+        combat.bomb(&mut field, at, push);
+        physics.vehicle_velocity(id)
+    }
+
+    /// From the 360 code: a blast pushes every vehicle in its reach by its
+    /// `MaxForce` (0x8215C560 -> 0x8215CBC8), whole or wrecked by it; a
+    /// wreck has its death launch and nothing more (the alpha's own throw
+    /// of 4 m/s out and 6 m/s up times its nearness is gone).
+    #[test]
+    fn a_bomb_pushes_every_vehicle_in_reach_whole_or_wrecked() {
+        for d in [2.0, 5.0, 10.0, 18.0] {
+            let whole = bomb_throws(d, 1e6, true);
+            let wreck = bomb_throws(d, 10.0, true);
+            eprintln!(
+                "bomb {d} m: whole level {:.2} up {:.2}; wreck level {:.2} up {:.2}",
+                whole.with_y(0.0).length(),
+                whole.y,
+                wreck.with_y(0.0).length(),
+                wreck.y
+            );
+            // Pushed away from the bomb, whole too.
+            assert!(whole.x > 0.1, "{d}: {whole}");
+            // Without its push, the wreck has only its death launch.
+            let launch = bomb_throws(d, 10.0, false);
+            assert!(
+                launch.length() > 0.0 && wreck.x > launch.x,
+                "{d}: {wreck} {launch}"
+            );
+        }
+        // Past its reach, nothing.
+        assert_eq!(bomb_throws(BOMB.0 + 5.0, 1e6, true), Vec3::ZERO);
     }
 
     #[test]
@@ -11952,6 +12275,35 @@ mod tests {
         assert_eq!(assisted_aim(&assist, &people, eye, aim, 50.0), aim);
     }
 
+    /// From the 360 code: a launcher's clip is changed as the rifle's is
+    /// (0x82284FA0, 0x82285548): spent, it changes by itself through her
+    /// reload clip, not at once on the last shot; the clip fills when the
+    /// change is done (`Gun_ReloadDone` 0x82285118).
+    #[test]
+    fn the_launcher_changes_clips_as_the_rifle_does() {
+        let mut combat = Combat::default();
+        combat.equip(Weapon::GrenadeLauncher, 18);
+        combat.weapon = Weapon::GrenadeLauncher;
+        let size = combat.launcher.clip.max(1);
+        combat.launcher_rounds = Some(Rounds {
+            clip: 1,
+            stored: size,
+        });
+        assert!(combat.spend_launcher_round());
+        // Spent: nothing loaded until the change.
+        assert_eq!(combat.launcher_rounds.map(|r| r.clip), Some(0));
+        assert!(!combat.spend_launcher_round());
+        combat.reload = 0.0;
+        assert!(combat.change_clip(Trigger::default(), true, 0.1));
+        // The caller sets its length from her reload clip.
+        combat.changing = Some(1.1);
+        assert!(!combat.change_clip(Trigger::default(), true, 1.0));
+        assert_eq!(combat.launcher_rounds.map(|r| r.clip), Some(0));
+        combat.change_clip(Trigger::default(), true, 0.2);
+        assert!(combat.changing.is_none());
+        assert_eq!(combat.launcher_rounds.map(|r| r.clip), Some(size));
+    }
+
     #[test]
     fn the_rifle_changes_clips_when_asked_or_empty() {
         let mut combat = Combat::default();
@@ -12020,6 +12372,81 @@ mod tests {
     }
 
     #[test]
+    fn the_item_in_her_hand_is_the_explosive_she_throws_on_the_hand_bcook_picks() {
+        let ammo = |template| Ammo {
+            template,
+            velocity: 0.0,
+            max_velocity: 0.0,
+            human_boost: 1.0,
+            gravity: 0.0,
+            damage: 0.0,
+            damage_min: 0.0,
+            falloff: (0.0, 0.0),
+            dropoff: 1.0,
+            hero: 1.0,
+            key: None,
+            blast: None,
+            timer: None,
+            timer_blast: None,
+            homing: None,
+            model: None,
+            sticky: false,
+        };
+        let thrown = |template, cook, detonator, model| Throwable {
+            template,
+            name: String::new(),
+            model,
+            ammo: ammo(template + 1),
+            max: 4,
+            speeds: [0.0; 3],
+            pitches: [0.0; 3],
+            throw_angle: 0.0,
+            cook,
+            detonator,
+            detonator_model: None,
+            planted: None,
+        };
+        let mut combat = Combat::default();
+        combat.set_thrown(
+            thrown(20, false, None, None),
+            Some(thrown(30, true, Some(40), Some(7))),
+            None,
+        );
+        assert_eq!(
+            combat.item_to_hold(),
+            Some(HeldItem {
+                what: Flying::Grenade,
+                left: false
+            })
+        );
+        combat.explosive = 1;
+        assert_eq!(
+            combat.item_to_hold(),
+            Some(HeldItem {
+                what: Flying::Charge(Some(7)),
+                left: true
+            })
+        );
+        // The designator is drawn as a weapon, not an item in hand.
+        combat.throwing_designator = true;
+        assert_eq!(combat.item_to_hold(), None);
+        // Her C4's detonator model is the one held up to set it off.
+        assert_eq!(combat.detonator_model(), None);
+        if let Some(Some(c4)) = combat.throwables.get_mut(1) {
+            c4.detonator_model = Some(9);
+        }
+        assert_eq!(combat.detonator_model(), Some(9));
+        // Her stock pays for it once, as it appears in her hand.
+        combat.charges = 2;
+        combat.take_due_ammo();
+        assert_eq!(combat.charges, 2);
+        combat.ammo_due = true;
+        combat.take_due_ammo();
+        combat.take_due_ammo();
+        assert_eq!(combat.charges, 1);
+    }
+
+    #[test]
     fn a_pickup_refills_the_weapons_she_carries_by_their_ammunition() {
         let ammo = |template| Ammo {
             template,
@@ -12060,6 +12487,7 @@ mod tests {
                 throw_angle: 0.0,
                 cook: false,
                 detonator: None,
+                detonator_model: None,
                 planted: None,
             },
             None,
@@ -12495,6 +12923,7 @@ mod tests {
             reload: true,
             aim: true,
             throw: true,
+            throw_held: true,
             melee: true,
             select: Some(Weapon::Rifle),
             next_explosive: true,

@@ -644,6 +644,43 @@ pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Dr
     }
 }
 
+/// The partitions a character in `stance` doing `action` lays its action
+/// and its locomotion on: the stance and action table's `ActionMask` and
+/// `LocomotionMask` cells (record +0x30 and +0x34) of the row
+/// [`action_handle`] reads, as name hashes; `None` without a row or
+/// either cell ([`m2_engine`'s `partition`] turns them into weights).
+///
+/// From the 360 code: a row whose `ActionMask` is not `FullBody` is
+/// played as two tracks, the action on its `ActionMask` bones and the
+/// locomotion on its `LocomotionMask` bones (`AnimDriver_Update`
+/// 0x82420A00). From samples: 55 of the 1,019 rows are `UpperBody`, 48
+/// of them over `LowerBody` (among them `Upright` and `Crouched`
+/// `MeleeBash`, `ReloadIdle`, `ReloadRun`, `ThrowGrenadeIdle` and
+/// `ThrowGrenadeRun`).
+pub fn action_masks(actions: &AnimationTable, stance: &str, action: &str) -> Option<(u32, u32)> {
+    action_masks_of(actions, crate::name_hash(stance), crate::name_hash(action))
+}
+
+/// [`action_masks`] by the stance's and action's hashes.
+pub fn action_masks_of(actions: &AnimationTable, stance: u32, action: u32) -> Option<(u32, u32)> {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(stance)),
+        ("Action", Some(action)),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", None),
+    ])?;
+    let cell = |name: &str| {
+        actions
+            .cell(row, actions.column(name)?)
+            .filter(|&v| v != ANY)
+    };
+    Some((cell("ActionMask")?, cell("LocomotionMask")?))
+}
+
 /// As [`handle_clip`], but a handle no row of the on-foot table gives
 /// plays the table's stand-in clip ([`NO_ANIMATION`]) where it `fits`.
 ///
@@ -684,6 +721,37 @@ pub fn handle_clip_using(
 ) -> Option<CharacterClip> {
     handle_rows(table, handle, (in_use, ANY), who, equipment, None, fits)
 }
+
+/// As [`handle_clip_using`], with the item in use named too (`in_use`:
+/// its class and name hashes): rows such as the C4 detonator's
+/// (`InUseEquipmentName` `C4 Detonator`) name it.
+pub fn handle_clip_in_use(
+    table: &AnimationTable,
+    handle: u32,
+    who: (u32, u32),
+    equipment: u32,
+    in_use: (u32, u32),
+    fits: impl Fn(u32) -> bool,
+) -> Option<CharacterClip> {
+    handle_rows(table, handle, in_use, who, equipment, None, fits)
+}
+
+/// `GrabGrenade`: taking a thrown weapon in hand as its button goes down
+/// (`Weapon_StartFire` 0x82283070 posts it for a weapon of kind 1).
+pub const GRAB_GRENADE: u32 = 0x10fb_87af;
+/// `HoldGrenade`: holding it ready, looped, once the grab is over and the
+/// button is still down (the human state table's `GrabGrenade`
+/// `Complete`).
+pub const HOLD_GRENADE: u32 = 0x3264_23c4;
+
+/// The stance and action table's action that sets off the C4 she has
+/// placed (its rows' clips have the `C4 Detonator` in use; the name is
+/// not recovered).
+///
+/// From the 360 code: `Weapon_StartFire` 0x82283070 posts it to the
+/// person (bus 0x8323F3C8) for a weapon whose kind (+0x26, top two bits)
+/// is 2, where kind 1 posts `GrabGrenade`.
+pub const DETONATE_ACTION: u32 = 0x0798_a42d;
 
 /// As [`action_handle`] for an action the table splits by
 /// `ActionDirection` (`direction`: the hash of `Front`, `Back`, `Left`
@@ -885,6 +953,50 @@ mod tests {
         }
         nodes.push(UcfxNode::Leaf(*b"VALU", valu));
         ucfx(&nodes)
+    }
+
+    #[test]
+    fn a_rows_masks_are_its_action_and_locomotion_partitions() {
+        let cols: Vec<(&str, u16)> = [
+            "Stance",
+            "Action",
+            "AimState",
+            "Tandem",
+            "Seat",
+            "Target",
+            "ActionDirection",
+            "DamageDirection",
+            "ActionMask",
+            "LocomotionMask",
+        ]
+        .iter()
+        .map(|&c| (c, 4))
+        .collect();
+        let (upright, bash, idle) = (
+            name_hash("Upright"),
+            name_hash("MeleeBash"),
+            name_hash("Emote"),
+        );
+        let (upper, lower, full) = (0x7969_1a2f, 0xdb9c_23dc, 0x8d34_33b6);
+        let t = AnimationTable::parse(&table(
+            &cols,
+            &[
+                &[ANY; 10],
+                &[upright, bash, ANY, ANY, ANY, ANY, ANY, ANY, upper, lower],
+                &[upright, idle, ANY, ANY, ANY, ANY, ANY, ANY, full, ANY],
+            ],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            action_masks(&t, "Upright", "MeleeBash"),
+            Some((upper, lower))
+        );
+        // A whole-body row names no locomotion partition.
+        assert_eq!(action_masks(&t, "Upright", "Emote"), None);
+        // A stance and action without a row of their own fall to the
+        // catch-all, which names neither.
+        assert_eq!(action_masks(&t, "Crouched", "MeleeBash"), None);
     }
 
     fn tables() -> (AnimationTable, AnimationTable) {

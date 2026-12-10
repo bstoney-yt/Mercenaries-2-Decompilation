@@ -252,7 +252,7 @@ port measures from her chest to the hook (Inferred). See
 | Table lookup | 8-hash key, rebuild on row change | rows looked up (`animation_table.rs`) |
 | Crossfade time | 0x8241FCA8 | ported (`blend.rs`) |
 | Graph | nodes, blends, tracks, partitions | single clips crossfaded by speed (`anim.rs`) |
-| Upper/lower body layers | two tracks by `ActionMask` and `LocomotionMask`, summed per bone ([animation-events.md](animation-events.md)) | missing |
+| Upper/lower body layers | two tracks by `ActionMask` and `LocomotionMask`, summed per bone ([animation-events.md](animation-events.md)) | the per-bone sum (`m2_engine::partition`); `UpperBody` over `LowerBody` for the aim, switch, throw and reload; the bash by its row's masks (`action_masks`). Not yet read per row for the rest, nor the seven `UpperBody` over 0x7467CD6E rows (unnamed actions the port does not play) |
 | Special handles | five sub-graphs | the seat idle played for gunners (`seat_aim.rs`, `hijack.rs`): aim blend, steps on the legs, fidget and firing layers; the drive-by's math only (no clips in the data); the rest missing |
 | "Complete" message | posted when the graph finishes; heard by Lua, the ladder and vehicle entry | Lua `HumanActionComplete` in `m2-game` `events.rs` |
 | Clip events | one queue, seven readers ([animation-events.md](animation-events.md)) | partial |

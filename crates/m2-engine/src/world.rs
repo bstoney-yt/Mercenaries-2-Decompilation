@@ -360,6 +360,19 @@ pub struct Templates {
     /// Each template's quality distances, by id, for those with a
     /// `HibernationControl` ([`crate::population::quality_distances`]).
     pub quality: HashMap<u32, crate::population::QualityDistances>,
+    /// Each template's `OSMParameter` names, by id: the `CreateObject`
+    /// keys its objects resolve ([`crate::part_runner::create_keys`]).
+    pub create_keys: HashMap<u32, Vec<(u32, u32)>>,
+    /// Each template's `_DebrisPhysics` `Mass` (kg) where it gives one
+    /// (above 0; -1 is none), by its name hash: what a part sent off as
+    /// that template weighs (0x823FD540 -> 0x8218B728).
+    pub debris_masses: HashMap<u32, f32>,
+    /// [`explosion_fudges`](Self::explosion_fudges) by name hash: how
+    /// hard a blast pushes a part sent off as that template.
+    pub debris_fudges: HashMap<u32, f32>,
+    /// Every template's name hash: a `CreateObject` key an object has no
+    /// `OSMParameter` for names a template by these.
+    pub name_hashes: std::sync::Arc<std::collections::HashSet<u32>>,
     /// Each hero template's grappling hook, by id ([`crate::grapple`]).
     pub grapple: HashMap<u32, crate::grapple::Grapple>,
     /// Where each template's entrances are got in by (`DriverHatch`), by
@@ -1301,6 +1314,25 @@ impl Templates {
                 .collect(),
             infos,
             piece_masses: crate::durability::piece_masses(&db, &names),
+            create_keys: crate::part_runner::create_keys(&db),
+            debris_masses: {
+                let t = crate::tuning::Table::new(&db, "_DebrisPhysics");
+                let mass = m2_assets::name_hash("Mass");
+                t.templates()
+                    .filter_map(|id| {
+                        let kg = t.float(t.of_template(id).first()?, mass)?;
+                        let n = names.get(&id)?;
+                        (kg > 0.0).then(|| (m2_assets::name_hash(n), kg))
+                    })
+                    .collect()
+            },
+            debris_fudges: crate::durability::explosion_fudges(&db)
+                .into_iter()
+                .filter_map(|(id, k)| Some((m2_assets::name_hash(names.get(&id)?), k)))
+                .collect(),
+            name_hashes: std::sync::Arc::new(
+                names.values().map(|n| m2_assets::name_hash(n)).collect(),
+            ),
             explosion_fudges: crate::durability::explosion_fudges(&db),
             names: names
                 .into_iter()

@@ -1273,10 +1273,18 @@ pub struct Throwable {
     pub speeds: [f32; 3],
     pub pitches: [f32; 3],
     pub throw_angle: f32,
-    /// `bCook`: it can be held with its fuse burning.
+    /// `bCook` (record +0x30). From the 360 code, the one place it is
+    /// read: spawned in her hand (`Thrown_SpawnInHand` 0x8227F1C8), its
+    /// bit 0x40 puts the item on the left-hand attach point (0xFA761573)
+    /// instead of the right (0xF450ED0D). No fuse or throw code reads it
+    /// (the grab, hold and release path, `Weapon_StopFire` 0x822832F8).
+    /// Inferred: how the loader packs the word into that bit.
     pub cook: bool,
     /// What sets it off (`TriggerTemplate`: C4's detonator).
     pub detonator: Option<u32>,
+    /// The detonator's model (its template's), held up as she sets the
+    /// charges off.
+    pub detonator_model: Option<u32>,
     /// What it becomes once it has lain long enough (the proximity mine's
     /// planted mine), and how near something must come to set that off.
     pub planted: Option<(Ammo, f32)>,
@@ -1491,6 +1499,7 @@ impl Arms {
             .filter_map(|w| w.model)
             .chain(self.throwables.values().filter_map(|t| t.model))
             .chain(self.throwables.values().filter_map(|t| t.ammo.model))
+            .chain(self.throwables.values().filter_map(|t| t.detonator_model))
             .collect();
         m.sort_unstable();
         m.dedup();
@@ -1784,6 +1793,10 @@ pub fn read(db: &Layer<'_>) -> Arms {
                     detonator: thrown
                         .word(r, name_hash("TriggerTemplate"))
                         .filter(|&d| d != 0),
+                    detonator_model: thrown
+                        .word(r, name_hash("TriggerTemplate"))
+                        .filter(|&d| d != 0)
+                        .and_then(model_of),
                     planted,
                 },
             ))
@@ -2370,6 +2383,7 @@ mod tests {
             throw_angle: 20.0,
             cook: true,
             detonator: None,
+            detonator_model: None,
             planted: None,
         };
         assert_eq!(t.speed_at(-90.0), 9.0);
