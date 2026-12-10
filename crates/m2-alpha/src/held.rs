@@ -86,6 +86,11 @@ pub struct Held {
     /// detonate action ([`table::DETONATE_ACTION`]) with the `C4
     /// Detonator` in use.
     pub detonate: Option<usize>,
+    /// Taking a grenade in hand and holding it ready with it held: the
+    /// `Upright` `GrabGrenade` and `HoldGrenade` actions' clips with a
+    /// grenade in use.
+    pub grab: Option<usize>,
+    pub hold: Option<usize>,
     /// Crouched and aiming ([`m2_engine::on_foot::CROUCH_HOLD`]): each
     /// gait's clip, walking forwards (false) or backwards (true), from
     /// the on-foot table's `Crouch_Aim_*` handles ([`CROUCH_HANDLES`]).
@@ -176,6 +181,9 @@ pub struct Moves {
     /// How the detonate action lies over her legs (its `Upright` row:
     /// `UpperBody` over 0x7467CD6E, [`table::action_masks_of`]).
     pub detonate_layers: Option<std::sync::Arc<m2_engine::partition::Layering>>,
+    /// How the grab and the hold lie over her legs (their `Upright` rows:
+    /// `UpperBody` over 0x7467CD6E).
+    pub grab_layers: Option<std::sync::Arc<m2_engine::partition::Layering>>,
     /// The human state table, if the archive has it: which stance and
     /// action each message leads to ([`m2_engine::human_state`]).
     pub states: Option<std::sync::Arc<m2_assets::human_states::HumanStates>>,
@@ -361,19 +369,22 @@ pub fn resolve(
             .position(|c| c.hash == hash && !rig.foreign.contains(&hash))
     };
     let fits = |c: u32| index(c).is_some();
-    let detonate_handle = actions.lookup(
-        &[
-            ("Stance", Some(m2_assets::name_hash("Upright"))),
-            ("Action", Some(table::DETONATE_ACTION)),
-            ("AimState", None),
-            ("Tandem", None),
-            ("Seat", None),
-            ("Target", None),
-            ("ActionDirection", None),
-            ("DamageDirection", None),
-        ],
-        "AnimationHandles",
-    );
+    let upright_handle = |action: u32| {
+        actions.lookup(
+            &[
+                ("Stance", Some(m2_assets::name_hash("Upright"))),
+                ("Action", Some(action)),
+                ("AimState", None),
+                ("Tandem", None),
+                ("Seat", None),
+                ("Target", None),
+                ("ActionDirection", None),
+                ("DamageDirection", None),
+            ],
+            "AnimationHandles",
+        )
+    };
+    let detonate_handle = upright_handle(table::DETONATE_ACTION);
     let by_action = |action: &str, class: u32| {
         let h = table::action_handle(actions, "Upright", action)?;
         let p = table::handle_clip(t, h, who, class, fits)?;
@@ -499,12 +510,23 @@ pub fn resolve(
                 index(p.clip)
             })
         });
+        let grenade_clip = |action: u32| {
+            let h = upright_handle(action)?;
+            let p = table::handle_clip_using(t, h, who, class, table::GRENADE, fits)?;
+            index(p.clip)
+        };
+        let (grab, hold) = (
+            grenade_clip(table::GRAB_GRENADE),
+            grenade_clip(table::HOLD_GRENADE),
+        );
         let detonate = detonate_handle.and_then(|h| {
             let p =
                 table::handle_clip_in_use(t, h, who, class, (table::GRENADE, C4_DETONATOR), fits)?;
             index(p.clip)
         });
         held.push(Held {
+            grab,
+            hold,
             detonate,
             windup,
             staggers,
@@ -539,6 +561,14 @@ pub fn resolve(
             let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
             index(p.clip)
         }),
+        grab_layers: table::action_masks_of(
+            actions,
+            m2_assets::name_hash("Upright"),
+            table::GRAB_GRENADE,
+        )
+        .filter(|&(a, _)| a != m2_engine::partition::FULL_BODY)
+        .and_then(|(a, l)| m2_engine::partition::Layering::new(&rig.skeleton, a, l, false))
+        .map(std::sync::Arc::new),
         detonate_layers: table::action_masks_of(
             actions,
             m2_assets::name_hash("Upright"),
@@ -605,6 +635,7 @@ pub(crate) mod tests {
             carrying: [Some(20), Some(21), Some(22)],
             bash_layers: None,
             detonate_layers: None,
+            grab_layers: None,
             states: None,
         }
     }

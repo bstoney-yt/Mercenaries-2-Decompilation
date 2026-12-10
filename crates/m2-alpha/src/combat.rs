@@ -2045,6 +2045,9 @@ pub struct Trigger {
     /// Aim held.
     pub aim: bool,
     pub throw: bool,
+    /// The throw button still down: a grenade in hand is held ready
+    /// until it comes up ([`crate::player::Player::grab_step`]).
+    pub throw_held: bool,
     /// A melee bash.
     pub melee: bool,
     pub select: Option<Weapon>,
@@ -2331,6 +2334,12 @@ pub struct Combat {
     /// `Airstrike.EquipDesignator`): the throw key throws it in place of
     /// a grenade.
     pub to_throw: bool,
+    /// A grenade is in her hand, waiting on the button to come up
+    /// ([`crate::player::Player::start_grab`]).
+    pub grab_pending: bool,
+    /// Her detonate clip plays: the charges go off at its `fireweapon`
+    /// event ([`crate::player::Player::start_detonate`]).
+    detonate_pending: bool,
     /// Designators thrown: the scripts' guid once they have it, where it
     /// is, how it flies and seconds since it left her hand.
     pub thrown: Vec<Thrown>,
@@ -2819,6 +2828,8 @@ impl Default for Combat {
             grenades: MAX_GRENADES,
             designator: false,
             to_throw: false,
+            grab_pending: false,
+            detonate_pending: false,
             thrown: Vec::new(),
             charge_guids: std::collections::HashMap::new(),
             throwing_designator: false,
@@ -4111,6 +4122,26 @@ impl Combat {
                 self.throw_in = None;
             }
         }
+        // The detonate clip's weapon event fires the detonator, which sets
+        // the charges off (0x82280930 fires the weapon in use on
+        // `fireweapon` or `releasegrenade`; `Weapon_Fire` 0x82284678 posts
+        // the detonation for a weapon of kind 2). A clip that ends without
+        // one sets them off at its end (invented).
+        if self.detonate_pending {
+            let fired = heard("fireweapon") || heard("releasegrenade");
+            if fired || f.player.detonating.is_none() {
+                eprintln!(
+                    "event: {}, the charges go off",
+                    if fired {
+                        "fireweapon"
+                    } else {
+                        "detonate clip over"
+                    }
+                );
+                self.detonate_pending = false;
+                self.detonate(f);
+            }
+        }
         // `meleebash` / `MeleeBashLow`: the blow lands, high or low.
         if let Some((_, low)) = self.bash_in {
             let high = heard("meleebash");
@@ -4166,12 +4197,33 @@ impl Combat {
                     .find(|&i| self.throwables[i].is_some() && self.explosives(i) > 0)
                     .unwrap_or(0);
             }
-            if trigger.detonate {
-                f.player.start_detonate();
-                self.detonate(f);
+            if trigger.detonate && !self.detonate_pending {
+                if f.player.start_detonate() {
+                    self.detonate_pending = true;
+                } else {
+                    self.detonate(f);
+                }
+            }
+            // The grenade in hand goes as the button comes up.
+            if self.grab_pending {
+                match f.player.grab_step(trigger.throw_held) {
+                    Some(true) => {
+                        self.grab_pending = false;
+                        match f.player.start_throw() {
+                            Some(release) => self.throw_in = Some(release),
+                            None => self.throw(f, None),
+                        }
+                    }
+                    Some(false) => {}
+                    None => self.grab_pending = false,
+                }
             }
             let left = self.explosives(self.explosive);
-            if trigger.throw && self.reload <= 0.0 && (self.to_throw || left > 0) {
+            if trigger.throw
+                && !self.grab_pending
+                && self.reload <= 0.0
+                && (self.to_throw || left > 0)
+            {
                 if self.to_throw {
                     self.to_throw = false;
                     self.throwing_designator = true;
@@ -4179,10 +4231,15 @@ impl Combat {
                     *self.explosives_mut(self.explosive) -= 1;
                 }
                 self.reload = THROW_GAP;
-                // Without her throw clip, it goes at once.
-                match f.player.start_throw() {
-                    Some(release) => self.throw_in = Some(release),
-                    None => self.throw(f, None),
+                // Taken in hand first where she has the grab; without
+                // her throw clip, it goes at once.
+                if f.player.start_grab() {
+                    self.grab_pending = true;
+                } else {
+                    match f.player.start_throw() {
+                        Some(release) => self.throw_in = Some(release),
+                        None => self.throw(f, None),
+                    }
                 }
             }
             if trigger.melee && self.reload <= 0.0 && f.player.can_bash() {
@@ -12670,6 +12727,7 @@ mod tests {
             reload: true,
             aim: true,
             throw: true,
+            throw_held: true,
             melee: true,
             select: Some(Weapon::Rifle),
             next_explosive: true,
