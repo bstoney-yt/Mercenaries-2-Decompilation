@@ -234,7 +234,7 @@ open.
 | Crossfade time | 0x8241FCA8 | ported (`blend.rs`) |
 | Graph | nodes, blends, tracks, partitions | single clips crossfaded by speed (`anim.rs`) |
 | Upper/lower body layers | two tracks by `ActionMask` and `LocomotionMask`, summed per bone ([animation-events.md](animation-events.md)) | missing |
-| Special handles | five sub-graphs | the drive-by's and seat idle's aim math (`seat_aim.rs`), not yet wired in; the rest missing |
+| Special handles | five sub-graphs | the seat idle played for gunners (`seat_aim.rs`, `hijack.rs`): aim blend, steps on the legs, fidget and firing layers; the drive-by's math only (no clips in the data); the rest missing |
 | "Complete" message | posted when the graph finishes; heard by Lua, the ladder and vehicle entry | Lua `HumanActionComplete` in `m2-game` `events.rs` |
 | Clip events | one queue, seven readers ([animation-events.md](animation-events.md)) | partial |
 
