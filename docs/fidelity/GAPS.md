@@ -56,7 +56,7 @@ Animation gaps A1 to A4 share one root cause. The game's animation tables
 hold transition, time-scale and layering data that our runtime does not
 read yet. Investigate them together (roadmap stage F1).
 
-## Ranked port queue (2026-12-05, after mapping finished)
+## Ranked port queue (2026-12-05, after mapping finished; PR columns refreshed 2026-12-08)
 
 Mapping of the single-player code finished on 2026-12-05 (every
 gameplay, engine and audio function outside co-op and online code has a
@@ -65,8 +65,8 @@ from, most important first: what a player meets most often and notices
 most comes first, then what a contract needs, then polish. "Row" points to
 the detailed row in the queue below, which has the 360 evidence, port
 file and test. "PR" is an open pull request that already covers the item
-(check it before starting). Items merged since 2026-12-03 are listed at
-the end.
+(check it before starting); "Today" is what `main` does. Items merged since
+2026-12-03 are listed at the end.
 
 | Rank | What | Detail | Open PR | Today |
 |---|---|---|---|---|
@@ -106,11 +106,13 @@ the end.
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | none | Not pinned |
 | 35 | Soft contacts (0.003, 10.0) | Row 20 | none: rule decoded (keep 0.003 of the solve's velocity change, 0x826479A8); which bodies (kind 0x13 / flag bit 10) not mapped | Gap (family named 2026-12-05) |
 | 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
-| 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | none | Doc fix / open |
+| 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | #1103 (report comment) | Doc fix open; HUD pop-ups open |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
 (row 2, #1063); sea waves and boat floats (rows 3, 28, 29, #1062); her
-rounds fly instead of hitscan (row 43, #964).
+rounds fly instead of hitscan (row 43, #964); damage drop over range (row 44,
+#955); quality bands and model and texture levels (rank 30, #1120, #1121,
+#1126).
 
 **Not for the single-player port**: the co-op replication layer
 (0x82448000-0x824B7FFF), the network bitstream (0x8284A5C8-0x82853638)
@@ -1199,7 +1201,7 @@ entry is kept for its history.
 
 Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778) is not ported: AnchorDist, AnchorResetDist and the threat-release bits (bCanScriptDisable, bPercieveThreat, bEnemyShouts, bExplosion, bThreatWithinRange, ThreatRange) are not read. Only the script `Ai.Anchor` and the spawner anchor exist (m2_engine::ai_anchor).
 
-## Still invented (2026-12-01)
+## Still invented (2026-12-01, refreshed 2026-12-08)
 
 One line per stand-in that is on `main` or in an open PR, with the PR that
 holds it. Remove a line when a PR replaces it with the 360's behavior.
@@ -1214,7 +1216,9 @@ range.
 the parked brake-and-hold rule for empty vehicles (#742, inputs cleared);
 the Y seat switch and armed-seat cycle in vehicles (#716); the engine
 load's 3/s ease (#630); the fixed 0.6 rumble on both motors (#729); the
-binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
+binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738);
+healing (#1064), the vehicle disguise (#1063), the eight sea waves (#1062)
+and the `STILL` standing test, all on `main`.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Eight sea waves in `shader.rs` (queue 3; #1062 replaces it).
@@ -1243,8 +1247,13 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - Binoculars: no depth of field, scope sway or stepped zoom (#724).
 - Turret limits measured from the vehicle's heading and about level, not
   from the turret base (#718); no limits on the M113 AA driver turret (#713).
+  The base is the turret record's `BoneYaw`/`BonePitch` node read from a
+  per-instance pose buffer (0x824C9198, 0x824296C0); whether the turret's
+  own aim is in that pose is not yet traced.
 - Tank camera: the soft return inside the pitch limits and the line-up
-  reset are not ported (#700).
+  reset (#700); #1128 replaces them with the 360's.
+- Vehicle cameras: no camera reset on R3 (#1140 ports it) and no in-car
+  view on d-pad right (#1141 ports it).
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
@@ -1257,6 +1266,8 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 
 **Weapons and combat**
 - Melee shove mass; rocket offset and hit radius; TOW crew ray.
+- Thrown grenades bounce at 0.4 (`BOUNCE`); #1143 replaces it with the
+  360's dead contact (restitution 0) and friction.
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #754 search cap; #758.
