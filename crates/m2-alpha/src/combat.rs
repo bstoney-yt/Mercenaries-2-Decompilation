@@ -10523,6 +10523,8 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
+            aim_rates: Vec::new(),
+            gun_rate: 0.0,
             rolled: 0.0,
             fake_wheels: None,
             fired: 0,
