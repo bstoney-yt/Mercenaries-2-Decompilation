@@ -483,7 +483,7 @@ ObjectState.SetState	0x82334028	lua_ObjectState_SetState	stubbed	0	0	4	0x8223170
 ObjectState.StartEmitter	0x823341F0	lua_ObjectState_StartEmitter	implemented	10	4	3	0x8222FA68
 ObjectState.StopEmitter	0x82334298	lua_ObjectState_StopEmitter	implemented	10	3	3	0x8222FD78
 Pg.AchievementAddCount	0x82338F58	lua_Pg_AchievementAddCount	implemented	2	1	6	OnlineQueue_Post 0x822136D0; 0x8239CCF8
-Pg.AchievementIsGranted	0x82338E50	lua_Pg_AchievementIsGranted	stubbed	1	1	5	
+Pg.AchievementIsGranted	0x82338E50	lua_Pg_AchievementIsGranted	implemented	1	1	5	
 Pg.AddContextAction	0x823381E8	lua_Pg_AddContextAction	implemented	20	13	10	0x82207178
 Pg.AddSkirmishTemplate	0x8233AF50	lua_Pg_AddSkirmishTemplate	stubbed	0	0	9	SkirmishTemplate_Set 0x8223C200; SkirmishTemplate_Find 0x8223C5D8; lua_ParseSkirmishSetup 0x8233AB98
 Pg.AdjustPursuitLevel	0x82339498	lua_Pg_AdjustPursuitLevel	stubbed	0	0	7	Faction_Index 0x822360C0; Pursuit_LevelDown 0x822382A8; Pursuit_LevelUp 0x82238320; 0x82238398
@@ -632,7 +632,7 @@ Player.RemovePlayerLeftCallback	0x8233EF48	lua_Player_RemovePlayerLeftCallback	i
 Player.RequestPDAMapModeCancel	0x8233C3E8	lua_Player_RequestPDAMapModeCancel	implemented	1	1	4	
 Player.RequestPDAMapModeExit	0x8233C310	lua_Player_RequestPDAMapModeExit	implemented	1	1	5	
 Player.SetAimMode	0x8233FEE0	lua_Player_SetAimMode	implemented	17	3	5	
-Player.SetAvailableCostumes	0x8233FD00	lua_Player_SetAvailableCostumes	stubbed	1	1	2	
+Player.SetAvailableCostumes	0x8233FD00	lua_Player_SetAvailableCostumes	implemented	1	1	2	
 Player.SetBoundaryCallback	0x8233D798	lua_Player_SetBoundaryCallback	implemented	1	1	5	
 Player.SetCash	0x8233F5C0	lua_Player_SetCash	implemented	5	2	3	
 Player.SetCinematicMode	0x8233CCC0	lua_Player_SetCinematicMode	implemented	6	4	8	0x8243AE00
@@ -821,7 +821,7 @@ Sys.SubtitlesEnabled	0x82345B28	lua_Sys_SubtitlesEnabled	implemented	2	2	1
 Sys.Time	0x82345818	lua_Sys_Time	stubbed	0	0	11	0x82345508
 Sys.TimeStampGetElapsed	0x82345438	lua_Sys_TimeStampGetElapsed	implemented	5	4	3	0x821754F0
 Sys.TimeStampMark	0x823453C0	lua_Sys_TimeStampMark	implemented	3	2	2	
-Sys.ToStringL	0x82344170	lua_Sys_ToStringL	stubbed	666	120	15	
+Sys.ToStringL	0x82344170	lua_Sys_ToStringL	implemented	666	120	15	
 Sys.TutorialsEnabled	0x82345B88	lua_Sys_TutorialsEnabled	implemented	6	3	1	
 Sys.WriteToConsole	0x828280B0	(shared empty function)	noop	0	0	0	
 Sys.YAxisInverted	0x82345C50	lua_Sys_YAxisInverted	implemented	1	1	1	

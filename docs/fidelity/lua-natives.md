@@ -74,8 +74,12 @@ Limits, all making the counts low, never high:
 
 The status of the 15 alias rows was read from the port's source
 (`script.rs` for the loaders, `hud.rs` for `Marker`). The port's
-`tostring` is Lua's own. Open: whether `Sys.ToStringL` formats anything
-(a guid, a vector) differently.
+`tostring` is `Sys.ToStringL` (`api.rs`), with Lua's own kept as
+`_tostring`. From the 360 code (0x82344170): with no argument it gives
+`""`; a value that is not a table goes to `_tostring`; a table gives one
+line `"<key> - <value>\n"` per pair, each through `_tostring` and each
+put in front of the lines before it, or `"(empty)"`. So guids and
+vectors print as `_tostring` prints them.
 
 To run it again: build the native list as above into a TSV of path and
 address, then
@@ -167,9 +171,9 @@ Ranked by call sites, then by scripts.
 | 30 | `Net.ExitFriendsLobby` | 0x823287B8 | stub | 1 | 1 |
 | 31 | `Net.SendEvent_TeleportPlayerToHardPoint` | 0x82329D20 | stub | 1 | 1 |
 | 32 | `Object.AddQualityRef` | 0x82333050 | stub | 1 | 1 |
-| 33 | `Pg.AchievementIsGranted` | 0x82338E50 | stub | 1 | 1 |
+| 33 | `Pg.AchievementIsGranted` | 0x82338E50 | implemented | 1 | 1 |
 | 34 | `Pg.ResetSingletonDone` | 0x82335B80 | stub | 1 | 1 |
-| 35 | `Player.SetAvailableCostumes` | 0x8233FD00 | stub | 1 | 1 |
+| 35 | `Player.SetAvailableCostumes` | 0x8233FD00 | implemented | 1 | 1 |
 | 36 | `Sys.GetShellCode` | 0x82346310 | stub | 1 | 1 |
 | 37 | `Sys.StartSingleplayer` | 0x82344850 | stub | 1 | 1 |
 | 38 | `_GuiInternal.MinimapAnimateObjectiveAlpha` | 0x823213F0 | stub | 1 | 1 |
@@ -219,8 +223,8 @@ Traced unless marked. Who calls each native is from the scripts.
 | `Gui.FindGuiLocation(owner, guid)` | 0x8231ABA8 | `MrxGuiSatellite`, `MrxGuiTutorial` | The object's place on screen in 640 by 480 units, or nothing when it is off the owner's view. The place is the object's position, raised 1 m for one kind of object (component 0xAD431BF0), else the middle of its bounding box. The view is the second player's when the owner's player slot is the second | none |
 | `Sys.GetShellCode()` | 0x82346310 | `MrxGuiShell` (build number box) | A hex code made from a checksum (0x82446968, seed 0x15F119BE, 0x12D bytes) folded to 16 bits, a profile byte (+0xCD) and a flag (0x82B7C952). The shell spaces its first characters out and shows them; with no answer it shows "3 9 2 1 4 0" | none; answering nothing gives the shell's own default |
 | `Sys.StartSingleplayer(level, script)` | 0x82344850 | `MrxGuiShell` new game | Starts a single-player game (0x8220D848): online, sends the two names as net message 8; else pushes the start state (0x822119E8) and posts event 0x20BC86EA | `m2-alpha` `shell.rs` stands in |
-| `Pg.AchievementIsGranted(name, index, count)` | 0x82338E50 | `MrxAchievements` | True when `name` is given, `index` is 0 to 49 and the profile's counter `index` (+0x348C, the one `AchievementAddCount` raises) is at least `count` | none; `ported_sys.rs` already keeps the counters |
-| `Player.SetAvailableCostumes(n)` | 0x8233FD00 | not found in the listings (the costume logic in `WifPmcInterior` keeps its own count and reads `Player.GetAvailableCostumes` only on a client) | Writes `n` to the profile's options byte +0x222, which `GetAvailableCostumes` reads | none |
+| `Pg.AchievementIsGranted(name, index, count)` | 0x82338E50 | `MrxAchievements` | True when `name` is given, `index` is 0 to 49 and the profile's counter `index` (+0x348C, the one `AchievementAddCount` raises) is at least `count` | ported (`ported_sys.rs`) |
+| `Player.SetAvailableCostumes(n)` | 0x8233FD00 | not found in the listings (the costume logic in `WifPmcInterior` keeps its own count and reads `Player.GetAvailableCostumes` only on a client) | Writes `n`'s low byte to the profile's byte +0x222 (options +0x1B2), which `GetAvailableCostumes` reads | ported (`ported_sys.rs`) |
 
 ## Port checklist
 
@@ -369,7 +373,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | Native | Address | Status | Calls |
 |---|---|---|---|
 | `AchievementAddCount` | 0x82338F58 | impl | 2 / 1 |
-| `AchievementIsGranted` | 0x82338E50 | **stub** | 1 / 1 |
+| `AchievementIsGranted` | 0x82338E50 | implemented | 1 / 1 |
 | `AddContextAction` | 0x823381E8 | impl | 20 / 13 |
 | `AddSkirmishTemplate` | 0x8233AF50 | **stub** | 0 |
 | `AdjustPursuitLevel` | 0x82339498 | **stub** | 0 |
@@ -615,7 +619,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `RequestPDAMapModeCancel` | 0x8233C3E8 | impl | 1 / 1 |
 | `RequestPDAMapModeExit` | 0x8233C310 | impl | 1 / 1 |
 | `SetAimMode` | 0x8233FEE0 | impl | 17 / 3 |
-| `SetAvailableCostumes` | 0x8233FD00 | **stub** | 1 / 1 |
+| `SetAvailableCostumes` | 0x8233FD00 | implemented | 1 / 1 |
 | `SetBoundaryCallback` | 0x8233D798 | impl | 1 / 1 |
 | `SetCash` | 0x8233F5C0 | impl | 5 / 2 |
 | `SetCinematicMode` | 0x8233CCC0 | impl | 6 / 4 |

@@ -29,6 +29,106 @@ pub struct InitState {
     pub tiny_geometry: u32,
     /// `Gui.LoadFont`: fonts asked for, by hash, in order.
     pub fonts: Vec<u32>,
+    /// The factions that have faction zones, by guid, in the order their
+    /// first zone woke: each one's place is its bit in the zone masks
+    /// (the table at 0x8364C5A8, at most [`ZONE_FACTIONS`]).
+    pub zone_factions: Vec<u32>,
+    /// The player's zone mask as of the last frame ([`update_trespass`]).
+    pub zone_mask: u32,
+}
+
+/// The most factions the zone table holds (0x8364C5E8's limit).
+pub const ZONE_FACTIONS: usize = 32;
+
+/// The factions (as bits of [`InitState::zone_factions`]) whose zones
+/// hold the point `(x, z)`: `FactionZone_MaskAt` (0x822F0778). From the
+/// 360 code: every zone awake (each `FactionZone` with its volume, here a
+/// placed object with a faction and a region) whose outline holds the
+/// point sets its faction's bit; height plays no part. A faction seen for
+/// the first time takes the next bit, as `FactionZone_OnActivate`
+/// (0x82400940) gives one; zones are woken here in guid order (the 360's
+/// order is its streaming's; Inferred).
+pub fn zone_mask(w: &mut ScriptWorld, x: f32, z: f32) -> u32 {
+    let mut zones: Vec<(u32, u32)> = w
+        .objects
+        .iter()
+        .filter(|(g, _)| w.regions.contains_key(g))
+        .filter_map(|(&g, o)| Some((g, o.faction?)))
+        .collect();
+    zones.sort_unstable();
+    let mut mask = 0;
+    for (g, faction) in zones {
+        let bit = match w.init.zone_factions.iter().position(|&f| f == faction) {
+            Some(b) => b,
+            None if w.init.zone_factions.len() < ZONE_FACTIONS => {
+                w.init.zone_factions.push(faction);
+                w.init.zone_factions.len() - 1
+            }
+            None => continue,
+        };
+        let (Some(region), Some(o)) = (w.regions.get(&g), w.objects.get(&g)) else {
+            continue;
+        };
+        if region.contains([o.position[0], o.position[2]], o.yaw, x, z) {
+            mask |= 1 << bit;
+        }
+    }
+    mask
+}
+
+/// A zone crossing [`update_trespass`] saw: the faction's guid, entered
+/// or left, and the callback's error, if it failed.
+#[derive(Debug)]
+pub struct Trespass {
+    pub faction: u32,
+    pub entered: bool,
+    /// Whether a callback was set to be told.
+    pub told: bool,
+    pub error: Option<mlua::Error>,
+}
+
+/// One frame of the trespass detector, as `Player_RideSnapshot`
+/// (0x822F7B30) runs it for each local player (from the 360 code): the
+/// player's zone mask ([`zone_mask`]) at where she is (in a vehicle,
+/// where it is), and for each bit that changed since the last frame, low
+/// bit first, `FactionZone.Init`'s callback with (her, entered, the
+/// faction's guid). The mask is kept whether or not a callback is set.
+/// Returns the crossings.
+pub fn update_trespass(world: &crate::api::Shared) -> Vec<Trespass> {
+    let (callback, crossings): (Option<Function>, Vec<(bool, u32)>) = {
+        let mut w = world.borrow_mut();
+        let Some(o) = w.objects.get(&crate::mission::PLAYER) else {
+            return Vec::new();
+        };
+        let at = o
+            .vehicle
+            .and_then(|v| w.objects.get(&v))
+            .map_or(o.position, |v| v.position);
+        let mask = zone_mask(&mut w, at[0], at[2]);
+        let changed = mask ^ w.init.zone_mask;
+        w.init.zone_mask = mask;
+        let crossings = (0..ZONE_FACTIONS)
+            .filter(|b| changed >> b & 1 != 0)
+            .filter_map(|b| Some((mask >> b & 1 != 0, *w.init.zone_factions.get(b)?)))
+            .collect();
+        (w.init.trespasser_callback.clone(), crossings)
+    };
+    crossings
+        .into_iter()
+        .map(|(entered, faction)| {
+            let error = callback.as_ref().and_then(|f| {
+                let her = crate::events::guid_value(crate::mission::PLAYER);
+                f.call::<()>((her, entered, crate::events::guid_value(faction)))
+                    .err()
+            });
+            Trespass {
+                faction,
+                entered,
+                told: callback.is_some(),
+                error,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn install(
@@ -231,5 +331,89 @@ mod tests {
         assert_eq!(world.borrow().init.tiny_geometry, 1);
         assert_eq!(n("Gui.LoadFont('font')"), 1);
         assert_eq!(world.borrow().init.fonts, [m2_assets::name_hash("font")]);
+    }
+
+    fn square(half: f32) -> m2_assets::Region {
+        m2_assets::Region {
+            flags: 0x0004_0002,
+            unk_0x04: 0,
+            corners: vec![[-half, -half], [half, -half], [half, half], [-half, half]],
+        }
+    }
+
+    #[test]
+    fn crossing_a_faction_zone_calls_the_trespass_callback_once_per_change() {
+        let host = ScriptHost::new().unwrap();
+        let world = Shared::default();
+        let (vz, cn) = (m2_assets::name_hash("VZ"), m2_assets::name_hash("China"));
+        {
+            let mut w = world.borrow_mut();
+            w.insert(crate::mission::PLAYER, Object::new("Mattias", [0.0; 3]));
+            w.player = Some(crate::mission::PLAYER);
+            // Two VZ zones sharing a bit, and a Chinese one; heights far
+            // off (height plays no part).
+            for (g, at, f) in [(40, 100.0, vz), (41, 300.0, vz), (42, 500.0, cn)] {
+                let mut o = Object::new("Zone", [at, 900.0, 0.0]);
+                o.faction = Some(f);
+                w.insert(g, o);
+                w.regions.insert(g, square(10.0));
+            }
+            // A region with no faction is no zone.
+            w.insert(43, Object::new("Boundary", [0.0; 3]));
+            w.regions.insert(43, square(10.0));
+        }
+        install(host.lua(), &world).unwrap();
+        let lua = host.lua();
+        // No callback yet: the mask is still kept.
+        let goto = |x: f32| {
+            world
+                .borrow_mut()
+                .objects
+                .get_mut(&crate::mission::PLAYER)
+                .unwrap()
+                .position = [x, 0.0, 0.0];
+            update_trespass(&world).iter().all(|t| t.error.is_none())
+        };
+        assert!(goto(100.0));
+        assert_eq!(world.borrow().init.zone_mask, 1);
+        assert_eq!(world.borrow().init.zone_factions, [vz, cn]);
+        lua.load(
+            "calls = {} FactionZone.Init({ TresspasserCallback = function(who, entered, f) \
+               calls[#calls + 1] = { who, entered, f } end })",
+        )
+        .exec()
+        .unwrap();
+        let calls = || -> Vec<(u32, bool, u32)> {
+            let t: Table = lua.globals().get("calls").unwrap();
+            let out = t
+                .sequence_values::<Table>()
+                .map(|c| {
+                    let c = c.unwrap();
+                    let g = |i| crate::events::as_guid(&c.get::<Value>(i).unwrap()).unwrap();
+                    (g(1), c.get(2).unwrap(), g(3))
+                })
+                .collect();
+            lua.load("calls = {}").exec().unwrap();
+            out
+        };
+        // Staying in: nothing.
+        assert!(goto(105.0));
+        assert!(calls().is_empty());
+        // Out, then into another zone of the same faction, then China's.
+        assert!(goto(200.0));
+        assert_eq!(calls(), [(1, false, vz)]);
+        assert!(goto(300.0));
+        assert_eq!(calls(), [(1, true, vz)]);
+        assert!(goto(500.0));
+        assert_eq!(calls(), [(1, false, vz), (1, true, cn)]);
+        // Riding: the vehicle's place counts.
+        {
+            let mut w = world.borrow_mut();
+            w.insert(50, Object::new("Car", [0.0; 3]));
+            w.objects.get_mut(&crate::mission::PLAYER).unwrap().vehicle = Some(50);
+        }
+        let t = update_trespass(&world);
+        assert!(t.len() == 1 && t[0].told && !t[0].entered && t[0].faction == cn);
+        assert_eq!(calls(), [(1, false, cn)]);
     }
 }
