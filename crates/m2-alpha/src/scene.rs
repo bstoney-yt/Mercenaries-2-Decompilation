@@ -4292,13 +4292,23 @@ impl Scene {
             // hand until it goes; calling a support strike, the
             // designator is. Her rifle is her own or the carbine
             // ([`crate::combat::Rifle`]).
+            // An explosive her clip put in her hand sits on its attach
+            // point ([`crate::combat::HeldItem`]) and her weapon stays in
+            // her hands: from the 360 code, the weapons a person shows
+            // follow the action's flag +0x20 (`Inventory_SyncHeldState`
+            // 0x82280EF0), which the grab, hold and throw rows leave
+            // clear. Without one, a throw shows the grenade in her right
+            // hand in her weapon's place until it goes (the port's own).
+            let held = fight.held_item();
             let weapon = match (player.throwing, fight.weapon) {
                 _ if fight.designator => self.arsenal.designator.as_ref(),
-                (Some(_), _) if fight.grenade_in_hand() => self.arsenal.grenade.as_ref(),
-                (Some(_), _) => None,
-                (None, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
-                (None, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
-                (None, Weapon::GrenadeLauncher) => self.arsenal.of_gun(&fight.launcher),
+                (Some(_), _) if held.is_none() && fight.grenade_in_hand() => {
+                    self.arsenal.grenade.as_ref()
+                }
+                (Some(_), _) if held.is_none() => None,
+                (_, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
+                (_, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
+                (_, Weapon::GrenadeLauncher) => self.arsenal.of_gun(&fight.launcher),
             };
             if !player.down
                 && !player.seated
@@ -4314,10 +4324,29 @@ impl Scene {
             {
                 w.model.draw(queue, at);
             }
+            if !player.down
+                && let Some(item) = held
+                && let Some(node) = if item.left {
+                    crate::combat::left_attach(&rig.skeleton)
+                } else {
+                    crate::combat::right_attach(&rig.skeleton)
+                }
+                && let Some(at) = nodes.get(node)
+            {
+                let model = match item.what {
+                    crate::combat::Flying::Charge(Some(m)) => self.arsenal.by_model.get(&m),
+                    _ => None,
+                }
+                .or(self.arsenal.grenade.as_ref());
+                if let Some(w) = model {
+                    w.model.draw(queue, body * *at);
+                }
+            }
             // What she carries but doesn't hold hangs on her back (not
             // seated: it would go through the seat's back, and the one
             // she holds isn't drawn there either).
-            let holding = !fight.designator && player.throwing.is_none() && !player.down;
+            let holding =
+                !fight.designator && (player.throwing.is_none() || held.is_some()) && !player.down;
             let slung = if player.seated || player.weapons_away() {
                 [None; 2]
             } else {

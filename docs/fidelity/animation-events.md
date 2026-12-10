@@ -144,7 +144,7 @@ the handlers are Traced.
 | — / `releasegrenade` | 42 | weapon handler | Fires (throws) the held weapon. |
 | — / `destroyexplosiveprop` | 42 | (none found) | Open. |
 | — / `reloadweapon` | 34 | weapon handler | The reload finishes (0x822853F8). |
-| — / `createexplosiveprop` | 23 | weapon handler | `Thrown_SpawnInHand`: a thrown item appears in the hand. |
+| — / `createexplosiveprop` | 23 | weapon handler | `Thrown_SpawnInHand`: the thrown weapon's template appears on her hand's attach point (left 0xFA761573 when its `bCook` bit 0x40 is set, else right 0xF450ED0D) and is the object the throw lets go. Ported: drawn there until thrown (`combat::HeldItem`). |
 | — / `weaponcreatemag`, `weapondestroymag` | 18 each | weapon handler → `Weapon_OnAnimEvent` | The weapon moves to the left hand and back ([kit.md](kit.md)). |
 | — / `stowweaponright`, `stowweaponleft` | 14 each | weapon handler | Stow (0x8228E250). |
 | — / `equipweaponright`, `equipweaponleft` | 14 each | weapon handler | `Inventory_ResetPrimary`. |
