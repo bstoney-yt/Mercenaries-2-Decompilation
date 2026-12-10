@@ -49,7 +49,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P8](#p8) | Fast-mover sweep: the 360's per-body anti-tunnelling cast and plane limit vs. Rapier CCD on every body | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
-| [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, nothing turns kerning on; left: `<b>`/`<i>` runs in 13 fields | Visual | P3 | Data census |
+| [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, nothing turns kerning on; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming depths, float height, speed and stroke rate invented | Animation/movement | P3 | Footage, Ghidra |
 
 Animation gaps A1 to A4 share one root cause. The game's animation tables
@@ -1141,9 +1141,15 @@ fonts carry kerning tables (Franklin Gothic Medium 15,000 pairs, Gunplay
 Flash, a field's text is kerned only when its `TextFormat.kerning` is
 set, and no script or field of the game says `kerning`, so the port
 draws unkerned as the original should. What Scaleform does with
-`TextFormat.kerning` unset is not traced; footage would settle it. What
-is left is bold and italic runs inside a field (13 fields), drawn in
-the field's own face.
+`TextFormat.kerning` unset is not traced; footage would settle it. It
+had looked as if bold and italic runs inside a field. A
+second count says otherwise. The `<b>`/`<i>` fields are 6 distinct
+fields, some of them in more than one movie. In every one, the tag wraps
+the field's whole text (all of its characters). The field's own font is
+already the matching face: for example Gunplay italic under `<i>`,
+Franklin Gothic bold italic under `<b><i>`, and an imported
+`_bold_Font`. `Player::font_for` already draws a field in its font's
+own bold and italic face, so the text needs no per-run style.
 
 1. **Original:** Recovered data: the text fields (`DefineEditText`) and
    the Scaleform texture fonts (`DefineFont3` plus `FontTextureInfo`),
