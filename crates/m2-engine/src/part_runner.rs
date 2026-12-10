@@ -71,6 +71,9 @@ pub struct Runner {
     now: f32,
     seed: u32,
     changes: Vec<Change>,
+    /// The parts sent off since last asked: (the part's node, the other
+    /// node it is made at).
+    sent: Vec<(u16, Option<u16>)>,
     /// The template keys a `CreateObject` can make something of
     /// ([`Runner::with_keys`]); `None`: every key.
     keys: Option<Keys>,
@@ -137,6 +140,7 @@ impl Runner {
             now: 0.0,
             seed: seed | 1,
             changes: Vec::new(),
+            sent: Vec::new(),
             keys: None,
         }
     }
@@ -228,10 +232,11 @@ impl Runner {
                 self.deliver_to(other, message, depth + 1);
             }
         }
-        for &(to, node, key, _) in &acts.creates {
+        for &(to, node, key, at) in &acts.creates {
             if self.keys.as_ref().is_some_and(|k| !(k.0)(key)) {
                 continue;
             }
+            self.sent.push((node, at));
             if let Some(other) = self.by_node(node) {
                 self.machines[other].sent_off = true;
                 self.enter(other, to, depth + 1);
@@ -256,6 +261,12 @@ impl Runner {
                 self.enter(m, to, 0);
             }
         }
+    }
+
+    /// The parts sent off as objects of their own since the last call
+    /// (`CreateObject`): (the part's node, the other node it is made at).
+    pub fn take_sent(&mut self) -> Vec<(u16, Option<u16>)> {
+        std::mem::take(&mut self.sent)
     }
 
     /// The changes since the last call, in order.
@@ -505,9 +516,11 @@ mod tests {
         let mut r = Runner::new(&states, u32::from, 3).with_keys(|k| k == 7);
         r.deliver(0x3d0d_4c99);
         assert_eq!(r.take_changes().len(), 1);
+        assert!(r.take_sent().is_empty());
         let mut r = Runner::new(&states, u32::from, 3).with_keys(|k| k == 0x4e68_d76d);
         r.deliver(0x3d0d_4c99);
         assert_eq!(r.take_changes().len(), 2);
+        assert_eq!(r.take_sent(), [(14, None)]);
     }
 
     // One part told a message by name (a building's node destroyed by the

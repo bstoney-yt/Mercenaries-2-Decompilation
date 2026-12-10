@@ -78,6 +78,7 @@ struct PropModel {
     gpu: GpuModel,
     collision: Option<CollisionShape>,
     breakup: Option<Arc<Breakup>>,
+    sent_off: Option<Arc<m2_engine::SentOff>>,
     /// For a merged batch (a `TINY` model), the entities it is made of: it
     /// isn't drawn while any of them is shown on its own.
     members: Vec<u32>,
@@ -210,6 +211,12 @@ pub struct Props {
     /// The states a message put parts in ([`send_part`](Self::send_part)),
     /// whose effects start as they are applied: (entity, state, step).
     due_fx: Vec<(u32, u32, u32)>,
+    /// Parts sent off as objects of their own, not yet made bodies:
+    /// (entity, the part's node, the other node it is made at).
+    due_sent: Vec<(u32, u16, Option<u16>)>,
+    /// The parts sent off and flying or lying, by entity: (the part's
+    /// node, its piece in [`SentOff`] order, its body).
+    sent: HashMap<u32, Vec<(u16, usize, DebrisId)>>,
     /// Applied since [`take_applied`](Self::take_applied).
     applied: Vec<Applied>,
     /// Node matrices of those that move on their own, by entity
@@ -800,6 +807,8 @@ impl Props {
             self.sinking.remove(&e);
             self.bodiless.remove(&e);
             let broken = self.broken.remove(&e).into_iter().flatten();
+            let sent = self.sent.remove(&e).into_iter().flatten().map(|s| s.2);
+            let broken = broken.chain(sent);
             let riding = self.cargo.remove(&e).map(|r| r.piece);
             for d in self
                 .knocked
@@ -1698,6 +1707,8 @@ impl Props {
         // Put up whole again.
         self.sinking.remove(&entity);
         let broken = self.broken.remove(&entity).into_iter().flatten();
+        let sent = self.sent.remove(&entity).into_iter().flatten().map(|s| s.2);
+        let broken = broken.chain(sent).collect::<Vec<_>>();
         for d in self
             .knocked
             .remove(&entity)
@@ -2744,6 +2755,7 @@ impl Props {
                 gpu,
                 collision: cpu.collision,
                 breakup: cpu.breakup,
+                sent_off: cpu.sent_off,
                 members,
                 gate,
             }),
@@ -2791,6 +2803,8 @@ impl Props {
         }
         for (e, r) in self.part_runners.iter_mut() {
             r.advance(dt);
+            self.due_sent
+                .extend(r.take_sent().into_iter().map(|(n, at)| (*e, n, at)));
             let changes = r.take_changes();
             if !changes.is_empty() && self.kept_runners.contains(e) {
                 self.due_states.push((*e, self.steps));
@@ -2878,6 +2892,12 @@ impl Props {
         let name = |n: u16| names.get(usize::from(n)).copied().unwrap_or(0);
         let mut runner = self.runner(entity, machines, name);
         runner.deliver(message);
+        self.due_sent.extend(
+            runner
+                .take_sent()
+                .into_iter()
+                .map(|(n, at)| (entity, n, at)),
+        );
         self.part_changes
             .extend(runner.take_changes().into_iter().map(|c| (entity, c)));
         if !runner.settled() {
@@ -2918,6 +2938,8 @@ impl Props {
             return Vec::new();
         };
         r.deliver_named(machine, message);
+        self.due_sent
+            .extend(r.take_sent().into_iter().map(|(n, at)| (entity, n, at)));
         let changes = r.take_changes();
         if !changes.is_empty() {
             self.due_states.push((entity, self.steps));
@@ -3008,9 +3030,47 @@ impl Props {
                 down,
             });
         }
+        self.send_off(physics);
         fx.into_iter()
             .flat_map(|(e, state, _)| self.state_effects(e, state))
             .collect()
+    }
+
+    /// The parts sent off since last step made bodies of their own
+    /// ([`m2_engine::SentOff`]): each starts at rest at the node its
+    /// command names (the other bone, else its own) and falls, drawn
+    /// where its body is and no longer on the object it left.
+    fn send_off(&mut self, physics: &mut Physics) {
+        for (e, node, at) in std::mem::take(&mut self.due_sent) {
+            let Some(p) = self.shown.get(&e) else {
+                continue;
+            };
+            let Some(sent) = self
+                .models
+                .get(&p.model)
+                .and_then(|m| m.as_ref()?.sent_off.clone())
+            else {
+                continue;
+            };
+            if self
+                .sent
+                .get(&e)
+                .is_some_and(|s| s.iter().any(|x| x.0 == node))
+            {
+                continue;
+            }
+            let placed = Mat4::from_rotation_translation(p.rotation, p.position);
+            let Some((i, piece, start)) = sent.piece(node, at, placed) else {
+                continue;
+            };
+            let id = physics.add_debris(piece, start, Vec3::ZERO, Vec3::ZERO);
+            eprintln!(
+                "props: {e:#x}'s part (node {node}) goes off as an object of its own at node {}",
+                at.unwrap_or(node)
+            );
+            self.sent.entry(e).or_default().push((node, i, id));
+            self.changed();
+        }
     }
 
     /// The parts' states applied since last asked
@@ -3124,6 +3184,23 @@ impl Props {
                 continue;
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
+            // Its parts gone off as objects of their own: drawn where their
+            // bodies are, and not on it.
+            let sent = self.sent.get(e).zip(m.sent_off.as_deref());
+            let mut gone: Option<Vec<bool>> = None;
+            if let Some((parts, so)) = sent {
+                for &(_, i, id) in parts {
+                    let Some(now) = physics.debris_place(id) else {
+                        continue;
+                    };
+                    let (nodes, flying) = so.posed(i, at, now);
+                    m.gpu.draw_flying(queue, at, &nodes, &flying);
+                    let g = gone.get_or_insert_with(|| vec![false; flying.len()]);
+                    for (g, f) in g.iter_mut().zip(flying) {
+                        *g |= f;
+                    }
+                }
+            }
             // A gate the scripts opened or shut, as far open as it is.
             let swung = (self.swings.get(e).zip(m.gate.as_ref()))
                 .filter(|_| !p.wrecked)
@@ -3137,8 +3214,17 @@ impl Props {
             ) {
                 (Some(nodes), _) => m.gpu.draw_moved(queue, at, nodes, false, &[]),
                 // Some parts broken, the rest standing.
-                (None, Some(down)) if !p.wrecked => m.gpu.draw_hiding(queue, at, &down.hidden),
-                _ => m.gpu.draw_as(queue, at, p.wrecked),
+                (None, Some(down)) if !p.wrecked => {
+                    m.gpu
+                        .draw_hiding(queue, at, &either(&down.hidden, gone.as_deref()))
+                }
+                _ => match &gone {
+                    Some(g) => {
+                        m.gpu
+                            .draw_hiding(queue, at, &either(m.gpu.hidden_as(p.wrecked), Some(g)))
+                    }
+                    None => m.gpu.draw_as(queue, at, p.wrecked),
+                },
             }
             self.draw_sinking(queue, *e, m, at);
         }
@@ -3152,6 +3238,15 @@ impl Props {
             m.gpu.draw_sinking(queue, placed, s.place(m.gpu.bounds));
         }
     }
+}
+
+/// Per node, hidden by `a` or by `b` (the parts gone off as objects of
+/// their own, [`Props::send_off`]).
+fn either(a: &[bool], b: Option<&[bool]>) -> Vec<bool> {
+    let b = b.unwrap_or(&[]);
+    (0..a.len().max(b.len()))
+        .map(|k| a.get(k).copied().unwrap_or(false) || b.get(k).copied().unwrap_or(false))
+        .collect()
 }
 
 /// Whether prop `entity`'s model's collision stands in the way while it
@@ -3435,6 +3530,7 @@ impl Loaders {
                                     let mut cpu = CpuModel::from_data(&data, 0)?;
                                     let parsed = data.parse()?;
                                     cpu.breakup = Breakup::of(&parsed, 0).map(Arc::new);
+                                    cpu.sent_off = m2_engine::SentOff::of(&parsed, 0).map(Arc::new);
                                     cpu.decode_textures_at(source, MODEL_TEXTURE_WIDTH, level);
                                     // A merged batch is in no one's way: its
                                     // members are, as their own props (the
@@ -3509,6 +3605,7 @@ mod tests {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
                 breakup: None,
+                sent_off: None,
                 members: Vec::new(),
                 gate: None,
             })
@@ -3599,6 +3696,7 @@ mod tests {
                     gpu: crate::npc::tests::empty_model(),
                     collision: None,
                     breakup: None,
+                    sent_off: None,
                     members: Vec::new(),
                     gate: None,
                 }),

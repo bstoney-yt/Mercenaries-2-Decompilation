@@ -138,7 +138,7 @@ pub use model::{
 };
 pub use physics::{
     Breakup, Character, CollisionShape, DebrisId, Driver, Loose, LoosePiece, Physics, RagdollId,
-    StaticKey, VehicleControls, VehicleId,
+    SentOff, StaticKey, VehicleControls, VehicleId,
 };
 pub use stream::{Frustum, World, WorldSettings, WorldStats};
 pub use technique::Technique;
