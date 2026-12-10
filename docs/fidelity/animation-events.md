@@ -105,9 +105,10 @@ set and clears it. The queue empties once every reader has read. Traced.
 | `EvMgr_Update` (channel 11) | every event, 170 at a time | The Lua `AnimationEvent` script event ([script-events.md](script-events.md)). |
 
 Traced. The magazine and bone effects of the `magazineA` category go
-through the weapon handler; `AnimEvent_SpawnEffect` (0x82230030,
-[particles.md](particles.md)) is registered as a callback by 0x8222E480
-and how it is reached from the queue is Open.
+through the weapon handler. No reader starts an effect: 0x82230030,
+once labelled `AnimEvent_SpawnEffect`, is the model state machine's
+`CreateObject` verb (0xC6E8AFA8, entered into the verb map 0x83567F88
+by 0x8222E480; [particles.md](particles.md)), not a clip event's.
 
 ### Sound events (`SoundEvt_OnItemMessage`, 0x8235DBA0)
 
@@ -122,11 +123,28 @@ By category. Traced:
   (reloads, stowing, exertions).
 - **`sound_chatter`**: goes to the chatter system (0x82253960) instead.
 
-The first three post sound event 0x4DFAB0F8 (kind 8) with the target,
-the sets, the name and the value. How that event becomes a voice (gain
-and reach) is in the sound bank's cue, not the clip; it is not traced
-here, so the port's 0.55 gain and 2 to 35 m falloff for clip sounds stay
-invented. Open.
+The first three post the sound system an event (handle 0x4DFAB0F8,
+start) naming the target, its sound set (its `SoundEffect`, the
+wildcard for none), the event's name as the event handle, and a
+parameter: the wildcard for `sound`, the ground's material for
+`sound_surface`, the primary weapon's set for `sound_weapon`; the
+material's value (+0x50) goes with a surface one. The drain looks the
+cue up in the `Sounds` table by those three keys (`SoundTable_FindCue`,
+[audio.md](audio.md)) and the cue's own record gives its level and
+reach. Traced.
+
+Ported (`m2_engine::sound_table`, `scene::cue_param`): over the
+install's on-foot clips, 804 of the 867 sound event uses find a cue
+for a hero on dirt holding a rifle (footsteps 490 of 547); the alpha's
+old lookup by name in the foley bank found at most 188 and no
+footsteps. The rest have no row (a bare `sound` category on footsteps
+asks with no ground, `fol_handCLap`, `surface`,
+`wpn_covertpistol_fire_npc`) and are silent, as on the 360. Inferred:
+the triangle's surface word stands for the material (the footstep rows'
+parameters hash as those words); the material's value is not sent. A
+soldier's `sound_weapon` events ask with his gun template's set (a
+soldier handed no gun, whose stand-in rifle has no template here, asks
+with the wildcard).
 
 One clip spells its category `sound_suface`; no reader knows it, so on
 the 360 that event plays nothing. From samples and Traced.
@@ -142,7 +160,7 @@ the handlers are Traced.
 | — / `opendoor`, `closedoor` | 232, 225 | the person's driver | Door message to the vehicle (`vehicle_door.rs`). |
 | — / `CinematicStart`, `CinematicEnd` | 210 each | Lua `AnimationEvent` | Scripts wait on them. |
 | — / `releasegrenade` | 42 | weapon handler | Fires (throws) the held weapon. |
-| — / `destroyexplosiveprop` | 42 | (none found) | Open. |
+| — / `destroyexplosiveprop` | 42 | none | Does nothing: its hash (0xA22FBEA5) is built nowhere in the 360 program (the same search finds `createexplosiveprop`'s one use in the weapon handler) and no script in `vz.wad` names it. The item in hand goes with the throw instead. |
 | — / `reloadweapon` | 34 | weapon handler | The reload finishes (0x822853F8). |
 | — / `createexplosiveprop` | 23 | weapon handler | `Thrown_SpawnInHand`: the thrown weapon's template appears on her hand's attach point (left 0xFA761573 when its `bCook` bit 0x40 is set, else right 0xF450ED0D) and is the object the throw lets go. Ported: drawn there until thrown (`combat::HeldItem`). |
 | — / `weaponcreatemag`, `weapondestroymag` | 18 each | weapon handler → `Weapon_OnAnimEvent` | The weapon moves to the left hand and back ([kit.md](kit.md)). |
@@ -154,7 +172,7 @@ the handlers are Traced.
 | — / `PickupWeapon` | 4 | weapon handler | Takes the pending pickup (+0x18) into the inventory. |
 | — / `weaponshowprimary`, `weaponhideprimary` | 1 each | weapon handler | Shows or hides the primary weapon (0x8227F508). |
 | — / `launchflare` | 1 | weapon handler | For a weapon of one firing kind (+0x26 bits 0x30 = 0x20): fires it and finishes its reload. |
-| — / `sound`, `createexplosiveprop3` | 1 each | (none found) | No handler matches; Open. |
+| — / `sound`, `createexplosiveprop3` | 1 each | none | No handler: `createexplosiveprop3`'s hash (0xF33BAB78) is built nowhere in the program; a bare `sound` with no category reaches no sound reader. |
 | `magazineA` / `weaponshowmag`, `weaponejectmag` | 18, 13 | weapon handler → `Weapon_OnAnimEvent` | Show or throw out the magazine. |
 | — / `weaponhidemag` | 0 | weapon handler | Hide the magazine (handled, unused here). |
 | `sound` / (123 names) | 3,301 | sound | The target's sound set. |
@@ -329,8 +347,5 @@ waist and has no average.
 
 - The names of partitions 0x2CA54698, 0x897F6A17 and 0x7467CD6E, and
   what uses 0x897F6A17.
-- What the sound event 0x4DFAB0F8 does with gain and reach.
-- Who reacts to `destroyexplosiveprop`, the bare `sound` name and
-  `createexplosiveprop3`, and how `AnimEvent_SpawnEffect` is reached.
 - What the camera classes do with `CameraA` and `CameraB`.
 - Whether a graph that is fading out still posts events.

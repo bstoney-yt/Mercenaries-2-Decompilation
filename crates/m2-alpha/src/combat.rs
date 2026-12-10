@@ -3120,6 +3120,22 @@ impl Combat {
         n
     }
 
+    /// The sound set of the weapon in her hands (its template's
+    /// `SoundEffect`), if it has one: what her clips' `sound_weapon`
+    /// events ask the `Sounds` table with ([`crate::scene::cue_param`]).
+    pub fn held_sound_set(&self) -> Option<u32> {
+        match self.weapon {
+            Weapon::Rifle => self.rifle.feel.sound_set,
+            _ => self.launcher.feel.sound_set,
+        }
+    }
+
+    /// The sound set of gun template `template` (its `SoundEffect`), if
+    /// read: a soldier's gun, for his clips' `sound_weapon` events.
+    pub fn gun_sound_set(&self, template: u32) -> Option<u32> {
+        self.feels.get(&template).and_then(|f| f.sound_set)
+    }
+
     /// The `WeaponHint`s of the guns she carries: her rifle's, and the
     /// launcher's while she has one. Soldiers rate her threat by every
     /// weapon in her inventory, carried or in her hands (0x822EC1B8 walks
