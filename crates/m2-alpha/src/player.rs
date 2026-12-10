@@ -338,6 +338,9 @@ pub struct Bash {
     pub time: f32,
     clip: usize,
     pub low: bool,
+    /// Laid over her legs by the row's partitions ([`Moves::bash_layers`]),
+    /// else played whole.
+    layered: bool,
 }
 
 /// Where she is in a jump.
@@ -1070,18 +1073,25 @@ impl Player {
             self.clips.bash
         }?;
         let (_, rig) = self.model.as_mut()?;
-        rig.animator.set_upper(None);
-        // From its start, even when it was the last thing played.
-        let again = rig.animator.current().is_some_and(|(c, _)| c == clip);
-        rig.animator.play_once(clip);
-        if again {
-            rig.animator.seek(0.0);
+        // The 360's `Upright` `MeleeBash` row lays the bash on the upper
+        // body over the locomotion (`UpperBody` over `LowerBody`); played
+        // over her legs each tick ([`Player::step`]'s upper-body clips).
+        let layered = self.moves.bash_layers.is_some();
+        if !layered {
+            rig.animator.set_upper(None);
+            // From its start, even when it was the last thing played.
+            let again = rig.animator.current().is_some_and(|(c, _)| c == clip);
+            rig.animator.play_once(clip);
+            if again {
+                rig.animator.seek(0.0);
+            }
         }
         rig.two_handed = false;
         self.bashing = Some(Bash {
             time: 0.0,
             clip,
             low,
+            layered,
         });
         Some(hit)
     }
@@ -1862,7 +1872,8 @@ impl Player {
             } else {
                 Carry::Low
             };
-            // A bash plays whole, once, then the gait takes over again.
+            // A bash plays once (whole, or over her legs), then the gait
+            // takes over again.
             if let Some(b) = &mut self.bashing {
                 b.time += dt;
                 if action_done(b.time, rig.clips[b.clip].info.duration) {
@@ -1910,7 +1921,7 @@ impl Player {
             // The aim reference keeps time with a shuffle round alone
             // ([`Rig::shuffling`]).
             rig.shuffling = shuffling.is_some();
-            if self.bashing.is_some()
+            if self.bashing.is_some_and(|b| !b.layered)
                 || self.picking.is_some()
                 || self.subduing.is_some()
                 || self.stopping.is_some()
@@ -2057,6 +2068,14 @@ impl Player {
                     }
                     (Phase::Done, _) | (_, None) => switched = true,
                 }
+            }
+            // A bash on the upper body, the legs standing as the
+            // locomotion has them.
+            if let Some(b) = self.bashing.filter(|b| b.layered)
+                && let Some(mask) = self.moves.bash_layers.clone()
+            {
+                rig.animator.upper_at(b.clip, mask, b.time);
+                rig.two_handed = false;
             }
             // A throw plays over the upper body, whatever the legs do.
             match (self.throwing, self.throw_clip, rig.layers.clone()) {
@@ -3515,6 +3534,32 @@ mod tests {
         assert!(!p.takes_off(true, true));
         p.character.grounded = false;
         assert!(!p.takes_off(true, false));
+    }
+
+    #[test]
+    fn a_bash_with_the_rows_partitions_leaves_her_legs_to_the_locomotion() {
+        let rig = crate::npc::tests::rig();
+        let n = rig.skeleton.name_hashes.len();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.clips.bash = Some((1, 0.3));
+        p.model = Some((crate::npc::tests::empty_model(), rig.clone()));
+        // Whole-body (no partitions): the bash replaces what plays.
+        assert_eq!(p.start_bash(false), Some(0.3));
+        let current = |p: &Player| p.model.as_ref().unwrap().1.animator.current();
+        assert_eq!(current(&p).map(|c| c.0), Some(1));
+        assert_eq!(p.bashing.map(|b| b.layered), Some(false));
+        // With the `Upright` `MeleeBash` row's partitions it doesn't: the
+        // locomotion keeps playing under it.
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.clips.bash = Some((1, 0.3));
+        p.moves.bash_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&vec![true; n]),
+        ));
+        p.model = Some((crate::npc::tests::empty_model(), rig));
+        let before = current(&p);
+        assert_eq!(p.start_bash(false), Some(0.3));
+        assert_eq!(current(&p), before);
+        assert_eq!(p.bashing.map(|b| b.layered), Some(true));
     }
 
     #[test]
