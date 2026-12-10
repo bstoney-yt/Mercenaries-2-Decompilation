@@ -367,6 +367,22 @@ enum Leap {
 /// target (`HumanSM_PlaceClearAround` 0x8225C530).
 pub const SUBDUE_CLEAR: f32 = 1.0;
 
+/// A grab clip, a hold clip and their layering.
+type GrabClips = (usize, usize, std::sync::Arc<m2_engine::partition::Layering>);
+
+/// [`Player::grab_clips`] from her `moves`, holding `class`, aiming or not.
+fn grab_clips_of(moves: &Moves, class: u32, aiming: bool) -> Option<GrabClips> {
+    let h = moves.of(class)?;
+    let crouched = aiming && !h.crouch.is_empty();
+    let pick = |k: usize| Some((h.grab[k]?, h.hold[k]?));
+    let (grab, hold) = if crouched {
+        pick(1).or_else(|| pick(0))
+    } else {
+        pick(0)
+    }?;
+    Some((grab, hold, moves.grab_layers.clone()?))
+}
+
 /// Whether a grenade `t` seconds into a grab of `grab_len` seconds goes
 /// with the button `held` or not ([`Player::grab_step`]): once the grab is
 /// over, as soon as the button is up.
@@ -1057,9 +1073,21 @@ impl Player {
     }
 
     /// The grab and hold clips for what she holds, and their layering.
+    ///
+    /// Aimed in she is `Crouched` (as her crouched clips have it): its
+    /// rows' clips, where she has them (from samples: `Crouched`
+    /// `GrabGrenade` and `HoldGrenade` lay `UpperBody` over 0x7467CD6E,
+    /// as `Upright`'s do).
     fn grab_clips(&self) -> Option<(usize, usize, std::sync::Arc<m2_engine::partition::Layering>)> {
         let h = self.moves.of(self.shown.class)?;
-        Some((h.grab?, h.hold?, self.moves.grab_layers.clone()?))
+        let crouched = self.aiming && !h.crouch.is_empty();
+        let pick = |k: usize| Some((h.grab[k]?, h.hold[k]?));
+        let (grab, hold) = if crouched {
+            pick(1).or_else(|| pick(0))
+        } else {
+            pick(0)
+        }?;
+        Some((grab, hold, self.moves.grab_layers.clone()?))
     }
 
     /// Takes a grenade in hand as the throw button goes down: the grab
@@ -2196,13 +2224,8 @@ impl Player {
             if let Some(t) = &mut self.grabbing {
                 *t += dt;
                 let t = *t;
-                let clips = self
-                    .moves
-                    .of(self.shown.class)
-                    .and_then(|h| Some((h.grab?, h.hold?)))
-                    .zip(self.moves.grab_layers.clone());
-                match clips {
-                    Some(((grab, hold), mask)) => {
+                match grab_clips_of(&self.moves, self.shown.class, self.aiming) {
+                    Some((grab, hold, mask)) => {
                         let grab_len = rig.clips[grab].info.duration;
                         let hold_len = rig.clips[hold].info.duration.max(1e-3);
                         if t < grab_len {
@@ -3743,6 +3766,34 @@ mod tests {
         p.start_bash(true);
         let b = p.bashing.unwrap();
         assert!(!b.moves && !b.layered);
+    }
+
+    #[test]
+    fn aimed_in_the_crouch_she_grabs_with_the_crouched_rows_clips() {
+        let mut moves = crate::held::tests::moves();
+        moves.grab_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&[true]),
+        ));
+        let class = InHand::default().class;
+        let h = moves.held.iter_mut().find(|h| h.class == class).unwrap();
+        h.grab = [Some(1), Some(3)];
+        h.hold = [Some(2), Some(4)];
+        h.crouch = vec![(Gait::Idle, false, 9)];
+        assert_eq!(
+            grab_clips_of(&moves, class, false).map(|c| (c.0, c.1)),
+            Some((1, 2))
+        );
+        assert_eq!(
+            grab_clips_of(&moves, class, true).map(|c| (c.0, c.1)),
+            Some((3, 4))
+        );
+        // Without the crouched rows' clips, the upright ones.
+        let h = moves.held.iter_mut().find(|h| h.class == class).unwrap();
+        h.grab[1] = None;
+        assert_eq!(
+            grab_clips_of(&moves, class, true).map(|c| (c.0, c.1)),
+            Some((1, 2))
+        );
     }
 
     #[test]

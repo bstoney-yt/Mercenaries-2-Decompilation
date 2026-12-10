@@ -331,7 +331,10 @@ The `Pickup` schema (0x823F0388): `Type` (`PickupTypeEnum`), `Radius`
   at +0x28. With bit 0x40 set (holding) the throw starts at once
   (`Function_8227E560`: `ThrowGrenadeIdle`/`Run`, by way). Let go during
   the grab, the throw starts as the grab ends (`WeaponUser_OnState`).
-- No cooking timer or aim arc is on this path (Open: `bCook`'s effect).
+- No cooking timer or aim arc is on this path. `bCook` (`WeaponThrown`
+  +0x30) is read in one place: `Thrown_SpawnInHand` puts the item on the
+  left-hand attach point (0xFA761573) when its bit 0x40 is set, else the
+  right (0xF450ED0D). It does not change the fuse or the throw.
 - **C4:** the detonator's button (mask 0x40000, kind 2) posts the
   detonate action 0x0798A42D (`Player_WeaponButtons` 0x824367E0). The
   charges go off when its clip's `fireweapon` (or `releasegrenade`)

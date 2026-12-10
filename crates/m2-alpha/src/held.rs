@@ -87,10 +87,10 @@ pub struct Held {
     /// Detonator` in use.
     pub detonate: Option<usize>,
     /// Taking a grenade in hand and holding it ready with it held: the
-    /// `Upright` `GrabGrenade` and `HoldGrenade` actions' clips with a
-    /// grenade in use.
-    pub grab: Option<usize>,
-    pub hold: Option<usize>,
+    /// `GrabGrenade` and `HoldGrenade` actions' clips with a grenade in
+    /// use, `Upright` (0) and `Crouched` (1).
+    pub grab: [Option<usize>; 2],
+    pub hold: [Option<usize>; 2],
     /// Crouched and aiming ([`m2_engine::on_foot::CROUCH_HOLD`]): each
     /// gait's clip, walking forwards (false) or backwards (true), from
     /// the on-foot table's `Crouch_Aim_*` handles ([`CROUCH_HANDLES`]).
@@ -369,10 +369,10 @@ pub fn resolve(
             .position(|c| c.hash == hash && !rig.foreign.contains(&hash))
     };
     let fits = |c: u32| index(c).is_some();
-    let upright_handle = |action: u32| {
+    let stance_handle = |stance: &str, action: u32| {
         actions.lookup(
             &[
-                ("Stance", Some(m2_assets::name_hash("Upright"))),
+                ("Stance", Some(m2_assets::name_hash(stance))),
                 ("Action", Some(action)),
                 ("AimState", None),
                 ("Tandem", None),
@@ -384,7 +384,7 @@ pub fn resolve(
             "AnimationHandles",
         )
     };
-    let detonate_handle = upright_handle(table::DETONATE_ACTION);
+    let detonate_handle = stance_handle("Upright", table::DETONATE_ACTION);
     let by_action = |action: &str, class: u32| {
         let h = table::action_handle(actions, "Upright", action)?;
         let p = table::handle_clip(t, h, who, class, fits)?;
@@ -510,14 +510,14 @@ pub fn resolve(
                 index(p.clip)
             })
         });
-        let grenade_clip = |action: u32| {
-            let h = upright_handle(action)?;
+        let grenade_clip = |stance: &str, action: u32| {
+            let h = stance_handle(stance, action)?;
             let p = table::handle_clip_using(t, h, who, class, table::GRENADE, fits)?;
             index(p.clip)
         };
         let (grab, hold) = (
-            grenade_clip(table::GRAB_GRENADE),
-            grenade_clip(table::HOLD_GRENADE),
+            ["Upright", "Crouched"].map(|st| grenade_clip(st, table::GRAB_GRENADE)),
+            ["Upright", "Crouched"].map(|st| grenade_clip(st, table::HOLD_GRENADE)),
         );
         let detonate = detonate_handle.and_then(|h| {
             let p =
