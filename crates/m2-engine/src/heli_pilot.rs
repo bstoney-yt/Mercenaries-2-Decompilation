@@ -78,8 +78,36 @@ pub struct HeliPilot {
     pub orbit: f32,
     pub cross_in: f32,
     pub run_fire: f32,
+    /// Its idle (the task `HeliIdle`, [`HeliPilot::idle`]): which part of
+    /// it (+0x0: moving, circling, hovering), the point it faces as it
+    /// hovers (+0x20), how long it hovers yet (+0x90) and how long to its
+    /// next nudge (+0x94), s.
+    pub idle_part: IdlePart,
+    pub idle_point: Vec3,
+    pub hover_left: f32,
+    pub nudge_in: f32,
     thought: bool,
 }
+
+/// The parts of an idle AI helicopter's cycle (`TaskHeliIdle_Update`
+/// 0x822AEDB8, record +0x0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdlePart {
+    /// 0: to its goal's point (`HeliIdle_MoveStep` 0x822AE970).
+    #[default]
+    Move,
+    /// 1: onto a circle round its target (`HeliIdle_CircleStep`
+    /// 0x822AEB28).
+    Circle,
+    /// 2: hovering, nudged (`HeliIdle_HoverStep` 0x822AEC78).
+    Hover,
+}
+
+/// How near its circle's radius it must come to stop circling, m
+/// (0x822AEB28: 6.0).
+pub const IDLE_ON_CIRCLE: f32 = 6.0;
+/// How often a hovering idle helicopter is nudged, s (0x822AEC78: 0.5).
+pub const IDLE_NUDGE: f32 = 0.5;
 
 /// A load slung under a helicopter, as its pilot's state keeps it
 /// (+0xB0 its place, +0xBC the load, flag 0x04 of +0xD0).
@@ -292,7 +320,90 @@ impl HeliPilot {
             orbit: 0.0,
             cross_in: 0.0,
             run_fire: 0.0,
+            idle_part: IdlePart::Move,
+            idle_point: Vec3::ZERO,
+            hover_left: 0.0,
+            nudge_in: 0.0,
             thought: false,
+        }
+    }
+
+    /// A think of the task `HeliIdle` (`TaskHeliIdle_Update` 0x822AEDB8),
+    /// for a pilot (the 360 ends it at once for anyone else). `goal` is
+    /// its goal's point (the mind's +0x2DC); `target` its target's place
+    /// (+0x3B8's object, +0x7F4) and `point` the point it watches (+0x80C's
+    /// object), if it has them; `rand` gives numbers in 0..1 (0x8215E260).
+    ///
+    /// - Moving, it flies to `goal`; once it has a target and a point it
+    ///   keeps the point and circles.
+    /// - Circling, it flies to where it is on the circle of its
+    ///   `SearchRadius` round the target, `SearchHeight` over it, facing
+    ///   the target; within [`IDLE_ON_CIRCLE`] of the radius it hovers for
+    ///   its `SearchTime` (the `AiHelicopter` record's +0x68, +0x6C, +0x70,
+    ///   0x822BCC08).
+    /// - Hovering, it faces the point and holds no speed ahead; every
+    ///   [`IDLE_NUDGE`] s its lift is set to a random -0.5..0.5 and its
+    ///   slide to -1..1 (the stick messages 0xE6FA6B1B and 0x11C78A3C);
+    ///   its time up, it moves again.
+    ///
+    /// Inferred: moving, at its full haste and facing its way (0x822AE970
+    /// picks among the 360's fly and hover helpers by its box and flags,
+    /// not followed); circling, by [`fly_to`](Self::fly_to) without going
+    /// round what is in its way (0x822D43A8's sweep). Its timers run down
+    /// here, as the 360's think runs +0x84..+0x9C down (0x822BCDC8).
+    pub fn idle(
+        &mut self,
+        goal: Vec3,
+        target: Option<Vec3>,
+        point: Option<Vec3>,
+        rand: &mut dyn FnMut() -> f32,
+        dt: f32,
+    ) -> PilotStick {
+        for t in [&mut self.hover_left, &mut self.nudge_in] {
+            if *t > 0.0 {
+                *t -= dt;
+            }
+        }
+        match self.idle_part {
+            IdlePart::Move => {
+                let stick = self.fly_to(goal, 1.0, true);
+                if let (Some(_), Some(p)) = (target, point) {
+                    self.idle_point = p;
+                    self.idle_part = IdlePart::Circle;
+                }
+                stick
+            }
+            IdlePart::Circle => {
+                let Some(t) = target else {
+                    self.idle_part = IdlePart::Move;
+                    return self.stick;
+                };
+                let centre = t + Vec3::Y * self.tuning.search_height;
+                let out = Vec3::new(self.at.x - centre.x, 0.0, self.at.z - centre.z);
+                let gap = out.length();
+                let radius = self.tuning.search_radius;
+                let on = centre + out.normalize_or(Vec3::Z) * radius;
+                self.fly_to(on, 1.0, false);
+                self.hold_heading(heading_of(-out));
+                if (gap - radius).abs() < IDLE_ON_CIRCLE {
+                    self.idle_part = IdlePart::Hover;
+                    self.hover_left = self.tuning.search_time;
+                }
+                self.stick
+            }
+            IdlePart::Hover => {
+                self.hold_heading(heading_of(self.idle_point - self.at));
+                self.hold_ahead(0.0);
+                if self.nudge_in <= 0.0 {
+                    self.stick.lift = rand() - 0.5;
+                    self.stick.right = (rand() - 0.5) * 2.0;
+                    self.nudge_in = IDLE_NUDGE;
+                }
+                if self.hover_left <= 0.0 {
+                    self.idle_part = IdlePart::Move;
+                }
+                self.stick
+            }
         }
     }
 
@@ -887,6 +998,73 @@ mod tests {
 
     fn pilot() -> HeliPilot {
         HeliPilot::new(PilotTuning::DEFAULT, &FlightTuning::DEFAULT)
+    }
+
+    // 0x822AEDB8: move until it has a target and a point, circle the
+    // target at `SearchRadius` (30) and `SearchHeight` (20) facing it,
+    // within 6 m hover `SearchTime` (5 s) nudged every 0.5 s, then move.
+    #[test]
+    fn an_idle_helicopter_moves_circles_hovers_and_moves_again() {
+        let mut p = pilot();
+        let dt = 1.0 / 30.0;
+        let mut r = 0.9f32;
+        let mut rand = move || {
+            r = 1.0 - r;
+            r
+        };
+        let target = Vec3::new(0.0, 0.0, 0.0);
+        let watch = Vec3::new(10.0, 0.0, 0.0);
+        p.sense(
+            Vec3::new(0.0, 40.0, 100.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            dt,
+        );
+        p.idle(Vec3::new(0.0, 40.0, 50.0), None, None, &mut rand, dt);
+        assert_eq!(p.idle_part, IdlePart::Move);
+        p.idle(
+            Vec3::new(0.0, 40.0, 50.0),
+            Some(target),
+            Some(watch),
+            &mut rand,
+            dt,
+        );
+        assert_eq!((p.idle_part, p.idle_point), (IdlePart::Circle, watch));
+        // 100 m out: it heads in to the circle, turned to face the target
+        // (at -z from it: a turn of half a circle).
+        p.idle(Vec3::ZERO, Some(target), Some(watch), &mut rand, dt);
+        assert_eq!(p.idle_part, IdlePart::Circle);
+        assert!(p.stick.ahead < 0.0 || p.stick.yaw != 0.0, "{:?}", p.stick);
+        // 33 m out: on its circle (within 6 m of 30), it hovers 5 s.
+        p.sense(
+            Vec3::new(0.0, 20.0, 33.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            dt,
+        );
+        p.idle(Vec3::ZERO, Some(target), Some(watch), &mut rand, dt);
+        assert_eq!(p.idle_part, IdlePart::Hover);
+        assert_eq!(p.hover_left, 5.0);
+        p.idle(Vec3::ZERO, Some(target), Some(watch), &mut rand, dt);
+        assert!((p.stick.lift + 0.4).abs() < 1e-5, "{}", p.stick.lift);
+        assert!((p.stick.right - 0.8).abs() < 1e-5, "{}", p.stick.right);
+        let mut nudges = 1;
+        let mut ticks = 1;
+        while p.idle_part == IdlePart::Hover {
+            let before = (p.stick.lift, p.stick.right, p.nudge_in);
+            p.idle(Vec3::ZERO, Some(target), Some(watch), &mut rand, dt);
+            if p.nudge_in > before.2 {
+                nudges += 1;
+            }
+            ticks += 1;
+            assert!(ticks < 1000);
+        }
+        // 5 s at a nudge each 0.5 s, and the hover over at 5 s.
+        assert!((150..=152).contains(&ticks), "{ticks}");
+        assert!((10..=11).contains(&nudges), "{nudges}");
+        assert_eq!(p.idle_part, IdlePart::Move);
     }
 
     // Its lift is 0.5 x the height to go less 25 x the rise since its

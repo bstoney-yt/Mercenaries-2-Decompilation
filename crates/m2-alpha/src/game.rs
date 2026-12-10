@@ -108,6 +108,23 @@ fn arrived(t: f32, in_place: bool) -> bool {
     t >= ARRIVAL_CAP || (t >= ARRIVAL_MIN && in_place)
 }
 
+/// How many passers-by may be out: the density zone's people count, and
+/// none new while a pursuit is on (`pursuit`). From the 360 code:
+/// `Population_TopUp` 0x82266090 sets the people wanted to 0 while its
+/// pursuit flag (0x82F0BF08) is set, so no passer-by comes out; those out
+/// are left to the despawn passes. Outside every zone the port keeps none
+/// (the 360's 2 is rank 13's, with its rings).
+fn walker_cap(zone: Option<&m2_engine::population::DensityZone>, pursuit: bool) -> usize {
+    if pursuit {
+        0
+    } else {
+        // Outside every zone, 2 (0x82233B88).
+        zone.map_or(m2_engine::road_population::DEFAULT_WANTED as usize, |z| {
+            z.people as usize
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Game {
     pub scene: Scene,
@@ -367,6 +384,11 @@ pub struct Game {
     /// Witnesses reporting her: guid, faction and seconds since they set
     /// off ([`crate::mission`]).
     pub reporters: Vec<(u32, &'static str, f32)>,
+    /// The vehicle she drove at the last look for her deeds: taking
+    /// another is a hijack for its faction ([`crate::mission`]).
+    pub deed_seat: Option<usize>,
+    /// The AI manager's reporter slots ([`m2_engine::reporters`]).
+    pub report_slots: m2_engine::reporters::Reporters,
     /// Whether an army pursued her last frame.
     pub pursued: bool,
     /// The horn held this tick (driving), and its presses not yet taken
@@ -693,6 +715,8 @@ impl Game {
             grapple_handoff: false,
             attitude_wait: 0.0,
             reporters: Vec::new(),
+            deed_seat: None,
+            report_slots: Default::default(),
             pursued: false,
             honking: false,
             honks: 0,
@@ -1289,6 +1313,10 @@ impl Game {
                 self.scene
                     .people
                     .set_authored_relations(&world.index.template_db.relations);
+                if self.scene.people.layer_anchors.len() != world.index.anchors.len() {
+                    self.scene.people.layer_anchors = world.index.anchors.clone();
+                    self.scene.people.layer_anchor_resets = world.index.anchor_resets.clone();
+                }
                 self.scene.people.set_chatter(&world.index.template_db);
                 self.scene.people.her_word =
                     Some(m2_assets::name_hash(self.scene.hero.base_template()));
@@ -1296,11 +1324,13 @@ impl Game {
                     self.scene.people.spawner_slots = world.index.spawner_slots.clone();
                 }
                 let zones = world.index.zones.iter().filter(|z| layer_in(z.layer));
-                self.scene.people.walker_cap =
-                    m2_engine::population::zone_at(zones, focus.x, focus.z)
-                        .map_or(m2_engine::road_population::DEFAULT_WANTED as usize, |z| {
-                            z.people as usize
-                        });
+                // While a pursuit is on, no passer-by comes out
+                // (0x82266090: the people wanted is 0); those out stay.
+                let pursuit = !self.scene.people.pursuit.is_empty();
+                self.scene.people.walker_cap = walker_cap(
+                    m2_engine::population::zone_at(zones, focus.x, focus.z),
+                    pursuit,
+                );
             }
             // Her camera, as the upkeep measures and sees from it.
             let (fov, aspect) = self.lens;
@@ -1947,7 +1977,8 @@ impl Game {
                             rig.heli = None;
                             rig.pitch_range = t.pitch_up();
                         }
-                        player.chase(at, rig, intent.look, speed, dt);
+                        let velocity = physics.vehicle_velocity(id);
+                        player.chase(at, rig, intent.look, velocity, dt);
                         if let Some(t) = camera {
                             let f = at.transform_vector3(m2_math::glam::Vec3::Z);
                             player.yaw = m2_engine::pad_camera::turret_clamp(
@@ -2164,6 +2195,11 @@ impl Game {
                 eprintln!("winch: {carrier:?}'s magnet took {taken:?}");
             }
         }
+        // What a winch let go of (here or by the scripts) lands hard once.
+        for dropped in self.winches.take_dropped() {
+            eprintln!("winch: let go of {dropped:?}; its next crash is x120");
+            self.combat.mark_dropped(dropped);
+        }
         // Each one's own collision goes on it for the goods on its bed.
         if let Some(world) = &mut self.scene.world {
             for v in &self.scene.vehicles {
@@ -2181,6 +2217,9 @@ impl Game {
         let focus = self.focus();
         // Vehicles under the water long enough sink.
         self.sink(dt);
+        // People walking and helicopters' rotors push plants: trees and
+        // bushes with wind parts show their swaying set while pushed.
+        self.blow_foliage(dt);
         if let Some(world) = &mut self.scene.world {
             let driven = self
                 .scene
@@ -2410,6 +2449,21 @@ impl Game {
                 self.scene.install.as_ref(),
                 hero,
             );
+            let bumps = world.physics.take_person_bumps();
+            if !bumps.is_empty() {
+                let her = self.scene.player.as_ref().map(|p| p.character.position);
+                let hero = self.scene.hero.template().to_owned();
+                person_bumps(
+                    world,
+                    &mut self.scene.props,
+                    &mut self.scene.people,
+                    her.map(|at| (hero.as_str(), at)),
+                    &mut self.destruction,
+                    self.scene.install.as_ref(),
+                    &mut self.combat,
+                    bumps,
+                );
+            }
             // Log only: for a while after goods are loaded, each frame,
             // whether their vehicle and they sleep (what wakes a load).
             let loaded = self.scene.props.cargo_count();
@@ -2547,6 +2601,7 @@ impl Game {
             }
             // Vehicles running into each other hurt each other and the
             // parts where they met.
+            self.combat.driven = self.scene.player.as_ref().and_then(|p| p.driving);
             let crashes = self
                 .combat
                 .vehicle_crashes(&mut world.physics, &mut self.scene.vehicles);
@@ -2928,6 +2983,8 @@ impl Game {
                 })
                 .unzip();
             self.scene.people.vehicles_near(&cars);
+            let driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            self.scene.people.her_car = which.iter().position(|&i| Some(i) == driven);
             let run_over = self
                 .scene
                 .people
@@ -2942,6 +2999,18 @@ impl Game {
             }
         }
         split("game: people");
+        // Whether her seat lets her be hurt (`bIsPlayerVulnerable`,
+        // [`m2_engine::seats::shields_player`]).
+        self.combat.her_seat_vulnerable = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| {
+                let v = self.scene.vehicles.get(i)?;
+                her_seat_of(v, self.ride.filter(|r| r.0 == i).map(|r| r.1))
+            })
+            .is_some_and(|s| s.flags.player_vulnerable);
         let scene = &mut self.scene;
         if self.on_foot
             && let (Some(world), Some(player)) = (&mut scene.world, &mut scene.player)
@@ -3309,6 +3378,9 @@ impl Game {
                 .map(|(prop, _)| (prop.position, prop.rotation)),
             _ => None,
         });
+        // The effects with a wind force are pushed by the plants' push
+        // sources (0x821D8D28): people walking, rotors, blasts.
+        p.set_push_sources(&props.foliage);
         p.step(dt);
     }
 
@@ -4208,10 +4280,13 @@ impl Game {
         };
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
-            if v.wrecked || v.spec.is_boat() || self.sunk.contains(&i) {
+            if v.spec.is_boat() {
                 continue;
             }
-            let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id)) else {
+            let Some(id) = v.id else {
+                continue;
+            };
+            let Some(at) = world.physics.vehicle_transform(id) else {
                 continue;
             };
             let (lo, hi) = v.spec.bounds;
@@ -4231,10 +4306,17 @@ impl Game {
             // middle.
             let middle = at.transform_point3((lo + hi) * 0.5);
             let clock = world.physics.time();
-            if !m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
-                continue;
+            let share = if m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
+                submerged_share(bottom, top, sea)
+            } else {
+                0.0
+            };
+            // A helicopter's rotor reads the same share (its water
+            // action's, 0x821A2010: over a quarter, it is in the water).
+            if v.spec.is_helicopter() {
+                world.physics.set_rotor_water(id, share);
             }
-            if submerged_share(bottom, top, sea) < SINK_SHARE {
+            if v.wrecked || self.sunk.contains(&i) || share < SINK_SHARE {
                 continue;
             }
             let t = self.in_water.entry(i).or_insert(0.0);
@@ -4388,6 +4470,91 @@ impl Game {
     }
 
     /// Where the world streams around.
+    /// Steps the foliage-push sources ([`m2_engine::foliage_push`]): her
+    /// and the people on foot (`PersonPush`, 5 m), each helicopter by its
+    /// rotor over its ground point (`HeliPush`, 40 m), then each prop with
+    /// wind parts takes the push at it ([`crate::props::Props::blow`]).
+    /// Each blast holds a slot for its life (`BlastSource`, 2 s), taken as
+    /// it goes off.
+    fn blow_foliage(&mut self, dt: f32) {
+        use m2_engine::foliage_push::{BlastSource, PersonPush};
+        let props = &mut self.scene.props;
+        let pool = &mut props.foliage;
+        props.blast_pushes.retain_mut(|b| b.step(pool, dt));
+        for (at, radius, force) in self.combat.foliage_blasts.drain(..) {
+            if let Some(b) = BlastSource::new(&mut props.foliage, at, radius, force) {
+                props.blast_pushes.push(b);
+            }
+        }
+        let Some(world) = &self.scene.world else {
+            return;
+        };
+        let mut walkers: Vec<(usize, Vec3, f32)> = self
+            .scene
+            .people
+            .npcs
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i, n.character.position, n.character.velocity.length()))
+            .collect();
+        if let Some(p) = self.scene.player.as_ref().filter(|_| self.on_foot) {
+            walkers.push((
+                usize::MAX,
+                p.character.position,
+                p.character.velocity.length(),
+            ));
+        }
+        let here: HashSet<usize> = walkers.iter().map(|w| w.0).collect();
+        let gone: Vec<usize> = (props.walker_pushes.keys())
+            .filter(|k| !here.contains(k))
+            .copied()
+            .collect();
+        for k in gone {
+            if let Some((p, _)) = props.walker_pushes.remove(&k)
+                && let Some(id) = p.id
+            {
+                props.foliage.remove(id);
+            }
+        }
+        for (k, at, speed) in walkers {
+            let (push, last) = props
+                .walker_pushes
+                .entry(k)
+                .or_insert((PersonPush::default(), at));
+            let moved = *last != at;
+            *last = at;
+            push.step(&mut props.foliage, at, moved, speed);
+        }
+        for (i, v) in self.scene.vehicles.iter().enumerate() {
+            let Some(spin) = v.id.and_then(|id| world.physics.rotor_speed(id)) else {
+                continue;
+            };
+            let Some(at) =
+                v.id.and_then(|id| world.physics.vehicle_transform(id))
+                    .map(|m| m.w_axis.truncate())
+            else {
+                continue;
+            };
+            // Its ground point: straight below it (invented: the 360's
+            // ground query 0x8218C7A0 is not decoded), else where it is.
+            let ground =
+                v.id.and_then(|id| world.physics.cast_ray_past(at, Vec3::NEG_Y, 200.0, id))
+                    .map_or(at, |(d, _)| at - Vec3::Y * d);
+            props
+                .rotor_pushes
+                .entry(i)
+                .or_default()
+                .step(&mut props.foliage, ground, spin);
+        }
+        let swapped = props.blow(&props.foliage.clone(), dt);
+        if swapped > 0 && std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
+            eprintln!(
+                "foliage: {swapped} plants swapped sets; {} push sources",
+                props.foliage.sources().count()
+            );
+        }
+    }
+
     pub fn focus(&self) -> Vec3 {
         match self.walking() {
             Some(p) => p.character.position,
@@ -5471,8 +5638,156 @@ fn hold_goods_on_beds(
 /// Seconds after a knock its vehicle's vertical velocity is logged.
 const KICK_LOOK: f32 = 0.5;
 
-/// Returns each vehicle that knocked something loose: its id, label and
-/// vertical velocity just before (m/s).
+/// Who a person's bump was ([`person_bumps`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bumper {
+    Her,
+    Person(usize),
+}
+
+/// What people's bumps into loose props do, the collision events their
+/// proxies post ([`m2_engine::physics::PersonBump`], 0x82178AD8) on the
+/// queue the 360's vehicles' go on (0x821639B8, 0x8320C6F0):
+///
+/// - **Heard**, every one, damaging or not, as a vehicle's contact is
+///   ([`contact_cues`], 0x8235E3A8): the sound table's cue for the
+///   person's `SoundKey` and the prop's, at
+///   [`m2_engine::tuning::contact_level`] of the closing speed; the three
+///   largest a frame ([`m2_engine::tuning::CONTACTS_HEARD`]).
+/// - **Damage**, by the crash step (0x8228B5F0): one side a person and no
+///   `Crusher`, nothing unless the prop moves at
+///   [`m2_engine::run_over::OTHER_SPEED`] or more and closes at
+///   [`m2_engine::run_over::PERSON_CLOSING`] or more (so walking into a
+///   still prop never hurts either). Past that gate:
+///   - the prop takes a hundredth of the size (floor 5) by its row's cell
+///     for the people's `DamageKey` ([`Destruction::crash_person`]),
+///     unless its body carries the fake-prop property 0x2009 (the event's
+///     +0x4D, 0x82155620: a fake prop takes none);
+///   - the person takes [`m2_engine::run_over::person_damage`] by their
+///     row's cell for the prop's `DamageKey` (0xED057225 where its
+///     template names none, 0x82398FC0).
+///
+/// **Inferred**: the person met is the one standing where the bump's
+/// person stood (within 5 cm); the three heard are ranked by the event's
+/// size (the 360 ranks a frame's contacts by mass, 0x82361CE8, vehicles'
+/// and people's together; here people's are ranked apart).
+#[allow(clippy::too_many_arguments)]
+fn person_bumps(
+    world: &mut World,
+    props: &mut Props,
+    people: &mut crate::npc::People,
+    her: Option<(&str, Vec3)>,
+    destruction: &mut Destruction,
+    install: Option<&Install>,
+    combat: &mut combat::Combat,
+    bumps: Vec<m2_engine::physics::PersonBump>,
+) {
+    use m2_engine::run_over::{OTHER_SPEED, PERSON_CLOSING};
+    let mut heard: Vec<(f32, Vec3, u32, f32)> = Vec::new();
+    for b in bumps {
+        let Some(key) = props
+            .body_entity(b.debris)
+            .map(StaticKey::Entity)
+            .or_else(|| {
+                world
+                    .as_bodies()
+                    .find(|(_, ids)| ids.contains(&b.debris))
+                    .map(|(i, _)| StaticKey::Object(i))
+            })
+        else {
+            continue;
+        };
+        let db = &world.index.template_db;
+        let template = match key {
+            StaticKey::Entity(e) => props.get(e).map(|(p, _)| p.template),
+            StaticKey::Object(i) | StaticKey::Member(i, _) => {
+                world.index.objects.get(i).map(|o| o.template)
+            }
+            StaticKey::Cell(_) => None,
+        };
+        let near = |at: Vec3| at.distance(b.person) < 0.05;
+        let who = match her {
+            Some((_, at)) if near(at) => Some(Bumper::Her),
+            _ => people
+                .npcs
+                .iter()
+                .position(|n| near(n.character.position))
+                .map(Bumper::Person),
+        };
+        let person_kind = db.person_key;
+        let prop_kind = template
+            .and_then(|t| db.damage_keys.get(&t).copied())
+            .unwrap_or(m2_engine::durability::NO_DAMAGE_KEY);
+        let row = template.and_then(|t| db.modifiers.get(&t).copied());
+        let damaging = match (db.damage.as_ref(), row) {
+            (Some(t), Some(r)) => t.scale(r, person_kind).unwrap_or(0.0) > 0.0,
+            _ => false,
+        };
+        // Heard.
+        let theirs = match who {
+            Some(Bumper::Her) => her.map_or(0, |(h, _)| her_sound_key(db, h)),
+            Some(Bumper::Person(j)) => people
+                .npcs
+                .get(j)
+                .and_then(|n| people.kinds.get(n.kind))
+                .and_then(|k| db.id(&k.role))
+                .and_then(|t| db.sound_keys.get(&t).copied())
+                .unwrap_or(0),
+            None => 0,
+        };
+        let its = template
+            .and_then(|t| db.sound_keys.get(&t).copied())
+            .unwrap_or(0);
+        if let Some(cue) = db
+            .sound_table
+            .as_ref()
+            .and_then(|s| s.contact_cue(theirs, its, damaging))
+        {
+            heard.push((b.event.size, b.at, cue, b.event.closing));
+        }
+        // Damage: the crash step's person gate.
+        let hard = m2_engine::durability::crash_base(b.event.size) > 0.0
+            && b.body_speed >= OTHER_SPEED
+            && b.event.closing >= PERSON_CLOSING;
+        eprintln!(
+            "bump: {who:?} met prop {key:?} closing at {:.1} m/s (it at {:.1}): size {:.1}{}",
+            b.event.closing,
+            b.body_speed,
+            b.event.size,
+            if hard { ", hard enough to hurt" } else { "" }
+        );
+        if !hard {
+            continue;
+        }
+        let fake = template
+            .and_then(|t| db.fake_masses.get(&t))
+            .is_some_and(|f| f.fake);
+        if !fake && let Some(install) = install {
+            destruction.crash_person(
+                world,
+                props,
+                install,
+                key,
+                b.event.size,
+                person_kind,
+                (b.velocity, b.mass),
+            );
+        }
+        match who {
+            Some(Bumper::Her) => combat.bumped_her(b.event, b.body_speed, prop_kind, b.at),
+            Some(Bumper::Person(j)) => {
+                combat.bumped_person(people, j, (b.event, b.body_speed), prop_kind, b.at);
+            }
+            None => {}
+        }
+    }
+    heard.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, at, cue, closing) in heard.into_iter().take(m2_engine::tuning::CONTACTS_HEARD) {
+        combat.contact(at, cue, m2_engine::tuning::contact_level(closing));
+    }
+}
+
+/// Returns each vehicle that knocked something loose: its id, label and/// vertical velocity just before (m/s).
 fn knock_loose(
     world: &mut World,
     props: &mut Props,
@@ -7793,6 +8108,30 @@ fn switch_weapon(
 
 #[cfg(test)]
 mod tests {
+
+    // A pursuit on: no new passers-by, whatever the zone wants (0x82266090).
+    #[test]
+    fn no_passers_by_come_out_during_a_pursuit() {
+        let zone = m2_engine::population::DensityZone {
+            entity: 1,
+            name: "z".into(),
+            layer: 0,
+            static_layer: true,
+            outline: Vec::new(),
+            vehicles: 6,
+            people: 8,
+            vehicle_list: 0,
+            people_list: 0,
+            priority: 0,
+            faction: 0,
+        };
+        assert_eq!(super::walker_cap(Some(&zone), false), 8);
+        assert_eq!(super::walker_cap(Some(&zone), true), 0);
+        assert_eq!(
+            super::walker_cap(None, false),
+            m2_engine::road_population::DEFAULT_WANTED as usize
+        );
+    }
 
     // The bed test's log line says where a load stands in the vehicle's
     // space and which limits it is outside, as `within_bed` judges it.

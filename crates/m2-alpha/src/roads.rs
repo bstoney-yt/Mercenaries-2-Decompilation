@@ -145,6 +145,9 @@ pub struct RoadTraffic {
     reloading: HashMap<u32, Vec3>,
     /// Her place last frame, for her speed.
     last_focus: Option<Vec3>,
+    /// Each one's wanted lane (the one it came out in) and its
+    /// lane-change flag ([`road_driver::choose_lane`]).
+    lane_wanted: HashMap<u32, (usize, bool)>,
     /// The people timers (0x8380ECD4, 0x8380ECE0), the placer's turn
     /// counter (0x8380ECD0) and the passers-by made so far.
     people_timers: m2_engine::population::PeopleTimers,
@@ -294,7 +297,10 @@ impl RoadTraffic {
             |z| (z.vehicles, z.people),
         );
         let mode = Mode::of(zv, zp, height, afloat_or_flying);
-        let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle);
+        // A pursuit on (a faction after her, [`crate::npc::People::pursuit`];
+        // inferred to be the 360's pursuit flag 0x82F0BF08): no doubling.
+        let pursuit = !scene.people.pursuit.is_empty();
+        let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle, pursuit);
 
         // Those that go (0x82263590): a rotating few looked at a frame,
         // at most two taken.
@@ -767,7 +773,6 @@ impl RoadTraffic {
                 }
             }
             let r = &roads[car.road];
-            let target = lane_point(r, car.next, car.forward, car.lane);
             let heading = at
                 .transform_vector3(Vec3::Z)
                 .with_y(0.0)
@@ -775,6 +780,48 @@ impl RoadTraffic {
             let forward = flat(heading).normalize_or_zero();
             let top = v.spec.tuning.max_speed.unwrap_or(DEFAULT_TOP);
             let speed = physics.vehicle_speed(id);
+            // Its lane (`RoadDriver_ChooseLane` 0x822AA748): the gap to
+            // the car ahead in each lane its way, the lanes beside it open
+            // when no car of theirs is near the point 8 m back
+            // (0x822BA250); out round a slow car, back to its own lane.
+            let lanes = r.lane_offsets().len().clamp(1, road_driver::LANES);
+            let (wanted, changing) = *self
+                .lane_wanted
+                .entry(entity)
+                .or_insert((car.lane.min(lanes - 1), false));
+            let same_way =
+                |o: &&OnRoad| o.entity != entity && o.road == car.road && o.forward == car.forward;
+            let ahead_in = |n: usize| {
+                mine.iter()
+                    .filter(same_way)
+                    .filter(|o| o.lane == n && flat(o.at - here).dot(forward) > 0.0)
+                    .map(|o| {
+                        (
+                            flat(o.at - here).length(),
+                            flat(o.velocity).dot(forward).max(0.0),
+                        )
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+            };
+            let merge = here - heading * road_driver::LANE_MERGE_BACK;
+            let mut open = [false; road_driver::LANES];
+            for n in [car.lane.wrapping_sub(1), car.lane + 1] {
+                if n < lanes {
+                    open[n] = !mine.iter().filter(same_way).any(|o| {
+                        o.lane == n && flat(o.at - merge).length() < road_driver::LANE_MERGE_NEAR
+                    });
+                }
+            }
+            let (remaining, length) = along(r, car, here);
+            let progress = 1.0 - remaining / length.max(1e-3);
+            let near = road_driver::near_end(remaining, length, road_driver::LANE_END);
+            if let Some((lane, flag)) =
+                road_driver::choose_lane(car.lane, wanted, changing, open, ahead_in, progress, near)
+            {
+                car.lane = lane;
+                self.lane_wanted.insert(entity, (wanted, flag));
+            }
+            let target = lane_point(r, car.next, car.forward, car.lane);
             self.cars.insert(entity, car);
             // The 360's road driver (0x822AAD80, [`road_driver`]): 20 m/s,
             // 10 near its road's end, none short of an end that leads
