@@ -2389,8 +2389,10 @@ pub struct Combat {
     /// Her armed mines as objects of the scripts' world: guid by number.
     pub mine_guids: std::collections::HashMap<u32, u32>,
     /// Fire was held last tick (a one-shot-a-pull gun fires again only
-    /// once it is let go).
-    fire_held: bool,
+    /// once it is let go). After the tick, this tick's: her gunner's
+    /// seat idle reads it for its firing layer
+    /// ([`m2_engine::seat_aim::SeatIdle::layers`]).
+    pub fire_held: bool,
     /// Soldiers' rounds that went on into the car she drives and hit her.
     pub into_her_car: u32,
     /// A homing launcher's lock: on which vehicle, and for how long.

@@ -386,6 +386,46 @@ pub fn seat_clip_row_to(
         ],
         "AnimationHandles",
     )?;
+    seat_handle_clip_row(vehicles, handle, (class, name), seat)
+}
+
+/// The stance and action table's `AnimationHandles` for an `InVehicle`
+/// (or other) `stance` and `action` in seat `seat`: the handle
+/// [`seat_clip_row`] goes on to the vehicle table with. A special
+/// handle (the seat idle's 0x847AD822 and 0xE22B6FE7, the drive-by's
+/// 0x1BEB81AA) builds a sub-graph of its own in the 360's driver
+/// (0x82420A00) instead of one clip.
+pub fn seat_handle(
+    actions: &AnimationTable,
+    stance: &str,
+    action: &str,
+    seat: Option<u32>,
+) -> Option<u32> {
+    actions.lookup(
+        &[
+            ("Stance", Some(crate::name_hash(stance))),
+            ("Action", Some(crate::name_hash(action))),
+            ("AimState", None),
+            ("Tandem", None),
+            ("Seat", seat),
+            ("Target", None),
+            ("ActionDirection", None),
+            ("DamageDirection", None),
+        ],
+        "AnimationHandles",
+    )
+}
+
+/// The vehicle table's clip for animation handle `handle` in a vehicle
+/// of animation set `(class, name)`, seat `seat`, and its row: the
+/// second half of [`seat_clip_row_to`], for a handle a sub-graph plays
+/// (the seat idle's own three, [`seat_handle`]).
+pub fn seat_handle_clip_row(
+    vehicles: &AnimationTable,
+    handle: u32,
+    (class, name): (u32, u32),
+    seat: Option<u32>,
+) -> Option<(u32, usize)> {
     let row = vehicles.lookup_row(&[
         ("Handle", Some(handle)),
         ("VehicleClass", Some(class)),

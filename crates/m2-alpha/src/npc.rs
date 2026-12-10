@@ -1957,6 +1957,7 @@ pub fn empty_rig() -> Rig {
         aim_clip: None,
         barrel: true,
         scripted: None,
+        seat_blend: None,
         time_scales: Default::default(),
     }
 }
