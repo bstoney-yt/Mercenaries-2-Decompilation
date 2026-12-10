@@ -195,10 +195,14 @@ Traced for the structure; the meanings are Inferred:
   across -45 to 45 degrees. It also turns the gunner after the gun, with
   the step clips 0x01A54C41 and 0xE10DBEA4 once the gun is past 40
   degrees, turning at 82.5 degrees a second. See `m2_engine::seat_aim`.
-- Two pairs of clips feed two kind-6 nodes: 0x32426824 twice, and
-  0xDB74BCBC twice. Inferred: left/right poses such as steering.
-- An eight-track blend combines them, one track limited to the
-  partition 0x79691A2F.
+- Two pairs of clips feed two kind-6 difference nodes (the clip from its
+  own first frame): 0x32426824 twice, and 0xDB74BCBC twice. Traced
+  2026-12-10: both go on additive tracks and loop. The first is a fidget
+  that is always on. The second plays while the gun fires
+  (`Weapon_StartFire` and `Weapon_StopFire` flag), fading over 0.1 s.
+- An eight-track blend combines them: the aim blend whole, the aim
+  blend on `UpperBody` (0x79691A2F) for steps, a step clip's
+  `LowerBody` track, and the two additive tracks.
 - A kind-0xC node finishes the graph.
 - Variant 1 differs only in a flag the graph keeps.
 
