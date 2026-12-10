@@ -2089,6 +2089,42 @@ impl VoiceBank {
             (!sounds.is_empty()).then_some((sounds, volume, near, far, positional))
         })
     }
+
+    /// The take line `cue` plays for a draw of 0 to 1, with its volume,
+    /// falloff distances and whether it is heard from where it is said: a
+    /// line's one sound, a group's by its record's mode
+    /// ([`m2_assets::voice::Group::pick_stream`]: in order, at random by
+    /// weight, or shuffled), with `memory` kept per (voice set, cue)
+    /// between starts as the 360's sound engine keeps one word a cue.
+    pub fn take(
+        &self,
+        cue: u32,
+        memory: &mut std::collections::HashMap<(u32, u32), m2_assets::voice::VariantMemory>,
+        draw: f32,
+    ) -> Option<(&SoundBuffer, f32, f32, f32, bool)> {
+        self.sets.iter().find_map(|t| {
+            if let Some(l) = t.lines.iter().find(|l| l.cue == cue) {
+                let sound = self.sounds.get(l.stream as usize)?;
+                return Some((
+                    sound,
+                    l.volume,
+                    l.min_distance,
+                    l.max_distance,
+                    l.is_positional(),
+                ));
+            }
+            let g = t.groups.iter().find(|g| g.cue == cue)?;
+            let stream = g.pick_stream(memory.entry((t.hash, cue)).or_default(), draw)?;
+            let sound = self.sounds.get(stream as usize)?;
+            Some((
+                sound,
+                g.volume,
+                g.min_distance,
+                g.max_distance,
+                g.is_positional(),
+            ))
+        })
+    }
 }
 
 /// Whether archive block `path` (`blocks\English\vo_job_pmc.english_P000_Q3.block`)
@@ -2250,6 +2286,42 @@ mod tests {
         assert_eq!(alike.pick(0.1).map(|s| s.hash), Some(1));
         assert_eq!(alike.pick(0.9).map(|s| s.hash), Some(2));
         assert!(KeySounds::default().pick(0.5).is_none());
+    }
+
+    #[test]
+    fn a_script_banks_group_line_takes_its_sounds_in_its_records_order() {
+        use m2_assets::voice::{Group, Variation};
+        let sound = |hash| SoundBuffer {
+            hash,
+            ..tone(22050, 10)
+        };
+        let table = CueTable {
+            hash: 7,
+            lines: Vec::new(),
+            groups: vec![Group {
+                cue: 9,
+                category: 0,
+                volume: 1.0,
+                min_distance: 10.0,
+                max_distance: 50.0,
+                streams: vec![(0, 0.5), (1, 0.5)],
+                variation: Variation::InOrder,
+            }],
+            records: Vec::new(),
+            cues: Vec::new(),
+            mixes: Vec::new(),
+        };
+        let bank = VoiceBank {
+            name: "vo_test".into(),
+            sets: vec![table],
+            sounds: vec![sound(100), sound(200)],
+        };
+        let mut memory = std::collections::HashMap::new();
+        let said: Vec<u32> = (0..3)
+            .map(|_| bank.take(9, &mut memory, 0.0).map_or(0, |t| t.0.hash))
+            .collect();
+        assert_eq!(said, [100, 200, 100]);
+        assert!(bank.take(8, &mut memory, 0.0).is_none());
     }
 
     #[test]

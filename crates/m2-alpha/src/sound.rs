@@ -2076,11 +2076,13 @@ impl GameAudio {
     /// read has it.
     fn say_from_bank(&mut self, id: u32, cue: &str, hash: u32, at: Option<Vec3>) -> Option<f32> {
         self.take_voice_banks();
-        let Some((bank, sounds, volume, near, far, positional)) =
+        let draw = self.random();
+        let memory = &mut self.voice_memory;
+        let Some((bank, buffer, volume, near, far, positional)) =
             self.voice_banks.values().find_map(|b| {
-                let (sounds, volume, near, far, positional) = b.line(hash)?;
-                let sounds: Vec<SoundBuffer> = sounds.into_iter().cloned().collect();
-                Some((b.name.clone(), sounds, volume, near, far, positional))
+                // A group's take by its record's mode ([`VoiceBank::take`]).
+                let (sound, volume, near, far, positional) = b.take(hash, memory, draw)?;
+                Some((b.name.clone(), sound.clone(), volume, near, far, positional))
             })
         else {
             eprintln!(
@@ -2090,8 +2092,6 @@ impl GameAudio {
             );
             return None;
         };
-        let pick = ((self.random() * sounds.len() as f32) as usize).min(sounds.len() - 1);
-        let buffer = sounds[pick].clone();
         let seconds = buffer.seconds();
         let now = Instant::now();
         self.quiet_until = self
