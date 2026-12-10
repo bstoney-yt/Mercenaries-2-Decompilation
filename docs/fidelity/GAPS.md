@@ -1023,6 +1023,16 @@ reported there.
    footage.
 8. **Risk:** Low. Autoplay reads prompt state, not pixels (to be
    confirmed in `autoplay.rs` before the change).
+9. **Control pictures (settled with Brendan, 2026-12-10):** prompts show
+   the game's own pictures by default, as the PC game did (its button
+   page's glyphs for `[pfire]`, `[jump]`...). The keyboard text we drew
+   under the hijack's arrow is gone unless asked for.
+   **Deliberate addition (invented):** a Key Names row (On/Off, off by
+   default) on the pause menu's Game options page, under Subtitles. With
+   it on, control words with a bound key show the key in brackets and the
+   hijack's arrow gets its keys again. The row is the page's own
+   Subtitles row copied, laid out and worked as the movie works its rows
+   (`crates/m2-alpha/src/prompt_row.rs`).
 
 ### U3
 
