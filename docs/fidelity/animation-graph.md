@@ -239,9 +239,11 @@ record is on. It aims along the line between the record's +0x34 and
 - both follow their targets at 12 per second;
 - the fourth clip is an additive difference at weight 0.75.
 
-The controller state picks the clip set and swaps the two numbers. See
-`m2_engine::grapple_aim`, which lists what is still open (which line ends
-the two transforms are).
+The physics proxy's ground state picks the clip set and swaps the two
+numbers; on the line she is in the air, so set B plays. The two
+transforms are two of her own physics bodies, chosen in vector code; the
+port measures from her chest to the hook (Inferred). See
+`m2_engine::grapple_aim` and `m2-alpha` `grapple.rs`.
 
 ## Port today
 

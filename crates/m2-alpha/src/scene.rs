@@ -186,6 +186,10 @@ pub struct Rig {
     /// of the `LowerBody` partition's bones). Posed from them over the
     /// animator's clip.
     pub seat_blend: Option<SeatBlend>,
+    /// Her pose on the grapple line ([`m2_engine::grapple_aim`]): three
+    /// clips held and mixed by the line's way, a difference clip laid on
+    /// ([`crate::grapple::Grappler::tick`] sets it each frame on the line).
+    pub grapple_blend: Option<SeatBlend>,
     /// The on-foot table's rate limits of each clip that has them
     /// ([`m2_assets::animation_table::clip_time_scales`]), for
     /// [`Rig::play_rate`]. Empty when the table could not be read.
@@ -555,6 +559,13 @@ fn hero_moves(
         g
     });
     let mut moves = held::resolve(&t, &actions, who, rig, clips, &gaits, &GAIT_KEYS);
+    eprintln!(
+        "hero moves: {hero}: grapple sets {}",
+        moves
+            .grapple
+            .map(|s| s.map_or("none".to_owned(), |c| format!("{c:?}")))
+            .join(" ")
+    );
     {
         use m2_assets::human_states::{HUMAN_STATES, HUMAN_STATES_TYPE, HumanStates};
         match source
@@ -842,6 +853,7 @@ impl Rig {
             barrel: self.barrel,
             scripted: None,
             seat_blend: None,
+            grapple_blend: None,
             gait: Gait::Idle,
             cues: Vec::new(),
             posted: Vec::new(),
@@ -973,6 +985,7 @@ impl Rig {
             barrel: true,
             scripted: None,
             seat_blend: None,
+            grapple_blend: None,
             time_scales: Default::default(),
         };
         rig.set_gait(gait);
@@ -991,6 +1004,7 @@ impl Rig {
             barrel: true,
             scripted: None,
             seat_blend: None,
+            grapple_blend: None,
             hands: Default::default(),
             sweeps: Default::default(),
             crouched_sweeps: Default::default(),
@@ -1171,13 +1185,19 @@ impl Rig {
     /// the same fraction of its length, the three mixed by weight, the
     /// legs taken to the step clip, then the additive layers laid on.
     pub fn seat_blend_pose(&self) -> Option<Pose> {
+        self.blend_pose(self.seat_blend?)
+    }
+
+    /// The pose of a [`SeatBlend`]: the weighted held clips, the legs'
+    /// step, then the additive layers.
+    pub fn blend_pose(&self, blend: SeatBlend) -> Option<Pose> {
         let SeatBlend {
             aims: clips,
             weights,
             at,
             step,
             layers,
-        } = self.seat_blend?;
+        } = blend;
         let mut pose: Option<Pose> = None;
         let mut total = 0.0;
         for (&c, &w) in clips.iter().zip(&weights) {
@@ -1529,6 +1549,7 @@ impl Rig {
             }
             None => self
                 .seat_blend_pose()
+                .or_else(|| self.blend_pose(self.grapple_blend?))
                 .or_else(|| self.aimed_pose())
                 .unwrap_or_else(|| self.animator.pose(&self.skeleton, &self.clips)),
         };

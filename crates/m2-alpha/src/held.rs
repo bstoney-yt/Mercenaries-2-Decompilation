@@ -165,6 +165,10 @@ pub struct Moves {
     /// Carrying someone: standing, walking and running, the `Carrying`
     /// locomotion node's gaits ([`hero_action::CARRY_GAITS`]).
     pub carrying: [Option<usize>; 3],
+    /// The grapple's aim clips ([`m2_engine::grapple_aim`]), sets A and
+    /// B: the three held clips and the difference clip, as the table
+    /// gives them for the sets' handles.
+    pub grapple: [Option<[usize; 4]>; 2],
     /// The human state table, if the archive has it: which stance and
     /// action each message leads to ([`m2_engine::human_state`]).
     pub states: Option<std::sync::Arc<m2_assets::human_states::HumanStates>>,
@@ -506,6 +510,15 @@ pub fn resolve(
             let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
             index(p.clip)
         }),
+        grapple: [0, 2].map(|state| {
+            let set = m2_engine::grapple_aim::clip_set(state);
+            let clip = |h: u32| {
+                let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
+                index(p.clip)
+            };
+            let [a, b, c] = set.blended.map(clip);
+            Some([a?, b?, c?, clip(set.difference)?])
+        }),
         states: None,
     }
 }
@@ -554,6 +567,7 @@ mod tests {
             run_stop: None,
             knockdown: None,
             carrying: [Some(20), Some(21), Some(22)],
+            grapple: [None, None],
             states: None,
         }
     }

@@ -36,14 +36,21 @@
 //!   first. The additive track's weight is set to 0.75 (0x8206EBA0) each
 //!   step, and its first sampler plays on by the step's time.
 //!
-//! **Open** (not established by the code read so far): which ends of the
-//! line the grapple record's +0x34 and +0x54 transforms are (`Grapple_
-//! Snapshot` 0x82174208 copies them from its links at +0x8C and at +0x84
-//! or +0x88, which `Grapple_Start` fills in vector code that does not
-//! decompile); what the controller's +0x170 states are; whether the
-//! difference clip loops; what the names `Ground` and `Water` beside the
-//! code refer to. The port's grapple (`m2-alpha` `grapple.rs`) plays no
-//! clip yet, so nothing calls this.
+//! - The two transforms are two of her own physics bodies: `Grapple_
+//!   Snapshot` 0x82174208 copies them from the grapple record's links at
+//!   +0x8C and at +0x84 (or +0x88), which `Grapple_Release` matches
+//!   against her body list, and the rope constraint is made on the +0x84
+//!   (or +0x8C) body (`Grapple_Attach` 0x82174408).
+//! - The controller state is the physics proxy's ground state
+//!   (`Function_8217C4A8`): 0 on the ground, 2 or 3 in the air (rising or
+//!   falling), 4 and 5 two more proxy states; letting go turns 2 into 3
+//!   (`Grapple_Release`). On the line she is in the air, so set B plays.
+//!
+//! **Inferred:** which bones the two bodies are (`Grapple_Start` picks
+//! them in vector code that does not decompile); the port measures from
+//! her chest to the hook, the way the rope pulls her held body.
+//! **Open:** whether the difference clip loops; what states 1, 4 and 5
+//! are; what the names `Ground` and `Water` beside the code refer to.
 
 use m2_math::glam::{Quat, Vec3};
 
@@ -60,7 +67,7 @@ pub struct ClipSet {
     pub mode: u8,
 }
 
-/// Set A (controller states 0, 4 and 5, [`clip_set`]).
+/// Set A (physics states 0, 4 and 5, [`clip_set`]).
 const SET_A: ([u32; 3], u32) = ([0xcf41_12f7, 0x6521_3f9b, 0xbf5e_c7c3], 0x7f92_258e);
 /// Set B.
 const SET_B: ([u32; 3], u32) = ([0x0c29_aa2e, 0x786c_14d6, 0xd1b0_8a0f], 0x5ca0_1ab4);
