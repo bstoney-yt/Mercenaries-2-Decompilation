@@ -33,14 +33,14 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
 | [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
-| [A4](#a4) | Upper/lower-body split derived from the skeleton; tables' `PartitionMask` unread | Animation/movement | P2 | Data, Ghidra |
+| [A4](#a4) | Done: clips laid over the legs blend by the 360's `UpperBody`/`LowerBody` partitions (`m2_engine::partition`) | Animation/movement | Done | Data, Ghidra |
 | [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
-| [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
+| [A7](#a7) | `Driven` rows traced; soldiers' staggers, prone drop and side-steps now move by their clip's root (2026-12-10); the hero's driven rows and dives still stripped | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
 | [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
 | [U3](#u3) | Aspect ratios: two scaling paths (Flash "show all" and widget correction) never compared across ratios | Visual | P2 | Footage |
-| [U4](#u4) | Native HUD text animation and clock wipes drawn whole | Visual | P2 | Data, footage |
+| [U4](#u4) | Done: `AnimateText` reveals, clock wipes and radar animations run as the 360's (2026-12-09) | Visual | Done | Data, footage |
 | [U5](#u5) | PDA buttons and mouse clicks not reaching the PDA in play (last audited 2026-10-21) | Functional bug | P2 | Play check |
 | [A8](#a8) | Decoder residuals: wavelet seam steps on 14 clips, unknown header fields | Visual | P3 | Data, Ghidra |
 | [P5](#p5) | Collision materials: friction and restitution per surface not read | Behavioral | P3 | Data, Ghidra |
@@ -488,6 +488,19 @@ P2
    the error in cm.
 8. **Risk:** High if changed broadly. Limit changes to the states the
    code shows, and re-run the hijack set.
+
+**Update 2026-12-10.** A soldier's short and long staggers (rows
+`gravity`) move the body by the clip's root through the capsule
+(`npc.rs` `driven_walk`, on `on_foot::driven_velocity`). Before they
+stood still for the clip; the soldier's moving stagger clips carry the
+root 0.8 to 2.2 m (`examples/clips.rs`). Going down to lie
+(`ProneTransition`, clip 479c4a51) is driven the same way; its root ends
+where it began (0 m net), so it shows little. Getting up (`Prone`
+`UprightTransition`) is not a driven row. Still stripped: the hero's
+The soldiers' side-steps play their rifle clips (4dd724db, 0405b4ee),
+driven: 0.76 m in 0.47 s, in place of the invented 2 m step at
+`CombatSpeed`. Still stripped: the hero's driven rows, the dives (no
+sender) and `DieAnimatedRagdoll`.
 
 ### A8
 

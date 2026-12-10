@@ -666,6 +666,9 @@ pub struct FightClips {
     /// ([`FightClips::PRONE_DOWN`], [`FightClips::PRONE_UP`]).
     pub prone_down: Option<usize>,
     pub prone_up: Option<usize>,
+    /// The side-steps, to the left and to the right, played once and
+    /// driven ([`FightClips::SIDE_STEPS`]).
+    pub side_steps: [Option<usize>; 2],
     /// Aiming crouched and standing, the shuffles round to the left and
     /// to the right ([`FightClips::CROUCH_SHUFFLES`]).
     pub crouch_shuffles: [Option<usize>; 2],
@@ -972,6 +975,15 @@ impl FightClips {
     /// clip fa4f4753 (from samples).
     pub const PRONE_UP: u32 = 0xfa4f_4753;
 
+    /// The side-steps, to the left and to the right: the combat mover's
+    /// `SideStep` state ([`m2_engine::ai_mover`]) asks for
+    /// `Upright` `SideStepLeft` or `SideStepRight`, whose rows (handles
+    /// ca9ca530 and b68489d7, `Driven` `gravity`) have rifle clips
+    /// 4dd724db and 0405b4ee (from samples, the state and on-foot
+    /// tables). Each lasts 0.47 s and carries the root 0.76 m
+    /// (`examples/clips.rs`).
+    pub const SIDE_STEPS: [u32; 2] = [0x4dd7_24db, 0x0405_b4ee];
+
     /// The crouched stance's shuffles round, standing aimed: entries 27
     /// and 28 of the crouched node's handle list (0x82B4DBC0, from the 360
     /// code), `Crouch_Aim_Shuffle_Left90` (84235d7e) and `..._Right90`
@@ -1125,6 +1137,7 @@ impl FightClips {
             prone: find(Self::PRONE),
             prone_down: find(Self::PRONE_DOWN),
             prone_up: find(Self::PRONE_UP),
+            side_steps: Self::SIDE_STEPS.map(find),
             crouch_shuffles: Self::CROUCH_SHUFFLES.map(find),
             aim_shuffles: Self::AIM_SHUFFLES.map(find),
             knocked: find(Self::KNOCKED),
@@ -1473,6 +1486,7 @@ impl FightClips {
         .chain(self.crouch_gaits)
         .chain(self.aim_shuffles)
         .chain(self.crouch_shuffles)
+        .chain(self.side_steps)
         .flatten()
     }
 }
@@ -1761,6 +1775,10 @@ pub struct Npc {
     /// since their last stagger began ([`m2_engine::stagger`]).
     stagger: Option<usize>,
     since_stagger: Option<f32>,
+    /// A driven action playing (the table's `Driven` rows): where they
+    /// stood as it began (the 360's +0x1E4) and its clip, whose root moves
+    /// them from there ([`driven_walk`], [`Self::driven_now`]).
+    driven: Option<(Vec3, usize)>,
     /// The thing they are using or going to use, and where they are at
     /// with it ([`crate::social`]).
     using: Option<(UseJob, UsePhase)>,
@@ -1917,6 +1935,17 @@ pub const VEHICLE_HIT_GIVES_AWAY: f32 = 1.0;
 
 /// A rig with no skeleton and no clips: a stand-in for checks that run
 /// people without their models (`--disguise-check`).
+/// The walk a driven action asks of the body this step: toward `start`,
+/// where they stood as it began, moved by `motion`, its clip's root
+/// motion so far turned into the world
+/// ([`m2_engine::anim::BoundClip::root_motion`]), at most 30 m/s
+/// (`HumanPhys_DrivenVelocity` 0x82179F40,
+/// [`m2_engine::on_foot::driven_velocity`]). Level: the capsule falls as
+/// usual, which the `gravity` rows ask for.
+fn driven_walk(start: Vec3, motion: Vec3, position: Vec3, dt: f32) -> Vec3 {
+    m2_engine::on_foot::driven_velocity(start, motion, position, dt, false, 0.0, 0.0).with_y(0.0)
+}
+
 pub fn empty_rig() -> Rig {
     Rig {
         skeleton: std::sync::Arc::new(m2_engine::Skeleton::from_nodes(&[])),
@@ -2103,6 +2132,7 @@ impl Npc {
             scared: None,
             stagger: None,
             since_stagger: None,
+            driven: None,
             using: None,
             use_meter: Default::default(),
             shouted: false,
@@ -2660,6 +2690,10 @@ impl Npc {
         );
         self.stagger = Some(clip);
         self.since_stagger = Some(0.0);
+        // The short and long staggers' rows are driven (`gravity`), the
+        // one in place's is not (from samples, the state table).
+        self.driven = (pick.stagger != m2_engine::stagger::Stagger::InPlace)
+            .then_some((self.character.position, clip));
     }
 
     /// The thing they use or are on their way to, and its seat.
@@ -2868,8 +2902,10 @@ impl Npc {
     }
 
     /// One step of a stagger: true while its clip plays, when they do
-    /// nothing else (a whole-body action).
-    fn update_stagger(&mut self, dt: f32) -> bool {
+    /// nothing else (a whole-body action). A driven one moves them by its
+    /// clip's root ([`driven_walk`]), through their capsule, so walls
+    /// still stop them, and they fall as they go (the rows' `gravity`).
+    fn update_stagger(&mut self, physics: &Physics, dt: f32) -> bool {
         if let Some(s) = &mut self.since_stagger {
             *s += dt;
         }
@@ -2884,10 +2920,34 @@ impl Npc {
             .is_none_or(|(c, at)| c != clip || at + 1e-3 >= self.rig.clips[c].info.duration)
         {
             self.stagger = None;
+            self.driven = None;
             return false;
         }
-        self.character.velocity = Vec3::ZERO;
+        match self.driven_now(dt) {
+            Some(walk) => physics.move_character(&mut self.character, walk, None, dt),
+            None => self.character.velocity = Vec3::ZERO,
+        }
         true
+    }
+
+    /// The walk the driven action playing asks of them this step
+    /// ([`driven_walk`]), its clip's root motion turned as their model is;
+    /// `None` once its clip no longer plays (then it is over).
+    fn driven_now(&mut self, dt: f32) -> Option<Vec3> {
+        let (start, clip) = self.driven?;
+        let Some((c, at)) = self.rig.animator.current().filter(|&(c, _)| c == clip) else {
+            self.driven = None;
+            return None;
+        };
+        let motion = self.rig.clips[c].root_motion(&self.rig.skeleton, at);
+        let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
+        let turn = Quat::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
+        Some(driven_walk(
+            start,
+            turn * motion,
+            self.character.position,
+            dt,
+        ))
     }
 
     /// A round from `by`, of another army, takes `damage`, as
@@ -3111,7 +3171,15 @@ impl Npc {
             0
         };
         self.pushed = ground.length();
-        let wanted = Vec3::new(ground.x, 0.0, ground.y);
+        // A driven action (going down to lie) moves them by its clip, not
+        // by their walk.
+        let wanted = match self.driven_now(dt) {
+            Some(walk) => {
+                self.ground = Vec2::ZERO;
+                walk
+            }
+            None => Vec3::new(ground.x, 0.0, ground.y),
+        };
         let before = self.character.position;
         if let Some((_, t)) = &mut self.placed {
             *t += dt;
@@ -3864,6 +3932,11 @@ impl Npc {
                     self.rig.animator.seek(0.0);
                     self.striking = self.rig.clips[clip].info.duration;
                     self.rig.aim = None;
+                    // Going down is driven (`Upright` `ProneTransition`,
+                    // `gravity`); getting up is not (the `Prone`
+                    // `UprightTransition` row leaves it unset). From
+                    // samples, the state table.
+                    self.driven = lying.then_some((self.character.position, clip));
                 }
             }
             self.rig.prone = lying;
@@ -3897,15 +3970,25 @@ impl Npc {
                 self.throws = Some(at);
             }
             if let Some(side) = out.side_step {
-                // Invented: the side-step action's clip is not wired, so he
-                // steps the probe's 2 m at his `CombatSpeed`.
-                let target = side_point(at, side_axis, side);
+                // The side's clip, played once and driven: its root moves
+                // him ([`FightClips::SIDE_STEPS`], [`Self::driven_now`]).
+                // A rig without it doesn't step.
+                let clip = clips.side_steps[usize::from(side == Side::Right)];
                 eprintln!(
-                    "people: {:08x} side-steps {side:?}",
-                    self.spawn.unwrap_or(u32::MAX)
+                    "people: {:08x} side-steps {side:?}{}",
+                    self.spawn.unwrap_or(u32::MAX),
+                    if clip.is_none() { " (no clip)" } else { "" }
                 );
-                let fast = self.push(self.ai.combat_speed).max(0.1);
-                self.step = Some((target, PROBE / fast + 0.5));
+                if let Some(clip) = clip {
+                    self.rig.animator.set_upper(None);
+                    self.rig.animator.play_once(clip);
+                    self.rig.animator.seek(0.0);
+                    let length = self.rig.clips[clip].info.duration;
+                    self.striking = length;
+                    self.rig.aim = None;
+                    self.driven = Some((at, clip));
+                    self.step = Some((at, length));
+                }
             }
             if smart.enabled && smart.flank && standing && seen && dest.distance(at) < 1e-3 {
                 // Smarter (the alpha's own): his own side of her, by his
@@ -3918,13 +4001,11 @@ impl Npc {
                     dest = post;
                 }
             }
-            if let Some((target, left)) = &mut self.step {
+            if let Some((_, left)) = &mut self.step {
+                // Stepping aside: the clip moves him, while it plays.
                 *left -= dt;
-                let target = *target;
-                if *left <= 0.0 || (target - at).with_y(0.0).length() < 0.3 {
+                if *left <= 0.0 {
                     self.step = None;
-                } else {
-                    wanted = self.steer_to(target, self.push(self.ai.combat_speed), dt);
                 }
             } else if (dest - at).with_y(0.0).length() > MOVER_THERE {
                 wanted = self.steer_to(dest, self.push(speed), dt);
@@ -4564,7 +4645,7 @@ impl Npc {
         if swims {
             return;
         }
-        if self.update_stagger(dt) {
+        if self.update_stagger(physics, dt) {
             return;
         }
         if self.update_use(dt) {
@@ -9080,6 +9161,22 @@ pub(crate) mod tests {
         assert!(people.npcs.iter().all(|n| n.alarm.is_none()));
     }
 
+    /// The side-steps are the rifle rows' clips, left then right, kept
+    /// for rebinding and not shared with any other action.
+    #[test]
+    fn the_side_steps_are_their_own_clips() {
+        let clips = FightClips {
+            side_steps: [Some(7), Some(8)],
+            ..FightClips::default()
+        };
+        assert_eq!(clips.all().filter(|c| [7, 8].contains(c)).count(), 2);
+        assert_eq!(FightClips::SIDE_STEPS, [0x4dd7_24db, 0x0405_b4ee]);
+        for h in FightClips::SIDE_STEPS {
+            assert!(![FightClips::PRONE_DOWN, FightClips::PRONE_UP].contains(&h));
+            assert!(!FightClips::AIM_SHUFFLES.contains(&h));
+        }
+    }
+
     /// The crouched shuffles are their own clips, kept for rebinding.
     #[test]
     fn the_crouched_shuffles_are_their_own() {
@@ -11633,6 +11730,31 @@ pub(crate) mod tests {
         assert_eq!(n.face, before);
     }
 
+    /// A driven stagger's step takes them where its clip's root has gone
+    /// since it began, wherever they are now, no faster than 30 m/s; the
+    /// up of the root is left to their fall.
+    #[test]
+    fn a_driven_stagger_moves_them_by_its_clip_s_root() {
+        let dt = 1.0 / 30.0;
+        let start = Vec3::new(5.0, 0.0, 5.0);
+        // 0.3 m back so far, 0.1 m of it still to go.
+        let walk = driven_walk(
+            start,
+            Vec3::new(0.0, 0.2, -0.3),
+            Vec3::new(5.0, 0.0, 4.8),
+            dt,
+        );
+        assert!(
+            (walk - Vec3::new(0.0, 0.0, -0.1 / (dt + 1e-4))).length() < 1e-3,
+            "{walk}"
+        );
+        // One step of it there exactly.
+        let moved = Vec3::new(5.0, 0.0, 4.8) + walk * dt;
+        assert!((moved.z - 4.7).abs() < 1e-3, "{moved}");
+        let far = driven_walk(start, Vec3::new(10.0, 0.0, 0.0), start, dt);
+        assert!((far.length() - m2_engine::on_foot::DRIVEN_MOST).abs() < 1e-3);
+    }
+
     /// Each of the three staggers has its four directions, once each.
     #[test]
     fn the_stagger_clips_are_the_tables_twelve_rows() {
@@ -11665,7 +11787,7 @@ pub(crate) mod tests {
         assert!(n.alive);
         assert!(n.stagger.is_none() && n.since_stagger.is_none());
         assert!(n.last_hit.is_none());
-        assert!(!n.update_stagger(0.1));
+        assert!(!n.update_stagger(&ground(), 0.1));
         // A blast's, too: hurt as by anything, and no stagger without
         // the clip.
         assert!(!n.hurt_by_blast(
