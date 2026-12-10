@@ -25,6 +25,7 @@ pub mod ai_plan;
 pub mod ai_plan_run;
 pub mod ai_sense;
 pub mod ai_target;
+pub mod aim_assist;
 pub mod aim_sweep;
 pub mod alarm_goal;
 pub mod ambience;
@@ -40,8 +41,10 @@ pub mod boat_attack;
 pub mod camera_blend;
 pub mod camera_focus;
 pub mod camera_shake;
+pub mod car_ahead;
 pub mod car_attack;
 pub mod car_driver;
+pub mod chatter_lines;
 pub mod collision_layers;
 pub mod crush;
 pub mod death;
@@ -50,14 +53,17 @@ pub mod disposer;
 pub mod durability;
 pub mod face_expression;
 pub mod face_graph;
+pub mod fake_wheel;
 pub mod gate;
 pub mod grapple;
+pub mod grapple_aim;
 pub mod gun_sounds;
 pub mod gunner_aim;
 pub mod hand_ik;
 pub mod heli_land;
 pub mod heli_pilot;
 pub mod hero_action;
+pub mod hibernation;
 pub mod hijack;
 pub mod human_state;
 pub mod ladder;
@@ -65,6 +71,7 @@ pub mod lights;
 pub mod lip_sync;
 pub mod material_anim;
 pub mod melee;
+pub mod mind_timers;
 pub mod model;
 pub mod motion;
 pub mod music_source;
@@ -76,6 +83,7 @@ pub mod osprey_mesh;
 pub mod pad_camera;
 pub mod part_runner;
 pub mod particles;
+pub mod partition;
 pub mod path_curve;
 pub mod path_move;
 pub mod path_search;
@@ -93,10 +101,12 @@ pub mod road_ring;
 pub mod run_over;
 pub mod scatter;
 pub mod sea;
+pub mod seat_aim;
 pub mod seats;
 pub mod social_use;
 pub mod sound_gears;
 pub mod sound_regions;
+pub mod sound_table;
 pub mod spawn_sound;
 pub mod stagger;
 pub mod stand_idle;
@@ -130,8 +140,8 @@ pub use model::{
     StateMessage,
 };
 pub use physics::{
-    Breakup, Character, CollisionShape, DebrisId, Driver, Loose, LoosePiece, Physics, RagdollId,
-    StaticKey, VehicleControls, VehicleId,
+    Breakup, Character, CollisionShape, DEBRIS_BODY_MIN, DEBRIS_POINT_GRAVITY, DebrisId, Driver,
+    Loose, LoosePiece, Physics, RagdollId, SentOff, StaticKey, VehicleControls, VehicleId,
 };
 pub use stream::{Frustum, World, WorldSettings, WorldStats};
 pub use technique::Technique;

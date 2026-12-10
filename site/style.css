@@ -137,6 +137,16 @@ h2 { font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase; margin:
 .seg-playable-with-gaps { background: var(--part); }
 .seg-not-yet { background: var(--miss); }
 .seg-unknown { background: var(--unk); }
+.disclaimer { margin: 0 0 14px; padding: 10px 12px; border-left: 3px solid var(--part); background: var(--bg); font-size: 14px; color: var(--muted); }
+.disclaimer b { color: var(--ink); }
+h3.pass { font-size: 14px; margin: 14px 0 8px; font-weight: 600; }
+h3.pass span { font-weight: 400; color: var(--muted); font-size: 13px; }
+.stack.slim { height: 14px; }
+details.runs { margin-top: 8px; font-size: 13.5px; }
+details.runs summary { cursor: pointer; color: var(--muted); }
+details.runs ul { list-style: none; padding: 0; margin: 8px 0 0; max-height: 320px; overflow-y: auto; }
+details.runs li { padding: 3px 0; border-bottom: 1px solid var(--line); }
+details.runs .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
 .legend { list-style: none; padding: 0; margin: 12px 0 0; display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; }
 .legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
 .legend b { font-family: ui-monospace, Consolas, monospace; margin-left: 4px; }
