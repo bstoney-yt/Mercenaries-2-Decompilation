@@ -158,7 +158,7 @@ the handlers are Traced.
 | — / `opendoor`, `closedoor` | 232, 225 | the person's driver | Door message to the vehicle (`vehicle_door.rs`). |
 | — / `CinematicStart`, `CinematicEnd` | 210 each | Lua `AnimationEvent` | Scripts wait on them. |
 | — / `releasegrenade` | 42 | weapon handler | Fires (throws) the held weapon. |
-| — / `destroyexplosiveprop` | 42 | (none found) | Open. |
+| — / `destroyexplosiveprop` | 42 | none | Does nothing: its hash (0xA22FBEA5) is built nowhere in the 360 program (the same search finds `createexplosiveprop`'s one use in the weapon handler) and no script in `vz.wad` names it. The item in hand goes with the throw instead. |
 | — / `reloadweapon` | 34 | weapon handler | The reload finishes (0x822853F8). |
 | — / `createexplosiveprop` | 23 | weapon handler | `Thrown_SpawnInHand`: a thrown item appears in the hand. |
 | — / `weaponcreatemag`, `weapondestroymag` | 18 each | weapon handler → `Weapon_OnAnimEvent` | The weapon moves to the left hand and back ([kit.md](kit.md)). |
@@ -170,7 +170,7 @@ the handlers are Traced.
 | — / `PickupWeapon` | 4 | weapon handler | Takes the pending pickup (+0x18) into the inventory. |
 | — / `weaponshowprimary`, `weaponhideprimary` | 1 each | weapon handler | Shows or hides the primary weapon (0x8227F508). |
 | — / `launchflare` | 1 | weapon handler | For a weapon of one firing kind (+0x26 bits 0x30 = 0x20): fires it and finishes its reload. |
-| — / `sound`, `createexplosiveprop3` | 1 each | (none found) | No handler matches; Open. |
+| — / `sound`, `createexplosiveprop3` | 1 each | none | No handler: `createexplosiveprop3`'s hash (0xF33BAB78) is built nowhere in the program; a bare `sound` with no category reaches no sound reader. |
 | `magazineA` / `weaponshowmag`, `weaponejectmag` | 18, 13 | weapon handler → `Weapon_OnAnimEvent` | Show or throw out the magazine. |
 | — / `weaponhidemag` | 0 | weapon handler | Hide the magazine (handled, unused here). |
 | `sound` / (123 names) | 3,301 | sound | The target's sound set. |
@@ -345,7 +345,6 @@ waist and has no average.
 
 - The names of partitions 0x2CA54698, 0x897F6A17 and 0x7467CD6E, and
   what uses 0x897F6A17.
-- Who reacts to `destroyexplosiveprop`, the bare `sound` name and
-  `createexplosiveprop3`, and how `AnimEvent_SpawnEffect` is reached.
+- How `AnimEvent_SpawnEffect` is reached.
 - What the camera classes do with `CameraA` and `CameraB`.
 - Whether a graph that is fading out still posts events.
