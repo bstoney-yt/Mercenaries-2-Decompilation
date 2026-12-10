@@ -1252,8 +1252,6 @@ and the `STILL` standing test, all on `main`.
 
 **Ragdolls and falls**
 - `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
-- Spawned people snap to the ground instead of falling from where they
-  are created (#727, #729); #735 ports the 360's drop.
 - Collapse knockdown: tested against the building's oriented box, with
   lines from the chest (#731).
 - Civilian casualty meter: the attacker passed to `ResolveCivCasualty` is
