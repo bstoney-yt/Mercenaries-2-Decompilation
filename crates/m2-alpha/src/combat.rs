@@ -4163,7 +4163,6 @@ impl Combat {
                 cooling: self.reload > 0.0,
                 throwing: self.throw_in.is_some(),
                 bashing: self.bash_in.is_some(),
-                to_throw: self.to_throw,
             })
         })
         .flatten();
@@ -4558,7 +4557,14 @@ impl Combat {
             }
             // From the 360 code (0x82284FA0): a gun's clip short of full,
             // rounds to spare, its shot timer run out, and her hands free:
-            // nothing thrown in them, not mid-throw or blow. A hand-held
+            // not mid-throw or blow. The gate reads only the gun in her
+            // hands and its holder (the gun's flags +0x26/+0x32, timer
+            // +0x2C, clip +0x30 against its template's +0x1C, the
+            // holder's +0x2C bits 0x10 and 0x20); a smoke the scripts
+            // handed her (`EquipDesignator`, 0x82290898) is a weapon of
+            // its own, so it holds back no reload of the rifle she has
+            // taken up and fires (OilCon050, nightly 2026-12-10: a smoke
+            // waiting to be thrown kept her empty rifle unloaded). A hand-held
             // gun's reload is her animation's (0x82285548, flag 0x1000):
             // the caller plays her class's reload clip and the change
             // lasts as long as it. Inferred: with no clip to play it
@@ -4568,8 +4574,7 @@ impl Combat {
                 && (trigger.reload || r.clip == 0)
                 && self.reload <= 0.0
                 && self.throw_in.is_none()
-                && self.bash_in.is_none()
-                && !self.to_throw =>
+                && self.bash_in.is_none() =>
             {
                 self.changing = Some(0.0);
                 self.sounds.push(Sound::Reload { set });
@@ -12304,6 +12309,23 @@ mod tests {
         assert_eq!(combat.launcher_rounds.map(|r| r.clip), Some(size));
     }
 
+    /// A smoke the scripts handed her, still to be thrown, is a weapon of
+    /// its own (0x82290898): the rifle she has taken up and emptied
+    /// changes its clip all the same (0x82284FA0 reads only the gun in
+    /// her hands), and the smoke is still hers to throw.
+    #[test]
+    fn a_smoke_waiting_to_be_thrown_holds_back_no_reload() {
+        let mut combat = Combat::default();
+        combat.carbine_only();
+        combat.take_ammo(Weapon::Rifle, 45);
+        combat.rifle_rounds.clip = 0;
+        combat.reload = 0.0;
+        combat.to_throw = true;
+        assert!(combat.change_clip(Trigger::default(), true, 0.1));
+        assert!(combat.changing.is_some());
+        assert!(combat.to_throw);
+    }
+
     #[test]
     fn the_rifle_changes_clips_when_asked_or_empty() {
         let mut combat = Combat::default();
@@ -12317,15 +12339,10 @@ mod tests {
         // Not while driving.
         assert!(!combat.change_clip(ask, false, 0.1));
         assert!(combat.changing.is_none());
-        // Nor (360 code, 0x82284FA0) before its shot timer has run out,
-        // nor with a designator in her hand to throw.
+        // Nor (360 code, 0x82284FA0) before its shot timer has run out.
         combat.reload = 0.05;
         assert!(!combat.change_clip(ask, true, 0.1));
         combat.reload = 0.0;
-        combat.to_throw = true;
-        assert!(!combat.change_clip(ask, true, 0.1));
-        combat.put_weapons_away();
-        assert!(!combat.to_throw);
         // Started: her reload clip is played for it (playtest 8).
         assert!(combat.change_clip(ask, true, 0.1));
         assert!(combat.changing.is_some());
@@ -13087,7 +13104,6 @@ pub struct ReloadGates {
     pub cooling: bool,
     pub throwing: bool,
     pub bashing: bool,
-    pub to_throw: bool,
 }
 
 /// The first gate that keeps an empty clip from being changed
@@ -13102,7 +13118,6 @@ pub fn reload_held_back(g: ReloadGates) -> Option<&'static str> {
         (g.cooling, "the gun's timer still running"),
         (g.throwing, "a throw under way"),
         (g.bashing, "a blow under way"),
-        (g.to_throw, "a designator to throw"),
     ]
     .into_iter()
     .find_map(|(held, why)| held.then_some(why))
@@ -13121,7 +13136,7 @@ mod reload_held_back_tests {
         assert_eq!(reload_held_back(open), None);
         let both = ReloadGates {
             designator: true,
-            to_throw: true,
+            bashing: true,
             ..open
         };
         assert_eq!(reload_held_back(both), Some("a designator in her hands"));
