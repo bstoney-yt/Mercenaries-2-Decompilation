@@ -162,6 +162,9 @@ pub struct Hud {
     pub pause_captured: Vec<crate::input::Control>,
     /// The pad, for the pause menu's joystick screen.
     pub pause_pad: crate::pause::PadReport,
+    /// Shift was held at the last frame fed to the HUD's movies
+    /// ([`crate::gamehud::shift_edge`]).
+    shift: bool,
 }
 
 impl std::fmt::Debug for Hud {
@@ -208,6 +211,7 @@ impl Hud {
             pause_settings: crate::pause::Settings::default(),
             pause_captured: Vec::new(),
             pause_pad: crate::pause::PadReport::default(),
+            shift: false,
         }
     }
 
@@ -282,6 +286,19 @@ impl Hud {
                     _ => None,
                 })
                 .collect();
+            // Shift comes only as a modifier change, never a key event.
+            // Focus lost lets it go (egui-winit clears its modifiers then
+            // without a change event).
+            for e in &input.events {
+                let now = match e {
+                    egui::Event::ModifiersChanged(m) => m.shift,
+                    egui::Event::WindowFocused(false) => false,
+                    _ => continue,
+                };
+                state
+                    .keys
+                    .extend(crate::gamehud::shift_edge(&mut self.shift, now));
+            }
         }
         if self.wait {
             game.update_and_wait(&self.ctx, state, Duration::from_secs(10));
@@ -734,10 +751,12 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
         // The game's own view (`MrxGuiSatelliteLayout`) once its HUD runs,
         // with the objective under it; ours until then.
         match game.filter(|_| info.playing) {
-            Some(game) => {
-                game.paint(&painter);
-                satellite_objective(&painter, screen, info, &text);
-            }
+            // The game's layout writes the target under its crosshair and
+            // that target's objective itself (`MrxGuiSatellite`: its
+            // `Target text` and `satdesc` boxes, bottom left, filled from
+            // `MrxGui.GetObjectiveDescription`), so nothing of ours goes
+            // over it.
+            Some(game) => game.paint(&painter),
             None => satellite(&painter, screen, info, view, &text),
         }
         return;
@@ -848,17 +867,8 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
             white,
         );
     }
-    if game.is_some() && (info.context_action.is_some() || info.action.is_some()) {
-        // The game's own prompt is up (`Context Action Text`).
-    } else if let Some(prompt) = &info.prompt {
-        use_prompt(prompt);
-    } else if let Some(name) = &info.can_enter
-        && info.driving.is_none()
-    {
-        use_prompt(&format!(
-            "get in the {}",
-            name.trim_start_matches("global_veh_")
-        ));
+    if let Some(what) = fallback_prompt(info, game.is_some()) {
+        use_prompt(&what);
     }
     // Down: nothing of ours. The game's player script (`PlayerDied`)
     // writes nothing on screen for a single player; it cancels the
@@ -868,6 +878,25 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
     if info.driving.is_none() {
         support(screen, &info.support, game.is_none(), &text);
     }
+}
+
+/// Our own line for what the use key does, while the game's HUD doesn't
+/// run (`game_hud` false). Once it runs, the engine's prompt goes to its
+/// `Context Action Text` widget ([`crate::action_prompt`]) and nothing of
+/// ours is drawn: before, our `E: get in the ...` still showed when the
+/// engine's prompt was held back (input locked, a cutscene, the support
+/// menu busy), where the game shows none.
+fn fallback_prompt(info: &HudInfo, game_hud: bool) -> Option<String> {
+    if game_hud {
+        return None;
+    }
+    if let Some(prompt) = &info.prompt {
+        return Some(prompt.clone());
+    }
+    info.can_enter
+        .as_ref()
+        .filter(|_| info.driving.is_none())
+        .map(|name| format!("get in the {}", name.trim_start_matches("global_veh_")))
 }
 
 /// Our own health bar, weapon line and crosshair, until the game's HUD
@@ -2059,6 +2088,32 @@ mod tests {
         ] {
             assert!(!all.iter().any(|t| t.contains(gone)), "{gone} in {all:?}");
         }
+    }
+
+    /// Our use-key line shows only without the game's HUD; with it the
+    /// engine's prompt is the HUD's to draw, and none shows when it is held
+    /// back (a cutscene, locked input).
+    #[test]
+    fn our_use_key_line_only_without_the_games_hud() {
+        let info = HudInfo {
+            playing: true,
+            can_enter: Some("global_veh_hondacrx".into()),
+            ..HudInfo::default()
+        };
+        assert_eq!(
+            fallback_prompt(&info, false).as_deref(),
+            Some("get in the hondacrx")
+        );
+        assert_eq!(fallback_prompt(&info, true), None);
+        let worded = HudInfo {
+            prompt: Some("Take Ammo".into()),
+            ..info
+        };
+        assert_eq!(
+            fallback_prompt(&worded, false).as_deref(),
+            Some("Take Ammo")
+        );
+        assert_eq!(fallback_prompt(&worded, true), None);
     }
 
     #[test]

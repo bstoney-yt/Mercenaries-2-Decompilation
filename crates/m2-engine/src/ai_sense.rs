@@ -178,7 +178,17 @@ pub fn sense(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SenseTable {
     records: Vec<(u32, SenseRecord, bool)>,
+    /// Those another mind's sighting call told it of
+    /// ([`SenseTable::tell_seen`]), with the seconds left that they count
+    /// as in sight (the percept's +0x64).
+    told: Vec<(u32, f32)>,
 }
+
+/// How long a sighting call makes its hearers count its target as in
+/// sight, seconds (0x822DE528's kind 0x18: the percept's +0x64 set to
+/// 0x820D3254, 0.9; while +0x64 is above 0 the percept's visibility is
+/// held at 1, 0x822DDF50).
+pub const TOLD_SEEN: f32 = 0.9;
 
 impl SenseTable {
     /// Its record of `who`.
@@ -191,9 +201,34 @@ impl SenseTable {
         self.get(who).is_some()
     }
 
-    /// Whether its last look at `who` found it.
+    /// Whether its last look at `who` found it, or a sighting call has
+    /// told it of `who` within [`TOLD_SEEN`].
     pub fn in_sight(&self, who: u32) -> bool {
-        self.records.iter().any(|r| r.0 == who && r.2)
+        self.records.iter().any(|r| r.0 == who && r.2) || self.told(who)
+    }
+
+    /// Whether a sighting call has told it of `who` within [`TOLD_SEEN`].
+    pub fn told(&self, who: u32) -> bool {
+        self.told.iter().any(|t| t.0 == who)
+    }
+
+    /// Another mind's sighting call names `who`, as `rec` from here
+    /// (0x822DE528, kind 0x18): its record of `who` is made if it has
+    /// none (0x822DBD60), and `who` counts as in sight for [`TOLD_SEEN`].
+    pub fn tell_seen(&mut self, who: u32, rec: SenseRecord) {
+        if !self.knows(who) {
+            self.merge(who, rec);
+            self.lose(who);
+        } else if let Some(r) = self.records.iter_mut().find(|r| r.0 == who) {
+            r.1.since_update = 0.0;
+        }
+        if !self.knows(who) {
+            return;
+        }
+        match self.told.iter_mut().find(|t| t.0 == who) {
+            Some(t) => t.1 = TOLD_SEEN,
+            None => self.told.push((who, TOLD_SEEN)),
+        }
     }
 
     /// Merges a query's result into its record of `who`, new or not
@@ -225,11 +260,18 @@ impl SenseTable {
             r.1.since_update += dt;
         }
         self.records.retain(|r| r.1.since_update <= r.1.lifetime);
+        for t in &mut self.told {
+            t.1 -= dt;
+        }
+        let records = &self.records;
+        self.told
+            .retain(|t| t.1 > 0.0 && records.iter().any(|r| r.0 == t.0));
     }
 
     /// Drops them all, as when the mind is reset (0x822F8A10).
     pub fn forget_all(&mut self) {
         self.records.clear();
+        self.told.clear();
     }
 
     /// Whom it has records of.
@@ -237,9 +279,13 @@ impl SenseTable {
         self.records.iter().map(|r| r.0)
     }
 
-    /// Whom its last looks found.
+    /// Whom its last looks found, and whom a sighting call has told it
+    /// of ([`SenseTable::told`]).
     pub fn sighted(&self) -> impl Iterator<Item = u32> + '_ {
-        self.records.iter().filter(|r| r.2).map(|r| r.0)
+        self.records
+            .iter()
+            .filter(|r| r.2 || self.told(r.0))
+            .map(|r| r.0)
     }
 }
 
@@ -319,6 +365,23 @@ mod tests {
             scale: 1.0,
             threshold: 0.0,
         }
+    }
+
+    // 0x822DE528 kind 0x18 with 0x822DDF50: a sighting call makes its
+    // target count as in sight for 0.9 s, its record made if need be.
+    #[test]
+    fn a_sighting_call_holds_its_target_in_sight_for_0_9_s() {
+        let rec = sense(&block(), &her(Vec3::new(0.0, 0.0, 10.0)), false, true).unwrap();
+        let mut t = SenseTable::default();
+        t.tell_seen(7, rec);
+        assert!(t.knows(7) && t.in_sight(7) && t.told(7));
+        assert_eq!(t.sighted().collect::<Vec<_>>(), [7]);
+        t.tick(0.5);
+        assert!(t.in_sight(7));
+        t.tick(0.5);
+        assert!(!t.in_sight(7) && t.knows(7));
+        t.forget_all();
+        assert!(!t.told(7));
     }
 
     fn her(at: Vec3) -> Subject {
