@@ -39,7 +39,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
 | [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
-| [U3](#u3) | Aspect ratios: two scaling paths (Flash "show all" and widget correction) never compared across ratios | Visual | P2 | Footage |
+| [U3](#u3) | Movie fit is the 360's "exact fit" (2026-12-10); left: loading screens' own fit, and a play check at other ratios | Visual | P3 | Footage |
 | [U4](#u4) | Native HUD text animation and clock wipes drawn whole | Visual | P2 | Data, footage |
 | [U5](#u5) | PDA buttons and mouse clicks not reaching the PDA in play (last audited 2026-10-21) | Functional bug | P2 | Play check |
 | [A8](#a8) | Decoder residuals: wavelet seam steps on 14 clips, unknown header fields | Visual | P3 | Data, Ghidra |
@@ -1071,6 +1071,24 @@ reported there.
    becomes an automated screenshot test.
 8. **Risk:** Low. Guard it with all five resolutions on every change, so
    one ratio isn't fixed by breaking another.
+
+**Update 2026-12-10.** The movie fit is now known from the 360 code.
+`GuiMovie_Update` (0x823831F0) sets every movie the game loads to scale
+mode 2 through the view's +0x58 slot. Scaleform's `Stage.scaleMode`
+setter (0x827654B8) uses the same slot, and its getter (0x827651B8)
+names mode 2 "exactFit". No movie of the game sets `Stage.scaleMode`
+(a search of the decoded movies). So every movie is stretched over its
+widget's box at any screen shape, and "show all" was wrong. The PC
+pause-menu footage already showed that stretch. The port now does this
+for every movie (`gamehud::exact_fit`, tested at the five resolutions
+above). Stages by size: 40 movies 1280 x 720 (no change at 16:9), 10
+menus 850 x 720 (at 16:9 these were pillarboxed 850 px wide with 215 px
+bars and now fill the screen), one 640 x 480 and four 550 x 400. Native
+widgets keep their anchor correction, so at ratios other than 16:9 the
+Flash movies stretch while the native boxes keep their shape, as the
+360 code has it. Not covered: the loading screen's movie
+(`loading.rs`, still drawn with its shape kept) goes through another
+path, not traced.
 
 ### U4
 
