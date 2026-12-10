@@ -494,6 +494,13 @@ pub struct Templates {
     pub fake_masses: HashMap<u32, crate::durability::FakeMass>,
     /// The game's damage table, if found.
     pub damage: Option<DamageTable>,
+    /// The `DamageKey` people's templates give (name hash; 0 for none):
+    /// the damage table's column a prop a person bumps into takes
+    /// ([`crate::durability::person_key`]).
+    pub person_key: u32,
+    /// Each template's `DamageKey` (name hash), by id, where it names one
+    /// ([`crate::durability::damage_keys`]).
+    pub damage_keys: HashMap<u32, u32>,
     /// The particle and sound tables ([`crate::tuning::KeyTable`]).
     pub particle_table: Option<crate::tuning::KeyTable>,
     pub sound_table: Option<crate::tuning::KeyTable>,
@@ -1427,6 +1434,8 @@ impl Templates {
             modifiers: crate::durability::modifier_keys(&db),
             buoyancy: crate::durability::buoyancy(&db),
             fake_masses: crate::durability::fake_masses(&db),
+            person_key: crate::durability::person_key(&db),
+            damage_keys: crate::durability::damage_keys(&db),
             health: crate::tuning::healths(&db),
             speeds: crate::tuning::human_speeds(&db),
             swim_speeds: crate::tuning::human_swim_speeds(&db),

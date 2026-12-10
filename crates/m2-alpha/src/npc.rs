@@ -7697,6 +7697,7 @@ impl People {
                 .unwrap_or_default();
             npc.character.radius = npc.motion.capsule_radius;
             npc.character.strength = npc.motion.strength;
+            npc.character.mass = npc.motion.mass;
             npc.character.height = npc
                 .motion
                 .capsule_height
@@ -8283,6 +8284,9 @@ impl People {
     /// (`Ai.Goal` `PathMove`, or `MoveTo` a point): they run it, then stand
     /// at its end. One not yet in play runs it when they come.
     pub fn walk(&mut self, entity: u32, route: Vec<Vec3>) {
+        // The mover's trail keeps the path's points at least √0.3 m apart
+        // ([`m2_engine::path_trail::spaced`]).
+        let route = m2_engine::path_trail::spaced(&route);
         if route.is_empty() {
             return;
         }
@@ -12466,6 +12470,16 @@ pub(crate) mod tests {
             n.sees(&physics, Vec3::new(0.0, 1.6, 27.0), false),
             "this side of it"
         );
+    }
+
+    // 0x822E53C0: a path sent by the scripts goes into the mover's trail
+    // point by point, one within √0.3 m of the last left out.
+    #[test]
+    fn a_route_the_scripts_send_keeps_its_points_spaced() {
+        let mut people = People::default();
+        let a = Vec3::new(0.0, 0.0, 10.0);
+        people.walk(1, vec![a, a + Vec3::X * 0.2, Vec3::new(3.0, 0.0, 12.0)]);
+        assert_eq!(people.routes[&1], [a, Vec3::new(3.0, 0.0, 12.0)]);
     }
 
     // Playtest 8: the villa's waves stuck outside, on walls their paths

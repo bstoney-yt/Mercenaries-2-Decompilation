@@ -68,6 +68,16 @@ pub const GRAVITY: f32 = 9.81;
 /// (0, -9, 0); its broadphase from the two vectors after it (+-4096 across,
 /// +-1000 up).
 pub const WORLD_GRAVITY: f32 = 9.0;
+/// A thrown item's pull, m/s² downward, its `WeaponThrown` record's
+/// `GravityScale` `scale`: the world's ([`WORLD_GRAVITY`]) and the force
+/// `GravityScale_ApplyForces` (0x82299110) lays on every
+/// `RuntimeProjectileThrown` each frame, mass × 9.8 × (1 − scale) upward.
+/// At the default scale 2.0 ([`crate::weapons::DEFAULT_GRAVITY_SCALE`]),
+/// 18.8.
+pub fn thrown_gravity(scale: f32) -> f32 {
+    WORLD_GRAVITY + 9.8 * (scale - 1.0)
+}
+
 /// The gravity the 360 car code pulls with where it works its own, m/s²
 /// (the constant at 0x82DE8C30, -10, that the gravity factor's pull at
 /// 0x8219EE4C and 14 other physics routines read).
@@ -674,6 +684,12 @@ impl LoosePiece {
         self.extent().length()
     }
 
+    /// Too small for a body of its own when it breaks off: its box's
+    /// longest side under [`SMALL_PIECE`].
+    pub fn is_small(&self) -> bool {
+        self.extent().max_element() < SMALL_PIECE
+    }
+
     /// Its box's sides along its node's axes, metres.
     pub fn extent(&self) -> Vec3 {
         let b = self.shape.compute_local_aabb();
@@ -906,6 +922,15 @@ pub struct Breakup {
     /// Model space.
     pub points: Vec<Vec3>,
 }
+
+/// The least a broken-off piece's box measures along its longest side
+/// for the piece to get a body, metres: from the 360 code, the debris
+/// set-up (0x823FD540) against 0.25 (0x820DABDC).
+pub const SMALL_PIECE: f32 = 0.25;
+/// How fast a piece without a body gains speed downward, m/s² (0x8218B8D0:
+/// -9 at 0x820F98CC, nothing across): the world's own pull
+/// ([WORLD_GRAVITY]). From the 360 code.
+pub const SMALL_PIECE_FALL: f32 = 9.0;
 
 /// How heavy a broken-off piece is for the room its box takes, kg/m³
 /// (stone; its boxes are loose fits, so less than stone's 2,500).
@@ -2812,11 +2837,60 @@ pub struct Character {
     /// template's `_HumanPhysics` `CharacterStrength` ([`CHARACTER_STRENGTH`]
     /// by default), the proxy's ([`Physics::move_character`]).
     pub strength: f32,
+    /// Its `_HumanPhysics` `Mass`, kg: the proxy's character mass (100
+    /// on every person template, from samples).
+    pub mass: f32,
     /// Standing still on the ground after its last move: how far below
     /// its middle the ground was then ([`Physics::move_character`] keeps
     /// it where it is while that holds).
     pub rest: Option<f32>,
 }
+
+/// How far over and under her feet [`Physics::stand_on`] looks for what
+/// she stands on, metres (invented: the controller holds her a hair off
+/// the ground).
+const STAND_PROBE: f32 = 0.1;
+
+/// What a person's walk did to a body it met this step
+/// ([`Physics::push_met`]).
+#[derive(Clone, Copy, Debug)]
+struct Met {
+    impulse: Vec3,
+    at: Vec3,
+    /// The largest event of the step's contacts with the body.
+    event: Option<crate::run_over::Event>,
+    point: Vec3,
+    walk: Vec3,
+    mass: f32,
+    person: Vec3,
+    body_speed: f32,
+}
+
+/// A person's proxy meeting a loose prop: the collision event its
+/// contact callbacks post (0x82178AD8, [`crate::run_over::Touch::event`]),
+/// on a new contact (0x82176830) and on each step it pushes the body
+/// (0x82176520, an impulse over [`BUMP_PUSH`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PersonBump {
+    /// The body met, one of the loose props' pieces.
+    pub debris: DebrisId,
+    /// The event (its size and closing speed).
+    pub event: crate::run_over::Event,
+    /// Where they met.
+    pub at: Vec3,
+    /// The person's place (feet) when they met: who it was.
+    pub person: Vec3,
+    /// The person's walk and mass.
+    pub velocity: Vec3,
+    pub mass: f32,
+    /// The body's own speed (m/s): the crash step's "other side moves"
+    /// ([`crate::run_over::OTHER_SPEED`]).
+    pub body_speed: f32,
+}
+
+/// The push impulse over which the proxy's object-interaction callback
+/// (0x82176520) posts the event: 1e-4 (0x820B7A44).
+pub const BUMP_PUSH: f32 = 1e-4;
 
 /// `CharacterStrength` where the template gives none (0x820F8C98, read by
 /// 0x823EAE98).
@@ -2836,6 +2910,7 @@ impl Character {
             hold: 0.0,
             slope_limit: MAX_SLOPE,
             strength: CHARACTER_STRENGTH,
+            mass: 100.0,
             rest: None,
         }
     }
@@ -4289,7 +4364,16 @@ pub struct Physics {
     /// People's pushes on moving bodies, met in
     /// [`move_character`](Self::move_character) and given at the next
     /// [`step`](Self::step): each body's impulse and where.
-    pushes: std::sync::Mutex<HashMap<r::RigidBodyHandle, (Vec3, Vec3)>>,
+    pushes: std::sync::Mutex<HashMap<r::RigidBodyHandle, Met>>,
+    /// People's weight on the moving bodies they stand on, given at the
+    /// next [`step`](Self::step): each body, the impulse and where.
+    weights: std::sync::Mutex<Vec<(r::RigidBodyHandle, Vec3, Vec3)>>,
+    /// The bodies people were pushing at the last step: a meeting with
+    /// one of them is no new contact.
+    pushed: std::collections::HashSet<r::RigidBodyHandle>,
+    /// People's first meetings with loose props since they were last
+    /// taken ([`take_person_bumps`](Self::take_person_bumps)).
+    bumps: Vec<PersonBump>,
     /// Props that are bodies of their own from the start
     /// ([`add_prop_body`](Self::add_prop_body)): each sleeps by the 360's
     /// rule ([`Rest`]), as a tank's body does.
@@ -4386,6 +4470,9 @@ impl Physics {
             debris: Vec::new(),
             next_system: 0,
             pushes: std::sync::Mutex::new(HashMap::new()),
+            pushed: std::collections::HashSet::new(),
+            weights: std::sync::Mutex::new(Vec::new()),
+            bumps: Vec::new(),
             prop_rest: HashMap::new(),
             prop_before: HashMap::new(),
             prop_sleep: Vec::new(),
@@ -5183,6 +5270,17 @@ impl Physics {
 
     /// As [`add_debris`](Self::add_debris), a piece a building broke
     /// into: [`RUBBLE`], which lands on the world and nothing else.
+    ///
+    /// From the 360 code: pieces of one break-up don't meet each other
+    /// either. The debris body's collision group (vtable slot +0x104,
+    /// 0x8218B818) is set from its physics record, 1 to 30, when its
+    /// template's `_DebrisPhysics` `UseLimitedCollision` is set (the
+    /// default, and every debris template read), and Havok's group filter
+    /// keeps bodies of one group apart (inferred: the group is the same
+    /// for the pieces of one model).
+    ///
+    /// A piece under [`SMALL_PIECE`] across has no body at all
+    /// ([`add_small_piece`](Self::add_small_piece)).
     pub fn add_rubble(
         &mut self,
         piece: &LoosePiece,
@@ -5190,6 +5288,13 @@ impl Physics {
         velocity: Vec3,
         spin: Vec3,
     ) -> DebrisId {
+        if piece.is_small() {
+            // It starts at its parent's velocity: a building's or a
+            // fixed prop's, none. No blast reaches it (Havok's explosion
+            // pushes bodies only), so whatever throw it was given here
+            // goes unused: it drops where it broke off.
+            return self.add_small_piece(piece, at, Vec3::ZERO);
+        }
         self.add_piece(
             piece,
             at,
@@ -5205,6 +5310,37 @@ impl Physics {
                 r::InteractionTestMode::And,
             ),
         )
+    }
+
+    /// A broken-off piece too small for a body ([`LoosePiece::is_small`]).
+    ///
+    /// From the 360 code: such a piece goes on a list of its own
+    /// (0x823FD540) that the physics step moves each tick (0x82153238 to
+    /// 0x8218B8D0): its velocity (its `InitialVelocity`'s
+    /// `LinearVelocity`, set when the spawn completes to its parent's
+    /// linear velocity, 0x8220A9A8, its spin none) gains
+    /// [`SMALL_PIECE_FALL`] down a second, then it
+    /// moves by it. It meets nothing, doesn't turn, and is only kept
+    /// inside the world's box (0x8227A028) until its object goes.
+    /// Here a body that meets nothing, can't turn, and falls as fast.
+    pub fn add_small_piece(&mut self, piece: &LoosePiece, at: Mat4, velocity: Vec3) -> DebrisId {
+        let (_, rotation, translation) = at.to_scale_rotation_translation();
+        let body = self.world.insert_body(
+            r::RigidBodyBuilder::dynamic()
+                .pose(pose(translation, rotation.normalize()))
+                .linvel(vector(velocity))
+                .lock_rotations(),
+        );
+        let collider = r::ColliderBuilder::new(piece.shape.clone())
+            .mass(piece.mass)
+            .collision_groups(r::InteractionGroups::new(
+                RUBBLE,
+                r::Group::NONE,
+                r::InteractionTestMode::And,
+            ));
+        insert_collider(&mut self.world, collider, Some(body));
+        self.debris.push(Some(body));
+        DebrisId(self.debris.len() - 1)
     }
 
     /// A whole prop as a loose body of its own from the start, at rest,
@@ -7087,6 +7223,14 @@ impl Physics {
     pub fn helicopter_airborne(&self, id: VehicleId) -> Option<bool> {
         let v = self.vehicles.get(id.0).and_then(Option::as_ref)?;
         v.rotor.as_ref().map(|r| r.state.ground <= 0.5)
+    }
+
+    /// A helicopter's rotor speed, of full (0 to 1); `None` for anything
+    /// else. What it pushes plants with ([`crate::foliage_push::HeliPush`];
+    /// inferred: the 360's sim +0x3C, 0x8218BAD0).
+    pub fn rotor_speed(&self, id: VehicleId) -> Option<f32> {
+        let v = self.vehicles.get(id.0).and_then(Option::as_ref)?;
+        v.rotor.as_ref().map(|r| r.state.spin)
     }
 
     /// Whether a vehicle stands on the ground as the 360's
@@ -9635,8 +9779,8 @@ impl Physics {
     /// speed into the body at the body's mass.
     fn push_met(
         &self,
-        strength: f32,
-        walk: Vec3,
+        (strength, mass): (f32, f32),
+        (from, walk): (Vec3, Vec3),
         hits: &[(r::ColliderHandle, Vec3, Vec3)],
         dt: f32,
     ) {
@@ -9656,14 +9800,39 @@ impl Physics {
                 continue;
             };
             let way = -Vec3::new(n.x, 0.0, n.z).normalize_or_zero();
-            let closing = flat.dot(way) - vec3(b.velocity_at_point(vector(at))).dot(way);
+            let point = vec3(b.velocity_at_point(vector(at)));
+            let closing = flat.dot(way) - point.dot(way);
             if closing <= 0.0 {
                 continue;
             }
             let impulse = (b.mass() * closing).min(strength * dt);
-            let entry = pushes.entry(h).or_insert((Vec3::ZERO, at));
-            if impulse > entry.0.length() {
-                *entry = (way * impulse, at);
+            let event = crate::run_over::Touch {
+                person_mass: mass,
+                person_velocity: flat,
+                body_mass: b.mass(),
+                body_velocity: point,
+                normal: n,
+            }
+            .event();
+            let entry = pushes.entry(h).or_insert(Met {
+                impulse: Vec3::ZERO,
+                at,
+                event: None,
+                point: at,
+                walk: flat,
+                mass,
+                person: from,
+                body_speed: vec3(b.linvel()).length(),
+            });
+            if impulse > entry.impulse.length() {
+                entry.impulse = way * impulse;
+                entry.at = at;
+            }
+            if let Some(e) = event
+                && entry.event.is_none_or(|was| e.size > was.size)
+            {
+                entry.event = Some(e);
+                entry.point = at;
             }
         }
     }
@@ -9675,11 +9844,81 @@ impl Physics {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for (h, (impulse, at)) in pushes {
+        for (&h, m) in &pushes {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.apply_impulse_at_point(vector(m.impulse), vector(m.at), true);
+            }
+            // A new contact (0x82176830) or a push (0x82176520) posts the
+            // event (0x82178AD8) where it is over 1.
+            let new = !self.pushed.contains(&h);
+            if (new || m.impulse.length() > BUMP_PUSH)
+                && let Some(event) = m.event
+                && let Some(d) = self.debris.iter().position(|x| *x == Some(h)).map(DebrisId)
+            {
+                self.bumps.push(PersonBump {
+                    debris: d,
+                    event,
+                    at: m.point,
+                    person: m.person,
+                    velocity: m.walk,
+                    mass: m.mass,
+                    body_speed: m.body_speed,
+                });
+            }
+        }
+        self.pushed = pushes.into_keys().collect();
+        let weights = std::mem::take(
+            self.weights
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (h, impulse, at) in weights {
             if let Some(b) = self.world.bodies.get_mut(h) {
                 b.apply_impulse_at_point(vector(impulse), vector(at), true);
             }
         }
+    }
+
+    /// A person of `mass` kg, falling at `gravity`, standing at `feet` on
+    /// what is under them: a moving body there takes their weight for the
+    /// `dt` at the point they stand on (kept for the next
+    /// [`step`](Self::step)).
+    ///
+    /// From the 360 code: the proxy is given the `_HumanPhysics` `Mass` as
+    /// its character mass (0x82176F38, cinfo +0x60, the member the
+    /// binary's reflection names `characterMass`, 0x8200E3EC). Inferred:
+    /// what the proxy's solver (Havok library code, not decoded) does with
+    /// it, taken as that mass's weight pressed down on the body it
+    /// stands on.
+    fn stand_on(&self, feet: Vec3, mass: f32, gravity: f32, dt: f32) {
+        if mass <= 0.0 {
+            return;
+        }
+        let ray = r::Ray::new(vector(feet + Vec3::Y * STAND_PROBE), vector(Vec3::NEG_Y));
+        let Some((handle, hit)) = self
+            .world
+            .query_pipeline_with_filter(walkers())
+            .cast_ray_and_get_normal(&ray, 2.0 * STAND_PROBE, true)
+        else {
+            return;
+        };
+        let Some(h) = self.world.colliders.get(handle).and_then(|c| c.parent()) else {
+            return;
+        };
+        if !self.world.bodies.get(h).is_some_and(|b| b.is_dynamic()) {
+            return;
+        }
+        let at = feet + Vec3::Y * (STAND_PROBE - hit.time_of_impact);
+        self.weights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((h, Vec3::NEG_Y * mass * gravity * dt, at));
+    }
+
+    /// People's first meetings with loose props since the last call
+    /// ([`PersonBump`]).
+    pub fn take_person_bumps(&mut self) -> Vec<PersonBump> {
+        std::mem::take(&mut self.bumps)
     }
 
     /// Moves `character` for `dt` seconds: horizontally at `walk` (m/s; its
@@ -9773,7 +10012,20 @@ impl Physics {
                 Some(if flat.dot(walk) > 0.0 { -flat } else { flat })
             })
             .collect();
-        self.push_met(character.strength, walk, &hits, dt);
+        self.push_met(
+            (character.strength, character.mass),
+            (character.position + vec3(movement.translation), walk),
+            &hits,
+            dt,
+        );
+        if movement.grounded {
+            self.stand_on(
+                character.position + vec3(movement.translation),
+                character.mass,
+                character.gravity,
+                dt,
+            );
+        }
         let moved = vec3(movement.translation);
         character.position += moved;
         character.grounded = movement.grounded;
@@ -9983,6 +10235,15 @@ mod tests {
         }
         assert_eq!(grid, most);
         assert!(most >= crate::sea::surface(0.0, far.x, far.z, t));
+    }
+
+    // GravityScale_ApplyForces (0x82299110): the world's 9.0 and
+    // 9.8 x (scale - 1); at the default 2.0, 18.8.
+    #[test]
+    fn thrown_items_fall_by_their_gravity_scale() {
+        assert!((thrown_gravity(2.0) - 18.8).abs() < 1e-4);
+        assert!((thrown_gravity(1.0) - WORLD_GRAVITY).abs() < 1e-6);
+        assert!((thrown_gravity(0.5) - 4.1).abs() < 1e-4);
     }
 
     /// A ramp of `deg` degrees from x 0 (flat ground before it) and a
@@ -16069,6 +16330,61 @@ mod tests {
         assert!(none < 0.05, "no strength, no push: {none}");
     }
 
+    // 0x82178AD8 (through `run_over::Touch`): walking at 2 m/s into a
+    // still 20 kg box, her side has the more energy, so the event is
+    // 0.5 x sqrt(100) x 2^2 = 20 at the first contact. Pushing on posts
+    // again only while the closing speed keeps it over 1, not every step.
+    #[test]
+    fn a_person_bumping_a_prop_posts_the_proxy_s_event() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 100.0);
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.4), 20.0);
+        let prop = p.add_prop_body(
+            &piece,
+            Mat4::from_translation(Vec3::new(1.5, 0.4, 0.0)),
+            false,
+        );
+        for _ in 0..30 {
+            p.step(DT);
+        }
+        let mut c = Character::new(Vec3::ZERO);
+        let mut bumps = Vec::new();
+        for _ in 0..120 {
+            p.move_character(&mut c, Vec3::X * 2.0, None, DT);
+            p.step(DT);
+            bumps.extend(p.take_person_bumps());
+        }
+        assert!(!bumps.is_empty() && bumps.len() < 40, "{bumps:?}");
+        assert!(bumps.iter().all(|b| b.debris == prop));
+        assert!((bumps[0].event.size - 20.0).abs() < 3.0, "{bumps:?}");
+        assert!((bumps[0].event.closing - 2.0).abs() < 0.3, "{bumps:?}");
+        assert!(bumps[0].body_speed < 0.5, "{bumps:?}");
+        assert!(bumps.iter().all(|b| b.event.size > crate::run_over::POSTED));
+    }
+    #[test]
+    fn a_person_s_weight_presses_on_the_body_under_her() {
+        let run = |mass: f32| {
+            let mut p = Physics::new();
+            let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(1.0, 0.1, 1.0), 200.0);
+            let deck = p.add_prop_body(&piece, Mat4::from_translation(Vec3::Y * 5.0), false);
+            p.set_debris_gravity(deck, 0.0);
+            p.step(DT);
+            let mut c = Character {
+                mass,
+                ..Character::new(Vec3::new(0.0, 5.12, 0.0))
+            };
+            for _ in 0..20 {
+                p.move_character(&mut c, Vec3::ZERO, None, DT);
+                p.step(DT);
+            }
+            p.debris_velocity(deck).unwrap().0.y
+        };
+        let none = run(0.0);
+        assert!(none.abs() < 0.05, "no weight, no sinking: {none}");
+        let weighed = run(100.0);
+        assert!(weighed < -0.5, "100 kg on 200 kg sinks it: {weighed}");
+    }
+
     #[test]
     fn a_car_knocks_a_loose_pole_over_and_ploughs_on() {
         let mut p = Physics::new();
@@ -16156,6 +16472,49 @@ mod tests {
         );
         p.remove_debris(d);
         assert!(p.debris_place(d).is_none());
+    }
+
+    #[test]
+    fn a_piece_too_small_for_a_body_falls_through_without_turning() {
+        let mut p = ready();
+        p.step(DT);
+        let chip = |half: f32| LoosePiece {
+            node: Some(3),
+            shape: r::SharedShape::cuboid(half, 0.05, 0.05),
+            mass: 2.0,
+            material: BodyMaterial::DEBRIS,
+            from_model: Mat4::IDENTITY,
+        };
+        // 0.24 m long: no body; 0.26 m: one.
+        assert!(chip(0.12).is_small());
+        assert!(!chip(0.13).is_small());
+        // Thrown by a blast: no matter, it drops where it broke off.
+        let thrown = p.add_rubble(
+            &chip(0.12),
+            Mat4::from_translation(Vec3::new(5.0, 2.0, 0.0)),
+            Vec3::X * 7.0,
+            Vec3::Y * 5.0,
+        );
+        // Started moving (a parent that moved): it keeps that across.
+        let d = p.add_small_piece(&chip(0.12), Mat4::from_translation(Vec3::Y * 2.0), Vec3::X);
+        let steps = 60;
+        for _ in 0..steps {
+            p.step(DT);
+        }
+        let t = steps as f32 * DT;
+        let (velocity, spin) = p.debris_velocity(d).unwrap();
+        // 9 m/s² down, nothing across, no turn, through the ground.
+        assert!(
+            (velocity.y + SMALL_PIECE_FALL * t).abs() < 0.05,
+            "{velocity}"
+        );
+        assert!((velocity.x - 1.0).abs() < 1e-3, "{velocity}");
+        assert_eq!(spin, Vec3::ZERO);
+        let (dropped, _) = p.debris_velocity(thrown).unwrap();
+        assert_eq!((dropped.x, dropped.z), (0.0, 0.0), "{dropped}");
+        let at = p.debris_place(d).unwrap();
+        assert!(at.w_axis.y < 0.0, "fell through the ground: {}", at.w_axis);
+        assert_eq!(Quat::from_mat4(&at), Quat::IDENTITY);
     }
 
     #[test]
