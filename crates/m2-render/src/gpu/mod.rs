@@ -386,8 +386,19 @@ struct Material {
 }
 
 /// Most textures a frame's materials can use at once: the size of the
-/// texture array they are drawn with ([`TextureSlots`]).
+/// texture array they are drawn with ([`TextureSlots`]), where the GPU
+/// allows an array that long (see [`texture_capacity`]).
 const MAX_TEXTURES: u32 = 1 << 16;
+
+/// The texture array's length on a GPU whose binding arrays hold at most
+/// `limit` elements a stage (textures and samplers together):
+/// [`MAX_TEXTURES`], or fewer on a GPU that allows fewer (phones; wgpu
+/// takes the least of Vulkan's update-after-bind limits).
+fn texture_capacity(limit: u32) -> u32 {
+    MAX_TEXTURES
+        .min(limit.saturating_sub(SAMPLERS as u32))
+        .max(1)
+}
 
 /// The places textures hold in the texture array every material draws
 /// from, kept while any material uses them. Place 0 is the white
@@ -405,6 +416,8 @@ const MAX_TEXTURES: u32 = 1 << 16;
 struct TextureSlots<V> {
     /// Per place: its texture, view and the materials' holds on it.
     slots: Vec<Option<(Option<TextureHandle>, V, u32)>>,
+    /// The array's length: the most places there are.
+    capacity: u32,
     by_handle: FastMap<TextureHandle, u32>,
     free: Vec<u32>,
     /// A place was given a new texture since the array was last bound.
@@ -412,9 +425,10 @@ struct TextureSlots<V> {
 }
 
 impl<V: Clone> TextureSlots<V> {
-    fn new(white: V) -> Self {
+    fn new(white: V, capacity: u32) -> Self {
         Self {
             slots: vec![Some((None, white, u32::MAX))],
+            capacity,
             by_handle: FastMap::default(),
             free: Vec::new(),
             changed: true,
@@ -433,10 +447,13 @@ impl<V: Clone> TextureSlots<V> {
             }
             return slot;
         }
-        if self.free.is_empty() && self.slots.len() >= MAX_TEXTURES as usize {
-            // The array is full: drawn with the stand-in (never seen: a
-            // frame holds a few thousand).
-            eprintln!("textures: more than {MAX_TEXTURES} in use, one drawn white");
+        if self.free.is_empty() && self.slots.len() >= self.capacity as usize {
+            // The array is full: drawn with the stand-in (never seen at
+            // the full length: a frame holds a few thousand).
+            eprintln!(
+                "textures: more than {} in use, one drawn white",
+                self.capacity
+            );
             return 0;
         }
         let entry = Some((Some(handle), view(), 1));
@@ -744,10 +761,10 @@ fn sampler_index(desc: &MaterialDesc) -> u32 {
 
 /// The material maps' group layout: the texture array, then every sampler
 /// [`sampler_index`] can pick.
-fn maps_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+fn maps_layout_entries(textures: u32) -> [wgpu::BindGroupLayoutEntry; 2] {
     [
         wgpu::BindGroupLayoutEntry {
-            count: std::num::NonZeroU32::new(MAX_TEXTURES),
+            count: std::num::NonZeroU32::new(textures),
             ..texture_entry(0)
         },
         wgpu::BindGroupLayoutEntry {
@@ -1217,7 +1234,9 @@ impl WgpuBackend {
         // Every material's textures, and the samplers (see `TextureSlots`).
         let maps_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material maps"),
-            entries: &maps_layout_entries(),
+            entries: &maps_layout_entries(texture_capacity(
+                device.limits().max_binding_array_elements_per_shader_stage,
+            )),
         });
         // Depth beneath and colour to mirror, for water: copies of the
         // depth buffer and the world's target made before the first water
@@ -1505,7 +1524,10 @@ impl WgpuBackend {
         let post = post::Post::new(&device, output, width, height, &depth.view);
         Self {
             material_records: Self::materials(&device, &material_layout, 1),
-            texture_slots: TextureSlots::new(white.clone()),
+            texture_slots: TextureSlots::new(
+                white.clone(),
+                texture_capacity(device.limits().max_binding_array_elements_per_shader_stage),
+            ),
             maps_group: Self::maps_group(&device, &maps_layout, &[&white], &samplers),
             maps_layout,
             adapter,
@@ -3021,6 +3043,15 @@ async fn open(
         })
         .await
         .map_err(device_error)?;
+    // The materials' texture array as long as the adapter allows (a phone
+    // may allow fewer than MAX_TEXTURES; asking for more fails the device).
+    let textures = texture_capacity(adapter.limits().max_binding_array_elements_per_shader_stage);
+    if textures < MAX_TEXTURES {
+        eprintln!(
+            "gpu: {} allows {textures} textures in the materials' array (of {MAX_TEXTURES})",
+            adapter.get_info().name
+        );
+    }
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("m2"),
@@ -3035,7 +3066,7 @@ async fn open(
             required_limits: wgpu::Limits {
                 max_bind_groups: 5,
                 // The textures and the samplers.
-                max_binding_array_elements_per_shader_stage: MAX_TEXTURES + SAMPLERS as u32,
+                max_binding_array_elements_per_shader_stage: textures + SAMPLERS as u32,
                 max_binding_array_sampler_elements_per_shader_stage: SAMPLERS as u32,
                 ..wgpu::Limits::default()
             }
@@ -3555,6 +3586,13 @@ impl WgpuBackend {
         }
     }
 
+    /// The bytes texture `texture` holds on the GPU (its mips as
+    /// uploaded), or `None` if it is not live: to share the GPU memory
+    /// line out among the models holding each texture.
+    pub fn texture_bytes(&self, texture: crate::TextureHandle) -> Option<u64> {
+        self.textures.get(texture.0).ok().map(|t| t.bytes)
+    }
+
     /// The pipelines made on first use since last taken, the time they
     /// took, and how many in all ([`crate::PipelineWork`]).
     pub fn take_pipeline_work(&mut self) -> crate::PipelineWork {
@@ -4010,7 +4048,7 @@ mod material_slot_tests {
 
     #[test]
     fn a_map_holds_one_place_while_any_material_uses_it() {
-        let mut slots = TextureSlots::new("white");
+        let mut slots = TextureSlots::new("white", MAX_TEXTURES);
         assert_eq!(slots.acquire(None, || "never"), 0);
         let a = slots.acquire(Some(texture(5)), || "a");
         assert_eq!(slots.acquire(Some(texture(5)), || "again"), a);
@@ -4029,6 +4067,27 @@ mod material_slot_tests {
         // The stand-in is never let go.
         slots.release(0);
         assert_eq!(slots.views()[0], &"white");
+    }
+
+    #[test]
+    fn the_texture_array_fits_the_gpu() {
+        // A desktop GPU takes the whole array; a phone's lower limit (it
+        // counts the samplers too) shortens it.
+        assert_eq!(texture_capacity(u32::MAX), MAX_TEXTURES);
+        assert_eq!(
+            texture_capacity(MAX_TEXTURES + SAMPLERS as u32),
+            MAX_TEXTURES
+        );
+        assert_eq!(
+            texture_capacity(MAX_TEXTURES),
+            MAX_TEXTURES - SAMPLERS as u32
+        );
+        assert_eq!(texture_capacity(4096), 4096 - SAMPLERS as u32);
+        assert_eq!(texture_capacity(0), 1);
+        // A full short array draws the stand-in.
+        let mut slots = TextureSlots::new("white", 2);
+        assert_eq!(slots.acquire(Some(texture(1)), || "a"), 1);
+        assert_eq!(slots.acquire(Some(texture(2)), || "b"), 0);
     }
 
     #[test]
@@ -4054,7 +4113,7 @@ mod material_slot_tests {
         assert_eq!(index(0x80, false), 12);
         assert!((0..=0xff).all(|f| (index(f, false) as usize) < SAMPLERS));
         // The layout holds every sampler the bind group is given.
-        let [_, samplers] = maps_layout_entries();
+        let [_, samplers] = maps_layout_entries(MAX_TEXTURES);
         assert_eq!(samplers.count.map(|n| n.get() as usize), Some(SAMPLERS));
     }
 

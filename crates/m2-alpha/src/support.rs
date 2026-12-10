@@ -154,12 +154,13 @@ const CHECK_SHOWS: f32 = 0.2;
 /// strike this long after (the template's TimerResponse).
 const FALL_TIME: f32 = 7.2;
 const FINAL_AFTER: f32 = 2.0;
-/// The template's camera shake (amplitude 10 for 1.7 s), as a turn of
-/// the camera this big (radians) close by, nothing from this far
-/// (metres).
+/// The bomb's explosion template's `CameraShake` (`fx_Explosion_HugeOil`:
+/// `Type` 0, `Amplitude` 10, `Duration` 1.7; from samples): a timed shake
+/// of its own duration on the camera's second bank
+/// ([`m2_engine::camera_shake`]).
 pub const SHAKE_TIME: f32 = 1.7;
-const SHAKE_TURN: f32 = 0.025;
-const SHAKE_REACH: f32 = 250.0;
+pub const SHAKE_AMPLITUDE: f32 = 10.0;
+pub const SHAKE_TYPE: u32 = 0;
 /// With a target only a strike brings down marked and nothing to call
 /// one with, one is given her free after this long (seconds), lest she be
 /// stuck: the scripts give it themselves well before.
@@ -422,8 +423,10 @@ pub struct Support {
     finals: Vec<(Vec2, f32)>,
     /// Fire was held last tick: a press is fire going down.
     fire_was: bool,
-    /// The camera's shake: how far it turns (radians) and seconds left.
-    pub shake: (f32, f32),
+    /// The camera's shake ([`m2_engine::camera_shake`]), and the bombs
+    /// that landed since it last stepped (where, to start their shakes).
+    pub shake: m2_engine::camera_shake::CameraShake,
+    pub shake_at: Vec<Vec3>,
     /// What came down in the last step.
     pub landed: Vec<Impact>,
     /// The events for the scripts from the last step
@@ -693,7 +696,6 @@ impl Support {
         self.landed.clear();
         self.posts.clear();
         self.cues.clear();
-        self.shake.1 = (self.shake.1 - dt).max(0.0);
         let fired = call.fire && !self.fire_was;
         self.fire_was = call.fire;
         let press = fired || call.use_pressed;
@@ -946,28 +948,39 @@ impl Support {
         for &impact in &landed {
             if let Impact::Bomb(at) = impact {
                 self.finals.push((at, FINAL_AFTER));
-                let d = at.distance(here);
-                let turn = SHAKE_TURN * (1.0 - d / SHAKE_REACH).clamp(0.0, 1.0);
-                if turn > 0.0 {
-                    self.shake = (
-                        turn.max(self.shake.0 * self.shake.1 / SHAKE_TIME),
-                        SHAKE_TIME,
-                    );
-                }
+                self.shake_at.push(Vec3::new(at.x, her.y, at.y));
             }
         }
         self.landed = landed;
     }
 
-    /// The camera's turn from the shake now: (about x, about y), radians.
-    pub fn shake_turn(&self) -> Option<(f32, f32)> {
-        let (turn, left) = self.shake;
-        if left <= 0.0 || turn <= 0.0 {
-            return None;
+    /// The camera's shake one frame on, the camera at `eye` looking along
+    /// `forward`: each bomb landed since starts its template's shake
+    /// (0x823FA8A0, 0x824BE280), then the shake steps (0x824B8FA8). Its
+    /// turn and shift now, at `scale` (the held item's
+    /// `CameraShakeScale`; 1 when not read).
+    pub fn shake_step(
+        &mut self,
+        dt: f32,
+        eye: Vec3,
+        forward: Vec3,
+        scale: f32,
+    ) -> m2_engine::camera_shake::ShakeView {
+        let side = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        for at in std::mem::take(&mut self.shake_at) {
+            self.shake.event(
+                SHAKE_TYPE,
+                SHAKE_AMPLITUDE,
+                SHAKE_TIME,
+                at.to_array(),
+                None,
+                eye.to_array(),
+                side.to_array(),
+                forward.to_array(),
+            );
         }
-        let k = turn * left / SHAKE_TIME;
-        let t = (SHAKE_TIME - left) * 40.0;
-        Some(((t * 1.7).sin() * k, (t * 2.3 + 1.0).cos() * k))
+        self.shake.step(dt, eye.to_array());
+        self.shake.view(scale)
     }
 
     /// What the HUD shows, with her standing at height `ground`.

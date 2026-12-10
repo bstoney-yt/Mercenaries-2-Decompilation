@@ -9,6 +9,8 @@ functions in the project's Ghidra database (2026-12-01).
 
 Which objects are simulated near the player is a separate system,
 [hibernation.md](hibernation.md).
+What is drawn from what is loaded (model LODs, stand-in objects, terrain
+fade and the low-resolution terrain) is on [lod.md](lod.md).
 
 ## Summary
 
@@ -253,7 +255,7 @@ and a 900-entry layer sync table (0x8245EF90, 0x8245F590) instead.
 
 ## The loading wait (recovered code)
 
-`State_Loading_Update` 0x8220FEC8 counts quiet ticks. A tick is quiet when:
+`State_Loading_Update` 0x8220FEC8 counts quiet ticks. (Correction 2026-12-02: the state list shows this is the update of state 0x6D19FA15, not of `Loading` 0x96FB0F27; see [game-flow.md](game-flow.md).) A tick is quiet when:
 
 - no live player's streaming focus moved (the player record at
   0x831345C8, 0x620 bytes each, +0x200 points at the focus; positions at
@@ -288,7 +290,7 @@ After 10 quiet ticks the players are let go and the game pushes
 |---|---|---|
 | What is streamed | every resource, by level and priority | the island's tiles, vehicles, props and world pieces near her (`m2-alpha` `game.rs` `streaming_busy`) |
 | Read order | P value from the archive (coarse tiers first), forward through the archive on ties | the port's own order |
-| Quality tiers | four per asset (Q3 coarse to Q0 fine), referenced per level | not used |
+| Quality tiers | four per asset (Q3 coarse to Q0 fine), referenced per level | the band rule and each template's Q distances are ported (`m2-engine` `population::quality_band`, `quality_distances`, `quality_level`); loading still takes every tier |
 | Who asks for fine tiers | object models by distance (band table above), `Object.AddQualityRef`, parts following their owner; everything else Q3 | everything within 1000 to 2000 m, nearest first (an invented stopgap, #935) |
 | Limits | bytes in flight, reads in flight, free GPU heap | none |
 | Loading wait | 10 quiet ticks (above), then `WaitForStreaming` | ported in `cover.rs`, with the port's own "quiet" test |

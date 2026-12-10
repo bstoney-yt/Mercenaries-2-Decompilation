@@ -1,0 +1,1021 @@
+native	handler	handler_name	port	script_sites	scripts	helper_calls	engine_calls
+Ai.AddInfraction	0x823137C8	lua_Ai_AddInfraction	implemented	8	4	4	AiMgr_AddInfractionToWitnesses 0x822F6FB8
+Ai.AddRoadException	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.AddSubject	0x82312F58	lua_Ai_AddSubject	implemented	1	1	3	0x822F6788
+Ai.Admire	0x82313280	lua_Ai_Admire	stubbed	0	0	4	
+Ai.Anchor	0x82310EB8	lua_Ai_Anchor	implemented	9	3	9	0x822D7428; 0x822F8FA0; 0x8230FF60; 0x823F8370
+Ai.ChangeRelation	0x82313650	lua_Ai_ChangeRelation	stubbed	0	0	5	0x822F0440; 0x822F0600
+Ai.ClearSpawnListChanges	0x8230DB58	lua_Ai_ClearSpawnListChanges	stubbed	0	0	5	0x82248D90; 0x82248FA8; 0x82249020; 0x82249C00; 0x8224B348; 0x8224B618
+Ai.DefaultGoal	0x82310190	lua_Ai_DefaultGoal	stubbed	1	1	4	0x822D0108; 0x822D6510; 0x822D6648; 0x822F8FA0; 0x8230CC50; 0x8230F920; 0x8230FF60
+Ai.Deliver	0x82311C50	lua_Ai_Deliver	implemented	2	2	6	AiMgr_FindAgent 0x822F8900; 0x822F9128
+Ai.Deploy	0x82311ED0	lua_Ai_Deploy	implemented	7	6	10	0x8229C958; 0x822F8F50; 0x822F9128; 0x8230CC50; 0x8230CD20
+Ai.Enable	0x82311898	lua_Ai_Enable	implemented	11	5	4	0x822F8FA0
+Ai.EveryoneOut	0x82312340	lua_Ai_EveryoneOut	stubbed	0	0	5	Stimulus_Create 0x822F0F20; 0x823F8370
+Ai.Feed	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.GetAttrib	0x82311358	lua_Ai_GetAttrib	stubbed	0	0	7	0x822F8B80; 0x8230FF60
+Ai.GetFactionGuid	0x82313728	lua_Ai_GetFactionGuid	implemented	2	2	4	0x82251E68
+Ai.GetFeeling	0x82313350	lua_Ai_GetFeeling	implemented	2	2	3	0x822F9398
+Ai.GetPerceivability	0x82312E70	lua_Ai_GetPerceivability	stubbed	0	0	6	
+Ai.GetRelation	0x823134E0	lua_Ai_GetRelation	implemented	9	9	3	0x822F0440
+Ai.GetSpawnList	0x8230D5E8	lua_Ai_GetSpawnList	stubbed	0	0	9	0x82249360
+Ai.GetSpawnListChangeInfo	0x8230D7A0	lua_Ai_GetSpawnListChangeInfo	stubbed	0	0	9	0x82249360
+Ai.GetState	0x82311608	lua_Ai_GetState	stubbed	1	1	8	0x822F8FA0; 0x8230FF60
+Ai.GetSubjectData	0x82313130	lua_Ai_GetSubjectData	stubbed	0	0	4	
+Ai.GoIn	0x82312BD8	lua_Ai_GoIn	stubbed	0	0	4	0x822F9128; 0x823F8370
+Ai.Goal	0x8230FFB8	lua_Ai_Goal	implemented	120	36	7	0x822CEE48; 0x822F8FA0; 0x822F9128; 0x8230F920; 0x8230FF60
+Ai.HeliDropZoneInfo	0x823127A8	lua_Ai_HeliDropZoneInfo	stubbed	0	0	14	0x82150F68; 0x821567A0; 0x82168510; 0x8216C840; 0x8241E478; 0x82854FC8
+Ai.HeliLand	0x82311DB8	lua_Ai_HeliLand	stubbed	0	0	2	Link_ParentOf 0x82156978; Link_ParentOf_2 0x8217DA80; 0x822F9128
+Ai.HeliTakeoff	0x82312450	lua_Ai_HeliTakeoff	stubbed	0	0	3	0x822F9128
+Ai.LivingWorld	0x82311238	lua_Ai_LivingWorld	implemented	1	1	6	0x822F9200
+Ai.Plan	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.PlanClear	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.PlanIterate	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.PlanSetConditions	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.PlanSetGoal	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.RemoveAllSubjects	0x823130D0	lua_Ai_RemoveAllSubjects	stubbed	0	0	2	
+Ai.RemoveExclusionZone	0x828280B0	(shared empty function)	noop	2	2	0	
+Ai.RemoveGoal	0x82310308	lua_Ai_RemoveGoal	implemented	16	8	5	0x822F9188
+Ai.RemoveRoadException	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.RemoveSubject	0x82312FE8	lua_Ai_RemoveSubject	implemented	1	1	5	
+Ai.ResetAllSpawnLists	0x8230DD28	lua_Ai_ResetAllSpawnLists	stubbed	0	0	3	0x82248FA8
+Ai.Rest	0x823132E8	lua_Ai_Rest	stubbed	0	0	4	
+Ai.Role	0x82310D50	lua_Ai_Role	implemented	14	9	7	0x822D0108; 0x822D6510; 0x822D6648; 0x822F8FA0; 0x8230FF60; 0x82310C08
+Ai.SetAttitude	0x823139D8	lua_Ai_SetAttitude	stubbed	0	0	4	
+Ai.SetDriveThroughMassRatio	0x82311A68	lua_Ai_SetDriveThroughMassRatio	stubbed	0	0	5	AiMgr_FindAgent 0x822F8900
+Ai.SetExclusionZone	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.SetFacing	0x82311098	lua_Ai_SetFacing	stubbed	0	0	7	AiMgr_FindAgent 0x822F8900; 0x8230CC50; 0x8230FF60
+Ai.SetFeeling	0x82313408	lua_Ai_SetFeeling	implemented	1	1	4	Mind_SetFeelingToward 0x822F9438
+Ai.SetHaste	0x82311968	lua_Ai_SetHaste	implemented	6	5	4	AiMgr_FindAgent 0x822F8900
+Ai.SetInfractionMultiplier	0x823138B8	lua_Ai_SetInfractionMultiplier	implemented	6	3	4	0x822DD3E0
+Ai.SetLaneActive	0x828280B0	(shared empty function)	noop	3	2	0	
+Ai.SetPerceivability	0x82312D40	lua_Ai_SetPerceivability	stubbed	0	0	7	0x82313B30
+Ai.SetPriorityTarget	0x82311B98	lua_Ai_SetPriorityTarget	implemented	2	2	4	
+Ai.SetRelation	0x82313578	lua_Ai_SetRelation	implemented	13	6	4	0x822F0600
+Ai.SetRoadSpawning	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.SetSidewalkSpawning	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.SetSpawnList	0x8230D910	lua_Ai_SetSpawnList	stubbed	0	0	11	0x82248D90; 0x82249098; 0x82249360; 0x82249C00; 0x8224B348
+Ai.SetState	0x823114A0	lua_Ai_SetState	implemented	6	5	9	0x822F8FA0; 0x8230FF60
+Ai.SetTrafficSpawning	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.ShowObjectSpawners	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.Squad	0x82310428	lua_Ai_Squad	implemented	9	2	19	0x822CEE48; AiMgr_FindAgent 0x822F8900; 0x822F8F50; 0x822F8FA0; 0x8230F920; 0x82313AC8; 0x82313B98; 0x82313C30; 0x82313CF0; 0x82314228; 0x823DAE88
+Ai.Talk	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.Temp	0x828280B0	(shared empty function)	noop	0	0	0	
+Ai.TestDropZone	0x82312540	lua_Ai_TestDropZone	implemented	5	4	9	0x822CE968
+Ai.ThreatPerception	0x82311750	lua_Ai_ThreatPerception	stubbed	0	0	5	Ai_RegisterThreatPerception 0x822F8D90
+Ai.TweakAttachedSpawners	0x8230D450	lua_Ai_TweakAttachedSpawners	implemented	31	5	3	0x822426A0; 0x8230CE00
+Ai.TweakAttachedSpawnersInGroup	0x8230D4E0	lua_Ai_TweakAttachedSpawnersInGroup	implemented	14	4	5	0x822426A0; 0x8230CE00
+Ai.Water	0x828280B0	(shared empty function)	noop	0	0	0	
+Airstrike.ConeSpawn	0x82314FB0	lua_Airstrike_ConeSpawn	implemented	12	3	5	0x823923B8; 0x82408B88
+Airstrike.EquipDesignator	0x823156E0	lua_Airstrike_EquipDesignator	implemented	3	3	9	0x82290898; 0x82408B88
+Airstrike.FindDesignatorOwner	0x82315C60	lua_Airstrike_FindDesignatorOwner	implemented	1	1	5	
+Airstrike.FindExitPoint	0x82315428	lua_Airstrike_FindExitPoint	stubbed	0	0	3	0x822CD988; Airstrike_ExitPoint 0x82391F48
+Airstrike.Flyby	0x823158D0	lua_Airstrike_Flyby	implemented	19	19	7	0x82392AE8; 0x82408B88
+Airstrike.RefillDesignator	0x82315870	lua_Airstrike_RefillDesignator	implemented	2	1	2	0x82285AF8
+Airstrike.RemoveDesignator	0x82315800	lua_Airstrike_RemoveDesignator	implemented	2	1	3	Designator_Remove 0x82290D18
+Airstrike.SpawnCarpetBombLine	0x823150D0	lua_Airstrike_SpawnCarpetBombLine	implemented	2	1	12	0x8215E260; 0x82391B88; 0x82408B88
+Airstrike.SpawnDirectedObject	0x82315AE0	lua_Airstrike_SpawnDirectedObject	implemented	3	1	7	0x82150580; 0x822879D0; 0x82408B88; 0x82409B38
+Airstrike.SpawnOrdnance	0x82314B20	lua_Airstrike_SpawnOrdnance	implemented	18	16	10	0x82391B88; 0x82408B88
+Airstrike.SpawnPlaneNew	0x82315528	lua_Airstrike_SpawnPlaneNew	stubbed	0	0	9	Airstrike_SpawnPlane 0x82392940; 0x82408B88
+Airstrike.SpawnTargettedOrdnance	0x82314D20	lua_Airstrike_SpawnTargettedOrdnance	implemented	6	6	10	0x82391DA0; 0x82408B88
+Animation.BindFaceAnimSet	0x82315CF8	lua_Animation_BindFaceAnimSet	implemented	2	2	6	0x8281A278; ResMgr_Find 0x82846620
+Animation.GetTranslationForStanceAndAction	0x823161A0	lua_Animation_GetTranslationForStanceAndAction	stubbed	0	0	4	0x822CD988; 0x8242C238; 0x82801730
+Animation.PlayFaceAnim	0x82315FE0	lua_Animation_PlayFaceAnim	stubbed	0	0	3	0x82278998
+Animation.PlayFacialExpression	0x82316078	lua_Animation_PlayFacialExpression	implemented	5	1	5	0x822552E8
+Animation.SetUseBriefingLOD	0x823162B0	lua_Animation_SetUseBriefingLOD	implemented	2	1	2	
+Animation.UnbindFaceAnimSet	0x82315E68	lua_Animation_UnbindFaceAnimSet	implemented	2	2	6	0x8281A4E8; ResMgr_Find 0x82846620
+Camera.Blend	0x82317828	lua_Camera_Blend	implemented	2	2	5	
+Camera.Follow	0x823176B0	lua_Camera_Follow	implemented	0	0	5	
+Camera.GetFOV	0x82317058	lua_Camera_GetFOV	stubbed	0	0	3	
+Camera.GetPitch	0x82316C40	lua_Camera_GetPitch	stubbed	0	0	6	
+Camera.GetYaw	0x82316AD8	lua_Camera_GetYaw	implemented	3	2	6	
+Camera.Hold	0x823174F0	lua_Camera_Hold	implemented	2	2	5	
+Camera.SetFOV	0x82316FC0	lua_Camera_SetFOV	stubbed	0	0	4	0x82316A00
+Camera.SetLookAt	0x823172E0	lua_Camera_SetLookAt	implemented	3	2	8	
+Camera.SetPitch	0x82316D10	lua_Camera_SetPitch	implemented	1	1	4	0x82316A00
+Camera.SetPosition	0x82317118	lua_Camera_SetPosition	implemented	2	1	8	
+Camera.SetShot	0x82317990	lua_Camera_SetShot	implemented	1	1	6	
+Camera.SetYaw	0x82316BA8	lua_Camera_SetYaw	implemented	5	4	4	0x82316A00
+Camera.Shake	0x82316E20	lua_Camera_Shake	implemented	7	4	8	0x82213408; 0x823F8370
+Camera.StopBlending	0x82316DA8	lua_Camera_StopBlending	implemented	1	1	3	0x82316A00
+Debug.Assert	0x828280B0	(shared empty function)	noop	48	27	0	
+Debug.GetCallstack	0x828280B0	(shared empty function)	noop	7	3	0	
+Debug.LogError	0x828280B0	(shared empty function)	noop	0	0	0	
+Debug.LogInfo	0x828280B0	(shared empty function)	noop	0	0	0	
+Debug.LogWarning	0x828280B0	(shared empty function)	noop	0	0	0	
+Debug.Printf	0x828280B0	(shared empty function)	noop	1675	186	0	
+Disguise.Init	0x82340B20	lua_Disguise_Init	implemented	1	1	6	
+Event.Create	0x823583C8	lua_Event_Create	implemented	587	152	0	Event_CreateCommon 0x823582A0
+Event.CreatePersistent	0x823583D0	lua_Event_CreatePersistent	implemented	96	53	0	Event_CreateCommon 0x823582A0
+Event.Delete	0x823583D8	lua_Event_Delete	implemented	518	105	2	EvMgr_Delete 0x8234B748
+Event.Post	0x82358470	lua_Event_Post	implemented	54	23	3	EvPost_Queue 0x823584F8
+FactionZone.Init	0x82340BF8	lua_FactionZone_Init	implemented	1	1	6	
+Graphics.AA.SetThreshold	0x8231A310	lua_Graphics_AA_SetThreshold	implemented	0	0	2	
+Graphics.Atmosphere.Begin	0x82319248	lua_Graphics_Atmosphere_Begin	stubbed	11	10	0	0x8224CF08
+Graphics.Atmosphere.Change	0x82318900	lua_Graphics_Atmosphere_Change	stubbed	0	0	3	0x8224CD48
+Graphics.Atmosphere.ChangeLineRegionSetting	0x82318988	lua_Graphics_Atmosphere_ChangeLineRegionSetting	implemented	15	9	5	0x8224CD48; 0x82467778; 0x82467AB0
+Graphics.Atmosphere.EnableImmediatelyChangeMode	0x82318D28	lua_Graphics_Atmosphere_EnableImmediatelyChangeMode	implemented	2	1	1	
+Graphics.Atmosphere.End	0x82319288	lua_Graphics_Atmosphere_End	stubbed	11	10	2	0x8224D650; 0x8224E440; 0x8224E500; 0x8224FF18
+Graphics.Atmosphere.GetColorValue	0x82318ED0	lua_Graphics_Atmosphere_GetColorValue	stubbed	0	0	3	0x82250CE8
+Graphics.Atmosphere.GetCurrentSetting	0x82318CB8	lua_Graphics_Atmosphere_GetCurrentSetting	stubbed	0	0	3	
+Graphics.Atmosphere.GetIntValue	0x823190B0	lua_Graphics_Atmosphere_GetIntValue	stubbed	0	0	3	0x82250CE8
+Graphics.Atmosphere.GetLineRegion	0x82318BB0	lua_Graphics_Atmosphere_GetLineRegion	stubbed	0	0	5	
+Graphics.Atmosphere.GetLineRegionSetting	0x82318B40	lua_Graphics_Atmosphere_GetLineRegionSetting	stubbed	0	0	2	0x8222C480; 0x8224D5F0
+Graphics.Atmosphere.GetValue	0x82318DA0	lua_Graphics_Atmosphere_GetValue	stubbed	3	1	3	0x8224F5D0
+Graphics.Atmosphere.IsInterpolating	0x823191E8	lua_Graphics_Atmosphere_IsInterpolating	implemented	1	1	2	
+Graphics.Atmosphere.Restore	0x82318C60	lua_Graphics_Atmosphere_Restore	stubbed	0	0	1	0x8224D150
+Graphics.Atmosphere.SetAmbientColor	0x82319648	lua_Graphics_Atmosphere_SetAmbientColor	stubbed	1	1	2	
+Graphics.Atmosphere.SetAmbientCube	0x823196E0	lua_Graphics_Atmosphere_SetAmbientCube	stubbed	1	1	4	
+Graphics.Atmosphere.SetAtmosphere	0x82319B58	lua_Graphics_Atmosphere_SetAtmosphere	stubbed	0	0	2	
+Graphics.Atmosphere.SetBetaMieMultiplier	0x82319A38	lua_Graphics_Atmosphere_SetBetaMieMultiplier	stubbed	1	1	2	
+Graphics.Atmosphere.SetBetaRayMultiplier	0x823199A8	lua_Graphics_Atmosphere_SetBetaRayMultiplier	stubbed	1	1	2	
+Graphics.Atmosphere.SetColorValue	0x82318FA0	lua_Graphics_Atmosphere_SetColorValue	stubbed	78	8	3	0x82251298
+Graphics.Atmosphere.SetExtinctionMultiplier	0x82319918	lua_Graphics_Atmosphere_SetExtinctionMultiplier	stubbed	1	1	2	
+Graphics.Atmosphere.SetHaze	0x82319BE0	lua_Graphics_Atmosphere_SetHaze	stubbed	0	0	2	
+Graphics.Atmosphere.SetHenyeyGreensteinConst	0x82319AC8	lua_Graphics_Atmosphere_SetHenyeyGreensteinConst	stubbed	1	1	2	
+Graphics.Atmosphere.SetInscatteringMultiplier	0x82319888	lua_Graphics_Atmosphere_SetInscatteringMultiplier	stubbed	1	1	2	
+Graphics.Atmosphere.SetIntValue	0x82319150	lua_Graphics_Atmosphere_SetIntValue	stubbed	0	0	3	0x82251298
+Graphics.Atmosphere.SetLightAngle	0x823195E0	lua_Graphics_Atmosphere_SetLightAngle	stubbed	0	0	2	
+Graphics.Atmosphere.SetLightIntensity	0x82319488	lua_Graphics_Atmosphere_SetLightIntensity	stubbed	1	1	2	
+Graphics.Atmosphere.SetLightModifier	0x82319518	lua_Graphics_Atmosphere_SetLightModifier	stubbed	0	0	2	
+Graphics.Atmosphere.SetParticlesPerSecond	0x8231A368	lua_Graphics_Atmosphere_SetParticlesPerSecond	stubbed	0	0	2	
+Graphics.Atmosphere.SetRainDensity	0x8231A428	lua_Graphics_Atmosphere_SetRainDensity	stubbed	0	0	2	
+Graphics.Atmosphere.SetRainSpeed	0x8231A3C8	lua_Graphics_Atmosphere_SetRainSpeed	stubbed	0	0	2	
+Graphics.Atmosphere.SetRimColor	0x82319798	lua_Graphics_Atmosphere_SetRimColor	stubbed	0	0	2	
+Graphics.Atmosphere.SetSky	0x828280B0	(shared empty function)	noop	5	2	0	
+Graphics.Atmosphere.SetTime	0x82319368	lua_Graphics_Atmosphere_SetTime	stubbed	1	1	2	
+Graphics.Atmosphere.SetTimeSpeed	0x823193F8	lua_Graphics_Atmosphere_SetTimeSpeed	stubbed	1	1	2	
+Graphics.Atmosphere.SetTurbinity	0x823197F8	lua_Graphics_Atmosphere_SetTurbinity	stubbed	0	0	2	
+Graphics.Atmosphere.SetValue	0x82318E40	lua_Graphics_Atmosphere_SetValue	stubbed	109	9	3	0x8224FF18
+Graphics.Atmosphere.SetWindDirection	0x82319C68	lua_Graphics_Atmosphere_SetWindDirection	stubbed	0	0	2	
+Graphics.Bloom.SetAdaptiveLuminancePercent	0x82319F90	lua_Graphics_Bloom_SetAdaptiveLuminancePercent	stubbed	0	0	2	
+Graphics.Bloom.SetAdaptiveLuminanceScale	0x8231A020	lua_Graphics_Bloom_SetAdaptiveLuminanceScale	stubbed	0	0	2	
+Graphics.Bloom.SetAmount	0x82319E70	lua_Graphics_Bloom_SetAmount	stubbed	0	0	2	
+Graphics.Bloom.SetBlurRadius	0x82319D50	lua_Graphics_Bloom_SetBlurRadius	implemented	1	1	2	
+Graphics.Bloom.SetMultiplier	0x82319E10	lua_Graphics_Bloom_SetMultiplier	implemented	1	1	2	
+Graphics.Bloom.SetTargetLuminance	0x82319F00	lua_Graphics_Bloom_SetTargetLuminance	stubbed	0	0	2	
+Graphics.Bloom.SetThreshold	0x82319DB0	lua_Graphics_Bloom_SetThreshold	implemented	1	1	2	
+Graphics.Camera.RestoreFocusParams	0x82318758	lua_Graphics_Camera_RestoreFocusParams	implemented	5	4	3	0x821B6258
+Graphics.Camera.RestoreFovParams	0x823184E8	lua_Graphics_Camera_RestoreFovParams	implemented	3	2	3	0x821B6258
+Graphics.Camera.RestoreNearFar	0x823182F0	lua_Graphics_Camera_RestoreNearFar	implemented	3	3	3	0x821B6258
+Graphics.Camera.SetFocusParams	0x823185B8	lua_Graphics_Camera_SetFocusParams	implemented	5	3	3	0x821B6148; 0x821B6258
+Graphics.Camera.SetFovParams	0x823183C0	lua_Graphics_Camera_SetFovParams	implemented	2	2	3	0x821B6148; 0x821B6258
+Graphics.Camera.SetLodParams	0x82318828	lua_Graphics_Camera_SetLodParams	stubbed	0	0	3	
+Graphics.Camera.SetNearFar	0x823181C0	lua_Graphics_Camera_SetNearFar	implemented	3	2	3	0x821B6148; 0x821B6258
+Graphics.Contrast.SetLimit	0x8231A120	lua_Graphics_Contrast_SetLimit	implemented	1	1	2	
+Graphics.Contrast.SetMultiplier	0x8231A180	lua_Graphics_Contrast_SetMultiplier	implemented	1	1	2	
+Graphics.Effect.AmbientSides	0x8231A6D0	lua_Graphics_Effect_AmbientSides	implemented	0	0	5	Effect_SpawnAmbientSides 0x821DA8A8; 0x82408B88
+Graphics.Effect.AmbientTop	0x8231A4F0	lua_Graphics_Effect_AmbientTop	implemented	0	0	5	0x821DA518; 0x82408B88
+Graphics.Effect.CameraFade	0x8231A488	lua_Graphics_Effect_CameraFade	implemented	2	1	2	0x821E41C8
+Graphics.Effect.Terrain	0x8231A5D0	lua_Graphics_Effect_Terrain	implemented	3	3	5	0x821DA650; 0x82408B88
+Graphics.FuelTrail.Extinguish	0x828280B0	(shared empty function)	noop	0	0	0	
+Graphics.FuelTrail.Ignite	0x828280B0	(shared empty function)	noop	0	0	0	
+Graphics.FuelTrail.Put	0x8231A7B0	lua_Graphics_FuelTrail_Put	stubbed	0	0	2	
+Graphics.GetScreenRatio	0x82317DD8	lua_Graphics_GetScreenRatio	stubbed	0	0	2	
+Graphics.GetShadowBaseDistance	0x823180A0	lua_Graphics_GetShadowBaseDistance	stubbed	2	1	2	
+Graphics.Grainy.SetGrainOpacity	0x8231A2B0	lua_Graphics_Grainy_SetGrainOpacity	missing	0	0	2	
+Graphics.InitTinyGeometry	0x82318100	lua_Graphics_InitTinyGeometry	implemented	1	1	0	0x822721E0
+Graphics.Monochrome.SetGradient	0x8231A1E0	lua_Graphics_Monochrome_SetGradient	missing	2	1	3	0x821F6D60
+Graphics.MotionBlur.SetVelocityMultiplier	0x8231A0B0	lua_Graphics_MotionBlur_SetVelocityMultiplier	missing	0	0	2	
+Graphics.ReloadShaders	0x82317EC8	lua_Graphics_ReloadShaders	stubbed	0	0	1	0x82567B80; 0x8256F550
+Graphics.ScreenShot	0x82317B18	lua_Graphics_ScreenShot	stubbed	0	0	2	
+Graphics.SetBoundaryEffect	0x8231A860	lua_Graphics_SetBoundaryEffect	implemented	3	2	2	0x821F6BA8; 0x8224CF08
+Graphics.SetGamma	0x82317F78	lua_Graphics_SetGamma	implemented	1	1	2	
+Graphics.SetNumFrameSync	0x82317B70	lua_Graphics_SetNumFrameSync	stubbed	0	0	2	
+Graphics.SetScreenRatio	0x82317BE8	lua_Graphics_SetScreenRatio	stubbed	0	0	2	
+Graphics.SetShadowBaseDistance	0x82318038	lua_Graphics_SetShadowBaseDistance	implemented	4	2	2	
+Graphics.ShowTinyGeometryObject	0x82318130	lua_Graphics_ShowTinyGeometryObject	stubbed	0	0	3	0x82271D30
+Gui.AddObjective	0x828280B0	(shared empty function)	noop	0	0	0	
+Gui.DoSigninCheck	0x8231C570	lua_Gui_DoSigninCheck	implemented	1	1	0	0x8237B1F8
+Gui.EnableFactionMarkers	0x8231C008	lua_Gui_EnableFactionMarkers	stubbed	0	0	2	
+Gui.EnablePickupMarkers	0x8231C2C8	lua_Gui_EnablePickupMarkers	stubbed	0	0	2	
+Gui.EnablePlayerMarkers	0x8231C470	lua_Gui_EnablePlayerMarkers	implemented	5	1	2	
+Gui.EnableVehicleEntranceMarkers	0x8231C120	lua_Gui_EnableVehicleEntranceMarkers	implemented	0	0	2	
+Gui.FindGuiLocation	0x8231ABA8	lua_Gui_FindGuiLocation	stubbed	2	2	8	0x82182FF8; 0x82184598; 0x821B9CF8; 0x823F8370
+Gui.GetLanguageName	0x8231C508	lua_Gui_GetLanguageName	implemented	1	1	3	
+Gui.GetLanguageNum	0x8231C4D0	lua_Gui_GetLanguageNum	stubbed	0	0	1	
+Gui.GetReticlePosition	0x8231AAB8	lua_Gui_GetReticlePosition	implemented	5	1	3	
+Gui.IsPdaOnSelect	0x8231AB50	lua_Gui_IsPdaOnSelect	implemented	1	1	2	
+Gui.LoadFont	0x8231AA58	lua_Gui_LoadFont	implemented	1	1	2	0x8237FD58
+Gui.LoadTexture	0x8231A9F8	lua_Gui_LoadTexture	implemented	27	2	2	0x8237FB70
+Gui.OnGlobalExit	0x8231C648	lua_Gui_OnGlobalExit	implemented	1	1	0	0x823705D0
+Gui.OnShellLoaded	0x8231C598	lua_Gui_OnShellLoaded	stubbed	1	1	0	0x8237B1F8
+Gui.OutputToPIX	0x8231C6D8	lua_Gui_OutputToPIX	stubbed	0	0	1	
+Gui.SetFactionMarkerSize	0x8231C1A8	lua_Gui_SetFactionMarkerSize	stubbed	0	0	2	
+Gui.SetFactionMarkerVisibleDistance	0x8231BF78	lua_Gui_SetFactionMarkerVisibleDistance	stubbed	0	0	3	
+Gui.SetPickupMarkerSize	0x8231C350	lua_Gui_SetPickupMarkerSize	implemented	2	1	2	
+Gui.SetPickupMarkerVisibleDistance	0x8231C3E0	lua_Gui_SetPickupMarkerVisibleDistance	implemented	1	1	3	
+Gui.SetVehicleEntranceMarkerSize	0x8231C238	lua_Gui_SetVehicleEntranceMarkerSize	implemented	0	0	2	
+Gui.SetVehicleEntranceMarkerVisibleDistance	0x8231C090	lua_Gui_SetVehicleEntranceMarkerVisibleDistance	implemented	0	0	3	
+Gui.ShowLoadingHints	0x8231C678	lua_Gui_ShowLoadingHints	implemented	2	1	1	0x82370738
+Gui._MarkerAdd	0x8231AEE8	lua_Gui__MarkerAdd	stubbed	11	9	9	0x823815D8
+Gui._MarkerAdd3D	0x8231B5A8	lua_Gui__MarkerAdd3D	stubbed	3	1	9	0x823815D8; 0x823F8370
+Gui._MarkerAddDisc	0x8231B410	lua_Gui__MarkerAddDisc	stubbed	5	4	6	0x823817E0
+Gui._MarkerAddOld	0x8231B828	lua_Gui__MarkerAddOld	stubbed	1	1	8	0x823815D8
+Gui._MarkerAddTripwire	0x8231B230	lua_Gui__MarkerAddTripwire	stubbed	1	1	3	0x82381970
+Gui._MarkerHaltPulse	0x8231BC90	lua_Gui__MarkerHaltPulse	stubbed	1	1	2	0x82382068
+Gui._MarkerPulse	0x8231BB88	lua_Gui__MarkerPulse	stubbed	3	2	3	0x82381EB0
+Gui._MarkerRemove	0x8231BB20	lua_Gui__MarkerRemove	stubbed	26	13	2	0x82382280
+Gui._MarkerSetBlipLimit	0x8231B7B0	lua_Gui__MarkerSetBlipLimit	stubbed	0	0	2	
+Gui._MarkerSetColor	0x8231BD80	lua_Gui__MarkerSetColor	stubbed	0	0	3	0x82381AE8
+Gui._MarkerSetFollowGuid	0x8231BE78	lua_Gui__MarkerSetFollowGuid	stubbed	0	0	2	0x82381C58
+Gui._MarkerSetLocation	0x8231BCF8	lua_Gui__MarkerSetLocation	stubbed	0	0	3	0x82381BD8
+Gui._MarkerSetScale	0x8231BEF8	lua_Gui__MarkerSetScale	stubbed	0	0	3	0x82381DD0
+Human.DisableWeapons	0x82325490	lua_Human_DisableWeapons	implemented	25	9	0	Human_SetWeaponsEnabled 0x823252E0
+Human.DoAction	0x823247C0	lua_Human_DoAction	implemented	6	4	7	0x821752B8; 0x82287350; 0x822D20A8; 0x8244FA58; 0x8249FDD8
+Human.Drop	0x82325100	lua_Human_Drop	implemented	3	3	6	0x8225C728
+Human.Emote	0x82324C58	lua_Human_Emote	stubbed	0	0	0	0x82324990
+Human.EnableWeapons	0x82325488	lua_Human_EnableWeapons	implemented	2	2	0	Human_SetWeaponsEnabled 0x823252E0
+Human.EquipWeapon	0x82325590	lua_Human_EquipWeapon	stubbed	0	0	6	0x8228E308; 0x8228E860
+Human.ForceExitSeatNoSnap	0x82324758	lua_Human_ForceExitSeatNoSnap	implemented	8	4	2	0x822A1280
+Human.Inventory.DestroyAllWeapons	0x823266E0	lua_Human_Inventory_DestroyAllWeapons	stubbed	0	0	2	0x8228F078
+Human.Inventory.DropWeapon	0x82326548	lua_Human_Inventory_DropWeapon	implemented	17	8	3	0x8228F170
+Human.Inventory.EquipWeapon	0x823265D0	lua_Human_Inventory_EquipWeapon	implemented	4	1	5	0x8228E4E8; 0x8228E860; 0x8228FE58
+Human.Inventory.GetAllWeapons	0x82325EA0	lua_Human_Inventory_GetAllWeapons	implemented	27	10	13	0x823F7B88
+Human.Inventory.GetPrimaryWeapon	0x82325B18	lua_Human_Inventory_GetPrimaryWeapon	implemented	9	4	8	
+Human.Inventory.GetSecondaryWeapon	0x82325C90	lua_Human_Inventory_GetSecondaryWeapon	implemented	2	1	8	
+Human.Inventory.GetVehicleWeapon	0x82325E08	lua_Human_Inventory_GetVehicleWeapon	stubbed	0	0	5	
+Human.Inventory.ReloadAll	0x82326740	lua_Human_Inventory_ReloadAll	implemented	1	1	6	0x82285548; 0x82285AF8; Inventory_PickPrimary 0x8228E058
+Human.Inventory.SetAllWeapons	0x82326218	lua_Human_Inventory_SetAllWeapons	implemented	25	8	11	Weapon_StopFire 0x822832F8; 0x8228EB50; 0x8228F078; 0x823F7B88; 0x824A0C38
+Human.IsCarrying	0x82325068	lua_Human_IsCarrying	implemented	3	3	5	
+Human.IsGrappling	0x823251E0	lua_Human_IsGrappling	implemented	2	2	3	0x82184598
+Human.IsSwimming	0x82324FB8	lua_Human_IsSwimming	implemented	2	1	4	
+Human.Knockdown	0x82324D28	lua_Human_Knockdown	implemented	4	2	7	0x82423560
+Human.PersistTransform	0x82324EB8	lua_Human_PersistTransform	implemented	3	2	6	0x8225BAD0; 0x823F8370
+Human.PlayRawAnimation	0x82324C60	lua_Human_PlayRawAnimation	implemented	5	2	0	0x82324990
+Human.Scrub	0x823258F8	lua_Human_Scrub	stubbed	1	1	8	0x822567D0
+Human.SetAllowCorpseCleanup	0x823257E8	lua_Human_SetAllowCorpseCleanup	implemented	3	2	5	0x82209FA0; 0x823F8038
+Human.SetFireLock	0x82325498	lua_Human_SetFireLock	implemented	4	1	6	Weapon_StopFire 0x822832F8
+Human.SetJostleEnabled	0x82325A50	lua_Human_SetJostleEnabled	implemented	1	1	3	0x8241B2A0
+Human.SetPreemptiveRagdoll	0x82324E30	lua_Human_SetPreemptiveRagdoll	implemented	4	1	3	
+Human.SetState	0x82324C68	lua_Human_SetState	implemented	58	11	4	0x82423560
+Human.StopGrappling	0x82325258	lua_Human_StopGrappling	implemented	2	2	2	0x82326828
+Human.StowWeapon	0x82325708	lua_Human_StowWeapon	stubbed	0	0	3	Inventory_PickPrimary 0x8228E058; 0x8228E110; Inventory_PickSecondary 0x8228E7A8; 0x8228E860
+Junk.ActivateAlarm	0x823272D8	lua_Junk_ActivateAlarm	implemented	0	0	3	0x822B5490
+Junk.CreateRegion	0x82326B10	lua_Junk_CreateRegion	stubbed	0	0	9	0x82327400; 0x82327468; 0x823F8178
+Junk.DescribeGuid	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.DrawPath	0x828280B0	(shared empty function)	noop	1	1	0	
+Junk.DumpAssetMemory	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.DumpAssets	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.DumpAssetsDiff	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.DumpMemory	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.DumpStats	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.DumpTextures	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.FormatTime	0x82327058	lua_Junk_FormatTime	implemented	2	2	9	
+Junk.GetModelBBoxExtents	0x82326F18	lua_Junk_GetModelBBoxExtents	stubbed	0	0	4	0x822CD988; ResMgr_Find 0x82846620
+Junk.InstallToHDD	0x828280B0	(shared empty function)	noop	1	1	0	
+Junk.IsInstallable	0x823272B0	lua_Junk_IsInstallable	implemented	1	1	1	
+Junk.LoadData	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.LoadFunctions	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.LoadScript	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.Search	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.SetQGrey	0x828280B0	(shared empty function)	noop	0	0	0	
+Junk.SpawnHomingProjectile	0x823268E0	lua_Junk_SpawnHomingProjectile	stubbed	0	0	16	0x822873B8; 0x822879D0; 0x823F8178; 0x823F8370; 0x82408B88; 0x82409AA8
+Junk.SpawnWithModel	0x82326DA8	lua_Junk_SpawnWithModel	stubbed	0	0	9	0x823F8178; 0x823F8370; 0x82408B88; 0x82409AA8
+Junk.Subdue	0x82326C70	lua_Junk_Subdue	stubbed	0	0	5	0x821752B8; 0x82207178; 0x822F8FA0; 0x823274D0
+Junk.ToggleAlarm	0x82327380	lua_Junk_ToggleAlarm	implemented	0	0	2	0x822B5490
+Junk.UseExistingInstall	0x828280B0	(shared empty function)	noop	1	1	0	
+Movie.Pause	0x82327FD8	lua_Movie_Pause	missing	0	0	0	0x82327E68
+Movie.Resume	0x82328030	lua_Movie_Resume	missing	0	0	0	0x82327E68
+Movie.Start	0x82328088	lua_Movie_Start	missing	0	0	5	0x8222C480; 0x82327DE0
+Movie.Stop	0x82327F90	lua_Movie_Stop	missing	0	0	0	0x82327E68
+Net.ApplyCachedFactionRelations	0x8232B210	lua_Net_ApplyCachedFactionRelations	stubbed	1	1	2	0x824A0598
+Net.AutoClient	0x823285F8	lua_Net_AutoClient	implemented	1	1	2	
+Net.AutoLobby	0x82328598	lua_Net_AutoLobby	implemented	1	1	2	
+Net.AutoServer	0x82328658	lua_Net_AutoServer	implemented	1	1	2	
+Net.BeginLayerEventGroup	0x8232B068	lua_Net_BeginLayerEventGroup	implemented	1	1	2	0x824A1BC8
+Net.ConnectToServer	0x82328920	lua_Net_ConnectToServer	stubbed	5	2	6	OnlineQueue_Post 0x822136D0
+Net.DialogBoxMustBeSignInToLive	0x8232D2F8	lua_Net_DialogBoxMustBeSignInToLive	stubbed	0	0	0	0x8237B618
+Net.DialogBoxPlayLocal	0x8232D198	lua_Net_DialogBoxPlayOffline	stubbed	0	0	0	OnlineQueue_Post 0x822136D0; 0x82328200; 0x82447128; 0x825C73A8
+Net.DialogBoxPlayOffline	0x8232D198	lua_Net_DialogBoxPlayOffline	stubbed	0	0	0	OnlineQueue_Post 0x822136D0; 0x82328200; 0x82447128; 0x825C73A8
+Net.DoneReloadingLayers	0x8232E098	lua_Net_DoneReloadingLayers	implemented	6	6	2	NetSession_SetReady 0x8245F070
+Net.EndLayerEventGroup	0x8232B0E0	lua_Net_EndLayerEventGroup	implemented	1	1	2	0x824A1C70
+Net.EnterFriendsLobby	0x82328728	lua_Net_EnterFriendsLobby	stubbed	1	1	2	OnlineQueue_Post 0x822136D0
+Net.EnterLobby	0x82328830	lua_Net_EnterLobby	stubbed	2	2	2	OnlineQueue_Post 0x822136D0
+Net.ExitFriendsLobby	0x823287B8	lua_Net_ExitFriendsLobby	stubbed	1	1	2	OnlineQueue_Post 0x822136D0
+Net.GetHostName	0x823286C0	lua_Net_GetHostName	stubbed	2	2	2	
+Net.GrantAchievement	0x8232B158	lua_Net_GrantAchievement	implemented	3	1	2	OnlineQueue_Post 0x822136D0
+Net.HasPlayerUnlockedCode	0x8232DE30	lua_Net_HasPlayerUnlockedCode	implemented	2	1	1	
+Net.IsActive	0x823283B8	lua_Net_IsActive	implemented	21	12	2	
+Net.IsClient	0x82328478	lua_Net_IsClient	implemented	113	36	2	
+Net.IsConnectedToInternet	0x823282B0	lua_Net_IsConnectedToInternet	implemented	1	1	2	
+Net.IsDedicated	0x82328538	lua_Net_IsDedicated	implemented	0	0	2	
+Net.IsEnabled	0x82328360	lua_Net_IsEnabled	implemented	0	0	2	
+Net.IsLobby	0x82328418	lua_Net_IsLobby	implemented	0	0	2	
+Net.IsMatchmakingInternet	0x8232D068	lua_Net_IsMatchmakingInternet	implemented	5	1	2	
+Net.IsMultiplayer	0x82328308	lua_Net_IsMultiplayer	implemented	10	4	2	
+Net.IsOnlineConnected	0x8232D0E8	lua_Net_IsOnlineConnected	implemented	2	1	2	
+Net.IsOnlineEnabled	0x8232D068	lua_Net_IsMatchmakingInternet	implemented	0	0	2	
+Net.IsPlatformConnected	0x82328258	lua_Net_IsPlatformConnected	implemented	1	1	2	
+Net.IsReadyToTether	0x8232E120	lua_Net_IsReadyToTether	implemented	1	1	1	
+Net.IsServer	0x823284D8	lua_Net_IsServer	implemented	200	54	2	
+Net.KickPlayer	0x8232B1D0	lua_Net_KickPlayer	stubbed	0	0	0	OnlineQueue_Post 0x822136D0
+Net.LoadMissionSpiel	0x8232D370	lua_Net_LoadMissionSpiel	implemented	1	1	8	0x8231C780; 0x8249D900
+Net.QuitGame	0x82328C40	lua_Net_QuitGame	implemented	3	2	2	OnlineQueue_Post 0x822136D0
+Net.ResetServerList	0x823288A8	lua_Net_ResetServerList	stubbed	0	0	2	OnlineQueue_Post 0x822136D0
+Net.SendCustomEvent	0x8232CC78	lua_Net_SendCustomEvent	implemented	147	41	16	0x822D20A8; 0x824469D8; 0x8244FA58; 0x82467A38
+Net.SendEvent_AddDangerousBuilding	0x8232B2D8	lua_Net_SendEvent_AddDangerousBuilding	implemented	1	1	4	0x824494F0
+Net.SendEvent_AddHqPdaBlip	0x8232C630	lua_Net_SendEvent_AddHqPdaBlip	implemented	1	1	10	0x824A4DD8
+Net.SendEvent_AddMarkerObjective	0x82329428	lua_Net_SendEvent_AddMarkerObjective	implemented	14	8	8	0x82316310; 0x824469D8; 0x82460618
+Net.SendEvent_AddObjective	0x828280B0	(shared empty function)	noop	0	0	0	
+Net.SendEvent_AddPDAMission	0x8232C1F8	lua_Net_SendEvent_AddPDAMission	implemented	2	1	15	0x824AB568; 0x824AB640
+Net.SendEvent_AddPdaObjective	0x82329768	lua_Net_SendEvent_AddPdaObjective	implemented	1	1	5	0x82328F48; 0x824469D8; 0x82460528
+Net.SendEvent_AddPmcPdaBlip	0x8232C9C8	lua_Net_SendEvent_AddPmcPdaBlip	implemented	1	1	7	0x824A4DD8
+Net.SendEvent_AddRadarObjective	0x823290C0	lua_Net_SendEvent_AddRadarObjective	implemented	3	2	9	0x82328F48; 0x824469D8; 0x82460408
+Net.SendEvent_AddRandomDangerousBuilding	0x8232B620	lua_Net_SendEvent_AddRandomDangerousBuilding	implemented	1	1	5	0x82449400
+Net.SendEvent_AddSupportItem	0x8232A878	lua_Net_SendEvent_AddSupportItem	implemented	1	1	2	
+Net.SendEvent_BatchUnlockFanfare	0x8232BD48	lua_Net_SendEvent_BatchUnlockFanfare	implemented	2	1	9	0x8244FA58
+Net.SendEvent_CardFanfare	0x8232B888	lua_Net_SendEvent_CardFanfare	implemented	1	1	6	0x821B4288; 0x8244FA58
+Net.SendEvent_ClearObjectiveTraySlot	0x8232ADD0	lua_Net_SendEvent_ClearObjectiveTraySlot	implemented	1	1	6	0x8244FB00; 0x82467A38
+Net.SendEvent_CloseFanfare	0x8232A450	lua_Net_SendEvent_CloseFanfare	implemented	1	1	2	0x8244FA58
+Net.SendEvent_EnableHeroWeapons	0x8232B278	lua_Net_SendEvent_EnableHeroWeapons	implemented	0	0	2	
+Net.SendEvent_Fanfare	0x82329FB8	lua_Net_SendEvent_Fanfare	implemented	1	1	12	0x8244FA58; 0x82450E10; 0x824A4798; 0x824A4B18
+Net.SendEvent_ForceClientTether	0x8232BF58	lua_Net_SendEvent_ForceClientTether	implemented	1	1	2	0x8244FA58
+Net.SendEvent_HVTFanfare	0x8232BA58	lua_Net_SendEvent_HVTFanfare	implemented	1	1	6	0x8244FA58; 0x824AD980
+Net.SendEvent_HideMovie	0x8232AFF8	lua_Net_SendEvent_HideMovie	implemented	1	1	1	0x824AB158
+Net.SendEvent_JoinPOForceRequest	0x8232DF60	lua_Net_SendEvent_JoinPOForceRequest	implemented	1	1	1	0x82459EC0
+Net.SendEvent_ObjectiveMessage	0x8232A4D0	lua_Net_SendEvent_ObjectiveMessage	implemented	2	2	7	0x8244FA58; 0x824ACA80
+Net.SendEvent_PursuitMessage	0x8232BFC8	lua_Net_SendEvent_PursuitMessage	implemented	3	1	5	0x8244FA58; 0x824A51D0
+Net.SendEvent_RecruitsUnlocked	0x8232DC80	lua_Net_SendEvent_RecruitsUnlocked	implemented	5	1	7	0x82468FB0
+Net.SendEvent_RemoveDangerousBuilding	0x8232B3C0	lua_Net_SendEvent_RemoveDangerousBuilding	implemented	1	1	6	0x82449400
+Net.SendEvent_RemoveHqPdaBlip	0x8232C8C8	lua_Net_SendEvent_RemoveHqPdaBlip	implemented	1	1	4	
+Net.SendEvent_RemoveMarkerObjective	0x82329B08	lua_Net_SendEvent_RemoveMarkerObjective	implemented	18	9	2	0x82460618
+Net.SendEvent_RemoveObjective	0x828280B0	(shared empty function)	noop	1	1	0	
+Net.SendEvent_RemovePDAMission	0x8232C510	lua_Net_SendEvent_RemovePDAMission	implemented	2	1	5	0x824AB640
+Net.SendEvent_RemovePdaObjective	0x82329A48	lua_Net_SendEvent_RemovePdaObjective	implemented	1	1	2	0x82328F48; 0x82460528
+Net.SendEvent_RemovePmcPdaBlip	0x8232CBD0	lua_Net_SendEvent_RemovePmcPdaBlip	implemented	1	1	2	
+Net.SendEvent_RemoveRadarObjective	0x82329968	lua_Net_SendEvent_RemoveRadarObjective	implemented	3	3	2	0x82328F48; 0x82460408
+Net.SendEvent_RemoveSupportItem	0x8232A8D8	lua_Net_SendEvent_RemoveSupportItem	implemented	1	1	2	
+Net.SendEvent_RequestPosition	0x8232AA60	lua_Net_SendEvent_RequestPosition	implemented	1	1	1	0x82459F70
+Net.SendEvent_RevivePlayer	0x8232A938	lua_Net_SendEvent_RevivePlayer	implemented	2	1	5	0x823F8370; 0x8244FB00; 0x82467A38; 0x82467AB0; 0x82467D78
+Net.SendEvent_SetObjectiveTraySlotImage	0x8232AC18	lua_Net_SendEvent_SetObjectiveTraySlotImage	implemented	1	1	8	0x8244FB00; 0x82467A38
+Net.SendEvent_SetObjectiveTraySlotText	0x8232AAA8	lua_Net_SendEvent_SetObjectiveTraySlotText	implemented	2	1	7	0x8232E198; 0x8244FB00; 0x82467A38
+Net.SendEvent_SetOccupiedDangerousBuilding	0x8232B500	lua_Net_SendEvent_SetOccupiedDangerousBuilding	implemented	1	1	5	0x82449400
+Net.SendEvent_ShowMessage	0x82328CB8	lua_Net_SendEvent_ShowMessage	implemented	1	1	9	0x824514E8; 0x82467A38
+Net.SendEvent_ShowMovie	0x8232AF00	lua_Net_SendEvent_ShowMovie	implemented	1	1	5	0x824AB158
+Net.SendEvent_Support	0x8232A5F8	lua_Net_SendEvent_Support	implemented	1	1	7	0x824687E0
+Net.SendEvent_TeleportPlayer	0x82329BC8	lua_Net_SendEvent_TeleportPlayer	implemented	1	1	5	0x8249D9A0
+Net.SendEvent_TeleportPlayerToHardPoint	0x82329D20	lua_Net_SendEvent_TeleportPlayerToHardPoint	stubbed	1	1	8	0x8223B630; 0x823F8370; 0x8241E3D0; 0x8249D9A0
+Net.SendEvent_TextFanfare	0x8232B740	lua_Net_SendEvent_TextFanfare	implemented	1	1	5	0x821B4288; 0x8244FA58
+Net.SendEvent_UnlockFanfare	0x8232BBC8	lua_Net_SendEvent_UnlockFanfare	implemented	1	1	7	0x8244FA58; 0x824A4C20
+Net.SetBriefingCheapCinematic	0x8232DA50	lua_Net_SetBriefingCheapCinematic	implemented	5	1	2	
+Net.SetBriefingInterior	0x8232D5E8	lua_Net_SetBriefingInterior	implemented	4	2	3	
+Net.SetBriefingStarters	0x8232D6E0	lua_Net_SetBriefingStarters	implemented	2	1	16	0x8231C780
+Net.SetLastHeroTeleportLocation	0x82329EC0	lua_Net_SetLastHeroTeleportLocation	implemented	1	1	3	0x8220D580
+Net.SetLoadingScreen	0x8232DB28	lua_Net_SetLoadingScreen	implemented	8	5	2	
+Net.SetPursuitReportingState	0x8232C0E8	lua_Net_SetPursuitReportingState	implemented	4	1	5	
+Net.SetShootingGalleryBorder	0x8232DBE0	lua_Net_SetShootingGalleryBorder	implemented	1	1	2	
+Net.SetTutorialMessage	0x8232DFC0	lua_Net_SetTutorialMessage	implemented	2	1	2	0x824AD200
+Net.ShouldPlayOnline	0x8232D140	lua_Net_ShouldPlayOnline	stubbed	0	0	2	
+Net.StartServer	0x82328AA0	lua_Net_StartServer	stubbed	2	2	5	OnlineQueue_Post 0x822136D0; 0x82447128
+Net.Stop	0x82328BC8	lua_Net_Stop	stubbed	2	1	2	OnlineQueue_Post 0x822136D0
+Net.UnloadMissionSpiel	0x8232D508	lua_Net_UnloadMissionSpiel	implemented	1	1	4	
+Net.UpdatePresence	0x8232DE90	lua_Net_UpdatePresence	implemented	0	0	3	OnlineQueue_Post 0x822136D0
+Object.AddLabel	0x82330700	lua_Object_AddLabel	implemented	7	7	6	0x8232E3E0
+Object.AddQualityRef	0x82333050	lua_Object_AddQualityRef	stubbed	1	1	5	0x82306EB8; ResReq_Submit 0x82847810; ResReq_SetAsset 0x828478A8; ResReq_SetLevel 0x82847968
+Object.AddToDisposer	0x82333D28	lua_Object_AddToDisposer	implemented	4	3	4	0x822572C0
+Object.ApplyAngularImpulse	0x823318A0	lua_Object_ApplyAngularImpulse	stubbed	0	0	7	0x82184598; 0x823F8370
+Object.ApplyImpulse	0x82331638	lua_Object_ApplyImpulse	implemented	6	2	7	0x82184598; 0x823F8370
+Object.ApplyPointImpulse	0x82331748	lua_Object_ApplyPointImpulse	implemented	2	2	8	0x82184598; 0x823F8370
+Object.AreEqual	0x82330298	lua_Object_AreEqual	stubbed	0	0	6	
+Object.Attach	0x82332750	lua_Object_Attach	implemented	18	12	10	0x82409B38; 0x8241E3D0
+Object.AttachCargoToWinch	0x82333460	lua_Object_AttachCargoToWinch	implemented	4	4	7	0x82182FF8; 0x82184598; 0x82195C30; 0x82196238; 0x823F8178; 0x823F8370
+Object.BeginQueuedAcceleration	0x82333BE8	lua_Object_BeginQueuedAcceleration	stubbed	0	0	3	0x8241B930; 0x8241B9B8
+Object.CloseGate	0x82332F18	lua_Object_CloseGate	implemented	12	6	4	
+Object.Detach	0x823328B8	lua_Object_Detach	implemented	17	10	3	Link_ParentOf_3 0x821873E8; 0x82287B30
+Object.DetachCargoFromWinch	0x82333640	lua_Object_DetachCargoFromWinch	implemented	6	3	4	0x82195FF8
+Object.DisablePhysics	0x82331E28	lua_Object_DisablePhysics	implemented	23	13	0	0x82331D60
+Object.EnablePhysics	0x82331E20	lua_Object_EnablePhysics	implemented	8	5	0	0x82331D60
+Object.FadeOut	0x8232FDB0	lua_Object_FadeOut	implemented	13	8	5	0x821B8768; 0x8220B490
+Object.GetAttachedObjects	0x82332A70	lua_Object_GetAttachedObjects	implemented	1	1	10	
+Object.GetCashValue	0x8232EAA8	lua_Object_GetCashValue	implemented	1	1	5	
+Object.GetDistanceFrom	0x8232F688	lua_Object_GetDistanceFrom	implemented	9	4	7	0x823F8370
+Object.GetHardpointPitch	0x82331578	lua_Object_GetHardpointPitch	stubbed	0	0	7	0x8241E3D0
+Object.GetHardpointPosition	0x82331428	lua_Object_GetHardpointPosition	implemented	17	9	3	0x822CD988; 0x8241E3D0
+Object.GetHardpointYaw	0x823314C0	lua_Object_GetHardpointYaw	stubbed	0	0	6	0x8241E3D0
+Object.GetHealth	0x8232E540	lua_Object_GetHealth	implemented	39	24	5	0x823F7B88
+Object.GetHeightAboveTerrain	0x82333C70	lua_Object_GetHeightAboveTerrain	stubbed	0	0	4	0x82194E20; 0x823F8370
+Object.GetHibernationDistance	0x82330DE0	lua_Object_GetHibernationDistance	implemented	4	4	5	
+Object.GetInvincible	0x823303A8	lua_Object_GetInvincible	stubbed	0	0	4	0x8228C610; DamageFlags_IsInvincible 0x8228CA80; 0x8228CB80
+Object.GetLocalizedName	0x8232E990	lua_Object_GetLocalizedName	implemented	24	13	8	0x8222C480
+Object.GetMass	0x82330A90	lua_Object_GetMass	implemented	2	2	3	0x82184598
+Object.GetMaxHealth	0x8232E7B0	lua_Object_GetMaxHealth	implemented	8	8	5	0x823F7B88
+Object.GetModelName	0x8232F0C0	lua_Object_GetModelName	stubbed	0	0	3	0x8222C480
+Object.GetName	0x8232EF88	lua_Object_GetName	implemented	11	8	2	0x8222C480; 0x82232DC8
+Object.GetNodeHealth	0x8232E898	lua_Object_GetNodeHealth	implemented	1	1	6	0x82187C10
+Object.GetParent	0x8232E458	lua_Object_GetParent	implemented	8	3	4	0x823F7B88
+Object.GetPhysicsType	0x82331E30	lua_Object_GetPhysicsType	implemented	3	2	7	0x82184598
+Object.GetPosition	0x8232EB58	lua_Object_GetPosition	implemented	199	90	3	0x822CD988; 0x823F8370
+Object.GetVelocity	0x8232ED50	lua_Object_GetVelocity	implemented	4	4	5	0x82184598
+Object.GetVelocitySquared	0x8232EC60	lua_Object_GetVelocitySquared	stubbed	0	0	5	0x82184598
+Object.GetVelocityVector	0x8232EE40	lua_Object_GetVelocityVector	stubbed	0	0	5	0x82184598; 0x822CD988; 0x823F8370
+Object.GetWinchState	0x823336E8	lua_Object_GetWinchState	implemented	0	0	6	
+Object.GetYaw	0x8232EBD8	lua_Object_GetYaw	implemented	38	22	4	0x823F8370
+Object.HasLabel	0x823308F8	lua_Object_HasLabel	implemented	98	38	5	
+Object.HasWinch	0x823331E0	lua_Object_HasWinch	implemented	0	0	4	
+Object.InSeat	0x8232FB88	lua_Object_InSeat	implemented	5	5	3	Link_ParentOf_2 0x8217DA80
+Object.InVehicle	0x8232FBF8	lua_Object_InVehicle	implemented	2	2	3	Link_ParentOf 0x82156978; Link_ParentOf_2 0x8217DA80
+Object.InsideBoundary	0x823311E0	lua_Object_InsideBoundary	implemented	8	6	3	0x82331040; 0x823F8370
+Object.IsAlive	0x8232FA30	lua_Object_IsAlive	implemented	121	47	5	0x823F7B88
+Object.IsAttached	0x82332980	lua_Object_IsAttached	implemented	1	1	3	Link_ParentOf_3 0x821873E8
+Object.IsAwake	0x82330C90	lua_Object_IsAwake	implemented	11	7	7	ResMgr_Find 0x82846620
+Object.IsDisguised	0x823309B0	lua_Object_IsDisguised	implemented	1	1	4	0x82175398
+Object.IsHibernated	0x82330BE8	lua_Object_IsHibernated	implemented	2	2	5	
+Object.IsPlayerControlled	0x8232FFC8	lua_Object_IsPlayerControlled	implemented	86	49	4	Link_ParentOf 0x82156978; 0x82175398
+Object.IsTemplate	0x8232E4D8	lua_Object_IsTemplate	implemented	1	1	3	
+Object.IsValid	0x8232FF50	lua_Object_IsValid	implemented	2	2	3	
+Object.IsVisible	0x82331C10	lua_Object_IsVisible	implemented	11	5	6	0x82175F70; 0x823F8370; 0x823F8540; 0x824BBB48
+Object.IsWinched	0x82333330	lua_Object_IsWinched	implemented	7	6	6	0x82184598; 0x8261F118; 0x8261F128
+Object.IsWinching	0x82333290	lua_Object_IsWinching	implemented	0	0	5	
+Object.Kill	0x8232FEC8	lua_Object_Kill	implemented	27	14	2	0x8217D8A0
+Object.OpenGate	0x82332DD8	lua_Object_OpenGate	implemented	8	7	4	
+Object.OutsideBoundary	0x823312B0	lua_Object_OutsideBoundary	implemented	1	1	3	0x82331040; 0x823F8370
+Object.PlayAnimation	0x82332370	lua_Object_PlayAnimation	implemented	3	2	10	0x8240F310; 0x8240F3B8; 0x8241B0B8; 0x8241B1F8
+Object.PlayMaterialAnimation	0x82332B70	lua_Object_PlayMaterialAnimation	implemented	11	9	8	0x824258C0; 0x82425910; 0x82425A70; 0x82426338
+Object.QueueAcceleration	0x82333900	lua_Object_QueueAcceleration	stubbed	0	0	7	0x8222C670; 0x8241B0B8; 0x8241B930; 0x8241BF48; 0x82429658
+Object.Remove	0x8232FCA8	lua_Object_Remove	implemented	86	53	4	0x82255EC0; 0x82255FF0; 0x822567D0; Obj_RemoveHibernate 0x8225ACB8; 0x824AEA08
+Object.RemoveFromDisposer	0x82333DF8	lua_Object_RemoveFromDisposer	stubbed	0	0	3	0x822573D8
+Object.RemoveLabel	0x823307F8	lua_Object_RemoveLabel	implemented	4	2	6	0x8232E3E0
+Object.RemoveQualityRef	0x82333170	lua_Object_RemoveQualityRef	implemented	1	1	4	ResReq_Release 0x828476C0
+Object.RevertHibernationDistance	0x82330FA0	lua_Object_RevertHibernationDistance	stubbed	0	0	4	0x8227A340
+Object.Revive	0x823300F8	lua_Object_Revive	implemented	7	4	7	0x821752B8; 0x8222C9B8; 0x8245F240
+Object.SetHealth	0x8232E6A8	lua_Object_SetHealth	implemented	7	5	6	0x823F8670
+Object.SetHibernationDistance	0x82330EA0	lua_Object_SetHibernationDistance	implemented	2	2	6	0x823F85B8
+Object.SetInfiniteAmmo	0x823305F0	lua_Object_SetInfiniteAmmo	implemented	21	5	5	0x82285AF8; 0x82467AB0
+Object.SetInvincible	0x82330450	lua_Object_SetInvincible	implemented	23	9	5	0x8228C610; DamageFlags_SetInvincible 0x8228C880
+Object.SetMass	0x82330B10	lua_Object_SetMass	stubbed	0	0	4	0x82184598
+Object.SetModelName	0x8232F140	lua_Object_SetModelName	implemented	1	1	5	
+Object.SetName	0x8232F000	lua_Object_SetName	implemented	6	3	5	
+Object.SetPosition	0x8232F2D8	lua_Object_SetPosition	implemented	21	12	4	0x8232F1D8
+Object.SetPositionToObject	0x8232F390	lua_Object_SetPositionToObject	stubbed	0	0	7	0x8223B630; 0x8232F1D8; 0x823F8370; 0x8241E3D0
+Object.SetTransformToObject	0x8232F510	lua_Object_SetTransformToObject	implemented	23	11	7	0x8223B630; 0x823F8178; 0x823F8370; 0x8241E3D0
+Object.SetUnkillable	0x82330520	lua_Object_SetUnkillable	implemented	3	3	5	0x8228C610; 0x8228C980
+Object.SetVisible	0x823319B0	lua_Object_SetVisible	implemented	5	3	5	
+Object.SetWinchState	0x823337E8	lua_Object_SetWinchState	implemented	4	4	5	
+Object.SetYaw	0x8232F8B0	lua_Object_SetYaw	implemented	17	13	9	0x82193E70; 0x823F8178; 0x823F8370
+Object.StopAllAnimation	0x823326D8	lua_Object_StopAllAnimation	implemented	1	1	2	0x824101A0; 0x8241B1F8
+Object.StopAnimation	0x82332580	lua_Object_StopAnimation	stubbed	0	0	4	0x8240FEB0; 0x8241B1F8
+Object.StopAnimationChannel	0x82332628	lua_Object_StopAnimationChannel	implemented	1	1	4	0x8240FFC8; 0x8241B1F8
+Object.StopMaterialAnimation	0x82332D08	lua_Object_StopMaterialAnimation	implemented	3	3	4	0x82425A70
+Object.TransformLocalToWorld	0x82331388	lua_Object_TransformLocalToWorld	stubbed	0	0	4	0x822CD988; 0x823F8370
+ObjectFilter.AddObject	0x823587B0	lua_ObjectFilter_AddObject	implemented	7	4	5	0x82359A58
+ObjectFilter.ClearAssociation	0x82358C60	lua_ObjectFilter_ClearAssociation	stubbed	0	0	3	
+ObjectFilter.ClearFilter	0x82358748	lua_ObjectFilter_ClearFilter	stubbed	0	0	3	0x8235A210
+ObjectFilter.ClearObjects	0x82358A40	lua_ObjectFilter_ClearObjects	stubbed	0	0	3	
+ObjectFilter.ClearRelation	0x82358DD8	lua_ObjectFilter_ClearRelation	stubbed	0	0	3	
+ObjectFilter.Copy	0x82358668	lua_ObjectFilter_Copy	implemented	2	2	2	0x823595C0
+ObjectFilter.Create	0x82358638	lua_ObjectFilter_Create	implemented	15	13	0	0x82359038
+ObjectFilter.Eval	0x82358E50	lua_ObjectFilter_Eval	implemented	1	1	4	0x82359860
+ObjectFilter.GetCoopPlayerGuid	0x82358ED8	lua_ObjectFilter_GetCoopPlayerGuid	implemented	2	2	3	0x82359EE8
+ObjectFilter.GetObjects	0x823588F0	lua_ObjectFilter_GetObjects	implemented	12	7	8	0x82359D58
+ObjectFilter.RemoveObject	0x82358868	lua_ObjectFilter_RemoveObject	implemented	8	3	4	0x82359C48
+ObjectFilter.SetAssociation	0x82358B70	lua_ObjectFilter_SetAssociation	stubbed	0	0	5	0x8223B630
+ObjectFilter.SetFilter	0x823586C8	lua_ObjectFilter_SetFilter	implemented	11	10	4	0x8235A0E0
+ObjectFilter.SetRelation	0x82358CC8	lua_ObjectFilter_SetRelation	stubbed	0	0	6	
+ObjectFilter.UsePlayers	0x82358AD8	lua_ObjectFilter_UsePlayers	implemented	1	1	4	0x82359A58
+ObjectFilter._GC	0x823585D8	lua_ObjectFilter__GC	stubbed	0	0	2	0x82359790
+ObjectState.DebugStateMachine	0x828280B0	(shared empty function)	noop	0	0	0	
+ObjectState.GetLinkGuid	0x823340E8	lua_ObjectState_GetLinkGuid	implemented	7	1	7	0x82150F68
+ObjectState.GetStringHash	0x82334340	lua_ObjectState_GetStringHash	implemented	3	2	2	0x8222C480
+ObjectState.PrintStateMachine	0x828280B0	(shared empty function)	noop	0	0	0	
+ObjectState.SendDamage	0x82333F80	lua_ObjectState_SendDamage	implemented	1	1	4	0x8222F7C0
+ObjectState.SendMessage	0x82333EC0	lua_ObjectState_SendMessage	stubbed	0	0	3	0x82232648
+ObjectState.SetState	0x82334028	lua_ObjectState_SetState	stubbed	0	0	4	0x82231708
+ObjectState.StartEmitter	0x823341F0	lua_ObjectState_StartEmitter	implemented	10	4	3	0x8222FA68
+ObjectState.StopEmitter	0x82334298	lua_ObjectState_StopEmitter	implemented	10	3	3	0x8222FD78
+Pg.AchievementAddCount	0x82338F58	lua_Pg_AchievementAddCount	implemented	2	1	6	OnlineQueue_Post 0x822136D0; 0x8239CCF8
+Pg.AchievementIsGranted	0x82338E50	lua_Pg_AchievementIsGranted	stubbed	1	1	5	
+Pg.AddContextAction	0x823381E8	lua_Pg_AddContextAction	implemented	20	13	10	0x82207178
+Pg.AddSkirmishTemplate	0x8233AF50	lua_Pg_AddSkirmishTemplate	stubbed	0	0	9	SkirmishTemplate_Set 0x8223C200; SkirmishTemplate_Find 0x8223C5D8; lua_ParseSkirmishSetup 0x8233AB98
+Pg.AdjustPursuitLevel	0x82339498	lua_Pg_AdjustPursuitLevel	stubbed	0	0	7	Faction_Index 0x822360C0; Pursuit_LevelDown 0x822382A8; Pursuit_LevelUp 0x82238320; 0x82238398
+Pg.AdjustPursuitTimer	0x82339668	lua_Pg_AdjustPursuitTimer	stubbed	0	0	7	Faction_Index 0x822360C0; Pursuit_RemoveSeconds 0x82238168; Pursuit_AddSeconds 0x822381F8; 0x82238398
+Pg.AssetExists	0x82336320	lua_Pg_AssetExists	implemented	1	1	4	0x82848EB8
+Pg.ClearCustomPursuit	0x8233A990	lua_Pg_ClearCustomPursuit	implemented	1	1	0	Pursuit_ClearCustom 0x8223A838
+Pg.ClearPursuitLock	0x82339230	lua_Pg_ClearPursuitLock	implemented	1	1	2	0x82237F70
+Pg.ClearPursuitRestrictions	0x82339AE0	lua_Pg_ClearPursuitRestrictions	stubbed	0	0	2	Pursuit_ClearRestrictions 0x82239F58
+Pg.ContractActivated	0x82338888	lua_Pg_ContractActivated	implemented	1	1	3	NetSession_SetReady 0x8245F070
+Pg.ContractCancelled	0x82338998	lua_Pg_ContractCancelled	implemented	1	1	1	
+Pg.ContractCompleted	0x82338938	lua_Pg_ContractCompleted	implemented	1	1	1	
+Pg.EnableIntersection	0x82338740	lua_Pg_EnableIntersection	implemented	2	1	3	0x8225FAE0
+Pg.EnableRoad	0x82338668	lua_Pg_EnableRoad	stubbed	0	0	5	RoadGraph_SetEdgeCost 0x8225F9B8
+Pg.FastCollectBoats	0x82335310	lua_Pg_FastCollectBoats	stubbed	0	0	4	0x823349A8; 0x82359560
+Pg.FastCollectBuildings	0x823355B0	lua_Pg_FastCollectBuildings	implemented	4	2	4	0x823349A8; 0x82359560
+Pg.FastCollectCars	0x82334EE8	lua_Pg_FastCollectCars	stubbed	0	0	4	0x823349A8; 0x82359560
+Pg.FastCollectFlying	0x82334CC0	lua_Pg_FastCollectFlying	implemented	1	1	5	0x823349A8; 0x82359560
+Pg.FastCollectGroundVehicles	0x82334FE8	lua_Pg_FastCollectGroundVehicles	implemented	4	4	5	0x823349A8; 0x82359560
+Pg.FastCollectGroundVehiclesExceptTanks	0x82335110	lua_Pg_FastCollectGroundVehiclesExceptTanks	implemented	0	0	4	0x823349A8; 0x82359560
+Pg.FastCollectHelicopters	0x82334AC0	lua_Pg_FastCollectHelicopters	implemented	1	1	4	0x823349A8; 0x82359560
+Pg.FastCollectHumans	0x82335210	lua_Pg_FastCollectHumans	implemented	9	8	4	0x823349A8; 0x82359560
+Pg.FastCollectJets	0x82334BC0	lua_Pg_FastCollectJets	stubbed	0	0	4	0x823349A8; 0x82359560
+Pg.FastCollectProps	0x82335410	lua_Pg_FastCollectProps	stubbed	0	0	4	0x823349A8; 0x82359560
+Pg.FastCollectTanks	0x82334DE8	lua_Pg_FastCollectTanks	implemented	1	1	4	0x823349A8; 0x82359560
+Pg.FastCollectUsables	0x82335510	lua_Pg_FastCollectUsables	stubbed	0	0	4	0x82359560
+Pg.FindPointFromCamera	0x823374C0	lua_Pg_FindPointFromCamera	implemented	46	29	11	0x82150580; 0x82194E20; 0x821D15A0; 0x822CD988; 0x82336528
+Pg.GetAllGuidsByName	0x82334448	lua_Pg_GetAllGuidsByName	stubbed	0	0	8	0x823DAE88
+Pg.GetAllLandingZones	0x82334530	lua_Pg_GetAllLandingZones	implemented	2	1	6	0x82157238
+Pg.GetAwakeObjects	0x823356B0	lua_Pg_GetAwakeObjects	implemented	1	1	11	0x82359860; 0x823F7B88; 0x823F8370
+Pg.GetBoundaryRadius	0x82338478	lua_Pg_GetBoundaryRadius	implemented	0	0	2	
+Pg.GetDistantSpawnPointOnPath	0x82338A28	lua_Pg_GetDistantSpawnPointOnPath	implemented	3	2	13	0x821B2C20; 0x821B2FB0; 0x822CD988; 0x823F8370; ResMgr_Find 0x82846620
+Pg.GetGuidByName	0x82334398	lua_Pg_GetGuidByName	implemented	1146	118	4	0x8223B630
+Pg.GetLineRegionPoints	0x82337CE0	lua_Pg_GetLineRegionPoints	implemented	2	2	19	0x821AEC48; 0x82337948; ResMgr_Find 0x82846620
+Pg.GetLoadingStaticLayers	0x828280B0	(shared empty function)	noop	1	1	0	
+Pg.GetObjectsInArea	0x82335908	lua_Pg_GetObjectsInArea	implemented	16	6	7	0x82153D28; 0x82359560; 0x82359860
+Pg.GetPursuitState	0x82339808	lua_Pg_GetPursuitState	implemented	1	1	8	
+Pg.GetTetherDiameterEnd	0x82338608	lua_Pg_GetTetherDiameterEnd	stubbed	0	0	2	
+Pg.GetTetherDiameterStart	0x823385A8	lua_Pg_GetTetherDiameterStart	implemented	2	1	2	
+Pg.GetUnloadingStaticLayers	0x82335B28	lua_Pg_GetUnloadingStaticLayers	implemented	2	2	2	
+Pg.GetWarningRadius	0x82338548	lua_Pg_GetWarningRadius	stubbed	0	0	2	
+Pg.IsPointInBoundary	0x82337828	lua_Pg_IsPointInBoundary	implemented	2	2	6	0x821AEE90; ResMgr_Find 0x82846620
+Pg.IsStaticLayer	0x82335BA0	lua_Pg_IsStaticLayer	implemented	3	1	3	ResMgr_Find 0x82846620
+Pg.LoadAsset	0x823363D0	lua_Pg_LoadAsset	implemented	280	35	1	Pg_LayerOrAssetRequest 0x82336170
+Pg.LoadGame	0x82338828	lua_Pg_LoadGame	implemented	1	1	2	0x8230C880
+Pg.LoadIsRetry	0x823389F8	lua_Pg_LoadIsRetry	implemented	6	3	1	
+Pg.LoadLayer	0x82335C60	lua_Pg_LoadLayer	implemented	1	1	8	Pg_LayerOrAssetRequest 0x82336170; 0x8245EF90; ResMgr_Find 0x82846620
+Pg.LoadingStaticLayers	0x828280B0	(shared empty function)	noop	2	1	0	
+Pg.LockPursuit	0x823390C8	lua_Pg_LockPursuit	implemented	1	1	5	Faction_Index 0x822360C0; 0x82237F70; 0x822384C0
+Pg.ReloadAsset	0x82336450	lua_Pg_ReloadAsset	stubbed	0	0	1	Pg_LayerOrAssetRequest 0x82336170
+Pg.ReloadLayer	0x82335FC8	lua_Pg_ReloadLayer	implemented	1	1	8	Pg_LayerOrAssetRequest 0x82336170; 0x8245F590; ResMgr_Find 0x82846620
+Pg.RemoveContextAction	0x82338398	lua_Pg_RemoveContextAction	implemented	26	14	3	0x822072C8
+Pg.ResetSingletonDone	0x82335B80	lua_Pg_ResetSingletonDone	stubbed	1	1	0	
+Pg.RestrictAllPursuit	0x82339B88	lua_Pg_RestrictAllPursuit	stubbed	0	0	2	
+Pg.RestrictPursuitFaction	0x82339BF8	lua_Pg_RestrictPursuitFaction	stubbed	0	0	4	Faction_Index 0x822360C0
+Pg.RestrictPursuitType	0x82339D18	lua_Pg_RestrictPursuitType	stubbed	0	0	3	0x8223A8C0
+Pg.Rumble	0x82338D70	lua_Pg_Rumble	implemented	11	4	3	0x82206860
+Pg.SaveGame	0x823387C8	lua_Pg_SaveGame	implemented	3	3	2	0x8230C200
+Pg.SetBoundaryRadius	0x82338408	lua_Pg_SetBoundaryRadius	implemented	1	1	2	
+Pg.SetCustomPursuit	0x8233A858	lua_Pg_SetCustomPursuit	implemented	1	1	6	Pursuit_SetCustom 0x8223A4F8; Pursuit_ClearCustom 0x8223A838; lua_ParseCustomPursuit 0x8233A458
+Pg.SetGlobalSkirmishState	0x8233B128	lua_Pg_SetGlobalSkirmishState	stubbed	0	0	2	Skirmish_PairPoints 0x8223CBB8
+Pg.SetMaxPursuitLevel	0x82339F28	lua_Pg_SetMaxPursuitLevel	stubbed	0	0	2	
+Pg.SetMaxPursuitTime	0x82339FE0	lua_Pg_SetMaxPursuitTime	stubbed	0	0	2	
+Pg.SetPursuit	0x823392B8	lua_Pg_SetPursuit	implemented	1	1	6	Faction_Index 0x822360C0; 0x82238398
+Pg.SetPursuitLevelTimes	0x8233A078	lua_Pg_SetPursuitLevelTimes	implemented	1	1	2	
+Pg.SetPursuitSeconds	0x823393B0	lua_Pg_SetPursuitSeconds	implemented	1	1	6	Faction_Index 0x822360C0; 0x82238570
+Pg.SetSkirmishTable	0x8233A9B8	lua_Pg_SetSkirmishTable	stubbed	0	0	9	Faction_Index 0x822360C0; Skirmish_SetFactionTable 0x8223C640; 0x8231C780; 0x82408B88
+Pg.SetWarningRadius	0x823384D8	lua_Pg_SetWarningRadius	stubbed	0	0	2	
+Pg.Spawn	0x82336B70	lua_Pg_Spawn	implemented	110	51	12	0x821B88F8; 0x82336490; 0x82408B88; 0x82446A80; 0x824AEAB0; 0x82854680
+Pg.SpawnFromCamera	0x82336E58	lua_Pg_SpawnFromCamera	implemented	6	5	20	0x82150580; 0x82194E20; 0x821B88F8; 0x821D15A0; 0x82336528; 0x823F8178; 0x82408B88; 0x82409B38; 0x82446A80; 0x824AEAB0
+Pg.SpawnPlayer	0x823373F0	lua_Pg_SpawnPlayer	stubbed	0	0	3	
+Pg.SpawnPlayerAdvanced	0x82337448	lua_Pg_SpawnPlayerAdvanced	stubbed	0	0	4	
+Pg.SpawnRelative	0x82336790	lua_Pg_SpawnRelative	stubbed	0	0	19	0x82194E20; 0x821D15A0; 0x82408B88; 0x82409B38; 0x82446A80; 0x824AEAB0; 0x82854680
+Pg.StartHeliWaveSpawner	0x8233B6C0	lua_Pg_StartHeliWaveSpawner	implemented	1	1	7	0x8223B390; 0x8231C780; 0x8233B4D0
+Pg.StopHeliWaveSpawner	0x8233B990	lua_Pg_StopHeliWaveSpawner	implemented	1	1	0	0x8223B390
+Pg.TweakPursuitParam	0x82339E30	lua_Pg_TweakPursuitParam	stubbed	0	0	3	
+Pg.UnloadAsset	0x82336410	lua_Pg_UnloadAsset	implemented	276	33	1	Pg_LayerOrAssetRequest 0x82336170
+Pg.UnloadLayer	0x82335DF8	lua_Pg_UnloadLayer	implemented	1	1	7	Pg_LayerOrAssetRequest 0x82336170; 0x8245F590; ResMgr_Find 0x82846620
+Pg.UnloadingStaticLayers	0x82335AD0	lua_Pg_UnloadingStaticLayers	implemented	2	1	2	
+Player.AddBoundary	0x8233D400	lua_Player_AddBoundary	implemented	2	1	5	0x8243D4D0
+Player.AddCash	0x8233F668	lua_Player_AddCash	implemented	1	1	2	
+Player.AddFuel	0x8233F828	lua_Player_AddFuel	implemented	1	1	2	
+Player.AddSatelliteScanTarget	0x8233CB00	lua_Player_AddSatelliteScanTarget	stubbed	0	0	3	
+Player.AttachToCharacter	0x8233EB10	lua_Player_AttachToCharacter	implemented	2	1	3	0x8243CBC8; 0x82467AB0
+Player.BindToLocal	0x8233EC48	lua_Player_BindToLocal	implemented	1	1	3	0x8225D288; 0x82438448; 0x82467AB0
+Player.BindToRemote	0x8233ED48	lua_Player_BindToRemote	implemented	1	1	3	0x8225D288; 0x82438448; 0x82467AB0
+Player.CheckSpawnPos	0x8233C4A0	lua_Player_CheckSpawnPos	stubbed	0	0	5	
+Player.ClaimSeat	0x8233F060	lua_Player_ClaimSeat	stubbed	0	0	10	0x82150F68; 0x8229EF10
+Player.ClearGPS	0x8233FF98	lua_Player_ClearGPS	implemented	3	2	3	0x82439190
+Player.ClearPlayerDB	0x8233EA20	lua_Player_ClearPlayerDB	implemented	1	1	2	0x823DA7A8
+Player.CreatePlayer	0x8233E988	lua_Player_CreatePlayer	implemented	1	1	4	0x824378D0
+Player.DestroyPlayer	0x8233EA90	lua_Player_DestroyPlayer	implemented	1	1	3	0x82437B98; 0x82467AB0
+Player.DetachFromCharacter	0x8233EB88	lua_Player_DetachFromCharacter	implemented	2	1	4	0x8225C728; 0x8243CBC8; 0x82467AB0
+Player.GetAllBoundaryGuid	0x8233D690	lua_Player_GetAllBoundaryGuid	stubbed	0	0	6	
+Player.GetAllCharacters	0x8233E928	lua_Player_GetAllCharacters	implemented	26	20	2	
+Player.GetAllPlayers	0x8233E330	lua_Player_GetAllPlayers	implemented	61	31	5	0x82467AB0
+Player.GetAllTargetMarkerPos	0x8233F470	lua_Player_GetAllTargetMarkerPos	implemented	2	1	4	0x82381D40; 0x82467AB0
+Player.GetAnyCharacter	0x8233E8C8	lua_Player_GetAnyCharacter	implemented	201	64	2	
+Player.GetAvailableCostumes	0x8233FCC8	lua_Player_GetAvailableCostumes	implemented	1	1	1	
+Player.GetCamera	0x8233BF58	lua_Player_GetCamera	implemented	18	12	3	0x82306EB8; 0x8243C338
+Player.GetCameraXZHeading	0x8233BC58	lua_Player_GetCameraXZHeading	implemented	3	2	5	0x8243C338
+Player.GetCash	0x8233F588	lua_Player_GetCash	implemented	6	2	1	
+Player.GetCharacter	0x8233BA68	lua_Player_GetCharacter	implemented	66	36	4	
+Player.GetControlBindingType	0x8233DC90	lua_Player_GetControlBindingType	implemented	1	1	7	
+Player.GetControlledObject	0x8233BBA0	lua_Player_GetControlledObject	implemented	12	7	4	Link_ParentOf 0x82156978
+Player.GetCurrentLocalPlayers	0x8233E6A8	lua_Player_GetCurrentLocalPlayers	stubbed	0	0	1	
+Player.GetCurrentPlayers	0x8233E290	lua_Player_GetCurrentPlayers	implemented	16	10	1	0x82467A38
+Player.GetFuel	0x8233F728	lua_Player_GetFuel	implemented	6	3	1	
+Player.GetFuelCapacity	0x8233F8D0	lua_Player_GetFuelCapacity	implemented	5	2	1	
+Player.GetLocalCharacter	0x8233E830	lua_Player_GetLocalCharacter	implemented	146	66	3	0x82467778; 0x82467AB0
+Player.GetLocalId	0x8233E6D8	lua_Player_GetLocalId	stubbed	0	0	3	0x82467AB0
+Player.GetLocalPlayer	0x8233E748	lua_Player_GetLocalPlayer	implemented	86	29	2	0x82467778; 0x82467AB0
+Player.GetLocalPlayerId	0x8233E7C0	lua_Player_GetLocalPlayerId	implemented	2	1	2	0x82467778
+Player.GetMaximumLocalPlayers	0x8233E678	lua_Player_GetMaximumLocalPlayers	stubbed	0	0	1	
+Player.GetMaximumPlayers	0x8233E258	lua_Player_GetMaximumPlayers	implemented	2	1	1	
+Player.GetName	0x8233B9C0	lua_Player_GetName	stubbed	0	0	5	
+Player.GetOutBoundary	0x8233D280	lua_Player_GetOutBoundary	stubbed	0	0	4	
+Player.GetPlayer	0x8233E2C0	lua_Player_GetPlayer	implemented	7	2	3	0x82467AB0
+Player.GetPlayerId	0x8233E408	lua_Player_GetPlayerId	implemented	3	1	4	
+Player.GetPlayerStart	0x8233EF90	lua_Player_GetPlayerStart	implemented	2	2	2	
+Player.GetPrimaryCharacter	0x8233E1A8	lua_Player_GetPrimaryCharacter	implemented	65	28	2	0x82467AB0
+Player.GetPrimaryPlayer	0x8233E118	lua_Player_GetPrimaryPlayer	implemented	37	16	1	0x82467AB0
+Player.GetProfileCharacter	0x8233F978	lua_Player_GetProfileCharacter	stubbed	0	0	1	
+Player.GetProfileCostume	0x8233FAE8	lua_Player_GetProfileCostume	implemented	2	2	1	
+Player.GetProfileUpgrade	0x8233FA20	lua_Player_GetProfileUpgrade	stubbed	0	0	1	
+Player.GetRetryPosition	0x8233F3D8	lua_Player_GetRetryPosition	stubbed	0	0	3	0x822CD988
+Player.GetSeat	0x8233BB00	lua_Player_GetSeat	stubbed	0	0	4	
+Player.GetSecondaryCharacter	0x8233E200	lua_Player_GetSecondaryCharacter	implemented	118	28	2	0x82467AB0
+Player.GetSecondaryPlayer	0x8233E160	lua_Player_GetSecondaryPlayer	implemented	24	12	1	0x82467AB0
+Player.GetTargetUnderReticle	0x8233DF68	lua_Player_GetTargetUnderReticle	implemented	4	2	5	
+Player.GetVehicleDisguise	0x823401A0	lua_Player_GetVehicleDisguise	implemented	6	2	2	
+Player.GetVehicleDisguiseState	0x82340438	lua_Player_GetVehicleDisguiseState	implemented	2	2	5	0x82445778; 0x82467B70
+Player.GetViewport	0x8233BD40	lua_Player_GetViewport	stubbed	0	0	5	
+Player.GetViewportId	0x8233BE88	lua_Player_GetViewportId	implemented	2	1	4	
+Player.InCinematicMode	0x8233CE08	lua_Player_InCinematicMode	implemented	1	1	4	
+Player.IsBoundaryDeath	0x8233D9A0	lua_Player_IsBoundaryDeath	implemented	3	2	3	0x82439CF0; 0x82467B70
+Player.IsCoopMultiplayer	0x8233E058	lua_Player_IsCoopMultiplayer	implemented	5	5	2	0x82467AB0
+Player.IsInWarningZone	0x8233D330	lua_Player_IsInWarningZone	stubbed	0	0	4	
+Player.IsJoined	0x8233E4A8	lua_Player_IsJoined	stubbed	0	0	3	0x82467AB0
+Player.IsLocal	0x8233E528	lua_Player_IsLocal	implemented	43	33	5	0x82467978
+Player.IsPositionOutBoundary	0x8233D860	lua_Player_IsPositionOutBoundary	implemented	1	1	5	0x8243E500
+Player.IsRemote	0x8233E610	lua_Player_IsRemote	implemented	5	3	3	0x824679D8
+Player.RemoveAllBoundary	0x8233D5D8	lua_Player_RemoveAllBoundary	implemented	1	1	4	0x8243D8E8
+Player.RemoveBoundary	0x8233D500	lua_Player_RemoveBoundary	implemented	1	1	4	0x8243D770
+Player.RemovePlayerJoinedCallback	0x8233EF00	lua_Player_RemovePlayerJoinedCallback	implemented	1	1	1	
+Player.RemovePlayerLeftCallback	0x8233EF48	lua_Player_RemovePlayerLeftCallback	implemented	1	1	1	
+Player.RequestPDAMapModeCancel	0x8233C3E8	lua_Player_RequestPDAMapModeCancel	implemented	1	1	4	
+Player.RequestPDAMapModeExit	0x8233C310	lua_Player_RequestPDAMapModeExit	implemented	1	1	5	
+Player.SetAimMode	0x8233FEE0	lua_Player_SetAimMode	implemented	17	3	5	
+Player.SetAvailableCostumes	0x8233FD00	lua_Player_SetAvailableCostumes	stubbed	1	1	2	
+Player.SetBoundaryCallback	0x8233D798	lua_Player_SetBoundaryCallback	implemented	1	1	5	
+Player.SetCash	0x8233F5C0	lua_Player_SetCash	implemented	5	2	3	
+Player.SetCinematicMode	0x8233CCC0	lua_Player_SetCinematicMode	implemented	6	4	8	0x8243AE00
+Player.SetFuel	0x8233F760	lua_Player_SetFuel	implemented	6	3	3	
+Player.SetFuelCapacity	0x8233F908	lua_Player_SetFuelCapacity	implemented	1	1	2	
+Player.SetGrappleEnabled	0x8233FD70	lua_Player_SetGrappleEnabled	implemented	1	1	5	
+Player.SetHealthClamp	0x8233D110	lua_Player_SetHealthClamp	implemented	2	1	5	
+Player.SetInPmc	0x8233FE28	lua_Player_SetInPmc	implemented	2	1	5	
+Player.SetInputEnabled	0x8233CF68	lua_Player_SetInputEnabled	implemented	5	2	6	
+Player.SetOutBoundary	0x8233CEB0	lua_Player_SetOutBoundary	implemented	4	2	5	0x8243CE48
+Player.SetOutfit	0x8233FB90	lua_Player_SetOutfit	implemented	2	1	7	Hib_HibernateObject 0x82259B78; Hib_RequestWake 0x8225B5B8; 0x824675F0; ResReq_Release 0x828476C0; ResReq_Submit 0x82847810; ResReq_SetAsset 0x828478A8
+Player.SetPDAMapMode	0x8233C550	lua_Player_SetPDAMapMode	implemented	3	1	8	0x8243A8D8
+Player.SetPDAMapModeCallback	0x8233C138	lua_Player_SetPDAMapModeCallback	implemented	5	2	6	
+Player.SetPDAMapModeCancelCallback	0x8233C240	lua_Player_SetPDAMapModeCancelCallback	implemented	1	1	5	
+Player.SetPlayerJoinedCallback	0x8233EE30	lua_Player_SetPlayerJoinedCallback	implemented	1	1	2	
+Player.SetPlayerLeftCallback	0x8233EE98	lua_Player_SetPlayerLeftCallback	implemented	1	1	2	
+Player.SetPlayerStart	0x8233EFF0	lua_Player_SetPlayerStart	stubbed	0	0	2	
+Player.SetProfileCharacter	0x8233F9B0	lua_Player_SetProfileCharacter	stubbed	0	0	2	
+Player.SetProfileCostume	0x8233FB20	lua_Player_SetProfileCostume	implemented	1	1	2	
+Player.SetProfileUpgrade	0x8233FA58	lua_Player_SetProfileUpgrade	stubbed	0	0	2	
+Player.SetSatelliteScanCallbacks	0x8233C9D8	lua_Player_SetSatelliteScanCallbacks	stubbed	0	0	6	
+Player.SetSatelliteScanMode	0x8233C730	lua_Player_SetSatelliteScanMode	implemented	1	1	5	0x8243AB10
+Player.SetSatelliteScanPaused	0x8233CBF0	lua_Player_SetSatelliteScanPaused	stubbed	0	0	4	
+Player.SetScopeEnabled	0x82340030	lua_Player_SetScopeEnabled	implemented	6	3	5	
+Player.SetSeatMovementLocks	0x8233DAD8	lua_Player_SetSeatMovementLocks	implemented	3	1	6	
+Player.SetSurvivalMode	0x8233D030	lua_Player_SetSurvivalMode	implemented	2	1	5	0x8243AED8
+Player.SetSurvivalModeCallback	0x8233D1C8	lua_Player_SetSurvivalModeCallback	stubbed	0	0	5	
+Player.SetSwimmingSearchRadius	0x823401F8	lua_Player_SetSwimmingSearchRadius	stubbed	0	0	5	
+Player.SetVehicleControlsLock	0x8233DBD8	lua_Player_SetVehicleControlsLock	implemented	0	0	5	
+Player.SetVehicleDisguise	0x82340138	lua_Player_SetVehicleDisguise	implemented	1	1	3	
+Player.SetWaitForInGame	0x8233F358	lua_Player_SetWaitForInGame	implemented	3	1	3	0x82467B70
+Player.SetupSatelliteScan	0x8233C800	lua_Player_SetupSatelliteScan	stubbed	0	0	8	
+Player.TeleportCamera	0x8233C000	lua_Player_TeleportCamera	implemented	3	1	4	0x823F8370; 0x8243C388; 0x82467AB0
+Player.UnClaimSeat	0x8233F1F8	lua_Player_UnClaimSeat	stubbed	0	0	9	0x82150F68; 0x82340550
+Player.Unbind	0x8233EDD8	lua_Player_Unbind	implemented	1	1	2	0x82438448; 0x82467AB0
+Player.VehicleDisguise	0x823402B8	lua_Player_VehicleDisguise	implemented	2	1	6	0x82467B70
+Report.Completed	0x82340A20	lua_Report_Completed	implemented	1	1	3	AiMgr_EndReport 0x822F6E18
+Report.Failed	0x82340AA0	lua_Report_Failed	implemented	1	1	3	AiMgr_EndReport 0x822F6E18
+Report.GetInfractions	0x823406B8	lua_Report_GetInfractions	implemented	1	1	5	AiMgr_FindAgent 0x822F8900
+Report.Init	0x823405B8	lua_Report_Init	implemented	2	1	8	
+Report.SetDelay	0x82340918	lua_Report_SetDelay	implemented	3	1	4	
+Sound.ActivateFactionRegionMusic	0x82341DB8	lua_Sound_ActivateFactionRegionMusic	implemented	1	1	0	0x82362750
+Sound.AddCueToMusicSourcePlaylist	0x82342650	lua_Sound_AddCueToMusicSourcePlaylist	implemented	1	1	2	
+Sound.AddFactionMusic	0x82341858	lua_Sound_AddFactionMusic	implemented	2	1	2	
+Sound.AddFadeCategory	0x828280B0	(shared empty function)	noop	0	0	0	
+Sound.AddMusicSourcePlaylist	0x823423A0	lua_Sound_AddMusicSourcePlaylist	implemented	1	1	3	
+Sound.AddMusicState	0x82342130	lua_Sound_AddMusicState	implemented	29	1	5	0x823633E8
+Sound.AddMusicTransition	0x823422A0	lua_Sound_AddMusicTransition	implemented	33	1	4	0x82362C78
+Sound.AddPitchCategory	0x828280B0	(shared empty function)	noop	0	0	0	
+Sound.AddSourceMusicEntryState	0x82341E88	lua_Sound_AddSourceMusicEntryState	implemented	1	1	2	
+Sound.BindMusicCue	0x82341350	lua_Sound_BindMusicCue	implemented	2	1	4	0x82316310
+Sound.ClearFadeCategories	0x82343768	lua_Sound_ClearFadeCategories	implemented	0	0	0	0x8236C678
+Sound.ClearMusicCues	0x823414A8	lua_Sound_ClearMusicCues	implemented	1	1	2	
+Sound.ClearMusicSourcePlaylist	0x82342498	lua_Sound_ClearMusicSourcePlaylist	implemented	1	1	2	
+Sound.ClearPitchCategories	0x828280B0	(shared empty function)	noop	0	0	0	
+Sound.ClearSourceMusicEntryStates	0x82341F30	lua_Sound_ClearSourceMusicEntryStates	implemented	1	1	0	
+Sound.ClearSourceMusicTransitions	0x828280B0	(shared empty function)	noop	1	1	0	
+Sound.CloseStreamFile	0x82343E38	lua_Sound_CloseStreamFile	implemented	0	0	2	0x8235D998
+Sound.CueAmbience	0x82342F28	lua_Sound_CueAmbience	implemented	2	2	2	0x8236CFF8
+Sound.CueSound	0x82340F08	lua_Sound_CueSound	implemented	76	29	5	0x82198C68
+Sound.DefineReverbPreset	0x823430B0	lua_Sound_DefineReverbPreset	implemented	1	1	4	0x8282F8D8
+Sound.FadeCategoryDown	0x823437B8	lua_Sound_FadeCategoryDown	implemented	1	1	4	0x8236C678
+Sound.FadeCategoryUp	0x82343898	lua_Sound_FadeCategoryUp	implemented	1	1	3	0x8236C678
+Sound.ForceActionTransition	0x823436A0	lua_Sound_ForceActionTransition	implemented	0	0	0	
+Sound.GetAudioDir	0x82343EA0	lua_Sound_GetAudioDir	implemented	1	1	2	
+Sound.GetCategoryPitch	0x82343B78	lua_Sound_GetCategoryPitch	implemented	0	0	3	0x8282F5D8
+Sound.GetCategoryVolume	0x82343950	lua_Sound_GetCategoryVolume	implemented	0	0	3	0x8282F530
+Sound.GetMaxDuration	0x823436E0	lua_Sound_GetMaxDuration	implemented	0	0	3	0x82831688
+Sound.IsActionLevelLockedMusic	0x82341C30	lua_Sound_IsActionLevelLockedMusic	implemented	0	0	2	
+Sound.IsDynamicMusic	0x82341720	lua_Sound_IsDynamicMusic	implemented	1	1	2	
+Sound.IsFactionLockedMusic	0x82341A00	lua_Sound_IsFactionLockedMusic	implemented	1	1	2	
+Sound.LoadBank	0x82342758	lua_Sound_LoadBank	implemented	0	0	2	0x82365458
+Sound.LoadBankWithCallback	0x82342C20	lua_Sound_LoadBankWithCallback	implemented	1	1	3	0x82365458
+Sound.LoadSoundBank	0x823428B0	lua_Sound_LoadSoundBank	implemented	0	0	2	0x82365458
+Sound.LoadTempBank	0x82342AC0	lua_Sound_LoadTempBank	implemented	1	1	3	0x82365A38
+Sound.LoadWaveBank	0x82342938	lua_Sound_LoadWaveBank	implemented	0	0	2	0x82365458
+Sound.LockActionLevelMusic	0x82341BB0	lua_Sound_LockActionLevelMusic	implemented	10	5	2	
+Sound.LockFactionMusic	0x82341980	lua_Sound_LockFactionMusic	implemented	4	1	2	
+Sound.LockListenerPosition	0x823412D8	lua_Sound_LockListenerPosition	implemented	4	1	2	
+Sound.OpenStreamFile	0x82343DA0	lua_Sound_OpenStreamFile	implemented	1	1	2	0x8236B6E0
+Sound.OverrideUserMusic	0x82343F00	lua_Sound_OverrideUserMusic	implemented	0	0	0	0x8282F820
+Sound.PauseSound	0x823410C0	lua_Sound_PauseSound	implemented	0	0	4	0x82198C68
+Sound.PitchCategoryActivate	0x823439E0	lua_Sound_PitchCategoryActivate	implemented	1	1	4	0x8236C678
+Sound.PitchCategoryDeactivate	0x82343AC0	lua_Sound_PitchCategoryDeactivate	implemented	1	1	3	0x8236C678
+Sound.RegisterReadyCallback	0x82343D18	lua_Sound_RegisterReadyCallback	implemented	1	1	4	0x8235C6B0; 0x8235D3B8
+Sound.RemoveMusicSourcePlaylist	0x82342570	lua_Sound_RemoveMusicSourcePlaylist	implemented	0	0	2	
+Sound.RequestAmbienceBank	0x82342D88	lua_Sound_RequestAmbienceBank	implemented	1	1	2	0x82364C10; 0x82364CA0; 0x826B23E0; 0x826B24B8
+Sound.RestoreUserMusic	0x82343F30	lua_Sound_RestoreUserMusic	implemented	0	0	0	0x8282F850
+Sound.SetActionLevelsMusic	0x82341A88	lua_Sound_SetActionLevelsMusic	implemented	7	5	2	
+Sound.SetActionThresholdsMusic	0x82341F68	lua_Sound_SetActionThresholdsMusic	implemented	4	1	3	
+Sound.SetCategoryPitch	0x82341238	lua_Sound_SetCategoryPitch	implemented	0	0	3	0x8236C678
+Sound.SetCategoryVolume	0x82341198	lua_Sound_SetCategoryVolume	implemented	0	0	3	0x8236C678
+Sound.SetCinematicMode	0x828280B0	(shared empty function)	noop	0	0	0	
+Sound.SetDynamicMusic	0x82341678	lua_Sound_SetDynamicMusic	implemented	9	5	2	
+Sound.SetFactionMusic	0x82341900	lua_Sound_SetFactionMusic	implemented	2	1	3	0x82362750
+Sound.SetHijackMusic	0x82342080	lua_Sound_SetHijackMusic	implemented	1	1	2	
+Sound.SetHostilityDecayRateMusic	0x82341CB8	lua_Sound_SetHostilityDecayRateMusic	implemented	0	0	2	
+Sound.SetLowPassFilter	0x823434C0	lua_Sound_SetLowPassFilter	implemented	0	0	2	
+Sound.SetLowPassFilterSettings	0x82343428	lua_Sound_SetLowPassFilterSettings	implemented	0	0	2	
+Sound.SetMasterVolume	0x82343FB8	lua_Sound_SetMasterVolume	implemented	5	2	2	0x8282F880
+Sound.SetMessageFiltering	0x82343030	lua_Sound_SetMessageFiltering	implemented	0	0	3	0x8235D338
+Sound.SetPauseFilter	0x82343C98	lua_Sound_SetPauseFilter	implemented	0	0	2	
+Sound.SetReverb	0x823433B0	lua_Sound_SetReverb	implemented	1	1	2	
+Sound.SetReverbPreset	0x82343330	lua_Sound_SetReverbPreset	implemented	2	1	2	
+Sound.SetRootFactionRegionMusic	0x82341D28	lua_Sound_SetRootFactionRegionMusic	implemented	1	1	2	
+Sound.SetSourceEnterMusic	0x828280B0	(shared empty function)	noop	0	0	0	
+Sound.SetSourceExitMusic	0x828280B0	(shared empty function)	noop	0	0	0	
+Sound.SetSourceMusic	0x82341E08	lua_Sound_SetSourceMusic	implemented	1	1	2	
+Sound.SetSourceMusicTransition	0x828280B0	(shared empty function)	noop	1	1	0	
+Sound.SetStreamBlockDumping	0x82342E38	lua_Sound_SetStreamBlockDumping	implemented	0	0	2	
+Sound.SetSurvivalMode	0x82343538	lua_Sound_SetSurvivalMode	implemented	2	1	2	
+Sound.SetSystemPause	0x82343C08	lua_Sound_SetSystemPause	implemented	0	0	2	
+Sound.SetTimerUpdateMusic	0x823417B0	lua_Sound_SetTimerUpdateMusic	implemented	2	1	2	
+Sound.SetVehicleEngineBoost	0x823435C8	lua_Sound_SetVehicleEngineBoost	implemented	3	1	5	
+Sound.SilenceAmbience	0x82342EB0	lua_Sound_SilenceAmbience	implemented	0	0	2	0x8236CED0
+Sound.StopAmbience	0x82342FB0	lua_Sound_StopAmbience	implemented	2	2	2	0x8236D0C8
+Sound.StopAndFlushAllSounds	0x82343F60	lua_Sound_StopAndFlushAllSounds	implemented	2	2	0	0x823664D8; 0x82830FA0
+Sound.StopSound	0x82340FE8	lua_Sound_StopSound	implemented	25	13	4	0x82198C68
+Sound.TestCueSound	0x82340CD0	lua_Sound_TestCueSound	implemented	0	0	3	0x82198C68; 0x82467778; 0x82467AB0
+Sound.TestPauseSound	0x82340E50	lua_Sound_TestPauseSound	implemented	0	0	2	0x82198C68; 0x82467778; 0x82467AB0
+Sound.TestStopSound	0x82340D98	lua_Sound_TestStopSound	implemented	0	0	2	0x82198C68; 0x82467778; 0x82467AB0
+Sound.TransitionMusic	0x82341570	lua_Sound_TransitionMusic	implemented	23	4	4	0x8244FA58
+Sound.UnloadBank	0x82342818	lua_Sound_UnloadBank	implemented	0	0	2	0x82365660
+Sound.UnloadBankWithCallback	0x82342CD8	lua_Sound_UnloadBankWithCallback	implemented	1	1	3	0x82365660
+Sound.UnloadSoundBank	0x823429C0	lua_Sound_UnloadSoundBank	implemented	0	0	2	0x82365660
+Sound.UnloadTempBank	0x82342B70	lua_Sound_UnloadTempBank	implemented	1	1	3	0x82365BC8
+Sound.UnloadWaveBank	0x82342A40	lua_Sound_UnloadWaveBank	implemented	0	0	2	0x82365660
+Sound._GetLibVersion	0x82344050	lua_Sound__GetLibVersion	implemented	3	3	1	
+Sound._SummonEd	0x828280B0	(shared empty function)	noop	0	0	0	
+String.GetHash	0x82344080	lua_String_GetHash	implemented	88	21	5	0x8222C480
+Sys.AddStringDb	0x82345CE0	lua_Sys_AddStringDb	stubbed	0	0	2	0x821B44E0
+Sys.AutoLoad	0x82344F70	lua_Sys_AutoLoad	implemented	2	2	1	
+Sys.Callback	0x82344F08	lua_Sys_Callback	stubbed	0	0	5	
+Sys.ClearStringDb	0x82345D48	lua_Sys_ClearStringDb	stubbed	0	0	0	0x821B45E0
+Sys.Clock	0x823454B0	lua_Sys_Clock	implemented	0	0	2	
+Sys.Date	0x82345598	lua_Sys_Date	stubbed	0	0	15	
+Sys.DiffTime	0x82345A48	lua_Sys_DiffTime	implemented	0	0	4	
+Sys.DisableAssetPreload	0x823451D8	lua_Sys_DisableAssetPreload	implemented	0	0	1	
+Sys.FinishedShell	0x82344FA0	lua_Sys_FinishedShell	implemented	1	1	1	
+Sys.FlushAssets	0x82345208	lua_Sys_FlushAssets	stubbed	0	0	0	GameFlow_Request 0x822134F0
+Sys.ForceNextAutosave	0x82346250	lua_Sys_ForceNextAutosave	implemented	1	1	0	
+Sys.GetAssetRequestMax	0x82344ED0	lua_Sys_GetAssetRequestMax	implemented	2	1	1	
+Sys.GetCharacterTemplate	0x82344CF8	lua_Sys_GetCharacterTemplate	implemented	1	1	3	
+Sys.GetINIBriefing	0x823450A8	lua_Sys_GetINIBriefing	implemented	3	2	1	
+Sys.GetINILoadLastSave	0x82345150	lua_Sys_GetINILoadLastSave	implemented	0	0	1	
+Sys.GetLanguage	0x82345FC8	lua_Sys_GetLanguage	implemented	1	1	2	
+Sys.GetLevelName	0x82344B28	lua_Sys_GetLevelName	implemented	7	5	3	
+Sys.GetMasterScriptName	0x82344BA0	lua_Sys_GetMasterScriptName	implemented	5	3	3	
+Sys.GetPlatform	0x82345F38	lua_Sys_GetPlatform	implemented	1	1	1	
+Sys.GetShellCode	0x82346310	lua_Sys_GetShellCode	stubbed	1	1	5	0x82446968
+Sys.GetSkipMission	0x82344FD0	lua_Sys_GetSkipMission	implemented	1	1	1	
+Sys.GetVersion	0x82346268	lua_Sys_GetVersion	implemented	1	1	1	
+Sys.GuidToString	0x82344660	lua_Sys_GuidToString	implemented	24	10	5	
+Sys.HaveActiveProfile	0x82346128	lua_Sys_HaveActiveProfile	implemented	1	1	2	
+Sys.IsAutosaveEnabled	0x823461B8	lua_Sys_IsAutosaveEnabled	implemented	0	0	1	
+Sys.IsConfirmOnCircle	0x82345EF8	lua_Sys_IsConfirmOnCircle	implemented	5	4	1	
+Sys.IsDemoMode	0x823451A8	lua_Sys_IsDemoMode	implemented	1	1	1	
+Sys.IsFinalConfig	0x82346190	lua_Sys_IsFinalConfig	implemented	1	1	1	
+Sys.IsGermanSKU	0x82345F68	lua_Sys_IsGermanSKU	implemented	3	1	2	
+Sys.IsLoadingOrStreaming	0x823448D8	lua_Sys_IsLoadingOrStreaming	implemented	1	1	2	
+Sys.MainTime	0x82345250	lua_Sys_MainTime	implemented	1	1	1	
+Sys.MainTimeStamp	0x82345330	lua_Sys_MainTimeStamp	implemented	4	3	1	
+Sys.MemUsage	0x82344488	lua_Sys_MemUsage	stubbed	0	0	5	
+Sys.NoHud	0x82345180	lua_Sys_NoHud	implemented	1	1	1	
+Sys.PlayIntroMovies	0x82345AC8	lua_Sys_PlayIntroMovies	implemented	1	1	1	
+Sys.RealTime	0x823452C0	lua_Sys_RealTime	implemented	0	0	1	
+Sys.RealTimeStamp	0x82345378	lua_Sys_RealTimeStamp	implemented	1	1	1	
+Sys.RequestAutosave	0x82345D70	lua_Sys_RequestAutosave	implemented	1	1	5	
+Sys.RequestGameState	0x82344710	lua_Sys_RequestGameState	implemented	28	13	6	GameFlow_Request 0x822134F0
+Sys.RequiredAsset	0x82344D70	lua_Sys_RequiredAsset	implemented	2	1	5	0x82219018
+Sys.RumbleEnabled	0x82345B58	lua_Sys_RumbleEnabled	implemented	1	1	1	
+Sys.SetAssetRequestMax	0x82344E60	lua_Sys_SetAssetRequestMax	implemented	2	1	3	Script_ResizeAssetRequests 0x8230AA70
+Sys.SetAutosaveEnabled	0x823461E8	lua_Sys_SetAutosaveEnabled	implemented	0	0	2	
+Sys.SetINIBriefing	0x823450D8	lua_Sys_SetINIBriefing	implemented	2	2	3	
+Sys.SetLevelName	0x82344C18	lua_Sys_SetLevelName	implemented	1	1	3	
+Sys.SetLuaSaveVersion	0x82345C80	lua_Sys_SetLuaSaveVersion	implemented	1	1	2	
+Sys.SetMasterScriptName	0x82344C88	lua_Sys_SetMasterScriptName	implemented	1	1	3	
+Sys.SetNumberOfViewports	0x823449A0	lua_Sys_SetNumberOfViewports	implemented	1	1	3	0x8256D480
+Sys.SetSkipMission	0x82345000	lua_Sys_SetSkipMission	implemented	5	2	3	
+Sys.SetTimeScale	0x82344A40	lua_Sys_SetTimeScale	implemented	1	1	3	
+Sys.SetTutorialsEnabled	0x82345BB8	lua_Sys_SetTutorialsEnabled	implemented	1	1	4	0x8239B3C0
+Sys.StartSingleplayer	0x82344850	lua_Sys_StartSingleplayer	stubbed	1	1	3	0x8220D848
+Sys.StartWithResources	0x82345AF8	lua_Sys_StartWithResources	implemented	1	1	1	
+Sys.StringToGuid	0x82344540	lua_Sys_StringToGuid	implemented	22	8	4	
+Sys.SubtitlesEnabled	0x82345B28	lua_Sys_SubtitlesEnabled	implemented	2	2	1	
+Sys.Time	0x82345818	lua_Sys_Time	stubbed	0	0	11	0x82345508
+Sys.TimeStampGetElapsed	0x82345438	lua_Sys_TimeStampGetElapsed	implemented	5	4	3	0x821754F0
+Sys.TimeStampMark	0x823453C0	lua_Sys_TimeStampMark	implemented	3	2	2	
+Sys.ToStringL	0x82344170	lua_Sys_ToStringL	stubbed	666	120	15	
+Sys.TutorialsEnabled	0x82345B88	lua_Sys_TutorialsEnabled	implemented	6	3	1	
+Sys.WriteToConsole	0x828280B0	(shared empty function)	noop	0	0	0	
+Sys.YAxisInverted	0x82345C50	lua_Sys_YAxisInverted	implemented	1	1	1	
+Table.Create	0x823463B8	lua_Table_Create	implemented	1	1	1	0x822779C8
+Table.InsertI	0x82346448	lua_Table_InsertI	implemented	1	1	8	
+VO.AddSequence	0x82349690	lua_VO_AddSequence	implemented	1	1	6	0x822783B0
+VO.Cancel	0x82349230	lua_VO_Cancel	implemented	8	6	8	0x82277CC0; 0x8244FA58; 0x82467B70
+VO.CancelAll	0x82349398	lua_VO_CancelAll	implemented	3	2	2	0x82277D30
+VO.Cue	0x82349000	lua_VO_Cue	implemented	5	5	9	0x82348F38
+VO.CueWithoutSubtitles	0x82349118	lua_VO_CueWithoutSubtitles	implemented	5	2	9	0x82348F38
+VO.Pause	0x82349400	lua_VO_Pause	implemented	0	0	6	0x82198C68; 0x82278600
+VO.PauseAll	0x82349550	lua_VO_PauseAll	implemented	0	0	3	0x82198C68
+VO.RemoveSequence	0x823497B0	lua_VO_RemoveSequence	implemented	1	1	5	
+VO.SetCinematicMode	0x82349620	lua_VO_SetCinematicMode	implemented	5	2	3	0x82278118
+VO.Unpause	0x82349400	lua_VO_Pause	implemented	0	0	6	0x82198C68; 0x82278600
+VO.UnpauseAll	0x82349550	lua_VO_PauseAll	implemented	0	0	3	0x82198C68
+Vehicle.CancelHijack	0x823486D8	lua_Vehicle_CancelHijack	implemented	1	1	8	
+Vehicle.ClearControls	0x82348C70	lua_Vehicle_ClearControls	implemented	1	1	3	0x8229EB90; 0x8229ED70; 0x822D3198; 0x822D31E8
+Vehicle.CloseDoor	0x82347F80	lua_Vehicle_CloseDoor	implemented	3	2	3	0x82245C98
+Vehicle.EnableTurret	0x82347BA0	lua_Vehicle_EnableTurret	implemented	11	7	6	0x822A2E38
+Vehicle.Enter	0x82347558	lua_Vehicle_Enter	implemented	14	8	7	0x8229C358; 0x8229C800; 0x8229CF68; 0x8229D0C0; 0x8229D218; 0x8229F440; 0x822A03F8
+Vehicle.EnterBySeatGuid	0x82347748	lua_Vehicle_EnterBySeatGuid	implemented	3	2	5	0x8229C358; 0x8229F440; 0x822A03F8
+Vehicle.Exit	0x823478B8	lua_Vehicle_Exit	implemented	21	16	4	Rider_SeatCheck 0x8229C140; 0x822A0F58; 0x822A1280
+Vehicle.GetDriver	0x823467C8	lua_Vehicle_GetDriver	implemented	112	46	3	0x8229C958
+Vehicle.GetFromRider	0x82346830	lua_Vehicle_GetFromSeat	implemented	26	19	3	Link_ParentOf_2 0x8217DA80; Link_ParentOf_3 0x821873E8
+Vehicle.GetFromSeat	0x82346830	lua_Vehicle_GetFromSeat	implemented	0	0	3	Link_ParentOf_2 0x8217DA80; Link_ParentOf_3 0x821873E8
+Vehicle.GetRiderFromSeat	0x82346938	lua_Vehicle_GetRiderFromSeat	implemented	0	0	3	Link_ChildOf 0x82206BF8
+Vehicle.GetRiders	0x82346530	lua_Vehicle_GetRiders	implemented	20	15	12	0x823D9740; 0x823F7B88
+Vehicle.GetSeatByType	0x823469A8	lua_Vehicle_GetSeatByType	implemented	6	3	7	0x8229C800; 0x8229CF68; 0x8229D0C0; 0x8229D218
+Vehicle.GetSeatFromRider	0x823468C8	lua_Vehicle_GetSeatFromRider	implemented	5	2	3	Link_ParentOf_2 0x8217DA80
+Vehicle.GetSeatParams	0x82346AF8	lua_Vehicle_GetSeatParams	implemented	1	1	8	
+Vehicle.GetSeatToSeat	0x82346F00	lua_Vehicle_GetSeatToSeat	implemented	1	1	13	0x823D9740
+Vehicle.HijackAbort	0x823479B0	lua_Vehicle_HijackAbort	implemented	4	4	3	Rider_AbortHijack 0x822A3758
+Vehicle.HijackAbortDone	0x82347A18	lua_Vehicle_HijackAbortDone	implemented	2	1	6	0x82348E00
+Vehicle.HijackComplete	0x82347AD8	lua_Vehicle_HijackComplete	implemented	4	4	6	0x822A39E8; 0x82348E00
+Vehicle.HijackStart	0x82348488	lua_Vehicle_HijackStart	implemented	1	1	3	0x82348D98
+Vehicle.IsFlipped	0x82348358	lua_Vehicle_IsFlipped	implemented	0	0	3	0x82184598
+Vehicle.IsFlying	0x82348250	lua_Vehicle_IsFlying	implemented	4	4	5	
+Vehicle.IsHijackBad	0x823488F0	lua_Vehicle_IsHijackBad	implemented	0	0	8	Link_ParentOf_2 0x8217DA80; 0x8222C3E8
+Vehicle.IsHijackRemote	0x823483D8	lua_Vehicle_IsHijackRemote	implemented	1	1	3	0x8222C3E8
+Vehicle.IsSeatALadder	0x82347408	lua_Vehicle_IsSeatALadder	implemented	1	1	5	
+Vehicle.IsSeatBlocked	0x82347240	lua_Vehicle_IsSeatBlocked	implemented	1	1	7	0x82150F68; Link_ParentOf 0x82156978; 0x8222C3E8
+Vehicle.OpenDoor	0x82347EE0	lua_Vehicle_OpenDoor	implemented	2	2	3	0x82245C98
+Vehicle.RestoreAmmo	0x82348A98	lua_Vehicle_RestoreAmmo	implemented	0	0	2	0x82285AF8
+Vehicle.RestoreHealth	0x82348A38	lua_Vehicle_RestoreHealth	implemented	0	0	2	0x8222C9B8
+Vehicle.SetCanPlayerUse	0x82346D10	lua_Vehicle_SetCanPlayerUse	implemented	2	2	11	0x82348D30
+Vehicle.SetHijackState	0x82348578	lua_Vehicle_SetHijackState	implemented	1	1	5	
+Vehicle.SetHijackSuccess	0x82348628	lua_Vehicle_SetHijackSuccess	implemented	1	1	5	
+Vehicle.SetParts	0x82348AF8	lua_Vehicle_SetParts	implemented	27	5	5	0x82276828
+Vehicle.SetTurretPitch	0x82347D20	lua_Vehicle_SetTurretPitch	implemented	2	2	5	0x822A2E38
+Vehicle.SetTurretYaw	0x82347E00	lua_Vehicle_SetTurretYaw	implemented	4	4	5	0x822A2E38
+Vehicle.SpinHeli	0x82348150	lua_Vehicle_SpinHeli	implemented	1	1	5	0x8229EB90
+Vehicle.StartTankHijackMotion	0x82348020	lua_Vehicle_StartTankHijackMotion	implemented	1	1	3	VehicleControl_Post 0x8229EC80
+Vehicle.StopTankHijackMotion	0x823480B8	lua_Vehicle_StopTankHijackMotion	implemented	2	1	3	VehicleControl_Post 0x8229EC80
+Vehicle.TransferToSeat	0x823474A0	lua_Vehicle_TransferToSeat	implemented	1	1	4	Rider_RequestSeatSwitch 0x822A6FF0
+Vehicle.Usable	0x823487C0	lua_Vehicle_Usable	implemented	13	8	7	0x82348E68; 0x82348ED0
+Weapon.GetClipAmmo	0x823499B0	lua_Weapon_GetClipAmmo	stubbed	0	0	5	
+Weapon.GetMaxClipAmmo	0x82349A58	lua_Weapon_GetMaxClipAmmo	stubbed	0	0	5	
+Weapon.GetMaxReserveAmmo	0x82349CA0	lua_Weapon_GetMaxReserveAmmo	implemented	4	3	6	
+Weapon.GetReserveAmmo	0x82349C08	lua_Weapon_GetReserveAmmo	implemented	3	3	5	
+Weapon.IsDesignator	0x82349EE0	lua_Weapon_IsDesignator	stubbed	0	0	4	0x82213950
+Weapon.IsPrimary	0x82349F80	lua_Weapon_IsPrimary	stubbed	0	0	5	
+Weapon.Reload	0x82349E18	lua_Weapon_Reload	stubbed	0	0	6	0x82285548
+Weapon.SetClipAmmo	0x823498E0	lua_Weapon_SetClipAmmo	stubbed	0	0	6	
+Weapon.SetReserveAmmo	0x82349B48	lua_Weapon_SetReserveAmmo	implemented	5	4	6	
+_GuiInternal.ActivateWidget	0x8231D448	lua__GuiInternal_ActivateWidget	implemented	2	1	3	0x82380448
+_GuiInternal.AddPdaMapBlips	0x82324430	lua__GuiInternal_AddPdaMapBlips	implemented	2	1	4	0x82324310
+_GuiInternal.AddWidgetChild	0x8231E000	lua__GuiInternal_AddWidgetChild	implemented	1	1	2	0x823904E0
+_GuiInternal.AnimateSprite	0x82323368	lua__GuiInternal_AnimateSprite	implemented	1	1	5	0x82389C88
+_GuiInternal.AnimateText	0x82320250	lua__GuiInternal_AnimateText	implemented	1	1	3	0x82390EB0
+_GuiInternal.CallFlashScriptFunction	0x823229D8	lua__GuiInternal_CallFlashScriptFunction	implemented	1	1	17	0x8231C710; 0x82384738; 0x8238AC58; 0x8238B0F8; 0x8238F480
+_GuiInternal.CorrectWidgetForResolution	0x8231E6D8	lua__GuiInternal_CorrectWidgetForResolution	implemented	3	1	2	
+_GuiInternal.CreateFlashWidget	0x82321E98	lua__GuiInternal_CreateFlashWidget	implemented	1	1	3	0x8231C810; 0x82382D50
+_GuiInternal.CreateImageWidget	0x8231E928	lua__GuiInternal_CreateImageWidget	implemented	1	1	3	0x8231C810; 0x82385468
+_GuiInternal.CreateMovieWidget	0x82323630	lua__GuiInternal_CreateMovieWidget	implemented	1	1	4	0x8231C810; 0x8238F508; 0x82390EB0
+_GuiInternal.CreateSpriteWidget	0x82322F30	lua__GuiInternal_CreateSpriteWidget	implemented	1	1	4	0x8231C810; 0x82385468
+_GuiInternal.CreateTextWidget	0x8231F5D0	lua__GuiInternal_CreateTextWidget	implemented	1	1	3	0x8231C810; 0x82389FD8
+_GuiInternal.CreateWidget	0x8231C898	lua__GuiInternal_CreateWidget	implemented	1	1	3	0x8231C810; 0x8238F508
+_GuiInternal.DeleteWidget	0x8231C938	lua__GuiInternal_DeleteWidget	implemented	1	1	3	0x82380448; 0x82390EB0
+_GuiInternal.DisableImagePieSliceRender	0x8231F520	lua__GuiInternal_DisableImagePieSliceRender	implemented	1	1	2	
+_GuiInternal.GetFlashPlaySpeed	0x823220F0	lua__GuiInternal_GetFlashPlaySpeed	implemented	1	1	3	
+_GuiInternal.GetImageClockElapsed	0x8231F2D8	lua__GuiInternal_GetImageClockElapsed	implemented	1	1	3	
+_GuiInternal.GetImageRotation	0x8231EBA0	lua__GuiInternal_GetImageRotation	implemented	1	1	3	
+_GuiInternal.GetImageTextureCoordinates	0x8231EDF0	lua__GuiInternal_GetImageTextureCoordinates	implemented	2	1	3	
+_GuiInternal.GetMovieCurrentFrameNumber	0x82323A78	lua__GuiInternal_GetMovieCurrentFrameNumber	implemented	1	1	3	
+_GuiInternal.GetTextHeight	0x8231FB20	lua__GuiInternal_GetTextHeight	implemented	1	1	3	
+_GuiInternal.GetTextJustification	0x8231FCD8	lua__GuiInternal_GetTextJustification	implemented	1	1	4	
+_GuiInternal.GetTextScale	0x8231FEC0	lua__GuiInternal_GetTextScale	implemented	1	1	3	
+_GuiInternal.GetTextText	0x8231F740	lua__GuiInternal_GetTextText	implemented	1	1	4	0x8238F408
+_GuiInternal.GetTextWidth	0x8231FA68	lua__GuiInternal_GetTextWidth	implemented	1	1	3	
+_GuiInternal.GetTextWrapping	0x8231F9C0	lua__GuiInternal_GetTextWrapping	stubbed	0	0	3	
+_GuiInternal.GetWidgetAnchoring	0x8231D8F8	lua__GuiInternal_GetWidgetAnchoring	implemented	1	1	3	
+_GuiInternal.GetWidgetChildren	0x8231E3E8	lua__GuiInternal_GetWidgetChildren	implemented	1	1	4	0x8222C480
+_GuiInternal.GetWidgetColor	0x8231D080	lua__GuiInternal_GetWidgetColor	implemented	2	1	3	
+_GuiInternal.GetWidgetCorrectedLocation	0x8231CDC8	lua__GuiInternal_GetWidgetCorrectedLocation	implemented	1	1	3	
+_GuiInternal.GetWidgetIgnoresPause	0x8231D3A8	lua__GuiInternal_GetWidgetIgnoresPause	implemented	1	1	3	
+_GuiInternal.GetWidgetLocation	0x8231CC48	lua__GuiInternal_GetWidgetLocation	implemented	2	1	3	
+_GuiInternal.GetWidgetSleep	0x8231D5B0	lua__GuiInternal_GetWidgetSleep	implemented	1	1	3	
+_GuiInternal.GetWidgetViewport	0x8231DF60	lua__GuiInternal_GetWidgetViewport	implemented	1	1	2	0x8222C480
+_GuiInternal.GetWidgetVisible	0x8231D238	lua__GuiInternal_GetWidgetVisible	implemented	1	1	3	
+_GuiInternal.HaltSpriteAnimation	0x82323490	lua__GuiInternal_HaltSpriteAnimation	implemented	1	1	2	0x82390EB0
+_GuiInternal.HaltTextAnimation	0x82320398	lua__GuiInternal_HaltTextAnimation	implemented	1	1	2	0x8238AB68
+_GuiInternal.InterpolateWidget	0x8231DA18	lua__GuiInternal_InterpolateWidget	implemented	2	1	7	0x82385888; 0x8238FFD8
+_GuiInternal.MinimapAddObjective	0x82320DF0	lua__GuiInternal_MinimapAddObjective	implemented	2	1	9	0x82316310; 0x82388580
+_GuiInternal.MinimapAnimateObjectiveAlpha	0x823213F0	lua__GuiInternal_MinimapAnimateObjectiveAlpha	stubbed	1	1	7	0x823870A8; 0x82388B58
+_GuiInternal.MinimapAnimateObjectiveSize	0x82321168	lua__GuiInternal_MinimapAnimateObjectiveSize	stubbed	1	1	7	0x823870A8; 0x82388B58
+_GuiInternal.MinimapAnimateObjectiveSonar	0x82321638	lua__GuiInternal_MinimapAnimateObjectiveSonar	stubbed	1	1	7	0x82386B10; 0x823870A8; 0x82388B58
+_GuiInternal.MinimapCreate	0x82320440	lua__GuiInternal_MinimapCreate	implemented	1	1	5	0x8222C480; 0x8231C810; 0x82380448; 0x82387430
+_GuiInternal.MinimapDelete	0x82321C60	lua__GuiInternal_MinimapDelete	implemented	1	1	3	0x82380448
+_GuiInternal.MinimapRemoveObjective	0x82321B68	lua__GuiInternal_MinimapRemoveObjective	implemented	1	1	4	0x823893A0
+_GuiInternal.MinimapSetFocusLocation	0x82320870	lua__GuiInternal_MinimapSetFocusLocation	implemented	1	1	3	
+_GuiInternal.MinimapSetPlayerLocation	0x82320868	lua__GuiInternal_MinimapSetPlayerLocation	implemented	1	1	0	lua__GuiInternal_MinimapSetFocusLocation 0x82320870
+_GuiInternal.MinimapSetRange	0x82320A20	lua__GuiInternal_MinimapSetRange	implemented	2	1	3	
+_GuiInternal.MinimapSetRotation	0x82320950	lua__GuiInternal_MinimapSetRotation	implemented	1	1	3	
+_GuiInternal.MinimapUnanimateObjective	0x823219D8	lua__GuiInternal_MinimapUnanimateObjective	stubbed	1	1	5	0x82387038; 0x823870A8; 0x82388B58
+_GuiInternal.MinimapUpdate	0x82320670	lua__GuiInternal_MinimapUpdate	implemented	1	1	6	0x82387850
+_GuiInternal.PauseFlash	0x82322198	lua__GuiInternal_PauseFlash	implemented	1	1	2	RtlEnterCriticalSection 0x82A3CED4; RtlLeaveCriticalSection 0x82A3CEE4
+_GuiInternal.PauseMovie	0x823238B8	lua__GuiInternal_PauseMovie	implemented	1	1	2	
+_GuiInternal.PlayFlash	0x82322280	lua__GuiInternal_PlayFlash	implemented	1	1	3	RtlEnterCriticalSection 0x82A3CED4; RtlLeaveCriticalSection 0x82A3CEE4
+_GuiInternal.PlayMovie	0x823237E0	lua__GuiInternal_PlayMovie	implemented	1	1	3	0x823896F8
+_GuiInternal.PushWidgetToBack	0x8231D6D0	lua__GuiInternal_PushWidgetToBack	implemented	1	1	2	0x82380700
+_GuiInternal.PushWidgetToFront	0x8231D660	lua__GuiInternal_PushWidgetToFront	implemented	1	1	2	0x82380580
+_GuiInternal.RegisterForPdaUpdate	0x82323CA0	lua__GuiInternal_RegisterForPdaUpdate	implemented	2	1	3	0x82372230
+_GuiInternal.RemoveAllWidgetChildren	0x8231E318	lua__GuiInternal_RemoveAllWidgetChildren	implemented	1	1	2	0x82381588
+_GuiInternal.RemovePdaBlip	0x82324640	lua__GuiInternal_RemovePdaBlip	implemented	3	1	4	0x82323D68; 0x82371380; 0x82384738
+_GuiInternal.RemoveWidgetChild	0x8231E238	lua__GuiInternal_RemoveWidgetChild	implemented	1	1	2	0x82390388
+_GuiInternal.RestartFlash	0x82322350	lua__GuiInternal_RestartFlash	implemented	1	1	2	0x82384130
+_GuiInternal.SendFlashInput	0x823223F8	lua__GuiInternal_SendFlashInput	implemented	3	2	4	
+_GuiInternal.SendFlashLeftAnalogInput	0x82322558	lua__GuiInternal_SendFlashLeftAnalogInput	implemented	1	1	3	
+_GuiInternal.SendFlashRightAnalogInput	0x82322648	lua__GuiInternal_SendFlashRightAnalogInput	implemented	1	1	3	
+_GuiInternal.SetFlashCallback	0x82322738	lua__GuiInternal_SetFlashCallback	implemented	1	1	9	0x82385230; 0x82385298
+_GuiInternal.SetFlashPauseMenu	0x82322D50	lua__GuiInternal_SetFlashPauseMenu	implemented	1	1	7	0x8237D908; 0x8239DE08
+_GuiInternal.SetFlashPlaySpeed	0x82322020	lua__GuiInternal_SetFlashPlaySpeed	implemented	1	1	3	
+_GuiInternal.SetFlashSwfFile	0x82321F38	lua__GuiInternal_SetFlashSwfFile	implemented	1	1	5	0x82383FA0
+_GuiInternal.SetFlashTesselationAllowed	0x82322890	lua__GuiInternal_SetFlashTesselationAllowed	implemented	1	1	3	RtlEnterCriticalSection 0x82A3CED4; RtlLeaveCriticalSection 0x82A3CEE4
+_GuiInternal.SetImageClockAnimation	0x8231F0B0	lua__GuiInternal_SetImageClockAnimation	implemented	1	1	5	0x82385A10
+_GuiInternal.SetImageClockCallback	0x8231F1E0	lua__GuiInternal_SetImageClockCallback	implemented	1	1	5	
+_GuiInternal.SetImagePieSliceRender	0x8231F3F8	lua__GuiInternal_SetImagePieSliceRender	implemented	1	1	4	0x82390EB0
+_GuiInternal.SetImageRotation	0x8231EAC0	lua__GuiInternal_SetImageRotation	implemented	1	1	3	
+_GuiInternal.SetImageTexture	0x8231E9C8	lua__GuiInternal_SetImageTexture	implemented	1	1	4	0x82316310; 0x82385818
+_GuiInternal.SetImageTextureCoordinates	0x8231EC78	lua__GuiInternal_SetImageTextureCoordinates	implemented	1	1	3	
+_GuiInternal.SetImageTextureTransience	0x8231EFE0	lua__GuiInternal_SetImageTextureTransience	implemented	3	2	3	
+_GuiInternal.SetImageTiling	0x8231EE98	lua__GuiInternal_SetImageTiling	implemented	1	1	3	
+_GuiInternal.SetMinimapBorder	0x82320C28	lua__GuiInternal_SetMinimapBorder	implemented	1	1	5	0x8237FB70
+_GuiInternal.SetMinimapOwner	0x82320B10	lua__GuiInternal_SetMinimapOwner	implemented	1	1	5	
+_GuiInternal.SetMinimapRadius	0x82320D20	lua__GuiInternal_SetMinimapRadius	stubbed	0	0	3	0x823878F0
+_GuiInternal.SetMovieEndCallback	0x82323BB0	lua__GuiInternal_SetMovieEndCallback	implemented	1	1	5	
+_GuiInternal.SetMovieFile	0x82323708	lua__GuiInternal_SetMovieFile	implemented	1	1	3	0x823898F0
+_GuiInternal.SetPlayerPDAWidget	0x82321D40	lua__GuiInternal_SetPlayerPDAWidget	implemented	3	1	5	GameFlow_Request 0x822134F0; 0x82260278
+_GuiInternal.SetSpriteFrame	0x82323560	lua__GuiInternal_SetSpriteFrame	implemented	1	1	3	0x82389D90
+_GuiInternal.SetSpriteFrameSize	0x82323258	lua__GuiInternal_SetSpriteFrameSize	implemented	1	1	3	0x82389F68
+_GuiInternal.SetSpriteTexture	0x82323048	lua__GuiInternal_SetSpriteTexture	implemented	1	1	4	0x82316310; 0x82385818
+_GuiInternal.SetSpriteTextureSize	0x82323148	lua__GuiInternal_SetSpriteTextureSize	implemented	1	1	3	0x82389F68
+_GuiInternal.SetTextFont	0x8231F820	lua__GuiInternal_SetTextFont	implemented	1	1	3	0x8238A9C0
+_GuiInternal.SetTextJustification	0x8231FBD8	lua__GuiInternal_SetTextJustification	implemented	1	1	4	
+_GuiInternal.SetTextScale	0x8231FDE0	lua__GuiInternal_SetTextScale	implemented	1	1	3	0x8238B2B8
+_GuiInternal.SetTextText	0x8231F670	lua__GuiInternal_SetTextText	implemented	1	1	3	0x8238A698
+_GuiInternal.SetTextWrapping	0x8231F8F0	lua__GuiInternal_SetTextWrapping	implemented	2	1	3	0x8238ABE8
+_GuiInternal.SetWidgetAnchoring	0x8231D740	lua__GuiInternal_SetWidgetAnchoring	implemented	1	1	4	
+_GuiInternal.SetWidgetChild	0x8231E128	lua__GuiInternal_SetWidgetChild	implemented	1	1	3	0x82390248
+_GuiInternal.SetWidgetColor	0x8231CE78	lua__GuiInternal_SetWidgetColor	implemented	2	1	7	
+_GuiInternal.SetWidgetCorrectedLocation	0x8231CCF8	lua__GuiInternal_SetWidgetCorrectedLocation	implemented	1	1	3	
+_GuiInternal.SetWidgetFullscreen	0x8231E4D0	lua__GuiInternal_SetWidgetFullscreen	implemented	1	1	6	
+_GuiInternal.SetWidgetIgnoresPause	0x8231D2E8	lua__GuiInternal_SetWidgetIgnoresPause	implemented	1	1	3	
+_GuiInternal.SetWidgetLocation	0x8231CA30	lua__GuiInternal_SetWidgetLocation	implemented	3	1	5	
+_GuiInternal.SetWidgetSleep	0x8231D4E0	lua__GuiInternal_SetWidgetSleep	implemented	1	1	3	
+_GuiInternal.SetWidgetUpdateCallback	0x8231DDA0	lua__GuiInternal_SetWidgetUpdateCallback	implemented	1	1	6	0x82390EB0
+_GuiInternal.SetWidgetUseNewRescale	0x8231E840	lua__GuiInternal_SetWidgetUseNewRescale	implemented	4	4	3	0x823903F0
+_GuiInternal.SetWidgetUseResolutionCorrection	0x8231E780	lua__GuiInternal_SetWidgetUseResolutionCorrection	implemented	1	1	3	
+_GuiInternal.SetWidgetViewport	0x8231DE98	lua__GuiInternal_SetWidgetViewport	implemented	2	2	2	
+_GuiInternal.SetWidgetVisible	0x8231D168	lua__GuiInternal_SetWidgetVisible	implemented	2	1	3	
+_GuiInternal.SplitText	0x8231FF68	lua__GuiInternal_SplitText	implemented	1	1	7	0x8231C810; 0x82389FD8; 0x8238A770; 0x8238A928; 0x8238ABE8; 0x8238B2B8
+_GuiInternal.StopMovie	0x823239D0	lua__GuiInternal_StopMovie	implemented	1	1	2	0x82389888
+_GuiInternal.UpdatePdaBlip	0x82324538	lua__GuiInternal_UpdatePdaBlip	implemented	2	1	4	0x82323E78
+_SYS._DYNAMIC_IMPORT	0x82316628	lua__SYS__DYNAMIC_IMPORT	missing	0	0	12	0x82305F88; 0x82316310; ResMgr_Find 0x82846620
+_SYS._DYNAMIC_REMOVE	0x82316830	lua__SYS__DYNAMIC_REMOVE	missing	0	0	5	0x82306198; ResMgr_Find 0x82846620
+_SYS._GETFENV	0x82316368	lua__SYS__GETFENV	missing	0	0	12	
+_SYS._IMPORT	0x82316490	lua__SYS__IMPORT	missing	0	0	5	ResMgr_Find 0x82846620
+_SYS._INHERIT	0x82316528	lua__SYS__INHERIT	missing	0	0	9	0x82305EA8; ResMgr_Find 0x82846620
+_SYS._MODULEINDEX	0x82316918	lua__SYS__MODULEINDEX	missing	0	0	5	
+math.CrossProduct	0x82327B98	lua_math_CrossProduct	implemented	0	0	3	0x822CD988
+math.GetXZHeading	0x823279E0	lua_math_GetXZHeading	implemented	8	8	6	0x82854F78
+math.Length	0x82327C58	lua_math_Length	implemented	4	3	4	
+math.Normalize	0x82327AA8	lua_math_Normalize	implemented	30	17	5	0x82150580; 0x822CD988
+math.PolarToRect	0x82327CD8	lua_math_PolarToRect	implemented	1	1	3	
+math.abs	0x82327538	lua_math_abs	implemented	22	10	2	
+math.ceil	0x823275C0	lua_math_ceil	implemented	4	3	3	
+math.deg	0x82327788	lua_math_deg	implemented	0	0	2	
+math.exp	0x823277D0	lua_math_exp	implemented	0	0	3	
+math.floor	0x82327578	lua_math_floor	implemented	26	14	3	
+math.max	0x82327680	lua_math_max	implemented	24	13	2	
+math.min	0x823276E0	lua_math_min	implemented	20	17	2	
+math.pow	0x82327818	lua_math_pow	implemented	2	2	3	
+math.rad	0x82327740	lua_math_rad	implemented	1	1	2	
+math.randf	0x82327948	lua_math_randf	implemented	52	17	3	0x8215E260
+math.randi	0x82327878	lua_math_randi	implemented	69	27	3	0x821AD4D8
+math.round	0x82327610	lua_math_round	implemented	0	0	3	

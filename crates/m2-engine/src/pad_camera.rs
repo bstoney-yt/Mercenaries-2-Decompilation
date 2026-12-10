@@ -112,6 +112,30 @@ pub fn pitch_at(t: f32, o: &Offsets) -> f32 {
     -dy.atan2(dz)
 }
 
+/// The camera's place and the point it looks at at its 0..1 `t`, (up,
+/// back) from her feet (0x824B95D0: each a quadratic blend of its three
+/// offsets). From the 360 code the update (0x824C5520) puts both at her
+/// place (the entity's, 0x823F8370) turned by the camera's yaw plus a
+/// half turn, so a point's back lies behind her; it looks from the one to
+/// the other ([`pitch_at`]).
+pub fn rig(t: f32, o: &Offsets) -> ([f32; 2], [f32; 2]) {
+    let t = t.clamp(0.0, 1.0);
+    let blend = |p: &[[f32; 2]; 3]| {
+        let mut out = [0.0; 2];
+        for (k, v) in out.iter_mut().enumerate() {
+            let a = p[0][k] + (p[1][k] - p[0][k]) * t;
+            let b = p[1][k] + (p[2][k] - p[1][k]) * t;
+            *v = a + (b - a) * t;
+        }
+        out
+    };
+    (blend(&o.place), blend(&o.look))
+}
+
+/// Aimed in, every offset's height is lowered by this, metres (0x824C3158:
+/// 0.3; 0.5 for one carried kind, not ported). Standing ones are not.
+pub const AIM_DROP: f32 = 0.3;
+
 /// The 0..1 at which the camera pitches `pitch` (clamped to its range).
 pub fn t_at(pitch: f32, o: &Offsets) -> f32 {
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
@@ -982,6 +1006,23 @@ impl HeliFollow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 0x824B95D0 / 0x824C5520: the camera's place and focus by its 0..1.
+    #[test]
+    fn the_rig_blends_its_three_offsets_by_the_pitch_share() {
+        let (place, look) = rig(0.0, &STANDING);
+        assert_eq!((place, look), ([3.5, 1.4], [2.0, 0.0]));
+        let (place, look) = rig(1.0, &STANDING);
+        assert_eq!((place, look), ([0.5, 1.25], [2.0, 0.0]));
+        // Halfway: a quarter, a half and a quarter of the three.
+        let (place, look) = rig(0.5, &STANDING);
+        assert!((place[0] - 2.05).abs() < 1e-6 && (place[1] - 2.1625).abs() < 1e-6);
+        assert!((look[0] - 1.75).abs() < 1e-6 && look[1] == 0.0);
+        // The pitch is the line from the place to the look.
+        let (place, look) = rig(0.3, &AIMING);
+        let p = -(place[0] - look[0]).atan2(place[1] - look[1]);
+        assert!((p - pitch_at(0.3, &AIMING)).abs() < 1e-6);
+    }
 
     #[test]
     fn a_helicopter_camera_lags_its_yaw_and_leans_with_it() {
