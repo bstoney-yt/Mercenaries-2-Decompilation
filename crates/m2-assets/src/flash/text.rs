@@ -238,6 +238,13 @@ pub struct Font {
     pub ascent: f32,
     pub descent: f32,
     pub leading: f32,
+    /// Its kerning pairs: the advance between two characters is changed
+    /// by this many ems (`DefineFont3`'s `FontKerningTable`). Read, not
+    /// applied: Flash kerns a field's text only when its format asks
+    /// (`TextFormat.kerning`, off by default), and no movie or string of
+    /// the game asks (`examples/flashtextcensus.rs`: no `kerning` in any
+    /// script or field).
+    pub kerning: HashMap<(char, char), f32>,
     /// Its glyphs' texture glyphs, when the movie draws them so.
     #[allow(clippy::type_complexity)]
     pub texture: Option<(String, [f32; 2], f32, Vec<Option<TextureGlyph>>)>,
@@ -308,6 +315,28 @@ impl Font {
             font.leading = f32::from(b.u16() as i16) / EM;
             for _ in 0..n {
                 font.advances.push(f32::from(b.u16() as i16) / EM);
+            }
+            for _ in 0..n {
+                b.rect();
+            }
+            let pairs = b.u16();
+            let code = |b: &mut Bits<'_>| {
+                let c = if wide_codes {
+                    u32::from(b.u16())
+                } else {
+                    u32::from(b.u8())
+                };
+                char::from_u32(c)
+            };
+            for _ in 0..pairs {
+                if b.done() {
+                    break;
+                }
+                let (l, r) = (code(&mut b), code(&mut b));
+                let by = f32::from(b.u16() as i16) / EM;
+                if let (Some(l), Some(r)) = (l, r) {
+                    font.kerning.insert((l, r), by);
+                }
             }
         }
         Some((id, font))

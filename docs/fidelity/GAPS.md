@@ -49,7 +49,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P8](#p8) | Fast-mover sweep: the 360's per-body anti-tunnelling cast and plane limit vs. Rapier CCD on every body | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
-| [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
+| [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, nothing turns kerning on; left: `<b>`/`<i>` runs in 13 fields | Visual | P3 | Data census |
 | [M4](#m4) | Swimming depths, float height, speed and stroke rate invented | Animation/movement | P3 | Footage, Ghidra |
 
 Animation gaps A1 to A4 share one root cause. The game's animation tables
@@ -1129,6 +1129,21 @@ entry is kept for its history.
 ### U6
 
 **Flash text details** · Visual discrepancy · P3
+
+**Census (2026-12-10, `examples/flashtextcensus.rs` over all five
+archives).** Of 164,691 strings, 27 hold tags and none is HTML: they are
+speech cues (`<sigh>`) and `<faction>` stand-ins, and no string has a
+`<font color>`. Of 1,165 text fields, 110 are HTML. Their first text is
+`<p>` in all 110; 23 have one `<font color face size>` and 87 none, so
+no field colours more than one run. 7 use `<b>` and 6 use `<i>`. Three
+fonts carry kerning tables (Franklin Gothic Medium 15,000 pairs, Gunplay
+11,577, Times New Roman 2,616), now read into `Font::kerning`. In
+Flash, a field's text is kerned only when its `TextFormat.kerning` is
+set, and no script or field of the game says `kerning`, so the port
+draws unkerned as the original should. What Scaleform does with
+`TextFormat.kerning` unset is not traced; footage would settle it. What
+is left is bold and italic runs inside a field (13 fields), drawn in
+the field's own face.
 
 1. **Original:** Recovered data: the text fields (`DefineEditText`) and
    the Scaleform texture fonts (`DefineFont3` plus `FontTextureInfo`),

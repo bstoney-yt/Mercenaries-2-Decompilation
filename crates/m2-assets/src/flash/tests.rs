@@ -924,6 +924,30 @@ fn a_texture_font_without_glyph_shapes_keeps_its_codes() {
 }
 
 #[test]
+fn a_font_reads_its_kerning_pairs() {
+    // As above, 2 glyphs, then their two (empty) bounds and one kerning
+    // pair: A then V closer by 0.1 em (-2048 of 20480).
+    let mut d = vec![5, 0, 0x80 | 0x04, 0, 1, b'F', 2, 0];
+    d.extend([0, 0, 4, 0]);
+    for c in ['A', 'V'] {
+        d.extend((c as u16).to_le_bytes());
+    }
+    d.extend([0; 6]);
+    for a in [100i16, 200] {
+        d.extend(a.to_le_bytes());
+    }
+    d.extend([0, 0]);
+    d.extend(1u16.to_le_bytes());
+    d.extend(('A' as u16).to_le_bytes());
+    d.extend(('V' as u16).to_le_bytes());
+    d.extend((-2048i16).to_le_bytes());
+    let (_, font) = super::text::Font::parse(&d).unwrap();
+    assert_eq!(font.advances.len(), 2);
+    assert_eq!(font.kerning.len(), 1);
+    assert!((font.kerning[&('A', 'V')] + 0.1).abs() < 1e-6);
+}
+
+#[test]
 fn key_listeners_hear_key_presses() {
     // A listener whose onKeyDown keeps Key.getCode() in `got`.
     let lib = Library {
