@@ -73,7 +73,7 @@ pub struct Runner {
     changes: Vec<Change>,
     /// The parts sent off since last asked: (the part's node, the other
     /// node it is made at).
-    sent: Vec<(u16, Option<u16>)>,
+    sent: Vec<(u16, Option<u16>, u32)>,
     /// The template keys a `CreateObject` can make something of
     /// ([`Runner::with_keys`]); `None`: every key.
     keys: Option<Keys>,
@@ -89,9 +89,10 @@ impl std::fmt::Debug for Keys {
     }
 }
 
-/// Each template's `OSMParameter` names, by id: the `CreateObject` keys
-/// its objects resolve of their own (beside the templates' own names).
-pub fn create_keys(db: &m2_assets::Layer<'_>) -> std::collections::HashMap<u32, Vec<u32>> {
+/// Each template's `OSMParameter`s, by id, as (name, value): the
+/// `CreateObject` keys its objects resolve of their own (beside the
+/// templates' own names), each to the template its value names.
+pub fn create_keys(db: &m2_assets::Layer<'_>) -> std::collections::HashMap<u32, Vec<(u32, u32)>> {
     let osm = crate::tuning::Table::new(db, "OSMParameter");
     let name = m2_assets::name_hash("Name");
     osm.templates()
@@ -99,7 +100,12 @@ pub fn create_keys(db: &m2_assets::Layer<'_>) -> std::collections::HashMap<u32, 
             let keys = osm
                 .of_template(id)
                 .iter()
-                .filter_map(|r| osm.word(r, name))
+                .filter_map(|r| {
+                    Some((
+                        osm.word(r, name)?,
+                        osm.word(r, crate::durability::OSM_VALUE).unwrap_or(0),
+                    ))
+                })
                 .collect();
             (id, keys)
         })
@@ -236,7 +242,7 @@ impl Runner {
             if self.keys.as_ref().is_some_and(|k| !(k.0)(key)) {
                 continue;
             }
-            self.sent.push((node, at));
+            self.sent.push((node, at, key));
             if let Some(other) = self.by_node(node) {
                 self.machines[other].sent_off = true;
                 self.enter(other, to, depth + 1);
@@ -264,8 +270,9 @@ impl Runner {
     }
 
     /// The parts sent off as objects of their own since the last call
-    /// (`CreateObject`): (the part's node, the other node it is made at).
-    pub fn take_sent(&mut self) -> Vec<(u16, Option<u16>)> {
+    /// (`CreateObject`): (the part's node, the other node it is made at,
+    /// the template key).
+    pub fn take_sent(&mut self) -> Vec<(u16, Option<u16>, u32)> {
         std::mem::take(&mut self.sent)
     }
 
@@ -520,7 +527,7 @@ mod tests {
         let mut r = Runner::new(&states, u32::from, 3).with_keys(|k| k == 0x4e68_d76d);
         r.deliver(0x3d0d_4c99);
         assert_eq!(r.take_changes().len(), 2);
-        assert_eq!(r.take_sent(), [(14, None)]);
+        assert_eq!(r.take_sent(), [(14, None, 0x4e68_d76d)]);
     }
 
     // One part told a message by name (a building's node destroyed by the

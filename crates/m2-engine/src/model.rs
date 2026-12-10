@@ -2073,6 +2073,17 @@ impl CpuModel {
         }
     }
 
+    /// The parts `model` (parsed from `data`) sends off as objects of
+    /// their own, their shapes from its `PHY2`
+    /// ([`SentOff::of`](crate::SentOff::of)).
+    pub fn sent_off_of(data: &ModelData, model: &Model<'_>, lod: u32) -> Option<crate::SentOff> {
+        let phy2 = Ucfx::parse(&data.base)
+            .ok()
+            .and_then(|u| u.top_level(*b"PHY2"))
+            .and_then(|d| m2_assets::physics::Physics::parse(d).ok());
+        crate::SentOff::of(model, phy2.as_ref(), lod)
+    }
+
     /// Parses `data` and builds its geometry at `lod`, with its collision.
     pub fn from_data(data: &ModelData, lod: u32) -> Result<Self, AssetError> {
         let model = data.parse()?;
