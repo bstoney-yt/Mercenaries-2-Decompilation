@@ -1914,6 +1914,48 @@ impl GameAudio {
         self.speak(voices, line.stream, at, falloff, line.volume, None);
     }
 
+    /// A person barks chatter line `cue` where `at` is: the cue is found in
+    /// any resident voice set (from samples, a chatter table's line ids are
+    /// cues of its people's voice set: `VZ Soldier`'s in set 0x467AAAD8),
+    /// one of a group's variants at random; nothing unless fewer than
+    /// [`MAX_SPEAKING`] are talking.
+    pub fn bark_line(&mut self, cue: u32, at: Vec3) {
+        let now = Instant::now();
+        self.speaking.retain(|end| *end > now);
+        if self.speaking.len() >= MAX_SPEAKING {
+            return;
+        }
+        let Some(voices) = self.voices.clone() else {
+            return;
+        };
+        let Some((streams, volume, near, far)) = voices.sets.iter().find_map(|t| {
+            let (volume, near, far) = t
+                .lines
+                .iter()
+                .find(|l| l.cue == cue)
+                .map(|l| (l.volume, l.min_distance, l.max_distance))
+                .or_else(|| {
+                    t.groups
+                        .iter()
+                        .find(|g| g.cue == cue)
+                        .map(|g| (g.volume, g.min_distance, g.max_distance))
+                })?;
+            Some((t.streams(cue)?, volume, near, far))
+        }) else {
+            return;
+        };
+        if streams.is_empty() {
+            return;
+        }
+        let pick = ((self.random() * streams.len() as f32) as usize).min(streams.len() - 1);
+        let falloff = Falloff {
+            near: near.max(1.0),
+            far: far.max(near + 1.0),
+            exponent: None,
+        };
+        self.speak(voices, streams[pick], Some(at), falloff, volume, None);
+    }
+
     /// The hero says something about `remark`, now and then: a cue from
     /// [`hero_cues`] (one of a group's variants), flat, as their own.
     /// Returns how long the line lasts, seconds, if one is said (their

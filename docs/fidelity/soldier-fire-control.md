@@ -39,13 +39,12 @@ and drop are in the port's `m2-engine` `gunner_aim.rs`.
   with no `WeaponHint`); a vehicle gunner to 1.0 ×. A person stops
   after 2 s without seeing his target, a vehicle gunner after 5 s.
   Traced (the person/vehicle split is Inferred from the object kind).
-  **Gap:** the port uses `FireRange` exactly and has its own timings.
+  Ported (`npc::reaches`, `npc::LOST_PERSON`, `combat` `CREW_LOST`).
 - **Bursts.** Each burst's length and the pause after it run straight
   from the close values at `MinFireRange` to the far ones at `FireRange`.
   The pause is doubled while no player's camera has the shooter in view.
-  There is no random jitter. Traced. **Gap:** the port's soldiers and
-  gunners switch to the close values within an invented 15 m and add
-  ±25% jitter. The port's AI pilots already use the 360's cycle.
+  There is no random jitter. Traced. Ported: soldiers, her gunners,
+  vehicle crews and AI pilots all run the 360's cycle (`FireCycle`).
 
 ## How the aim wanders
 
@@ -173,9 +172,9 @@ Traced.
 | Shooter's own movement | Not read | Not read |
 | Lead of a moving target | 4 places, 0.25 s apart; lead when seen within 0.1 s | Gunners only; soldiers aim at her place |
 | Drop | Aim up by the arc when `GravityScale` is set | Gunners only |
-| Reach | 1.1 × `FireRange` for a person; 80 m without a hint | `FireRange`; stand-in 70 m |
-| Lost | 2 s for a person, 5 s others | Own timings |
-| Burst and pause | Straight between close and far by distance; pause × 2 out of view | Close within 15 m (invented), ±25% jitter (invented); pilots match |
+| Reach | 1.1 × `FireRange` for a person; 80 m without a hint | Same (`npc::reaches`) |
+| Lost | 2 s for a person, 5 s others | Same: soldiers fire at the last aim point up to 2 s, crews 5 s |
+| Burst and pause | Straight between close and far by distance; pause × 2 out of view | Same (`FireCycle` for soldiers, her gunners, crews and pilots) |
 | Nearby-object aim when s > 0.5 | Some weapons | Not ported (Open) |
 | Co-op accuracy fields | +0x1724, +0x172C | Not ported (co-op is later) |
 
@@ -185,9 +184,9 @@ Traced.
    four), lead when seen within 0.1 s, and aim up for drop. Reuse
    `gunner_aim::Watch` and `gunner_aim::aim` in `combat.rs` for
    `npc_shoot`. GAPS row 31.
-2. Soldiers and gunners fire in `FireCycle` cycles. Drop
-   `FireHint::CLOSE`, `FireHint::burst(close)` and `PAUSE_JITTER` from
-   `npc.rs` and `combat.rs` `gunner_burst`. GAPS row 32.
+2. Done (GAPS row 32): soldiers, her gunners and crews fire in
+   `FireCycle` cycles; `FireHint::CLOSE`, `PAUSE_JITTER` and
+   `gunner_burst` are gone.
 3. A person fires out to 1.1 × `FireRange` (80 m without a hint), stops
    at `MinFireRange`, and gives up after 2 s unseen. GAPS row 33.
 
