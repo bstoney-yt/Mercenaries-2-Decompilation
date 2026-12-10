@@ -794,6 +794,8 @@ struct Options {
     sea: Option<f32>,
     size: Option<(u32, u32)>,
     vsync: Option<bool>,
+    /// `--gpu`: the adapter to draw with (index or part of its name).
+    gpu: Option<String>,
     fullscreen: bool,
     /// `--display`: windowed, borderless or exclusive.
     display: Option<display::DisplayMode>,
@@ -928,6 +930,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 })
             }
             "--fullscreen" => o.fullscreen = true,
+            "--gpu" => o.gpu = Some(value()?),
             "--display" => {
                 o.display = Some(
                     value()?
@@ -1507,9 +1510,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 23] = [
+    const PLAIN: [&str; 24] = [
         "--install",
         "--config",
+        "--gpu",
         "--size",
         "--fullscreen",
         "--display",
@@ -2037,6 +2041,9 @@ fn run(
 ) -> anyhow::Result<()> {
     spans::start_profiler();
     let mut options = parse_args(args)?;
+    if let Some(g) = &options.gpu {
+        m2_render::gpu::pick::set_choice(g);
+    }
     if options.log_check {
         errlog::check();
     }
@@ -6667,7 +6674,34 @@ fn mission_for_screenshot(
                                 "verify-check: put 5 m from the extraction helicopter {heli:#x} at {there:.1}"
                             );
                             extraction = 3;
+                            extraction_seen = 0.0;
                         }
+                    }
+                }
+                // By it, carrying the prisoner: a metre out from its
+                // nearest entrance with a seat free, facing it, the use key
+                // stows them (`StowHvt`), asked each second.
+                3 => {
+                    extraction_seen += tick;
+                    let her = game.scene.player.as_ref().filter(|p| p.carrying);
+                    if extraction_seen >= 1.0
+                        && let Some(her) = her.map(|p| p.character.position)
+                        && let Some((heli, _)) =
+                            link.labelled("ExtractionHelicopter").first().copied()
+                        && let Some((door, centre)) = game.stow_entrance(heli, her)
+                        && let Some(p) = game.scene.player.as_mut()
+                    {
+                        extraction_seen = 0.0;
+                        let out = (door - centre)
+                            .with_y(0.0)
+                            .normalize_or(m2_math::glam::Vec3::X);
+                        p.drop_at(door + out);
+                        p.yaw = (-out.x).atan2(-out.z);
+                        p.facing = p.yaw;
+                        intent.use_pressed = true;
+                        eprintln!(
+                            "verify-check: at the extraction helicopter's door {door:.1}, use"
+                        );
                     }
                 }
                 _ => {}
@@ -6693,10 +6727,13 @@ fn mission_for_screenshot(
             )?;
             eprintln!("part-destroy-check: pictured the fortress {name}");
         }
+        // The clips' sound cues the sound took this tick, for the tally
+        // below: taking them twice would leave one side none.
+        let mut played_cues = None;
         if let Some(audio) = &mut audio {
             spans::time("sound", || {
                 mission_sounds(audio, &mut link);
-                world_sounds(audio, game, &mut was_driving, tick);
+                played_cues = Some(world_sounds(audio, game, &mut was_driving, tick));
                 audio.run_silent(tick);
             });
         }
@@ -7491,7 +7528,13 @@ fn mission_for_screenshot(
                 tutorial_shown = shown;
             }
         }
-        for c in game.scene.take_cues(game.focus(), CUE_REACH) {
+        let (focus, held) = (game.focus(), game.combat.held_sound_set());
+        let combat = &game.combat;
+        let cues = played_cues.take().unwrap_or_else(|| {
+            game.scene
+                .take_cues(focus, CUE_REACH, held, |t| combat.gun_sound_set(t))
+        });
+        for c in cues {
             let e = heard.entry((c.category, c.name)).or_default();
             if c.hers {
                 e.0 += 1;
@@ -7528,6 +7571,18 @@ fn mission_for_screenshot(
                 game.scene.vehicles.len(),
                 spans::describe(&spans::take(), ticks_a_minute as f32, 20)
             );
+            // What the physics holds (`physics census:`): the dead bodies
+            // still awake were most of a crowded tick (GurCon005).
+            if let Some(w) = game.scene.world.as_ref() {
+                let npcs = &game.scene.people.npcs;
+                eprintln!(
+                    "physics census: {} alive of {} people, {} dead bodies cleared; {}",
+                    npcs.iter().filter(|n| n.alive).count(),
+                    npcs.len(),
+                    game.scene.people.corpses_cleared,
+                    w.physics.census()
+                );
+            }
             pace_since = Instant::now();
         }
         if auto.is_some() {
@@ -15405,6 +15460,7 @@ impl Running {
             // camera's own ([`m2_engine::pad_camera::HeliFollow`]).
             self.pad.pitch = p.pitch - p.heli_lift;
             self.pad.yaw = p.yaw;
+            self.pad.assist_target = !p.look_targets.is_empty();
         }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),
@@ -16246,7 +16302,14 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
 /// ambience, shouts, the fight, clip sounds, engines, rotors, strike
 /// aircraft and her remarks. The window and the offscreen runs
 /// (`--sound`) alike.
-fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut bool, dt: f32) {
+/// Returns the clips' sound cues it played, so a caller tallying them
+/// (`clip cues met`) need not take them from the scene a second time.
+fn world_sounds(
+    audio: &mut sound::GameAudio,
+    game: &mut Game,
+    was_driving: &mut bool,
+    dt: f32,
+) -> Vec<scene::Cue> {
     let (ear, facing) = game.listener();
     audio.update(ear, facing);
     // Every ambience region the listener is in asks for its ambience,
@@ -16264,6 +16327,10 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
     }
     for (i, shout, at) in game.scene.people.take_shouts() {
         let sets = match shout {
+            npc::Shout::Line(cue) => {
+                audio.bark_line(cue, at);
+                continue;
+            }
             npc::Shout::Alert => sound::VZ_SOLDIERS,
             npc::Shout::Flee if game.scene.people.is_woman(i) => sound::CIVILIAN_WOMEN,
             npc::Shout::Flee => sound::CIVILIANS,
@@ -16281,7 +16348,11 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             audio.ui_sound(cue);
         }
     }
-    let cues = game.scene.take_cues(ear, CUE_REACH);
+    let cues = game
+        .scene
+        .take_cues(ear, CUE_REACH, game.combat.held_sound_set(), |t| {
+            game.combat.gun_sound_set(t)
+        });
     audio.play_cues(&cues);
     let engine = game.engine();
     audio.engine(engine, dt);
@@ -16309,6 +16380,7 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             p.speak_for(seconds);
         }
     }
+    cues
 }
 
 impl ApplicationHandler for App {
@@ -17004,6 +17076,11 @@ mod tests {
     #[test]
     fn autoplay_avoid_lists_the_contracts_left_on_offer() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_args(&args(&["--gpu", "1", "--install", "x"])).unwrap();
+        assert_eq!(o.gpu.as_deref(), Some("1"));
+        // Still a plain launch: the whole game.
+        assert!(o.alpha);
+        assert!(parse_args(&args(&["--gpu"])).is_err());
         let o = parse_args(&args(&["--autoplay-avoid", "OilCon020,PmcCon031"])).unwrap();
         assert_eq!(o.autoplay_avoid, ["OilCon020", "PmcCon031"]);
         assert!(parse_args(&args(&[])).unwrap().autoplay_avoid.is_empty());
