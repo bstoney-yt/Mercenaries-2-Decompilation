@@ -948,6 +948,43 @@ fn a_font_reads_its_kerning_pairs() {
 }
 
 #[test]
+fn an_html_field_spaces_its_letters_as_its_format_asks() {
+    // The kerning test's font: A 100, V 200 units of the em.
+    let mut d = vec![5, 0, 0x80 | 0x04, 0, 1, b'F', 2, 0];
+    d.extend([0, 0, 4, 0]);
+    for c in ['A', 'V'] {
+        d.extend((c as u16).to_le_bytes());
+    }
+    d.extend([0; 6]);
+    for a in [100i16, 200] {
+        d.extend(a.to_le_bytes());
+    }
+    let (_, font) = super::text::Font::parse(&d).unwrap();
+    let field = EditText {
+        bounds: [0.0, 0.0, 1000.0, 40.0],
+        height: 20480.0,
+        html: true,
+        initial: r#"<p><font face="F" letterSpacing="2.000000" kerning="0">AV</font></p>"#.into(),
+        ..EditText::default()
+    };
+    use super::text::{letter_spacing, measure};
+    // Its own text, and a script's plain text in its format: 2 px a letter.
+    assert_eq!(letter_spacing(&field, &field.initial.clone()), 2.0);
+    assert_eq!(letter_spacing(&field, "AV"), 2.0);
+    assert_eq!(measure(&field, "AV", &font).0, 304.0);
+    // Text with its own format, and a field that isn't HTML.
+    assert_eq!(
+        letter_spacing(&field, r#"<font letterSpacing="0.5">A</font>"#),
+        0.5
+    );
+    let flat = EditText {
+        html: false,
+        ..field
+    };
+    assert_eq!(measure(&flat, "AV", &font).0, 300.0);
+}
+
+#[test]
 fn key_listeners_hear_key_presses() {
     // A listener whose onKeyDown keeps Key.getCode() in `got`.
     let lib = Library {
