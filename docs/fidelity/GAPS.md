@@ -33,7 +33,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
 | [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
-| [A4](#a4) | Upper/lower-body split derived from the skeleton; tables' `PartitionMask` unread | Animation/movement | P2 | Data, Ghidra |
+| [A4](#a4) | Partitions ported (`partition.rs`); layered clips and soldiers' moving aim take `UpperBody` over `LowerBody`; the aim's waist twist bone is still the derived split | Animation/movement | P2 | Data, Ghidra |
 | [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
 | [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
@@ -362,6 +362,14 @@ unnamed actions); the 7 on 0x7467CD6E are `GrabGrenade`, `HoldGrenade` and
 two unnamed actions (0x0798A42D, 0x35B0DBCF), Upright and Crouched. The
 port plays no grab or hold clip (its throw is one clip), so every
 layered clip it plays takes `UpperBody` over `LowerBody`, as the rows say.
+
+**Update 2026-12-10.** A person aiming over moving legs without the
+hero's aim sweep (soldiers) now lays the aim the same way, `UpperBody`
+over `LowerBody` by bone weight (`scene.rs` `lay_aim`), instead of the
+hard switch at the derived waist; the row (aiming while moving) is one of
+the 48 `LowerBody` rows. Still derived: the bone the aim twists at when
+the legs move (`Rig::point`, the first masked bone) and the hard split
+kept for a skeleton without the partitions' bones.
 
 **Upper/lower-body layering** · Animation/movement · P2
 
