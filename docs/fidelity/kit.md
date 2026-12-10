@@ -316,10 +316,36 @@ The `Pickup` schema (0x823F0388): `Type` (`PickupTypeEnum`), `Radius`
 | 0x823ED840 | `Schema_AiLimits` | AI restriction flags |
 | 0x823B8880, 0x823C3D40, 0x823C53B8, 0x823AD610 | `CompTable_*` | Table registration |
 
+## Holding a grenade and setting off C4 (traced 2026-12-10)
+
+- **Grenade button (pad mask 0x40000), new press** (`Player_OnFootUse`
+  0x824333E0): with a thrown weapon that can be used, it takes the aim
+  (`Throw_Velocity`, `WeaponState_SetAimDir`) and starts the fire, which
+  for a weapon of kind 1 posts `GrabGrenade` 0x10FB87AF to her
+  (`Weapon_StartFire` 0x82283070).
+- **Held:** the human state table runs `GrabGrenade` on `Complete` into
+  `HoldGrenade` 0x326423C4 (looped). Entering it sets the weapon's +0x2C
+  bit 0x40 (`WeaponUser_OnState` 0x82280FF8).
+- **Release** (`Pad_Released` 0x12): the aim and speed are taken again
+  and the fire stops (`Weapon_StopFire` 0x822832F8), keeping the speed
+  at +0x28. With bit 0x40 set (holding) the throw starts at once
+  (`Function_8227E560`: `ThrowGrenadeIdle`/`Run`, by way). Let go during
+  the grab, the throw starts as the grab ends (`WeaponUser_OnState`).
+- No cooking timer or aim arc is on this path. `bCook` (`WeaponThrown`
+  +0x30) is read in one place: `Thrown_SpawnInHand` puts the item on the
+  left-hand attach point (0xFA761573) when its bit 0x40 is set, else the
+  right (0xF450ED0D). It does not change the fuse or the throw.
+- **C4:** the detonator's button (mask 0x40000, kind 2) posts the
+  detonate action 0x0798A42D (`Player_WeaponButtons` 0x824367E0). The
+  charges go off when its clip's `fireweapon` (or `releasegrenade`)
+  event fires the weapon in use (0x82280930 → `Weapon_Fire` 0x82284678,
+  which posts on queue 0x83235520; `Function_822806F0` sets off every
+  charge of hers in the C4 store 0x83656260).
+
 ## Still open
 
 - The two hand-swap event names and which items attach to the left hand.
 - Table 0x83657F28 (unlimited thrown items).
-- Events 0x0798A42D, 0xC5D6BCB4 (`launchflare`, a clip event).
+- Event 0xC5D6BCB4 (`launchflare`, a clip event).
 - Cash pickups: taken in 0x8228F5E8 (already cited) through `AddCashQty`;
   not re-traced here.

@@ -1273,7 +1273,12 @@ pub struct Throwable {
     pub speeds: [f32; 3],
     pub pitches: [f32; 3],
     pub throw_angle: f32,
-    /// `bCook`: it can be held with its fuse burning.
+    /// `bCook` (record +0x30). From the 360 code, the one place it is
+    /// read: spawned in her hand (`Thrown_SpawnInHand` 0x8227F1C8), its
+    /// bit 0x40 puts the item on the left-hand attach point (0xFA761573)
+    /// instead of the right (0xF450ED0D). No fuse or throw code reads it
+    /// (the grab, hold and release path, `Weapon_StopFire` 0x822832F8).
+    /// Inferred: how the loader packs the word into that bit.
     pub cook: bool,
     /// What sets it off (`TriggerTemplate`: C4's detonator).
     pub detonator: Option<u32>,

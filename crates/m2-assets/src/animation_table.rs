@@ -736,6 +736,14 @@ pub fn handle_clip_in_use(
     handle_rows(table, handle, in_use, who, equipment, None, fits)
 }
 
+/// `GrabGrenade`: taking a thrown weapon in hand as its button goes down
+/// (`Weapon_StartFire` 0x82283070 posts it for a weapon of kind 1).
+pub const GRAB_GRENADE: u32 = 0x10fb_87af;
+/// `HoldGrenade`: holding it ready, looped, once the grab is over and the
+/// button is still down (the human state table's `GrabGrenade`
+/// `Complete`).
+pub const HOLD_GRENADE: u32 = 0x3264_23c4;
+
 /// The stance and action table's action that sets off the C4 she has
 /// placed (its rows' clips have the `C4 Detonator` in use; the name is
 /// not recovered).

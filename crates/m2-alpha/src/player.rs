@@ -312,6 +312,7 @@ impl Intent {
                 reload: input.take_pressed(Action::Reload),
                 aim: input.held(Action::Aim),
                 throw: input.take_pressed(Action::Throw),
+                throw_held: input.held(Action::Throw),
                 next_explosive: input.take_pressed(Action::Explosive),
                 detonate: input.take_pressed(Action::Detonate),
                 seat: input.take_pressed(Action::Seat),
@@ -365,6 +366,29 @@ enum Leap {
 /// code: `Subdue_Start` 0x8225BE88 places the taker 1 m clear around the
 /// target (`HumanSM_PlaceClearAround` 0x8225C530).
 pub const SUBDUE_CLEAR: f32 = 1.0;
+
+/// A grab clip, a hold clip and their layering.
+type GrabClips = (usize, usize, std::sync::Arc<m2_engine::partition::Layering>);
+
+/// [`Player::grab_clips`] from her `moves`, holding `class`, aiming or not.
+fn grab_clips_of(moves: &Moves, class: u32, aiming: bool) -> Option<GrabClips> {
+    let h = moves.of(class)?;
+    let crouched = aiming && !h.crouch.is_empty();
+    let pick = |k: usize| Some((h.grab[k]?, h.hold[k]?));
+    let (grab, hold) = if crouched {
+        pick(1).or_else(|| pick(0))
+    } else {
+        pick(0)
+    }?;
+    Some((grab, hold, moves.grab_layers.clone()?))
+}
+
+/// Whether a grenade `t` seconds into a grab of `grab_len` seconds goes
+/// with the button `held` or not ([`Player::grab_step`]): once the grab is
+/// over, as soon as the button is up.
+pub fn grab_goes(t: f32, grab_len: f32, held: bool) -> bool {
+    t >= grab_len && !held
+}
 
 /// The player character.
 #[derive(Debug)]
@@ -525,6 +549,9 @@ pub struct Player {
     /// Setting off her C4: the detonate clip and seconds into it, over
     /// her upper body ([`Player::start_detonate`]).
     pub detonating: Option<(usize, f32)>,
+    /// A grenade taken in hand to throw: seconds since the grab began
+    /// ([`Player::start_grab`]).
+    pub grabbing: Option<f32>,
     /// The launcher is up (not the rifle): it rides on her shoulder.
     pub launcher: bool,
     /// Down (out of health, or knocked down): she lies where she fell.
@@ -663,6 +690,7 @@ impl Player {
                 self.throwing = None;
                 self.bashing = None;
                 self.detonating = None;
+                self.grabbing = None;
                 self.picking = None;
                 self.subduing = None;
                 self.leap = Leap::No;
@@ -802,6 +830,7 @@ impl Player {
             throw_clip: None,
             bashing: None,
             detonating: None,
+            grabbing: None,
             launcher: false,
             down: false,
             tossed: false,
@@ -876,6 +905,7 @@ impl Player {
         self.throwing = None;
         self.bashing = None;
         self.detonating = None;
+        self.grabbing = None;
         self.switching = None;
         self.picking = None;
         self.subduing = None;
@@ -986,6 +1016,7 @@ impl Player {
         self.throwing = None;
         self.bashing = None;
         self.detonating = None;
+        self.grabbing = None;
         self.picking = None;
         self.subduing = None;
         self.reloading = None;
@@ -1041,6 +1072,66 @@ impl Player {
         Some(release)
     }
 
+    /// The grab and hold clips for what she holds, and their layering.
+    ///
+    /// Aimed in she is `Crouched` (as her crouched clips have it): its
+    /// rows' clips, where she has them (from samples: `Crouched`
+    /// `GrabGrenade` and `HoldGrenade` lay `UpperBody` over 0x7467CD6E,
+    /// as `Upright`'s do).
+    fn grab_clips(&self) -> Option<(usize, usize, std::sync::Arc<m2_engine::partition::Layering>)> {
+        let h = self.moves.of(self.shown.class)?;
+        let crouched = self.aiming && !h.crouch.is_empty();
+        let pick = |k: usize| Some((h.grab[k]?, h.hold[k]?));
+        let (grab, hold) = if crouched {
+            pick(1).or_else(|| pick(0))
+        } else {
+            pick(0)
+        }?;
+        Some((grab, hold, self.moves.grab_layers.clone()?))
+    }
+
+    /// Takes a grenade in hand as the throw button goes down: the grab
+    /// plays over her upper body, then the hold, looped, while the button
+    /// stays down ([`Player::grab_step`]). `false` without the clips, or
+    /// while she throws, bashes or already holds one (the throw then goes
+    /// at the press, as before).
+    ///
+    /// From the 360 code: a new press of the grenade button starts the
+    /// weapon's fire (`Player_OnFootUse` 0x824333E0), which for a thrown
+    /// weapon posts `GrabGrenade` (`Weapon_StartFire` 0x82283070).
+    pub fn start_grab(&mut self) -> bool {
+        if self.throwing.is_some()
+            || self.bashing.is_some()
+            || self.grabbing.is_some()
+            || self.grab_clips().is_none()
+        {
+            return false;
+        }
+        self.grabbing = Some(0.0);
+        true
+    }
+
+    /// Whether the grenade in hand goes now: the grab is over and the
+    /// button (`held`) is up. Clears the grab when it does, or when the
+    /// grab was cut short (`None` then: nothing in hand).
+    ///
+    /// From the 360 code: letting go of the button stops the fire
+    /// (`Weapon_StopFire` 0x822832F8), which throws at once when the hold
+    /// has begun (the hold sets the weapon's +0x2C bit 0x40,
+    /// `WeaponUser_OnState` 0x82280FF8); let go during the grab, the
+    /// throw starts as the grab ends. The throw's way and speed are taken
+    /// from her aim as the button comes up (`Throw_Velocity` 0x82432A78).
+    pub fn grab_step(&mut self, held: bool) -> Option<bool> {
+        let t = self.grabbing?;
+        let (grab, _, _) = self.grab_clips()?;
+        let (_, rig) = self.model.as_ref()?;
+        if grab_goes(t, rig.clips.get(grab)?.info.duration, held) {
+            self.grabbing = None;
+            return Some(true);
+        }
+        Some(false)
+    }
+
     /// Plays her setting off her C4 over her upper body: the detonate
     /// action's clip for what she holds ([`crate::held::Held::detonate`]),
     /// laid on by its row's partitions (`UpperBody` over 0x7467CD6E,
@@ -1048,9 +1139,9 @@ impl Player {
     /// or while she throws or bashes.
     ///
     /// From the 360 code: pressing fire with the detonator (a weapon of
-    /// kind 2) posts the detonate action to her (`Weapon_StartFire`
-    /// 0x82283070). Inferred: the charges still go off at the press, as
-    /// before; when in the clip the 360 sets them off is not traced.
+    /// kind 2) posts the detonate action to her (`Player_WeaponButtons`
+    /// 0x824367E0); the charges go off at the clip's `fireweapon` event
+    /// ([`crate::combat`]).
     pub fn start_detonate(&mut self) -> bool {
         if self.throwing.is_some() || self.bashing.is_some() || self.moves.detonate_layers.is_none()
         {
@@ -2128,6 +2219,24 @@ impl Player {
             {
                 rig.animator.upper_at(b.clip, mask, b.time);
                 rig.two_handed = false;
+            }
+            // A grenade in hand: the grab, then the hold looped.
+            if let Some(t) = &mut self.grabbing {
+                *t += dt;
+                let t = *t;
+                match grab_clips_of(&self.moves, self.shown.class, self.aiming) {
+                    Some((grab, hold, mask)) => {
+                        let grab_len = rig.clips[grab].info.duration;
+                        let hold_len = rig.clips[hold].info.duration.max(1e-3);
+                        if t < grab_len {
+                            rig.animator.upper_at(grab, mask, t);
+                        } else {
+                            rig.animator.upper_at(hold, mask, (t - grab_len) % hold_len);
+                        }
+                        rig.two_handed = false;
+                    }
+                    None => self.grabbing = None,
+                }
             }
             // Setting off the C4, likewise.
             if let Some((clip, t)) = &mut self.detonating {
@@ -3657,6 +3766,50 @@ mod tests {
         p.start_bash(true);
         let b = p.bashing.unwrap();
         assert!(!b.moves && !b.layered);
+    }
+
+    #[test]
+    fn aimed_in_the_crouch_she_grabs_with_the_crouched_rows_clips() {
+        let mut moves = crate::held::tests::moves();
+        moves.grab_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&[true]),
+        ));
+        let class = InHand::default().class;
+        let h = moves.held.iter_mut().find(|h| h.class == class).unwrap();
+        h.grab = [Some(1), Some(3)];
+        h.hold = [Some(2), Some(4)];
+        h.crouch = vec![(Gait::Idle, false, 9)];
+        assert_eq!(
+            grab_clips_of(&moves, class, false).map(|c| (c.0, c.1)),
+            Some((1, 2))
+        );
+        assert_eq!(
+            grab_clips_of(&moves, class, true).map(|c| (c.0, c.1)),
+            Some((3, 4))
+        );
+        // Without the crouched rows' clips, the upright ones.
+        let h = moves.held.iter_mut().find(|h| h.class == class).unwrap();
+        h.grab[1] = None;
+        assert_eq!(
+            grab_clips_of(&moves, class, true).map(|c| (c.0, c.1)),
+            Some((1, 2))
+        );
+    }
+
+    #[test]
+    fn a_grenade_in_hand_goes_once_the_grab_is_over_and_the_button_is_up() {
+        // Let go during the grab: it waits for the grab's end.
+        assert!(!grab_goes(0.2, 0.5, false));
+        // Still held past the grab: she holds it ready.
+        assert!(!grab_goes(2.0, 0.5, true));
+        // Let go after it: it goes.
+        assert!(grab_goes(0.5, 0.5, false));
+        // Without the clips the throw goes at the press, as before.
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.model = Some((crate::npc::tests::empty_model(), crate::npc::tests::rig()));
+        p.moves = crate::held::tests::moves();
+        assert!(!p.start_grab());
+        assert_eq!(p.grab_step(false), None);
     }
 
     #[test]
