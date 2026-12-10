@@ -125,8 +125,12 @@ think (0x822B78D8) calls it too. Traced:
 ## Reacting to a car close ahead
 
 `RoadDriver_ReactToCarAhead` (0x822AB820) runs before the traffic driver
-each think. It applies only when the mind's +0x70E bit 2 is set.
-Traced; what sets that bit is open.
+each think. It applies only when the mind's +0x70E bit 0x2 is set.
+Traced (2026-12-09): the mind's set-up (0x822BDAD0) sets that bit when
+its object has **no soldier record** (store 0x83654DCC), so only drivers
+who are not soldiers (traffic, civilians) react to a car close ahead.
+The 0x4 bit of the same byte is the plan runner's (0x822EA668): cleared
+when a plan step starts, set when it ends.
 
 ### Measuring (`RoadDriver_MeasureCarAhead`, 0x822AB0B0)
 
@@ -225,6 +229,11 @@ do. Inferred.
    same way.
 5. Reactions to a car ahead within 2 s, 50 m and 8 m of height: the
    choice table and the seven reactions above, with their animations.
+   Ported (2026-12-09): `m2-engine/src/car_ahead.rs`, run for every road
+   traffic car in `m2-alpha/src/roads.rs` (all of them have drivers
+   without a soldier record, so all pass the gate). Not ported: the
+   driver animations, and the off-road counter (the port's traffic is
+   always following its road points; it has no follower off-road flag).
 
 ## Function index
 
@@ -249,7 +258,7 @@ do. Inferred.
 
 ## Still open
 
-- What sets the reaction gate (mind+0x70E bit 2) and reaction 1.
+- Reaction 1 (the gate is settled above).
 - What the three driver animations show.
 - The mind's +0x528 and the road's +0x20 scale.
 - The junction flow control (stop lines), already noted open in
