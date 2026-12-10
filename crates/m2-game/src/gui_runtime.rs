@@ -1225,7 +1225,7 @@ fn wrap_spans(
 
 /// The length of the bracketed token `s` starts with, nested brackets
 /// included; `None` if it never closes.
-fn bracket_len(s: &str) -> Option<usize> {
+pub(crate) fn bracket_len(s: &str) -> Option<usize> {
     let mut depth = 0;
     for (i, c) in s.char_indices() {
         match c {
@@ -1243,7 +1243,7 @@ fn bracket_len(s: &str) -> Option<usize> {
 }
 
 /// Splits a token's inside at the colons outside nested brackets.
-fn split_top(s: &str) -> Vec<&str> {
+pub(crate) fn split_top(s: &str) -> Vec<&str> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0, 0);
     for (i, c) in s.char_indices() {
         match c {
@@ -1262,7 +1262,7 @@ fn split_top(s: &str) -> Vec<&str> {
 
 /// Fills `%d`, `%s`, `%S`, `%i`, `%f` (any case) from `args` in order;
 /// `%%` is a percent sign.
-fn fill(template: &str, args: &[String]) -> String {
+pub(crate) fn fill(template: &str, args: &[String]) -> String {
     let mut out = String::new();
     let mut args = args.iter();
     let mut chars = template.chars().peekable();

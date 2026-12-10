@@ -96,6 +96,12 @@ pub trait World {
     fn visit_labels(&self, _visit: &mut dyn FnMut(u32, &mut dyn Iterator<Item = u32>)) -> bool {
         false
     }
+    /// A number that moves whenever an object comes, goes or has its
+    /// labels changed, so the label index can be kept between updates;
+    /// `None` (a world that can't say) reads it afresh each update.
+    fn labels_generation(&self) -> Option<u64> {
+        None
+    }
     /// The game state the scripts last asked for with
     /// `Sys.RequestGameState` and the game is in (`"WaitForStreaming"`
     /// while the world streams in), if the world tracks it.
@@ -131,6 +137,12 @@ pub trait World {
     /// `"VehicleSinking"` once the vehicle has sunk; `None` for one not
     /// known.
     fn physics_event(&self, _object: u32, _name: &str) -> Option<bool> {
+        None
+    }
+    /// A number that moves whenever an object may have died or left
+    /// play, for `ObjectDeath` to be checked only then; `None` (a world
+    /// that can't say) checks it every update.
+    fn death_epoch(&self) -> Option<u64> {
         None
     }
     /// Whether it died: not alive, and not merely taken out of play
@@ -386,6 +398,9 @@ struct Pending {
     updated: Option<f64>,
     /// It has been checked against the world once.
     checked: bool,
+    /// An `ObjectDeath`'s [`World::death_epoch`] at its last check: until
+    /// it moves, nothing died, and the event is not checked again.
+    death_epoch: Option<u64>,
     /// The scripts' state, to make tables to pass.
     lua: LuaHandle,
 }
@@ -611,6 +626,7 @@ impl Events {
                         memo: None,
                         updated: None,
                         checked: false,
+                        death_epoch: None,
                         lua: LuaHandle(lua.weak()),
                     });
                     Ok(MultiValue::from_vec(vec![Value::Number(f64::from(id))]))
@@ -1001,11 +1017,27 @@ impl Events {
             let mut fired = Vec::new();
             let mut keep = Vec::with_capacity(s.pending.len());
             let before: Vec<u32> = s.pending.iter().map(|p| p.id).collect();
+            let deaths = world.death_epoch();
             for mut p in std::mem::take(&mut s.pending) {
                 // An event whose values are gone can't be checked or run.
                 let Some(mut h) = s.live(&p) else {
                     continue;
                 };
+                // From the 360 code: `ObjectDeath` listens on bus channel
+                // 2 and is tested only when a death message comes
+                // (`EvDeath_Test` 0x823516B8 matches the message's object
+                // against its filter); only channel 7's kinds are polled
+                // every frame. Here: checked again only once something
+                // may have died or left play since its last check.
+                if p.kind == "ObjectDeath" && p.checked && deaths.is_some() {
+                    if p.death_epoch == deaths {
+                        keep.push(p);
+                        continue;
+                    }
+                    p.death_epoch = deaths;
+                } else if p.kind == "ObjectDeath" {
+                    p.death_epoch = deaths;
+                }
                 // The wildcard characters stand for her ([`with_wildcards`]).
                 with_wildcards(&mut h, &p, world);
                 seqs.insert(p.id, p.seq);
@@ -1465,6 +1497,9 @@ thread_local! {
     /// While the pending events are checked ([`LabelMemo`]): the label
     /// index, once a check has looked a label up.
     static LABELLED: RefCell<Option<Option<LabelIndex>>> = const { RefCell::new(None) };
+    /// The last update's label index and the [`World::labels_generation`]
+    /// it was read at, kept for the next while that stays.
+    static KEPT: RefCell<Option<(u64, LabelIndex)>> = const { RefCell::new(None) };
 }
 
 /// Every object's labels, read once, and what each label looked up named:
@@ -1485,6 +1520,8 @@ struct LabelIndex {
     by_label: HashMap<u32, Vec<usize>>,
     /// What each label expression named.
     found: HashMap<String, Vec<u32>>,
+    /// The [`World::labels_generation`] it was read at, if known.
+    generation: Option<u64>,
 }
 
 impl LabelIndex {
@@ -1567,7 +1604,12 @@ impl LabelMemo {
 
 impl Drop for LabelMemo {
     fn drop(&mut self) {
-        LABELLED.set(None);
+        // An index read at a known generation is kept for the next update.
+        if let Some(Some(index)) = LABELLED.take()
+            && let Some(g) = index.generation
+        {
+            KEPT.set(Some((g, index)));
+        }
     }
 }
 
@@ -1577,7 +1619,15 @@ fn labelled(world: &dyn World, label: &str) -> Vec<u32> {
     LABELLED.with_borrow_mut(|memo| match memo {
         Some(index) => {
             if index.is_none() {
-                *index = LabelIndex::of(world);
+                let generation = world.labels_generation();
+                let kept = KEPT.take().filter(|k| Some(k.0) == generation);
+                *index = match kept {
+                    Some((_, kept)) => Some(kept),
+                    None => LabelIndex::of(world).map(|mut i| {
+                        i.generation = generation;
+                        i
+                    }),
+                };
             }
             match index {
                 Some(index) => index.labelled(label),
@@ -2277,9 +2327,14 @@ mod tests {
         killers: HashMap<u32, u32>,
         /// Vehicles off the ground.
         airborne: Vec<u32>,
+        /// What [`World::death_epoch`] answers (none: unknown).
+        epoch: Option<u64>,
     }
 
     impl World for TestWorld {
+        fn death_epoch(&self) -> Option<u64> {
+            self.epoch
+        }
         fn is_visible(&self, guid: u32) -> Option<bool> {
             self.camera.then(|| self.visible.contains(&guid))
         }
@@ -2750,6 +2805,38 @@ mod tests {
         let mut got = log(&host);
         got.sort();
         assert_eq!(got, ["dead 5", "filter 5", "one 4"]);
+    }
+
+    /// From the 360 code (`ObjectDeath` on bus channel 2, tested only on a
+    /// death message): once checked, it is not checked again until the
+    /// world's death epoch moves.
+    #[test]
+    fn a_death_is_looked_for_only_once_something_died() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                r#"
+                Event.CreatePersistent(Event.ObjectDeath, { "tank" },
+                    function(g) table.insert(log, "dead " .. tostring(gid(g))) end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let mut world = TestWorld {
+            epoch: Some(1),
+            ..TestWorld::default()
+        };
+        events.update(0.1, &world);
+        assert!(log(&host).is_empty());
+        // The world says nothing died: not looked at, so not seen.
+        world.dead.push(5);
+        events.update(0.1, &world);
+        assert!(log(&host).is_empty());
+        // The epoch moves: the death is found, once.
+        world.epoch = Some(2);
+        events.update(0.1, &world);
+        events.update(0.1, &world);
+        assert_eq!(log(&host), ["dead 5"]);
     }
 
     // A filter holding a player wildcard (`ObjectFilter.UsePlayers`, or a
