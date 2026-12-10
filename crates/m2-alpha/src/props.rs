@@ -887,6 +887,35 @@ impl Props {
         mass.is_some() && self.fling(physics, entity, velocity, spin)
     }
 
+    /// Tests: `entity` shown at `at`, its model loaded (an empty one).
+    #[cfg(test)]
+    pub(crate) fn show_for_test(&mut self, entity: u32, at: Vec3) {
+        let model = 0x7e57_0000 | entity;
+        self.shown.insert(
+            entity,
+            Prop {
+                model,
+                position: at,
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        self.models.insert(
+            model,
+            Some(PropModel {
+                gpu: crate::npc::tests::empty_model(),
+                collision: None,
+                breakup: None,
+                sent_off: None,
+                members: Vec::new(),
+                gate: None,
+            }),
+        );
+    }
+
     /// Holds `entity`, standing on a scripts' vehicle's load bed, without
     /// collision of its own until it is loaded ([`load`](Self::load)): the
     /// vehicle settles and sleeps under it rather than against it. From
