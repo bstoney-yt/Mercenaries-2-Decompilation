@@ -43,11 +43,17 @@ pub const JENNIFER: HumanMotion = HumanMotion {
 };
 /// Seconds after take-off before touching the ground counts as landing.
 const MIN_AIR: f32 = 0.15;
-/// Seconds before a bash's clip ends that the gait takes over again
-/// (invented). A landing plays to its clip's end: the state table's
-/// `Complete` on the clip's end takes `JumpLandStationary` to `Idle`
-/// (Xenia: 0.49 s, the clip's length).
-const LAND_FADE: f32 = 0.1;
+/// An action clip that doesn't loop hands back to her gait when it ends,
+/// as a landing does: from the 360 code, the human animation driver posts
+/// `Complete` (0xB6741F78) when the graph reports a non-looping action
+/// clip has reached its end, and the state table's `Complete` takes the
+/// action to `Idle` (Xenia: `JumpLandStationary` 0.49 s, the clip's
+/// length); the fade into the gait is then the blend table's
+/// ([`m2_engine::blend::time`], 0x8241FCA8: 0.2 s from a bash). A bash, a
+/// subdue and a weapon pickup are such actions.
+fn action_done(t: f32, length: f32) -> bool {
+    t >= length
+}
 /// Speeds (m/s) above which she takes off and lands on the run.
 const RUNNING_JUMP: f32 = 1.0;
 const RUNNING_LAND: f32 = 1.5;
@@ -1859,19 +1865,19 @@ impl Player {
             // A bash plays whole, once, then the gait takes over again.
             if let Some(b) = &mut self.bashing {
                 b.time += dt;
-                if b.time + LAND_FADE >= rig.clips[b.clip].info.duration {
+                if action_done(b.time, rig.clips[b.clip].info.duration) {
                     self.bashing = None;
                 }
             }
             if let Some((clip, t)) = &mut self.subduing {
                 *t += dt;
-                if *t + LAND_FADE >= rig.clips[*clip].info.duration {
+                if action_done(*t, rig.clips[*clip].info.duration) {
                     self.subduing = None;
                 }
             }
             if let Some((clip, t)) = &mut self.picking {
                 *t += dt;
-                if *t + LAND_FADE >= rig.clips[*clip].info.duration {
+                if action_done(*t, rig.clips[*clip].info.duration) {
                     self.picking = None;
                     // The weapon picked up is in her hands as it ends: no
                     // switch to play (inferred).
@@ -3408,6 +3414,16 @@ mod tests {
         step(&mut p, 60);
         assert!(!p.face.plays(FLAP));
         assert_eq!(p.face.weight(FLAP), 0.0);
+    }
+
+    /// A bash hands back to her gait when its clip ends (the 360's
+    /// `Complete`), not a tenth of a second before: her rifle `MeleeBash`
+    /// (0.87 s) is still hers at 0.80 s.
+    #[test]
+    fn an_action_plays_to_its_clips_end() {
+        assert!(!action_done(0.80, 0.87));
+        assert!(!action_done(0.86, 0.87));
+        assert!(action_done(0.87, 0.87));
     }
 
     #[test]
