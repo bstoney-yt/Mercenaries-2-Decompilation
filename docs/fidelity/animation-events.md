@@ -105,9 +105,10 @@ set and clears it. The queue empties once every reader has read. Traced.
 | `EvMgr_Update` (channel 11) | every event, 170 at a time | The Lua `AnimationEvent` script event ([script-events.md](script-events.md)). |
 
 Traced. The magazine and bone effects of the `magazineA` category go
-through the weapon handler; `AnimEvent_SpawnEffect` (0x82230030,
-[particles.md](particles.md)) is registered as a callback by 0x8222E480
-and how it is reached from the queue is Open.
+through the weapon handler. No reader starts an effect: 0x82230030,
+once labelled `AnimEvent_SpawnEffect`, is the model state machine's
+`CreateObject` verb (0xC6E8AFA8, entered into the verb map 0x83567F88
+by 0x8222E480; [particles.md](particles.md)), not a clip event's.
 
 ### Sound events (`SoundEvt_OnItemMessage`, 0x8235DBA0)
 
@@ -345,6 +346,5 @@ waist and has no average.
 
 - The names of partitions 0x2CA54698, 0x897F6A17 and 0x7467CD6E, and
   what uses 0x897F6A17.
-- How `AnimEvent_SpawnEffect` is reached.
 - What the camera classes do with `CameraA` and `CameraB`.
 - Whether a graph that is fading out still posts events.
