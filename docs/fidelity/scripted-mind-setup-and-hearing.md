@@ -128,7 +128,7 @@ minds and goals in [ai-minds.md](ai-minds.md); sensing in `m2-engine`
 
 | What | 360 | Rust |
 |---|---|---|
-| Loudest sound | strength × 1 / 0.75 / 0.5 / 0.25 by 2, 5, 10 m; 5 s hold | none |
+| Loudest sound | strength × 1 / 0.75 / 0.5 / 0.25 by 2, 5, 10 m; 5 s hold | `stimulus::Loudest` (2026-12-09): minds scan toward the pick; strength is the sense record's hearing (inferred), no kind doubled |
 | Passenger with a hostile boarder | goal `exit` at 9.0 | not checked |
 | `VIP`, `NoCover`, bit 0x1 | script-only | not read |
 

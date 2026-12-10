@@ -1538,6 +1538,8 @@ pub struct Npc {
     /// record may be handled again (seconds left, by record number).
     pub goals: m2_engine::ai_goals::Goals,
     handled: HashMap<u32, f32>,
+    /// The sound they last picked as the loudest, and its hold.
+    loudest: m2_engine::stimulus::Loudest,
     /// Time the AI's budget skipped him for, carried to his next update
     /// (the 360's mind clock, +0x1160).
     mind_clock: f32,
@@ -2146,6 +2148,7 @@ impl Npc {
             },
             goals: m2_engine::ai_goals::Goals::default(),
             handled: HashMap::new(),
+            loudest: m2_engine::stimulus::Loudest::default(),
             mind_clock: 0.0,
             diving: false,
             plan: None,
@@ -3273,12 +3276,19 @@ impl Npc {
             *t -= dt;
         }
         self.handled.retain(|_, t| *t > 0.0);
-        // Heard events.
+        // Heard events: each handled once in its time; the loudest of
+        // them, by how well each is heard cut by its distance, picked
+        // and held 5 s (`Mind_PickLoudestSound` 0x822DAB78,
+        // [`m2_engine::stimulus::Loudest`]), is scanned toward.
+        // Inferred: the strength is the sense record's hearing (the 360's
+        // percept +0xB4 is not traced); no kind counts double (the 360's
+        // kinds 0x10 and 0x18 are not tied to these events).
+        let mut sounds = Vec::new();
         for e in events {
             let key = event_key(e.id);
-            if self.senses.get(key).is_none() || self.handled.contains_key(&key) {
+            let Some(rec) = self.senses.get(key) else {
                 continue;
-            }
+            };
             let heard = match e.kind {
                 EventKind::Impact => Heard::Impact,
                 EventKind::Shot => Heard::Shot,
@@ -3286,10 +3296,18 @@ impl Npc {
                 EventKind::ObjectEvent => Heard::ObjectEvent,
                 EventKind::VehicleEntry => continue,
             };
-            self.handled.insert(key, ag::rehandle(heard));
-            if self.slot.who.is_none() {
-                self.goals.scan(e.at, e.at.distance(at));
-            }
+            sounds.push((key, rec.hearing, rec.distance, e.at));
+            self.handled
+                .entry(key)
+                .or_insert_with(|| ag::rehandle(heard));
+        }
+        let picked = self
+            .loudest
+            .pick(sounds.iter().map(|&(k, s, d, _)| (k, s, d)), dt);
+        if self.slot.who.is_none()
+            && let Some(&(_, _, _, p)) = picked.and_then(|k| sounds.iter().find(|s| s.0 == k))
+        {
+            self.goals.scan(p, p.distance(at));
         }
         // His target.
         if let Some(w) = self.slot.who {
