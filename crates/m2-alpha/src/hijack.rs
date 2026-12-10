@@ -402,7 +402,8 @@ fn rider_place(
             let (pose, _) = idle.tick(yaw, pitch, lengths, dt);
             rig.animator.play(2);
             rig.animator.seek(pose.sweep * rig.clips[2].info.duration);
-            rig.seat_blend = Some(([1, 2, 3], pose.weights, pose.sweep));
+            let step = pose.step.map(|l| (4 + l.clip, l.time, l.weight));
+            rig.seat_blend = Some(([1, 2, 3], pose.weights, pose.sweep, step));
             Mat4::from_translation(m2_engine::seat_aim::seat_place(
                 seat_at,
                 pivot,
@@ -1708,7 +1709,12 @@ impl Hijacks {
                 rig.animator.play(aims[1]);
                 rig.animator
                     .seek(pose.sweep * rig.clips[aims[1]].info.duration);
-                rig.seat_blend = Some((aims, pose.weights, pose.sweep));
+                rig.seat_blend = Some((
+                    aims,
+                    pose.weights,
+                    pose.sweep,
+                    pose.step.map(|l| (steps[l.clip], l.time, l.weight)),
+                ));
                 place = Some(
                     Mat4::from_translation(m2_engine::seat_aim::seat_place(
                         seat.at,
@@ -1832,7 +1838,12 @@ impl Hijacks {
                 rig.animator.play(aims[1]);
                 rig.animator
                     .seek(pose.sweep * rig.clips[aims[1]].info.duration);
-                rig.seat_blend = Some((aims, pose.weights, pose.sweep));
+                rig.seat_blend = Some((
+                    aims,
+                    pose.weights,
+                    pose.sweep,
+                    pose.step.map(|l| (steps[l.clip], l.time, l.weight)),
+                ));
                 let at_seat = m2_engine::seat_aim::seat_place(seat.at, pivot, pose.heading);
                 Mat4::from_translation(at_seat)
                     * Mat4::from_rotation_y(pose.heading)

@@ -77,6 +77,10 @@ pub struct Sweeps {
     pub fire: Option<[[usize; 3]; 2]>,
 }
 
+/// [`Rig::seat_blend`]: three aim clips, their weights, where they are
+/// held (a fraction of each one's length), and the legs' step clip.
+pub type SeatBlend = ([usize; 3], [f32; 3], f32, Option<(usize, f32, f32)>);
+
 /// A skinned model's skeleton, the clips that fit it, and what it plays.
 /// Clones share the skeleton and clips, each with its own animator.
 #[derive(Clone, Debug)]
@@ -165,9 +169,11 @@ pub struct Rig {
     /// ([`crate::raw`]).
     pub scripted: Option<(Arc<m2_engine::anim::BoundClip>, f32)>,
     /// A gunner's seat idle ([`m2_engine::seat_aim`]): three of
-    /// [`Rig::clips`], their weights, and the fraction of its length
-    /// each is held at. Posed from them over the animator's clip.
-    pub seat_blend: Option<([usize; 3], [f32; 3], f32)>,
+    /// [`Rig::clips`], their weights, the fraction of its length each is
+    /// held at, and a step clip on the legs (clip, seconds in, its share
+    /// of the `LowerBody` partition's bones). Posed from them over the
+    /// animator's clip.
+    pub seat_blend: Option<SeatBlend>,
     /// The on-foot table's rate limits of each clip that has them
     /// ([`m2_assets::animation_table::clip_time_scales`]), for
     /// [`Rig::play_rate`]. Empty when the table could not be read.
@@ -1152,7 +1158,7 @@ impl Rig {
     /// The seat idle's blend ([`Rig::seat_blend`]): each clip held at
     /// the same fraction of its length, the three mixed by weight.
     pub fn seat_blend_pose(&self) -> Option<Pose> {
-        let (clips, weights, at) = self.seat_blend?;
+        let (clips, weights, at, step) = self.seat_blend?;
         let mut pose: Option<Pose> = None;
         let mut total = 0.0;
         for (&c, &w) in clips.iter().zip(&weights) {
@@ -1168,7 +1174,19 @@ impl Rig {
                 Some(q) => q.blend(&p, w / total),
             }
         }
-        pose
+        let mut pose = pose?;
+        if let Some((c, t, w)) = step.filter(|s| s.2 > 0.0) {
+            let clip = self.clips.get(c)?;
+            let mut legs = clip.sample(&self.skeleton, t.min(clip.info.duration));
+            legs.strip_root_motion(self.skeleton.root(), clip.info.pin);
+            let lower =
+                m2_engine::partition::weights(&self.skeleton, m2_engine::partition::LOWER_BODY)
+                    .unwrap_or_default();
+            for ((a, b), k) in pose.0.iter_mut().zip(&legs.0).zip(&lower) {
+                *a = a.lerp(b, k * w);
+            }
+        }
+        Some(pose)
     }
 
     /// The pose turned to aim along [`Rig::aim`], when aiming.

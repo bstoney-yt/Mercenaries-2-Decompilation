@@ -58,11 +58,12 @@
 //!
 //! **Open** (not established by the code read so far, left out): the
 //! seat record's +0x18 and +0x24 (the drive-by's angles without a
-//! weapon); how the step clips are layered (their tracks take partition
-//! 0xDB9C23DC, faded in over 0.1 s while the aim blend fades out: the
-//! port turns the gunner for the step clip's length but does not pose
-//! the step clip); the seat idle's other clips (0x32426824 and
-//! 0xDB74BCBC, the eight-track blend's partition 0x79691A2F track). The
+//! weapon); whether a track's fade is linear (the port takes it so from
+//! its rate, 1 over the fade time, 0x827FA620 and 0x827FA6F0); a step
+//! that starts while the last one still fades out (the port replaces
+//! it); the seat idle's other clips (0x32426824 and 0xDB74BCBC, each a
+//! pair of samplers on the eight-track blend's tracks +0x74 and +0x78,
+//! flagged by 0x827FA550, the second faded out from the start). The
 //! port has no drive-by action. It plays the seat idle (`hijack.rs`) for
 //! her on an emplaced gun and in a vehicle's gunner seat, and for AI
 //! riders in a seat idle seat: a vehicle's gunners by their seat's turret
@@ -202,6 +203,28 @@ pub struct SeatIdlePose {
     pub weights: [f32; 3],
     pub sweep: f32,
     pub heading: f32,
+    /// The step clip laid over the legs ([`StepLayer`]), if one is on.
+    pub step: Option<StepLayer>,
+}
+
+/// A step clip on the seat idle's legs (0x827FEC70): its track takes
+/// the `LowerBody` partition (0xDB9C23DC), and while it fades in over
+/// [`STEP_FADE`]'s 0.1 s the whole-body aim track fades out and an
+/// `UpperBody` (0x79691A2F) aim track fades in, the same clips; when the
+/// step ends the three fade back over 0.3 s. Each pair's weights sum to
+/// 1 throughout, so the upper body keeps the aim and the legs go from
+/// the aim to the step clip by [`StepLayer::weight`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepLayer {
+    /// [`SEAT_STEPS`] index.
+    pub clip: usize,
+    /// How far into the clip, seconds (it plays at rate 1 while the
+    /// step lasts and is not moved on once it ends).
+    pub time: f32,
+    /// Its share of the legs, 0 to 1.
+    pub weight: f32,
+    /// Fading in (else out).
+    pub rising: bool,
 }
 
 /// The seat idle sub-graph's state (0x827FEC70): the gunner's turn
@@ -211,6 +234,7 @@ pub struct SeatIdlePose {
 pub struct SeatIdle {
     pub turn: SeatTurn,
     stepped: f32,
+    layer: Option<StepLayer>,
 }
 
 impl Default for SeatIdle {
@@ -225,6 +249,7 @@ impl SeatIdle {
         Self {
             turn: SeatTurn::new(0.0),
             stepped: 0.0,
+            layer: None,
         }
     }
 
@@ -246,15 +271,40 @@ impl SeatIdle {
             self.stepped += dt;
             self.stepped >= steps[s]
         });
+        let stepped = self.stepped;
         let started = self.turn.step(yaw, done, dt);
         if started.is_some() || self.turn.step.is_none() {
             self.stepped = 0.0;
         }
+        self.layer = match (started, self.turn.step, self.layer) {
+            (Some(clip), ..) => Some(StepLayer {
+                clip,
+                time: 0.0,
+                weight: 0.0,
+                rising: true,
+            }),
+            (None, Some(_), Some(l)) => Some(StepLayer { time: stepped, ..l }),
+            (None, None, Some(l)) if l.rising => Some(StepLayer {
+                time: stepped.min(steps[l.clip]),
+                rising: false,
+                ..l
+            }),
+            (.., l) => l,
+        };
+        if let Some(l) = &mut self.layer {
+            l.weight = if l.rising {
+                (l.weight + dt / STEP_FADE.0).min(1.0)
+            } else {
+                (l.weight - dt / STEP_FADE.1).max(0.0)
+            };
+        }
+        self.layer = self.layer.filter(|l| l.rising || l.weight > 0.0);
         (
             SeatIdlePose {
                 weights: pitch_weights(pitch),
                 sweep: sweep_fraction(self.turn.off(yaw)),
                 heading: self.turn.heading,
+                step: self.layer,
             },
             started,
         )
@@ -294,6 +344,31 @@ mod tests {
         }
         idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.1);
         assert_eq!(idle.turn.step, None);
+    }
+
+    #[test]
+    fn a_step_fades_onto_the_legs_in_a_tenth_of_a_second_and_off_in_three() {
+        let r = f32::to_radians;
+        let mut idle = SeatIdle::new();
+        let (pose, started) = idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.05);
+        assert_eq!(started, Some(1));
+        let l = pose.step.unwrap();
+        assert_eq!((l.clip, l.time), (1, 0.0));
+        assert!((l.weight - 0.5).abs() < 1e-5);
+        let l = idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.05).0.step.unwrap();
+        assert!((l.weight - 1.0).abs() < 1e-5 && (l.time - 0.05).abs() < 1e-6);
+        // Played through (0.5 s): it fades out over 0.3 s, held at its end.
+        let mut last = None;
+        for _ in 0..9 {
+            last = idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.05).0.step;
+        }
+        let l = last.unwrap();
+        assert!(!l.rising && (l.time - 0.5).abs() < 1e-5, "{l:?}");
+        assert!((l.weight - (1.0 - 0.05 / 0.3)).abs() < 1e-4, "{l:?}");
+        for _ in 0..6 {
+            last = idle.tick(r(60.0), 0.0, [0.5, 0.5], 0.05).0.step;
+        }
+        assert_eq!(last, None);
     }
 
     #[test]
