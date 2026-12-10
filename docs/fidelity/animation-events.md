@@ -265,7 +265,7 @@ listener.
 | Melee events | the bash lands at the event | `melee.rs` hits by its own timing |
 | Door events | through the driver | `vehicle_door.rs` |
 | Lua `AnimationEvent` | every event | `m2-game` `events.rs` |
-| Layering | per-bone normalised sum, partitions, additive | hard switch above the waist (`anim.rs`), aim layers in `aim_sweep.rs` |
+| Layering | per-bone normalised sum, partitions, additive | the five partitions and the two-track sum for clips laid over the legs (`partition.rs`, `UpperBody` over `LowerBody`); aim layers in `aim_sweep.rs` |
 | `Complete` | Lua, ladder, vehicle entry | `HumanActionComplete` in `events.rs`; ladder and entry use their own clip ends |
 
 ## Port checklist
