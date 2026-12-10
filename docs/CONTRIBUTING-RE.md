@@ -1,12 +1,15 @@
-# Helping map the 360 program
+# Helping finish the port
 
 The Beta is rebuilt from what the original game's Xbox 360 program does.
-About 7% of that program's functions are mapped so far, and most of the
-gameplay is still to find. This page explains where help is most useful and
-how to send in a finding.
+Mapping that program is finished: every gameplay, engine and audio function
+the single-player game uses has a name (11,229 of 12,581, 89%; 12,137 of all
+38,832 functions). What is left unnamed is co-op and online code the port
+skips. The work now is porting what was mapped, so the most useful help is
+evidence that replaces a guess: the original's rule for a value that is still
+invented, or a measurement from footage that checks the port.
 
-You don't need to write Rust to help. A good finding is an address, what the
-function does, and how you know.
+You don't need to write Rust to help. A good finding is an address or a
+measurement, what it shows, and how you know.
 
 ## Ground rules
 
@@ -55,6 +58,18 @@ tables (format in [symbols/README.md](../symbols/README.md)) with credit in
 the pull request.
 
 ## Where help is most useful
+
+1. **A value on the "Still invented" list** in
+   [fidelity/GAPS.md](fidelity/GAPS.md#still-invented-2026-12-01). Each one is
+   a guess in the port today; tracing the original's rule replaces it.
+2. **Footage measurements** of the original: speeds, distances, timings and
+   what happens in a given situation, compared with the same thing in the
+   Beta. Describe what you measured; don't upload footage of the game.
+3. **The open items** in the systems table below, which follow the ranked
+   port queue in [fidelity/GAPS.md](fidelity/GAPS.md).
+
+Naming more functions is now the least useful kind of help, because the
+single-player code is all named.
 
 The program has 38,832 functions. About 26,000 of them are libraries the port
 replaces rather than translates: Havok (replaced by Rapier), Scaleform,

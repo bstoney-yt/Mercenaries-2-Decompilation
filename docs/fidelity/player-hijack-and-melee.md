@@ -41,8 +41,8 @@ and knockdown are in the port's `m2-engine` `melee.rs`.
   press is worth a full point however slowly the player taps.
 - **No melee combos.** Each new press of the bash button sends one bash.
   The bash is refused only while the attacker is already in a bash
-  action. There is no other cooldown and no chain. Traced. **Gap:** the
-  port waits an invented 0.8 s (`BASH_GAP`) between bashes.
+  action. There is no other cooldown and no chain. Traced. Ported
+  (`combat.rs` `takes_bash`; the invented 0.8 s `BASH_GAP` is gone).
 - **Melee damage and knockdown** are as the port has them. The damage is
   the struck object's `MeleeBash` cell of the damage table. A person hit
   is shoved and knocked down for `BashKnockdownSeconds` (6 s) spread by
@@ -190,7 +190,7 @@ can start as soon as the last one's action ends.
 | Wrong button in a tap or alternate test | Fails | Ignored |
 | Hold test | Running updates; fails on release | Success only |
 | Stick-turn test `r` | Present | Missing (no shipped hijack found using it) |
-| Bash repeat | Refused only during a bash action | **Invented** `BASH_GAP` 0.8 s |
+| Bash repeat | Refused only during a bash action | Same (`takes_bash`) |
 | Bash damage, shove, knockdown | Damage table, `Bash` record, 0x82423848 | Ported (`melee.rs`) |
 
 ## Port checklist
@@ -206,9 +206,24 @@ can start as soon as the last one's action ends.
 2. Bash repeat (GAPS row 42): drop `BASH_GAP`. Allow a bash whenever she
    is not in a bash action, and drop presses made during one.
 
+## Moving during a bash (traced 2026-12-10)
+
+- After each control message a person's wanted move is cleared unless
+  the action's flag +0x21 is set (`HumanPhys_OnMessage` 0x82178630,
+  [locomotion.md](locomotion.md)). From samples: `Upright` and
+  `Crouched` `MeleeBash` set it (first word `TRUE`), `Upright`
+  `MeleeBashLow` does not (`FALSE`). So she keeps moving through a high
+  bash and stands for a low one. The port follows the table.
+- The high bash's row lays it on `UpperBody` over `LowerBody`; no row
+  does so for the low bash, which plays whole-body.
+- Store 0x83658534, which a bash sets to 1.0 at +0x18, is read only by
+  the AI's noise and interest code (`NoiseClass_Decay` 0x822F1968,
+  `Interest_PickBest` 0x822F2910): a bash makes noise.
+- Bash, fire and `GrabGrenade` also post facial expression 0xD3D137BC
+  on queue 0x8320B490 (`Function_8241FE38`), not a movement change.
+
 ## Open
 
-- What store 0x83658534's record (1.0 at +0x18) set by a bash is.
 - The two actions 0x4BB71A5F and 0x5CBC3867 the on-foot use sends
   before the bash test (picked by a speed compare). These are not a
   melee combo: they come from another input.
