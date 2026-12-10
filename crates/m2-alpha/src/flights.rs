@@ -87,9 +87,22 @@ const GRAVITY: f32 = 9.81;
 /// it open, as does a blast this near, metres.
 const CRATE_HP: f32 = 100.0;
 const CRATE_BLAST: f32 = 6.0;
-/// She takes a pickup from no further above or below it than this,
-/// metres (its template gives only how far across).
-const TAKE_HEIGHT: f32 = 2.0;
+/// The most pickups in her reach at once (`PlayerSlot_GatherPickups`
+/// 0x82440CB8: slot +0x45C, 16 entries).
+pub const MOST_IN_REACH: usize = 16;
+
+/// Whether a pickup `offset` from her (3D), of `Radius` `radius`, is in her
+/// reach. From the 360 code (`PlayerSlot_GatherPickups` 0x82440CB8, the
+/// test squared): on foot, under max(`Radius`, 1 m); in a vehicle whose
+/// physics bounds' diagonal is `vehicle_diagonal`, measured from the
+/// vehicle, under `Radius`^2 + 1/4 diagonal^2.
+pub fn in_reach(offset: Vec3, radius: f32, vehicle_diagonal: Option<f32>) -> bool {
+    let bound = match vehicle_diagonal {
+        None => (radius * radius).max(1.0),
+        Some(d) => radius * radius + 0.25 * d * d,
+    };
+    offset.length_squared() < bound
+}
 /// What a crate leaves lies this far apart across it when it leaves more
 /// than one thing (the first contract's holds a grenade launcher and
 /// rockets), metres: its template gives no places for them.
@@ -170,6 +183,42 @@ enum Phase {
 pub struct Hanging {
     pub cables: Vec<(Vec3, Vec3)>,
     pub hung: Vec<(usize, Mat4)>,
+}
+
+/// Which seat a rider the scripts seated sits in: the driver's, or the
+/// passengers' in the order they were seated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seated {
+    Driver,
+    Passenger(usize),
+}
+
+/// Where a rider of a vehicle placed by `place` (model to world) gets
+/// out: the entrance their seat is left through
+/// ([`m2_engine::seats::VehicleSeats::exit_of`], 0x8229C190; a passenger's
+/// seat by [`m2_engine::seats::VehicleSeats::passenger_seat`]), at its
+/// hardpoint, as the 360's `Rider_BeginExit` (0x822A1A28) sets a rider
+/// out at their exit. With no such entrance in `spec`, beside the vehicle:
+/// 3 m out, passengers on alternate sides a metre further back each pair
+/// (invented: the 360's `Rider_PlaceAtExit` is not traced).
+pub fn exit_point(spec: Option<&VehicleSpec>, place: Mat4, seated: Seated) -> Vec3 {
+    let hardpoint = spec.and_then(|s| {
+        let seats = s.seating.as_ref()?;
+        let seat = match seated {
+            Seated::Driver => seats.driver()?,
+            Seated::Passenger(k) => seats.passenger_seat(k)?,
+        };
+        s.entrance_at(seats.exit_of(seat)?.name)
+    });
+    let local = hardpoint.unwrap_or_else(|| {
+        let k = match seated {
+            Seated::Driver => 0,
+            Seated::Passenger(k) => k,
+        };
+        let side = if k % 2 == 0 { 3.0 } else { -3.0 };
+        Vec3::new(side, 0.0, -((k / 2) as f32))
+    });
+    place.transform_point3(local)
 }
 
 /// A delivery's helicopter: the scripts' object and its pilot, its model
@@ -282,6 +331,10 @@ pub struct Release {
 #[derive(Default)]
 pub struct Flights {
     flights: Vec<Flight>,
+    /// The world's index, for which of its objects are trees: a landing
+    /// (`HeliLand`) passes through them in its spot's upper clearance
+    /// check ([`m2_engine::heli_land`]). Set by the mission each frame.
+    pub index: Option<std::sync::Arc<m2_engine::world::WorldIndex>>,
     /// Pilots sent home (`MrxSupport.GoHome`) whose helicopter has flown
     /// out of sight, and where home is ([`Flights::take_home`]).
     home: Vec<(u32, Vec3)>,
@@ -568,15 +621,20 @@ impl Flights {
         self.models.get(&hash).is_some_and(Option::is_some)
     }
 
-    /// The nearest of what lies with `at` (her feet, on foot) within its
-    /// reach: level with her, within a body's height.
+    /// The first of what lies in her reach on foot, she at `at`
+    /// ([`in_reach`]), in the order the pickups were placed.
     pub fn within(&self, at: Vec3) -> Option<&Pickup> {
-        self.within_by(at, |_| 0)
+        self.within_by(at, None, |_| 0)
     }
 
-    /// Of what lies with `at` within its reach ([`within`](Self::within)),
-    /// the first by `rank` (lowest first), then the nearest: what she
-    /// would take ahead of what she would leave lying. A soldier's
+    /// Of what lies in her reach ([`in_reach`]; `vehicle_diagonal` in a
+    /// vehicle, `at` its place), the first by `rank` (lowest first), then
+    /// the first in the store's order: the 360 lists at most
+    /// [`MOST_IN_REACH`] in its pickup store's order and offers the first
+    /// weapon of them, not the nearest (0x82440CB8, 0x8228F450; the
+    /// store's order is taken to be the order they were placed in:
+    /// inferred). `rank` is the port's: what she would take ahead of what
+    /// she would leave lying. A soldier's
     /// grenade, ammunition and gun fall together, and the grenade she has
     /// no room for hid the gun from her (playtest 5: the machine pistol
     /// could not be taken up at all).
@@ -584,14 +642,18 @@ impl Flights {
     /// Only those within reach are ranked: ranking each of the island's
     /// placed pickups (800 once the first contract is up) every tick took
     /// most of a second, and play ran at 1 fps (playtest 7).
-    pub fn within_by(&self, at: Vec3, rank: impl Fn(&Pickup) -> u8) -> Option<&Pickup> {
+    pub fn within_by(
+        &self,
+        at: Vec3,
+        vehicle_diagonal: Option<f32>,
+        rank: impl Fn(&Pickup) -> u8,
+    ) -> Option<&Pickup> {
+        // `min_by_key` keeps the first of equal ranks: the store's order.
         self.pickups
             .iter()
-            .map(|p| (p, (p.at - at).with_y(0.0).length()))
-            .filter(|&(p, d)| d <= p.what.reach && (p.at.y - at.y).abs() < TAKE_HEIGHT)
-            .map(|(p, d)| (p, rank(p), d))
-            .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
-            .map(|(p, _, _)| p)
+            .filter(|p| in_reach(p.at - at, p.what.reach, vehicle_diagonal))
+            .take(MOST_IN_REACH)
+            .min_by_key(|p| rank(p))
     }
 
     /// Takes the nearest of what lies with `at` within its reach
@@ -805,6 +867,14 @@ impl Flights {
             .map(|c| c.guid)
     }
 
+    /// Where a rider the scripts seated in helicopter `copter` gets out,
+    /// in the world ([`exit_point`]). `None`: no such helicopter in flight.
+    pub fn passenger_exit(&self, copter: u32, seated: Seated) -> Option<Vec3> {
+        let f = self.flights.iter().find(|f| f.copter == copter)?;
+        let spec = f.model.and_then(|m| self.specs.get(&m));
+        Some(exit_point(spec, self.body(f), seated))
+    }
+
     /// Whether `pilot` is flying a delivery.
     pub fn flying(&self, pilot: u32) -> bool {
         self.flights.iter().any(|f| f.pilot == pilot)
@@ -978,7 +1048,11 @@ impl Flights {
         pilot.load = slung;
         pilot.airborne = airborne;
         pilot.sense(at, turn, velocity, ground, dt);
-        let mut sight = Sight { physics, own: id };
+        let mut sight = Sight {
+            physics,
+            own: id,
+            trees: self.index.as_deref(),
+        };
         let box_ = spec.hull;
         let stick = match (f.phase, f.home) {
             // Sent home from where it landed: up first (`HeliTakeoff`).
@@ -1505,6 +1579,35 @@ fn floor_under(physics: &Physics, was: Vec3, fall: f32) -> Option<f32> {
 mod tests {
     use super::*;
 
+    // With no exit entrance known, riders get out beside the vehicle:
+    // passengers on alternate sides, a pair a metre further back, turned
+    // with it.
+    #[test]
+    fn riders_without_an_exit_get_out_beside_the_vehicle() {
+        let place = Mat4::from_translation(Vec3::new(10.0, 5.0, 0.0));
+        let near = |a: Vec3, b: Vec3| a.distance(b) < 1e-4;
+        assert!(near(
+            exit_point(None, place, Seated::Passenger(0)),
+            Vec3::new(13.0, 5.0, 0.0)
+        ));
+        assert!(near(
+            exit_point(None, place, Seated::Passenger(1)),
+            Vec3::new(7.0, 5.0, 0.0)
+        ));
+        assert!(near(
+            exit_point(None, place, Seated::Passenger(2)),
+            Vec3::new(13.0, 5.0, -1.0)
+        ));
+        let turned = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(10.0, 5.0, 0.0),
+        );
+        assert!(near(
+            exit_point(None, turned, Seated::Driver),
+            Vec3::new(10.0, 5.0, -3.0)
+        ));
+    }
+
     const COPTER: Copter = Copter {
         guid: 1,
         pilot: 2,
@@ -2011,12 +2114,13 @@ mod tests {
         let her = at + Vec3::X * 0.5;
         assert_eq!(flights.within(her), Some(&grenade));
         let rank = |p: &Pickup| u8::from(p.what.template == 0x8000_8a0b);
-        assert_eq!(flights.within_by(her, rank), Some(&pistol));
-        // The nearer of two she would take.
+        assert_eq!(flights.within_by(her, None, rank), Some(&pistol));
+        // Of two she would take, the first in the store's order, not the
+        // nearer (0x8228F450).
         let mut near = lying(3, 0x8000_6b59);
         near.at = at + Vec3::X * 0.4;
         flights.leave(near);
-        assert_eq!(flights.within_by(her, rank), Some(&near));
+        assert_eq!(flights.within_by(her, None, rank), Some(&pistol));
         assert_eq!(flights.take(pistol.key()), Some(pistol));
         assert_eq!(flights.take(pistol.key()), None);
         // Those out of reach aren't ranked at all (playtest 7: ranking
@@ -2031,8 +2135,48 @@ mod tests {
             ranked.set(ranked.get() + 1);
             rank(p)
         };
-        assert_eq!(flights.within_by(her, counting), Some(&near));
+        assert_eq!(flights.within_by(her, None, counting), Some(&near));
         assert_eq!(ranked.get(), 2, "the grenade and the near one");
+    }
+
+    // Her reach is 3D, at least 1 m (0x82440CB8): a `Radius` 0.5 pickup
+    // 0.6 m out and 0.6 m up (0.85 m) is in it; 0.8 m out and 0.8 m up
+    // (1.13 m) is not, though the old flat test (0.8 m across, 2 m band)
+    // took a `Radius` 1 one there. In a vehicle her reach grows by half
+    // its bounds' diagonal.
+    #[test]
+    fn her_reach_is_3d_and_at_least_a_metre() {
+        assert!(in_reach(Vec3::new(0.6, 0.6, 0.0), 0.5, None));
+        assert!(!in_reach(Vec3::new(0.8, 0.8, 0.0), 0.5, None));
+        assert!(!in_reach(Vec3::new(0.8, 1.5, 0.0), 1.0, None));
+        assert!(in_reach(Vec3::new(0.0, 0.0, 0.99), 0.2, None));
+        assert!(!in_reach(Vec3::new(0.0, 0.0, 1.01), 0.2, None));
+        // A 4 x 2 x 6 m car: half its diagonal is 3.74 m; a `Radius` 1
+        // pickup 3.8 m off is in reach (under sqrt(1 + 14) = 3.87 m).
+        let diagonal = Vec3::new(4.0, 2.0, 6.0).length();
+        assert!(in_reach(Vec3::X * 3.8, 1.0, Some(diagonal)));
+        assert!(!in_reach(Vec3::X * 3.9, 1.0, Some(diagonal)));
+        // At most 16 are in reach at once, in the store's order.
+        let mut flights = Flights::default();
+        for i in 0..20 {
+            flights.leave(Pickup {
+                from: i,
+                what: Leaves {
+                    template: 7,
+                    reach: 1.0,
+                    ..Leaves::default()
+                },
+                at: Vec3::ZERO,
+                yaw: 0.0,
+            });
+        }
+        let seen = std::cell::Cell::new(0);
+        let first = flights.within_by(Vec3::ZERO, None, |_| {
+            seen.set(seen.get() + 1);
+            0
+        });
+        assert_eq!(first.map(|p| p.from), Some(0));
+        assert_eq!(seen.get(), MOST_IN_REACH);
     }
 
     #[test]
