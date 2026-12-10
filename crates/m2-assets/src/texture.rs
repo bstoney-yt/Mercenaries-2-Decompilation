@@ -431,6 +431,32 @@ impl<'a> Texture<'a> {
         Ok(chain)
     }
 
+    /// The mips held at quality `level` (0 finest to 3 coarsest): the
+    /// streamed tiers from `level` on (`chunks` for tiers 0 to 2, each the
+    /// `BODY` of its chunk asset; finer ones are not looked at) and then
+    /// `BODY`, largest first. Level 3 is the resident mips alone; level 0
+    /// is every mip, as [`Texture::chain_mips`] gives them.
+    pub fn level_mips<'c>(
+        &'c self,
+        level: usize,
+        chunks: [Option<&'c [u8]>; 3],
+    ) -> Result<Vec<Mip<'c>>, TextureError> {
+        let mut mips = Vec::new();
+        for (tier, chunk) in chunks.into_iter().enumerate().skip(level) {
+            match (self.info.has_tier(tier), chunk) {
+                (true, Some(c)) => {
+                    check_tier(&self.info, tier, c)?;
+                    mips.extend(split(&self.info, self.info.tier_masks[tier], c));
+                }
+                (true, None) => return Err(TextureError::MissingTier(tier)),
+                (false, Some(_)) => return Err(TextureError::UnexpectedTier(tier)),
+                (false, None) => {}
+            }
+        }
+        mips.extend(self.resident_mips());
+        Ok(mips)
+    }
+
     /// Splits a whole chain from [`Texture::assemble`] into mips.
     pub fn chain_mips<'c>(&self, chain: &'c [u8]) -> Result<Vec<Mip<'c>>, TextureError> {
         let all = mask_below(self.info.mip_count);
@@ -680,6 +706,37 @@ mod tests {
             .collect();
         assert_eq!(firsts, [(0, 1, 128), (1, 2, 32), (2, 3, 8)]);
         assert!(t.chain_mips(&chain[1..]).is_err());
+    }
+
+    /// At a quality level the finer tiers are not needed: level 2 is mip 1
+    /// (Q2) and BODY, level 3 BODY alone, level 0 and 1 every mip (this
+    /// texture has nothing in Q0).
+    #[test]
+    fn a_level_holds_its_tier_and_the_coarser_ones() {
+        let mut h = Header::dxt1(16, 16, 3);
+        h.tiers = [0, 0b001, 0b010, 0b100];
+        let q1 = vec![1; 16 * 8];
+        let q2 = vec![2; 4 * 8];
+        let a = asset(&h, &[3; 8]);
+        let t = Texture::parse(&a).unwrap();
+        let levels = |level, chunks| {
+            t.level_mips(level, chunks)
+                .map(|m| m.iter().map(|m| (m.level, m.data[0])).collect::<Vec<_>>())
+        };
+        let all = [(0, 1), (1, 2), (2, 3)];
+        assert_eq!(levels(0, [None, Some(&q1), Some(&q2)]), Ok(all.to_vec()));
+        assert_eq!(levels(1, [None, Some(&q1), Some(&q2)]), Ok(all.to_vec()));
+        assert_eq!(levels(2, [None, None, Some(&q2)]), Ok(vec![(1, 2), (2, 3)]));
+        assert_eq!(levels(3, [None, None, None]), Ok(vec![(2, 3)]));
+        // A finer tier not read is not asked for; one of the level's is.
+        assert_eq!(
+            levels(2, [None, None, None]),
+            Err(TextureError::MissingTier(2))
+        );
+        assert!(matches!(
+            levels(1, [None, Some(&q2), Some(&q2)]),
+            Err(TextureError::TierLength { tier: 1, .. })
+        ));
     }
 
     #[test]
