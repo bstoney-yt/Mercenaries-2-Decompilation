@@ -1749,9 +1749,10 @@ pub struct Npc {
     /// since their last stagger began ([`m2_engine::stagger`]).
     stagger: Option<usize>,
     since_stagger: Option<f32>,
-    /// Where they stood as a driven stagger began (the 360's +0x1E4): its
-    /// clip's root moves them from there ([`driven_walk`]).
-    driven_from: Option<Vec3>,
+    /// A driven action playing (the table's `Driven` rows): where they
+    /// stood as it began (the 360's +0x1E4) and its clip, whose root moves
+    /// them from there ([`driven_walk`], [`Self::driven_now`]).
+    driven: Option<(Vec3, usize)>,
     /// The thing they are using or going to use, and where they are at
     /// with it ([`crate::social`]).
     using: Option<(UseJob, UsePhase)>,
@@ -2104,7 +2105,7 @@ impl Npc {
             scared: None,
             stagger: None,
             since_stagger: None,
-            driven_from: None,
+            driven: None,
             using: None,
             use_meter: Default::default(),
             shouted: false,
@@ -2664,8 +2665,8 @@ impl Npc {
         self.since_stagger = Some(0.0);
         // The short and long staggers' rows are driven (`gravity`), the
         // one in place's is not (from samples, the state table).
-        self.driven_from = (pick.stagger != m2_engine::stagger::Stagger::InPlace)
-            .then_some(self.character.position);
+        self.driven = (pick.stagger != m2_engine::stagger::Stagger::InPlace)
+            .then_some((self.character.position, clip));
     }
 
     /// The thing they use or are on their way to, and its seat.
@@ -2892,20 +2893,34 @@ impl Npc {
             .is_none_or(|(c, at)| c != clip || at + 1e-3 >= self.rig.clips[c].info.duration)
         {
             self.stagger = None;
-            self.driven_from = None;
+            self.driven = None;
             return false;
         }
-        match (self.driven_from, self.rig.animator.current()) {
-            (Some(start), Some((c, at))) => {
-                let motion = self.rig.clips[c].root_motion(&self.rig.skeleton, at);
-                let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
-                let turn = Quat::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
-                let walk = driven_walk(start, turn * motion, self.character.position, dt);
-                physics.move_character(&mut self.character, walk, None, dt);
-            }
-            _ => self.character.velocity = Vec3::ZERO,
+        match self.driven_now(dt) {
+            Some(walk) => physics.move_character(&mut self.character, walk, None, dt),
+            None => self.character.velocity = Vec3::ZERO,
         }
         true
+    }
+
+    /// The walk the driven action playing asks of them this step
+    /// ([`driven_walk`]), its clip's root motion turned as their model is;
+    /// `None` once its clip no longer plays (then it is over).
+    fn driven_now(&mut self, dt: f32) -> Option<Vec3> {
+        let (start, clip) = self.driven?;
+        let Some((c, at)) = self.rig.animator.current().filter(|&(c, _)| c == clip) else {
+            self.driven = None;
+            return None;
+        };
+        let motion = self.rig.clips[c].root_motion(&self.rig.skeleton, at);
+        let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
+        let turn = Quat::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
+        Some(driven_walk(
+            start,
+            turn * motion,
+            self.character.position,
+            dt,
+        ))
     }
 
     /// A round from `by`, of another army, takes `damage`, as
@@ -3122,7 +3137,15 @@ impl Npc {
             0
         };
         self.pushed = ground.length();
-        let wanted = Vec3::new(ground.x, 0.0, ground.y);
+        // A driven action (going down to lie) moves them by its clip, not
+        // by their walk.
+        let wanted = match self.driven_now(dt) {
+            Some(walk) => {
+                self.ground = Vec2::ZERO;
+                walk
+            }
+            None => Vec3::new(ground.x, 0.0, ground.y),
+        };
         let before = self.character.position;
         if let Some((_, t)) = &mut self.placed {
             *t += dt;
@@ -3875,6 +3898,11 @@ impl Npc {
                     self.rig.animator.seek(0.0);
                     self.striking = self.rig.clips[clip].info.duration;
                     self.rig.aim = None;
+                    // Going down is driven (`Upright` `ProneTransition`,
+                    // `gravity`); getting up is not (the `Prone`
+                    // `UprightTransition` row leaves it unset). From
+                    // samples, the state table.
+                    self.driven = lying.then_some((self.character.position, clip));
                 }
             }
             self.rig.prone = lying;
