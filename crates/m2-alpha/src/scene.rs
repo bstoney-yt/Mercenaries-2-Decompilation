@@ -5043,7 +5043,7 @@ fn rifle_clips(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// A vehicle of `Distance` 250 (wakes within 300 m) and default
     /// quality distances, 4 m across: asleep it asks for nothing; awake far
     /// off, level 3; nearer, levels 2, 1 and 0; going away it keeps the
@@ -5066,7 +5066,7 @@ mod tests {
         assert_eq!(at(3, 304.0), (1, Some(3)));
     }
 
-    fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {
+    pub(crate) fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {
         super::ParkedVehicle {
             spec: crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()),
             model: crate::npc::tests::empty_model(),

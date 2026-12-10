@@ -3683,8 +3683,14 @@ impl Game {
     /// waves (0x8223B390) and the scripts' spawns among the transients
     /// (`World_RemoveTransients` 0x82211670) are the script side's
     /// (`ScriptWorld::reset_for_load`); its removals reach here as
-    /// `Command::Remove` ahead of this. Not ported: the engine's own
-    /// transients here (traffic, passers-by, debris). Logs what went.
+    /// `Command::Remove` ahead of this. The engine's own transients here
+    /// go too: the road traffic (made at 0x82265810) and the passers-by
+    /// (0x8226C3C4), each marked with flag 0x40 that the transients'
+    /// removal takes. She is put out of her seat first, so a road car
+    /// she drove goes with the rest (on the 360 she keeps her own flag
+    /// clear, 0x82211598, and a car is not under her). Not ported: the
+    /// debris (0x82209B98, and the two debris resets 0x8220A6E8,
+    /// 0x8220A838). Logs what went.
     pub fn reset_for_load(&mut self) {
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
@@ -3705,6 +3711,14 @@ impl Game {
             self.ride = None;
             self.on_foot = true;
         }
+        let cars = self.roads.remove_for_load(
+            &mut self.scene.vehicles,
+            self.scene.world.as_mut().map(|w| &mut w.physics),
+        );
+        let walkers = match &mut self.scene.world {
+            Some(w) => self.scene.people.remove_walkers(&mut w.physics),
+            None => 0,
+        };
         let survival = std::mem::take(&mut self.combat.survival);
         self.combat.survival_beat = false;
         let rounds = self.combat.drop_rounds();
@@ -3715,7 +3729,8 @@ impl Game {
             .map_or(0, crate::particles::ParticleDraw::drop_all);
         eprintln!(
             "load reset: {chased} pursuits given up, camera modifiers zeroed, seated {seated}, \
-             survival {survival}, {rounds} rounds and {effects} effects dropped"
+             survival {survival}, {rounds} rounds and {effects} effects dropped, \
+             {cars} road vehicles and {walkers} passers-by removed"
         );
     }
 

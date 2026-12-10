@@ -227,8 +227,11 @@ object-death event.
    modifiers, puts her out of her seat and survival mode, and drops the
    rounds in flight and the running effects. Still to do, of the list:
    - pursuit defaults beyond giving it up (the level times, m2-game's);
-   - the engine's own transients in the alpha (traffic, passers-by,
-     debris). The scripts' spawns now go (`ScriptWorld::remove_transients`).
+   - the debris among the engine's own transients (0x82209B98 and the
+     two debris resets). The scripts' spawns go
+     (`ScriptWorld::remove_transients`), and so do the road traffic
+     (0x82265810, `RoadTraffic::remove_for_load`) and the passers-by
+     (0x8226C3C4, `People::remove_walkers`).
 5. In co-op (parked):
    - the 60 s `CoopRevive` hint;
    - the revive and teleport events to `MrxPlayer`;
