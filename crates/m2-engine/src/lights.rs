@@ -32,6 +32,18 @@ use m2_math::glam::Vec3;
 
 use crate::tuning::Table;
 
+/// How many lights the world holds at once. From the 360 code:
+/// `LightPool_Get` 0x821BAC30 clears a pool of 256 slots, and
+/// `LightPool_Add` refuses a light (slot -1) once all 256 are held;
+/// `LightPool_Remove` moves the last slot into the one freed.
+pub const LIGHT_POOL: usize = 256;
+
+/// Whether a new light gets a slot while `held` are lit
+/// ([`LIGHT_POOL`]): the 257th is refused, not one of those burning.
+pub fn pool_takes(held: usize) -> bool {
+    held < LIGHT_POOL
+}
+
 /// A template's light: colour with brightness, reach and how it comes
 /// and goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -157,6 +169,14 @@ pub fn links(db: &Layer<'_>) -> HashMap<u32, Vec<Link>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_257th_light_is_refused() {
+        assert!(pool_takes(0));
+        assert!(pool_takes(255));
+        assert!(!pool_takes(256));
+        assert!(!pool_takes(300));
+    }
 
     #[test]
     fn a_flash_rises_holds_and_fades_and_a_fire_burns_on() {
