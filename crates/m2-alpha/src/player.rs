@@ -918,6 +918,7 @@ impl Player {
         self.motion = motion;
         self.character.gravity = motion.gravity;
         self.character.strength = motion.strength;
+        self.character.mass = motion.mass;
         // Her template's standing capsule, feet to the full height.
         self.character.radius = motion.capsule_radius;
         self.character.height = motion.capsule_height.max(2.0 * motion.capsule_radius);

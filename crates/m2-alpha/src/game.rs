@@ -2413,6 +2413,21 @@ impl Game {
                 self.scene.install.as_ref(),
                 hero,
             );
+            let bumps = world.physics.take_person_bumps();
+            if !bumps.is_empty() {
+                let her = self.scene.player.as_ref().map(|p| p.character.position);
+                let hero = self.scene.hero.template().to_owned();
+                person_bumps(
+                    world,
+                    &mut self.scene.props,
+                    &mut self.scene.people,
+                    her.map(|at| (hero.as_str(), at)),
+                    &mut self.destruction,
+                    self.scene.install.as_ref(),
+                    &mut self.combat,
+                    bumps,
+                );
+            }
             // Log only: for a while after goods are loaded, each frame,
             // whether their vehicle and they sleep (what wakes a load).
             let loaded = self.scene.props.cargo_count();
@@ -5562,8 +5577,156 @@ fn hold_goods_on_beds(
 /// Seconds after a knock its vehicle's vertical velocity is logged.
 const KICK_LOOK: f32 = 0.5;
 
-/// Returns each vehicle that knocked something loose: its id, label and
-/// vertical velocity just before (m/s).
+/// Who a person's bump was ([`person_bumps`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bumper {
+    Her,
+    Person(usize),
+}
+
+/// What people's bumps into loose props do, the collision events their
+/// proxies post ([`m2_engine::physics::PersonBump`], 0x82178AD8) on the
+/// queue the 360's vehicles' go on (0x821639B8, 0x8320C6F0):
+///
+/// - **Heard**, every one, damaging or not, as a vehicle's contact is
+///   ([`contact_cues`], 0x8235E3A8): the sound table's cue for the
+///   person's `SoundKey` and the prop's, at
+///   [`m2_engine::tuning::contact_level`] of the closing speed; the three
+///   largest a frame ([`m2_engine::tuning::CONTACTS_HEARD`]).
+/// - **Damage**, by the crash step (0x8228B5F0): one side a person and no
+///   `Crusher`, nothing unless the prop moves at
+///   [`m2_engine::run_over::OTHER_SPEED`] or more and closes at
+///   [`m2_engine::run_over::PERSON_CLOSING`] or more (so walking into a
+///   still prop never hurts either). Past that gate:
+///   - the prop takes a hundredth of the size (floor 5) by its row's cell
+///     for the people's `DamageKey` ([`Destruction::crash_person`]),
+///     unless its body carries the fake-prop property 0x2009 (the event's
+///     +0x4D, 0x82155620: a fake prop takes none);
+///   - the person takes [`m2_engine::run_over::person_damage`] by their
+///     row's cell for the prop's `DamageKey` (0xED057225 where its
+///     template names none, 0x82398FC0).
+///
+/// **Inferred**: the person met is the one standing where the bump's
+/// person stood (within 5 cm); the three heard are ranked by the event's
+/// size (the 360 ranks a frame's contacts by mass, 0x82361CE8, vehicles'
+/// and people's together; here people's are ranked apart).
+#[allow(clippy::too_many_arguments)]
+fn person_bumps(
+    world: &mut World,
+    props: &mut Props,
+    people: &mut crate::npc::People,
+    her: Option<(&str, Vec3)>,
+    destruction: &mut Destruction,
+    install: Option<&Install>,
+    combat: &mut combat::Combat,
+    bumps: Vec<m2_engine::physics::PersonBump>,
+) {
+    use m2_engine::run_over::{OTHER_SPEED, PERSON_CLOSING};
+    let mut heard: Vec<(f32, Vec3, u32, f32)> = Vec::new();
+    for b in bumps {
+        let Some(key) = props
+            .body_entity(b.debris)
+            .map(StaticKey::Entity)
+            .or_else(|| {
+                world
+                    .as_bodies()
+                    .find(|(_, ids)| ids.contains(&b.debris))
+                    .map(|(i, _)| StaticKey::Object(i))
+            })
+        else {
+            continue;
+        };
+        let db = &world.index.template_db;
+        let template = match key {
+            StaticKey::Entity(e) => props.get(e).map(|(p, _)| p.template),
+            StaticKey::Object(i) | StaticKey::Member(i, _) => {
+                world.index.objects.get(i).map(|o| o.template)
+            }
+            StaticKey::Cell(_) => None,
+        };
+        let near = |at: Vec3| at.distance(b.person) < 0.05;
+        let who = match her {
+            Some((_, at)) if near(at) => Some(Bumper::Her),
+            _ => people
+                .npcs
+                .iter()
+                .position(|n| near(n.character.position))
+                .map(Bumper::Person),
+        };
+        let person_kind = db.person_key;
+        let prop_kind = template
+            .and_then(|t| db.damage_keys.get(&t).copied())
+            .unwrap_or(m2_engine::durability::NO_DAMAGE_KEY);
+        let row = template.and_then(|t| db.modifiers.get(&t).copied());
+        let damaging = match (db.damage.as_ref(), row) {
+            (Some(t), Some(r)) => t.scale(r, person_kind).unwrap_or(0.0) > 0.0,
+            _ => false,
+        };
+        // Heard.
+        let theirs = match who {
+            Some(Bumper::Her) => her.map_or(0, |(h, _)| her_sound_key(db, h)),
+            Some(Bumper::Person(j)) => people
+                .npcs
+                .get(j)
+                .and_then(|n| people.kinds.get(n.kind))
+                .and_then(|k| db.id(&k.role))
+                .and_then(|t| db.sound_keys.get(&t).copied())
+                .unwrap_or(0),
+            None => 0,
+        };
+        let its = template
+            .and_then(|t| db.sound_keys.get(&t).copied())
+            .unwrap_or(0);
+        if let Some(cue) = db
+            .sound_table
+            .as_ref()
+            .and_then(|s| s.contact_cue(theirs, its, damaging))
+        {
+            heard.push((b.event.size, b.at, cue, b.event.closing));
+        }
+        // Damage: the crash step's person gate.
+        let hard = m2_engine::durability::crash_base(b.event.size) > 0.0
+            && b.body_speed >= OTHER_SPEED
+            && b.event.closing >= PERSON_CLOSING;
+        eprintln!(
+            "bump: {who:?} met prop {key:?} closing at {:.1} m/s (it at {:.1}): size {:.1}{}",
+            b.event.closing,
+            b.body_speed,
+            b.event.size,
+            if hard { ", hard enough to hurt" } else { "" }
+        );
+        if !hard {
+            continue;
+        }
+        let fake = template
+            .and_then(|t| db.fake_masses.get(&t))
+            .is_some_and(|f| f.fake);
+        if !fake && let Some(install) = install {
+            destruction.crash_person(
+                world,
+                props,
+                install,
+                key,
+                b.event.size,
+                person_kind,
+                (b.velocity, b.mass),
+            );
+        }
+        match who {
+            Some(Bumper::Her) => combat.bumped_her(b.event, b.body_speed, prop_kind, b.at),
+            Some(Bumper::Person(j)) => {
+                combat.bumped_person(people, j, (b.event, b.body_speed), prop_kind, b.at);
+            }
+            None => {}
+        }
+    }
+    heard.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, at, cue, closing) in heard.into_iter().take(m2_engine::tuning::CONTACTS_HEARD) {
+        combat.contact(at, cue, m2_engine::tuning::contact_level(closing));
+    }
+}
+
+/// Returns each vehicle that knocked something loose: its id, label and/// vertical velocity just before (m/s).
 fn knock_loose(
     world: &mut World,
     props: &mut Props,

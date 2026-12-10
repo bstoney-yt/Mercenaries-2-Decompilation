@@ -7587,6 +7587,7 @@ impl People {
                 .unwrap_or_default();
             npc.character.radius = npc.motion.capsule_radius;
             npc.character.strength = npc.motion.strength;
+            npc.character.mass = npc.motion.mass;
             npc.character.height = npc
                 .motion
                 .capsule_height
