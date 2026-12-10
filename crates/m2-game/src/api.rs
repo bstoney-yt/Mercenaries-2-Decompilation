@@ -259,6 +259,11 @@ impl Object {
 /// Something a script asked the game to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// A load is under way (the retry's, `Pg.LoadGame("retry")`): the
+    /// world's own resets run now, before what the scripts do with the
+    /// save (from the 360 code: 0x8230C880 runs the reset 0x8230C740
+    /// before handing the scripts their data).
+    LoadReset,
     /// What a script asked of a vehicle ([`crate::vehicle_state`]).
     Vehicle(crate::vehicle_state::VehicleCommand),
     /// A hijack's own requests (`crate::hijack`).
@@ -425,6 +430,11 @@ pub enum Command {
     /// Open a gate or door (`Object.OpenGate`): PmcCon001's villa doors
     /// as the player comes near them.
     OpenGate(u32),
+    /// The `Ai.Deliver` order just given to helicopter pilot `0` is
+    /// careless: its load is dropped on the move (the order's sixth
+    /// value, the scripts' `bCareless`; 0x82311C50 reads it as a bool,
+    /// 0x822DC468 sets the goal's +0x3C by it).
+    CarelessDelivery(u32),
     /// A road junction is opened to traffic or closed (`Pg.EnableIntersection(on,
     /// object)`): ChiCon002 closes the two segments of the Maracaibo
     /// bridge it is about to bring down.
@@ -2186,6 +2196,57 @@ pub fn arrived(world: &Shared, guid: u32, at: [f32; 3]) -> Vec<mlua::Error> {
 }
 
 impl ScriptWorld {
+    /// The script side of the engine's reset before a retry load (the 360's
+    /// 0x8230C740). From the 360 code: it stops the helicopter waves
+    /// (0x8223B390 frees the table `Pg.StartHeliWaveSpawner` wrote and
+    /// zeroes its state), and AI_ResetForLoad (0x822F8868) frees every AI
+    /// agent and cancels their pending requests (0x822FA340). Inferred: an
+    /// agent freed takes its goal with it, so no goal callback waiting on
+    /// the AI may fire into the reloaded scripts. Then the transients go
+    /// ([`ScriptWorld::remove_transients`]).
+    pub fn reset_for_load(&mut self) {
+        self.heli_waves.stop();
+        self.goal_callbacks.clear();
+        self.remove_transients();
+    }
+
+    /// Takes away every object made since the level was laid out, as the
+    /// retry's `World_RemoveTransients` (0x82211670) does; returns how
+    /// many. From the 360 code: every object whose record (0x8365808C)
+    /// has flag 0x40 at +0x1A goes to the removal queue `Object.Remove`
+    /// uses (0x822567D0 on 0x8357F9B8). The scripts' spawns set that flag
+    /// (`Pg.Spawn`, `Pg.SpawnRelative`, `Pg.SpawnFromCamera`,
+    /// `Junk.SpawnWithModel`, `Junk.SpawnHomingProjectile`, the air
+    /// strikes' spawns), as do the engine's own (riders it seats, thrown
+    /// weapons, projectiles, debris, traffic and passers-by). First, for
+    /// each player, the flag is cleared on her and on everything linked
+    /// under her, all the way down (0x82211598 walks the link table
+    /// 0x83656008, [`crate::links`]), so she and what she holds stay.
+    /// Inferred: the weapons she carries are linked under her. Here, the
+    /// objects made with a spawned guid ([`FIRST_SPAWNED`] and up) are the
+    /// flagged ones.
+    pub fn remove_transients(&mut self) -> usize {
+        let mut keep = HashSet::new();
+        let mut open: Vec<u32> = self.player.into_iter().collect();
+        while let Some(g) = open.pop() {
+            if keep.insert(g) {
+                open.extend(self.links.children(g));
+                open.extend(self.inventory.of(g).iter().copied());
+            }
+        }
+        let mut gone: Vec<u32> = self
+            .objects
+            .keys()
+            .copied()
+            .filter(|&g| g >= FIRST_SPAWNED && !keep.contains(&g))
+            .collect();
+        gone.sort_unstable();
+        for &g in &gone {
+            self.remove_object(g);
+        }
+        gone.len()
+    }
+
     /// The game searches the drop zones the scripts test from now on
     /// ([`ScriptWorld::drop_tests`], [`ScriptWorld::answer_drop_test`]).
     pub fn search_drop_zones(&mut self) {
@@ -5239,6 +5300,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             haste: num(a.get(4)),
             path: None,
         });
+        if location.is_some() && matches!(a.get(5), Some(Value::Boolean(true))) {
+            w.commands.push(Command::CarelessDelivery(guid));
+        }
         // From the 360 code (0x82311c50): false, once it has a place to go;
         // nothing without one.
         if location.is_none() {
@@ -9474,6 +9538,63 @@ mod tests {
         assert_eq!(w.ai_states.get(&(50, "vip".into())), Some(&true));
     }
 
+    // The retry load's reset (0x8230C740): the helicopter waves stop
+    // (0x8223B390) and the AI's pending goals go with the freed agents
+    // (0x822F8868), so their callbacks never reach the reloaded scripts.
+    #[test]
+    fn a_retry_reset_stops_the_waves_and_drops_pending_goals() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"
+                done = nil
+                local alouette = Pg.GetGuidByName('Carbine')
+                Pg.StartHeliWaveSpawner({ { WaveDelay = 5, units = { { alouette, 1 } } } })
+                local g = Pg.Spawn("Veyron", 1, 2, 3, 0.5, false, true)
+                Ai.Goal({ AIGuid = g, Goal = "MoveTo", Location = { 4, 5, 6 },
+                          Callback = function() done = true end })
+                spawned = g
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g =
+            crate::events::as_guid(&host.lua().globals().get::<Value>("spawned").unwrap()).unwrap();
+        assert!(world.borrow().heli_waves.running());
+        world.borrow_mut().reset_for_load();
+        assert!(!world.borrow().heli_waves.running());
+        assert!(goal_finished(&world, g).is_empty());
+        let done: Value = host.lua().globals().get("done").unwrap();
+        assert!(done.is_nil(), "the callback was dropped");
+    }
+
+    // `World_RemoveTransients` (0x82211670): what was spawned goes by the
+    // removal queue; she and what is linked under her stay.
+    #[test]
+    fn a_retry_reset_takes_the_spawned_but_not_her_or_what_she_holds() {
+        let (host, world) = setup();
+        crate::hijack::install(&host, &world).unwrap();
+        world.borrow_mut().player = Some(1);
+        let (car, pistol): (Value, Value) = host
+            .lua()
+            .load(
+                "local car = Pg.Spawn('Veyron', 1, 2, 3, 0.5, false, true)
+                 local _, p = Object.Attach(1, 'bone_attach_rhand', Pg.GetGuidByName('Carbine'))
+                 return car, p",
+            )
+            .eval()
+            .unwrap();
+        let car = crate::events::as_guid(&car).unwrap();
+        let pistol = crate::events::as_guid(&pistol).unwrap();
+        world.borrow_mut().take_commands();
+        world.borrow_mut().reset_for_load();
+        let w = world.borrow();
+        assert!(!w.objects.contains_key(&car), "the spawned car went");
+        assert!(w.commands.contains(&Command::Remove(car)));
+        assert!(w.objects.contains_key(&pistol), "what she holds stays");
+        assert!(w.objects.contains_key(&1), "she stays");
+        assert!(!w.commands.contains(&Command::Remove(pistol)));
+    }
     #[test]
     fn the_scripts_start_and_stop_helicopter_waves() {
         // PmcCon003's first wave: one Alouette at once, 200 m off.

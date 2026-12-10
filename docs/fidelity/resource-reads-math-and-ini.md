@@ -170,8 +170,8 @@ here is decompiler output.
 | 0x82856220 | `Xform_TransformPoint` | point to world |
 | 0x828562C0 | `Xform_InverseTransformPoint` | point to local |
 | 0x82856320 | `Vec3_Sub` | subtract vec3 |
-| 0x828563B8 | `Quat_FromDir` | quaternion from forward direction |
-| 0x828564D0 | `Quat_FromDirUp` | quaternion from forward and up |
+| 0x828563B8 | `Quat_FromDir` | (misnamed) inverts a transform (position, quaternion): conjugates the quaternion, turns the position back by it and negates it; see `StateOp_CreateObject` in [particles.md](particles.md) |
+| 0x828564D0 | `Quat_FromDirUp` | (misnamed) composes two transforms: position a + a.turn(b), turn a.q * b.q |
 | 0x82856870 | `Quat_FromTo` | shortest rotation between two directions |
 | 0x828569A0 | `Xform_AlignUpTo` | align transform up then set position |
 | 0x828569E8 | `Xform_LookAt` | look-at transform (VMX) |
