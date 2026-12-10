@@ -53,6 +53,9 @@ pub const BUDGET_MS: f32 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GoalKind {
     Follow = 2,
+    /// Turn to face a point (the danger sectors' look,
+    /// [`crate::danger`]).
+    Face = 4,
     FleeFromPos = 5,
     PathMove = 7,
     GoHome = 8,
@@ -78,6 +81,7 @@ impl GoalKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Follow => "follow",
+            Self::Face => "face",
             Self::FleeFromPos => "flee_from_pos",
             Self::PathMove => "pathmove",
             Self::GoHome => "go_home",
