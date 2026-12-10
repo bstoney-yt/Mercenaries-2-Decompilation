@@ -2051,7 +2051,8 @@ impl Game {
                 let her_seat = player
                     .driving
                     .and_then(|i| self.ride.filter(|r| r.0 == i).map(|r| r.1));
-                if let Some(v) = player.driving.and_then(|i| scene.vehicles.get_mut(i))
+                if let Some(i) = player.driving
+                    && let Some(v) = scene.vehicles.get_mut(i)
                     && !v.wrecked
                     && let Some(at) = v.id.and_then(|id| physics.vehicle_transform(id))
                     && let Some(k) = her_seat.and_then(|s| v.spec.aimer_of_seat(s))
@@ -2059,15 +2060,23 @@ impl Game {
                     let goal = Combat::aim_point(physics, &scene.people, player, v.id);
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                     let want = v.spec.aim_toward(k, at, v.turret, goal);
-                    v.aim_rates.resize(v.spec.aimers.len(), 0.0);
-                    v.aims[k] = v.spec.aimers[k].step(v.aims[k], &mut v.aim_rates[k], want, dt);
+                    let m = self.combat.turret_motion.entry(i).or_default();
+                    m.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                    v.aims[k] = v.spec.aimers[k].step(v.aims[k], &mut m.aim_rates[k], want, dt);
                 }
                 let aimed = player.driving.and_then(|i| {
                     let v = scene.vehicles.get(i).filter(|v| !v.wrecked)?;
                     Some((i, her_seat.and_then(|s| v.spec.aimer_of_seat(s))?))
                 });
-                release_turrets(&mut scene.vehicles, &mut self.aimed, aimed, dt);
-                if let Some(v) = player.driving.and_then(|i| scene.vehicles.get_mut(i))
+                release_turrets(
+                    &mut scene.vehicles,
+                    &mut self.combat.turret_motion,
+                    &mut self.aimed,
+                    aimed,
+                    dt,
+                );
+                if let Some(i) = player.driving
+                    && let Some(v) = scene.vehicles.get_mut(i)
                     && !v.wrecked
                     && v.spec.turns_main_turret(her_seat)
                     && let Some(at) = v.id.and_then(|id| physics.vehicle_transform(id))
@@ -2108,8 +2117,9 @@ impl Game {
                         // gun on its own body is drawn where it has got to
                         // ([`m2_engine::Physics::gun_pitch`]).
                         let from = v.id.and_then(|id| physics.gun_target(id)).unwrap_or(v.gun);
-                        v.gun = m2_engine::vehicle::pitch_spring(from, &mut v.gun_rate, want, dt)
-                            .clamp(down, up);
+                        let rate = &mut self.combat.turret_motion.entry(i).or_default().gun_rate;
+                        v.gun =
+                            m2_engine::vehicle::pitch_spring(from, rate, want, dt).clamp(down, up);
                         if let Some(id) = v.id {
                             physics.aim_gun(id, v.gun);
                             v.gun = physics.gun_pitch(id).unwrap_or(v.gun);
@@ -3720,6 +3730,9 @@ impl Game {
         }
         let survival = std::mem::take(&mut self.combat.survival);
         self.combat.survival_beat = false;
+        // The vehicles may be taken out below: their turrets' motion goes
+        // with them (it is kept by their index).
+        self.combat.turret_motion.clear();
         let rounds = self.combat.drop_rounds();
         let effects = self
             .scene
@@ -8069,34 +8082,38 @@ fn switch_weapon(
 /// 0x20). A wreck's turrets stay where they are.
 fn release_turrets(
     vehicles: &mut [crate::scene::ParkedVehicle],
+    motion: &mut std::collections::HashMap<usize, crate::scene::TurretMotion>,
     last: &mut Option<(usize, usize)>,
     aimed: Option<(usize, usize)>,
     dt: f32,
 ) {
     if *last != aimed
         && let Some((i, k)) = last.take()
-        && let Some(v) = vehicles.get_mut(i)
+        && let Some(v) = vehicles.get(i)
         && k < v.spec.aimers.len()
     {
-        v.centring.resize(v.spec.aimers.len(), false);
-        v.centring[k] = true;
+        let m = motion.entry(i).or_default();
+        m.centring.resize(v.spec.aimers.len(), false);
+        m.centring[k] = true;
     }
     if let Some((i, k)) = aimed
-        && let Some(v) = vehicles.get_mut(i)
-        && let Some(c) = v.centring.get_mut(k)
+        && let Some(c) = motion.get_mut(&i).and_then(|m| m.centring.get_mut(k))
     {
         *c = false;
     }
     *last = aimed;
-    for v in vehicles.iter_mut().filter(|v| !v.wrecked) {
-        for k in 0..v.centring.len().min(v.spec.aimers.len()) {
-            if !v.centring[k] {
+    for (i, v) in vehicles.iter_mut().enumerate().filter(|(_, v)| !v.wrecked) {
+        let Some(m) = motion.get_mut(&i) else {
+            continue;
+        };
+        for k in 0..m.centring.len().min(v.spec.aimers.len()) {
+            if !m.centring[k] {
                 continue;
             }
             v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
-            v.aim_rates.resize(v.spec.aimers.len(), 0.0);
-            if v.spec.aimers[k].centre(&mut v.aims[k], &mut v.aim_rates[k], dt) {
-                v.centring[k] = false;
+            m.aim_rates.resize(v.spec.aimers.len(), 0.0);
+            if v.spec.aimers[k].centre(&mut v.aims[k], &mut m.aim_rates[k], dt) {
+                m.centring[k] = false;
             }
         }
     }
@@ -8175,9 +8192,6 @@ mod tests {
                 door_turns: Vec::new(),
                 gun: 0.0,
                 aims: Vec::new(),
-                centring: Vec::new(),
-                aim_rates: Vec::new(),
-                gun_rate: 0.0,
                 rolled: 0.0,
                 fake_wheels: None,
                 fired: 0,
@@ -8259,9 +8273,6 @@ mod tests {
             gun: 0.0,
             aims: vec![(1.0, 0.4)],
             fake_wheels: None,
-            aim_rates: vec![0.0],
-            centring: Vec::new(),
-            gun_rate: 0.0,
             rolled: 0.0,
             fired: 0,
             mg_fired: 0,
@@ -8273,15 +8284,16 @@ mod tests {
         }];
         let dt = 1.0 / 60.0;
         let mut last = None;
+        let mut motion = std::collections::HashMap::new();
         // She aims it: it stays where she put it.
-        super::release_turrets(&mut v, &mut last, Some((0, 0)), dt);
+        super::release_turrets(&mut v, &mut motion, &mut last, Some((0, 0)), dt);
         assert_eq!(v[0].aims[0], (1.0, 0.4));
         // She gets out: a second at 1 rad/s brings the yaw home.
         let mut steps = 0;
         loop {
-            super::release_turrets(&mut v, &mut last, None, dt);
+            super::release_turrets(&mut v, &mut motion, &mut last, None, dt);
             steps += 1;
-            if !v[0].centring[0] {
+            if !motion[&0].centring[0] {
                 break;
             }
             assert!(steps < 600, "{:?}", v[0].aims);
@@ -8289,8 +8301,8 @@ mod tests {
         assert!((60..=120).contains(&steps), "{steps}");
         assert!(v[0].aims[0].0.abs() < 1e-6 && v[0].aims[0].1.abs() < 1e-3);
         // At rest it stays at rest.
-        super::release_turrets(&mut v, &mut last, None, dt);
-        assert!(!v[0].centring[0]);
+        super::release_turrets(&mut v, &mut motion, &mut last, None, dt);
+        assert!(!motion[&0].centring[0]);
     }
 
     #[test]
@@ -8318,9 +8330,6 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
-            aim_rates: Vec::new(),
-            centring: Vec::new(),
-            gun_rate: 0.0,
             rolled: 0.0,
             fake_wheels: None,
             fired: 0,

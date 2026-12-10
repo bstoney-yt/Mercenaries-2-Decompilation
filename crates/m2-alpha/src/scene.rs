@@ -1830,6 +1830,21 @@ pub fn layers_may_build(script_owned: &std::collections::HashSet<u32>, entity: u
     !script_owned.contains(&entity)
 }
 
+/// A vehicle's turrets' motion between steps, kept beside it
+/// ([`crate::combat::Combat::turret_motion`], by its index) rather than in
+/// [`ParkedVehicle`], so a vehicle made anywhere needs none of it.
+#[derive(Clone, Debug, Default)]
+pub struct TurretMotion {
+    /// Each aimer's pitch rate, and its main gun's, radians a second: the
+    /// 360's pitch spring's state ([`m2_engine::vehicle::pitch_spring`]).
+    pub aim_rates: Vec<f32>,
+    pub gun_rate: f32,
+    /// Which of its turrets ([`m2_engine::VehicleSpec::aimers`]) were let
+    /// go and are turning back to centre
+    /// ([`m2_engine::vehicle::Aimer::centre`]).
+    pub centring: Vec<bool>,
+}
+
 /// A vehicle to drive: what it is, its model, and its body once placed.
 #[derive(Debug)]
 pub struct ParkedVehicle {
@@ -1865,13 +1880,6 @@ pub struct ParkedVehicle {
     /// turned and tilted (yaw, pitch), radians; one not yet aimed is
     /// straight ahead.
     pub aims: Vec<(f32, f32)>,
-    /// Each aimer's pitch rate, and its main gun's, radians a second: the
-    /// 360's pitch spring's state ([`m2_engine::vehicle::pitch_spring`]).
-    pub aim_rates: Vec<f32>,
-    pub gun_rate: f32,
-    /// Which of its turrets ([`VehicleSpec::aimers`]) were let go and are
-    /// turning back to centre ([`m2_engine::vehicle::Aimer::centre`]).
-    pub centring: Vec<bool>,
     /// How far it has rolled, metres (backwards less), for turning a
     /// tracked vehicle's road wheels; a helicopter's: how far its rotors
     /// have turned, radians.
@@ -3744,9 +3752,6 @@ impl Scene {
                 door_turns: Vec::new(),
                 gun: 0.0,
                 aims: Vec::new(),
-                aim_rates: Vec::new(),
-                centring: Vec::new(),
-                gun_rate: 0.0,
                 rolled: 0.0,
                 fake_wheels: None,
                 fired: 0,
@@ -3783,9 +3788,6 @@ impl Scene {
                     door_turns: Vec::new(),
                     gun: 0.0,
                     aims: Vec::new(),
-                    aim_rates: Vec::new(),
-                    centring: Vec::new(),
-                    gun_rate: 0.0,
                     rolled: 0.0,
                     fake_wheels: None,
                     fired: 0,
@@ -3817,9 +3819,6 @@ impl Scene {
                     door_turns: Vec::new(),
                     gun: 0.0,
                     aims: Vec::new(),
-                    aim_rates: Vec::new(),
-                    centring: Vec::new(),
-                    gun_rate: 0.0,
                     rolled: 0.0,
                     fake_wheels: None,
                     fired: 0,
@@ -5119,9 +5118,6 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
-            aim_rates: Vec::new(),
-            centring: Vec::new(),
-            gun_rate: 0.0,
             rolled: 0.0,
             fake_wheels: None,
             fired: 0,

@@ -2461,6 +2461,9 @@ pub struct Combat {
     /// winch let go of, [`m2_engine::winch::DROP_CRASH_SCALE`];
     /// [`Combat::mark_dropped`]).
     pub crash_scale: std::collections::HashMap<VehicleId, f32>,
+    /// Each vehicle's turrets' motion between steps, by its index in the
+    /// scene's vehicles ([`crate::scene::TurretMotion`]).
+    pub turret_motion: std::collections::HashMap<usize, crate::scene::TurretMotion>,
     /// The thrown weapons she can carry, as their templates say: the
     /// grenade, C4 and the proximity mine; which she throws, and how many
     /// C4 charges and mines she has (grenades are
@@ -2942,6 +2945,7 @@ impl Default for Combat {
             bumping: Default::default(),
             bumping_statics: Default::default(),
             crash_scale: Default::default(),
+            turret_motion: Default::default(),
             throwables: Vec::new(),
             explosive: 0,
             charges: 0,
@@ -6620,10 +6624,11 @@ impl Combat {
                 Some(a) => {
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                     let want = v.spec.aim_toward(a, body, v.turret, at);
-                    v.aim_rates.resize(v.spec.aimers.len(), 0.0);
-                    v.centring.resize(v.spec.aimers.len(), false);
-                    v.centring[a] = false;
-                    let now = v.spec.aimers[a].step(v.aims[a], &mut v.aim_rates[a], want, dt);
+                    let tm = self.turret_motion.entry(i).or_default();
+                    tm.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                    tm.centring.resize(v.spec.aimers.len(), false);
+                    tm.centring[a] = false;
+                    let now = v.spec.aimers[a].step(v.aims[a], &mut tm.aim_rates[a], want, dt);
                     v.aims[a] = now;
                     let margin = m2_engine::weapons::ai_turret_margin(m.weapon.aim_ai);
                     v.spec.aimers[a].record.reaches(want, margin)
@@ -6856,10 +6861,11 @@ impl Combat {
                     Some(a) => {
                         v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                         let want = v.spec.aim_toward(a, body, v.turret, at);
-                        v.aim_rates.resize(v.spec.aimers.len(), 0.0);
-                        v.centring.resize(v.spec.aimers.len(), false);
-                        v.centring[a] = false;
-                        let now = v.spec.aimers[a].step(v.aims[a], &mut v.aim_rates[a], want, dt);
+                        let tm = self.turret_motion.entry(i).or_default();
+                        tm.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                        tm.centring.resize(v.spec.aimers.len(), false);
+                        tm.centring[a] = false;
+                        let now = v.spec.aimers[a].step(v.aims[a], &mut tm.aim_rates[a], want, dt);
                         v.aims[a] = now;
                         let margin = m2_engine::weapons::ai_turret_margin(aim_ai);
                         v.spec.aimers[a].record.reaches(want, margin)
@@ -10676,9 +10682,6 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
-            aim_rates: Vec::new(),
-            centring: Vec::new(),
-            gun_rate: 0.0,
             rolled: 0.0,
             fake_wheels: None,
             fired: 0,
@@ -10724,9 +10727,6 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
-            centring: Vec::new(),
-            aim_rates: Vec::new(),
-            gun_rate: 0.0,
             rolled: 0.0,
             fake_wheels: None,
             fired: 0,
@@ -11241,9 +11241,6 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
-            aim_rates: Vec::new(),
-            centring: Vec::new(),
-            gun_rate: 0.0,
             rolled: 0.0,
             fake_wheels: None,
             fired: 0,
@@ -11365,9 +11362,6 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
-            aim_rates: Vec::new(),
-            centring: Vec::new(),
-            gun_rate: 0.0,
             rolled: 0.0,
             fake_wheels: None,
             fired: 0,
@@ -11461,9 +11455,6 @@ mod tests {
             door_turns: Vec::new(),
             gun: 0.0,
             aims: Vec::new(),
-            aim_rates: Vec::new(),
-            centring: Vec::new(),
-            gun_rate: 0.0,
             rolled: 0.0,
             fake_wheels: None,
             fired: 0,
