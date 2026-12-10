@@ -384,6 +384,11 @@ pub struct Game {
     /// Witnesses reporting her: guid, faction and seconds since they set
     /// off ([`crate::mission`]).
     pub reporters: Vec<(u32, &'static str, f32)>,
+    /// The vehicle she drove at the last look for her deeds: taking
+    /// another is a hijack for its faction ([`crate::mission`]).
+    pub deed_seat: Option<usize>,
+    /// The AI manager's reporter slots ([`m2_engine::reporters`]).
+    pub report_slots: m2_engine::reporters::Reporters,
     /// Whether an army pursued her last frame.
     pub pursued: bool,
     /// The horn held this tick (driving), and its presses not yet taken
@@ -710,6 +715,8 @@ impl Game {
             grapple_handoff: false,
             attitude_wait: 0.0,
             reporters: Vec::new(),
+            deed_seat: None,
+            report_slots: Default::default(),
             pursued: false,
             honking: false,
             honks: 0,
@@ -2590,6 +2597,7 @@ impl Game {
             }
             // Vehicles running into each other hurt each other and the
             // parts where they met.
+            self.combat.driven = self.scene.player.as_ref().and_then(|p| p.driving);
             let crashes = self
                 .combat
                 .vehicle_crashes(&mut world.physics, &mut self.scene.vehicles);
@@ -2971,6 +2979,8 @@ impl Game {
                 })
                 .unzip();
             self.scene.people.vehicles_near(&cars);
+            let driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            self.scene.people.her_car = which.iter().position(|&i| Some(i) == driven);
             let run_over = self
                 .scene
                 .people

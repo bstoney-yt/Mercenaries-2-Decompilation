@@ -313,6 +313,9 @@ pub struct Templates {
     pub stimulus_modifiers: HashMap<String, crate::ai::StimulusModifier>,
     /// Templates' `Stimulus` `Audibility`, by lower-case name.
     pub audibilities: HashMap<String, f32>,
+    /// Templates' `FactionValue`, by lower-case name: what a deed against
+    /// one of them counts ([`crate::infractions`]).
+    pub faction_values: HashMap<String, f32>,
     /// Templates' chatter tables, by lower-case name
     /// ([`crate::chatter_lines::chatter_sets`]).
     pub chatter_of: HashMap<String, u32>,
@@ -1381,6 +1384,7 @@ impl Templates {
             relations: crate::ai::relations(&db),
             stimulus_modifiers: crate::ai::stimulus_modifiers(&db),
             audibilities: crate::ai::audibilities(&db),
+            faction_values: crate::infractions::faction_values(&db),
             chatter_tables,
             chatter_of,
             durability: crate::durability::read(&db),
