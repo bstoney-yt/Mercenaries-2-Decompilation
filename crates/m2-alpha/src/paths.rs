@@ -103,6 +103,12 @@ impl PathMoves {
         mode: PathMode,
         haste: Option<f32>,
     ) {
+        // The mover's trail keeps the path's points at least √0.3 m apart
+        // ([`m2_engine::path_trail::spaced`]).
+        let (route, lap) = (
+            m2_engine::path_trail::spaced(&route),
+            m2_engine::path_trail::spaced(&lap),
+        );
         if route.is_empty() {
             return;
         }
