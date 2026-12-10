@@ -151,6 +151,11 @@ pub struct Rig {
     /// A person's: the on-foot table's clip for them of each generic
     /// clip the alpha names ([`Rig::for_character`]), by name hash.
     pub theirs: Arc<HashMap<u32, u32>>,
+    /// A person's: their standing mode's second idle and fidget (the
+    /// upright node's entries 12 and 13, [`crate::held::SETTLED_HANDLE`]
+    /// and [`crate::held::FIDGET_HANDLE`]) as the on-foot table gives
+    /// them ([`Rig::for_character`]).
+    pub standing: [Option<usize>; 2],
     /// A hero's: the clip the hero aims with ([`Rig::set_aim_clip`]),
     /// which the weapons' grip and the aim's hands are read from. `None`:
     /// the aim clip by name.
@@ -831,6 +836,7 @@ impl Rig {
             own: Default::default(),
             foreign: Default::default(),
             theirs: self.theirs.clone(),
+            standing: self.standing,
             aim_clip: None,
             barrel: self.barrel,
             scripted: None,
@@ -891,6 +897,17 @@ impl Rig {
             }
         }
         rig.theirs = Arc::new(theirs);
+        // Their standing mode's second idle and fidget, by handle (as
+        // hers, [`crate::held::Moves`]).
+        rig.standing = [
+            crate::held::SETTLED_HANDLE,
+            m2_assets::name_hash(crate::held::FIDGET_HANDLE),
+        ]
+        .map(|h| {
+            m2_assets::animation_table::handle_clip(on_foot, h, who, class, |c| index(c).is_some())
+                .filter(|p| p.clip != m2_assets::animation_table::NO_ANIMATION)
+                .and_then(|p| index(p.clip))
+        });
         // As hers: no hand on the barrel of a pistol.
         rig.barrel = !pistol;
         rig.sweeps = Default::default();
@@ -961,6 +978,7 @@ impl Rig {
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
+            standing: [None; 2],
             aim_clip: None,
             barrel: true,
             scripted: None,
@@ -978,6 +996,7 @@ impl Rig {
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
+            standing: [None; 2],
             aim_clip: None,
             barrel: true,
             scripted: None,
