@@ -92,8 +92,8 @@ with three update variants each (`FxSystem_*`, `FxSystem2_*`).
 
 | What | 360 | Rust |
 |---|---|---|
-| Model LOD switch | hard switch unless the model's fade flag is set | not checked against this |
-| Lights per frame | pool of 256 | not checked against this |
+| Model LOD switch | hard switch unless the model's fade flag is set | hard switch for every model (checked 2026-12-05: no LOD fade anywhere in the port); the few models with the fade flag do not fade yet |
+| Lights per frame | pool of 256 | effects' lights capped at 256, the 257th refused (`m2_engine::lights::LIGHT_POOL`); the 8 nearest drawn |
 | Post passes | DOF, motion blur, adaptive exposure, shimmer, rain, composite | motion blur scale only (`combat.rs`) |
 
 ## Port checklist
