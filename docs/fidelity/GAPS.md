@@ -24,7 +24,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | Id | Gap | Class | Pri | PC check |
 |---|---|---|---|---|
 | [A1](#a1) | One fixed crossfade for every animation change | Animation/movement | P1 | Data, Ghidra, footage |
-| [A2](#a2) | Clip playback rate vs. ground speed uses an invented clamp; tables' time-scale limits unread | Animation/movement | P1 | Data, Ghidra |
+| [A2](#a2) | Clip playback rate vs. ground speed: rate rule ported, limits surveyed (2026-12-09); foot-slide metric open | Animation/movement | P1 | Data, Ghidra |
 | [M1](#m1) | On-foot movement starts and stops instantly, with full air control | Animation/movement | P1 | Ghidra, footage |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
@@ -70,21 +70,21 @@ the end.
 
 | Rank | What | Detail | Open PR | Today |
 |---|---|---|---|---|
-| 1 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − start, stop))`, then `HeroMultiplier` | Row 44 | none found | **Bug** |
+| 1 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − start, stop))`, then `HeroMultiplier` | Row 44 | on main (`Ammo::damage_at`) | Done |
 | 2 | Headshots ×1000 for her rounds | Row 45 | #1065, #959 | None |
 | 3 | Aim assist as a sticky camera yaw pull | Row 46 | #1066 | **Inv.** |
-| 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | none | **Inv.** |
-| 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | none | Stand-in |
+| 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | this round (`claude/soldier-fire-cycle`) | Ported |
+| 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | this round (`claude/soldier-reach`, on #1079) | Ported |
 | 6 | Soldiers lead a moving target (four places every 0.25 s) | Row 31 | none | Aim at her + 1.2 m |
 | 7 | Soldier AI: call the ported planner (0x822EA9A8) and finish the combat mover | [ai-planner.md](ai-planner.md), [combat-mover.md](combat-mover.md) | fighting thread's PRs | Partial |
-| 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | none | **Inv.** |
-| 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | none | **Bug** |
+| 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | A1 and A2 on main (`blend.rs`, `clip_time_scales`); A3, A4 open | Partial |
+| 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | on main (`blend::STILL`) | Done |
 | 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | none | **Inv.** `BASH_GAP` |
 | 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #997 (blasts only) | Not ported |
 | 12 | Pursuers' leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m | Row 37 | #1041 | **Inv.** 900 m |
 | 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | none | **Inv.** |
 | 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | none | Doubles |
-| 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | none | Flat, nearest |
+| 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | claude/pickup-reach-3d | **Ported** (`flights::in_reach`, `within_by`) |
 | 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 (older, check) | **Bug** straight |
 | 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | none | Rate cap |
 | 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | none | Read as 0 |
@@ -93,19 +93,19 @@ the end.
 | 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | none | Every tap 1 |
 | 22 | Retry load resets in the engine's order | Row 14 | #849 (save only) | Not ported |
 | 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
-| 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | none | Partial |
+| 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | on main (`tuning::Gearbox`; easing static taken as 0, `Tyres`) | Done |
 | 25 | PIT manoeuvre timer and axle gains | Row 11 | none | Not ported |
 | 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | none | Not ported |
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | none | Check |
 | 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | none | Not ported |
-| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | none | Not ported |
+| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
 | 31 | Foliage push pool (10 sources) and wind | Row 16 | none | Not ported |
-| 32 | Fake wheel bones follow the wheel contact | Row 17 | none | Not ported |
+| 32 | Fake wheel bones follow the wheel contact | Row 17 | none | PR (claude/fake-wheels) |
 | 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | none | PR (claude/light-pool): pool capped; LOD already hard |
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | none | Not pinned |
-| 35 | Soft contacts (0.003, 10.0) | Row 20 | none | Gap |
-| 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | none | Later |
+| 35 | Soft contacts (0.003, 10.0) | Row 20 | none: rule decoded (keep 0.003 of the solve's velocity change, 0x826479A8); which bodies (kind 0x13 / flag bit 10) not mapped | Gap (family named 2026-12-05) |
+| 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
 | 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | none | Doc fix / open |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
@@ -144,10 +144,10 @@ details are in the linked page.
 | 14 | Retry load: the engine's resets in order (AI, pursuit, heli waves, transients, camera modifiers, seats and survival, the 80-entry list, effects) ([death.md](death.md)) | see death.md | `m2-alpha` `mission.rs` | After a retry, no pursuer, effect or seated player survives from before | Not ported |
 | 15 | Ordnance fuses `time` and `proximity`, the obstructed fuse's ray, the lost-target fallback; flyby speed 200, path over objects, climbs away | `Ordnance_FuseStep` 0x82391678, `Airstrike_Flyby` 0x82392AE8 | `m2-game` `airstrike.rs` | A `time` 2 fuse bursts at 2.0 s in the air; a flyby passes at 200 m/s | Not ported |
 | 16 | Wind parts and the foliage push pool: one 10-slot source pool filled by moving people (5 m), helicopters (40 m) and blasts; strength (1 - d/r) × s ([animation-tables-and-bone-tracks.md](animation-tables-and-bone-tracks.md)) | wind track, wind record pool | plant bending in `m2-alpha` `scene.rs` | A helicopter 20 m from a palm adds strength 0.5 × its own | Not ported |
-| 17 | Fake wheels: each wheel bone follows its wheel actor's contact (position minus normal × radius) | `BoneCtrlFakeWheel` track | `m2-alpha` `scene.rs` | A wheel on a 0.2 m step shows its bone 0.2 m up | Not ported |
+| 17 | Fake wheels: each wheel bone follows its wheel actor's contact (position minus normal × radius) | `BoneCtrlFakeWheel` track | `m2-alpha` `scene.rs` | A wheel on a 0.2 m step shows its bone 0.2 m up | Ported (`m2_engine::fake_wheel`): ray of length + radius from half the length above the start bone, extension clamped 0..length, eased 0.7/0.3 unless `MaxExpansionSpeed` is set (then it drops at once); every wheel every frame (the 360 thins by detail level) |
 | 18 | Model LODs switch without a cross-fade unless the model asks; the light pool stops at 256 ([renderer-models-post-effects-and-fx.md](renderer-models-post-effects-and-fx.md)) | render list phases, 256-slot pool | `m2-render` | The 257th light is refused | Lights capped at 256 (`m2_engine::lights::pool_takes`); LOD switches are hard in the port, matching every model without the fade flag |
 | 19 | Trailer ease-back: the process-wide easing static (0.9, 0.5 if braking, 0 forever after the first falling coefficient), see [P9](#p9) | 0x8219FB08, static 0x8387C0F8 | `m2-engine` `tuning.rs` (Tyres) | `--parked-settle-check` trailers within 0.02 m of Xenia sub1 | Taken as 0 |
-| 20 | Soft contacts (0.003, 10.0) on bodies that report contacts ([contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md)) | 0x8263B1D8, 0x82641738 | `m2-engine` `physics.rs` | Record as a gap until the solver's soft rule is known | Gap |
+| 20 | Soft contacts (0.003, 10.0) on bodies that report contacts ([contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md)) | 0x8263B1D8, 0x82641738; property 0x17 read by 0x82647AA8, 0x826479A8 (hand-decoded) | `m2-engine` `physics.rs` | Map kind 0x13 / flag bit 10 to port bodies, then blend their velocities after the solve. Modifier family named (soft 0x17, mass changer 0x18, viscosity 0x19, disable 0x1B); the car listener's 0x18 is a mass changer (prop at half mass, Inferred, not ported). | Gap |
 | 21 | Forward/backward gait hysteresis table, when backward gaits are ported | 0x82807F70 | `m2-engine` `blend.rs` | Table values round-trip | Later |
 | 22 | `TransitionTable` rows parsed (two hashes, value, mode, value, hash) | table loaders | `m2-assets` | Every row of the shipped tables parses | Later |
 | 23 | Report penalty: no cap on the loss (the -60 floor only limits a gain) | report script | `m2-game` `report.rs` comment | Comment only; play already right | Doc fix |
@@ -159,8 +159,8 @@ details are in the linked page.
 | 29 | Boat floats: each float takes the highest water over its `NumSamplesPerSpringX` × `NumSamplesPerSpringZ` grid (default 1 × 1), eased by `SpringWaterSmoothing` | `Boat_SampleWater` 0x82199548, 0x82199D40 | `m2-engine` `physics.rs` `float_hull` | A boat across a wave crest: bow and stern floats read different heights | One height for all four |
 | 30 | A helicopter more than a quarter in the water: rotor winds down 0.925 a 1/60 s, no lift or pull | `HeliSim_UpdateState` 0x821A2010, `HeliSim_SpinRotor` 0x821A2150 | `m2-engine` `physics.rs` `Rotor::spin`, `fly_helicopters` | Dunked at full spin: under 0.01 after 1 s; no climb force | Not ported |
 | 31 | Soldiers lead a moving target: her place kept every 0.25 s (last four), velocity = newest − oldest × 1.3333, aim at place + velocity × the round's time there when seen within 0.1 s; aim up for drop when `GravityScale` is set (round 80) ([soldier-fire-control.md](soldier-fire-control.md)) | `FireCtl_Think` 0x822C95D8, `Aim_LeadTime` 0x822D5620 | `m2-alpha` `combat.rs` `npc_shoot` (reuse `gunner_aim::Watch`, `gunner_aim::aim`) | Her car crossing at 20 m/s, 50 m off: after 0.75 s the soldier's aim point is ahead of her by 20 × the round's time there | Soldiers aim at her place + 1.2 m |
-| 32 | Soldier and gunner bursts: burst and pause straight from the close values at `MinFireRange` to the far ones at `FireRange`; pause doubled while no player camera has the shooter in view; no jitter (round 80) | `FireCycle_BurstAndPause` 0x822F0098, `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` (burst), `combat.rs` `gunner_burst`; use `FireCycle` | Assault rifle at 35.5 m: bursts of 0.8 s, pauses of 5.25 s (10.5 s out of view), every time the same | **Invented**: close within 15 m (`FireHint::CLOSE`), ±25% jitter (`PAUSE_JITTER`) |
-| 33 | A person's reach is 1.1 × `FireRange` (80 m with no `WeaponHint`); he gives up after 2 s unseen (vehicles 5 s) (round 80) | `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` fire test | Assault rifle (`FireRange` 70): fires at 76 m, not at 78 m | `FireRange` exactly; stand-in 70 m |
+| 32 | Soldier and gunner bursts: burst and pause straight from the close values at `MinFireRange` to the far ones at `FireRange`; pause doubled while no player camera has the shooter in view; no jitter (round 80) | `FireCycle_BurstAndPause` 0x822F0098, `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` (burst), `combat.rs` `gunner_burst`; use `FireCycle` | Assault rifle at 35.5 m: bursts of 0.8 s, pauses of 5.25 s (10.5 s out of view), every time the same | Ported (`FireCycle` for soldiers, her gunners and crews; the 15 m close switch and ±25% jitter are gone) |
+| 33 | A person's reach is 1.1 × `FireRange` (80 m with no `WeaponHint`); he gives up after 2 s unseen (vehicles 5 s) (round 80) | `FireCtl_Think` 0x822C95D8 | `m2-alpha` `npc.rs` fire test | Assault rifle (`FireRange` 70): fires at 76 m, not at 78 m | Ported (`npc::reaches`, `LOST_PERSON`; crews `CREW_LOST`) |
 | 34 | Lift 5.0 sets the rotor to 0.95 at once; an idle AI helicopter sends -1 (rotor spins down) unless its goal says `MaintainRotorSpeed` or its hold entry's flag is set, then 5.0 (round 80) ([flight.md](flight.md)) | `HeliSim_SpinRotor` 0x821A2150, `TaskHeliIdle_Think` 0x822AF0E0 | `m2-engine` `physics.rs` `Rotor::spin`; the AI helicopter's idle | Idle with `MaintainRotorSpeed`: spin 0.95 in one step and no climb; without: spin falls | No 5.0 case |
 | 35 | Passers-by: keep the zone's people count (+0x28; 2 outside zones) out by the far ring (62 to 70 m, every 0.1 s) and the near ring (8 m, every 0.5 s), at most 10 a frame; kept within 50 m, taken past 100 m, between only when unseen (round 81) ([population-density.md](population-density.md)) | `Population_TopUp` 0x82266090, `SpawnTimer_Far` 0x8226A968, `SpawnTimer_Near` 0x8226AAD0, `Population_KeepTest` 0x82263318 | `m2-alpha` `npc.rs` walkers, `m2-engine` `world.rs` `add_walkers` | A zone of 6 people: 6 out within 70 m in about a second; walk 120 m away and they are gone, new ones ahead | **Invented**: fixed walkers along roads, `MAX_WALKERS` 24, 450/500 m |
 | 36 | During a pursuit: no new passers-by and no doubling of traffic (round 81) | `Population_TopUp` 0x82266090 | `m2-engine` `road_population.rs` `wanted`, `npc.rs` | Start a pursuit in a dense zone in a car: vehicles wanted = zone count, not twice; no new walkers | Doubles and keeps walkers |
@@ -265,6 +265,27 @@ setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it. The heli
 8. **Risk:** Medium, because it touches every moving character. Guard it
    with the foot-slide metric across all rigs.
 
+**Update 2026-12-09 (time-scale survey):** items 1 to 4 above are out
+of date. The consumer is traced and ported (`m2_alpha::scene::gait_rate`,
+`m2_assets::animation_table::clip_rate`): from the 360 code, a moving
+gait plays at `moved / clip speed` with no clamp (82808468), and a
+standing clip at its row's rate, a per-character point between
+`MinTimeScale` and `MaxTimeScale` (82801650, 82800FB8); the invented
+0.6 to 1.4 clamp is gone. The survey
+(`crates/m2-engine/examples/timescales.rs`): of the on-foot table's 1484
+rows, 88 set limits (60 at 1.0 to 1.5, 16 at 0.8 to 1.2, 5 at 0.5 to
+1.5, 4 at 0.9 to 1.2, one each at 0.9 to 1.0, 1.5 and 2.0); the vehicle
+table's 2847 rows set none, so vehicle clips play at 1. The alpha looks
+limits up by a clip's first row (inferred), where the 360 reads the row
+its pick chose (82801508). They differ for 3 clips only: `9c02a371`
+(generic rows 36 and 37 at 0.5 to 1.5, a carried-box row without) and
+the two fidgets `a1dcef52` and `ad1cebd5` (their characters' idle rows
+without limits, their `Upright_Fidget` rows at 0.9 to 1.2). None is a
+clip the alpha plays: the fidget rows are two non-hero characters' with
+their own equipment classes. No change made; the per-row lookup would
+matter once those characters fidget. The foot-slide metric (item 7)
+is still to do.
+
 ### A3
 
 **Locomotion clip selection takes three different paths** ·
@@ -308,7 +329,39 @@ Animation/movement · P2
 8. **Risk:** High for appearance, since this can replace picks Brendan has
    approved. Don't switch a pick without a footage check.
 
+**Update 2026-12-08 (gait coverage report):** the example
+`crates/m2-engine/examples/gaitcoverage.rs` resolves every gait of the
+three heroes and of the 20 `HumanAnimationSet`s (with the soldiers' blank
+one), rifle and unarmed, three ways: by root speed, by the alpha's gait
+key clip, and by the handle the 360's locomotion node names
+(`Upright_Walk_Forward`, `Upright_Jog_Forward`, `Upright_Run_Forward`,
+`Upright_Sprint_Forward`; from the 360 code, the node's list at
+0x82B4DA98) through the 360's row ranking (82410A18, 82411638, 82801508).
+Of 215 gaits, 212 agree: every key's first row names the 360's handle,
+and the alpha plays a clip of the row the 360 would pick. The 3 that
+disagree are all Jennifer's, where the alpha keeps her footage-matched
+picks over her own rifle rows: idle `01ca8a69` (listed only in Mattias's
+unarmed row 960; the table gives her row 1277), walk `067ab57f`
+(another set's unarmed row 1439; hers is row 1284, `3f845392`) and run
+`10912665` (Mattias's rifle row 976; hers is row 1285, `e34014c3`). Her
+sprint and full sprint, Mattias's and Chris's gaits, and the people's
+already come from the table. The fix (her gaits by the table) waits for
+a footage check, as the risk line below asks.
+
 ### A4
+
+**Update 2026-12-09.** The five partitions (0x82412CE0's lists) and the
+blend's per-bone normalised sum are ported (`m2-engine` `partition.rs`):
+a clip laid over the legs is `UpperBody` over `LowerBody`, bones in
+neither take the reference pose. The table's layered rows
+(`examples/layeredrows.rs`; from samples): 55 of 1,019 rows lay
+`UpperBody` over a locomotion mask, and none of them is driven, so the
+root rule never applies to a layered row. 48 use `LowerBody` (aiming idle,
+reloads, grenade throws, melee bash, fire, emotes, grapple and eight
+unnamed actions); the 7 on 0x7467CD6E are `GrabGrenade`, `HoldGrenade` and
+two unnamed actions (0x0798A42D, 0x35B0DBCF), Upright and Crouched. The
+port plays no grab or hold clip (its throw is one clip), so every
+layered clip it plays takes `UpperBody` over `LowerBody`, as the rows say.
 
 **Upper/lower-body layering** · Animation/movement · P2
 
@@ -983,6 +1036,14 @@ reported there.
    one ratio isn't fixed by breaking another.
 
 ### U4
+
+**Update 2026-12-09.** `AnimateText` reveals and the clock wipes run as the
+360 does (`gui_anim.rs`, `gui_runtime/clock.rs`), and the radar blips'
+size, alpha and sonar animations are ported (`radar_anim.rs`). A census
+of the 50 interface scripts (`examples/natives.rs gui hud pda`) leaves
+`Gui.FindGuiLocation` (now ported, `gui_location.rs`), `Gui.OnShellLoaded`
+(Xbox sign-in) and eight online-lobby natives unwritten. The rest of this
+entry is kept for its history.
 
 **Native HUD text animation and clock wipes** · Visual discrepancy · P2
 

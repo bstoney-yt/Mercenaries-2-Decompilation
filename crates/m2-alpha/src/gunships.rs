@@ -412,7 +412,11 @@ impl Gunships {
                 .map(|m| m.weapon.ammo.velocity)
                 .filter(|s| *s > 0.0);
             let stick = {
-                let mut sight = Sight { physics, own: id };
+                let mut sight = Sight {
+                    physics,
+                    own: id,
+                    trees: None,
+                };
                 if g.leaving {
                     let ahead = Vec3::new(pilot.heading.sin(), 0.0, pilot.heading.cos());
                     pilot.fly_round_to(at + ahead * 1000.0, 1.0, true, true, size, &mut sight, dt)
