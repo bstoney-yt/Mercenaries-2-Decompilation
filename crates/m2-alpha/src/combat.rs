@@ -125,8 +125,8 @@ pub fn eject_node(model: &m2_assets::model::Model) -> Option<Vec3> {
 /// The grenade launcher (its template, `Grenade Launcher`): 75 rounds a
 /// minute from a clip of 6; its round (`GL Projectile`) flies at 20 m/s
 /// under the whole of gravity and bursts where it lands (`SpawnOnDeath`
-/// an `Explosion (Grenade)`). A clip takes this long to load, seconds
-/// (invented), and a round that never lands bursts this far out, metres.
+/// an `Explosion (Grenade)`). A round that never lands bursts this far
+/// out, metres.
 pub const LAUNCHER_CLIP: u32 = 6;
 /// Rounds the grenade launcher keeps beyond its clip: its reserve is
 /// "very limited" (the wiki), and taken up it comes with 3 clips, the
@@ -134,7 +134,6 @@ pub const LAUNCHER_CLIP: u32 = 6;
 pub const LAUNCHER_SPARE: u32 = 2 * LAUNCHER_CLIP;
 const LOB_GAP: f32 = 60.0 / 75.0;
 const LOB_SPEED: f32 = 20.0;
-const LAUNCHER_RELOAD: f32 = 2.5;
 const LOB_FLASH: f32 = 0.45;
 
 /// The carbine's clip (its template's `iClipSize`, the HUD's 30) and the
@@ -456,11 +455,6 @@ struct CrewGun {
     clip: m2_engine::weapons::AiClip,
 }
 
-/// Seconds a clip takes to change when she has no reload clip to play
-/// (invented); with one, the change lasts as long as it (playtest 8: the
-/// rifle's `ReloadIdle` 49288f7f, 1.0 s; inferred, as no gun template
-/// field gives a reload time).
-const RIFLE_RELOAD: f32 = 2.0;
 /// How far her aim looks for what is under the crosshair, metres
 /// (invented). A round in flight is not limited by it ([`in_world`]).
 const RIFLE_RANGE: f32 = 400.0;
@@ -4091,12 +4085,16 @@ impl Combat {
         {
             self.changing = Some(length);
         }
-        // `reloadweapon`: the reload is done (0x822853F8), when her clip
-        // says so; a clip without it finishes at its end.
-        if self.changing.is_some() && heard("reloadweapon") {
-            eprintln!("event: reloadweapon, her reload is done");
-            self.changing = Some(0.0);
-            self.change_clip(Trigger::default(), on_foot, 0.0);
+        // The reload is done when her clip says so (a clip with neither
+        // event finishes at its end). From the 360 code (0x82280930):
+        // `reloadweapon` (message 0x68C8D46E) finishes it (0x822853F8);
+        // `weaponshowmag` (0x019FE797), the new magazine shown, starts an
+        // instant reload (0x82285548 with its second argument set), which
+        // fills the clip and clears the reloading flag there and then, so
+        // the rest of the clip plays with her gun ready.
+        if self.changing.is_some() && (heard("weaponshowmag") || heard("reloadweapon")) {
+            eprintln!("event: her reload is done ({posted:?})");
+            self.clip_changed();
         }
         // `releasegrenade`: the grenade leaves her hand; knocked down or in
         // a vehicle by then, she never let go. A throw whose clip ended
@@ -4360,26 +4358,28 @@ impl Combat {
             })
     }
 
-    /// The rifle's clip: changed when she asks or once it is empty (as the
-    /// game does), while she holds it on foot with rounds to spare; put
-    /// away or out of her hands, the change starts over next time. True
-    /// when a change (the rifle's, or the launcher's) starts this tick.
+    /// The clip of the gun in her hands, the rifle's or the launcher's:
+    /// changed when she asks or once it is empty, while she holds it on
+    /// foot with rounds to spare; put away or out of her hands, the change
+    /// starts over next time. True when a change starts this tick; it ends
+    /// when her reload clip's event says so ([`Self::clip_changed`]) or
+    /// that clip ends, at once when no clip plays.
     fn change_clip(&mut self, trigger: Trigger, on_foot: bool, dt: f32) -> bool {
-        // The launcher reloads on R too, its magazine part spent
-        // (playtest 4: only once empty).
-        if on_foot
-            && trigger.reload
-            && self.weapon == self.launcher.slot()
-            && self.reload <= 0.0
-            && let Some(r) = self.launcher_rounds.as_mut()
-            && let Some(full) = topped_up(*r, self.launcher.clip.max(1))
-        {
-            *r = full;
-            self.reload = LAUNCHER_RELOAD;
-            return true;
-        }
-        let r = self.rifle_rounds;
-        let holding = on_foot && self.weapon == Weapon::Rifle && !self.designator;
+        let launcher = self.weapon == self.launcher.slot();
+        let (r, size, set) = if launcher {
+            let Some(r) = self.launcher_rounds else {
+                self.changing = None;
+                return false;
+            };
+            (r, self.launcher.clip.max(1), self.launcher.feel.sound_set)
+        } else {
+            (
+                self.rifle_rounds,
+                self.rifle.clip,
+                self.rifle.feel.sound_set,
+            )
+        };
+        let holding = on_foot && (launcher || self.weapon == Weapon::Rifle) && !self.designator;
         if !holding {
             self.changing = None;
             return false;
@@ -4388,30 +4388,50 @@ impl Combat {
             Some(t) => {
                 *t -= dt;
                 if *t <= 0.0 {
-                    self.changing = None;
-                    self.rifle_rounds = Rounds::of(r.total(), self.rifle.clip);
+                    self.clip_changed();
                 }
             }
             // From the 360 code (0x82284FA0): a gun's clip short of full,
             // rounds to spare, its shot timer run out, and her hands free:
-            // nothing thrown in them, not mid-throw or blow.
+            // nothing thrown in them, not mid-throw or blow. A hand-held
+            // gun's reload is her animation's (0x82285548, flag 0x1000):
+            // the caller plays her class's reload clip and the change
+            // lasts as long as it. Inferred: with no clip to play it
+            // finishes at once, as the 360's reloads that play nothing do.
             None if r.stored > 0
-                && r.clip < self.rifle.clip
+                && r.clip < size
                 && (trigger.reload || r.clip == 0)
                 && self.reload <= 0.0
                 && self.throw_in.is_none()
                 && self.bash_in.is_none()
                 && !self.to_throw =>
             {
-                self.changing = Some(RIFLE_RELOAD);
-                self.sounds.push(Sound::Reload {
-                    set: self.rifle.feel.sound_set,
-                });
+                self.changing = Some(0.0);
+                self.sounds.push(Sound::Reload { set });
                 return true;
             }
             None => {}
         }
         false
+    }
+
+    /// The change of clip is done (`Gun_ReloadDone` 0x82285118): the gun
+    /// in her hands has a full clip from its spare rounds, and she may
+    /// fire again (its reloading flag 0x80 cleared).
+    fn clip_changed(&mut self) {
+        self.changing = None;
+        if self.weapon == self.launcher.slot() {
+            let size = self.launcher.clip.max(1);
+            if let Some(r) = self.launcher_rounds.as_mut()
+                && let Some(full) = topped_up(*r, size)
+            {
+                *r = full;
+            }
+        } else if self.weapon == Weapon::Rifle
+            && let Some(full) = topped_up(self.rifle_rounds, self.rifle.clip)
+        {
+            self.rifle_rounds = full;
+        }
     }
 
     /// Fires the emplaced gun she mans ([`Manned`]): a round of its
@@ -5724,23 +5744,15 @@ impl Combat {
     }
 
     fn spend_launcher_round(&mut self) -> bool {
-        let clip = self.launcher.clip.max(1);
         let Some(rounds) = self.launcher_rounds.as_mut() else {
             return false;
         };
+        // Spent, its clip is changed as the rifle's is ([`Self::change_clip`]).
         if rounds.clip == 0 {
-            if rounds.stored > 0 {
-                *rounds = Rounds::of(rounds.stored, clip);
-                self.reload = LAUNCHER_RELOAD;
-            }
             return false;
         }
         rounds.clip -= 1;
         self.reload = self.launcher.gap;
-        if rounds.clip == 0 && rounds.stored > 0 {
-            *rounds = Rounds::of(rounds.stored, clip);
-            self.reload = self.reload.max(LAUNCHER_RELOAD);
-        }
         true
     }
 
@@ -11950,6 +11962,35 @@ mod tests {
         assert!(drawn.angle_between(at.normalize()) < 1e-4, "{drawn}");
         // Out of reach: the aim stays.
         assert_eq!(assisted_aim(&assist, &people, eye, aim, 50.0), aim);
+    }
+
+    /// From the 360 code: a launcher's clip is changed as the rifle's is
+    /// (0x82284FA0, 0x82285548): spent, it changes by itself through her
+    /// reload clip, not at once on the last shot; the clip fills when the
+    /// change is done (`Gun_ReloadDone` 0x82285118).
+    #[test]
+    fn the_launcher_changes_clips_as_the_rifle_does() {
+        let mut combat = Combat::default();
+        combat.equip(Weapon::GrenadeLauncher, 18);
+        combat.weapon = Weapon::GrenadeLauncher;
+        let size = combat.launcher.clip.max(1);
+        combat.launcher_rounds = Some(Rounds {
+            clip: 1,
+            stored: size,
+        });
+        assert!(combat.spend_launcher_round());
+        // Spent: nothing loaded until the change.
+        assert_eq!(combat.launcher_rounds.map(|r| r.clip), Some(0));
+        assert!(!combat.spend_launcher_round());
+        combat.reload = 0.0;
+        assert!(combat.change_clip(Trigger::default(), true, 0.1));
+        // The caller sets its length from her reload clip.
+        combat.changing = Some(1.1);
+        assert!(!combat.change_clip(Trigger::default(), true, 1.0));
+        assert_eq!(combat.launcher_rounds.map(|r| r.clip), Some(0));
+        combat.change_clip(Trigger::default(), true, 0.2);
+        assert!(combat.changing.is_none());
+        assert_eq!(combat.launcher_rounds.map(|r| r.clip), Some(size));
     }
 
     #[test]
