@@ -116,9 +116,17 @@ pub struct Group {
     pub max_distance: f32,
     /// What it may play: stream index and weight.
     pub streams: Vec<(u32, f32)>,
+    /// How a start picks among `streams` (a long record's mode byte).
+    pub variation: Variation,
 }
 
 impl Group {
+    /// Which stream a start plays ([`pick_variant`]).
+    pub fn pick_stream(&self, memory: &mut VariantMemory, draw: f32) -> Option<u32> {
+        let weights: Vec<f32> = self.streams.iter().map(|s| s.1).collect();
+        pick_variant(self.variation, &weights, memory, draw).map(|i| self.streams[i].0)
+    }
+
     pub fn is_positional(&self) -> bool {
         self.category == POSITIONAL
     }
@@ -510,66 +518,78 @@ impl Default for VariantMemory {
     }
 }
 
-impl Record {
-    /// Which of `variants` a start plays, for `draw` evenly in 0 to 1
-    /// (the 360's draw is in [0, 1)), remembering in `memory`.
-    ///
-    /// From the 360 code:
-    /// - in order: the remembered index's low byte, back to 0 once it
-    ///   reaches the count (or is 0xff, before the first start); the
-    ///   next index is remembered;
-    /// - at random: the first variant whose running sum of weights (from
-    ///   0) reaches `draw`; that one is remembered;
-    /// - shuffled: after a start, and with more than one variant, the
-    ///   last one is skipped and its weight shared evenly among the rest
-    ///   (each gains its weight / (count - 1)), then as at random;
-    ///   before the first start, or with one variant, at random.
-    ///
-    /// `None` where nothing is reached (weights summing below the draw)
-    /// or the mode plays nothing.
-    pub fn pick_variant(&self, memory: &mut VariantMemory, draw: f32) -> Option<usize> {
-        let n = self.variants.len();
-        let weight = |i: usize| self.variants[i].2;
-        let random = |memory: &mut VariantMemory| {
+/// Which of the variants weighing `weights` a start of a record of mode
+/// `variation` plays, for `draw` evenly in 0 to 1
+/// (the 360's draw is in [0, 1)), remembering in `memory`.
+///
+/// From the 360 code:
+/// - in order: the remembered index's low byte, back to 0 once it
+///   reaches the count (or is 0xff, before the first start); the
+///   next index is remembered;
+/// - at random: the first variant whose running sum of weights (from
+///   0) reaches `draw`; that one is remembered;
+/// - shuffled: after a start, and with more than one variant, the
+///   last one is skipped and its weight shared evenly among the rest
+///   (each gains its weight / (count - 1)), then as at random;
+///   before the first start, or with one variant, at random.
+///
+/// `None` where nothing is reached (weights summing below the draw)
+/// or the mode plays nothing.
+pub fn pick_variant(
+    variation: Variation,
+    weights: &[f32],
+    memory: &mut VariantMemory,
+    draw: f32,
+) -> Option<usize> {
+    let n = weights.len();
+    let weight = |i: usize| weights[i];
+    let random = |memory: &mut VariantMemory| {
+        let mut sum = 0.0;
+        for i in 0..n {
+            sum += weight(i);
+            if draw <= sum {
+                memory.0 = i as u32;
+                return Some(i);
+            }
+        }
+        None
+    };
+    match variation {
+        Variation::Single => (n > 0).then_some(0),
+        Variation::Nothing(_) => None,
+        Variation::Random => random(memory),
+        Variation::InOrder => {
+            let mut i = (memory.0 & 0xff) as usize;
+            if i == n || i == 0xff {
+                i = 0;
+            }
+            memory.0 = i as u32 + 1;
+            (i < n).then_some(i)
+        }
+        Variation::Shuffle => {
+            let last = memory.0 as usize;
+            if memory.0 == u32::MAX || n == 1 || last >= n {
+                return random(memory);
+            }
+            let share = weight(last) / (n - 1) as f32;
             let mut sum = 0.0;
-            for i in 0..n {
-                sum += weight(i);
+            for i in (0..n).filter(|&i| i != last) {
+                sum += weight(i) + share;
                 if draw <= sum {
                     memory.0 = i as u32;
                     return Some(i);
                 }
             }
             None
-        };
-        match self.variation {
-            Variation::Single => (n > 0).then_some(0),
-            Variation::Nothing(_) => None,
-            Variation::Random => random(memory),
-            Variation::InOrder => {
-                let mut i = (memory.0 & 0xff) as usize;
-                if i == n || i == 0xff {
-                    i = 0;
-                }
-                memory.0 = i as u32 + 1;
-                (i < n).then_some(i)
-            }
-            Variation::Shuffle => {
-                let last = memory.0 as usize;
-                if memory.0 == u32::MAX || n == 1 || last >= n {
-                    return random(memory);
-                }
-                let share = weight(last) / (n - 1) as f32;
-                let mut sum = 0.0;
-                for i in (0..n).filter(|&i| i != last) {
-                    sum += weight(i) + share;
-                    if draw <= sum {
-                        memory.0 = i as u32;
-                        return Some(i);
-                    }
-                }
-                None
-            }
         }
+    }
+}
+
+impl Record {
+    /// Which of `variants` a start plays ([`pick_variant`]).
+    pub fn pick_variant(&self, memory: &mut VariantMemory, draw: f32) -> Option<usize> {
+        let weights: Vec<f32> = self.variants.iter().map(|v| v.2).collect();
+        pick_variant(self.variation, &weights, memory, draw)
     }
 }
 
@@ -719,6 +739,7 @@ impl CueTable {
                         .filter(|at| at + 12 <= size)
                         .map(|at| (word(at + 4), f32::from_bits(word(at + 8))))
                         .collect(),
+                    variation: Variation::of(rec),
                 });
                 continue;
             }
@@ -1017,6 +1038,25 @@ mod tests {
             variants: weights.iter().map(|&w| (0, 0, w)).collect(),
             variation,
         }
+    }
+
+    #[test]
+    fn a_shuffled_voice_group_never_says_the_same_take_twice_running() {
+        let g = Group {
+            cue: 1,
+            category: POSITIONAL,
+            volume: 1.0,
+            min_distance: 10.0,
+            max_distance: 50.0,
+            streams: vec![(100, 0.5), (200, 0.5)],
+            variation: Variation::Shuffle,
+        };
+        let mut m = VariantMemory::default();
+        let said: Vec<_> = [0.1, 0.1, 0.1, 0.9]
+            .iter()
+            .map(|&d| g.pick_stream(&mut m, d))
+            .collect();
+        assert_eq!(said, [Some(100), Some(200), Some(100), Some(200)]);
     }
 
     #[test]

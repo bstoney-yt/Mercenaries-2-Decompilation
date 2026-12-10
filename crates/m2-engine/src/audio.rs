@@ -2253,6 +2253,27 @@ mod tests {
     }
 
     #[test]
+    fn a_category_volume_outside_0_to_1_is_held_to_the_nearer_end() {
+        // From the 360 code: `PalCategory_SetVolume` (0x8282F578) and the
+        // faded set (0x82830C40) take a value below 0 as 0 and above 1 as
+        // 1, then set it (clamped, not refused).
+        let mut m = Mixer::new(100);
+        m.set_volume(Category::Music, -0.5);
+        assert_eq!(m.volume(Category::Music), 0.0);
+        m.set_volume(Category::Music, 1.5);
+        assert_eq!(m.volume(Category::Music), 1.0);
+        m.set_volume(Category::Music, 0.25);
+        assert_eq!(m.volume(Category::Music), 0.25);
+        m.fade(Category::Vo, 3.0, 0.0);
+        m.fade(Category::Chatter, -1.0, 0.0);
+        for _ in 0..4 {
+            m.mix(&mut [0.0; 64]);
+        }
+        assert!(m.level(Category::Vo) <= 1.0);
+        assert!(m.level(Category::Chatter) >= 0.0);
+    }
+
+    #[test]
     fn a_cue_starts_its_sounds_in_the_order_its_record_names() {
         use m2_assets::voice::{Record, StartDraw, Variation};
         // A record of three variants played in order (the 360's mode 0),
