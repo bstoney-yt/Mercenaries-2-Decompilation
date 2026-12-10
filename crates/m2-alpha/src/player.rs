@@ -64,13 +64,6 @@ const FLOOR_SAME: f32 = 0.25;
 /// ([`on_foot::swim`]); these only steer the test bot and the people's
 /// search for a shore, which the 360's swimming AI was not read for.
 pub const SWIM_START: f32 = 0.9;
-/// How far her model's origin hangs under the surface while she swims
-/// (drawn so; the 360 floats the swim shape's bottom at the surface),
-/// metres: the stroke's body lies flat (its highest node only 0.11 m
-/// over its hips, from samples) about a third of a metre over the origin,
-/// so her back is at the waterline. Invented, by eye (at 0.9 m she was
-/// all under the water in the picture).
-pub const SWIM_FLOAT: f32 = 0.35;
 /// The swimming speeds a template that gives none has, m/s: walk, jog, run
 /// and sprint. From the 360 code: `_HumanPhysics`'s registered defaults
 /// for `SwimWalkSpeed`, `SwimJogSpeed`, `SwimRunSpeed` and
@@ -600,7 +593,7 @@ impl Player {
 
     /// Swims her when the water under her is out of her depth
     /// ([`SWIM_START`]), `direction` the way she is told to go: she floats
-    /// at the surface ([`SWIM_FLOAT`]), goes at her swimming speed for her pace ([`Player::swim_speeds`]) and plays
+    /// at the surface, drawn there ([`Player::model_matrix`]), goes at her swimming speed for her pace ([`Player::swim_speeds`]) and plays
     /// the stroke, her weapon away. Where the ground lifts her out again
     /// (its rule at [`SWIM_START`]) she stands up with the climb-out. True while she
     /// swims: the rest of the step (running, jumping, aiming) is left
@@ -2648,10 +2641,15 @@ impl Player {
             .and_then(|(_, rig)| rig.locomotion.as_ref())
             .map_or(Vec2::Y, |l| l.forward);
         let model_yaw = model_forward.x.atan2(model_forward.y);
-        // Swimming, her model hangs [`SWIM_FLOAT`] under the swim shape's
-        // bottom, which floats at the surface.
-        let sink = if self.swimming() { SWIM_FLOAT } else { 0.0 };
-        Mat4::from_translation(self.character.position - Vec3::Y * sink)
+        // Drawn at her position in and out of the water. From the 360
+        // code: a person's transform is the proxy's own
+        // (`HumanPhys_GetTransform` 0x82178338 copies the phantom's,
+        // 0x82175538, with no offset), and swimming the proxy's position
+        // floats at the surface (0x82171634..0x821716FC). From samples:
+        // the swim strokes are authored with the pelvis at the origin
+        // (the still stroke's feet 1.34 m under it), so the waterline is
+        // at her hips.
+        Mat4::from_translation(self.character.position)
             * Mat4::from_rotation_y(self.facing - model_yaw)
     }
 }

@@ -2316,8 +2316,8 @@ impl Npc {
     /// step, as the player's. From samples: the stroke and the climb-out
     /// are the on-foot tables' (see [`FightClips::swim`]). Invented:
     /// making for the shore at their `SwimJogSpeed` (the game's swimming
-    /// AI isn't read), and their model's sink under the surface
-    /// ([`crate::player::SWIM_FLOAT`]).
+    /// AI isn't read). Their model is drawn at their position, as hers
+    /// ([`Npc::model_matrix`]).
     fn update_swim(&mut self, physics: &Physics, dt: f32) -> bool {
         if self.climbing > 0.0 {
             self.climbing -= dt;
@@ -4518,14 +4518,9 @@ impl Npc {
     /// their feet instead.
     pub fn model_matrix(&self) -> Mat4 {
         let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
-        // Swimming, their model hangs [`crate::player::SWIM_FLOAT`] under
-        // the swim shape's bottom, which floats at the surface, as hers.
-        let sink = if self.swimming() {
-            crate::player::SWIM_FLOAT
-        } else {
-            0.0
-        };
-        let turned = Mat4::from_translation(self.character.position - Vec3::Y * sink)
+        // Drawn at their position, swimming too, as hers
+        // ([`crate::player::Player::model_matrix`], from the 360 code).
+        let turned = Mat4::from_translation(self.character.position)
             * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
         if self.alive || self.clips.die.is_some() {
             return turned;
@@ -12807,7 +12802,7 @@ pub(crate) mod tests {
         assert!((p.y - -1.0).abs() < 0.05, "{p}");
         assert!(p.z < 25.0, "makes for the shore: {p}");
         let drawn = npc.model_matrix().w_axis.y;
-        assert!((drawn - (p.y - crate::player::SWIM_FLOAT)).abs() < 1e-4);
+        assert!((drawn - p.y).abs() < 1e-4);
         for _ in 0..60 * 15 {
             npc.update(&physics, &mut rng, None, dt);
         }
