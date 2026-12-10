@@ -26,10 +26,18 @@
 //!
 //! Inferred: the product order (the bone's own turn, then x, then y; the
 //! vector code multiplies them in that sequence, but which side each
-//! goes on is not settled). Not ported: drawing it (the alpha's props
-//! don't pose a model's nodes).
+//! goes on is not settled).
+//!
+//! From samples (`windparts` example): every one of the 1,031 pieces of
+//! the swaying sets but 23 is skinned to the record's bones (1,008), so
+//! the sway is drawn by skinning ([`Sway::pose`]).
 
+use std::collections::HashMap;
+
+use m2_assets::layer::Layer;
 use m2_math::glam::{Quat, Vec3};
+
+use crate::anim::{Pose, Skeleton};
 
 /// Degrees to the track's radians (0x820F8C74).
 pub const DEGREES: f32 = 0.01745;
@@ -99,9 +107,116 @@ impl Clocks {
     }
 }
 
+/// Each template's `BoneCtrlWind` record, read by [`record`], by id.
+pub fn templates(db: &Layer<'_>) -> HashMap<u32, Vec<(u32, f32)>> {
+    let t = crate::tuning::Table::new(db, "BoneCtrlWind");
+    t.templates()
+        .filter_map(|id| {
+            let r = t.of_template(id).first()?;
+            let words: Vec<u32> = r
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let bones = record(&words);
+            (!bones.is_empty()).then_some((id, bones))
+        })
+        .collect()
+}
+
+/// One object's wind track bound to its model: each swaying bone (node,
+/// angle in radians, seed) and the two clocks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sway {
+    pub bones: Vec<(usize, f32, Vec3)>,
+    pub clocks: Clocks,
+}
+
+impl Sway {
+    /// Binds `record` to the model whose node name hashes are `names`
+    /// (0x82414218): the model's nodes are walked in order, and each one
+    /// the record names takes the next angle and a seed of three of
+    /// `random` (each 0..1, 0x8215E160); the clocks take two more
+    /// (0x824140D0). `None` when the model has none of the bones.
+    pub fn bind(
+        names: &[u32],
+        record: &[(u32, f32)],
+        random: &mut impl FnMut() -> f32,
+    ) -> Option<Self> {
+        let angles: Vec<f32> = record.iter().map(|&(_, a)| a).collect();
+        let mut bones = Vec::new();
+        for (node, name) in names.iter().enumerate() {
+            if bones.len() >= angles.len().min(BONES) {
+                break;
+            }
+            if record.iter().any(|&(h, _)| h == *name) {
+                let seed = Vec3::new(random(), random(), random());
+                bones.push((node, angles[bones.len()], seed));
+            }
+        }
+        if bones.is_empty() {
+            return None;
+        }
+        let clocks = Clocks::new(random(), random());
+        Some(Self { bones, clocks })
+    }
+
+    /// The model's pose with each swaying bone turned on top of its rest
+    /// ([`turn`]) by push `push`.
+    pub fn pose(&self, skeleton: &Skeleton, push: f32) -> Pose {
+        let mut pose = skeleton.rest_pose();
+        for &(node, angle, seed) in &self.bones {
+            if let Some(l) = pose.0.get_mut(node) {
+                l.rotation = (l.rotation * turn(seed, angle, push, self.clocks.0)).normalize();
+            }
+        }
+        pose
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The model's nodes in order take the record's angles in order
+    // (0x82414218); a node not named is left alone, and with no push the
+    // pose is the rest pose.
+    #[test]
+    fn binding_takes_the_models_bones_in_order() {
+        let record = [(0xa, 0.1), (0xb, 0.2), (0xc, 0.3)];
+        let names = [0x1, 0xb, 0x2, 0xa];
+        let mut n = 0.0;
+        let mut random = || {
+            n += 0.1;
+            n
+        };
+        let s = Sway::bind(&names, &record, &mut random).unwrap();
+        assert_eq!(s.bones.len(), 2);
+        assert_eq!((s.bones[0].0, s.bones[0].1), (1, 0.1));
+        assert_eq!((s.bones[1].0, s.bones[1].1), (3, 0.2));
+        assert!((s.bones[0].2.x - 0.1).abs() < 1e-6);
+        assert!((s.clocks.0[0] - 0.7).abs() < 1e-6);
+        assert_eq!(Sway::bind(&[0x1], &record, &mut || 0.5), None);
+        let rest = crate::anim::Local {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let skeleton = Skeleton {
+            name_hashes: names.to_vec(),
+            parents: vec![None, Some(0), Some(0), Some(0)],
+            rest: vec![rest; 4],
+            inverse_bind: vec![m2_math::glam::Mat4::IDENTITY; 4],
+        };
+        // No push: the rest pose.
+        assert_eq!(s.pose(&skeleton, 0.0), skeleton.rest_pose());
+        // Pushed: the named bones turn by their own turn, the rest stay.
+        let pose = s.pose(&skeleton, 1.0);
+        let want = turn(s.bones[0].2, 0.1, 1.0, s.clocks.0);
+        assert!(pose.0[1].rotation.angle_between(want) < 1e-5);
+        assert_eq!(pose.0[0].rotation, Quat::IDENTITY);
+        assert_eq!(pose.0[2].rotation, Quat::IDENTITY);
+        assert_ne!(pose.0[3].rotation, Quat::IDENTITY);
+    }
 
     // At seed 0 and clocks 0 every phase is 0, so the turns are 0.7 s
     // about x and -0.7 s about y (cos 0 = 1).

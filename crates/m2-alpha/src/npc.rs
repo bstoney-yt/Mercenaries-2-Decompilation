@@ -334,6 +334,10 @@ const HUMAN_WALK: f32 = 0.4;
 const HUMAN_RUN: f32 = 1.0;
 const FLEE: f32 = 5.0;
 const FLEE_TIME: f32 = 6.0;
+
+/// How far a civilian casualty's panic spreads, metres
+/// (`AIPed_FakeDead_Enter` 0x82301990).
+pub const CASUALTY_PANIC: f32 = 10.0;
 /// How far a runner who meets a wall looks along it each way, metres.
 const CLEAR: f32 = 6.0;
 /// A soldier fires within
@@ -352,6 +356,13 @@ pub const ON_FOOT_VISIBILITY: f32 = 90.0;
 const HELD_SIGHT: f32 = 1.5;
 /// From how high he sees (his head), and how often he looks, seconds.
 const EYE: f32 = 1.6;
+/// How high over their feet a standing person is seen (and heard) from,
+/// metres: their stimulus sits at their stance height, not their feet
+/// (`Stimulus_HeadXform` 0x822F3F70, table 0x82DE8B30, first entry). The
+/// other stances' heights are not read: every stance uses this.
+pub const SEEN_FROM: f32 = 1.6;
+/// Chest height, where shots aim, metres.
+const CHEST: f32 = 1.3;
 const LOOK_EVERY: f32 = 0.2;
 /// Seconds a soldier hunts without sight of her before calming down
 /// (invented: the 360's combat mover has no such timer; round (d) of the
@@ -1563,6 +1574,8 @@ pub struct Npc {
     /// record may be handled again (seconds left, by record number).
     pub goals: m2_engine::ai_goals::Goals,
     handled: HashMap<u32, f32>,
+    /// Which ways things happened around him ([`m2_engine::danger`]).
+    pub danger: m2_engine::danger::DangerSectors,
     /// Time the AI's budget skipped him for, carried to his next update
     /// (the 360's mind clock, +0x1160).
     mind_clock: f32,
@@ -1605,6 +1618,9 @@ pub struct Npc {
     /// She killed them (her shots, blasts or vehicle): the scripts hear
     /// who killed them ([`People::her_kills`]).
     pub killed_by_her: bool,
+    /// What they hold against her: the deeds of hers they perceived
+    /// ([`People::witness`], 0x822DEFC0), which their reporter reports.
+    pub tally: m2_engine::infractions::Tally,
     /// A story character (placed by a layer, not fighting: `Carmona`):
     /// the scripts', they stay where they are put and never run.
     pub held: bool,
@@ -1719,6 +1735,10 @@ pub struct Npc {
     /// ([`m2_engine::ai_anchor`]): the scripts' (`Ai.Anchor`), or their
     /// spawner's.
     pub anchor: Option<Anchor>,
+    /// For an anchor from their layer or template: its `AnchorResetDist`,
+    /// how far they may get before the anchor moves to them
+    /// ([`Anchor::reset`]). `None` for the scripts' and a spawner's.
+    pub anchor_reset: Option<f32>,
     /// Running to raise an alarm ([`People::raise_alarms`]).
     pub alarm: Option<AlarmRun>,
     /// Put out of a vehicle's seat ([`People::put_out`]): no spawn keeps
@@ -1785,6 +1805,12 @@ pub struct Npc {
     chat: Option<m2_engine::ped_chat::Chat>,
     chat_step: Option<m2_engine::ped_chat::ChatStep>,
     chat_ready: f32,
+    /// Down as a civilian casualty (`FakeDead`): where the hit came from,
+    /// to run from as they get up (`AIPed_FakeDead` exit, 0x82301990).
+    fake_dead: Option<Vec3>,
+    /// A casualty just now, here: those within [`CASUALTY_PANIC`] panic
+    /// ([`People::spread_casualty_panic`]).
+    casualty_at: Option<Vec3>,
     /// Worn down to a casualty and not yet knocked down for it: the
     /// controller's request (+0x17DD bit 3) its next update acts on
     /// ([`People::casualties_down`]).
@@ -2149,6 +2175,8 @@ impl Npc {
             chat: None,
             chat_step: None,
             chat_ready: 0.0,
+            fake_dead: None,
+            casualty_at: None,
             casualty_down: false,
             civ_label: None,
             scared: None,
@@ -2186,6 +2214,7 @@ impl Npc {
             },
             goals: m2_engine::ai_goals::Goals::default(),
             handled: HashMap::new(),
+            danger: Default::default(),
             mind_clock: 0.0,
             diving: false,
             plan: None,
@@ -2200,6 +2229,7 @@ impl Npc {
             post_at: None,
             returning: false,
             hurt_by_her: false,
+            tally: m2_engine::infractions::Tally::default(),
             killed_by_her: false,
             reported_dead: false,
             gun: None,
@@ -2248,6 +2278,7 @@ impl Npc {
             since_shot: f32::INFINITY,
             flee: None,
             anchor: None,
+            anchor_reset: None,
             alarm: None,
             put_out: false,
             down: None,
@@ -2540,8 +2571,15 @@ impl Npc {
     /// The meter is theirs whose object's labels hold `Civ` as the 360
     /// finds it (the object's labels, table 0x83653C4C; [`Npc::civ_label`]);
     /// where the scripts' world has not told, the people of no faction
-    /// who are not soldiers (inferred).
-    fn civilian_casualty(&mut self, damage: f32) {
+    /// who are not soldiers (inferred). +0xFF4 is not modelled. The call
+    /// is made by the mission ([`Npc::casualty`]).
+    ///
+    /// From the 360 code, the pedestrian brain's `FakeDead`
+    /// (`AIPed_FakeDead_Enter` 0x82301990): on entry it spreads panic to
+    /// those within 10 m ([`CASUALTY_PANIC`]); on exit the person panics.
+    /// Here they run from where the hit came from (`push` back from them;
+    /// inferred: the 360's `AIPed_Panic` takes no source).
+    fn civilian_casualty(&mut self, damage: f32, push: Vec3) {
         let civ = self
             .civ_label
             .unwrap_or(!self.soldier && self.faction.is_none());
@@ -2557,6 +2595,9 @@ impl Npc {
         }
         self.casualty_down = true;
         self.casualty = true;
+        let at = self.character.position;
+        self.casualty_at = Some(at);
+        self.fake_dead = Some(at - push.with_y(0.0).normalize_or_zero());
     }
 
     /// Takes `damage`; at no health left, falls: true if it killed.
@@ -2582,7 +2623,7 @@ impl Npc {
         self.hurt_by_her = true;
         self.alert = self.soldier;
         self.hit = true;
-        self.civilian_casualty(damage);
+        self.civilian_casualty(damage, push);
         if self.hp <= 0.0 {
             self.alive = false;
             self.died = true;
@@ -3081,7 +3122,14 @@ impl Npc {
                 Some(Down::GettingUp(GETUP_SECONDS))
             }
             Down::Knocked(t) => Some(Down::Knocked(t - dt)),
-            Down::GettingUp(t) if t - dt <= 0.0 => None,
+            Down::GettingUp(t) if t - dt <= 0.0 => {
+                // Up from lying as a casualty: they panic (0x82301990's
+                // exit).
+                if let Some(from) = self.fake_dead.take() {
+                    self.panic(from);
+                }
+                None
+            }
             Down::GettingUp(t) => Some(Down::GettingUp(t - dt)),
             Down::Subduing(t) if t - dt <= 0.0 => {
                 if let Some(c) = clips.subdued {
@@ -3135,6 +3183,11 @@ impl Npc {
     /// they slide 0.4 s ([`m2_engine::on_foot::RunStop`]).
     fn move_dry(&mut self, physics: &Physics, wanted: Vec3, dt: f32) {
         use m2_engine::on_foot;
+        // Carried (shoved, driven, chasing) past its reset distance, the
+        // anchor comes to them (0x822D7498).
+        if let (Some(anchor), Some(reset)) = (self.anchor.as_mut(), self.anchor_reset) {
+            anchor.reset(reset, self.character.position);
+        }
         // Anchored, they go no further from their anchor than its radius:
         // where the step would take them is clamped as the 360 clamps
         // where its people want to go (822C0800).
@@ -3225,7 +3278,7 @@ impl Npc {
     pub fn chest(&self) -> Vec3 {
         // Invented: lying, his chest (where he sees and shoots from) at
         // 0.35 m.
-        let high = if self.rig.prone { 0.35 } else { 1.3 };
+        let high = if self.rig.prone { 0.35 } else { CHEST };
         self.character.position + Vec3::Y * high
     }
 
@@ -3344,6 +3397,8 @@ impl Npc {
                 EventKind::VehicleEntry => continue,
             };
             self.handled.insert(key, ag::rehandle(heard));
+            // The percept handler notes the way to it (0x822DE528: 0.4).
+            self.danger.note(e.at - at, m2_engine::danger::NOTE);
             if self.slot.who.is_none() {
                 self.goals.scan(e.at, e.at.distance(at));
             }
@@ -3392,6 +3447,7 @@ impl Npc {
             }
         }
         self.goals.update(at, dt);
+        self.look_at_danger(at, anchored, dt);
         self.run_plan(usable, boarded);
         // Acting on the top goal: a dive off the vehicle's line.
         let react = self
@@ -3489,11 +3545,48 @@ impl Npc {
         }
     }
 
-    /// Which way he faces to scan: toward his `aimedscan` goal's point,
-    /// while it is what he acts on and he has no target.
+    /// The danger sectors' part of his mind update (0x822D9688): they
+    /// fade; at ease (inferred from mind state 0: not alert and no target)
+    /// and idling (inferred for the goal's flag +0x34), with the step
+    /// under 0.5 s and the timer run out, he is given a `face` goal at the
+    /// nearest flagged sector. A `face` goal ends once he faces its point
+    /// (inferred: within the same 0.05 rad).
+    fn look_at_danger(&mut self, at: Vec3, anchored: bool, dt: f32) {
+        use m2_engine::ai_goals::{Goal, GoalKind};
+        use m2_engine::danger;
+        self.danger.fade(dt);
+        let acting = self.goals.acting().map(|g| (g.kind, g.position));
+        if let Some((GoalKind::Face, Some(p))) = acting {
+            let d = (p - at).with_y(0.0);
+            let mut off = (d.x.atan2(d.z) - self.facing).rem_euclid(std::f32::consts::TAU);
+            if off > std::f32::consts::PI {
+                off -= std::f32::consts::TAU;
+            }
+            if off.abs() <= danger::SAME_WAY {
+                self.goals.drop_kind(GoalKind::Face);
+            }
+            return;
+        }
+        let idle = matches!(acting, None | Some((GoalKind::Idle, _)));
+        if self.alert || self.slot.who.is_some() || !idle {
+            return;
+        }
+        if dt >= danger::LONGEST_STEP || !self.danger.ready() {
+            return;
+        }
+        let faces = Vec3::new(self.facing.sin(), 0.0, self.facing.cos());
+        if let Some(p) = self.danger.look(at, faces) {
+            let g = Goal::new(GoalKind::Face, 0, danger::LOOK_PRIORITY, 1.0).at(p);
+            let _ = self.goals.post(g, anchored);
+        }
+    }
+
+    /// Which way he faces to scan: toward his `aimedscan` (or `face`)
+    /// goal's point, while it is what he acts on and he has no target.
     fn scan_facing(&self, at: Vec3) -> Option<f32> {
+        use m2_engine::ai_goals::GoalKind;
         let g = self.goals.acting()?;
-        if g.kind != m2_engine::ai_goals::GoalKind::AimedScan || self.slot.who.is_some() {
+        if !matches!(g.kind, GoalKind::AimedScan | GoalKind::Face) || self.slot.who.is_some() {
             return None;
         }
         let d = (g.position? - at).with_y(0.0);
@@ -4667,8 +4760,14 @@ impl Npc {
             self.look -= dt;
             if self.look <= 0.0 {
                 self.look = LOOK_EVERY;
+                // Her, seen at her stance height; another foe at the
+                // point he holds for it.
+                let seen_at = |t: Vec3| match self.foe_at {
+                    None => t + Vec3::Y * (SEEN_FROM - crate::combat::TARGET_HEIGHT),
+                    Some(_) => t,
+                };
                 if let Some(t) = threat
-                    && (self.sees_past(physics, t, false, self.foe_body) || self.hears(t))
+                    && (self.sees_past(physics, seen_at(t), false, self.foe_body) || self.hears(t))
                 {
                     self.alert = true;
                     self.spotted = true;
@@ -5379,6 +5478,12 @@ pub struct People {
     /// changes (its owner, group, state and chance), from the world's
     /// index ([`m2_engine::world::WorldIndex::spawner_slots`]).
     pub spawner_slots: HashMap<u32, SpawnerSlot>,
+    /// The layers' anchors by entity: the radius a placed person is held
+    /// within about their place ([`m2_engine::world::WorldIndex::anchors`]).
+    pub layer_anchors: HashMap<u32, f32>,
+    /// Their `AnchorResetDist`s, by entity
+    /// ([`m2_engine::world::WorldIndex::anchor_resets`]).
+    pub layer_anchor_resets: HashMap<u32, f32>,
     /// What the scripts changed of each object's attached spawners, by
     /// the object ([`People::tweak_spawners`]).
     spawner_records: HashMap<u32, SpawnerRecord>,
@@ -5505,6 +5610,13 @@ pub struct People {
     /// What she did to the factions' people since the mission last took
     /// them ([`People::take_infractions`]), for their reporters.
     pub infractions: Vec<Infraction>,
+    /// Deeds of hers not yet perceived ([`People::witness`]).
+    deeds: Vec<Infraction>,
+    /// The car she drives, as an index into what [`People::traffic`] is
+    /// given: its hits on people are her deeds.
+    pub her_car: Option<usize>,
+    /// Whether [`People::witness`] has said it is tallying.
+    witness_told: bool,
 }
 
 /// Soldier-seconds near her, by what the soldiers were at (for checking
@@ -5852,18 +5964,68 @@ pub fn faction_of(name: &str) -> Option<&'static str> {
     .find_map(|(prefix, f)| n.starts_with(prefix).then_some(f))
 }
 
-/// Something she did to one of a faction's people, for its witnesses to
-/// report ([`m2_game::report`]).
+/// An attitude over this is friendly (the bands' +33,
+/// `docs/fidelity/ai-minds.md`).
+pub const FRIENDLY_ABOVE: f32 = 33.0;
+
+/// Something she did to one of a faction's people or things, for its
+/// witnesses to tally ([`People::witness`]) and report
+/// ([`m2_game::report`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Infraction {
     /// The faction, as [`faction_of`] has it.
     pub faction: &'static str,
-    /// `DamagePerson` or `DestroyPerson` (a [`m2_game::report::KINDS`] key).
-    pub kind: &'static str,
+    /// The deed event: [`m2_engine::infractions::DAMAGE`] (her vehicle
+    /// meeting them), [`m2_engine::infractions::DESTROY`] (their death or
+    /// wreck), [`m2_engine::infractions::HIJACK`] (her taking a vehicle).
+    pub event: u32,
+    /// The event's own amount (1, or a contact's
+    /// [`m2_engine::infractions::crash_amount`]).
+    pub amount: f32,
+    /// What the victim is, for the amount.
+    pub target: m2_engine::infractions::Victim,
     /// Where the victim was.
     pub at: Vec3,
-    /// The victim's spawn entity, if a layer's.
+    /// How far the deed's stimulus is perceived from, metres.
+    pub heard: f32,
+    /// The victim's spawn entity, if a layer's person.
     pub victim: Option<u32>,
+    /// How many of the faction's people perceived and tallied it.
+    pub witnesses: usize,
+}
+
+impl Infraction {
+    /// A deed against a person: their death (heard as the death queue's
+    /// object event, from [`m2_engine::stimulus::OBJECT_EVENT_HEARD`]) or
+    /// her vehicle's hit (a person's contact of size
+    /// [`m2_engine::infractions::PERSON_CONTACT_SIZE`], heard from 50 m,
+    /// [`m2_engine::stimulus::crash_radii`]).
+    pub fn person(faction: &'static str, event: u32, at: Vec3, victim: Option<u32>) -> Self {
+        use m2_engine::{infractions as inf, stimulus as st};
+        let heard = if event == inf::DESTROY {
+            st::OBJECT_EVENT_HEARD
+        } else {
+            st::crash_radii(inf::PERSON_CONTACT_SIZE, st::CRASH_DIAGONAL).0
+        };
+        Self {
+            faction,
+            event,
+            amount: 1.0,
+            target: inf::Victim::Person,
+            at,
+            heard,
+            victim,
+            witnesses: 0,
+        }
+    }
+
+    /// The kind it is tallied as.
+    pub fn kind(&self) -> m2_engine::infractions::Kind {
+        m2_engine::infractions::Kind::of(
+            self.event,
+            self.target == m2_engine::infractions::Victim::Person,
+        )
+    }
 }
 
 /// The faction's label as the faction manager names it (`Object.HasLabel`
@@ -6349,6 +6511,8 @@ impl People {
             }
             let start = m2_engine::ai_target::Attitude::new(self.relation(side, PMC));
             let n = &mut self.npcs[i];
+            n.tally
+                .add(m2_engine::infractions::Kind::SpecialEvent, amount);
             let was = n.her_attitude.unwrap_or(start);
             n.her_attitude = Some(m2_engine::ai_target::Attitude(
                 (was.0 - amount * INFRACTION_COST).clamp(-100.0, 100.0),
@@ -6845,8 +7009,13 @@ impl People {
                     looks <= LOOKS_PER_FRAME
                 };
                 // One his lane does not bring up now he rates as last seen.
+                // A person is seen at their stance height.
+                let seen_at = match arms {
+                    Arms::Person(_) => chest + Vec3::Y * (SEEN_FROM - CHEST),
+                    Arms::Vehicle { .. } => chest,
+                };
                 let looked = if fresh {
-                    look() && n.sees_past(physics, chest, alert, body)
+                    look() && n.sees_past(physics, seen_at, alert, body)
                 } else {
                     known.contains(&who)
                 };
@@ -7145,6 +7314,56 @@ impl People {
         }
     }
 
+    /// A deed of hers against a faction's thing (a vehicle, a building),
+    /// for its people to perceive at the next [`Self::witness`].
+    pub fn object_deed(&mut self, deed: Infraction) {
+        self.deeds.push(deed);
+    }
+
+    /// Her deeds as their faction's people perceive them: each alive
+    /// member of the victim's faction within the deed's heard radius, and
+    /// the victim if still alive, tallies it (`AiPercept_RecordInfraction`
+    /// 0x822DEFC0: the victim of the agent's faction, the attacker of
+    /// another, the amount by [`m2_engine::infractions::Deed::recorded`]).
+    /// A hijack is not held against her by those friendly to her (the
+    /// 360 skips event 2 for a percept whose attitude flags carry bit 8,
+    /// 0x82163CE0; inferred: that is the friendly band, over +33).
+    pub fn witness(&mut self) {
+        use m2_engine::infractions::{Deed, HIJACK};
+        if !self.witness_told {
+            self.witness_told = true;
+            eprintln!("witness: her deeds are tallied by each witness of the victim's faction");
+        }
+        for mut d in std::mem::take(&mut self.deeds) {
+            let deed = Deed {
+                event: d.event,
+                amount: d.amount,
+                victim: d.target,
+            };
+            let mut amount = 0.0;
+            for n in self.npcs.iter_mut().filter(|n| n.alive) {
+                let own = d.victim.is_some() && n.spawn == d.victim;
+                if n.faction != Some(d.faction)
+                    || !(own || n.character.position.distance(d.at) <= d.heard)
+                    || (d.event == HIJACK && n.her_attitude.is_some_and(|a| a.0 > FRIENDLY_ABOVE))
+                {
+                    continue;
+                }
+                if let Some((_, a)) = n.tally.record(deed) {
+                    d.witnesses += 1;
+                    amount = a;
+                }
+            }
+            eprintln!(
+                "witness: {} against {} tallied by {} of theirs ({amount:.2} each)",
+                d.kind().name(),
+                faction_label(d.faction),
+                d.witnesses
+            );
+            self.infractions.push(d);
+        }
+    }
+
     /// The pursuits: a faction member she hurt starts one for their
     /// faction ([`PURSUIT_SECONDS`]), and each runs down by `dt`.
     fn pursue(&mut self, dt: f32) {
@@ -7152,22 +7371,18 @@ impl People {
         for n in &mut self.npcs {
             let Some(f) = n.faction else { continue };
             let hurt = std::mem::take(&mut n.hurt_by_her);
-            if hurt {
-                // What a witness of theirs reports: hurt, or killed.
-                let kind = if n.alive {
-                    "DamagePerson"
-                } else {
-                    "DestroyPerson"
-                };
-                if n.alive || !n.reported_dead {
-                    n.reported_dead |= !n.alive;
-                    self.infractions.push(Infraction {
-                        faction: f,
-                        kind,
-                        at: n.character.position,
-                        victim: n.spawn,
-                    });
-                }
+            // Their death is a deed of hers their faction's witnesses
+            // tally (the death queue's object event, event 1); a hurt
+            // that doesn't kill is not one (rounds' impacts make none:
+            // 0x822DF388), her vehicle's hits are ([`Self::traffic`]).
+            if !n.alive && !n.reported_dead && (hurt || n.killed_by_her) {
+                n.reported_dead = true;
+                self.deeds.push(Infraction::person(
+                    f,
+                    m2_engine::infractions::DESTROY,
+                    n.character.position,
+                    n.spawn,
+                ));
             }
             if hurt && !n.provoked {
                 n.provoked = true;
@@ -7197,6 +7412,7 @@ impl People {
         if self.pursuit.len() != before || self.npcs.iter().any(|n| n.provoked && !n.soldier) {
             self.refresh_sides();
         }
+        self.witness();
     }
 
     /// A rider of template `template` (its own model `model`) put out of
@@ -7488,6 +7704,25 @@ impl People {
         }
     }
 
+    /// Those within [`CASUALTY_PANIC`] of a civilian just made a casualty
+    /// panic, away from them (`AIPed_FakeDead_Enter` 0x82301990 spreads
+    /// panic within 10 m).
+    pub fn spread_casualty_panic(&mut self) {
+        let spots: Vec<(usize, Vec3)> = self
+            .npcs
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, n)| Some((i, n.casualty_at.take()?)))
+            .collect();
+        for (i, at) in spots {
+            for (j, n) in self.npcs.iter_mut().enumerate() {
+                if j != i && n.alive && n.character.position.distance(at) <= CASUALTY_PANIC {
+                    n.panic(at);
+                }
+            }
+        }
+    }
+
     /// [`update`](Self::update), their path searches meeting the
     /// `AiHintNode` points `hints` gives ([`crate::path_hints`]).
     pub fn update_with_hints(
@@ -7504,6 +7739,7 @@ impl People {
         lap.mark("people: pursuit");
         self.war(physics, threat, dt);
         self.chat(dt);
+        self.spread_casualty_panic();
         // The stimuli age, and the noise timers run down (0x822F38D8).
         self.stimuli.age(dt);
         self.noise.decay(dt);
@@ -7875,6 +8111,8 @@ impl People {
         let human = m2_assets::name_hash("Human");
         let kind = m2_assets::name_hash(m2_engine::durability::RAM_KIND);
         let mut killed = 0;
+        let her_car = self.her_car;
+        let mut deeds = Vec::new();
         for (car, &(at, velocity, (lo, hi), mass)) in cars.iter().enumerate() {
             let speed = velocity.length();
             if speed < RUN_OVER {
@@ -7898,6 +8136,18 @@ impl People {
                     });
                     if damage >= VEHICLE_HIT_GIVES_AWAY && !self.vehicle_hits.contains(&car) {
                         self.vehicle_hits.push(car);
+                    }
+                    // Her car's hit is a contact deed against their
+                    // faction (event 0; a person's contact counts whole).
+                    if her_car == Some(car)
+                        && let Some(f) = n.faction
+                    {
+                        deeds.push(Infraction::person(
+                            f,
+                            m2_engine::infractions::DAMAGE,
+                            p,
+                            n.spawn,
+                        ));
                     }
                     if n.hurt(damage, push) {
                         killed += usize::from(n.soldier);
@@ -7947,6 +8197,7 @@ impl People {
                 }
             }
         }
+        self.deeds.extend(deeds);
         killed
     }
 
@@ -8934,16 +9185,31 @@ impl People {
             npc.outfit = self.dress(kind, s);
             // Anchored by the scripts before they stood, else by their
             // spawner if it is of the type that anchors whom it sends
-            // (from the 360 code, 82243320: to its place, within 50 m).
-            npc.anchor = self.anchors.get(&s.entity).copied().or_else(|| {
-                self.spawner_slots
-                    .get(&s.entity)
-                    .filter(|slot| slot.kind == ANCHORING_SPAWNER)
-                    .map(|_| Anchor {
-                        at: s.position,
-                        radius: SPAWNER_RADIUS,
+            // (from the 360 code, 82243320: to its place, within 50 m),
+            // else by their layer's or template's `Anchor` (0x822D7310:
+            // to where they stand, within `AnchorDist`).
+            npc.anchor = self
+                .anchors
+                .get(&s.entity)
+                .copied()
+                .or_else(|| {
+                    self.spawner_slots
+                        .get(&s.entity)
+                        .filter(|slot| slot.kind == ANCHORING_SPAWNER)
+                        .map(|_| Anchor {
+                            at: s.position,
+                            radius: SPAWNER_RADIUS,
+                        })
+                })
+                .or_else(|| {
+                    self.layer_anchors.get(&s.entity).map(|&radius| {
+                        npc.anchor_reset = self.layer_anchor_resets.get(&s.entity).copied();
+                        Anchor {
+                            at: s.position,
+                            radius,
+                        }
                     })
-            });
+                });
             // Made in the air with a gravity scale (a paratrooper): falling
             // from where they were made, pulled that much of their
             // template's `Gravity`.
@@ -10200,6 +10466,39 @@ pub(crate) mod tests {
         assert_eq!(anchor_of(10), None);
     }
 
+    // A placed soldier whose layer (or template) gives an `Anchor` is held
+    // within its `AnchorDist` of where he stands (0x822D7310); the
+    // scripts' `Ai.Anchor` comes first.
+    #[test]
+    fn a_layer_anchor_holds_a_placed_soldier_about_his_place() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let point = |entity, x| SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(10.0),
+            ..spawn(entity, "spawner", x)
+        };
+        let spawns = [point(11, 20.0), point(12, 30.0), point(13, 40.0)];
+        people.layer_anchors.insert(11, 0.0);
+        people.layer_anchors.insert(13, 5.0);
+        assert!(people.anchor(13, Some(Vec3::new(1.0, 0.0, 2.0)), 8.0));
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+        let anchor_of = |e| {
+            people
+                .npcs
+                .iter()
+                .find(|n| n.spawn == Some(e))
+                .unwrap()
+                .anchor
+        };
+        let a = anchor_of(11).expect("anchored by its layer");
+        assert_eq!((a.at, a.radius), (spawns[0].position, 0.0));
+        assert_eq!(anchor_of(12), None);
+        let s = anchor_of(13).expect("the scripts' anchor");
+        assert_eq!(s.radius, 8.0);
+    }
+
     #[test]
     fn as_many_pass_by_as_the_zone_asks() {
         let mut physics = ground();
@@ -11412,6 +11711,34 @@ pub(crate) mod tests {
         assert!(boarded_at.is_some_and(|s| s < 4.0), "{boarded_at:?}");
     }
 
+    // A guard at ease facing north hears something to his east: his
+    // danger sector there turns him to face it (a `face` goal, 0.4), which
+    // ends once he faces it; an alert one is not turned.
+    #[test]
+    fn a_guard_at_ease_turns_to_face_what_happened() {
+        use m2_engine::ai_goals::GoalKind;
+        let at = Vec3::new(0.0, 1.0, 0.0);
+        let mut n = Npc::new(0, &rig(), at, 0.0, Brain::Post { facing: 0.0 }, Some(1));
+        n.danger
+            .note(Vec3::new(20.0, 0.0, 0.0), m2_engine::danger::NOTE);
+        n.look_at_danger(at, false, 0.1);
+        let g = *n.goals.acting().unwrap();
+        assert_eq!((g.kind, g.priority), (GoalKind::Face, 0.4));
+        assert_eq!(g.position, Some(at + Vec3::new(1000.0, 0.0, 0.0)));
+        let turn = n.scan_facing(at).unwrap();
+        assert!((turn - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{turn}");
+        n.facing = turn;
+        n.look_at_danger(at, false, 0.1);
+        assert!(n.goals.list.iter().all(|g| g.kind != GoalKind::Face));
+        // Alert, he is not turned.
+        let mut n = Npc::new(0, &rig(), at, 0.0, Brain::Post { facing: 0.0 }, Some(1));
+        n.alert = true;
+        n.danger
+            .note(Vec3::new(20.0, 0.0, 0.0), m2_engine::danger::NOTE);
+        n.look_at_danger(at, false, 0.1);
+        assert!(n.goals.acting().is_none());
+    }
+
     #[test]
     fn measure_soldiers_top_goals() {
         let physics = ground();
@@ -12134,6 +12461,129 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn her_deeds_against_things_count_by_their_value_and_hijacks_spare_friends() {
+        use m2_engine::infractions::{DAMAGE, DESTROY, HIJACK, Kind, Victim};
+        let mut people = People::default();
+        for x in [5.0, 10.0] {
+            let idle = Brain::Wander {
+                home: Vec3::ZERO,
+                target: Vec3::ZERO,
+                wait: 10.0,
+            };
+            let mut n = Npc::new(0, &rig(), Vec3::new(x, 0.0, 0.0), 0.0, idle, None);
+            n.faction = Some("Oil");
+            people.npcs.push(n);
+        }
+        // The second likes her.
+        people.npcs[1].her_attitude = Some(m2_engine::ai_target::Attitude(60.0));
+        let deed = |event, amount, target| Infraction {
+            faction: "Oil",
+            event,
+            amount,
+            target,
+            at: Vec3::ZERO,
+            heard: 40.0,
+            victim: None,
+            witnesses: 0,
+        };
+        let empty = Victim::Unvalued { ridden: false };
+        // An empty truck with no value: hitting it is nothing, wrecking
+        // it a fifth.
+        people.object_deed(deed(DAMAGE, 1.0, empty));
+        people.object_deed(deed(DESTROY, 1.0, empty));
+        // A building worth 1, and a hijack.
+        people.object_deed(deed(DESTROY, 1.0, Victim::Valued(1.0)));
+        people.object_deed(deed(HIJACK, 1.0, Victim::Unvalued { ridden: true }));
+        people.witness();
+        let [a, b] = &people.npcs[..] else {
+            unreachable!()
+        };
+        assert_eq!(a.tally.get(Kind::DamageObject), (0, 0.0));
+        let (n, amount) = a.tally.get(Kind::DestroyObject);
+        assert_eq!(n, 2);
+        assert!((amount - 1.2).abs() < 1e-5);
+        assert_eq!(a.tally.get(Kind::Hijack), (1, 1.0));
+        assert_eq!(b.tally.get(Kind::Hijack), (0, 0.0), "a friend lets it go");
+        assert_eq!(b.tally.get(Kind::DestroyObject).0, 2);
+        let told: Vec<_> = people
+            .take_infractions()
+            .iter()
+            .map(|i| (i.kind(), i.witnesses))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (Kind::DamageObject, 0),
+                (Kind::DestroyObject, 2),
+                (Kind::DestroyObject, 2),
+                (Kind::Hijack, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn her_deeds_are_tallied_by_the_victims_faction_within_hearing() {
+        use m2_engine::infractions::Kind;
+        let stroll = || Brain::Wander {
+            home: Vec3::ZERO,
+            target: Vec3::ZERO,
+            wait: 10.0,
+        };
+        let mut people = People::default();
+        // The victim in the car's path, and OC people 30, 45 and 60 m off,
+        // and a Chinese one 5 m off.
+        for (x, f) in [
+            (0.3, "Oil"),
+            (30.0, "Oil"),
+            (45.0, "Oil"),
+            (60.0, "Oil"),
+            (5.0, "Chi"),
+        ] {
+            let at = if x < 1.0 {
+                Vec3::new(x, 0.0, 1.5)
+            } else {
+                Vec3::new(x, 0.0, 0.0)
+            };
+            let mut n = Npc::new(0, &rig(), at, 0.0, stroll(), None);
+            n.landed = true;
+            n.faction = Some(f);
+            people.npcs.push(n);
+        }
+        let bounds = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 1.5, 2.0));
+        let car = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 10.0), bounds, 1000.0);
+        // Not her car: the hit is no deed of hers.
+        people.traffic(&[car], None);
+        assert!(people.deeds.is_empty());
+        // Her car: the hit (event 0) is heard from 50 m, the death
+        // (event 1) from 40 m.
+        let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 1.5), 0.0, stroll(), None);
+        n.landed = true;
+        n.faction = Some("Oil");
+        people.npcs[0] = n;
+        people.her_car = Some(0);
+        people.traffic(&[car], None);
+        assert!(!people.npcs[0].alive);
+        people.pursue(0.1);
+        let tallies: Vec<_> = people.npcs.iter().map(|n| n.tally).collect();
+        assert_eq!(tallies[1].get(Kind::DamagePerson), (1, 1.0));
+        assert_eq!(tallies[1].get(Kind::DestroyPerson), (1, 1.0));
+        assert_eq!(tallies[1].total(), 2.0);
+        assert_eq!(tallies[2].total(), 1.0, "45 m: the hit only");
+        assert_eq!(tallies[3].deeds(), 0, "60 m: neither");
+        assert_eq!(tallies[4].deeds(), 0, "another faction");
+        let inf = people.take_infractions();
+        assert_eq!(
+            inf.iter()
+                .map(|i| (i.kind(), i.witnesses))
+                .collect::<Vec<_>>(),
+            [(Kind::DamagePerson, 2), (Kind::DestroyPerson, 1)]
+        );
+        // Her deeds are told once.
+        people.pursue(0.1);
+        assert!(people.take_infractions().is_empty());
+    }
+
+    #[test]
     fn cars_knock_people_flying_and_the_rest_dive_aside() {
         let stroll = || Brain::Wander {
             home: Vec3::ZERO,
@@ -12412,6 +12862,27 @@ pub(crate) mod tests {
             n.sees(&physics, Vec3::new(0.0, 1.6, 27.0), false),
             "this side of it"
         );
+    }
+
+    // 0x822F3F70: a person is seen at their stance height (1.6 m), so a
+    // 1.45 m wall that hides their chest from him does not hide them.
+    #[test]
+    fn a_person_is_seen_at_their_stance_height_over_a_low_wall() {
+        let mut physics = ground();
+        let shape = CollisionShape::cuboid(Vec3::new(5.0, 0.725, 0.2));
+        physics.add_static(
+            StaticKey::Cell(3),
+            &shape,
+            Vec3::new(0.0, 0.725, 8.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+        n.character.position = Vec3::ZERO;
+        let feet = Vec3::new(0.0, 0.0, 10.0);
+        assert!(!n.sees_past(&physics, feet + Vec3::Y * CHEST, true, None));
+        assert!(n.sees_past(&physics, feet + Vec3::Y * SEEN_FROM, true, None));
     }
 
     // 0x822E53C0: a path sent by the scripts goes into the mover's trail
@@ -12919,6 +13390,50 @@ pub(crate) mod tests {
         assert!(people.npcs[0].chat_ready >= 10.0);
         people.chat(0.1);
         assert!(people.npcs[0].chat.is_none(), "not again at once");
+    }
+
+    // 0x82301990: a casualty spreads panic within 10 m; up again, the
+    // casualty panics too.
+    #[test]
+    fn a_civilian_casualty_panics_those_near_and_runs_once_up() {
+        let civ = |x: f32| {
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(x, 0.0, 0.0),
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(4),
+            );
+            n.hp = 1000.0;
+            n.soldier = false;
+            n.faction = None;
+            n
+        };
+        let mut people = People {
+            npcs: vec![civ(0.0), civ(8.0), civ(15.0)],
+            ..Default::default()
+        };
+        people.npcs[0].hurt(120.0, Vec3::new(0.0, 0.0, 3.0));
+        // Knocked down on the next update ([`People::casualties_down`]).
+        people.casualties_down(&mut m2_game::script_math::EngineRng::default());
+        assert!(people.npcs[0].down.is_some());
+        people.spread_casualty_panic();
+        assert!(people.npcs[1].flees(), "8 m off: panics");
+        assert!(!people.npcs[2].flees(), "15 m off: calm");
+        // Up again, they run from where the hit came from (behind them).
+        let n = &mut people.npcs[0];
+        assert!(!n.flees());
+        for _ in 0..60 * 20 {
+            n.update_down(1.0 / 60.0);
+            if n.down.is_none() {
+                break;
+            }
+        }
+        assert!(n.down.is_none());
+        assert!(n.flees());
+        let (target, _) = n.flee.unwrap();
+        assert!(target.z > 0.0, "{target}");
     }
 
     /// A civilian's casualty meter (0x822D9990): hits that take it under
