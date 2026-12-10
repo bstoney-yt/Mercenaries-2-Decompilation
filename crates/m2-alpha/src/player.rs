@@ -40,6 +40,8 @@ pub const JENNIFER: HumanMotion = HumanMotion {
     capsule_radius: 0.4,
     capsule_height: 1.8,
     falls: on_foot::HERO_FALLS,
+    mass: 100.0,
+    strength: m2_engine::physics::CHARACTER_STRENGTH,
 };
 /// Seconds after take-off before touching the ground counts as landing.
 const MIN_AIR: f32 = 0.15;
@@ -915,6 +917,7 @@ impl Player {
     pub fn set_motion(&mut self, motion: HumanMotion) {
         self.motion = motion;
         self.character.gravity = motion.gravity;
+        self.character.strength = motion.strength;
         // Her template's standing capsule, feet to the full height.
         self.character.radius = motion.capsule_radius;
         self.character.height = motion.capsule_height.max(2.0 * motion.capsule_radius);
