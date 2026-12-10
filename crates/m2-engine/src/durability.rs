@@ -102,6 +102,16 @@ const PUSH_BY_SIZE: [(f32, f32); 12] = [
 /// schema's default, 0x823EF9F0).
 pub const LEAST_PUSH: f32 = 0.3;
 
+/// The level speed (m/s) a blast's push leaves a debris point at most
+/// (0x820BAEEC in `PhysAttach_UpdateAll` 0x8215C840).
+pub const POINT_LEVEL_CAP: f32 = 10.0;
+
+/// How long (s) a blast pushes bodies that come within its reach after it
+/// goes off (`Function_8215C110` sets +0x238 to 1.0; 0x8215C560 pushes
+/// while its age is under it, each body once): what it breaks off flies
+/// from it.
+pub const PUSH_LIFE: f32 = 1.0;
+
 /// A wrecked vehicle's launch, its speed along its random mostly-up way
 /// (m/s, 0x820BAEEC; the 360 adds `rand x [0x8380EB38]`, 0 in every
 /// Xenia read).
@@ -204,6 +214,30 @@ impl BlastPush {
             let at = Vec3::new(centre.x, bottom + step * extent.y, centre.z);
             ((away + Vec3::Y) * (push * (1.0 + step)), at)
         })
+    }
+
+    /// A debris point at `at` moving at `velocity` (m/s), pushed: its new
+    /// velocity.
+    ///
+    /// From the 360 code (`PhysAttach_UpdateAll` 0x8215C840, on every
+    /// point of the list 0x83174FD0 in the blast's first step,
+    /// 0x8215C560): the falloff is `1 - d / radius` with `d` the distance
+    /// from the blast's centre, held at least [`LEAST_PUSH`] (+0x230);
+    /// the point gains `MaxForce` (+0x22C) times it, with no size share or
+    /// 0.004, along the unit of `(away.x, 1, away.z)`, `away` the level
+    /// unit from the blast (none right over it). Then if it goes faster
+    /// than [`POINT_LEVEL_CAP`] across the ground, the whole velocity is
+    /// cut to that speed.
+    pub fn point(&self, at: Vec3, velocity: Vec3) -> Vec3 {
+        let d = at.distance(self.at);
+        let falloff = (1.0 - d / self.radius.max(0.01)).max(LEAST_PUSH);
+        let away = (at - self.at).with_y(0.0).normalize_or_zero();
+        let v = velocity + (away + Vec3::Y).normalize() * (self.force * falloff);
+        if v.with_y(0.0).length() > POINT_LEVEL_CAP {
+            v.normalize_or_zero() * POINT_LEVEL_CAP
+        } else {
+            v
+        }
     }
 
     pub fn throw(&self, lo: Vec3, hi: Vec3, fudge: f32) -> (Vec3, Vec3) {
@@ -866,6 +900,27 @@ pub struct Explosion {
     pub kind: u32,
 }
 
+/// The `DamageKey` most person templates (those with `_HumanPhysics`)
+/// give: from samples, all 297 give the same key (0x7A313866), the
+/// column a prop a person bumps into takes its crash by. 0 with none.
+pub fn person_key(db: &Layer<'_>) -> u32 {
+    let keys = damage_keys(db);
+    let mut count: HashMap<u32, usize> = HashMap::new();
+    for id in crate::tuning::human_physics(db).keys() {
+        if let Some(&k) = keys.get(id) {
+            *count.entry(k).or_default() += 1;
+        }
+    }
+    count
+        .into_iter()
+        .max_by_key(|&(k, n)| (n, k))
+        .map_or(0, |(k, _)| k)
+}
+
+/// The `DamageKey` an object whose template names none has. From the 360
+/// code: `Object_DamageKey` 0x82398FC0 gives 0xED057225 then.
+pub const NO_DAMAGE_KEY: u32 = 0xED05_7225;
+
 /// Each template's `DamageKey` (name hash), by id, where it isn't 0.
 pub fn damage_keys(db: &Layer<'_>) -> HashMap<u32, u32> {
     let t = Table::new(db, "DamageKey");
@@ -934,6 +989,31 @@ pub fn explosions(db: &Layer<'_>) -> HashMap<u32, Explosion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point beside a blast is pushed out and up by `MaxForce` times
+    /// the falloff, held to 10 m/s across the ground (0x8215C840).
+    #[test]
+    fn a_blast_pushes_a_debris_point_out_and_up_capped() {
+        let push = BlastPush {
+            at: Vec3::ZERO,
+            radius: 10.0,
+            force: 4.0,
+        };
+        // 5 m out: falloff 0.5, push 2 along (1, 1, 0) / sqrt 2.
+        let v = push.point(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO);
+        let k = 2.0 / 2f32.sqrt();
+        assert!((v - Vec3::new(k, k, 0.0)).length() < 1e-5, "{v}");
+        // Past the radius: the least push, 0.3 of it.
+        let v = push.point(Vec3::new(0.0, 0.0, 20.0), Vec3::ZERO);
+        assert!((v.length() - 4.0 * LEAST_PUSH).abs() < 1e-5, "{v}");
+        // A hard push: the whole velocity cut to 10 m/s.
+        let hard = BlastPush {
+            force: 1000.0,
+            ..push
+        };
+        let v = hard.point(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO);
+        assert!((v.length() - POINT_LEVEL_CAP).abs() < 1e-4, "{v}");
+    }
 
     // A car's death launch: 10 m/s along (rx, 4, rz) made a unit, 2 m/s
     // level and square to it; with no level part, straight up and no kick.

@@ -51,7 +51,7 @@ use std::collections::HashMap;
 
 use m2_engine::physics::{CableId, LINK_MASS, LINK_RADIUS, frame_steps};
 use m2_engine::winch::{
-    Change, ConnectPoint, MAGNET_WAIT, MagnetCandidate, Winch, WinchParams, WinchState,
+    Change, ConnectPoint, DEPLOY_RAY, MAGNET_WAIT, MagnetCandidate, Winch, WinchParams, WinchState,
 };
 use m2_engine::{Physics, VehicleId};
 use m2_math::glam::Vec3;
@@ -69,6 +69,9 @@ pub struct HeliWinch {
     cargo: Option<VehicleId>,
     /// How long it has hung empty while out (+0x168), s.
     empty: f32,
+    /// The cargo it has let go of since [`Winches::take_dropped`] last
+    /// asked (0x82195FF8).
+    dropped: Vec<VehicleId>,
 }
 
 /// Something a winch might take: a vehicle in play, its `ConnectPoint`s
@@ -105,7 +108,17 @@ impl Winches {
             cable: None,
             cargo: None,
             empty: 0.0,
+            dropped: Vec::new(),
         });
+    }
+
+    /// The cargo the winches have let go of since last asked: each lands
+    /// [`m2_engine::winch::DROP_CRASH_SCALE`] times as hard, once (0x82195FF8).
+    pub fn take_dropped(&mut self) -> Vec<VehicleId> {
+        self.by_vehicle
+            .values_mut()
+            .flat_map(|w| std::mem::take(&mut w.dropped))
+            .collect()
     }
 
     /// Model `model`'s nodes, looked up once by `find`.
@@ -187,6 +200,7 @@ impl Winches {
         let (n, each) = frame_steps(dt);
         for _ in 0..n {
             for (&id, w) in &mut self.by_vehicle {
+                w.winch.ground_below = ground_below(physics, id, w);
                 let c = w.winch.step_state(each);
                 apply(physics, id, w, c);
                 if let Some(taken) = magnet(physics, id, w, cargo) {
@@ -210,6 +224,25 @@ impl Winches {
     }
 }
 
+/// 0x821962B8's ray before its first links go out: anything solid but the
+/// helicopter itself from [`DEPLOY_RAY`]'s 0.1 m above its bone to 1.0 m
+/// below it. Cast only while no link is out and it would pay out.
+fn ground_below(physics: &Physics, id: VehicleId, w: &HeliWinch) -> bool {
+    if w.winch.links > 0 || !matches!(w.winch.state, WinchState::Deployed | WinchState::Deploying) {
+        return false;
+    }
+    let Some(bone) = physics
+        .vehicle_transform(id)
+        .map(|t| t.transform_point3(w.at))
+    else {
+        return false;
+    };
+    let (above, below) = DEPLOY_RAY;
+    physics
+        .cast_ray_past(bone + Vec3::Y * above, Vec3::NEG_Y, above + below, id)
+        .is_some()
+}
+
 /// 0x82197710's own test before it looks.
 fn ready(w: &HeliWinch) -> bool {
     matches!(w.winch.state, WinchState::Deployed | WinchState::Deploying)
@@ -224,8 +257,9 @@ fn let_go(physics: &mut Physics, w: &mut HeliWinch) {
     if let Some(cable) = w.cable {
         physics.cable_detach(cable);
     }
-    if w.cargo.take().is_some() {
+    if let Some(cargo) = w.cargo.take() {
         w.empty = 0.0;
+        w.dropped.push(cargo);
     }
     w.winch.cargo = false;
 }
@@ -405,6 +439,39 @@ mod tests {
         assert_eq!(p.cable_links(ws.by_vehicle[&id].cable.unwrap()), 4);
     }
 
+    /// A helicopter's winch, its bone 1 m under it (39 m up), set to
+    /// deploy over flat ground whose top is `clear` metres under the
+    /// bone; its state and links out after a second.
+    fn deploy_over_ground(clear: f32) -> (Option<WinchState>, usize) {
+        let mut p = Physics::new();
+        let id = heli(&mut p);
+        let top = 39.0 - clear;
+        p.add_static(
+            m2_engine::StaticKey::Object(1),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(20.0, 0.5, 20.0)),
+            Vec3::new(0.0, top - 0.5, 0.0),
+            m2_math::glam::Quat::IDENTITY,
+        );
+        p.step_frame(1.0 / 60.0);
+        let mut ws = Winches::default();
+        ws.add(id, params(), Vec3::new(0.0, -1.0, 0.0));
+        ws.by_vehicle.get_mut(&id).unwrap().winch.press_deploy();
+        for _ in 0..60 {
+            ws.step(&mut p, 1.0 / 60.0, &[]);
+            p.step_frame(1.0 / 60.0);
+        }
+        (ws.state(id), ws.by_vehicle[&id].winch.links)
+    }
+
+    // 0x821962B8: the ray from 0.1 m above the bone to 1.0 m below it.
+    #[test]
+    fn a_winch_over_the_ground_stays_in_and_one_clear_of_it_pays_out() {
+        assert_eq!(deploy_over_ground(0.8), (Some(WinchState::Retracted), 0));
+        let (state, links) = deploy_over_ground(1.2);
+        assert_ne!(state, Some(WinchState::Retracted));
+        assert!(links > 2, "{links} links out");
+    }
+
     #[test]
     fn the_magnet_takes_what_hangs_under_the_hook_by_its_box_s_top() {
         let mut p = Physics::new();
@@ -459,10 +526,14 @@ mod tests {
         assert!(!ws.told(9, false));
         assert_eq!(ws.carrier_of(load2), Some(id));
         assert!(ws.by_vehicle[&id].winch.cargo);
-        // Let go: the time hung empty starts again.
+        // Let go: the time hung empty starts again, and what it let go
+        // of is told once (0x82195FF8's mark for its landing).
+        assert!(ws.take_dropped().is_empty());
         ws.detach(&mut p, id);
         assert_eq!(ws.carrier_of(load2), None);
         assert_eq!(ws.by_vehicle[&id].empty, 0.0);
+        assert_eq!(ws.take_dropped(), vec![load2]);
+        assert!(ws.take_dropped().is_empty());
         // A helicopter is never taken.
         let cargo = [Cargo {
             id: load2,

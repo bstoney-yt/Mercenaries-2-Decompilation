@@ -165,6 +165,9 @@ pub struct Settings {
     /// shown again, nothing in the alpha's drawing follows them.
     pub detail: f64,
     pub advanced: [f64; 8],
+    /// The Key Names row's setting ([`crate::prompt_row`], ours): prompts
+    /// name the keys in place of the game's pictures.
+    pub key_prompts: bool,
 }
 
 /// The front end movie's own starting values for its Graphic Detail and
@@ -199,6 +202,7 @@ impl Default for Settings {
             pad_table: PadTable::default(),
             detail: DETAIL,
             advanced: ADVANCED,
+            key_prompts: false,
         }
     }
 }
@@ -461,6 +465,18 @@ impl Native {
     /// `videoModeVar`, true for wide), kept with the rest on `pauseSave`.
     pub fn set_wide(&mut self, wide: bool) {
         self.wide = wide;
+    }
+
+    /// The Key Names row's setting as the menu has it now.
+    pub fn key_prompts(&self) -> bool {
+        self.settings.key_prompts
+    }
+
+    /// The Key Names row picked `on`: kept at once, as play's settings
+    /// (the movie's own Accept never hears of it).
+    pub fn set_key_prompts(&mut self, on: bool) {
+        self.settings.key_prompts = on;
+        self.news.settings = Some(self.settings.clone());
     }
 
     /// A movie (re)started: it is set up again.
