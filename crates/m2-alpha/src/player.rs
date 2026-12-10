@@ -40,6 +40,8 @@ pub const JENNIFER: HumanMotion = HumanMotion {
     capsule_radius: 0.4,
     capsule_height: 1.8,
     falls: on_foot::HERO_FALLS,
+    mass: 100.0,
+    strength: m2_engine::physics::CHARACTER_STRENGTH,
 };
 /// Seconds after take-off before touching the ground counts as landing.
 const MIN_AIR: f32 = 0.15;
@@ -915,6 +917,8 @@ impl Player {
     pub fn set_motion(&mut self, motion: HumanMotion) {
         self.motion = motion;
         self.character.gravity = motion.gravity;
+        self.character.strength = motion.strength;
+        self.character.mass = motion.mass;
         // Her template's standing capsule, feet to the full height.
         self.character.radius = motion.capsule_radius;
         self.character.height = motion.capsule_height.max(2.0 * motion.capsule_radius);
@@ -2722,11 +2726,12 @@ impl Player {
         self.camera_distance = distance;
     }
 
-    /// Chase camera for a vehicle at `transform` rigged as `rig`, rolling
-    /// at `speed` m/s: turns `look`, and (unless it follows the aim) drifts
+    /// Chase camera for a vehicle at `transform` rigged as `rig`, moving
+    /// at `velocity` (m/s, world): turns `look`, and (unless it follows the aim) drifts
     /// back behind the vehicle's heading once it is moving and the mouse
     /// has been still for a moment, so you can look around.
-    pub fn chase(&mut self, transform: Mat4, rig: ChaseRig, look: Vec2, speed: f32, dt: f32) {
+    pub fn chase(&mut self, transform: Mat4, rig: ChaseRig, look: Vec2, velocity: Vec3, dt: f32) {
+        let speed = velocity.length();
         let f = transform.transform_vector3(Vec3::Z);
         let heading = f.x.atan2(f.z);
         if self.chase_target.is_none() {
@@ -2775,9 +2780,14 @@ impl Player {
                 > m2_engine::pad_camera::CAR_RATES[0]
                     * m2_engine::pad_camera::CAR_YAW_THRESHOLD
                     * dt;
-            self.yaw = self
-                .car_follow
-                .step(preset, self.yaw, heading, speed, held, dt);
+            self.yaw = self.car_follow.step(
+                preset,
+                self.yaw,
+                heading,
+                [velocity.x, velocity.z],
+                held,
+                dt,
+            );
         } else if !rig.follows_aim && self.look_still > CHASE_HOLD && speed.abs() > 2.0 {
             let mut turn = (heading - self.yaw).rem_euclid(std::f32::consts::TAU);
             if turn > std::f32::consts::PI {
@@ -3115,13 +3125,19 @@ mod tests {
         // crosshair sits above the camera's line.
         let mut p = Player::new(0.0, 0.0, 0.0, None);
         let turned = Mat4::from_rotation_y(2.0);
-        p.chase(turned, rig, Vec2::ZERO, 0.0, 1.0 / 60.0);
+        p.chase(turned, rig, Vec2::ZERO, Vec3::ZERO, 1.0 / 60.0);
         assert!((p.yaw - 2.0).abs() < 1e-5, "{}", p.yaw);
         assert!((p.pitch + 0.15).abs() < 1e-5);
         assert!(p.aim_forward().y - p.camera_forward().y > 0.1);
         // The mouse turns it, and it stays turned.
         for _ in 0..120 {
-            p.chase(turned, rig, Vec2::new(0.005, 0.0), 10.0, 1.0 / 60.0);
+            p.chase(
+                turned,
+                rig,
+                Vec2::new(0.005, 0.0),
+                turned.transform_vector3(Vec3::Z) * 10.0,
+                1.0 / 60.0,
+            );
         }
         assert!((p.yaw - 2.6).abs() < 1e-3, "{}", p.yaw);
         // On foot again, the crosshair sits a little higher still.
