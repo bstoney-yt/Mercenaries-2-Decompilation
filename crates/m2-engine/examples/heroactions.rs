@@ -79,6 +79,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ("Upright", "Jump"),
                 ("InAir", "Jump"),
                 ("Upright", "Die"),
+                ("Upright", "ReloadIdle"),
+                ("Upright", "ReloadRun"),
             ]);
             for (stance, action) in named {
                 let h = table::action_handle(&actions, stance, action);

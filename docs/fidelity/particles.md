@@ -27,7 +27,7 @@ now given to these functions in the project's Ghidra database
 | Ground about the camera (kind 7), terrain (kind 6), about the camera (kinds 2, 3) | 0x821D98B8 | yes |
 | Run time `Duration ± DurationVar` | 0x821D7B10 | partly: see the checklist |
 | Rate from the object's speed, strength, inherited velocity | 0x821DBE70, 0x821DEBE0 | yes for speed and inherited velocity (`ParticlesPerMeter`, `INHERIT_VEL`); strength is always 1 |
-| Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | partly: `attach` and `follow` (whole transform). Vehicle part effects and exhaust ride on their vehicle; hardpoints by name, bones and animation events are not wired yet |
+| Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | partly: `attach` and `follow` (whole transform). Vehicle part effects and exhaust ride on their vehicle; hardpoints by name, bones and state verbs are not wired yet |
 | Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | no |
 | Keyed emitter transform | 0x821E0A88 | no (read once) |
 
@@ -238,23 +238,18 @@ follows what it is attached to through the general link table
   the template may first be swapped by a per-object table (0x83655494,
   not ported). `StopEmitter` (0x82334298 → 0x8222FD78) queues every
   linked child of that template for removal.
-- **Animation events** (`AnimEvent_SpawnEffect` 0x82230030) start an
-  effect at a bone of the playing animation and link it. When the bone
-  is missing and its name hash is 0x15C02DA4, nothing starts. Traced.
-  It is reached through a table, not by a direct call, and reads five
-  values from an event stack (bone, alternative bone, template, a value
-  passed on, a flag). The PC clips' own events (`evnt`) carry no effect:
-  a survey of every clip in `vz.wad` (2026-12-02) found only the
-  categories none, `camera`, `magazinea`, `sound`, `sound_surface`,
-  `sound_suface`, `sound_weapon` and `vo`. So what feeds 0x82230030 is
-  still open. The clip-event queue map (0x83209A20, seven readers,
-  `docs/fidelity/animation-events.md`, PR #1017) rules the clip events
-  out: no reader of that queue starts an effect. The uncategorised
-  events go to the person's driver (jump, doors) or
-  `WeaponUser_OnMessage` 0x82280930 (fire, reload, grenade, flare),
-  `meleebash` to 0x8222B1A0, and the rest to sound, VO, the cameras and
-  Lua `AnimationEvent`. The five-value event stack points at another
-  caller (the Lua or reflection event path is the next place to look).
+- **A model state's `CreateObject`** (0x82230030, once labelled
+  `AnimEvent_SpawnEffect`) makes an object at a bone of the model and
+  links it. When the bone is missing and its name hash is 0x15C02DA4,
+  nothing starts. Traced. It is not reached by animation events: it is
+  the handler of the state-machine verb 0xC6E8AFA8 (`CreateObject`,
+  `m2_assets::model`), entered with the other verbs (`SetState`
+  0x9B31491A, `StartEmitter` 0x3347914F, `StopEmitter` 0x687C78C5,
+  `SendDamage` 0x82D1E93C, `SendMessage` 0xBA20F82C) into the verb map
+  0x83567F88 by 0x8222E480 (traced 2026-12-10). Its five operands are
+  the ones a state's command gives it. The PC clips carry no effect
+  events (survey of every clip in `vz.wad`, 2026-12-02), so nothing
+  in a clip starts an effect.
 - **At a hit** (`Effect_SpawnAtPointNormal` 0x821DD438): a transform is
   built from the normal and the effect is made there, unattached.
   Traced.
@@ -409,7 +404,7 @@ reach.
 | 0x8222FA68 | `Effect_StartOnHardpoint` | Linked effect, mesh set-up |
 | 0x8222FD78 | `Effect_StopOnObject` | Remove an object's effects of a template |
 | 0x8222FF58 | `Link_MovePendingChildren` | Move waiting link records to a new object |
-| 0x82230030 | `AnimEvent_SpawnEffect` | Effect at a bone from an animation event |
+| 0x82230030 | `StateOp_CreateObject` | A model state's `CreateObject` verb: an object at a bone (once labelled `AnimEvent_SpawnEffect`) |
 | 0x8241E720 | `Hardpoint_WorldTransform` | Object's model, then 0x8241E7C8; 0 if none |
 | 0x8241E7C8 | `Hardpoint_Find` | Model node by name, else skeleton bone, else 0 |
 | 0x82429658 | `Model_NodeByName` | Name hash to node index (−1 when absent) |
