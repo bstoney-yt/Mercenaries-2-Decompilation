@@ -46,9 +46,11 @@
 //! From the 360 code: each pursuit tick, a car or tank more than 200 m
 //! from her, or a boat more than 400 m, is taken off the pursuit and
 //! removed (`Pursuer_CheckRange` 0x82236588,
-//! [`m2_engine::pursuit_units`]). Invented: once the pursuit is over a car
-//! stops (0x822AA568); one still out within its leash is taken out of play
-//! past [`crate::gunships::VANISH`] from her, as the gunships are.
+//! [`m2_engine::pursuit_units`]). The leash is run whether a pursuit is
+//! under way or not (0x822371F8 calls the check each tick its units'
+//! resources are in), so it is also what takes them out of play once the
+//! pursuit is over. Invented: once the pursuit is over a car stops
+//! (0x822AA568).
 
 use std::collections::HashSet;
 
@@ -854,8 +856,7 @@ impl Pursuers {
     /// as soon as its vehicle has loaded, moving as it comes; then its
     /// driver at her (at `her`, moving `her_velocity`, `in_vehicle` or on
     /// foot) and its gunners asking to fire ([`shots`](Self::shots)).
-    /// Returns the scene vehicles to drop (wrecked, or stopped past
-    /// `vanish` from her).
+    /// Returns the scene vehicles to drop (wrecked, or off the leash).
     #[allow(clippy::too_many_arguments)]
     pub fn drive(
         &mut self,
@@ -865,7 +866,6 @@ impl Pursuers {
         her_velocity: Vec3,
         in_vehicle: bool,
         she: Her,
-        vanish: f32,
         labels: impl Fn(&ParkedVehicle) -> Vec<u32>,
         hints: Hints<'_>,
         dt: f32,
@@ -965,11 +965,6 @@ impl Pursuers {
                     p.kind.table_name(),
                     p.entity
                 );
-                self.gone.insert(p.entity);
-                drop.push(i);
-                continue;
-            }
-            if p.leaving && d > vanish {
                 self.gone.insert(p.entity);
                 drop.push(i);
                 continue;

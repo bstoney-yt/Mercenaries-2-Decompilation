@@ -1290,6 +1290,8 @@ pub struct MissionLink {
     pursuit_counts: Option<crate::reinforce::Counts>,
     /// The factions' pursuit lists of units ([`crate::gunships::Lists`]).
     pursuit_lists: Option<crate::gunships::Lists>,
+    /// A custom pursuit's own lists, while one is under way.
+    custom_lists: Option<crate::reinforce::CustomLists>,
     reinforcements: crate::reinforce::Reinforcements,
     /// `--paradrop-check` ([`crate::paradrop_check`]).
     paradrop_check: Option<crate::paradrop_check::Check>,
@@ -1519,6 +1521,7 @@ impl MissionLink {
             squads: None,
             pursuit_counts: None,
             pursuit_lists: None,
+            custom_lists: None,
             reinforcements: crate::reinforce::Reinforcements::default(),
             paradrop_check: None,
             drop_zones: crate::drop_zones::DropZones::default(),
@@ -3496,9 +3499,55 @@ impl MissionLink {
                 let level = level.split(',').next().unwrap_or(level);
                 clock.level = level.trim().parse().unwrap_or(0);
             }
+            // A custom pursuit sends from its own lists and counts, by her
+            // state alone ([`m2_game::api::CustomPursuit`], 0x822371F8):
+            // its lists shuffled when it starts.
+            let custom = clock
+                .custom
+                .then(|| {
+                    let w = mission.world().borrow();
+                    w.pursuit
+                        .custom
+                        .clone()
+                        .map(|c| (w.pursuit.custom_serial, c))
+                })
+                .flatten();
+            match &custom {
+                Some((serial, c)) => {
+                    if self
+                        .custom_lists
+                        .as_ref()
+                        .is_none_or(|l| l.serial != *serial)
+                    {
+                        let mut seed = game.pursuers.random();
+                        self.custom_lists =
+                            Some(crate::reinforce::CustomLists::new(*serial, c, || {
+                                seed = (seed * 7919.17 + 0.123).fract();
+                                seed
+                            }));
+                        eprintln!(
+                            "pursuit: custom lists ({} templates) for {:?}",
+                            c.lists.iter().flatten().map(Vec::len).sum::<usize>(),
+                            faction
+                        );
+                    }
+                }
+                None => self.custom_lists = None,
+            }
+            let custom = custom.map(|(_, c)| c);
+            // How many of a kind (its table name and index) are wanted out.
+            let want = |f: &str, standing: crate::reinforce::Standing, name: &str, index: usize| {
+                match &custom {
+                    Some(c) => c.wanted(standing.index(), index),
+                    None => counts.units(f, standing, name, clock.level.max(0) as usize),
+                }
+            };
             let wanted = faction.map(|f| {
                 let standing = pursuit_standing(game, her);
-                let n = counts.helicopters(f, standing, clock.level.max(0) as usize);
+                let n = match &custom {
+                    Some(c) => c.wanted(standing.index(), 4),
+                    None => counts.helicopters(f, standing, clock.level.max(0) as usize),
+                };
                 (f, n)
             });
             // No helicopter while they are held back.
@@ -3525,8 +3574,11 @@ impl MissionLink {
                 let mut tries = 0;
                 while out < n && tries < 8 {
                     tries += 1;
-                    let Some(template) = lists.next(f, standing.table_name(), "Helicopter", level)
-                    else {
+                    let template = match self.custom_lists.as_mut() {
+                        Some(c) => c.next(standing.index(), 4),
+                        None => lists.next(f, standing.table_name(), "Helicopter", level),
+                    };
+                    let Some(template) = template else {
                         break;
                     };
                     out += 1;
@@ -3552,7 +3604,7 @@ impl MissionLink {
                     if !sends(index) {
                         continue;
                     }
-                    let n = counts.units(f, standing, kind.table_name(), level);
+                    let n = want(f, standing, kind.table_name(), index);
                     if n > game.pursuers.out(f, kind)
                         && game.pursuers.may_send(kind, standing)
                         && let Some(world) = game.scene.world.as_ref()
@@ -3574,10 +3626,14 @@ impl MissionLink {
                         } else {
                             game.pursuers.arrival(kind, at, forward, standing, r)
                         };
+                        let template = match self.custom_lists.as_mut() {
+                            Some(c) => c.next(standing.index(), index),
+                            None => self.pursuit_lists.as_mut().and_then(|l| {
+                                l.next(f, standing.table_name(), kind.table_name(), level)
+                            }),
+                        };
                         if let Some(arrival) = arrival
-                            && let Some(lists) = self.pursuit_lists.as_mut()
-                            && let Some(template) =
-                                lists.next(f, standing.table_name(), kind.table_name(), level)
+                            && let Some(template) = template
                         {
                             send_pursuit_car(game, kind, f, &template, arrival);
                         }

@@ -2377,7 +2377,6 @@ impl Game {
                     &mut self.scene.vehicles,
                     her,
                     her_velocity,
-                    crate::gunships::VANISH,
                     || {
                         seed = (seed * 7919.17).fract();
                         seed
@@ -2414,7 +2413,6 @@ impl Game {
                     her_velocity,
                     in_vehicle,
                     she,
-                    crate::gunships::VANISH,
                     |v| {
                         world
                             .index
