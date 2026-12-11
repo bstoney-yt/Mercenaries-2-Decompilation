@@ -334,6 +334,10 @@ const HUMAN_WALK: f32 = 0.4;
 const HUMAN_RUN: f32 = 1.0;
 const FLEE: f32 = 5.0;
 const FLEE_TIME: f32 = 6.0;
+/// A flight from a vehicle lasts at least this long (seconds): the 360's
+/// flight cap at the two nearest levels of detail (civilians.md), so that
+/// the 8 s block can pass and a part be drawn.
+const PANIC_FROM_TIME: f32 = 10.0;
 
 /// How far a civilian casualty's panic spreads, metres
 /// (`AIPed_FakeDead_Enter` 0x82301990).
@@ -709,6 +713,9 @@ pub struct FightClips {
     pub fall_light: Option<usize>,
     pub fall_heavy: Option<usize>,
     pub subdued: Option<usize>,
+    /// Cowering: kneeling down, the loop, getting up
+    /// ([`FightClips::COWER`]).
+    pub cower: [Option<usize>; 3],
     /// The two sides of a subdue: the taker's `Upright` `SubdueAttacker`
     /// and the one taken's `KnockedDown` `SubdueDefender`
     /// ([`FightClips::SUBDUE`], [`FightClips::SUBDUE_DEFENDER`]).
@@ -1070,6 +1077,13 @@ impl FightClips {
     pub const FALL_LIGHT: u32 = 0x580a_a328;
     pub const FALL_HEAVY: u32 = 0x1897_ecf1;
     pub const SUBDUED: u32 = 0xf550_757d;
+    /// A panicking passer-by cowering: `Upright` `CowerKneel` (handle
+    /// 87a1fcf0), `Cower` `Idle` (47ab5043, looped) and `Cower` `Getup`
+    /// (795a0891), their clips for no weapon (from samples: the stance
+    /// and action table, the on-foot table). The state table takes
+    /// `CowerKneel` to `Cower` `Idle` on `Complete`, and `Stand` to
+    /// `Getup`.
+    pub const COWER: [u32; 3] = [0xcf68_f8f5, 0x9c02_a371, 0xc9ef_c7ec];
     /// `Upright` `SubdueAttacker` (handle 1f5c7822) and `KnockedDown`
     /// `SubdueDefender` (f2a2998a): from samples, each handle's one
     /// on-foot row (anyone, anything held) gives one clip.
@@ -1167,6 +1181,7 @@ impl FightClips {
             fall_light: find(Self::FALL_LIGHT),
             fall_heavy: find(Self::FALL_HEAVY),
             subdued: find(Self::SUBDUED),
+            cower: Self::COWER.map(find),
             subdue: find(Self::SUBDUE),
             subdue_defender: find(Self::SUBDUE_DEFENDER),
         }
@@ -1509,6 +1524,7 @@ impl FightClips {
         .chain(self.crouch_gaits)
         .chain(self.aim_shuffles)
         .chain(self.crouch_shuffles)
+        .chain(self.cower)
         .flatten()
     }
 }
@@ -1731,6 +1747,10 @@ pub struct Npc {
     since_shot: f32,
     /// Running from gunfire: where to, and for how much longer.
     flee: Option<(Vec3, f32)>,
+    /// The flight's parts: run, run aside, cower ([`crate::ped_panic`]).
+    panic_parts: crate::ped_panic::PanicParts,
+    /// Getting up from a cower (`Cower` `Getup`): seconds left.
+    getting_up: f32,
     /// The point and radius they are held within, if any
     /// ([`m2_engine::ai_anchor`]): the scripts' (`Ai.Anchor`), or their
     /// spawner's.
@@ -2282,6 +2302,8 @@ impl Npc {
             in_view: true,
             since_shot: f32::INFINITY,
             flee: None,
+            panic_parts: crate::ped_panic::PanicParts::default(),
+            getting_up: 0.0,
             anchor: None,
             anchor_reset: None,
             alarm: None,
@@ -3173,6 +3195,10 @@ impl Npc {
         }
         let at = self.character.position;
         let away = (at - danger).with_y(0.0).normalize_or(Vec3::X);
+        if self.flee.is_none() {
+            self.panic_parts = crate::ped_panic::PanicParts::default();
+        }
+        self.panic_parts.panic();
         if let Some((target, left)) = &mut self.flee {
             let going = (*target - at).with_y(0.0).normalize_or_zero();
             if going.dot(away) > -0.2 {
@@ -3181,6 +3207,40 @@ impl Npc {
             }
         }
         self.flee = Some((at + away * FLEE * FLEE_TIME, FLEE_TIME));
+    }
+
+    /// Panics at something at `threat` coming at them at `velocity` (a
+    /// vehicle): the 360's `AIPed_PanicFrom`. They run aside, then wait
+    /// out the 8 s block, then run or cower ([`crate::ped_panic`]). The
+    /// flight lasts at least [`PANIC_FROM_TIME`].
+    pub fn panic_from(&mut self, threat: Vec3, velocity: Vec3) {
+        self.panic(threat);
+        if let Some((_, left)) = &mut self.flee {
+            *left = left.max(PANIC_FROM_TIME);
+            let at = self.character.position;
+            self.panic_parts.panic_from(at, threat, velocity);
+        }
+    }
+
+    /// The cower clip to show now, if they are cowering or getting up
+    /// from it: `Upright` `CowerKneel` once, then `Cower` `Idle` looped;
+    /// `Cower` `Getup` once after ([`FightClips::COWER`]).
+    fn cower_clip(&self) -> Option<(usize, bool)> {
+        let c = &self.clips;
+        if self.getting_up > 0.0 {
+            return c.cower[2].map(|g| (g, false));
+        }
+        let Some(crate::ped_panic::Part::Cower { since }) = self.panic_parts.part else {
+            return None;
+        };
+        let kneel = c.cower[0].map_or(0.0, |k| {
+            self.rig.clips.get(k).map_or(0.0, |b| b.info.duration)
+        });
+        if self.panic_parts.clock - since < kneel {
+            c.cower[0].map(|k| (k, false))
+        } else {
+            c.cower[1].map(|i| (i, true))
+        }
     }
 
     /// Moves them at `wanted` (m/s) for `dt`, but not out into water (the
@@ -4921,6 +4981,7 @@ impl Npc {
         self.scared_step(dt);
         let mut speed = self.push(HUMAN_WALK);
         let run = self.push(HUMAN_RUN);
+        let roll = rng.next();
         if let Some((target, left)) = &mut self.flee {
             *left -= dt;
             let to = (*target - at).with_y(0.0);
@@ -4940,6 +5001,39 @@ impl Npc {
                 speed = self.push(HUMAN_RUN);
                 wanted = to.normalize() * speed;
             }
+        }
+        // The flight's parts: running away is what is above; running
+        // aside goes 10 m sideways; cowering, or no part wanting to run,
+        // they stay put ([`crate::ped_panic`]).
+        let stepped = if self.flee.is_some() {
+            let s = self.panic_parts.step(dt, at, roll);
+            use crate::ped_panic::Part;
+            match self.panic_parts.part {
+                Some(Part::RunInPanic) => {}
+                Some(Part::RunInDir { to, .. }) => {
+                    let off = (to - at).with_y(0.0);
+                    wanted = if off.length() > 0.5 {
+                        off.normalize() * run
+                    } else {
+                        Vec3::ZERO
+                    };
+                }
+                Some(Part::Cower { .. }) | None => wanted = Vec3::ZERO,
+            }
+            s
+        } else if self.panic_parts != crate::ped_panic::PanicParts::default() {
+            self.panic_parts.end()
+        } else {
+            crate::ped_panic::Stepped::default()
+        };
+        if stepped.stood {
+            self.getting_up = self.clips.cower[2].map_or(0.0, |g| {
+                self.rig.clips.get(g).map_or(0.0, |b| b.info.duration)
+            });
+        }
+        if self.getting_up > 0.0 {
+            self.getting_up -= dt;
+            wanted = Vec3::ZERO;
         }
         let mut arrived = false;
         let mut glide = None;
@@ -5160,7 +5254,16 @@ impl Npc {
         // A soldier at ease (no foe) stands in the same standing mode:
         // his clips by the rifle he holds ([`Rig::for_character`]).
         let (standing, at_ease) = self.stand_step(gait, dt);
-        if let Some(c) = standing.filter(|_| at_ease) {
+        let cower = self.cower_clip();
+        if let Some((clip, looped)) = cower {
+            if self.rig.animator.current().map(|(c, _)| c) != Some(clip) {
+                if looped {
+                    self.rig.animator.play(clip);
+                } else {
+                    self.rig.animator.play_once(clip);
+                }
+            }
+        } else if let Some(c) = standing.filter(|_| at_ease) {
             let fresh = self.rig.animator.current().is_none_or(|(i, _)| i != c);
             self.rig.shuffling = false;
             self.rig.aim_legs = false;
@@ -5215,7 +5318,11 @@ impl Npc {
             );
         }
         // His number stands in for the game's entity handle (invented).
-        let rate = self.rig.play_rate(gait, moved, self.shooter);
+        let rate = if cower.is_some() {
+            1.0
+        } else {
+            self.rig.play_rate(gait, moved, self.shooter)
+        };
         lap.mark("person: steer and gait");
         self.rig.advance(dt * rate);
         lap.mark("person: animation");
@@ -8410,7 +8517,7 @@ impl People {
                 let side = (rel - heading * ahead).length();
                 if ahead > 0.0 && ahead < speed * DODGE_TIME && side < width + 1.5 {
                     let calm = n.flee.is_none();
-                    n.panic(centre + heading * ahead);
+                    n.panic_from(centre + heading * ahead, velocity);
                     // Getting out of a vehicle's way is the 360's
                     // `ThreatReaction` (request 0x24 from the AI's sense
                     // of a vehicle coming at them, 0x822E02A0), and
@@ -9135,6 +9242,34 @@ impl People {
                 .iter()
                 .filter(|(s, _)| !self.active.contains(&s.entity))
                 .count()
+    }
+
+    /// A retry load's transients (`World_RemoveTransients`, 0x82211670):
+    /// every passer-by goes, those about and those put out still to come
+    /// in, as the 360 removes every object its people placer made (flag
+    /// 0x40, set at 0x8226C3C4). Returns how many went.
+    pub fn remove_walkers(&mut self, physics: &mut Physics) -> usize {
+        // Those put out and not yet in (one in keeps its placed entry).
+        let mut gone = self
+            .placed
+            .iter()
+            .filter(|(s, _)| is_walker(s.entity) && !self.active.contains(&s.entity))
+            .count();
+        self.placed.retain(|(s, _)| !is_walker(s.entity));
+        let (active, following) = (&mut self.active, &mut self.following);
+        self.npcs.retain(|n| match n.spawn {
+            Some(id) if is_walker(id) => {
+                if let Some(doll) = n.ragdoll {
+                    physics.remove_ragdoll(doll);
+                }
+                active.remove(&id);
+                following.remove(&id);
+                gone += 1;
+                false
+            }
+            _ => true,
+        });
+        gone
     }
 
     /// A passer-by the people placer put out: they come in as a spawn.
@@ -10138,6 +10273,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_passer_by_nearly_run_over_steps_aside_then_waits_out_the_block() {
+        let physics = ground();
+        let mut rng = Rng::default();
+        let dt = 1.0 / 60.0;
+        let stroll = Brain::Wander {
+            home: Vec3::ZERO,
+            target: Vec3::ZERO,
+            wait: 10.0,
+        };
+        let mut n = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, stroll, None);
+        for _ in 0..30 {
+            n.update(&physics, &mut rng, None, dt);
+        }
+        // A car going +z, passing on their -x side.
+        n.panic_from(Vec3::new(-2.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 12.0));
+        assert!(n.flees());
+        let x0 = n.character.position.x;
+        for _ in 0..60 * 2 {
+            n.update(&physics, &mut rng, None, dt);
+        }
+        let x2 = n.character.position.x;
+        assert!(x2 - x0 > 3.0, "aside, away from the car: {x0} -> {x2}");
+        // Past the 2 s run aside, nothing may start until the 8 s block
+        // ends: they stand.
+        for _ in 0..30 {
+            n.update(&physics, &mut rng, None, dt);
+        }
+        let at = n.character.position;
+        for _ in 0..60 * 4 {
+            n.update(&physics, &mut rng, None, dt);
+        }
+        assert!(n.character.position.distance(at) < 0.3);
+        assert!(n.flees());
+    }
+
+    #[test]
     fn a_soldier_at_ease_settles_too_but_not_with_a_foe() {
         let brain = Brain::Post { facing: 0.0 };
         let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
@@ -10870,6 +11041,49 @@ pub(crate) mod tests {
         people.update(&mut physics, &[], Vec3::ZERO, None, dt);
         assert!(people.npcs.is_empty(), "not back on the old spot");
         assert_eq!(people.walkers_out(), 0);
+    }
+
+    // A retry load takes every passer-by, those about and those still to
+    // come in, and leaves the layers' people (`World_RemoveTransients`
+    // 0x82211670 removes what the placer marked, 0x8226C3C4).
+    #[test]
+    fn a_retry_load_takes_the_passers_by_and_leaves_the_layers_people() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("Civ Casual (male)", true));
+        let base = m2_engine::world::WALKER_BASE;
+        let walker = |e: u32, x: f32| SpawnPoint {
+            list: vec![("Civ Casual (male)".into(), 0x6e44, 1.0)],
+            ..spawn(e, "walker", x)
+        };
+        people.place_walker(walker(base, 10.0));
+        people.walker_cap = 1;
+        let laid = SpawnPoint {
+            list: vec![("Civ Casual (male)".into(), 0x6e44, 1.0)],
+            ..spawn(0x1234, "layer", 12.0)
+        };
+        let dt = 1.0 / 60.0;
+        people.update(
+            &mut physics,
+            std::slice::from_ref(&laid),
+            Vec3::ZERO,
+            None,
+            dt,
+        );
+        // One more put out, still to come in.
+        people.place_walker(walker(base + 1, 14.0));
+        assert_eq!(people.walkers_out(), 2);
+        assert_eq!(people.npcs.len(), 2, "the passer-by and the layer's");
+        assert_eq!(people.remove_walkers(&mut physics), 2);
+        assert_eq!(people.walkers_out(), 0);
+        assert_eq!(
+            people
+                .npcs
+                .iter()
+                .filter_map(|n| n.spawn)
+                .collect::<Vec<_>>(),
+            [0x1234]
+        );
     }
 
     #[test]

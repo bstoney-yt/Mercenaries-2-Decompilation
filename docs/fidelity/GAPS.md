@@ -78,6 +78,10 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 |---|---|---|---|---|
 | 1 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − start, stop))`, then `HeroMultiplier` | Row 44 | on main (`Ammo::damage_at`) | Done |
 | 2 | Headshots ×1000 for her rounds | Row 45 | #1065, #959 | None |
+| 3 | Aim assist as a sticky camera yaw pull | Row 46 | #1066 | #1066 (my #1287 closed as its duplicate) |
+| 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | this round (`claude/soldier-fire-cycle`) | Ported |
+| 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | this round (`claude/soldier-reach`, on #1079) | Ported |
+| 6 | Soldiers lead a moving target (four places every 0.25 s) | Row 31 | #1082 | Aim at her + 1.2 m |
 | 3 | Aim assist as a sticky camera yaw pull | Row 46 | #1066 | Done (#1287 closed as its duplicate) |
 | 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | #1079 | Done |
 | 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | #1080 | Done |
@@ -85,6 +89,22 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 7 | Soldier AI: call the ported planner (0x822EA9A8) and finish the combat mover | [ai-planner.md](ai-planner.md), [combat-mover.md](combat-mover.md) | fighting thread's PRs | Partial |
 | 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | #1020, #1170, #1268 (A1, A2, A4) | Partial: A1, A2 and A4 on main; A3's one clip-selection path open |
 | 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | on main (`blend::STILL`) | Done |
+| 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | #1083 | **Inv.** `BASH_GAP` |
+| 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | claude/bash-repeat | **Ported**: `takes_bash`, no `BASH_GAP` |
+| 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #997 (blasts only) | Not ported |
+| 12 | Pursuers' leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m | Row 37 | #1041 | **Inv.** 900 m |
+| 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | #1085, #1108, #1113 | **Inv.** |
+| 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | #1084 | Doubles |
+| 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | claude/passers-by-keep (keep test, 70 m arrival) | Keep test ported; rings and 2 outside zones open |
+| 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | claude/pursuit-population | **Ported** (`walker_cap`, `road_population::wanted`) |
+| 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | claude/pickup-reach-3d | **Ported** (`flights::in_reach`, `within_by`) |
+| 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 (older, check) | **Bug** straight |
+| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | #1087 | Rate cap |
+| 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | #1088 | Read as 0 |
+| 19 | Support strikes: `ConeSpawn` order, carpet line, laser lock 1.0 s, fuses and flyby, helicopter delivery drop | Rows 5, 6, 7, 15, 8 | #1068, #1069, #1067, #1018, #1070 | **Bug** / **Inv.** |
+| 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #984 (carry clips), #1089 (subdue) | Subdue and `StowHvt` ported; carry pose **Inv.** |
+| 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | #1091 | Every tap 1 |
+| 22 | Retry load resets in the engine's order | Row 14 | #849 (save only) | Pursuit, camera, seat, survival, rounds, effects ported; AI, heli waves, transients open |
 | 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | #1083 | Done: `takes_bash`, no `BASH_GAP` |
 | 11 | No direct damage to her in a vehicle seat unless bit 0x40000 | Row 10 | #1119 | Done (seat's `bIsPlayerVulnerable`); blasts on seated riders in #997 |
 | 12 | Pursuers' leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m | Row 37 | #1041 | Done |
@@ -97,9 +117,19 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 19 | Support strikes: `ConeSpawn` order, carpet line, laser lock 1.0 s, fuses and flyby, helicopter delivery drop | Rows 5, 6, 7, 15, 8 | #1068, #1070, #1069, #1067, #1018 | ConeSpawn order and helicopter drop ported; carpet line, laser lock and fuses open |
 | 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #1089, #1090, #984 | Subdue and `StowHvt` ported; carry pose **Inv.** until #984 |
 | 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | none | Every tap 1 |
-| 22 | Retry load resets in the engine's order | Row 14 | #1092, #1107, #1111 | Done (save kept during the retry save in #849) |
+| 22 | Retry load resets in the engine's order | Row 14 | #1092, #1107, #1111 | Done (save kept during the retry save in #849); the wrecks' debris chunks removed too (#1304) |
 | 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
 | 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | on main (`tuning::Gearbox`; easing static taken as 0, `Tyres`) | Done |
+| 25 | PIT manoeuvre timer and axle gains | Row 11 | #1094 | Not ported |
+| 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
+| 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097 | Not ported |
+| 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | claude/sound-variation-modes (modes: record byte 0x2e, `pick_variant`, `KeySounds::start`, `Group::pick_stream`; 1,123 random, 286 shuffled, 23 in order) | Modes ported for world, HUD, voice-set and script voice-bank cues; the hero's remarks are her `ChatterSet` table's lines in the 360 (the chatter manager, #1223/#1239/#1241), still the invented `hero_cues` list here; category volumes are clamped to 0..1 in the 360 (not refused), as the alpha already does; 2 lists of 16 slots |
+| 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | #1123, #1160; #1226, #1229 merged | Not ported |
+| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
+| 31 | Foliage push pool (10 sources) and wind | Row 16 | #1110, #1114, #1115, #1118 | Not ported |
+| 32 | Fake wheel bones follow the wheel contact | Row 17 | #1099 merged | PR (claude/fake-wheels) |
+| 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | #1101 | Check |
+| 34 | Contract payouts and retry pinned by a script test | Row 40 | #1102 | Not pinned |
 | 25 | PIT manoeuvre timer and axle gains | Row 11 | none | Not ported |
 | 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #1095, #1096 | Done |
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097 | Done |
@@ -152,7 +182,7 @@ details are in the linked page.
 | 14 | Retry load: the engine's resets in order (AI, pursuit, heli waves, transients, camera modifiers, seats and survival, the 80-entry list, effects) ([death.md](death.md)) | see death.md | `m2-alpha` `mission.rs` | After a retry, no pursuer, effect or seated player survives from before | Not ported |
 | 12 | Winch: ray from 0.1 m above the bone to 1.0 m below before paying out; hook needs 7+ links and the nearest hardpoint | `Winch_AddLinks` 0x821962B8, `Winch_AttachCargo` 0x82195E58, `Winch_TryAttach` 0x82195C30 | `m2-alpha` `winches.rs` | Ground 0.8 m under the bone: stays retracted; at 1.2 m it deploys | Ported (deploy ray, `m2-engine` `winch.rs` `ground_below`); 7+ links to hook was already in `cable_attach`; hook model bounds not read (defaults) |
 | 13 | Winch release: a car dropped from a helicopter gets property 0x2006, so its next collision event is 120 × as big, once | `Winch_ReleaseCargo` 0x82195FF8, `Contact_PostCollisionEvent` 0x82162BB8 | `m2-alpha` `winches.rs`, crash damage | The first landing's crash damage is 120 × the same drop without the flag; the second is not | Not ported |
-| 14 | Retry load: the engine's resets in order (AI, pursuit, heli waves, transients, camera modifiers, seats and survival, the 80-entry list, effects) ([death.md](death.md)) | see death.md | `m2-alpha` `mission.rs` | After a retry, no pursuer, effect or seated player survives from before | Partly ported (`Command::LoadReset` ahead of the retry load; `game.rs` `reset_for_load`): pursuit given up, camera modifiers zeroed, out of her seat and survival, rounds and effects dropped; AI goals and heli waves (PR claude/retry-reset-ai-waves); the scripts' spawns removed as transients (PR claude/retry-remove-transients, `ScriptWorld::remove_transients`). Not ported: the engine's own transients in the alpha (traffic, passers-by, debris) |
+| 14 | Retry load: the engine's resets in order (AI, pursuit, heli waves, transients, camera modifiers, seats and survival, the 80-entry list, effects) ([death.md](death.md)) | see death.md | `m2-alpha` `mission.rs` | After a retry, no pursuer, effect or seated player survives from before | Partly ported (`Command::LoadReset` ahead of the retry load; `game.rs` `reset_for_load`): pursuit given up, camera modifiers zeroed, out of her seat and survival, rounds and effects dropped; AI goals and heli waves (PR claude/retry-reset-ai-waves); the scripts' spawns removed as transients (PR claude/retry-remove-transients, `ScriptWorld::remove_transients`). The road traffic and passers-by go too (PR claude/retry-engine-transients: `RoadTraffic::remove_for_load`, `People::remove_walkers`). The wrecks' chunks go too (PR claude/retry-removes-debris; `Debris_Activate` 0x82209B40 flags them, 0x8220A838 empties the pools). Not ported: the debris manager's hidden list (0x8220A6E8) |
 | 15 | Ordnance fuses `time` and `proximity`, the obstructed fuse's ray, the lost-target fallback; flyby speed 200, path over objects, climbs away | `Ordnance_FuseStep` 0x82391678, `Airstrike_Flyby` 0x82392AE8 | `m2-game` `airstrike.rs` | A `time` 2 fuse bursts at 2.0 s in the air; a flyby passes at 200 m/s | Not ported |
 | 16 | Wind parts and the foliage push pool: one 10-slot source pool filled by moving people (5 m), helicopters (40 m) and blasts; strength (1 - d/r) × s ([animation-tables-and-bone-tracks.md](animation-tables-and-bone-tracks.md)) | wind track, wind record pool | plant bending in `m2-alpha` `scene.rs` | A helicopter 20 m from a palm adds strength 0.5 × its own | Ported (`m2_engine::foliage_push`): 10-slot pool fed by people (5 m) and helicopters (40 m, rotor speed: Inferred); the 44 tree and bush models with wind parts show their still set at rest (the alpha drew both sets) and their swaying set while pushed. The sway math is ported (`m2_engine::wind_sway`, from the vector code of `WindTrack_Apply`): record bones and angles, seeds, two clocks, the two cosine turns off the 8192-entry table; 54 records name 270 bones (152 found in their models), angles up to 50°. Blasts are sources too (PR claude/foliage-blasts: the explosion action's slot of strength 3, held 2 s, `BlastSource`). Particles are pushed by the sources too (PR claude/particle-push: an effect with a wind force takes the 4 nearest to its box, 0x821D8D28, and the particle step pushes by them, 0x827DE510). The alpha poses the swaying bones (PR claude/wind-pose): a pushed prop binds its template's record to its model on the first push (0x82414440), its clocks gain each step, and the swaying set (1,008 of its 1,031 pieces skinned to the record's bones, from samples) is drawn skinned with each bone turned; the seeds come from a stream per entity (Invented: the 360's shared generator 0x8215E160). |
 | 17 | Fake wheels: each wheel bone follows its wheel actor's contact (position minus normal × radius) | `BoneCtrlFakeWheel` track | `m2-alpha` `scene.rs` | A wheel on a 0.2 m step shows its bone 0.2 m up | Ported (`m2_engine::fake_wheel`): ray of length + radius from half the length above the start bone, extension clamped 0..length, eased 0.7/0.3 unless `MaxExpansionSpeed` is set (then it drops at once); every wheel every frame (the 360 thins by detail level) |
@@ -1397,6 +1427,7 @@ and the `STILL` standing test, all on `main`.
   truck bed.
 
 **Weapons and combat**
+- Melee shove mass; rocket offset; TOW crew ray. (A rocket's own damage now goes to the one thing its line struck, world object, person or vehicle, by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does, 2026-12-09.)
 - Melee shove mass; rocket offset and hit radius; TOW crew ray.
 - Thrown grenades bounce at 0.4 (`BOUNCE`); #1143 replaces it with the
   360's dead contact (restitution 0) and friction.
