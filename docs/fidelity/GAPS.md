@@ -773,17 +773,20 @@ Refreshed 2026-11-27. Most of this gap is closed on `main`.
    Tank Bike reaches 0.90. Their gear ratios don't cause hunting, so the
    cause is not authored and is not known yet.
 4. **Still open:**
-   - Rapier's spring push scales by one over the contact normal's dot
-     with the spring (clipped at 10), and its damping speed is the
-     contact's speed along it. The 360's push uses the spring's length
-     change over the step, with no such factor. Not yet compared
-     numerically.
+   - (Closed: the spring push is the 360's own, along the contact's
+     normal by its spring's length change over the step, with no 1/dot
+     factor (0x8219F6CC..0x8219F754), #807 folded into
+     claude/vehicle-drive-ported.)
    - The sign of the car's speed at +0x174, which the fade and the tyres
      read: a magnitude or a signed speed ahead. If it is signed, the 360
      does not fade the push in reverse at all. Its writer is not found
-     (no `stfs` to it in 0x82190000 to 0x821A6000 but the set-up's zero).
-   - A parked or empty vehicle's hold (`HOLD`, `HANDBRAKE`,
-     `PARKED_FAST`). Open PR #742 covers it.
+     (no `stfs` to it in 0x82190000 to 0x821A6000 but the set-up's zero
+     at 0x8219B624; read at 0x8219BE9C, 0x8219C548, 0x8219C668,
+     0x8219DB48 and by the trailer ease 0x8219FB84; 2026-12-11: none in
+     0x82100000 to 0x82300000 on a car either, so likely a vector store
+     over +0x170).
+   - (Closed: a driverless vehicle's inputs are cleared as on the 360,
+     #742.)
    - `ROLL_REST`, the speed under which a vehicle counts as settling,
      is invented.
    - The fallback constants for a tracked vehicle without `_TankPhysics`
