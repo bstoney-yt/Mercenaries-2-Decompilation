@@ -107,6 +107,8 @@ pub struct ShopCheck {
     marked: Option<SupportCounts>,
     /// Fire pressed last tick (presses alternate).
     tapped: bool,
+    /// Logged her getting out of a vehicle before the first item.
+    getting_out: bool,
     pub done: Vec<Outcome>,
 }
 
@@ -121,6 +123,7 @@ impl ShopCheck {
             now: Outcome::default(),
             marked: None,
             tapped: false,
+            getting_out: false,
             done: Vec::new(),
         }
     }
@@ -153,7 +156,23 @@ impl ShopCheck {
                 if !link.running() {
                     return None;
                 }
-                let ready = ashore && game.on_foot && !game.input_locked;
+                // Ashore in the boat (autoplay can leave her sat in it,
+                // stalled on the beach), she gets out first: in a vehicle
+                // the support menu does not open (only the PDA does,
+                // [`Game::call_support`]).
+                let driving = game.scene.player.as_ref().and_then(|p| p.driving).is_some();
+                if ashore && driving && game.on_foot && !game.input_locked {
+                    if !self.getting_out {
+                        self.getting_out = true;
+                        eprintln!("shop-check: ashore in a vehicle: she gets out first");
+                    }
+                    self.stage = Stage::Settling(0.0);
+                    self.tapped = !self.tapped;
+                    intent.use_pressed = self.tapped;
+                    intent.hold_jump = true;
+                    return Some(intent);
+                }
+                let ready = ashore && !driving && game.on_foot && !game.input_locked;
                 let t = if ready { t + dt } else { 0.0 };
                 self.stage = Stage::Settling(t);
                 if t < SETTLE {
