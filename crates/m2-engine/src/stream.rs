@@ -2553,9 +2553,11 @@ fn human_ragdoll<R: std::io::Read + std::io::Seek>(
     {
         Ok(r) => {
             eprintln!(
-                "ragdoll {RAGDOLL:08x}: {} bones, {:.1} kg, {} joints",
+                "ragdoll {RAGDOLL:08x}: {} bones, {:.1} kg ({:.1} kg built, the spine link's {} kg), {} joints",
                 r.bones.len(),
                 r.mass(),
+                r.built_mass(),
+                m2_assets::ragdoll::SPINE_LINK_MASS,
                 r.joints.len()
             );
             Some(r)

@@ -696,7 +696,10 @@ const LINK_DEPTH: usize = 3;
 
 /// Template `id` and everything its links set off, each with its offset
 /// from `id` (offsets add down the chain), `id` first, each template once.
-fn link_tree(id: u32, links: &HashMap<u32, Vec<m2_engine::lights::Link>>) -> Vec<(u32, Vec3)> {
+pub(crate) fn link_tree(
+    id: u32,
+    links: &HashMap<u32, Vec<m2_engine::lights::Link>>,
+) -> Vec<(u32, Vec3)> {
     let mut out = vec![(id, Vec3::ZERO)];
     let mut level = vec![(id, Vec3::ZERO)];
     for _ in 0..LINK_DEPTH {
