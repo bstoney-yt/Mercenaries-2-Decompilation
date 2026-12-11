@@ -2497,6 +2497,9 @@ pub struct Combat {
     /// winch let go of, [`m2_engine::winch::DROP_CRASH_SCALE`];
     /// [`Combat::mark_dropped`]).
     pub crash_scale: std::collections::HashMap<VehicleId, f32>,
+    /// Each vehicle's turrets' motion between steps, by its index in the
+    /// scene's vehicles ([`crate::scene::TurretMotion`]).
+    pub turret_motion: std::collections::HashMap<usize, crate::scene::TurretMotion>,
     /// The thrown weapons she can carry, as their templates say: the
     /// grenade, C4 and the proximity mine; which she throws, and how many
     /// C4 charges and mines she has (grenades are
@@ -2725,6 +2728,8 @@ pub struct MannedTurret {
     pub aimer: m2_engine::vehicle::Aimer,
     pub rest: Vec<Mat4>,
     pub aim: (f32, f32),
+    /// Its pitch spring's rate ([`m2_engine::vehicle::pitch_spring`]).
+    pub pitch_rate: f32,
     /// Its weapon's hardpoint node (index into the model's nodes) and the
     /// gun's place (position, rotation), for [`hardpoint`](Self::hardpoint).
     pub hardpoint: Option<(usize, Vec3, Quat)>,
@@ -2735,7 +2740,12 @@ impl MannedTurret {
     /// seconds, for a gun placed facing `facing` (yaw, radians), and
     /// gives its nodes' matrices as turned.
     pub fn step(&mut self, want: Vec3, facing: f32, dt: f32) -> Vec<Mat4> {
-        self.aim = self.aimer.step(self.aim, turret_angles(want, facing), dt);
+        self.aim = self.aimer.step(
+            self.aim,
+            &mut self.pitch_rate,
+            turret_angles(want, facing),
+            dt,
+        );
         self.aimer.pose(&self.rest, self.aim.0, self.aim.1)
     }
 
@@ -2994,6 +3004,7 @@ impl Default for Combat {
             bumping: Default::default(),
             bumping_statics: Default::default(),
             crash_scale: Default::default(),
+            turret_motion: Default::default(),
             throwables: Vec::new(),
             explosive: 0,
             charges: 0,
@@ -6692,7 +6703,11 @@ impl Combat {
                 Some(a) => {
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                     let want = v.spec.aim_toward(a, body, v.turret, at);
-                    let now = v.spec.aimers[a].step(v.aims[a], want, dt);
+                    let tm = self.turret_motion.entry(i).or_default();
+                    tm.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                    tm.centring.resize(v.spec.aimers.len(), false);
+                    tm.centring[a] = false;
+                    let now = v.spec.aimers[a].step(v.aims[a], &mut tm.aim_rates[a], want, dt);
                     v.aims[a] = now;
                     let margin = m2_engine::weapons::ai_turret_margin(m.weapon.aim_ai);
                     v.spec.aimers[a].record.reaches(want, margin)
@@ -6925,7 +6940,11 @@ impl Combat {
                     Some(a) => {
                         v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                         let want = v.spec.aim_toward(a, body, v.turret, at);
-                        let now = v.spec.aimers[a].step(v.aims[a], want, dt);
+                        let tm = self.turret_motion.entry(i).or_default();
+                        tm.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                        tm.centring.resize(v.spec.aimers.len(), false);
+                        tm.centring[a] = false;
+                        let now = v.spec.aimers[a].step(v.aims[a], &mut tm.aim_rates[a], want, dt);
                         v.aims[a] = now;
                         let margin = m2_engine::weapons::ai_turret_margin(aim_ai);
                         v.spec.aimers[a].record.reaches(want, margin)
@@ -10268,8 +10287,9 @@ mod tests {
     }
 
     // The emplaced MG's turret (its record's limits and speeds, bones
-    // straight up a stick): she looks off to her right and up; it gets
-    // there at 120 degrees a second and stops at its 90 and 30 degrees,
+    // straight up a stick): she looks off to her right and up; it turns
+    // there at 120 degrees a second, tilts by the spring, and stops at its
+    // 90 and 30 degrees,
     // for a gun placed facing west.
     #[test]
     fn a_manned_guns_turret_follows_her_look_at_its_pace() {
@@ -10299,6 +10319,7 @@ mod tests {
             rest: skeleton.model_matrices(&skeleton.rest_pose()),
             aimer,
             aim: (0.0, 0.0),
+            pitch_rate: 0.0,
             hardpoint: None,
         };
         let west = -std::f32::consts::FRAC_PI_2;
@@ -10310,15 +10331,17 @@ mod tests {
         assert!((pitch - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
         let nodes = t.step(look, west, 0.25);
         assert!((t.aim.0 - 2.0943952 * 0.25).abs() < 1e-5);
-        assert!(
-            (t.aim.1 - std::f32::consts::FRAC_PI_6).abs() < 1e-5,
-            "tilt stops at 30"
-        );
+        // The tilt springs toward its 30 (the 360's pitch spring).
+        assert!(t.aim.1 > 0.0 && t.aim.1 < std::f32::consts::FRAC_PI_6);
         assert_eq!(nodes.len(), 3);
         for _ in 0..10 {
             t.step(look, west, 0.25);
         }
         assert!((t.aim.0 - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(
+            (t.aim.1 - std::f32::consts::FRAC_PI_6).abs() < 1e-5,
+            "tilt stops at 30"
+        );
         // Looking 120 degrees to its right, past its 90: it stays there.
         let past = west + 2.0943952;
         t.step(Vec3::new(past.sin(), 0.0, past.cos()), west, 1.0);
@@ -10382,6 +10405,7 @@ mod tests {
             rest: skeleton.model_matrices(&skeleton.rest_pose()),
             aimer,
             aim: (0.0, 0.0),
+            pitch_rate: 0.0,
             hardpoint: Some((3, place, Quat::IDENTITY)),
         };
         let rest = t.hardpoint().unwrap();
@@ -13406,9 +13430,10 @@ mod tests {
         let want = (60f32.to_radians(), 0.0);
         assert!(aimer.record.reaches(want, 0.0));
         let mut aim = (0.0, 0.0);
+        let mut rate = 0.0;
         let mut t = 0.0;
         while (aim.0 - want.0).abs() > 1e-4 {
-            aim = aimer.step(aim, want, dt);
+            aim = aimer.step(aim, &mut rate, want, dt);
             t += dt;
         }
         assert!((0.55..0.65).contains(&t), "{t}");
@@ -13418,7 +13443,7 @@ mod tests {
         assert!(!aimer.record.reaches(want, 0.0));
         assert!(!aimer.record.reaches((0.0, 0.7), 0.0));
         for _ in 0..300 {
-            aim = aimer.step(aim, want, dt);
+            aim = aimer.step(aim, &mut rate, want, dt);
         }
         assert!((aim.0 - 70f32.to_radians()).abs() < 1e-5);
     }
