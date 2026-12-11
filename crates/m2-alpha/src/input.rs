@@ -443,7 +443,7 @@ pub struct Input {
     /// zone cut, [`m2_engine::pad_camera::stick`]); 0 elsewhere.
     pub look_stick: f32,
     /// In a tank: its camera's eased look inputs and the pitch stick
-    /// ([`crate::player::TankDrive::stick`]).
+    /// ([`crate::player::ChaseDrive::stick`]).
     tank_stick: Option<[f32; 3]>,
 }
 

@@ -1050,6 +1050,16 @@ impl Game {
                 }
             }
             let toggle = input.take_pressed(Action::Binoculars);
+            // Driving, the same key is the layouts' camera reset (R3).
+            let driving = self
+                .scene
+                .player
+                .as_ref()
+                .is_some_and(|p| p.driving.is_some());
+            intent.camera_reset = toggle && driving;
+            intent.look_back = driving && input.held(Action::Binoculars);
+            intent.view_switch = driving && input.take_pressed(Action::ViewSwitch);
+            let toggle = toggle && !driving;
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
             let switch = input.take_pressed(Action::SwitchWeapon);
@@ -1983,9 +1993,12 @@ impl Game {
                             rig.pitch_range = t.pitch_up();
                         }
                         let velocity = physics.vehicle_velocity(id);
-                        let tank = crate::player::TankDrive {
+                        let tank = crate::player::ChaseDrive {
                             drive: self.throttle,
                             stick: intent.tank_stick,
+                            reset: intent.camera_reset,
+                            view_switch: intent.view_switch,
+                            look_back: intent.look_back,
                         };
                         player.chase(at, rig, intent.look, velocity, tank, dt);
                         if let Some(t) = camera {

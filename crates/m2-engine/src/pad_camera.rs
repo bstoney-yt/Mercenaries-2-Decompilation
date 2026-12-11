@@ -523,6 +523,51 @@ pub struct CarPreset {
     pub default_pitch: f32,
     pub spring_strength: f32,
     pub spring_dampening: f32,
+    /// Its in-car view ([`FirstPerson`]), when the preset gives one.
+    pub first_person: Option<FirstPerson>,
+}
+
+/// A car camera's first-person view (mode 1 of +0x60C).
+///
+/// From the 360 code: the camera-mode message (0xA4DF446D, which the seat
+/// controls 0x8242E7A0 post when input bit 0x10 is newly down: the
+/// layouts' d-pad right, `camera mode`) sets +0x608, and the next update
+/// (0x824C0D50) flips the mode and resets the camera (0x824BFBA8). In
+/// mode 1 the update is 0x824BFDB0 only, so the stick does not turn it:
+/// the view is the car's own frame turned down by `FirstPersonPitch`
+/// (+0x68C) about its side, at `FirstPersonOffset` (+0x680) in the car's
+/// frame. While R3 is held (message 0xAA535A9F each frame, +0x6B8, cleared
+/// after each update) it is turned half round and pitched by
+/// `FirstPersonReversePitch` (+0x69C) at `FirstPersonReverseOffset`
+/// (+0x690): looking back. The record's fields and their defaults are
+/// registered by 0x823F0548 (record +0x24, +0x30, +0x34, +0x40; the
+/// pitches default to 0.1, the offsets to 0) and placed by 0x824BFA10.
+///
+/// **Inferred**: positive pitch looks down (as the car camera's own
+/// pitch); the rotation about the car's side axis (0x825AF298).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FirstPerson {
+    pub offset: [f32; 3],
+    pub pitch: f32,
+    pub reverse_offset: [f32; 3],
+    pub reverse_pitch: f32,
+}
+
+impl FirstPerson {
+    /// Where the view sits in the car's frame (x right, y up, z ahead)
+    /// and its yaw and pitch from the car's (radians, pitch up positive):
+    /// ahead, or looking back while `back`.
+    pub fn view(&self, back: bool) -> ([f32; 3], f32, f32) {
+        if back {
+            (
+                self.reverse_offset,
+                std::f32::consts::PI,
+                -self.reverse_pitch,
+            )
+        } else {
+            (self.offset, 0.0, -self.pitch)
+        }
+    }
 }
 
 /// The look's fading back to the follow heading, seconds (+0x65C, 0.5,
@@ -562,9 +607,28 @@ pub struct CarFollow {
     /// +0x644 clear: the camera was made (or reset) while the car went
     /// backwards ([`CAR_REVERSED_AT_RESET`]).
     pub reversed: bool,
+    /// A camera reset is under way ([`CarFollow::reset`], +0x6B9).
+    pub resetting: bool,
 }
 
 impl CarFollow {
+    /// The camera reset (R3; its handler 0x824C0DF0 on message
+    /// 0x5D4C76BF, which the seat controls 0x8242E7A0 post as button 22
+    /// is let go): the look timer (+0x63C) set to the fade
+    /// ([`CAR_LOOK_FADE`]) and the reset flag (+0x6B9) set. While it is
+    /// set (0x824C0AA0) the timer runs down whatever the speed, so the
+    /// view fades onto the follow heading within half a second; it ends
+    /// when the timer is out or a yaw input is over the threshold.
+    ///
+    /// **Inferred**: the follow heading's target is the car's heading
+    /// while it is set, even parked (the 360's target branch in 0x824C0040
+    /// is skipped and its default not read); the stick inputs the 360
+    /// zeroes while it is set (+0x600, +0x630, +0x634) are left.
+    pub fn reset(&mut self) {
+        self.timer = CAR_LOOK_FADE;
+        self.resetting = true;
+    }
+
     /// The car camera's reset (0x824BFBA8), with the car at `heading`
     /// going at `velocity` (level, m/s, world x and z). From the 360 code:
     /// - `reversed` (+0x644 clear) when the car goes backwards along its
@@ -581,8 +645,9 @@ impl CarFollow {
     /// its follow view and its view fixed to the car (+0x60C: 0x824C0D50 on
     /// the request flag +0x608, which message 0xA4DF446D sets, posted by
     /// the seat controls 0x8242E7A0 on a button's press; and 0x824B15B0,
-    /// a slot's camera-state message, as its mode changes). The fixed view
-    /// (0x824BFDB0) is not ported, so nothing here switches yet.
+    /// a slot's camera-state message, as its mode changes). Switching to
+    /// the in-car view (0x824BFDB0) and back drops the follow, so the next
+    /// [`step`](Self::step) runs this again.
     pub fn reset_to(&mut self, heading: f32, velocity: [f32; 2]) {
         let forward = [heading.sin(), heading.cos()];
         let along = forward[0] * velocity[0] + forward[1] * velocity[1];
@@ -611,12 +676,22 @@ impl CarFollow {
         if !self.primed {
             self.reset_to(heading, velocity);
         }
+        if self.resetting && (self.timer < 1e-4 || held) {
+            self.resetting = false;
+        }
         if held {
             self.timer = p.yaw_reset_time + CAR_LOOK_FADE;
-        } else if speed > 2.0 || self.timer > CAR_LOOK_FADE {
+        } else if self.resetting || speed > 2.0 || self.timer > CAR_LOOK_FADE {
             self.timer = (self.timer - dt).max(0.0);
         }
-        let target = car_follow_target(self.reversed, yaw, heading, velocity);
+        // During a reset the follow heading goes to the car's heading
+        // (inferred, see [`CarFollow::reset`]); otherwise 0x824C0040's
+        // target.
+        let target = if self.resetting {
+            heading
+        } else {
+            car_follow_target(self.reversed, yaw, heading, velocity)
+        };
         if self.timer > 1e-4 {
             self.velocity = 0.0;
             self.follow = target;
@@ -1466,6 +1541,7 @@ mod tests {
             default_pitch: -0.2,
             spring_strength: 1.5,
             spring_dampening: 0.4,
+            first_person: None,
         };
         let dt = 1.0 / 60.0;
         let mut f = CarFollow::default();
@@ -1560,6 +1636,7 @@ mod tests {
             default_pitch: -0.2,
             spring_strength: 1.5,
             spring_dampening: 0.4,
+            first_person: None,
         };
         let mut f = CarFollow::default();
         f.step(&p, 0.0, 0.0, [0.0, -1.9], false, 1.0 / 60.0);
@@ -1818,6 +1895,51 @@ mod tests {
         let mouse = TankViewIn { eased: None, ..i };
         let (_, pitch, _) = v.step(0.0, 0.6, &mouse, up, 1.0 / 60.0);
         assert_eq!(pitch, 0.5);
+    }
+
+    #[test]
+    fn a_car_camera_reset_fades_the_view_behind_the_car_parked() {
+        let p = CarPreset {
+            yaw_reset_time: 2.0,
+            default_pitch: 0.0,
+            spring_strength: 0.1,
+            spring_dampening: 0.5,
+            first_person: None,
+        };
+        let mut f = CarFollow::default();
+        // Parked, the view turned 1.5 rad off: it stays.
+        let mut yaw = f.step(&p, 1.5, 0.0, [0.0, 0.0], true, 1.0 / 60.0);
+        for _ in 0..120 {
+            yaw = f.step(&p, yaw, 0.0, [0.0, 0.0], false, 1.0 / 60.0);
+        }
+        assert!((yaw - 1.5).abs() < 1e-4, "{yaw}");
+        // R3: behind the car within half a second, and the reset ends.
+        f.reset();
+        for _ in 0..31 {
+            yaw = f.step(&p, yaw, 0.0, [0.0, 0.0], false, 1.0 / 60.0);
+        }
+        assert!(yaw.abs() < 1e-3, "{yaw}");
+        assert!(!f.resetting);
+        // A yaw input ends it at once.
+        f.step(&p, 1.0, 0.0, [0.0, 0.0], false, 1.0 / 60.0);
+        f.reset();
+        let y = f.step(&p, 1.0, 0.0, [0.0, 0.0], true, 1.0 / 60.0);
+        assert!(!f.resetting);
+        assert!((y - 1.0).abs() < 1e-4, "{y}");
+    }
+
+    #[test]
+    fn the_first_person_view_looks_ahead_or_back() {
+        let fp = FirstPerson {
+            offset: [-0.4, 1.2, 0.3],
+            pitch: 0.1,
+            reverse_offset: [0.0, 1.5, -1.0],
+            reverse_pitch: 0.2,
+        };
+        assert_eq!(fp.view(false), ([-0.4, 1.2, 0.3], 0.0, -0.1));
+        let (at, yaw, pitch) = fp.view(true);
+        assert_eq!((at, pitch), ([0.0, 1.5, -1.0], -0.2));
+        assert!((yaw - std::f32::consts::PI).abs() < 1e-6);
     }
 
     #[test]
