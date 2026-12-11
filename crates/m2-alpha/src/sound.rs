@@ -276,6 +276,11 @@ pub struct GameAudio {
     lines_ended: Vec<crate::npc::LineTag>,
     /// Who the player is: whose voice set their remarks come from.
     pub hero: Hero,
+    /// Her own chatter table ([`GameAudio::set_hero_chatter`]).
+    hero_chatter: Option<m2_assets::chatter::ChatterTable>,
+    /// Her table's lines waiting after being said, until when.
+    hero_waits: HashMap<u32, Instant>,
+    hero_chatter_of: Option<Hero>,
     /// When the hero may speak again.
     quiet_until: Instant,
     /// Scripted lines playing, by the mission's id for them, with when
@@ -699,10 +704,58 @@ type Spoken = (SoundBuffer, Option<Vec3>, Falloff, f32, Option<u32>);
 pub const VZ_SOLDIERS: [u32; 2] = [0x5078_7bff, 0x467a_aad8];
 pub const CIVILIANS: [u32; 2] = [0x6b0c_3b0b, 0x910e_b574];
 pub const CIVILIAN_WOMEN: [u32; 2] = [0x3a6e_c728, 0xc46b_cecf];
+/// The chatter event and facts her own table answers `remark` with, when
+/// it has one. From samples (each hero's table, read by its keys' name
+/// hashes): `Destroy` sets name the dead (a faction's people, or
+/// `Civilians`) with `Self` as the second key, and one names `Self` alone;
+/// `Damage` sets name `Self` hurt by an `Enemy`; `Hijack` sets name a
+/// vehicle (or any) with `Self` second. Inferred from those keys: her
+/// kill is a `Destroy` of the dead by her, her going down a `Destroy` of
+/// herself, a hit a `Damage` of her by an enemy, getting into a vehicle a
+/// `Hijack`. A wreck isn't mapped: the port keeps no side for a vehicle
+/// to name it by.
+pub fn hero_event(remark: &Remark) -> Option<(u32, m2_engine::chatter_lines::Facts)> {
+    use m2_engine::chatter_lines::{DAMAGE, DESTROY, Facts, HIJACK, TargetWord};
+    let me = vec![TargetWord::Myself.hash()];
+    Some(match remark {
+        Remark::Kill(victim) => (
+            DESTROY,
+            Facts {
+                target: victim.clone(),
+                second: me,
+                ..Facts::default()
+            },
+        ),
+        Remark::Down => (
+            DESTROY,
+            Facts {
+                target: me,
+                ..Facts::default()
+            },
+        ),
+        Remark::Hurt => (
+            DAMAGE,
+            Facts {
+                target: me,
+                second: vec![TargetWord::Enemy.hash()],
+                ..Facts::default()
+            },
+        ),
+        Remark::Vehicle => (
+            HIJACK,
+            Facts {
+                second: me,
+                ..Facts::default()
+            },
+        ),
+        Remark::Wreck => return None,
+    })
+}
+
 /// The hero's lines for what happens to them, by cue (a line, or a group
 /// of variants to pick from) in their voice set ([`Hero::voice_set`]),
 /// chosen by reading their subtitles.
-pub fn hero_cues(hero: Hero, remark: Remark) -> &'static [u32] {
+pub fn hero_cues(hero: Hero, remark: &Remark) -> &'static [u32] {
     match hero {
         Hero::Jennifer => jennifer_cues(remark),
         Hero::Mattias => mattias_cues(remark),
@@ -711,10 +764,10 @@ pub fn hero_cues(hero: Hero, remark: Remark) -> &'static [u32] {
 }
 
 /// Mattias's, in `vo_mattias` (heroes round 03, by their subtitles).
-fn mattias_cues(remark: Remark) -> &'static [u32] {
+fn mattias_cues(remark: &Remark) -> &'static [u32] {
     match remark {
         // Two pairs about dead Venezuelan troops, two said to anyone.
-        Remark::Kill => &[
+        Remark::Kill(_) => &[
             0xfac0_4d90,
             0xe4c2_6985,
             0xdab1_10a6,
@@ -744,9 +797,9 @@ fn mattias_cues(remark: Remark) -> &'static [u32] {
 }
 
 /// Chris's, in `vo_Chris` (heroes round 03, by their subtitles).
-fn chris_cues(remark: Remark) -> &'static [u32] {
+fn chris_cues(remark: &Remark) -> &'static [u32] {
     match remark {
-        Remark::Kill => &[
+        Remark::Kill(_) => &[
             0x5f13_cf48,
             0xc916_b4bd,
             0x6911_a06f,
@@ -775,11 +828,11 @@ fn chris_cues(remark: Remark) -> &'static [u32] {
 }
 
 /// Jennifer's, in `vo_Jen`.
-fn jennifer_cues(remark: Remark) -> &'static [u32] {
+fn jennifer_cues(remark: &Remark) -> &'static [u32] {
     match remark {
         // Two about dead Venezuelan troops (everyone she fights here) and
         // two said to anyone.
-        Remark::Kill => &[0xdcad_44ab, 0x02af_bf14, 0x5157_a743, 0x8eee_b3db],
+        Remark::Kill(_) => &[0xdcad_44ab, 0x02af_bf14, 0x5157_a743, 0x8eee_b3db],
         // There is no line for wrecking a vehicle: one of the kill lines
         // that suits it.
         Remark::Wreck => &[0x8eee_b3db],
@@ -801,9 +854,9 @@ fn jennifer_cues(remark: Remark) -> &'static [u32] {
 }
 /// How often she says something about it (she doesn't remark on every
 /// hit), and the least time between her remarks, seconds.
-fn remark_chance(remark: Remark) -> f32 {
+fn remark_chance(remark: &Remark) -> f32 {
     match remark {
-        Remark::Kill => 0.3,
+        Remark::Kill(_) => 0.3,
         Remark::Wreck | Remark::Vehicle => 0.8,
         Remark::Hurt => 0.3,
         Remark::Down => 1.0,
@@ -1506,6 +1559,9 @@ impl GameAudio {
             talkers: Default::default(),
             lines_ended: Vec::new(),
             hero: Hero::default(),
+            hero_chatter: None,
+            hero_waits: HashMap::new(),
+            hero_chatter_of: None,
             quiet_until: Instant::now(),
             clip_sounds: None,
             clip_sounds_loading: install.map(|install| {
@@ -2298,21 +2354,41 @@ impl GameAudio {
         true
     }
 
-    /// The hero says something about `remark`, now and then: a cue from
-    /// [`hero_cues`] (one of a group's variants), flat, as their own.
-    /// Returns how long the line lasts, seconds, if one is said (their
-    /// mouth flaps for as long, [`crate::player::Player::speak_for`]).
-    pub fn remark(&mut self, remark: Remark) -> Option<f32> {
+    /// The hero says something about `remark`, now and then: a line of her
+    /// own chatter table ([`hero_event`]: her template's `ChatterSet`, as
+    /// the 360's people bark, `Chatter_TryPlay` 0x82253B70), else, for
+    /// what her table has no event for, a cue from [`hero_cues`]; one of a
+    /// group's variants, flat, as their own. Returns how long the line
+    /// lasts, seconds, if one is said (their mouth flaps for as long,
+    /// [`crate::player::Player::speak_for`]).
+    pub fn remark(&mut self, remark: &Remark) -> Option<f32> {
         let now = Instant::now();
         // Going down cuts in; anything else waits its turn.
-        if (now < self.quiet_until && remark != Remark::Down)
+        if (now < self.quiet_until && *remark != Remark::Down)
             || self.random() >= remark_chance(remark)
         {
             return None;
         }
         let voices = self.voices.clone()?;
         let table = voices.set(self.hero.voice_set())?;
-        let streams: Vec<(u32, f32)> = hero_cues(self.hero, remark)
+        let line = match (self.hero_chatter.clone(), hero_event(remark)) {
+            (Some(chatter), Some((event, facts))) => {
+                let sets = m2_engine::chatter_lines::matching(&chatter, event, &facts);
+                let waits = self.hero_waits.clone();
+                let waiting = move |id: u32| waits.get(&id).is_some_and(|until| *until > now);
+                let (id, wait) =
+                    m2_engine::chatter_lines::choose(&sets, &waiting, &mut || self.random())?;
+                self.hero_waits
+                    .insert(id, now + Duration::from_secs_f32(wait.max(0.0)));
+                eprintln!(
+                    "voice: {} says line {id:08x} of her table for {remark:?}",
+                    self.hero
+                );
+                vec![id]
+            }
+            _ => hero_cues(self.hero, remark).to_vec(),
+        };
+        let streams: Vec<(u32, f32)> = line
             .iter()
             .filter_map(|&cue| {
                 let volume = table
@@ -2339,6 +2415,23 @@ impl GameAudio {
         eprintln!("voice: {}, {remark:?}, stream {stream}", self.hero);
         self.speak(voices, stream, None, Falloff::default(), volume, None);
         Some(seconds)
+    }
+
+    /// Her own chatter table (her hero template's `ChatterSet`), for her
+    /// remarks.
+    pub fn set_hero_chatter(
+        &mut self,
+        hero: Hero,
+        table: Option<m2_assets::chatter::ChatterTable>,
+    ) {
+        self.hero_chatter = table;
+        self.hero_chatter_of = Some(hero);
+        self.hero_waits.clear();
+    }
+
+    /// Which hero's chatter table [`Self::set_hero_chatter`] last took.
+    pub fn hero_chatter_of(&self) -> Option<Hero> {
+        self.hero_chatter_of
     }
 
     /// Plays the scripts' line `cue` (`Fiona-In-Mission-Contract-Vz01-146`,
@@ -4484,5 +4577,62 @@ mod tests {
         assert_eq!((b.hash, looped), (89, false));
         assert!(ui.find("ui_signal_ding_up").is_none());
         assert!(named_loop("sfx_survival_lp") && !named_loop("ui_HUD_Objective_New"));
+    }
+    #[test]
+    fn her_remarks_find_her_tables_sets_by_their_keys() {
+        use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
+        use m2_engine::chatter_lines::{DAMAGE, DESTROY, TargetWord, faction_word, matching};
+        let me = TargetWord::Myself.hash();
+        let vz = faction_word("VZ").unwrap();
+        let line = |id| ChatterLine {
+            id,
+            weight: 1.0,
+            missions: [0; 3],
+            flags: 0x10,
+            second: 100.0,
+        };
+        let set = |keys: [u32; 6], id| ChatterSet {
+            keys,
+            lines: vec![line(id)],
+        };
+        // As in each hero's table: a VZ soldier killed by her, a civilian
+        // killed by her, her own death, a hit on her by an enemy.
+        let table = ChatterTable {
+            version: 3,
+            sets: vec![
+                set([DESTROY, vz, me, NO_KEY, NO_KEY, NO_KEY], 1),
+                set(
+                    [
+                        DESTROY,
+                        TargetWord::Civilians.hash(),
+                        me,
+                        NO_KEY,
+                        NO_KEY,
+                        NO_KEY,
+                    ],
+                    2,
+                ),
+                set([DESTROY, me, NO_KEY, NO_KEY, NO_KEY, NO_KEY], 3),
+                set(
+                    [DAMAGE, me, TargetWord::Enemy.hash(), NO_KEY, NO_KEY, NO_KEY],
+                    4,
+                ),
+            ],
+        };
+        let ids = |r: &Remark| {
+            let (event, facts) = hero_event(r).unwrap();
+            matching(&table, event, &facts)
+                .iter()
+                .map(|s| s.lines[0].id)
+                .collect::<Vec<_>>()
+        };
+        let vz_soldier = vec![TargetWord::Soldier.hash(), vz];
+        assert_eq!(ids(&Remark::Kill(vz_soldier)), [1]);
+        assert_eq!(ids(&Remark::Kill(vec![TargetWord::Civilians.hash()])), [2]);
+        assert_eq!(ids(&Remark::Down), [3]);
+        assert_eq!(ids(&Remark::Hurt), [4]);
+        // A kill with nobody known answers no set.
+        assert!(ids(&Remark::Kill(Vec::new())).is_empty());
+        assert!(hero_event(&Remark::Wreck).is_none());
     }
 }

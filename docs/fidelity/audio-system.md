@@ -25,8 +25,8 @@ now given to these functions in the project's Ghidra database
 |---|---|---|---|
 | Music state machine (states, transitions, action level) | 0x823633E8, 0x823634E0, 0x823625E8 | `m2-game` `music_machine.rs` | ported from the 360 code |
 | Music groups, faction locks, regions | 0x82362750, `MusicRegion_Test` 0x8236DA30 | `music.rs`, `sound_regions` | ported |
-| **Crossfade between cues** (decks, markers, transitions) | `MusicDeck_Switch` 0x8282F230 | none: a new cue cuts in | **gap** (below) |
-| Radios | `MusicSources_Update` 0x82362E30 | `music_source.rs`, `mission.rs` | ported, but **the playlist order is wrong** (below) |
+| Crossfade between cues (decks, markers, transitions) | `MusicDeck_Switch` 0x8282F230 | `m2-engine` `music_decks.rs` | ported (#1014) |
+| Radios | `MusicSources_Update` 0x82362E30 | `music_source.rs`, `mission.rs` | ported; songs drawn at random, never the last (#1014) |
 | Voice lines and subtitles | 0x82277B38 and its family | `vo.rs` | ported from the 360 code |
 | Distance fade | 0x828424A0, 0x828375F8 | `audio.rs` `Falloff` | ported |
 | Bank requests and residency | `SoundBanks_*`, `ResReg*_Load` | banks read by name when needed | not needed as such (below) |
@@ -259,10 +259,11 @@ events by handle hash (the names behind the hashes are not known):
    repeat; kept per shooter.
 5. **One-shot pools** (done 2026-12-02): two pools of 10; take a free
    slot or the oldest no louder, else drop.
-6. **Source fade-in**: ease up at 10 × the gap per second above a 0.1
-   gap.
-7. **Banks**: load a `SoundBank`'s `SoundDb` with it; restart a driven
-   car's engine sound when its bank arrives.
+6. **Source fade-in** (done 2026-12-11, `m2-engine` `audio.rs`
+   `ease_source`): ease up at 10 × the gap per second above a 0.1 gap.
+   Inferred: a new sound starts at its level, not from silence.
+7. **Banks**: not needed as such: the port reads a bank by name when a
+   sound needs it, so nothing waits on a bank's arrival.
 8. Already done, nothing to port: the state machine, voice lines, the
    distance fade, wave stealing.
 

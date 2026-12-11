@@ -249,6 +249,22 @@ const CHATTER_TEMPLATES: [(&str, &str); 6] = [
 ];
 /// Each army's tag, as chatter key 5 names the speaker's (`VZ`, ...; the
 /// faction manager's `sFactionTemplate`s).
+/// The words true of `m` as her victim ([`People::victim_words`]).
+pub fn victim_words(m: &Npc) -> Vec<u32> {
+    use m2_engine::chatter_lines::{TargetWord, faction_word};
+    let mut words = vec![if m.soldier {
+        TargetWord::Soldier.hash()
+    } else {
+        TargetWord::Civilians.hash()
+    }];
+    words.extend(
+        m.faction
+            .and_then(|f| CHATTER_TAGS.iter().find(|t| t.0 == f))
+            .and_then(|t| faction_word(t.1)),
+    );
+    words
+}
+
 const CHATTER_TAGS: [(&str, &str); 6] = [
     ("Vza", "VZ"),
     ("All", "Allied"),
@@ -7029,6 +7045,14 @@ impl People {
         .into_iter()
         .chain(self.her_word)
         .collect()
+    }
+
+    /// The words true of person `j` as her victim, for her own chatter
+    /// table's `Destroy` sets ([`crate::sound::hero_event`]): `Civilians`
+    /// for one who is not a soldier, else his faction's people, and
+    /// `Soldier`.
+    pub fn victim_words(&self, j: usize) -> Vec<u32> {
+        self.npcs.get(j).map_or_else(Vec::new, victim_words)
     }
 
     /// The words true of person `j` to speaker `i` (`Chatter_TargetMatches`

@@ -16385,6 +16385,24 @@ fn world_sounds(
     let others = game.others_engines(ear);
     audio.others_engines(&others, ear);
     let driving = game.driving().is_some();
+    // Her own chatter table, from her template's `ChatterSet`, for her
+    // remarks.
+    if audio.hero_chatter_of() != Some(audio.hero)
+        && let Some(world) = game.scene.world.as_ref()
+    {
+        let templates = &world.index.template_db;
+        let table = templates
+            .chatter_of
+            .get(&audio.hero.template().to_ascii_lowercase())
+            .and_then(|h| templates.chatter_tables.get(h))
+            .cloned();
+        eprintln!(
+            "voice: {}'s chatter table: {} sets",
+            audio.hero,
+            table.as_ref().map_or(0, |t| t.sets.len())
+        );
+        audio.set_hero_chatter(audio.hero, table);
+    }
     let mut remarks = game.combat.take_remarks();
     if driving && !*was_driving && game.car_remark_due() {
         remarks.push(combat::Remark::Vehicle);
@@ -16397,7 +16415,7 @@ fn world_sounds(
         // Her mouth flaps while her line plays, as every speaker's does
         // (0x822782D8, 0x822531D8: the voice systems post `Flap` for
         // whoever speaks, the player as anyone).
-        if let Some(seconds) = audio.remark(remark)
+        if let Some(seconds) = audio.remark(&remark)
             && let Some(p) = game.scene.player.as_mut()
         {
             eprintln!("face: she remarks ({remark:?}) for {seconds:.1} s");

@@ -249,7 +249,7 @@ the system then needs a hand edit to reach ported.
 | Economy, shops, support, strikes | ported | run by the scripts through the natives above | 19 |
 | UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) | 37 |
 | Saves and profile | ported; slots and steps mapped ([fidelity/save-slots.md](fidelity/save-slots.md)) | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |  |
-| Music and sound triggers | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 | 28 |
+| Music and sound triggers | ported: the music state machine, groups and regions, the two-deck crossfade at markers, radios' random songs, one-shot pools, the cue limit and variation modes, the distance fade, the source fade-in, barks through the chatter manager, her remarks from her own chatter table; inferred: which event her remarks post (from her table's keys), and a wreck's remark stays the alpha's own list | music 0x823633E8, decks 0x8282F230; sound 0x82366AC0, 0x823667A0; source 0x8283CAB0; chatter 0x82253B70 |  |
 | Renderer effects (sky, particles) | partial | atmosphere 0x821B5608; particles 0x821E3F38 |  |
 | Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF |  |
 
