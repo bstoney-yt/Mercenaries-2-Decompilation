@@ -5766,6 +5766,15 @@ pub fn corpses_to_trim(scores: &[f32], limit: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Sets AI state `state` on `n` (of spawn `entity`), logging it when it
+/// changes how they act (for checks: a scripted state taken in play).
+fn apply_ai_state(n: &mut Npc, entity: u32, state: &str, on: bool) {
+    if n.ai.flags.get(state).is_some_and(|was| was != on) {
+        n.ai.flags.set(state, on);
+        eprintln!("people: {entity:#x} in play takes the scripts' {state} = {on}");
+    }
+}
+
 /// Everyone on the island but the player.
 #[derive(Debug, Default)]
 pub struct People {
@@ -8502,9 +8511,11 @@ impl People {
         // The switches the scripts set, over the template's.
         if !self.ai_states.is_empty() {
             for n in &mut self.npcs {
-                if let Some(states) = n.spawn.and_then(|e| self.ai_states.get(&e)) {
+                if let Some(e) = n.spawn
+                    && let Some(states) = self.ai_states.get(&e)
+                {
                     for (state, on) in states {
-                        n.ai.flags.set(state, *on);
+                        apply_ai_state(n, e, state, *on);
                     }
                 }
             }
@@ -9350,7 +9361,7 @@ impl People {
         states.retain(|(s, _)| !s.eq_ignore_ascii_case(state));
         states.push((state.to_owned(), on));
         for n in self.npcs.iter_mut().filter(|n| n.spawn == Some(entity)) {
-            n.ai.flags.set(state, on);
+            apply_ai_state(n, entity, state, on);
         }
         true
     }
