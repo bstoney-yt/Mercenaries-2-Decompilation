@@ -238,7 +238,13 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
 2. Bodies that report contacts: make their contact points soft (0.003,
    10.0). The rule is decoded (above), and the bodies are leaves (layer
    19). Ported for vehicles (#1155). A person's proxy has none
-   (above). Layers 0 and 22 are not ported. The 2026-12-05 pass named the property family.
+   (above). Layer 22 (2026-12-11): its one maker found is 0x82154D60,
+   called by 0x82404728 with 0x16: a box round an object's place
+   (its size from a tunable), tagged with property 0x2005 and listed
+   at 0x83656B0C. Inferred: a phantom, which makes no contact
+   constraint, so no soft contact; nothing to port. Layer 0 is a
+   shape with flag bit 4 on any body (0x8216C308); which game bodies
+   have one is not counted, so leaves against them stay open. The 2026-12-05 pass named the property family.
 2a. Car against a loose body: mass changer 1.0 (car) / 2.0 (body),
    inferred as the body felt at half its mass. Ported (above), as a
    linear correction after the solve.

@@ -5214,7 +5214,11 @@ impl Physics {
                         continue;
                     }
                     let first = pair.collider1 == c;
-                    let other = if first { pair.collider2 } else { pair.collider1 };
+                    let other = if first {
+                        pair.collider2
+                    } else {
+                        pair.collider1
+                    };
                     let Some(them) = w.colliders.get(other).and_then(|o| o.parent()) else {
                         continue;
                     };
