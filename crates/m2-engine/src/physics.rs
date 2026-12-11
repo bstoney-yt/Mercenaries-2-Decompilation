@@ -15634,6 +15634,46 @@ mod tests {
     // its two landing legs (nodes at 0.14 m, front) and one of its two
     // axles (back), not the model's four wheels; a car whose records name
     // its own wheels keeps them.
+    // The Sidecar Motorcycle: its model has four wheel nodes (the side
+    // wheel twice, 13 cm apart), its template three `_CarWheel` records
+    // (front; back; the sidecar's, back). Built on the records it stands
+    // on three wheels, and the drive's back share is split two ways, not
+    // three (drivetest: 110 of 110 km/h, no hunting; 69 on the four).
+    #[test]
+    fn a_sidecar_stands_on_its_three_car_wheel_records() {
+        let mut spec = car();
+        let wheel = |x: f32, z: f32, steers: bool| crate::vehicle::WheelSpec {
+            centre: Vec3::new(x, 0.38, z),
+            radius: 0.35,
+            width: 0.2,
+            steers,
+        };
+        spec.wheels = vec![
+            wheel(0.0, 0.83, true),
+            wheel(-1.24, -0.52, false),
+            wheel(-1.37, -0.52, false),
+            wheel(0.0, -0.75, false),
+        ];
+        spec.node_names = vec![0x20, 0x21, 0x22, 0x23];
+        spec.rest = spec
+            .wheels
+            .iter()
+            .map(|w| Mat4::from_translation(w.centre))
+            .collect();
+        let record = |node, back| crate::tuning::CarWheel { node, back };
+        let s = spec.clone().with_car_wheels(&[
+            record(0x20, false),
+            record(0x23, true),
+            record(0x22, true),
+        ]);
+        let w = s.ground_wheels();
+        assert_eq!(w.len(), 3);
+        assert_eq!(w.iter().filter(|w| !w.steers).count(), 2);
+        assert!(w.iter().all(|w| w.centre.x != -1.24));
+        // Each back wheel's share with the drive all at the back.
+        assert_eq!(super::drive_share(false, 1.0, 1, 2), 1.0);
+    }
+
     #[test]
     fn springs_go_where_the_templates_car_wheels_say() {
         let mut spec = car();
