@@ -314,7 +314,18 @@ impl ShopCheck {
         }
         // A satellite item's view and wheel ([`Support::equip`]):
         // confirmed where it opens, then each wedge pressed as the needle
-        // comes into it.
+        // comes into it. Its mark goes through `designated`, not the
+        // designating phase, so it is named here: without it the count of
+        // what came was never started and a strike that flew and burst
+        // read as nothing come.
+        if matches!(
+            game.support.phase,
+            Phase::Viewing { .. } | Phase::Timing { .. }
+        ) {
+            self.now
+                .designator
+                .get_or_insert_with(|| "satellite".into());
+        }
         match game.support.phase {
             Phase::Viewing { .. } => {
                 self.tapped = !self.tapped;
