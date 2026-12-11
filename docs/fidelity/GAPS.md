@@ -768,18 +768,18 @@ Refreshed 2026-11-27. Most of this gap is closed on `main`.
    the 360, and the engine's push fades by `MaxSpeed` in reverse too. The
    360's car code never reads `ReverseMaxSpeed`.
 3. **Difference (measured, `drivetest`):** 502 vehicles driven. All but
-   two reach 0.99 to 1.00 of their data's top speed. 2026-12-11: the
+   one reach 0.99 to 1.00 of their data's top speed. 2026-12-11: the
    push's fade is over the last tenth of `MaxSpeed` (0.1 at 0x820BB468,
-   0x8219C66C), not the last twentieth; with it 131 of 134 kinds reach
-   0.99 (132 before; the Fuel Trailer 1.00 to 0.98). The Sidecar
-   Motorcycle reaches 0.63 (69, 49 and 26 km/h at 5, 10 and 20 s: it
-   slows as it goes) with 9 shifts each way and 1 hunt. The Tank Bike
-   holds 113 of 120 km/h (0.94), where the fade balances its drag. Their
-   gearing doesn't hunt by the data (ratio steps 0.72 to 0.93 against
-   Downshift/Upshift 0.67 for the sidecar; 0.67 to 0.68 against 0.57 for
-   the Tank Bike), and both have no clutch delay. The sidecar's model
-   has four wheel nodes (two side by side at the sidecar, 0.13 m apart);
-   the 360's wheel count for it is not read yet. Xenia speeds pending.
+   0x8219C66C), not the last twentieth. `drivetest` now builds each
+   vehicle as the game does, its springs at its template's `_CarWheel`
+   nodes (0x8219B5A0 walks the wheel store 0x83651D2C, one wheel per
+   record through 0x8219EF90); before, it used the model's wheel nodes,
+   four on the Sidecar Motorcycle against its three records. With both,
+   133 of 134 kinds reach 0.99: the Sidecar Motorcycle 1.00 (was 0.63,
+   slowing as it went), the Fuel Trailer 1.00. The Tank Bike holds 113
+   of 120 km/h (0.94), where the faded push meets its drag; its gearing
+   doesn't hunt by its data (ratio steps 0.67 to 0.68 against
+   Downshift/Upshift 0.57). Xenia speed pending.
 4. **Still open:**
    - (Closed: the spring push is the 360's own, along the contact's
      normal by its spring's length change over the step, with no 1/dot
