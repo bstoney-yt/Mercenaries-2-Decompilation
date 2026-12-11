@@ -170,6 +170,10 @@ pub struct Game {
     /// Log only: the vehicle she last drove, and how many frames more
     /// its loads' bed test is logged ([`CARGO_SEAT_LOG`]).
     cargo_seat: (Option<usize>, u32),
+    /// For checks: the vehicle she drives with goods aboard, the goods
+    /// aboard when she sat in, how far she has driven it, metres, where
+    /// it was last frame, and the next mark to log at ([`CARGO_MARKS`]).
+    cargo_drive: Option<(usize, usize, f32, Vec3, usize)>,
     /// The helicopters' winches ([`crate::winches`]).
     pub winches: crate::winches::Winches,
     /// Layer entities of the island's vehicles asked for so far.
@@ -644,6 +648,7 @@ impl Game {
             beds_told: HashSet::new(),
             cargo_watch: (0, 0),
             cargo_seat: (None, 0),
+            cargo_drive: None,
             winches: Default::default(),
             fetched: HashSet::new(),
             authored: HashMap::new(),
@@ -2719,6 +2724,41 @@ impl Game {
                     );
                 }
             }
+            // For checks: how many goods are still aboard the vehicle she
+            // drives at each mark of the way (250 m, 500 m, ...).
+            let riding = self.scene.props.cargo_riding_now(physics);
+            let place = driving
+                .and_then(|i| vehicles.get(i)?.id)
+                .and_then(|id| physics.vehicle_transform(id))
+                .map(|m| m.w_axis.truncate());
+            self.cargo_drive = match (driving, place, self.cargo_drive) {
+                (Some(i), Some(at), Some((v, n, d, last, mark))) if v == i => {
+                    let d = d + at.distance(last).min(50.0);
+                    let mut mark = mark;
+                    while CARGO_MARKS.get(mark).is_some_and(|&m| d >= m) {
+                        let on = riding.iter().filter(|r| r.1 == i && r.3).count();
+                        let label = &vehicles[i].spec.label;
+                        if on >= n {
+                            eprintln!(
+                                "cargo: all {n} goods still aboard the {label} after {:.0} m of driving",
+                                CARGO_MARKS[mark]
+                            );
+                        } else {
+                            eprintln!(
+                                "cargo: {on} of {n} goods aboard the {label} after {:.0} m of driving",
+                                CARGO_MARKS[mark]
+                            );
+                        }
+                        mark += 1;
+                    }
+                    Some((v, n, d, at, mark))
+                }
+                (Some(i), Some(at), _) => {
+                    let n = riding.iter().filter(|r| r.1 == i && r.3).count();
+                    (n > 0).then_some((i, n, 0.0, at, 0))
+                }
+                _ => None,
+            };
             for (e, index, at) in self.scene.props.carry(physics, aboard) {
                 let v = &vehicles[index];
                 let speed = v.id.map_or(0.0, |id| physics.vehicle_speed(id));
@@ -5161,6 +5201,10 @@ fn take_up(
         yaw: player.facing,
     });
 }
+
+/// For checks: the distances driven with goods aboard at which how many
+/// are still aboard is logged, metres.
+const CARGO_MARKS: [f32; 5] = [250.0, 500.0, 1000.0, 2000.0, 3000.0];
 
 /// Parking: the first spot looked at is this far ahead of her; spots are
 /// tried on a grid this fine, out to this far.
