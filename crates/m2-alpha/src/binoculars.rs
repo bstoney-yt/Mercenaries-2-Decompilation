@@ -55,7 +55,7 @@
 //! through it (gap-list sweep; the screen's sniper tree not compared with
 //! footage: none found).
 
-use m2_engine::binocular_camera::{BINOCULARS, BinocularCamera};
+use m2_engine::binocular_camera::{BINOCULARS, BinocularCamera, ZoomParams};
 
 /// A mouse turn a second read as the stick pushed all the way, radians
 /// (invented: the 360 reads the stick).
@@ -72,8 +72,14 @@ pub struct Binoculars {
 impl Binoculars {
     /// Put up while she looks along `heading` and `pitch` (radians).
     pub fn up(heading: f32, pitch: f32) -> Self {
+        Self::with(BINOCULARS, heading, pitch)
+    }
+
+    /// Up with `zoom` in place of the binoculars' (a gun's scope,
+    /// 0x824366CC).
+    pub fn with(zoom: ZoomParams, heading: f32, pitch: f32) -> Self {
         Self {
-            camera: BinocularCamera::start(BINOCULARS, heading, pitch),
+            camera: BinocularCamera::start(zoom, heading, pitch),
         }
     }
 
@@ -92,6 +98,11 @@ impl Binoculars {
             (-look[0] / full).clamp(-1.0, 1.0),
             (look[1] / full).clamp(-1.0, 1.0),
         ];
+        // A stepped zoom (a scope's, unless it says continuous) takes a
+        // notch as the pad's zoom-in or zoom-out press (0x824BF888).
+        if !self.camera.params.continuous {
+            self.camera.zoom_step(notches.signum() as f32);
+        }
         let wheel = notches as f32 * NOTCH / dt.max(1e-6);
         self.camera.zoom_axis = axis.clamp(-1.0, 1.0) + wheel;
         self.camera.step(dt);

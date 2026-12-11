@@ -187,7 +187,7 @@ pub struct ChaseDrive {
 /// the horizon.
 const TANK_AIM_LIFT: f32 = 0.138;
 /// And on foot: 0.37 of the way down in the playthrough.
-const ON_FOOT_AIM_LIFT: f32 = 0.149;
+pub(crate) const ON_FOOT_AIM_LIFT: f32 = 0.149;
 
 impl ChaseRig {
     /// `spec`'s: its template's tank camera (above the turret ring, as
@@ -548,8 +548,9 @@ pub struct Player {
     /// Her lens' share of the field of view (her gun's, aiming:
     /// [`crate::game::Game`]'s `aim_lens`), 1 at rest.
     pub lens: f32,
-    /// Looking through her gun's scope, its magnification.
-    pub scope: Option<f32>,
+    /// Looking through her gun's scope: the 360's binocular camera with
+    /// the scope's zoom ([`m2_engine::binocular_camera`]).
+    pub scope: Option<Binoculars>,
     /// Her rifle, jump, throw and fall clips.
     pub clips: FightClips,
     /// Walking, running and sprinting speeds, m/s.
@@ -3023,16 +3024,13 @@ impl Player {
         // at 4:3); the picture's height follows from the screen's shape
         // ([`m2_engine::projection`]). Scope and binoculars divide that
         // field by their zoom (the 360's binocular camera, 0x824BF700).
-        // Through her scope, from the camera's pivot as through her
-        // binoculars, magnified.
-        if let Some(z) = self.scope.filter(|_| self.driving.is_none()) {
+        // Through her scope, the binocular camera with the scope's zoom
+        // (the 360's `Binoculars` state with the scope's record).
+        if let Some(b) = self.scope.filter(|_| self.driving.is_none()) {
             return View::perspective(
-                self.look_at(),
-                self.camera_forward(),
-                fov_y(
-                    crate::binoculars::magnified(fov_degrees.to_radians(), z),
-                    aspect,
-                ),
+                b.camera.eye(self.character.position, false),
+                b.camera.forward(),
+                fov_y(b.camera.fov(fov_degrees.to_radians()), aspect),
                 aspect,
                 NEAR,
                 FAR,

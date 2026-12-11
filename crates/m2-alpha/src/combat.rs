@@ -190,8 +190,8 @@ pub struct Rifle {
     /// How it sets her camera (`HumanCameraModifier`), if its template
     /// says.
     pub camera: Option<m2_engine::weapons::CameraFeel>,
-    /// Its scope's least and most magnification (`WeaponScope`).
-    pub scope: Option<(f32, f32)>,
+    /// Its scope's zoom (`WeaponScope`).
+    pub scope: Option<m2_engine::binocular_camera::ZoomParams>,
     /// How soldiers rate it, carried (`WeaponHint`), if its template says.
     pub hint: Option<m2_engine::weapons::FireHint>,
 }
@@ -3758,9 +3758,8 @@ impl Combat {
         }
     }
 
-    /// The scope of the weapon up in her hands, if it has one: its least
-    /// and most magnification.
-    pub fn scope(&self) -> Option<(f32, f32)> {
+    /// The scope of the weapon up in her hands, if it has one: its zoom.
+    pub fn scope(&self) -> Option<m2_engine::binocular_camera::ZoomParams> {
         if self.scope_off {
             return None;
         }
@@ -13579,9 +13578,16 @@ mod tests {
         combat.fire_lock = false;
         assert!(pulls(&mut combat, &mut player, &mut step), "freed");
 
-        combat.rifle.scope = Some((2.0, 8.0));
+        let zoom = m2_engine::binocular_camera::ZoomParams {
+            min: 4.0,
+            max: 8.0,
+            rate: 2.0,
+            start: 4.0,
+            continuous: false,
+        };
+        combat.rifle.scope = Some(zoom);
         combat.weapon = Weapon::Rifle;
-        assert_eq!(combat.scope(), Some((2.0, 8.0)));
+        assert_eq!(combat.scope(), Some(zoom));
         combat.scope_off = true;
         assert_eq!(combat.scope(), None);
     }
