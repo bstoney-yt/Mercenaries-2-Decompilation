@@ -927,11 +927,25 @@ impl World {
     }
 
     /// Gives placed object bodies `pieces` their template's gravity scale
-    /// ([`crate::physics::Physics::set_debris_gravity`]).
+    /// ([`crate::physics::Physics::set_debris_gravity`]) and, for a fake
+    /// physics prop, its give ([`crate::physics::Physics::set_debris_fake`]).
     fn scale_gravity(&mut self, pieces: &[crate::physics::DebrisId], template: u32) {
         if let Some(&g) = self.index.template_db.gravity_scales.get(&template) {
             for &d in pieces {
                 self.physics.set_debris_gravity(d, g);
+            }
+        }
+        // A fake physics prop gives way to real bodies
+        // ([`crate::physics::Physics::set_debris_fake`]).
+        if self
+            .index
+            .template_db
+            .fake_masses
+            .get(&template)
+            .is_some_and(|f| f.fake)
+        {
+            for &d in pieces {
+                self.physics.set_debris_fake(d);
             }
         }
     }
@@ -2539,9 +2553,11 @@ fn human_ragdoll<R: std::io::Read + std::io::Seek>(
     {
         Ok(r) => {
             eprintln!(
-                "ragdoll {RAGDOLL:08x}: {} bones, {:.1} kg, {} joints",
+                "ragdoll {RAGDOLL:08x}: {} bones, {:.1} kg ({:.1} kg built, the spine link's {} kg), {} joints",
                 r.bones.len(),
                 r.mass(),
+                r.built_mass(),
+                m2_assets::ragdoll::SPINE_LINK_MASS,
                 r.joints.len()
             );
             Some(r)

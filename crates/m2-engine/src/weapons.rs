@@ -39,7 +39,7 @@ use crate::tuning::Table;
 /// `PhysicalLink`'s field naming the template it links (name unknown).
 const LINK: u32 = 0x5470_4554;
 /// `ControllerVelocity`'s multiple of `Velocity` when a person fires it.
-const HUMAN_BOOST: u32 = 0xf3f6_f0a9;
+pub(crate) const HUMAN_BOOST: u32 = 0xf3f6_f0a9;
 /// `ProjectilePhysics`' `DamageMinimum`, `DamageDropoffStart` and
 /// `DamageDropoffStop` (metres: the carbine round's 15 and 50 m, the
 /// shotgun's 5 and 50, the heavy machine gun's 20 and 300) and
@@ -381,6 +381,14 @@ pub struct Ammo {
     pub sticky: bool,
 }
 
+/// How fast a round leaves a person's gun, m/s: its `Velocity` times its
+/// `HumanBoost` (at least 1), with no `MaxVelocity` cap. From the 360
+/// code: `Projectile_Launch` 0x82298208 multiplies the launch speed by
+/// `HumanBoost` when a person fires it and caps it nowhere.
+pub fn person_speed(velocity: f32, human_boost: f32) -> f32 {
+    velocity * human_boost.max(1.0)
+}
+
 impl Ammo {
     /// Its speed fired by a person: `Velocity` times `HumanBoost`, no more
     /// than `MaxVelocity`.
@@ -521,17 +529,12 @@ pub struct WeaponSpec {
 /// `HorizontalAimAssistFar` and `VerticalAimAssistFar` (names from
 /// samples: found by hashing, gap rounds 1 and 13).
 ///
-/// Provenance: the values are the template's. What they mean is
-/// invented, as the 360 code is not read: the four windows are taken as
-/// degrees either side of the crosshair, sideways and up, within which a
-/// target draws her rounds onto him ([`AimAssist::window`]), close at
-/// [`AimAssist::CLOSE`] metres or nearer and far at [`AimAssist::FAR`] or
-/// beyond, between the two in proportion. That the windows are close and
-/// far is borne out by the values: the machine pistols' 2 degrees close
-/// fall to 0 and 0.2 far, the rifles' 0.5 to 1 grow to 1.5. `AimAssist`
-/// is a whole number (3 on all 24 guns that have one), taken as on when
-/// not 0; a round that strays within the window of a target is then
-/// drawn onto him (the alpha's `combat::assisted_aim`).
+/// From the 360 code: the values only pick one of the on-foot camera's
+/// three built-in sets ([`AimAssist::set`], 0x824C3E98); the vertical
+/// values change nothing. The assist itself is a pull on the camera's
+/// yaw ([`crate::aim_assist`]), never on the round. From samples: all 24
+/// guns with the fields have `AimAssist` 3; the machine pistols (2 close,
+/// 0 far) pick set 1, the rifles (0.5 to 1 close, 1.5 far) set 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AimAssist {
     pub level: u32,
@@ -540,39 +543,9 @@ pub struct AimAssist {
 }
 
 impl AimAssist {
-    /// Metres at which the close and the far windows hold (invented).
-    pub const CLOSE: f32 = 10.0;
-    pub const FAR: f32 = 100.0;
-
-    /// The window, degrees sideways and up, at `distance` metres.
-    pub fn window(&self, distance: f32) -> [f32; 2] {
-        let t = ((distance - Self::CLOSE) / (Self::FAR - Self::CLOSE)).clamp(0.0, 1.0);
-        [0, 1].map(|k| (self.close[k] + (self.far[k] - self.close[k]) * t).max(0.0))
-    }
-
-    /// The way to aim along unit `aim` given a target `off` that way:
-    /// onto him if the assist is on and he is within the window, else
-    /// `aim` as it is.
-    pub fn draw(&self, aim: Vec3, off: Vec3) -> Vec3 {
-        if self.level == 0 {
-            return aim;
-        }
-        let distance = off.length();
-        let Some(to) = off.try_normalize() else {
-            return aim;
-        };
-        if aim.dot(to) <= 0.0 {
-            return aim;
-        }
-        let side = aim.cross(Vec3::Y).normalize_or(Vec3::X);
-        let up = side.cross(aim).normalize_or(Vec3::Y);
-        let ahead = aim.dot(to);
-        let across = [side.dot(to).atan2(ahead), up.dot(to).atan2(ahead)].map(f32::to_degrees);
-        let [h, v] = self.window(distance);
-        if across[0].abs() > h || across[1].abs() > v {
-            return aim;
-        }
-        to
+    /// The camera's set it picks ([`crate::aim_assist::pick`]).
+    pub fn set(&self) -> usize {
+        crate::aim_assist::pick(self.level, self.close[0], self.far[0])
     }
 }
 
@@ -638,9 +611,11 @@ const UI_RETICLE: u32 = 0x0e36_56d4;
 /// That the lengths are seconds is inferred from the names and values
 /// (the carbine's 0.3 s burst is 3 rounds at its 562 a minute, the
 /// minigun's 2 s 30 at 900); that a negative close length means "as far
-/// off" is inferred (it is -1 or a length, never 0); the range at which
-/// a target counts as close is not in this table and is invented
-/// ([`FireHint::CLOSE`]).
+/// off" is inferred (it is -1 or a length, never 0). From the 360 code,
+/// the AI's fire control runs each length straight from the close value
+/// at `MinFireRange` to the far one at `FireRange` ([`FireHint::cycle`],
+/// 0x822F0098); [`FireHint::burst`]'s close-or-far pair is for the
+/// examples' tables only.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FireHint {
     /// Nearest and farthest a soldier fires it at, metres (`MinFireRange`
@@ -778,10 +753,6 @@ pub struct HomingTarget {
 const AGAINST: [&str; 4] = ["ArmorNone", "ArmorLight", "ArmorMedium", "ArmorHeavy"];
 
 impl FireHint {
-    /// Within this of its target, metres, a soldier fires the close
-    /// bursts (invented: no field read gives it).
-    pub const CLOSE: f32 = 15.0;
-
     /// Template `id`'s, from the `WeaponHint` table.
     pub(crate) fn read(hint: &Table<'_>, id: u32) -> Option<Self> {
         let r = *hint.of_template(id).first()?;
@@ -1267,14 +1238,29 @@ pub struct Throwable {
     pub speeds: [f32; 3],
     pub pitches: [f32; 3],
     pub throw_angle: f32,
-    /// `bCook`: it can be held with its fuse burning.
+    /// `bCook` (record +0x30). From the 360 code, the one place it is
+    /// read: spawned in her hand (`Thrown_SpawnInHand` 0x8227F1C8), its
+    /// bit 0x40 puts the item on the left-hand attach point (0xFA761573)
+    /// instead of the right (0xF450ED0D). No fuse or throw code reads it
+    /// (the grab, hold and release path, `Weapon_StopFire` 0x822832F8).
+    /// Inferred: how the loader packs the word into that bit.
     pub cook: bool,
     /// What sets it off (`TriggerTemplate`: C4's detonator).
     pub detonator: Option<u32>,
+    /// The detonator's model (its template's), held up as she sets the
+    /// charges off.
+    pub detonator_model: Option<u32>,
     /// What it becomes once it has lain long enough (the proximity mine's
     /// planted mine), and how near something must come to set that off.
     pub planted: Option<(Ammo, f32)>,
+    /// `GravityScale` (+0x2C): how much harder than the world it falls
+    /// ([`crate::physics::thrown_gravity`]); [`DEFAULT_GRAVITY_SCALE`]
+    /// unless the record says.
+    pub gravity_scale: f32,
 }
+
+/// `WeaponThrown`'s `GravityScale` where a record has none (kit.md).
+pub const DEFAULT_GRAVITY_SCALE: f32 = 2.0;
 
 impl Throwable {
     /// Its throw speed leaving her hand at `pitch` degrees (her aim plus
@@ -1485,6 +1471,7 @@ impl Arms {
             .filter_map(|w| w.model)
             .chain(self.throwables.values().filter_map(|t| t.model))
             .chain(self.throwables.values().filter_map(|t| t.ammo.model))
+            .chain(self.throwables.values().filter_map(|t| t.detonator_model))
             .collect();
         m.sort_unstable();
         m.dedup();
@@ -1778,7 +1765,15 @@ pub fn read(db: &Layer<'_>) -> Arms {
                     detonator: thrown
                         .word(r, name_hash("TriggerTemplate"))
                         .filter(|&d| d != 0),
+                    detonator_model: thrown
+                        .word(r, name_hash("TriggerTemplate"))
+                        .filter(|&d| d != 0)
+                        .and_then(model_of),
                     planted,
+                    gravity_scale: thrown
+                        .float(r, name_hash("GravityScale"))
+                        .filter(|g| g.is_finite() && *g > 0.0)
+                        .unwrap_or(DEFAULT_GRAVITY_SCALE),
                 },
             ))
         })
@@ -1934,36 +1929,26 @@ mod tests {
     }
 
     #[test]
-    fn aim_assist_draws_her_aim_onto_a_target_within_its_window() {
+    fn aim_assist_picks_the_cameras_set() {
         // The fields' names hash as the survey found them (gap round 13).
         let found = [0xbcf5_4d6b, 0x4bba_9acc, 0x8b11_d32d, 0xee17_304a];
         for name in ASSIST_CLOSE.iter().chain(&ASSIST_FAR) {
             assert!(found.contains(&name_hash(name)), "{name}");
         }
-        // The carbine's: 0.65 and 1 degrees close, 1.5 far.
-        let a = AimAssist {
+        // The carbine's 0.65 close, 1.5 far: set 0. A machine pistol's 2
+        // and 0: set 1.
+        let carbine = AimAssist {
             level: 3,
             close: [0.65, 1.0],
             far: [1.5, 1.5],
         };
-        assert_eq!(a.window(5.0), [0.65, 1.0]);
-        assert_eq!(a.window(200.0), [1.5, 1.5]);
-        let mid = a.window(55.0);
-        assert!((mid[0] - 1.075).abs() < 1e-4 && (mid[1] - 1.25).abs() < 1e-4);
-        // A soldier 1 degree beside the crosshair at 100 m: onto him.
-        let aim = Vec3::Z;
-        let him = Vec3::new(1f32.to_radians().tan(), 0.0, 1.0) * 100.0;
-        let drawn = a.draw(aim, him);
-        assert!(drawn.angle_between(him.normalize()) < 1e-4);
-        // 2 degrees off: past the window, the aim stays.
-        let wide = Vec3::new(2f32.to_radians().tan(), 0.0, 1.0) * 100.0;
-        assert_eq!(a.draw(aim, wide), aim);
-        // Close, 1 degree is past the 0.65; behind her, nothing.
-        assert_eq!(a.draw(aim, him * 0.05), aim);
-        assert_eq!(a.draw(aim, -him), aim);
-        // Off (level 0): nothing.
-        let off = AimAssist { level: 0, ..a };
-        assert_eq!(off.draw(aim, him), aim);
+        assert_eq!(carbine.set(), 0);
+        let pistol = AimAssist {
+            level: 3,
+            close: [2.0, 2.0],
+            far: [0.0, 0.2],
+        };
+        assert_eq!(pistol.set(), 1);
     }
 
     // The fire control's burst and pause run from the close values at
@@ -2364,7 +2349,9 @@ mod tests {
             throw_angle: 20.0,
             cook: true,
             detonator: None,
+            detonator_model: None,
             planted: None,
+            gravity_scale: DEFAULT_GRAVITY_SCALE,
         };
         assert_eq!(t.speed_at(-90.0), 9.0);
         assert_eq!(t.speed_at(0.0), 13.0);

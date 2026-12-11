@@ -7,7 +7,7 @@
 //!
 //! `names.txt` holds one guess per line; a guess whose hash is a `Param`
 //! value is printed beside it. Then, over every gun sound set, the shot
-//! cues one shooter hears against those 64 shooters hear (the sets with
+//! cues one shooter hears against the six variations hear (the sets with
 //! `variant_N` rows). Prints hashes and names only.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -67,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("param {p:08x} rows {n} {}", name(*p));
     }
     // Every gun set's shot, the hero's and others': the cues one shooter
-    // plays ([`GunCues::shot`]) against those 64 shooters play
+    // plays ([`GunCues::shot`]) against the six variations play
     // ([`GunCues::shot_by`]).
     let cues = GunCues::from_table(&table).ok_or("a column is missing")?;
     let sets: BTreeSet<u32> = (0..table.rows())
@@ -80,13 +80,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(first) = cues.shot(set, npc) else {
                 continue;
             };
-            let by: BTreeSet<u32> = (0..64).filter_map(|s| cues.shot_by(set, npc, s)).collect();
+            let by: BTreeSet<u32> = (0..6).filter_map(|s| cues.shot_by(set, npc, s)).collect();
             shooting += 1;
             one += 1;
             many += by.len();
             if by.len() > 1 || !by.contains(&first) {
                 println!(
-                    "shot set {set:08x} {}{}: one shooter {first:08x}, 64 shooters {}",
+                    "shot set {set:08x} {}{}: one shooter {first:08x}, six variations {}",
                     name(set),
                     if npc { " (not the hero)" } else { "" },
                     by.iter()
