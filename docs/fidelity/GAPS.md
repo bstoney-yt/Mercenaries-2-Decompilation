@@ -1397,7 +1397,10 @@ and the `STILL` standing test, all on `main`.
   truck bed.
 
 **Weapons and combat**
-- Melee shove mass; rocket offset and hit radius; TOW crew ray.
+- Melee shove: which wrapper a standing person's body list (+0x4C) holds
+  (the path to it, 0x82181858 and 0x8216DD38, is decoded; its mass, the
+  proxy's `Mass` 100, is traced); rocket offset and hit radius. (The
+  TOW crew wire now runs along the mount's gun node, 0x82295400.)
 - Thrown grenades bounce at 0.4 (`BOUNCE`); #1143 replaces it with the
   360's dead contact (restitution 0) and friction.
 - Soldiers' fight loop (being replaced by the combat mover port, see
