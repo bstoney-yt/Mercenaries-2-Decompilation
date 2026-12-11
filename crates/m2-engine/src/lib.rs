@@ -55,6 +55,7 @@ pub mod durability;
 pub mod face_expression;
 pub mod face_graph;
 pub mod fake_wheel;
+pub mod fire;
 pub mod foliage_push;
 pub mod gate;
 pub mod grapple;
