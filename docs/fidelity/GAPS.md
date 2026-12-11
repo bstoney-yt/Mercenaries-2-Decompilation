@@ -1416,6 +1416,12 @@ and the `STILL` standing test, all on `main`.
   scope camera adds to its view (0x82442D00), is not found; 0 is passed.
 - Camera clearance: which vehicles' riders are followed (0x824BDD50's
   +0x208 count and +0x30 test) is inferred from who is drawn in a seat.
+- Auto-look and aim assist: the camera's one-frame flag +0x98C (message
+  0x7DC67A95 from the on-foot input on a bit not identified) is never
+  set, so the yaw pull is never zeroed by it and the flagged stick
+  strength (0.8) is never used.
+- Three parked on-foot rig sets (camera.md, "Parked") are left out: what
+  picks them (the body's shape 3, the record's +0x314) is not traced.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).

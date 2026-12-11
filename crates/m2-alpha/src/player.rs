@@ -124,6 +124,10 @@ const CAMERA_EASE_KEEP: f32 = 0.85;
 const LOOK_LOCK_COS: f32 = 0.95;
 const LOOK_LOCK_NEAR: f32 = 2.0;
 const LOOK_LOCK_YAW: f32 = 5.0 * std::f32::consts::PI / 180.0;
+/// The yaw's pull is taken (1, else 0) when the target's speed across the
+/// view, squared, is under this as she aims in: under 0.5 m/s (0x824C4B70,
+/// 0x820DABDC).
+const LOOK_LOCK_DRIFT_SQ: f32 = 0.25;
 /// How the chase camera follows a vehicle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChaseRig {
@@ -523,9 +527,10 @@ pub struct Player {
     /// Aiming: she faces the camera's way with the rifle shouldered.
     pub aiming: bool,
     /// Where the camera may look as she aims in: the aim points (0.875 m
-    /// up) of the people in her view with a clear line to them, which
-    /// the game gathers each step ([`Player::auto_look`]).
-    pub look_targets: Vec<(u32, Vec3)>,
+    /// up) of the people in her view with a clear line to them, with
+    /// their velocities, which the game gathers each step
+    /// ([`Player::auto_look`]).
+    pub look_targets: Vec<(u32, Vec3, Vec3)>,
     /// The on-foot camera's aim assist ([`m2_engine::aim_assist`]) and
     /// the held gun's set (its `HumanCameraModifier`'s pick, set by the
     /// game each frame; 0 with none).
@@ -1503,9 +1508,17 @@ impl Player {
     ///   the camera's pitch share is set so the view passes through it
     ///   (0x824C2A38); within 5 degrees of the target's bearing the yaw is
     ///   turned on to it by the yaw's pull (0x82DE6D78 x 5).
+    /// - The yaw's pull (+0x974) is 1 only for a target that is not
+    ///   drifting across the view: its body's velocity (the physics
+    ///   proxy's vfunc +0x4C) along the camera's side axis (0x82855ED8,
+    ///   the orientation's X) under 0.5 m/s (squared under 0.25,
+    ///   0x820DABDC); else 0. A target without a body gets 0, so do the
+    ///   frames she stays aimed in. The camera's one-frame flag +0x98C
+    ///   (message 0x7DC67A95 from the on-foot input 0x824333E0 on an
+    ///   input bit not identified) also sets it to 0: not ported.
     ///
-    /// Inferred: the yaw's pull at 1 (the 360 sets it by a test of the
-    /// target's body not traced); any stick on an axis lets that axis go
+    /// Inferred: the side axis as the yaw's own (the camera's roll is
+    /// none on foot); any stick on an axis lets that axis go
     /// (the alpha has its turn, not the stick's size); the target nearest
     /// the view's middle by its angle off the view (not by its place on
     /// screen); the pitch set through the view's own angle (not the
@@ -1518,10 +1531,19 @@ impl Player {
             self.look_lock = self
                 .look_targets
                 .iter()
-                .map(|&(_, p)| (p, (p - eye).normalize_or_zero().dot(view)))
-                .filter(|&(_, d)| d > LOOK_LOCK_COS)
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(p, _)| (p, 1.0, 1.0));
+                .map(|&(_, p, v)| (p, v, (p - eye).normalize_or_zero().dot(view)))
+                .filter(|&(_, _, d)| d > LOOK_LOCK_COS)
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(p, v, _)| {
+                    let (sy, cy) = self.yaw.sin_cos();
+                    let across = v.dot(Vec3::new(cy, 0.0, -sy));
+                    let yaw_k = if across * across < LOOK_LOCK_DRIFT_SQ {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    (p, yaw_k, 1.0)
+                });
             if let Some((p, _, _)) = self.look_lock {
                 eprintln!("camera: aimed in, auto-look locks on {p:.1}");
             }
@@ -1582,7 +1604,7 @@ impl Player {
         let target = self
             .look_targets
             .iter()
-            .map(|&(id, p)| (id, p, (p - eye).normalize_or_zero().dot(view)))
+            .map(|&(id, p, _)| (id, p, (p - eye).normalize_or_zero().dot(view)))
             .max_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(id, p, _)| (id, p));
         self.aim_assist.step(
@@ -3224,7 +3246,7 @@ mod tests {
         let off = 3f32.to_radians();
         let target = eye + Vec3::new(off.sin(), 0.05, off.cos()) * 20.0;
         let far_off = eye + Vec3::new(1.0, 0.0, 0.3) * 20.0;
-        p.look_targets = vec![(1, far_off), (2, target)];
+        p.look_targets = vec![(1, far_off, Vec3::ZERO), (2, target, Vec3::ZERO)];
         p.aiming = true;
         p.auto_look(Vec2::ZERO, 1.0 / 60.0);
         assert!((p.yaw - off).abs() < 0.02, "{}", p.yaw);
@@ -3240,6 +3262,31 @@ mod tests {
         p.aiming = false;
         p.auto_look(Vec2::ZERO, 1.0 / 60.0);
         assert!(p.look_lock.is_none());
+    }
+
+    // 0x824C4B70: the yaw's pull is taken only for a target not drifting
+    // across the view (under 0.5 m/s along the camera's side axis); one
+    // walking toward her still gets it.
+    #[test]
+    fn the_auto_look_yaw_holds_off_a_target_crossing_the_view() {
+        let off = 3f32.to_radians();
+        for (velocity, turns) in [
+            (Vec3::new(2.0, 0.0, 0.0), false),
+            (Vec3::new(0.4, 0.0, 0.0), true),
+            (Vec3::new(0.0, 0.0, -3.0), true),
+        ] {
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+            let target = p.eye() + Vec3::new(off.sin(), 0.0, off.cos()) * 20.0;
+            p.look_targets = vec![(1, target, velocity)];
+            p.aiming = true;
+            p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+            assert_eq!((p.yaw - off).abs() < 0.02, turns, "{velocity}: {}", p.yaw);
+            if !turns {
+                assert_eq!(p.yaw, 0.0);
+            }
+        }
     }
 
     // 0x824BAB40 / 0x824C5098: on foot, a soldier crossing the view is
@@ -3260,7 +3307,7 @@ mod tests {
                 let before = (x - eye.x).atan2(60.0 - eye.z);
                 x += 6.0 * dt;
                 let after = (x - eye.x).atan2(60.0 - eye.z);
-                p.look_targets = vec![(5, Vec3::new(x, eye.y, 60.0))];
+                p.look_targets = vec![(5, Vec3::new(x, eye.y, 60.0), Vec3::new(6.0, 0.0, 0.0))];
                 let yaw = p.yaw;
                 let pull = p.sticky_yaw(0.0, stick, dt);
                 p.yaw += pull;
@@ -3272,7 +3319,7 @@ mod tests {
         // Driving: none.
         let mut p = Player::new(0.0, 0.0, 0.0, None);
         p.driving = Some(0);
-        p.look_targets = vec![(5, Vec3::new(1.0, 1.5, 10.0))];
+        p.look_targets = vec![(5, Vec3::new(1.0, 1.5, 10.0), Vec3::ZERO)];
         assert_eq!(p.sticky_yaw(0.0, 0.0, 1.0 / 60.0), 0.0);
     }
 

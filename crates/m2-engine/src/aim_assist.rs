@@ -47,7 +47,9 @@
 //!   - It is the yaw only; the correction is added to her turn
 //!     (0x824C5098's return).
 //!
-//! **Open** (not ported): the flagged case of the stick strength (0.8);
+//! **Open** (not ported): the flagged case of the stick strength (0.8),
+//! the camera's one-frame flag +0x98C, set by message 0x7DC67A95 that the
+//! on-foot input 0x824333E0 sends on an input bit not identified;
 //! which object the camera's target (+0x984) is: see
 //! [`AimAssist::step`]'s caller.
 

@@ -1468,10 +1468,11 @@ impl Game {
                 .filter(|(_, n)| n.alive && n.landed)
                 .map(|(i, n)| {
                     let id = n.spawn.unwrap_or(i as u32 | 0x8000_0000);
-                    (id, n.character.position + m2_math::glam::Vec3::Y * 0.875)
+                    let at = n.character.position + m2_math::glam::Vec3::Y * 0.875;
+                    (id, at, n.character.velocity)
                 })
-                .filter(|&(_, t)| (t - eye).normalize_or_zero().dot(view) > 0.95)
-                .filter(|&(_, t)| {
+                .filter(|&(_, t, _)| (t - eye).normalize_or_zero().dot(view) > 0.95)
+                .filter(|&(_, t, _)| {
                     let d = t - eye;
                     let far = d.length() - 0.5;
                     far <= 0.0

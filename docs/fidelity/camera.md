@@ -43,9 +43,16 @@ program is committed.
 0x824C3158 picks three more sets from the character's controller record
 (table 0x83657B94: the record whose +0x170 picks the swim speeds, 4 or 5
 for swimming, in 0x82179350). Which states these sets belong to is not
-established. The writers of +0x314 and of +0x414 = 3 were not found by
-direct stores, and the alpha's notes disagree on +0x414 (a sneak flag in
-`ai.rs`, crouched in `binocular_camera.rs`).
+established, so the port leaves them out.
+
+- +0x414 is the character body's shape index, written by its shape swap
+  0x8217C870 (from 0x82178110: the stance +0x158 gives shape 0, 1 or 2;
+  a requested shape +0x244 when +0x240 is set; 6 is let go to 0 by
+  0x821796D8). Which shape is 3, and who requests it, is not traced (the
+  alpha's notes call it a sneak flag in `ai.rs` and crouched in
+  `binocular_camera.rs`; neither is established).
+- +0x314: no direct byte store to it in 0x82000000..0x82600000 (only
+  stack stores); it is likely filled from data. Not found.
 
 - **A**: place (3.75, 1.5625) (1.25, 6.25) (-1.5, 2.75); look
   (-1.25, -2.1875) (3.75, -1.5625) (3.75, -1.5625). Used when the record's
@@ -73,8 +80,20 @@ inertia, the extra rate and the sensitivity presets (0x8285A770,
   to 1 less the stick's size on that axis. Past 2 m, with the pitch pull
   over 0.5, the share is set so the view passes through the target
   (0x824C2A38). Within 5 degrees, the yaw turns onto it by the yaw pull.
-- Ported: #926. Not ported: the aim-assist yaw correction (0x824C5098,
-  0x824BAB40) and the yaw pull's body test.
+- The yaw pull (+0x974) is 1 only when the target's body (the physics
+  proxy, its vfunc +0x4C velocity) moves across the view under 0.5 m/s
+  along the camera's side axis (0x82855ED8; squared under 0.25,
+  0x820DABDC) as she aims in, else 0; 0 without a body, and 0 the frames
+  she stays aimed in.
+- The aim assist's sticky yaw (0x824C5098, 0x824BAB40) is
+  `m2_engine::aim_assist` (#1066).
+- Ported: #926, the yaw pull's test #1310. Not ported: the camera's
+  one-frame flag +0x98C (message 0x7DC67A95, sent by the on-foot input
+  0x824333E0 when an input bit 0x00100000 is set on the pad state and its
+  +0x20; its meaning is not identified). It zeroes the yaw pull and picks
+  the aim assist's flagged stick strength (0.8). The camera's target
+  +0x984 is set by message 0x48CE9E56 (0x824C5E18); its sender is not
+  traced.
 
 ## Clearance
 
