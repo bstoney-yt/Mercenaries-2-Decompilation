@@ -4027,10 +4027,10 @@ fn screenshot(
                     n.character.position
                 );
             }
-            if let Some((at, _)) = knock_tick
+            if let Some((at, how)) = knock_tick
                 && i == at
             {
-                knocked = knock_pick(&mut game);
+                knocked = knock_pick(&mut game, how);
             }
             if let (Some((at, how)), Some(k)) = (knock_tick, knocked)
                 && i == at + 12
@@ -8115,11 +8115,15 @@ fn knock_other(game: &mut Game, k: usize, how: KnockHow) {
 
 /// `--knock-nearest`: puts her 1.2 m from the nearest soldier on their
 /// feet (the nearest person if there is no soldier), facing them. Their
-/// index into the people, if anyone is about.
-fn knock_pick(game: &mut Game) -> Option<usize> {
+/// index into the people, if anyone is about. A knockdown of her own
+/// (`k`) takes the nearest person of any kind: the nearest soldier may
+/// be hundreds of metres off in a fight, where the one knocked down was
+/// shot dead lying there before he could get up (#1314's first check).
+fn knock_pick(game: &mut Game, how: KnockHow) -> Option<usize> {
     let her = game.scene.player.as_ref()?.character.position;
     let up = |n: &npc::Npc| n.alive && n.landed && !n.held && n.down.is_none();
-    let any_soldier = game.scene.people.npcs.iter().any(|n| up(n) && n.soldier);
+    let any_soldier =
+        how != KnockHow::Knock && game.scene.people.npcs.iter().any(|n| up(n) && n.soldier);
     let (k, there) = game
         .scene
         .people
@@ -8210,6 +8214,9 @@ fn knock_log(game: &Game, k: usize, second: usize) {
             .map_or(0, |(c, _)| n.rig.clips[c].hash),
         limp.map_or("none".to_owned(), |p| format!("at {p:.1}")),
     );
+    if !n.alive {
+        eprintln!("knock-check: the one knocked down is dead");
+    }
 }
 
 /// `--use-nearest`: the nearest usable thing calls the person nearest
