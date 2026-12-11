@@ -25,13 +25,13 @@ available, (6) Correction, (7) Verification and (8) Risk.
 |---|---|---|---|---|
 | [A1](#a1) | One fixed crossfade for every animation change | Animation/movement | P1 | Data, Ghidra, footage |
 | [A2](#a2) | Clip playback rate vs. ground speed: rate rule ported, limits surveyed (2026-12-09); foot-slide metric open | Animation/movement | P1 | Data, Ghidra |
-| [M1](#m1) | On-foot movement starts and stops instantly, with full air control | Animation/movement | P1 | Ghidra, footage |
+| [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
-| [P2](#p2) | Explosion push on vehicles and people is a fixed invented velocity; `MaxForce` read but unused | Behavioral | P1 | Ghidra |
+| [P2](#p2) | Explosion push ported (rigid bodies and people); untemplated blasts' force invented | Behavioral | P3 | Footage |
 | [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
-| [M3](#m3) | On-foot third-person camera distances and heights invented | Visual | P1 | Footage, data |
+| [M3](#m3) | On-foot camera rig ported; closest approach invented (clearance in #1056) | Visual | P3 | Footage |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
 | [A4](#a4) | Partitions ported (`partition.rs`); layered clips and soldiers' moving aim take `UpperBody` over `LowerBody`; no twist bone in the 360 (sweeps); the waist twist is only the no-sweep fallback | Animation/movement | P2 | Data, Ghidra |
 | [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
@@ -58,7 +58,7 @@ Animation gaps A1 to A4 share one root cause. The game's animation tables
 hold transition, time-scale and layering data that our runtime does not
 read yet. Investigate them together (roadmap stage F1).
 
-## Ranked port queue (2026-12-05, after mapping finished)
+## Ranked port queue (2026-12-05, after mapping finished; PR columns refreshed 2026-12-08)
 
 Mapping of the single-player code finished on 2026-12-05 (every
 gameplay, engine and audio function outside co-op and online code has a
@@ -67,8 +67,8 @@ from, most important first: what a player meets most often and notices
 most comes first, then what a contract needs, then polish. "Row" points to
 the detailed row in the queue below, which has the 360 evidence, port
 file and test. "PR" is an open pull request that already covers the item
-(check it before starting). Items merged since 2026-12-03 are listed at
-the end.
+(check it before starting); "Today" is what `main` does. Items merged since
+2026-12-03 are listed at the end.
 
 | Rank | What | Detail | Open PR | Today |
 |---|---|---|---|---|
@@ -105,17 +105,26 @@ the end.
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | none | Check |
 | 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | none | Not ported |
 | 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
+| 31 | Foliage push pool (10 sources) and wind | Row 16 | none | Not ported |
+| 32 | Fake wheel bones follow the wheel contact | Row 17 | none | Not ported |
+| 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | none | Check |
+| 34 | Contract payouts and retry pinned by a script test | Row 40 | none | Payouts pinned (`m2-game` example `rewards`, PR claude/reward-pins); retry by the headless retry drivers |
+| 35 | Soft contacts (0.003, 10.0) | Row 20 | none | Gap |
+| 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | none | Later |
+| 31 | Foliage push pool (10 sources) and wind | Row 16 | none | PR (claude/foliage-push): pool, people, helicopters, wind part swap; sway math in PR (claude/wind-sway); blasts in PR (claude/foliage-blasts); posing open |
 | 31 | Foliage push pool (10 sources) and wind | Row 16 | none | PR (claude/foliage-push): pool, people, helicopters, wind part swap; sway math in PR (claude/wind-sway); blasts in PR (claude/foliage-blasts); posing in PR (claude/wind-pose) |
 | 32 | Fake wheel bones follow the wheel contact | Row 17 | none | PR (claude/fake-wheels) |
 | 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | none | PR (claude/light-pool): pool capped; LOD already hard |
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | none | Not pinned |
 | 35 | Soft contacts (0.003, 10.0) | Row 20 | none: rule decoded (keep 0.003 of the solve's velocity change, 0x826479A8); which bodies (kind 0x13 / flag bit 10) not mapped | Gap (family named 2026-12-05) |
 | 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
-| 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | none | Doc fix / open |
+| 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | #1103 (report comment) | Doc fix open; HUD pop-ups open |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
 (row 2, #1063); sea waves and boat floats (rows 3, 28, 29, #1062); her
-rounds fly instead of hitscan (row 43, #964).
+rounds fly instead of hitscan (row 43, #964); damage drop over range (row 44,
+#955); quality bands and model and texture levels (rank 30, #1120, #1121,
+#1126).
 
 **Not for the single-player port**: the co-op replication layer
 (0x82448000-0x824B7FFF), the network bitstream (0x8284A5C8-0x82853638)
@@ -157,7 +166,7 @@ details are in the linked page.
 | 19 | Trailer ease-back: the process-wide easing static (0.9, 0.5 if braking, 0 forever after the first falling coefficient), see [P9](#p9) | 0x8219FB08, static 0x8387C0F8 | `m2-engine` `tuning.rs` (Tyres) | `--parked-settle-check` trailers within 0.02 m of Xenia sub1 | Ported (`physics.rs` `ease_axles`); settle check not yet run |
 | 20 | Soft contacts (0.003, 10.0) on bodies that report contacts ([contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md)) | 0x8263B1D8, 0x82641738; property 0x17 read by 0x82647AA8, 0x826479A8 (hand-decoded) | `m2-engine` `physics.rs` | Map kind 0x13 / flag bit 10 to port bodies, then blend their velocities after the solve. Modifier family named (soft 0x17, mass changer 0x18, viscosity 0x19, disable 0x1B); the car listener's 0x18 is a mass changer (prop at half mass, Inferred, not ported). | Gap |
 | 21 | Forward/backward gait hysteresis table, when backward gaits are ported | 0x82807F70 | `m2-engine` `blend.rs` | Table values round-trip | Later |
-| 22 | `TransitionTable` rows parsed (two hashes, value, mode, value, hash) | table loaders | `m2-assets` | Every row of the shipped tables parses | Later |
+| 22 | `TransitionTable` rows parsed (two hashes, value, mode, value, hash) | table loaders | `m2-assets` | Every row of the shipped tables parses | Closed: the PC data ships none (kind 0x5CC0D3D4 is in none of the 5 wads; `wad types`) |
 | 23 | Report penalty: no cap on the loss (the -60 floor only limits a gain) | report script | `m2-game` `report.rs` comment | Comment only; play already right | Doc fix |
 | 24 | HUD pop-ups: read 0x82DE698C in single player in Xenia; close the Grapple fallback note | `SendEvent_ObjectiveMessage` | `m2-alpha` `gamehud.rs` | Xenia read | Open |
 | 25 | Shell arc (round 78; by visibility it belongs beside row 3): rounds with `GravityScale` bend under the world's 9.0 × scale at constant speed in sub-steps of at most 0.08 s; default scale 0 ([vehicle-weapons.md](vehicle-weapons.md)) | `Projectile_Integrate` 0x82295DF0, `Schema_ProjectilePhysics` 0x823EFEF0 | `m2-alpha` `combat.rs` (`Projectile::Rocket`), `m2-engine` `tuning.rs` default | 72 m/s level, scale 1, 60 Hz: 36.0 m drop by 200 m in 2.85 s | **Bug** shells fly straight; `tuning.rs` defaults the scale to 1 |
@@ -179,6 +188,9 @@ details are in the linked page.
 | 35 | Passers-by: keep the zone's people count (+0x28; 2 outside zones) out by the far ring (62 to 70 m, every 0.1 s) and the near ring (8 m, every 0.5 s), at most 10 a frame; kept within 50 m, taken past 100 m, between only when unseen (round 81) ([population-density.md](population-density.md)) | `Population_TopUp` 0x82266090, `SpawnTimer_Far` 0x8226A968, `SpawnTimer_Near` 0x8226AAD0, `Population_KeepTest` 0x82263318 | `m2-alpha` `roads.rs` `place_people`, `npc.rs` walkers, `m2-engine` `population.rs` `PeopleTimers` | A zone of 6 people: 6 out within 70 m in about a second; walk 120 m away and they are gone, new ones ahead | Ported: keep test (#1085), timers, rings, groups, spot rules; people's clear-box test (PR claude/people-clear-box: the vehicles' box, once per ring point at the group's first spot) |
 | 36 | During a pursuit: no new passers-by and no doubling of traffic (round 81) | `Population_TopUp` 0x82266090 | `m2-engine` `road_population.rs` `wanted`, `npc.rs` | Start a pursuit in a dense zone in a car: vehicles wanted = zone count, not twice; no new walkers | Doubles and keeps walkers |
 | 37 | Pursuers: leash 200 m (400 m boats and helicopters), unseen waiting ones pruned past 100 m (round 81 re-check of the pursuit page) ([pursuit-units-and-sm-instances.md](pursuit-units-and-sm-instances.md)) | `Pursuer_CheckRange` 0x82236588, `PursuitWaiting_Prune` 0x82236D40 | `m2-alpha` `pursuers.rs`, `gunships.rs` `VANISH` | A pursuit car 210 m behind her is removed the next tick | **Invented**: `VANISH` 900 m |
+| 38 | Subdue and carry as the engine does them: a taken scripted prompt is matched by its text hash (`[ContextAction.Subdue]`, `[ContextAction.Carry]`); subdue only from `KnockedDown` `Idle`, paired `Subdue` action, ends when the attacker's `SubdueAttacker` clip ends and sets the subdued flag; carry attaches the pair (key 0xCBC1EB51) and plays `PickUp` on both; no struggle minigame (round 82) ([contract-flow-and-hvt-capture.md](contract-flow-and-hvt-capture.md)) | `ContextAction_TakeScripted` 0x8222A5A8, `Subdue_Start` 0x8225BE88, `Subdue_Finish` 0x8225C070, `Carry_Start` 0x8225C248, `Carry_Drop` 0x8225C890 | `m2-alpha` `mission.rs` (context taken), `npc.rs` `Down`, `action_prompt.rs` | Bash an HVT, take Subdue: she turns to the target, both play their `Subdue` sides, the target is `Subdued` `Idle` when the attacker's clip ends; Carry: both play `PickUp` | **Invented**: `SUBDUE_SECONDS` 1 s, carry pose over the right shoulder |
+| 39 | Load the prisoner with the player's `StowHvt` prompt (kind 18): offered while she carries someone (flag 0x10) at an entrance with a free seat (slotless seat flagged 0x200000, or a free slot) (round 82) | `Player_PickUseAction` 0x82432F68, `Entrance_FreeSeat` 0x822A6A90, `Player_OnFootUse` 0x824333E0 | `m2-alpha` `mission.rs` (carry block), `action_prompt.rs` | Carrying the HVT beside the landed extraction helicopter: the `StowHvt` prompt shows at its free seat, and only a press seats her | **Invented**: `LOAD_REACH`, no prompt |
+| 40 | Pin the contract payouts and retry with a scripted test: capture pays `nCash`, kill half (`EnableCashRewardHalving`), `nCashOverride` in full; a failed contract's Retry loads "retry" (round 82) | Scripts `MrxRewardData`, `MrxTaskJobVerifySet`, `MrxTaskContract` | `m2-game` `mission.rs` tests | A 10,000 bounty: 10,000 captured, 5,000 killed | Payouts pinned: `cargo run -p m2-game --example rewards -- <vz.wad>` runs the game's own `MrxRewardData` headless (capture 10,000, kill 5,000, `nCashOverride` 7,000 with halving on: RESULT PASS) |
 | 38 | Subdue and carry as the engine does them: a taken scripted prompt is matched by its text hash (`[ContextAction.Subdue]`, `[ContextAction.Carry]`); subdue only from `KnockedDown` `Idle`, paired `Subdue` action, ends when the attacker's `SubdueAttacker` clip ends and sets the subdued flag; carry attaches the pair (key 0xCBC1EB51) and plays `PickUp` on both; no struggle minigame (round 82) ([contract-flow-and-hvt-capture.md](contract-flow-and-hvt-capture.md)) | `ContextAction_TakeScripted` 0x8222A5A8, `Subdue_Start` 0x8225BE88, `Subdue_Finish` 0x8225C070, `Carry_Start` 0x8225C248, `Carry_Drop` 0x8225C890 | `m2-alpha` `mission.rs` (context taken), `npc.rs` `Down`, `action_prompt.rs` | Bash an HVT, take Subdue: she turns to the target, both play their `Subdue` sides, the target is `Subdued` `Idle` when the attacker's clip ends; Carry: both play `PickUp` | Subdue ported: only from `KnockedDown` `Idle`, she faces them from 1 m, both sides' clips play, it lasts her `SubdueAttacker` clip (450c1354, 2.34 s; `SUBDUE_SECONDS` only without it). **Invented**: carry pose over the right shoulder |
 | 39 | Load the prisoner with the player's `StowHvt` prompt (kind 18): offered while she carries someone (flag 0x10) at an entrance with a free seat (slotless seat flagged 0x200000, or a free slot) (round 82) | `Player_PickUseAction` 0x82432F68, `Entrance_FreeSeat` 0x822A6A90, `Player_OnFootUse` 0x824333E0 | `m2-alpha` `mission.rs` (carry block), `action_prompt.rs` | Carrying the HVT beside the landed extraction helicopter: the `StowHvt` prompt shows at its free seat, and only a press seats her | Ported (`ride.rs` `stow_seat`, `game.rs`): `StowHvt` at an entrance with a seat no one holds, the press stows them, she stays on foot; `LOAD_REACH` gone. Not ported: the 0x200000 slotless-seat rule; a prisoner in any other vehicle is not drawn |
 | 40 | Pin the contract payouts and retry with a scripted test: capture pays `nCash`, kill half (`EnableCashRewardHalving`), `nCashOverride` in full; a failed contract's Retry loads "retry" (round 82) | Scripts `MrxRewardData`, `MrxTaskJobVerifySet`, `MrxTaskContract` | `m2-game` `mission.rs` tests | A 10,000 bounty: 10,000 captured, 5,000 killed | Not pinned (scripts run as they are) |
@@ -421,31 +433,38 @@ skeleton without the partitions' bones.
 
 ### A5
 
-**Jump and landing** · Animation/movement · P2
+**Jump and landing** · Animation/movement · P3
 
-1. **Original:** *Unknown.* `_HumanPhysics` holds more fields than the
-   three read as speeds (`crates/m2-engine/src/tuning.rs`). None has been
-   identified as jump height or gravity.
-2. **Ours:** Take-off at 4 m/s, about 0.8 m high
-   (`crates/m2-alpha/src/player.rs:27`, invented). Gravity is 9.81
-   (`crates/m2-engine/src/physics.rs:43`, assumed). The jump clips play
+1. **Original:** *Consumer traced* (refreshed 2026-12-09). The human
+   physics constructor (0x82176F38, tail from 0x82177500) hands
+   `_HumanPhysics` `JumpHeight` (+0x1c) to Havok's jumping state
+   (0x82691DC8), `MaxAirSpeed` (+0x4c) to the in-air state and `Gravity`
+   (+0x58) to the object's own gravity (+0x254); the registered defaults
+   are at 0x823EAE98 (`crates/m2-engine/src/on_foot.rs` module docs).
+2. **Ours:** The jump is ported from those fields (`on_foot.rs`):
+   Jennifer's record gives `JumpHeight` 1.0, `Gravity` 16.5 and
+   `MaxAirSpeed` 12 (`crates/m2-alpha/src/player.rs` `JENNIFER`, for a
+   player whose template isn't read). The take-off starts at the
+   take-off clip's `jump` event. The jump clips play
    as authored, feet on her origin: the 360's action driver keeps the
    root of an action whose row isn't `Driven` (weight 1, see
    [animation-events.md](animation-events.md)), and no jump row is
    (`drivenrows` example). The port's old pinned pelvis lifted her feet
    up to 0.26 m off the ground in the take-off (`jumppose` example; #1054).
-   Landing hands back 0.1 s before its clip ends (`player.rs:32`,
-   invented).
-3. **Difference:** Jump height, airtime and landing timing may differ.
-   Playtest 4 called the jump "a stiff 45-degree pose". Later rounds
-   changed it, and it hasn't been rechecked against footage since.
-4. **Likely cause:** Local to the jump, but with the same root as M1:
-   the controller's constants are invented.
-5. **Evidence:** Footage: jump arcs, which can be measured from frames
-   against objects of known size. Data: the unidentified `_HumanPhysics`
-   fields. 360 code: the character controller's jump.
-6. **Correction:** Establish jump speed and gravity from the controller
-   code, as part of M1's research. (The pinned pelvis is gone.)
+   A landing plays to its clip's end (`LAND_FADE` applies to bashes
+   only). Still invented: `MIN_AIR` 0.15 s before touching the ground
+   counts as landing, and the 1.0 / 1.5 m/s running take-off and landing
+   speeds (`RUNNING_JUMP`, `RUNNING_LAND`).
+3. **Difference:** Height and airtime follow the record: the jumping
+   state's first step (0x82691CA8) gives `sqrt(2 |g| h)` up
+   (`HumanMotion::jump_speed`). Only the thresholds above may differ.
+   Not rechecked against footage.
+4. **Likely cause:** The remaining invented thresholds above.
+5. **Evidence:** 360 code: the state switches that pick a running
+   take-off and landing, and when the in-air state hands back to the
+   ground. Footage: jump arcs against objects of known size.
+6. **Correction:** Read the running / standing picks and the landing
+   hand-back, and replace the three invented thresholds.
 7. **Verification:** Measure apex height and airtime for a standing and a
    running jump, before and after. Compare with footage measurements
    (Approximated) or with an emulator of the traced controller (Verified).
@@ -484,6 +503,21 @@ and the limp-body camera (#721). Still invented: `hold_ragdolls_together`
 (0.02 m slack), a rapier workaround with no 360 counterpart; the motors
 shape the pose but do not hold the joints together (worst stretch 0.12 m).
 The mapping of Havok's position motor onto rapier is inferred.
+
+**Update 2026-12-10.** The joint hold is gone. Its cause was one bone: the
+spine link between hips and chest (node 0x66A26CFF) has no mass in the
+asset, so rapier gave it infinite mass and the solver could not hold
+the joints on either side of it. The 360's ragdoll builder (0x8218F980)
+looks that bone up by name and gives its body 20 kg (0x820BB204)
+before the ragdoll enters the world; the port now does the same
+(`RagdollBone::built_mass`). With no hold, a blast's throw opens no
+joint past 0.24 m (8.7 m before), and a body lying still settles at
+0.001 m (0.75 m before; `examples/ragdollcheck.rs`). The whole body is
+20 kg heavier, so a blast lifts the hips to 3.76 m instead of 4.84 m
+(Xenia: 1.6-2.9 m). Found in the same builder and not ported yet:
+Havok's constraint-tree inertia pass (factor 1.5), and, per body, a
+quality setting, 50 m/s and 4 rad/s speed limits and 0.3/0.4 damping
+values, all read by Havok field position and so inferred.
 
 ### A7
 
@@ -546,7 +580,7 @@ P2
 
 ### M1
 
-**Instant starts and stops, full air control** · Animation/movement · P1
+**On-foot movement** · Animation/movement · P2
 
 1. **Original:** *Mostly recovered.* The start, turn, run stop and air
    control are ported (`on_foot.rs`); the character's slope limit (60°),
@@ -554,18 +588,20 @@ P2
    [locomotion.md](locomotion.md) (2026-12-01). Earlier note: footage
    would show whether the heroes ease into and out of a run. Nothing has been measured, and footage would
    show only the visible result, not the controller's internals.
-2. **Ours:** The wanted horizontal velocity is the direction times the
-   gait speed (`crates/m2-alpha/src/player.rs:824` to `:840`).
-   `Physics::move_character` applies it as given every tick, even in the
-   air (`crates/m2-engine/src/physics.rs:2999`). The controller is
-   Rapier's kinematic capsule with a 0.5 m step and a 50-degree slope
-   limit (`physics.rs:17`, `:39`, `:41`) and a 10 rad/s turn
-   (`player.rs:37`). All three values are invented.
-3. **Difference:** Every start, stop and direction change is immediate,
-   and the character can steer freely in mid-air. The crossfades from A1
-   hide part of this and add sliding.
-4. **Likely cause:** Shared. The character controller is a conventional
-   one, not the original's.
+2. **Ours** (refreshed 2026-12-09): `crates/m2-engine/src/on_foot.rs`
+   ports the 360's human physics: turning to face the way she goes
+   (`Turn`, the record's `MaxRotation`), the build-up and drop of speed
+   against the ground state's full speed, the in-air speed cap
+   (`MaxAirSpeed`), the jump (see [A5](#a5)) and the run stop. The
+   capsule is Rapier's kinematic one with the 360's 60-degree slope
+   (`MAX_SLOPE`), no lift (`CAPSULE_LIFT` 0) and no step setting.
+   Invented still: the 10 rad/s turn while swimming
+   (`crates/m2-alpha/src/player.rs` `TURN_RATE`).
+3. **Difference:** Not measured against footage or an emulator since
+   the port. Rapier's shape cast stands in for Havok's character proxy,
+   so contact with steps and edges can differ.
+4. **Likely cause:** The proxy's own solver (Havok's) is not ported, only
+   the states that drive it.
 5. **Evidence:** 360 code: the player character's movement update, found
    through the readers of `_HumanPhysics` (`b5353104` / `5cc8c4d9` /
    `6167d5fc`). Footage: speed over time at the start and end of a run,
@@ -605,6 +641,14 @@ P2
    sprint.
 6. **Correction:** Trace the fields' readers (consumer traced) and use
    their values directly.
+   **Refreshed 2026-12-09:** stale. Main reads the paces from the
+   template: `_HumanPhysics` `UprightWalkSpeed`, `UprightJogSpeed`,
+   `UprightRunSpeed` and `UprightSprintSpeed` (registered defaults
+   0x823EAE98, `crates/m2-engine/src/on_foot.rs`; Jennifer's 2, 5, 7 and
+   12 m/s in `player.rs` `JENNIFER`), and the on-ground state is handed
+   them by the 360's human physics constructor. Still inferred: that the
+   alpha's walk, run and sprint keys are those paces. Open: a footage pace
+   check.
 7. **Verification:** A unit test of the template read. An emulator test
    of the traced speed function, for Verified. A footage pace measurement
    (m/s over 5 s) before and after, as a visible check only.
@@ -613,7 +657,7 @@ P2
 
 ### M3
 
-**On-foot camera** · Visual discrepancy · P1
+**On-foot camera** · Visual discrepancy · P3
 
 > **Status 2026-12-10: replaced.** The on-foot camera's place, look-at,
 > stance offsets and their 0.85 easing are the 360's (0x824C5520,
@@ -725,7 +769,7 @@ P2
 
 ### P2
 
-**Explosion push** · Behavioral discrepancy · P1
+**Explosion push** · Behavioral discrepancy · P3
 
 > **Status 2026-12-10: replaced for people and props.** `BLAST_PUSH` is
 > gone; a blast pushes by its `MaxForce` × max(1 − d/r, 0.3) along the
@@ -823,6 +867,18 @@ reported there.
    and bike lean may all differ from the original.
 4. **Likely cause:** Shared with P1. These are conventional responses fed
    the original's parameters.
+   **Refreshed 2026-12-09:** items 1-2 are stale. Main runs the 360's
+   steps over these fields (`crates/m2-engine/src/physics.rs`): the
+   rotor's spin-up and wind-down (0x821A2150), lift fading out above
+   500 m and the still-yaw damping (0x821A25E0), the boat's engine, drag
+   and float springs from `_BoatPhysics` with the record's defaults
+   (0x823EA868, `BoatFloat`), a wrecked boat with no boat action sinking,
+   and the bike's balance from its `Bike*` fields (`BikeTuning`). The
+   easing constants named above are gone. Still invented: the fallbacks
+   for a vehicle whose template has no block (`BOAT_TOP`, the Scooter's
+   record as `BIKE`), a boat or helicopter never sleeping, and
+   `PLANE_SPEED`, which now only times the boat screenshot of the
+   autoplay picture run. Open: footage checks of turn, climb and planing.
 5. **Evidence:** Data: the template blocks (we have these). 360 code: each
    kind's step, from the readers of its fields. Footage: the Avenger and
    Osprey reference (`falBXvRXBAU`), the boat rides in the first mission,
@@ -852,14 +908,22 @@ reported there.
    which is also recovered data (`crates/m2-engine/src/surface.rs:1`). We
    haven't found where the runtime's friction and restitution per
    surface or per class come from.
+   From the 360 code: the `PHY2` body builder (`0x8216A290`) gives every
+   moving or fixed model body the record's friction (+0x3C) and a
+   restitution of 0 (Havok description +0xA0, default 0.4 in
+   `0x82621820`; the field is named by order, inferred). Thrown grenades
+   use this since the grenade-bounce PR (`combat.rs` `touch`).
    Terrain cells' `PHY2` meshes carry a flags word of 10 on all 3,983,915 of their triangles (the 400 cells): no surface either.
 2. **Ours:** A model's shapes take the surface of most of its solid drawn
    area (`surface.rs:7` to `:11`, inferred). Dinghy 0xD5FBF rests 0.053 m level from the 360's rest (limit 0.05): hull/terrain contact friction and restitution not read. A terrain cell collides by its own `PHY2` mesh (the 360's ground, Xenia sub2), and each `PHY2` triangle takes the material of its nearest drawn ground triangle: **invented**. That surface only picks
-   impact effects and sounds. Friction is set per use: 0.6 for chassis
-   and turret (`crates/m2-engine/src/physics.rs:1826`, `:1835`), 0.9 for
-   wrecks (`WRECK_FRICTION`, `:952`) and dropped bodies (`:2711`), and
-   `DEBRIS_FRICTION` 0.8 (`:1314`). Restitution is left at Rapier's
-   default. All invented.
+   impact effects and sounds. A `PHY2` body's friction, restitution
+   (none), damping and speed caps (132 m/s, 3π rad/s) are the body
+   builder's (`BodyMaterial`, `crates/m2-engine/src/physics.rs`, from the
+   360 code; f471f18d), mixed as Havok mixes them; a car's hull 0
+   upright and 0.3 tipped, a boat's `HullFriction`. Invented still: a
+   model's drawn chunks that have no `PHY2` body (`BodyMaterial::DEBRIS`,
+   friction 0.8, damping 0.2) and the skeleton-built ragdoll's limbs
+   (friction 0.9).
 3. **Difference:** Wrecks, crates and debris slide and bounce the same on
    road, dirt, grass and metal. Not measured against footage.
 4. **Likely cause:** No physical material data is read, and its location
@@ -986,6 +1050,7 @@ reported there.
 5. **Evidence:** 360 code as listed; Xenia sub1, wheels2 and axle1 logs. `springs:` log lines (per spring and per step) for the watched vehicles.
 6. **Correction:** read 0x8219FE80 / 0x8219FB08 for a car with nobody at the wheel, or have Xenia log 0x821A08D8's arguments on a trailer's kick frames.
 7. **Verification:** `--parked-settle-check` at the dock (`--spawn 1265,392`), against sub1's rest poses.
+   **Parked (2026-12-09):** waits on a Xenia reading of 0x821A08D8's arguments on a trailer's kick frames. The 360 code read so far (0x8219FB08, 0x8219FE80: the axle's friction and brake coefficients, and the process-wide easing static 0x8387C0F8) can't settle the empty car's values alone, and Xenia work is paused.
 8. **Risk:** Low. It changes how far parked vehicles ease after they are added.
 
 ## UI
@@ -1269,7 +1334,7 @@ own bold and italic face, so the text needs no per-run style.
 
 Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778). **Ported (2026-12-09):** `AnchorDist` anchors a placed person about their place (`population::anchor_dists`, `WorldIndex::anchors`, the entity's own record else its template's; 1,099 layer records in 196 layers, 553 template records; most 0, which holds the spot). The scripts' `Ai.Anchor` and a type-3 spawner's anchor come first. **`AnchorResetDist` ported (2026-12-09):** the anchor update (0x822D7498) moves an anchor with no anchor object to where its AI stands once the AI is that far from it (squared, three axes). Layer and template anchors carry it (`population::anchor_resets`, `Anchor::reset`); 0 means the anchor follows the AI. The same update sets the off bit 0x40 when `bCanScriptDisable` (0x20) and a script request (0x80) are both set, and re-anchors while 0x822B1780 holds (not traced). **Still open:** the six flags (bCanScriptDisable, bPercieveThreat, bThreatIsAware, bEnemyShouts, bExplosion, bThreatWithinRange) and `ThreatRange` are stored by 0x822D7310 at the anchor's +0x18..+0x20, but every reader of the flag byte found (+0x7C4: 0x822B1BD0, 0x822D0188, 0x822D7D50, 0x822D9C10, 0x82313CF0) tests only bit 0x40 (anchor off); their readers are not traced, so an anchored person is never released by a threat here. Every record in the install has the flags clear and `ThreatRange` 0, so no authored anchor asks for it.
 
-## Still invented (2026-12-01)
+## Still invented (2026-12-01, refreshed 2026-12-08)
 
 One line per stand-in that is on `main` or in an open PR, with the PR that
 holds it. Remove a line when a PR replaces it with the 360's behavior.
@@ -1284,7 +1349,9 @@ range.
 the parked brake-and-hold rule for empty vehicles (#742, inputs cleared);
 the Y seat switch and armed-seat cycle in vehicles (#716); the engine
 load's 3/s ease (#630); the fixed 0.6 rumble on both motors (#729); the
-binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
+binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738);
+healing (#1064), the vehicle disguise (#1063), the eight sea waves (#1062)
+and the `STILL` standing test, all on `main`.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Eight sea waves in `shader.rs` (queue 3; #1062 replaces it).
@@ -1297,7 +1364,6 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46); #1066 replaces it).
 
 **Ragdolls and falls**
-- `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
 - Spawned people snap to the ground instead of falling from where they
   are created (#727, #729); #735 ports the 360's drop.
 - Collapse knockdown: tested against the building's model box, not its
@@ -1319,8 +1385,13 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 - Binoculars: no depth of field, scope sway or stepped zoom (#724).
 - Turret limits measured from the vehicle's heading and about level, not
   from the turret base (#718); no limits on the M113 AA driver turret (#713).
+  The base is the turret record's `BoneYaw`/`BonePitch` node read from a
+  per-instance pose buffer (0x824C9198, 0x824296C0); whether the turret's
+  own aim is in that pose is not yet traced.
 - Tank camera: the soft return inside the pitch limits and the line-up
-  reset are not ported (#700).
+  reset (#700); #1128 replaces them with the 360's.
+- Vehicle cameras: no camera reset on R3 (#1140 ports it) and no in-car
+  view on d-pad right (#1141 ports it).
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
@@ -1333,6 +1404,9 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738).
 
 **Weapons and combat**
 - Melee shove mass; rocket offset; TOW crew ray. (A rocket's own damage now goes to the one thing its line struck, world object, person or vehicle, by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does, 2026-12-09.)
+- Melee shove mass; rocket offset and hit radius; TOW crew ray.
+- Thrown grenades bounce at 0.4 (`BOUNCE`); #1143 replaces it with the
+  360's dead contact (restitution 0) and friction.
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #754 search cap; #758.
