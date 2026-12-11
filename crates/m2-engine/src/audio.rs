@@ -2364,6 +2364,7 @@ mod tests {
             exponent: 1.0,
             variants: vec![(0, 0, 0.2), (0, 1, 0.3), (0, 2, 0.5)],
             variation: Variation::InOrder,
+            envelope: None,
         };
         let key = KeySounds {
             sounds: vec![(sound(10), 0.2), (sound(30), 0.5)],

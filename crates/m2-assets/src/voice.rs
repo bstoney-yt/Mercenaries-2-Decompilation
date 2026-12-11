@@ -1051,6 +1051,7 @@ mod tests {
             exponent: 1.0,
             variants: weights.iter().map(|&w| (0, 0, w)).collect(),
             variation,
+            envelope: None,
         }
     }
 
