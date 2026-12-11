@@ -396,6 +396,33 @@ pub fn plan(now: State, goal: State) -> Option<(Vec<&'static Task>, f32)> {
     })
 }
 
+/// The `report` goal's forced chain (0x82DE8B24, one task name hash and
+/// a 0): it ends with `HumanRadioIn`. `Goals_Select` (0x822DC468) hands it
+/// to the planner when a `report` (0x25) goal is taken on foot.
+pub const REPORT_CHAIN: &[&str] = &["HumanRadioIn"];
+
+/// [`plan`] for a goal that forces the last tasks of its chain
+/// (`Plan_Create` 0x822EA340): `forced` (first to do first) is built back
+/// from the goal, each step costing twice its weight on top of the one it
+/// leads to, and the search then plans from `now` to the first forced
+/// task's preconditions (its node takes that task's preconditions, not the
+/// goal's state). Names not in [`TASKS`] are left out (the 360 looks each
+/// hash up in its task registry). With none left, this is [`plan`].
+pub fn plan_forced(now: State, goal: State, forced: &[&str]) -> Option<(Vec<&'static Task>, f32)> {
+    let forced: Vec<&'static Task> = forced.iter().filter_map(|n| task(n)).collect();
+    let Some(head) = forced.first() else {
+        return plan(now, goal);
+    };
+    let wanted = head
+        .pre
+        .iter()
+        .fold(State::default(), |s, &(b, v)| s.with(b, v));
+    let (mut chain, cost) = plan(now, wanted)?;
+    let tail: f32 = forced.iter().map(|t| t.cost()).sum();
+    chain.extend(forced);
+    Some((chain, cost + tail))
+}
+
 /// Backwards from `goal`: each step picks a task that sets an unmet goal
 /// bit to its wanted value without undoing another goal bit, and its
 /// preconditions join what is still wanted.
@@ -462,6 +489,27 @@ fn search(
 
 #[cfg(test)]
 mod tests {
+
+    // A `report` goal on foot: the radio call is the plan's last step,
+    // and the search only has to reach its preconditions.
+    #[test]
+    fn a_report_plans_to_its_forced_radio_call() {
+        let now = State::default().with(5, true).with(1, true);
+        let (chain, cost) = plan_forced(now, State::default(), REPORT_CHAIN).unwrap();
+        let names: Vec<_> = chain.iter().map(|t| t.name).collect();
+        assert_eq!(names, ["HumanRadioIn"]);
+        assert_eq!(cost, 2.0);
+        // Not yet meeting its preconditions: the search leads up to it.
+        let off = State::default().with(1, true);
+        if let Some((chain, cost)) = plan_forced(off, State::default(), REPORT_CHAIN) {
+            assert_eq!(chain.last().map(|t| t.name), Some("HumanRadioIn"));
+            assert!(chain.len() >= 2 && cost > 2.0, "{chain:?}");
+        }
+        // Unknown names are left out; none left is a plain plan.
+        let goal = Request::Idle.goal();
+        assert_eq!(plan_forced(now, goal, &["NoSuchTask"]), plan(now, goal));
+    }
+
     use super::*;
 
     fn standing_armed() -> State {
