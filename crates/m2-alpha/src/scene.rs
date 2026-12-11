@@ -2909,6 +2909,7 @@ impl Scene {
         self.props.template_hashes = world.index.template_db.name_hashes.clone();
         self.props.debris_masses = world.index.template_db.debris_masses.clone();
         self.props.debris_fudges = world.index.template_db.debris_fudges.clone();
+        self.props.crushers = world.index.template_db.crushers.clone();
         self.props.whole_models = std::env::var_os("M2_WHOLE_PROP_MODELS").is_some();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
         self.world = Some(world);

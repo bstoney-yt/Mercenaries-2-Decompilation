@@ -384,6 +384,10 @@ pub struct Templates {
     /// [`explosion_fudges`](Self::explosion_fudges) by name hash: how
     /// hard a blast pushes a part sent off as that template.
     pub debris_fudges: HashMap<u32, f32>,
+    /// Each template's `Crusher` `DamageModifier`
+    /// ([`crate::crush::crusher_modifiers`]), by id and by name hash: what
+    /// a loose piece going as that template does to what it lands on.
+    pub crushers: (HashMap<u32, f32>, HashMap<u32, f32>),
     /// Every template's name hash: a `CreateObject` key an object has no
     /// `OSMParameter` for names a template by these.
     pub name_hashes: std::sync::Arc<std::collections::HashSet<u32>>,
@@ -1368,6 +1372,14 @@ impl Templates {
                         (kg > 0.0).then(|| (m2_assets::name_hash(n), kg))
                     })
                     .collect()
+            },
+            crushers: {
+                let by_id = crate::crush::crusher_modifiers(&db);
+                let by_name = by_id
+                    .iter()
+                    .filter_map(|(id, &m)| Some((m2_assets::name_hash(names.get(id)?), m)))
+                    .collect();
+                (by_id, by_name)
             },
             debris_fudges: crate::durability::explosion_fudges(&db)
                 .into_iter()
