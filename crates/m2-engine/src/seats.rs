@@ -829,6 +829,16 @@ pub fn ditch_velocity(vehicle_velocity: Vec3, out: Vec3) -> Vec3 {
     vehicle_velocity.normalize_or_zero() * 2.0 + Vec3::Y * 1.5 + out.normalize_or_zero() * 1.5
 }
 
+/// How far up or down an object may go before it is taken away, m
+/// (`Removal_CheckHeight` 0x822569C0: past ±2,048 it goes to the
+/// removal queue 0x8357F9B8, unless the player drives it).
+pub const WORLD_HEIGHT: f32 = 2048.0;
+
+/// Whether height `y` is out of the world ([`WORLD_HEIGHT`]).
+pub fn out_of_world(y: f32) -> bool {
+    !(-WORLD_HEIGHT..=WORLD_HEIGHT).contains(&y)
+}
+
 /// Every vehicle template's seats and entrances, by template id.
 pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
     let mut doors = crate::vehicle_door::read(db);
@@ -1191,6 +1201,16 @@ mod tests {
     }
 
     use super::*;
+
+    // 0x822569C0: past ±2,048 m it is taken away.
+    #[test]
+    fn an_object_past_2048_m_up_or_down_is_out_of_the_world() {
+        assert!(!out_of_world(0.0));
+        assert!(!out_of_world(2048.0));
+        assert!(!out_of_world(-2048.0));
+        assert!(out_of_world(2048.5));
+        assert!(out_of_world(-3000.0));
+    }
 
     const DRIVER_TPL: u32 = 0x8000_63dc;
     const RIGHT_TPL: u32 = 0x8000_63dd;

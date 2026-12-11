@@ -222,7 +222,7 @@ adaptive mode. Open: which preset the shipped settings file picks.
 | Death line | the `Destroy` set | none |
 | Frame pacing | presets, 1-6 refreshes a frame | PC vsync on or off |
 | Exit spot | 8 headings 45° apart, first clear | not checked |
-| Out of world | removed past ±2,048 m | not checked |
+| Out of world | removed past ±2,048 m | vehicles removed past ±2,048 m unless she drives them (`seats::out_of_world`, 2026-12-09); props and people not checked |
 
 ## Port checklist
 
