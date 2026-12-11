@@ -92,8 +92,8 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | #1084 | Done (`walker_cap`, `road_population::wanted`) |
 | 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | #1086 | Done (`flights::in_reach`, `within_by`) |
 | 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 (older, check) | **Bug** straight |
-| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | none | Rate cap |
-| 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | none | Read as 0 |
+| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | none | Spring ported (`vehicle.rs` `pitch_spring`); close-aim blend open |
+| 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | #1088 | Done: defaults read (`seats.rs` `turret_angle`); her seat's turret re-centres when let go |
 | 19 | Support strikes: `ConeSpawn` order, carpet line, laser lock 1.0 s, fuses and flyby, helicopter delivery drop | Rows 5, 6, 7, 15, 8 | #1068, #1070, #1069, #1067, #1018 | ConeSpawn order and helicopter drop ported; carpet line, laser lock and fuses open |
 | 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #1089, #1090, #984 | Subdue and `StowHvt` ported; carry pose **Inv.** until #984 |
 | 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | none | Every tap 1 |
@@ -164,8 +164,8 @@ details are in the linked page.
 | 23 | Report penalty: no cap on the loss (the -60 floor only limits a gain) | report script | `m2-game` `report.rs` comment | Comment only; play already right | Doc fix |
 | 24 | HUD pop-ups: read 0x82DE698C in single player in Xenia; close the Grapple fallback note | `SendEvent_ObjectiveMessage` | `m2-alpha` `gamehud.rs` | Xenia read | Open |
 | 25 | Shell arc (round 78; by visibility it belongs beside row 3): rounds with `GravityScale` bend under the world's 9.0 × scale at constant speed in sub-steps of at most 0.08 s; default scale 0 ([vehicle-weapons.md](vehicle-weapons.md)) | `Projectile_Integrate` 0x82295DF0, `Schema_ProjectilePhysics` 0x823EFEF0 | `m2-alpha` `combat.rs` (`Projectile::Rocket`), `m2-engine` `tuning.rs` default | 72 m/s level, scale 1, 60 Hz: 36.0 m drop by 200 m in 2.85 s | **Bug** shells fly straight; `tuning.rs` defaults the scale to 1 |
-| 26 | Turret pitch is a critically damped spring (ω = 8), not a rate cap; player turrets blend the wanted pitch by min(0.2 × d, 1) near the muzzle | `Turret_StepPitch` 0x822749E8 | `m2-engine` `vehicle.rs` `Aimer`, `m2-alpha` `game.rs` | A 10° rise from rest is 59% done after 0.25 s, never overshoots | Rate cap at `MaxPitchSpeed` |
-| 27 | Missing `MaxYawSpeed`/`MaxPitchSpeed` mean 20°/s; a released turret returns to centre | `Comp_ReadSlow_Turret` 0x823EC738, `Turret_Step` 0x82275608 | `m2-engine` `seats.rs` | A record without the speeds turns 90° in 4.5 s | Read as 0 |
+| 26 | Turret pitch is a critically damped spring (ω = 8), not a rate cap; player turrets blend the wanted pitch by min(0.2 × d, 1) near the muzzle | `Turret_StepPitch` 0x822749E8 | `m2-engine` `vehicle.rs` `Aimer`, `m2-alpha` `game.rs` | A 10° rise from rest is 59% done after 0.25 s, never overshoots | Spring ported (seat turrets, manned guns, main gun); close-aim blend not ported |
+| 27 | Missing `MaxYawSpeed`/`MaxPitchSpeed` mean 20°/s; a released turret returns to centre | `Comp_ReadSlow_Turret` 0x823EC738, `Turret_Step` 0x82275608 | `m2-engine` `seats.rs` | A record without the speeds turns 90° in 4.5 s | Ported: speeds 20°/s, limits ±90°; her seat's turret re-centres (`game.rs` `release_turrets`); the free hinge is not modelled |
 | 28 | Sea height for physics: level + the first five waves (amplitude over 0.05 m, up to 0.444 m), not the first only (round 79; with row 3) ([flight.md](flight.md)) | `Water_HeightAt` 0x821D15A0 | `m2-engine` `sea.rs` `height` (PR #1062) | Height = level + Σ of waves 0..4's lift at any (x, z, t) | **Bug** in #1062: first wave only |
 | 29 | Boat floats: each float takes the highest water over its `NumSamplesPerSpringX` × `NumSamplesPerSpringZ` grid (default 1 × 1), eased by `SpringWaterSmoothing` | `Boat_SampleWater` 0x82199548, 0x82199D40 | `m2-engine` `physics.rs` `float_hull` | A boat across a wave crest: bow and stern floats read different heights | One height for all four |
 | 30 | A helicopter more than a quarter in the water: rotor winds down 0.925 a 1/60 s, no lift or pull | `HeliSim_UpdateState` 0x821A2010, `HeliSim_SpinRotor` 0x821A2150 | `m2-engine` `physics.rs` `Rotor::spin`, `fly_helicopters` | Dunked at full spin: under 0.01 after 1 s; no climb force | Ported (`Rotor::spin` `dunked`, share from the alpha's box test). Corrected: state 3 is never left (0x821A2010 skips states 2 and 3) |
@@ -497,6 +497,21 @@ and the limp-body camera (#721). Still invented: `hold_ragdolls_together`
 (0.02 m slack), a rapier workaround with no 360 counterpart; the motors
 shape the pose but do not hold the joints together (worst stretch 0.12 m).
 The mapping of Havok's position motor onto rapier is inferred.
+
+**Update 2026-12-10.** The joint hold is gone. Its cause was one bone: the
+spine link between hips and chest (node 0x66A26CFF) has no mass in the
+asset, so rapier gave it infinite mass and the solver could not hold
+the joints on either side of it. The 360's ragdoll builder (0x8218F980)
+looks that bone up by name and gives its body 20 kg (0x820BB204)
+before the ragdoll enters the world; the port now does the same
+(`RagdollBone::built_mass`). With no hold, a blast's throw opens no
+joint past 0.24 m (8.7 m before), and a body lying still settles at
+0.001 m (0.75 m before; `examples/ragdollcheck.rs`). The whole body is
+20 kg heavier, so a blast lifts the hips to 3.76 m instead of 4.84 m
+(Xenia: 1.6-2.9 m). Found in the same builder and not ported yet:
+Havok's constraint-tree inertia pass (factor 1.5), and, per body, a
+quality setting, 50 m/s and 4 rad/s speed limits and 0.3/0.4 damping
+values, all read by Havok field position and so inferred.
 
 ### A7
 
@@ -1343,7 +1358,6 @@ and the `STILL` standing test, all on `main`.
 - Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46); #1066 replaces it).
 
 **Ragdolls and falls**
-- `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
 - Spawned people snap to the ground instead of falling from where they
   are created (#727, #729); #735 ports the 360's drop.
 - Collapse knockdown: tested against the building's model box, not its
