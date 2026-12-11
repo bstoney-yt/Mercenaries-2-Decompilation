@@ -2670,7 +2670,7 @@ impl Game {
             // `SoundKey`s, three a frame.
             let hits = std::mem::take(&mut self.combat.hit_events);
             let hero = self.scene.hero.template().to_owned();
-            for (at, cue) in hit_cues(
+            for (at, cue, cell) in hit_cues(
                 &world.index,
                 &self.scene.props,
                 &self.scene.vehicles,
@@ -2678,17 +2678,17 @@ impl Game {
                 &hero,
                 hits,
             ) {
-                self.combat.contact(at, cue, 1.0);
+                self.combat.contact(at, cue, 1.0, cell, true);
             }
             let contacts = std::mem::take(&mut self.combat.contacts);
-            for (at, cue, level, vehicle) in contact_cues(
+            for (at, cue, level, vehicle, mass) in contact_cues(
                 &world.index,
                 &world.physics,
                 &self.scene.props,
                 &self.scene.vehicles,
                 contacts,
             ) {
-                self.combat.contact(at, cue, level);
+                self.combat.contact(at, cue, level, mass, false);
                 self.combat.vehicle_contacts_heard += u32::from(vehicle);
             }
             // What came down (to a vehicle, the traffic's too, or a blast
@@ -5421,7 +5421,7 @@ pub(crate) fn hit_cues(
     people: &crate::npc::People,
     hero: &str,
     hits: Vec<combat::Hit>,
-) -> Vec<(Vec3, u32)> {
+) -> Vec<(Vec3, u32, f32)> {
     let db = &index.template_db;
     let Some(table) = db.sound_table.as_ref() else {
         return Vec::new();
@@ -5483,7 +5483,7 @@ pub(crate) fn hit_cues(
                      -> cue {cue:08x}",
                     h.struck, h.round
                 );
-                out.push((h.at, cue));
+                out.push((h.at, cue, cell));
             }
             None => eprintln!(
                 "hit: {:?} struck by round {:08x}: keys {struck:08x} x {round:08x}: no cue, silent",
@@ -5513,7 +5513,7 @@ pub(crate) fn contact_cues(
     props: &Props,
     vehicles: &[ParkedVehicle],
     contacts: Vec<combat::Contact>,
-) -> Vec<(Vec3, u32, f32, bool)> {
+) -> Vec<(Vec3, u32, f32, bool, f32)> {
     let db = &index.template_db;
     let Some(table) = db.sound_table.as_ref() else {
         return Vec::new();
@@ -5556,7 +5556,13 @@ pub(crate) fn contact_cues(
                         "not damaging"
                     }
                 );
-                out.push((c.at, cue, level, matches!(c.met, combat::Met::Vehicle(_))));
+                out.push((
+                    c.at,
+                    cue,
+                    level,
+                    matches!(c.met, combat::Met::Vehicle(_)),
+                    c.mass,
+                ));
             }
             None => eprintln!(
                 "contact: the {} met {:?}: keys {own:08x} x {other:08x}: no cue, silent",
@@ -5806,8 +5812,23 @@ fn person_bumps(
         }
     }
     heard.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, at, cue, closing) in heard.into_iter().take(m2_engine::tuning::CONTACTS_HEARD) {
-        combat.contact(at, cue, m2_engine::tuning::contact_level(closing));
+    for (size, at, cue, closing) in heard.into_iter().take(m2_engine::tuning::CONTACTS_HEARD) {
+        // The pool's priority is the two bodies' mass; a bump carries
+        // only its crash size (closing x the masses' roots summed x 0.1,
+        // [`m2_engine::durability::crash_size`]), so the masses are taken
+        // back from it as the square of that sum (inferred).
+        let roots = if closing.abs() > 1.0e-3 {
+            size * 10.0 / closing.abs()
+        } else {
+            0.0
+        };
+        combat.contact(
+            at,
+            cue,
+            m2_engine::tuning::contact_level(closing),
+            roots * roots,
+            false,
+        );
     }
 }
 
