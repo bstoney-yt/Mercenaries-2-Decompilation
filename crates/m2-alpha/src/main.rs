@@ -16355,8 +16355,10 @@ fn world_sounds(
             npc::Shout::Flee if game.scene.people.is_woman(i) => sound::CIVILIAN_WOMEN,
             npc::Shout::Flee => sound::CIVILIANS,
         };
-        audio.shout(sets[i % sets.len()], Some(at));
+        // The kinds' priorities (table 0x831335C0) are not mapped: 0.
+        audio.shout(sets[i % sets.len()], at, ear, 0);
     }
+    audio.flush_barks(dt);
     let sounds = game.combat.take_sounds();
     let db = game.scene.world.as_ref().map(|w| &w.index.template_db);
     audio.play_fight(&sounds, db);

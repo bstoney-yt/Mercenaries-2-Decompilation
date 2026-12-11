@@ -215,9 +215,9 @@ adaptive mode. Open: which preset the shipped settings file picks.
 
 | What | 360 | Rust |
 |---|---|---|
-| Bark range | 50 m from a player (per bark) | none |
-| Barks at once | one; priority 3, 2, 1, 0; losers dropped | each plays when posted |
-| Line waits | 5 s default, 256 at most | none |
+| Bark range | 50 m from a player (per bark) | the same (`m2-engine` `chatter.rs`, 2026-12-09) |
+| Barks at once | one; priority 3, 2, 1, 0; losers dropped | the same; the port's shouts are all priority 0 (table 0x831335C0 not mapped) |
+| Line waits | 5 s default, 256 at most | 5 s for every bark line (the record's +4 wait not read) |
 | Target words | the words of the table above | none |
 | Death line | the `Destroy` set | none |
 | Frame pacing | presets, 1-6 refreshes a frame | PC vsync on or off |
