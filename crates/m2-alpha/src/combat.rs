@@ -8323,18 +8323,46 @@ impl Combat {
     /// A blast at `at` reaching `radius` metres wears down the explosives
     /// it reaches by `damage` (of the distance to its side, metres) times
     /// what each one's row takes of kind `key`.
+    ///
+    /// With `rays` (the blast's `Detail`, as it is for people), it casts
+    /// them at each explosive's box first (0x82291B88's second loop takes
+    /// every body of a hurt type, a prop among them) and hurts by the
+    /// share that get through, a ray that meets the explosive's own shape
+    /// being clear (0x82292778). Inferred: its box is its middle with
+    /// `size` each way.
     fn blast_explosives(
         &mut self,
-        explosives: &mut [Explosive],
+        (explosives, physics): (&mut [Explosive], &Physics),
         at: Vec3,
         radius: f32,
         damage: impl Fn(f32) -> f32,
-        key: Option<u32>,
+        (key, rays): (Option<u32>, Option<m2_engine::blast_cover::Rays>),
     ) {
         for e in explosives.iter_mut() {
             let d = (e.at.distance(at) - e.size).max(0.0);
-            if !e.gone && d < radius {
-                let hit = damage(d) * self.on_explosive(e, key);
+            if e.gone || d >= radius {
+                continue;
+            }
+            let share = rays.map_or(1.0, |mode| {
+                let half = Vec3::splat(e.size.max(0.1));
+                let own = StaticKey::Object(e.object);
+                let clear: Vec<bool> =
+                    m2_engine::blast_cover::box_rays(mode, at, e.at - half, e.at + half)
+                        .into_iter()
+                        .map(|(from, to)| {
+                            let way = to - from;
+                            let len = way.length();
+                            len < 1e-3
+                                || match physics.cast_ray_keyed(from, way / len, len) {
+                                    None => true,
+                                    Some((_, _, hit)) => hit == Some(own),
+                                }
+                        })
+                        .collect();
+                m2_engine::blast_cover::share(mode, &clear)
+            });
+            if share > 0.0 {
+                let hit = damage(d) * self.on_explosive(e, key) * share;
                 self.wear_explosive(e, hit);
             }
         }
@@ -9554,7 +9582,13 @@ impl Combat {
                 n.panic(at);
             }
         }
-        self.blast_explosives(f.explosives, at, reach, |d| b.damage_at(d), b.key);
+        self.blast_explosives(
+            (f.explosives, f.physics),
+            at,
+            reach,
+            |d| b.damage_at(d),
+            (b.key, Some(mode)),
+        );
         // Where a blast finds her (0x82291B88's box search of the physics
         // world): on foot, or seated in a `bIsRiderVulnerable` seat, whose
         // rider's body stays in the world ([`Player::seat_exposed`]).
@@ -10050,7 +10084,7 @@ impl Combat {
                 }
             }
         }
-        self.blast_explosives(f.explosives, at, radius, at_d, key);
+        self.blast_explosives((f.explosives, f.physics), at, radius, at_d, (key, mode));
         if let Some(d) = her {
             // For checking what hurts her (autoplay logs).
             eprintln!(
