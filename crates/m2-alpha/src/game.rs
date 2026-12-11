@@ -2089,7 +2089,7 @@ impl Game {
                             player.yaw =
                                 m2_engine::pad_camera::turret_clamp(player.yaw, base_yaw, t.yaw).0;
                         }
-                        player.keep_chase_clear(physics, Some(id));
+                        player.keep_chase_clear(physics, id, v.spec.bounds, dt);
                     }
                     None => {
                         self.halts.clear();

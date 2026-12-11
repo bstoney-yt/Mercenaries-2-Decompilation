@@ -8,8 +8,26 @@
 //!   controller's +0x414 is 1 (0x82DE8C20) and 0.4 m when it is 3
 //!   (0x820C7734). +0x414 = 1 is taken as crouched, as for the binocular
 //!   camera ([`crate::binocular_camera`]; inferred). For anything else,
-//!   the middle of its box (kind 4) or another point (0x824BDB00, not
-//!   read).
+//!   the middle of its box (kind 4) or a point on its body
+//!   ([`body_point`], 0x824BDB00). Every camera class shares this
+//!   clearance (it is the base class's, in all twelve camera vtables from
+//!   0x820EC824 to 0x820F03CC): the car, helicopter, tank and turret
+//!   cameras too. The one followed is the camera's owner, except a
+//!   vehicle (kind 2) with fewer than three of something in its record
+//!   (+0x158's +0x208, not identified) and a rider of kind 1 that answers
+//!   its +0x30 test: then that rider (0x824BDD50). Inferred: the rider
+//!   is the one drawn in her seat (the +0x30 test), so in a car she is
+//!   followed, 1.5 m over her seat, and in a closed tank or helicopter
+//!   the vehicle's body.
+//! - **The point on a body** (0x824BDB00). From the camera toward the
+//!   body's centre of mass (+0x130 of its rigid body; without one, the
+//!   middle of its box, 0x8216F9C0): a point 1.5 x the distance along the
+//!   camera's forward axis is walked toward the centre in tenths
+//!   (0x820BB468); the first line from the camera to one of those points
+//!   that enters the body's box (0x8216E6F0, the box in the body's frame)
+//!   gives the point where it enters. None does: the middle of its box.
+//!   Inferred: 0x8216E6F0 is a segment's first entry into that box (its
+//!   test is vector code that does not decompile).
 //! - **The sweep** (0x824BCDE8). Nine rays, all against everything but
 //!   the one followed and what rides on it (the list from 0x824BC938);
 //!   no layer mask is set on the query (0x82168828 fills in only that
@@ -53,6 +71,68 @@
 //! reader was not found.
 
 use m2_math::glam::Vec3;
+
+/// How far past the body's centre the walk starts, a share of the
+/// camera's distance to it (0x820BB6AC), and the walk's step (0x820BB468).
+pub const BODY_REACH: f32 = 1.5;
+pub const BODY_WALK: f32 = 0.1;
+
+/// The point on a body the clearance sweeps from (0x824BDB00): `camera`
+/// and its `forward` axis, the body's `centre` of mass, `enters(from,
+/// to)` where a line first enters its box (0..1, 1 for never) and
+/// `middle` its box's middle.
+pub fn body_point(
+    camera: Vec3,
+    forward: Vec3,
+    centre: Vec3,
+    middle: Vec3,
+    enters: impl Fn(Vec3, Vec3) -> f32,
+) -> Vec3 {
+    let start = camera + forward * (centre - camera).length() * BODY_REACH;
+    let mut t = 0.0f32;
+    while t <= 1.0 {
+        let to = start * (1.0 - t) + centre * t;
+        let f = enters(camera, to);
+        if f < 1.0 {
+            return camera * (1.0 - f) + to * f;
+        }
+        t += BODY_WALK;
+    }
+    middle
+}
+
+/// Where the line `from` to `to` first enters the box `lo`..`hi` in the
+/// frame `world_to_box` puts it in, as a share of the line (0..1), or 1 if
+/// it never does (or starts inside).
+pub fn enters_box(
+    from: Vec3,
+    to: Vec3,
+    world_to_box: m2_math::glam::Mat4,
+    lo: Vec3,
+    hi: Vec3,
+) -> f32 {
+    let a = world_to_box.transform_point3(from);
+    let d = world_to_box.transform_point3(to) - a;
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for i in 0..3 {
+        if d[i].abs() < 1e-9 {
+            if a[i] < lo[i] || a[i] > hi[i] {
+                return 1.0;
+            }
+            continue;
+        }
+        let (mut n, mut f) = ((lo[i] - a[i]) / d[i], (hi[i] - a[i]) / d[i]);
+        if n > f {
+            std::mem::swap(&mut n, &mut f);
+        }
+        t0 = t0.max(n);
+        t1 = t1.min(f);
+        if t0 > t1 {
+            return 1.0;
+        }
+    }
+    if t0 > 0.0 { t0 } else { 1.0 }
+}
 
 /// The sweep's start above a person's feet, metres: standing, crouched.
 pub const POINT_STANDING: f32 = 1.5;
@@ -283,5 +363,35 @@ mod tests {
         assert!((half - 0.5 * (1.0 - KEEP_IN)).abs() < 1e-3, "{half}");
         // A second gets nearly there.
         assert!((ease(0.0, 1.0, false, 1.0) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_vehicles_point_is_where_the_camera_line_meets_its_box() {
+        use m2_math::glam::Mat4;
+        // A 4 m box round the origin; the camera 10 m behind, looking at
+        // it: the line enters at its back face.
+        let lo = Vec3::splat(-2.0);
+        let hi = Vec3::splat(2.0);
+        let enters = |a, b| enters_box(a, b, Mat4::IDENTITY, lo, hi);
+        let camera = Vec3::new(0.0, 0.0, -10.0);
+        let p = body_point(camera, Vec3::Z, Vec3::ZERO, Vec3::ZERO, enters);
+        assert!((p - Vec3::new(0.0, 0.0, -2.0)).length() < 1e-4, "{p}");
+        // Looking well off to the side: the walk toward the centre finds
+        // the box at its first tenth that reaches it.
+        let p = body_point(camera, Vec3::X, Vec3::ZERO, Vec3::ZERO, enters);
+        assert!(p.z <= -2.0 + 1e-4 && p.x.abs() <= 2.0 + 1e-4, "{p}");
+        // A line that misses, or starts inside: never.
+        assert_eq!(
+            enters(Vec3::new(5.0, 0.0, -5.0), Vec3::new(5.0, 0.0, 5.0)),
+            1.0
+        );
+        assert_eq!(enters(Vec3::ZERO, Vec3::new(0.0, 0.0, 9.0)), 1.0);
+        // No line meets it: the middle of its box.
+        let never = |_: Vec3, _: Vec3| 1.0;
+        let middle = Vec3::new(0.0, 1.0, 0.0);
+        assert_eq!(
+            body_point(camera, Vec3::Z, Vec3::ZERO, middle, never),
+            middle
+        );
     }
 }

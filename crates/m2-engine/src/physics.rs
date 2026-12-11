@@ -9202,6 +9202,36 @@ impl Physics {
             .map(|(_, t)| from + span * (t / length))
     }
 
+    /// [`strike_camera`](Self::strike_camera) that passes through vehicle
+    /// `skip`: a vehicle camera's clearance, which skips the one it
+    /// follows (0x824BC938).
+    pub fn strike_camera_past(&self, from: Vec3, to: Vec3, skip: VehicleId) -> Option<Vec3> {
+        let span = to - from;
+        let length = span.length();
+        if length < 1e-4 {
+            return None;
+        }
+        let own = self.vehicle_bodies(skip);
+        let not_own =
+            |_: r::ColliderHandle, c: &r::Collider| c.parent().is_none_or(|b| !own.contains(&b));
+        let ray = r::Ray::new(vector(from), vector(span / length));
+        self.world
+            .query_pipeline_with_filter(paths().predicate(&not_own))
+            .cast_ray(&ray, length, true)
+            .map(|(_, t)| from + span * (t / length))
+    }
+
+    /// Vehicle `id`'s chassis body's centre of mass, world.
+    pub fn vehicle_centre(&self, id: VehicleId) -> Option<Vec3> {
+        let v = self.vehicles.get(id.0)?.as_ref()?;
+        Some(vec3(
+            self.world
+                .bodies
+                .get(v.controller.chassis)?
+                .center_of_mass(),
+        ))
+    }
+
     /// [`cast_ray`](Self::cast_ray) that passes through vehicle `skip`:
     /// shots from its own gun. All of it: its hull, and a tank's turret
     /// and gun where they are bodies of their own ([`TurretHinge`]), which

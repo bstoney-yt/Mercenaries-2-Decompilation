@@ -114,10 +114,6 @@ pub const SWIM_SPEED: f32 = SWIM_SPEEDS[1];
 /// The stroke's rate while she floats still (the `Swim` stance's `Idle`
 /// gives no clip of its own). Invented.
 pub const SWIM_STILL_RATE: f32 = 0.35;
-/// Camera: the closest it gets when something is in the way (invented).
-/// Where it sits and what it looks at on foot are the 360's
-/// ([`Player::foot_rig`]).
-const CAMERA_MIN: f32 = 0.6;
 /// Of the gap to her stance's camera offsets, kept each sixtieth of a
 /// second (0x824C3158: 0.85 at 0x820D2F64).
 const CAMERA_EASE_KEEP: f32 = 0.85;
@@ -128,12 +124,6 @@ const CAMERA_EASE_KEEP: f32 = 0.85;
 const LOOK_LOCK_COS: f32 = 0.95;
 const LOOK_LOCK_NEAR: f32 = 2.0;
 const LOOK_LOCK_YAW: f32 = 5.0 * std::f32::consts::PI / 180.0;
-/// How far a vehicle's chase camera keeps from what is between it and
-/// the point it turns about, metres: a ball this big is swept out from
-/// that point, so the near plane stays out of walls a slanting ray passed
-/// beside (inferred; on foot the camera keeps clear as the 360's does,
-/// [`m2_engine::camera_clear`]).
-const CAMERA_RADIUS: f32 = 0.25;
 /// How the chase camera follows a vehicle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChaseRig {
@@ -462,6 +452,10 @@ pub struct Player {
     /// the point its clearance sweeps from, metres
     /// ([`m2_engine::camera_clear`]; the 360's +0x4CC).
     camera_pull: f32,
+    /// A vehicle camera's clearance: its pull and the point it pulls
+    /// toward ([`Player::keep_chase_clear`]).
+    chase_pull: f32,
+    chase_point: Vec3,
     /// The largest frustum width and height at 1 m the camera has had
     /// (the 360's +0x4C4, +0x4C8): [`Self::keep_lens`].
     frustum: (f32, f32),
@@ -853,6 +847,8 @@ impl Player {
             yaw,
             pitch: -0.2,
             camera_pull: 0.0,
+            chase_pull: 0.0,
+            chase_point: Vec3::ZERO,
             frustum: (0.0, 0.0),
             cam_rig: None,
             chase_target: None,
@@ -2992,23 +2988,56 @@ impl Player {
         self.tank_pitch_held = held;
     }
 
-    /// Pulls the chase camera of the vehicle she drives (`vehicle`, which
-    /// it passes through) in in front of what is between it and the point
-    /// it turns about ([`CAMERA_RADIUS`]): it went into walls
-    /// and buildings beside the road (the owner's second play test).
-    pub fn keep_chase_clear(&mut self, physics: &Physics, vehicle: Option<VehicleId>) {
+    /// Pulls the camera of the vehicle she rides (`vehicle`, which its
+    /// rays pass through, its box `bounds` in its own frame) in toward the
+    /// point it sweeps from, as the 360's camera clearance does for every
+    /// camera ([`m2_engine::camera_clear`], 0x824BDE40): from 1.5 m over
+    /// her when she is drawn in her seat, else from where the camera's
+    /// line meets the vehicle's box (0x824BDB00), nine rays, leaves
+    /// included, eased by sixtieths.
+    pub fn keep_chase_clear(
+        &mut self,
+        physics: &Physics,
+        vehicle: VehicleId,
+        bounds: (Vec3, Vec3),
+        dt: f32,
+    ) {
+        use m2_engine::camera_clear::{Axes, body_point, ease, enters_box, sweep};
         let Some((at, distance)) = self.chase_target else {
             return;
         };
-        let back = -self.camera_forward();
-        if let Some(d) = physics.cast_sphere(at, back, distance, CAMERA_RADIUS, vehicle) {
-            self.chase_target = Some((at, d.max(CAMERA_MIN).min(distance)));
+        if self.frustum == (0.0, 0.0) {
+            self.keep_lens(m2_engine::projection::FOV.to_degrees(), 16.0 / 9.0);
         }
+        let forward = self.camera_forward();
+        let eye = at - forward * distance;
+        let point = if self.seated {
+            self.clearance_point()
+        } else {
+            let Some(m) = physics.vehicle_transform(vehicle) else {
+                return;
+            };
+            let (lo, hi) = bounds;
+            let middle = m.transform_point3((lo + hi) * 0.5);
+            let centre = physics.vehicle_centre(vehicle).unwrap_or(middle);
+            let into = m.inverse();
+            body_point(eye, forward, centre, middle, |a, b| {
+                enters_box(a, b, into, lo, hi)
+            })
+        };
+        let s = sweep(point, eye, Axes::looking(forward), self.frustum, |a, b| {
+            physics.strike_camera_past(a, b, vehicle)
+        });
+        self.chase_pull = ease(self.chase_pull, s.blocked(), s.pressed, dt);
+        self.chase_point = point;
     }
 
     pub fn eye(&self) -> Vec3 {
         match self.chase_target {
-            Some((at, distance)) => at - self.camera_forward() * distance,
+            Some((at, distance)) => {
+                let eye = at - self.camera_forward() * distance;
+                eye + (self.chase_point - eye).normalize_or_zero() * self.chase_pull
+            }
             None => {
                 let eye = self.rig_eye();
                 eye + (self.clearance_point() - eye).normalize_or_zero() * self.camera_pull
