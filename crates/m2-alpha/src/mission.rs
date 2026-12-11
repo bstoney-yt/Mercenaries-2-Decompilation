@@ -2500,6 +2500,13 @@ impl MissionLink {
             State::Running(m) => self.marker_models(&m.world().borrow()),
             _ => Vec::new(),
         };
+        // The scripts' quality references, for the props' levels.
+        if let State::Running(m) = &self.state {
+            let w = m.world().borrow();
+            game.scene
+                .props
+                .set_quality_holds(w.quality_refs.values().copied());
+        }
         if let Some((_, _, age)) = &mut self.message {
             *age += dt;
         }

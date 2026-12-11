@@ -125,7 +125,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097 | Not ported |
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | #1267 (modes); claude/music-sound-ported (her remarks) | Done: modes ported for world, HUD, voice-set and script voice-bank cues; category volumes are clamped to 0..1 in the 360 (not refused), as the alpha does; her remarks come from her template's `ChatterSet` table (`Destroy` of the dead by her, `Destroy` of herself, `Damage` by an enemy, `Hijack`; the events inferred from the table's keys), a wreck's from the alpha's list (no vehicle side kept) |
 | 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | #1123, #1160; #1226, #1229 merged | Not ported |
-| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
+| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); levels per model by band; read priority and caps (#935); `Object.AddQualityRef` (claude/streaming-ported) | Done; open: what asks for terrain's finer tiers (not traced) |
 | 31 | Foliage push pool (10 sources) and wind | Row 16 | #1110, #1114, #1115, #1118 | Not ported |
 | 32 | Fake wheel bones follow the wheel contact | Row 17 | #1099 merged | PR (claude/fake-wheels) |
 | 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | #1101 | Check |
@@ -135,7 +135,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097 | Done |
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | none | Check |
 | 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | #1225, #1226, #1229, #1160; claude/hibernation-ported | **Ported**: radius, margin, wake queue and watchdog, attached objects, the no-record default and -1, placed records, ready checks as model reads (co-op viewers parked) |
-| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | #1120, #1121, #1124, #1125, #1126, #1127 (bands) | Quality bands ported; read order and caps open |
+| 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | #1120, #1121, #1124, #1125, #1126, #1127 (bands); #935 (read order, caps); claude/streaming-ported (quality refs) | Done: bands, read priority and caps, script quality refs; invented: caps' values, the nearest-first tie |
 | 31 | Foliage push pool (10 sources) and wind | Row 16 | #1115, #1118 | Done: pool, people, helicopters, blasts, sway, posing and particles on main |
 | 32 | Fake wheel bones follow the wheel contact | Row 17 | #1099 | Done |
 | 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | #1101 | Done: pool capped; LOD already hard |

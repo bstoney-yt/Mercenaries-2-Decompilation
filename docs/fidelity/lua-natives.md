@@ -166,7 +166,7 @@ Ranked by call sites, then by scripts.
 | 29 | `Net.EnterFriendsLobby` | 0x82328728 | stub | 1 | 1 |
 | 30 | `Net.ExitFriendsLobby` | 0x823287B8 | stub | 1 | 1 |
 | 31 | `Net.SendEvent_TeleportPlayerToHardPoint` | 0x82329D20 | stub | 1 | 1 |
-| 32 | `Object.AddQualityRef` | 0x82333050 | stub | 1 | 1 |
+| 32 | `Object.AddQualityRef` | 0x82333050 | impl | 1 | 1 |
 | 33 | `Pg.AchievementIsGranted` | 0x82338E50 | stub | 1 | 1 |
 | 34 | `Pg.ResetSingletonDone` | 0x82335B80 | stub | 1 | 1 |
 | 35 | `Player.SetAvailableCostumes` | 0x8233FD00 | stub | 1 | 1 |
@@ -454,7 +454,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | Native | Address | Status | Calls |
 |---|---|---|---|
 | `AddLabel` | 0x82330700 | impl | 7 / 7 |
-| `AddQualityRef` | 0x82333050 | **stub** | 1 / 1 |
+| `AddQualityRef` | 0x82333050 | impl | 1 / 1 |
 | `AddToDisposer` | 0x82333D28 | impl | 4 / 3 |
 | `ApplyAngularImpulse` | 0x823318A0 | **stub** | 0 |
 | `ApplyImpulse` | 0x82331638 | impl | 6 / 2 |

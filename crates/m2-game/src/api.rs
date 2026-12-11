@@ -1230,6 +1230,12 @@ static LABELS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 #[derive(Debug, Default)]
 pub struct ScriptWorld {
     pub objects: HashMap<u32, Object>,
+    /// The scripts' quality references (`Object.AddQualityRef`), by
+    /// handle: the object whose model is held and the level it is held at
+    /// (0 finest to 3 coarsest).
+    pub quality_refs: std::collections::BTreeMap<u32, (u32, u8)>,
+    /// The handle the next quality reference gets.
+    pub next_quality_ref: u32,
     /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
     /// label index while it stays ([`crate::events::World::labels_generation`]).
     labels_generation: u64,

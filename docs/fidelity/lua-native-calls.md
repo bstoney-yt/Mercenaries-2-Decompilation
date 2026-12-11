@@ -172,7 +172,7 @@ start porting.
 | `Net.EnterFriendsLobby` | 0x82328728 | stubbed | 1 | OnlineQueue_Post 0x822136D0 |
 | `Net.ExitFriendsLobby` | 0x823287B8 | stubbed | 1 | OnlineQueue_Post 0x822136D0 |
 | `Net.SendEvent_TeleportPlayerToHardPoint` | 0x82329D20 | stubbed | 1 | 0x8223B630; 0x823F8370; 0x8241E3D0; 0x8249D9A0 |
-| `Object.AddQualityRef` | 0x82333050 | stubbed | 1 | 0x82306EB8; ResReq_Submit 0x82847810; ResReq_SetAsset 0x828478A8; ResReq_SetLevel 0x82847968 |
+| `Object.AddQualityRef` | 0x82333050 | ported (`script_shell.rs`; props read the held model at that level) | 1 | 0x82306EB8; ResReq_Submit 0x82847810; ResReq_SetAsset 0x828478A8; ResReq_SetLevel 0x82847968 |
 | `Pg.AchievementIsGranted` | 0x82338E50 | stubbed | 1 | only binding helpers |
 | `Pg.ResetSingletonDone` | 0x82335B80 | stubbed | 1 | only binding helpers |
 | `Player.SetAvailableCostumes` | 0x8233FD00 | stubbed | 1 | only binding helpers |
