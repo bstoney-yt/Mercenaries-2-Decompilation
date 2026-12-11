@@ -5553,6 +5553,16 @@ impl Physics {
         {
             b.set_linvel(vector(Vec3::ZERO), false);
             b.set_angvel(vector(Vec3::ZERO), false);
+            // Without continuous collision: goods ride at the bed's speed,
+            // and Rapier's CCD, which sweeps each body's world motion, let
+            // a crate the bed's walls press on pass through them (nightly
+            // PirCon002 and its game check: the T300's rum crates went out
+            // through the tailgate, 24 of 25 in 2.5 s pulling away, and up
+            // to 20 of 25 in 30 s cruising at 11 m/s over bumps while
+            // steering; without CCD, 25 of 25 stay in both, offline with
+            // the T300's own bed and crates). Invented: the 360's bodies
+            // are Havok's, whose quality types the port doesn't model.
+            b.enable_ccd(false);
             b.sleep();
             // Rapier wakes a body whose colliders were just added at the
             // next step: asleep again after it, unless something awake
@@ -5684,16 +5694,7 @@ impl Physics {
         if !v.bed {
             v.bed = true;
             let bed = shape.material.unwrap_or(BodyMaterial::COMMON);
-            // One-sided, as its triangles face: the bed is the inside
-            // of the load space (its floor, sides and tailgate face the
-            // goods), so goods pressed into it are pushed back in.
-            // Unoriented, Rapier pushes a box out by whichever side is
-            // nearer, and goods pressed into the tailgate by the truck's
-            // pull went out through it (nightly PirCon002: 24 of the
-            // T300's 25 rum crates off within 2.5 s of pulling away).
-            // Inferred: that the 360's mesh collision holds them as one
-            // sided faces do (the contract needs most of them delivered).
-            let collider = r::ColliderBuilder::new(one_sided(&shape.shape))
+            let collider = r::ColliderBuilder::new(shape.shape.clone())
                 .density(0.0)
                 .friction(bed.friction)
                 .friction_combine_rule(r::CoefficientCombineRule::Min)
@@ -10345,22 +10346,6 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
     v
 }
 
-/// `shape` with a triangle mesh made one-sided ([`Physics::add_bed`]):
-/// pushed out only along its faces' own normals. Anything else as it is.
-fn one_sided(shape: &r::SharedShape) -> r::SharedShape {
-    shape
-        .as_trimesh()
-        .and_then(|t| {
-            r::SharedShape::trimesh_with_flags(
-                t.vertices().to_vec(),
-                t.indices().to_vec(),
-                t.flags() | r::TriMeshFlags::ORIENTED,
-            )
-            .ok()
-        })
-        .unwrap_or_else(|| shape.clone())
-}
-
 #[cfg(test)]
 mod tests {
     // 0x8219FB08's static 0x8387C0F8: the first wheels worked ease up
@@ -12654,8 +12639,8 @@ mod tests {
         // A floor and a tailgate 3.7 cm thick (as the T300's: its inside
         // faces the load, its outside away), seven rows of crates against
         // the gate, and a truck that pulls away hard (12 m/s²): the gate
-        // holds them all (nightly PirCon002: unoriented, Rapier pushed the
-        // T300's rum crates out through it).
+        // holds them all (nightly PirCon002: with continuous collision on
+        // the goods, the T300's rum crates went out through it).
         let mut p = ready();
         let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
         for _ in 0..120 {
