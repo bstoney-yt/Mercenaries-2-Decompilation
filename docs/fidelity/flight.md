@@ -200,9 +200,11 @@ the two items marked **Gap**.
   - the lift-and-pull step (0x821A25E0) does nothing.
 
   So a helicopter that settles more than a quarter into the sea drops
-  its rotor and cannot climb out. It falls to state 0 once the rotor
-  stops. Traced. The port has no state 3: its rotor keeps turning in
-  the water.
+  its rotor and cannot climb out. Corrected (round 81, decompile of
+  0x821A2010): the state step rewrites the state only when it is not 2
+  or 3, so state 3 is never left; and it is entered only with the rotor
+  turning and the object not reduced (+0xD4's +0x15). Ported (`Rotor`'s
+  `dunked`; the share is the alpha's box test, `Game::sink`).
 - **Tilt to move, yaw rate, ceiling, bank.** These are the VMX steps the
   port already reconstructs: the roll and pitch asked from stick and
   speed; the yaw rate blended from `LowSpeedYawRate` to `YawRate` and

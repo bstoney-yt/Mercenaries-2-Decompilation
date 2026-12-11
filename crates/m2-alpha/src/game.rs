@@ -45,10 +45,10 @@ const LENS_EASE: f32 = 8.0;
 /// How fast a flown helicopter's rotors turn, radians a second (about five
 /// turns; invented, the rotor blur hides it).
 const ROTOR_SPIN: f32 = 30.0;
-/// How fast a turret turns after the camera, and its gun tilts to the
-/// crosshair, radians a second, when its template doesn't say (invented).
+/// How fast a turret turns after the camera, radians a second, when its
+/// template doesn't say (invented). Its gun tilts by the 360's pitch
+/// spring ([`m2_engine::vehicle::pitch_spring`]), which has no speed.
 const TURRET_RATE: f32 = 1.2;
-const GUN_RATE: f32 = 0.6;
 /// How near a building the town's sounds play, metres.
 const TOWN_REACH: f32 = 150.0;
 
@@ -106,6 +106,23 @@ pub const ARRIVAL_CAP: f32 = 20.0;
 /// [`ARRIVAL_CAP`] whatever.
 fn arrived(t: f32, in_place: bool) -> bool {
     t >= ARRIVAL_CAP || (t >= ARRIVAL_MIN && in_place)
+}
+
+/// How many passers-by may be out: the density zone's people count, and
+/// none new while a pursuit is on (`pursuit`). From the 360 code:
+/// `Population_TopUp` 0x82266090 sets the people wanted to 0 while its
+/// pursuit flag (0x82F0BF08) is set, so no passer-by comes out; those out
+/// are left to the despawn passes. Outside every zone the port keeps none
+/// (the 360's 2 is rank 13's, with its rings).
+fn walker_cap(zone: Option<&m2_engine::population::DensityZone>, pursuit: bool) -> usize {
+    if pursuit {
+        0
+    } else {
+        // Outside every zone, 2 (0x82233B88).
+        zone.map_or(m2_engine::road_population::DEFAULT_WANTED as usize, |z| {
+            z.people as usize
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -298,6 +315,9 @@ pub struct Game {
     /// name ([`crate::ride`]); while she rides any other, or none is
     /// given, she sits at the wheel.
     pub ride: Option<(usize, u32)>,
+    /// The vehicle and turret ([`m2_engine::vehicle::VehicleSpec::aimers`])
+    /// her seat aimed last frame; let go, it turns back to centre.
+    pub aimed: Option<(usize, usize)>,
     /// The vehicle and seat she asked to stow the prisoner she carries
     /// in, with the use key at its entrance (`StowHvt`), for the mission
     /// to seat them ([`crate::ride::stow_seat`]).
@@ -367,6 +387,11 @@ pub struct Game {
     /// Witnesses reporting her: guid, faction and seconds since they set
     /// off ([`crate::mission`]).
     pub reporters: Vec<(u32, &'static str, f32)>,
+    /// The vehicle she drove at the last look for her deeds: taking
+    /// another is a hijack for its faction ([`crate::mission`]).
+    pub deed_seat: Option<usize>,
+    /// The AI manager's reporter slots ([`m2_engine::reporters`]).
+    pub report_slots: m2_engine::reporters::Reporters,
     /// Whether an army pursued her last frame.
     pub pursued: bool,
     /// The horn held this tick (driving), and its presses not yet taken
@@ -673,6 +698,7 @@ impl Game {
             social: Default::default(),
             climb: None,
             ride: None,
+            aimed: None,
             stow: None,
             boarding: None,
             exit_confirm: Default::default(),
@@ -693,6 +719,8 @@ impl Game {
             grapple_handoff: false,
             attitude_wait: 0.0,
             reporters: Vec::new(),
+            deed_seat: None,
+            report_slots: Default::default(),
             pursued: false,
             honking: false,
             honks: 0,
@@ -1289,6 +1317,10 @@ impl Game {
                 self.scene
                     .people
                     .set_authored_relations(&world.index.template_db.relations);
+                if self.scene.people.layer_anchors.len() != world.index.anchors.len() {
+                    self.scene.people.layer_anchors = world.index.anchors.clone();
+                    self.scene.people.layer_anchor_resets = world.index.anchor_resets.clone();
+                }
                 self.scene.people.set_chatter(&world.index.template_db);
                 self.scene.people.her_word =
                     Some(m2_assets::name_hash(self.scene.hero.base_template()));
@@ -1296,11 +1328,13 @@ impl Game {
                     self.scene.people.spawner_slots = world.index.spawner_slots.clone();
                 }
                 let zones = world.index.zones.iter().filter(|z| layer_in(z.layer));
-                self.scene.people.walker_cap =
-                    m2_engine::population::zone_at(zones, focus.x, focus.z)
-                        .map_or(m2_engine::road_population::DEFAULT_WANTED as usize, |z| {
-                            z.people as usize
-                        });
+                // While a pursuit is on, no passer-by comes out
+                // (0x82266090: the people wanted is 0); those out stay.
+                let pursuit = !self.scene.people.pursuit.is_empty();
+                self.scene.people.walker_cap = walker_cap(
+                    m2_engine::population::zone_at(zones, focus.x, focus.z),
+                    pursuit,
+                );
             }
             // Her camera, as the upkeep measures and sees from it.
             let (fov, aspect) = self.lens;
@@ -2047,7 +2081,8 @@ impl Game {
                 let her_seat = player
                     .driving
                     .and_then(|i| self.ride.filter(|r| r.0 == i).map(|r| r.1));
-                if let Some(v) = player.driving.and_then(|i| scene.vehicles.get_mut(i))
+                if let Some(i) = player.driving
+                    && let Some(v) = scene.vehicles.get_mut(i)
                     && !v.wrecked
                     && let Some(at) = v.id.and_then(|id| physics.vehicle_transform(id))
                     && let Some(k) = her_seat.and_then(|s| v.spec.aimer_of_seat(s))
@@ -2055,9 +2090,23 @@ impl Game {
                     let goal = Combat::aim_point(physics, &scene.people, player, v.id);
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
                     let want = v.spec.aim_toward(k, at, v.turret, goal);
-                    v.aims[k] = v.spec.aimers[k].step(v.aims[k], want, dt);
+                    let m = self.combat.turret_motion.entry(i).or_default();
+                    m.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                    v.aims[k] = v.spec.aimers[k].step(v.aims[k], &mut m.aim_rates[k], want, dt);
                 }
-                if let Some(v) = player.driving.and_then(|i| scene.vehicles.get_mut(i))
+                let aimed = player.driving.and_then(|i| {
+                    let v = scene.vehicles.get(i).filter(|v| !v.wrecked)?;
+                    Some((i, her_seat.and_then(|s| v.spec.aimer_of_seat(s))?))
+                });
+                release_turrets(
+                    &mut scene.vehicles,
+                    &mut self.combat.turret_motion,
+                    &mut self.aimed,
+                    aimed,
+                    dt,
+                );
+                if let Some(i) = player.driving
+                    && let Some(v) = scene.vehicles.get_mut(i)
                     && !v.wrecked
                     && v.spec.turns_main_turret(her_seat)
                     && let Some(at) = v.id.and_then(|id| physics.vehicle_transform(id))
@@ -2093,12 +2142,14 @@ impl Game {
                             - pivot;
                         let (down, up) = v.spec.elevation;
                         let want = local.y.atan2(local.with_y(0.0).length()).clamp(down, up);
-                        let rate = turret.map_or(GUN_RATE, |t| t.pitch_speed);
-                        // Asked on from where it was last asked to; a gun
-                        // on its own body is drawn where it has got to
+                        // Asked on from where it was last asked to, by the
+                        // 360's pitch spring (0x822749E8, no speed cap); a
+                        // gun on its own body is drawn where it has got to
                         // ([`m2_engine::Physics::gun_pitch`]).
                         let from = v.id.and_then(|id| physics.gun_target(id)).unwrap_or(v.gun);
-                        v.gun = from + (want - from).clamp(-rate * dt, rate * dt);
+                        let rate = &mut self.combat.turret_motion.entry(i).or_default().gun_rate;
+                        v.gun =
+                            m2_engine::vehicle::pitch_spring(from, rate, want, dt).clamp(down, up);
                         if let Some(id) = v.id {
                             physics.aim_gun(id, v.gun);
                             v.gun = physics.gun_pitch(id).unwrap_or(v.gun);
@@ -2571,6 +2622,7 @@ impl Game {
             }
             // Vehicles running into each other hurt each other and the
             // parts where they met.
+            self.combat.driven = self.scene.player.as_ref().and_then(|p| p.driving);
             let crashes = self
                 .combat
                 .vehicle_crashes(&mut world.physics, &mut self.scene.vehicles);
@@ -2952,6 +3004,8 @@ impl Game {
                 })
                 .unzip();
             self.scene.people.vehicles_near(&cars);
+            let driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            self.scene.people.her_car = which.iter().position(|&i| Some(i) == driven);
             let run_over = self
                 .scene
                 .people
@@ -2966,6 +3020,18 @@ impl Game {
             }
         }
         split("game: people");
+        // Whether her seat lets her be hurt (`bIsPlayerVulnerable`,
+        // [`m2_engine::seats::shields_player`]).
+        self.combat.her_seat_vulnerable = self
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .and_then(|i| {
+                let v = self.scene.vehicles.get(i)?;
+                her_seat_of(v, self.ride.filter(|r| r.0 == i).map(|r| r.1))
+            })
+            .is_some_and(|s| s.flags.player_vulnerable);
         let scene = &mut self.scene;
         if self.on_foot
             && let (Some(world), Some(player)) = (&mut scene.world, &mut scene.player)
@@ -3709,6 +3775,9 @@ impl Game {
         }
         let survival = std::mem::take(&mut self.combat.survival);
         self.combat.survival_beat = false;
+        // The vehicles may be taken out below: their turrets' motion goes
+        // with them (it is kept by their index).
+        self.combat.turret_motion.clear();
         let rounds = self.combat.drop_rounds();
         let effects = self
             .scene
@@ -4235,10 +4304,13 @@ impl Game {
         };
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
-            if v.wrecked || v.spec.is_boat() || self.sunk.contains(&i) {
+            if v.spec.is_boat() {
                 continue;
             }
-            let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id)) else {
+            let Some(id) = v.id else {
+                continue;
+            };
+            let Some(at) = world.physics.vehicle_transform(id) else {
                 continue;
             };
             let (lo, hi) = v.spec.bounds;
@@ -4258,10 +4330,17 @@ impl Game {
             // middle.
             let middle = at.transform_point3((lo + hi) * 0.5);
             let clock = world.physics.time();
-            if !m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
-                continue;
+            let share = if m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
+                submerged_share(bottom, top, sea)
+            } else {
+                0.0
+            };
+            // A helicopter's rotor reads the same share (its water
+            // action's, 0x821A2010: over a quarter, it is in the water).
+            if v.spec.is_helicopter() {
+                world.physics.set_rotor_water(id, share);
             }
-            if submerged_share(bottom, top, sea) < SINK_SHARE {
+            if v.wrecked || self.sunk.contains(&i) || share < SINK_SHARE {
                 continue;
             }
             let t = self.in_water.entry(i).or_insert(0.0);
@@ -4491,7 +4570,7 @@ impl Game {
                 .or_default()
                 .step(&mut props.foliage, ground, spin);
         }
-        let swapped = props.blow(&props.foliage.clone());
+        let swapped = props.blow(&props.foliage.clone(), dt);
         if swapped > 0 && std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
             eprintln!(
                 "foliage: {swapped} plants swapped sets; {} push sources",
@@ -8051,8 +8130,76 @@ fn switch_weapon(
     })
 }
 
+/// The turret her seat aims this frame is `aimed`; the one it aimed last
+/// frame (`last`), if another, is let go. Each let-go turret turns back
+/// to centre at its own rules until it rests ([`m2_engine::vehicle::
+/// Aimer::centre`]; from the 360 code, `Turret_Step` 0x82275608, flag
+/// 0x20). A wreck's turrets stay where they are.
+fn release_turrets(
+    vehicles: &mut [crate::scene::ParkedVehicle],
+    motion: &mut std::collections::HashMap<usize, crate::scene::TurretMotion>,
+    last: &mut Option<(usize, usize)>,
+    aimed: Option<(usize, usize)>,
+    dt: f32,
+) {
+    if *last != aimed
+        && let Some((i, k)) = last.take()
+        && let Some(v) = vehicles.get(i)
+        && k < v.spec.aimers.len()
+    {
+        let m = motion.entry(i).or_default();
+        m.centring.resize(v.spec.aimers.len(), false);
+        m.centring[k] = true;
+    }
+    if let Some((i, k)) = aimed
+        && let Some(c) = motion.get_mut(&i).and_then(|m| m.centring.get_mut(k))
+    {
+        *c = false;
+    }
+    *last = aimed;
+    for (i, v) in vehicles.iter_mut().enumerate().filter(|(_, v)| !v.wrecked) {
+        let Some(m) = motion.get_mut(&i) else {
+            continue;
+        };
+        for k in 0..m.centring.len().min(v.spec.aimers.len()) {
+            if !m.centring[k] {
+                continue;
+            }
+            v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
+            m.aim_rates.resize(v.spec.aimers.len(), 0.0);
+            if v.spec.aimers[k].centre(&mut v.aims[k], &mut m.aim_rates[k], dt) {
+                m.centring[k] = false;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    // A pursuit on: no new passers-by, whatever the zone wants (0x82266090).
+    #[test]
+    fn no_passers_by_come_out_during_a_pursuit() {
+        let zone = m2_engine::population::DensityZone {
+            entity: 1,
+            name: "z".into(),
+            layer: 0,
+            static_layer: true,
+            outline: Vec::new(),
+            vehicles: 6,
+            people: 8,
+            vehicle_list: 0,
+            people_list: 0,
+            priority: 0,
+            faction: 0,
+        };
+        assert_eq!(super::walker_cap(Some(&zone), false), 8);
+        assert_eq!(super::walker_cap(Some(&zone), true), 0);
+        assert_eq!(
+            super::walker_cap(None, false),
+            m2_engine::road_population::DEFAULT_WANTED as usize
+        );
+    }
 
     // The bed test's log line says where a load stands in the vehicle's
     // space and which limits it is outside, as `within_bed` judges it.
@@ -8168,6 +8315,75 @@ mod tests {
     // with no fit to the ground and no drop; a script's where it said,
     // upright at its yaw; one with neither rests on the ground and is let
     // go DROP over it.
+    // The turret her seat aimed is let go when she leaves it and turns back
+    // to centre, then rests; while she aims it, it is not let go
+    // (Turret_Step 0x82275608, flag 0x20).
+    #[test]
+    fn a_turret_she_lets_go_turns_back_to_centre() {
+        use m2_engine::seats::TurretRecord;
+        use m2_engine::vehicle::Aimer;
+        let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        spec.aimers = vec![Aimer {
+            record: TurretRecord {
+                name: 1,
+                bone_yaw: None,
+                bone_pitch: None,
+                yaw: (-1.5, 1.5),
+                yaw_speed: 1.0,
+                pitch: (-0.2, 0.5),
+                pitch_speed: 1.0,
+            },
+            yaw_nodes: Vec::new(),
+            pitch_nodes: Vec::new(),
+            yaw_pivot: None,
+            pitch_pivot: None,
+        }];
+        let mut v = vec![crate::scene::ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: vec![(1.0, 0.4)],
+            fake_wheels: None,
+            rolled: 0.0,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+        }];
+        let dt = 1.0 / 60.0;
+        let mut last = None;
+        let mut motion = std::collections::HashMap::new();
+        // She aims it: it stays where she put it.
+        super::release_turrets(&mut v, &mut motion, &mut last, Some((0, 0)), dt);
+        assert_eq!(v[0].aims[0], (1.0, 0.4));
+        // She gets out: a second at 1 rad/s brings the yaw home.
+        let mut steps = 0;
+        loop {
+            super::release_turrets(&mut v, &mut motion, &mut last, None, dt);
+            steps += 1;
+            if !motion[&0].centring[0] {
+                break;
+            }
+            assert!(steps < 600, "{:?}", v[0].aims);
+        }
+        assert!((60..=120).contains(&steps), "{steps}");
+        assert!(v[0].aims[0].0.abs() < 1e-6 && v[0].aims[0].1.abs() < 1e-3);
+        // At rest it stays at rest.
+        super::release_turrets(&mut v, &mut motion, &mut last, None, dt);
+        assert!(!motion[&0].centring[0]);
+    }
+
     #[test]
     fn a_layer_vehicle_is_placed_as_authored_a_scripts_where_it_said() {
         use m2_math::glam::{Quat, Vec3};

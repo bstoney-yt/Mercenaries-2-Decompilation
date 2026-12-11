@@ -1864,6 +1864,21 @@ pub fn layers_may_build(script_owned: &std::collections::HashSet<u32>, entity: u
     !script_owned.contains(&entity)
 }
 
+/// A vehicle's turrets' motion between steps, kept beside it
+/// ([`crate::combat::Combat::turret_motion`], by its index) rather than in
+/// [`ParkedVehicle`], so a vehicle made anywhere needs none of it.
+#[derive(Clone, Debug, Default)]
+pub struct TurretMotion {
+    /// Each aimer's pitch rate, and its main gun's, radians a second: the
+    /// 360's pitch spring's state ([`m2_engine::vehicle::pitch_spring`]).
+    pub aim_rates: Vec<f32>,
+    pub gun_rate: f32,
+    /// Which of its turrets ([`m2_engine::VehicleSpec::aimers`]) were let
+    /// go and are turning back to centre
+    /// ([`m2_engine::vehicle::Aimer::centre`]).
+    pub centring: Vec<bool>,
+}
+
 /// A vehicle to drive: what it is, its model, and its body once placed.
 #[derive(Debug)]
 pub struct ParkedVehicle {
@@ -2870,6 +2885,7 @@ impl Scene {
         self.focus = (Vec3::new(x, y, z), Vec3::new(x, y - 20.0, z + 60.0));
         self.props.physics_props = world.index.template_db.prop_physics.clone();
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
+        self.props.wind_records = world.index.template_db.wind.clone();
         self.props.fake_masses = world.index.template_db.fake_masses.clone();
         self.props.quality = world.index.template_db.quality.clone();
         self.props.create_keys = world.index.template_db.create_keys.clone();
@@ -4299,12 +4315,13 @@ impl Scene {
             self.people.view = Some(frustum);
             world.draw(backend, queue, eye, &frustum)?;
             self.props.draw(
+                backend,
                 queue,
                 &world.physics,
                 eye,
                 &frustum,
                 world.settings.object_distance,
-            );
+            )?;
         } else {
             self.draw_ground(queue);
         }
