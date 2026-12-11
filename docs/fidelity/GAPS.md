@@ -95,7 +95,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | none | Spring ported (`vehicle.rs` `pitch_spring`); close-aim blend open |
 | 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | #1088 | Done: defaults read (`seats.rs` `turret_angle`); her seat's turret re-centres when let go |
 | 19 | Support strikes: `ConeSpawn` order, carpet line, laser lock 1.0 s, fuses and flyby, helicopter delivery drop | Rows 5, 6, 7, 15, 8 | #1068, #1070, #1069, #1067, #1018 | ConeSpawn order and helicopter drop ported; carpet line, laser lock and fuses open |
-| 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #1089, #1090, #984 | Subdue and `StowHvt` ported; carry pose **Inv.** until #984 |
+| 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #1089, #1090, claude/melee-ported | Done: subdue, `StowHvt`, and the carry pickup and drop driven by their clips (#984 folded into claude/melee-ported) |
 | 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | none | Every tap 1 |
 | 22 | Retry load resets in the engine's order | Row 14 | #1092, #1107, #1111 | Done (save kept during the retry save in #849) |
 | 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
