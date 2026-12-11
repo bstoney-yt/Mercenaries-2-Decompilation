@@ -5684,7 +5684,16 @@ impl Physics {
         if !v.bed {
             v.bed = true;
             let bed = shape.material.unwrap_or(BodyMaterial::COMMON);
-            let collider = r::ColliderBuilder::new(shape.shape.clone())
+            // One-sided, as its triangles face: the bed is the inside
+            // of the load space (its floor, sides and tailgate face the
+            // goods), so goods pressed into it are pushed back in.
+            // Unoriented, Rapier pushes a box out by whichever side is
+            // nearer, and goods pressed into the tailgate by the truck's
+            // pull went out through it (nightly PirCon002: 24 of the
+            // T300's 25 rum crates off within 2.5 s of pulling away).
+            // Inferred: that the 360's mesh collision holds them as one
+            // sided faces do (the contract needs most of them delivered).
+            let collider = r::ColliderBuilder::new(one_sided(&shape.shape))
                 .density(0.0)
                 .friction(bed.friction)
                 .friction_combine_rule(r::CoefficientCombineRule::Min)
@@ -10336,6 +10345,22 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
     v
 }
 
+/// `shape` with a triangle mesh made one-sided ([`Physics::add_bed`]):
+/// pushed out only along its faces' own normals. Anything else as it is.
+fn one_sided(shape: &r::SharedShape) -> r::SharedShape {
+    shape
+        .as_trimesh()
+        .and_then(|t| {
+            r::SharedShape::trimesh_with_flags(
+                t.vertices().to_vec(),
+                t.indices().to_vec(),
+                t.flags() | r::TriMeshFlags::ORIENTED,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| shape.clone())
+}
+
 #[cfg(test)]
 mod tests {
     // 0x8219FB08's static 0x8387C0F8: the first wheels worked ease up
@@ -12621,6 +12646,66 @@ mod tests {
             // (9 m/s² for 1/60 s: 2.5 mm).
             let moved = p.debris_place(c).unwrap().w_axis.distance(at.w_axis);
             assert!(moved < 0.003, "a crate moved {moved}");
+        }
+    }
+
+    #[test]
+    fn goods_pressed_into_a_beds_tailgate_stay_in_the_bed() {
+        // A floor and a tailgate 3.7 cm thick (as the T300's: its inside
+        // faces the load, its outside away), seven rows of crates against
+        // the gate, and a truck that pulls away hard (12 m/s²): the gate
+        // holds them all (nightly PirCon002: unoriented, Rapier pushed the
+        // T300's rum crates out through it).
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        for _ in 0..120 {
+            p.step(DT);
+        }
+        let v = [
+            Vec3::new(-1.0, 1.0, -2.2),
+            Vec3::new(1.0, 1.0, -2.2),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.6, -2.2),
+            Vec3::new(1.0, 1.6, -2.2),
+            Vec3::new(-1.0, 1.0, -2.237),
+            Vec3::new(1.0, 1.0, -2.237),
+            Vec3::new(-1.0, 1.6, -2.237),
+            Vec3::new(1.0, 1.6, -2.237),
+        ];
+        // Floor up; the gate's inside towards +z, its outside (3.7 cm on,
+        // the truck's own outer skin) towards -z.
+        let bed = CollisionShape::mesh(
+            &v,
+            &[
+                [0, 2, 1],
+                [0, 3, 2],
+                [0, 1, 5],
+                [0, 5, 4],
+                [6, 9, 7],
+                [6, 8, 9],
+            ],
+        )
+        .unwrap();
+        assert!(p.add_bed(id, &bed));
+        let place = p.vehicle_transform(id).unwrap();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.14, 0.2, 0.14), 20.0);
+        let goods: Vec<DebrisId> = (0..4)
+            .flat_map(|i| (0..7).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                let at = Vec3::new(-0.6 + 0.4 * i as f32, 1.19, -2.12 + 0.27 * j as f32);
+                p.add_cargo(&piece, place * Mat4::from_translation(at))
+            })
+            .collect();
+        for k in 0..120 {
+            let up = p.vehicle_velocity(id).y;
+            p.set_vehicle_velocity(id, Vec3::new(0.0, up, 12.0 * k as f32 * DT));
+            p.step(DT);
+        }
+        let place = p.vehicle_transform(id).unwrap();
+        for g in goods {
+            let on = place.inverse() * p.debris_place(g).unwrap();
+            assert!(on.w_axis.z > -2.2 && on.w_axis.y > 1.0, "{}", on.w_axis);
         }
     }
 
