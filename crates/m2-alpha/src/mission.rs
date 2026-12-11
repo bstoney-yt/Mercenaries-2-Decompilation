@@ -2513,6 +2513,8 @@ impl MissionLink {
         let State::Running(mission) = &mut self.state else {
             return;
         };
+        // Who can't wake yet: those whose models are still to come in.
+        mission.world().borrow_mut().unready = game.scene.unready_guids();
         // `Graphics.Effect.CameraFade`'s constants, for the particles.
         if let Some(p) = game.scene.particles.as_mut() {
             let mut w = mission.world().borrow_mut();

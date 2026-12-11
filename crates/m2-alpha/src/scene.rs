@@ -3512,6 +3512,20 @@ impl Scene {
     /// anything else) uses them. Vehicles hanging under a helicopter follow
     /// the helicopter. Invented: at most [`VEHICLE_WAKES`] models read at
     /// once, nearest first (the 360 wakes under a time budget).
+    /// The script objects whose models are being read: vehicles waking
+    /// ([`Self::hibernate_vehicles`]). Their wakes wait for them
+    /// (`Hib_CanWake` 0x8225A368: a component that names a model is not
+    /// ready until the resource manager holds it), as
+    /// [`m2_game::api::ScriptWorld::unready`]. One whose model the scene
+    /// has not asked for (the scripts' own `Distance` can be longer than
+    /// the template's the scene wakes by) is not held back.
+    pub fn unready_guids(&self) -> std::collections::HashSet<u32> {
+        self.vehicle_wakes
+            .keys()
+            .filter_map(|&i| self.vehicles.get(i)?.guid)
+            .collect()
+    }
+
     fn hibernate_vehicles(
         &mut self,
         backend: &mut dyn RenderBackend,
