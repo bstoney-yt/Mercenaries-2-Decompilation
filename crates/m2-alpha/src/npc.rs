@@ -2135,12 +2135,21 @@ pub fn limp_root(physics: &m2_engine::Physics, id: m2_engine::RagdollId) -> Opti
         .map(|m| m.w_axis.truncate())
 }
 
-/// Seconds a fall takes, someone lies knocked down, gets up, and is
-/// subdued (all invented). The time down the 360 sets counts from when
-/// they lie (`KnockedDown` `Idle`), after the fall.
-const FALL_SECONDS: f32 = 1.0;
-const KNOCKED_SECONDS: f32 = 10.0;
-const GETUP_SECONDS: f32 = 1.5;
+/// Seconds from a knockdown to lying (`Upright` `KnockDown` completing
+/// into `KnockedDown` `Idle`): from the 360 code, the stand-in clip's
+/// 0.3 s, as hers ([`crate::combat::KNOCKDOWN_ENTER`]). The time down the
+/// 360 sets counts from when they lie.
+const FALL_SECONDS: f32 = crate::combat::KNOCKDOWN_ENTER;
+/// Time down for a knockdown given none (a check's own knockdown): the
+/// registered `TossGetupSeconds` (from the 360 code, 0x823EAE98) at the
+/// middle of its spread ([`m2_engine::melee::knockdown_seconds`]; the
+/// middle is inferred, the 360 always rolls one).
+const KNOCKED_SECONDS: f32 = m2_engine::melee::TOSS_GETUP_SECONDS;
+/// Seconds getting up takes with no `KnockedDown` `Getup` clip: up at once,
+/// as she is. With one, as long as the clip (a clip action, mode `NONE`,
+/// completes as its clip ends: 82420A00).
+const GETUP_SECONDS: f32 = 0.0;
+/// Seconds a subdue takes without her `SubdueAttacker` clip (invented).
 const SUBDUE_SECONDS: f32 = 1.0;
 
 impl Down {
@@ -3156,13 +3165,20 @@ impl Npc {
                 // `KnockedDown.Getup` is a clip's (mode `NONE`): no
                 // longer limp.
                 self.rise = true;
+                let mut seconds = GETUP_SECONDS;
                 if let Some(c) = clips.getup {
-                    // `KnockedDown.Getup`: the original snaps into it.
+                    // `KnockedDown.Getup`: the original snaps into it, and
+                    // is up as it ends.
                     self.rig
                         .animator
                         .play_action(c, true, m2_engine::blend::action::GETUP);
+                    seconds = self
+                        .rig
+                        .clips
+                        .get(c)
+                        .map_or(GETUP_SECONDS, |c| c.clip.header.duration);
                 }
-                Some(Down::GettingUp(GETUP_SECONDS))
+                Some(Down::GettingUp(seconds))
             }
             Down::Knocked(t) => Some(Down::Knocked(t - dt)),
             Down::GettingUp(t) if t - dt <= 0.0 => {
@@ -14275,9 +14291,10 @@ pub(crate) mod tests {
         assert!(matches!(m.down, Some(Down::GettingUp(_))));
         step(&mut n, FALL_SECONDS + 0.1, &mut rng);
         assert_eq!(n.human_state(), "KnockedDown.Idle");
-        step(&mut n, KNOCKED_SECONDS + 0.1, &mut rng);
-        assert_eq!(n.human_state(), "KnockedDown.Getup");
-        step(&mut n, GETUP_SECONDS + 0.1, &mut rng);
+        step(&mut n, KNOCKED_SECONDS - 0.1, &mut rng);
+        assert_eq!(n.human_state(), "KnockedDown.Idle");
+        // The test rig has no `KnockedDown` `Getup` clip: up at once.
+        step(&mut n, 0.2 + GETUP_SECONDS, &mut rng);
         assert_eq!(n.human_state(), "Upright.Idle");
         // Standing, he can't be subdued, nor while he falls (the 360
         // takes only `KnockedDown` `Idle`); lying, he can, for good, for

@@ -118,7 +118,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #1089, #1090, claude/melee-ported | Done: subdue, `StowHvt`, and the carry pickup and drop driven by their clips (#984 folded into claude/melee-ported) |
 | 21 | Hijack tug of war scored by tap timing; wrong buttons fail | Row 41 | none | Every tap 1 |
 | 22 | Retry load resets in the engine's order | Row 14 | #1092, #1107, #1111 | Done (save kept during the retry save in #849); the wrecks' debris chunks removed too (#1304) |
-| 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
+| 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | claude/ragdoll-ported | Done: her get-up was the 360's already; the people's fall now takes the stand-in clip's 0.3 s (was 1.0 s, invented), their get-up lasts the `Getup` clip (was 1.5 s), a knockdown given no time takes `TossGetupSeconds` (was 10 s) |
 | 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | on main (`tuning::Gearbox`; easing static taken as 0, `Tyres`) | Done |
 | 25 | PIT manoeuvre timer and axle gains | Row 11 | #1094 | Not ported |
 | 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
@@ -553,6 +553,12 @@ jittered throws: median 5.4 to 4.7 m (Xenia: 7.5-11 m out, 1.6-2.9 m
 up, a wrecked car's rider, so a loose comparison). Not ported: Havok's
 constraint-tree inertia pass (factor 1.5) and a motion type change (5),
 which rapier has no direct counterpart for.
+
+**Update 2026-12-11.** The people's knockdown timings follow the 360's,
+as hers did: 0.3 s into lying (the stand-in clip, was 1.0 s), up as the
+`KnockedDown` `Getup` clip ends (was 1.5 s), and 3 s down when a
+knockdown names no time (`TossGetupSeconds`, was 10 s). The A6 row is
+closed; what stays open is listed in the coverage row.
 
 ### A7
 
