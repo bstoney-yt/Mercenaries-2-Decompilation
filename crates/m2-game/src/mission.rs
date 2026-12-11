@@ -380,6 +380,10 @@ pub struct GameData {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`crate::api::template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Placed objects' own `HibernationControl` `Distance` (a layer's
+    /// record for the object), by guid: ahead of its template's (the 360
+    /// looks the record up per object, `Hib_RadiusFor` 0x8227A4D8).
+    pub placed_hibernation: HashMap<u32, u16>,
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -550,6 +554,13 @@ impl GameData {
                         .map(|c| riders(c))
                         .unwrap_or_default();
                     let placements = layer.placements();
+                    if let Some(c) = layer.component("HibernationControl") {
+                        data.placed_hibernation.extend(
+                            m2_engine::population::hibernation(c)
+                                .into_iter()
+                                .map(|(g, d)| (g, d as u16)),
+                        );
+                    }
                     for (parent, link) in crate::links::physical_links(&layer) {
                         data.physical_links.entry(parent).or_default().push(link);
                     }
@@ -802,6 +813,7 @@ impl Mission {
             template_cash,
             template_crushers,
             template_hibernation,
+            placed_hibernation,
             template_nodes,
             template_names,
             template_drivers,
@@ -837,6 +849,7 @@ impl Mission {
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
             w.template_hibernation = template_hibernation;
+            w.placed_hibernation = placed_hibernation;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
