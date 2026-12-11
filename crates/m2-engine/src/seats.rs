@@ -347,11 +347,12 @@ pub struct SeatFlags {
     pub hijack_blocker: bool,
     pub rider_invisible: bool,
     pub rider_vulnerable: bool,
+    /// `bIsPlayerVulnerable` (`SeatParameters` bit 18, 0x40000): a player
+    /// seated here takes damage at all (the damage event 0x822889F8 drops
+    /// any hit on a seated player whose seat lacks it).
+    pub player_vulnerable: bool,
     pub rider_bashable: bool,
     pub stowable: bool,
-    /// `bIsPlayerVulnerable` (bit 18, 0x40000; default off): a player
-    /// riding it can be hurt ([`shields_player`]).
-    pub player_vulnerable: bool,
     /// Its template has a `ControllerLadder` (the store 0x83653518 that
     /// `Vehicle.IsSeatALadder`, 0x82347408, asks).
     pub ladder: bool,
@@ -945,9 +946,9 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                             hijack_blocker: b("bIsHijackBlocker"),
                             rider_invisible: b("bIsRiderInvisible"),
                             rider_vulnerable: b("bIsRiderVulnerable"),
+                            player_vulnerable: b("bIsPlayerVulnerable"),
                             rider_bashable: b("bIsRiderBashable"),
                             stowable: b("bIsStowable"),
-                            player_vulnerable: b("bIsPlayerVulnerable"),
                             ladder: !ladder.of_template(template).is_empty(),
                         }
                     },

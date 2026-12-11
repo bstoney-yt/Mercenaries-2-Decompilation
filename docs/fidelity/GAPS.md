@@ -28,7 +28,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: ported from the 360 (engine, gearbox, steering, tyres, springs, level speed, `_CarWheel` wheels, tanks, PIT, mass changer); mass changer as a linear correction is invented | Behavioral | P3 | Ghidra, Xenia |
-| [P2](#p2) | Explosion push ported (rigid bodies and people); untemplated blasts' force invented | Behavioral | P3 | Footage |
+| [P2](#p2) | Explosion push ported (rigid bodies, people, wrecked vehicles); only a frag and a blast with no template push by an invented 300 | Behavioral | P3 | Footage |
 | [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
 | [M3](#m3) | Done: on-foot camera rig, clearance and aim assist are the 360's | Visual | P3 | Footage |
@@ -835,12 +835,16 @@ Refreshed 2026-11-27. Most of this gap is closed on `main`.
 
 **Explosion push** · Behavioral discrepancy · P3
 
-> **Status 2026-12-10: replaced for people and props.** `BLAST_PUSH` is
-> gone; a blast pushes by its `MaxForce` × max(1 − d/r, 0.3) along the
-> level way out with a unit lift, capped at 10 m/s level, for 1.0 s
-> (`PhysAttach_UpdateAll`, 0x8215C110; #1285 adds loose props and new
-> debris). What is left: the blast-wrecked vehicle impulse. The text below
-> is the original finding.
+> **Status 2026-12-11: closed.** `BLAST_PUSH` is gone; a blast pushes by
+> its `MaxForce` × max(1 − d/r, 0.3) along the level way out with a unit
+> lift, capped at 10 m/s level, for 1.0 s (`PhysAttach_UpdateAll`,
+> 0x8215C110; #1285 adds loose props and new debris). A blast-wrecked
+> vehicle gets no throw of its own: its death launch (0x8215D978,
+> `durability::death_launch`) and the blast's push (0x8215C560 ->
+> 0x8215CBC8, `blast_push_vehicle`). People are thrown by their blast's
+> own `MaxForce`; only a frag (which pushes with its blast) or a blast
+> whose template the data lacks uses the invented 300. The text below is
+> the original finding.
 
 1. **Original:** Recovered data: explosion templates give `Radius`,
    `Damage`, `MinDamage` and `MaxForce`, with names matched by hash
@@ -1468,7 +1472,6 @@ and the `STILL` standing test, all on `main`.
 - A still rotor on driverless helicopters (hibernation is ported: [hibernation.md](hibernation.md)).
 - Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
-- Blast-wrecked vehicle impulse (`BLAST_PUSH` on people is gone: blasts push by `MaxForce`, see P2).
 - Crates hang rigidly from a delivery helicopter; #680 crate lift onto a
   truck bed.
 

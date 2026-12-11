@@ -265,6 +265,11 @@ pub struct Props {
     /// How hard a blast pushes a part sent off as each template, by name
     /// hash (its `ExplosionFudge`).
     pub debris_fudges: HashMap<u32, f32>,
+    /// Each template's `Crusher` `DamageModifier`, by id and by name hash
+    /// ([`m2_engine::crush`]).
+    pub crushers: (HashMap<u32, f32>, HashMap<u32, f32>),
+    /// The template each part sent off goes as, by its body (name hash).
+    sent_as: HashMap<DebrisId, u32>,
     /// The parts sent off and flying or lying, by entity: (the part's
     /// node, its piece in [`SentOff`] order, its body).
     sent: HashMap<u32, Vec<(u16, usize, DebrisId)>>,
@@ -3400,8 +3405,41 @@ impl Props {
                 }
             );
             self.sent.entry(e).or_default().push((node, i, id));
+            self.sent_as.insert(id, made);
             self.changed();
         }
+    }
+
+    /// The `Crusher` `DamageModifier` of the template loose body `body`
+    /// goes as, if a prop's and that template carries one
+    /// ([`m2_engine::crush`]; from #743):
+    ///
+    /// - a part its states sent off: the template its `CreateObject`
+    ///   names (the object's `OSMParameter` of that key, else the
+    ///   template so named);
+    /// - a piece of a prop broken apart all at once: the prop's
+    ///   `DebrisTemplate` (inferred: what its state machine makes its
+    ///   debris as);
+    /// - a prop knocked loose whole: its own template (it is the object
+    ///   itself, moving).
+    pub fn crusher_of(&self, body: DebrisId) -> Option<f32> {
+        let (by_id, by_name) = &self.crushers;
+        if let Some(made) = self.sent_as.get(&body) {
+            return by_name.get(made).copied();
+        }
+        let template = |e: &u32| self.shown.get(e).map(|p| p.template);
+        if let Some((e, _)) = self.broken.iter().find(|(_, v)| v.contains(&body)) {
+            let debris = m2_assets::model::DEBRIS_TEMPLATE;
+            let made = template(e)
+                .and_then(|t| self.create_keys.get(&t))
+                .and_then(|o| o.iter().find(|x| x.0 == debris))
+                .map_or(debris, |x| x.1);
+            return by_name.get(&made).copied();
+        }
+        self.knocked
+            .iter()
+            .find(|(_, v)| v.contains(&body))
+            .and_then(|(e, _)| by_id.get(&template(e)?).copied())
     }
 
     /// The parts' states applied since last asked

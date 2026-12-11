@@ -587,6 +587,8 @@ impl Game {
                     min_damage: e.least,
                     max_force: e.force,
                     key: (e.kind != 0).then_some(e.kind),
+                    detail: 0,
+                    arc: 0.0,
                 })
             };
             combat.wreck_blasts = db
@@ -2184,6 +2186,25 @@ impl Game {
                 let her_seat = player
                     .driving
                     .and_then(|i| self.ride.filter(|r| r.0 == i).map(|r| r.1));
+                // A `bIsRiderVulnerable` seat keeps her body in the world
+                // (0x822A0958 leaves it on), where blasts find her; and a
+                // seated player is hurt at all only in a
+                // `bIsPlayerVulnerable` one (0x822889F8).
+                player.seat_exposed = player
+                    .driving
+                    .and_then(|i| scene.vehicles.get(i))
+                    .filter(|v| {
+                        her_seat_of(v, her_seat)
+                            .is_some_and(|s| s.flags.rider_vulnerable && s.flags.player_vulnerable)
+                    })
+                    .and_then(|v| {
+                        let seat = her_seat.or_else(|| {
+                            let s = v.spec.seating.as_deref()?;
+                            s.seats.get(s.driver()?).map(|t| t.name)
+                        });
+                        seat_place(physics, v, seat)
+                    })
+                    .map(|(at, _)| at);
                 if let Some(i) = player.driving
                     && let Some(v) = scene.vehicles.get_mut(i)
                     && !v.wrecked
@@ -3200,6 +3221,19 @@ impl Game {
                 arsenal: &scene.arsenal,
                 explosives: &mut scene.explosives,
             };
+            // Loose pieces coming down on the limp (0x8228B5F0), by the
+            // template each goes as (#743).
+            let props = &scene.props;
+            for (who, damage, crushed) in self
+                .combat
+                .limp_crushes(&mut field, |d| props.crusher_of(d))
+            {
+                eprintln!(
+                    "crush: {} takes {damage:.1} from a falling piece{}",
+                    who.map_or("she".to_string(), |i| format!("person {i}")),
+                    if crushed { " (a crusher)" } else { "" }
+                );
+            }
             crate::spans::time("on foot: combat", || {
                 // Her weapons away (swimming, or put away by the scripts):
                 // nothing to fire, aim or throw (the on-foot table's `Swim`
@@ -3864,6 +3898,7 @@ impl Game {
                 .iter()
                 .map(|b| (b.radius, b.damage, b.min_damage))
                 .collect();
+            let details: Vec<u32> = infos.iter().map(|b| b.detail).collect();
             // The strongest push of those going off together
             // ([`crate::destruct::together`]).
             let push = infos
@@ -3891,12 +3926,14 @@ impl Game {
                     radius,
                     damage,
                     least,
-                    (ids.first().copied(), push),
+                    (ids.first().copied(), details.first().copied(), push),
                 );
             }
-            for (&(radius, damage, least), &id) in blasts.iter().zip(&ids).skip(1) {
+            for ((&(radius, damage, least), &id), &detail) in
+                blasts.iter().zip(&ids).zip(&details).skip(1)
+            {
                 self.combat
-                    .harm_at(&mut field, at, radius, damage, least, id);
+                    .harm_at(&mut field, at, radius, damage, least, (id, Some(detail)));
             }
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
@@ -5398,8 +5435,20 @@ fn hit_world(
         }
     }
     let mut pushes = Vec::new();
-    for at in combat.went_off.clone() {
-        let blasts = rocket_blasts(&world.index.template_db, at);
+    let went_off: Vec<_> = combat
+        .went_off
+        .iter()
+        .enumerate()
+        .map(|(i, &at)| (at, combat.went_off_as.get(i).copied().flatten()))
+        .collect();
+    for (at, of) in went_off {
+        let db = &world.index.template_db;
+        let Some(blasts) = went_off_blasts(db, at, of) else {
+            continue;
+        };
+        if let Some(line) = own_column_line(db, of, &blasts) {
+            eprintln!("{line}");
+        }
         combat.last_push = blasts.first().map(|b| b.push);
         pushes.extend(combat.last_push);
         for blast in blasts {
@@ -5458,6 +5507,7 @@ impl Game {
         };
         self.combat.struck = struck;
         self.combat.went_off = went_off;
+        self.combat.went_off_as.clear();
         hit_world(
             world,
             &mut scene.props,
@@ -5469,6 +5519,7 @@ impl Game {
         );
         self.combat.struck.clear();
         self.combat.went_off.clear();
+        self.combat.went_off_as.clear();
     }
 
     /// The vehicles in play as a winch's cargo ([`crate::winches::Cargo`]):
@@ -6527,6 +6578,61 @@ pub(crate) fn rocket_blasts(db: &Templates, at: Vec3) -> Vec<Blast> {
         });
     }
     crate::destruct::together(out)
+}
+
+/// What a blast gone off at `at` (blast `of`, where known) wears down of
+/// the world: its explosion template's own `Explosive`, in its own
+/// `DamageKey` column (0x82291640 reads the blast's own, 0x82398FC0).
+/// The rockets' (by name), and one whose template isn't known or has no
+/// `Explosive`, are an RPG's with its frag ([`rocket_blasts`]). `None`
+/// for the satellite bomb's, whose blasts wear the world where it lands
+/// ([`bomb_blasts`]). (From #720.)
+pub(crate) fn went_off_blasts(
+    db: &Templates,
+    at: Vec3,
+    of: Option<combat::Blasted>,
+) -> Option<Vec<Blast>> {
+    let template = match of {
+        Some(combat::Blasted::Id(t)) => Some(t),
+        Some(combat::Blasted::Named(n)) if n == combat::fx::BOMB => return None,
+        Some(combat::Blasted::Named(n)) => db.id(n),
+        None => None,
+    };
+    let rocket = |t: u32| ROCKET_BLASTS.iter().any(|n| db.id(n) == Some(t));
+    Some(
+        match template
+            .filter(|&t| !rocket(t))
+            .and_then(|t| db.explosions.get(&t))
+        {
+            Some(&e) => vec![of_explosion(e, at)],
+            None => rocket_blasts(db, at),
+        },
+    )
+}
+
+/// The log line for a blast `of` that wears the world as itself (its own
+/// template's `Explosive` and `DamageKey` column, [`went_off_blasts`]),
+/// not as an RPG's: `None` for one worn as an RPG's.
+fn own_column_line(
+    db: &Templates,
+    of: Option<combat::Blasted>,
+    blasts: &[Blast],
+) -> Option<String> {
+    let t = match of? {
+        combat::Blasted::Id(t) => t,
+        combat::Blasted::Named(n) => db.id(n)?,
+    };
+    let e = db.explosions.get(&t)?;
+    let [b] = blasts else { return None };
+    (b.kind == e.kind && b.damage == e.damage).then(|| {
+        format!(
+            "blast: {} wears the world as itself (column {:08x}, {} over {} m)",
+            db.names.get(&t).map_or("?", String::as_str),
+            b.kind,
+            b.damage,
+            b.radius
+        )
+    })
 }
 
 /// The air strike bomb's blasts going off at `at`: its explosion and its
@@ -9247,6 +9353,83 @@ mod tests {
             vehicle_name(&db, Some(&strings), "vz_veh_truck_M151", 7),
             "M151 Softtop (V2)"
         );
+    }
+
+    // Each blast wears the world of its own `DamageKey` column (#720): a
+    // bunker buster's stage as itself; the RPG's (named), one not known
+    // and one with no `Explosive` as an RPG's; the satellite bomb's not
+    // here.
+    #[test]
+    fn a_blast_wears_the_world_of_its_own_column() {
+        let mut db = Templates::default();
+        let e = |radius, damage, kind| Explosion {
+            radius,
+            damage,
+            least: 0.0,
+            force: 500.0,
+            kind,
+        };
+        let buster = m2_assets::name_hash("BunkerBuster");
+        for (id, name, ex) in [
+            (
+                1,
+                "Explosion (Bunker Buster Stage 2)",
+                Some(e(8.0, 4095.0, buster)),
+            ),
+            (
+                2,
+                "Explosion (Handheld RPG)",
+                Some(e(5.0, 200.0, 0x1693_0afe)),
+            ),
+            (
+                3,
+                "Explosion (Handheld RPG Frag)",
+                Some(e(15.0, 300.0, 0x74fd_1ba9)),
+            ),
+            (4, "Explosion (Smart Bomb)", None),
+        ] {
+            db.names.insert(id, name.to_owned());
+            if let Some(ex) = ex {
+                db.explosions.insert(id, ex);
+            }
+        }
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        let own = went_off_blasts(&db, at, Some(combat::Blasted::Id(1))).unwrap();
+        // The game check's pass line prints for it, and not for an RPG's.
+        assert_eq!(
+            own_column_line(&db, Some(combat::Blasted::Id(1)), &own).as_deref(),
+            Some(
+                "blast: Explosion (Bunker Buster Stage 2) wears the world as itself \
+                 (column a4d5c1b6, 4095 over 8 m)"
+            )
+            .map(|l| l.replace("a4d5c1b6", &format!("{buster:08x}")))
+            .as_deref()
+        );
+        let rpg_of = Some(combat::Blasted::Id(2));
+        assert_eq!(
+            own_column_line(&db, rpg_of, &went_off_blasts(&db, at, rpg_of).unwrap()),
+            None
+        );
+        assert_eq!(own.len(), 1);
+        assert_eq!(
+            (own[0].kind, own[0].damage, own[0].radius),
+            (buster, 4095.0, 8.0)
+        );
+        assert_eq!(own[0].at, at);
+        let rpg = rocket_blasts(&db, at);
+        assert_eq!(rpg.len(), 2, "the RPG's blast and its frag");
+        let kinds = |b: &[Blast]| b.iter().map(|b| b.kind).collect::<Vec<_>>();
+        for of in [
+            Some(combat::Blasted::Id(2)),
+            Some(combat::Blasted::Id(4)),
+            Some(combat::Blasted::Named("Explosion (Handheld RPG)")),
+            Some(combat::Blasted::Named(combat::fx::FINAL)),
+            None,
+        ] {
+            let b = went_off_blasts(&db, at, of).unwrap();
+            assert_eq!(kinds(&b), kinds(&rpg), "{of:?}");
+        }
+        assert!(went_off_blasts(&db, at, Some(combat::Blasted::Named(combat::fx::BOMB))).is_none());
     }
 
     #[test]
