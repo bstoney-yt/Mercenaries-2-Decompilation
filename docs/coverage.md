@@ -232,7 +232,7 @@ the system then needs a hand edit to reach ported.
 |---|---|---|---|
 | Physics frame and substeps | ported | step 0x82152E20; deferred impulses 0x82644F18; activate 0x8261EEB0 |  |
 | Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 | 24, 25, 35 |
-| Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | 26, 27, #819 |
+| Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | crates on the winch cable (0x82195C30 hooks any body; the port's crates are not physics bodies) |
 | Hijack | ported | 0x82332370, 0x82332750 | 21 |
 | On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0; people's frame 0x8217B628; clip-driven moves 0x82179F40 ([locomotion.md](fidelity/locomotion.md)) | 8, 9, 15, 36 |
 | Camera | partial | pad camera 0x8285A770, 0x8285A060 |  |
