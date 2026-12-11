@@ -224,9 +224,18 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
   at a hedge as at a wall stays. Inferred: that the proxy's surface
   solve reads no per-layer softness (no other reader of layer 19 was
   found).
-- **Leaves' impacts (0x82176830, inferred to be a world collision
-  listener that records impact events in a list, 0x826191F0, entries
-  of 0x30).** For a contact whose other body is on layer 19, it adds
+- **Leaves' impacts (0x82176830, which records entries of 0x30 in its
+  own list at +0x10/+0x14 through 0x826191F0).** 2026-12-11: its
+  vtable (0x820C8040; 0x82176830 at +0x28) also holds 0x82175CF8,
+  whose callee 0x8217E9D8 runs the character proxy's step (tags
+  `StUpdateManifold`, `StSlexMove`). Inferred: 0x82176830 is the
+  proxy's contact-added callback, not a world listener, which would
+  undo "neither caller is on the proxy's path" above. Its last step
+  (0x826191F0) takes any contact whose other object is of type 1 (with
+  +0x224 set) or has property 0x2005 (a layer-22 box), not only leaves.
+  Which code reads the list back is still not found: no reader of
+  +0x10/+0x14 with a 0x30 stride in 0x82170000-0x82180000 but the
+  proxy's own manifold (+0x74/+0x78). Earlier reading: For a contact whose other body is on layer 19, it adds
   the contact's vector to a running sum (+0x1D4). It records an
   impact event only when the speed into the contact is over 3 m/s
   (0x820C7A20), with the excess over 3 as its strength. Not ported:
@@ -243,8 +252,11 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
    (its size from a tunable), tagged with property 0x2005 and listed
    at 0x83656B0C. Inferred: a phantom, which makes no contact
    constraint, so no soft contact; nothing to port. Layer 0 is a
-   shape with flag bit 4 on any body (0x8216C308); which game bodies
-   have one is not counted, so leaves against them stay open. The 2026-12-05 pass named the property family.
+   shape with flag bit 4 on any body (0x8216C308). From samples
+   (`bodylayers` over all 6,126 templates' models): no shape has flag
+   bit 4 (the flags found are 0, 3, 5, 7, 8, 0x23, 0x25, 0x27, 0x28 and
+   0x60), so no template body is on layer 0 and there is nothing to
+   port for it. Terrain and other world statics were not counted. The 2026-12-05 pass named the property family.
 2a. Car against a loose body: mass changer 1.0 (car) / 2.0 (body),
    inferred as the body felt at half its mass. Ported (above), as a
    linear correction after the solve.

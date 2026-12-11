@@ -164,6 +164,13 @@ fn mass_changed(j: f32, a: f32, b: f32, k: f32) -> (f32, f32) {
     (changed * a, changed * k * b)
 }
 
+/// A car body's level speed (m/s): how fast its origin moves across the
+/// ground, x and z only, with no sign (the 360's +0x174, there in km/h).
+fn level_speed(b: &r::RigidBody) -> f32 {
+    let v = b.velocity_at_point(b.translation());
+    v.x.hypot(v.z)
+}
+
 /// The share of a car's engine push left at `speed` (m/s) under its
 /// `MaxSpeed` `top`: all of it up to 0.9 `top`, none from `top` on. From
 /// the 360 code: `(top - v) / (0.1 top)` clamped to 0..1 (0x8219C66C).
@@ -7033,6 +7040,16 @@ impl Physics {
             }
         }
         let speed = v.controller.current_vehicle_speed;
+        // Its level speed, as the 360's car keeps it at +0x174 (km/h there)
+        // for the push's fade and its `fast` share: the speed across the
+        // ground (x and z) of its body's origin, a size with no sign
+        // (0x8219ED2C..0x8219ED6C: the body's velocity at that point, then
+        // sqrt(x² + z²) x 3.6; the only writer besides set-up's zero).
+        let level = self
+            .world
+            .bodies
+            .get(v.controller.chassis)
+            .map_or(speed.abs(), |b| level_speed(b));
         let wheels = v.controller.wheels().len().max(1) as f32;
         // A wheel's brake is the most impulse it may take off per step:
         // this many m/s² over the whole vehicle.
@@ -7105,7 +7122,7 @@ impl Physics {
                 // (0x8219C664); the record's `ReverseMaxSpeed`, copied to
                 // +0x184 at set-up (0x8219B5A0, 0x8219BCA8), is read by
                 // nothing in the car code.
-                let ease = max_speed_fade(v.top, speed);
+                let ease = max_speed_fade(v.top, level);
                 if gb.clutch < 0.0 && !controls.brake {
                     v.drive = e.ratio(gb.gear).abs() * torque * ease;
                 }
@@ -7134,7 +7151,9 @@ impl Physics {
         // does: what the 360 does with an empty car isn't traced, and on
         // its handbrake (3 m/s² by the defaults) it would slide down a
         // hill.
-        let fast = (speed.abs() / v.top.max(0.1)).min(1.0);
+        // +0x16C: the level speed's share of `MaxSpeed`, at most 1
+        // (0x8219ED70..0x8219ED88).
+        let fast = (level / v.top.max(0.1)).min(1.0);
         let tyres = v.tyres.map(|t| {
             let held = if controls.brake { 1.0 } else { 0.0 };
             let steer = controls.steer;
@@ -16631,6 +16650,21 @@ mod tests {
     // A car in a hedge keeps 1 - 0.003 of the velocity a step would leave
     // it with outside one (the 360's soft contact); out of the leaves,
     // all of it.
+    #[test]
+    fn a_cars_level_speed_is_its_origin_s_speed_across_the_ground() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        p.step(DT);
+        let h = p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+        let b = p.world.bodies.get_mut(h).unwrap();
+        // Backing up at 3 m/s and sliding sideways at 4 while rising at 9:
+        // 5 m/s, no sign, nothing of the rise.
+        b.set_linvel(r::Vector::new(4.0, 9.0, -3.0), true);
+        b.set_angvel(r::Vector::ZERO, true);
+        assert!((level_speed(b) - 5.0).abs() < 1e-4, "{}", level_speed(b));
+    }
+
     #[test]
     fn the_engine_push_fades_over_the_last_tenth_of_max_speed() {
         let top = 100.0 / 3.6;

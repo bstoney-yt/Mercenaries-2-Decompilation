@@ -789,14 +789,12 @@ Refreshed 2026-11-27. Most of this gap is closed on `main`.
      normal by its spring's length change over the step, with no 1/dot
      factor (0x8219F6CC..0x8219F754), #807 folded into
      claude/vehicle-drive-ported.)
-   - The sign of the car's speed at +0x174, which the fade and the tyres
-     read: a magnitude or a signed speed ahead. If it is signed, the 360
-     does not fade the push in reverse at all. Its writer is not found
-     (no `stfs` to it in 0x82190000 to 0x821A6000 but the set-up's zero
-     at 0x8219B624; read at 0x8219BE9C, 0x8219C548, 0x8219C668,
-     0x8219DB48 and by the trailer ease 0x8219FB84; 2026-12-11: none in
-     0x82100000 to 0x82300000 on a car either, so likely a vector store
-     over +0x170).
+   - (Closed 2026-12-11: +0x174 is the car's level speed, written once
+     a step at 0x8219ED6C in 0x8219EBF0, in code Ghidra had left
+     undisassembled: the body's velocity at its origin, then
+     sqrt(x² + z²) x 3.6 (0x820C7744), km/h with no sign. So the fade
+     works in reverse as in forward, and on a sideways slide too; +0x16C
+     is its share of `MaxSpeed`, at most 1. Ported: `level_speed`.)
    - (Closed: a driverless vehicle's inputs are cleared as on the 360,
      #742.)
    - `ROLL_REST`, the speed under which a vehicle counts as settling,
