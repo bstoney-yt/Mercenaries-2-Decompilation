@@ -231,10 +231,10 @@ the system then needs a hand edit to reach ported.
 | System | Rating | Main 360 entry points | Port queue |
 |---|---|---|---|
 | Physics frame and substeps | ported | step 0x82152E20; deferred impulses 0x82644F18; activate 0x8261EEB0 |  |
-| Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 | 24, 25, 35 |
+| Vehicle drive (cars, tanks) | ported: engine and gears, the push and its fade by the level speed (+0x174), steering, tyres, springs (the 360's push), wheels from `_CarWheel`, tanks, PIT, the mass changer against loose bodies, soft contacts in leaves; inferred: the mass changer as a linear correction after the solve, and the Tank Bike's 0.94 from the code (no bike on the 360's island) | engine and gears 0x821A0528, push 0x8219C518, level speed 0x8219ED6C, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8, car contact 0x8219B038 |  |
 | Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | 26, 27, #819 |
 | Hijack | ported | 0x82332370, 0x82332750 | 21 |
-| On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0; people's frame 0x8217B628; clip-driven moves 0x82179F40 ([locomotion.md](fidelity/locomotion.md)) | 8, 9, 15, 36 |
+| On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0; people's frame 0x8217B628; clip-driven moves 0x82179F40 ([locomotion.md](fidelity/locomotion.md)) | 8, 9, 15, 36, 38 |
 | Camera | ported: on-foot rig, auto-look and aim assist, clearance for every camera (on foot and vehicles), car (follow, R3 reset, in-car view), helicopter, tank (line-up), turret (limits about the turret node), ragdoll, binoculars and scope (zoom record, depth of field, shot kick), shake ([camera.md](fidelity/camera.md)) | pad camera 0x8285A770, 0x8285A060; on foot 0x824C5520; clearance 0x824BDE40; car 0x824C0AA0; tank 0x824C86E0; turret 0x824C9198; binoculars 0x824BF3E0 | #1310 |
 | Melee | ported: the bash (repeat as the 360's, high or low, 2 m target, box query), the shove's way to the body (0x82181858, 0x8216DD38) and mass, soldiers' bash on their clip events, subdue, carry pickup and drop driven by their clips, `StowHvt`, the minigame's tap timing; inferred: which body wrapper a standing person's list holds | 0x822D2348, 0x8222A828 | 10, 20 |
 | Ragdoll and get-up | partial | crash toss 0x82428658; get-up not ported | 23 |
