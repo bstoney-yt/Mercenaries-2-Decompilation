@@ -110,6 +110,7 @@ mod photo;
 mod pickup_marker;
 mod placed;
 mod player;
+mod prompt_row;
 mod props;
 mod puppet;
 mod pursuers;
@@ -794,6 +795,8 @@ struct Options {
     sea: Option<f32>,
     size: Option<(u32, u32)>,
     vsync: Option<bool>,
+    /// `--gpu`: the adapter to draw with (index or part of its name).
+    gpu: Option<String>,
     fullscreen: bool,
     /// `--display`: windowed, borderless or exclusive.
     display: Option<display::DisplayMode>,
@@ -928,6 +931,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 })
             }
             "--fullscreen" => o.fullscreen = true,
+            "--gpu" => o.gpu = Some(value()?),
             "--display" => {
                 o.display = Some(
                     value()?
@@ -1507,9 +1511,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 23] = [
+    const PLAIN: [&str; 24] = [
         "--install",
         "--config",
+        "--gpu",
         "--size",
         "--fullscreen",
         "--display",
@@ -2037,6 +2042,9 @@ fn run(
 ) -> anyhow::Result<()> {
     spans::start_profiler();
     let mut options = parse_args(args)?;
+    if let Some(g) = &options.gpu {
+        m2_render::gpu::pick::set_choice(g);
+    }
     if options.log_check {
         errlog::check();
     }
@@ -3086,6 +3094,9 @@ fn hud_info(
     info
 }
 
+/// Woken vehicles pictured in a `--screenshot` run (`-wakeN`).
+const VEHICLE_WAKE_SHOTS: usize = 8;
+
 /// How often the GPU memory line is logged, seconds of wall clock.
 const GPU_LOG_EVERY: u64 = 60;
 
@@ -3116,6 +3127,64 @@ fn log_gpu_memory(backend: &WgpuBackend, game: &Game) {
         m.materials,
         game.scene.world.as_ref().map(|w| w.stats())
     );
+    eprintln!("gpu memory by owner: {}", gpu_owners(backend, &game.scene));
+}
+
+/// Whose models hold the textures on the GPU: per owner its models, and
+/// the textures they hold and those textures' MB (a texture two owners
+/// share counts in both), then the textures no model holds.
+fn gpu_owners(backend: &WgpuBackend, scene: &scene::Scene) -> String {
+    use std::collections::HashSet;
+    let materials = &scene.materials;
+    let mut all = HashSet::new();
+    let mut owner = |name: &str, models: &mut dyn Iterator<Item = &m2_engine::GpuModel>| {
+        let mut held = HashSet::new();
+        let mut count = 0;
+        for m in models {
+            count += 1;
+            for &id in m.material_ids() {
+                held.extend(materials.material_textures_held(id).iter().copied());
+            }
+        }
+        let bytes: u64 = (held.iter())
+            .filter_map(|&h| materials.uploaded(h))
+            .filter_map(|u| backend.texture_bytes(u.handle))
+            .sum();
+        let textures = held.len();
+        all.extend(held);
+        format!(
+            "{name} {count} models, {textures} textures {:.0} MB",
+            bytes as f64 / (1024.0 * 1024.0)
+        )
+    };
+    let island = match &scene.world {
+        Some(w) => owner("island", &mut w.gpu_models()),
+        None => owner("island", &mut std::iter::empty()),
+    };
+    let props = owner("state layers", &mut scene.props.gpu_models());
+    let moving = owner("moving", &mut scene.moving_gpu_models());
+    let flights = owner("flights", &mut scene.flights.gpu_models());
+    let asleep = (scene.vehicles.iter())
+        .filter(|v| v.model.is_unloaded())
+        .count();
+    let vehicles = owner(
+        "vehicles",
+        &mut scene
+            .vehicles
+            .iter()
+            .map(|v| &v.model)
+            .filter(|m| !m.is_unloaded()),
+    );
+    let m = backend.memory();
+    let held: u64 = (all.iter())
+        .filter_map(|&h| materials.uploaded(h))
+        .filter_map(|u| backend.texture_bytes(u.handle))
+        .sum();
+    format!(
+        "{island}; {props}; {moving}; {flights}; {vehicles}, {asleep} asleep; held by none {} textures {:.0} MB",
+        m.textures.saturating_sub(all.len()),
+        m.texture_bytes.saturating_sub(held) as f64 / (1024.0 * 1024.0)
+    )
 }
 
 /// What the frames have made of pipelines, for `--pipelines-check`.
@@ -6092,6 +6161,9 @@ fn mission_for_screenshot(
     let mut opened: HashSet<(u32, u32)> = HashSet::new();
     // When to picture each, which, and its number.
     let mut pickup_shots: Vec<(u32, (u32, u32), usize)> = Vec::new();
+    // Vehicles woken so far, and the pictures due (tick, vehicle, number).
+    let mut woken = 0usize;
+    let mut wake_shots: Vec<(u32, usize, usize)> = Vec::new();
     // And the satellite's view as the timing wheel comes up for each
     // call (`-satelliteN`), her PDA as she opens it (`-pdaN`), and her own
     // view two seconds after each bomb lands (`-bombN`) and eight
@@ -6603,7 +6675,34 @@ fn mission_for_screenshot(
                                 "verify-check: put 5 m from the extraction helicopter {heli:#x} at {there:.1}"
                             );
                             extraction = 3;
+                            extraction_seen = 0.0;
                         }
+                    }
+                }
+                // By it, carrying the prisoner: a metre out from its
+                // nearest entrance with a seat free, facing it, the use key
+                // stows them (`StowHvt`), asked each second.
+                3 => {
+                    extraction_seen += tick;
+                    let her = game.scene.player.as_ref().filter(|p| p.carrying);
+                    if extraction_seen >= 1.0
+                        && let Some(her) = her.map(|p| p.character.position)
+                        && let Some((heli, _)) =
+                            link.labelled("ExtractionHelicopter").first().copied()
+                        && let Some((door, centre)) = game.stow_entrance(heli, her)
+                        && let Some(p) = game.scene.player.as_mut()
+                    {
+                        extraction_seen = 0.0;
+                        let out = (door - centre)
+                            .with_y(0.0)
+                            .normalize_or(m2_math::glam::Vec3::X);
+                        p.drop_at(door + out);
+                        p.yaw = (-out.x).atan2(-out.z);
+                        p.facing = p.yaw;
+                        intent.use_pressed = true;
+                        eprintln!(
+                            "verify-check: at the extraction helicopter's door {door:.1}, use"
+                        );
                     }
                 }
                 _ => {}
@@ -6629,10 +6728,13 @@ fn mission_for_screenshot(
             )?;
             eprintln!("part-destroy-check: pictured the fortress {name}");
         }
+        // The clips' sound cues the sound took this tick, for the tally
+        // below: taking them twice would leave one side none.
+        let mut played_cues = None;
         if let Some(audio) = &mut audio {
             spans::time("sound", || {
                 mission_sounds(audio, &mut link);
-                world_sounds(audio, game, &mut was_driving, tick);
+                played_cues = Some(world_sounds(audio, game, &mut was_driving, tick));
                 audio.run_silent(tick);
             });
         }
@@ -7427,7 +7529,13 @@ fn mission_for_screenshot(
                 tutorial_shown = shown;
             }
         }
-        for c in game.scene.take_cues(game.focus(), CUE_REACH) {
+        let (focus, held) = (game.focus(), game.combat.held_sound_set());
+        let combat = &game.combat;
+        let cues = played_cues.take().unwrap_or_else(|| {
+            game.scene
+                .take_cues(focus, CUE_REACH, held, |t| combat.gun_sound_set(t))
+        });
+        for c in cues {
             let e = heard.entry((c.category, c.name)).or_default();
             if c.hers {
                 e.0 += 1;
@@ -7464,6 +7572,18 @@ fn mission_for_screenshot(
                 game.scene.vehicles.len(),
                 spans::describe(&spans::take(), ticks_a_minute as f32, 20)
             );
+            // What the physics holds (`physics census:`): the dead bodies
+            // still awake were most of a crowded tick (GurCon005).
+            if let Some(w) = game.scene.world.as_ref() {
+                let npcs = &game.scene.people.npcs;
+                eprintln!(
+                    "physics census: {} alive of {} people, {} dead bodies cleared; {}",
+                    npcs.iter().filter(|n| n.alive).count(),
+                    npcs.len(),
+                    game.scene.people.corpses_cleared,
+                    w.physics.census()
+                );
+            }
             pace_since = Instant::now();
         }
         if auto.is_some() {
@@ -7576,6 +7696,80 @@ fn mission_for_screenshot(
                         Some(m) if game.scene.flights.has_model(m) => format!("{m:08x} drawn"),
                         Some(m) => format!("{m:08x} not loaded: not drawn"),
                         None => "none".into(),
+                    }
+                );
+            }
+            // Sleeping vehicles woken as she nears (`-wakeN`, the first
+            // VEHICLE_WAKE_SHOTS, a second after each comes back, from 12 m
+            // off): whether each is drawn whole again, and how long its
+            // model took.
+            for (v, took) in game.scene.take_woken() {
+                let at = game.scene.vehicles.get(v).and_then(|veh| match veh.id {
+                    Some(id) => (game.scene.world.as_ref())
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map(|m| m.w_axis.truncate()),
+                    None => veh.spot.map(|(_, at, _)| at),
+                });
+                let Some(at) = at else { continue };
+                woken += 1;
+                let away = (at - game.focus()).with_y(0.0).length();
+                eprintln!(
+                    "vehicle woke: {} ({v}) {away:.0} m from her, model back in {took:.2} s",
+                    game.scene.vehicles[v].spec.label
+                );
+                if woken <= VEHICLE_WAKE_SHOTS {
+                    wake_shots.push((i + (1.0 / tick) as u32, v, woken));
+                }
+            }
+            for (_, v, n) in wake_shots
+                .iter()
+                .filter(|s| s.0 == i)
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                let veh = &game.scene.vehicles[v];
+                let at = match veh.id {
+                    Some(id) => (game.scene.world.as_ref())
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map(|m| m.w_axis.truncate()),
+                    None => veh.spot.map(|(_, at, _)| at),
+                };
+                let Some(at) = at else { continue };
+                let (label, asleep) = (veh.spec.label.clone(), veh.model.is_unloaded());
+                // From 12 m off on her side and 4 m up, kept 2 m over the
+                // ground, so a hill between doesn't fill the picture.
+                let toward = (game.focus() - at)
+                    .with_y(0.0)
+                    .try_normalize()
+                    .unwrap_or(m2_math::glam::Vec3::X);
+                let mut eye = at + toward * 12.0 + m2_math::glam::Vec3::Y * 4.0;
+                if let Some(world) = &game.scene.world {
+                    let top = eye + m2_math::glam::Vec3::Y * 300.0;
+                    if let Some((t, _)) =
+                        world
+                            .physics
+                            .cast_ray(top, m2_math::glam::Vec3::NEG_Y, 600.0)
+                    {
+                        eye.y = eye.y.max(top.y - t + 2.0);
+                    }
+                }
+                let look = at + m2_math::glam::Vec3::Y * 1.0;
+                delivery_picture(
+                    backend,
+                    game,
+                    fov,
+                    aspect,
+                    at,
+                    look,
+                    Some(eye),
+                    &picture(format!("wake{n}")),
+                )?;
+                eprintln!(
+                    "wake picture {n}: {label} at {at:.0}, {}",
+                    if asleep {
+                        "asleep again: not drawn"
+                    } else {
+                        "drawn"
                     }
                 );
             }
@@ -8418,7 +8612,7 @@ fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
         if g.target.is_some() && input.take_pressed(Action::Use) {
             let label = g
                 .target
-                .and_then(|i| game.scene.vehicles.get(i))
+                .and_then(|(i, _)| game.scene.vehicles.get(i))
                 .map(|v| v.spec.label.clone())
                 .unwrap_or_default();
             if g.fire() {
@@ -8834,16 +9028,22 @@ fn disguise_check() -> bool {
         );
         let ran_over = people.vehicle_hits.contains(&0);
         let mut d = Disguise::default();
-        let tick = |hurt| Tick {
+        let tick = |hit| Tick {
             enabled: true,
             vehicle: Some(0),
             faction: Some("Vza"),
-            honks: 0,
-            near: 0,
-            hurt_someone: hurt,
+            scale: Some(m2_engine::vehicle_disguise::DisguiseScale::default()),
+            hit,
+            ..Tick::default()
         };
-        d.update(tick(false), 1.0 / 60.0);
-        let holds = d.update(tick(ran_over), 1.0 / 60.0).is_some_and(|(_, h)| h);
+        // Disguised first: the gauge fills over its 10 s unwatched.
+        for _ in 0..660 {
+            d.update(tick(false), 1.0 / 60.0);
+        }
+        let holds = d
+            .update(tick(ran_over), 1.0 / 60.0)
+            .0
+            .is_some_and(|(_, h)| h);
         (ran_over, holds)
     };
     let mut all = true;
@@ -14922,7 +15122,9 @@ impl Running {
             });
             // With the keyboard, which keys the arrow means (playtest 12:
             // no tap of 9 rounds reached the scripts).
-            if v.running && !self.input.pad() {
+            // Only with the Key Names setting (ours): the game shows its
+            // icon alone.
+            if v.running && !self.input.pad() && config.options.key_prompts {
                 info.hijack_keys = v
                     .prompts
                     .first()
@@ -15261,6 +15463,7 @@ impl Running {
             // camera's own ([`m2_engine::pad_camera::HeliFollow`]).
             self.pad.pitch = p.pitch - p.heli_lift;
             self.pad.yaw = p.yaw;
+            self.pad.assist_target = !p.look_targets.is_empty();
         }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),
@@ -16102,7 +16305,14 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
 /// ambience, shouts, the fight, clip sounds, engines, rotors, strike
 /// aircraft and her remarks. The window and the offscreen runs
 /// (`--sound`) alike.
-fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut bool, dt: f32) {
+/// Returns the clips' sound cues it played, so a caller tallying them
+/// (`clip cues met`) need not take them from the scene a second time.
+fn world_sounds(
+    audio: &mut sound::GameAudio,
+    game: &mut Game,
+    was_driving: &mut bool,
+    dt: f32,
+) -> Vec<scene::Cue> {
     let (ear, facing) = game.listener();
     audio.update(ear, facing);
     // Every ambience region the listener is in asks for its ambience,
@@ -16120,6 +16330,10 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
     }
     for (i, shout, at) in game.scene.people.take_shouts() {
         let sets = match shout {
+            npc::Shout::Line(cue) => {
+                audio.bark_line(cue, at);
+                continue;
+            }
             npc::Shout::Alert => sound::VZ_SOLDIERS,
             npc::Shout::Flee if game.scene.people.is_woman(i) => sound::CIVILIAN_WOMEN,
             npc::Shout::Flee => sound::CIVILIANS,
@@ -16137,7 +16351,11 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             audio.ui_sound(cue);
         }
     }
-    let cues = game.scene.take_cues(ear, CUE_REACH);
+    let cues = game
+        .scene
+        .take_cues(ear, CUE_REACH, game.combat.held_sound_set(), |t| {
+            game.combat.gun_sound_set(t)
+        });
     audio.play_cues(&cues);
     let engine = game.engine();
     audio.engine(engine, dt);
@@ -16165,6 +16383,7 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             p.speak_for(seconds);
         }
     }
+    cues
 }
 
 impl ApplicationHandler for App {
@@ -16860,6 +17079,11 @@ mod tests {
     #[test]
     fn autoplay_avoid_lists_the_contracts_left_on_offer() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_args(&args(&["--gpu", "1", "--install", "x"])).unwrap();
+        assert_eq!(o.gpu.as_deref(), Some("1"));
+        // Still a plain launch: the whole game.
+        assert!(o.alpha);
+        assert!(parse_args(&args(&["--gpu"])).is_err());
         let o = parse_args(&args(&["--autoplay-avoid", "OilCon020,PmcCon031"])).unwrap();
         assert_eq!(o.autoplay_avoid, ["OilCon020", "PmcCon031"]);
         assert!(parse_args(&args(&[])).unwrap().autoplay_avoid.is_empty());

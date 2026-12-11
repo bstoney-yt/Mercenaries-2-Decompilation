@@ -76,10 +76,10 @@
 //!
 //! **Inferred**: that the pause menu's 0 to 100 is the camera sensitivity
 //! times 100 (50 is 0.5, as the start value; the profile's
-//! `gameSensitivity` is saved, but its use was not traced). **Not
-//! ported**: aim assist, so the ramp's target is always 1 and the yaw's
+//! `gameSensitivity` is saved, but its use was not traced). The yaw's
 //! aim-assist correction (0x824C5098, by the target's pull, 0x824BAB40)
-//! nothing; the offsets' easing between stances.
+//! is [`crate::aim_assist`], added to the turn by the caller. **Not
+//! ported**: the offsets' easing between stances.
 
 /// A stance's camera offsets, (y, z) in the camera's frame: its place
 /// and the point it looks at, low, middle and high.
@@ -111,6 +111,30 @@ pub fn pitch_at(t: f32, o: &Offsets) -> f32 {
     let dz = blend(&o.place, 1) - blend(&o.look, 1);
     -dy.atan2(dz)
 }
+
+/// The camera's place and the point it looks at at its 0..1 `t`, (up,
+/// back) from her feet (0x824B95D0: each a quadratic blend of its three
+/// offsets). From the 360 code the update (0x824C5520) puts both at her
+/// place (the entity's, 0x823F8370) turned by the camera's yaw plus a
+/// half turn, so a point's back lies behind her; it looks from the one to
+/// the other ([`pitch_at`]).
+pub fn rig(t: f32, o: &Offsets) -> ([f32; 2], [f32; 2]) {
+    let t = t.clamp(0.0, 1.0);
+    let blend = |p: &[[f32; 2]; 3]| {
+        let mut out = [0.0; 2];
+        for (k, v) in out.iter_mut().enumerate() {
+            let a = p[0][k] + (p[1][k] - p[0][k]) * t;
+            let b = p[1][k] + (p[2][k] - p[1][k]) * t;
+            *v = a + (b - a) * t;
+        }
+        out
+    };
+    (blend(&o.place), blend(&o.look))
+}
+
+/// Aimed in, every offset's height is lowered by this, metres (0x824C3158:
+/// 0.3; 0.5 for one carried kind, not ported). Standing ones are not.
+pub const AIM_DROP: f32 = 0.3;
 
 /// The 0..1 at which the camera pitches `pitch` (clamped to its range).
 pub fn t_at(pitch: f32, o: &Offsets) -> f32 {
@@ -510,11 +534,10 @@ pub const CAR_LOOK_FADE: f32 = 0.5;
 ///
 /// From the 360 code: a yaw input over [`CAR_YAW_THRESHOLD`] sets the look
 /// timer (+0x63C) to the preset's `YawResetTime` plus [`CAR_LOOK_FADE`];
-/// with none it runs down while the car goes faster than 2 m/s
+/// with none it runs down while the car goes faster than 2 m/s level
 /// (0x820C77A4), or while it is over the fade (parked it stalls a step
-/// inside it: the 360's log, 0.47). The follow heading's target is the way
-/// the car goes once it moves over 1 m/s (0x820BAEE8), else the view's own
-/// heading (0x824C0040), so parked the look stays. While the timer runs
+/// inside it: the 360's log, 0.47). The follow heading's target is
+/// [`car_follow_target`] (0x824C0040), so parked the look stays. While the timer runs
 /// the follow heading is its target; once it is out, a spring pulls it there
 /// (velocity += strength * the turn left - dampening * velocity, heading +=
 /// velocity * dt, angles wrapped). The view's yaw is the follow heading
@@ -527,9 +550,8 @@ pub const CAR_LOOK_FADE: f32 = 0.5;
 /// once an update, its velocity's change not scaled by the time), the
 /// fade's compounding taken a step of ours at a time (the 360's an update),
 /// and the
-/// way the car goes its heading (the 360's target turns to face back
-/// while reversing, +0x644, not ported); the air time that softens the
-/// spring (+0x640) taken as none.
+/// target as [`car_follow_target`] gives it; the air time that softens
+/// the spring (+0x640) taken as none.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CarFollow {
     pub timer: f32,
@@ -537,38 +559,64 @@ pub struct CarFollow {
     velocity: f32,
     primed: bool,
     carry: f32,
+    /// +0x644 clear: the camera was made (or reset) while the car went
+    /// backwards ([`CAR_REVERSED_AT_RESET`]).
+    pub reversed: bool,
 }
 
 impl CarFollow {
+    /// The car camera's reset (0x824BFBA8), with the car at `heading`
+    /// going at `velocity` (level, m/s, world x and z). From the 360 code:
+    /// - `reversed` (+0x644 clear) when the car goes backwards along its
+    ///   forward axis at [`CAR_REVERSED_AT_RESET`] or faster;
+    /// - the follow heading (+0x624) and its target (+0x628) put at the
+    ///   car's heading times 1, or times -1 when reversed: the angle is
+    ///   negated, not turned round, so backing off at heading h the view
+    ///   starts at -h and the spring swings it from there;
+    /// - the look timer (+0x63C) put to 0, so the view is the follow
+    ///   heading at once.
+    ///
+    /// It runs as the camera is made (0x824BFA10; here a follow's first
+    /// [`step`](Self::step)) and each time the car camera switches between
+    /// its follow view and its view fixed to the car (+0x60C: 0x824C0D50 on
+    /// the request flag +0x608, which message 0xA4DF446D sets, posted by
+    /// the seat controls 0x8242E7A0 on a button's press; and 0x824B15B0,
+    /// a slot's camera-state message, as its mode changes). The fixed view
+    /// (0x824BFDB0) is not ported, so nothing here switches yet.
+    pub fn reset_to(&mut self, heading: f32, velocity: [f32; 2]) {
+        let forward = [heading.sin(), heading.cos()];
+        let along = forward[0] * velocity[0] + forward[1] * velocity[1];
+        self.reversed = along <= CAR_REVERSED_AT_RESET;
+        self.follow = if self.reversed { -heading } else { heading };
+        self.timer = 0.0;
+        self.primed = true;
+    }
+
     /// The view's yaw after a step of `dt` seconds: `yaw` the view's yaw
-    /// with this step's turn, `heading` the car's, `speed` its speed (m/s,
-    /// either way), `held` whether the stick's yaw input is over
+    /// with this step's turn, `heading` the car's, `velocity` its level
+    /// velocity (m/s, world x and z), `held` whether the stick's yaw input is over
     /// [`CAR_YAW_THRESHOLD`].
     pub fn step(
         &mut self,
         p: &CarPreset,
         yaw: f32,
         heading: f32,
-        speed: f32,
+        velocity: [f32; 2],
         held: bool,
         dt: f32,
     ) -> f32 {
         use std::f32::consts::{PI, TAU};
         let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+        let speed = velocity[0].hypot(velocity[1]);
         if !self.primed {
-            self.follow = heading;
-            self.primed = true;
+            self.reset_to(heading, velocity);
         }
         if held {
             self.timer = p.yaw_reset_time + CAR_LOOK_FADE;
-        } else if speed.abs() > 2.0 || self.timer > CAR_LOOK_FADE {
+        } else if speed > 2.0 || self.timer > CAR_LOOK_FADE {
             self.timer = (self.timer - dt).max(0.0);
         }
-        // What the follow heading goes to (0x824C0040): the way the car
-        // goes once it moves over 1 m/s, else the view's own heading, so
-        // parked (the timer stalled a step inside the fade) nothing pulls
-        // the view.
-        let target = if speed.abs() > 1.0 { heading } else { yaw };
+        let target = car_follow_target(self.reversed, yaw, heading, velocity);
         if self.timer > 1e-4 {
             self.velocity = 0.0;
             self.follow = target;
@@ -584,6 +632,62 @@ impl CarFollow {
         }
         let k = (self.timer / CAR_LOOK_FADE).clamp(0.0, 1.0);
         self.follow + wrap(yaw - self.follow) * k
+    }
+}
+
+/// The car camera's mode flag +0x644, set by its reset (0x824BFBA8,
+/// which also runs as the camera is made): clear when the car is going
+/// backwards at this speed or faster along its forward axis, m/s
+/// (0x820F8C50, -2.0). From the 360 code.
+pub const CAR_REVERSED_AT_RESET: f32 = -2.0;
+
+/// How strongly the car's forward axis holds the follow heading for each
+/// m/s it slides sideways (0x820B7B6C, 4.0, in 0x824C0040). From the 360
+/// code.
+pub const CAR_SIDE_SLIDE_HOLD: f32 = 4.0;
+
+/// What the car camera's follow heading goes to (0x824C0040), given
+/// whether the camera was last reset while the car went backwards
+/// (`reversed`: +0x644 clear), the view's yaw, the car's heading and its
+/// level velocity (world x, z), all as [`CarFollow::step`] takes them.
+///
+/// From the 360 code:
+/// - Reset going forwards (the usual case): the car's forward axis
+///   weighted by 4 × the speed across it plus the speed along it, either
+///   way, plus the way it goes (at 1 m/s or more) or else the view's own
+///   direction. Driving forwards it is the heading; reversing faster
+///   than 1 m/s the forward weight wins, so the view stays behind the
+///   car; parked it is the view's own (nothing pulls it).
+/// - Reset going backwards: the way the car goes once over 1 m/s, so
+///   the view turns to face the way it backs; else the view's own.
+///
+/// Inferred: the 360 sums the three-dimensional axes and velocity; the
+/// level ones are taken here, and the forward axis's side is its level
+/// perpendicular (only its size is used).
+pub fn car_follow_target(reversed: bool, yaw: f32, heading: f32, velocity: [f32; 2]) -> f32 {
+    let speed = velocity[0].hypot(velocity[1]);
+    let forward = [heading.sin(), heading.cos()];
+    let along = forward[0] * velocity[0] + forward[1] * velocity[1];
+    let across = (velocity[0] - forward[0] * along).hypot(velocity[1] - forward[1] * along);
+    let going = |at_least: bool| {
+        let moving = if at_least { speed >= 1.0 } else { speed > 1.0 };
+        if moving {
+            [velocity[0] / speed, velocity[1] / speed]
+        } else {
+            [yaw.sin(), yaw.cos()]
+        }
+    };
+    let t = if reversed {
+        going(false)
+    } else {
+        let k = across * CAR_SIDE_SLIDE_HOLD + along.abs();
+        let base = going(true);
+        [forward[0] * k + base[0], forward[1] * k + base[1]]
+    };
+    if t[0] == 0.0 && t[1] == 0.0 {
+        yaw
+    } else {
+        t[0].atan2(t[1])
     }
 }
 
@@ -983,6 +1087,23 @@ impl HeliFollow {
 mod tests {
     use super::*;
 
+    // 0x824B95D0 / 0x824C5520: the camera's place and focus by its 0..1.
+    #[test]
+    fn the_rig_blends_its_three_offsets_by_the_pitch_share() {
+        let (place, look) = rig(0.0, &STANDING);
+        assert_eq!((place, look), ([3.5, 1.4], [2.0, 0.0]));
+        let (place, look) = rig(1.0, &STANDING);
+        assert_eq!((place, look), ([0.5, 1.25], [2.0, 0.0]));
+        // Halfway: a quarter, a half and a quarter of the three.
+        let (place, look) = rig(0.5, &STANDING);
+        assert!((place[0] - 2.05).abs() < 1e-6 && (place[1] - 2.1625).abs() < 1e-6);
+        assert!((look[0] - 1.75).abs() < 1e-6 && look[1] == 0.0);
+        // The pitch is the line from the place to the look.
+        let (place, look) = rig(0.3, &AIMING);
+        let p = -(place[0] - look[0]).atan2(place[1] - look[1]);
+        assert!((p - pitch_at(0.3, &AIMING)).abs() < 1e-6);
+    }
+
     #[test]
     fn a_helicopter_camera_lags_its_yaw_and_leans_with_it() {
         // An MD-500's: YawLag 0.9, RollAmp 0.65 lag 0.95, PitchAmp 0.75 lag
@@ -1232,10 +1353,10 @@ mod tests {
         let dt = 1.0 / 60.0;
         let mut f = CarFollow::default();
         // Looked a right angle off, the car driving on at 10 m/s.
-        let mut yaw = f.step(&p, 1.5, 0.0, 10.0, true, dt);
+        let mut yaw = f.step(&p, 1.5, 0.0, [0.0, 10.0], true, dt);
         let at = |secs: f32, yaw: &mut f32, f: &mut CarFollow| {
             for _ in 0..(secs / dt).round() as usize {
-                *yaw = f.step(&p, *yaw, 0.0, 10.0, false, dt);
+                *yaw = f.step(&p, *yaw, 0.0, [0.0, 10.0], false, dt);
             }
             *yaw
         };
@@ -1251,35 +1372,114 @@ mod tests {
         // The swing starts as the timer enters the fade, 2 s after the
         // stick (the 360's log: 2.10 s).
         let mut f = CarFollow::default();
-        let mut yaw = f.step(&p, 1.5, 0.0, 10.0, true, dt);
+        let mut yaw = f.step(&p, 1.5, 0.0, [0.0, 10.0], true, dt);
         for _ in 0..119 {
-            yaw = f.step(&p, yaw, 0.0, 10.0, false, dt);
+            yaw = f.step(&p, yaw, 0.0, [0.0, 10.0], false, dt);
         }
         assert!((yaw - 1.5).abs() < 1e-4, "{yaw} {}", f.timer);
         for _ in 0..3 {
-            yaw = f.step(&p, yaw, 0.0, 10.0, false, dt);
+            yaw = f.step(&p, yaw, 0.0, [0.0, 10.0], false, dt);
         }
         assert!(yaw < 1.45, "{yaw}");
         // Parked: the timer stalls a step inside the fade (the 360's 0.47)
         // and, its follow heading the view's own, the look stays 12 s on.
         let mut f = CarFollow::default();
-        let mut yaw = f.step(&p, 1.5, 0.0, 0.0, true, dt);
+        let mut yaw = f.step(&p, 1.5, 0.0, [0.0; 2], true, dt);
         for _ in 0..720 {
-            yaw = f.step(&p, yaw, 0.0, 0.0, false, dt);
+            yaw = f.step(&p, yaw, 0.0, [0.0; 2], false, dt);
         }
         assert!(f.timer < CAR_LOOK_FADE && f.timer > 0.45, "{}", f.timer);
         assert!((yaw - 1.5).abs() < 1e-4, "{yaw}");
         // The car turns: the follow heading's spring catches up.
         let mut f = CarFollow::default();
-        let mut yaw = f.step(&p, 0.0, 0.0, 10.0, false, dt);
+        let mut yaw = f.step(&p, 0.0, 0.0, [0.0, 10.0], false, dt);
         for _ in 0..30 {
-            yaw = f.step(&p, yaw, 1.0, 10.0, false, dt);
+            yaw = f.step(
+                &p,
+                yaw,
+                1.0,
+                [10.0 * 1f32.sin(), 10.0 * 1f32.cos()],
+                false,
+                dt,
+            );
         }
         assert!(yaw > 0.2 && yaw < 1.0, "{yaw}");
         for _ in 0..600 {
-            yaw = f.step(&p, yaw, 1.0, 10.0, false, dt);
+            yaw = f.step(
+                &p,
+                yaw,
+                1.0,
+                [10.0 * 1f32.sin(), 10.0 * 1f32.cos()],
+                false,
+                dt,
+            );
         }
         assert!((yaw - 1.0).abs() < 1e-2, "{yaw}");
+    }
+
+    #[test]
+    fn the_car_camera_stays_behind_a_reversing_car_unless_reset_going_back() {
+        use std::f32::consts::PI;
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // Heading 0 (forward +z). Driving forwards: the heading.
+        assert!(near(car_follow_target(false, 1.0, 0.0, [0.0, 10.0]), 0.0));
+        // Backing at 5 m/s: 5 × forward plus the way it goes (back) is
+        // still forward, so the view stays behind the car.
+        assert!(near(car_follow_target(false, 1.0, 0.0, [0.0, -5.0]), 0.0));
+        // Parked: the view's own.
+        assert!(near(car_follow_target(false, 1.0, 0.0, [0.0; 2]), 1.0));
+        // Sliding sideways at 2 m/s, 3 m/s on: forward weighted 4 × 2 + 3.
+        let slide = car_follow_target(false, 0.0, 0.0, [2.0, 3.0]);
+        let s = 13f32.sqrt();
+        assert!(near(slide, (2.0 / s).atan2(11.0 + 3.0 / s)), "{slide}");
+        // Reset while backing: the view turns to face the way it backs.
+        assert!(near(
+            car_follow_target(true, 0.0, 0.0, [0.0, -5.0]).abs(),
+            PI
+        ));
+        // The flag is taken as the camera is made: at -2 m/s or faster.
+        let p = CarPreset {
+            yaw_reset_time: 2.0,
+            default_pitch: -0.2,
+            spring_strength: 1.5,
+            spring_dampening: 0.4,
+        };
+        let mut f = CarFollow::default();
+        f.step(&p, 0.0, 0.0, [0.0, -1.9], false, 1.0 / 60.0);
+        assert!(!f.reversed);
+        let mut f = CarFollow::default();
+        f.step(&p, 0.0, 0.0, [0.0, -2.0], false, 1.0 / 60.0);
+        assert!(f.reversed);
+        // The reset's yaw: the heading, negated when going backwards
+        // (+0x628 and +0x624 times -1). Before any spring step it is the
+        // view's yaw.
+        let back = [0.5f32.sin() * -3.0, 0.5f32.cos() * -3.0];
+        let mut r = CarFollow::default();
+        let first = r.step(&p, 0.5, 0.5, back, false, 1.0 / 60.0);
+        assert!(
+            r.reversed && near(r.follow, -0.5) && near(first, -0.5),
+            "{first}"
+        );
+        let ahead = [0.5f32.sin() * 3.0, 0.5f32.cos() * 3.0];
+        let mut r = CarFollow::default();
+        let first = r.step(&p, 0.5, 0.5, ahead, false, 1.0 / 60.0);
+        assert!(!r.reversed && near(first, 0.5), "{first}");
+        // Reset again later (a switch of view): the look the stick gave
+        // is dropped, and the heading taken afresh as the car now goes.
+        r.step(&p, 2.0, 0.5, ahead, true, 1.0 / 60.0);
+        assert!(r.timer > 0.0);
+        r.reset_to(0.5, back);
+        assert!(r.reversed && near(r.follow, -0.5) && r.timer == 0.0);
+        let now = r.step(&p, -0.5, 0.5, back, false, 1.0 / 60.0);
+        // From -0.5, the spring's first pull swings it on towards facing
+        // the way it backs.
+        assert!(now < -0.5 && now > -0.7, "{now}");
+        // Backing on at 5 m/s, the follow heading swings round to face back.
+        let mut yaw = 0.0;
+        for _ in 0..900 {
+            yaw = f.step(&p, yaw, 0.0, [0.0, -5.0], false, 1.0 / 60.0);
+        }
+        assert!(yaw.abs() > PI - 0.05, "{yaw}");
     }
 
     /// Holding the stick at `tilt` along x (or y) for `secs` at 60 a

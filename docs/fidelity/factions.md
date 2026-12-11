@@ -33,7 +33,8 @@ now given to these functions in the project's Ghidra database
 - **The pursuit** clock is ported (`api.rs` `PursuitClock`). Missing are
   the level and timer adjustments, the custom pursuit and the
   restrictions. Traced.
-- **Skirmishes** are missing from the port. The engine pairs two squad
+- **Skirmishes** are ported (`m2-game` `skirmish.rs`, #966), dormant as
+  in shipped play. The engine pairs two squad
   points of hostile factions within 100 m, spawns each squad in a grid
   formation at 5 m spacing, and orders each person to their spot. The
   skirmish ends when everyone in it has died, gone or been taken off.
@@ -209,7 +210,8 @@ no engine timer for support was found. Inferred (no engine code reads
 the support data).
 
 The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
-(the flyby path 0x82392AE8). Two more:
+(the flyby path 0x82392AE8; read in full in
+[support-strikes.md](support-strikes.md)). Two more:
 
 - **`Airstrike.SpawnPlaneNew`** (0x82315528, `Airstrike_SpawnPlane`
   0x82392940): spawns the given vehicle template (or a default one) at
@@ -233,10 +235,11 @@ The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
 | Faction standing, decay, gates | scripts | the game's scripts, run as they are |
 | Relation store | natives only | `api.rs` `relations` |
 | Pursuit clock | 0x82238020 and the rest | ported (`PursuitClock`) |
-| Pursuit level and timer adjust | 0x82238320, 0x822382A8, 0x822381F8, 0x82238168 | missing |
-| Custom pursuit | lists by kind, 100 s held when seconds < 0 | started only; no lists |
-| Restrictions | three flag groups | missing |
-| Skirmishes | pairing, grid spawn, `moveto` orders | missing |
+| Pursuit level and timer adjust | 0x82238320, 0x822382A8, 0x822381F8, 0x82238168 | ported (`PursuitClock::level_up` and the rest; `AdjustPursuitLevel`, `AdjustPursuitTimer`, `SetMaxPursuitLevel`, `SetMaxPursuitTime`); no game script calls them |
+| Custom pursuit | lists by kind, 100 s held when seconds < 0 | the clock's middle level, 100 s locked when seconds < 0; its units sent by the ordinary table, not its lists |
+| Restrictions | three flag groups | ported (`PursuitRestrictions`, read by the send); no game script calls them |
+| `ClearPursuitLock(false)` | only unlocks (0x82339230) | ported |
+| Skirmishes | pairing, grid spawn, `moveto` orders | ported, dormant as in shipped play (`m2-game` `skirmish.rs`, #966) |
 | Support menu, prices, fuel | scripts | the game's scripts |
 | Strike natives | `Airstrike.*` | ported except `SpawnPlaneNew`, `FindExitPoint` |
 

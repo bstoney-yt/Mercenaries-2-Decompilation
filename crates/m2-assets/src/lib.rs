@@ -59,6 +59,7 @@ pub mod animation;
 pub mod animation_table;
 pub mod block;
 mod bytes;
+pub mod chatter;
 pub mod dxt;
 pub mod effect;
 pub mod facefx;

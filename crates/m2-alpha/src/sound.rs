@@ -296,6 +296,9 @@ pub struct GameAudio {
     /// Which cue each gun's sound set fires with (the `Sounds` table),
     /// and the shot cues heard so far (each logged once).
     gun_cues: GunCues,
+    /// The `Sounds` table whole, for the clips' sound events
+    /// ([`m2_engine::sound_table`]).
+    sound_table: m2_engine::sound_table::SoundTable,
     shots_heard: HashSet<u32>,
     /// The contacts' and the hits' one-shot pools (from the 360 code,
     /// [`m2_engine::sound_limits::OneShotPool`]).
@@ -1497,6 +1500,12 @@ impl GameAudio {
             key_tables: Arc::default(),
             key_waiting: Vec::new(),
             ui_key_waiting: Vec::new(),
+            sound_table: install
+                .and_then(|install| install.open_world().ok())
+                .and_then(|mut source| {
+                    m2_engine::sound_table::SoundTable::from_source(&mut source).ok()
+                })
+                .unwrap_or_default(),
             gun_cues: install.map_or_else(GunCues::default, |install| {
                 match GunCues::read(install) {
                     Ok(c) => {
@@ -1866,7 +1875,28 @@ impl GameAudio {
 
     /// Plays what the clips' sound events ask for, where they happen (a
     /// few a tick at most); events no sound answers stay silent.
+    ///
+    /// From the 360 code: a clip's sound event becomes a sound system
+    /// event (`SoundEvt_OnItemMessage` 0x8235DBA0, handle 0x4DFAB0F8)
+    /// naming the person's sound set, the event's name as its handle and
+    /// a parameter ([`Cue::param`]); its cue is the `Sounds` table's
+    /// ([`m2_engine::sound_table`]), played as the cue's record has it.
+    /// Without the table (no install read), the alpha's own lookup by
+    /// name among the foley bank's sounds stands in.
     pub fn play_cues(&mut self, cues: &[Cue]) {
+        if !self.sound_table.is_empty() {
+            for cue in cues.iter().take(CUES_AT_ONCE) {
+                let handle = name_hash(&cue.name);
+                match self.sound_table.find(cue.set, handle, cue.param) {
+                    Some(key) => self.play_key(key, cue.at),
+                    None => eprintln!(
+                        "sound: clip {} {} (set {:08x}, param {:08x}): no row, silent",
+                        cue.category, cue.name, cue.set, cue.param
+                    ),
+                }
+            }
+            return;
+        }
         if let Some(rx) = &self.clip_sounds_loading
             && let Ok(c) = rx.try_recv()
         {
@@ -1934,6 +1964,48 @@ impl GameAudio {
             exponent: None,
         };
         self.speak(voices, line.stream, at, falloff, line.volume, None);
+    }
+
+    /// A person barks chatter line `cue` where `at` is: the cue is found in
+    /// any resident voice set (from samples, a chatter table's line ids are
+    /// cues of its people's voice set: `VZ Soldier`'s in set 0x467AAAD8),
+    /// one of a group's variants at random; nothing unless fewer than
+    /// [`MAX_SPEAKING`] are talking.
+    pub fn bark_line(&mut self, cue: u32, at: Vec3) {
+        let now = Instant::now();
+        self.speaking.retain(|end| *end > now);
+        if self.speaking.len() >= MAX_SPEAKING {
+            return;
+        }
+        let Some(voices) = self.voices.clone() else {
+            return;
+        };
+        let Some((streams, volume, near, far)) = voices.sets.iter().find_map(|t| {
+            let (volume, near, far) = t
+                .lines
+                .iter()
+                .find(|l| l.cue == cue)
+                .map(|l| (l.volume, l.min_distance, l.max_distance))
+                .or_else(|| {
+                    t.groups
+                        .iter()
+                        .find(|g| g.cue == cue)
+                        .map(|g| (g.volume, g.min_distance, g.max_distance))
+                })?;
+            Some((t.streams(cue)?, volume, near, far))
+        }) else {
+            return;
+        };
+        if streams.is_empty() {
+            return;
+        }
+        let pick = ((self.random() * streams.len() as f32) as usize).min(streams.len() - 1);
+        let falloff = Falloff {
+            near: near.max(1.0),
+            far: far.max(near + 1.0),
+            exponent: None,
+        };
+        self.speak(voices, streams[pick], Some(at), falloff, volume, None);
     }
 
     /// The hero says something about `remark`, now and then: a cue from
