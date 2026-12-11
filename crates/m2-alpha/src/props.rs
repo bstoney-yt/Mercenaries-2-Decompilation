@@ -186,6 +186,10 @@ pub struct Props {
     pub whole_models: bool,
     /// Each shown prop's quality band, as last worked out.
     bands: HashMap<u32, u8>,
+    /// The scripts' quality references (`Object.AddQualityRef`): the
+    /// finest level each held object's model is held at
+    /// ([`Self::set_quality_holds`]).
+    holds: HashMap<u32, u8>,
     /// The level each loaded model was read at.
     levels: HashMap<u32, u8>,
     /// The level the props of each model ask for (the finest of theirs)
@@ -2751,7 +2755,12 @@ impl Props {
             if d > reach {
                 continue;
             }
-            let level = quality_level(band).unwrap_or(3);
+            // A model the scripts hold at a level is read at least that
+            // finely (from the 360 code: `Object.AddQualityRef` adds a
+            // level reference to the object's model, 0x82333050).
+            let level = quality_level(band)
+                .unwrap_or(3)
+                .min(self.holds.get(&e).copied().unwrap_or(3));
             wanted
                 .entry(p.model)
                 .and_modify(|w| *w = (w.0.min(level), w.1.min(d)))
@@ -2759,6 +2768,16 @@ impl Props {
         }
         self.bands = bands;
         wanted
+    }
+
+    /// The scripts' quality references now: `(object, level)` pairs; an
+    /// object held more than once takes the finest.
+    pub fn set_quality_holds(&mut self, holds: impl IntoIterator<Item = (u32, u8)>) {
+        self.holds.clear();
+        for (e, level) in holds {
+            let h = self.holds.entry(e).or_insert(level);
+            *h = (*h).min(level);
+        }
     }
 
     /// Asks the loaders again for loaded models whose props now ask for
@@ -4221,6 +4240,12 @@ mod tests {
         // Going away it keeps its band 7 m past the edge.
         assert_eq!(props.band_levels(Vec3::new(-25.0, 0.0, 0.0))[&7].0, 1);
         assert_eq!(props.band_levels(Vec3::new(-30.0, 0.0, 0.0))[&7].0, 2);
+        // The scripts hold prop 3's model at level 0 (`Object.AddQualityRef`):
+        // read finest though it stands at 500 m; released, coarse again.
+        props.set_quality_holds([(3, 0), (3, 2)]);
+        assert_eq!(props.band_levels(Vec3::ZERO)[&8].0, 0);
+        props.set_quality_holds([]);
+        assert_eq!(props.band_levels(Vec3::ZERO)[&8].0, 3);
 
         // Loaded at other levels: 7 read whole, 8 whole but in play.
         let (ask, asked) = std::sync::mpsc::channel();

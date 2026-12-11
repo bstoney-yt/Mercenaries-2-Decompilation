@@ -15,6 +15,11 @@
 //!   wait of 0 or less is [`DEFAULT_WAIT`] (`Chatter_StartCooldown`
 //!   0x82253808); at most [`WAITS_MAX`] lines wait at once
 //!   (`Cooldowns_Ctor` 0x82255698).
+//! - A bark that plays takes a talker slot for [`HOLD`] (0x820B7B44, set
+//!   by `Chatter_TryPlay` 0x82253B70); while any slot is held, someone
+//!   is talking. When the hold runs out (`Chatter_TickTalking`
+//!   0x82253A58) the slot's stimulus, if it has one, goes to the
+//!   speaker's mind (0x822F9260), and the slot is freed ([`Talkers`]).
 
 use m2_math::glam::Vec3;
 
@@ -28,6 +33,47 @@ pub const DEFAULT_WAIT: f32 = 5.0;
 pub const WAITS_MAX: usize = 256;
 /// A forced bark's priority.
 pub const FORCED: u8 = 3;
+/// How long a bark holds its talker slot, s.
+pub const HOLD: f32 = 15.0;
+
+/// The barks now held as talking, each with what its hold's end brings.
+#[derive(Clone, Debug)]
+pub struct Talkers<T> {
+    held: Vec<(f32, T)>,
+}
+
+impl<T> Default for Talkers<T> {
+    fn default() -> Self {
+        Self { held: Vec::new() }
+    }
+}
+
+impl<T> Talkers<T> {
+    /// A bark played: held for [`HOLD`].
+    pub fn start(&mut self, item: T) {
+        self.held.push((HOLD, item));
+    }
+
+    /// Whether anyone is talking.
+    pub fn talking(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// `dt` s pass: the holds that ran out, freed.
+    pub fn tick(&mut self, dt: f32) -> Vec<T> {
+        let mut ended = Vec::new();
+        let mut kept = Vec::new();
+        for (left, item) in self.held.drain(..) {
+            if left - dt > 0.0 {
+                kept.push((left - dt, item));
+            } else {
+                ended.push(item);
+            }
+        }
+        self.held = kept;
+        ended
+    }
+}
 
 /// A player's pending barks.
 #[derive(Clone, Debug)]
@@ -125,6 +171,16 @@ mod tests {
         c.add(me, me, None, 2, "lost");
         assert!(c.flush(true).is_empty());
         assert!(c.flush(false).is_empty());
+    }
+
+    #[test]
+    fn a_talker_holds_15_s_then_hands_back_its_stimulus() {
+        let mut t = Talkers::default();
+        t.start("callout");
+        assert!(t.talking());
+        assert!(t.tick(14.9).is_empty());
+        assert_eq!(t.tick(0.2), ["callout"]);
+        assert!(!t.talking());
     }
 
     #[test]

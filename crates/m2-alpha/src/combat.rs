@@ -2031,10 +2031,11 @@ pub enum Flying {
 }
 
 /// Something that happened to her worth a word from her.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Remark {
-    /// She killed someone.
-    Kill,
+    /// She killed someone: the words true of them, as her victim
+    /// ([`crate::npc::People::victim_words`]), when known.
+    Kill(Vec<u32>),
     /// She wrecked a vehicle.
     Wreck,
     /// She was hit.
@@ -2713,6 +2714,9 @@ pub struct Combat {
     /// Crashes this step, each where and its size
     /// ([`m2_engine::durability::crash_size`]), for the AI's stimuli.
     pub crashes: Vec<(Vec3, f32)>,
+    /// Vehicles wrecked this step, by scene number, for the AI's death
+    /// stimuli ([`crate::npc::People::vehicle_destroyed`]).
+    pub wrecked_now: Vec<usize>,
     /// Every round that struck something this tick, for its sound
     /// ([`Hit`]).
     pub hit_events: Vec<Hit>,
@@ -3147,6 +3151,7 @@ impl Default for Combat {
             table_impacts: 0,
             contacts: Vec::new(),
             crashes: Vec::new(),
+            wrecked_now: Vec::new(),
             hit_events: Vec::new(),
             firing: 0,
             vehicle_contacts_heard: 0,
@@ -5122,7 +5127,7 @@ impl Combat {
                 Some(from + aim * d),
             )
         {
-            self.remarks.push(Remark::Kill);
+            self.remarks.push(Remark::Kill(f.people.victim_words(j)));
         }
         self.fired.rifle += 1;
         self.effect(Effect::Tracer { from, to }, 0.07);
@@ -6724,7 +6729,7 @@ impl Combat {
                             Some(from + aim * d),
                         )
                     {
-                        self.remarks.push(Remark::Kill);
+                        self.remarks.push(Remark::Kill(f.people.victim_words(j)));
                     }
                     // A crew's round on her, on foot, as a soldier's is:
                     // near enough its line and nothing before her.
@@ -7580,7 +7585,7 @@ impl Combat {
                     Some(from + aim * d),
                 )
             {
-                self.remarks.push(Remark::Kill);
+                self.remarks.push(Remark::Kill(f.people.victim_words(j)));
             }
             if let Some((t, None)) = hit {
                 let round = match ammo.key {
@@ -7612,7 +7617,7 @@ impl Combat {
             if let Some((_, Some(j))) = hit {
                 let soldier = f.people.npcs[j].soldier;
                 if f.people.npcs[j].hurt(MG_DAMAGE, aim * SHOT_PUSH) && soldier {
-                    self.remarks.push(Remark::Kill);
+                    self.remarks.push(Remark::Kill(f.people.victim_words(j)));
                 }
                 self.hits += 1;
             }
@@ -7674,6 +7679,7 @@ impl Combat {
             return;
         }
         v.wrecked = true;
+        self.wrecked_now.push(i);
         if let Some(id) = v.id {
             physics.wreck_vehicle(id);
             // Its death launch, on its rebuilt body, before this step's
@@ -8146,7 +8152,7 @@ impl Combat {
                         (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
                     }
                 } else if killed {
-                    self.remarks.push(Remark::Kill);
+                    self.remarks.push(Remark::Kill(Vec::new()));
                 }
             }
             None => {
@@ -8211,7 +8217,7 @@ impl Combat {
                     (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
                 }
             } else if killed {
-                self.remarks.push(Remark::Kill);
+                self.remarks.push(Remark::Kill(Vec::new()));
             }
             return;
         }
@@ -8444,7 +8450,7 @@ impl Combat {
             };
             let soldier = n.soldier;
             if n.hurt(taken, push) && soldier {
-                self.remarks.push(Remark::Kill);
+                self.remarks.push(Remark::Kill(crate::npc::victim_words(n)));
             }
             // Still alive: felled for the 360's knockdown time, spread by
             // a draw of the engine's generator (0x82423848 draws
@@ -8762,7 +8768,7 @@ impl Combat {
                     dir * SHOT_PUSH,
                     Some(at),
                 ) {
-                    self.remarks.push(Remark::Kill);
+                    self.remarks.push(Remark::Kill(f.people.victim_words(i)));
                 }
             }
         }
@@ -9520,7 +9526,7 @@ impl Combat {
             }
         }
         if killed {
-            self.remarks.push(Remark::Kill);
+            self.remarks.push(Remark::Kill(Vec::new()));
         }
         alarm_within(f.people, at, BLAST_AUDIBILITY);
     }
@@ -9832,7 +9838,7 @@ impl Combat {
             self.blast_staggers_her(f, at, key);
         }
         if killed {
-            self.remarks.push(Remark::Kill);
+            self.remarks.push(Remark::Kill(Vec::new()));
         }
     }
 

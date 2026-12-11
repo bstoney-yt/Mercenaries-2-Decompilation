@@ -3226,6 +3226,24 @@ impl Game {
             for s in &self.combat.struck {
                 scene.people.stimuli.impact(s.at, None);
             }
+            for i in std::mem::take(&mut self.combat.wrecked_now) {
+                let Some(v) = scene.vehicles.get(i) else {
+                    continue;
+                };
+                let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id)) else {
+                    continue;
+                };
+                let hers = player.driving == Some(i);
+                let side = v.crew.iter().find_map(|(a, b)| {
+                    crate::npc::faction_of(a).or_else(|| crate::npc::faction_of(b))
+                });
+                scene.people.vehicle_destroyed(
+                    at.transform_point3(Vec3::ZERO),
+                    vehicle_words(&v.spec.kind, v.spec.mass),
+                    hers,
+                    side,
+                );
+            }
             for (at, size) in self.combat.crashes.drain(..) {
                 scene
                     .people
@@ -7482,6 +7500,28 @@ fn take_seat(v: &mut ParkedVehicle) -> Vec<String> {
     out
 }
 
+/// The chatter words true of a vehicle of catalogue kind `kind` and mass
+/// `mass` (`Chatter_TargetMatches` by its class, [`m2_engine::chatter_lines`]):
+/// `Vehicle` and its class's word; `Truck` for a car over 3,000 kg.
+fn vehicle_words(kind: &str, mass: f32) -> Vec<u32> {
+    use m2_engine::chatter_lines::TargetWord;
+    let class = match kind {
+        "tank" => Some(TargetWord::Tank),
+        "apc" => Some(TargetWord::Apc),
+        m2_engine::vehicle::BOAT => Some(TargetWord::Boat),
+        m2_engine::vehicle::HELICOPTER => Some(TargetWord::Helicopter),
+        "bike" | "motorcycle" => Some(TargetWord::Motorcycle),
+        "plane" => Some(TargetWord::Plane),
+        _ => Some(TargetWord::Car),
+    };
+    let mut words = vec![TargetWord::Vehicle.hash()];
+    words.extend(class.map(TargetWord::hash));
+    if class == Some(TargetWord::Car) && mass > 3000.0 {
+        words.push(TargetWord::Truck.hash());
+    }
+    words
+}
+
 /// Those put out of vehicle `v`'s (`vehicles[i]`) seats (`out`, by
 /// template and its own model) stand by its door, in the looks they had
 /// seated, and run from her (at `her`): in playtest 6 the driver she took
@@ -7502,6 +7542,8 @@ fn put_out(
         return;
     };
     let door = door_out(at, &v.spec) + Vec3::Y * 0.5;
+    // The first put out says so (0x822A39E8).
+    let mut first_said = false;
     for (who, model) in out {
         let kind = people.rider_kind(&who, model);
         let outfit = riders
@@ -7509,6 +7551,10 @@ fn put_out(
             .find(|r| r.prop.is_none() && r.vehicle == i && Some(r.kind) == kind)
             .map(|r| r.outfit.clone());
         let stood = people.put_out(&who, model, outfit, door, her);
+        if stood && !first_said {
+            first_said = true;
+            people.say_hijacked(people.npcs.len() - 1);
+        }
         eprintln!(
             "hijack: {who} put out at {:.1?}: {}",
             door.to_array(),
