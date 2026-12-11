@@ -78,12 +78,45 @@ struct PropModel {
     gpu: GpuModel,
     collision: Option<CollisionShape>,
     breakup: Option<Arc<Breakup>>,
+    sent_off: Option<Arc<m2_engine::SentOff>>,
     /// For a merged batch (a `TINY` model), the entities it is made of: it
     /// isn't drawn while any of them is shown on its own.
     members: Vec<u32>,
     /// Its hinged leaves, a gate's ([`m2_engine::gate`]), and its
     /// collision with them swung open.
     gate: Option<GateModel>,
+    /// Its wind parts, a tree's or a bush's ([`Wind`]).
+    wind: Option<Wind>,
+}
+
+/// A model's wind parts ([`m2_engine::foliage_push`]): per node, what is
+/// hidden at rest (the swaying set) and while pushed (the still set), and
+/// its node hierarchy, which the swaying bones turn in
+/// ([`m2_engine::wind_sway`]).
+#[derive(Clone, Debug)]
+struct Wind {
+    rest: Vec<bool>,
+    pushed: Vec<bool>,
+    skeleton: Option<Arc<m2_engine::anim::Skeleton>>,
+}
+
+impl Wind {
+    /// Model `parsed`'s, if it has both the still and the swaying node.
+    fn of(parsed: &m2_assets::model::Model<'_>) -> Option<Self> {
+        let names: Vec<u32> = parsed.nodes.iter().map(|n| n.name_hash).collect();
+        let parents: Vec<Option<u16>> = parsed.nodes.iter().map(|n| n.parent).collect();
+        Some(Self {
+            rest: m2_engine::foliage_push::wind_hidden(&names, &parents, false)?,
+            pushed: m2_engine::foliage_push::wind_hidden(&names, &parents, true)?,
+            skeleton: Some(Arc::new(m2_engine::anim::Skeleton::from_nodes(
+                &parsed.nodes,
+            ))),
+        })
+    }
+
+    fn hidden(&self, pushed: bool) -> &[bool] {
+        if pushed { &self.pushed } else { &self.rest }
+    }
 }
 
 /// A gate's leaves, and its collision with them open: the 360's leaves
@@ -139,6 +172,15 @@ pub struct Props {
     /// Each template's quality distances (its `HibernationControl`
     /// `Q2`/`Q1`/`Q0Distance`), by id; the defaults for the rest.
     pub quality: HashMap<u32, QualityDistances>,
+    /// Each template's `OSMParameter` names, by id, and every template's
+    /// name hash: the `CreateObject` keys an object resolves
+    /// ([`m2_engine::part_runner::Runner::with_keys`]). Both empty: every
+    /// key resolves.
+    pub create_keys: HashMap<u32, Vec<(u32, u32)>>,
+    pub template_hashes: std::sync::Arc<HashSet<u32>>,
+    /// The `_DebrisPhysics` `Mass` of the templates that give one, by
+    /// name hash: what a part sent off as each weighs.
+    pub debris_masses: HashMap<u32, f32>,
     /// Set (`M2_WHOLE_PROP_MODELS`): every model is read whole, as before
     /// the quality bands, for A/B runs.
     pub whole_models: bool,
@@ -204,6 +246,24 @@ pub struct Props {
     /// The states a message put parts in ([`send_part`](Self::send_part)),
     /// whose effects start as they are applied: (entity, state, step).
     due_fx: Vec<(u32, u32, u32)>,
+    /// Parts sent off as objects of their own, not yet made bodies:
+    /// (entity, the part's node, the other node it is made at).
+    due_sent: Vec<(u32, u16, Option<u16>, u32)>,
+    /// The parts sent off small enough to be falling points (no
+    /// collision; [`m2_engine::DEBRIS_BODY_MIN`]), by entity: (the part's
+    /// node, its piece, where it is, its velocity).
+    points: HashMap<u32, Vec<(u16, usize, Mat4, Vec3)>>,
+    /// Blasts still pushing what comes within their reach ([`blast`]):
+    /// (the push, its age in seconds, the steps it has seen).
+    ///
+    /// [`blast`]: Self::blast
+    blasts: Vec<(BlastPush, f32, u32)>,
+    /// How hard a blast pushes a part sent off as each template, by name
+    /// hash (its `ExplosionFudge`).
+    pub debris_fudges: HashMap<u32, f32>,
+    /// The parts sent off and flying or lying, by entity: (the part's
+    /// node, its piece in [`SentOff`] order, its body).
+    sent: HashMap<u32, Vec<(u16, usize, DebrisId)>>,
     /// Applied since [`take_applied`](Self::take_applied).
     applied: Vec<Applied>,
     /// Node matrices of those that move on their own, by entity
@@ -234,6 +294,28 @@ pub struct Props {
     /// are pulled that many times the world's gravity
     /// ([`Physics::set_debris_gravity`]).
     pub gravity_scales: HashMap<u32, f32>,
+    /// Those with wind parts a push source reaches now, showing their
+    /// swaying set ([`Props::blow`]).
+    pushed: HashSet<u32>,
+    /// Each template's `BoneCtrlWind` record ([`m2_engine::wind_sway`]),
+    /// by id.
+    pub wind_records: HashMap<u32, Vec<(u32, f32)>>,
+    /// The wind tracks bound to shown props, by entity, with the push
+    /// they last summed (0..1): bound the first time a push reaches them
+    /// (0x82414440 binds on its first update), dropped when they go.
+    sways: HashMap<u32, (m2_engine::wind_sway::Sway, f32)>,
+    /// The world's foliage-push sources ([`m2_engine::foliage_push`]),
+    /// and who holds them: people by index (her as `usize::MAX`) with
+    /// their last place, helicopters by vehicle index.
+    pub foliage: m2_engine::foliage_push::Pool,
+    pub walker_pushes: HashMap<usize, (m2_engine::foliage_push::PersonPush, Vec3)>,
+    pub rotor_pushes: HashMap<usize, m2_engine::foliage_push::HeliPush>,
+    /// Blasts pushing plants for their life.
+    pub blast_pushes: Vec<m2_engine::foliage_push::BlastSource>,
+    /// Each template's fake-physics masses, by id
+    /// ([`m2_engine::durability::FakeMass`]): a fake prop's bodies give way
+    /// to real ones ([`Physics::set_debris_fake`]).
+    pub fake_masses: HashMap<u32, m2_engine::durability::FakeMass>,
     /// Shown since their model came in, their collision (or body) not yet
     /// up: built in order within the rebuild's budget each update
     /// ([`BuildQueue`]).
@@ -451,7 +533,9 @@ use m2_engine::stream::MODEL_KEEP_MARGIN;
 
 /// What a loading thread decoded: a model (and, for a merged batch, the
 /// entities it is made of), or why not.
-type Decoded = Result<(CpuModel, Vec<u32>, Option<GateModel>), String>;
+/// A prop model decoded off the main thread: its model, the members of a
+/// merged batch, a gate's leaves and its wind parts.
+type Decoded = Result<(CpuModel, Vec<u32>, Option<GateModel>, Option<Wind>), String>;
 
 /// By model: the level its props ask for, and how near (squared) the
 /// nearest is.
@@ -494,7 +578,74 @@ fn on_top_of(local: Vec3, lo: Vec3, hi: Vec3, pad: f32) -> bool {
         && (local.y - hi.y).abs() <= pad
 }
 
+/// The random numbers (each 0..1) entity `entity`'s wind track draws its
+/// seeds and clocks from. Invented: the 360 draws them from its shared
+/// generator (0x8215E160), whose state depends on everything drawn
+/// before; here each entity has a stream of its own, so a plant sways
+/// the same way every time it is seen.
+fn seeds(entity: u32) -> impl FnMut() -> f32 {
+    let mut state = u64::from(entity).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
 impl Props {
+    /// Each shown prop with wind parts takes the push at its model's
+    /// bounds centre (its place plus the centre, unturned, as 0x82414440
+    /// adds them) from `pool`: above 0 it shows its swaying set, at 0 its
+    /// still set. Its wind track (its template's `BoneCtrlWind` bound to
+    /// its model once a push first reaches it) keeps the push and gains
+    /// `dt` on its clocks ([`m2_engine::wind_sway`]). Returns how many
+    /// swapped.
+    pub fn blow(&mut self, pool: &m2_engine::foliage_push::Pool, dt: f32) -> usize {
+        let mut swapped = 0;
+        let shown = &self.shown;
+        self.sways.retain(|e, _| shown.contains_key(e));
+        for (&e, p) in &self.shown {
+            let Some(Some(m)) = self.models.get(&p.model) else {
+                continue;
+            };
+            let Some(wind) = &m.wind else {
+                continue;
+            };
+            let (lo, hi) = m.gpu.bounds;
+            let strength = pool.strength_at(p.position + (lo + hi) * 0.5);
+            if let Some(s) = self.sways.get_mut(&e) {
+                s.0.clocks.step(dt);
+                s.1 = strength;
+            } else if strength > 0.0
+                && let (Some(record), Some(skel)) =
+                    (self.wind_records.get(&p.template), &wind.skeleton)
+                && let Some(sway) =
+                    m2_engine::wind_sway::Sway::bind(&skel.name_hashes, record, &mut seeds(e))
+            {
+                self.sways.insert(e, (sway, strength));
+            }
+            let mut part = m2_engine::foliage_push::WindPart {
+                pushed: self.pushed.contains(&e),
+            };
+            if part.update(strength) {
+                swapped += 1;
+                if part.pushed {
+                    self.pushed.insert(e);
+                } else {
+                    self.pushed.remove(&e);
+                }
+            }
+        }
+        swapped
+    }
+
+    /// `entity`'s wind track, if bound, and the push it last summed.
+    #[cfg(test)]
+    fn sway(&self, entity: u32) -> Option<&(m2_engine::wind_sway::Sway, f32)> {
+        self.sways.get(&entity)
+    }
+
     /// The state layers' models on the GPU.
     pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
         self.models.values().flatten().map(|m| &m.gpu)
@@ -794,6 +945,9 @@ impl Props {
             self.sinking.remove(&e);
             self.bodiless.remove(&e);
             let broken = self.broken.remove(&e).into_iter().flatten();
+            let sent = self.sent.remove(&e).into_iter().flatten().map(|s| s.2);
+            self.points.remove(&e);
+            let broken = broken.chain(sent);
             let riding = self.cargo.remove(&e).map(|r| r.piece);
             for d in self
                 .knocked
@@ -854,6 +1008,36 @@ impl Props {
             false => self.loose_mass(physics, entity),
         };
         mass.is_some() && self.fling(physics, entity, velocity, spin)
+    }
+
+    /// Tests: `entity` shown at `at`, its model loaded (an empty one).
+    #[cfg(test)]
+    pub(crate) fn show_for_test(&mut self, entity: u32, at: Vec3) {
+        let model = 0x7e57_0000 | entity;
+        self.shown.insert(
+            entity,
+            Prop {
+                model,
+                position: at,
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        self.models.insert(
+            model,
+            Some(PropModel {
+                gpu: crate::npc::tests::empty_model(),
+                collision: None,
+                breakup: None,
+                sent_off: None,
+                members: Vec::new(),
+                gate: None,
+                wind: None,
+            }),
+        );
     }
 
     /// Holds `entity`, standing on a scripts' vehicle's load bed, without
@@ -1410,6 +1594,18 @@ impl Props {
     /// `reach` of `at` (their first body's place): each entity, its
     /// template, its bodies and its box as it now stands.
     pub fn bodies_near(&self, physics: &Physics, at: Vec3, reach: f32) -> Vec<BodyNear> {
+        // Parts gone off as bodies of their own: each pushed on its own
+        // box, as the 360 pushes any moving body a blast reaches.
+        let sent = self.sent.iter().flat_map(|(&e, parts)| {
+            parts.iter().filter_map(move |&(_, i, id)| {
+                let p = self.shown.get(&e)?;
+                let so = self.models.get(&p.model)?.as_ref()?.sent_off.as_deref()?;
+                let centre = physics.debris_place(id)?.w_axis.truncate();
+                let half = so.extent(i) * 0.5;
+                (centre.distance(at) - half.length() <= reach)
+                    .then(|| (e, p.template, vec![id], (centre - half, centre + half)))
+            })
+        });
         self.as_body
             .iter()
             .filter_map(|&e| {
@@ -1423,7 +1619,21 @@ impl Props {
                 (centre.distance(at) - half.length() <= reach)
                     .then(|| (e, p.template, ids.clone(), (centre - half, centre + half)))
             })
+            .chain(sent)
             .collect()
+    }
+
+    /// A blast goes off: the parts gone off as points get its push now,
+    /// and it pushes each part sent off as a body within its reach for
+    /// [`PUSH_LIFE`](m2_engine::durability::PUSH_LIFE) (those there now
+    /// are pushed by [`bodies_near`](Self::bodies_near)).
+    pub fn blast(&mut self, push: BlastPush) {
+        for points in self.points.values_mut() {
+            for (_, _, at, v) in points.iter_mut() {
+                *v = push.point(at.w_axis.truncate(), *v);
+            }
+        }
+        self.blasts.push((push, 0.0, 0));
     }
 
     /// Every piece lying knocked loose (not a body from the start).
@@ -1546,6 +1756,11 @@ impl Props {
                 physics.set_debris_gravity(d, g);
             }
         }
+        if self.fake_masses.get(&p.template).is_some_and(|f| f.fake) {
+            for &d in &pieces {
+                physics.set_debris_fake(d);
+            }
+        }
         physics.group_debris(&pieces, placed);
         self.knocked.insert(entity, pieces);
         self.fresh_knocks.push(entity);
@@ -1576,6 +1791,11 @@ impl Props {
         if let Some(&g) = self.gravity_scales.get(&p.template) {
             for &d in &pieces {
                 physics.set_debris_gravity(d, g);
+            }
+        }
+        if self.fake_masses.get(&p.template).is_some_and(|f| f.fake) {
+            for &d in &pieces {
+                physics.set_debris_fake(d);
             }
         }
         physics.group_debris(&pieces, placed);
@@ -1692,6 +1912,9 @@ impl Props {
         // Put up whole again.
         self.sinking.remove(&entity);
         let broken = self.broken.remove(&entity).into_iter().flatten();
+        let sent = self.sent.remove(&entity).into_iter().flatten().map(|s| s.2);
+        self.points.remove(&entity);
+        let broken = broken.chain(sent).collect::<Vec<_>>();
         for d in self
             .knocked
             .remove(&entity)
@@ -2583,7 +2806,7 @@ impl Props {
         cpu: Decoded,
     ) -> anyhow::Result<()> {
         let mut cpu = match cpu {
-            Ok((cpu, _, _)) => cpu,
+            Ok((cpu, _, _, _)) => cpu,
             Err(e) => {
                 eprintln!("props: model {hash:08x} at level {level}: {e}");
                 return Ok(());
@@ -2665,7 +2888,7 @@ impl Props {
         level: u8,
         cpu: Decoded,
     ) -> anyhow::Result<()> {
-        let (mut cpu, members, gate) = match cpu {
+        let (mut cpu, members, gate, wind) = match cpu {
             Ok(cpu) => cpu,
             Err(e) => {
                 eprintln!("state layer model {hash:08x}: {e}");
@@ -2738,8 +2961,10 @@ impl Props {
                 gpu,
                 collision: cpu.collision,
                 breakup: cpu.breakup,
+                sent_off: cpu.sent_off,
                 members,
                 gate,
+                wind,
             }),
         );
         for e in queued {
@@ -2780,11 +3005,32 @@ impl Props {
     /// Moves on `dt` seconds: what breaks apart sinks.
     pub fn advance(&mut self, dt: f32) {
         self.clock += dt;
+        // Parts gone off as points fall, through anything
+        // (`Ballistic_Step` 0x8218B8D0); dropped once far under (invented:
+        // they are out of sight).
+        for points in self.points.values_mut() {
+            for (_, _, at, v) in points.iter_mut() {
+                v.y -= m2_engine::DEBRIS_POINT_GRAVITY * dt;
+                at.w_axis += (*v * dt).extend(0.0);
+            }
+        }
+        for (e, points) in self.points.iter_mut() {
+            let Some(p) = self.shown.get(e) else { continue };
+            points.retain(|x| x.2.w_axis.y > p.position.y - POINT_DEPTH);
+        }
+        for b in &mut self.blasts {
+            b.1 += dt;
+            b.2 += 1;
+        }
+        self.blasts
+            .retain(|b| b.1 < m2_engine::durability::PUSH_LIFE);
         for a in self.material_anims.values_mut() {
             a.advance(dt);
         }
         for (e, r) in self.part_runners.iter_mut() {
             r.advance(dt);
+            self.due_sent
+                .extend(r.take_sent().into_iter().map(|(n, at, k)| (*e, n, at, k)));
             let changes = r.take_changes();
             if !changes.is_empty() && self.kept_runners.contains(e) {
                 self.due_states.push((*e, self.steps));
@@ -2832,6 +3078,29 @@ impl Props {
         }
     }
 
+    /// `entity`'s part machines, its `CreateObject`s making only what its
+    /// template's keys resolve (on the 360, its `OSMParameter` of that
+    /// name, else a template so named; 0x82230030).
+    fn runner(
+        &self,
+        entity: u32,
+        machines: &m2_assets::model::PartStates,
+        name: impl Fn(u16) -> u32,
+    ) -> m2_engine::part_runner::Runner {
+        let runner = m2_engine::part_runner::Runner::new(machines, name, entity);
+        if self.template_hashes.is_empty() {
+            return runner;
+        }
+        let own = self
+            .shown
+            .get(&entity)
+            .and_then(|p| self.create_keys.get(&p.template))
+            .cloned()
+            .unwrap_or_default();
+        let named = self.template_hashes.clone();
+        runner.with_keys(move |k| own.iter().any(|o| o.0 == k) || named.contains(&k))
+    }
+
     /// `entity` was destroyed: its model's part machines take `message`
     /// (`DestroyMsg`, or the fire-destroy message from an explosion) and
     /// run on from there ([`m2_engine::part_runner`]). Nothing for a model
@@ -2847,8 +3116,14 @@ impl Props {
         };
         let (machines, names) = &*states;
         let name = |n: u16| names.get(usize::from(n)).copied().unwrap_or(0);
-        let mut runner = m2_engine::part_runner::Runner::new(machines, name, entity);
+        let mut runner = self.runner(entity, machines, name);
         runner.deliver(message);
+        self.due_sent.extend(
+            runner
+                .take_sent()
+                .into_iter()
+                .map(|(n, at, k)| (entity, n, at, k)),
+        );
         self.part_changes
             .extend(runner.take_changes().into_iter().map(|c| (entity, c)));
         if !runner.settled() {
@@ -2881,16 +3156,19 @@ impl Props {
             };
             let (machines, names) = &*states;
             let name = |n: u16| names.get(usize::from(n)).copied().unwrap_or(0);
-            self.part_runners.insert(
-                entity,
-                m2_engine::part_runner::Runner::new(machines, name, entity),
-            );
+            let runner = self.runner(entity, machines, name);
+            self.part_runners.insert(entity, runner);
         }
         self.kept_runners.insert(entity);
         let Some(r) = self.part_runners.get_mut(&entity) else {
             return Vec::new();
         };
         r.deliver_named(machine, message);
+        self.due_sent.extend(
+            r.take_sent()
+                .into_iter()
+                .map(|(n, at, k)| (entity, n, at, k)),
+        );
         let changes = r.take_changes();
         if !changes.is_empty() {
             self.due_states.push((entity, self.steps));
@@ -2981,9 +3259,111 @@ impl Props {
                 down,
             });
         }
+        self.send_off(physics);
         fx.into_iter()
             .flat_map(|(e, state, _)| self.state_effects(e, state))
             .collect()
+    }
+
+    /// The parts sent off since last step made bodies of their own
+    /// ([`m2_engine::SentOff`]): each starts at rest at the node its
+    /// command names (the other bone, else its own) and falls, drawn
+    /// where its body is and no longer on the object it left.
+    fn send_off(&mut self, physics: &mut Physics) {
+        for (e, node, at, key) in std::mem::take(&mut self.due_sent) {
+            let Some(p) = self.shown.get(&e) else {
+                continue;
+            };
+            let Some(sent) = self
+                .models
+                .get(&p.model)
+                .and_then(|m| m.as_ref()?.sent_off.clone())
+            else {
+                continue;
+            };
+            if self
+                .sent
+                .get(&e)
+                .is_some_and(|s| s.iter().any(|x| x.0 == node))
+                || self
+                    .points
+                    .get(&e)
+                    .is_some_and(|s| s.iter().any(|x| x.0 == node))
+            {
+                continue;
+            }
+            let placed = Mat4::from_rotation_translation(p.rotation, p.position);
+            // At the bone's place as the object is drawn now, if posed.
+            let posed = self
+                .turned
+                .get(&e)
+                .or_else(|| self.poses.get(&e))
+                .map(Vec::as_slice);
+            let Some((i, piece, start)) = sent.piece(node, at, placed, posed) else {
+                continue;
+            };
+            // The template the key names: the object's own parameter of
+            // that name, else the template so named.
+            let made = self
+                .create_keys
+                .get(&p.template)
+                .and_then(|o| o.iter().find(|x| x.0 == key))
+                .map_or(key, |x| x.1);
+            let kg = self.debris_masses.get(&made).copied();
+            if sent.is_point(i) {
+                eprintln!(
+                    "props: {e:#x}'s part (node {node}) goes off as a falling point at node {}",
+                    at.unwrap_or(node)
+                );
+                // A blast pushes the points there are in its first step;
+                // here part states come a step late, so a point made in
+                // the step after it still counts (inferred).
+                let here = start.w_axis.truncate();
+                let velocity = self
+                    .blasts
+                    .iter()
+                    .filter(|b| b.2 <= 1)
+                    .fold(Vec3::ZERO, |v, b| b.0.point(here, v));
+                self.points
+                    .entry(e)
+                    .or_default()
+                    .push((node, i, start, velocity));
+                self.changed();
+                continue;
+            }
+            let mut piece = piece.clone();
+            if let Some(kg) = kg {
+                piece.mass = kg;
+            }
+            // Every blast still going whose reach it is in pushes it once
+            // (0x8215C280 takes in each new body near it for its life,
+            // 0x8215CBC8 pushes it).
+            let centre = start.transform_point3(piece.centre());
+            let half = piece.extent() * 0.5;
+            let fudge = self.debris_fudges.get(&made).copied().unwrap_or(1.0);
+            let (velocity, spin) = self
+                .blasts
+                .iter()
+                .filter(|b| centre.distance(b.0.at) - half.length() <= b.0.radius)
+                .fold((Vec3::ZERO, Vec3::ZERO), |(v, w), b| {
+                    let (dv, dw) = b.0.throw(centre - half, centre + half, fudge);
+                    (v + dv, w + dw)
+                });
+            let id = physics.add_debris(&piece, start, velocity, spin);
+            eprintln!(
+                "props: {e:#x}'s part (node {node}) goes off as an object of its own at node {} \
+                 ({:.0} kg, {})",
+                at.unwrap_or(node),
+                piece.mass,
+                if sent.is_bodied(i) {
+                    "its PHY2 bodies"
+                } else {
+                    "a box"
+                }
+            );
+            self.sent.entry(e).or_default().push((node, i, id));
+            self.changed();
+        }
     }
 
     /// The parts' states applied since last asked
@@ -3030,12 +3410,13 @@ impl Props {
     /// their pieces where `physics` has them.
     pub fn draw(
         &self,
+        backend: &mut dyn RenderBackend,
         queue: &mut DrawQueue,
         physics: &Physics,
         eye: Vec3,
         frustum: &Frustum,
         limit: f32,
-    ) {
+    ) -> Result<(), m2_render::BackendError> {
         for (e, p) in &self.shown {
             let Some(Some(m)) = self.models.get(&p.model) else {
                 continue;
@@ -3097,6 +3478,26 @@ impl Props {
                 continue;
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
+            // Its parts gone off as objects of their own: drawn where their
+            // bodies are, and not on it.
+            let sent = self.sent.get(e).zip(m.sent_off.as_deref());
+            let mut gone: Option<Vec<bool>> = None;
+            let points = self.points.get(e).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(so) = m.sent_off.as_deref() {
+                let bodies = sent.map(|s| s.0.as_slice()).unwrap_or(&[]);
+                let places = bodies
+                    .iter()
+                    .filter_map(|&(_, i, id)| Some((i, physics.debris_place(id)?)))
+                    .chain(points.iter().map(|&(_, i, at, _)| (i, at)));
+                for (i, now) in places {
+                    let (nodes, flying) = so.posed(i, at, now);
+                    m.gpu.draw_flying(queue, at, &nodes, &flying);
+                    let g = gone.get_or_insert_with(|| vec![false; flying.len()]);
+                    for (g, f) in g.iter_mut().zip(flying) {
+                        *g |= f;
+                    }
+                }
+            }
             // A gate the scripts opened or shut, as far open as it is.
             let swung = (self.swings.get(e).zip(m.gate.as_ref()))
                 .filter(|_| !p.wrecked)
@@ -3109,12 +3510,51 @@ impl Props {
                 self.parts_down.get(e),
             ) {
                 (Some(nodes), _) => m.gpu.draw_moved(queue, at, nodes, false, &[]),
-                // Some parts broken, the rest standing.
-                (None, Some(down)) if !p.wrecked => m.gpu.draw_hiding(queue, at, &down.hidden),
-                _ => m.gpu.draw_as(queue, at, p.wrecked),
+                // Some parts broken, the rest standing; a tree's wind
+                // parts showing one set of the two.
+                (None, down) if !p.wrecked && (down.is_some() || m.wind.is_some()) => {
+                    // What its state hides (its intact set when no part
+                    // is down), and the wind set it isn't showing.
+                    let base = down.map_or_else(|| m.gpu.hidden_now(), |d| d.hidden.clone());
+                    let pushed = self.pushed.contains(e);
+                    let hidden: Vec<bool> = match &m.wind {
+                        Some(w) => {
+                            let w = w.hidden(pushed);
+                            (0..base.len().max(w.len()))
+                                .map(|k| {
+                                    base.get(k).copied().unwrap_or(false)
+                                        || w.get(k).copied().unwrap_or(false)
+                                })
+                                .collect()
+                        }
+                        None => base,
+                    };
+                    let hide = either(&hidden, gone.as_deref());
+                    // The swaying set, skinned to the record's bones,
+                    // turned by its wind track while pushed.
+                    let posed = m.wind.as_ref().and_then(|w| w.skeleton.as_ref());
+                    match (posed, self.sways.get(e)) {
+                        (Some(skel), Some((sway, push))) if pushed && *push > 0.0 => {
+                            let pose = sway.pose(skel, *push);
+                            let nodes = skel.model_matrices(&pose);
+                            let skin = skel.skin_matrices(&pose);
+                            m.gpu
+                                .draw_posed_as(backend, queue, at, &nodes, &skin, Some(&hide))?;
+                        }
+                        _ => m.gpu.draw_hiding(queue, at, &hide),
+                    }
+                }
+                _ => match &gone {
+                    Some(g) => {
+                        m.gpu
+                            .draw_hiding(queue, at, &either(m.gpu.hidden_as(p.wrecked), Some(g)))
+                    }
+                    None => m.gpu.draw_as(queue, at, p.wrecked),
+                },
             }
             self.draw_sinking(queue, *e, m, at);
         }
+        Ok(())
     }
 
     /// Draws `entity`'s intact walls going down, if they are on their way.
@@ -3125,6 +3565,20 @@ impl Props {
             m.gpu.draw_sinking(queue, placed, s.place(m.gpu.bounds));
         }
     }
+}
+
+/// How far under its object a part gone off as a falling point is
+/// dropped (m): invented, as the 360's points fall on until their object
+/// goes.
+const POINT_DEPTH: f32 = 50.0;
+
+/// Per node, hidden by `a` or by `b` (the parts gone off as objects of
+/// their own, [`Props::send_off`]).
+fn either(a: &[bool], b: Option<&[bool]>) -> Vec<bool> {
+    let b = b.unwrap_or(&[]);
+    (0..a.len().max(b.len()))
+        .map(|k| a.get(k).copied().unwrap_or(false) || b.get(k).copied().unwrap_or(false))
+        .collect()
 }
 
 /// Whether prop `entity`'s model's collision stands in the way while it
@@ -3407,7 +3861,13 @@ impl Loaders {
                                 .and_then(|data| {
                                     let mut cpu = CpuModel::from_data(&data, 0)?;
                                     let parsed = data.parse()?;
-                                    cpu.breakup = Breakup::of(&parsed, 0).map(Arc::new);
+                                    // Its pieces' bodies are the model's own `PHY2`'s.
+                                    let phy2 = m2_assets::ucfx::Ucfx::parse(&data.base)
+                                        .ok()
+                                        .and_then(|u| u.top_level(*b"PHY2"));
+                                    cpu.breakup = Breakup::of(&parsed, phy2, 0).map(Arc::new);
+                                    cpu.sent_off =
+                                        CpuModel::sent_off_of(&data, &parsed, 0).map(Arc::new);
                                     cpu.decode_textures_at(source, MODEL_TEXTURE_WIDTH, level);
                                     // A merged batch is in no one's way: its
                                     // members are, as their own props (the
@@ -3438,7 +3898,9 @@ impl Loaders {
                                             ),
                                             gate,
                                         });
-                                    Ok((cpu, members, gate))
+                                    // Its wind parts' two sets, if it has them.
+                                    let wind = Wind::of(&parsed);
+                                    Ok((cpu, members, gate, wind))
                                 })
                                 .map_err(|e| e.to_string())
                         }))
@@ -3457,6 +3919,153 @@ impl Loaders {
 
 #[cfg(test)]
 mod tests {
+
+    /// A palm with wind parts shows its still set until a helicopter's
+    /// rotor (40 m) or someone walking by (5 m) reaches it, then its
+    /// swaying set, and its still set again once they have gone.
+    #[test]
+    fn a_palm_swaps_to_its_swaying_set_while_pushed() {
+        use m2_engine::foliage_push::{HeliPush, PersonPush};
+        let mut props = Props::default();
+        props.shown.insert(
+            1,
+            Prop {
+                model: 7,
+                position: Vec3::new(30.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        props.models.insert(
+            7,
+            Some(PropModel {
+                gpu: crate::npc::tests::empty_model(),
+                collision: None,
+                breakup: None,
+                sent_off: None,
+                members: Vec::new(),
+                gate: None,
+                wind: Some(Wind {
+                    rest: vec![false, false, true],
+                    pushed: vec![false, true, false],
+                    skeleton: None,
+                }),
+            }),
+        );
+        let pool = props.foliage.clone();
+        assert_eq!(props.blow(&pool, 0.0), 0);
+        assert!(!props.pushed.contains(&1));
+        let mut heli = HeliPush::default();
+        heli.step(&mut props.foliage, Vec3::ZERO, 1.0);
+        let pool = props.foliage.clone();
+        assert_eq!(props.blow(&pool, 0.0), 1);
+        assert!(props.pushed.contains(&1));
+        heli.step(&mut props.foliage, Vec3::ZERO, 0.0);
+        let pool = props.foliage.clone();
+        assert_eq!(props.blow(&pool, 0.0), 1);
+        assert!(!props.pushed.contains(&1));
+        // Someone walking 4 m from it.
+        let mut walker = PersonPush::default();
+        walker.step(&mut props.foliage, Vec3::new(26.0, 0.0, 0.0), true, 1.5);
+        let pool = props.foliage.clone();
+        assert_eq!(props.blow(&pool, 0.0), 1);
+        assert_eq!(
+            props.models[&7]
+                .as_ref()
+                .unwrap()
+                .wind
+                .as_ref()
+                .unwrap()
+                .hidden(true),
+            &[false, true, false]
+        );
+    }
+
+    /// A plant whose template has a `BoneCtrlWind` record binds its wind
+    /// track the first time a push reaches it (the model's named bones,
+    /// seeds drawn the same for the same entity), keeps the push, gains
+    /// the step on its clocks, and is dropped once it is no longer shown.
+    #[test]
+    fn a_pushed_plant_binds_its_wind_track_and_sways() {
+        use m2_engine::foliage_push::HeliPush;
+        let rest = m2_engine::anim::Local {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let skeleton = m2_engine::anim::Skeleton {
+            name_hashes: vec![0x10, 0x20, 0x30],
+            parents: vec![None, Some(0), Some(1)],
+            rest: vec![rest; 3],
+            inverse_bind: vec![Mat4::IDENTITY; 3],
+        };
+        let mut props = Props::default();
+        props.wind_records.insert(5, vec![(0x30, 0.2)]);
+        props.shown.insert(
+            1,
+            Prop {
+                model: 7,
+                position: Vec3::new(30.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 5,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        props.models.insert(
+            7,
+            Some(PropModel {
+                gpu: crate::npc::tests::empty_model(),
+                collision: None,
+                breakup: None,
+                sent_off: None,
+                members: Vec::new(),
+                gate: None,
+                wind: Some(Wind {
+                    rest: vec![false, false, true],
+                    pushed: vec![false, true, false],
+                    skeleton: Some(Arc::new(skeleton.clone())),
+                }),
+            }),
+        );
+        // No push: nothing bound.
+        let pool = props.foliage.clone();
+        props.blow(&pool, 0.1);
+        assert!(props.sway(1).is_none());
+        let mut heli = HeliPush::default();
+        heli.step(&mut props.foliage, Vec3::ZERO, 1.0);
+        let pool = props.foliage.clone();
+        props.blow(&pool, 0.1);
+        let (sway, push) = props.sway(1).cloned().unwrap();
+        assert!(push > 0.0);
+        assert_eq!(sway.bones.len(), 1);
+        assert_eq!((sway.bones[0].0, sway.bones[0].1), (2, 0.2));
+        let s = sway.bones[0].2;
+        assert!((0.0..1.0).contains(&s.x) && (0.0..1.0).contains(&s.z));
+        // The same entity draws the same seeds.
+        assert_eq!(
+            m2_engine::wind_sway::Sway::bind(&[0x30], &[(0x30, 0.2)], &mut seeds(1))
+                .unwrap()
+                .bones[0]
+                .2,
+            s
+        );
+        // Its clocks gain the step; the swaying bone turns, the rest stay.
+        props.blow(&pool, 0.25);
+        let (later, _) = props.sway(1).cloned().unwrap();
+        assert!((later.clocks.0[0] - sway.clocks.0[0] - 0.25).abs() < 1e-6);
+        let pose = later.pose(&skeleton, push);
+        assert_ne!(pose.0[2].rotation, Quat::IDENTITY);
+        assert_eq!(pose.0[1].rotation, Quat::IDENTITY);
+        // Gone from view: dropped.
+        props.shown.clear();
+        props.blow(&pool, 0.1);
+        assert!(props.sway(1).is_none());
+    }
 
     /// Models of props left far behind are freed and wait to load again;
     /// one with a prop near, or one in play (knocked loose), is kept.
@@ -3482,8 +4091,10 @@ mod tests {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
                 breakup: None,
+                sent_off: None,
                 members: Vec::new(),
                 gate: None,
+                wind: None,
             })
         };
         // Near, far, and far but knocked loose.
@@ -3572,8 +4183,10 @@ mod tests {
                     gpu: crate::npc::tests::empty_model(),
                     collision: None,
                     breakup: None,
+                    sent_off: None,
                     members: Vec::new(),
                     gate: None,
+                    wind: None,
                 }),
             );
             props.levels.insert(model, level);
@@ -3596,6 +4209,30 @@ mod tests {
     /// nobody's way meanwhile; shut, it swings back and stands in the way
     /// again once shut. One not shown can't be opened; one never opened
     /// isn't shut.
+    /// A blast pushes the points gone off now, and goes on pushing new
+    /// pieces for a second (0x8215C560, +0x238 = 1.0).
+    #[test]
+    fn a_blast_pushes_points_and_lasts_a_second() {
+        let mut props = Props::default();
+        props.points.entry(1).or_default().push((
+            0,
+            0,
+            Mat4::from_translation(Vec3::X * 5.0),
+            Vec3::ZERO,
+        ));
+        props.blast(BlastPush {
+            at: Vec3::ZERO,
+            radius: 10.0,
+            force: 4.0,
+        });
+        let v = props.points[&1][0].3;
+        assert!(v.x > 0.0 && v.y > 0.0, "{v}");
+        props.advance(0.5);
+        assert_eq!(props.blasts.len(), 1);
+        props.advance(0.5);
+        assert!(props.blasts.is_empty());
+    }
+
     #[test]
     fn a_gate_swings_open_and_shut_out_of_the_way() {
         let mut physics = Physics::new();
