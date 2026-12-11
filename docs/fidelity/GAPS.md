@@ -504,6 +504,21 @@ and the limp-body camera (#721). Still invented: `hold_ragdolls_together`
 shape the pose but do not hold the joints together (worst stretch 0.12 m).
 The mapping of Havok's position motor onto rapier is inferred.
 
+**Update 2026-12-10.** The joint hold is gone. Its cause was one bone: the
+spine link between hips and chest (node 0x66A26CFF) has no mass in the
+asset, so rapier gave it infinite mass and the solver could not hold
+the joints on either side of it. The 360's ragdoll builder (0x8218F980)
+looks that bone up by name and gives its body 20 kg (0x820BB204)
+before the ragdoll enters the world; the port now does the same
+(`RagdollBone::built_mass`). With no hold, a blast's throw opens no
+joint past 0.24 m (8.7 m before), and a body lying still settles at
+0.001 m (0.75 m before; `examples/ragdollcheck.rs`). The whole body is
+20 kg heavier, so a blast lifts the hips to 3.76 m instead of 4.84 m
+(Xenia: 1.6-2.9 m). Found in the same builder and not ported yet:
+Havok's constraint-tree inertia pass (factor 1.5), and, per body, a
+quality setting, 50 m/s and 4 rad/s speed limits and 0.3/0.4 damping
+values, all read by Havok field position and so inferred.
+
 ### A7
 
 **Root motion vs. code-driven movement** · Unknown pending investigation ·
@@ -1349,7 +1364,6 @@ and the `STILL` standing test, all on `main`.
 - Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46); #1066 replaces it).
 
 **Ragdolls and falls**
-- `hold_ragdolls_together` joint hold, 0.02 m slack (#725, #737, #738).
 - Spawned people snap to the ground instead of falling from where they
   are created (#727, #729); #735 ports the 360's drop.
 - Collapse knockdown: tested against the building's model box, not its
