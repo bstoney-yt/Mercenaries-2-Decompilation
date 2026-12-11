@@ -9244,6 +9244,34 @@ impl People {
                 .count()
     }
 
+    /// A retry load's transients (`World_RemoveTransients`, 0x82211670):
+    /// every passer-by goes, those about and those put out still to come
+    /// in, as the 360 removes every object its people placer made (flag
+    /// 0x40, set at 0x8226C3C4). Returns how many went.
+    pub fn remove_walkers(&mut self, physics: &mut Physics) -> usize {
+        // Those put out and not yet in (one in keeps its placed entry).
+        let mut gone = self
+            .placed
+            .iter()
+            .filter(|(s, _)| is_walker(s.entity) && !self.active.contains(&s.entity))
+            .count();
+        self.placed.retain(|(s, _)| !is_walker(s.entity));
+        let (active, following) = (&mut self.active, &mut self.following);
+        self.npcs.retain(|n| match n.spawn {
+            Some(id) if is_walker(id) => {
+                if let Some(doll) = n.ragdoll {
+                    physics.remove_ragdoll(doll);
+                }
+                active.remove(&id);
+                following.remove(&id);
+                gone += 1;
+                false
+            }
+            _ => true,
+        });
+        gone
+    }
+
     /// A passer-by the people placer put out: they come in as a spawn.
     pub fn place_walker(&mut self, s: SpawnPoint) {
         self.placed.push((s, 0.0));
@@ -11013,6 +11041,49 @@ pub(crate) mod tests {
         people.update(&mut physics, &[], Vec3::ZERO, None, dt);
         assert!(people.npcs.is_empty(), "not back on the old spot");
         assert_eq!(people.walkers_out(), 0);
+    }
+
+    // A retry load takes every passer-by, those about and those still to
+    // come in, and leaves the layers' people (`World_RemoveTransients`
+    // 0x82211670 removes what the placer marked, 0x8226C3C4).
+    #[test]
+    fn a_retry_load_takes_the_passers_by_and_leaves_the_layers_people() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("Civ Casual (male)", true));
+        let base = m2_engine::world::WALKER_BASE;
+        let walker = |e: u32, x: f32| SpawnPoint {
+            list: vec![("Civ Casual (male)".into(), 0x6e44, 1.0)],
+            ..spawn(e, "walker", x)
+        };
+        people.place_walker(walker(base, 10.0));
+        people.walker_cap = 1;
+        let laid = SpawnPoint {
+            list: vec![("Civ Casual (male)".into(), 0x6e44, 1.0)],
+            ..spawn(0x1234, "layer", 12.0)
+        };
+        let dt = 1.0 / 60.0;
+        people.update(
+            &mut physics,
+            std::slice::from_ref(&laid),
+            Vec3::ZERO,
+            None,
+            dt,
+        );
+        // One more put out, still to come in.
+        people.place_walker(walker(base + 1, 14.0));
+        assert_eq!(people.walkers_out(), 2);
+        assert_eq!(people.npcs.len(), 2, "the passer-by and the layer's");
+        assert_eq!(people.remove_walkers(&mut physics), 2);
+        assert_eq!(people.walkers_out(), 0);
+        assert_eq!(
+            people
+                .npcs
+                .iter()
+                .filter_map(|n| n.spawn)
+                .collect::<Vec<_>>(),
+            [0x1234]
+        );
     }
 
     #[test]

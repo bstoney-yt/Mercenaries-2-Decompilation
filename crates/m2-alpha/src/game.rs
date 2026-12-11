@@ -3755,8 +3755,16 @@ impl Game {
     /// waves (0x8223B390) and the scripts' spawns among the transients
     /// (`World_RemoveTransients` 0x82211670) are the script side's
     /// (`ScriptWorld::reset_for_load`); its removals reach here as
-    /// `Command::Remove` ahead of this. Not ported: the engine's own
-    /// transients here (traffic, passers-by, debris). Logs what went.
+    /// `Command::Remove` ahead of this. The engine's own transients here
+    /// go too: the road traffic (made at 0x82265810) and the passers-by
+    /// (0x8226C3C4), each marked with flag 0x40 that the transients'
+    /// removal takes. She is put out of her seat first, so a road car
+    /// she drove goes with the rest (on the 360 she keeps her own flag
+    /// clear, 0x82211598, and a car is not under her). So do the wrecks'
+    /// chunks: the debris manager's pieces are marked as they start
+    /// (`Debris_Activate` 0x82209B40) and its pools emptied (0x8220A838).
+    /// Not ported: the hidden list's reset (0x8220A6E8; the alpha hides no
+    /// dead objects that way). Logs what went.
     pub fn reset_for_load(&mut self) {
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
@@ -3777,6 +3785,15 @@ impl Game {
             self.ride = None;
             self.on_foot = true;
         }
+        let cars = self.roads.remove_for_load(
+            &mut self.scene.vehicles,
+            self.scene.world.as_mut().map(|w| &mut w.physics),
+        );
+        let walkers = match &mut self.scene.world {
+            Some(w) => self.scene.people.remove_walkers(&mut w.physics),
+            None => 0,
+        };
+        let chunks = std::mem::take(&mut self.scene.chunks).len();
         let survival = std::mem::take(&mut self.combat.survival);
         self.combat.survival_beat = false;
         // The vehicles may be taken out below: their turrets' motion goes
@@ -3790,7 +3807,8 @@ impl Game {
             .map_or(0, crate::particles::ParticleDraw::drop_all);
         eprintln!(
             "load reset: {chased} pursuits given up, camera modifiers zeroed, seated {seated}, \
-             survival {survival}, {rounds} rounds and {effects} effects dropped"
+             survival {survival}, {rounds} rounds and {effects} effects dropped, \
+             {cars} road vehicles, {walkers} passers-by and {chunks} debris chunks removed"
         );
     }
 
@@ -8201,6 +8219,34 @@ fn release_turrets(
 
 #[cfg(test)]
 mod tests {
+
+    // A retry load takes the wrecks' chunks with the rest of the
+    // transients: the debris manager's pieces carry the transients' flag
+    // (`Debris_Activate` 0x82209B40) and its pools are emptied
+    // (0x8220A838) by `World_RemoveTransients` 0x82211670.
+    #[test]
+    fn a_retry_load_takes_the_wrecks_chunks() {
+        use m2_math::glam::Vec3;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut game = super::Game::new(
+            scene,
+            crate::camera::FlyCamera::looking_at(Vec3::new(0.0, 5.0, -10.0), Vec3::ZERO),
+        );
+        let chunk = crate::scene::Chunk {
+            model: 0x1234,
+            at: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            axis: Vec3::Y,
+            angle: 0.0,
+            spin: 0.0,
+            age: 1.0,
+            lasts: 20.0,
+        };
+        game.scene.chunks = vec![chunk; 3];
+        game.reset_for_load();
+        assert!(game.scene.chunks.is_empty());
+    }
 
     // A pursuit on: no new passers-by, whatever the zone wants (0x82266090).
     #[test]
