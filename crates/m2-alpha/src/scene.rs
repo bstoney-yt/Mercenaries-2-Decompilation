@@ -159,6 +159,12 @@ pub struct Rig {
     /// and melee handlers (the 360's event queue 0x83209A20, at most
     /// [`EVENTS_QUEUED`]; its readers match by name).
     pub posted: Vec<String>,
+    /// A weapon switch's events met and not yet taken: `stowweaponright`
+    /// or `stowweaponleft` (the weapon put away, 0x8228E250), and
+    /// `equipweaponright` or `equipweaponleft` (the next one taken up,
+    /// `Inventory_ResetPrimary`).
+    pub stowed: bool,
+    pub equipped: bool,
     /// A hero's: the name hashes of the clips of the hero's own group.
     pub own: Arc<HashSet<u32>>,
     /// A hero's: the name hashes of the clips only in the other heroes'
@@ -824,6 +830,8 @@ impl Rig {
                 animator: Animator::default(),
                 cues: Vec::new(),
                 posted: Vec::new(),
+                stowed: false,
+                equipped: false,
                 ..self.clone()
             });
         }
@@ -904,6 +912,8 @@ impl Rig {
             gait: Gait::Idle,
             cues: Vec::new(),
             posted: Vec::new(),
+            stowed: false,
+            equipped: false,
             time_scales: self.time_scales.clone(),
         })
     }
@@ -1036,6 +1046,8 @@ impl Rig {
             gait,
             cues: Vec::new(),
             posted: Vec::new(),
+            stowed: false,
+            equipped: false,
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
@@ -1080,6 +1092,8 @@ impl Rig {
             animator: Animator::default(),
             cues: Vec::new(),
             posted: Vec::new(),
+            stowed: false,
+            equipped: false,
             ..self.clone()
         };
         rig.set_gait(Gait::Idle);
@@ -1106,6 +1120,9 @@ impl Rig {
             if self.posted.len() < EVENTS_QUEUED
                 && let Some(ev) = self.clips.get(c).and_then(|c| c.clip.events.get(e))
             {
+                let name = ev.name.to_ascii_lowercase();
+                self.stowed |= name.starts_with("stowweapon");
+                self.equipped |= name.starts_with("equipweapon");
                 self.posted.push(ev.name.clone());
             }
         }
@@ -4268,8 +4285,6 @@ impl Scene {
                 .map_or(ANY, |k| set_of(&k.role));
             let gun = n.gun.as_ref().and_then(|g| gun_set(g.template));
             take(&mut n.rig, feet, false, heard, set, gun);
-            // No handler reads theirs yet.
-            n.rig.posted.clear();
         }
         out
     }

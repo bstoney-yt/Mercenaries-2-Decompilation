@@ -6465,11 +6465,13 @@ fn mission_for_screenshot(
         }
         // With --shop-check she buys and calls in every support item.
         if let Some(sc) = &mut shop_check {
-            let ashore = !link
-                .view()
-                .objectives
-                .iter()
-                .any(|o| o.contains("Land on the beach"))
+            // Ashore once the scripts have set her objectives and none is
+            // still the landing: at the start, before they set any, she is
+            // still at sea in the boat (#1069's run had her climb out
+            // there and swim).
+            let objectives = link.view().objectives;
+            let ashore = !objectives.is_empty()
+                && !objectives.iter().any(|o| o.contains("Land on the beach"))
                 && game.scene.player.as_ref().is_some_and(|p| p.landed);
             if let Some(i) = sc.step(game, &mut link, ashore, tick) {
                 intent = i;
