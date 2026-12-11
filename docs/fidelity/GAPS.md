@@ -31,7 +31,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P2](#p2) | Explosion push ported (rigid bodies and people); untemplated blasts' force invented | Behavioral | P3 | Footage |
 | [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
-| [M3](#m3) | On-foot camera rig ported; closest approach invented (clearance in #1056) | Visual | P3 | Footage |
+| [M3](#m3) | Done: on-foot camera rig, clearance and aim assist are the 360's | Visual | P3 | Footage |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
 | [A4](#a4) | Partitions ported (`partition.rs`); layered clips and soldiers' moving aim take `UpperBody` over `LowerBody`; no twist bone in the 360 (sweeps); the waist twist is only the no-sweep fallback | Animation/movement | P2 | Data, Ghidra |
 | [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
@@ -683,12 +683,12 @@ P2
 
 **On-foot camera** · Visual discrepancy · P3
 
-> **Status 2026-12-10: replaced.** The on-foot camera's place, look-at,
+> **Status 2026-12-11: done.** The on-foot camera's place, look-at,
 > stance offsets and their 0.85 easing are the 360's (0x824C5520,
-> 0x824C3158; `Player::foot_rig`, #920, [camera.md](camera.md)). What is
-> left: the closest approach `CAMERA_MIN` 0.6 m (#1056 ports the wall
-> clearance) and the aim assist (#1066). The text below is the original
-> finding.
+> 0x824C3158; `Player::foot_rig`, #920, [camera.md](camera.md)); its
+> clearance is the 360's nine-ray sweep with the 0.2 m floor in place of
+> the invented 0.6 m (`camera_clear`, from #1056), and the aim assist is
+> on main (#1066). The text below is the original finding.
 
 1. **Original:** *Unknown.* Vehicles read `CameraOffset` from their
    templates (recovered data; the field name was matched by hash). We
@@ -1404,16 +1404,18 @@ and the `STILL` standing test, all on `main`.
   arguments and the knockdown's stream are now from the 360 code.
 
 **Cameras**
-- Mouse look on the ragdoll and binocular cameras: a π rad/s turn counts
-  as a full stick push (#721, #724); a wheel notch is 0.25 s of zoom (#724).
-- Binoculars: no depth of field, scope sway or stepped zoom (#724).
-- Turret limits measured from the vehicle's heading and about level, not
-  from the turret base (#718); no limits on the M113 AA driver turret (#713).
-  The base is the turret record's `BoneYaw`/`BonePitch` node read from a
-  per-instance pose buffer (0x824C9198, 0x824296C0); whether the turret's
-  own aim is in that pose is not yet traced.
-- Vehicle cameras: no camera reset on R3 (#1140 ports it) and no in-car
-  view on d-pad right (#1141 ports it).
+- Mouse look on the ragdoll, binocular and scope cameras: a π rad/s turn
+  counts as a full stick push (#721, #724); a wheel notch is 0.25 s of
+  continuous zoom, or one zoom-in/out press on a stepped scope (#724).
+  The PC has no stick; these stand in for it.
+- The scope comes up as she aims (the 360 raises it on R3 with a scoped
+  gun in hand).
+- Turret camera limits: whether the turret's own aim is in the node pose
+  they are held about is inferred not to be (0x824C9198, 0x824296C0).
+- Scope aim offsets: the writer of her `RTHuman` +0x28/+0x2C, which the
+  scope camera adds to its view (0x82442D00), is not found; 0 is passed.
+- Camera clearance: which vehicles' riders are followed (0x824BDD50's
+  +0x208 count and +0x30 test) is inferred from who is drawn in a seat.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).

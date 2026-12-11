@@ -85,5 +85,32 @@ camera is pulled toward that point by the blocked length, eased by
 sixtieths (0.875 kept pulling in, 0.95 letting out), never closer than
 0.2 m. Ported on foot: `crates/m2-engine/src/camera_clear.rs`, which lists
 what is not ported (the body's own rays, the hold on an obstacle struck
-before, and the value it sets from the clear length). A vehicle's chase
-camera still uses the port's sphere sweep.
+before, and the value it sets from the clear length).
+
+Every camera class shares it (the base class's virtual, in all twelve
+camera vtables 0x820EC824..0x820F03CC). For a vehicle the point it sweeps
+from is 1.5 m over the rider it follows (0x824BDD50: a vehicle with a
+drawn rider; inferred) or, without one, where the camera's line first
+enters the vehicle's box (0x824BDB00: a point 1.5 x the camera's distance
+to the centre of mass along its forward axis, walked toward the centre in
+tenths). Ported: `camera_clear::body_point`, `Player::keep_chase_clear`
+(the vehicle and its turret and gun skipped, 0x824BC938).
+
+## Binoculars and scope
+
+The binocular camera (class 0x820EC8D8) is in
+`crates/m2-engine/src/binocular_camera.rs` with its provenance: look,
+limits, zoom, lens, eye. A gun's scope is the same camera with the scope's
+`WeaponScope` record (`MinZoomLevel`, `MaxZoomLevel`, `ZoomMultiplier`,
+`StartingZoom`, `bContinuous`; reader 0x823EF900, passed at 0x824366CC).
+
+- **Depth of field** (0x824BF700): from the distance `d` to where the
+  player slot's view ray last hit (+0x114, 0x8243B250; 200 m, read the next
+  frame), sharp from `d`/2, soft from 1.5 `d` to 3.5 `d`, by
+  `0.6 + 0.4 x` the zoom's share of its range. It is the view's own focus
+  while the camera is up; a script's `SetFocusParams` still wins.
+- **A shot's kick** (0x824BE280, message 0xD2E200D7 from the gun's fire
+  0x82283A10): `(r - 0.5) x 0.3 x 0.025` rad of yaw and 0.00375 rad up,
+  added outright on the next update.
+- **Aim offsets** (0x82442D00, scope only): her `RTHuman` +0x28/+0x2C turn
+  the drawn view only, within its limits. Their writer is not found.

@@ -50,10 +50,16 @@
 //!
 //! Aiming a gun with a scope (`WeaponScope`: the sniper rifles', the
 //! anti-material rifle's) shows the same screen with `bSniper` set, its
-//! "Sniper Scope" tree, at the scope's magnification (its
-//! `MinZoomLevel` to `MaxZoomLevel`; [`magnified`]), and she can fire
-//! through it (gap-list sweep; the screen's sniper tree not compared with
-//! footage: none found).
+//! "Sniper Scope" tree, and looks through the same camera with the
+//! scope's zoom in place of the binoculars' ([`Binoculars::with`]; the
+//! 360's `Binoculars` state with the scope's record, 0x824366CC): from
+//! its `StartingZoom`, held to `MinZoomLevel`..`MaxZoomLevel`, stepped by
+//! `ZoomMultiplier` in a quarter second a press unless `bContinuous`.
+//! She can fire through it, each round kicking the view
+//! ([`m2_engine::binocular_camera::BinocularCamera::kick`]). Binoculars
+//! and scope set the depth of field round what their view ray last hit
+//! (0x824BF700). The screen's sniper tree is not compared with footage
+//! (none found).
 
 use m2_engine::binocular_camera::{BINOCULARS, BinocularCamera, ZoomParams};
 
