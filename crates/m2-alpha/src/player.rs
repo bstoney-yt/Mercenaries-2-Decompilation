@@ -3238,7 +3238,14 @@ mod tests {
             stick: Some([0.0, 0.0, 0.0]),
         };
         for _ in 0..60 {
-            p.chase(turned, rig, Vec2::ZERO, 10.0, drive, 1.0 / 60.0);
+            p.chase(
+                turned,
+                rig,
+                Vec2::ZERO,
+                turned.transform_vector3(Vec3::Z) * 10.0,
+                drive,
+                1.0 / 60.0,
+            );
         }
         assert!((p.yaw - 2.0).abs() < 0.6 * 0.05, "{}", p.yaw);
         // A look on the stick ends it: it stays where she turns it.
@@ -3247,7 +3254,14 @@ mod tests {
             stick: Some([0.5, 0.0, 0.0]),
         };
         let at = p.yaw;
-        p.chase(turned, rig, Vec2::new(0.01, 0.0), 10.0, looking, 1.0 / 60.0);
+        p.chase(
+            turned,
+            rig,
+            Vec2::new(0.01, 0.0),
+            turned.transform_vector3(Vec3::Z) * 10.0,
+            looking,
+            1.0 / 60.0,
+        );
         assert!((p.yaw - (at + 0.01)).abs() < 1e-5, "{}", p.yaw);
         // On foot again, the crosshair sits a little higher still.
         p.chase_target = None;
