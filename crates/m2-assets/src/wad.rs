@@ -215,6 +215,15 @@ impl Block {
     pub fn stored_len(&self) -> u64 {
         u64::from(self.stored_sectors) * SECTOR_SIZE
     }
+
+    /// Its read priority, 0 to 15, lower read first: bits 8-11 of the u16
+    /// after the decoded size (from the 360 code: `ReadReq_Init` 0x82849848
+    /// copies the block's 4-bit priority into the read request, which
+    /// `ResMgr_StartReads` 0x82846768 orders by; from samples: it equals the
+    /// `_P###` of the block's path, 3 - its quality level).
+    pub fn priority(&self) -> u8 {
+        ((self.unk_sectors_hi >> 8) & 0xF) as u8
+    }
 }
 
 /// One asset table entry.
