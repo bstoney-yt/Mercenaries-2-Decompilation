@@ -150,6 +150,40 @@ vehicle someone rides is doing. Traced:
   for **50 s**; when it is a tank, the same event, then not again for
   **35 s**. The two waits run apart.
 
+### Smoke, fire and burning out (round 71)
+
+**The engine never maps health to smoke or fire directly.** It sends
+messages to the model's state machine, and the model's states (game
+data) start the particles. Traced:
+
+- **A part's own damage.** When a `NodeHealth` node's health falls to its
+  damaged-at value, it gets `DamageMsg` (0xC6507EE1). At 0 it gets
+  `DestroyMsg`. This is already in `node_health.rs`.
+- **Burning starts** (`Damage_ApplyToHealth` 0x822889F8). The trigger is
+  a hit that carries the whole object's health from above its
+  `TickDamage` `DamageThresh` to below it. Then:
+  1. It makes the `RtTickDamage` record (store 0x8365757C) with `Damage`
+     and `TickLength` and a clock at 0 (0x8228D138).
+  2. It posts `DamageMsg` to the node `TickDamage.NodeName` (default
+     0x765CD254) on the model state-machine queue 0x83232DB0.
+  On a car this is the hood: its `DamagedState` starts
+  `global_particle_fire_carhood`. This confirms what
+  `vehicle_damage.rs` took from the data.
+- **Burning out.** Each frame `RtComponents_FrameStep` 0x8240ADF8 adds the
+  frame time. Each `TickLength` it deals `Damage`, until the object
+  dies. Time to explode with health h left at the catch:
+  ceil(h ÷ `Damage`) × `TickLength` (`durability.rs` `BurnDown`).
+- **The wreck.** The death (0x82289F40) sends `DestroyMsg`. The wreck's
+  state starts the smoke, as the model data says.
+- **Repair** (0x8222C9B8) uses the `RtTickDamage` store. **Inferred:** it
+  removes the record, which stops the burning.
+- The crew's health lines (above) are voice only. They do not drive
+  any effect.
+
+So the smoke and fire thresholds are per template, in the data:
+`NodeHealth` damaged-at values, `TickDamage.DamageThresh`, and the model
+state machines. The port reads all of these.
+
 ### Vehicle class (`Object_VehicleClass`, 0x82255118)
 
 From the object's tags (table 0x83653C4C). The first decisive tag wins.
@@ -213,6 +247,25 @@ whether something reaches it another way; nothing was found. So a building's col
 collapse the port already has (`destruct.rs`) comes from the death
 path. `ArmorHintEnum` on the type hint is an AI hint, not a damage
 scale.
+
+## Port today (2026-12-09)
+
+- Fire areas (items 1 and 2): `m2-engine` `fire` and `m2-alpha`
+  `Combat::start_fires` / `burn`. Every template an effect sets off, and
+  what its links set off, that has an `Ignitor` becomes a fire area at
+  its place: for its effect's run when that deletes itself, while its
+  source keeps calling when held, for good otherwise; one on a vehicle
+  follows it. Each step it burns her on foot, people and unwrecked
+  vehicles inside its box and radius, at most 32, by the table's `Fire`
+  cell. In the port today that is the wrecks' and the spent
+  explosives' held fires (`global_particle_firemediumsmoke_vehicle_box_flame`,
+  `global_particle_firesmall`) and any blast or state effect whose
+  links reach a fire template.
+- Inferred: a person's nearest point is on the line from feet to 1.8 m
+  up; a vehicle's on its box; bodies are gathered her first, then
+  people, then vehicles.
+- Not yet: props and buildings burning (`Flammable` is read), parts
+  checked one by one, the chatter (item 3).
 
 ## Port checklist
 

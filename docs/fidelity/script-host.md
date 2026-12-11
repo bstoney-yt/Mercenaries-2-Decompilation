@@ -15,7 +15,8 @@ the names now given to these functions in the project's Ghidra database
 (2026-12-01).
 
 The event system the scripts wait on has its own page,
-[script-events.md](script-events.md). The port's versions are `m2-game`
+[script-events.md](script-events.md); module loading and the helpers
+natives use are in [script-modules.md](script-modules.md). The port's versions are `m2-game`
 `script.rs`, `library.rs` and `savedata.rs`.
 
 ## The script system (recovered code)
@@ -134,7 +135,8 @@ order:
 - Each run makes one incremental step of size 25 + 75 x
   max(0, (count - avg) / avg).
 - It also runs after every third module run, when the counter is above 0.
-- Which code sets the counter is not traced.
+- The Lua allocator sets the counter to 6 on every new block
+  ([script-modules.md](script-modules.md)).
 
 ## The save text (recovered code)
 
@@ -192,6 +194,8 @@ helpers stop needing them.
 - Which three standard libraries are opened (0x827E3518, 0x827E4110,
   0x827E6440): likely base, string and table, given which globals the
   scripts use. That is inferred.
-- Who sets the GC counter 0x8313438C.
-- The script resources' load steps (0x82306420, 0x82306B70) and what
-  `_SYS._IMPORT` does with its two arguments.
+- Where the GC counter 0x8313438C counts down (the allocator 0x82309EE0
+  sets it to 6).
+- What `_SYS._IMPORT` does with its two arguments. The script modules'
+  load steps (0x82306420, 0x82306B70) are in
+  [script-modules.md](script-modules.md).
