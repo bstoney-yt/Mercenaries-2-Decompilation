@@ -104,6 +104,7 @@ pub mod pursuit_units;
 pub mod ragdoll_camera;
 pub mod ragdoll_launch;
 pub mod reporters;
+pub mod read_order;
 pub mod reverb;
 pub mod road_driver;
 pub mod road_graph;
