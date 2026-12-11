@@ -2497,6 +2497,9 @@ pub struct Combat {
     pub last_push: Option<m2_engine::durability::BlastPush>,
     /// Where blasts went off in the last step.
     pub went_off: Vec<Vec3>,
+    /// Which blast each of [`went_off`](Self::went_off) was, where known
+    /// (the world wears by its template's own `Explosive` and column).
+    pub went_off_as: Vec<Option<Blasted>>,
     /// The island's explosives whose models enter a state this step, to
     /// show what it starts: (placed object, state name hash).
     pub explosive_states: Vec<(usize, u32)>,
@@ -3073,6 +3076,7 @@ impl Default for Combat {
             last_blast: None,
             last_push: None,
             went_off: Vec::new(),
+            went_off_as: Vec::new(),
             explosive_states: Vec::new(),
             struck: Vec::new(),
             picked: Picked::default(),
@@ -4451,6 +4455,7 @@ impl Combat {
             self.hurt_player(f, fell.damage, None);
         }
         self.went_off.clear();
+        self.went_off_as.clear();
         self.struck.clear();
         self.part_blasts(f);
         if let Some(i) = self.wreck_due.take()
@@ -9253,6 +9258,7 @@ impl Combat {
 
     /// A blast's fire, smoke and sound, `size` times a grenade's.
     fn burst(&mut self, at: Vec3, size: f32, of: Option<Blasted>) {
+        self.went_off_as.push(of);
         self.blasts += 1;
         self.last_blast = Some(at);
         self.went_off.push(at);
@@ -9719,6 +9725,7 @@ impl Combat {
         self.blasts += 1;
         self.last_blast = Some(at);
         self.went_off.push(at);
+        self.went_off_as.push(Some(Blasted::Named(fx::BOMB)));
         self.sounds.push(Sound::Bomb {
             at,
             of: Some(Blasted::Named(fx::BOMB)),
@@ -9810,6 +9817,7 @@ impl Combat {
         self.blasts += 1;
         self.last_blast = Some(at);
         self.went_off.push(at);
+        self.went_off_as.push(of);
         self.sounds.push(if radius >= BOMB.0 {
             Sound::Bomb { at, of }
         } else {
@@ -9895,6 +9903,7 @@ impl Combat {
         push: Option<m2_engine::durability::BlastPush>,
     ) {
         self.went_off.push(at);
+        self.went_off_as.push(Some(Blasted::Named(fx::FINAL)));
         self.sounds.push(Sound::Explosion {
             at,
             of: Some(Blasted::Named(fx::FINAL)),
