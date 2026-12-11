@@ -167,6 +167,11 @@ pub struct Rig {
     /// A person's: the on-foot table's clip for them of each generic
     /// clip the alpha names ([`Rig::for_character`]), by name hash.
     pub theirs: Arc<HashMap<u32, u32>>,
+    /// A person's: their standing mode's second idle and fidget (the
+    /// upright node's entries 12 and 13, [`crate::held::SETTLED_HANDLE`]
+    /// and [`crate::held::FIDGET_HANDLE`]) as the on-foot table gives
+    /// them ([`Rig::for_character`]).
+    pub standing: [Option<usize>; 2],
     /// A hero's: the clip the hero aims with ([`Rig::set_aim_clip`]),
     /// which the weapons' grip and the aim's hands are read from. `None`:
     /// the aim clip by name.
@@ -713,6 +718,19 @@ pub enum Carry {
     Aim,
 }
 
+/// A rig's standing clips ([`Rig::standing`], indices into its clips)
+/// in a rig rebound to another skeleton ([`Rig::for_skeleton`]), whose
+/// clips are the ones that bound, renumbered (`moved`: old index to new):
+/// each one kept by its new index, one that didn't bind dropped. The old
+/// rig's indices mean nothing in the new set (a 39-clip person rig was
+/// given index 831 of the people's full set and panicked).
+fn rebound_standing(
+    standing: [Option<usize>; 2],
+    moved: &std::collections::HashMap<usize, usize>,
+) -> [Option<usize>; 2] {
+    standing.map(|s| s.and_then(|i| moved.get(&i).copied()))
+}
+
 impl Rig {
     /// Reads model `hash`'s skeleton and every clip that fits it. For a
     /// `hero` other than Jennifer, the gaits come from the clips everyone shares and the
@@ -829,6 +847,8 @@ impl Rig {
             .copied()
             .chain(fight.all())
             .chain(sweeps)
+            // Their standing mode's second idle and fidget go along.
+            .chain(self.standing.into_iter().flatten())
             .collect();
         wanted.sort_unstable();
         wanted.dedup();
@@ -875,6 +895,7 @@ impl Rig {
             own: Default::default(),
             foreign: Default::default(),
             theirs: self.theirs.clone(),
+            standing: rebound_standing(self.standing, &moved),
             aim_clip: None,
             barrel: self.barrel,
             scripted: None,
@@ -937,6 +958,17 @@ impl Rig {
             }
         }
         rig.theirs = Arc::new(theirs);
+        // Their standing mode's second idle and fidget, by handle (as
+        // hers, [`crate::held::Moves`]).
+        rig.standing = [
+            crate::held::SETTLED_HANDLE,
+            m2_assets::name_hash(crate::held::FIDGET_HANDLE),
+        ]
+        .map(|h| {
+            m2_assets::animation_table::handle_clip(on_foot, h, who, class, |c| index(c).is_some())
+                .filter(|p| p.clip != m2_assets::animation_table::NO_ANIMATION)
+                .and_then(|p| index(p.clip))
+        });
         // As hers: no hand on the barrel of a pistol.
         rig.barrel = !pistol;
         rig.sweeps = Default::default();
@@ -1007,6 +1039,7 @@ impl Rig {
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
+            standing: [None; 2],
             aim_clip: None,
             barrel: true,
             scripted: None,
@@ -1026,6 +1059,7 @@ impl Rig {
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
+            standing: [None; 2],
             aim_clip: None,
             barrel: true,
             scripted: None,
@@ -1828,6 +1862,21 @@ pub fn scripts_find(
 /// scripts have ([`Scene::script_owned`]).
 pub fn layers_may_build(script_owned: &std::collections::HashSet<u32>, entity: u32) -> bool {
     !script_owned.contains(&entity)
+}
+
+/// A vehicle's turrets' motion between steps, kept beside it
+/// ([`crate::combat::Combat::turret_motion`], by its index) rather than in
+/// [`ParkedVehicle`], so a vehicle made anywhere needs none of it.
+#[derive(Clone, Debug, Default)]
+pub struct TurretMotion {
+    /// Each aimer's pitch rate, and its main gun's, radians a second: the
+    /// 360's pitch spring's state ([`m2_engine::vehicle::pitch_spring`]).
+    pub aim_rates: Vec<f32>,
+    pub gun_rate: f32,
+    /// Which of its turrets ([`m2_engine::VehicleSpec::aimers`]) were let
+    /// go and are turning back to centre
+    /// ([`m2_engine::vehicle::Aimer::centre`]).
+    pub centring: Vec<bool>,
 }
 
 /// A vehicle to drive: what it is, its model, and its body once placed.
@@ -5103,6 +5152,24 @@ mod tests {
         assert_eq!(at(4, 30.0), (3, Some(1)));
         // Inside the wake margin (300 to 307 m) and awake: band 1, level 3.
         assert_eq!(at(3, 304.0), (1, Some(3)));
+    }
+
+    // A rig rebound to another skeleton keeps its standing clips by their
+    // new places in its smaller set, and drops one that didn't bind: never
+    // the old set's index (#1271's crash: clip 831 of 39).
+    #[test]
+    fn a_rebound_rig_renumbers_its_standing_clips() {
+        let moved: std::collections::HashMap<usize, usize> =
+            [(4, 0), (831, 12), (900, 38)].into_iter().collect();
+        assert_eq!(
+            super::rebound_standing([Some(831), Some(5)], &moved),
+            [Some(12), None]
+        );
+        assert_eq!(
+            super::rebound_standing([None, Some(900)], &moved),
+            [None, Some(38)]
+        );
+        assert_eq!(super::rebound_standing([None, None], &moved), [None, None]);
     }
 
     fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {

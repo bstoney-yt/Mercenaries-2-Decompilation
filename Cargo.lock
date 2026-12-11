@@ -2763,6 +2763,7 @@ dependencies = [
  "anyhow",
  "m2-assets",
  "m2-runsum",
+ "png",
  "serde",
  "serde_json",
 ]

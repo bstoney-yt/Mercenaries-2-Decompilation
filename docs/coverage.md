@@ -218,30 +218,40 @@ Ratings follow [FEATURES.md](FEATURES.md) and
 code. Each rating starts with one of those three words (the progress
 site reads it and refuses to build otherwise).
 
-| System | Rating | Main 360 entry points |
-|---|---|---|
-| Physics frame and substeps | ported | step 0x82152E20; deferred impulses 0x82644F18; activate 0x8261EEB0 |
-| Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 |
-| Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 |
-| Hijack | ported | 0x82332370, 0x82332750 |
-| On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0; people's frame 0x8217B628; clip-driven moves 0x82179F40 ([locomotion.md](fidelity/locomotion.md)) |
-| Camera | partial | pad camera 0x8285A770, 0x8285A060 |
-| Melee | partial | 0x822D2348, 0x8222A828 |
-| Ragdoll and get-up | partial | crash toss 0x82428658; get-up not ported |
-| Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458; fire cycle, rounds and hits in [weapons.md](fidelity/weapons.md) (0x82284678, 0x82283A10, 0x82297C00, 0x82296940, 0x8228BFA8) |
-| Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 |
-| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress; minds, percepts and goals in [ai-minds.md](fidelity/ai-minds.md) (0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258, 0x822CFCB0) |
-| Pursuits and faction standing | partial: clock ported; standing runs through the game's own scripts; level and timer adjustments in draft #1204; skirmishes mapped, dormant in shipped play ([factions.md](fidelity/factions.md)) | 0x822371F8, 0x82239AD0, 0x82238020; skirmishes 0x8223CAE8 |
-| Traffic and civilians | ported | 0x822639A0, 0x82266090 |
-| Hibernation | ported: wake radius (1.2 x `Distance`, 100 m without a record, placed records first, 7 m margin, flat), the pending wake queue with its budget and watchdog, attached objects following their parent, the components' ready checks (a vehicle waits for its model to be read), `GetHibernationDistance` -1 without a record (#1225, #1226, #1229, #1160, claude/hibernation-ported); per-viewer radii only for co-op (parked) ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; can wake 0x8225A368; managers 0x82405920; hibernate 0x82259B78; cell grid 0x82279920 |
-| World streaming | partial: quality-band rule and distances ported (`population::quality_band`); read order and caps mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 |
-| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (all 1,576 cited, goal readers and filters in [lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md); each native's engine callees in [lua-native-calls.md](fidelity/lua-native-calls.md); events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts |
-| Economy, shops, support, strikes | ported | run by the scripts through the natives above |
-| UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) |
-| Saves and profile | ported; slots and steps mapped ([fidelity/save-slots.md](fidelity/save-slots.md)) | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |
-| Music and sound triggers | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 |
-| Renderer effects (sky, particles) | partial | atmosphere 0x821B5608; particles 0x821E3F38 |
-| Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF |
+"Port queue" lists what stands between a system and ported: ranks in the
+[ranked port queue](fidelity/GAPS.md#ranked-port-queue-2026-12-05-after-mapping-finished)
+and pull requests (`#123`). The progress site recounts on every merge to
+main: once every rank listed is done and every PR merged, a partial or
+missing system shows as ported, and once some are, a missing one shows as
+partial. The site never lowers a rating written here, and a system with
+an empty cell keeps the rating written here. Keep the cell complete: a
+known gap with no rank or PR belongs in the rating text, not here, and
+the system then needs a hand edit to reach ported.
+
+| System | Rating | Main 360 entry points | Port queue |
+|---|---|---|---|
+| Physics frame and substeps | ported | step 0x82152E20; deferred impulses 0x82644F18; activate 0x8261EEB0 |  |
+| Vehicle drive (cars, tanks) | partial | engine and gears 0x821A0528, push 0x8219C518, steer 0x821A020C, tyres 0x8219C118, tank 0x821A49E8 | 24, 25, 35 |
+| Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | 26, 27, #819 |
+| Hijack | ported | 0x82332370, 0x82332750 | 21 |
+| On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0; people's frame 0x8217B628; clip-driven moves 0x82179F40 ([locomotion.md](fidelity/locomotion.md)) | 8, 9, 15, 36 |
+| Camera | partial | pad camera 0x8285A770, 0x8285A060 |  |
+| Melee | partial | 0x822D2348, 0x8222A828 | 10, 20 |
+| Ragdoll and get-up | partial | crash toss 0x82428658; get-up not ported | 23 |
+| Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458; fire cycle, rounds and hits in [weapons.md](fidelity/weapons.md) (0x82284678, 0x82283A10, 0x82297C00, 0x82296940, 0x8228BFA8) | 1, 2, 3, 11, 16, 17, 18 |
+| Explosions and destruction | partial | rigid push 0x8215CBC8; part damage 0x82399040 |  |
+| Soldier AI | partial | soldier step 0x822B3130; planner 0x822EA9A8 (ported, not yet called); combat mover in progress; minds, percepts and goals in [ai-minds.md](fidelity/ai-minds.md) (0x822F8270, 0x822D9C10, 0x822DDF50, 0x822D0258, 0x822CFCB0) | 4, 5, 6, 7 |
+| Pursuits and faction standing | partial: clock ported; standing runs through the game's own scripts; level and timer adjustments ported (#1204); skirmishes mapped, dormant in shipped play ([factions.md](fidelity/factions.md)) | 0x822371F8, 0x82239AD0, 0x82238020; skirmishes 0x8223CAE8 | 12, 14 |
+| Traffic and civilians | ported | 0x822639A0, 0x82266090 | 13 |
+| Hibernation | ported: wake radius (1.2 x `Distance`, 100 m without a record, placed records first, 7 m margin, flat), the pending wake queue with its budget and watchdog, attached objects following their parent, the components' ready checks (a vehicle waits for its model to be read), `GetHibernationDistance` -1 without a record (#1225, #1226, #1229, #1160, claude/hibernation-ported); per-viewer radii only for co-op (parked) ([hibernation.md](fidelity/hibernation.md)) | frame update 0x8225AE18; wake 0x8225A6F0; can wake 0x8225A368; managers 0x82405920; hibernate 0x82259B78; cell grid 0x82279920 | 29 |
+| World streaming | partial: quality-band rule and distances ported (`population::quality_band`); read order and caps mapped, not ported ([streaming.md](fidelity/streaming.md)) | resource manager pump 0x82847740, start reads 0x82846768; loading wait 0x8220FEC8; object model levels 0x8226D6B0, quality band 0x8285B030 | 30 |
+| Missions and Lua natives | partial | natives 0x82300000-0x8235FFFF (all 1,576 cited, goal readers and filters in [lua-goals-event-queues-and-object-filters.md](fidelity/lua-goals-event-queues-and-object-filters.md); each native's engine callees in [lua-native-calls.md](fidelity/lua-native-calls.md); events in [script-events.md](fidelity/script-events.md), host in [script-host.md](fidelity/script-host.md), witness reports in [reporters.md](fidelity/reporters.md), every native against the port in [lua-natives.md](fidelity/lua-natives.md)); the mission logic itself is in the scripts | 22, 34 |
+| Economy, shops, support, strikes | ported | run by the scripts through the natives above | 19 |
+| UI, HUD, PDA (Flash) | partial | GUI natives 0x8231D448, 0x8231E000; HUD runtime 0x82380448; HUD events in [hud.md](fidelity/hud.md) (factories 0x8234CD68-0x82350B80, kind vtables 0x820D974C) | 37 |
+| Saves and profile | ported; slots and steps mapped ([fidelity/save-slots.md](fidelity/save-slots.md)) | 0x8239B2F8, 0x8226F7A0, 0x8239D398 |  |
+| Music and sound triggers | partial | music 0x823633E8; sound 0x82366AC0, 0x823667A0 | 28 |
+| Renderer effects (sky, particles) | partial | atmosphere 0x821B5608; particles 0x821E3F38 |  |
+| Co-op and online | missing (parked) | EA SDK range 0x824D0000-0x8255FFFF |  |
 
 ## Pace
 
