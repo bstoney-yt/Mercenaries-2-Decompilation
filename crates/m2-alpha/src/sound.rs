@@ -275,6 +275,9 @@ pub struct GameAudio {
     /// nothing found for it); keys are read on a thread the first time one
     /// is heard ([`KeySounds::resolve`]).
     keys: HashMap<u32, Option<Arc<KeySounds>>>,
+    /// Each voice group's memory between starts, by (voice set, cue)
+    /// ([`GameAudio::voice_stream`]).
+    voice_memory: HashMap<(u32, u32), m2_assets::voice::VariantMemory>,
     /// The sounds playing on objects ([`GameAudio::object_sound`]): by
     /// object and cue hash, the voice (none for a cue not read yet: it
     /// starts once it is, if still wanted).
@@ -1497,6 +1500,7 @@ impl GameAudio {
                 rx
             }),
             keys: HashMap::new(),
+            voice_memory: HashMap::new(),
             on_objects: HashMap::new(),
             key_loads: channel(),
             key_asked: HashSet::new(),
@@ -1722,9 +1726,11 @@ impl GameAudio {
             eprintln!("ui sound: {cue} not found");
             return;
         }
+        // By the cue record's mode ([`KeySounds::start`]).
         let pick = self.random();
-        let i = ((pick * found.sounds.len() as f32) as usize).min(found.sounds.len() - 1);
-        let buffer = found.sounds[i].0.clone();
+        let Some(buffer) = found.start(pick).cloned() else {
+            return;
+        };
         let looped = named_loop(cue);
         eprintln!(
             "ui sound: {cue} ({:.2} s{}, the world's: {})",
@@ -1797,7 +1803,7 @@ impl GameAudio {
             }
         };
         let pick = self.random();
-        let Some(buffer) = found.pick(pick).cloned() else {
+        let Some(buffer) = found.start(pick).cloned() else {
             return;
         };
         let (gain, pitch) = found.started(self.random(), self.random());
@@ -1832,7 +1838,7 @@ impl GameAudio {
         for (guid, key) in waiting {
             self.on_objects.remove(&(guid, key));
             if let (Some(Some(found)), Some(place)) = (self.keys.get(&key).cloned(), at(guid))
-                && let Some(buffer) = found.pick(self.random()).cloned()
+                && let Some(buffer) = found.start(self.random()).cloned()
             {
                 let (gain, pitch) = found.started(self.random(), self.random());
                 let mut play = Play {
@@ -1969,6 +1975,53 @@ impl GameAudio {
         self.speak(voices, line.stream, at, falloff, line.volume, None);
     }
 
+    /// The stream line or group `cue` of voice set `table` plays for a
+    /// draw of 0 to 1, with its level, near and far distances and whether
+    /// it is heard from where it is said: a line's one stream, a group's
+    /// by its record's mode ([`m2_assets::voice::Group::pick_stream`]: in
+    /// order, at random by weight, or shuffled), remembered per cue
+    /// between starts as the 360's sound engine does.
+    fn voice_stream(
+        &mut self,
+        table: &m2_assets::CueTable,
+        cue: u32,
+        draw: f32,
+    ) -> Option<(u32, f32, f32, f32, bool)> {
+        if let Some(l) = table.lines.iter().find(|l| l.cue == cue) {
+            return Some((
+                l.stream,
+                l.volume,
+                l.min_distance,
+                l.max_distance,
+                l.is_positional(),
+            ));
+        }
+        let g = table.groups.iter().find(|g| g.cue == cue)?;
+        let memory = self.voice_memory.entry((table.hash, cue)).or_default();
+        let stream = g.pick_stream(memory, draw)?;
+        // The first few groups with a choice to make, for checking the
+        // modes in play.
+        static VARIANT_LOGS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if g.streams.len() > 1
+            && VARIANT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+        {
+            eprintln!(
+                "sound: voice group {cue:08x} of set {:08x}: {} variants ({:?}), plays stream {stream}",
+                table.hash,
+                g.streams.len(),
+                g.variation
+            );
+        }
+        Some((
+            stream,
+            g.volume,
+            g.min_distance,
+            g.max_distance,
+            g.is_positional(),
+        ))
+    }
+
     /// A person barks chatter line `cue` where `at` is: the cue is found in
     /// any resident voice set (from samples, a chatter table's line ids are
     /// cues of its people's voice set: `VZ Soldier`'s in set 0x467AAAD8),
@@ -1983,32 +2036,19 @@ impl GameAudio {
         let Some(voices) = self.voices.clone() else {
             return;
         };
-        let Some((streams, volume, near, far)) = voices.sets.iter().find_map(|t| {
-            let (volume, near, far) = t
-                .lines
-                .iter()
-                .find(|l| l.cue == cue)
-                .map(|l| (l.volume, l.min_distance, l.max_distance))
-                .or_else(|| {
-                    t.groups
-                        .iter()
-                        .find(|g| g.cue == cue)
-                        .map(|g| (g.volume, g.min_distance, g.max_distance))
-                })?;
-            Some((t.streams(cue)?, volume, near, far))
+        let draw = self.random();
+        let Some((stream, volume, near, far)) = voices.sets.iter().find_map(|t| {
+            self.voice_stream(t, cue, draw)
+                .map(|(s, v, n, f, _)| (s, v, n, f))
         }) else {
             return;
         };
-        if streams.is_empty() {
-            return;
-        }
-        let pick = ((self.random() * streams.len() as f32) as usize).min(streams.len() - 1);
         let falloff = Falloff {
             near: near.max(1.0),
             far: far.max(near + 1.0),
             exponent: None,
         };
-        self.speak(voices, streams[pick], Some(at), falloff, volume, None);
+        self.speak(voices, stream, Some(at), falloff, volume, None);
     }
 
     /// The hero says something about `remark`, now and then: a cue from
@@ -2069,25 +2109,11 @@ impl GameAudio {
             return self.say_from_bank(id, cue, hash, at);
         }
         let voices = self.voices.clone()?;
-        let (streams, volume, near, far, positional) = voices.sets.iter().find_map(|t| {
-            let (volume, near, far, positional) = t
-                .lines
-                .iter()
-                .find(|l| l.cue == hash)
-                .map(|l| (l.volume, l.min_distance, l.max_distance, l.is_positional()))
-                .or_else(|| {
-                    t.groups
-                        .iter()
-                        .find(|g| g.cue == hash)
-                        .map(|g| (g.volume, g.min_distance, g.max_distance, g.is_positional()))
-                })?;
-            Some((t.streams(hash)?, volume, near, far, positional))
-        })?;
-        if streams.is_empty() {
-            return None;
-        }
-        let pick = ((self.random() * streams.len() as f32) as usize).min(streams.len() - 1);
-        let stream = streams[pick];
+        let draw = self.random();
+        let (stream, volume, near, far, positional) = voices
+            .sets
+            .iter()
+            .find_map(|t| self.voice_stream(t, hash, draw))?;
         let seconds = voices.index.streams.get(stream as usize)?.seconds();
         let falloff = Falloff {
             near: near.max(1.0),
@@ -2119,11 +2145,13 @@ impl GameAudio {
     /// read has it.
     fn say_from_bank(&mut self, id: u32, cue: &str, hash: u32, at: Option<Vec3>) -> Option<f32> {
         self.take_voice_banks();
-        let Some((bank, sounds, volume, near, far, positional)) =
+        let draw = self.random();
+        let memory = &mut self.voice_memory;
+        let Some((bank, buffer, volume, near, far, positional)) =
             self.voice_banks.values().find_map(|b| {
-                let (sounds, volume, near, far, positional) = b.line(hash)?;
-                let sounds: Vec<SoundBuffer> = sounds.into_iter().cloned().collect();
-                Some((b.name.clone(), sounds, volume, near, far, positional))
+                // A group's take by its record's mode ([`VoiceBank::take`]).
+                let (sound, volume, near, far, positional) = b.take(hash, memory, draw)?;
+                Some((b.name.clone(), sound.clone(), volume, near, far, positional))
             })
         else {
             eprintln!(
@@ -2133,8 +2161,6 @@ impl GameAudio {
             );
             return None;
         };
-        let pick = ((self.random() * sounds.len() as f32) as usize).min(sounds.len() - 1);
-        let buffer = sounds[pick].clone();
         let seconds = buffer.seconds();
         let now = Instant::now();
         self.quiet_until = self
@@ -4145,6 +4171,7 @@ mod tests {
             exponent: 1.0,
             envelope: None,
             variants: vec![(table, stream, 1.0)],
+            variation: m2_assets::voice::Variation::Single,
         };
         m2_assets::CueTable {
             hash: table,
@@ -4156,6 +4183,7 @@ mod tests {
                 min_distance: 10.0,
                 max_distance: 1000.0,
                 streams: vec![(89, 1.0)],
+                variation: m2_assets::voice::Variation::Random,
             }],
             records: vec![
                 record("", 0),
