@@ -589,6 +589,23 @@ struct Voice {
     current: (f32, f32),
     /// Held where it is, silent ([`Mixer::hold`]).
     held: bool,
+    /// Its level as eased up towards its target ([`ease_source`]), from
+    /// its first mix on.
+    eased: Option<f32>,
+}
+
+/// A sound source's level eased towards `target` over `dt` seconds, as
+/// Pal's `PalSoundSource_Update` (0x8283CAB0) eases it: a rise of 0.1 or
+/// more closes at 10 times the gap per second; a smaller rise, or any
+/// fall, is taken at once. From the 360 code; that a new sound starts at
+/// its level, not from silence, is inferred.
+pub fn ease_source(level: f32, target: f32, dt: f32) -> f32 {
+    let gap = target - level;
+    if gap >= 0.1 {
+        (level + 10.0 * gap * dt).min(target)
+    } else {
+        target
+    }
 }
 
 /// Output frames over which a gain change glides.
@@ -734,6 +751,7 @@ impl Mixer {
             cursor: 0.0,
             current: (0.0, 0.0),
             held,
+            eased: None,
         });
         id
     }
@@ -875,6 +893,15 @@ impl Mixer {
             }
             let step = f64::from(v.play.buffer.rate) / f64::from(self.rate)
                 * f64::from(v.play.pitch.max(0.01) * pitches[v.play.category.index()]);
+            // Pal's source level rises no faster than its ease.
+            let peak = target.0.max(target.1);
+            let eased = v.eased.map_or(peak, |e| ease_source(e, peak, seconds));
+            v.eased = Some(eased);
+            let target = if peak > 0.0 {
+                (target.0 * eased / peak, target.1 * eased / peak)
+            } else {
+                target
+            };
             let (mut gl, mut gr) = v.current;
             // Gain changes glide over a few milliseconds instead of clicking.
             let ramp = frames.min(RAMP_FRAMES);
@@ -2440,6 +2467,18 @@ mod tests {
             m.reverb().map(|p| p.name.as_str()),
             Some("CITY_KG_LIGHT_REFLECTIONS")
         );
+    }
+
+    #[test]
+    fn a_sources_level_eases_up_and_drops_at_once() {
+        // A rise of 0.5 closes at 10 x the gap per second: 0.25 of it in
+        // 0.05 s.
+        assert!((ease_source(0.5, 1.0, 0.05) - 0.75).abs() < 1e-6);
+        // Never past the target.
+        assert_eq!(ease_source(0.5, 1.0, 1.0), 1.0);
+        // A rise under 0.1 is taken at once; so is any fall.
+        assert_eq!(ease_source(0.95, 1.0, 0.01), 1.0);
+        assert_eq!(ease_source(1.0, 0.2, 0.01), 0.2);
     }
 
     #[test]
