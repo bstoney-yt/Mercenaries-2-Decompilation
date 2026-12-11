@@ -133,48 +133,48 @@ start porting.
 | Native | Handler | Port | Script sites | Engine calls |
 |---|---|---|---|---|
 | `Sys.ToStringL` | 0x82344170 | stubbed | 666 | only binding helpers |
-| `Graphics.Atmosphere.SetValue` | 0x82318E40 | stubbed | 109 | 0x8224FF18 |
-| `Graphics.Atmosphere.SetColorValue` | 0x82318FA0 | stubbed | 78 | 0x82251298 |
+| `Graphics.Atmosphere.SetValue` | 0x82318E40 | implemented | 109 | 0x8224FF18 |
+| `Graphics.Atmosphere.SetColorValue` | 0x82318FA0 | implemented | 78 | 0x82251298 |
 | `Gui._MarkerRemove` | 0x8231BB20 | stubbed | 26 | 0x82382280 |
-| `Graphics.Atmosphere.Begin` | 0x82319248 | stubbed | 11 | 0x8224CF08 |
-| `Graphics.Atmosphere.End` | 0x82319288 | stubbed | 11 | 0x8224D650; 0x8224E440; 0x8224E500; 0x8224FF18 |
+| `Graphics.Atmosphere.Begin` | 0x82319248 | implemented | 11 | 0x8224CF08 |
+| `Graphics.Atmosphere.End` | 0x82319288 | implemented | 11 | 0x8224D650; 0x8224E440; 0x8224E500; 0x8224FF18 |
 | `Gui._MarkerAdd` | 0x8231AEE8 | stubbed | 11 | 0x823815D8 |
 | `Gui._MarkerAddDisc` | 0x8231B410 | stubbed | 5 | 0x823817E0 |
 | `Net.ConnectToServer` | 0x82328920 | stubbed | 5 | OnlineQueue_Post 0x822136D0 |
-| `Graphics.Atmosphere.GetValue` | 0x82318DA0 | stubbed | 3 | 0x8224F5D0 |
+| `Graphics.Atmosphere.GetValue` | 0x82318DA0 | implemented | 3 | 0x8224F5D0 |
 | `Gui._MarkerAdd3D` | 0x8231B5A8 | stubbed | 3 | 0x823815D8; 0x823F8370 |
 | `Gui._MarkerPulse` | 0x8231BB88 | stubbed | 3 | 0x82381EB0 |
-| `Graphics.GetShadowBaseDistance` | 0x823180A0 | stubbed | 2 | only binding helpers |
-| `Graphics.Monochrome.SetGradient` | 0x8231A1E0 | missing | 2 | 0x821F6D60 |
+| `Graphics.GetShadowBaseDistance` | 0x823180A0 | implemented | 2 | only binding helpers |
+| `Graphics.Monochrome.SetGradient` | 0x8231A1E0 | implemented | 2 | 0x821F6D60 |
 | `Gui.FindGuiLocation` | 0x8231ABA8 | stubbed | 2 | 0x82182FF8; 0x82184598; 0x821B9CF8; 0x823F8370 |
 | `Net.EnterLobby` | 0x82328830 | stubbed | 2 | OnlineQueue_Post 0x822136D0 |
 | `Net.GetHostName` | 0x823286C0 | stubbed | 2 | only binding helpers |
 | `Net.StartServer` | 0x82328AA0 | stubbed | 2 | OnlineQueue_Post 0x822136D0; 0x82447128 |
 | `Net.Stop` | 0x82328BC8 | stubbed | 2 | OnlineQueue_Post 0x822136D0 |
-| `Ai.DefaultGoal` | 0x82310190 | stubbed | 1 | 0x822D0108; 0x822D6510; 0x822D6648; 0x822F8FA0; 0x8230CC50; 0x8230F920; 0x8230FF60 |
-| `Ai.GetState` | 0x82311608 | stubbed | 1 | 0x822F8FA0; 0x8230FF60 |
-| `Graphics.Atmosphere.SetAmbientColor` | 0x82319648 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetAmbientCube` | 0x823196E0 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetBetaMieMultiplier` | 0x82319A38 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetBetaRayMultiplier` | 0x823199A8 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetExtinctionMultiplier` | 0x82319918 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetHenyeyGreensteinConst` | 0x82319AC8 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetInscatteringMultiplier` | 0x82319888 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetLightIntensity` | 0x82319488 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetTime` | 0x82319368 | stubbed | 1 | only binding helpers |
-| `Graphics.Atmosphere.SetTimeSpeed` | 0x823193F8 | stubbed | 1 | only binding helpers |
+| `Ai.DefaultGoal` | 0x82310190 | implemented | 1 | 0x822D0108; 0x822D6510; 0x822D6648; 0x822F8FA0; 0x8230CC50; 0x8230F920; 0x8230FF60 |
+| `Ai.GetState` | 0x82311608 | implemented | 1 | 0x822F8FA0; 0x8230FF60 |
+| `Graphics.Atmosphere.SetAmbientColor` | 0x82319648 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetAmbientCube` | 0x823196E0 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetBetaMieMultiplier` | 0x82319A38 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetBetaRayMultiplier` | 0x823199A8 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetExtinctionMultiplier` | 0x82319918 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetHenyeyGreensteinConst` | 0x82319AC8 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetInscatteringMultiplier` | 0x82319888 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetLightIntensity` | 0x82319488 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetTime` | 0x82319368 | implemented | 1 | only binding helpers |
+| `Graphics.Atmosphere.SetTimeSpeed` | 0x823193F8 | implemented | 1 | only binding helpers |
 | `Gui.OnShellLoaded` | 0x8231C598 | stubbed | 1 | 0x8237B1F8 |
 | `Gui._MarkerAddOld` | 0x8231B828 | stubbed | 1 | 0x823815D8 |
 | `Gui._MarkerAddTripwire` | 0x8231B230 | stubbed | 1 | 0x82381970 |
 | `Gui._MarkerHaltPulse` | 0x8231BC90 | stubbed | 1 | 0x82382068 |
-| `Human.Scrub` | 0x823258F8 | stubbed | 1 | 0x822567D0 |
+| `Human.Scrub` | 0x823258F8 | implemented | 1 | 0x822567D0 |
 | `Net.ApplyCachedFactionRelations` | 0x8232B210 | stubbed | 1 | 0x824A0598 |
 | `Net.EnterFriendsLobby` | 0x82328728 | stubbed | 1 | OnlineQueue_Post 0x822136D0 |
 | `Net.ExitFriendsLobby` | 0x823287B8 | stubbed | 1 | OnlineQueue_Post 0x822136D0 |
 | `Net.SendEvent_TeleportPlayerToHardPoint` | 0x82329D20 | stubbed | 1 | 0x8223B630; 0x823F8370; 0x8241E3D0; 0x8249D9A0 |
 | `Object.AddQualityRef` | 0x82333050 | ported (`script_shell.rs`; props read the held model at that level) | 1 | 0x82306EB8; ResReq_Submit 0x82847810; ResReq_SetAsset 0x828478A8; ResReq_SetLevel 0x82847968 |
-| `Pg.AchievementIsGranted` | 0x82338E50 | stubbed | 1 | only binding helpers |
-| `Pg.ResetSingletonDone` | 0x82335B80 | stubbed | 1 | only binding helpers |
+| `Pg.AchievementIsGranted` | 0x82338E50 | implemented | 1 | only binding helpers |
+| `Pg.ResetSingletonDone` | 0x82335B80 | implemented | 1 | only binding helpers |
 | `Player.SetAvailableCostumes` | 0x8233FD00 | stubbed | 1 | only binding helpers |
 | `Sys.GetShellCode` | 0x82346310 | stubbed | 1 | 0x82446968 |
 | `Sys.StartSingleplayer` | 0x82344850 | stubbed | 1 | 0x8220D848 |

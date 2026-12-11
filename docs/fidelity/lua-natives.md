@@ -135,40 +135,40 @@ Ranked by call sites, then by scripts.
 
 | Rank | Native | Address | Status | Call sites | Scripts |
 |---:|---|---|---|---:|---:|
-| 1 | `Graphics.Atmosphere.SetValue` | 0x82318E40 | stub | 109 | 9 |
-| 2 | `Graphics.Atmosphere.SetColorValue` | 0x82318FA0 | stub | 78 | 8 |
-| 3 | `Graphics.Atmosphere.Begin` | 0x82319248 | stub | 11 | 10 |
-| 4 | `Graphics.Atmosphere.End` | 0x82319288 | stub | 11 | 10 |
+| 1 | `Graphics.Atmosphere.SetValue` | 0x82318E40 | impl | 109 | 9 |
+| 2 | `Graphics.Atmosphere.SetColorValue` | 0x82318FA0 | impl | 78 | 8 |
+| 3 | `Graphics.Atmosphere.Begin` | 0x82319248 | impl | 11 | 10 |
+| 4 | `Graphics.Atmosphere.End` | 0x82319288 | impl | 11 | 10 |
 | 5 | `Net.ConnectToServer` | 0x82328920 | stub | 5 | 2 |
-| 6 | `Graphics.Atmosphere.GetValue` | 0x82318DA0 | stub | 3 | 1 |
+| 6 | `Graphics.Atmosphere.GetValue` | 0x82318DA0 | impl | 3 | 1 |
 | 7 | `Gui.FindGuiLocation` | 0x8231ABA8 | stub | 2 | 2 |
 | 8 | `Net.EnterLobby` | 0x82328830 | stub | 2 | 2 |
 | 9 | `Net.GetHostName` | 0x823286C0 | stub | 2 | 2 |
 | 10 | `Net.StartServer` | 0x82328AA0 | stub | 2 | 2 |
-| 11 | `Graphics.GetShadowBaseDistance` | 0x823180A0 | stub | 2 | 1 |
-| 12 | `Graphics.Monochrome.SetGradient` | 0x8231A1E0 | missing | 2 | 1 |
+| 11 | `Graphics.GetShadowBaseDistance` | 0x823180A0 | impl | 2 | 1 |
+| 12 | `Graphics.Monochrome.SetGradient` | 0x8231A1E0 | impl | 2 | 1 |
 | 13 | `Net.Stop` | 0x82328BC8 | stub | 2 | 1 |
-| 14 | `Ai.DefaultGoal` | 0x82310190 | stub | 1 | 1 |
-| 15 | `Ai.GetState` | 0x82311608 | stub | 1 | 1 |
-| 16 | `Graphics.Atmosphere.SetAmbientColor` | 0x82319648 | stub | 1 | 1 |
-| 17 | `Graphics.Atmosphere.SetAmbientCube` | 0x823196E0 | stub | 1 | 1 |
-| 18 | `Graphics.Atmosphere.SetBetaMieMultiplier` | 0x82319A38 | stub | 1 | 1 |
-| 19 | `Graphics.Atmosphere.SetBetaRayMultiplier` | 0x823199A8 | stub | 1 | 1 |
-| 20 | `Graphics.Atmosphere.SetExtinctionMultiplier` | 0x82319918 | stub | 1 | 1 |
-| 21 | `Graphics.Atmosphere.SetHenyeyGreensteinConst` | 0x82319AC8 | stub | 1 | 1 |
-| 22 | `Graphics.Atmosphere.SetInscatteringMultiplier` | 0x82319888 | stub | 1 | 1 |
-| 23 | `Graphics.Atmosphere.SetLightIntensity` | 0x82319488 | stub | 1 | 1 |
-| 24 | `Graphics.Atmosphere.SetTime` | 0x82319368 | stub | 1 | 1 |
-| 25 | `Graphics.Atmosphere.SetTimeSpeed` | 0x823193F8 | stub | 1 | 1 |
+| 14 | `Ai.DefaultGoal` | 0x82310190 | impl | 1 | 1 |
+| 15 | `Ai.GetState` | 0x82311608 | impl | 1 | 1 |
+| 16 | `Graphics.Atmosphere.SetAmbientColor` | 0x82319648 | impl | 1 | 1 |
+| 17 | `Graphics.Atmosphere.SetAmbientCube` | 0x823196E0 | impl | 1 | 1 |
+| 18 | `Graphics.Atmosphere.SetBetaMieMultiplier` | 0x82319A38 | impl | 1 | 1 |
+| 19 | `Graphics.Atmosphere.SetBetaRayMultiplier` | 0x823199A8 | impl | 1 | 1 |
+| 20 | `Graphics.Atmosphere.SetExtinctionMultiplier` | 0x82319918 | impl | 1 | 1 |
+| 21 | `Graphics.Atmosphere.SetHenyeyGreensteinConst` | 0x82319AC8 | impl | 1 | 1 |
+| 22 | `Graphics.Atmosphere.SetInscatteringMultiplier` | 0x82319888 | impl | 1 | 1 |
+| 23 | `Graphics.Atmosphere.SetLightIntensity` | 0x82319488 | impl | 1 | 1 |
+| 24 | `Graphics.Atmosphere.SetTime` | 0x82319368 | impl | 1 | 1 |
+| 25 | `Graphics.Atmosphere.SetTimeSpeed` | 0x823193F8 | impl | 1 | 1 |
 | 26 | `Gui.OnShellLoaded` | 0x8231C598 | stub | 1 | 1 |
-| 27 | `Human.Scrub` | 0x823258F8 | stub | 1 | 1 |
+| 27 | `Human.Scrub` | 0x823258F8 | impl | 1 | 1 |
 | 28 | `Net.ApplyCachedFactionRelations` | 0x8232B210 | stub | 1 | 1 |
 | 29 | `Net.EnterFriendsLobby` | 0x82328728 | stub | 1 | 1 |
 | 30 | `Net.ExitFriendsLobby` | 0x823287B8 | stub | 1 | 1 |
 | 31 | `Net.SendEvent_TeleportPlayerToHardPoint` | 0x82329D20 | stub | 1 | 1 |
 | 32 | `Object.AddQualityRef` | 0x82333050 | impl | 1 | 1 |
-| 33 | `Pg.AchievementIsGranted` | 0x82338E50 | stub | 1 | 1 |
-| 34 | `Pg.ResetSingletonDone` | 0x82335B80 | stub | 1 | 1 |
+| 33 | `Pg.AchievementIsGranted` | 0x82338E50 | impl | 1 | 1 |
+| 34 | `Pg.ResetSingletonDone` | 0x82335B80 | impl | 1 | 1 |
 | 35 | `Player.SetAvailableCostumes` | 0x8233FD00 | stub | 1 | 1 |
 | 36 | `Sys.GetShellCode` | 0x82346310 | stub | 1 | 1 |
 | 37 | `Sys.StartSingleplayer` | 0x82344850 | stub | 1 | 1 |
@@ -179,19 +179,25 @@ Ranked by call sites, then by scripts.
 
 What the ranking says:
 
-1. **`Graphics.Atmosphere` is most of the gap.** It has 222 of the 259
-   call sites, in at most 10 scripts. The pattern is `Begin`, many
-   `SetValue` and `SetColorValue` calls, then `End`. They are the
-   airstrike blasts' flashes and the hijack's contrast change
-   ([atmosphere.md](atmosphere.md)). The port
-   already writes `ChangeLineRegionSetting`, `IsInterpolating` and
-   `EnableImmediatelyChangeMode`, but not the setting block itself.
-   `SetTime` and `SetTimeSpeed` are called once each. That does not make
-   a day and night cycle, which the original does not have.
+1. **`Graphics.Atmosphere`: ported** (2026-12-11, from the 360 code;
+   `m2-game`'s `atmosphere_natives.rs`). `Begin` (0x82319248) copies
+   the light now into a scratch record. `SetValue`/`SetIntValue`
+   (0x82318E40) and `SetColorValue` (0x82318FA0) write it only inside a
+   block. `GetValue` (0x82318DA0) reads it back. `End(t)` (0x82319288)
+   eases the light there over `t` seconds, and `fTimeRestore` eases it
+   back. `m2-alpha` lays that over the region's light (`AtmosphereMix::
+   script`) and tells the scripts each tick the light now and whether
+   it is easing (`IsInterpolating`; inferred from the manager's
+   change-running flag). The hijack's contrast change runs as the 360's.
+   `SetTime`, `SetTimeSpeed`, `SetLightIntensity`, the five scatter
+   setters, `SetAmbientColor` and `SetAmbientCube` keep nothing. Their
+   only caller is `MrxBootstrap`'s default light for a level other than
+   `vz`, which the shipped game never runs.
 2. **Online play.** `Net.ConnectToServer`, `StartServer`, `Stop`,
    `EnterLobby`, `GetHostName`, the friends lobby,
    `ApplyCachedFactionRelations` and `SendEvent_TeleportPlayerToHardPoint`
-   have 17 sites. These are parked with co-op.
+   have 17 sites. **Left as stubs on purpose**: they are online and
+   co-op only, which single-player play never reaches.
 3. **Radar objective animation.** The four `_GuiInternal.Minimap*Objective*`
    natives are called only by `MrxGuiBase`'s minimap widget, which the
    HUD's interface reaches from `Hud.Radar`. The port answers one level up:
@@ -200,13 +206,56 @@ What the ranking says:
    these four natives. Nothing is left to port. See
    [Front end and radar](#front-end-and-radar).
 4. **Front end.** `Gui.OnShellLoaded`, `Gui.FindGuiLocation`,
-   `Sys.GetShellCode`, `Sys.StartSingleplayer`, `Pg.AchievementIsGranted`
-   and `Player.SetAvailableCostumes`; mapped in
-   [Front end and radar](#front-end-and-radar).
-5. **One-offs in play.** `Ai.DefaultGoal`, `Ai.GetState`, `Human.Scrub`,
-   `Object.AddQualityRef`, `Pg.ResetSingletonDone`,
-   `Graphics.GetShadowBaseDistance` and `Graphics.Monochrome.SetGradient`
-   (the only called native whose sub-table is missing).
+   `Sys.GetShellCode`, `Sys.StartSingleplayer` and
+   `Player.SetAvailableCostumes` belong to the UI thread's front end;
+   mapped in [Front end and radar](#front-end-and-radar).
+   `Pg.AchievementIsGranted` is pure logic, so it is ported
+   (`ported_sys.rs`, over `AchievementAddCount`'s counters).
+5. **One-offs in play.** Four are ported in `m2-game`'s
+   `ported_play.rs` (2026-12-11, from the 360 code):
+   - `Ai.GetState{AIGuid, State}` answers the mind's state bit. The
+     mind's setter (0x822D7800) knows 15 states by name hash, each a bit
+     of its flag word (+0xC): the `AiBehavior` fields, `Vip`, `NoCover`
+     and three unnamed. Any other name answers false. The port answers
+     `Ai.SetState`'s value first, else the template's `AiBehavior`
+     switch (inferred: same names). The `outpost` rushers skip those
+     with `NoCapture` (37 of the 215 `AiBehavior` templates).
+     `m2-alpha` now applies `Ai.SetState`'s switches to its people
+     (`People::set_ai_state`), so `Pacifist` and `NoGrenades` set by the
+     scripts change how they fight.
+   - `Ai.DefaultGoal` takes only an `idle` goal (kind 0x11). Its
+     priority is `Priority` (a number, or `loPri` 0.25, `medPri` 3,
+     `hiPri` 14; 0x8230CC50), 4.5 when absent, times 0.9. It replaces
+     the mind's default goal (+0x720). The port keeps it per person.
+     No shipped script calls `MrxAi.DefaultGoal` (0 sites), so in play
+     nothing sets one; `m2-alpha` has no use for it yet.
+   - `Human.Scrub(character)` queues for removal (0x8357F9B8) every
+     `Sticky` object (store 0x83655460) linked to the character (link
+     table 0x83656008), except what it holds. `MrxBriefing` calls it
+     before a cinematic. The port keeps the person. Its charges stick
+     to the world, not to bodies, so nothing is linked to remove yet:
+     a charge stuck to a body (0x8228B160 links it to the hit part
+     unless the body is kind 1 or 12) is Weapons work.
+   - `Pg.ResetSingletonDone()` sets the flow flags 0x83133EE8/9. The
+     flow's update (0x82210480) leaves play from its playing state (4)
+     when the first is set. `vz` calls it when quitting to the front
+     end. `m2-alpha` leaves play for the front end when it is set, as
+     the pause menu's Quit does.
+
+   - `Graphics.GetShadowBaseDistance()` (0x823180A0) reads the
+     renderer's shadow base distance (+0x2BC0), which
+     `SetShadowBaseDistance` writes and the renderer sets to 10 when it
+     starts (0x8256D1B0). `MrxBriefing` keeps it, sets 2 for a
+     cinematic and puts it back. The port answers the last value set,
+     else 10.
+   - `Graphics.Monochrome.SetGradient` (0x8231A1E0) sets the monochrome
+     pass's gradient (0x821F6D60). Its only caller is the same non-`vz`
+     default light, so it keeps nothing.
+
+   Every native called in single-player play is ported. The 18 stubs
+   left are the 9 online natives (point 2, on purpose), the front end's
+   5 (point 4, the UI thread) and the 4 radar animations `hud.rs`
+   serves one level up (point 3).
 
 ## Front end and radar
 
@@ -224,14 +273,11 @@ Traced unless marked. Who calls each native is from the scripts.
 
 ## Port checklist
 
-1. Port `Graphics.Atmosphere` ([atmosphere.md](atmosphere.md) maps it): `Begin`, `End`, `SetValue`,
-   `SetColorValue` and `GetValue` first (212 sites), then the ten
-   one-site setters. Trace what the setting block writes, from
-   0x82319248 and 0x82318E40.
+1. Done: `Graphics.Atmosphere`'s block (2026-12-11).
 2. The four radar objective animations need nothing: the port serves
    them through `Hud.Radar` (`radar_anim.rs`).
-3. Port the front-end and one-off natives in the ranked list (front end:
-   see [Front end and radar](#front-end-and-radar)).
+3. Done for the one-offs (2026-12-11). Front end: the UI thread (see
+   [Front end and radar](#front-end-and-radar)).
 4. Check the `ObjectFilter` stubs against method calls before you call
    them unused.
 5. Update `examples/natives.rs` to the 30 libraries above.
@@ -369,7 +415,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | Native | Address | Status | Calls |
 |---|---|---|---|
 | `AchievementAddCount` | 0x82338F58 | impl | 2 / 1 |
-| `AchievementIsGranted` | 0x82338E50 | **stub** | 1 / 1 |
+| `AchievementIsGranted` | 0x82338E50 | impl | 1 / 1 |
 | `AddContextAction` | 0x823381E8 | impl | 20 / 13 |
 | `AddSkirmishTemplate` | 0x8233AF50 | **stub** | 0 |
 | `AdjustPursuitLevel` | 0x82339498 | **stub** | 0 |
@@ -421,7 +467,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `ReloadAsset` | 0x82336450 | **stub** | 0 |
 | `ReloadLayer` | 0x82335FC8 | impl | 1 / 1 |
 | `RemoveContextAction` | 0x82338398 | impl | 26 / 14 |
-| `ResetSingletonDone` | 0x82335B80 | **stub** | 1 / 1 |
+| `ResetSingletonDone` | 0x82335B80 | impl | 1 / 1 |
 | `RestrictAllPursuit` | 0x82339B88 | **stub** | 0 |
 | `RestrictPursuitFaction` | 0x82339BF8 | **stub** | 0 |
 | `RestrictPursuitType` | 0x82339D18 | **stub** | 0 |
@@ -673,7 +719,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `Anchor` | 0x82310EB8 | impl | 9 / 3 |
 | `ChangeRelation` | 0x82313650 | **stub** | 0 |
 | `ClearSpawnListChanges` | 0x8230DB58 | **stub** | 0 |
-| `DefaultGoal` | 0x82310190 | **stub** | 1 / 1 |
+| `DefaultGoal` | 0x82310190 | impl | 1 / 1 |
 | `Deliver` | 0x82311C50 | impl | 2 / 2 |
 | `Deploy` | 0x82311ED0 | impl | 7 / 6 |
 | `Enable` | 0x82311898 | impl | 11 / 5 |
@@ -686,7 +732,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `GetRelation` | 0x823134E0 | impl | 9 / 9 |
 | `GetSpawnList` | 0x8230D5E8 | **stub** | 0 |
 | `GetSpawnListChangeInfo` | 0x8230D7A0 | **stub** | 0 |
-| `GetState` | 0x82311608 | **stub** | 1 / 1 |
+| `GetState` | 0x82311608 | impl | 1 / 1 |
 | `GetSubjectData` | 0x82313130 | **stub** | 0 |
 | `GoIn` | 0x82312BD8 | **stub** | 0 |
 | `Goal` | 0x8230FFB8 | impl | 120 / 36 |
@@ -759,7 +805,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `Knockdown` | 0x82324D28 | impl | 4 / 2 |
 | `PersistTransform` | 0x82324EB8 | impl | 3 / 2 |
 | `PlayRawAnimation` | 0x82324C60 | impl | 5 / 2 |
-| `Scrub` | 0x823258F8 | **stub** | 1 / 1 |
+| `Scrub` | 0x823258F8 | impl | 1 / 1 |
 | `SetAllowCorpseCleanup` | 0x823257E8 | impl | 3 / 2 |
 | `SetFireLock` | 0x82325498 | impl | 4 / 1 |
 | `SetJostleEnabled` | 0x82325A50 | impl | 1 / 1 |
@@ -1001,42 +1047,42 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | Native | Address | Status | Calls |
 |---|---|---|---|
 | `AA.SetThreshold` | 0x8231A310 | impl | 0 |
-| `Atmosphere.Begin` | 0x82319248 | **stub** | 11 / 10 |
+| `Atmosphere.Begin` | 0x82319248 | impl | 11 / 10 |
 | `Atmosphere.Change` | 0x82318900 | **stub** | 0 |
 | `Atmosphere.ChangeLineRegionSetting` | 0x82318988 | impl | 15 / 9 |
 | `Atmosphere.EnableImmediatelyChangeMode` | 0x82318D28 | impl | 2 / 1 |
-| `Atmosphere.End` | 0x82319288 | **stub** | 11 / 10 |
+| `Atmosphere.End` | 0x82319288 | impl | 11 / 10 |
 | `Atmosphere.GetColorValue` | 0x82318ED0 | **stub** | 0 |
 | `Atmosphere.GetCurrentSetting` | 0x82318CB8 | **stub** | 0 |
 | `Atmosphere.GetIntValue` | 0x823190B0 | **stub** | 0 |
 | `Atmosphere.GetLineRegion` | 0x82318BB0 | **stub** | 0 |
 | `Atmosphere.GetLineRegionSetting` | 0x82318B40 | **stub** | 0 |
-| `Atmosphere.GetValue` | 0x82318DA0 | **stub** | 3 / 1 |
+| `Atmosphere.GetValue` | 0x82318DA0 | impl | 3 / 1 |
 | `Atmosphere.IsInterpolating` | 0x823191E8 | impl | 1 / 1 |
 | `Atmosphere.Restore` | 0x82318C60 | **stub** | 0 |
-| `Atmosphere.SetAmbientColor` | 0x82319648 | **stub** | 1 / 1 |
-| `Atmosphere.SetAmbientCube` | 0x823196E0 | **stub** | 1 / 1 |
+| `Atmosphere.SetAmbientColor` | 0x82319648 | impl | 1 / 1 |
+| `Atmosphere.SetAmbientCube` | 0x823196E0 | impl | 1 / 1 |
 | `Atmosphere.SetAtmosphere` | 0x82319B58 | **stub** | 0 |
-| `Atmosphere.SetBetaMieMultiplier` | 0x82319A38 | **stub** | 1 / 1 |
-| `Atmosphere.SetBetaRayMultiplier` | 0x823199A8 | **stub** | 1 / 1 |
-| `Atmosphere.SetColorValue` | 0x82318FA0 | **stub** | 78 / 8 |
-| `Atmosphere.SetExtinctionMultiplier` | 0x82319918 | **stub** | 1 / 1 |
+| `Atmosphere.SetBetaMieMultiplier` | 0x82319A38 | impl | 1 / 1 |
+| `Atmosphere.SetBetaRayMultiplier` | 0x823199A8 | impl | 1 / 1 |
+| `Atmosphere.SetColorValue` | 0x82318FA0 | impl | 78 / 8 |
+| `Atmosphere.SetExtinctionMultiplier` | 0x82319918 | impl | 1 / 1 |
 | `Atmosphere.SetHaze` | 0x82319BE0 | **stub** | 0 |
-| `Atmosphere.SetHenyeyGreensteinConst` | 0x82319AC8 | **stub** | 1 / 1 |
-| `Atmosphere.SetInscatteringMultiplier` | 0x82319888 | **stub** | 1 / 1 |
-| `Atmosphere.SetIntValue` | 0x82319150 | **stub** | 0 |
+| `Atmosphere.SetHenyeyGreensteinConst` | 0x82319AC8 | impl | 1 / 1 |
+| `Atmosphere.SetInscatteringMultiplier` | 0x82319888 | impl | 1 / 1 |
+| `Atmosphere.SetIntValue` | 0x82319150 | impl | 0 |
 | `Atmosphere.SetLightAngle` | 0x823195E0 | **stub** | 0 |
-| `Atmosphere.SetLightIntensity` | 0x82319488 | **stub** | 1 / 1 |
+| `Atmosphere.SetLightIntensity` | 0x82319488 | impl | 1 / 1 |
 | `Atmosphere.SetLightModifier` | 0x82319518 | **stub** | 0 |
 | `Atmosphere.SetParticlesPerSecond` | 0x8231A368 | **stub** | 0 |
 | `Atmosphere.SetRainDensity` | 0x8231A428 | **stub** | 0 |
 | `Atmosphere.SetRainSpeed` | 0x8231A3C8 | **stub** | 0 |
 | `Atmosphere.SetRimColor` | 0x82319798 | **stub** | 0 |
 | `Atmosphere.SetSky` | 0x828280B0 | no-op | 5 / 2 |
-| `Atmosphere.SetTime` | 0x82319368 | **stub** | 1 / 1 |
-| `Atmosphere.SetTimeSpeed` | 0x823193F8 | **stub** | 1 / 1 |
+| `Atmosphere.SetTime` | 0x82319368 | impl | 1 / 1 |
+| `Atmosphere.SetTimeSpeed` | 0x823193F8 | impl | 1 / 1 |
 | `Atmosphere.SetTurbinity` | 0x823197F8 | **stub** | 0 |
-| `Atmosphere.SetValue` | 0x82318E40 | **stub** | 109 / 9 |
+| `Atmosphere.SetValue` | 0x82318E40 | impl | 109 / 9 |
 | `Atmosphere.SetWindDirection` | 0x82319C68 | **stub** | 0 |
 | `Bloom.SetAdaptiveLuminancePercent` | 0x82319F90 | **stub** | 0 |
 | `Bloom.SetAdaptiveLuminanceScale` | 0x8231A020 | **stub** | 0 |
@@ -1062,10 +1108,10 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `FuelTrail.Ignite` | 0x828280B0 | no-op | 0 |
 | `FuelTrail.Put` | 0x8231A7B0 | **stub** | 0 |
 | `GetScreenRatio` | 0x82317DD8 | **stub** | 0 |
-| `GetShadowBaseDistance` | 0x823180A0 | **stub** | 2 / 1 |
+| `GetShadowBaseDistance` | 0x823180A0 | impl | 2 / 1 |
 | `Grainy.SetGrainOpacity` | 0x8231A2B0 | **missing** | 0 |
 | `InitTinyGeometry` | 0x82318100 | impl | 1 / 1 |
-| `Monochrome.SetGradient` | 0x8231A1E0 | **missing** | 2 / 1 |
+| `Monochrome.SetGradient` | 0x8231A1E0 | impl | 2 / 1 |
 | `MotionBlur.SetVelocityMultiplier` | 0x8231A0B0 | **missing** | 0 |
 | `ReloadShaders` | 0x82317EC8 | **stub** | 0 |
 | `ScreenShot` | 0x82317B18 | **stub** | 0 |

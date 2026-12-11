@@ -1675,6 +1675,15 @@ impl MissionLink {
         }
     }
 
+    /// Whether the scripts asked to leave play since the last call
+    /// (`Pg.ResetSingletonDone`, from `vz`'s quit to the front end).
+    pub fn take_leave_play(&mut self) -> bool {
+        let State::Running(m) = &mut self.state else {
+            return false;
+        };
+        std::mem::take(&mut m.world().borrow_mut().misc.singleton_done)
+    }
+
     /// The saves the scripts asked for since the last call, by slot
     /// ([`Command::Save`]).
     pub fn take_saves(&mut self) -> Vec<String> {
@@ -4855,6 +4864,13 @@ impl MissionLink {
                         eprintln!("mission: the scripts ask for a save ({slot})");
                         self.saves.push(slot.clone());
                     }
+                    // An `AiBehavior` switch the scripts set on a person
+                    // (`Ai.SetState`): their fighting goes by it.
+                    Command::AiState { guid, state, on }
+                        if game.scene.people.set_ai_state(*guid, state, *on) =>
+                    {
+                        eprintln!("mission: {guid:#x}'s {state} is {on}");
+                    }
                     _ => {}
                 }
                 support_item(&c);
@@ -6890,6 +6906,7 @@ fn look(game: &Game, mission: &mut Mission, sighted: &mut HashMap<u32, bool>) {
         range: VISIBLE_RANGE,
     };
     mission.set_camera(camera);
+    mission.world().borrow_mut().light_now = game.light_now();
     let watched = mission.sight_watched();
     sighted.retain(|g, _| watched.contains(g));
     if watched.is_empty() {
@@ -10098,6 +10115,18 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         Command::AtmosphereImmediate(on) => {
             game.sky.immediate = *on;
+            return false;
+        }
+        // A mission script's `Graphics.Atmosphere` block (the hijack's
+        // bloom contrast): laid over the region's light.
+        Command::ScriptLight(light) => {
+            let unused = game.script_light(light);
+            eprintln!(
+                "atmosphere: the scripts set the light ({} values, in over {} s, restored over {:?} s; not drawn: {unused:?})",
+                light.edits.len(),
+                light.interpolate,
+                light.restore
+            );
             return false;
         }
         // Up until the place has loaded (the engine's to take down).

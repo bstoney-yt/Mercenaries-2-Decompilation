@@ -84,6 +84,17 @@ pub fn template_hibernation(db: &m2_assets::layer::Layer<'_>) -> HashMap<String,
         .collect()
 }
 
+/// Each template's `AiBehavior` switches, by name in lower case.
+pub fn template_ai_flags(
+    db: &m2_assets::layer::Layer<'_>,
+) -> HashMap<String, m2_engine::ai::AiFlags> {
+    let names = db.names();
+    m2_engine::ai::behaviour(db)
+        .into_iter()
+        .filter_map(|(id, f)| Some((names.get(&id)?.to_ascii_lowercase(), f)))
+        .collect()
+}
+
 /// The distance from `a` to `b` across the ground (x and z).
 fn flat(a: Vec3, b: Vec3) -> f32 {
     (a - b).with_y(0.0).length()
@@ -576,6 +587,9 @@ pub enum Command {
     /// Atmosphere changes from now on happen at once (true) or ease in
     /// over their records' time (false).
     AtmosphereImmediate(bool),
+    /// A mission script's `Graphics.Atmosphere.Begin`..`End`: its light,
+    /// eased in over `End`'s time ([`crate::atmosphere_natives`]).
+    ScriptLight(m2_engine::atmosphere::ScriptAtmosphere),
     /// The loading screen up (true) or down (`Net.SetLoadingScreen`): the
     /// teleport helpers and state changes put it up before a move; the
     /// engine takes it down once the place has loaded.
@@ -1450,6 +1464,9 @@ pub struct ScriptWorld {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Templates' `AiBehavior` switches by name in lower case
+    /// ([`template_ai_flags`]): where `Ai.GetState` starts.
+    pub template_ai_flags: HashMap<String, m2_engine::ai::AiFlags>,
     /// Placed objects' own `HibernationControl` `Distance`, by guid
     /// (ahead of their template's).
     pub placed_hibernation: HashMap<u32, u16>,
@@ -1642,6 +1659,12 @@ pub struct ScriptWorld {
     pub honk_heard: f32,
     /// The player's camera as the game last fed it; `None` until it has.
     pub camera: Option<Camera>,
+    /// The light now and whether it is easing, as the game last told
+    /// (`Graphics.Atmosphere.GetValue`, `IsInterpolating`).
+    pub light_now: Option<(m2_engine::atmosphere::Atmosphere, bool)>,
+    /// A `Graphics.Atmosphere.Begin` block open: the light it began from
+    /// and the values set since ([`crate::atmosphere_natives`]).
+    pub light_block: Option<crate::atmosphere_natives::Block>,
     /// Objects the game found behind something solid from the camera at
     /// its last look (it looks at those `ObjectIsVisible` events wait
     /// for: [`crate::mission::Mission::sight_watched`]).
@@ -4635,6 +4658,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
 
     crate::ported_misc::install(&lib, &add)?;
+    crate::ported_play::install(lua, &lib, &add)?;
+    crate::atmosphere_natives::install(lua, &lib, &add)?;
     let player = lib("Player")?;
     // From the 360 code (0x8233d400 -> 0x8243d4d0): true when the
     // boundary has a shape (already held or added), false without one;

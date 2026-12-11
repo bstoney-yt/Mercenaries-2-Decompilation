@@ -16325,6 +16325,21 @@ impl Running {
             mission_sounds(&mut self.audio, m);
         }
         self.answer_saves(config.options.autosave);
+        // The scripts leave play (`Pg.ResetSingletonDone`, `vz`'s quit):
+        // as the pause menu's Quit. From the 360 code: the game's flow
+        // leaves its playing state when the flag is set (0x82210480).
+        if self
+            .mission
+            .as_mut()
+            .is_some_and(mission::MissionLink::take_leave_play)
+        {
+            if self.flow.is_some() {
+                eprintln!("mission: the scripts leave play: back to the front end");
+                self.to_front_end = true;
+            } else {
+                eprintln!("mission: the scripts leave play (no front end up: play goes on)");
+            }
+        }
         world_sounds(
             &mut self.audio,
             &mut self.game,

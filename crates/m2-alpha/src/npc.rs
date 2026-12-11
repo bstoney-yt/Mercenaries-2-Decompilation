@@ -5780,6 +5780,15 @@ pub fn corpses_to_trim(scores: &[f32], limit: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Sets AI state `state` on `n` (of spawn `entity`), logging it when it
+/// changes how they act (for checks: a scripted state taken in play).
+fn apply_ai_state(n: &mut Npc, entity: u32, state: &str, on: bool) {
+    if n.ai.flags.get(state).is_some_and(|was| was != on) {
+        n.ai.flags.set(state, on);
+        eprintln!("people: {entity:#x} in play takes the scripts' {state} = {on}");
+    }
+}
+
 /// Everyone on the island but the player.
 #[derive(Debug, Default)]
 pub struct People {
@@ -5805,6 +5814,9 @@ pub struct People {
     /// Those the scripts keep from dying (`Object.SetUnkillable`), by
     /// spawn entity, here or still to come.
     unkillable: HashSet<u32>,
+    /// The `AiBehavior` switches the scripts set (`Ai.SetState`), by
+    /// spawn entity, here or still to come: each over the template's.
+    ai_states: HashMap<u32, Vec<(String, bool)>>,
     /// Those the scripts took out of the living world (`Ai.LivingWorld`
     /// off), by spawn entity, here or still to come.
     out_of_living_world: HashSet<u32>,
@@ -8510,6 +8522,18 @@ impl People {
         for n in &mut self.npcs {
             n.unkillable = n.spawn.is_some_and(|e| self.unkillable.contains(&e));
         }
+        // The switches the scripts set, over the template's.
+        if !self.ai_states.is_empty() {
+            for n in &mut self.npcs {
+                if let Some(e) = n.spawn
+                    && let Some(states) = self.ai_states.get(&e)
+                {
+                    for (state, on) in states {
+                        apply_ai_state(n, e, state, *on);
+                    }
+                }
+            }
+        }
         for n in &mut self.npcs {
             n.living_world = !n
                 .spawn
@@ -9337,6 +9361,25 @@ impl People {
     /// The scripts keep the person of spawn `entity` from dying, or let
     /// them die again (`Object.SetUnkillable`): one in play at once, one
     /// still to come when they come.
+    /// The scripts set AI state `state` of the person of spawn `entity`
+    /// (`Ai.SetState`): an `AiBehavior` switch (`Pacifist`,
+    /// `NoGrenades`, ...) is kept over the template's, here or still to
+    /// come; whether it is one the people here have. From the 360 code
+    /// (0x822D7800): the mind's states are bits of one flag word, the
+    /// `AiBehavior` switches among them.
+    pub fn set_ai_state(&mut self, entity: u32, state: &str, on: bool) -> bool {
+        if m2_engine::ai::AiFlags::default().get(state).is_none() {
+            return false;
+        }
+        let states = self.ai_states.entry(entity).or_default();
+        states.retain(|(s, _)| !s.eq_ignore_ascii_case(state));
+        states.push((state.to_owned(), on));
+        for n in self.npcs.iter_mut().filter(|n| n.spawn == Some(entity)) {
+            apply_ai_state(n, entity, state, on);
+        }
+        true
+    }
+
     pub fn set_unkillable(&mut self, entity: u32, on: bool) {
         if on {
             self.unkillable.insert(entity);
@@ -13900,6 +13943,28 @@ pub(crate) mod tests {
         assert!((n.hp - UNKILLABLE_FLOOR).abs() < 1e-4);
         people.set_unkillable(1, false);
         assert!(people.npcs[0].hurt(5.0, Vec3::ZERO), "dies once let go");
+    }
+
+    // `Ai.SetState` (0x822D7800 sets a bit of the mind's flag word): an
+    // `AiBehavior` switch set before they come, or while in play, is
+    // theirs over the template's; a state that isn't a switch here is
+    // left alone.
+    #[test]
+    fn the_scripts_ai_states_set_their_switches() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.kinds.push(kind("vz_hum_soldier", false));
+        assert!(people.set_ai_state(1, "Pacifist", true));
+        assert!(!people.set_ai_state(1, "Vip", true));
+        let spawns = [spawn(1, "VZ Soldier 01", 0.0)];
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+        assert!(people.npcs[0].ai.flags.pacifist);
+        assert!(people.set_ai_state(1, "nogrenades", true));
+        assert!(people.npcs[0].ai.flags.no_grenades);
+        people.set_ai_state(1, "Pacifist", false);
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+        assert!(!people.npcs[0].ai.flags.pacifist);
+        assert!(people.npcs[0].ai.flags.no_grenades);
     }
 
     // `Ai.LivingWorld` (0x822B1BD0): one at a post pushed more than 1 m

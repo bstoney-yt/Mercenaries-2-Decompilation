@@ -380,6 +380,9 @@ pub struct GameData {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`crate::api::template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Templates' `AiBehavior` switches by name in lower case
+    /// ([`crate::api::template_ai_flags`]).
+    pub template_ai_flags: HashMap<String, m2_engine::ai::AiFlags>,
     /// Placed objects' own `HibernationControl` `Distance` (a layer's
     /// record for the object), by guid: ahead of its template's (the 360
     /// looks the record up per object, `Hib_RadiusFor` 0x8227A4D8).
@@ -506,6 +509,7 @@ impl GameData {
                     data.template_cash = crate::cash::template_cash(&db);
                     data.template_crushers = crate::crusher::template_crushers(&db);
                     data.template_hibernation = crate::api::template_hibernation(&db);
+                    data.template_ai_flags = crate::api::template_ai_flags(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
                     template_scripts = db.hashes("ObjectScript");
@@ -813,6 +817,7 @@ impl Mission {
             template_cash,
             template_crushers,
             template_hibernation,
+            template_ai_flags,
             placed_hibernation,
             template_nodes,
             template_names,
@@ -849,6 +854,7 @@ impl Mission {
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
             w.template_hibernation = template_hibernation;
+            w.template_ai_flags = template_ai_flags;
             w.placed_hibernation = placed_hibernation;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
