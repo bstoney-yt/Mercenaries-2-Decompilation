@@ -1195,7 +1195,7 @@ impl HudState {
             saving: game.save_icon > 0.0,
             hero: Some((game.scene.hero, game.combat.max_hp)),
             binoculars: game.walking().and_then(|p| {
-                let scope = p.scope.map(|z| (z, true));
+                let scope = p.scope.map(|b| (b.zoom(), true));
                 p.binoculars
                     .map(|b| (b.zoom(), false))
                     .or(scope)

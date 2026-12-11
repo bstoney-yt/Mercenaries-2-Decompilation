@@ -10036,6 +10036,7 @@ const M151_GUNNER: (u32, m2_engine::seats::SeatCamera) = (
         pitch: (-0.19, 0.85),
         yaw_keep: [0.95, 0.91],
         pitch_keep: [0.97, 0.9],
+        turret: None,
     },
 );
 
@@ -15437,15 +15438,14 @@ impl Running {
                     .as_ref()?
                     .physics
                     .vehicle_transform(v.id?)?;
-                let f = at.transform_vector3(m2_math::glam::Vec3::Z);
                 Some((
                     m2_engine::pad_camera::TurretLookTuning::from(&c),
-                    f.x.atan2(f.z),
+                    crate::ride::seat_camera_base(&v.spec, &c, at),
                 ))
             });
         self.pad.turret_base = manned
-            .map(|(_, facing)| facing)
-            .or(driven.map(|(_, heading)| heading));
+            .map(|(_, facing)| (facing, 0.0))
+            .or(driven.map(|(_, base)| base));
         let driven = driven.map(|(t, _)| t);
         let turret = manned.map(|(t, _)| t).or(driven);
         if turret != self.pad.turret_tuning {
@@ -15464,6 +15464,15 @@ impl Running {
             self.pad.tank_camera = Default::default();
         }
         self.pad.tank_tuning = tank;
+        // Its drive and pitch hold reach the camera's look (0x824C8AD0).
+        self.pad.tank_drive = if tank.is_some() {
+            self.game.throttle
+        } else {
+            0.0
+        };
+        if let Some(p) = self.game.scene.player.as_mut() {
+            self.pad.tank_pitch_held |= std::mem::take(&mut p.tank_pitch_held);
+        }
         // Her pitch, and the held item's camera row (its template's
         // `HumanCameraModifier`; none known: row 0).
         if let Some(p) = self.game.scene.player.as_ref() {

@@ -243,6 +243,10 @@ pub struct Game {
     /// (`Graphics.Camera.SetFocusParams`), and how many calls it has taken.
     pub focus: m2_engine::camera_focus::FocusBlend,
     pub focus_calls: u32,
+    /// Her rounds fired as of the last frame, and the draw for the scope's
+    /// kick ([`Game::aim_lens`]).
+    scope_fired: u32,
+    scope_draw: u32,
     /// The first view's field of view (radians) and near and far distances
     /// as the scripts change them (`Graphics.Camera.SetFovParams`,
     /// `SetNearFar`), and how many calls each has taken.
@@ -671,6 +675,8 @@ impl Game {
             script_lights: Vec::new(),
             focus: Default::default(),
             focus_calls: 0,
+            scope_fired: 0,
+            scope_draw: 1,
             fov_blend: m2_engine::camera_blend::Blend::new([m2_engine::projection::FOV]),
             near_far_blend: m2_engine::camera_blend::Blend::new([
                 m2_engine::projection::NEAR,
@@ -1050,6 +1056,16 @@ impl Game {
                 }
             }
             let toggle = input.take_pressed(Action::Binoculars);
+            // Driving, the same key is the layouts' camera reset (R3).
+            let driving = self
+                .scene
+                .player
+                .as_ref()
+                .is_some_and(|p| p.driving.is_some());
+            intent.camera_reset = toggle && driving;
+            intent.look_back = driving && input.held(Action::Binoculars);
+            intent.view_switch = driving && input.take_pressed(Action::ViewSwitch);
+            let toggle = toggle && !driving;
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
             let switch = input.take_pressed(Action::SwitchWeapon);
@@ -1091,24 +1107,93 @@ impl Game {
     /// `CrouchYawSpeed` and `CrouchPitchSpeed`; else it widens back to its
     /// `FOV` (1 on every gun). The lens eases there at [`LENS_EASE`] a
     /// second (invented). A gun with a scope (`WeaponScope`) looks through
-    /// it instead, aiming: at its least magnification, the wheel stepping
-    /// it a level a notch up to its most (the steps invented), with the
+    /// it instead, aiming: the 360's binocular camera with the scope's
+    /// zoom (its `Binoculars` state with the scope's record, 0x824366CC),
+    /// the wheel a zoom-in or zoom-out press, each round she fires kicking
+    /// it ([`m2_engine::binocular_camera::BinocularCamera::kick`]), with the
     /// game's scope screen up (the binocular screen with `bSniper`).
+    /// Raising it on aim is the port's (the 360 raises it on R3, the
+    /// binoculars' button, with a scoped gun in hand).
     pub fn aim_lens(&mut self, intent: &mut Intent, zoom: i32, dt: f32) {
         let feel = self.combat.camera_feel();
         let scope = self.combat.scope();
+        let fired = self.combat.fired.total();
+        let shots = fired.saturating_sub(std::mem::replace(&mut self.scope_fired, fired));
         let Some(player) = self.scene.player.as_mut() else {
             return;
         };
         let aiming = player.aiming && player.driving.is_none();
-        player.scope = scope
-            .filter(|_| aiming)
-            .map(|(least, most)| scope_step(player.scope, zoom, least, most));
+        player.scope = match (scope.filter(|_| aiming), player.scope) {
+            (Some(params), Some(b)) if b.camera.params == params => Some(b),
+            (Some(params), _) => {
+                eprintln!(
+                    "scope: up at {}x ({}x..{}x, x{} a step, continuous {})",
+                    params.start, params.min, params.max, params.rate, params.continuous
+                );
+                Some(crate::binoculars::Binoculars::with(
+                    params,
+                    player.yaw,
+                    player.aim_forward().y.clamp(-1.0, 1.0).asin(),
+                ))
+            }
+            (None, _) => None,
+        };
+        if let Some(b) = &mut player.scope {
+            for _ in 0..shots {
+                self.scope_draw = self
+                    .scope_draw
+                    .wrapping_mul(0x0019_660D)
+                    .wrapping_add(0x3C6E_F35F);
+                b.camera
+                    .kick((self.scope_draw >> 8) as f32 / (1u32 << 24) as f32);
+            }
+            b.step([intent.look.x, intent.look.y], 0.0, zoom, dt);
+            // Her aim is the scope's line: the crosshair's lift taken off
+            // her pitch ([`crate::player::Player::aim_forward`]).
+            let (yaw, pitch) = b.camera.view_angles();
+            player.yaw = yaw;
+            player.pitch = pitch - crate::player::ON_FOOT_AIM_LIFT;
+            intent.look = Default::default();
+        }
         player.lens = lens_step(player.lens, feel, aiming, dt);
         if let Some(f) = feel.filter(|_| aiming) {
             intent.look.x *= f.aim_look[0];
             intent.look.y *= f.aim_look[1];
         }
+    }
+
+    /// The binocular camera's depth of field (binoculars or scope,
+    /// [`m2_engine::binocular_camera`]): its focus from the last view ray's
+    /// hit, then this frame's ray, out to
+    /// [`m2_engine::binocular_camera::AIM_RANGE`], read on the next.
+    /// The camera's focus is the view's own while it is up
+    /// ([`Self::binocular_lens_focus`]).
+    pub fn binocular_rays(&mut self) {
+        use m2_engine::binocular_camera::AIM_RANGE;
+        let Some(world) = self.scene.world.as_ref() else {
+            return;
+        };
+        let Some(player) = self.scene.player.as_mut().filter(|p| p.driving.is_none()) else {
+            return;
+        };
+        let feet = player.character.position;
+        for b in [&mut player.binoculars, &mut player.scope]
+            .into_iter()
+            .flatten()
+        {
+            let eye = b.camera.eye(feet, false);
+            b.camera.update_focus(eye);
+            let ahead = b.camera.forward();
+            let hit = world.physics.cast_ray(eye, ahead, AIM_RANGE);
+            b.camera.aim_hit(hit.map(|(d, _)| eye + ahead * d));
+        }
+    }
+
+    /// The focus the binocular camera gives the view while it is up
+    /// (binoculars or scope), else `None`: the camera's own.
+    pub fn binocular_lens_focus(&self) -> Option<[f32; 5]> {
+        let p = self.scene.player.as_ref().filter(|p| p.driving.is_none())?;
+        p.binoculars.or(p.scope).map(|b| b.camera.focus)
     }
 
     /// Her binoculars ([`crate::binoculars`]): `toggle` puts them up or
@@ -1247,6 +1332,9 @@ impl Game {
     /// One fixed tick with `intent` for the player (ignored while flying).
     pub fn step(&mut self, intent: Intent, dt: f32) {
         self.save_icon = (self.save_icon - dt).max(0.0);
+        if let Some(p) = self.scene.player.as_mut() {
+            p.keep_lens(self.lens.0, self.lens.1);
+        }
         if let Some((every, run, since)) = &mut self.census {
             *run += dt;
             *since += dt;
@@ -1380,10 +1468,11 @@ impl Game {
                 .filter(|(_, n)| n.alive && n.landed)
                 .map(|(i, n)| {
                     let id = n.spawn.unwrap_or(i as u32 | 0x8000_0000);
-                    (id, n.character.position + m2_math::glam::Vec3::Y * 0.875)
+                    let at = n.character.position + m2_math::glam::Vec3::Y * 0.875;
+                    (id, at, n.character.velocity)
                 })
-                .filter(|&(_, t)| (t - eye).normalize_or_zero().dot(view) > 0.95)
-                .filter(|&(_, t)| {
+                .filter(|&(_, t, _)| (t - eye).normalize_or_zero().dot(view) > 0.95)
+                .filter(|&(_, t, _)| {
                     let d = t - eye;
                     let far = d.length() - 0.5;
                     far <= 0.0
@@ -1965,34 +2054,43 @@ impl Game {
                         // In a seat with a turret camera (a gunner's, the
                         // M113 AA driver's) the view turns as the gun's
                         // camera does: no drift back behind the vehicle,
-                        // held to its limits about the vehicle's heading
-                        // (0x824C95F0; the base inferred).
+                        // held to its limits about its turret node's rest
+                        // frame on the vehicle (0x824C9198, 0x824C95F0;
+                        // [`crate::ride::seat_camera_base`]).
                         let seat = self
                             .ride
                             .filter(|r| Some(r.0) == player.driving)
                             .map(|r| r.1);
                         let camera = player.driving.and_then(|_| {
-                            crate::ride::seat_camera(crate::ride::Ride::of(v), seat)
-                                .map(|c| m2_engine::pad_camera::TurretLookTuning::from(&c))
+                            crate::ride::seat_camera(crate::ride::Ride::of(v), seat).map(|c| {
+                                (
+                                    m2_engine::pad_camera::TurretLookTuning::from(&c),
+                                    crate::ride::seat_camera_base(&v.spec, &c, at),
+                                )
+                            })
                         });
                         let mut rig = ChaseRig::of(&v.spec);
-                        if let Some(t) = camera {
+                        if let Some((t, (_, base_pitch))) = camera {
                             rig.car = None;
                             rig.heli = None;
-                            rig.pitch_range = t.pitch_up();
+                            rig.tank = false;
+                            let (low, high) = t.pitch_up();
+                            rig.pitch_range = (low + base_pitch, high + base_pitch);
                         }
                         let velocity = physics.vehicle_velocity(id);
-                        player.chase(at, rig, intent.look, velocity, dt);
-                        if let Some(t) = camera {
-                            let f = at.transform_vector3(m2_math::glam::Vec3::Z);
-                            player.yaw = m2_engine::pad_camera::turret_clamp(
-                                player.yaw,
-                                f.x.atan2(f.z),
-                                t.yaw,
-                            )
-                            .0;
+                        let tank = crate::player::ChaseDrive {
+                            drive: self.throttle,
+                            stick: intent.tank_stick,
+                            reset: intent.camera_reset,
+                            view_switch: intent.view_switch,
+                            look_back: intent.look_back,
+                        };
+                        player.chase(at, rig, intent.look, velocity, tank, dt);
+                        if let Some((t, (base_yaw, _))) = camera {
+                            player.yaw =
+                                m2_engine::pad_camera::turret_clamp(player.yaw, base_yaw, t.yaw).0;
                         }
-                        player.keep_chase_clear(physics, Some(id));
+                        player.keep_chase_clear(physics, id, v.spec.bounds, dt);
                     }
                     None => {
                         self.halts.clear();
@@ -8943,12 +9041,6 @@ mod tests {
     }
 }
 
-/// Her scope's magnification `was` (`None`: just raised, at `least`)
-/// stepped `zoom` levels, held between `least` and `most`.
-fn scope_step(was: Option<f32>, zoom: i32, least: f32, most: f32) -> f32 {
-    (was.unwrap_or(least) + zoom as f32).clamp(least, most.max(least))
-}
-
 /// Her lens' share of the field of view after `dt` seconds from `lens`,
 /// easing to her gun's share: `CrouchFov` aiming, `FOV` else, 1 for a gun
 /// whose template says neither.
@@ -8992,17 +9084,41 @@ mod lens_tests {
         assert_eq!(lens_step(0.7, None, true, 1.0), 1.0);
     }
 
-    // The sniper rifle's scope: raised at 4x, the wheel up to 8x and no
-    // further, down to 4x and no further.
+    // A stepped scope (the 360's binocular camera with a scope's record):
+    // up at its start, a notch multiplies by its rate over a quarter
+    // second, held to its range; a second notch mid-step is dropped.
     #[test]
-    fn the_scope_steps_between_its_magnifications() {
-        let mut z = scope_step(None, 0, 4.0, 8.0);
-        assert_eq!(z, 4.0);
-        for _ in 0..6 {
-            z = scope_step(Some(z), 1, 4.0, 8.0);
+    fn the_scope_steps_by_its_multiplier() {
+        let zoom = m2_engine::binocular_camera::ZoomParams {
+            min: 4.0,
+            max: 8.0,
+            rate: 2.0,
+            start: 4.0,
+            continuous: false,
+        };
+        let dt = 1.0 / 60.0;
+        let mut b = crate::binoculars::Binoculars::with(zoom, 0.0, 0.0);
+        assert_eq!(b.zoom(), 4.0);
+        b.step([0.0; 2], 0.0, 1, dt);
+        b.step([0.0; 2], 0.0, 1, dt);
+        for _ in 0..15 {
+            b.step([0.0; 2], 0.0, 0, dt);
         }
-        assert_eq!(z, 8.0);
-        assert_eq!(scope_step(Some(z), -9, 4.0, 8.0), 4.0);
+        assert!((b.zoom() - 8.0).abs() < 1e-4, "{}", b.zoom());
+        // At the top a notch in runs its quarter second against the
+        // limit, and a notch out in that time is dropped (0x824BF888).
+        b.step([0.0; 2], 0.0, 1, dt);
+        assert_eq!(b.zoom(), 8.0);
+        b.step([0.0; 2], 0.0, -1, dt);
+        assert_eq!(b.zoom(), 8.0);
+        for _ in 0..16 {
+            b.step([0.0; 2], 0.0, 0, dt);
+        }
+        b.step([0.0; 2], 0.0, -1, dt);
+        for _ in 0..16 {
+            b.step([0.0; 2], 0.0, 0, dt);
+        }
+        assert!((b.zoom() - 4.0).abs() < 1e-4, "{}", b.zoom());
     }
 
     // Taking up a gun with the use key cues its set's `equip_pickup`;

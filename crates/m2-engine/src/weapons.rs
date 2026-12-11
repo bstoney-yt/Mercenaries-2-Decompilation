@@ -517,11 +517,13 @@ pub struct WeaponSpec {
     /// How it sets her camera (`HumanCameraModifier`), if its template
     /// says.
     pub camera: Option<CameraFeel>,
-    /// Its scope's magnifications, least and most (`WeaponScope`'s
-    /// `MinZoomLevel` and `MaxZoomLevel`, names found by hashing, gap-list
-    /// sweep: the sniper rifles' 4 and 8, the anti-material rifle's 5 and
-    /// 10; no other gun has a scope).
-    pub scope: Option<(f32, f32)>,
+    /// Its scope's zoom (`WeaponScope`: `MinZoomLevel`, `MaxZoomLevel`,
+    /// `ZoomMultiplier`, `StartingZoom`, `bContinuous`, the names its
+    /// reader 0x823EF900 asks for in its record's order; the sniper
+    /// rifles' 4 and 8, the anti-material rifle's 5 and 10; no other gun
+    /// has a scope). The 360 looks through it with the binocular camera
+    /// ([`crate::binocular_camera`]).
+    pub scope: Option<crate::binocular_camera::ZoomParams>,
 }
 
 /// A gun's aim assist, from its `HumanCameraModifier`: the named fields
@@ -1627,9 +1629,18 @@ pub fn read(db: &Layer<'_>) -> Arms {
     let ui = Table::new(db, "WeaponUI");
     let camera = Table::new(db, "HumanCameraModifier");
     let scope = Table::new(db, "WeaponScope");
+    // A field the record lacks takes the reader's default (0x823EF900):
+    // 1, 7, 1, 2 and off.
     let scope_of = |id: u32| {
-        let f = |name: &str| Parts::float(&scope, id, name_hash(name)).filter(|v| *v > 0.0);
-        Some((f("MinZoomLevel")?, f("MaxZoomLevel")?))
+        scope.of_template(id).first()?;
+        let f = |name: &str, or: f32| Parts::float(&scope, id, name_hash(name)).unwrap_or(or);
+        Some(crate::binocular_camera::ZoomParams {
+            min: f("MinZoomLevel", 1.0),
+            max: f("MaxZoomLevel", 7.0),
+            rate: f("ZoomMultiplier", 1.0),
+            start: f("StartingZoom", 2.0),
+            continuous: Parts::first(&scope, id, name_hash("bContinuous")).is_some_and(|w| w != 0),
+        })
     };
     let assist_of = |id: u32| {
         let f = |name: &str| Parts::float(&camera, id, name_hash(name));
