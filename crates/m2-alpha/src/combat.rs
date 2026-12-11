@@ -451,6 +451,8 @@ struct CrewGun {
     unseen: f32,
     wait: f32,
     cycle: m2_engine::weapons::FireCycle,
+    /// Whether its cycle had the trigger pulled when last asked.
+    pulled: bool,
     clip: m2_engine::weapons::AiClip,
 }
 
@@ -1687,6 +1689,15 @@ pub enum Blasted {
 /// A sound the fight makes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sound {
+    /// A shooter let go of the trigger near `at` (her, or someone else:
+    /// `npc`): a spinning gun's loop stops there, with its tail. From the
+    /// 360 code: the loop starts as the trigger is pulled (0x82283070
+    /// posts 0x3A0AB2EF) and stops as it is let go (0x822832F8 posts
+    /// 0x603E7B14; both heard at 0x823617F8), not after a time.
+    TriggerUp {
+        at: Vec3,
+        npc: bool,
+    },
     /// A gun's shot: its template's sound set, if it has one (the cue it
     /// plays is the sound set's in the `Sounds` table,
     /// [`m2_engine::gun_sounds`]), and whether someone other than the
@@ -2589,6 +2600,9 @@ pub struct Combat {
     gunner_wait: Vec<f32>,
     /// Each such gunner's fire cycle ([`gunner_pulls`]).
     gunner_cycle: Vec<m2_engine::weapons::FireCycle>,
+    /// Whether each gunner's cycle had the trigger pulled when last
+    /// asked: on its going off, the gunner lets go ([`Sound::TriggerUp`]).
+    gunner_pulled: Vec<bool>,
     /// Each such gunner's clip ([`m2_engine::weapons::AiClip`]).
     gunner_clips: Vec<m2_engine::weapons::AiClip>,
     /// What AI pilots ask their guns to fire at this frame
@@ -3056,6 +3070,7 @@ impl Default for Combat {
             homing_fired: 0,
             gunner_wait: Vec::new(),
             gunner_cycle: Vec::new(),
+            gunner_pulled: Vec::new(),
             gunner_clips: Vec::new(),
             pilot_shots: Vec::new(),
             pilot_view: None,
@@ -4577,6 +4592,21 @@ impl Combat {
             && self.bomb_reload <= 0.0
         {
             self.drop_bomb(f, i);
+        }
+        // Her trigger let go in a vehicle: its spinning gun stops.
+        if self.fire_held
+            && !trigger.fire
+            && let Some(id) = f
+                .player
+                .driving
+                .and_then(|i| f.vehicles.get(i))
+                .and_then(|v| v.id)
+            && let Some(body) = f.physics.vehicle_transform(id)
+        {
+            self.sounds.push(Sound::TriggerUp {
+                at: body.w_axis.truncate(),
+                npc: false,
+            });
         }
         self.fire_held = trigger.fire;
         self.clock += dt;
@@ -6688,6 +6718,7 @@ impl Combat {
         let Some(i) = f.player.driving.filter(|&i| i < f.vehicles.len()) else {
             self.gunner_wait.clear();
             self.gunner_cycle.clear();
+            self.gunner_pulled.clear();
             self.gunner_clips.clear();
             return;
         };
@@ -6695,6 +6726,7 @@ impl Combat {
         let riders = f.people.gunners().min(seats.len().saturating_sub(1));
         self.gunner_wait.resize(riders, 0.0);
         self.gunner_cycle.resize(riders, Default::default());
+        self.gunner_pulled.resize(riders, false);
         self.gunner_clips.resize(riders, Default::default());
         let Some(body) = f.vehicles[i]
             .id
@@ -6767,7 +6799,16 @@ impl Combat {
                 continue;
             }
             let dist = at.distance(centre);
-            if !gunner_pulls(&mut self.gunner_cycle[k], hint.as_ref(), dist, seen) {
+            let pulls = gunner_pulls(&mut self.gunner_cycle[k], hint.as_ref(), dist, seen);
+            // Its burst over, the gunner lets go (0x822832F8; inferred:
+            // when its fire cycle turns the trigger off).
+            if std::mem::replace(&mut self.gunner_pulled[k], pulls) && !pulls {
+                self.sounds.push(Sound::TriggerUp {
+                    at: centre,
+                    npc: true,
+                });
+            }
+            if !pulls {
                 continue;
             }
             if self.fire_mount(f, i, seat, 0, Some(at)).is_some() {
@@ -7005,7 +7046,15 @@ impl Combat {
                 // distance, the pause doubled out of her view.
                 let seen = crate::npc::in_view(self.pilot_view, centre);
                 let gun = self.crews.entry((i, seat)).or_default();
-                if !gunner_pulls(&mut gun.cycle, hint.as_ref(), at.distance(centre), seen) {
+                let pulls = gunner_pulls(&mut gun.cycle, hint.as_ref(), at.distance(centre), seen);
+                let let_go = std::mem::replace(&mut gun.pulled, pulls) && !pulls;
+                if let_go {
+                    self.sounds.push(Sound::TriggerUp {
+                        at: centre,
+                        npc: true,
+                    });
+                }
+                if !pulls {
                     continue;
                 }
                 // ... and it holds its fire until locked, each missile
@@ -7124,6 +7173,12 @@ impl Combat {
             let clip = &mut g.clips[s.priority];
             if pilot && trigger == m2_engine::weapons::Trigger::Off {
                 clip.pilot_off(size);
+            }
+            if trigger == m2_engine::weapons::Trigger::Off {
+                self.sounds.push(Sound::TriggerUp {
+                    at: from,
+                    npc: true,
+                });
             }
             let loaded = if pilot {
                 clip.can_fire(size)
