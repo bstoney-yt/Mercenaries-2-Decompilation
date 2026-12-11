@@ -235,7 +235,7 @@ the system then needs a hand edit to reach ported.
 | Helicopters, deliveries, winch | partial | deliver 0x822AFA18; pilot 0x822BCDC8; winch 0x82195C30, release 0x82195FF8 | 26, 27, #819 |
 | Hijack | ported | 0x82332370, 0x82332750 | 21 |
 | On-foot movement | partial | on-foot setup 0x82176F38, 0x8217A2D0; people's frame 0x8217B628; clip-driven moves 0x82179F40 ([locomotion.md](fidelity/locomotion.md)) | 8, 9, 15, 36 |
-| Camera | ported: on-foot rig, auto-look and aim assist, clearance for every camera (on foot and vehicles), car (follow, R3 reset, in-car view), helicopter, tank (line-up), turret (limits about the turret node), ragdoll, binoculars and scope (zoom record, depth of field, shot kick), shake ([camera.md](fidelity/camera.md)) | pad camera 0x8285A770, 0x8285A060; on foot 0x824C5520; clearance 0x824BDE40; car 0x824C0AA0; tank 0x824C86E0; turret 0x824C9198; binoculars 0x824BF3E0 |  |
+| Camera | ported: on-foot rig, auto-look and aim assist, clearance for every camera (on foot and vehicles), car (follow, R3 reset, in-car view), helicopter, tank (line-up), turret (limits about the turret node), ragdoll, binoculars and scope (zoom record, depth of field, shot kick), shake ([camera.md](fidelity/camera.md)) | pad camera 0x8285A770, 0x8285A060; on foot 0x824C5520; clearance 0x824BDE40; car 0x824C0AA0; tank 0x824C86E0; turret 0x824C9198; binoculars 0x824BF3E0 | #1310 |
 | Melee | partial | 0x822D2348, 0x8222A828 | 10, 20 |
 | Ragdoll and get-up | partial | crash toss 0x82428658; get-up not ported | 23 |
 | Weapons, homing | partial | lock box test 0x822938C0, 0x82294318; 0x8234F458; fire cycle, rounds and hits in [weapons.md](fidelity/weapons.md) (0x82284678, 0x82283A10, 0x82297C00, 0x82296940, 0x8228BFA8) | 1, 2, 3, 11, 16, 17, 18 |
