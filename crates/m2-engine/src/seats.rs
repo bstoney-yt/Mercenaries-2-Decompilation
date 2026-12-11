@@ -332,7 +332,8 @@ pub struct SeatCamera {
 
 /// A seat's `SeatParameters` bits the scripts read and the alpha does
 /// not act on: `bIsCargoSeat`, `bIsHijackBlocker`, `bIsRiderInvisible`,
-/// `bIsRiderVulnerable`, `bIsRiderBashable`, `bIsStowable`.
+/// `bIsRiderVulnerable`, `bIsRiderBashable`, `bIsStowable`,
+/// `bIsPlayerVulnerable`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeatFlags {
     pub cargo: bool,
@@ -341,6 +342,9 @@ pub struct SeatFlags {
     pub rider_vulnerable: bool,
     pub rider_bashable: bool,
     pub stowable: bool,
+    /// `bIsPlayerVulnerable` (bit 18, 0x40000; default off): a player
+    /// riding it can be hurt ([`shields_player`]).
+    pub player_vulnerable: bool,
     /// Its template has a `ControllerLadder` (the store 0x83653518 that
     /// `Vehicle.IsSeatALadder`, 0x82347408, asks).
     pub ladder: bool,
@@ -379,6 +383,21 @@ pub struct VehicleSeats {
     /// The vehicle template's own `Door` records, which its entrances
     /// name.
     pub doors: Vec<crate::vehicle_door::Door>,
+}
+
+/// A `Turret` record's angle field `field` in radians, from its value in
+/// degrees, or the field's default when the record leaves it out. From
+/// the 360 code (`Comp_ReadSlow_Turret` 0x823EC738): `MinYaw`/`MinPitch`
+/// -90, `MaxYaw`/`MaxPitch` 90, `MaxYawSpeed`/`MaxPitchSpeed` 20 a second.
+pub fn turret_angle(value: Option<f32>, field: &str) -> f32 {
+    value
+        .unwrap_or(match field {
+            "MinYaw" | "MinPitch" => -90.0,
+            "MaxYaw" | "MaxPitch" => 90.0,
+            "MaxYawSpeed" | "MaxPitchSpeed" => 20.0,
+            _ => 0.0,
+        })
+        .to_radians()
 }
 
 /// One `Turret` record of a vehicle template: a gun mount its seat's rider
@@ -910,6 +929,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                             rider_vulnerable: b("bIsRiderVulnerable"),
                             rider_bashable: b("bIsRiderBashable"),
                             stowable: b("bIsStowable"),
+                            player_vulnerable: b("bIsPlayerVulnerable"),
                             ladder: !ladder.of_template(template).is_empty(),
                         }
                     },
@@ -933,7 +953,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                 None => entrances.push(e),
             }
         }
-        let deg = |r: &[u8], f: &str| turret.float(r, h(f)).unwrap_or(0.0).to_radians();
+        let deg = |r: &[u8], f: &str| turret_angle(turret.float(r, h(f)), f);
         let turrets = turret
             .of_template(vehicle)
             .iter()
@@ -1052,6 +1072,19 @@ pub fn claim_stands(old: Option<&SeatClaim>, claimant: u32, score: f32) -> bool 
     old.is_none_or(|o| o.claimant == claimant || o.score <= score)
 }
 
+/// Whether a player riding a vehicle is kept from all damage, `seat` the
+/// seat she rides in (`None` where the vehicle has no seat data).
+///
+/// From the 360 code (`Damage_ApplyToHealth` 0x822889F8): for a player's
+/// health, unless the hit is a crusher's (its last argument), a player
+/// linked to a seat (`RiderLink` 0x836540FC) takes nothing when that
+/// seat's `SeatParameters` (0x83653E8C) is missing or lacks
+/// `bIsPlayerVulnerable` (bit 18, 0x40000, which the field reader
+/// 0x823F1988 defaults to off). On foot she is never kept from it.
+pub fn shields_player(riding: bool, seat: Option<&Seat>) -> bool {
+    riding && !seat.is_some_and(|s| s.flags.player_vulnerable)
+}
+
 /// Whether a rider of `seat` keeps their character controller on while
 /// seated (0x822A0958 on getting in, 0x8229B6C8 on switching): a seat
 /// with `bIsRiderVulnerable` (bit 23, 0x800000). Every other seat turns
@@ -1135,6 +1168,20 @@ pub fn may_switch(seated: bool, taken: bool, busy: bool) -> Result<(), SwitchRef
 
 #[cfg(test)]
 mod tests {
+    // A `Turret` record without its speeds turns at 20 degrees a second
+    // (90 in 4.5 s), within +-90 degrees, as on the 360 (0x823EC738).
+    #[test]
+    fn a_turret_record_without_speeds_or_limits_takes_the_360s_defaults() {
+        let r = |d: f32| d.to_radians();
+        let speed = super::turret_angle(None, "MaxYawSpeed");
+        assert!((speed * 4.5 - r(90.0)).abs() < 1e-5);
+        assert_eq!(super::turret_angle(None, "MaxPitchSpeed"), speed);
+        assert_eq!(super::turret_angle(None, "MinYaw"), r(-90.0));
+        assert_eq!(super::turret_angle(None, "MaxPitch"), r(90.0));
+        assert_eq!(super::turret_angle(Some(45.0), "MaxYawSpeed"), r(45.0));
+        assert_eq!(super::turret_angle(Some(0.0), "MaxYaw"), 0.0);
+    }
+
     use super::*;
 
     const DRIVER_TPL: u32 = 0x8000_63dc;
@@ -1546,6 +1593,21 @@ mod tests {
         gunner.hijackable = false;
         let driver = seat("seat_driver", true, &[("entrance_driver", true, true)]);
         vec![right, gunner, driver]
+    }
+
+    /// `Damage_ApplyToHealth` (0x822889F8): riding keeps her from damage
+    /// unless her seat is `bIsPlayerVulnerable`; a vehicle without seat
+    /// data keeps her too; on foot nothing does.
+    #[test]
+    fn a_player_riding_is_hurt_only_in_a_player_vulnerable_seat() {
+        let mut open = seat("seat_gunner", false, &[]);
+        let closed = seat("seat_driver", true, &[]);
+        assert!(shields_player(true, Some(&closed)));
+        assert!(shields_player(true, None));
+        open.flags.player_vulnerable = true;
+        assert!(!shields_player(true, Some(&open)));
+        assert!(!shields_player(false, None));
+        assert!(!shields_player(false, Some(&closed)));
     }
 
     #[test]
