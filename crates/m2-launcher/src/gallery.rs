@@ -406,6 +406,7 @@ mod tests {
             start: StartDraw::FLAT,
             positional: false,
             exponent: 1.0,
+            envelope: None,
             variants: vec![(hash, stream, 1.0)],
             variation: m2_assets::voice::Variation::Single,
         };
