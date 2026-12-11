@@ -587,6 +587,9 @@ pub enum Command {
     /// Atmosphere changes from now on happen at once (true) or ease in
     /// over their records' time (false).
     AtmosphereImmediate(bool),
+    /// A mission script's `Graphics.Atmosphere.Begin`..`End`: its light,
+    /// eased in over `End`'s time ([`crate::atmosphere_natives`]).
+    ScriptLight(m2_engine::atmosphere::ScriptAtmosphere),
     /// The loading screen up (true) or down (`Net.SetLoadingScreen`): the
     /// teleport helpers and state changes put it up before a move; the
     /// engine takes it down once the place has loaded.
@@ -1656,6 +1659,12 @@ pub struct ScriptWorld {
     pub honk_heard: f32,
     /// The player's camera as the game last fed it; `None` until it has.
     pub camera: Option<Camera>,
+    /// The light now and whether it is easing, as the game last told
+    /// (`Graphics.Atmosphere.GetValue`, `IsInterpolating`).
+    pub light_now: Option<(m2_engine::atmosphere::Atmosphere, bool)>,
+    /// A `Graphics.Atmosphere.Begin` block open: the light it began from
+    /// and the values set since ([`crate::atmosphere_natives`]).
+    pub light_block: Option<crate::atmosphere_natives::Block>,
     /// Objects the game found behind something solid from the camera at
     /// its last look (it looks at those `ObjectIsVisible` events wait
     /// for: [`crate::mission::Mission::sight_watched`]).
@@ -4650,6 +4659,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
 
     crate::ported_misc::install(&lib, &add)?;
     crate::ported_play::install(&lib, &add)?;
+    crate::atmosphere_natives::install(lua, &lib, &add)?;
     let player = lib("Player")?;
     // From the 360 code (0x8233d400 -> 0x8243d4d0): true when the
     // boundary has a shape (already held or added), false without one;

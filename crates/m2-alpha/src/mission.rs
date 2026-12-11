@@ -6906,6 +6906,7 @@ fn look(game: &Game, mission: &mut Mission, sighted: &mut HashMap<u32, bool>) {
         range: VISIBLE_RANGE,
     };
     mission.set_camera(camera);
+    mission.world().borrow_mut().light_now = game.light_now();
     let watched = mission.sight_watched();
     sighted.retain(|g, _| watched.contains(g));
     if watched.is_empty() {
@@ -10114,6 +10115,18 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         Command::AtmosphereImmediate(on) => {
             game.sky.immediate = *on;
+            return false;
+        }
+        // A mission script's `Graphics.Atmosphere` block (the hijack's
+        // bloom contrast): laid over the region's light.
+        Command::ScriptLight(light) => {
+            let unused = game.script_light(light);
+            eprintln!(
+                "atmosphere: the scripts set the light ({} values, in over {} s, restored over {:?} s; not drawn: {unused:?})",
+                light.edits.len(),
+                light.interpolate,
+                light.restore
+            );
             return false;
         }
         // Up until the place has loaded (the engine's to take down).

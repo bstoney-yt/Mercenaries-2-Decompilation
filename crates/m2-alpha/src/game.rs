@@ -4603,6 +4603,27 @@ impl Game {
         view_heading(self.walking(), &self.camera)
     }
 
+    /// Lays a mission script's light over the region's (`Graphics.
+    /// Atmosphere.End`); the values not drawn here.
+    pub fn script_light(&mut self, light: &ScriptAtmosphere) -> Vec<String> {
+        let Some(default) = self
+            .scene
+            .world
+            .as_ref()
+            .and_then(|w| w.index.atmosphere.as_ref())
+        else {
+            return Vec::new();
+        };
+        self.sky.script(default, light)
+    }
+
+    /// The light now and whether it is easing, for the scripts
+    /// (`Graphics.Atmosphere.GetValue`, `IsInterpolating`).
+    pub fn light_now(&self) -> Option<(m2_engine::atmosphere::Atmosphere, bool)> {
+        let default = self.scene.world.as_ref()?.index.atmosphere.as_ref()?;
+        Some((self.sky.current(default), self.sky.interpolating()))
+    }
+
     /// Moves the light on to the atmosphere region the player is in.
     fn update_sky(&mut self, dt: f32) {
         let focus = self.focus();

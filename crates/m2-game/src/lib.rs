@@ -3,6 +3,7 @@
 pub mod airstrike;
 pub mod alarm;
 pub mod api;
+pub mod atmosphere_natives;
 pub mod atmosphere_script;
 pub mod cash;
 pub mod character_binding;
