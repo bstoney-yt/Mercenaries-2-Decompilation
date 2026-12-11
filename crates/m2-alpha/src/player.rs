@@ -1823,7 +1823,7 @@ impl Player {
             if let Some((_, rig)) = &mut self.model {
                 rig.advance(dt);
             }
-            self.camera(physics);
+            self.camera(physics, dt);
             return;
         }
 
