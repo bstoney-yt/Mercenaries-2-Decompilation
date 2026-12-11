@@ -538,10 +538,21 @@ before the ragdoll enters the world; the port now does the same
 joint past 0.24 m (8.7 m before), and a body lying still settles at
 0.001 m (0.75 m before; `examples/ragdollcheck.rs`). The whole body is
 20 kg heavier, so a blast lifts the hips to 3.76 m instead of 4.84 m
-(Xenia: 1.6-2.9 m). Found in the same builder and not ported yet:
-Havok's constraint-tree inertia pass (factor 1.5), and, per body, a
-quality setting, 50 m/s and 4 rad/s speed limits and 0.3/0.4 damping
-values, all read by Havok field position and so inferred.
+(Xenia: 1.6-2.9 m).
+
+**Update 2026-12-10 (2).** The same builder's per-body settings are
+ported: linear damping 0.3, angular damping 0.4, speed limits 50 m/s
+and 4 rad/s (they were 0, 0.8, 132 m/s and 3 pi rad/s, the generic body
+builder's). The fields are confirmed against the rigid-body constructor
+(0x8262A168), which stores the builder's own dampings and limits in the
+same places. The builder applies them only while 0x831334EC is empty.
+That global is a cache of the first ragdoll built, which every later
+ragdoll is cloned from, so every ragdoll in play has them. A blast's
+fixed throw: hips 3.76 to 3.54 m, first down 9.0 to 7.1 m out. Twenty
+jittered throws: median 5.4 to 4.7 m (Xenia: 7.5-11 m out, 1.6-2.9 m
+up, a wrecked car's rider, so a loose comparison). Not ported: Havok's
+constraint-tree inertia pass (factor 1.5) and a motion type change (5),
+which rapier has no direct counterpart for.
 
 ### A7
 

@@ -2117,14 +2117,22 @@ fn recovery_speed(angle: f32, dt: f32) -> f32 {
         .min(RAGDOLL_MOTOR_TAU * off / dt.max(1e-4));
     -angle.signum() * speed
 }
-/// What the 360's body builder (0x8216A290) gives every body of a model's
-/// physics, the ragdoll's among them: angular damping at least 0.8
-/// (0x820B8034, over the record's +0x44), Havok's linear damping left at
-/// its default (none), no bounce, and speed limits of 132 m/s
-/// (0x820F9628) and 3 pi radians a second (0x820F8CC4).
-const RAGDOLL_ANGULAR_DAMPING: f32 = 0.8;
-const RAGDOLL_MAX_SPEED: f32 = 132.0;
-const RAGDOLL_MAX_SPIN: f32 = 9.424_778;
+/// What the human ragdoll's bodies are given once built (from the 360
+/// code: the ragdoll builder 0x8218F980, on the first ragdoll it makes,
+/// whose bodies every later one is cloned from; the global it tests,
+/// 0x831334EC, is that cached ragdoll, cleared only when the shared
+/// physics is released, 0x82190400). For each body it overrides what the
+/// body builder (0x8216A290) set, an angular damping of at least 0.8 and
+/// limits of 132 m/s and 3 pi rad/s: linear damping 0.3 (0x820BAF0C)
+/// into the body's +0x184 and angular damping 0.4 (0x820C7734) into
+/// +0x188, where the rigid-body constructor (0x8262A168) puts the
+/// builder's two dampings, and a speed limit of 50 m/s (0x820B7FB8) and
+/// a spin limit of 4 rad/s (0x820B7B6C) into the motion's +0xBC and
+/// +0xBD, where the constructor puts the builder's 132 m/s and 3 pi.
+const RAGDOLL_LINEAR_DAMPING: f32 = 0.3;
+const RAGDOLL_ANGULAR_DAMPING: f32 = 0.4;
+const RAGDOLL_MAX_SPEED: f32 = 50.0;
+const RAGDOLL_MAX_SPIN: f32 = 4.0;
 /// How far down a wreck's wheels' rims reach (of the radius from the
 /// centre), for the box hull of one whose model gives no wrecked chassis
 /// body ([`Physics::wreck_vehicle`]): invented.
@@ -4892,8 +4900,8 @@ impl Physics {
     /// off for them ([`rest_hand_off`]).
     ///
     /// From the 360 code: a ragdoll's bodies are built by the same body
-    /// builder as a tank's chassis (0x8216A290: their angular damping
-    /// floor and speed caps, [`RAGDOLL_MAX_SPEED`]), from the rigid-body
+    /// builder as a tank's chassis (0x8216A290; the ragdoll builder then
+    /// sets their dampings and speed caps, [`RAGDOLL_MAX_SPEED`]), from the rigid-body
     /// defaults (0x82621820) that leave Havok's spatial deactivation on.
     /// The setter that turns it off (0x82629CF0 with 1) has two callers:
     /// the vehicle set-up (0x8218CAA8, for its own body) and 0x82160FF8
@@ -5905,7 +5913,7 @@ impl Physics {
     }
 
     /// The game's ragdolls' bodies are held to Havok's speed limits the
-    /// 360's body builder gives them ([`RAGDOLL_MAX_SPEED`],
+    /// 360's ragdoll builder gives them ([`RAGDOLL_MAX_SPEED`],
     /// [`RAGDOLL_MAX_SPIN`]); rapier has none of its own.
     fn cap_ragdoll_speeds(&mut self) {
         for doll in self.ragdolls.iter().flatten() {
@@ -8660,7 +8668,8 @@ impl Physics {
                 r::RigidBodyBuilder::dynamic()
                     .pose(pose(p, q))
                     .linvel(vector(velocity))
-                    .angular_damping(bone.angular_damping.max(RAGDOLL_ANGULAR_DAMPING))
+                    .angular_damping(RAGDOLL_ANGULAR_DAMPING)
+                    .linear_damping(RAGDOLL_LINEAR_DAMPING)
                     .ccd_enabled(true),
             );
             let (place, turn) = bone.shape_place;
@@ -11880,6 +11889,12 @@ mod tests {
         let total: f32 = masses.iter().map(|m| m.1).sum();
         assert!((total - doll.built_mass()).abs() < 1e-3, "{total}");
         assert!((masses[2].1 - 17.4).abs() < 1e-3);
+        // Every body damped as the 360's ragdoll builder sets it.
+        for h in p.ragdolls[id.0].as_ref().unwrap().bodies.iter().flatten() {
+            let b = &p.world.bodies[*h];
+            assert_eq!(b.linear_damping(), RAGDOLL_LINEAR_DAMPING);
+            assert_eq!(b.angular_damping(), RAGDOLL_ANGULAR_DAMPING);
+        }
         let r = |v: f32| v.to_radians();
         let limits = p.ragdoll_joint_limits(id).unwrap();
         let near = |a: Option<[f32; 2]>, b: [f32; 2]| {
