@@ -80,6 +80,7 @@ pub mod melee;
 pub mod mind_timers;
 pub mod model;
 pub mod motion;
+pub mod music_decks;
 pub mod music_source;
 pub mod node_health;
 pub mod on_foot;
