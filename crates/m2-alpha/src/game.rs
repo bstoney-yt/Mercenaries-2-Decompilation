@@ -5788,8 +5788,23 @@ fn person_bumps(
         }
     }
     heard.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, at, cue, closing) in heard.into_iter().take(m2_engine::tuning::CONTACTS_HEARD) {
-        combat.contact(at, cue, m2_engine::tuning::contact_level(closing));
+    for (size, at, cue, closing) in heard.into_iter().take(m2_engine::tuning::CONTACTS_HEARD) {
+        // The pool's priority is the two bodies' mass; a bump carries
+        // only its crash size (closing x the masses' roots summed x 0.1,
+        // [`m2_engine::durability::crash_size`]), so the masses are taken
+        // back from it as the square of that sum (inferred).
+        let roots = if closing.abs() > 1.0e-3 {
+            size * 10.0 / closing.abs()
+        } else {
+            0.0
+        };
+        combat.contact(
+            at,
+            cue,
+            m2_engine::tuning::contact_level(closing),
+            roots * roots,
+            false,
+        );
     }
 }
 
