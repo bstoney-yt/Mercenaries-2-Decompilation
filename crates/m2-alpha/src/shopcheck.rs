@@ -187,6 +187,14 @@ impl ShopCheck {
                         .collect()
                 };
                 eprintln!("shop-check: {} items to try", self.keys.len());
+                // Nothing to try is a failed check, not an empty pass: the
+                // names asked for match no key of the scripts' catalogue.
+                if self.keys.is_empty() {
+                    eprintln!(
+                        "shop-check: FAIL: no support item matches {:?} (keys are the catalogue's, as `carpetbomb`, `clusterbomb`)",
+                        self.asked
+                    );
+                }
                 self.begin(game, link);
             }
             Stage::Paid(t) => {
