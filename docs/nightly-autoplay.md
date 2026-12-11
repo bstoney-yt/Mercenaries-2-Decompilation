@@ -83,7 +83,10 @@ rule: no process named `m2-alpha*` (the Xenia launcher's exe is
 `m2-alpha-xenia.exe` for this) or `xenia*` for 3 checks a minute apart. If
 the lock or the slot stays held until the window closes, the contracts left
 are recorded as skipped. Its own m2-alpha runs at below-normal priority
-with no window.
+with no window. With two GPUs it holds one slot's lock (the legacy one,
+`gpu.lock`, if free; see `docs/game-check.md`), runs every contract with
+`--gpu <slot>`, and its slot rule counts only games on that GPU, so game
+checks can use the other GPU through the night.
 
 **Window.** `--deadline-unix` (the wrapper's `-StopAt 07:00`) is a hard
 stop: the run playing is stopped and recorded as `aborted` (not a failure),
