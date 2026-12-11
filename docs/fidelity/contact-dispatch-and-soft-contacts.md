@@ -124,7 +124,14 @@ profiler tags. Those tags name the property types (From the 360 code):
   car's side and 2.0 (0x820C77A4) on the prop's side. Inferred, by the
   same reading as `FakeMass`, where a side's factor scales that body's
   inverse mass: the car feels a physics-actor prop at half its mass.
-  Not ported (the Rapier solver has no per-contact mass scale).
+  Traced (2026-12-11): the listener 0x8219B038 puts it on every contact
+  with another object's body unless that body's +0xD8 is 6 or 7
+  (inferred: Havok's thin-box and character motions) or its owner
+  (property 0x2001) is a car (vtable +0xE0 = 2, the PIT path).
+  Ported as a correction after Rapier's solve (`physics.rs`
+  `change_masses_at_cars`, `mass_changed`): linear normal impulse
+  only, invented; friction and spin stay as Rapier solved them. An
+  80 kg crate hit at 6 m/s: 5.43 m/s top without, 5.61 with.
 - Still unread: how the solver turns 0.003 and 10.0 into a soft
   response. The solver's constraint build is vector code. I searched
   0x82600000-0x82700000 for compares with 0x17: the 22 hits are either
@@ -232,10 +239,9 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
    10.0). The rule is decoded (above), and the bodies are leaves (layer
    19). Ported for vehicles (#1155). A person's proxy has none
    (above). Layers 0 and 22 are not ported. The 2026-12-05 pass named the property family.
-2a. Car against a physics-actor prop: mass changer 1.0 (car) / 2.0
-   (prop), Inferred as the prop felt at half its mass. Port once the
-   physics has a per-contact mass scale (the same need as `FakeMass`
-   on real bodies, GAPS P7).
+2a. Car against a loose body: mass changer 1.0 (car) / 2.0 (body),
+   inferred as the body felt at half its mass. Ported (above), as a
+   linear correction after the solve.
 3. Trailer ease-back: the armed static is ported (`physics.rs`
    `ease_axles`: 0.9, 0.5 if the first wheel brakes, 0 for good after the
    first falling coefficient). Still to do: run the parked-settle check

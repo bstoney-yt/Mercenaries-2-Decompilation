@@ -155,6 +155,15 @@ impl r::PhysicsHooks for HavokFriction<'_> {
     }
 }
 
+/// The speeds a normal impulse `j`, solved between a car (inverse mass
+/// `a`) and a loose body (`b`), would have given each of them under the
+/// 360's mass changer ([`CAR_MASS_CHANGE`] on the body's side): the same
+/// closing speed `j (a + b)` removed with the body's inverse mass doubled.
+fn mass_changed(j: f32, a: f32, b: f32, k: f32) -> (f32, f32) {
+    let changed = j * (a + b) / (a + k * b);
+    (changed * a, changed * k * b)
+}
+
 /// Whether two colliders are of one object's system group, so never meet.
 ///
 /// From the 360 code: the world's group filter (0x824CD1A0) refuses a
@@ -3086,6 +3095,11 @@ const GHOST: r::Group = r::Group::GROUP_8;
 /// stored by 0x8262F030 and read by 0x826479A8). From the 360 code.
 pub const SOFT_KEEP: f32 = 0.003;
 
+/// The factor a car's contact puts on the inverse mass of a loose body it
+/// touches (0x820C77A4, stored by 0x8219B1F8; 1.0 on the car's side). From
+/// the 360 code; that it scales inverse mass is inferred.
+pub const CAR_MASS_CHANGE: f32 = 2.0;
+
 /// The collision group of a model's leaves ([`CollisionShape::leaves`]):
 /// sensors that only a path search's queries and AI sight lines see.
 const LEAVES: r::Group = r::Group::GROUP_9;
@@ -4456,6 +4470,9 @@ pub const LANDING_DISC_SKIN: f32 = 0.05;
 
 /// The physics world.
 pub struct Physics {
+    /// The mass changer's factor on a loose body a car touches
+    /// ([`CAR_MASS_CHANGE`]; 1.0 turns it off, for tests).
+    car_mass_change: f32,
     /// The wheels' easing, one for the whole game ([`ease_axles`]): unset
     /// until the first wheeled vehicle drives.
     wheel_ease: Option<f32>,
@@ -4590,6 +4607,7 @@ impl Physics {
             surfaces: HashMap::new(),
             path_solid: HashMap::new(),
             off_ragdoll: HashMap::new(),
+            car_mass_change: CAR_MASS_CHANGE,
             ghosts: HashMap::new(),
             boxes: HashMap::new(),
             debris_groups: HashMap::new(),
@@ -5083,6 +5101,7 @@ impl Physics {
             &(),
         );
         self.soften_in_leaves();
+        self.change_masses_at_cars();
         self.cap_ragdoll_speeds();
         self.settle_debris();
         self.strike_cars();
@@ -5141,6 +5160,83 @@ impl Physics {
             {
                 p.left = PitTuning::TIME;
                 p.front = front;
+            }
+        }
+    }
+
+    /// A car pushes a loose body it touches as if the body weighed half
+    /// its mass ([`CAR_MASS_CHANGE`]).
+    ///
+    /// From the 360 code: the car's contact listener (0x8219B038) tests
+    /// each new contact point with another physics object. Unless the
+    /// other's body has type 6 or 7 at +0xD8 (inferred: Havok's thin-box
+    /// and character motions), and when its owner (property 0x2001) is
+    /// not another car (vtable +0xE0 not 2, which takes the PIT path
+    /// 0x8219B2E8 instead), it puts a mass changer (contact property
+    /// 0x18, 0x8219B1F8) on the contact: 1.0 (0x820BAEE8) on the car's
+    /// side, 2.0 (0x820C77A4) on the other's. Inferred, as for `FakeMass`:
+    /// each factor scales that side's inverse mass in the contact's solve.
+    ///
+    /// Rapier has no per-contact mass scale, so this corrects the step's
+    /// solve after it (invented): each manifold's normal impulse `j`, solved
+    /// with inverse masses `a` (car) and `b`, is taken as having removed a
+    /// closing speed `j (a + b)`; the 360's solve would have removed it
+    /// with `j' = j (a + b) / (a + 2 b)`, moving the car by `j' a` and the
+    /// other by `2 j' b`. Linear terms only; friction and spin are left
+    /// as Rapier solved them.
+    fn change_masses_at_cars(&mut self) {
+        let cars: Vec<r::RigidBodyHandle> = self
+            .vehicles
+            .iter()
+            .flatten()
+            .map(|v| v.controller.chassis)
+            .collect();
+        if self.car_mass_change == 1.0 {
+            return;
+        }
+        let mut kicks: Vec<(r::RigidBodyHandle, r::Vector)> = Vec::new();
+        for &car in &cars {
+            let w = &self.world;
+            let Some(body) = w.bodies.get(car).filter(|b| b.is_dynamic()) else {
+                continue;
+            };
+            let a = 1.0 / body.mass().max(1e-3);
+            for &c in body.colliders() {
+                for pair in w.narrow_phase.contact_pairs_with(c) {
+                    if !pair.has_any_active_contact() {
+                        continue;
+                    }
+                    let first = pair.collider1 == c;
+                    let other = if first { pair.collider2 } else { pair.collider1 };
+                    let Some(them) = w.colliders.get(other).and_then(|o| o.parent()) else {
+                        continue;
+                    };
+                    if them == car || cars.contains(&them) {
+                        continue;
+                    }
+                    let Some(tb) = w.bodies.get(them).filter(|b| b.is_dynamic()) else {
+                        continue;
+                    };
+                    let b = 1.0 / tb.mass().max(1e-3);
+                    for m in pair.manifolds() {
+                        let j: f32 = m.points.iter().map(|p| p.data.impulse).sum();
+                        if j <= 0.0 {
+                            continue;
+                        }
+                        let (to_car, to_them) = mass_changed(j, a, b, self.car_mass_change);
+                        // The normal runs from collider 1 to collider 2:
+                        // the impulse pushes collider 2 along it.
+                        let n = if first { m.data.normal } else { -m.data.normal };
+                        kicks.push((car, -n * (to_car - j * a)));
+                        kicks.push((them, n * (to_them - j * b)));
+                    }
+                }
+            }
+        }
+        for (h, dv) in kicks {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                let v = b.linvel() + dv;
+                b.set_linvel(v, true);
             }
         }
     }
@@ -16523,6 +16619,55 @@ mod tests {
     // A car in a hedge keeps 1 - 0.003 of the velocity a step would leave
     // it with outside one (the 360's soft contact); out of the leaves,
     // all of it.
+    #[test]
+    fn a_car_pushes_a_loose_body_as_if_it_weighed_half_its_mass() {
+        // A 1,500 kg car closing at 6 m/s on an 80 kg crate: the solve that
+        // stops the closing takes the crate as 40 kg.
+        let (a, b, u) = (1.0 / 1500.0, 1.0 / 80.0, 6.0);
+        let j = u / (a + b);
+        let (to_car, other) = mass_changed(j, a, b, CAR_MASS_CHANGE);
+        assert!((to_car + other - u).abs() < 1e-4, "{to_car} + {other}");
+        let half = 1.0 / 40.0;
+        assert!((other - u * half / (a + half)).abs() < 1e-4, "{other}");
+        // Without the change the crate would take u b / (a + b).
+        assert!(other > u * b / (a + b));
+
+        // And in a step: a car rolled into a crate knocks it faster than
+        // the same knock without the mass changer.
+        let run = |k: f32| {
+            let mut p = Physics::new();
+            p.car_mass_change = k;
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+            let piece = LoosePiece {
+                node: None,
+                shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
+                mass: 80.0,
+                material: BodyMaterial::DEBRIS,
+                from_model: Mat4::IDENTITY,
+            };
+            let d = p.add_prop_body(
+                &piece,
+                Mat4::from_translation(Vec3::new(0.0, 0.5, 4.0)),
+                false,
+            );
+            let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            for _ in 0..30 {
+                p.step(DT);
+            }
+            p.set_vehicle_velocity(id, Vec3::new(0.0, 0.0, 6.0));
+            let mut top = 0.0f32;
+            for _ in 0..60 {
+                p.step(DT);
+                top = top.max(p.debris_velocity(d).map_or(0.0, |v| v.0.z));
+            }
+            top
+        };
+        let (plain, changed) = (run(1.0), run(CAR_MASS_CHANGE));
+        eprintln!("crate top speed: {plain} without, {changed} with");
+        assert!(plain > 3.0, "the crate was knocked: {plain}");
+        assert!(changed > plain + 0.05, "{changed} vs {plain}");
+    }
+
     #[test]
     fn a_car_in_leaves_keeps_all_but_the_soft_share_of_its_speed() {
         let run = |leaves: bool| {
