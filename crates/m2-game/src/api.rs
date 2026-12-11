@@ -154,7 +154,7 @@ pub struct Object {
     /// ([`ScriptWorld::update_hibernation`]).
     pub awake: bool,
     /// Its own hibernation distance, whole metres, when a script set one
-    /// (`Object.SetHibernationDistance`); else [`HIBERNATION_DISTANCE`].
+    /// (`Object.SetHibernationDistance`); else its template's.
     /// From the 360 code: the engine keeps it per object as a 16-bit
     /// count, which `Object.GetHibernationDistance` reads back.
     pub hibernation_distance: Option<u16>,
@@ -220,11 +220,12 @@ impl Object {
             .collect()
     }
 
-    /// How near the player must come to wake it, metres: its own
-    /// distance, else [`HIBERNATION_DISTANCE`].
+    /// Its hibernation `Distance`, metres, as `Object.GetHibernationDistance`
+    /// answers it: the scripts' own, else its template's; -1 without
+    /// hibernation data (from the 360 code: 0x82330DE0, -1.0 at
+    /// 0x82DE896C).
     pub fn hibernation_distance(&self) -> f32 {
-        self.distance()
-            .map_or(HIBERNATION_DISTANCE as f32, f32::from)
+        self.distance().map_or(-1.0, f32::from)
     }
 
     /// Its `Distance`: the scripts' own, else its template's.
@@ -234,12 +235,10 @@ impl Object {
     }
 
     /// How near the player it wakes, flat: [`HIBERNATION_SCALE`] x its
-    /// `Distance` (the scripts' or its template's); without one,
-    /// [`HIBERNATION_DISTANCE`] (invented).
+    /// `Distance` (the scripts' or its template's), without one x
+    /// [`HIBERNATION_DISTANCE`] (from the 360 code, `Hib_RadiusFor`).
     pub fn wake_radius(&self) -> f32 {
-        self.distance().map_or(HIBERNATION_DISTANCE as f32, |d| {
-            f32::from(d) * HIBERNATION_SCALE
-        })
+        self.distance().map_or(HIBERNATION_DISTANCE, f32::from) * HIBERNATION_SCALE
     }
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
@@ -1269,6 +1268,10 @@ pub struct ScriptWorld {
     fresh: Vec<u32>,
     /// Objects waiting to wake ([`m2_engine::hibernation::WakeQueue`]).
     pub wake_queue: m2_engine::hibernation::WakeQueue,
+    /// Objects whose components are not ready to wake, as the game sets
+    /// them each frame: their models still being read
+    /// ([`Self::update_hibernation`]).
+    pub unready: HashSet<u32>,
     /// Who may ride something: those riding at the last pass over every
     /// object ([`Self::update_hibernation`]) and those put aboard or
     /// spawned aboard since (a few may have got out). Lets the crews
@@ -1452,6 +1455,9 @@ pub struct ScriptWorld {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Placed objects' own `HibernationControl` `Distance`, by guid
+    /// (ahead of their template's).
+    pub placed_hibernation: HashMap<u32, u16>,
     /// Templates' `NodeHealth` records by name in lower case, and the
     /// node tables built from them, by object ([`crate::node_damage`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -2061,9 +2067,7 @@ impl ScriptWorld {
     }
 
     /// Wakes the objects the player has come within their hibernation
-    /// distance of (its own, [`Object::hibernation_distance`]; every
-    /// other object's [`HIBERNATION_DISTANCE`] until the templates' own
-    /// are read) and puts to sleep those she has left
+    /// distance of ([`Object::wake_radius`]) and puts to sleep those she has left
     /// [`HIBERNATION_MARGIN`] beyond it: what `Object.IsAwake` and
     /// `Event.ObjectHibernation` read. The engine hibernates what is far
     /// from the player (inferred from the scripts: PmcCon001's gate
@@ -2098,15 +2102,16 @@ impl ScriptWorld {
         let (at, riding) = (Vec3::from(her.position), her.vehicle);
         // Each object's template `Distance`, looked up once: the template
         // it was placed as, else the one it is named after.
-        if !self.template_hibernation.is_empty() {
+        if !self.template_hibernation.is_empty() || !self.placed_hibernation.is_empty() {
             for (g, o) in &mut self.objects {
                 if o.template_distance.is_none() {
                     let name = self.placed_as.get(g).unwrap_or(&o.name);
-                    o.template_distance = Some(
-                        self.template_hibernation
-                            .get(&name.to_ascii_lowercase())
-                            .copied(),
-                    );
+                    o.template_distance =
+                        Some(self.placed_hibernation.get(g).copied().or_else(|| {
+                            self.template_hibernation
+                                .get(&name.to_ascii_lowercase())
+                                .copied()
+                        }));
                 }
             }
         }
@@ -2157,10 +2162,27 @@ impl ScriptWorld {
             queue.cancel(p);
         }
         // The ready ones wake, first in first out, within the frame's
-        // budget (in microseconds, inferred). Every object here is ready:
-        // the components' own checks are not ported.
+        // budget (in microseconds, inferred). From the 360 code
+        // (`Hib_CanWake` 0x8225A368): an object is ready once each of its
+        // components that takes part says so (17 of the 100 managers
+        // registered by 0x82405920; each asks the resource manager whether
+        // what the component names, its model, animation set or script,
+        // is resident), and its attached objects are. Here the game names
+        // those still reading their model ([`Self::unready`]); the
+        // watchdog forces the rest.
         let start = std::time::Instant::now();
-        let frame = queue.frame(|_, _| true, || start.elapsed().as_secs_f32() * 1.0e6, false);
+        let unready = &self.unready;
+        static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(g) = queue.pending().find(|g| unready.contains(g))
+            && !HELD.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!("hibernation: {g:#x}'s wake waits for its model to be read");
+        }
+        let frame = queue.frame(
+            |g, force| force || !unready.contains(&g),
+            || start.elapsed().as_secs_f32() * 1.0e6,
+            false,
+        );
         for g in frame.woken {
             if let Some(o) = self.objects.get_mut(&g) {
                 o.awake = true;
@@ -2647,8 +2669,11 @@ pub const FACTIONS: [&str; 9] = [
 /// How many VO sequences the engine keeps (from the 360 code: 0x20).
 const VO_SEQUENCES: usize = 32;
 
-/// [`Object.GetHibernationDistance`]'s answer, metres.
-const HIBERNATION_DISTANCE: f64 = 155.0;
+/// The `Distance` an object without hibernation data wakes by, metres:
+/// [`HIBERNATION_SCALE`] x it is its wake radius (120 m). From the 360
+/// code: `Hib_RadiusFor` 0x8227A4D8 takes 100.0 (0x820D9F18) for an
+/// object with no `HibernationControl` record.
+const HIBERNATION_DISTANCE: f32 = m2_engine::population::HIBERNATION_DEFAULT;
 
 /// A distance as `Object.SetHibernationDistance` keeps it: truncated to
 /// whole metres (the PowerPC's float-to-integer conversion), low 16 bits
@@ -6970,7 +6995,9 @@ mod tests {
         let mut w = world.borrow_mut();
         w.update_hibernation();
         assert!(w.is_awake(50));
-        let far = HIBERNATION_DISTANCE as f32 + 5.0;
+        // Without hibernation data: 1.2 x 100 m (`Hib_RadiusFor`).
+        let far = HIBERNATION_DISTANCE * HIBERNATION_SCALE + 5.0;
+        assert!((far - 125.0).abs() < 1e-3);
         // Just past the distance: still awake (the margin), then asleep.
         w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
         w.update_hibernation();
@@ -7080,6 +7107,42 @@ mod tests {
         }
     }
 
+    // `Hib_CanWake` 0x8225A368: one whose components aren't ready stays
+    // asleep, waiting, until they are (or the watchdog forces it).
+    #[test]
+    fn an_object_still_reading_its_model_waits_to_wake() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        let far = HIBERNATION_DISTANCE * HIBERNATION_SCALE + HIBERNATION_MARGIN + 5.0;
+        w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(50));
+        w.unready.insert(50);
+        w.objects.get_mut(&1).unwrap().position = [10.0, 0.0, 0.0];
+        for _ in 0..3 {
+            w.update_hibernation();
+            assert!(!w.is_awake(50));
+            assert!(w.wake_queue.is_pending(50));
+        }
+        w.unready.clear();
+        w.update_hibernation();
+        assert!(w.is_awake(50));
+    }
+
+    // The 360 looks the record up per object: a placed object's own
+    // record is ahead of its template's.
+    #[test]
+    fn a_placed_objects_own_record_is_ahead_of_its_templates() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        let name = w.objects[&50].name.to_ascii_lowercase();
+        w.template_hibernation.insert(name, 50);
+        w.placed_hibernation.insert(50, 300);
+        w.update_hibernation();
+        assert_eq!(w.objects[&50].hibernation_distance(), 300.0);
+        assert!((w.objects[&50].wake_radius() - 360.0).abs() < 1e-3);
+    }
+
     #[test]
     fn a_scripts_hibernation_distance_is_kept_per_object_in_whole_metres() {
         // PmcCon004's APC drop: Object.SetHibernationDistance(apc, 300).
@@ -7096,11 +7159,12 @@ mod tests {
             )
             .eval()
             .unwrap();
-        assert_eq!(before, HIBERNATION_DISTANCE);
+        // No hibernation data: -1 (0x82330DE0).
+        assert_eq!(before, -1.0);
         // Cut to whole metres, for that object alone.
         assert!(set);
         assert_eq!(after, 300.0);
-        assert_eq!(other, HIBERNATION_DISTANCE);
+        assert_eq!(other, -1.0);
         // No such object: nothing kept, and -1 for its distance.
         assert!(!missing);
         assert_eq!(unknown, -1.0);
@@ -7114,7 +7178,7 @@ mod tests {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
         w.objects.get_mut(&50).unwrap().hibernation_distance = Some(300);
-        let gone = HIBERNATION_DISTANCE as f32 + HIBERNATION_MARGIN + 20.0;
+        let gone = HIBERNATION_DISTANCE * HIBERNATION_SCALE + HIBERNATION_MARGIN + 20.0;
         w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));

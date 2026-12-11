@@ -134,7 +134,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #1095, #1096 | Done |
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097 | Done |
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | none | Check |
-| 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | #1225, #1226, #1229 (radius, queue) | Wake radius, 7 m margin and wake queue ported; cell grid open |
+| 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | #1225, #1226, #1229, #1160; claude/hibernation-ported | **Ported**: radius, margin, wake queue and watchdog, attached objects, the no-record default and -1, placed records, ready checks as model reads (co-op viewers parked) |
 | 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | #1120, #1121, #1124, #1125, #1126, #1127 (bands) | Quality bands ported; read order and caps open |
 | 31 | Foliage push pool (10 sources) and wind | Row 16 | #1115, #1118 | Done: pool, people, helicopters, blasts, sway, posing and particles on main |
 | 32 | Fake wheel bones follow the wheel contact | Row 17 | #1099 | Done |
@@ -1418,7 +1418,7 @@ and the `STILL` standing test, all on `main`.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
-- No hibernation; a still rotor on driverless helicopters.
+- A still rotor on driverless helicopters (hibernation is ported: [hibernation.md](hibernation.md)).
 - Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - Blast-wrecked vehicle impulse (`BLAST_PUSH` on people is gone: blasts push by `MaxForce`, see P2).
