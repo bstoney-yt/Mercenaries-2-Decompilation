@@ -27,7 +27,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A2](#a2) | Clip playback rate vs. ground speed: rate rule ported, limits surveyed (2026-12-09); foot-slide metric open | Animation/movement | P1 | Data, Ghidra |
 | [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
-| [P1](#p1) | Vehicle handling: Rapier ray-cast vehicle with invented response shapes over the templates' fields | Behavioral | P1 | Ghidra, footage |
+| [P1](#p1) | Vehicle handling: ported from the 360 (engine, gearbox, steering, tyres, springs, level speed, `_CarWheel` wheels, tanks, PIT, mass changer); mass changer as a linear correction is invented | Behavioral | P3 | Ghidra, Xenia |
 | [P2](#p2) | Explosion push ported (rigid bodies and people); untemplated blasts' force invented | Behavioral | P3 | Footage |
 | [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
@@ -120,7 +120,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 22 | Retry load resets in the engine's order | Row 14 | #1092, #1107, #1111 | Done (save kept during the retry save in #849); the wrecks' debris chunks removed too (#1304) |
 | 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
 | 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | on main (`tuning::Gearbox`; easing static taken as 0, `Tyres`) | Done |
-| 25 | PIT manoeuvre timer and axle gains | Row 11 | #1094 | Not ported |
+| 25 | PIT manoeuvre timer and axle gains | Row 11 | #1094 | Ported |
 | 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
 | 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097 | Not ported |
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | #1267 (modes); claude/music-sound-ported (her remarks) | Done: modes ported for world, HUD, voice-set and script voice-bank cues; category volumes are clamped to 0..1 in the 360 (not refused), as the alpha does; her remarks come from her template's `ChatterSet` table (`Destroy` of the dead by her, `Destroy` of herself, `Damage` by an enemy, `Hijack`; the events inferred from the table's keys), a wreck's from the alpha's list (no vehicle side kept) |
@@ -140,9 +140,10 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 32 | Fake wheel bones follow the wheel contact | Row 17 | #1099 | Done |
 | 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | #1101 | Done: pool capped; LOD already hard |
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | claude/reward-pins (payouts) | Payouts pinned (`m2-game` example `rewards`); retry by the headless retry drivers |
-| 35 | Soft contacts (0.003, 10.0) | Row 20 | #1155 | Done for vehicles in leaves; a person's proxy has none (#1162); which other bodies (kind 0x13 / flag bit 10) not mapped |
+| 35 | Soft contacts (0.003, 10.0) | Row 20 | #1155; #1312 | Done: vehicles in leaves (#1155); layer 22 is a phantom box and layer 0 unused by templates (#1312); the proxy's impact list moved to row 38 |
 | 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
 | 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | #1103 (report comment) | Doc fix open; HUD pop-ups open |
+| 38 | A person's proxy's contact list: 0x82176830 (inferred the character proxy's contact-added callback; its vtable 0x820C8040 also holds 0x82175CF8, which runs the proxy step 0x8217E9D8) records 0x30-byte entries through 0x826191F0 for leaves, type-1 objects and property-0x2005 boxes | [contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md) | none | Not ported: no reader of the list found |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
 (row 2, #1063); sea waves and boat floats (rows 3, 28, 29, #1062); her
@@ -176,7 +177,7 @@ details are in the linked page.
 | 8 | Helicopter delivery: hover drop within 2 m of the point, or the drop on the move; fly 1000 m ahead once empty | `TaskHeliDeliver_Think` 0x822AFA18, `Heli_FlyTo` 0x822D43A8, `Heli_HoverAt` 0x822D39F0, `Heli_FlyAway` 0x822AF900 | `m2-alpha` `flights.rs` | The crate is let go only within 2 m of the point; the helicopter ends 1000 m ahead | **Inv.** invented flight |
 | 9 | On-foot pickups: in reach under max(`Radius`, 1 m) in 3D (plus half the vehicle diagonal in a vehicle), at most 16, the first weapon in store order offered; a swap drops the gun in use and keeps the ground gun's rounds ([kit.md](kit.md)) | 0x82440CB8 | `m2-alpha` `flights.rs` `within_by` | A `Radius` 0.5 pickup 0.6 m out and 0.6 m up (0.85 m) is in reach; 0.8 m out and 0.8 m up (1.13 m) is not, though a flat test takes it | Flat distance, nearest first |
 | 10 | A player in a vehicle seat takes no direct damage unless bit 0x40000 of component 0x83653E8C is set ([death.md](death.md)) | damage clamp path, component 0x83653E8C | `m2-alpha` `combat.rs` | A rifle hit on her in a jeep seat leaves her health unchanged | Not ported |
-| 11 | PIT manoeuvre: a car hit front or back above 20 km/h with `PitAttack`/`PitDefence` starts a 1.0 s timer that swaps the axle gains (`PitNear`/`PitFarWheelFrictionMulit`, default 0), blended back over (1 - t)³ ([vehicle-physics.md](vehicle-physics.md)) | 0x82189F38, 0x8219B2E8, 0x8219B5A0, 0x8219EBF0 | `m2-engine` `vehicle.rs`, `tuning.rs` | Rear hit at 30 km/h: timer 1.0 s, rear friction scale 0 at t = 0, back to 1 at t = 1 s | Not ported |
+| 11 | PIT manoeuvre: a car hit front or back above 20 km/h with `PitAttack`/`PitDefence` starts a 1.0 s timer that swaps the axle gains (`PitNear`/`PitFarWheelFrictionMulit`, default 0), blended back over (1 - t)³ ([vehicle-physics.md](vehicle-physics.md)) | 0x82189F38, 0x8219B2E8, 0x8219B5A0, 0x8219EBF0 | `m2-engine` `physics.rs` `strike_cars`, `tuning.rs` `PitTuning` | Rear hit at 30 km/h: timer 1.0 s, rear friction scale 0 at t = 0, back to 1 at t = 1 s | Ported: rammed at 36 km/h, timer 1.0 s, both axles 0, 0.125 at 0.5 s, 1 at 1 s; under 20 km/h no strike. Attack source inferred |
 | 12 | Winch: ray from 0.1 m above the bone to 1.0 m below before paying out; hook needs 7+ links and the nearest hardpoint | `Winch_AddLinks` 0x821962B8, `Winch_AttachCargo` 0x82195E58, `Winch_TryAttach` 0x82195C30 | `m2-alpha` `winches.rs` | Ground 0.8 m under the bone: stays retracted; at 1.2 m it deploys | Deploys at any height |
 | 13 | Winch release: a car dropped from a helicopter gets property 0x2006, so its next collision event is 120 × as big, once | `Winch_ReleaseCargo` 0x82195FF8, `Contact_PostCollisionEvent` 0x82162BB8 | `m2-alpha` `winches.rs`, crash damage | The first landing's crash damage is 120 × the same drop without the flag; the second is not | Ported (`Combat::mark_dropped`, `crash_scale`); the helicopter's vtable +0x30 gate taken as always true (invented) |
 | 14 | Retry load: the engine's resets in order (AI, pursuit, heli waves, transients, camera modifiers, seats and survival, the 80-entry list, effects) ([death.md](death.md)) | see death.md | `m2-alpha` `mission.rs` | After a retry, no pursuer, effect or seated player survives from before | Not ported |
@@ -751,45 +752,67 @@ P2
 
 ### P1
 
-**Vehicle handling model** · Behavioral discrepancy · P1
+**Vehicle handling model** · Behavioral discrepancy · P3 (was P1)
 
-1. **Original:** Recovered data: the vehicle templates' field values.
-   Their names were found by hash match (`EngineTorque`, `GearOptRPM`,
-   `TorqueFactorAtMinRPM`, `ClutchDelayTime`, `SteerMaxAngle`,
-   `FrontWheelSuspStrength`, `FrontWheelFrictionSide`, `FrontBrake`,
-   `HandbrakeInertia` and others, read in
-   `crates/m2-engine/src/tuning.rs`, whose docs call them "guesses that
-   hash to the fields' keys"). Inferred: what each field means. Also
-   inferred: that the game runs Havok's vehicle kit, since the names fit
-   it and the collision data is Havok 5.5. No consumer has been traced.
-2. **Ours:** Rapier's `DynamicRayCastVehicleController`
-   (`crates/m2-engine/src/physics.rs:1840`), driven by those fields under
-   their inferred meanings. On top of that sit invented response shapes
-   and fallbacks: top-speed easing, ground drag, climb help on hills,
-   track pull and a parked hold (`physics.rs:879` to `:1035`).
-3. **Difference:** Playtests have raised speed ("vehicles feel slower"),
-   hill climbing and bikes on their side. Each was tuned separately.
-4. **Likely cause:** Shared. The handling model is a conventional one fed
-   the original's parameters, so its response can't match.
-5. **Evidence:** Data: all template fields (we have these). 360 code: the
-   vehicle step, found from the readers of these fields' hashes. Footage:
-   the tank, jeep and boat clips already in use
-   (`gameplay/tank-vs-video.md`), for visible checks.
-6. **Correction:** Research comes first (stage F5). Recover the per-step
-   order (engine, transmission, brakes, steering, suspension, friction,
-   aerodynamics), the equations and the constants (consumer traced). Write
-   a small emulator of the recovered code, as was done for particle
-   forces. Reimplement it independently, and keep Rapier only for the
-   chassis body and collision.
-7. **Verification:** Deterministic tests per vehicle class: time from 0
-   to top speed, top speed, braking distance from 20 m/s, turn radius at
-   10 m/s, and suspension settle. Compare numerically with the emulator,
-   reporting the maximum absolute and relative error, accumulated over
-   600 steps. The existing examples (`drivetest`, `handlingtest`,
-   `susptest`, `steertest`, `biketest`) become the regression harness.
-8. **Risk:** Very high. Races, chases, autoplay contract completion and
-   co-op all depend on handling. Change one vehicle class at a time, and
-   re-run the race contracts and vehicle contracts before each merge.
+Refreshed 2026-11-27. Most of this gap is closed on `main`.
+
+1. **Original:** *Consumer traced* for the wheeled drive and tanks. From
+   the 360 code: the car set-up (0x8219B5A0, 0x8219BCA8), the springs
+   and wheel step (0x8219EF90, 0x8219F510), steering (0x821A020C), the
+   engine and gearbox (0x821A0528), the push and its fade by `MaxSpeed`
+   (0x8219C518, 0x8219C664), the tyres (0x8219C118), and the tank step
+   (0x821A49E8). Every one of the 21 tracked kinds on the island has a
+   `_TankPhysics` record and runs the tank step.
+2. **Ours:** `crates/m2-engine/src/physics.rs` and `tuning.rs` run those
+   steps. Rapier's ray-cast controller only casts the wheel rays and
+   applies the spring push. Since 2026-11-27 that push has no cap, as on
+   the 360, and the engine's push fades by `MaxSpeed` in reverse too. The
+   360's car code never reads `ReverseMaxSpeed`.
+3. **Difference (measured, `drivetest`):** 502 vehicles driven. All but
+   one reach 0.99 to 1.00 of their data's top speed. 2026-12-11: the
+   push's fade is over the last tenth of `MaxSpeed` (0.1 at 0x820BB468,
+   0x8219C66C), not the last twentieth. `drivetest` now builds each
+   vehicle as the game does, its springs at its template's `_CarWheel`
+   nodes (0x8219B5A0 walks the wheel store 0x83651D2C, one wheel per
+   record through 0x8219EF90); before, it used the model's wheel nodes,
+   four on the Sidecar Motorcycle against its three records. With both,
+   133 of 134 kinds reach 0.99: the Sidecar Motorcycle 1.00 (was 0.63,
+   slowing as it went), the Fuel Trailer 1.00. The Tank Bike holds 113
+   of 120 km/h (0.94), where the faded push meets its drag; its gearing
+   doesn't hunt by its data (ratio steps 0.67 to 0.68 against
+   Downshift/Upshift 0.57). That 0.94 is as the 360 code has it: the
+   push in 0x8219C518 is scaled by k = (MaxSpeed - v) / (0.1 MaxSpeed),
+   so it levels off inside the last tenth, where k's push meets drag.
+   From the code only, not measured: neither bike is on the island in
+   the 360 build, so no Xenia run can check it.
+4. **Still open:**
+   - (Closed: the spring push is the 360's own, along the contact's
+     normal by its spring's length change over the step, with no 1/dot
+     factor (0x8219F6CC..0x8219F754), #807 folded into
+     claude/vehicle-drive-ported.)
+   - (Closed 2026-12-11: +0x174 is the car's level speed, written once
+     a step at 0x8219ED6C in 0x8219EBF0, in code Ghidra had left
+     undisassembled: the body's velocity at its origin, then
+     sqrt(x² + z²) x 3.6 (0x820C7744), km/h with no sign. So the fade
+     works in reverse as in forward, and on a sideways slide too; +0x16C
+     is its share of `MaxSpeed`, at most 1. Ported: `level_speed`.)
+   - (Closed: a driverless vehicle's inputs are cleared as on the 360,
+     #742.)
+   - `ROLL_REST`, the speed under which a vehicle counts as settling,
+     is invented.
+   - The fallback constants for a tracked vehicle without `_TankPhysics`
+     (`SUSPENSION`, `SPRING`, `TRACK_PULL`, `CLIMB_TRACKED` and the
+     rest) are invented, but no template uses them.
+5. **Evidence:** `drivetest`, `handlingtest` and `tanktest` (examples in
+   `m2-engine`). Xenia, for the two bikes' top speeds.
+6. **Correction:** Compare the spring push numerically with the 360
+   step. Find the writer of +0x174. Measure the Sidecar Motorcycle and
+   Tank Bike in Xenia before changing them.
+7. **Verification:** The three examples before and after, and the unit
+   tests in `physics.rs` (`a_cars_springs_have_no_cap_on_their_push`,
+   `an_engine_drives_a_car_to_its_max_speed`).
+8. **Risk:** Low for what is left. Races and chases already run on the
+   ported steps.
 
 ### P2
 
