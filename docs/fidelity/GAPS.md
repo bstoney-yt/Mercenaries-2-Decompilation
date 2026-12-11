@@ -1397,6 +1397,7 @@ and the `STILL` standing test, all on `main`.
   truck bed.
 
 **Weapons and combat**
+- Melee shove mass; rocket offset; TOW crew ray. (A rocket's own damage now goes to the one thing its line struck, world object, person or vehicle, by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does, 2026-12-09.)
 - Melee shove mass; rocket offset and hit radius; TOW crew ray.
 - Thrown grenades bounce at 0.4 (`BOUNCE`); #1143 replaces it with the
   360's dead contact (restitution 0) and friction.
