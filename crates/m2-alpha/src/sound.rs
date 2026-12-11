@@ -1974,6 +1974,20 @@ impl GameAudio {
         let g = table.groups.iter().find(|g| g.cue == cue)?;
         let memory = self.voice_memory.entry((table.hash, cue)).or_default();
         let stream = g.pick_stream(memory, draw)?;
+        // The first few groups with a choice to make, for checking the
+        // modes in play.
+        static VARIANT_LOGS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if g.streams.len() > 1
+            && VARIANT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+        {
+            eprintln!(
+                "sound: voice group {cue:08x} of set {:08x}: {} variants ({:?}), plays stream {stream}",
+                table.hash,
+                g.streams.len(),
+                g.variation
+            );
+        }
         Some((
             stream,
             g.volume,
