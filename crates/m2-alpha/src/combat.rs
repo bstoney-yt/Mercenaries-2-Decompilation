@@ -907,10 +907,11 @@ pub const COLLAPSE_REACH: f32 = 10.0;
 /// (0x820CC0D4, 0x823977C8).
 pub const COLLAPSE_DAMAGE: f32 = 300.0;
 
-/// The `MaxForce` the blasts without a template (the alpha's own and the
-/// scripted bombs) throw people with: that of most of the game's
-/// explosions (`fx_Explosion_Large`, `Explosion (Small)`, ...: 300).
-/// Invented: these blasts are not the game's.
+/// The `MaxForce` a blast throws people with when no template's is read
+/// (a frag, which pushes with its blast, and a blast whose template the
+/// data lacks): that of most of the game's explosions
+/// (`fx_Explosion_Large`, `Explosion (Small)`, ...: 300). Invented: with
+/// the install's data every other blast throws by its own.
 const UNTEMPLATED_FORCE: f32 = 300.0;
 /// How hard a rifle round shoves the one it kills, m/s.
 const SHOT_PUSH: f32 = 2.0;
@@ -10100,7 +10101,12 @@ impl Combat {
             let Some(hurt) = hurt else { continue };
             let own = self.on_person(&f.people.npcs[j], key);
             if d < radius {
-                self.launch_person(&mut f.people.npcs, j, at, (radius, UNTEMPLATED_FORCE));
+                // By its template's `MaxForce` where read (0x8215C560
+                // takes the explosion's own); the frag pushes with its
+                // blast, and a blast with no template at all is not the
+                // game's.
+                let force = push.map_or(UNTEMPLATED_FORCE, |p| p.force);
+                self.launch_person(&mut f.people.npcs, j, at, (radius, force));
             }
             let n = &mut f.people.npcs[j];
             killed |= n.hurt_by_blast(hurt * own, Vec3::ZERO, key, at) && n.soldier;

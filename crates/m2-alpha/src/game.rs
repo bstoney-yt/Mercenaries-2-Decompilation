@@ -5371,9 +5371,13 @@ fn hit_world(
         .map(|(i, &at)| (at, combat.went_off_as.get(i).copied().flatten()))
         .collect();
     for (at, of) in went_off {
-        let Some(blasts) = went_off_blasts(&world.index.template_db, at, of) else {
+        let db = &world.index.template_db;
+        let Some(blasts) = went_off_blasts(db, at, of) else {
             continue;
         };
+        if let Some(line) = own_column_line(db, of, &blasts) {
+            eprintln!("{line}");
+        }
         combat.last_push = blasts.first().map(|b| b.push);
         pushes.extend(combat.last_push);
         for blast in blasts {
@@ -6533,6 +6537,31 @@ pub(crate) fn went_off_blasts(
             None => rocket_blasts(db, at),
         },
     )
+}
+
+/// The log line for a blast `of` that wears the world as itself (its own
+/// template's `Explosive` and `DamageKey` column, [`went_off_blasts`]),
+/// not as an RPG's: `None` for one worn as an RPG's.
+fn own_column_line(
+    db: &Templates,
+    of: Option<combat::Blasted>,
+    blasts: &[Blast],
+) -> Option<String> {
+    let t = match of? {
+        combat::Blasted::Id(t) => t,
+        combat::Blasted::Named(n) => db.id(n)?,
+    };
+    let e = db.explosions.get(&t)?;
+    let [b] = blasts else { return None };
+    (b.kind == e.kind && b.damage == e.damage).then(|| {
+        format!(
+            "blast: {} wears the world as itself (column {:08x}, {} over {} m)",
+            db.names.get(&t).map_or("?", String::as_str),
+            b.kind,
+            b.damage,
+            b.radius
+        )
+    })
 }
 
 /// The air strike bomb's blasts going off at `at`: its explosion and its
@@ -9232,6 +9261,21 @@ mod tests {
         }
         let at = Vec3::new(1.0, 2.0, 3.0);
         let own = went_off_blasts(&db, at, Some(combat::Blasted::Id(1))).unwrap();
+        // The game check's pass line prints for it, and not for an RPG's.
+        assert_eq!(
+            own_column_line(&db, Some(combat::Blasted::Id(1)), &own).as_deref(),
+            Some(
+                "blast: Explosion (Bunker Buster Stage 2) wears the world as itself \
+                 (column a4d5c1b6, 4095 over 8 m)"
+            )
+            .map(|l| l.replace("a4d5c1b6", &format!("{buster:08x}")))
+            .as_deref()
+        );
+        let rpg_of = Some(combat::Blasted::Id(2));
+        assert_eq!(
+            own_column_line(&db, rpg_of, &went_off_blasts(&db, at, rpg_of).unwrap()),
+            None
+        );
         assert_eq!(own.len(), 1);
         assert_eq!(
             (own[0].kind, own[0].damage, own[0].radius),
