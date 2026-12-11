@@ -212,20 +212,27 @@ What the ranking says:
      `Ai.SetState`'s value first, else the template's `AiBehavior`
      switch (inferred: same names). The `outpost` rushers skip those
      with `NoCapture` (37 of the 215 `AiBehavior` templates).
+     `m2-alpha` now applies `Ai.SetState`'s switches to its people
+     (`People::set_ai_state`), so `Pacifist` and `NoGrenades` set by the
+     scripts change how they fight.
    - `Ai.DefaultGoal` takes only an `idle` goal (kind 0x11). Its
      priority is `Priority` (a number, or `loPri` 0.25, `medPri` 3,
      `hiPri` 14; 0x8230CC50), 4.5 when absent, times 0.9. It replaces
-     the mind's default goal (+0x720). The port keeps it per person;
-     `m2-alpha`'s people don't use it yet.
+     the mind's default goal (+0x720). The port keeps it per person.
+     No shipped script calls `MrxAi.DefaultGoal` (0 sites), so in play
+     nothing sets one; `m2-alpha` has no use for it yet.
    - `Human.Scrub(character)` queues for removal (0x8357F9B8) every
      `Sticky` object (store 0x83655460) linked to the character (link
      table 0x83656008), except what it holds. `MrxBriefing` calls it
-     before a cinematic. The port keeps the person; its charges stick
-     to the world, not to people, so nothing is linked to remove yet.
+     before a cinematic. The port keeps the person. Its charges stick
+     to the world, not to bodies, so nothing is linked to remove yet:
+     a charge stuck to a body (0x8228B160 links it to the hit part
+     unless the body is kind 1 or 12) is Weapons work.
    - `Pg.ResetSingletonDone()` sets the flow flags 0x83133EE8/9. The
      flow's update (0x82210480) leaves play from its playing state (4)
      when the first is set. `vz` calls it when quitting to the front
-     end. The port keeps the flag.
+     end. `m2-alpha` leaves play for the front end when it is set, as
+     the pause menu's Quit does.
 
    Still stubs: `Ai.DefaultGoal`, `Ai.GetState`, `Human.Scrub`,
    `Object.AddQualityRef`, `Pg.ResetSingletonDone`,

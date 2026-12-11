@@ -46,6 +46,17 @@ impl AiFlags {
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, switch)| *switch(&mut copy))
     }
+
+    /// Sets the switch named `name` (any case); whether there is one.
+    pub fn set(&mut self, name: &str, on: bool) -> bool {
+        match FLAGS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Some((_, switch)) => {
+                *switch(self) = on;
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// Picks one switch of [`AiFlags`].

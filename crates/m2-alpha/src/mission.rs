@@ -1675,6 +1675,15 @@ impl MissionLink {
         }
     }
 
+    /// Whether the scripts asked to leave play since the last call
+    /// (`Pg.ResetSingletonDone`, from `vz`'s quit to the front end).
+    pub fn take_leave_play(&mut self) -> bool {
+        let State::Running(m) = &mut self.state else {
+            return false;
+        };
+        std::mem::take(&mut m.world().borrow_mut().misc.singleton_done)
+    }
+
     /// The saves the scripts asked for since the last call, by slot
     /// ([`Command::Save`]).
     pub fn take_saves(&mut self) -> Vec<String> {
@@ -4854,6 +4863,13 @@ impl MissionLink {
                     Command::Save { slot } => {
                         eprintln!("mission: the scripts ask for a save ({slot})");
                         self.saves.push(slot.clone());
+                    }
+                    // An `AiBehavior` switch the scripts set on a person
+                    // (`Ai.SetState`): their fighting goes by it.
+                    Command::AiState { guid, state, on }
+                        if game.scene.people.set_ai_state(*guid, state, *on) =>
+                    {
+                        eprintln!("mission: {guid:#x}'s {state} is {on}");
                     }
                     _ => {}
                 }
