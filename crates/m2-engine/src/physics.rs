@@ -164,6 +164,13 @@ fn mass_changed(j: f32, a: f32, b: f32, k: f32) -> (f32, f32) {
     (changed * a, changed * k * b)
 }
 
+/// The share of a car's engine push left at `speed` (m/s) under its
+/// `MaxSpeed` `top`: all of it up to 0.9 `top`, none from `top` on. From
+/// the 360 code: `(top - v) / (0.1 top)` clamped to 0..1 (0x8219C66C).
+fn max_speed_fade(top: f32, speed: f32) -> f32 {
+    ((top - speed.abs()) / (0.1 * top).max(1e-3)).clamp(0.0, 1.0)
+}
+
 /// Whether two colliders are of one object's system group, so never meet.
 ///
 /// From the 360 code: the world's group filter (0x824CD1A0) refuses a
@@ -7054,7 +7061,9 @@ impl Physics {
         // least half its wheels down, its torque through the gear it is in
         // (nothing while its clutch delay runs) and off the handbrake,
         // shared out to its wheels ([`push_axles`]), fading over the last
-        // twentieth of its `MaxSpeed`, in reverse as well. Its
+        // tenth of its `MaxSpeed` (`(MaxSpeed - v) / (0.1 MaxSpeed)`
+        // clamped to 0..1: 0.1 at 0x820BB468, read at 0x8219C57C and
+        // 0x8219C66C), in reverse as well. Its
         // gearbox goes into reverse once it is all but still (under 2
         // km/h) with the brake held over 0.9 and the throttle under 0.1
         // for a tenth of a second, and back out once that has stopped for
@@ -7092,8 +7101,7 @@ impl Physics {
                 // (0x8219C664); the record's `ReverseMaxSpeed`, copied to
                 // +0x184 at set-up (0x8219B5A0, 0x8219BCA8), is read by
                 // nothing in the car code.
-                let top = v.top;
-                let ease = ((top - speed.abs()) / (0.05 * top).max(1e-3)).clamp(0.0, 1.0);
+                let ease = max_speed_fade(v.top, speed);
                 if gb.clutch < 0.0 && !controls.brake {
                     v.drive = e.ratio(gb.gear).abs() * torque * ease;
                 }
@@ -16619,6 +16627,17 @@ mod tests {
     // A car in a hedge keeps 1 - 0.003 of the velocity a step would leave
     // it with outside one (the 360's soft contact); out of the leaves,
     // all of it.
+    #[test]
+    fn the_engine_push_fades_over_the_last_tenth_of_max_speed() {
+        let top = 100.0 / 3.6;
+        assert_eq!(max_speed_fade(top, 0.85 * top), 1.0);
+        assert_eq!(max_speed_fade(top, 0.9 * top), 1.0);
+        assert!((max_speed_fade(top, 0.95 * top) - 0.5).abs() < 1e-4);
+        assert_eq!(max_speed_fade(top, top), 0.0);
+        assert_eq!(max_speed_fade(top, 1.2 * top), 0.0);
+        assert!((max_speed_fade(top, -0.95 * top) - 0.5).abs() < 1e-4);
+    }
+
     #[test]
     fn a_car_pushes_a_loose_body_as_if_it_weighed_half_its_mass() {
         // A 1,500 kg car closing at 6 m/s on an 80 kg crate: the solve that

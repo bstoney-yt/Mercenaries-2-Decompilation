@@ -768,10 +768,18 @@ Refreshed 2026-11-27. Most of this gap is closed on `main`.
    the 360, and the engine's push fades by `MaxSpeed` in reverse too. The
    360's car code never reads `ReverseMaxSpeed`.
 3. **Difference (measured, `drivetest`):** 502 vehicles driven. All but
-   two reach 0.99 to 1.00 of their data's top speed. The Sidecar
-   Motorcycle reaches 0.52 and changes gear back and forth 5 times. The
-   Tank Bike reaches 0.90. Their gear ratios don't cause hunting, so the
-   cause is not authored and is not known yet.
+   two reach 0.99 to 1.00 of their data's top speed. 2026-12-11: the
+   push's fade is over the last tenth of `MaxSpeed` (0.1 at 0x820BB468,
+   0x8219C66C), not the last twentieth; with it 131 of 134 kinds reach
+   0.99 (132 before; the Fuel Trailer 1.00 to 0.98). The Sidecar
+   Motorcycle reaches 0.63 (69, 49 and 26 km/h at 5, 10 and 20 s: it
+   slows as it goes) with 9 shifts each way and 1 hunt. The Tank Bike
+   holds 113 of 120 km/h (0.94), where the fade balances its drag. Their
+   gearing doesn't hunt by the data (ratio steps 0.72 to 0.93 against
+   Downshift/Upshift 0.67 for the sidecar; 0.67 to 0.68 against 0.57 for
+   the Tank Bike), and both have no clutch delay. The sidecar's model
+   has four wheel nodes (two side by side at the sidecar, 0.13 m apart);
+   the 360's wheel count for it is not read yet. Xenia speeds pending.
 4. **Still open:**
    - (Closed: the spring push is the 360's own, along the contact's
      normal by its spring's length change over the step, with no 1/dot
