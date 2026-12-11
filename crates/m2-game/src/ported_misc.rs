@@ -40,6 +40,13 @@ pub struct MiscState {
     pub ambience_banks: Vec<u32>,
     /// `Ai.AddSubject`'s slots: 0 is free.
     pub ai_subjects: [u32; AI_SUBJECTS],
+    /// `Ai.DefaultGoal`: each person's default goal
+    /// ([`crate::ported_play`]).
+    pub default_goals: HashMap<u32, crate::ported_play::DefaultGoal>,
+    /// `Human.Scrub`: the characters scrubbed, in order.
+    pub scrubbed: Vec<u32>,
+    /// `Pg.ResetSingletonDone`: the game's flow is to leave play.
+    pub singleton_done: bool,
 }
 
 pub(crate) fn install(

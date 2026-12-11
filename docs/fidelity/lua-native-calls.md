@@ -151,8 +151,8 @@ start porting.
 | `Net.GetHostName` | 0x823286C0 | stubbed | 2 | only binding helpers |
 | `Net.StartServer` | 0x82328AA0 | stubbed | 2 | OnlineQueue_Post 0x822136D0; 0x82447128 |
 | `Net.Stop` | 0x82328BC8 | stubbed | 2 | OnlineQueue_Post 0x822136D0 |
-| `Ai.DefaultGoal` | 0x82310190 | stubbed | 1 | 0x822D0108; 0x822D6510; 0x822D6648; 0x822F8FA0; 0x8230CC50; 0x8230F920; 0x8230FF60 |
-| `Ai.GetState` | 0x82311608 | stubbed | 1 | 0x822F8FA0; 0x8230FF60 |
+| `Ai.DefaultGoal` | 0x82310190 | implemented | 1 | 0x822D0108; 0x822D6510; 0x822D6648; 0x822F8FA0; 0x8230CC50; 0x8230F920; 0x8230FF60 |
+| `Ai.GetState` | 0x82311608 | implemented | 1 | 0x822F8FA0; 0x8230FF60 |
 | `Graphics.Atmosphere.SetAmbientColor` | 0x82319648 | stubbed | 1 | only binding helpers |
 | `Graphics.Atmosphere.SetAmbientCube` | 0x823196E0 | stubbed | 1 | only binding helpers |
 | `Graphics.Atmosphere.SetBetaMieMultiplier` | 0x82319A38 | stubbed | 1 | only binding helpers |
@@ -167,14 +167,14 @@ start porting.
 | `Gui._MarkerAddOld` | 0x8231B828 | stubbed | 1 | 0x823815D8 |
 | `Gui._MarkerAddTripwire` | 0x8231B230 | stubbed | 1 | 0x82381970 |
 | `Gui._MarkerHaltPulse` | 0x8231BC90 | stubbed | 1 | 0x82382068 |
-| `Human.Scrub` | 0x823258F8 | stubbed | 1 | 0x822567D0 |
+| `Human.Scrub` | 0x823258F8 | implemented | 1 | 0x822567D0 |
 | `Net.ApplyCachedFactionRelations` | 0x8232B210 | stubbed | 1 | 0x824A0598 |
 | `Net.EnterFriendsLobby` | 0x82328728 | stubbed | 1 | OnlineQueue_Post 0x822136D0 |
 | `Net.ExitFriendsLobby` | 0x823287B8 | stubbed | 1 | OnlineQueue_Post 0x822136D0 |
 | `Net.SendEvent_TeleportPlayerToHardPoint` | 0x82329D20 | stubbed | 1 | 0x8223B630; 0x823F8370; 0x8241E3D0; 0x8249D9A0 |
 | `Object.AddQualityRef` | 0x82333050 | ported (`script_shell.rs`; props read the held model at that level) | 1 | 0x82306EB8; ResReq_Submit 0x82847810; ResReq_SetAsset 0x828478A8; ResReq_SetLevel 0x82847968 |
 | `Pg.AchievementIsGranted` | 0x82338E50 | stubbed | 1 | only binding helpers |
-| `Pg.ResetSingletonDone` | 0x82335B80 | stubbed | 1 | only binding helpers |
+| `Pg.ResetSingletonDone` | 0x82335B80 | implemented | 1 | only binding helpers |
 | `Player.SetAvailableCostumes` | 0x8233FD00 | stubbed | 1 | only binding helpers |
 | `Sys.GetShellCode` | 0x82346310 | stubbed | 1 | 0x82446968 |
 | `Sys.StartSingleplayer` | 0x82344850 | stubbed | 1 | 0x8220D848 |

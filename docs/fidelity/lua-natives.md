@@ -148,8 +148,8 @@ Ranked by call sites, then by scripts.
 | 11 | `Graphics.GetShadowBaseDistance` | 0x823180A0 | stub | 2 | 1 |
 | 12 | `Graphics.Monochrome.SetGradient` | 0x8231A1E0 | missing | 2 | 1 |
 | 13 | `Net.Stop` | 0x82328BC8 | stub | 2 | 1 |
-| 14 | `Ai.DefaultGoal` | 0x82310190 | stub | 1 | 1 |
-| 15 | `Ai.GetState` | 0x82311608 | stub | 1 | 1 |
+| 14 | `Ai.DefaultGoal` | 0x82310190 | impl | 1 | 1 |
+| 15 | `Ai.GetState` | 0x82311608 | impl | 1 | 1 |
 | 16 | `Graphics.Atmosphere.SetAmbientColor` | 0x82319648 | stub | 1 | 1 |
 | 17 | `Graphics.Atmosphere.SetAmbientCube` | 0x823196E0 | stub | 1 | 1 |
 | 18 | `Graphics.Atmosphere.SetBetaMieMultiplier` | 0x82319A38 | stub | 1 | 1 |
@@ -161,14 +161,14 @@ Ranked by call sites, then by scripts.
 | 24 | `Graphics.Atmosphere.SetTime` | 0x82319368 | stub | 1 | 1 |
 | 25 | `Graphics.Atmosphere.SetTimeSpeed` | 0x823193F8 | stub | 1 | 1 |
 | 26 | `Gui.OnShellLoaded` | 0x8231C598 | stub | 1 | 1 |
-| 27 | `Human.Scrub` | 0x823258F8 | stub | 1 | 1 |
+| 27 | `Human.Scrub` | 0x823258F8 | impl | 1 | 1 |
 | 28 | `Net.ApplyCachedFactionRelations` | 0x8232B210 | stub | 1 | 1 |
 | 29 | `Net.EnterFriendsLobby` | 0x82328728 | stub | 1 | 1 |
 | 30 | `Net.ExitFriendsLobby` | 0x823287B8 | stub | 1 | 1 |
 | 31 | `Net.SendEvent_TeleportPlayerToHardPoint` | 0x82329D20 | stub | 1 | 1 |
 | 32 | `Object.AddQualityRef` | 0x82333050 | impl | 1 | 1 |
 | 33 | `Pg.AchievementIsGranted` | 0x82338E50 | stub | 1 | 1 |
-| 34 | `Pg.ResetSingletonDone` | 0x82335B80 | stub | 1 | 1 |
+| 34 | `Pg.ResetSingletonDone` | 0x82335B80 | impl | 1 | 1 |
 | 35 | `Player.SetAvailableCostumes` | 0x8233FD00 | stub | 1 | 1 |
 | 36 | `Sys.GetShellCode` | 0x82346310 | stub | 1 | 1 |
 | 37 | `Sys.StartSingleplayer` | 0x82344850 | stub | 1 | 1 |
@@ -203,7 +203,31 @@ What the ranking says:
    `Sys.GetShellCode`, `Sys.StartSingleplayer`, `Pg.AchievementIsGranted`
    and `Player.SetAvailableCostumes`; mapped in
    [Front end and radar](#front-end-and-radar).
-5. **One-offs in play.** `Ai.DefaultGoal`, `Ai.GetState`, `Human.Scrub`,
+5. **One-offs in play.** Four are ported in `m2-game`'s
+   `ported_play.rs` (2026-12-11, from the 360 code):
+   - `Ai.GetState{AIGuid, State}` answers the mind's state bit. The
+     mind's setter (0x822D7800) knows 15 states by name hash, each a bit
+     of its flag word (+0xC): the `AiBehavior` fields, `Vip`, `NoCover`
+     and three unnamed. Any other name answers false. The port answers
+     `Ai.SetState`'s value first, else the template's `AiBehavior`
+     switch (inferred: same names). The `outpost` rushers skip those
+     with `NoCapture` (37 of the 215 `AiBehavior` templates).
+   - `Ai.DefaultGoal` takes only an `idle` goal (kind 0x11). Its
+     priority is `Priority` (a number, or `loPri` 0.25, `medPri` 3,
+     `hiPri` 14; 0x8230CC50), 4.5 when absent, times 0.9. It replaces
+     the mind's default goal (+0x720). The port keeps it per person;
+     `m2-alpha`'s people don't use it yet.
+   - `Human.Scrub(character)` queues for removal (0x8357F9B8) every
+     `Sticky` object (store 0x83655460) linked to the character (link
+     table 0x83656008), except what it holds. `MrxBriefing` calls it
+     before a cinematic. The port keeps the person; its charges stick
+     to the world, not to people, so nothing is linked to remove yet.
+   - `Pg.ResetSingletonDone()` sets the flow flags 0x83133EE8/9. The
+     flow's update (0x82210480) leaves play from its playing state (4)
+     when the first is set. `vz` calls it when quitting to the front
+     end. The port keeps the flag.
+
+   Still stubs: `Ai.DefaultGoal`, `Ai.GetState`, `Human.Scrub`,
    `Object.AddQualityRef`, `Pg.ResetSingletonDone`,
    `Graphics.GetShadowBaseDistance` and `Graphics.Monochrome.SetGradient`
    (the only called native whose sub-table is missing).
@@ -421,7 +445,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `ReloadAsset` | 0x82336450 | **stub** | 0 |
 | `ReloadLayer` | 0x82335FC8 | impl | 1 / 1 |
 | `RemoveContextAction` | 0x82338398 | impl | 26 / 14 |
-| `ResetSingletonDone` | 0x82335B80 | **stub** | 1 / 1 |
+| `ResetSingletonDone` | 0x82335B80 | impl | 1 / 1 |
 | `RestrictAllPursuit` | 0x82339B88 | **stub** | 0 |
 | `RestrictPursuitFaction` | 0x82339BF8 | **stub** | 0 |
 | `RestrictPursuitType` | 0x82339D18 | **stub** | 0 |
@@ -673,7 +697,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `Anchor` | 0x82310EB8 | impl | 9 / 3 |
 | `ChangeRelation` | 0x82313650 | **stub** | 0 |
 | `ClearSpawnListChanges` | 0x8230DB58 | **stub** | 0 |
-| `DefaultGoal` | 0x82310190 | **stub** | 1 / 1 |
+| `DefaultGoal` | 0x82310190 | impl | 1 / 1 |
 | `Deliver` | 0x82311C50 | impl | 2 / 2 |
 | `Deploy` | 0x82311ED0 | impl | 7 / 6 |
 | `Enable` | 0x82311898 | impl | 11 / 5 |
@@ -686,7 +710,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `GetRelation` | 0x823134E0 | impl | 9 / 9 |
 | `GetSpawnList` | 0x8230D5E8 | **stub** | 0 |
 | `GetSpawnListChangeInfo` | 0x8230D7A0 | **stub** | 0 |
-| `GetState` | 0x82311608 | **stub** | 1 / 1 |
+| `GetState` | 0x82311608 | impl | 1 / 1 |
 | `GetSubjectData` | 0x82313130 | **stub** | 0 |
 | `GoIn` | 0x82312BD8 | **stub** | 0 |
 | `Goal` | 0x8230FFB8 | impl | 120 / 36 |
@@ -759,7 +783,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `Knockdown` | 0x82324D28 | impl | 4 / 2 |
 | `PersistTransform` | 0x82324EB8 | impl | 3 / 2 |
 | `PlayRawAnimation` | 0x82324C60 | impl | 5 / 2 |
-| `Scrub` | 0x823258F8 | **stub** | 1 / 1 |
+| `Scrub` | 0x823258F8 | impl | 1 / 1 |
 | `SetAllowCorpseCleanup` | 0x823257E8 | impl | 3 / 2 |
 | `SetFireLock` | 0x82325498 | impl | 4 / 1 |
 | `SetJostleEnabled` | 0x82325A50 | impl | 1 / 1 |

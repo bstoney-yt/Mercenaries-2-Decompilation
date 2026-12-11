@@ -84,6 +84,17 @@ pub fn template_hibernation(db: &m2_assets::layer::Layer<'_>) -> HashMap<String,
         .collect()
 }
 
+/// Each template's `AiBehavior` switches, by name in lower case.
+pub fn template_ai_flags(
+    db: &m2_assets::layer::Layer<'_>,
+) -> HashMap<String, m2_engine::ai::AiFlags> {
+    let names = db.names();
+    m2_engine::ai::behaviour(db)
+        .into_iter()
+        .filter_map(|(id, f)| Some((names.get(&id)?.to_ascii_lowercase(), f)))
+        .collect()
+}
+
 /// The distance from `a` to `b` across the ground (x and z).
 fn flat(a: Vec3, b: Vec3) -> f32 {
     (a - b).with_y(0.0).length()
@@ -1450,6 +1461,9 @@ pub struct ScriptWorld {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Templates' `AiBehavior` switches by name in lower case
+    /// ([`template_ai_flags`]): where `Ai.GetState` starts.
+    pub template_ai_flags: HashMap<String, m2_engine::ai::AiFlags>,
     /// Placed objects' own `HibernationControl` `Distance`, by guid
     /// (ahead of their template's).
     pub placed_hibernation: HashMap<u32, u16>,
@@ -4635,6 +4649,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
 
     crate::ported_misc::install(&lib, &add)?;
+    crate::ported_play::install(&lib, &add)?;
     let player = lib("Player")?;
     // From the 360 code (0x8233d400 -> 0x8243d4d0): true when the
     // boundary has a shape (already held or added), false without one;
