@@ -1412,8 +1412,6 @@ and the `STILL` standing test, all on `main`.
   The base is the turret record's `BoneYaw`/`BonePitch` node read from a
   per-instance pose buffer (0x824C9198, 0x824296C0); whether the turret's
   own aim is in that pose is not yet traced.
-- Tank camera: the soft return inside the pitch limits and the line-up
-  reset (#700); #1128 replaces them with the 360's.
 - Vehicle cameras: no camera reset on R3 (#1140 ports it) and no in-car
   view on d-pad right (#1141 ports it).
 
