@@ -800,6 +800,51 @@ pub const COLLAPSE_WAYS: [Vec3; 8] = [
     Vec3::new(-0.707, 0.0, -0.707),
 ];
 
+/// The line an AI crew's TOW wire is asked along: where its mount's gun
+/// is and the way it points, as it is laid now.
+///
+/// From the 360 code: a wire-guided weapon asks each frame along its
+/// holder's aim (0x82294C98 calling 0x82295400). For a holder that is not
+/// a player (the weapon's +0x1C → +0x1C is 0), 0x82295400 takes the frame
+/// of the holder's aim node (its record in table 0x836561E0, +0x34, placed
+/// by 0x8241E538 on the holder's skeleton): its position, and its axis as
+/// the direction. Without the node it takes the holder object's world
+/// transform (0x823F8370): its position and its forward axis
+/// (0x82855FB8). A player's line is her aim's (her record +0x120, +0x12C).
+///
+/// Inferred: the holder's aim node is the mount's first gun node (its
+/// hardpoint, turned and tilted with the seat's turret), whose barrel is
+/// its axis; a mount with no node falls back to the vehicle's own place
+/// and forward.
+pub fn tow_wire_line(v: &ParkedVehicle, body: Mat4, seat: u32) -> (Vec3, Vec3) {
+    let node = v
+        .spec
+        .armed
+        .iter()
+        .find(|m| m.seat == seat && m.priority == 0)
+        .and_then(|m| m.nodes.first().copied().flatten());
+    gun_line(v, body, node)
+}
+
+/// The line along gun node `node` of `v` placed at `body`, as it is laid
+/// ([`tow_wire_line`]); without one, the vehicle's place and forward.
+fn gun_line(v: &ParkedVehicle, body: Mat4, node: Option<usize>) -> (Vec3, Vec3) {
+    let forward = body.transform_vector3(Vec3::Z).normalize_or(Vec3::Z);
+    let fallback = (body.transform_point3(Vec3::ZERO), forward);
+    let Some(node) = node else {
+        return fallback;
+    };
+    let Some(place) = v.spec.node_place(node, v.turret, &v.aims) else {
+        return fallback;
+    };
+    let from = body.transform_point3(place.w_axis.truncate());
+    let local = v
+        .spec
+        .barrel_of(node, v.turret, &v.aims)
+        .unwrap_or_else(|| place.z_axis.truncate());
+    (from, body.transform_vector3(local).normalize_or(forward))
+}
+
 /// Whether a collapse `c` catches a person standing at `feet` whose
 /// capsule is `(radius, height)` (0x823977C8): among the bodies whose
 /// bounds meet its world box widened [`COLLAPSE_REACH`] across and above
@@ -4602,7 +4647,13 @@ impl Combat {
                 Weapon::Rifle => self.rifle.semi,
                 _ => self.launcher.semi,
             };
-            let pulled = trigger.fire && !(semi && self.fire_held);
+            // A clip's `fireweapon` fires what she holds, as the trigger
+            // does (the weapon handler 0x82280930).
+            let fired_by_clip = heard("fireweapon");
+            if fired_by_clip {
+                eprintln!("event: fireweapon, her weapon fires");
+            }
+            let pulled = (trigger.fire && !(semi && self.fire_held)) || fired_by_clip;
             if pulled && self.reload <= 0.0 && self.changing.is_none() {
                 match self.weapon {
                     Weapon::Rifle => {
@@ -7152,17 +7203,22 @@ impl Combat {
                 gun.watch.see(at, dt);
                 let seen = gun.watch.velocity;
                 let at = m2_engine::gunner_aim::aim(centre, at, seen, seen, true, at, speed, fall);
-                // A TOW mount's wire runs along its aim (0x82295400: an AI
-                // holder's own position and facing; taken as from the
-                // vehicle's middle toward where the crew aims).
+                // A TOW mount's wire runs along its gun as it is laid
+                // ([`tow_wire_line`]), not toward where the crew wants it.
                 if let Some(s) = tow {
                     let own = skip.expect("it has a body");
-                    self.wires.entry((i, seat)).or_default().aim(
-                        centre,
-                        (at - centre).normalize_or(Vec3::Z),
-                        s.range,
-                        |o, d, r| f.physics.cast_ray_past(o, d, r, own).map(|h| h.0),
-                    );
+                    let (from, dir) = tow_wire_line(&f.vehicles[i], body, mount);
+                    if !self.wires.contains_key(&(i, seat)) {
+                        eprintln!(
+                            "homing: crew wire of vehicle {i} seat {seat} runs along its gun from {from:.1} along {dir:.2}"
+                        );
+                    }
+                    self.wires
+                        .entry((i, seat))
+                        .or_default()
+                        .aim(from, dir, s.range, |o, d, r| {
+                            f.physics.cast_ray_past(o, d, r, own).map(|h| h.0)
+                        });
                 }
                 let (wait, empty) = (gun.wait, gun.clip.gunner_empty(size));
                 let v = &mut f.vehicles[i];
@@ -10293,6 +10349,58 @@ mod tests {
         c.scripted_gun(rifle);
         assert_eq!(c.weapon, Weapon::Rifle);
         assert_eq!(c.second, None);
+    }
+
+    /// An AI crew's TOW wire runs from its gun node along the way the gun
+    /// points (0x82295400 on the holder's aim node), turned with the
+    /// vehicle; with no node, from the vehicle's place along its forward.
+    #[test]
+    fn a_crews_tow_wire_runs_along_its_gun() {
+        use m2_math::glam::Quat;
+        let mut v = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        let mut parked = crate::scene::ParkedVehicle {
+            spec: {
+                v.rest = vec![Mat4::from_translation(Vec3::new(0.5, 2.0, 1.0))];
+                v.turret = vec![false];
+                v.aimers.clear();
+                v
+            },
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+        };
+        // Facing +x, 10 m along z.
+        let body = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(0.0, 0.0, 10.0),
+        );
+        let (from, dir) = super::gun_line(&parked, body, None);
+        assert!(from.distance(Vec3::new(0.0, 0.0, 10.0)) < 1e-4, "{from}");
+        assert!(dir.distance(Vec3::X) < 1e-4, "{dir}");
+        let (from, dir) = super::gun_line(&parked, body, Some(0));
+        assert!(from.distance(Vec3::new(1.0, 2.0, 9.5)) < 1e-4, "{from}");
+        assert!(dir.distance(Vec3::X) < 1e-4, "{dir}");
+        // A node turned 90 degrees on the hull: its own axis, not the hull's.
+        parked.spec.rest[0] = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let (_, dir) = super::gun_line(&parked, body, Some(0));
+        assert!(dir.distance(Vec3::NEG_Z) < 1e-4, "{dir}");
     }
 
     /// A collapse catches what is within 10 m of the building along one

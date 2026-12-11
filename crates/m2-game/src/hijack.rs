@@ -286,7 +286,15 @@ pub(crate) struct MinigameCheck {
     pub done: bool,
     pub read: usize,
     pub last: Option<u32>,
+    /// When it last sent `"update"` (tapping), seconds of the scripts'
+    /// clock.
+    pub updated: Option<f64>,
 }
+
+/// The pad's button codes a minigame tests (from the 360 code:
+/// `EvMinigame_Test` 0x82356730 fails a press, tap or alternate test on
+/// any of 1 to 24 but its own).
+const PAD_BUTTONS: std::ops::RangeInclusive<u32> = 1..=24;
 
 /// Checks a `Minigame` event: `{player, seconds, mode, button[, ...]}`,
 /// made at `made`, having read `read` presses so far (`None`: none yet;
@@ -296,10 +304,16 @@ pub(crate) struct MinigameCheck {
 ///   `"failed"` (inferred: the scripts handle a failure they can't get
 ///   otherwise).
 /// - `"hold"` (`button`, `seconds held`): `"success"` once held that long.
-/// - `"tap"`: `"update"` with 0 for each press of the button (inferred: the
-///   scripts add `1 - value` to the player's score, so a press counts 1).
+/// - `"tap"`: `"update"` for each press of the button, with the seconds
+///   since its last update (`updated`; before the first, since it was
+///   made). From the 360 code (`EvMinigame_Test` 0x82356730): the
+///   hijack's tug of war (`HandleTapMinigame`) adds `1 - value` a tap, so
+///   a tap 0.2 s after the last is worth 0.8, one 1.5 s after -0.5.
 /// - `"alternate"` (`b1`, `b2`): `"update"` for each press of either
 ///   that isn't the one counted last.
+///
+/// A press, tap or alternate test fails (`"failed"`, and is over) on any
+/// other pad button ([`PAD_BUTTONS`]), as the 360's does.
 ///
 /// Each ends in `"timeout"` after its seconds; tapping and alternating
 /// stay until then or until the script deletes them.
@@ -309,6 +323,7 @@ pub(crate) fn check_minigame(
     now: f64,
     read: Option<usize>,
     last: Option<u32>,
+    updated: Option<f64>,
     world: &dyn World,
 ) -> MinigameCheck {
     let num = |i: i64| -> Option<f64> {
@@ -325,18 +340,16 @@ pub(crate) fn check_minigame(
     let button = num(4).map(|b| b as u32);
     let presses = world.hijack_presses();
     let read = read.unwrap_or_else(|| presses.partition_point(|p| p.0 < made));
-    let new: Vec<u32> = presses
-        .get(read..)
-        .unwrap_or(&[])
-        .iter()
-        .map(|p| p.1)
-        .collect();
+    let timed: Vec<(f64, u32)> = presses.get(read..).unwrap_or(&[]).to_vec();
+    let new: Vec<u32> = timed.iter().map(|p| p.1).collect();
     let mut out = MinigameCheck {
         fires: Vec::new(),
         done: false,
         read: presses.len(),
         last,
+        updated,
     };
+    let wrong = |b: u32, ours: &[Option<u32>]| PAD_BUTTONS.contains(&b) && !ours.contains(&Some(b));
     let status = |s: &'static str, v: Option<f64>| (s, v);
     match mode.as_str() {
         "press" => {
@@ -360,15 +373,27 @@ pub(crate) fn check_minigame(
             }
         }
         "tap" => {
-            for &b in &new {
+            for &(t, b) in &timed {
+                if wrong(b, &[button]) {
+                    out.fires.push(status("failed", None));
+                    out.done = true;
+                    return out;
+                }
                 if Some(b) == button {
-                    out.fires.push(status("update", Some(0.0)));
+                    let since = t - out.updated.unwrap_or(made);
+                    out.updated = Some(t);
+                    out.fires.push(status("update", Some(since.max(0.0))));
                 }
             }
         }
         "alternate" => {
             let pair = [num(4).map(|b| b as u32), num(5).map(|b| b as u32)];
             for &b in &new {
+                if wrong(b, &pair) {
+                    out.fires.push(status("failed", None));
+                    out.done = true;
+                    return out;
+                }
                 if pair.contains(&Some(b)) && out.last != Some(b) {
                     out.last = Some(b);
                     out.fires.push(status("update", Some(0.0)));
@@ -996,14 +1021,14 @@ mod tests {
         let lua = Lua::new();
         let p = game(&lua, "return {1, 0.75, 'press', 5}");
         let mut pad = Pad::default();
-        let c = check_minigame(&p, 0.0, 0.1, Some(0), None, &pad);
+        let c = check_minigame(&p, 0.0, 0.1, Some(0), None, None, &pad);
         assert!(c.fires.is_empty() && !c.done);
         pad.0.press(5, 0.0);
-        let c = check_minigame(&p, 0.0, 0.2, Some(0), None, &pad);
+        let c = check_minigame(&p, 0.0, 0.2, Some(0), None, None, &pad);
         assert_eq!(statuses(&c), ["success"]);
         assert!(c.done);
         pad.0.press(6, 0.0);
-        let c = check_minigame(&p, 0.0, 0.3, Some(1), None, &pad);
+        let c = check_minigame(&p, 0.0, 0.3, Some(1), None, None, &pad);
         assert_eq!(statuses(&c), ["failed"]);
     }
 
@@ -1014,9 +1039,9 @@ mod tests {
         let mut pad = Pad::default();
         pad.0.press(9, 1.9);
         pad.0.press(9, 2.0);
-        let c = check_minigame(&p, 2.0, 2.05, None, None, &pad);
+        let c = check_minigame(&p, 2.0, 2.05, None, None, None, &pad);
         assert_eq!(statuses(&c), ["success"]);
-        let c = check_minigame(&p, 2.01, 2.05, None, None, &pad);
+        let c = check_minigame(&p, 2.01, 2.05, None, None, None, &pad);
         assert!(c.fires.is_empty());
     }
 
@@ -1024,25 +1049,52 @@ mod tests {
     fn a_press_times_out() {
         let lua = Lua::new();
         let p = game(&lua, "return {1, 0.75, 'press', 5}");
-        let c = check_minigame(&p, 1.0, 1.8, None, None, &Pad::default());
+        let c = check_minigame(&p, 1.0, 1.8, None, None, None, &Pad::default());
         assert_eq!(statuses(&c), ["timeout"]);
     }
 
+    // `EvMinigame_Test` (0x82356730): a tap's update passes the seconds
+    // since the last one (the first, since the test was made), so the
+    // tug of war's `1 - value` rewards quick taps; another button fails.
     #[test]
-    fn tapping_counts_each_press_until_the_time_is_up() {
+    fn tapping_passes_the_time_since_the_last_tap_until_the_time_is_up() {
         let lua = Lua::new();
         let p = game(&lua, "return {1, 35, 'tap', 8}");
         let mut pad = Pad::default();
-        for b in [8, 7, 8] {
+        for t in [0.5, 1.0, 2.5] {
+            pad.0.press(8, t);
+        }
+        let c = check_minigame(&p, 0.0, 3.0, None, None, None, &pad);
+        assert_eq!(statuses(&c), ["update", "update", "update"]);
+        let worth: Vec<f64> = c.fires.iter().map(|f| 1.0 - f.1.unwrap()).collect();
+        assert_eq!(worth, [0.5, 0.5, -0.5]);
+        assert!(!c.done);
+        assert_eq!((c.read, c.updated), (3, Some(2.5)));
+        // On from where it left off.
+        pad.0.press(8, 2.7);
+        let c = check_minigame(&p, 0.0, 3.0, Some(3), None, c.updated, &pad);
+        assert!((c.fires[0].1.unwrap() - 0.2).abs() < 1e-9);
+        let c = check_minigame(&p, 0.0, 35.0, Some(4), None, c.updated, &pad);
+        assert_eq!(statuses(&c), ["timeout"]);
+        // Another pad button fails it; a code outside the pad's doesn't.
+        pad.0.press(99, 3.0);
+        pad.0.press(7, 3.1);
+        let c = check_minigame(&p, 0.0, 3.2, Some(4), None, Some(2.7), &pad);
+        assert_eq!(statuses(&c), ["failed"]);
+        assert!(c.done);
+    }
+
+    #[test]
+    fn alternating_fails_on_a_button_outside_its_pair() {
+        let lua = Lua::new();
+        let p = game(&lua, "return {1, 10, 'alternate', 9, 10}");
+        let mut pad = Pad::default();
+        for b in [9, 10, 3] {
             pad.0.press(b, 0.0);
         }
-        let c = check_minigame(&p, 0.0, 1.0, None, None, &pad);
-        assert_eq!(statuses(&c), ["update", "update"]);
-        assert!(!c.done);
-        assert_eq!(c.read, 3);
-        assert_eq!(c.fires[0].1, Some(0.0));
-        let c = check_minigame(&p, 0.0, 35.0, Some(3), None, &pad);
-        assert_eq!(statuses(&c), ["timeout"]);
+        let c = check_minigame(&p, 0.0, 1.0, None, None, None, &pad);
+        assert_eq!(statuses(&c), ["update", "update", "failed"]);
+        assert!(c.done);
     }
 
     #[test]
@@ -1053,7 +1105,7 @@ mod tests {
         for b in [9, 9, 10, 9] {
             pad.0.press(b, 0.0);
         }
-        let c = check_minigame(&p, 0.0, 1.0, None, None, &pad);
+        let c = check_minigame(&p, 0.0, 1.0, None, None, None, &pad);
         assert_eq!(c.fires.len(), 3);
         assert_eq!(c.last, Some(9));
     }
@@ -1065,11 +1117,11 @@ mod tests {
         let mut pad = Pad::default();
         pad.0.hold(6, Some(1.0));
         assert!(
-            check_minigame(&p, 0.0, 2.0, None, None, &pad)
+            check_minigame(&p, 0.0, 2.0, None, None, None, &pad)
                 .fires
                 .is_empty()
         );
-        let c = check_minigame(&p, 0.0, 2.6, None, None, &pad);
+        let c = check_minigame(&p, 0.0, 2.6, None, None, None, &pad);
         assert_eq!(statuses(&c), ["success"]);
     }
 
