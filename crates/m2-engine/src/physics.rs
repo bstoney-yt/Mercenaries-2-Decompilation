@@ -3635,14 +3635,8 @@ fn driven_rpm(
     let split = e.split;
     let turn = Quat::from_array(body.position().rotation.to_array());
     let (ahead, up) = (turn * Vec3::Z, turn * Vec3::Y);
-    let count = |front: bool| steers.iter().filter(|&&s| s == front).count().max(1) as f32;
-    let share = |front: bool| {
-        if front {
-            (1.0 - split) * 2.0 / count(true)
-        } else {
-            split * 2.0 / count(false)
-        }
-    };
+    let count = |front: bool| steers.iter().filter(|&&s| s == front).count();
+    let share = |front: bool| drive_share(front, split, count(true), count(false));
     wheels
         .iter()
         .zip(steers)
@@ -3657,6 +3651,18 @@ fn driven_rpm(
             share(front) * speed / e.wheel_radius(front) * 60.0 / std::f32::consts::TAU
         })
         .sum()
+}
+
+/// A wheel's share of the drive (0x821A0390): the back's `split` x 2 over
+/// how many back wheels there are, the front's the rest x 2 over theirs.
+/// A lone back wheel (a bike's) counts double, so the engine feels twice
+/// its rpm.
+fn drive_share(front: bool, split: f32, fronts: usize, backs: usize) -> f32 {
+    if front {
+        (1.0 - split) * 2.0 / fronts.max(1) as f32
+    } else {
+        split * 2.0 / backs.max(1) as f32
+    }
 }
 
 /// One wheel's spring as the 360's wheel step (0x8219F510) runs it, with
@@ -12133,6 +12139,28 @@ mod tests {
         assert!((d - 5.0).abs() < 1e-3, "the ray hits the ground: {d}");
         p.remove_ragdoll(id);
         assert!(p.ragdoll_nodes(id).is_none());
+    }
+
+    #[test]
+    fn a_bikes_lone_back_wheel_turns_its_engine_twice_as_fast() {
+        // Xenia (the Phoenix, 2026-12-11): one back wheel of radius 0.32 m
+        // driving it all, gear 1 of ratio 2.0 and primary 3.5, read 5533
+        // rpm at 14.05 m/s (the speed sample lags: 5870 at that speed).
+        let share = super::drive_share(false, 1.0, 1, 1);
+        assert_eq!(share, 2.0);
+        assert_eq!(super::drive_share(true, 1.0, 1, 1), 0.0);
+        let wheel = 14.05 / 0.32 * 60.0 / std::f32::consts::TAU;
+        let engine = share * wheel * 2.0 * 3.5;
+        assert!((engine - 5870.0).abs() < 10.0, "{engine}");
+        assert!((engine - 5533.0).abs() / 5533.0 < 0.07, "{engine}");
+        // A car's four driven wheels add up to the same twice.
+        let car: f32 = (0..2)
+            .map(|_| super::drive_share(false, 0.5, 2, 2))
+            .sum::<f32>()
+            + (0..2)
+                .map(|_| super::drive_share(true, 0.5, 2, 2))
+                .sum::<f32>();
+        assert_eq!(car, 2.0);
     }
 
     #[test]
