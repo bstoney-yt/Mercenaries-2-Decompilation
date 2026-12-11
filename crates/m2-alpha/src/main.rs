@@ -16347,10 +16347,6 @@ fn world_sounds(
     }
     for (i, shout, at) in game.scene.people.take_shouts() {
         let sets = match shout {
-            npc::Shout::Line(cue) => {
-                audio.bark_line(cue, at);
-                continue;
-            }
             npc::Shout::Alert => sound::VZ_SOLDIERS,
             npc::Shout::Flee if game.scene.people.is_woman(i) => sound::CIVILIAN_WOMEN,
             npc::Shout::Flee => sound::CIVILIANS,
@@ -16358,7 +16354,13 @@ fn world_sounds(
         // The kinds' priorities (table 0x831335C0) are not mapped: 0.
         audio.shout(sets[i % sets.len()], at, ear, 0);
     }
+    for post in game.scene.people.take_posts() {
+        audio.post_line(post, ear);
+    }
     audio.flush_barks(dt);
+    for tag in audio.take_lines_ended() {
+        game.scene.people.line_ended(tag);
+    }
     let sounds = game.combat.take_sounds();
     let db = game.scene.world.as_ref().map(|w| &w.index.template_db);
     audio.play_fight(&sounds, db);

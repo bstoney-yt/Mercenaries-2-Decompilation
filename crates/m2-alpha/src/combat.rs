@@ -2713,6 +2713,9 @@ pub struct Combat {
     /// Crashes this step, each where and its size
     /// ([`m2_engine::durability::crash_size`]), for the AI's stimuli.
     pub crashes: Vec<(Vec3, f32)>,
+    /// Vehicles wrecked this step, by scene number, for the AI's death
+    /// stimuli ([`crate::npc::People::vehicle_destroyed`]).
+    pub wrecked_now: Vec<usize>,
     /// Every round that struck something this tick, for its sound
     /// ([`Hit`]).
     pub hit_events: Vec<Hit>,
@@ -3147,6 +3150,7 @@ impl Default for Combat {
             table_impacts: 0,
             contacts: Vec::new(),
             crashes: Vec::new(),
+            wrecked_now: Vec::new(),
             hit_events: Vec::new(),
             firing: 0,
             vehicle_contacts_heard: 0,
@@ -7674,6 +7678,7 @@ impl Combat {
             return;
         }
         v.wrecked = true;
+        self.wrecked_now.push(i);
         if let Some(id) = v.id {
             physics.wreck_vehicle(id);
             // Its death launch, on its rebuilt body, before this step's
