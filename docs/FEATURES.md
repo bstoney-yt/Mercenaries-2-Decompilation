@@ -65,7 +65,7 @@ and a feature counts as done when the scripts get what they ask for.
 | Explosions: damage, push, rays | partial | Push on vehicles from the 360 (#728, #768); rays for all targets in open #758, #761 |
 | Support menu: buy in shops, call in with designators | done | `support.rs`, `--shop-check` covers the whole catalogue |
 | Air strikes, satellite bomb, bunker buster | done | `strikes.rs`, `m2-game/airstrike.rs` |
-| Helicopter deliveries (crates, vehicles) | partial | The flight is the 360's AI pilot task `HeliDeliver` (`heli_pilot.rs`); a vehicle load hangs on the helicopter's own winch cable and is let go by it (`winches.rs`). A crate still hangs rigidly under the hook (invented: the cable hooks vehicles only), as does any load before the helicopter's model loads |
+| Helicopter deliveries (crates, vehicles) | done | The flight is the 360's AI pilot task `HeliDeliver` (`heli_pilot.rs`), bringing its load over the point; a vehicle or a crate hangs on the helicopter's own winch cable as a body of its own and is let go by it (`winches.rs`, `flights.rs`); a crate falls as a body and stands where it comes to rest. Before the helicopter's model loads, the load hangs rigidly under the hook |
 | Air defenses (SAM, AA) blocking support | done | Markers and script rules run (AllCon003, #688) |
 
 ## Vehicles

@@ -217,6 +217,21 @@ impl Physics {
         else {
             return false;
         };
+        self.cable_attach_body(id, body, at)
+    }
+
+    /// As [`cable_attach`](Self::cable_attach), a loose body (a delivery's
+    /// crate, [`add_prop_body`](Self::add_prop_body)) hooked at `at` in its
+    /// own space. 0x82195C30 takes anything with a physics body (its
+    /// vtable +0xC0 and +0xF4), not only vehicles.
+    pub fn cable_attach_debris(&mut self, id: CableId, cargo: DebrisId, at: Vec3) -> bool {
+        let Some(body) = self.debris.get(cargo.0).copied().flatten() else {
+            return false;
+        };
+        self.cable_attach_body(id, body, at)
+    }
+
+    fn cable_attach_body(&mut self, id: CableId, body: r::RigidBodyHandle, at: Vec3) -> bool {
         self.cable_detach(id);
         let Some(&hook) = self
             .cable(id)
@@ -395,6 +410,37 @@ mod tests {
         // Reeled in all the way, the cargo goes with the hook link.
         p.cable_reel_in(c, 7);
         assert!(!p.cable_has_cargo(c));
+    }
+
+    // A crate is a loose body on the cable (0x82195C30 hooks any body):
+    // it hangs under the hook, and let go it falls to the ground.
+    #[test]
+    fn a_loose_body_hangs_on_the_cable_and_falls_when_let_go() {
+        let (mut p, heli) = heli_over_ground();
+        let piece = LoosePiece::block(None, Vec3::new(0.0, 0.5, 0.0), Vec3::splat(0.5), 100.0);
+        let place = Mat4::from_translation(Vec3::new(0.0, 18.0, 0.0));
+        let crate_ = p.add_prop_body(&piece, place, false);
+        let c = p
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .unwrap();
+        p.cable_pay_out(c, 10);
+        assert!(p.cable_attach_debris(c, crate_, Vec3::new(0.0, 1.0, 0.0)));
+        assert!(!p.cable_attach_debris(c, DebrisId(99), Vec3::ZERO));
+        for _ in 0..120 {
+            p.step(1.0 / 60.0);
+        }
+        let hook = p.cable_hook(c).unwrap();
+        let at = p.debris_place(crate_).unwrap().w_axis.truncate();
+        assert!(
+            at.distance(hook) < 2.0 && at.y > 5.0,
+            "hung by the hook: {at} {hook}"
+        );
+        p.cable_detach(c);
+        for _ in 0..600 {
+            p.step(1.0 / 60.0);
+        }
+        let at = p.debris_place(crate_).unwrap().w_axis.truncate();
+        assert!(at.y < 1.0, "on the ground: {at}");
     }
 
     #[test]

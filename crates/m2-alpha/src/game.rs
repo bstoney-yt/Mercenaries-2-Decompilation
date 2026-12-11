@@ -5280,7 +5280,7 @@ impl Game {
             .map(|(id, _, _)| id)
             .filter(|&id| self.winches.state(id) == Some(m2_engine::winch::WinchState::Deployed))
             .collect();
-        for heli in bodies {
+        for &heli in &bodies {
             for (guid, at, turn) in self.scene.flights.uncabled(heli, &self.scene.vehicles) {
                 let Some(i) = self
                     .scene
@@ -5309,6 +5309,29 @@ impl Game {
                 } else {
                     world.physics.remove_vehicle(id);
                     self.scene.vehicles[i].id = None;
+                }
+            }
+        }
+        // Crates too (0x82195C30 hooks any object with a physics body): each
+        // a loose body of its own, hooked by the middle of its top.
+        for heli in bodies {
+            for c in self.scene.flights.uncabled_crates(heli) {
+                let Some(world) = self.scene.world.as_mut() else {
+                    return;
+                };
+                let id = world.physics.add_prop_body(&c.piece, c.place, false);
+                if self
+                    .winches
+                    .attach_body(&mut world.physics, heli, id, c.hook)
+                {
+                    eprintln!(
+                        "winch: the delivery's crate {:#x} hangs on its cable at {:.1}",
+                        c.guid,
+                        c.place.w_axis.truncate()
+                    );
+                    self.scene.flights.crate_cabled(c.guid, id);
+                } else {
+                    world.physics.remove_debris(id);
                 }
             }
         }

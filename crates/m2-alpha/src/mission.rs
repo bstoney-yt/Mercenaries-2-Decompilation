@@ -8821,6 +8821,9 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                                 } else {
                                     leaves(templates, name)
                                 },
+                                weight: templates
+                                    .id(name)
+                                    .and_then(|t| crate::game::pickup_weight(templates, t)),
                             })
                         })
                         .collect();

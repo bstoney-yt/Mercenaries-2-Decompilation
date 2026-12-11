@@ -7,12 +7,18 @@
 //! The scripts only hear of the arrival
 //! ([`Mission::arrived`](m2_game::mission::Mission::arrived)). Once its
 //! helicopter's model has loaded, the flight is the 360's: its AI pilot
-//! flies the task `HeliDeliver` ([`HeliPilot::deliver`]), and a vehicle it
+//! flies the task `HeliDeliver` ([`HeliPilot::deliver`]), and what it
 //! carries hangs on the helicopter's own winch cable, its template's `Winch`
 //! paid out ([`crate::winches`], `Game::hang_deliveries_on_cables`), let
-//! go when the pilot lets go. Before the model loads, and for a crate (the
-//! cable hooks vehicles only), the old invented flight and rigid hang below
-//! stand in.
+//! go when the pilot lets go: a vehicle as its own body, a crate as a loose
+//! body of its own (0x82195C30 hooks any object with a physics body), which
+//! falls as one and stands once it comes to rest. Before the model loads,
+//! the old invented flight and rigid hang below stand in.
+//!
+//! Inferred for crates: its hang point is the middle of its box's top (the
+//! crate templates' own `ConnectPoint`s are not read; 0x82197C28 finds that
+//! point for a box); down once near still for half a second; then fixed
+//! where it lies, as the port's props are until knocked loose.
 
 use std::collections::HashMap;
 
@@ -93,6 +99,13 @@ const GRAVITY: f32 = 9.81;
 /// it open, as does a blast this near, metres.
 const CRATE_HP: f32 = 100.0;
 const CRATE_BLAST: f32 = 6.0;
+/// A crate with no `_PropPhysics` weight weighs this, kg (invented).
+const CRATE_KG: f32 = 200.0;
+/// A crate's body let go is down once under these speeds (m/s, rad/s)
+/// for [`CRATE_SETTLE`] s (invented: the 360's object rests by its body's
+/// own sleep).
+const CRATE_STILL: (f32, f32) = (0.2, 0.3);
+const CRATE_SETTLE: f32 = 0.5;
 /// The most pickups in her reach at once (`PlayerSlot_GatherPickups`
 /// 0x82440CB8: slot +0x45C, 16 entries).
 pub const MOST_IN_REACH: usize = 16;
@@ -132,6 +145,40 @@ pub struct Load {
     pub model: Option<u32>,
     /// What a crate leaves when broken open.
     pub leaves: Vec<Leaves>,
+    /// A crate's weight from its template's `_PropPhysics` (kilograms and
+    /// gravity scale), if it has one.
+    pub weight: Option<(f32, f32)>,
+}
+
+/// A crate to hang on its helicopter's cable as a loose body
+/// ([`Flights::uncabled_crates`]).
+#[derive(Clone)]
+pub struct UncabledCrate {
+    pub guid: u32,
+    pub piece: LoosePiece,
+    /// Where it hangs now.
+    pub place: Mat4,
+    /// Where the hook takes it, in its own space.
+    pub hook: Vec3,
+}
+
+/// A crate's body: its model's box, of its template's weight (else
+/// [`CRATE_KG`], invented).
+fn crate_piece(lo: Vec3, hi: Vec3, weight: Option<(f32, f32)>) -> LoosePiece {
+    let kg = weight.map_or(CRATE_KG, |w| w.0);
+    LoosePiece::block(
+        None,
+        (lo + hi) * 0.5,
+        ((hi - lo) * 0.5).max(Vec3::splat(0.05)),
+        kg,
+    )
+}
+
+/// Where a crate hangs from: with no `ConnectPoint` of its own read, the
+/// middle of its box's top, as 0x82197C28 finds it for a box (rays up and
+/// down its middle, the face nearest the hook above it).
+fn crate_hook(lo: Vec3, hi: Vec3) -> Vec3 {
+    Vec3::new((lo.x + hi.x) * 0.5, hi.y, (lo.z + hi.z) * 0.5)
 }
 
 /// One thing a crate leaves when broken open (one of its template's
@@ -298,7 +345,17 @@ struct Crate {
     model: u32,
     at: Vec3,
     yaw: f32,
+    /// How it is turned (tipped as its body came down, if it fell as one).
+    turn: Quat,
     falling: Option<f32>,
+    /// Its body while it falls, let go from its helicopter's cable (the
+    /// 360's crate is a physics object of its own, 0x82195C30): the
+    /// physics drop it and it lands where it comes to rest.
+    body: Option<DebrisId>,
+    /// How long its body has been near still, s.
+    still: f32,
+    /// It hung on the cable (its landing is logged for the game check).
+    cabled: bool,
     hp: f32,
     /// Broken open: drawn wrecked (if its model has a wreck), no longer
     /// in the way.
@@ -374,6 +431,9 @@ pub struct Flights {
     /// Where each cabled load is and how it is turned, as the physics last
     /// had it ([`set_cable_places`](Self::set_cable_places)).
     cable_at: HashMap<u32, (Vec3, Quat)>,
+    /// Crates hooked on their helicopter's cable: their loose bodies, by
+    /// the crate's guid.
+    cabled_crates: HashMap<u32, DebrisId>,
     /// Helicopters whose winch is to let its cargo go: their pilot let go
     /// over the drop point ([`take_detaches`](Self::take_detaches)).
     detach: Vec<VehicleId>,
@@ -880,9 +940,8 @@ impl Flights {
             .map_or((Vec3::new(-0.5, 0.0, -0.5), Vec3::splat(0.5)), |m| {
                 m.gpu.bounds
             });
-        let turn = Quat::from_rotation_y(c.yaw);
         let half = (hi - lo) * 0.5;
-        Some((c.at + turn * ((lo + hi) * 0.5), half.x.max(half.z)))
+        Some((c.at + c.turn * ((lo + hi) * 0.5), half.x.max(half.z)))
     }
 
     /// The crates down and whole: each one's guid.
@@ -997,6 +1056,37 @@ impl Flights {
         self.cabled.insert(guid, id);
     }
 
+    /// The crates helicopter `body` carries that aren't on its cable yet
+    /// and whose model has loaded: each one as a loose body to make, where
+    /// it hangs now (its place) and where its cable takes it (its space).
+    pub fn uncabled_crates(&self, body: VehicleId) -> Vec<UncabledCrate> {
+        self.flights
+            .iter()
+            .filter(|f| f.body == Some(body) && !f.released)
+            .flat_map(|f| {
+                f.loads
+                    .iter()
+                    .filter(|l| !self.cabled_crates.contains_key(&l.guid))
+                    .filter_map(move |l| {
+                        let model = self.models.get(&l.model?)?.as_ref()?;
+                        let (lo, hi) = model.gpu.bounds;
+                        let (at, turn) = self.hanging(f, l, &[]);
+                        Some(UncabledCrate {
+                            guid: l.guid,
+                            piece: crate_piece(lo, hi, l.weight),
+                            place: Mat4::from_rotation_translation(turn, at),
+                            hook: crate_hook(lo, hi),
+                        })
+                    })
+            })
+            .collect()
+    }
+
+    /// Crate `guid` now hangs on its helicopter's cable as loose body `id`.
+    pub fn crate_cabled(&mut self, guid: u32, id: DebrisId) {
+        self.cabled_crates.insert(guid, id);
+    }
+
     /// Where the cabled loads are, from the physics: they hang, are
     /// drawn and are told to the scripts where their bodies are.
     pub fn set_cable_places(&mut self, physics: &Physics) {
@@ -1010,6 +1100,12 @@ impl Flights {
                 Some((g, (at, turn)))
             })
             .collect();
+        for (&g, &id) in &self.cabled_crates {
+            if let Some(place) = physics.debris_place(id) {
+                let (_, turn, at) = place.to_scale_rotation_translation();
+                self.cable_at.insert(g, (at, turn));
+            }
+        }
     }
 
     /// The helicopters whose winch is to let go now (their pilot let go
@@ -1057,7 +1153,8 @@ impl Flights {
     /// by [`HeliPilot::land_near`], up again by [`HeliPilot::take_off`]
     /// once sent home. Returns
     /// whether it flew it. A vehicle load hangs on its winch cable once
-    /// hooked ([`Flights::cabled`]); a crate hangs as before (invented),
+    /// hooked ([`Flights::cabled`]), a crate as a loose body
+    /// ([`Flights::crate_cabled`]);
     /// and it doesn't weigh on the pilot's sums.
     fn pilot(
         &mut self,
@@ -1242,16 +1339,33 @@ impl Flights {
                     r.to
                 );
                 match l.model {
-                    Some(model) => self.crates.push(Crate {
-                        guid: l.guid,
-                        model,
-                        at,
-                        yaw,
-                        falling: Some(0.0),
-                        hp: CRATE_HP,
-                        broken: false,
-                        leaves: l.leaves,
-                    }),
+                    Some(model) => {
+                        // On its helicopter's cable: its winch lets it go
+                        // and it falls as the body it already is.
+                        let held = self.cabled_crates.remove(&l.guid);
+                        if held.is_some() {
+                            self.cable_at.remove(&l.guid);
+                            self.detach.extend(body);
+                        }
+                        self.crates.push(Crate {
+                            guid: l.guid,
+                            model,
+                            at,
+                            yaw,
+                            turn: if held.is_some() {
+                                turn
+                            } else {
+                                Quat::from_rotation_y(yaw)
+                            },
+                            falling: Some(0.0),
+                            body: held,
+                            still: 0.0,
+                            cabled: held.is_some(),
+                            hp: CRATE_HP,
+                            broken: false,
+                            leaves: l.leaves,
+                        });
+                    }
                     // On its helicopter's cable: its winch lets it go
                     // ([`take_detaches`](Self::take_detaches)), and it
                     // falls as the body it already is.
@@ -1402,6 +1516,44 @@ impl Flights {
             let Some(speed) = &mut c.falling else {
                 continue;
             };
+            if let Some(id) = c.body {
+                // A body: where the physics have it; down once near
+                // still for [`CRATE_SETTLE`] s.
+                let Some(place) = physics.debris_place(id) else {
+                    c.body = None;
+                    continue;
+                };
+                let (_, turn, at) = place.to_scale_rotation_translation();
+                c.at = at;
+                c.turn = turn;
+                let forward = turn * Vec3::Z;
+                c.yaw = forward.x.atan2(forward.z);
+                let (v, w) = physics.debris_velocity(id).unwrap_or_default();
+                let near_still = v.length() < CRATE_STILL.0 && w.length() < CRATE_STILL.1;
+                c.still = if near_still { c.still + dt } else { 0.0 };
+                if c.still < CRATE_SETTLE && physics.debris_asleep(id) != Some(true) {
+                    continue;
+                }
+                physics.remove_debris(id);
+                c.body = None;
+                c.falling = None;
+                if c.cabled {
+                    eprintln!(
+                        "delivery: crate {:#x} came down off its cable at {:.1}",
+                        c.guid, c.at
+                    );
+                }
+                if let Some(m) = self.models.get(&c.model).and_then(Option::as_ref) {
+                    let (lo, hi) = m.gpu.bounds;
+                    physics.add_static(
+                        StaticKey::Entity(c.guid),
+                        &CollisionShape::cuboid((hi - lo) * 0.5),
+                        c.at + c.turn * ((lo + hi) * 0.5),
+                        c.turn,
+                    );
+                }
+                continue;
+            }
             *speed += GRAVITY * dt;
             let was = c.at;
             c.at.y -= *speed * dt;
@@ -1414,12 +1566,11 @@ impl Flights {
                 // Down, it stands in the way: a box round its model.
                 if let Some(m) = self.models.get(&c.model).and_then(Option::as_ref) {
                     let (lo, hi) = m.gpu.bounds;
-                    let turn = Quat::from_rotation_y(c.yaw);
                     physics.add_static(
                         StaticKey::Entity(c.guid),
                         &CollisionShape::cuboid((hi - lo) * 0.5),
-                        c.at + turn * ((lo + hi) * 0.5),
-                        turn,
+                        c.at + c.turn * ((lo + hi) * 0.5),
+                        c.turn,
                     );
                 }
             }
@@ -1515,7 +1666,7 @@ impl Flights {
             {
                 m.gpu.draw_as(
                     queue,
-                    Mat4::from_rotation_translation(Quat::from_rotation_y(c.yaw), c.at),
+                    Mat4::from_rotation_translation(c.turn, c.at),
                     c.broken,
                 );
             }
@@ -1793,6 +1944,7 @@ mod tests {
             guid: 3,
             model: None,
             leaves: Vec::new(),
+            weight: None,
         };
         flights.start(COPTER, vec![load], Vec3::new(0.0, 60.0, 0.0), to);
         let body = physics.add_vehicle(&box_spec(), Vec3::new(0.0, 60.0, 0.0), 0.0);
@@ -1831,6 +1983,7 @@ mod tests {
             guid: 3,
             model: None,
             leaves: Vec::new(),
+            weight: None,
         };
         flights.start(COPTER, vec![load], Vec3::new(0.0, 60.0, 0.0), to);
         assert!(flights.flying(2));
@@ -1931,6 +2084,7 @@ mod tests {
             guid,
             model: Some(99),
             leaves: Vec::new(),
+            weight: None,
         });
         flights.start(
             COPTER,
@@ -1982,6 +2136,7 @@ mod tests {
             guid: 3,
             model: Some(99),
             leaves: Vec::new(),
+            weight: None,
         };
         flights.start(COPTER, vec![load], Vec3::new(0.0, 30.0, 0.0), to);
         let dt = 1.0 / 60.0;
@@ -2034,6 +2189,69 @@ mod tests {
         assert_eq!(at(5.0), None);
         // Over the slab, it lands on the slab.
         assert!((at(9.3).expect("slab") - 9.0).abs() < 1e-3);
+    }
+
+    // A crate let go from its cable falls as its own body (0x82195C30
+    // took it as one) and is down where it comes to rest; then it stands,
+    // to be broken open, its body gone.
+    #[test]
+    fn a_crate_let_go_from_its_cable_falls_as_a_body_and_lands() {
+        let mut physics = Physics::new();
+        let slab = CollisionShape::cuboid(Vec3::new(20.0, 0.5, 20.0));
+        physics.add_static(StaticKey::Cell(1), &slab, Vec3::Y * -0.5, Quat::IDENTITY);
+        let (lo, hi) = (Vec3::new(-0.6, 0.0, -0.6), Vec3::new(0.6, 1.0, 0.6));
+        let id = physics.add_prop_body(
+            &crate_piece(lo, hi, Some((150.0, 1.0))),
+            Mat4::from_translation(Vec3::new(0.0, 12.0, 0.0)),
+            false,
+        );
+        let mut flights = Flights::default();
+        flights.crates.push(Crate {
+            guid: 9,
+            model: 1,
+            at: Vec3::new(0.0, 12.0, 0.0),
+            yaw: 0.0,
+            turn: Quat::IDENTITY,
+            falling: Some(0.0),
+            body: Some(id),
+            still: 0.0,
+            cabled: true,
+            hp: CRATE_HP,
+            broken: false,
+            leaves: Vec::new(),
+        });
+        let dt = 1.0 / 60.0;
+        // Falling, it is where its body is.
+        for _ in 0..30 {
+            physics.step(dt);
+            flights.step(dt, &mut physics, &mut [], Vec3::ZERO);
+        }
+        let c = &flights.crates[0];
+        assert!(
+            c.falling.is_some() && c.at.y < 11.0 && c.at.y > 5.0,
+            "{:?}",
+            c.at
+        );
+        for _ in 0..600 {
+            physics.step(dt);
+            flights.step(dt, &mut physics, &mut [], Vec3::ZERO);
+        }
+        let c = &flights.crates[0];
+        assert!(c.falling.is_none() && c.body.is_none(), "down");
+        assert!(c.at.y.abs() < 0.2, "on the ground: {:?}", c.at);
+        assert_eq!(physics.debris_place(id), None, "its body gone");
+        assert_eq!(flights.crates_standing().collect::<Vec<_>>(), vec![9]);
+    }
+
+    // With no connect point read, a crate hangs by the middle of its box's
+    // top (0x82197C28 for a box); its weight is its template's, else
+    // CRATE_KG.
+    #[test]
+    fn a_crate_hangs_by_its_top_and_weighs_its_template_s_weight() {
+        let (lo, hi) = (Vec3::new(-1.0, 0.0, -0.5), Vec3::new(1.0, 1.2, 0.7));
+        assert!(crate_hook(lo, hi).distance(Vec3::new(0.0, 1.2, 0.1)) < 1e-6);
+        assert_eq!(crate_piece(lo, hi, Some((80.0, 1.0))).mass, 80.0);
+        assert_eq!(crate_piece(lo, hi, None).mass, CRATE_KG);
     }
 
     #[test]
@@ -2224,6 +2442,7 @@ mod tests {
             guid: 3,
             model: Some(99),
             leaves: vec![launcher, rockets],
+            weight: None,
         };
         flights.start(
             COPTER,
@@ -2412,6 +2631,7 @@ mod tests {
             guid: 3,
             model: None,
             leaves: Vec::new(),
+            weight: None,
         };
         flights.start(
             COPTER,

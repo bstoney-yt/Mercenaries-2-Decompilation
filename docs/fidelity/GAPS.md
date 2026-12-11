@@ -121,8 +121,8 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 23 | Ragdoll get-up | [coverage.md](../coverage.md) systems table | ragdoll thread (paused) | Not ported |
 | 24 | Vehicle drive: engine and gears, trailer ease-back static | Row 19, P9 | on main (`tuning::Gearbox`; easing static taken as 0, `Tyres`) | Done |
 | 25 | PIT manoeuvre timer and axle gains | Row 11 | #1094 | Not ported |
-| 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #819 (cable) | Not ported |
-| 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097 | Not ported |
+| 26 | Winch: deploy height test, ×120 first landing after a drop | Rows 12, 13 | #1095, #1096; #819 folded into #1311 (cable; crates on it as bodies) | Done |
+| 27 | Helicopter rotor: dunked wind-down, lift 5.0 sets 0.95 | Rows 30, 34 | #1097; #1109 folded into #1311 (`MaintainRotorSpeed`) | Done |
 | 28 | Sound: cue variation modes (random, in order, shuffle without repeat), category volumes refused outside 0..1, 15 categories | [pal-sound-engine.md](pal-sound-engine.md) | claude/sound-variation-modes (modes: record byte 0x2e, `pick_variant`, `KeySounds::start`, `Group::pick_stream`; 1,123 random, 286 shuffled, 23 in order) | Modes ported for world, HUD, voice-set and script voice-bank cues; the hero's remarks are her `ChatterSet` table's lines in the 360 (the chatter manager, #1223/#1239/#1241), still the invented `hero_cues` list here; category volumes are clamped to 0..1 in the 360 (not refused), as the alpha already does; 2 lists of 16 slots |
 | 29 | Hibernation: cell grid, 7 m wake margin, budgeted wake queue | [hibernation.md](hibernation.md) | #1123, #1160; #1226, #1229 merged | Not ported |
 | 30 | World streaming: quality bands by distance, read order and caps | [streaming.md](streaming.md) | quality-band rule and Q distances (`population::quality_band`); loading by level open | Partial |
@@ -1422,8 +1422,7 @@ and the `STILL` standing test, all on `main`.
 - Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - Blast-wrecked vehicle impulse (`BLAST_PUSH` on people is gone: blasts push by `MaxForce`, see P2).
-- Crates hang rigidly from a delivery helicopter; #680 crate lift onto a
-  truck bed.
+- #680 crate lift onto a truck bed.
 
 **Weapons and combat**
 - Melee shove: which wrapper a standing person's body list (+0x4C) holds
