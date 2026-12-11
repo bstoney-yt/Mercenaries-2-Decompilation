@@ -1639,24 +1639,16 @@ impl Mission {
         self.world.borrow_mut().hijack.press(button, now);
     }
 
-    /// She did an infraction of `kind` (a [`crate::report::KINDS`] key) to
-    /// the faction labelled `faction` (`OC`, `Allied`): its next reporter
-    /// reports it.
-    pub fn record_infraction(&mut self, faction: &str, kind: &'static str) {
-        self.world.borrow_mut().reports.record(faction, kind);
-    }
-
-    /// Offers witness `reporter` of the faction labelled `faction` to the
-    /// faction manager as its reporter (with what the faction has against
-    /// her so far): true if he reports, false if it turned him down or no
-    /// manager listens.
-    pub fn begin_report(&mut self, reporter: u32, faction: &str) -> bool {
+    /// Offers witness `reporter` to the faction manager as his faction's
+    /// reporter, with his tally against her: true if he reports, false if
+    /// it turned him down or no manager listens.
+    pub fn begin_report(&mut self, reporter: u32, tally: m2_engine::infractions::Tally) -> bool {
         {
             let mut w = self.world.borrow_mut();
             if w.reports.callback.is_none() {
                 return false;
             }
-            w.reports.offer(reporter, faction);
+            w.reports.offer(reporter, tally);
         }
         if let Err(e) = crate::report::tell(&self.world, reporter, 0) {
             self.world.borrow_mut().printed.push(format!("report: {e}"));
@@ -1666,6 +1658,11 @@ impl Mission {
             .reports
             .reporting
             .contains_key(&reporter)
+    }
+
+    /// A reporter's tally as it stands now (`GetInfractions` reads it).
+    pub fn update_report_tally(&mut self, reporter: u32, tally: m2_engine::infractions::Tally) {
+        self.world.borrow_mut().reports.update(reporter, tally);
     }
 
     /// Reporter `reporter` got through and is reporting (state 1): the
@@ -5459,7 +5456,7 @@ mod tests {
     fn a_witness_reports_what_his_faction_saw_and_the_manager_settles_it() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
         // No manager yet: nobody reports.
-        assert!(!m.begin_report(7, "OC"));
+        assert!(!m.begin_report(7, m2_engine::infractions::Tally::default()));
         // As `MrxFactionManager` does: turn down reporter 8; for one that
         // gets through (state 1) start a timer whose end (`__finish` here,
         // the HUD's `FactionDisplay` timer there) settles his report.
@@ -5472,6 +5469,7 @@ mod tests {
                 __finish = function()
                   local t = Report.GetInfractions(g)
                   __hurt, __killed = t.DamagePerson[2], t.DestroyPerson[2]
+                  __hurt_count = t.DamagePerson[1]
                   Report.Completed(g)
                 end
               end
@@ -5479,27 +5477,34 @@ mod tests {
             "init",
         )
         .unwrap();
-        m.record_infraction("OC", "DamagePerson");
-        m.record_infraction("OC", "DamagePerson");
-        m.record_infraction("OC", "DestroyPerson");
-        m.record_infraction("Allied", "DamagePerson");
-        assert!(!m.begin_report(8, "OC"));
+        use m2_engine::infractions::{Kind, Tally};
+        let mut seen = Tally::default();
+        seen.add(Kind::DamagePerson, 1.0);
+        seen.add(Kind::DamagePerson, 0.5);
+        seen.add(Kind::DestroyPerson, 1.0);
+        assert!(!m.begin_report(8, seen));
         assert_eq!(m.take_report_ends(), vec![(8, false)]);
-        // 8 took OC's tally with him; it starts again for 7.
-        m.record_infraction("OC", "DamagePerson");
-        assert!(m.begin_report(7, "OC"));
+        let mut seen7 = Tally::default();
+        seen7.add(Kind::DamagePerson, 1.0);
+        assert!(m.begin_report(7, seen7));
         m.report_through(7);
+        // He goes on perceiving while he reports: what he is asked is his
+        // tally as it stands.
+        seen7.add(Kind::DestroyPerson, 1.0);
+        m.update_report_tally(7, seen7);
         assert!(m.take_report_ends().is_empty());
         m.run("__finish()", "finish").unwrap();
         assert_eq!(m.take_report_ends(), vec![(7, true)]);
         // One stopped before he is done loses his report.
-        m.record_infraction("OC", "Hijack");
-        assert!(m.begin_report(9, "OC"));
+        let mut hijack = Tally::default();
+        hijack.add(Kind::Hijack, 1.0);
+        assert!(m.begin_report(9, hijack));
         m.stop_report(9);
         assert_eq!(m.take_report_ends(), vec![(9, false)]);
         let g = m.lua().globals();
-        assert_eq!(g.get::<i64>("__hurt").unwrap(), 1);
-        assert_eq!(g.get::<i64>("__killed").unwrap(), 0);
+        assert_eq!(g.get::<f64>("__hurt").unwrap(), 1.0);
+        assert_eq!(g.get::<f64>("__killed").unwrap(), 1.0);
+        assert_eq!(g.get::<i64>("__hurt_count").unwrap(), 1);
         let heard: Vec<i64> = g
             .get::<Table>("__heard")
             .unwrap()
@@ -5507,47 +5512,40 @@ mod tests {
             .map(|v| v.unwrap())
             .collect();
         assert_eq!(heard, vec![0, 0, 1, 0, 2]);
-        // Allied's tally waits for an Allied reporter.
-        assert_eq!(m.world.borrow().reports.seen["Allied"]["DamagePerson"], 1);
     }
 
     #[test]
-    fn a_factions_infraction_multiplier_scales_what_its_witnesses_report() {
+    fn a_factions_infraction_multiplier_does_not_scale_what_its_witnesses_report() {
         let data = GameData {
-            template_names: ["oc", "guerilla"].map(String::from).into(),
+            template_names: ["oc"].map(String::from).into(),
             ..GameData::default()
         };
         let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
-        // As a faction contract's start does (2f0b1589), and a mission
-        // that lets the Guerillas' witnesses see nothing (08dcd9af).
+        // As a faction contract's start does (2f0b1589): the 360 keeps it
+        // for the feeling penalty (0x8363A2D8), GetInfractions reads the
+        // tally as it is (0x823406B8).
         m.run(
             r#"Report.Init({ Callback = function() end })
-            Ai.SetInfractionMultiplier(Pg.GetGuidByName("OC"), 0.2)
-            Ai.SetInfractionMultiplier(Pg.GetGuidByName("Guerilla"), 0)"#,
+            Ai.SetInfractionMultiplier(Pg.GetGuidByName("OC"), 0.2)"#,
             "init",
         )
         .unwrap();
+        use m2_engine::infractions::{Kind, Tally};
+        let mut seen = Tally::default();
         for _ in 0..5 {
-            m.record_infraction("OC", "DamagePerson");
+            seen.add(Kind::DamagePerson, 1.0);
         }
-        m.record_infraction("Guerilla", "DestroyPerson");
-        m.record_infraction("Allied", "DamagePerson");
-        assert!(m.begin_report(7, "OC"));
-        assert!(m.begin_report(8, "Guerilla"));
-        assert!(m.begin_report(9, "Allied"));
+        assert!(m.begin_report(7, seen));
         m.run(
-            r#"__oc = Report.GetInfractions(Sys.StringToGuid('0x7')).DamagePerson[2]
-            __gur = Report.GetInfractions(Sys.StringToGuid('0x8')).DestroyPerson[2]
-            __all = Report.GetInfractions(Sys.StringToGuid('0x9')).DamagePerson[2]"#,
+            r#"local t = Report.GetInfractions(Sys.StringToGuid('0x7')).DamagePerson
+            __count, __amount = t[1], t[2]"#,
             "ask",
         )
         .unwrap();
         let g = m.lua().globals();
-        let oc: f64 = g.get("__oc").unwrap();
-        assert!((oc - 1.0).abs() < 1e-6, "5 x 0.2, got {oc}");
-        assert_eq!(g.get::<f64>("__gur").unwrap(), 0.0);
-        // Never set: as seen.
-        assert_eq!(g.get::<i64>("__all").unwrap(), 1);
+        assert_eq!(g.get::<i64>("__count").unwrap(), 5);
+        assert_eq!(g.get::<f64>("__amount").unwrap(), 5.0);
+        assert_eq!(m.world.borrow().reports.multipliers["oc"], 0.2);
     }
 
     #[test]

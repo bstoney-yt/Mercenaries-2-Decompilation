@@ -129,7 +129,7 @@ minds and goals in [ai-minds.md](ai-minds.md); sensing in `m2-engine`
 | What | 360 | Rust |
 |---|---|---|
 | Loudest sound | strength × 1 / 0.75 / 0.5 / 0.25 by 2, 5, 10 m; 5 s hold | none |
-| Passenger with a hostile boarder | goal `exit` at 9.0 | not checked |
+| Passenger with a hostile boarder | goal `exit` at 9.0 | put out as she sits down (`ride::board`, 2026-12-09; the crew keeps no minds) |
 | `VIP`, `NoCover`, bit 0x1 | script-only | not read |
 
 ## Port checklist

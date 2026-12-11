@@ -90,9 +90,23 @@ store 0x83651124 with hash 0x30E4A26F. That is the player's side
   | 4 | `Trespassing` | `Trespassing` |
   | 5 and up | `SpecialEvent` | `SpecialEvent` |
 
-  Reading event 0 as damage and event 1 as a kill follows from the kind
-  names (inferred). Which stimuli the perception handler sends as each
-  event is not traced.
+  Which stimuli the perception handler 0x822DF388 sends as each event
+  (traced; 0x822DEFC0 has no other caller):
+
+  | Stimulus (kind, `& 0x1F8`) | Event | Amount | Attacker, victim |
+  |---|---|---|---|
+  | Physics contact (35, 0x20) | 0 | contact size x 0.01, at most 1; a person's type-3 contact is size 100, so 1 | +0x38 (0x822F1FB0), +0x44 |
+  | Object death (43, 0x28; death queue 0x831B21C0) | 1 | 1 | the killer (+0x38), the dead object (+0x44) |
+  | Rider event (59, 0x38; `Stimulus_FromRiderEvent`) | 2, or 3 with flag 0x8000000 | 1 | the rider (+0x44), the vehicle (+0x48) |
+
+  Nothing sends event 4 (`Trespassing`). A round's impact (kind 11) is
+  handled without 0x822DEFC0, so a hit that doesn't kill is no deed.
+
+  The victim value store 0x83653DC4 is the `FactionValue` component
+  (header 0x83653DAC). The data holds 164 records, all 1, on buildings
+  and vehicles; no person has one. The check 0x822F0DE0 is about a victim
+  whose percept is a vehicle-like kind (bits 0x1E of 4 or 0xC) with no
+  rider (+0x48 = 0): only its destruction counts, at x 0.2.
 - **`Ai.AddInfraction(subject, faction, amount)`**
   (`AiMgr_AddInfractionToWitnesses` 0x822F6FB8; the amount defaults to
   1) works like this:
@@ -124,6 +138,12 @@ writer 0x82307FC0 pushes the count and then the amount, and 0x82309A70
 stores the top value at `[2]` and the one below it at `[1]`. So the faction
 manager, which reads the second value, docks standing by the **amount**
 (the summed, weighted event amounts), not by the count.
+`GetInfractions` (0x823406B8) reads the tally's first slot as it is, in
+the order `DamagePerson`, `DamageObject`, `DestroyPerson`,
+`DestroyObject`, `Hijack`, `Trespassing`, `SpecialEvent` (+0x1624 on,
+8 bytes each). `Ai.SetInfractionMultiplier` (0x823138B8) fills the table
+0x8363A2D8, which only the feeling penalty reads: it does not scale
+what `GetInfractions` answers.
 
 ## Picking a reporter (recovered code)
 
@@ -219,27 +239,25 @@ Its default is 15 s.
 
 | What | 360 | Rust |
 |---|---|---|
-| Who reports | the best-scoring agent of the faction within 60 m of a player (20 m in height), with a goal priority under 10 and a tally over 1 | the nearest live member of the faction within 80 m of the deed, not the victim (`REPORT_WITNESS`, invented) |
-| When | in the frame the tally passes the threshold, one slot per faction, at most `SimultaneousReporters` at once | as the infraction happens |
-| Between reports by one faction | 120 s from the start of the last report | none |
-| Getting through | as soon as the report action starts: no travel, the reporter faces her and plays the call-in animation (state 1) | after 4 s (`REPORT_CALL_IN`, invented) |
-| Giving up | when the reporter dies or can't report (state 2) | after 30 s (`REPORT_GIVE_UP`, invented) |
-| After `Report.Completed` | the whole faction's tallies are cleared | the reporter's own tally is taken |
-| `Report.SetDelay` | sets the slot's timer | ignored |
-| `GetInfractions` values | `{ count, amount }` | `{ 0, count x multiplier }` (`report.rs`) |
-| `Ai.AddInfraction` | `SpecialEvent` for every agent of the faction that sees the subject, plus a feeling penalty | a command to the game (`api.rs`), same arguments |
-
-To port it:
-
-1. Keep the per-agent tally.
-2. Run the three steps above each frame, with the 120 s slot timer.
-3. Call back 0, then 1 on the next planner pass (the reporter turns to
-   her and plays the call-in animation), and 2 if he is lost first.
-4. Answer `GetInfractions` with `{ count, amount }`.
+| Who reports | the best-scoring agent of the faction within 60 m of a player (20 m in height), with a goal priority under 10 and a tally over 1 | the same (`m2-engine` `reporters.rs`), by each agent's own tally (`infractions.rs`); the 90 m case not read |
+| What an agent tallies | the deeds it perceives (table above) | people: her vehicle's hits (event 0, 50 m) and those she killed (event 1, 40 m); vehicles: wrecked after her hurt (event 1, 40 m), met by her car (event 0 at the contact's amount, its heard radius), taken by her to drive (event 2, 50 m: inferred from the rider message's 50, a friendly witness over +33 lets it go, inferred band); the scripts' target buildings she brings down (event 1); by `FactionValue`, an empty vehicle without one only wrecked at x 0.2 (ridden: its template seats a crew, inferred); `Ai.AddInfraction` adds `SpecialEvent`s. Inferred: perceiving is taken as being within the heard radius |
+| When | in the frame the tally passes the threshold, one slot per faction, at most `SimultaneousReporters` at once | the same |
+| Between reports by one faction | 120 s from the start of the last report | the same |
+| Getting through | as soon as the report action starts: no travel, the reporter faces her and plays the call-in animation (state 1) | the next tick (no turn or call-in clip yet) |
+| Giving up | when the reporter dies or can't report (state 2) | when he dies (the can-report store is not read) |
+| After `Report.Completed` | the whole faction's tallies are cleared | the same |
+| `Report.SetDelay` | sets the slot's timer | the same (default 15 s) |
+| `GetInfractions` values | `{ count, amount }` of the reporter's tally | the same, his tally as it stands |
+| `Ai.AddInfraction` | `SpecialEvent` for every agent of the faction that sees the subject, plus a feeling penalty | the same (`npc.rs` `add_infraction`) |
 
 ## Still open
 
-- Which perception stimuli the handler 0x822DF388 sends as events 0 to 5.
-- What the victim value store 0x83653DC4 is (which template component).
+- Whether the minds' own perception of the contact, death and rider
+  stimuli narrows them further than the heard radius (the port takes
+  every member of the faction within it).
+- Buildings other than the scripts' targets: the port's destruction
+  (`destruct.rs`) doesn't say whose blast or round brought one down.
+- Event 3 (the rider event's flag 0x8000000): what sets it is not read;
+  the port sends event 2 (both are `Hijack`).
 - The meaning of agent flag 0x1367 bit 7, byte 0xC6C, and the player
   state bits that allow 90 m.
