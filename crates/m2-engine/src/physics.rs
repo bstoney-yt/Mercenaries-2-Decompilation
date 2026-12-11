@@ -7049,7 +7049,7 @@ impl Physics {
             .world
             .bodies
             .get(v.controller.chassis)
-            .map_or(speed.abs(), |b| level_speed(b));
+            .map_or(speed.abs(), level_speed);
         let wheels = v.controller.wheels().len().max(1) as f32;
         // A wheel's brake is the most impulse it may take off per step:
         // this many m/s² over the whole vehicle.
