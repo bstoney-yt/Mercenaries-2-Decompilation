@@ -42,6 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use m2_engine::car_ahead::{self, Order, ReactState};
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::physics::StaticKey;
 use m2_engine::population::{DensityZone, zone_at};
@@ -99,6 +100,7 @@ struct OnRoad {
     lane: usize,
     at: Vec3,
     heading: Vec3,
+    velocity: Vec3,
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +118,9 @@ pub struct RoadTraffic {
     /// input holds ([`m2_engine::car_driver`]).
     looks: HashMap<u32, Look>,
     drivers: HashMap<u32, (CarDriver, CarInputs)>,
+    /// Each one's reaction to a car close ahead
+    /// ([`m2_engine::car_ahead`]) and the controls it last sent.
+    reactions: HashMap<u32, (ReactState, VehicleControls)>,
     /// Ones asked for, with the seconds they have taken to load.
     loading: HashMap<u32, f32>,
     /// Ones she has driven: hers now.
@@ -140,6 +145,14 @@ pub struct RoadTraffic {
     reloading: HashMap<u32, Vec3>,
     /// Her place last frame, for her speed.
     last_focus: Option<Vec3>,
+    /// Each one's wanted lane (the one it came out in) and its
+    /// lane-change flag ([`road_driver::choose_lane`]).
+    lane_wanted: HashMap<u32, (usize, bool)>,
+    /// The people timers (0x8380ECD4, 0x8380ECE0), the placer's turn
+    /// counter (0x8380ECD0) and the passers-by made so far.
+    people_timers: m2_engine::population::PeopleTimers,
+    people_turn: u32,
+    walkers_made: u32,
 }
 
 /// A place for one to come out ([`RoadTraffic::places_on`]): the road,
@@ -284,7 +297,10 @@ impl RoadTraffic {
             |z| (z.vehicles, z.people),
         );
         let mode = Mode::of(zv, zp, height, afloat_or_flying);
-        let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle);
+        // A pursuit on (a faction after her, [`crate::npc::People::pursuit`];
+        // inferred to be the 360's pursuit flag 0x82F0BF08): no doubling.
+        let pursuit = !scene.people.pursuit.is_empty();
+        let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle, pursuit);
 
         // Those that go (0x82263590): a rotating few looked at a frame,
         // at most two taken.
@@ -382,6 +398,30 @@ impl RoadTraffic {
             n
         });
         self.spawner = spawner;
+        // Passers-by, while fewer are about than the zone wants (outside
+        // every zone, 2: 0x82233B88), unless she is afloat or flying high
+        // (0x82266090).
+        let walkers = if afloat_or_flying && height >= m2_engine::population::PEOPLE_LIFTED {
+            Vec::new()
+        } else {
+            let wanted = zone.map_or(road_population::DEFAULT_WANTED, |z| z.people) as usize;
+            let short = wanted.saturating_sub(scene.people.walkers_out());
+            let clear = (
+                &world.physics,
+                &blocks as &dyn Fn(StaticKey) -> bool,
+                &stands[..],
+            );
+            self.place_people(
+                index,
+                &flood,
+                &viewer,
+                (in_vehicle, focus),
+                clear,
+                short,
+                mode,
+                dt,
+            )
+        };
         let mut loads = Vec::new();
         for (road, forward, s, list, pick, at, dir) in places {
             let r = &index.roads[road];
@@ -441,6 +481,9 @@ impl RoadTraffic {
         for (entity, at, yaw, crew, models) in loads {
             scene.load_world_vehicle(entity, at, yaw, crew, models);
         }
+        for w in walkers {
+            scene.people.place_walker(w);
+        }
     }
 
     /// Whether `entity` is a road vehicle taken away, waiting to come
@@ -463,8 +506,125 @@ impl RoadTraffic {
         Flood::new(net, road, frac, dir, road_ring::REACH)
     }
 
-    /// Up to `ask.count` places on its ring (0x8226A438): on her side the
-    /// ask says, on a road over [`SHORTEST`] long, kept [`END_GAP`] off
+    /// Passers-by put out as the 360's people timers do
+    /// ([`m2_engine::population::PeopleTimers`]): the far ring is 62 to 70
+    /// m out along the roads from her (the flood the vehicles use, 0x8362C000
+    /// built by 0x822644E0), the near ring 8 m along the road nearest a
+    /// probe 50 m ahead of her look within 40 m (`ViewProbe_Near`
+    /// 0x822659F0). Each spot the ring meets (0x8226A438) takes a group of 1
+    /// or 2 on the road's walkway, on the side a counter turned each spot
+    /// picks (0x8380ECD0's bit 2), the second 1.5 to 3.5 m on along it; a
+    /// spot must pass [`m2_engine::population::person_spot`]. Inferred: the
+    /// near probe looks straight ahead (its angle argument isn't read).
+    /// A group's first spot must also find its box clear (0x8226BD10, the
+    /// vehicles' box: [`road_population::spawn_box`] along the walkway)
+    /// of vehicles and props, and of vehicles put out and not yet in the
+    /// world (`clear`: the physics, which statics block, and those
+    /// boxes). From the 360 code: the placer hands 0x8226C618 its request
+    /// with +0x4B clear at each ring point (0x8226A438), so the box test
+    /// runs once, at the spot, before the group is spread round it; once
+    /// a person is made, +0x4B is set and no later test of that request
+    /// runs it.
+    #[allow(clippy::too_many_arguments)]
+    fn place_people(
+        &mut self,
+        index: &m2_engine::world::WorldIndex,
+        flood: &Flood,
+        viewer: &Viewer,
+        (in_vehicle, focus): (bool, Vec3),
+        (physics, blocks, stands): ClearTest<'_>,
+        short: usize,
+        mode: Mode,
+        dt: f32,
+    ) -> Vec<m2_engine::world::SpawnPoint> {
+        use m2_engine::population as pop;
+        let mut out = Vec::new();
+        // Random numbers for the timers and for the groups.
+        let rolls: Vec<f32> = (0..16).map(|_| self.roll()).collect();
+        let (timer_rolls, group_rolls) = rolls.split_at(8);
+        let mut timer_roll = timer_rolls.iter().copied().cycle();
+        let mut group_roll = group_rolls.iter().copied().cycle();
+        let mut roll = || timer_roll.next().unwrap_or(0.5);
+        let Some(net) = self.net.as_ref() else {
+            return out;
+        };
+        let look = viewer.look.with_y(0.0).normalize_or(Vec3::Z);
+        let near = net
+            .nearest_within(focus + look * pop::NEAR_PROBE, pop::PROBE_ROAD)
+            .and_then(|(road, frac, _)| {
+                Flood::new(net, road, frac.clamp(0.001, 0.999), 1, road_ring::REACH)
+            });
+        let mut timers = self.people_timers;
+        let (mut turn, mut made) = (self.people_turn, self.walkers_made);
+        let net_roads = &self.net_roads;
+        let mut put = |ring: pop::PeopleRing| {
+            let from = if ring.near {
+                near.as_ref()
+            } else {
+                Some(flood)
+            };
+            let Some(from) = from else {
+                return 0;
+            };
+            let mut placed = 0;
+            for p in from.ring(ring.radius) {
+                if placed >= ring.count {
+                    break;
+                }
+                let Some(&road) = net_roads.get(p.road) else {
+                    continue;
+                };
+                let length = net.roads[p.road].length;
+                let side = if turn & 2 != 0 { -1.0 } else { 1.0 };
+                turn = (turn + 1) % 4;
+                let along = p.frac * length;
+                let group = pop::people_group(group_roll.next().unwrap_or(0.0));
+                let gap = pop::group_gap(group_roll.next().unwrap_or(0.0));
+                let mut members = Vec::new();
+                for k in 0..group {
+                    let entity = m2_engine::world::WALKER_BASE + made + k as u32;
+                    let Some(w) = index.walker_at(road, along + gap * k as f32, side, entity)
+                    else {
+                        break;
+                    };
+                    let at = w.position;
+                    let flat = Vec2::new(at.x - focus.x, at.z - focus.z).length();
+                    let seen = viewer.sees(at + Vec3::Y * 0.9);
+                    let from_viewer = viewer.distance(at, in_vehicle);
+                    if !pop::person_spot(flat, at.y - focus.y, seen, from_viewer) {
+                        break;
+                    }
+                    if k == 0
+                        && !people_box_clear(at, w.rotation * Vec3::Z, physics, blocks, stands)
+                    {
+                        break;
+                    }
+                    members.push(w);
+                }
+                if members.len() == group {
+                    made += group as u32;
+                    placed += group;
+                    out.extend(members);
+                }
+            }
+            placed
+        };
+        let n = timers.step(dt, mode == Mode::Sparse, short, &mut roll, &mut put);
+        self.people_timers = timers;
+        self.people_turn = turn;
+        self.walkers_made = made;
+        if n > 0 {
+            eprintln!(
+                "passers-by: {n} put out on the rings ({mode:?}, {short} wanted): {:?}",
+                out.iter()
+                    .map(|w| (w.position.x.round(), w.position.z.round()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        out
+    }
+
+    /// Up to `ask.count` places on its ring (0x8226A438): on her side the    /// ask says, on a road over [`SHORTEST`] long, kept [`END_GAP`] off
     /// its ends; far enough from her and no farther than
     /// [`road_population::FARTHEST`], seen or not as the ask says, passing
     /// the vehicles' keep test, clear of the others, and in a zone that
@@ -562,6 +722,7 @@ impl RoadTraffic {
                     lane: car.lane,
                     at: m.w_axis.truncate(),
                     heading: m.transform_vector3(Vec3::Z).with_y(0.0),
+                    velocity: physics.vehicle_velocity(v.id?),
                 })
             })
             .collect();
@@ -569,12 +730,14 @@ impl RoadTraffic {
             .and_then(|i| vehicles.get(i)?.id)
             .and_then(|id| physics.vehicle_transform(id))
             .map(|m| {
+                let id = driven.and_then(|i| vehicles.get(i)?.id);
                 (
                     m.w_axis.truncate(),
                     Some(m.transform_vector3(Vec3::Z).with_y(0.0)),
+                    id.map_or(Vec3::ZERO, |id| physics.vehicle_velocity(id)),
                 )
             })
-            .or(player.map(|p| (p, None)));
+            .or(player.map(|p| (p, None, Vec3::ZERO)));
         for (i, v) in vehicles.iter().enumerate() {
             let (Some((entity, _, _)), Some(id)) = (v.spot, v.id) else {
                 continue;
@@ -610,7 +773,6 @@ impl RoadTraffic {
                 }
             }
             let r = &roads[car.road];
-            let target = lane_point(r, car.next, car.forward, car.lane);
             let heading = at
                 .transform_vector3(Vec3::Z)
                 .with_y(0.0)
@@ -618,6 +780,48 @@ impl RoadTraffic {
             let forward = flat(heading).normalize_or_zero();
             let top = v.spec.tuning.max_speed.unwrap_or(DEFAULT_TOP);
             let speed = physics.vehicle_speed(id);
+            // Its lane (`RoadDriver_ChooseLane` 0x822AA748): the gap to
+            // the car ahead in each lane its way, the lanes beside it open
+            // when no car of theirs is near the point 8 m back
+            // (0x822BA250); out round a slow car, back to its own lane.
+            let lanes = r.lane_offsets().len().clamp(1, road_driver::LANES);
+            let (wanted, changing) = *self
+                .lane_wanted
+                .entry(entity)
+                .or_insert((car.lane.min(lanes - 1), false));
+            let same_way =
+                |o: &&OnRoad| o.entity != entity && o.road == car.road && o.forward == car.forward;
+            let ahead_in = |n: usize| {
+                mine.iter()
+                    .filter(same_way)
+                    .filter(|o| o.lane == n && flat(o.at - here).dot(forward) > 0.0)
+                    .map(|o| {
+                        (
+                            flat(o.at - here).length(),
+                            flat(o.velocity).dot(forward).max(0.0),
+                        )
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+            };
+            let merge = here - heading * road_driver::LANE_MERGE_BACK;
+            let mut open = [false; road_driver::LANES];
+            for n in [car.lane.wrapping_sub(1), car.lane + 1] {
+                if n < lanes {
+                    open[n] = !mine.iter().filter(same_way).any(|o| {
+                        o.lane == n && flat(o.at - merge).length() < road_driver::LANE_MERGE_NEAR
+                    });
+                }
+            }
+            let (remaining, length) = along(r, car, here);
+            let progress = 1.0 - remaining / length.max(1e-3);
+            let near = road_driver::near_end(remaining, length, road_driver::LANE_END);
+            if let Some((lane, flag)) =
+                road_driver::choose_lane(car.lane, wanted, changing, open, ahead_in, progress, near)
+            {
+                car.lane = lane;
+                self.lane_wanted.insert(entity, (wanted, flag));
+            }
+            let target = lane_point(r, car.next, car.forward, car.lane);
             self.cars.insert(entity, car);
             // The 360's road driver (0x822AAD80, [`road_driver`]): 20 m/s,
             // 10 near its road's end, none short of an end that leads
@@ -636,23 +840,24 @@ impl RoadTraffic {
                 .iter()
                 .filter(|o| o.entity != entity && o.road == car.road && o.forward == car.forward)
                 .filter(|o| o.lane == car.lane)
-                .map(|o| (o.at, o.heading))
+                .map(|o| (o.at, o.heading, o.velocity, true))
                 .chain(
                     her_car
-                        .map(|(p, h)| (p, h.unwrap_or(heading)))
+                        // On foot she has no vehicle class (0x82255118).
+                        .map(|(p, h, v)| (p, h.unwrap_or(heading), v, h.is_some()))
                         // Her, on foot or in her vehicle, in its lane: the
                         // 360 puts her on a lane of the road she is on when
                         // how far she is from its line falls in that lane's
                         // strip (0x822644E0, 0x82263C98, the strips laid
                         // out by 0x8223E508).
-                        .filter(|&(p, _)| in_lane(r, car, p)),
+                        .filter(|&(p, ..)| in_lane(r, car, p)),
                 )
-                .filter(|&(p, _)| flat(p - here).dot(forward) > 0.0)
+                .filter(|&(p, ..)| flat(p - here).dot(forward) > 0.0)
                 .min_by(|a, b| {
                     here.distance_squared(a.0)
                         .total_cmp(&here.distance_squared(b.0))
                 });
-            if let Some((p, h)) = ahead {
+            if let Some((p, h, ..)) = ahead {
                 let aligned = flat(h).normalize_or_zero().dot(forward) >= road_driver::AHEAD_COS;
                 if let Some(s) =
                     road_driver::follow(here.distance(p), speed.max(0.0), want, aligned)
@@ -694,7 +899,57 @@ impl RoadTraffic {
             if look.blocked {
                 want = 0.0;
             }
-            let controls = if want < road_driver::HOLD {
+            // A driver who is not a soldier (all road traffic: the
+            // population's drivers have no soldier record) reacts to a
+            // car close ahead (the 360's 0x822AB820), and while it does
+            // the reaction drives instead.
+            let measured =
+                ahead
+                    .filter(|_| car_ahead::reacts(false))
+                    .and_then(|(p, _, v, class)| {
+                        let to = p - here;
+                        let dir = to.normalize_or_zero();
+                        car_ahead::measure(
+                            to.length(),
+                            to.y,
+                            speed.max(0.0),
+                            v.dot(-dir),
+                            dir.dot(heading),
+                            road_side(r, car, here).unwrap_or(0.0),
+                            !class,
+                        )
+                    });
+            let (roll, pick) = (self.roll(), self.rng);
+            let (mut react, last) = self.reactions.get(&entity).copied().unwrap_or_default();
+            let order = react.step(measured.as_ref(), roll, pick);
+            if react == ReactState::default() {
+                self.reactions.remove(&entity);
+            } else {
+                self.reactions.insert(entity, (react, last));
+            }
+            let (target, want) = match order {
+                Some(Order::Drive { speed: s, side }) => (
+                    target + right_of(heading) * side,
+                    s.unwrap_or(want).min(top),
+                ),
+                _ => (target, want),
+            };
+            let controls = if let Some(Order::Keep) = order {
+                last
+            } else if let Some(Order::Hold {
+                speed: s,
+                steer,
+                brake,
+                handbrake,
+            }) = order
+            {
+                VehicleControls {
+                    throttle: if s > speed { 1.0 } else { 0.0 },
+                    steer,
+                    brake: brake > 0.0 || handbrake,
+                    ..VehicleControls::default()
+                }
+            } else if want < road_driver::HOLD {
                 VehicleControls {
                     brake: true,
                     ..VehicleControls::default()
@@ -711,7 +966,10 @@ impl RoadTraffic {
                 held.take(&input, ahead_gear);
                 held.controls()
             };
-            physics.drive(id, controls);
+            if let Some((_, last)) = self.reactions.get_mut(&entity) {
+                *last = controls;
+            }
+            crate::traffic::drive_ai(physics, id, controls);
         }
     }
     /// At the end of its road: onto another road that meets the junction
@@ -857,6 +1115,12 @@ fn in_lane(road: &Road, car: Car, p: Vec3) -> bool {
     let Some(&(from, to)) = strips.get(car.lane).or(strips.last()) else {
         return false;
     };
+    road_side(road, car, p).is_some_and(|off| (from..=to).contains(&off))
+}
+
+/// How far `p` is to the right of its road's line, the way it drives,
+/// metres (the 360's side offset from the road point, 0x82261630).
+fn road_side(road: &Road, car: Car, p: Vec3) -> Option<f32> {
     let at = flat(p);
     let best = road
         .points
@@ -869,14 +1133,11 @@ fn in_lane(road: &Road, car: Car, p: Vec3) -> bool {
             (at.distance_squared(near), near, ab.normalize_or_zero())
         })
         .min_by(|x, y| x.0.total_cmp(&y.0));
-    let Some((_, near, dir)) = best else {
-        return false;
-    };
+    let (_, near, dir) = best?;
     let dir = if car.forward { dir } else { -dir };
     // Right of the way it goes (+x of a vehicle facing +z is its left).
     let right = Vec2::new(-dir.y, dir.x);
-    let off = (at - near).dot(right);
-    (from..=to).contains(&off)
+    Some((at - near).dot(right))
 }
 
 /// Whether `at` lies off a road's ends: its nearest place on the road's
@@ -980,6 +1241,32 @@ fn next_point(points: &[Vec3], s: f32, forward: bool) -> usize {
     }
 }
 
+/// What a new passer-by's box is tested against: the physics, which
+/// statics block, and the boxes of vehicles put out and not yet in it.
+type ClearTest<'a> = (
+    &'a Physics,
+    &'a dyn Fn(StaticKey) -> bool,
+    &'a [(Vec3, Vec3)],
+);
+
+/// Whether a passer-by's spot `at`, facing `forward` along the walkway,
+/// finds its box clear (0x8226BD10, 0x82153B30): the vehicles' box
+/// ([`road_population::spawn_box`]), meeting no static `blocks` names
+/// and no vehicle body in `physics`, nor any of `stands` (vehicles put
+/// out and not yet in the world).
+fn people_box_clear(
+    at: Vec3,
+    forward: Vec3,
+    physics: &Physics,
+    blocks: &dyn Fn(StaticKey) -> bool,
+    stands: &[(Vec3, Vec3)],
+) -> bool {
+    let forward = forward.with_y(0.0).normalize_or(Vec3::Z);
+    let (lo, hi) = road_population::spawn_box(at, forward);
+    let meets = |o: &(Vec3, Vec3)| lo.cmple(o.1).all() && hi.cmpge(o.0).all();
+    physics.box_clear(lo, hi, blocks) && !stands.iter().any(meets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,6 +1321,64 @@ mod tests {
         assert!(!in_lane(&r, car(true), Vec3::new(2.0, 0.0, 50.0)));
         assert!(in_lane(&r, car(false), Vec3::new(2.0, 0.0, 50.0)));
         assert!(!in_lane(&r, car(true), Vec3::new(-6.0, 0.0, 50.0)));
+    }
+
+    // 0x8226BD10 for a passer-by: the vehicles' box at the spot, so a
+    // prop inside it, or a vehicle put out there and not yet in the
+    // world, keeps them from coming out; a building does not.
+    #[test]
+    fn a_passer_by_needs_a_clear_box() {
+        let mut physics = Physics::new();
+        let at = Vec3::new(0.0, 0.0, 0.0);
+        let none = |_: StaticKey| false;
+        let props = |k: StaticKey| matches!(k, StaticKey::Object(9));
+        assert!(people_box_clear(at, Vec3::Z, &physics, &props, &[]));
+        physics.add_static(
+            StaticKey::Object(9),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(0.5, 0.5, 0.5)),
+            Vec3::new(0.0, 1.0, 1.5),
+            m2_math::glam::Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        assert!(!people_box_clear(at, Vec3::Z, &physics, &props, &[]));
+        assert!(
+            people_box_clear(at, Vec3::Z, &physics, &none, &[]),
+            "not a blocker"
+        );
+        // 2 m along: a crate 3.5 m on along the walkway is past the box.
+        assert!(people_box_clear(
+            at - Vec3::Z * 2.0,
+            Vec3::Z,
+            &physics,
+            &props,
+            &[]
+        ));
+        let stand = road_population::spawn_box(Vec3::new(1.5, 0.0, 0.0), Vec3::Z);
+        assert!(!people_box_clear(
+            Vec3::new(10.0, 0.0, 0.0) - Vec3::X * 8.0,
+            Vec3::Z,
+            &Physics::new(),
+            &none,
+            &[stand]
+        ));
+    }
+
+    // The side offset the car-ahead reactions read: right of the line,
+    // the way it drives, positive.
+    #[test]
+    fn its_side_offset_is_right_of_its_way() {
+        let r = road(1, &[(0.0, 0.0), (0.0, 100.0)]);
+        let car = |forward| Car {
+            road: 0,
+            forward,
+            next: 1,
+            lane: 0,
+        };
+        let right = right_of(Vec3::Z);
+        let off = road_side(&r, car(true), right * 2.0 + Vec3::Z * 50.0).unwrap();
+        assert!((off - 2.0).abs() < 1e-4);
+        let back = road_side(&r, car(false), right * 2.0 + Vec3::Z * 50.0).unwrap();
+        assert!((back + 2.0).abs() < 1e-4);
     }
 
     // 0x8226A438 on her road: the 110 m ring's point ahead of her, in

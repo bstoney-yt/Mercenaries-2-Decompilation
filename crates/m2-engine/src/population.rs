@@ -47,6 +47,17 @@ pub struct Spawner {
     /// spawners, whose `ActiveRadius` is 0. Taken as how near the player
     /// must be for those (unverified).
     pub far: Option<f32>,
+    /// `PathCount` (byte 99) and `PathSpacing` (64): over 0, the spawner
+    /// puts what it spawns on its path, not at its own place.
+    ///
+    /// From the 360 code: the spawner's set-up (0x82242048) keeps them
+    /// (+0x8D, +0x84, and the path at +0x38); its update (0x822413A0)
+    /// then makes `PathCount` people along the path from a random point
+    /// (0x8215E260), each `1 / PathCount` of its length on (or
+    /// `PathSpacing` metres, where that is the shorter), wrapping round
+    /// (0x8285ED38), each at the path's point there (0x8223B8C8).
+    pub path_count: u8,
+    pub path_spacing: f32,
 }
 
 impl Spawner {
@@ -389,6 +400,10 @@ const GROUP_AT: usize = 88;
 const STATE_AT: usize = 80;
 const CHANCE_NOT_ACTIVE_AT: usize = 95;
 const NAME_AT: usize = 32;
+/// `PathCount` (a byte) and `PathSpacing`, where the schema doesn't name
+/// them (read off the install, 2026-10-14/15).
+const PATH_COUNT_AT: usize = 99;
+const PATH_SPACING_AT: usize = 64;
 
 /// Every spawner record of a component, in the data's order, each with
 /// the entity carrying it: an entity may carry several (a guard tower's
@@ -411,6 +426,10 @@ pub fn spawner_records(c: &Component<'_>) -> Vec<(Spawner, SpawnerSlot)> {
     };
     let far = by_hash(FAR_HASH);
     let state = by_hash(STATE_HASH).unwrap_or(STATE_AT);
+    let (path_count, path_spacing) = (
+        at("PathCount", PATH_COUNT_AT),
+        at("PathSpacing", PATH_SPACING_AT),
+    );
     c.records()
         .unwrap_or_default()
         .into_iter()
@@ -422,6 +441,8 @@ pub fn spawner_records(c: &Component<'_>) -> Vec<(Spawner, SpawnerSlot)> {
                     active_radius: float(r, radius)?,
                     kind: word(r, kind)?,
                     far: far.and_then(|at| float(r, at)),
+                    path_count: r.get(path_count).copied().unwrap_or(0),
+                    path_spacing: float(r, path_spacing).unwrap_or(0.0),
                 },
                 SpawnerSlot {
                     owner: id,
@@ -469,6 +490,10 @@ pub fn spawners(c: &Component<'_>) -> HashMap<u32, Spawner> {
         .iter()
         .find(|f| f.name_hash == FAR_HASH)
         .map(|f| usize::from(f.offset));
+    let (path_count, path_spacing) = (
+        at("PathCount", PATH_COUNT_AT),
+        at("PathSpacing", PATH_SPACING_AT),
+    );
     c.records()
         .unwrap_or_default()
         .into_iter()
@@ -481,6 +506,8 @@ pub fn spawners(c: &Component<'_>) -> HashMap<u32, Spawner> {
                     active_radius: float(r, radius)?,
                     kind: word(r, kind)?,
                     far: far.and_then(|at| float(r, at)),
+                    path_count: r.get(path_count).copied().unwrap_or(0),
+                    path_spacing: float(r, path_spacing).unwrap_or(0.0),
                 },
             ))
         })
@@ -533,6 +560,46 @@ pub fn seat_name(hash: u32) -> String {
         .map_or_else(|| format!("{hash:08x}"), |s| (*s).to_owned())
 }
 
+/// Every `Anchor` record's `AnchorDist`, metres, by id: the radius an AI
+/// placed with one is anchored within, about where it was made.
+///
+/// From the 360 code: the component's parse (0x823ED9D8, store
+/// 0x83653630) reads `AnchorDist` and `AnchorResetDist` (each -1 when
+/// absent), six flags (`bCanScriptDisable`, `bPercieveThreat`,
+/// `bThreatIsAware`, `bEnemyShouts`, `bExplosion`, `bThreatWithinRange`)
+/// and `ThreatRange` (0). As an AI is set up (0x822D7778 -> 0x822D7310)
+/// they fill its anchor (the same one `Ai.Anchor` writes): the point and
+/// heading its place (0x822D7428), no anchor object, the radius
+/// `AnchorDist`, so a record without one (-1) holds nothing
+/// ([`crate::ai_anchor::Anchor::holds`]), and `AnchorResetDist`
+/// ([`anchor_resets`]). Not ported: the flags and `ThreatRange` (every
+/// record in the install has the flags clear and `ThreatRange` 0).
+pub fn anchor_dists(c: &Component<'_>) -> HashMap<u32, f32> {
+    let Some(at) = field_at(c, "AnchorDist") else {
+        return HashMap::new();
+    };
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, r)| Some((id, float(r, at)?)))
+        .collect()
+}
+
+/// Every `Anchor` record's `AnchorResetDist`, metres, by id: how far an
+/// AI may get from its anchor before the anchor is moved to it
+/// ([`crate::ai_anchor::Anchor::reset`]). In the install: mostly 100 m,
+/// 150 and 200 m on the templates, some 0 (the anchor follows the AI).
+pub fn anchor_resets(c: &Component<'_>) -> HashMap<u32, f32> {
+    let Some(at) = field_at(c, "AnchorResetDist") else {
+        return HashMap::new();
+    };
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, r)| Some((id, float(r, at)?)))
+        .collect()
+}
+
 /// Every `AiPatrol` record's `Haste`.
 pub fn haste(c: &Component<'_>) -> HashMap<u32, f32> {
     let at = field_at(c, "Haste").unwrap_or(HASTE_AT);
@@ -566,6 +633,115 @@ pub fn hibernation(c: &Component<'_>) -> HashMap<u32, f32> {
 /// code; split-screen doubles it).
 pub const HIBERNATION_DEFAULT: f32 = 100.0;
 pub const HIBERNATION_WAKE: f32 = 1.2;
+
+/// How much farther than its wake radius a player must be before an awake
+/// object goes back to sleep, metres (the 360 grid job's hysteresis,
+/// 0x820D329C, read by `HibGrid_TestCellSlots` 0x8285B030).
+pub const HIBERNATION_SLEEP_MARGIN: f32 = 7.0;
+
+/// Whether an object whose template's `HibernationControl` `Distance` is
+/// `distance` is awake next, `flat` metres (x, z) from the nearest player,
+/// `awake` now: it wakes inside 1.2 x `distance` and sleeps again only past
+/// that plus [`HIBERNATION_SLEEP_MARGIN`] (from the 360 code,
+/// `HibGrid_TestCellSlots` 0x8285B030, single player).
+pub fn hibernation_awake(awake: bool, flat: f32, distance: f32) -> bool {
+    let wake = distance * HIBERNATION_WAKE;
+    if awake {
+        flat <= wake + HIBERNATION_SLEEP_MARGIN
+    } else {
+        flat < wake
+    }
+}
+
+/// The distances, metres, inside which a template's model is asked for at
+/// its finer quality levels: `HibernationControl` `Q2Distance`,
+/// `Q1Distance` and `Q0Distance`, a byte each (record +2, +3, +4; from the
+/// 360 code, `HibernationControl_Parse` 0x823F17D8, which also gives the
+/// defaults 160, 60 and 20).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QualityDistances {
+    pub q2: f32,
+    pub q1: f32,
+    pub q0: f32,
+}
+
+impl Default for QualityDistances {
+    fn default() -> Self {
+        Self {
+            q2: 160.0,
+            q1: 60.0,
+            q0: 20.0,
+        }
+    }
+}
+
+/// Each record's [`QualityDistances`], by id. A field the component's
+/// schema lacks takes its default.
+pub fn quality_distances(c: &Component<'_>) -> HashMap<u32, QualityDistances> {
+    let d = QualityDistances::default();
+    let at = |name: &str| field_at(c, name);
+    let (q2, q1, q0) = (at("Q2Distance"), at("Q1Distance"), at("Q0Distance"));
+    let byte = |r: &[u8], at: Option<usize>, or: f32| {
+        at.and_then(|a| r.get(a).copied()).map_or(or, f32::from)
+    };
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, r)| {
+            let q = QualityDistances {
+                q2: byte(r, q2, d.q2),
+                q1: byte(r, q1, d.q1),
+                q0: byte(r, q0, d.q0),
+            };
+            (id, q)
+        })
+        .collect()
+}
+
+/// The quality band an object is in next (0 to 4), from the band it is in
+/// (`old`), the flat (x, z) and 3D distances to the nearest player,
+/// metres, its wake radius (1.2 x `HibernationControl` `Distance`), its
+/// model's bounding radius and its [`QualityDistances`]. From the 360
+/// code, `HibGrid_TestCellSlots` 0x8285B030 (single player, one viewer):
+///
+/// - past the wake radius plus [`HIBERNATION_SLEEP_MARGIN`]: 0 (asleep);
+/// - past the wake radius but inside the margin: 1 if it has a band now,
+///   else still 0;
+/// - inside the wake radius, by the 3D distance `d` against each edge
+///   (Q2, Q1, Q0, each plus the bounding radius), from the coarsest: past
+///   an edge plus the margin is that edge's band (1 past Q2, 2 past Q1, 3
+///   past Q0); inside the margin it keeps the finer band only if it is in
+///   one now, so it goes coarser only once `d` is 7 m past the edge; inside
+///   the Q0 edge it is 4.
+pub fn quality_band(old: u8, flat: f32, d: f32, wake: f32, bound: f32, q: QualityDistances) -> u8 {
+    let m = HIBERNATION_SLEEP_MARGIN;
+    if flat >= wake + m {
+        return 0;
+    }
+    if flat >= wake {
+        return u8::from(old != 0);
+    }
+    // (edge, band past it with the margin, band inside it)
+    for (edge, past) in [(q.q2, 1), (q.q1, 2), (q.q0, 3)] {
+        let edge = edge + bound;
+        if edge + m <= d {
+            return past;
+        }
+        if edge <= d {
+            return if old <= past { past } else { past + 1 };
+        }
+    }
+    4
+}
+
+/// The quality level a band asks the object's model for: 4 - band, so
+/// band 4 is level 0 (the archive's `_Q0` blocks, finest) and band 1 level
+/// 3 (`_Q3`, coarsest); `None` for band 0, which releases the model (from
+/// the 360 code, the frame update 0x8221E340 with `ObjModel_SetLevelTree`
+/// 0x8226D6B0).
+pub fn quality_level(band: u8) -> Option<u8> {
+    (1..=4).contains(&band).then(|| 4 - band)
+}
 
 /// Where the field named `name` is in a record, by its hash.
 fn field_at(c: &Component<'_>, name: &str) -> Option<usize> {
@@ -749,9 +925,293 @@ pub fn pick(entries: &[(u32, f32)], roll: f32) -> Option<u32> {
     entries.last().map(|&(t, _)| t)
 }
 
+/// A passer-by is always kept within this flat distance of the viewer's
+/// point, metres (`Population_KeepTest` 0x82263318, kind 0).
+pub const PERSON_KEEP: f32 = 50.0;
+/// Beyond this flat distance a passer-by is always taken, metres (0x82263318).
+pub const PERSON_TAKE: f32 = 100.0;
+/// Between the two, a passer-by is taken only when no player sees a ball
+/// this wide round them, metres (0x82263318).
+pub const PERSON_SEEN_BALL: f32 = 2.0;
+/// Passers-by taken at most in one pass (`Population_DespawnPass`
+/// 0x82263590).
+pub const PERSON_MOST_TAKEN: usize = 2;
+/// The far timer's ring: passers-by come out this far from the viewer,
+/// metres (`SpawnTimer_Far` 0x8226A968: 62 + 8 x random).
+pub const FAR_RING: (f32, f32) = (62.0, 70.0);
+
+/// Whether a passer-by `flat` metres (x and z) from the viewer's point
+/// goes, `seen` whether a player sees the ball round them. From the 360
+/// code (`Population_KeepTest` 0x82263318, kind 0; that kind 0 is people
+/// is inferred: vehicles are kinds 1 and 3): kept within [`PERSON_KEEP`],
+/// taken beyond [`PERSON_TAKE`], between taken only unseen.
+pub fn person_goes(flat: f32, seen: bool) -> bool {
+    flat > PERSON_TAKE || (flat > PERSON_KEEP && !seen)
+}
+
+/// How often the far timer may place passers-by, seconds (`SpawnTimer_Far`
+/// 0x8226A968: 0.1).
+pub const FAR_RING_EVERY: f32 = 0.1;
+/// How often the near timer may place them, seconds (`SpawnTimer_Near`
+/// 0x8226AAD0: 0.5).
+pub const NEAR_RING_EVERY: f32 = 0.5;
+/// The near timer's ring, metres along the road from its probe
+/// (0x8226AAD0: 8).
+pub const NEAR_RING: f32 = 8.0;
+/// How far ahead of her the near ring's probe is, metres, and how far
+/// from it the road it takes may be (`ViewProbe_Near` 0x822659F0: 50 and
+/// 40).
+pub const NEAR_PROBE: f32 = 50.0;
+pub const PROBE_ROAD: f32 = 40.0;
+/// The least flat distance from every player a passer-by comes out,
+/// metres (0x8226A438 hands 0x8226C618 35 for people; 0x8226BF00 refuses
+/// nearer).
+pub const PERSON_LEAST: f32 = 35.0;
+/// The most a passer-by's spot may stand above the nearest player,
+/// metres (0x8226BF00: 8).
+pub const PERSON_MOST_RISE: f32 = 8.0;
+/// No passers-by come out for a viewer afloat or flying this high or
+/// higher above the ground, metres (`Population_TopUp` 0x82266090: 15).
+pub const PEOPLE_LIFTED: f32 = 15.0;
+/// The most passers-by placed in a frame (0x82266090: 10).
+pub const PEOPLE_MOST_A_FRAME: usize = 10;
+
+/// One ring a people timer asks for (one 0x8226A438 call): `count` more
+/// people at most, `radius` metres along the roads from its middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PeopleRing {
+    pub radius: f32,
+    pub count: usize,
+    /// The near ring (on the road by the probe ahead of her), else the far
+    /// ring (round her).
+    pub near: bool,
+}
+
+/// The two people timers of a viewer (0x8380ECD4, 0x8380ECE0).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PeopleTimers {
+    far: f32,
+    near: f32,
+}
+
+impl PeopleTimers {
+    /// One frame of `Population_TopUp`'s people part for one viewer, while
+    /// `short` people are still wanted: the far timer, then the near one
+    /// for any still short, each at most 2 a call, at most
+    /// [`PEOPLE_MOST_A_FRAME`] in all. `sparse` is the upkeep's sparse
+    /// mode, `roll` gives random numbers 0..1 and `put` places up to a
+    /// ring's count, saying how many came out. From the 360 code
+    /// (0x82266090, 0x8226A968, 0x8226AAD0): a timer runs only while it is
+    /// called; past its time it asks for its ring, then starts again at
+    /// -0.25 x random seconds (-2 x random far, -1 x random near, when
+    /// sparse). The far ring is 62 + 8 x random metres and holds one
+    /// group, none a quarter of the time (a random 0 to 3 held to 1).
+    pub fn step(
+        &mut self,
+        dt: f32,
+        sparse: bool,
+        short: usize,
+        roll: &mut dyn FnMut() -> f32,
+        put: &mut dyn FnMut(PeopleRing) -> usize,
+    ) -> usize {
+        let mut placed = 0;
+        let left = |placed: usize| short.min(PEOPLE_MOST_A_FRAME).saturating_sub(placed);
+        if left(placed) > 0 {
+            self.far += dt;
+            if self.far > FAR_RING_EVERY {
+                let radius = FAR_RING.0 + (FAR_RING.1 - FAR_RING.0) * roll();
+                let count = usize::from(roll() >= 0.25);
+                if count > 0 {
+                    placed += put(PeopleRing {
+                        radius,
+                        count,
+                        near: false,
+                    });
+                }
+                self.far = -roll() * if sparse { 2.0 } else { 0.25 };
+            }
+        }
+        if left(placed) > 0 {
+            self.near += dt;
+            if self.near > NEAR_RING_EVERY {
+                placed += put(PeopleRing {
+                    radius: NEAR_RING,
+                    count: 1,
+                    near: true,
+                });
+                self.near = -roll() * if sparse { 1.0 } else { 0.25 };
+            }
+        }
+        placed
+    }
+}
+
+/// How many come out together at one spot: 1 or 2 (0x8226A438:
+/// `rand % 2 + 1`), `roll` 0..1.
+pub fn people_group(roll: f32) -> usize {
+    1 + usize::from(roll >= 0.5)
+}
+
+/// How far apart the members of a group stand along the walkway, metres
+/// (0x8226C618: 1.5 + 2 x random).
+pub fn group_gap(roll: f32) -> f32 {
+    1.5 + 2.0 * roll
+}
+
+/// Whether a passer-by may come out at a spot (0x8226C618 and
+/// 0x8226BF00 with the people placer's flags 0xA): `flat` metres from the
+/// nearest player, `rise` metres above them, `seen` whether a player
+/// sees a ball round it, `from_viewer` its flat distance from the
+/// viewer's point. It must be at least [`PERSON_LEAST`] off and no
+/// farther than 400 m, no more than [`PERSON_MOST_RISE`] up, seen (flag
+/// 8), and kept by the people's keep test ([`person_goes`]).
+pub fn person_spot(flat: f32, rise: f32, seen: bool, from_viewer: f32) -> bool {
+    (PERSON_LEAST..=crate::road_population::FARTHEST).contains(&flat)
+        && rise <= PERSON_MOST_RISE
+        && seen
+        && !person_goes(from_viewer, seen)
+}
+
 #[cfg(test)]
 mod tests {
+    // A passer-by stays within 50 m, goes past 100 m, and between goes
+    // only when nobody sees them (0x82263318).
+    #[test]
+    fn a_passer_by_goes_past_100_m_or_unseen_past_50() {
+        use super::person_goes;
+        assert!(!person_goes(49.0, false));
+        assert!(!person_goes(50.0, false));
+        assert!(!person_goes(80.0, true));
+        assert!(person_goes(80.0, false));
+        assert!(!person_goes(100.0, true));
+        assert!(person_goes(100.5, true));
+    }
+
+    // The far timer asks once past 0.1 s for 62 to 70 m and one group,
+    // then starts again at -0.25 x random; the near one asks past 0.5 s
+    // for 8 m while some are still short (0x8226A968, 0x8226AAD0).
+    #[test]
+    fn the_people_timers_ask_for_their_rings() {
+        use super::{PeopleRing, PeopleTimers};
+        let mut t = PeopleTimers::default();
+        let asks = std::cell::RefCell::new(Vec::new());
+        let mut rolls = [0.5_f32, 0.9, 0.4].into_iter().cycle();
+        let mut roll = || rolls.next().unwrap();
+        let mut put = |r: PeopleRing| {
+            asks.borrow_mut().push(r);
+            0
+        };
+        assert_eq!(t.step(0.05, false, 3, &mut roll, &mut put), 0);
+        assert_eq!(t.step(0.06, false, 3, &mut roll, &mut put), 0);
+        {
+            let asks = asks.borrow();
+            assert_eq!(asks.len(), 1);
+            assert_eq!(asks[0].radius, 66.0);
+            assert_eq!((asks[0].count, asks[0].near), (1, false));
+        }
+        // Started again at -0.25 x 0.4.
+        assert_eq!(t.far, -0.1);
+        // The near ring is due once 0.5 s has run on its clock.
+        for _ in 0..4 {
+            t.step(0.1, false, 3, &mut roll, &mut put);
+        }
+        assert!(
+            asks.borrow()
+                .iter()
+                .any(|a| a.near && a.radius == 8.0 && a.count == 1)
+        );
+        // Nobody short: neither timer runs.
+        let before = (t.far, t.near);
+        t.step(1.0, false, 0, &mut roll, &mut put);
+        assert_eq!((t.far, t.near), before);
+    }
+
+    // A quarter of the time the far ring holds nobody (rand & 3, held to 1).
+    #[test]
+    fn the_far_ring_holds_nobody_a_quarter_of_the_time() {
+        use super::{PeopleRing, PeopleTimers};
+        let mut t = PeopleTimers::default();
+        let mut asks = 0;
+        let mut rolls = [0.0_f32, 0.2, 0.0].into_iter().cycle();
+        let mut roll = || rolls.next().unwrap();
+        let mut put = |r: PeopleRing| {
+            if !r.near {
+                asks += 1;
+            }
+            1
+        };
+        t.step(0.2, false, 1, &mut roll, &mut put);
+        assert_eq!(asks, 0);
+    }
+
+    // A spot must be 35 to 400 m from her, at most 8 m above her, seen,
+    // and kept by the keep test (0x8226C618, 0x8226BF00, 0x82263318).
+    #[test]
+    fn a_passer_by_comes_out_seen_35_m_off_or_more() {
+        use super::person_spot;
+        assert!(person_spot(66.0, 0.0, true, 66.0));
+        assert!(!person_spot(66.0, 0.0, false, 66.0));
+        assert!(!person_spot(30.0, 0.0, true, 30.0));
+        assert!(!person_spot(66.0, 9.0, true, 66.0));
+        assert!(person_spot(66.0, -20.0, true, 66.0));
+        assert!(!person_spot(120.0, 0.0, true, 120.0), "taken past 100 m");
+        assert_eq!(super::people_group(0.3), 1);
+        assert_eq!(super::people_group(0.7), 2);
+    }
+
     use super::*;
+
+    /// The quality band a 2 m object with the default Q distances is in,
+    /// coming nearer and going away (0x8285B030).
+    #[test]
+    fn quality_bands_follow_the_grid_job() {
+        let q = QualityDistances::default();
+        let band = |old, d| quality_band(old, d, d, 120.0, 2.0, q);
+        // A 2 m object waking 119 m off (its wake radius 120 m) is already
+        // inside Q2's edge, 162 m, so it wakes at band 2; with a 300 m wake
+        // radius it wakes at band 1 (Q3).
+        assert_eq!(band(0, 125.0), 0);
+        assert_eq!(band(0, 119.0), 2);
+        assert_eq!(quality_band(0, 299.0, 299.0, 300.0, 2.0, q), 1);
+        let near = |old, d| quality_band(old, 10.0, d, 120.0, 2.0, q);
+        assert_eq!(near(1, 161.0), 2);
+        assert_eq!(near(2, 61.0), 3);
+        assert_eq!(near(3, 21.0), 4);
+        // Going away it keeps the finer band 7 m past each edge.
+        assert_eq!(near(4, 28.9), 4);
+        assert_eq!(near(4, 29.0), 3);
+        assert_eq!(near(3, 68.9), 3);
+        assert_eq!(near(3, 69.0), 2);
+        assert_eq!(near(2, 168.9), 2);
+        assert_eq!(near(2, 169.0), 1);
+        // Inside an edge's margin from a coarser band it stays coarser.
+        assert_eq!(near(1, 165.0), 1);
+        assert_eq!(near(2, 25.0), 3);
+        // A jump from Q0 into Q2's margin lands on Q2's band.
+        assert_eq!(near(4, 165.0), 2);
+        // Past the wake radius: band 1 inside the margin if it had a band,
+        // asleep past it.
+        assert_eq!(band(3, 124.0), 1);
+        assert_eq!(band(0, 124.0), 0);
+        assert_eq!(band(1, 127.0), 0);
+        // Levels: 4 - band, none for band 0.
+        let levels: Vec<_> = (0..=4).map(quality_level).collect();
+        assert_eq!(levels, [None, Some(3), Some(2), Some(1), Some(0)]);
+    }
+
+    /// A truck's `Distance` 250: awake inside 300 m, asleep again only
+    /// past 307 m (the 360's 7 m), and between the two it stays as it was.
+    #[test]
+    fn hibernation_wakes_inside_the_radius_and_sleeps_past_the_margin() {
+        assert!(!hibernation_awake(false, 300.5, 250.0));
+        assert!(hibernation_awake(false, 299.5, 250.0));
+        assert!(hibernation_awake(true, 306.9, 250.0));
+        assert!(!hibernation_awake(true, 307.1, 250.0));
+        assert!(!hibernation_awake(false, 303.0, 250.0));
+        // Without the component: 100 m, so 120 m and 127 m.
+        assert!(hibernation_awake(false, 119.0, HIBERNATION_DEFAULT));
+        assert!(!hibernation_awake(true, 128.0, HIBERNATION_DEFAULT));
+    }
 
     #[test]
     fn weights_read_as_integers_or_floats() {
@@ -767,6 +1227,8 @@ mod tests {
             active_radius: 100.0,
             kind: 0,
             far: None,
+            path_count: 0,
+            path_spacing: 0.0,
         };
         let slot = |owner, name, state| SpawnerSlot {
             owner,
@@ -826,6 +1288,8 @@ mod tests {
             active_radius: 250.0,
             kind: 2,
             far: Some(1500.0),
+            path_count: 0,
+            path_spacing: 0.0,
         };
         assert_eq!(s.reach(), 250.0);
         s.active_radius = 0.0;

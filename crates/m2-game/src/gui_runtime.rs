@@ -408,6 +408,11 @@ pub struct Screen {
     /// The keys bound to control words the fonts have no picture for
     /// (`l-stick up`: `T`), by word in lower case ([`Screen::set_key_names`]).
     key_names: BTreeMap<String, String>,
+    /// The player chose key names over the game's pictures (the pause
+    /// menu's Key Names row, ours): a control word with a key bound shows
+    /// that key in brackets even where the fonts have a picture for it.
+    /// Off, as the game draws them ([`Screen::set_key_prompts`]).
+    key_prompts: bool,
     /// An Xbox pad plays: control words show its pictures
     /// ([`pad_picture`]), and `Gui.IsXboxController` and
     /// `Gui.ControllerInUse` answer true.
@@ -458,6 +463,13 @@ impl Screen {
             .into_iter()
             .map(|(word, key)| (word.to_ascii_lowercase(), key))
             .collect();
+    }
+
+    /// Whether control words show the keys bound to them in place of the
+    /// game's pictures (an addition of ours; off draws them as the game
+    /// does). A pad's pictures are kept while a pad plays.
+    pub fn set_key_prompts(&mut self, on: bool) {
+        self.key_prompts = on;
     }
 
     /// Sets where the player aims: -1..=1 from the left edge to the right
@@ -865,6 +877,12 @@ impl Screen {
                     colour,
                     ..TextSpan::default()
                 });
+            } else if let Some(key) = self
+                .key_names
+                .get(&id.to_ascii_lowercase())
+                .filter(|_| self.key_prompts && parts.len() == 1)
+            {
+                push(out, &format!("[{key}]"));
             } else if let Some(glyph) = button_glyph(id).filter(|_| parts.len() == 1) {
                 push(out, glyph.encode_utf8(&mut [0; 4]));
             } else if let Some(key) = self
@@ -1225,7 +1243,7 @@ fn wrap_spans(
 
 /// The length of the bracketed token `s` starts with, nested brackets
 /// included; `None` if it never closes.
-fn bracket_len(s: &str) -> Option<usize> {
+pub(crate) fn bracket_len(s: &str) -> Option<usize> {
     let mut depth = 0;
     for (i, c) in s.char_indices() {
         match c {
@@ -1243,7 +1261,7 @@ fn bracket_len(s: &str) -> Option<usize> {
 }
 
 /// Splits a token's inside at the colons outside nested brackets.
-fn split_top(s: &str) -> Vec<&str> {
+pub(crate) fn split_top(s: &str) -> Vec<&str> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0, 0);
     for (i, c) in s.char_indices() {
         match c {
@@ -1262,7 +1280,7 @@ fn split_top(s: &str) -> Vec<&str> {
 
 /// Fills `%d`, `%s`, `%S`, `%i`, `%f` (any case) from `args` in order;
 /// `%%` is a percent sign.
-fn fill(template: &str, args: &[String]) -> String {
+pub(crate) fn fill(template: &str, args: &[String]) -> String {
     let mut out = String::new();
     let mut args = args.iter();
     let mut chars = template.chars().peekable();
@@ -3666,6 +3684,21 @@ mod tests {
         assert_eq!(s.display_text("[lean] Lean"), "[T] Lean");
         // A word the fonts have a picture for keeps it; others as written.
         assert_eq!(s.display_text("[pfire] [peek]"), "\u{e005} [peek]");
+    }
+
+    #[test]
+    fn key_names_chosen_over_the_pictures_name_every_bound_key() {
+        let mut s = Screen::default();
+        s.set_key_names([("pfire".to_owned(), "Left Mouse".to_owned())]);
+        // As the game draws it: its picture.
+        assert_eq!(s.display_text("[pfire] Fire"), "\u{e005} Fire");
+        s.set_key_prompts(true);
+        assert_eq!(s.display_text("[pfire] Fire"), "[Left Mouse] Fire");
+        // A word with no key bound keeps its picture.
+        assert_eq!(s.display_text("[jump]"), "\u{e000}");
+        // A pad playing keeps the pad's pictures.
+        s.set_pad(true);
+        assert_ne!(s.display_text("[pfire]"), "[Left Mouse]");
     }
 
     #[test]

@@ -332,7 +332,8 @@ pub struct SeatCamera {
 
 /// A seat's `SeatParameters` bits the scripts read and the alpha does
 /// not act on: `bIsCargoSeat`, `bIsHijackBlocker`, `bIsRiderInvisible`,
-/// `bIsRiderVulnerable`, `bIsRiderBashable`, `bIsStowable`.
+/// `bIsRiderVulnerable`, `bIsRiderBashable`, `bIsStowable`,
+/// `bIsPlayerVulnerable`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeatFlags {
     pub cargo: bool,
@@ -341,6 +342,9 @@ pub struct SeatFlags {
     pub rider_vulnerable: bool,
     pub rider_bashable: bool,
     pub stowable: bool,
+    /// `bIsPlayerVulnerable` (bit 18, 0x40000; default off): a player
+    /// riding it can be hurt ([`shields_player`]).
+    pub player_vulnerable: bool,
     /// Its template has a `ControllerLadder` (the store 0x83653518 that
     /// `Vehicle.IsSeatALadder`, 0x82347408, asks).
     pub ladder: bool,
@@ -379,6 +383,21 @@ pub struct VehicleSeats {
     /// The vehicle template's own `Door` records, which its entrances
     /// name.
     pub doors: Vec<crate::vehicle_door::Door>,
+}
+
+/// A `Turret` record's angle field `field` in radians, from its value in
+/// degrees, or the field's default when the record leaves it out. From
+/// the 360 code (`Comp_ReadSlow_Turret` 0x823EC738): `MinYaw`/`MinPitch`
+/// -90, `MaxYaw`/`MaxPitch` 90, `MaxYawSpeed`/`MaxPitchSpeed` 20 a second.
+pub fn turret_angle(value: Option<f32>, field: &str) -> f32 {
+    value
+        .unwrap_or(match field {
+            "MinYaw" | "MinPitch" => -90.0,
+            "MaxYaw" | "MaxPitch" => 90.0,
+            "MaxYawSpeed" | "MaxPitchSpeed" => 20.0,
+            _ => 0.0,
+        })
+        .to_radians()
 }
 
 /// One `Turret` record of a vehicle template: a gun mount its seat's rider
@@ -452,6 +471,56 @@ impl VehicleSeats {
             .iter()
             .filter(|r| r.can_exit)
             .find_map(|r| self.entrance(r.link_name))
+    }
+
+    /// The seat the `k`-th passenger seated by the scripts (`Vehicle.Enter`
+    /// with `p`, or a template's passenger `Rider`) takes: the passenger
+    /// seats in link order, the `k`-th, round again past the last.
+    /// Inferred: the 360 seats each in the first free passenger seat, and
+    /// the scripts' riders are seated one after another.
+    pub fn passenger_seat(&self, k: usize) -> Option<usize> {
+        let seats: Vec<usize> = (0..self.seats.len())
+            .filter(|&i| self.seats[i].role() == Role::Passenger)
+            .collect();
+        (!seats.is_empty()).then(|| seats[k % seats.len()])
+    }
+}
+
+/// Below this height over the ground a rider set out of a seat is left
+/// where they are, m (0x822A23F8, 0x820BB468).
+pub const SET_DOWN_LEAVE: f32 = 0.1;
+/// At or above this height over the ground a rider set out of a seat
+/// falls, m (0x822A23F8, 0x820C7A20).
+pub const SET_DOWN_FALL: f32 = 3.0;
+
+/// What becomes of a rider put out of a seat at height `y`, the ground
+/// under them at `ground` (none found: `None`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SetDown {
+    /// Left standing where they were put.
+    Stay,
+    /// Put on the ground, at that height.
+    Ground(f32),
+    /// They fall (the 360 posts the fall, event 0x9E33AD21).
+    Fall,
+}
+
+/// From the 360 code (`Rider_SnapToGroundOrFall`, 0x822A23F8, run as a
+/// rider is set out at an exit): no ground under them, or [`SET_DOWN_FALL`]
+/// or more over it, they fall; [`SET_DOWN_LEAVE`] up to that, or under the
+/// ground (below 0, 0x820BAF14), they are put on it; between 0 and
+/// [`SET_DOWN_LEAVE`] over it they stay.
+pub fn set_down(y: f32, ground: Option<f32>) -> SetDown {
+    let Some(g) = ground else {
+        return SetDown::Fall;
+    };
+    let above = y - g;
+    if above >= SET_DOWN_FALL {
+        SetDown::Fall
+    } else if (0.0..SET_DOWN_LEAVE).contains(&above) {
+        SetDown::Stay
+    } else {
+        SetDown::Ground(g)
     }
 }
 
@@ -860,6 +929,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                             rider_vulnerable: b("bIsRiderVulnerable"),
                             rider_bashable: b("bIsRiderBashable"),
                             stowable: b("bIsStowable"),
+                            player_vulnerable: b("bIsPlayerVulnerable"),
                             ladder: !ladder.of_template(template).is_empty(),
                         }
                     },
@@ -883,7 +953,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                 None => entrances.push(e),
             }
         }
-        let deg = |r: &[u8], f: &str| turret.float(r, h(f)).unwrap_or(0.0).to_radians();
+        let deg = |r: &[u8], f: &str| turret_angle(turret.float(r, h(f)), f);
         let turrets = turret
             .of_template(vehicle)
             .iter()
@@ -912,8 +982,206 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
     out
 }
 
+// ---- AI boarding, seat claims, blocked entrances (round riders) ----
+//
+// From the 360 code (the field registrations name the bits: the seat's
+// `SeatParameters` word, 0x823F1988, bit 31 `bIsDriverSeat` down to bit
+// 18 `bIsPlayerVulnerable`; the entrance's `EntranceParameters` word at
+// record +0x18, 0x823F1CA0, bit 31 `bHijackOnly`, 30 `bBoarding`, 29
+// `bLadder`, 28 `bLongSearchDistance`, 27 `bUseDive`, 26
+// `bSpeedMatchOnExit`).
+
+/// The share of the vehicle's box width, across, that counts as near it
+/// when an AI picks an entrance (0x8229D388: 0.6 at 0x82B7D82C).
+pub const AI_NEAR_SHARE: f32 = 0.6;
+/// What an entrance's score is cut to when it lies near the vehicle's
+/// middle and the person is not near it (0x8229D388: 0.1 at 0x820BB468).
+pub const AI_FAR_SIDE: f32 = 0.1;
+/// The box an AI's entrance pick sizes a vehicle by when it has none
+/// (0x8229D388's defaults): 4 m wide.
+pub const AI_DEFAULT_BOX_WIDTH: f32 = 4.0;
+
+/// Whether an AI may pick entrance `p` (0x8229D388): not a hijack-only
+/// one (`bHijackOnly`, bit 31) nor a ladder (`bLadder`, bit 29).
+pub fn ai_may_use(p: &EntranceParams) -> bool {
+    !p.hijack_only && !p.ladder
+}
+
+/// An entrance's score for an AI at `person` (0x8229D388): 1 / (d² + 1)
+/// of its distance, cut to [`AI_FAR_SIDE`] of that when the person is
+/// farther from it than r and it lies within r (flat) of the vehicle's
+/// origin `vehicle`, r being [`AI_NEAR_SHARE`] of the box's width.
+pub fn ai_entrance_score(person: Vec3, entrance: Vec3, vehicle: Vec3, box_width: f32) -> f32 {
+    let r = box_width * AI_NEAR_SHARE;
+    let d2 = person.distance_squared(entrance);
+    let score = 1.0 / (d2 + 1.0);
+    let flat = (entrance.x - vehicle.x).powi(2) + (entrance.z - vehicle.z).powi(2);
+    if d2 > r * r && flat < r * r {
+        score * AI_FAR_SIDE
+    } else {
+        score
+    }
+}
+
+/// The entrance an AI at `person` heads for (0x8229D388): of `entrances`
+/// (index, world place, parameters) it may use ([`ai_may_use`]), the best
+/// scored ([`ai_entrance_score`]), the first of equals; with its
+/// distance squared, which the claim scores.
+pub fn ai_pick_entrance(
+    person: Vec3,
+    vehicle: Vec3,
+    box_width: f32,
+    entrances: &[(usize, Vec3, EntranceParams)],
+) -> Option<(usize, f32)> {
+    let mut best: Option<(usize, f32, f32)> = None;
+    for &(i, at, p) in entrances {
+        if !ai_may_use(&p) {
+            continue;
+        }
+        let score = ai_entrance_score(person, at, vehicle, box_width);
+        if best.is_none_or(|b| score > b.2) {
+            best = Some((i, person.distance_squared(at), score));
+        }
+    }
+    best.map(|(i, d2, _)| (i, d2))
+}
+
+/// How long a claim on a seat is kept, seconds (0x8229C058 stores 20.0,
+/// 0x820BB204, with it; what counts it down was not traced).
+pub const CLAIM_HOLD: f32 = 20.0;
+
+/// A claim's score for an AI whose picked entrance is `d2` away, squared
+/// (0x8229C058: 100 / (d² + 100), 0x820D9F18).
+pub fn claim_score(d2: f32) -> f32 {
+    100.0 / (d2 + 100.0)
+}
+
+/// An AI's claim on a seat (`RuntimeClaim`, store 0x83656DB4): who, how
+/// well placed, and how long it is kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatClaim {
+    pub claimant: u32,
+    pub score: f32,
+    pub hold: f32,
+}
+
+/// Whether `claimant` may claim a seat held by `old` with `score`
+/// (0x8229C058): it is free, already theirs, or their score is at least
+/// the holder's. A rider already seated claims nothing (the caller's).
+pub fn claim_stands(old: Option<&SeatClaim>, claimant: u32, score: f32) -> bool {
+    old.is_none_or(|o| o.claimant == claimant || o.score <= score)
+}
+
+/// Whether a player riding a vehicle is kept from all damage, `seat` the
+/// seat she rides in (`None` where the vehicle has no seat data).
+///
+/// From the 360 code (`Damage_ApplyToHealth` 0x822889F8): for a player's
+/// health, unless the hit is a crusher's (its last argument), a player
+/// linked to a seat (`RiderLink` 0x836540FC) takes nothing when that
+/// seat's `SeatParameters` (0x83653E8C) is missing or lacks
+/// `bIsPlayerVulnerable` (bit 18, 0x40000, which the field reader
+/// 0x823F1988 defaults to off). On foot she is never kept from it.
+pub fn shields_player(riding: bool, seat: Option<&Seat>) -> bool {
+    riding && !seat.is_some_and(|s| s.flags.player_vulnerable)
+}
+
+/// Whether a rider of `seat` keeps their character controller on while
+/// seated (0x822A0958 on getting in, 0x8229B6C8 on switching): a seat
+/// with `bIsRiderVulnerable` (bit 23, 0x800000). Every other seat turns
+/// it off for the ride and back on at the exit.
+pub fn keeps_controller(seat: &Seat) -> bool {
+    seat.flags.rider_vulnerable
+}
+
+/// Whether getting out through `p` gives the rider the vehicle's
+/// velocity (0x822A2648: `bBoarding`, `bLadder` or `bSpeedMatchOnExit`,
+/// bits 30, 29 and 26); a ladder's also takes no attachment row. The
+/// same as [`EntranceParams::keeps_speed`].
+pub fn exit_takes_velocity(p: &EntranceParams) -> bool {
+    p.keeps_speed()
+}
+
+/// How far up the blocked-entrance lines are raised, metres (0x8229ADE8:
+/// 1.0 at 0x820BAEE8).
+pub const BLOCK_LINE_RAISE: f32 = 1.0;
+
+/// The two lines 0x8229ADE8 tests for an entrance at `entrance` leading
+/// to a seat at `seat`, for a person at `person`: person to entrance,
+/// then entrance to seat. The seat's point is always raised by
+/// [`BLOCK_LINE_RAISE`]; the person's and the entrance's unless the
+/// person's kind is 0x614DB965 (`raise` false; which kind that is was
+/// not identified).
+pub fn block_lines(person: Vec3, entrance: Vec3, seat: Vec3, raise: bool) -> [(Vec3, Vec3); 2] {
+    let up = Vec3::Y * BLOCK_LINE_RAISE;
+    let lift = if raise { up } else { Vec3::ZERO };
+    [
+        (person + lift, entrance + lift),
+        (entrance + lift, seat + up),
+    ]
+}
+
+/// What a blocked-entrance line met first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineHit {
+    Nothing,
+    /// The vehicle the entrance is on.
+    OwnVehicle,
+    /// Anything else.
+    Other,
+}
+
+/// Whether an entrance is blocked (0x8229ADE8): not for a `bUseDive`
+/// one (bit 27); else when either line ([`block_lines`]) meets anything
+/// but the vehicle itself. The player's use key does nothing at a blocked
+/// entrance (0x824333E0).
+pub fn entrance_blocked(p: &EntranceParams, lines: [LineHit; 2]) -> bool {
+    !p.use_dive && lines.contains(&LineHit::Other)
+}
+
+/// Why a seat switch (0x822A6FF0, `Vehicle.TransferToSeat`) is refused:
+/// the rider event 9 it posts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchRefused {
+    /// The rider sits in no seat.
+    NotSeated,
+    /// Someone sits in the seat, or is headed for it (0x8229CD10).
+    Taken,
+    /// The rider is getting in, out or over already (its `Rider` state
+    /// is not idle).
+    Busy,
+}
+
+/// A seat switch's checks, in the 360's order (0x822A6FF0). Allowed, the
+/// rider's state becomes 3 (moving over), event 10 is posted, and the
+/// switch plays a clip or happens at once (0x822A7198, event 11).
+pub fn may_switch(seated: bool, taken: bool, busy: bool) -> Result<(), SwitchRefused> {
+    if !seated {
+        Err(SwitchRefused::NotSeated)
+    } else if taken {
+        Err(SwitchRefused::Taken)
+    } else if busy {
+        Err(SwitchRefused::Busy)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // A `Turret` record without its speeds turns at 20 degrees a second
+    // (90 in 4.5 s), within +-90 degrees, as on the 360 (0x823EC738).
+    #[test]
+    fn a_turret_record_without_speeds_or_limits_takes_the_360s_defaults() {
+        let r = |d: f32| d.to_radians();
+        let speed = super::turret_angle(None, "MaxYawSpeed");
+        assert!((speed * 4.5 - r(90.0)).abs() < 1e-5);
+        assert_eq!(super::turret_angle(None, "MaxPitchSpeed"), speed);
+        assert_eq!(super::turret_angle(None, "MinYaw"), r(-90.0));
+        assert_eq!(super::turret_angle(None, "MaxPitch"), r(90.0));
+        assert_eq!(super::turret_angle(Some(45.0), "MaxYawSpeed"), r(45.0));
+        assert_eq!(super::turret_angle(Some(0.0), "MaxYaw"), 0.0);
+    }
+
     use super::*;
 
     const DRIVER_TPL: u32 = 0x8000_63dc;
@@ -951,6 +1219,112 @@ mod tests {
         }]
     }
 
+    /// An AI scores entrances 1 / (d² + 1), a tenth of that for one near
+    /// the vehicle's middle when it stands off it, and never picks a
+    /// hijack-only one or a ladder (0x8229D388).
+    #[test]
+    fn an_ai_picks_the_best_scored_entrance() {
+        let car = Vec3::ZERO;
+        // r = 2.4 m for the default 4 m box.
+        let side = Vec3::new(-1.0, 0.0, 0.0);
+        let near = Vec3::new(-2.0, 0.0, 0.0);
+        assert!((ai_entrance_score(near, side, car, 4.0) - 0.5).abs() < 1e-6);
+        let far = Vec3::new(3.0, 0.0, 0.0);
+        let d2 = 16.0f32;
+        assert!((ai_entrance_score(far, side, car, 4.0) - 0.1 / (d2 + 1.0)).abs() < 1e-6);
+        let out_back = Vec3::new(3.0, 0.0, 3.0);
+        assert!((ai_entrance_score(far, out_back, car, 4.0) - 1.0 / 10.0).abs() < 1e-6);
+        let plain = EntranceParams::default();
+        let hijack = EntranceParams {
+            hijack_only: true,
+            ..plain
+        };
+        let ladder = EntranceParams {
+            ladder: true,
+            ..plain
+        };
+        let list = [
+            (0, side, plain),
+            (1, out_back, plain),
+            (2, Vec3::new(2.9, 0.0, 0.0), hijack),
+            (3, Vec3::new(2.9, 0.0, 0.1), ladder),
+        ];
+        assert_eq!(ai_pick_entrance(far, car, 4.0, &list).map(|p| p.0), Some(1));
+        assert_eq!(ai_pick_entrance(far, car, 4.0, &list[2..]), None);
+    }
+
+    /// A claim scores 100 / (d² + 100) and stands unless a claimant at
+    /// least as well placed takes it (0x8229C058).
+    #[test]
+    fn a_seat_claim_yields_only_to_an_equal_or_better_one() {
+        assert_eq!(claim_score(0.0), 1.0);
+        assert!((claim_score(100.0) - 0.5).abs() < 1e-6);
+        let held = SeatClaim {
+            claimant: 7,
+            score: claim_score(25.0),
+            hold: CLAIM_HOLD,
+        };
+        assert!(claim_stands(None, 1, 0.1));
+        assert!(claim_stands(Some(&held), 7, 0.0), "the holder renews it");
+        assert!(!claim_stands(Some(&held), 8, claim_score(36.0)));
+        assert!(claim_stands(Some(&held), 8, claim_score(25.0)));
+        assert!(claim_stands(Some(&held), 8, claim_score(4.0)));
+    }
+
+    /// The lines are raised 1 m (the seat's always), and only something
+    /// other than the vehicle on them blocks the entrance; a dive
+    /// entrance never is (0x8229ADE8).
+    #[test]
+    fn an_entrance_is_blocked_by_anything_but_its_vehicle() {
+        let [a, b] = block_lines(Vec3::ZERO, Vec3::X, Vec3::new(2.0, 0.5, 0.0), true);
+        assert_eq!(a, (Vec3::Y, Vec3::new(1.0, 1.0, 0.0)));
+        assert_eq!(b, (Vec3::new(1.0, 1.0, 0.0), Vec3::new(2.0, 1.5, 0.0)));
+        let [a, _] = block_lines(Vec3::ZERO, Vec3::X, Vec3::ZERO, false);
+        assert_eq!(a, (Vec3::ZERO, Vec3::X));
+        let p = EntranceParams::default();
+        assert!(!entrance_blocked(
+            &p,
+            [LineHit::Nothing, LineHit::OwnVehicle]
+        ));
+        assert!(entrance_blocked(&p, [LineHit::Other, LineHit::Nothing]));
+        assert!(entrance_blocked(&p, [LineHit::OwnVehicle, LineHit::Other]));
+        let dive = EntranceParams {
+            use_dive: true,
+            ..p
+        };
+        assert!(!entrance_blocked(&dive, [LineHit::Other, LineHit::Other]));
+    }
+
+    /// A switch is refused unseated, to a taken seat, or mid-move, in that
+    /// order (0x822A6FF0).
+    #[test]
+    fn a_seat_switch_is_refused_as_the_360_refuses_it() {
+        assert_eq!(may_switch(false, true, true), Err(SwitchRefused::NotSeated));
+        assert_eq!(may_switch(true, true, true), Err(SwitchRefused::Taken));
+        assert_eq!(may_switch(true, false, true), Err(SwitchRefused::Busy));
+        assert_eq!(may_switch(true, false, false), Ok(()));
+    }
+
+    /// Boarding, ladder and speed-match exits take the vehicle's velocity
+    /// (0x822A2648), and a vulnerable rider keeps its controller.
+    #[test]
+    fn outside_exits_and_vulnerable_riders() {
+        let p = EntranceParams::default();
+        assert!(!exit_takes_velocity(&p));
+        for q in [
+            EntranceParams {
+                boarding: true,
+                ..p
+            },
+            EntranceParams { ladder: true, ..p },
+            EntranceParams {
+                speed_match: true,
+                ..p
+            },
+        ] {
+            assert!(exit_takes_velocity(&q));
+        }
+    }
     #[test]
     fn the_driver_is_the_seat_marked_so_not_the_first_linked() {
         let (seats, entrances) = valiant();
@@ -1165,6 +1539,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rider_set_out_stays_lands_or_falls_by_height() {
+        // 0x822A23F8: 0.1 and 3 m over the ground are the bounds.
+        assert_eq!(set_down(10.05, Some(10.0)), SetDown::Stay);
+        assert_eq!(set_down(10.1, Some(10.0)), SetDown::Ground(10.0));
+        assert_eq!(set_down(12.9, Some(10.0)), SetDown::Ground(10.0));
+        assert_eq!(set_down(13.0, Some(10.0)), SetDown::Fall);
+        // Under the ground: put on it. No ground: a fall.
+        assert_eq!(set_down(9.5, Some(10.0)), SetDown::Ground(10.0));
+        assert_eq!(set_down(9.5, None), SetDown::Fall);
+        // A soldier delivery's riders before this: made 36 m up.
+        assert_eq!(set_down(46.07, Some(10.0)), SetDown::Fall);
+    }
+
+    #[test]
+    fn the_scripts_passengers_take_the_passenger_seats_in_turn() {
+        let v = VehicleSeats {
+            seats: vec![
+                seat("seat_driver", true, &[("entrance_left", true, true)]),
+                seat("seat_p1", false, &[("entrance_left", true, true)]),
+                seat("seat_p2", false, &[("entrance_right", true, true)]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(v.passenger_seat(0), Some(1));
+        assert_eq!(v.passenger_seat(1), Some(2));
+        // More riders than seats: round again.
+        assert_eq!(v.passenger_seat(2), Some(1));
+        let none = VehicleSeats {
+            seats: vec![seat("seat_driver", true, &[])],
+            ..Default::default()
+        };
+        assert_eq!(none.passenger_seat(0), None);
+    }
+
     /// The M151 .50 Cal's seats as read (round 1, `seats_by_vehicle`):
     /// front right (linked over to the driver's), the rear gunner's, the
     /// driver's.
@@ -1184,6 +1593,21 @@ mod tests {
         gunner.hijackable = false;
         let driver = seat("seat_driver", true, &[("entrance_driver", true, true)]);
         vec![right, gunner, driver]
+    }
+
+    /// `Damage_ApplyToHealth` (0x822889F8): riding keeps her from damage
+    /// unless her seat is `bIsPlayerVulnerable`; a vehicle without seat
+    /// data keeps her too; on foot nothing does.
+    #[test]
+    fn a_player_riding_is_hurt_only_in_a_player_vulnerable_seat() {
+        let mut open = seat("seat_gunner", false, &[]);
+        let closed = seat("seat_driver", true, &[]);
+        assert!(shields_player(true, Some(&closed)));
+        assert!(shields_player(true, None));
+        open.flags.player_vulnerable = true;
+        assert!(!shields_player(true, Some(&open)));
+        assert!(!shields_player(false, None));
+        assert!(!shields_player(false, Some(&closed)));
     }
 
     #[test]

@@ -1,0 +1,32 @@
+# Autoplay sweep: the automated test player (`m2-alpha --mission --autoplay`,
+# docs/nightly-autoplay.md) plays every contract on the dev VM, one at a time.
+# These are the test player's results, not human playtests: a fail can be the
+# test player's own fault (pathing, a move it can't make) as much as a bug in
+# the game. The progress site shows this file and rebuilds on every push to
+# main that touches docs/, so updating it here updates the site.
+#
+# How to update: set `updated`, add or edit a [[pass]], and add one [[result]]
+# per contract as its run ends (result = "pass" or "fail"; reason = one short
+# line in our own words: what the test player was doing when it failed).
+# A pass with no [[result]] rows yet is shown from its totals.
+
+updated = "2026-12-08"
+
+[[pass]]
+name = "First pass, every contract"
+contracts = 72
+passed = 12
+failed = 60
+state = "done"
+
+[[pass]]
+name = "Slow re-runs of the fails, 90-minute limit"
+build = "46acd8e9"
+contracts = 60
+state = "running"
+
+# [[result]]
+# pass = "Slow re-runs of the fails, 90-minute limit"
+# id = "PmcCon001"
+# result = "fail"
+# reason = "Stood at a hedge corner for the last 40 minutes."
