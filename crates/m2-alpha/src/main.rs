@@ -106,6 +106,7 @@ mod particles;
 mod path_hints;
 mod paths;
 mod pause;
+mod ped_panic;
 mod photo;
 mod pickup_marker;
 mod placed;

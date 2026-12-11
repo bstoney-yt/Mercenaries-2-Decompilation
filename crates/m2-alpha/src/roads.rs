@@ -486,6 +486,44 @@ impl RoadTraffic {
         }
     }
 
+    /// A retry load's transients (`World_RemoveTransients`, 0x82211670):
+    /// every road vehicle goes, as the 360 removes every object its
+    /// traffic manager made (flag 0x40, set at 0x82265810), the ones she
+    /// has driven too (inferred: only she and what hangs under her keep
+    /// theirs, 0x82211598, and she is out of her seat by then here). They
+    /// rest under their entities to come again, as those taken away do.
+    /// Returns how many went.
+    pub fn remove_for_load(
+        &mut self,
+        vehicles: &mut [ParkedVehicle],
+        mut physics: Option<&mut Physics>,
+    ) -> usize {
+        let mut gone = 0;
+        for v in vehicles {
+            let Some((e, _, _)) = v.spot else {
+                continue;
+            };
+            if !self.cars.contains_key(&e) {
+                continue;
+            }
+            if let Some(id) = v.id.take()
+                && let Some(physics) = physics.as_deref_mut()
+            {
+                physics.remove_vehicle(id);
+            }
+            self.resting.insert(e);
+            gone += 1;
+        }
+        self.cars.clear();
+        self.looks.clear();
+        self.drivers.clear();
+        self.reactions.clear();
+        self.loading.clear();
+        self.reloading.clear();
+        self.taken.clear();
+        gone
+    }
+
     /// Whether `entity` is a road vehicle taken away, waiting to come
     /// again (not to be put back where it stood).
     pub fn resting(&self, entity: u32) -> bool {
@@ -1497,6 +1535,39 @@ mod tests {
     }
 
     // 0x822B9A30's clamp: before the first point or past the last.
+    // A retry load takes every road vehicle, the one she drove too, and
+    // leaves the rest; they rest under their entities to come again
+    // (`World_RemoveTransients` 0x82211670 removes what the traffic
+    // manager marked, 0x82265810).
+    #[test]
+    fn a_retry_load_takes_the_road_traffic_and_leaves_the_rest() {
+        use crate::scene::tests::parked;
+        let car = |road| Car {
+            road,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        let mut t = RoadTraffic::default();
+        let (out, hers, coming) = (BASE, BASE + 1, BASE + 2);
+        for e in [out, hers, coming] {
+            t.cars.insert(e, car(0));
+        }
+        t.taken.insert(hers);
+        t.loading.insert(coming, 1.0);
+        let mut vehicles = vec![
+            parked(Some(out), None),
+            parked(Some(0x55), None),
+            parked(Some(hers), None),
+            parked(Some(coming), None),
+        ];
+        assert_eq!(t.remove_for_load(&mut vehicles, None), 3);
+        assert!(t.cars.is_empty() && t.taken.is_empty() && t.loading.is_empty());
+        assert!(t.resting(out) && t.resting(hers) && t.resting(coming));
+        assert!(!t.resting(0x55), "a layer's vehicle is no transient");
+        assert!(!t.owns(&vehicles[0]));
+    }
+
     #[test]
     fn it_knows_when_it_is_off_its_roads_ends() {
         let p: Vec<Vec3> = [(0.0, 0.0), (0.0, 50.0), (10.0, 100.0)]

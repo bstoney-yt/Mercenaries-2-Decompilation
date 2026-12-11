@@ -252,6 +252,7 @@ mod tests {
             exponent: 1.0,
             envelope: None,
             variants,
+            variation: m2_assets::voice::Variation::Random,
         }
     }
 
