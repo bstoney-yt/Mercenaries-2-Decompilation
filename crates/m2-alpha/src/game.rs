@@ -5199,6 +5199,28 @@ pub const AUTHORED_FLOOR: f32 = 1.5;
 /// Room left between parked vehicles, metres.
 const PARK_GAP: f32 = 1.5;
 
+/// Whether a vehicle resting at `at`, turned by `turn`, keeps clear of
+/// the placed objects and buildings about (not the ground): its hull's
+/// box, from [`PARK_BUMPS`] over the bottom of its bounds up. Invented,
+/// as parking is: a semi parked with its hull against a rock was shoved
+/// off it as it settled, a different way each run, and its drive then
+/// went 2.7 m into the rock in one run of three (#1312's `drive` check).
+fn hull_clear(physics: &Physics, (lo, hi): (Vec3, Vec3), at: Vec3, turn: Quat) -> bool {
+    let lo = Vec3::new(lo.x, lo.y + PARK_BUMPS, lo.z);
+    let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for i in 0..8 {
+        let corner = Vec3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        let p = at + turn * corner;
+        min = min.min(p);
+        max = max.max(p);
+    }
+    physics.box_clear(min, max, |k| !matches!(k, StaticKey::Cell(_)))
+}
+
 /// Parks vehicles that have loaded but have no body yet on flat, clear
 /// ground near the spot ahead of the player, facing the way she faces.
 fn park(physics: &mut Physics, vehicles: &mut [ParkedVehicle], player: &Player, tries: u32) {
@@ -5268,8 +5290,9 @@ fn park(physics: &mut Physics, vehicles: &mut [ParkedVehicle], player: &Player, 
             let rest = v.spec.rest_on(origin, player.facing, ground)?;
             (rest.slope <= steep
                 && rest.bumps <= PARK_BUMPS
-                && (rest.position.y - feet.y).abs() < rise)
-                .then_some((centre, rest))
+                && (rest.position.y - feet.y).abs() < rise
+                && hull_clear(physics, v.spec.bounds, rest.position, rest.rotation))
+            .then_some((centre, rest))
         });
         // Nowhere yet (the ground may still be loading): try next tick.
         let Some((centre, rest)) = spot else { continue };
@@ -8386,6 +8409,54 @@ fn release_turrets(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn vehicles_are_not_parked_against_a_rock() {
+        use m2_engine::{CollisionShape, Physics, StaticKey};
+        use m2_math::glam::{Quat, Vec3};
+        let mut p = Physics::new();
+        let half = 50.0;
+        let ground = [
+            Vec3::new(-half, 0.0, -half),
+            Vec3::new(half, 0.0, -half),
+            Vec3::new(half, 0.0, half),
+            Vec3::new(-half, 0.0, half),
+        ];
+        let floor = CollisionShape::mesh(&ground, &[[0, 2, 1], [0, 3, 2]]).unwrap();
+        p.add_static(StaticKey::Cell(1), &floor, Vec3::ZERO, Quat::IDENTITY);
+        let rock = CollisionShape::cuboid(Vec3::splat(1.0));
+        p.add_static(
+            StaticKey::Object(0),
+            &rock,
+            Vec3::new(4.0, 1.0, 0.0),
+            Quat::IDENTITY,
+        );
+        p.step(1.0 / 60.0);
+        // A semi's hull, 3.8 m wide and 9.5 m long, resting on the ground.
+        let bounds = (Vec3::new(-1.9, 0.0, -4.6), Vec3::new(1.9, 4.4, 4.9));
+        // The ground under its wheels alone doesn't block it.
+        assert!(super::hull_clear(
+            &p,
+            bounds,
+            Vec3::new(-10.0, 0.0, 0.0),
+            Quat::IDENTITY
+        ));
+        // With its side against the rock it may not park there...
+        assert!(!super::hull_clear(
+            &p,
+            bounds,
+            Vec3::new(1.5, 0.0, 0.0),
+            Quat::IDENTITY
+        ));
+        // ...nor turned so its nose reaches it.
+        let turned = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        assert!(!super::hull_clear(
+            &p,
+            bounds,
+            Vec3::new(-1.0, 0.0, 0.0),
+            turned
+        ));
+    }
 
     // A retry load takes the wrecks' chunks with the rest of the
     // transients: the debris manager's pieces carry the transients' flag

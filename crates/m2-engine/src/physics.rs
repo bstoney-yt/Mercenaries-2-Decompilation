@@ -2140,14 +2140,22 @@ fn recovery_speed(angle: f32, dt: f32) -> f32 {
         .min(RAGDOLL_MOTOR_TAU * off / dt.max(1e-4));
     -angle.signum() * speed
 }
-/// What the 360's body builder (0x8216A290) gives every body of a model's
-/// physics, the ragdoll's among them: angular damping at least 0.8
-/// (0x820B8034, over the record's +0x44), Havok's linear damping left at
-/// its default (none), no bounce, and speed limits of 132 m/s
-/// (0x820F9628) and 3 pi radians a second (0x820F8CC4).
-const RAGDOLL_ANGULAR_DAMPING: f32 = 0.8;
-const RAGDOLL_MAX_SPEED: f32 = 132.0;
-const RAGDOLL_MAX_SPIN: f32 = 9.424_778;
+/// What the human ragdoll's bodies are given once built (from the 360
+/// code: the ragdoll builder 0x8218F980, on the first ragdoll it makes,
+/// whose bodies every later one is cloned from; the global it tests,
+/// 0x831334EC, is that cached ragdoll, cleared only when the shared
+/// physics is released, 0x82190400). For each body it overrides what the
+/// body builder (0x8216A290) set, an angular damping of at least 0.8 and
+/// limits of 132 m/s and 3 pi rad/s: linear damping 0.3 (0x820BAF0C)
+/// into the body's +0x184 and angular damping 0.4 (0x820C7734) into
+/// +0x188, where the rigid-body constructor (0x8262A168) puts the
+/// builder's two dampings, and a speed limit of 50 m/s (0x820B7FB8) and
+/// a spin limit of 4 rad/s (0x820B7B6C) into the motion's +0xBC and
+/// +0xBD, where the constructor puts the builder's 132 m/s and 3 pi.
+const RAGDOLL_LINEAR_DAMPING: f32 = 0.3;
+const RAGDOLL_ANGULAR_DAMPING: f32 = 0.4;
+const RAGDOLL_MAX_SPEED: f32 = 50.0;
+const RAGDOLL_MAX_SPIN: f32 = 4.0;
 /// How far down a wreck's wheels' rims reach (of the radius from the
 /// centre), for the box hull of one whose model gives no wrecked chassis
 /// body ([`Physics::wreck_vehicle`]): invented.
@@ -3675,14 +3683,8 @@ fn driven_rpm(
     let split = e.split;
     let turn = Quat::from_array(body.position().rotation.to_array());
     let (ahead, up) = (turn * Vec3::Z, turn * Vec3::Y);
-    let count = |front: bool| steers.iter().filter(|&&s| s == front).count().max(1) as f32;
-    let share = |front: bool| {
-        if front {
-            (1.0 - split) * 2.0 / count(true)
-        } else {
-            split * 2.0 / count(false)
-        }
-    };
+    let count = |front: bool| steers.iter().filter(|&&s| s == front).count();
+    let share = |front: bool| drive_share(front, split, count(true), count(false));
     wheels
         .iter()
         .zip(steers)
@@ -3697,6 +3699,18 @@ fn driven_rpm(
             share(front) * speed / e.wheel_radius(front) * 60.0 / std::f32::consts::TAU
         })
         .sum()
+}
+
+/// A wheel's share of the drive (0x821A0390): the back's `split` x 2 over
+/// how many back wheels there are, the front's the rest x 2 over theirs.
+/// A lone back wheel (a bike's) counts double, so the engine feels twice
+/// its rpm.
+fn drive_share(front: bool, split: f32, fronts: usize, backs: usize) -> f32 {
+    if front {
+        (1.0 - split) * 2.0 / fronts.max(1) as f32
+    } else {
+        split * 2.0 / backs.max(1) as f32
+    }
 }
 
 /// One wheel's spring as the 360's wheel step (0x8219F510) runs it, with
@@ -4957,8 +4971,8 @@ impl Physics {
     /// off for them ([`rest_hand_off`]).
     ///
     /// From the 360 code: a ragdoll's bodies are built by the same body
-    /// builder as a tank's chassis (0x8216A290: their angular damping
-    /// floor and speed caps, [`RAGDOLL_MAX_SPEED`]), from the rigid-body
+    /// builder as a tank's chassis (0x8216A290; the ragdoll builder then
+    /// sets their dampings and speed caps, [`RAGDOLL_MAX_SPEED`]), from the rigid-body
     /// defaults (0x82621820) that leave Havok's spatial deactivation on.
     /// The setter that turns it off (0x82629CF0 with 1) has two callers:
     /// the vehicle set-up (0x8218CAA8, for its own body) and 0x82160FF8
@@ -6115,7 +6129,7 @@ impl Physics {
     }
 
     /// The game's ragdolls' bodies are held to Havok's speed limits the
-    /// 360's body builder gives them ([`RAGDOLL_MAX_SPEED`],
+    /// 360's ragdoll builder gives them ([`RAGDOLL_MAX_SPEED`],
     /// [`RAGDOLL_MAX_SPIN`]); rapier has none of its own.
     fn cap_ragdoll_speeds(&mut self) {
         for doll in self.ragdolls.iter().flatten() {
@@ -8902,7 +8916,8 @@ impl Physics {
                 r::RigidBodyBuilder::dynamic()
                     .pose(pose(p, q))
                     .linvel(vector(velocity))
-                    .angular_damping(bone.angular_damping.max(RAGDOLL_ANGULAR_DAMPING))
+                    .angular_damping(RAGDOLL_ANGULAR_DAMPING)
+                    .linear_damping(RAGDOLL_LINEAR_DAMPING)
                     .ccd_enabled(true),
             );
             let (place, turn) = bone.shape_place;
@@ -12122,6 +12137,12 @@ mod tests {
         let total: f32 = masses.iter().map(|m| m.1).sum();
         assert!((total - doll.built_mass()).abs() < 1e-3, "{total}");
         assert!((masses[2].1 - 17.4).abs() < 1e-3);
+        // Every body damped as the 360's ragdoll builder sets it.
+        for h in p.ragdolls[id.0].as_ref().unwrap().bodies.iter().flatten() {
+            let b = &p.world.bodies[*h];
+            assert_eq!(b.linear_damping(), RAGDOLL_LINEAR_DAMPING);
+            assert_eq!(b.angular_damping(), RAGDOLL_ANGULAR_DAMPING);
+        }
         let r = |v: f32| v.to_radians();
         let limits = p.ragdoll_joint_limits(id).unwrap();
         let near = |a: Option<[f32; 2]>, b: [f32; 2]| {
@@ -12360,6 +12381,28 @@ mod tests {
         assert!((d - 5.0).abs() < 1e-3, "the ray hits the ground: {d}");
         p.remove_ragdoll(id);
         assert!(p.ragdoll_nodes(id).is_none());
+    }
+
+    #[test]
+    fn a_bikes_lone_back_wheel_turns_its_engine_twice_as_fast() {
+        // Xenia (the Phoenix, 2026-12-11): one back wheel of radius 0.32 m
+        // driving it all, gear 1 of ratio 2.0 and primary 3.5, read 5533
+        // rpm at 14.05 m/s (the speed sample lags: 5870 at that speed).
+        let share = super::drive_share(false, 1.0, 1, 1);
+        assert_eq!(share, 2.0);
+        assert_eq!(super::drive_share(true, 1.0, 1, 1), 0.0);
+        let wheel = 14.05 / 0.32 * 60.0 / std::f32::consts::TAU;
+        let engine = share * wheel * 2.0 * 3.5;
+        assert!((engine - 5870.0).abs() < 10.0, "{engine}");
+        assert!((engine - 5533.0).abs() / 5533.0 < 0.07, "{engine}");
+        // A car's four driven wheels add up to the same twice.
+        let car: f32 = (0..2)
+            .map(|_| super::drive_share(false, 0.5, 2, 2))
+            .sum::<f32>()
+            + (0..2)
+                .map(|_| super::drive_share(true, 0.5, 2, 2))
+                .sum::<f32>();
+        assert_eq!(car, 2.0);
     }
 
     #[test]
@@ -15591,6 +15634,46 @@ mod tests {
     // its two landing legs (nodes at 0.14 m, front) and one of its two
     // axles (back), not the model's four wheels; a car whose records name
     // its own wheels keeps them.
+    // The Sidecar Motorcycle: its model has four wheel nodes (the side
+    // wheel twice, 13 cm apart), its template three `_CarWheel` records
+    // (front; back; the sidecar's, back). Built on the records it stands
+    // on three wheels, and the drive's back share is split two ways, not
+    // three (drivetest: 110 of 110 km/h, no hunting; 69 on the four).
+    #[test]
+    fn a_sidecar_stands_on_its_three_car_wheel_records() {
+        let mut spec = car();
+        let wheel = |x: f32, z: f32, steers: bool| crate::vehicle::WheelSpec {
+            centre: Vec3::new(x, 0.38, z),
+            radius: 0.35,
+            width: 0.2,
+            steers,
+        };
+        spec.wheels = vec![
+            wheel(0.0, 0.83, true),
+            wheel(-1.24, -0.52, false),
+            wheel(-1.37, -0.52, false),
+            wheel(0.0, -0.75, false),
+        ];
+        spec.node_names = vec![0x20, 0x21, 0x22, 0x23];
+        spec.rest = spec
+            .wheels
+            .iter()
+            .map(|w| Mat4::from_translation(w.centre))
+            .collect();
+        let record = |node, back| crate::tuning::CarWheel { node, back };
+        let s = spec.clone().with_car_wheels(&[
+            record(0x20, false),
+            record(0x23, true),
+            record(0x22, true),
+        ]);
+        let w = s.ground_wheels();
+        assert_eq!(w.len(), 3);
+        assert_eq!(w.iter().filter(|w| !w.steers).count(), 2);
+        assert!(w.iter().all(|w| w.centre.x != -1.24));
+        // Each back wheel's share with the drive all at the back.
+        assert_eq!(super::drive_share(false, 1.0, 1, 2), 1.0);
+    }
+
     #[test]
     fn springs_go_where_the_templates_car_wheels_say() {
         let mut spec = car();
