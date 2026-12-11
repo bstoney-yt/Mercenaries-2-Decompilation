@@ -4658,7 +4658,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
 
     crate::ported_misc::install(&lib, &add)?;
-    crate::ported_play::install(&lib, &add)?;
+    crate::ported_play::install(lua, &lib, &add)?;
     crate::atmosphere_natives::install(lua, &lib, &add)?;
     let player = lib("Player")?;
     // From the 360 code (0x8233d400 -> 0x8243d4d0): true when the

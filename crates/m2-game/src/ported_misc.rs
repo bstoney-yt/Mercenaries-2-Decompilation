@@ -47,6 +47,9 @@ pub struct MiscState {
     pub scrubbed: Vec<u32>,
     /// `Pg.ResetSingletonDone`: the game's flow is to leave play.
     pub singleton_done: bool,
+    /// `Graphics.SetShadowBaseDistance`: the renderer's shadow base
+    /// distance, metres, once set ([`crate::ported_play`]).
+    pub shadow_base_distance: Option<f32>,
 }
 
 pub(crate) fn install(

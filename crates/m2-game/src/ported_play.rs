@@ -71,6 +71,7 @@ pub struct DefaultGoal {
 }
 
 pub(crate) fn install(
+    lua: &Lua,
     lib: &dyn Fn(&str) -> mlua::Result<Table>,
     add: &dyn Fn(&Table, &str, Handler) -> mlua::Result<()>,
 ) -> mlua::Result<()> {
@@ -79,6 +80,19 @@ pub(crate) fn install(
     add(&ai, "DefaultGoal", default_goal)?;
     add(&lib("Human")?, "Scrub", scrub)?;
     add(&lib("Pg")?, "ResetSingletonDone", reset_singleton_done)?;
+    let graphics = lib("Graphics")?;
+    add(&graphics, "GetShadowBaseDistance", get_shadow_base_distance)?;
+    // `Graphics.Monochrome`: a plain table (the library's stubs would
+    // answer its members with functions).
+    if !matches!(graphics.raw_get::<Value>("Monochrome")?, Value::Table(ref t) if t.metatable().is_none())
+    {
+        graphics.raw_set("Monochrome", lua.create_table()?)?;
+    }
+    add(
+        &graphics.raw_get::<Table>("Monochrome")?,
+        "SetGradient",
+        set_gradient,
+    )?;
     Ok(())
 }
 
@@ -200,6 +214,28 @@ fn reset_singleton_done(w: &mut ScriptWorld, _: &Lua, _: &[Value]) -> mlua::Resu
     Ok(MultiValue::new())
 }
 
+/// The renderer's shadow base distance before any script sets one,
+/// metres. From the 360 code: set to 10 when the renderer starts
+/// (0x8256D1B0, constant 0x820BAEEC).
+pub const SHADOW_BASE_DISTANCE: f32 = 10.0;
+
+/// `Graphics.GetShadowBaseDistance()` (0x823180A0): the renderer's shadow
+/// base distance (settings +0x2BC0), which `SetShadowBaseDistance`
+/// writes. `MrxBriefing` keeps it, sets 2 for a cinematic, and puts it
+/// back after.
+fn get_shadow_base_distance(w: &mut ScriptWorld, _: &Lua, _: &[Value]) -> mlua::Result<MultiValue> {
+    let d = w.misc.shadow_base_distance.unwrap_or(SHADOW_BASE_DISTANCE);
+    Ok(MultiValue::from_vec(vec![Value::Number(f64::from(d))]))
+}
+
+/// `Graphics.Monochrome.SetGradient(a, b, colour, colour)` (0x8231A1E0):
+/// sets the monochrome post pass's gradient (0x821F6D60). Its only
+/// caller is `MrxBootstrap`'s default light for a level other than `vz`,
+/// never run in the shipped game; it keeps nothing here.
+fn set_gradient(_: &mut ScriptWorld, _: &Lua, _: &[Value]) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +332,11 @@ mod tests {
         assert!(!world.borrow().misc.singleton_done);
         assert_eq!(n("Pg.ResetSingletonDone()"), 0);
         assert!(world.borrow().misc.singleton_done);
+
+        // The shadow base distance: 10 until set, then what was set.
+        assert_eq!(got("Graphics.GetShadowBaseDistance()"), Value::Number(10.0));
+        got("Graphics.SetShadowBaseDistance(2)");
+        assert_eq!(got("Graphics.GetShadowBaseDistance()"), Value::Number(2.0));
+        assert_eq!(n("Graphics.Monochrome.SetGradient(0, 1, {}, {})"), 0);
     }
 }
