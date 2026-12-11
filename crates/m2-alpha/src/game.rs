@@ -170,6 +170,10 @@ pub struct Game {
     /// Log only: the vehicle she last drove, and how many frames more
     /// its loads' bed test is logged ([`CARGO_SEAT_LOG`]).
     cargo_seat: (Option<usize>, u32),
+    /// For checks: the vehicle she drives with goods aboard, the goods
+    /// aboard when she sat in, how far she has driven it, metres, where
+    /// it was last frame, and the next mark to log at ([`CARGO_MARKS`]).
+    cargo_drive: Option<CargoDrive>,
     /// The helicopters' winches ([`crate::winches`]).
     pub winches: crate::winches::Winches,
     /// Layer entities of the island's vehicles asked for so far.
@@ -644,6 +648,7 @@ impl Game {
             beds_told: HashSet::new(),
             cargo_watch: (0, 0),
             cargo_seat: (None, 0),
+            cargo_drive: None,
             winches: Default::default(),
             fetched: HashSet::new(),
             authored: HashMap::new(),
@@ -2718,6 +2723,20 @@ impl Game {
                         )
                     );
                 }
+            }
+            // For checks: how many goods are still aboard the vehicle she
+            // drives at each mark of the way (250 m, 500 m, ...).
+            let riding = self.scene.props.cargo_riding_now(physics);
+            let place = driving
+                .and_then(|i| vehicles.get(i)?.id)
+                .and_then(|id| physics.vehicle_transform(id))
+                .map(|m| m.w_axis.truncate());
+            let (next, lines) = cargo_drive_marks(self.cargo_drive, driving, place, &riding, |i| {
+                vehicles[i].spec.label.clone()
+            });
+            self.cargo_drive = next;
+            for line in lines {
+                eprintln!("{line}");
             }
             for (e, index, at) in self.scene.props.carry(physics, aboard) {
                 let v = &vehicles[index];
@@ -5160,6 +5179,58 @@ fn take_up(
         at: player.character.position + right * LEFT_BESIDE,
         yaw: player.facing,
     });
+}
+
+/// For checks: the distances driven with goods aboard at which how many
+/// are still aboard is logged, metres.
+const CARGO_MARKS: [f32; 6] = [100.0, 250.0, 500.0, 1000.0, 2000.0, 3000.0];
+
+/// What [`Game`]'s `cargo_drive` keeps: the vehicle she drives, the goods
+/// aboard when she sat in, metres driven, where it was, the next mark.
+type CargoDrive = (usize, usize, f32, Vec3, usize);
+
+/// One frame of the goods-aboard count for checks: `driving` is the
+/// vehicle she drives, `place` where it is, `riding` the goods
+/// ([`Props::cargo_riding_now`]: entity, vehicle, centre, aboard).
+/// Arms once she drives a vehicle with goods aboard; at each mark of
+/// [`CARGO_MARKS`] driven, a line saying how many are still aboard.
+///
+/// [`Props::cargo_riding_now`]: crate::props::Props::cargo_riding_now
+fn cargo_drive_marks(
+    state: Option<CargoDrive>,
+    driving: Option<usize>,
+    place: Option<Vec3>,
+    riding: &[(u32, usize, Vec3, bool)],
+    label: impl Fn(usize) -> String,
+) -> (Option<CargoDrive>, Vec<String>) {
+    let mut lines = Vec::new();
+    let aboard = |i: usize| riding.iter().filter(|r| r.1 == i && r.3).count();
+    let next = match (driving, place, state) {
+        (Some(i), Some(at), Some((v, n, d, last, mark))) if v == i => {
+            // A teleport or a reset is not driving.
+            let d = d + at.distance(last).min(50.0);
+            let mut mark = mark;
+            while CARGO_MARKS.get(mark).is_some_and(|&m| d >= m) {
+                let on = aboard(i);
+                let (label, m) = (label(i), CARGO_MARKS[mark]);
+                lines.push(if on >= n {
+                    format!(
+                        "cargo: all {n} goods still aboard the {label} after {m:.0} m of driving"
+                    )
+                } else {
+                    format!("cargo: {on} of {n} goods aboard the {label} after {m:.0} m of driving")
+                });
+                mark += 1;
+            }
+            Some((v, n, d, at, mark))
+        }
+        (Some(i), Some(at), _) => {
+            let n = aboard(i);
+            (n > 0).then_some((i, n, 0.0, at, 0))
+        }
+        _ => None,
+    };
+    (next, lines)
 }
 
 /// Parking: the first spot looked at is this far ahead of her; spots are
@@ -8936,6 +9007,69 @@ mod tests {
     use m2_engine::TemplateInfo;
 
     use super::*;
+
+    // PirCon002's T300 with its 25 rum crates, as the check sees it: the
+    // goods are loaded before (or after) she sits in, and she drives 300 m
+    // at 15 m/s, 60 frames a second. The pass line prints at 100 and
+    // 250 m; one crate off before 250 m gives the "k of 25" line.
+    #[test]
+    fn the_goods_aboard_line_prints_after_real_driving() {
+        let label = |_: usize| "T300 (empty)".to_owned();
+        let drive = |loaded_late: bool, drop_at: Option<f32>| {
+            let mut state = None;
+            let mut out = Vec::new();
+            let step = 15.0 / 60.0;
+            for f in 0..(300.0 / step) as usize + 2 {
+                let x = f as f32 * step;
+                let riding: Vec<(u32, usize, Vec3, bool)> = (0..25)
+                    .map(|k| {
+                        let on =
+                            !(loaded_late && f < 30) && !(k == 0 && drop_at.is_some_and(|d| x > d));
+                        (0x10f4b8 + k, 29, Vec3::ZERO, on)
+                    })
+                    .collect();
+                let (next, lines) = cargo_drive_marks(
+                    state,
+                    Some(29),
+                    Some(Vec3::new(x, 0.0, 0.0)),
+                    &riding,
+                    label,
+                );
+                state = next;
+                out.extend(lines);
+            }
+            out
+        };
+        let lines = drive(false, None);
+        assert_eq!(
+            lines[..2],
+            [
+                "cargo: all 25 goods still aboard the T300 (empty) after 100 m of driving",
+                "cargo: all 25 goods still aboard the T300 (empty) after 250 m of driving",
+            ]
+        );
+        // Loaded half a second after she sat in: it arms then.
+        assert!(
+            drive(true, None)
+                .iter()
+                .any(|l| l.contains("all 25 goods still aboard the T300 (empty) after 250 m"))
+        );
+        // A crate off at 120 m.
+        let lines = drive(false, Some(120.0));
+        assert_eq!(
+            lines[1],
+            "cargo: 24 of 25 goods aboard the T300 (empty) after 250 m of driving"
+        );
+        // Not driving, or nothing aboard: nothing.
+        let (s, l) = cargo_drive_marks(None, None, Some(Vec3::ZERO), &[], label);
+        assert!(s.is_none() && l.is_empty());
+        // A jump of a kilometre (a teleport) counts 50 m at most.
+        let riding = [(1, 3, Vec3::ZERO, true)];
+        let (s, _) = cargo_drive_marks(None, Some(3), Some(Vec3::ZERO), &riding, label);
+        let (s, l) = cargo_drive_marks(s, Some(3), Some(Vec3::X * 1000.0), &riding, label);
+        assert!(l.is_empty());
+        assert_eq!(s.map(|s| s.2), Some(50.0));
+    }
 
     // The 360's pickup rule by `Type` (0x8228F5E8): a pickup with no
     // ammunition record (a munitions laptop, `Type` 0 with 1 health) is
