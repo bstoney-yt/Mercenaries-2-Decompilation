@@ -6821,7 +6821,8 @@ impl People {
     /// ([`m2_engine::ai_target::LOOKS_PER_FRAME`], 0x822E8DF8) last, and
     /// merged into its records (0x822D6030); those it no longer finds age
     /// out (0x822DE240). `subjects` are (number, chest, `Visibility`,
-    /// person, lane); `her` her chest and lane.
+    /// person, lane); `her` her chest and lane. Sight lines go
+    /// to a person's [`SEEN_FROM`] height.
     fn look_about(
         &mut self,
         i: usize,
@@ -6853,7 +6854,14 @@ impl People {
                 continue;
             }
             *looks += 1;
-            if *looks > LOOKS_PER_FRAME || !n.sees(physics, at, false) {
+            // A person is seen at their stance height, not their chest
+            // (`Stimulus_HeadXform` 0x822F3F70, as in [`People::war`]).
+            let seen_at = if person {
+                at + Vec3::Y * (SEEN_FROM - CHEST)
+            } else {
+                at
+            };
+            if *looks > LOOKS_PER_FRAME || !n.sees(physics, seen_at, false) {
                 continue;
             }
             let audibility = if who == HER { n.her_audibility } else { 0.0 };
