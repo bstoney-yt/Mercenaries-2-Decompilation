@@ -205,13 +205,6 @@ pub fn check() -> bool {
     ok
 }
 
-/// The lens, radians, for the game's field of view `fov` (radians)
-/// magnified `zoom` times: the 360's binocular and scope camera divides
-/// the angle itself (0x824BF700).
-pub fn magnified(fov: f32, zoom: f32) -> f32 {
-    fov / zoom.max(1e-4)
-}
-
 /// What the binocular screen is told each frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -373,10 +366,5 @@ mod tests {
         let before = b.camera.yaw;
         b.step([-1.0, 0.0], 0.0, 0, dt);
         assert!(((before - b.camera.yaw) / dt - 1.0 / 7.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn the_lens_divides_the_angle_by_the_zoom() {
-        assert!((magnified(0.95975, 4.0) - 0.2399375).abs() < 1e-6);
     }
 }
