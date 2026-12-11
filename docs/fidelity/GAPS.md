@@ -27,7 +27,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A2](#a2) | Clip playback rate vs. ground speed: rate rule ported, limits surveyed (2026-12-09); foot-slide metric open | Animation/movement | P1 | Data, Ghidra |
 | [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
-| [P1](#p1) | Vehicle handling: ported from the 360 (engine, gearbox, steering, tyres, springs, tanks); spring push integration, the +0x174 speed sign and two bikes open | Behavioral | P3 | Ghidra, Xenia |
+| [P1](#p1) | Vehicle handling: ported from the 360 (engine, gearbox, steering, tyres, springs, level speed, `_CarWheel` wheels, tanks, PIT, mass changer); mass changer as a linear correction is invented | Behavioral | P3 | Ghidra, Xenia |
 | [P2](#p2) | Explosion push ported (rigid bodies and people); untemplated blasts' force invented | Behavioral | P3 | Footage |
 | [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
 | [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
@@ -140,9 +140,10 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 32 | Fake wheel bones follow the wheel contact | Row 17 | #1099 | Done |
 | 33 | Model LOD switch without cross-fade; 256-light pool | Row 18 | #1101 | Done: pool capped; LOD already hard |
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | claude/reward-pins (payouts) | Payouts pinned (`m2-game` example `rewards`); retry by the headless retry drivers |
-| 35 | Soft contacts (0.003, 10.0) | Row 20 | #1155 | Done for vehicles in leaves; a person's proxy has none (#1162); which other bodies (kind 0x13 / flag bit 10) not mapped |
+| 35 | Soft contacts (0.003, 10.0) | Row 20 | #1155; #1312 | Done: vehicles in leaves (#1155); layer 22 is a phantom box and layer 0 unused by templates (#1312); the proxy's impact list moved to row 38 |
 | 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
 | 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | #1103 (report comment) | Doc fix open; HUD pop-ups open |
+| 38 | A person's proxy's contact list: 0x82176830 (inferred the character proxy's contact-added callback; its vtable 0x820C8040 also holds 0x82175CF8, which runs the proxy step 0x8217E9D8) records 0x30-byte entries through 0x826191F0 for leaves, type-1 objects and property-0x2005 boxes | [contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md) | none | Not ported: no reader of the list found |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
 (row 2, #1063); sea waves and boat floats (rows 3, 28, 29, #1062); her
