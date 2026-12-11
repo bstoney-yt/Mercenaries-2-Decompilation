@@ -3349,6 +3349,29 @@ impl Npc {
         }
     }
 
+    /// The paces their upright node picks gaits by: the template's, but a
+    /// civilian's loose movement node ([`Self::loose`]) has walk, jog and
+    /// run alone.
+    ///
+    /// From the 360 code: its init (0x8280CCB0) sets its thresholds to
+    /// halfway between `UprightWalkSpeed` and `UprightJogSpeed`
+    /// (`_HumanPhysics` +0x20, +0x24) and between the jog and
+    /// `UprightRunSpeed` (+0x28), times 0.5 (0x82001AE8); its pick
+    /// (vtable slot 0x54, 0x8280DB90) gives walk below the first, jog
+    /// below the second, else run; its clips are the handles at
+    /// 0x82B4DB1C: `Upright_Run_Forward`, `Upright_Jog_Forward`,
+    /// `Upright_Walk_Forward` and the idle `5aac9b8d`. No sprint, though
+    /// 254 templates give `UprightSprintSpeed` 8 (the `humanphysics`
+    /// example), so a fleeing civilian runs where the shared node would
+    /// sprint.
+    fn gait_paces(&self) -> [f32; 4] {
+        let mut paces = self.motion.paces;
+        if self.loose() {
+            paces[3] = -1.0;
+        }
+        paces
+    }
+
     /// Whether their upright stance is the 360's loose movement node: a
     /// civilian's (their labels hold `Civ`). From the 360 code: the
     /// stance builder (0x8241F878) gives `Upright` the loose movement
@@ -5109,8 +5132,9 @@ impl Npc {
             self.turn_to(target, dt);
         }
         // The 360's locomotion node picks the gait from his speed
-        // ([`loco_gait`](crate::scene::loco_gait)).
-        let gait = crate::scene::loco_gait(self.motion.paces, moved);
+        // ([`loco_gait`](crate::scene::loco_gait)); a civilian's loose
+        // movement node from its three ([`Self::gait_paces`]).
+        let gait = crate::scene::loco_gait(self.gait_paces(), moved);
         // A soldier at ease (no foe) stands in the same standing mode:
         // his clips by the rifle he holds ([`Rig::for_character`]).
         let (standing, at_ease) = self.stand_step(gait, dt);
@@ -9945,9 +9969,17 @@ pub(crate) mod tests {
     fn standing_calm_they_settle_into_their_second_idle_after_three_seconds() {
         let brain = Brain::Post { facing: 0.0 };
         let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
-        // A civilian's loose movement node has no standing mode.
+        // A civilian's loose movement node has no standing mode, and runs
+        // where others sprint.
         npc.civ_label = Some(true);
         assert!(npc.loose());
+        npc.motion.paces = [1.2, 2.5, 5.0, 8.0];
+        assert_eq!(crate::scene::loco_gait(npc.gait_paces(), 7.5), Gait::Sprint);
+        npc.civ_label = Some(false);
+        assert_eq!(
+            crate::scene::loco_gait(npc.gait_paces(), 7.5),
+            Gait::FullSprint
+        );
         npc.civ_label = Some(false);
         // Their second idle is clip 3; no fidget of their own.
         npc.rig.standing = [Some(3), None];
