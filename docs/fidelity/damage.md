@@ -248,6 +248,25 @@ collapse the port already has (`destruct.rs`) comes from the death
 path. `ArmorHintEnum` on the type hint is an AI hint, not a damage
 scale.
 
+## Port today (2026-12-09)
+
+- Fire areas (items 1 and 2): `m2-engine` `fire` and `m2-alpha`
+  `Combat::start_fires` / `burn`. Every template an effect sets off, and
+  what its links set off, that has an `Ignitor` becomes a fire area at
+  its place: for its effect's run when that deletes itself, while its
+  source keeps calling when held, for good otherwise; one on a vehicle
+  follows it. Each step it burns her on foot, people and unwrecked
+  vehicles inside its box and radius, at most 32, by the table's `Fire`
+  cell. In the port today that is the wrecks' and the spent
+  explosives' held fires (`global_particle_firemediumsmoke_vehicle_box_flame`,
+  `global_particle_firesmall`) and any blast or state effect whose
+  links reach a fire template.
+- Inferred: a person's nearest point is on the line from feet to 1.8 m
+  up; a vehicle's on its box; bodies are gathered her first, then
+  people, then vehicles.
+- Not yet: props and buildings burning (`Flammable` is read), parts
+  checked one by one, the chatter (item 3).
+
 ## Port checklist
 
 1. Fire areas: an `Ignitor` object makes a box trigger of half-size
