@@ -1915,6 +1915,10 @@ pub struct Npc {
     feet: Option<f32>,
     shuffle: Option<m2_engine::on_foot::Shuffle>,
     last_heads: (f32, f32),
+    /// Calm and standing: the standing mode's second idle and fidget
+    /// ([`m2_engine::stand_idle`]), and seconds the fidget has played.
+    stand: m2_engine::stand_idle::StandIdle,
+    fidgeted: f32,
     run_stop: m2_engine::on_foot::RunStop,
     /// Standing up out of the water: the climb-out's seconds left.
     climbing: f32,
@@ -2011,6 +2015,7 @@ pub fn empty_rig() -> Rig {
         own: Default::default(),
         foreign: Default::default(),
         theirs: Default::default(),
+        standing: [None; 2],
         aim_clip: None,
         barrel: true,
         scripted: None,
@@ -2312,6 +2317,8 @@ impl Npc {
             feet: None,
             shuffle: None,
             last_heads: (0.0, 0.0),
+            stand: m2_engine::stand_idle::StandIdle::new(0.5),
+            fidgeted: 0.0,
             run_stop: m2_engine::on_foot::RunStop::people(),
             climbing: 0.0,
             knocked_for: None,
@@ -3339,6 +3346,58 @@ impl Npc {
                 self.shuffle = None;
                 None
             }
+        }
+    }
+
+    /// Whether their upright stance is the 360's loose movement node: a
+    /// civilian's (their labels hold `Civ`). From the 360 code: the
+    /// stance builder (0x8241F878) gives `Upright` the loose movement
+    /// compound (`AnimLooseMovement_Create` 0x8280C7D8) in place of the
+    /// shared locomotion node when the driver's +0xC2 is set, which its
+    /// init (0x8241F360) sets for an entity holding the label 0xDCC8B14D
+    /// (`Civ`). That node has no standing mode of fidgets, second idle or
+    /// turns round (its step 0x8280D6E8: moving, or still).
+    fn loose(&self) -> bool {
+        self.civ_label == Some(true)
+    }
+
+    /// Standing calm (`still`): the 360's standing mode's second idle
+    /// after 3 s and its fidget every 15 to 30 s ([`m2_engine::stand_idle`],
+    /// 0x82809D60 states 0, 3 and 4), as hers in [`crate::player`]: the
+    /// clip it plays now, if not the idle. Not still, the waits start
+    /// again. Their aim rests ahead and they are never held here
+    /// (inferred); the wait's random part is from where they stand
+    /// (invented, as hers).
+    fn stand_still(&mut self, still: bool, dt: f32) -> Option<usize> {
+        use m2_engine::stand_idle::{Person, StandIdle, Standing};
+        let [settled, fidget] = self.rig.standing;
+        let at = self.character.position;
+        let roll = ((at.x * 12.9898 + at.z * 78.233).sin() * 43_758.547)
+            .fract()
+            .abs();
+        if !still {
+            self.stand = StandIdle::new(roll);
+            self.fidgeted = 0.0;
+            return None;
+        }
+        let fidget_length = fidget.map_or(0.0, |c| self.rig.clips[c].info.duration);
+        let person = Person {
+            aiming: false,
+            held: false,
+            has_settled: settled.is_some(),
+            aim_yaw: 0.0,
+            fidget_done: fidget.is_none() || self.fidgeted >= fidget_length,
+        };
+        if self.stand.step(dt, person, roll).is_some() {
+            self.fidgeted = 0.0;
+        }
+        match self.stand.state {
+            Standing::Settled => settled,
+            Standing::Fidget => {
+                self.fidgeted += dt;
+                fidget
+            }
+            Standing::Idle => None,
         }
     }
 
@@ -5044,6 +5103,22 @@ impl Npc {
         if self.soldier || self.foe_at.is_some() {
             let clips = self.clips;
             self.rig.hold_rifle(gait, &clips, Carry::Ready);
+            self.stand_still(false, dt);
+        } else if let Some(c) = self.stand_still(gait == Gait::Idle && !self.loose(), dt) {
+            // Calm and standing: the second idle or the fidget, a clip of
+            // the locomotion node's as its gaits are, from its start.
+            let fresh = self.rig.animator.current().is_none_or(|(i, _)| i != c);
+            self.rig.gait = gait;
+            self.rig.play_gait(c);
+            if fresh {
+                self.rig.animator.restart();
+                if STAND_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!(
+                        "anim: calm standing {:?} (clip {:08x})",
+                        self.stand.state, self.rig.clips[c].hash
+                    );
+                }
+            }
         } else {
             self.rig.set_gait(gait);
         }
@@ -5070,6 +5145,9 @@ impl Npc {
 }
 
 /// How many gait bounces the people have logged (at most 60 a run).
+/// How many calm people's second idles and fidgets starting have been
+/// logged (the first 20).
+static STAND_LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static BOUNCE_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A follower keeps off a drop deeper than this (metres).
@@ -9811,6 +9889,30 @@ pub(crate) mod tests {
 
     pub(crate) fn rig() -> Rig {
         super::empty_rig()
+    }
+
+    #[test]
+    fn standing_calm_they_settle_into_their_second_idle_after_three_seconds() {
+        let brain = Brain::Post { facing: 0.0 };
+        let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        // A civilian's loose movement node has no standing mode.
+        npc.civ_label = Some(true);
+        assert!(npc.loose());
+        npc.civ_label = Some(false);
+        // Their second idle is clip 3; no fidget of their own.
+        npc.rig.standing = [Some(3), None];
+        let dt = 1.0 / 60.0;
+        let mut ticks = 0;
+        while npc.stand_still(true, dt).is_none() {
+            ticks += 1;
+            assert!(ticks < 60 * 4);
+        }
+        // The 360's 3 s (0x8206F948).
+        assert!((179..=181).contains(&ticks), "{ticks}");
+        assert_eq!(npc.stand_still(true, dt), Some(3));
+        // Moving off, the waits start again.
+        assert_eq!(npc.stand_still(false, dt), None);
+        assert_eq!(npc.stand_still(true, dt), None);
     }
 
     #[test]
