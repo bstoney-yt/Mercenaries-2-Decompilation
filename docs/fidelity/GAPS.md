@@ -779,7 +779,11 @@ Refreshed 2026-11-27. Most of this gap is closed on `main`.
    slowing as it went), the Fuel Trailer 1.00. The Tank Bike holds 113
    of 120 km/h (0.94), where the faded push meets its drag; its gearing
    doesn't hunt by its data (ratio steps 0.67 to 0.68 against
-   Downshift/Upshift 0.57). Xenia speed pending.
+   Downshift/Upshift 0.57). That 0.94 is as the 360 code has it: the
+   push in 0x8219C518 is scaled by k = (MaxSpeed - v) / (0.1 MaxSpeed),
+   so it levels off inside the last tenth, where k's push meets drag.
+   From the code only, not measured: neither bike is on the island in
+   the 360 build, so no Xenia run can check it.
 4. **Still open:**
    - (Closed: the spring push is the 360's own, along the contact's
      normal by its spring's length change over the step, with no 1/dot
