@@ -498,11 +498,22 @@ impl HeliPilot {
     /// slowing over its last `MaxFwdSpeed` metres, turning to face the
     /// way if `facing`; within half a metre it hovers at its height.
     pub fn fly_to(&mut self, target: Vec3, haste: f32, facing: bool) -> PilotStick {
-        let d = Vec3::new(
-            target.x - self.at.x,
-            target.y - self.height,
-            target.z - self.at.z,
-        );
+        self.fly_to_from(target, haste, facing, self.at)
+    }
+
+    /// As [`fly_to`](Self::fly_to), with the level offset measured from
+    /// `from` instead of its own middle: 0x822D39F0's last flag, set by
+    /// the delivery so its load, not the helicopter, comes over the point
+    /// (the offset taken from the slung load's x and z, +0xB0 and +0xB8 of
+    /// the mind's record; its height is still its own).
+    pub fn fly_to_from(
+        &mut self,
+        target: Vec3,
+        haste: f32,
+        facing: bool,
+        from: Vec3,
+    ) -> PilotStick {
+        let d = Vec3::new(target.x - from.x, target.y - self.height, target.z - from.z);
         self.face = heading_of(d);
         let gap = d.length();
         if gap < 0.5 {
@@ -552,9 +563,11 @@ impl HeliPilot {
     /// value, 0.5 when none, 0x822DC468), it lets go (`true`; the message
     /// 0xB422F25E) and hovers its `MinAltitude` up; else it comes down
     /// onto the point. With nothing slung it flies on 1000 m ahead the
-    /// way it heads (0x822AF900). The task never ends of itself. Which
-    /// of the facing and floor flags the 360 hands 0x822D43A8 and
-    /// 0x822D39F0 here is not traced (taken as below).
+    /// way it heads (0x822AF900). The task never ends of itself. The flags
+    /// it hands on (0x822AFE9C, 0x822AFF58): flying round to the point,
+    /// facing its way and not held over the ground (r6 1, r7 0); coming
+    /// in, not facing and measured from its load (r6 0, r7 1,
+    /// [`fly_to_from`](Self::fly_to_from)).
     ///
     /// `careless` (the order's flag, `Ai.Deliver`'s sixth value, the
     /// scripts' `bCareless`; 0x822DC468 sets the goal's +0x3C by it) drops
@@ -589,7 +602,7 @@ impl HeliPilot {
             let stick = self.hover(self.tuning.min_altitude, true);
             return (stick, true);
         }
-        (self.fly_to(target, 1.0, false), false)
+        (self.fly_to_from(target, 1.0, false, load.at), false)
     }
 
     /// A careless delivery (0x822AFA18 with the goal's +0x3C set): it
@@ -881,6 +894,24 @@ impl HeliPilot {
         self.stick
     }
 
+    /// Rests, as a goal's `Idle` with nowhere to search
+    /// (`TaskHeliIdle_Think` 0x822AF0E0; [`idle`](Self::idle) is the
+    /// search round a point): ahead, sideways and yaw
+    /// 0, and a lift of -1, so on the ground its rotor spins down; a lift
+    /// of [`KEEP_ROTOR_LIFT`](crate::physics::KEEP_ROTOR_LIFT) instead when
+    /// its goal or hold entry keeps the rotor turning
+    /// (`MaintainRotorSpeed`).
+    pub fn rest(&mut self, keep_rotor: bool) -> PilotStick {
+        self.stick = PilotStick {
+            lift: if keep_rotor {
+                crate::physics::KEEP_ROTOR_LIFT
+            } else {
+                -1.0
+            },
+            ..PilotStick::default()
+        };
+        self.stick
+    }
     /// Flies to `target` going round what is in its way (0x822D43A8),
     /// at `haste`, facing its way if `facing`; held its `MinAltitude`
     /// over the ground there if `above` (0x822D3B60: a ray from 2 m over
@@ -995,6 +1026,28 @@ impl HeliPilot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Idle (0x822AF0E0): nothing but a lift of -1, or 5.0 when the rotor
+    // is kept turning.
+    #[test]
+    fn an_idle_pilot_lets_the_rotor_down_unless_kept() {
+        let mut p = pilot();
+        p.stick = PilotStick {
+            lift: 0.3,
+            yaw: 0.2,
+            ahead: 0.5,
+            right: -0.1,
+        };
+        assert_eq!(
+            p.rest(false),
+            PilotStick {
+                lift: -1.0,
+                ..PilotStick::default()
+            }
+        );
+        assert_eq!(p.rest(true).lift, crate::physics::KEEP_ROTOR_LIFT);
+        assert_eq!(p.rest(true).ahead, 0.0);
+    }
 
     fn pilot() -> HeliPilot {
         HeliPilot::new(PilotTuning::DEFAULT, &FlightTuning::DEFAULT)
@@ -1300,6 +1353,35 @@ mod tests {
         );
         let (stick, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
         assert!(!gone && stick.ahead > 0.9, "{stick:?}");
+    }
+
+    // Coming in to drop (0x822AFF58), it lines its load up over the point,
+    // not itself: with its load hung 3 m to its side over the point, it
+    // holds there instead of sliding across.
+    #[test]
+    fn a_delivery_brings_its_load_over_the_point() {
+        let mut p = pilot();
+        let target = Vec3::new(3.0, 0.0, 0.0);
+        p.load = Some(Slung {
+            at: Vec3::new(3.0, 15.0, 0.0),
+            below: 5.0,
+            under: true,
+            velocity: Vec3::ZERO,
+        });
+        p.sense(
+            Vec3::new(0.0, 20.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            1.0 / 60.0,
+        );
+        let (stick, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        assert!(!gone);
+        assert!(
+            stick.right.abs() < 1e-3 && stick.ahead.abs() < 1e-3,
+            "{stick:?}"
+        );
+        assert!(stick.lift < 0.0, "it comes down: {stick:?}");
     }
 
     // A careless delivery (0x822AFA18, the order's flag) lets go on the

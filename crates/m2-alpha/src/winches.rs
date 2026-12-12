@@ -53,7 +53,7 @@ use m2_engine::physics::{CableId, LINK_MASS, LINK_RADIUS, frame_steps};
 use m2_engine::winch::{
     Change, ConnectPoint, DEPLOY_RAY, MAGNET_WAIT, MagnetCandidate, Winch, WinchParams, WinchState,
 };
-use m2_engine::{Physics, VehicleId};
+use m2_engine::{DebrisId, Physics, VehicleId};
 use m2_math::glam::Vec3;
 
 /// One helicopter's winch.
@@ -67,6 +67,8 @@ pub struct HeliWinch {
     cable: Option<CableId>,
     /// What hangs on it.
     cargo: Option<VehicleId>,
+    /// A loose body hanging on it instead (a delivery's crate).
+    held: Option<DebrisId>,
     /// How long it has hung empty while out (+0x168), s.
     empty: f32,
     /// The cargo it has let go of since [`Winches::take_dropped`] last
@@ -107,6 +109,7 @@ impl Winches {
             at,
             cable: None,
             cargo: None,
+            held: None,
             empty: 0.0,
             dropped: Vec::new(),
         });
@@ -179,6 +182,35 @@ impl Winches {
         hook_on(physics, w, cargo)
     }
 
+    /// As [`attach`](Self::attach), a loose body (a delivery's crate) hooked
+    /// at `at` in its own space: 0x82195C30 takes any object with a
+    /// physics body. Out and with seven links or more, it lets go of what
+    /// it had and hooks it (0x82195E58).
+    pub fn attach_body(
+        &mut self,
+        physics: &mut Physics,
+        carrier: VehicleId,
+        body: DebrisId,
+        at: Vec3,
+    ) -> bool {
+        let Some(w) = self.by_vehicle.get_mut(&carrier) else {
+            return false;
+        };
+        if !matches!(w.winch.state, WinchState::Deployed | WinchState::Deploying) {
+            return false;
+        }
+        let Some(cable) = w.cable else {
+            return false;
+        };
+        let_go(physics, w);
+        if !physics.cable_attach_debris(cable, body, at) {
+            return false;
+        }
+        w.held = Some(body);
+        w.winch.cargo = true;
+        true
+    }
+
     /// `Object.DetachCargoFromWinch` (0x82333640 -> 0x82195FF8): lets go.
     pub fn detach(&mut self, physics: &mut Physics, carrier: VehicleId) {
         if let Some(w) = self.by_vehicle.get_mut(&carrier) {
@@ -206,7 +238,7 @@ impl Winches {
                 if let Some(taken) = magnet(physics, id, w, cargo) {
                     took.push((id, taken));
                 }
-                if w.cargo.is_none() && w.winch.state != WinchState::Retracted {
+                if w.cargo.is_none() && w.held.is_none() && w.winch.state != WinchState::Retracted {
                     w.empty += each;
                 }
                 let stretched = w.cable.is_some_and(|c| physics.cable_stretched(c));
@@ -247,6 +279,7 @@ fn ground_below(physics: &Physics, id: VehicleId, w: &HeliWinch) -> bool {
 fn ready(w: &HeliWinch) -> bool {
     matches!(w.winch.state, WinchState::Deployed | WinchState::Deploying)
         && w.cargo.is_none()
+        && w.held.is_none()
         && w.winch.links >= 7
         && w.empty > MAGNET_WAIT
 }
@@ -260,6 +293,9 @@ fn let_go(physics: &mut Physics, w: &mut HeliWinch) {
     if let Some(cargo) = w.cargo.take() {
         w.empty = 0.0;
         w.dropped.push(cargo);
+    }
+    if w.held.take().is_some() {
+        w.empty = 0.0;
     }
     w.winch.cargo = false;
 }

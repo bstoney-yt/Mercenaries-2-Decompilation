@@ -8983,6 +8983,9 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                                 } else {
                                     leaves(templates, name)
                                 },
+                                weight: templates
+                                    .id(name)
+                                    .and_then(|t| crate::game::pickup_weight(templates, t)),
                             })
                         })
                         .collect();
@@ -9665,6 +9668,13 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // stay where they end up.
         Command::LivingWorld { guid, on } => {
             game.scene.people.set_living_world(*guid, *on);
+            return false;
+        }
+        // A helicopter idling on its goal keeps its rotor turning, or not
+        // (`MaintainRotorSpeed`: 0x822AF0E0).
+        Command::KeepRotor { guid, keep } => {
+            game.scene.flights.keep_rotor(*guid, *keep);
+            eprintln!("delivery: {guid} keeps its rotor turning: {keep}");
             return false;
         }
         // Someone following her (`Ai.Role` `Follow`: a VIP to deliver).
