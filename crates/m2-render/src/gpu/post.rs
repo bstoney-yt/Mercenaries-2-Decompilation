@@ -185,6 +185,8 @@ fn to_game(c: vec3<f32>) -> vec3<f32> {
 // The screen overlay's texture (`global_rain`) and a repeating sampler.
 @group(1) @binding(1) var rain_map: texture_2d<f32>;
 @group(1) @binding(2) var repeating: sampler;
+// The monochrome ramp (256 texels by luminance, see `mono_ramp_texels`).
+@group(1) @binding(3) var mono_ramp: texture_2d<f32>;
 
 // The game's screen overlay over display values `d` (its shaders
 // PgRainVP/PgRainFP, the PC's 421/420): the quad's corner v in 0..1 (y
@@ -633,13 +635,10 @@ fn fs_composite(v: Screen) -> @location(0) vec4<f32> {
         let lout = 0.8 * ls / (0.7 + min(min(lb, pow(lb, 0.7)), 10.0));
         var d = c * (lout / max(y, 1e-5)) * post.grade.rgb;
         d = clamp(mix(vec3<f32>(post.limits.z), d, post.limits.w), vec3<f32>(0.0), vec3<f32>(1.0));
-        // The monochrome ramp: black, its middle and white by luminance.
-        let m = dot(d, vec3<f32>(0.299, 0.587, 0.114));
-        let ramp = select(
-            mix(post.mono.rgb, vec3<f32>(1.0), (m - 0.5) * 2.0),
-            mix(vec3<f32>(0.0), post.mono.rgb, m * 2.0),
-            m < 0.5,
-        );
+        // The monochrome ramp's colour at the pixel's luminance (texel
+        // centres at m x 255).
+        let m = clamp(dot(d, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+        let ramp = textureSampleLevel(mono_ramp, linear, vec2<f32>((m * 255.0 + 0.5) / 256.0, 0.5), 0.0).rgb;
         d = mix(d, ramp, post.mono.a);
         d = clamp(d + grain(v.position), vec3<f32>(0.0), vec3<f32>(1.0));
         // The game draws its overlay after the composite (0x82396828).
@@ -768,6 +767,10 @@ pub struct Post {
     /// overlay's), which overlay texture it holds, the repeating sampler,
     /// and the overlay's rainCenter and rainFov for this frame.
     flare_views: std::cell::RefCell<[wgpu::TextureView; 2]>,
+    /// The monochrome ramp's texture and the texels last written to it.
+    mono_ramp: wgpu::Texture,
+    mono_ramp_view: wgpu::TextureView,
+    mono_ramp_last: std::cell::RefCell<Option<[[u8; 4]; 256]>>,
     rain_key: Cell<Option<crate::TextureHandle>>,
     repeating: wgpu::Sampler,
     rain_view: Cell<[f32; 4]>,
@@ -924,6 +927,7 @@ impl Post {
             entries: &[
                 texture(0),
                 texture(1),
+                texture(3),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -963,7 +967,28 @@ impl Post {
             })
             .create_view(&Default::default());
         let flare_views = [black.clone(), black];
-        let flare_group = flare_group(device, &flare_layout, &flare_views, &repeating);
+        let mono_ramp = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("monochrome ramp"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mono_ramp_view = mono_ramp.create_view(&Default::default());
+        let flare_group = flare_group(
+            device,
+            &flare_layout,
+            &flare_views,
+            &mono_ramp_view,
+            &repeating,
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -1038,6 +1063,9 @@ impl Post {
             flare_group: std::cell::RefCell::new(flare_group),
             flare_key: Cell::new(None),
             flare_views: std::cell::RefCell::new(flare_views),
+            mono_ramp,
+            mono_ramp_view,
+            mono_ramp_last: std::cell::RefCell::new(None),
             rain_key: Cell::new(None),
             repeating,
             rain_view: Cell::new([0.0; 4]),
@@ -1300,6 +1328,7 @@ impl Post {
             device,
             &self.flare_layout,
             &self.flare_views.borrow(),
+            &self.mono_ramp_view,
             &self.repeating,
         );
     }
@@ -1518,6 +1547,29 @@ impl Post {
             };
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&u));
         }
+        let texels = mono_ramp_texels(lighting);
+        if self.mono_ramp_last.borrow().as_ref() != Some(&texels) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.mono_ramp,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                texels.as_flattened(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256 * 4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 256,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            *self.mono_ramp_last.borrow_mut() = Some(texels);
+        }
         let parity = self.parity.get();
         let groups = &self.sized.groups[parity];
         let flare = self.flare_group.borrow();
@@ -1603,10 +1655,33 @@ fn least_sharp(amount: f32) -> f32 {
     (1.0 - 2.0 * amount).max(0.0)
 }
 
+/// The monochrome ramp's texels for a frame: the game's ramp when the
+/// lighting has one, else black through the monochrome colour (at
+/// texel 127.5) to white, as the pass drew it before it had the game's.
+fn mono_ramp_texels(lighting: &Lighting) -> [[u8; 4]; 256] {
+    if let Some(r) = lighting.monochrome_ramp {
+        return r;
+    }
+    let mid = lighting
+        .monochrome
+        .map_or(Vec3::splat(0.5), |m| m.truncate());
+    std::array::from_fn(|i| {
+        let m = i as f32 / 255.0;
+        let c = if m < 0.5 {
+            mid * (m * 2.0)
+        } else {
+            mid.lerp(Vec3::ONE, (m - 0.5) * 2.0)
+        };
+        let b = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [b(c.x), b(c.y), b(c.z), 255]
+    })
+}
+
 fn flare_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     views: &[wgpu::TextureView; 2],
+    ramp: &wgpu::TextureView,
     repeating: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1624,6 +1699,10 @@ fn flare_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(repeating),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(ramp),
             },
         ],
     })
