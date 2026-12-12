@@ -59,32 +59,19 @@ fn action_done(t: f32, length: f32) -> bool {
 /// Speeds (m/s) above which she takes off and lands on the run.
 const RUNNING_JUMP: f32 = 1.0;
 const RUNNING_LAND: f32 = 1.5;
-/// How fast she turns to face where she swims, radians per second
-/// (invented: on foot she turns as the 360 does, [`on_foot::Turn`]).
-const TURN_RATE: f32 = 10.0;
 /// When a state layer goes: how far under her feet her floor is looked
 /// for, and how near the floor after must be to the floor before for it
 /// to be the same one, metres. Invented.
 const FLOOR_LOOK: f32 = 60.0;
 const FLOOR_SAME: f32 = 0.25;
-/// Swimming. She swims where the water at her feet is at least half her
-/// capsule's height deep, metres: from the 360 code, the ground and
-/// in-air states (0x82171330, 0x82171270) switch to swimming when
-/// `feet + 0.5 x height <= water` (the half height kept at the
-/// character input's +8, 0x821778F4), 0.9 m for the 1.8 m capsule every
-/// hero and soldier has. She stands again once the ground holds her swim
-/// shape's bottom more than its radius over the water: the swim state
-/// (0x821715F8) keeps `ProxyCapsuleRadius` at its +0xC (0x821771C4,
-/// 0x821777FC), and its full speed, the most it pulls her to the surface
-/// at, at its +8 (0x82177830).
+/// Water depths, metres, for finding water to swim in and shallows to
+/// make for: out of the depth of a 1.8 m capsule (half its height,
+/// [`on_foot::swim::enters_water`], the 360's rule, 0x82171330), and
+/// shallow enough to stand in (invented: a little under that). Who
+/// swims and who stands is the 360's rule on the person's own position
+/// ([`on_foot::swim`]); these only steer the test bot and the people's
+/// search for a shore, which the 360's swimming AI was not read for.
 pub const SWIM_START: f32 = 0.9;
-/// How far her model's origin hangs under the surface while she swims
-/// (drawn so; the 360 floats the swim shape's bottom at the surface),
-/// metres: the stroke's body lies flat (its highest node only 0.11 m
-/// over its hips, from samples) about a third of a metre over the origin,
-/// so her back is at the waterline. Invented, by eye (at 0.9 m she was
-/// all under the water in the picture).
-pub const SWIM_FLOAT: f32 = 0.35;
 /// The swimming speeds a template that gives none has, m/s: walk, jog, run
 /// and sprint. From the 360 code: `_HumanPhysics`'s registered defaults
 /// for `SwimWalkSpeed`, `SwimJogSpeed`, `SwimRunSpeed` and
@@ -111,9 +98,6 @@ fn carry_gait(paces: [f32; 2], moved: f32) -> Gait {
 /// The jog among them: people's pace as they swim ashore (inferred: the
 /// middle pace, as hers when neither walking nor sprinting).
 pub const SWIM_SPEED: f32 = SWIM_SPEEDS[1];
-/// The stroke's rate while she floats still (the `Swim` stance's `Idle`
-/// gives no clip of its own). Invented.
-pub const SWIM_STILL_RATE: f32 = 0.35;
 /// Of the gap to her stance's camera offsets, kept each sixtieth of a
 /// second (0x824C3158: 0.85 at 0x820D2F64).
 const CAMERA_EASE_KEEP: f32 = 0.85;
@@ -575,9 +559,10 @@ pub struct Player {
     pub clips: FightClips,
     /// Walking, running and sprinting speeds, m/s.
     pub speeds: [f32; 3],
-    /// Her swimming speeds, the same way: her template's `SwimWalkSpeed`,
-    /// `SwimJogSpeed` and `SwimRunSpeed` ([`m2_engine::tuning::SWIM_SPEEDS`]).
-    pub swim_speeds: [f32; 3],
+    /// Her swimming speeds: her template's `SwimWalkSpeed`, `SwimJogSpeed`,
+    /// `SwimRunSpeed` and `SwimSprintSpeed` ([`m2_engine::tuning::SWIM_SPEEDS`]);
+    /// the first three by pace, all four pick her stroke.
+    pub swim_speeds: [f32; 4],
     /// Her template's `CarryWalkSpeed` and `CarryJogSpeed`, m/s: the paces
     /// her carry gaits are picked by ([`m2_engine::blend::carry_gait`]).
     pub carry_paces: [f32; 2],
@@ -755,7 +740,7 @@ impl Player {
 
     /// Swims her when the water under her is out of her depth
     /// ([`SWIM_START`]), `direction` the way she is told to go: she floats
-    /// at the surface ([`SWIM_FLOAT`]), goes at her swimming speed for her pace ([`Player::swim_speeds`]) and plays
+    /// at the surface, drawn there ([`Player::model_matrix`]), goes at her swimming speed for her pace ([`Player::swim_speeds`]) and plays
     /// the stroke, her weapon away. Where the ground lifts her out again
     /// (its rule at [`SWIM_START`]) she stands up with the climb-out. True while she
     /// swims: the rest of the step (running, jumping, aiming) is left
@@ -765,8 +750,9 @@ impl Player {
     /// handle (cca02d6b) gives the looped stroke c846e6fd, which the
     /// transition table enters from any handle; `Upright` `ExitSwim`
     /// (e5653a8b) gives the climb-out 97c840ed. From the 360 code: the
-    /// depths and speeds ([`SWIM_START`]). Invented: the stroke's rate when
-    /// still. The water is the sea or,
+    /// depths and speeds ([`SWIM_START`]), and the stroke picked and
+    /// played as a gait is ([`crate::npc::FightClips::swim_clip`]). The
+    /// water is the sea or,
     /// higher, the game's water heights there (rivers, pools, lakes:
     /// [`Physics::water_at`]).
     fn update_swim(&mut self, physics: &Physics, direction: Vec3, speed: f32, dt: f32) -> bool {
@@ -783,7 +769,9 @@ impl Player {
         match self.swim {
             // From the 360 code: in when the water is half her standing
             // capsule over her feet (0x82171330), not in a jump.
-            None if at.y + 0.5 * self.character.height <= water && self.leap == Leap::No => {
+            None if on_foot::swim::enters_water(at.y, self.character.height, water)
+                && self.leap == Leap::No =>
+            {
                 eprintln!("player: out of her depth ({depth:.1} m) at {at:.1}: she swims");
                 // The swim shape: a ball of her radius from her position up
                 // to 2r + 0.1 (shape 3, 0x82177340).
@@ -801,7 +789,14 @@ impl Player {
             }
             // Out when the ground holds the swim shape more than its
             // radius above the water (0x821715F8).
-            Some(s) if self.character.grounded && at.y - self.character.radius > water => {
+            Some(s)
+                if on_foot::swim::leaves_water(
+                    self.character.grounded,
+                    at.y,
+                    self.character.radius,
+                    water,
+                ) =>
+            {
                 eprintln!("player: in her depth ({depth:.1} m) at {at:.1}: she stands");
                 self.character.height = s.stand;
                 self.swim = None;
@@ -823,31 +818,39 @@ impl Player {
         // From the 360 code (0x821715F8): each step her velocity goes half
         // way to the stick's way times her full swimming speed, the larger
         // of her `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830).
-        let _ = speed;
-        let have = Vec3::new(self.character.velocity.x, 0.0, self.character.velocity.z);
-        let wanted = have * 0.5 + direction * self.swim_full * 0.5;
         // Up or down, half way each step to the speed that would close the
         // gap to the water at that speed (clamped to it): she floats with
         // her position, the swim shape's bottom, at the surface.
-        let s = self.swim_full;
-        let vy = 0.5 * self.character.velocity.y + 0.5 * (water - at.y).clamp(-s, s);
+        let _ = speed;
+        let next = on_foot::swim::swim_velocity(
+            self.character.velocity,
+            Vec2::new(direction.x, direction.z),
+            self.swim_full,
+            at.y,
+            water,
+        );
+        let wanted = next.with_y(0.0);
         // move_character takes gravity off what it is given.
-        let v = vy + self.character.gravity * dt;
+        let v = next.y + self.character.gravity * dt;
         self.character.velocity.y = v;
         physics.move_character(&mut self.character, wanted, Some(v), dt);
+        // She turns as on the ground (0x8217BB60 in every state but
+        // Havok's in-air one): her template's `MaxRotationSpeed`, built
+        // up at the turn's usual rate.
         if direction.length_squared() > 0.01 {
             let target = direction.x.atan2(direction.z);
-            let mut turn = (target - self.facing).rem_euclid(std::f32::consts::TAU);
-            if turn > std::f32::consts::PI {
-                turn -= std::f32::consts::TAU;
-            }
-            self.facing += turn.clamp(-TURN_RATE * dt, TURN_RATE * dt);
+            let max = on_foot::swim::swim_turn_max(self.motion.max_rotation);
+            self.facing = self
+                .turn
+                .step(self.facing, target, on_foot::TURN_ACCEL, max, dt);
+        } else {
+            self.turn = Turn::default();
         }
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();
         if let Some((_, rig)) = &mut self.model {
             rig.animator.set_upper(None);
             rig.two_handed = false;
-            let rate = match self.clips.swim_clip(rig, moved) {
+            let rate = match self.clips.swim_clip(rig, self.swim_speeds, moved, 0) {
                 Some((clip, rate)) => {
                     if rig.animator.current().map(|c| c.0) != Some(clip) {
                         eprintln!(
@@ -915,9 +918,9 @@ impl Player {
             scope: None,
             clips: FightClips::default(),
             speeds: SPEEDS,
-            swim_speeds: [SWIM_SPEEDS[0], SWIM_SPEEDS[1], SWIM_SPEEDS[2]],
+            swim_speeds: SWIM_SPEEDS,
+            swim_full: on_foot::swim::swim_full(SWIM_SPEEDS[2], SWIM_SPEEDS[3]),
             carry_paces: CARRY_PACES,
-            swim_full: SWIM_SPEEDS[2].max(SWIM_SPEEDS[3]),
             motion: JENNIFER,
             turn: Turn::default(),
             run_stop: RunStop::default(),
@@ -3314,10 +3317,15 @@ impl Player {
             .and_then(|(_, rig)| rig.locomotion.as_ref())
             .map_or(Vec2::Y, |l| l.forward);
         let model_yaw = model_forward.x.atan2(model_forward.y);
-        // Swimming, her model hangs [`SWIM_FLOAT`] under the swim shape's
-        // bottom, which floats at the surface.
-        let sink = if self.swimming() { SWIM_FLOAT } else { 0.0 };
-        Mat4::from_translation(self.character.position - Vec3::Y * sink)
+        // Drawn at her position in and out of the water. From the 360
+        // code: a person's transform is the proxy's own
+        // (`HumanPhys_GetTransform` 0x82178338 copies the phantom's,
+        // 0x82175538, with no offset), and swimming the proxy's position
+        // floats at the surface (0x82171634..0x821716FC). From samples:
+        // the swim strokes are authored with the pelvis at the origin
+        // (the still stroke's feet 1.34 m under it), so the waterline is
+        // at her hips.
+        Mat4::from_translation(self.character.position)
             * Mat4::from_rotation_y(self.facing - model_yaw)
     }
 }
@@ -3910,7 +3918,7 @@ mod tests {
         physics.set_water(12.0);
         let mut p = Player::new(0.0, 0.0, std::f32::consts::FRAC_PI_2, None);
         // Jennifer's `SwimWalkSpeed`, `SwimJogSpeed` and `SwimRunSpeed`.
-        p.swim_speeds = [1.0, 2.0, 3.0];
+        p.swim_speeds = [1.0, 2.0, 3.0, 5.0];
         let dt = 1.0 / 60.0;
         for _ in 0..usize::from(SETTLED) {
             p.update(&physics, Intent::default(), dt);
