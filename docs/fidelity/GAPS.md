@@ -52,7 +52,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
 | [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
-| [M4](#m4) | Swimming depths, float height, speed and stroke rate invented | Animation/movement | P3 | Footage, Ghidra |
+| [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
 
 Animation gaps A1 to A4 share one root cause. The game's animation tables
 hold transition, time-scale and layering data that our runtime does not
@@ -86,7 +86,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | #1079 | Done |
 | 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | #1080 | Done |
 | 6 | Soldiers lead a moving target (four places every 0.25 s) | Row 31 | #1082 | Done |
-| 7 | Soldier AI: call the ported planner (0x822EA9A8) and finish the combat mover | [ai-planner.md](ai-planner.md), [combat-mover.md](combat-mover.md) | fighting thread's PRs | Partial |
+| 7 | Soldier AI: call the ported planner (0x822EA9A8) and finish the combat mover | [ai-planner.md](ai-planner.md), [combat-mover.md](combat-mover.md) | #825, #840-#844, #1045 | Done: the chase plans from `world_state` with the board chain; the mover's rounds c-d and animations merged |
 | 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | #1020, #1170, #1268 (A1, A2, A4) | Partial: A1, A2 and A4 on main; A3's one clip-selection path open |
 | 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | on main (`blend::STILL`) | Done |
 | 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | #1083 | **Inv.** `BASH_GAP` |
@@ -143,7 +143,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 35 | Soft contacts (0.003, 10.0) | Row 20 | #1155; #1312 | Done: vehicles in leaves (#1155); layer 22 is a phantom box and layer 0 unused by templates (#1312); the proxy's impact list moved to row 38 |
 | 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
 | 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | #1103 (report comment) | Doc fix open; HUD pop-ups open |
-| 38 | A person's proxy's contact list: 0x82176830 (inferred the character proxy's contact-added callback; its vtable 0x820C8040 also holds 0x82175CF8, which runs the proxy step 0x8217E9D8) records 0x30-byte entries through 0x826191F0 for leaves, type-1 objects and property-0x2005 boxes | [contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md) | none | Not ported: no reader of the list found |
+| 38 | A person's proxy's contact list: 0x82176830 (inferred the character proxy's contact-added callback; its vtable 0x820C8040 also holds 0x82175CF8, which runs the proxy step 0x8217E9D8) records 0x30-byte entries through 0x826191F0 for leaves, type-1 objects and property-0x2005 boxes | [contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md) | #1324 | Done: the list is the proxy step's own point collector (0x8217E9D8 sorts it, 0x826192D8, and adds it to its manifold, 0x8268DFA8); the alpha's controller collects the same surfaces. The 33 pushed bodies a step cap is not ported |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
 (row 2, #1063); sea waves and boat floats (rows 3, 28, 29, #1062); her
@@ -730,6 +730,8 @@ P2
    camera's wall clearance afterwards.
 
 ### M4
+
+**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Where people swim (2026-12-10): no AI code looks for a shore; the path planner lifts points under the water to its surface (0x822E4120), so a swimmer goes on to their task's goal (`Npc::swim_goal`). Still inferred: the straight way there (the planner's probes round obstacles are not ported). The record below is the 2026-10-26 audit.
 
 **Swimming** · Animation/movement · P3
 

@@ -233,9 +233,26 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
   undo "neither caller is on the proxy's path" above. Its last step
   (0x826191F0) takes any contact whose other object is of type 1 (with
   +0x224 set) or has property 0x2005 (a layer-22 box), not only leaves.
-  Which code reads the list back is still not found: no reader of
-  +0x10/+0x14 with a 0x30 stride in 0x82170000-0x82180000 but the
-  proxy's own manifold (+0x74/+0x78). Earlier reading: For a contact whose other body is on layer 19, it adds
+  **Its reader (2026-12-12):** the list is the proxy's own point
+  collector. The proxy step 0x8217E9D8 empties two collectors (its
+  owner's +0x3E8 and +0x3EC: count +0x14 to 0, early-out +4 to 1.0),
+  fills them with the step's world query 0x8217E3B0 (from the owner's
+  +0x90), then, when the first holds points, sorts them (0x826192D8,
+  a quicksort 0x82619320 over the 0x30-byte entries) and adds them to
+  the proxy's manifold (0x8268DFA8), before its manifold update (vtable
+  +0xC, `StUpdateManifold`). 0x826191F0 is that collector's grow-and-
+  append (the array at +0x10, count +0x14, capacity +0x18); its other
+  reference is a vtable slot (0x820C7F9C), no second reader. So the
+  list is the surfaces the proxy stands and slides on, and 0x82176830
+  is the filter on what joins it: nothing on a trigger (no property
+  0x2001), nothing on a body flagged +0x131, and, for a movable body
+  whose mass test (0x82178FB0) passes, at most 33 pushes a step
+  (+0x1A4 over 0x20) handed to the character (0x82179060, 0x8217DD68,
+  0x82178AD8) instead of joining the list. The alpha's character
+  controller collects its own contacts the same way (every surface the
+  filter lets through stops it), so nothing is left to read back.
+  Not ported: the 33-a-step cap on pushed bodies (the alpha's person
+  pushes no bodies through its proxy). Earlier reading: For a contact whose other body is on layer 19, it adds
   the contact's vector to a running sum (+0x1D4). It records an
   impact event only when the speed into the contact is over 3 m/s
   (0x820C7A20), with the excess over 3 as its strength. Not ported:

@@ -436,6 +436,8 @@ pub struct Game {
     /// verify photo `VerifyCamera`), each with its seconds left, ended for the
     /// scripts' `HumanActionComplete` ([`crate::mission`]).
     pub actions: Vec<(u32, String, f32)>,
+    /// Her clip for the keyed action under way, whose `Complete` ends it.
+    pub action_clip: Option<usize>,
 }
 
 /// A camera shot the scripts asked for (`Camera.SetShot`): the engine's
@@ -747,6 +749,7 @@ impl Game {
             rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
+            action_clip: None,
             scripts_seated: false,
         }
     }
@@ -1566,7 +1569,14 @@ impl Game {
                         c.climb.feet(&c.moves),
                         c.climb.floor_probe(),
                     );
-                    match c.tick(intent.movement.y, let_go, floor, dt) {
+                    // The stage clip's `Complete`, when her rig plays it.
+                    let clip = c.climb.clip();
+                    let complete = player.model.as_mut().and_then(|(_, rig)| {
+                        let has = rig.clips.iter().any(|k| k.hash == clip);
+                        let done = std::mem::take(&mut rig.completed);
+                        has.then_some(done)
+                    });
+                    match c.tick(intent.movement.y, let_go, floor, complete, dt) {
                         Some(off) => {
                             let (m2_engine::ladder::Off::Stepped(at)
                             | m2_engine::ladder::Off::LetGo(at)) = off;
@@ -8453,9 +8463,23 @@ pub(crate) fn get_out(
                 m2_engine::seats::ditch_velocity(velocity, Vec3::new(out.x, 0.0, out.z)),
             );
         } else {
-            // At the hull's height: onto the ground by the door, not onto
-            // a boulder or roof over it; at once (the ground is in).
-            player.step_out_at(place);
+            // By her height over the ground under the door
+            // (`Rider_SnapToGroundOrFall` 0x822A23F8, from 1,000 m down,
+            // [`m2_engine::seats::leave_entrance`]): 3 m or more (out of
+            // a hovering helicopter), she falls from there; else onto the
+            // ground by the door, not onto a boulder or roof over it; at
+            // once (the ground is in). Inferred: the ground is the
+            // world's fixed bodies, not the vehicle she leaves.
+            use m2_engine::seats::{GROUND_REACH, Leave, leave_entrance};
+            let over = physics
+                .cast_ray_fixed(place, Vec3::NEG_Y, GROUND_REACH)
+                .map(|(d, _)| d);
+            if leave_entrance(over) == Leave::Fall {
+                player.launch(place, Vec3::ZERO);
+                eprintln!("exit: {:.1} m up, she falls", over.unwrap_or(f32::INFINITY));
+            } else {
+                player.step_out_at(place);
+            }
         }
         let f = at.transform_vector3(Vec3::Z);
         player.facing = f.x.atan2(f.z);
@@ -9805,6 +9829,17 @@ fn serve_cover_untimed(world: &m2_engine::World, people: &mut crate::npc::People
         n.cover_ask = None;
         n.cover_claim = found.map(|(_, object, _)| (object, 0.0));
         n.cover_kind = found.map_or(0, |(_, _, kind)| kind);
+        // The spot's actions (0x822CCBD0's fill): its side, inferred as the
+        // way its lean point lies from it, facing the threat (to his left:
+        // the test 0x822ED520 taken as true).
+        n.cover_clips = picked.map_or([0; 3], |(at, k)| {
+            let f = (threat - at).with_y(0.0).normalize_or(Vec3::Z);
+            let left_axis = Vec3::new(-f.z, 0.0, f.x);
+            let left = cands[k]
+                .lean
+                .is_some_and(|l| (l - at).with_y(0.0).dot(left_axis) > 0.0);
+            m2_engine::ai_mover::spot_clips(n.cover_kind, left)
+        });
         let found = found.map(|(at, _, _)| at);
         n.cover_spot = found;
         if let Some(at) = found {
