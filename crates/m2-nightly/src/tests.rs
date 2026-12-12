@@ -272,6 +272,34 @@ fn sustained_slow_ticks_are_a_cliff_but_a_spike_is_not() {
 }
 
 #[test]
+fn the_game_alone_is_judged_where_the_line_gives_it() {
+    // Slow ticks that are the autoplay's own (its reads and choices,
+    // which a player doesn't pay): the game alone is fast, so no cliff.
+    let slow = |log: &str, at: &str, alone: &str| {
+        log.replacen(
+            &format!("{at} s of play: 1.60 s of play a second, 10.5 ms a tick, 30 people, 6 vehicles;"),
+            &format!(
+                "{at} s of play: 0.30 s of play a second, 55.0 ms a tick, 30 people, 6 vehicles, game alone {alone} ms a tick, autoplay 27.0 ms a tick;"
+            ),
+            1,
+        )
+    };
+    let quick = ["120", "180", "240"]
+        .iter()
+        .fold(passing_log(), |l, at| slow(&l, at, "28.0"));
+    let a = analyse(&quick, &clean(), &th());
+    assert_eq!(a.failures, vec![]);
+    assert_eq!(a.worst_tick_ms, Some(28.0));
+    // The game alone over the ceiling for three minutes: a cliff.
+    let heavy = ["120", "180", "240"]
+        .iter()
+        .fold(passing_log(), |l, at| slow(&l, at, "52.0"));
+    let a = analyse(&heavy, &clean(), &th());
+    assert_eq!(kinds(&a.failures), vec![Kind::FpsCliff]);
+    assert_eq!(a.worst_tick_ms, Some(52.0));
+}
+
+#[test]
 fn windowed_fps_lines_count_too() {
     let mut log = passing_log();
     for _ in 0..3 {

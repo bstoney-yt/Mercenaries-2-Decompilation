@@ -2030,6 +2030,11 @@ const PROPS_CHECK_AFTER: f32 = 20.0;
 
 // The Android build's entry point is `android::android_main`.
 #[cfg_attr(target_os = "android", allow(dead_code))]
+/// The loop's lap for the autoplay: what it reads of the game and
+/// scripts, and its own choices. The `pace:` line tells it apart from the
+/// game's own time.
+const AUTOPLAY_LAP: &str = "loop: autoplay and what it reads";
+
 fn main() -> anyhow::Result<()> {
     keep_crash_reports();
     errlog::start();
@@ -6344,7 +6349,7 @@ fn mission_for_screenshot(
         lap.mark("loop: pictures and checks");
         let intent = match auto.as_mut().filter(|_| play_done.is_none()) {
             Some(a) => {
-                let contract = link.contract();
+                let contract = spans::time("autoplay read: contract", || link.contract());
                 if contract != on_contract {
                     eprintln!(
                         "autoplay {:.1} s: on contract {:?}",
@@ -6356,10 +6361,15 @@ fn mission_for_screenshot(
                     }
                     on_contract = contract;
                 }
-                a.sights = link.sight_targets(game);
+                a.sights = spans::time("autoplay read: sight_targets", || link.sight_targets(game));
                 if i % (1.0 / tick).round().max(1.0) as u32 == 0 {
-                    let offer = if link.contract().is_none() && link.job().is_none() {
-                        let mut offer = link.contracts_on_offer();
+                    let offer = if spans::time("autoplay read: contract", || link.contract())
+                        .is_none()
+                        && spans::time("autoplay read: job", || link.job()).is_none()
+                    {
+                        let mut offer = spans::time("autoplay read: contracts_on_offer", || {
+                            link.contracts_on_offer()
+                        });
                         offer.retain(|c| !options.autoplay_avoid.contains(c));
                         offer
                     } else {
@@ -6373,7 +6383,7 @@ fn mission_for_screenshot(
                     let actions = if offer.is_empty() {
                         Vec::new()
                     } else {
-                        link.context_list()
+                        spans::time("autoplay read: context_list", || link.context_list())
                     };
                     let guids: Vec<u32> = actions.iter().map(|a| a.0).collect();
                     if guids != offered_actions {
@@ -6387,8 +6397,10 @@ fn mission_for_screenshot(
                     }
                     on_offer = offer;
                 }
-                let talks = link.talk_offers(game);
-                let own = link.own_hq_starters(&on_offer);
+                let talks = spans::time("autoplay read: talk_offers", || link.talk_offers(game));
+                let own = spans::time("autoplay read: own_hq_starters", || {
+                    link.own_hq_starters(&on_offer)
+                });
                 // The HQ's own starter of a contract on offer, in play, is
                 // gone to before any other talk (a recruit's nearer by).
                 let own_talks: Vec<_> = talks
@@ -6405,7 +6417,7 @@ fn mission_for_screenshot(
                 a.talks = talks;
                 a.own_starters = own;
                 a.on_offer.clone_from(&on_offer);
-                let deliveries = link.deliveries();
+                let deliveries = spans::time("autoplay read: deliveries", || link.deliveries());
                 // Each delivery read, as it comes or changes.
                 let key: Vec<(u32, usize, usize)> = deliveries
                     .iter()
@@ -6420,12 +6432,15 @@ fn mission_for_screenshot(
                 a.deliveries = deliveries;
                 // A support call the scripts turned down since the last
                 // tick: the autoplay keeps off that call for its target.
-                let denials = link.support_denials();
+                let denials =
+                    spans::time("autoplay read: support_denials", || link.support_denials());
                 if denials > support_denials {
                     a.support_denied = true;
                 }
                 support_denials = denials;
-                let deaths = link.deaths_watched(game);
+                let deaths = spans::time("autoplay read: deaths_watched", || {
+                    link.deaths_watched(game)
+                });
                 if deaths.len() != a.death_watched.len() {
                     eprintln!(
                         "autoplay: the scripts wait for {} object(s) to die",
@@ -6436,11 +6451,11 @@ fn mission_for_screenshot(
                 // The boundaries she is kept within, and one she has left
                 // while the scripts wait for her to come back into it (an
                 // out-of-bounds timer running: PmcCon018 cancels 10 s on).
-                let mut keep = link.kept_within();
+                let mut keep = spans::time("autoplay read: kept_within", || link.kept_within());
                 a.boundaries.extend(keep.iter().map(|k| k.guid));
                 let kept: Vec<u32> = keep.iter().map(|k| k.guid).collect();
                 keep.extend(
-                    link.entries_watched()
+                    spans::time("autoplay read: entries_watched", || link.entries_watched())
                         .into_iter()
                         .filter(|k| a.boundaries.contains(&k.guid) && !kept.contains(&k.guid)),
                 );
@@ -6452,19 +6467,22 @@ fn mission_for_screenshot(
                     );
                 }
                 a.keep = keep;
-                let marks = link.contract_marks();
-                a.offers = link.offers(game);
-                a.in_hq = link.in_hq();
-                a.exits = link.exit_offers();
-                a.enters = link.enter_offers_for(failed_contract.as_deref());
-                let objectives = link.objectives();
+                let marks = spans::time("autoplay read: contract_marks", || link.contract_marks());
+                a.offers = spans::time("autoplay read: offers", || link.offers(game));
+                a.in_hq = spans::time("autoplay read: in_hq", || link.in_hq());
+                a.exits = spans::time("autoplay read: exit_offers", || link.exit_offers());
+                a.enters = spans::time("autoplay read: enter_offers_for", || {
+                    link.enter_offers_for(failed_contract.as_deref())
+                });
+                let objectives = spans::time("autoplay read: objectives", || link.objectives());
+                let awaited = spans::time("autoplay read: awaited", || link.awaited());
                 spans::time("autoplay", || {
-                    a.step(game, &marks, &objectives, &link.awaited(), tick)
+                    a.step(game, &marks, &objectives, &awaited, tick)
                 })
             }
             None => Intent::default(),
         };
-        lap.mark("loop: autoplay and what it reads");
+        lap.mark(AUTOPLAY_LAP);
         if let Some(c) = &mut pickup_check {
             c.tick(game, &link, tick);
         }
@@ -7660,14 +7678,26 @@ fn mission_for_screenshot(
         let ticks_a_minute = (60.0 / tick).round() as u32;
         if i > 0 && i % ticks_a_minute == 0 {
             let wall = pace_since.elapsed().as_secs_f32();
+            let spent = spans::take();
+            // The autoplay's own share (its reads of the game and its
+            // choices), which a player doesn't pay: the game alone is the
+            // rest ([`AUTOPLAY_LAP`]).
+            let autoplay_ms = spent
+                .iter()
+                .find(|(n, _)| *n == AUTOPLAY_LAP)
+                .map_or(0.0, |(_, t)| t.as_secs_f32() * 1000.0)
+                / ticks_a_minute as f32;
+            let tick_ms = wall * 1000.0 / ticks_a_minute as f32;
             eprintln!(
-                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles; ms a tick: {}",
+                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles, game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
                 i as f32 * tick,
                 60.0 / wall.max(1e-3),
-                wall * 1000.0 / ticks_a_minute as f32,
+                tick_ms,
                 game.scene.people.npcs.len(),
                 game.scene.vehicles.len(),
-                spans::describe(&spans::take(), ticks_a_minute as f32, 20)
+                (tick_ms - autoplay_ms).max(0.0),
+                autoplay_ms,
+                spans::describe(&spent, ticks_a_minute as f32, 40)
             );
             // What the physics holds (`physics census:`): the dead bodies
             // still awake were most of a crowded tick (GurCon005).
