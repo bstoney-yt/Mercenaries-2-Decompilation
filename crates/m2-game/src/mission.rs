@@ -2412,6 +2412,7 @@ impl Mission {
                 p.label_hashes = labels;
                 p.max_health = max;
                 p.health = max;
+                w.labels_changed();
             }
             n
         };

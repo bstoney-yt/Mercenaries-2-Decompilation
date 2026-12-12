@@ -173,6 +173,7 @@ pub(crate) fn install(
             && !o.label_hashes.contains(&DISPOSER_LABEL)
         {
             o.label_hashes.push(DISPOSER_LABEL);
+            w.labels_changed();
         }
         w.commands
             .push(Command::Ported(PortedCommand::Dispose { guid, kind }));

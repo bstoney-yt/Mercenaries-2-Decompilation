@@ -129,13 +129,15 @@ mod tests {
         m.start();
         m.preload("mines");
         m.tick(0.1);
-        m.world()
-            .borrow_mut()
-            .objects
-            .get_mut(&PLAYER)
-            .unwrap()
-            .labels
-            .push("human".into());
+        {
+            let mut w = m.world().borrow_mut();
+            w.objects
+                .get_mut(&PLAYER)
+                .unwrap()
+                .labels
+                .push("human".into());
+            w.labels_changed();
+        }
         assert_eq!(m.placed_mines().len(), 2);
         m.put_player([10.5, 0.0, 10.0]);
         m.take_commands();
