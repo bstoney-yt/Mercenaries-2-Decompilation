@@ -1998,6 +1998,23 @@ impl Mission {
         self.settle(&format!("t={:.1}, delivered", self.now));
     }
 
+    /// Reports that `guid`'s AI goal ended without a place to arrive at
+    /// (a `PathMove` driven to its end, or given up on): its callbacks run
+    /// with 1 for done or 0 for failed ([`api::goal_ended`]), and what the
+    /// scripts do about it is carried out at once.
+    pub fn goal_ended(&mut self, guid: u32, done: bool) {
+        self.log.push(format!(
+            "t={:.1} {guid:#x}'s goal {}",
+            self.now,
+            if done { "done" } else { "failed" }
+        ));
+        for e in api::goal_ended(&self.world, guid, done) {
+            self.log
+                .push(format!("  goal callback: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, goal ended", self.now));
+    }
+
     /// Reports that `guid`'s `Follow` role ended for `reason`
     /// ([`crate::follow_role`]): its callback runs ([`api::role_ended`]),
     /// and what the scripts do about it is carried out at once.

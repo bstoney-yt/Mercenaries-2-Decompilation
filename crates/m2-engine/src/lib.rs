@@ -96,6 +96,7 @@ pub mod part_runner;
 pub mod particles;
 pub mod partition;
 pub mod path_curve;
+pub mod path_follower;
 pub mod path_move;
 pub mod path_search;
 pub mod path_trail;
