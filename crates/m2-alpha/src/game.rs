@@ -4686,31 +4686,9 @@ impl Game {
     /// its first four roads named (the 360 reads its first four slots;
     /// the index keeps the named ones of six).
     pub fn road_graph(&mut self) -> Option<std::sync::Arc<m2_engine::gps_route::RoadGraph>> {
-        use m2_engine::gps_route::{JunctionIn, RoadGraph, RoadIn};
         if self.road_graph.is_none() {
             let index = &self.scene.world.as_ref()?.index;
-            let roads: Vec<RoadIn> = index
-                .roads
-                .iter()
-                .map(|r| RoadIn {
-                    entity: r.entity,
-                    ends: r.ends,
-                    points: r.points.clone(),
-                    open: r
-                        .lanes
-                        .is_some_and(|l| !l.traffic(r.width / 2.0).is_empty()),
-                })
-                .collect();
-            let junctions: Vec<JunctionIn> = index
-                .junctions
-                .iter()
-                .map(|j| JunctionIn {
-                    entity: j.entity,
-                    at: j.position,
-                    roads: j.ports.iter().map(|p| p.0).collect(),
-                })
-                .collect();
-            let graph = RoadGraph::build(&roads, &junctions);
+            let graph = m2_engine::gps_route::RoadGraph::of_world(&index.roads, &index.junctions);
             eprintln!(
                 "gps: road graph of {} junctions and {} roads",
                 graph.nodes.len(),

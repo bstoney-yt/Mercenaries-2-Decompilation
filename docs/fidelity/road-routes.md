@@ -156,6 +156,17 @@ gone, `SpawnFade_Finish` 0x82261E80 sets opacity 1 and drops the entry.
 |---|---|---|
 | Routes for vehicles | A* over road junctions, cost by road type, \|dx\|+\|dz\| estimate | grid search over the ground (`route.rs`) |
 | GPS route | road route from her to the destination; 0x82439930 searches it, 0x82260278 hands it to the map | ported (`m2-engine` `gps_route.rs`): the A*, the way back, the end roads, the roads' points, the trail and the map's lines; the edge cost is the road path's length (Inferred: its float +0x38, which `Mover_FollowRoute` 0x822C1240 takes 1 over as a fraction a metre). Not traced: the end trims in `RoadRoute_BuildPoints` (0x8243E500, 0x8225F338) |
+
+**GPS graph on the PC data (measured 2026-12-12, `m2-engine` example
+`gpsroute`).** Under the 360's rule (a road with a `LaneData` strip of
+kind 0, 0x8225F1B0; its record's end words as the junctions) the 3,667
+roads and 1,429 junctions give 1,388 edges and 1,138 nodes in 84 pieces
+(largest 364, 247, 111 nodes). Three test routes ended at the reached
+junction nearest the goal, as the 360's search does when it can't get
+through, and the line then runs on to the destination. 70 junctions sit
+within 5 m of a junction in another piece. **Open:** whether the 360 joins
+those (a link not traced) or its PDA line also stops following roads
+there; look in Xenia at a route across a town edge.
 | New vehicle | fades in over 0.75 s | appears at once |
 | Spawn rings | seeded from probes 100-200 m ahead, ±30° | rings from the road she was last on (`roads.rs`, invented) |
 | Dynamic roads | built from hardpoints, ends +4 m | not found |

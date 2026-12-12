@@ -171,6 +171,38 @@ impl RoadGraph {
         Self { nodes, edges }
     }
 
+    /// The graph of the world's roads with a lane of traffic and their
+    /// junctions: a road is open when one of its four `LaneData` strips is
+    /// of kind 0 (traffic), at any width (from the 360 code, 0x8225F1B0;
+    /// a road with no `LaneData` is left out). **Inferred:** a junction's road slots are its first
+    /// four roads named (the 360 reads its first four slots; the index
+    /// keeps the named ones of six).
+    pub fn of_world(roads: &[crate::world::Road], junctions: &[crate::world::Junction]) -> Self {
+        let roads: Vec<RoadIn> = roads
+            .iter()
+            .map(|r| RoadIn {
+                entity: r.entity,
+                ends: r.ends,
+                points: r.points.clone(),
+                // 0x8225F1B0: a strip of kind 0, whatever its width.
+                open: r.lanes.is_some_and(|l| {
+                    l.strips
+                        .iter()
+                        .any(|&(k, _)| k == crate::population::LANE_TRAFFIC)
+                }),
+            })
+            .collect();
+        let junctions: Vec<JunctionIn> = junctions
+            .iter()
+            .map(|j| JunctionIn {
+                entity: j.entity,
+                at: j.position,
+                roads: j.ports.iter().map(|p| p.0).collect(),
+            })
+            .collect();
+        Self::build(&roads, &junctions)
+    }
+
     /// The node nearest `at` by `|dx| + |dz|` cut to a whole number, the
     /// first on a tie (0x8225F248).
     pub fn nearest(&self, at: Vec3) -> Option<usize> {
