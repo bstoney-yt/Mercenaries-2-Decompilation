@@ -377,8 +377,13 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    radius = the size, density 0.04. 0x8218C508 is slot +0xC4 of the
    vtable at 0x820C88A0 (the only reference, 0x820C88A4); how often that
    slot runs is not traced. Started every frame, 10 s effects would
-   pile up past 600, so the cadence (or a reuse in 0x82409B38) has to be
-   found before porting.
+   pile up past 600, so the cadence has to be found before porting.
+   0x82409B38 does not reuse: it takes the next entity id (+0x10, plus
+   one) on every call. With the effect pool's 768 slots (inferred,
+   [vfx.md](vfx.md)), a start every frame would fill it in about 13 s,
+   so the slot's caller (an indirect call through the physics actor's
+   +0xC4, the base slot the car fills with 0x82189FB0) most likely does
+   not run every frame. Not traced yet.
 10. Correct the module header: the 2,000 and 15,000 caps are the
     game's. *Done* (2026-12-12).
 
