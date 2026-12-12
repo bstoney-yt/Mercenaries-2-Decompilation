@@ -4230,6 +4230,11 @@ impl MissionLink {
                 eprintln!("mission: {g:#x}'s part {machine:08x} goes to {state:08x}");
                 mission.object_state_changed(g, machine, state);
             }
+            // Each spawn: the dangerous buildings' script hears of the
+            // spawner's owner.
+            for owner in std::mem::take(&mut game.scene.people.spawned_by) {
+                mission.spawner_sent(owner);
+            }
             for (g, at, yaw) in game.scene.flights.places(&game.scene.vehicles) {
                 mission.place(g, at.to_array(), yaw);
             }

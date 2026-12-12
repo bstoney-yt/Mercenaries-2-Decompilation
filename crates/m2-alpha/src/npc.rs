@@ -309,6 +309,32 @@ pub const HORN_SEEN_FROM: f32 = 40.0;
 const LOWEST: f32 = -50.0;
 const ACTIVE: f32 = 450.0;
 const INACTIVE: f32 = 500.0;
+
+/// The live spawner pool's size (`Spawner_PoolInit` 0x82241D60: 256
+/// records of 0x94 bytes).
+const SPAWNER_POOL: usize = 256;
+
+/// The most live spawners of each of the 360's four lists:
+/// free-standing (100), rise-in hardpoint (200), seat (200) and path
+/// group (64) (the lists' bounds checked by `SpawnerB_Start` 0x82244E58,
+/// `SpawnerA_Start` 0x82244B18, `SpawnerD_Start` 0x82245188 and
+/// `SpawnerC_Start` 0x82244FF0).
+const SPAWNER_CAPS: [usize; 4] = [100, 200, 200, 64];
+
+/// Which of the four lists a spawner of `rules` with `path_count` is in
+/// (`Spawner_GatherRecords` 0x82242BD8): 0 free-standing, 1 rise-in, 2
+/// seat, 3 path group.
+fn spawner_list(rules: &m2_engine::spawner_look::Rules, path_count: u8) -> usize {
+    if rules.looks.free_standing {
+        0
+    } else if rules.looks.rise_in {
+        1
+    } else if path_count > 0 {
+        3
+    } else {
+        2
+    }
+}
 /// Most soldiers about at once, and most passers-by on the roads
 /// (invented: the frame rate's limits; the traffic zones ask for 20 at
 /// most, Maracaibo's centre).
@@ -352,10 +378,6 @@ pub fn spawner_starts(slot: &SpawnerSlot, record: Option<&SpawnerRecord>, roll: 
     }
 }
 
-/// A spawner whose one fell sends the next its `SecondsPerCycle` later,
-/// but not while she is this near it, metres (invented: the data's
-/// fields for how many it sends in all aren't decoded).
-const REFILL_CLEAR: f32 = 20.0;
 /// How far from where they settled after running people stroll, metres.
 const WANDER: f32 = 30.0;
 /// Walking and fleeing speeds, m/s, and the pause at each end of a route
@@ -1962,6 +1984,8 @@ pub struct Npc {
     /// ([`m2_engine::ai_anchor`]): the scripts' (`Ai.Anchor`), or their
     /// spawner's.
     pub anchor: Option<Anchor>,
+    /// The squad a `SpawnerType` 3 spawner handed them to (its entity).
+    pub squad: Option<u32>,
     /// For an anchor from their layer or template: its `AnchorResetDist`,
     /// how far they may get before the anchor moves to them
     /// ([`Anchor::reset`]). `None` for the scripts' and a spawner's.
@@ -2001,6 +2025,11 @@ pub struct Npc {
     /// Knocked down and limp, they get up (or are subdued) this step:
     /// the limp body is given up and they are where it lay.
     rise: bool,
+    /// Held in a seat their spawner put them in, sliding up into it first
+    /// for a rise-in spawner ([`m2_engine::spawner_look::seated`]): they
+    /// stay there, turning and firing, until the spawner stops and asks
+    /// them out (`Spawner_EjectHeldRider` 0x822424B0).
+    pub seat: Option<m2_engine::spawner_look::Seat>,
     /// Knocked down and limp: seconds the body has lain still, and
     /// seconds it has been limp ([`LIMP_STILL`], [`LIMP_LONGEST`]).
     limp: LimpTimers,
@@ -2467,6 +2496,7 @@ impl Npc {
             fling: None,
             launch: None,
             rise: false,
+            seat: None,
             limp: LimpTimers::default(),
             last_hit: None,
             dying: None,
@@ -2602,6 +2632,7 @@ impl Npc {
             panic_parts: crate::ped_panic::PanicParts::default(),
             getting_up: 0.0,
             anchor: None,
+            squad: None,
             anchor_reset: None,
             alarm: None,
             put_out: false,
@@ -3702,13 +3733,26 @@ impl Npc {
         if let Some((_, t)) = &mut self.placed {
             *t += dt;
         }
-        physics.move_character(&mut self.character, wanted, None, dt);
+        // Knocked down or killed, they fall out of it (inferred: the
+        // 360's seated ragdoll isn't traced).
+        if !self.alive || self.down.is_some() {
+            self.seat = None;
+        }
+        if let Some(seat) = &mut self.seat {
+            // In their seat: where it holds them, not where they walk.
+            self.character.position = seat.step(dt);
+            self.character.velocity = Vec3::ZERO;
+            self.ground = Vec2::ZERO;
+            self.pace_now = on_foot::Pace::Still;
+        } else {
+            physics.move_character(&mut self.character, wanted, None, dt);
+        }
         let now = self.character.position;
         // Off an edge and down again: the fall hurts as hers does. Held
         // or carried, the 360's human physics' skip flag (+0x224, set
         // while grabbed, 0x8225BE88, or riding) sends no fall
         // (0x8217C410): the watch starts afresh.
-        if self.held || matches!(self.down, Some(Down::Carried)) {
+        if self.held || self.seat.is_some() || matches!(self.down, Some(Down::Carried)) {
             self.fall = m2_engine::on_foot::FallWatch::default();
         } else if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
             self.land(d);
@@ -6505,11 +6549,39 @@ pub struct People {
     /// ([`People::man_guns`]).
     gunners: HashSet<u32>,
     active: HashSet<u32>,
-    /// Spawners sending from a list, by entity: their `SecondsPerCycle`
-    /// (filled on first use).
-    cycles: Option<HashMap<u32, f32>>,
-    /// Spawners whose one fell, by entity: seconds before the next.
-    pub refills: HashMap<u32, f32>,
+    /// Live spawners sending from a list, by entity ([m2_engine::spawner_look]).
+    looks: HashMap<u32, m2_engine::spawner_look::Live>,
+    /// Spawners whose last look sent one, waiting for [People::populate].
+    ready: HashSet<u32>,
+    /// Spawners done for good (off or used up).
+    used_up: HashSet<u32>,
+    /// Each spawner's draw from its list for its next send, kept while
+    /// it waits for a model.
+    picks: HashMap<u32, usize>,
+    /// The live spawners' kinds (the 360's four lists,
+    /// [`SPAWNER_CAPS`]), by spawn entity.
+    live_kind: HashMap<u32, usize>,
+    /// Hardpoint and seat spawners' owners' health (most, left), by
+    /// owner entity, as the game last gave it; `None`: the port doesn't
+    /// know it ([`m2_engine::spawner_look::Owner::of`]).
+    pub owners: HashMap<u32, Option<(f32, f32)>>,
+    /// Those owners' hardpoints (owner entity, name hash), world place
+    /// and turn, as the game last gave them: `None` where the owner's
+    /// model has loaded without one of that name (the 360's start fails);
+    /// absent while the port can't tell.
+    pub hardpoints: HashMap<(u32, u32), Option<(Vec3, Quat)>>,
+    /// The owners of the spawners that sent someone since last taken, for
+    /// `DangerousBuilding.OccupiedBuildingSpawnCallback`
+    /// (`m2_game::mission::Mission::spawner_sent`).
+    pub spawned_by: Vec<u32>,
+    /// The squads the layers place ([`m2_engine::population::Squad`]),
+    /// by entity.
+    pub squads: HashMap<u32, m2_engine::population::Squad>,
+    /// The squad each `SpawnerType` 3 spawner picked for the one it sent.
+    squad_picks: HashMap<u32, u32>,
+    /// The pick decks (modes 2 to 4): per owner (`false`) or per list
+    /// (`true`).
+    decks: HashMap<(bool, u32), Option<m2_engine::spawner_look::Deck>>,
     /// Where each spawner's spawn entity stands with the scripts'
     /// changes (its owner, group, state and chance), from the world's
     /// index ([`m2_engine::world::WorldIndex::spawner_slots`]).
@@ -8979,9 +9051,55 @@ impl People {
         for (template, model, _) in &s.list {
             self.own(template, *model);
         }
-        let roll = self.rng.range(0.0, 1.0);
-        let Some(i) = m2_engine::population::pick(&weights, roll) else {
-            return Who::Nobody;
+        let i = if let Some(rules) = s.rules {
+            // The 360's pick by the record's mode (field 72,
+            // [`m2_engine::spawner_look::pick`]), drawn once per send: one
+            // still waiting for its model keeps its draw.
+            match self.picks.get(&s.entity) {
+                Some(&i) => i as u32,
+                None => {
+                    use m2_engine::spawner_look::{Owner, Pick, pick_with};
+                    // Modes 5 to 8 go by the owner's health (1 for a
+                    // free-standing spawner).
+                    let fraction = if rules.attached {
+                        let owner = self.owner_of(s.entity);
+                        Owner::of(self.owners.get(&owner).copied().flatten()).fraction
+                    } else {
+                        1.0
+                    };
+                    let key = match rules.looks.pick {
+                        4 => (true, rules.list),
+                        _ => (
+                            false,
+                            self.spawner_slots
+                                .get(&s.entity)
+                                .map_or(s.entity, |x| x.owner),
+                        ),
+                    };
+                    let list: Vec<f32> = s.list.iter().map(|(_, _, w)| *w).collect();
+                    let (decks, rng) = (&mut self.decks, &mut self.rng);
+                    let deck = decks.entry(key).or_default();
+                    let mut below =
+                        |n: u32| (rng.range(0.0, n as f32) as u32).min(n.saturating_sub(1));
+                    match pick_with(rules.looks.pick, &list, deck, fraction, &mut below) {
+                        Pick::Entry(i) => {
+                            self.picks.insert(s.entity, i);
+                            i as u32
+                        }
+                        Pick::Nothing => return Who::Nobody,
+                        Pick::UsedUp => {
+                            self.used_up.insert(s.entity);
+                            return Who::Nobody;
+                        }
+                    }
+                }
+            }
+        } else {
+            let roll = self.rng.range(0.0, 1.0);
+            let Some(i) = m2_engine::population::pick(&weights, roll) else {
+                return Who::Nobody;
+            };
+            i
         };
         let (template, model, _) = &s.list[i as usize];
         let fights = faction_of(template).is_some_and(|f| self.fights_for(f));
@@ -10409,51 +10527,297 @@ impl People {
         held
     }
 
-    /// A spawner sending from its list (not a mission's target) sends
-    /// another its `SecondsPerCycle` after its one fell, while it is in
-    /// reach and she isn't on top of it: the fallen one lies where he fell,
-    /// no longer the spawner's. From the data: the cycle; the rest is
-    /// invented (see [`REFILL_CLEAR`]).
+    /// Each spawner sending from its list (not a mission's target) looks
+    /// to send its next as the 360's live spawners do
+    /// ([`m2_engine::spawner_look`]): its wait, its one out (gone when
+    /// dead, or let go past its leash), its radius, its start delay, its
+    /// cycle, its skip roll and its deactivate roll. A look that sends
+    /// lets its fallen one lie, no longer the spawner's, and readies it
+    /// ([`populate`](Self::populate) sends the one); one off or used up is
+    /// done for good.
+    ///
+    /// A hardpoint or seat spawner lives by its owner's health as the
+    /// game gives it ([`owners`](Self::owners)): held by the damage gate
+    /// (a destroyer's crew, state 3, until the ship is hurt), freed once
+    /// the owner is destroyed. **Inferred**: an owner whose health the
+    /// port doesn't know is taken as whole.
     fn refill(&mut self, spawns: &[SpawnPoint], focus: Vec3, dt: f32) {
-        let cycles = self.cycles.get_or_insert_with(|| {
-            spawns
-                .iter()
-                .filter(|s| !s.list.is_empty())
-                .filter_map(|s| Some((s.entity, s.cycle?)))
-                .collect()
-        });
-        for n in &mut self.npcs {
-            let Some(id) = n.spawn.filter(|_| !n.alive) else {
+        use m2_engine::spawner_look::{Live, Look, Occupant, Owner};
+        let owners = std::mem::take(&mut self.owners);
+        // The live spawners in each of the 360's four lists.
+        let mut running = [0usize; 4];
+        for &k in self.live_kind.values() {
+            running[k] += 1;
+        }
+        let held = self.spawners_held();
+        for s in spawns {
+            let Some(mut rules) = s.rules.filter(|_| !s.list.is_empty()) else {
                 continue;
             };
-            let Some(&cycle) = cycles.get(&id) else {
-                continue;
-            };
-            // The scripts' cycle for its group, if they set one
-            // (`SecondsPerCycle`; from the 360 code, 82243110).
-            let cycle = self
-                .spawner_slots
-                .get(&id)
-                .and_then(|s| {
-                    self.spawner_records
-                        .get(&s.owner)?
-                        .groups
-                        .get(s.group as usize)?
-                        .seconds_per_cycle
-                })
-                .unwrap_or(cycle);
-            if self.mission_soldiers.contains(&id) {
+            let id = s.entity;
+            // Its owner streams out: it stops (`Spawner_StopOwner`
+            // 0x822457B8), to start afresh, from its record, when it comes
+            // back (inferred: the port's reach for people stands for the
+            // owner's streaming).
+            let far = Vec2::new(s.position.x - focus.x, s.position.z - focus.z).length();
+            if far > INACTIVE {
+                if let Some(k) = self.live_kind.get(&id) {
+                    running[*k] -= 1;
+                    self.stop_spawner(id);
+                    self.used_up.remove(&id);
+                }
                 continue;
             }
-            let left = self.refills.entry(id).or_insert(cycle);
-            *left -= dt;
-            let at = n.character.position;
-            if *left <= 0.0 && Vec2::new(at.x - focus.x, at.z - focus.z).length() > REFILL_CLEAR {
-                self.refills.remove(&id);
-                self.active.remove(&id);
-                n.spawn = None;
+            if self.mission_soldiers.contains(&id) || self.used_up.contains(&id) {
+                continue;
+            }
+            // Not yet live: it starts within reach, while its list of the
+            // pool has room ([`SPAWNER_CAPS`]; `SpawnerA/B/C/D_Start`).
+            if let std::collections::hash_map::Entry::Vacant(e) = self.live_kind.entry(id) {
+                let k = spawner_list(&rules, s.path_count);
+                if far > ACTIVE
+                    || running[k] >= SPAWNER_CAPS[k]
+                    || running.iter().sum::<usize>() >= SPAWNER_POOL
+                {
+                    continue;
+                }
+                running[k] += 1;
+                e.insert(k);
+            }
+            // Held off by the data or the scripts: not started (a start
+            // later takes the record afresh).
+            if held.contains(&id) {
+                if let Some(k) = self.live_kind.get(&id) {
+                    running[*k] -= 1;
+                }
+                self.stop_spawner(id);
+                continue;
+            }
+            if let Some(slot) = self.spawner_slots.get(&id) {
+                rules.kind = slot.kind;
+                // The scripts' cycle for its group, if they set one
+                // (`SecondsPerCycle`; from the 360 code, 82243110).
+                if let Some(cycle) = self
+                    .spawner_records
+                    .get(&slot.owner)
+                    .and_then(|r| r.groups.get(slot.group as usize)?.seconds_per_cycle)
+                {
+                    rules.cycle = cycle;
+                }
+            }
+            // Started though off in the data: the scripts turned it on.
+            if rules.looks.state == 0 {
+                rules.looks.state = 1;
+            }
+            // A hardpoint or seat spawner whose owner's model has no such
+            // hardpoint never starts (`SpawnerA_Start` 0x82244B18,
+            // `SpawnerD_Start` 0x82245188).
+            let hardpoint = self.spawn_place(s);
+            if hardpoint == Some(None) {
+                eprintln!(
+                    "people: {id:08x}'s owner has no hardpoint {:08x}: the spawner never starts",
+                    rules.looks.hardpoint
+                );
+                self.used_up.insert(id);
+                continue;
+            }
+            let mut owner = Owner::of(owners.get(&self.owner_of(id)).copied().flatten());
+            // `SpawnerType` 3: one of its owner's squads with room.
+            let squad = (rules.kind == 3).then(|| self.squad_for(id)).flatten();
+            owner.squad = rules.kind != 3 || squad.is_some();
+            let place = self
+                .moved
+                .get(&id)
+                .copied()
+                .or(hardpoint.flatten().map(|(p, _)| p))
+                .unwrap_or(s.position);
+            let out = self.npcs.iter().position(|n| n.spawn == Some(id));
+            let occupant = out.map_or(Occupant::None, |j| Occupant::Out {
+                alive: self.npcs[j].alive,
+                distance: self.npcs[j].character.position.distance(place),
+            });
+            let player = Vec2::new(place.x - focus.x, place.z - focus.z).length();
+            let (looks, rng) = (&mut self.looks, &mut self.rng);
+            let live = looks
+                .entry(id)
+                .or_insert_with(|| Live::new(&rules, rng.range(0.0, 1.0)));
+            let look = live.look(
+                &rules,
+                dt,
+                (
+                    occupant,
+                    player,
+                    if rules.attached {
+                        owner
+                    } else {
+                        Owner {
+                            squad: owner.squad,
+                            ..Owner::default()
+                        }
+                    },
+                ),
+                &mut || rng.range(0.0, 1.0),
+            );
+            if std::mem::take(&mut live.to_squad)
+                && let Some(j) = out
+            {
+                self.join_squad(id, j);
+            }
+            if look == Look::Spawn
+                && let Some(squad) = squad
+            {
+                self.squad_picks.insert(id, squad);
+            }
+            match look {
+                Look::Release | Look::Spawn => {
+                    if let Some(j) = out {
+                        if look == Look::Release {
+                            eprintln!(
+                                "people: {id:08x}'s one is past its leash ({:.0} m): let go",
+                                rules.leash.unwrap_or(0.0)
+                            );
+                        }
+                        self.npcs[j].spawn = None;
+                        self.active.remove(&id);
+                    }
+                    if look == Look::Spawn {
+                        self.ready.insert(id);
+                    }
+                }
+                Look::Freed => {
+                    self.used_up.insert(id);
+                    if let Some(k) = self.live_kind.get(&id) {
+                        running[*k] -= 1;
+                    }
+                    self.stop_spawner(id);
+                }
+                Look::Started | Look::Wait => {}
             }
         }
+        self.owners = owners;
+    }
+
+    /// Of the squads of `SpawnerType` 3 spawner `id`'s owner, the one it
+    /// feeds now ([`m2_engine::spawner_look::pick_squad`]): its members
+    /// those alive it was handed, and the spawner's own one still out, who
+    /// joins at this look (the 360 hands them over before it asks for
+    /// room, 0x822418A8).
+    fn squad_for(&self, id: u32) -> Option<u32> {
+        let owner = self.owner_of(id);
+        let joining = self
+            .squad_picks
+            .get(&id)
+            .filter(|_| self.npcs.iter().any(|n| n.alive && n.spawn == Some(id)))
+            .copied();
+        let mut mine: Vec<(u32, u32, u32)> = self
+            .squads
+            .iter()
+            .filter(|(_, s)| s.owners.contains(&owner))
+            .map(|(&id, s)| {
+                let members = self
+                    .npcs
+                    .iter()
+                    .filter(|n| n.alive && n.squad == Some(id))
+                    .count() as u32
+                    + u32::from(joining == Some(id));
+                (id, s.size, members)
+            })
+            .collect();
+        // The 360 keeps them in the order they were mapped; here by id.
+        mine.sort_unstable();
+        m2_engine::spawner_look::pick_squad(mine)
+    }
+
+    /// Spawn `id`'s one (`self.npcs[j]`) joins the squad its spawner
+    /// picked (`Spawner_OccupantGone` 0x82243320): no longer the
+    /// spawner's, they go to the squad's place, anchored within
+    /// [`SPAWNER_RADIUS`] of it.
+    fn join_squad(&mut self, id: u32, j: usize) {
+        let Some(squad) = self.squad_picks.remove(&id) else {
+            return;
+        };
+        let Some(at) = self.squads.get(&squad).map(|s| s.at) else {
+            return;
+        };
+        // A point within 0.5 m of it (inferred from the goal's random
+        // offset, 0x82243320).
+        let (r, a) = (
+            self.rng.range(0.0, 0.5),
+            self.rng.range(0.0, std::f32::consts::TAU),
+        );
+        let goal = at + Vec3::new(r * a.cos(), 0.0, r * a.sin());
+        let n = &mut self.npcs[j];
+        n.spawn = None;
+        n.squad = Some(squad);
+        n.anchor = Some(Anchor {
+            at,
+            radius: SPAWNER_RADIUS,
+        });
+        n.brain = Brain::Route {
+            route: vec![goal],
+            next: 0,
+        };
+        self.active.remove(&id);
+        eprintln!("people: {id:08x}'s one joins squad {squad:08x}, going to {goal:.1}");
+    }
+
+    /// Spawner `id` is no longer live: its look, its readiness, its draw
+    /// and its squad pick go.
+    fn stop_spawner(&mut self, id: u32) {
+        // Its one still in its seat is asked out (`Spawner_EjectHeldRider`
+        // 0x822424B0): they climb out and are on foot.
+        for n in self.npcs.iter_mut().filter(|n| n.spawn == Some(id)) {
+            if n.seat.take().is_some() {
+                eprintln!("people: {id:08x} stopped: its one gets out of the seat");
+            }
+        }
+        self.looks.remove(&id);
+        self.live_kind.remove(&id);
+        self.ready.remove(&id);
+        self.picks.remove(&id);
+        self.squad_picks.remove(&id);
+    }
+
+    /// The entity owning spawn `id`'s spawner record (`id` itself for an
+    /// entity's own).
+    fn owner_of(&self, id: u32) -> u32 {
+        self.spawner_slots.get(&id).map_or(id, |s| s.owner)
+    }
+
+    /// Where hardpoint or seat spawner `s` sends its one from
+    /// ([`m2_engine::spawner_look::place`]): `Some(None)` where its owner
+    /// has no such hardpoint, `None` for any other spawn or while the
+    /// game can't tell.
+    fn spawn_place(&self, s: &SpawnPoint) -> Option<Option<(Vec3, Quat)>> {
+        let rules = s
+            .rules
+            .filter(|r| r.attached && r.looks.hardpoint != 0 && !s.list.is_empty())?;
+        let at = self
+            .hardpoints
+            .get(&(self.owner_of(s.entity), rules.looks.hardpoint))?;
+        Some(at.map(|at| m2_engine::spawner_look::place(at, rules.looks.rise_in)))
+    }
+
+    /// The owners' hardpoints the hardpoint and seat spawners within
+    /// reach of `focus` send from, (owner entity, name hash), for the game
+    /// to fill [`hardpoints`](Self::hardpoints) and
+    /// [`owners`](Self::owners) with.
+    pub fn owners_wanted(&self, spawns: &[SpawnPoint], focus: Vec3) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = spawns
+            .iter()
+            .filter(|s| {
+                s.rules
+                    .is_some_and(|r| r.attached && r.looks.hardpoint != 0)
+                    && !s.list.is_empty()
+                    && !self.used_up.contains(&s.entity)
+                    && Vec2::new(s.position.x - focus.x, s.position.z - focus.z).length()
+                        <= INACTIVE
+            })
+            .filter_map(|s| Some((self.owner_of(s.entity), s.rules?.looks.hardpoint)))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Whether spawn `entity` at `at` may come into play by the passers-by
@@ -10644,7 +11008,10 @@ impl People {
             .filter(|&(s, moved)| {
                 !self.active.contains(&s.entity)
                     && !held.contains(&s.entity)
-                    && !self.killed.contains(&s.entity)
+                    // A spawner sending from its list goes by its looks,
+                    // not by its last one having fallen.
+                    && (!self.killed.contains(&s.entity)
+                        || (s.rules.is_some() && !s.list.is_empty()))
                     && !self.aboard.contains(&s.entity)
                     && !far(moved.unwrap_or(s.position), come_within(s.entity))
                     && self.walker_comes(s.entity, moved.unwrap_or(s.position), focus)
@@ -10684,6 +11051,12 @@ impl People {
             let sent = self.routes.contains_key(&s.entity)
                 || self.following.contains_key(&s.entity)
                 || self.drops.contains_key(&s.entity);
+            // A spawner sending from its list sends only when its look
+            // says so ([`People::refill`]).
+            let listed = s.rules.is_some() && !s.list.is_empty();
+            if listed && !target && !sent && !self.ready.contains(&s.entity) {
+                continue;
+            }
             let room = if is_walker(s.entity) {
                 &mut walker_room
             } else {
@@ -10733,7 +11106,15 @@ impl People {
             } else {
                 (at, 0)
             };
-            let forward = s.rotation * Vec3::Z;
+            // A hardpoint or seat spawner's one comes at its owner's
+            // hardpoint, facing as it does ([`Self::spawn_place`]).
+            let placed = if sent || on_path || self.moved.contains_key(&s.entity) {
+                None
+            } else {
+                self.spawn_place(s).flatten()
+            };
+            let at = placed.map_or(at, |(p, _)| p);
+            let forward = placed.map_or(s.rotation, |(_, q)| q) * Vec3::Z;
             let facing = forward.x.atan2(forward.z);
             let brain = if let Some(&near) = self.following.get(&s.entity) {
                 Brain::Follow { near }
@@ -10757,6 +11138,15 @@ impl People {
                 Brain::Post { facing }
             };
             self.active.insert(s.entity);
+            if self.ready.remove(&s.entity) {
+                let owner = self.owner_of(s.entity);
+                // Kept for the mission to take; not past 256 without one.
+                if self.spawned_by.len() >= 256 {
+                    self.spawned_by.remove(0);
+                }
+                self.spawned_by.push(owner);
+            }
+            self.picks.remove(&s.entity);
             let mut npc = Npc::new(
                 kind,
                 &self.kinds[kind].rig,
@@ -10820,6 +11210,32 @@ impl People {
                         }
                     })
                 });
+            // A seat spawner's one sits in its owner's seat; a rise-in
+            // spawner's (`SpawnerType` 0) in its helper's, sliding up into
+            // it ([`m2_engine::spawner_look::seated`]). **Inferred**: the
+            // helper (template 0x2A8EFC41) isn't made; its seat is taken
+            // as the spawn place.
+            if let (Some(at), Some(rules)) = (placed, s.rules) {
+                let kind = self
+                    .spawner_slots
+                    .get(&s.entity)
+                    .map_or(rules.kind, |slot| slot.kind);
+                npc.seat =
+                    m2_engine::spawner_look::seated(spawner_list(&rules, s.path_count), kind, at);
+                if let Some(seat) = &npc.seat {
+                    npc.character.position = seat.place();
+                    eprintln!(
+                        "people: {:08x}'s one is seated at {:.1}{}",
+                        s.entity,
+                        seat.at,
+                        if seat.progress < 1.0 {
+                            ", rising in"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
             // Made in the air with a gravity scale (a paratrooper): falling
             // from where they were made, pulled that much of their
             // template's `Gravity`.
@@ -11994,14 +12410,32 @@ pub(crate) mod tests {
         assert_eq!(him(&people), Some((false, false)));
     }
 
+    // The 360's live spawner (`m2_engine::spawner_look`): its first one
+    // comes at its first look; with him killed, the next comes at the
+    // first look past `SecondsPerCycle` (10.1 to 13.1 s, the look wait
+    // being 0.1 + random x 3 s), even with her standing on top of it (the
+    // port's invented 20 m rule is gone).
     #[test]
-    fn a_spawner_sends_another_a_cycle_after_its_one_fell() {
+    fn a_spawner_sends_another_at_its_first_look_after_the_cycle() {
         let mut physics = ground();
         let mut people = People::default();
         people.add_kind(kind("VZ Soldier", true));
+        let rules = m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                state: 1,
+                ..Default::default()
+            },
+            kind: 0,
+            cycle: 10.0,
+            radius: 0.0,
+            leash: None,
+            list: 0,
+            attached: false,
+        };
         let spawner = SpawnPoint {
             list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
             cycle: Some(10.0),
+            rules: Some(rules),
             ..spawn(9, "PopulationSpawner", 40.0)
         };
         let spawns = [spawner];
@@ -12010,29 +12444,278 @@ pub(crate) mod tests {
         let first = people.npcs.iter().position(|n| n.spawn == Some(9));
         let first = first.expect("sent one");
         assert!(people.npcs[first].hurt(1000.0, Vec3::ZERO));
-        // Not before the cycle is out.
-        for _ in 0..(9.5 / dt) as usize {
-            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        // Not before the cycle is out; she stands on top of it.
+        let on_top = Vec3::new(40.0, 0.0, 1.0);
+        for _ in 0..(9.9 / dt) as usize {
+            people.update(&mut physics, &spawns, on_top, None, dt);
         }
         assert_eq!(people.npcs.iter().filter(|n| n.alive).count(), 0);
-        for _ in 0..(1.0 / dt) as usize {
-            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        for _ in 0..(3.4 / dt) as usize {
+            people.update(&mut physics, &spawns, on_top, None, dt);
         }
         let alive: Vec<&Npc> = people.npcs.iter().filter(|n| n.alive).collect();
         assert_eq!(alive.len(), 1);
         assert_eq!(alive[0].spawn, Some(9));
         // The fallen one lies where he fell, the spawner's no more.
         assert!(people.npcs.iter().any(|n| !n.alive && n.spawn.is_none()));
-        // Nor while she stands on top of it.
-        let i = people.npcs.iter().position(|n| n.alive).expect("one");
-        assert!(people.npcs[i].hurt(1000.0, Vec3::ZERO));
-        let near = Vec3::new(40.0, 0.0, 5.0);
-        for _ in 0..(12.0 / dt) as usize {
-            people.update(&mut physics, &spawns, near, None, dt);
+    }
+
+    // A guard tower's spawner (a seat spawner, field 36 its top's
+    // hardpoint) sends its sentry from the hardpoint, facing as it does;
+    // a destroyer's crew (state 3) waits for the ship to be hurt; one whose
+    // owner has no such hardpoint never starts.
+    #[test]
+    fn a_seat_spawner_s_one_sits_and_a_rise_in_one_slides_up_then_both_get_out() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let rules = |rise_in, kind| m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                state: 1,
+                hardpoint: 0xebbf_5043,
+                rise_in,
+                ..Default::default()
+            },
+            kind,
+            cycle: 10.0,
+            radius: 0.0,
+            leash: None,
+            list: 0,
+            attached: true,
+        };
+        let spawner = |e, rise_in, kind| SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(10.0),
+            rules: Some(rules(rise_in, kind)),
+            ..spawn(e, "PopulationSpawner", 40.0)
+        };
+        // 9 a tower's seat, 10 a rise-in hatch (`SpawnerType` 0), 11 a
+        // rise-in of another type (not seated).
+        let spawns = [
+            spawner(9, false, 2),
+            spawner(10, true, 0),
+            spawner(11, true, 2),
+        ];
+        let top = Vec3::new(40.0, 8.0, 2.0);
+        for e in [9, 10, 11] {
+            people
+                .hardpoints
+                .insert((e, 0xebbf_5043), Some((top, Quat::IDENTITY)));
+        }
+        let dt = 1.0 / 60.0;
+        let one = |p: &People, e| {
+            p.npcs
+                .iter()
+                .find(|n| n.spawn == Some(e))
+                .map(|n| (n.character.position, n.seat))
+        };
+        let mut first = None;
+        for _ in 0..(3.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+            if first.is_none()
+                && let Some(n) = one(&people, 10)
+            {
+                first = Some(n.0);
+            }
+        }
+        let hatch = m2_engine::spawner_look::place((top, Quat::IDENTITY), true).0;
+        // The hatch's one came in back and below its seat ...
+        let first = first.expect("the hatch sent its one");
+        assert!(
+            first.y < hatch.y - 0.15 && first.z < hatch.z - 0.6,
+            "{first}"
+        );
+        // ... and is in it once the slide is done, held there, high up.
+        let (risen, seat) = one(&people, 10).unwrap();
+        assert!(seat.is_some());
+        assert!(risen.distance(hatch) < 1e-3, "{risen}");
+        let (sat, seat) = one(&people, 9).unwrap();
+        assert!(seat.is_some_and(|s| s.progress == 1.0));
+        assert!(sat.distance(top) < 1e-3, "{sat}");
+        // Another type's rise-in isn't seated: they drop to the ground.
+        let (stood, seat) = one(&people, 11).unwrap();
+        assert!(seat.is_none() && stood.y < 1.0, "{stood}");
+        // She goes far off: the spawners stop and ask their ones out.
+        let far = Vec3::new(40.0 + INACTIVE + 50.0, 0.0, 0.0);
+        people.update(&mut physics, &spawns, far, None, dt);
+        for e in [9, 10] {
+            assert!(one(&people, e).is_none_or(|(_, s)| s.is_none()), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_attached_spawner_sends_from_its_owner_s_hardpoint() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let rules = |state| m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                state,
+                hardpoint: 0xebbf_5043,
+                ..Default::default()
+            },
+            kind: 2,
+            cycle: 10.0,
+            radius: 0.0,
+            leash: None,
+            list: 0,
+            attached: true,
+        };
+        let spawner = |e, state| SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(10.0),
+            rules: Some(rules(state)),
+            ..spawn(e, "PopulationSpawner", 40.0)
+        };
+        let spawns = [spawner(9, 1), spawner(10, 3), spawner(11, 1)];
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let top = Vec3::new(40.0, 8.0, 2.0);
+        people
+            .hardpoints
+            .insert((9, 0xebbf_5043), Some((top, turn)));
+        people
+            .hardpoints
+            .insert((10, 0xebbf_5043), Some((top, turn)));
+        people.hardpoints.insert((11, 0xebbf_5043), None);
+        people.owners.insert(10, Some((1000.0, 1000.0)));
+        assert_eq!(people.owners_wanted(&spawns, Vec3::ZERO).len(), 3);
+        let dt = 1.0 / 60.0;
+        for _ in 0..10 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        let sentry = people
+            .npcs
+            .iter()
+            .find(|n| n.spawn == Some(9))
+            .expect("sent");
+        // Its owner's script hears of it.
+        assert_eq!(people.spawned_by, [9]);
+        assert!(
+            sentry
+                .character
+                .position
+                .with_y(0.0)
+                .distance(top.with_y(0.0))
+                < 0.5
+        );
+        assert!(
+            people
+                .npcs
+                .iter()
+                .all(|n| n.spawn != Some(10) && n.spawn != Some(11))
+        );
+        // The ship is hit: its crew comes at its next look.
+        people.owners.insert(10, Some((1000.0, 800.0)));
+        for _ in 0..(3.5 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert!(people.npcs.iter().any(|n| n.spawn == Some(10)));
+        assert!(people.npcs.iter().all(|n| n.spawn != Some(11)));
+    }
+
+    // The pool: at most 64 path-group spawners live at once; and a
+    // spawner used up starts afresh once its owner has streamed out and in
+    // again (`Spawner_StopOwner`, then a new start from the record).
+    #[test]
+    fn the_spawner_pool_caps_its_lists_and_restarts_on_streaming() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let rules = m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                state: 1,
+                ..Default::default()
+            },
+            kind: 2,
+            cycle: 1.0,
+            radius: 0.0,
+            leash: None,
+            list: 0,
+            attached: false,
+        };
+        let path: Vec<SpawnPoint> = (0..70)
+            .map(|i| SpawnPoint {
+                list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+                rules: Some(rules),
+                path_count: 1,
+                ..spawn(100 + i, "PathSpawner", 40.0 + i as f32)
+            })
+            .collect();
+        people.refill(&path, Vec3::ZERO, 1.0 / 60.0);
+        assert_eq!(people.live_kind.len(), SPAWNER_CAPS[3]);
+        // One that sends once, then is used up.
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let free = m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                free_standing: true,
+                ..rules.looks
+            },
+            ..rules
+        };
+        let spawns = [SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            rules: Some(free),
+            ..spawn(9, "PopulationSpawner", 40.0)
+        }];
+        let dt = 1.0 / 60.0;
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        let sent = |p: &People| {
+            p.npcs
+                .iter()
+                .filter(|n| n.alive && n.spawn == Some(9))
+                .count()
+        };
+        assert_eq!(sent(&people), 1);
+        let him = people.npcs.iter().position(|n| n.spawn == Some(9));
+        assert!(people.npcs[him.expect("sent")].hurt(1000.0, Vec3::ZERO));
+        // `SpawnerType` 2 waits for ever on the one it sent, fallen or not.
+        for _ in 0..(5.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert_eq!(sent(&people), 0);
+        // She goes far off (he and the spawner stream out), and back.
+        let away = Vec3::new(2000.0, 0.0, 0.0);
+        people.update(&mut physics, &spawns, away, None, dt);
+        assert!(!people.live_kind.contains_key(&9));
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        assert_eq!(sent(&people), 1);
+    }
+
+    // `SpawnerType` 2 sends once (0x82241F10): with its one killed, no
+    // other comes.
+    #[test]
+    fn a_once_spawner_sends_one_only() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let rules = m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                state: 1,
+                ..Default::default()
+            },
+            kind: 2,
+            cycle: 1.0,
+            radius: 0.0,
+            leash: None,
+            list: 0,
+            attached: false,
+        };
+        let spawns = [SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(1.0),
+            rules: Some(rules),
+            ..spawn(9, "PopulationSpawner", 40.0)
+        }];
+        let dt = 1.0 / 60.0;
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        let first = people.npcs.iter().position(|n| n.spawn == Some(9));
+        assert!(people.npcs[first.expect("sent one")].hurt(1000.0, Vec3::ZERO));
+        for _ in 0..(20.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
         }
         assert_eq!(people.npcs.iter().filter(|n| n.alive).count(), 0);
     }
-
     #[test]
     fn a_spawner_starts_by_its_own_state_and_chance_or_the_scripts() {
         use m2_game::spawner_tweak::{GroupTweak, SpawnerRecord};
@@ -12202,45 +12885,54 @@ pub(crate) mod tests {
         assert!((n.character.position - home).with_y(0.0).length() < 0.3);
     }
 
+    // A `SpawnerType` 3 spawner (0x82243320, 0x822405A8) feeds its
+    // owner's squad: each one it sends is handed to the squad at its next
+    // look, anchored within 50 m of the squad's place (not the spawner's)
+    // and going there; with the squad full it sends no more.
     #[test]
-    fn a_spawner_of_the_anchoring_type_anchors_whom_it_sends() {
+    fn a_squad_spawner_hands_whom_it_sends_to_its_squad() {
         let mut physics = ground();
         let mut people = People::default();
         people.add_kind(kind("VZ Soldier", true));
-        let point = |entity, x| SpawnPoint {
+        let rules = m2_engine::spawner_look::Rules {
+            looks: m2_engine::population::Looks {
+                state: 1,
+                ..Default::default()
+            },
+            kind: 3,
+            cycle: 0.0,
+            radius: 0.0,
+            leash: None,
+            list: 0,
+            attached: false,
+        };
+        let spawns = [SpawnPoint {
             list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
-            cycle: Some(10.0),
-            ..spawn(entity, "spawner", x)
-        };
-        let spawns = [point(9, 40.0), point(10, 60.0)];
-        for (entity, kind) in [(9, ANCHORING_SPAWNER), (10, 2)] {
-            people.spawner_slots.insert(
-                entity,
-                SpawnerSlot {
-                    owner: entity,
-                    group: 0,
-                    state: 1,
-                    chance_not_active: 0,
-                    kind,
-                    name: 0,
-                    template: false,
-                },
-            );
+            rules: Some(rules),
+            ..spawn(9, "SquadSpawner", 40.0)
+        }];
+        let home = Vec3::new(60.0, 0.0, 10.0);
+        people.squads.insert(
+            77,
+            m2_engine::population::Squad {
+                size: 2,
+                at: home,
+                owners: vec![9],
+            },
+        );
+        let dt = 1.0 / 60.0;
+        for _ in 0..(20.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
         }
-        people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
-        let anchor_of = |e| {
-            people
-                .npcs
-                .iter()
-                .find(|n| n.spawn == Some(e))
-                .unwrap()
-                .anchor
-        };
-        let a = anchor_of(9).expect("anchored by its spawner");
-        assert_eq!(a.radius, SPAWNER_RADIUS);
-        assert_eq!(a.at, spawns[0].position);
-        // Another type of spawner anchors nobody.
-        assert_eq!(anchor_of(10), None);
+        let members: Vec<&Npc> = people.npcs.iter().filter(|n| n.squad == Some(77)).collect();
+        assert_eq!(members.len(), 2);
+        for m in &members {
+            assert_eq!(m.spawn, None);
+            let a = m.anchor.expect("anchored at the squad");
+            assert_eq!((a.at, a.radius), (home, SPAWNER_RADIUS));
+        }
+        // Full: the one out stays the spawner's, no third member.
+        assert!(people.npcs.len() <= 3, "{}", people.npcs.len());
     }
 
     // A placed soldier whose layer (or template) gives an `Anchor` is held
@@ -12851,6 +13543,7 @@ pub(crate) mod tests {
             launcher: None,
             cycle: None,
             path_count: 0,
+            rules: None,
         }
     }
 
@@ -15316,6 +16009,7 @@ pub(crate) mod tests {
             launcher: None,
             cycle: None,
             path_count: 0,
+            rules: None,
         };
         people.scripted_spawn(made(5), None);
         people.scripted_spawn(made(6), None);
@@ -15370,6 +16064,7 @@ pub(crate) mod tests {
                 launcher: None,
                 cycle: None,
                 path_count: 0,
+                rules: None,
             },
             Some(0.2),
         );

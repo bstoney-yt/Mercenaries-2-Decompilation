@@ -1425,6 +1425,9 @@ impl Game {
                 if self.scene.people.spawner_slots.len() != world.index.spawner_slots.len() {
                     self.scene.people.spawner_slots = world.index.spawner_slots.clone();
                 }
+                if self.scene.people.squads.len() != world.index.squads.len() {
+                    self.scene.people.squads = world.index.squads.clone();
+                }
                 let zones = world.index.zones.iter().filter(|z| layer_in(z.layer));
                 // While a pursuit is on, no passer-by comes out
                 // (0x82266090: the people wanted is 0); those out stay.
@@ -3156,6 +3159,39 @@ impl Game {
                     })
                 })
                 .collect();
+            // The hardpoint and seat spawners' owners: their hardpoints
+            // (a shown prop's, else a placed object's model's) and health.
+            let wanted = self.scene.people.owners_wanted(&world.index.spawns, focus);
+            for (owner, name) in wanted {
+                let prop = self
+                    .scene
+                    .props
+                    .hardpoint(owner, name)
+                    .map(|((p, q), (at, turn))| Some((at + turn * p, turn * q)));
+                let object = world.object_of_entity(owner);
+                let placed = prop.or_else(|| {
+                    let i = object?;
+                    let o = world.index.objects.get(i)?;
+                    let model = world.object_model(i)?;
+                    Some(
+                        m2_engine::model::hardpoint(&model.hardpoints, name).map(|m| {
+                            let (_, q, p) = m.to_scale_rotation_translation();
+                            (o.position + o.rotation * p, o.rotation * q)
+                        }),
+                    )
+                });
+                if let Some(placed) = placed {
+                    self.scene.people.hardpoints.insert((owner, name), placed);
+                }
+                let key = match (self.scene.props.get(owner), object) {
+                    (Some(_), _) => Some(StaticKey::Entity(owner)),
+                    (None, Some(i)) => Some(StaticKey::Object(i)),
+                    _ => None,
+                };
+                let health =
+                    key.and_then(|k| self.destruction.health_of(world, &self.scene.props, k));
+                self.scene.people.owners.insert(owner, health);
+            }
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,

@@ -438,6 +438,26 @@ impl Destruction {
         self.taken.get(&i).copied().unwrap_or(0.0)
     }
 
+    /// A placed object's or state layer prop's health, its most and what
+    /// is left: (1, 0) once destroyed; `None` where it takes no wear here
+    /// (invincible, or a kind of its own).
+    pub fn health_of(&self, world: &World, props: &Props, key: StaticKey) -> Option<(f32, f32)> {
+        let gone = match key {
+            StaticKey::Object(i) => self.destroyed.contains(&i) || world.destroyed.contains(&i),
+            StaticKey::Entity(e) => props.get(e).is_some_and(|(p, _)| p.wrecked),
+            _ => false,
+        };
+        if gone {
+            return Some((1.0, 0.0));
+        }
+        let (_, durability) = self.wearable(world, props, key)?;
+        let taken = match key {
+            StaticKey::Object(i) => self.damage(i),
+            _ => self.worn.get(&key).copied().unwrap_or(0.0),
+        };
+        Some((durability.health, (durability.health - taken).max(0.0)))
+    }
+
     /// Burns the state layers' props alight on by `dt` seconds: each
     /// `TickDamage` `TickLength` one takes its `Damage` in full (the
     /// tick's damage carries no kind, as the island's explosives' does),

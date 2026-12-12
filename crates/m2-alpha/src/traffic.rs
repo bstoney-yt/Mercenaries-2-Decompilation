@@ -705,6 +705,7 @@ mod tests {
                 far: None,
                 path_count: 0,
                 path_spacing: 0.0,
+                looks: Default::default(),
             },
             vehicles: Vec::new(),
             route: vec![
@@ -744,6 +745,7 @@ mod tests {
                     far: None,
                     path_count: 0,
                     path_spacing: 0.0,
+                    looks: Default::default(),
                 },
                 vehicles: if list {
                     vec![("Taxi".to_owned(), 1.0)]
@@ -873,6 +875,7 @@ mod tests {
                     far: None,
                     path_count: 0,
                     path_spacing: 0.0,
+                    looks: Default::default(),
                 },
                 vehicles: vec![("MarkV (Full) (Allied)".into(), 1.0)],
                 route,

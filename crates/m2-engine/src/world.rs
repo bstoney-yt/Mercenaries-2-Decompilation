@@ -667,6 +667,7 @@ impl Templates {
             launcher: self.launcher_of(id),
             cycle: None,
             path_count: 0,
+            rules: None,
         })
     }
 
@@ -1726,6 +1727,9 @@ pub struct SpawnPoint {
     /// it spawns on the route, not at its own place
     /// ([`crate::population::Spawner::path_count`]).
     pub path_count: u8,
+    /// For a spawner: how it looks to send the next
+    /// ([crate::spawner_look]).
+    pub rules: Option<crate::spawner_look::Rules>,
 }
 
 /// Passers-by on the roads (`WorldIndex::walker_at`) have entities
@@ -1762,6 +1766,8 @@ pub struct WorldIndex {
     /// spawner records. An entity's second and later records have spawn
     /// entities of their own ([`crate::population::EXTRA_SPAWNERS`]).
     pub spawner_slots: HashMap<u32, crate::population::SpawnerSlot>,
+    /// The squads the layers place, by entity ([`crate::population::Squad`]).
+    pub squads: HashMap<u32, crate::population::Squad>,
     /// The radius each placed person is anchored within about their
     /// place, by entity: the entity's own `Anchor` record's `AnchorDist`,
     /// else its template's ([`crate::population::anchor_dists`]; from the
@@ -2393,6 +2399,10 @@ impl WorldIndex {
             }
         }
         let names = layer.names();
+        self.squads.extend(crate::population::layer_squads(
+            layer,
+            &templates.population.squad_sizes,
+        ));
         let mut seen: HashSet<u32> = HashSet::new();
         // Every spawner record the layer's entities carry: an entity's
         // first is the entity's own spawner, its later ones spawners with
@@ -2520,6 +2530,10 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map_or(0, |s| s.path_count),
+                rules: own_spawners
+                    .get(&id)
+                    .or_else(|| templates.population.spawners.get(&p.parent))
+                    .map(crate::population::Spawner::rules),
             }
         };
         let own_anchors = layer
@@ -2588,6 +2602,7 @@ impl WorldIndex {
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
                         path_count: spawner.path_count,
+                        rules: Some(spawner.rules()),
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -2735,6 +2750,7 @@ impl WorldIndex {
                     far: None,
                     path_count: 0,
                     path_spacing: 0.0,
+                    looks: Default::default(),
                 },
                 vehicles: vec![(name.to_owned(), 1.0)],
                 route: Vec::new(),
@@ -4573,6 +4589,7 @@ impl WorldIndex {
             launcher: None,
             cycle: None,
             path_count: 0,
+            rules: None,
         })
     }
 }

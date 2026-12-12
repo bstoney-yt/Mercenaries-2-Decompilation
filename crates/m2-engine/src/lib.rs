@@ -124,6 +124,7 @@ pub mod sound_limits;
 pub mod sound_regions;
 pub mod sound_table;
 pub mod spawn_sound;
+pub mod spawner_look;
 pub mod stagger;
 pub mod stand_idle;
 pub mod standin;
