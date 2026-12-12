@@ -444,6 +444,9 @@ pub struct Templates {
     /// The templates labelled 0x4AD655B0, by id: what goes to the
     /// disposer's fourth pool ([`crate::disposer::FOURTH_POOL_LABEL`]).
     pub fourth_pool: HashSet<u32>,
+    /// The templates whose objects hibernation deletes, by id, and whether
+    /// placed ones are kept ([`crate::population::hibernation_deletes`]).
+    pub hibernation_deletes: HashMap<u32, bool>,
     /// Each template's `Health`, by id, where it has one.
     pub health: HashMap<u32, f32>,
     /// Each person template's walk, run and sprint speeds, by id
@@ -1478,6 +1481,10 @@ impl Templates {
             hibernation: db
                 .component("HibernationControl")
                 .map(|c| crate::population::hibernation(c))
+                .unwrap_or_default(),
+            hibernation_deletes: db
+                .component("HibernationControl")
+                .map(|c| crate::population::hibernation_deletes(c))
                 .unwrap_or_default(),
             anchors: db
                 .component("Anchor")

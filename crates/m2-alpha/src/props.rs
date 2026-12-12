@@ -365,6 +365,14 @@ pub struct Props {
     /// ([`m2_engine::disposer::pool_for`]), by id.
     pub trees: HashSet<u32>,
     pub fourth_pool: HashSet<u32>,
+    /// Each template's `HibernationControl` `Distance`, the templates
+    /// whose objects hibernation deletes (and whether placed ones are
+    /// kept: [`m2_engine::population::hibernation_deletes`]), by id; and
+    /// the ids by name hash, for the templates broken-off pieces and
+    /// parts sent off go as.
+    pub hibernation: HashMap<u32, f32>,
+    pub hibernation_deletes: HashMap<u32, bool>,
+    pub template_ids: HashMap<u32, u32>,
     /// Seconds played ([`advance`](Self::advance)), and the eye's last
     /// place ([`update`](Self::update)): what the disposer weighs by.
     clock: f32,
@@ -1607,6 +1615,94 @@ impl Props {
         std::mem::take(&mut self.disposed)
     }
 
+    /// Deletes what has hibernated whose template says so
+    /// ([`m2_engine::population::deleted_on_hibernation`], 0x823FF5C0),
+    /// the player at `focus`.
+    fn delete_hibernated(&mut self, physics: &mut Physics, focus: Vec3) {
+        // Broken-off pieces and parts sent off the player has left behind
+        // hibernate, and are deleted if their template says so
+        // ([`hibernation_deletes`](m2_engine::population::hibernation_deletes);
+        // they are spawned objects). Their slots stay, so the rest keep
+        // their places; a gone piece is drawn as nothing.
+        let mut gone = 0;
+        let debris = m2_assets::model::DEBRIS_TEMPLATE;
+        let mut doomed = Vec::new();
+        for (e, pieces) in &self.broken {
+            let made = (self.shown.get(e))
+                .and_then(|p| self.create_keys.get(&p.template))
+                .and_then(|o| o.iter().find(|x| x.0 == debris))
+                .map_or(debris, |x| x.1);
+            if let Some(distance) = self.deleting_distance(made, true) {
+                doomed.extend(pieces.iter().map(|&d| (d, distance)));
+            }
+        }
+        for (d, made) in self
+            .sent
+            .values()
+            .flatten()
+            .map(|s| (s.2, self.sent_as.get(&s.2)))
+        {
+            if let Some(distance) = made.and_then(|&m| self.deleting_distance(m, true)) {
+                doomed.push((d, distance));
+            }
+        }
+        for (d, distance) in doomed {
+            if physics
+                .debris_place(d)
+                .is_some_and(|m| piece_hibernates(m.w_axis.truncate(), focus, distance))
+            {
+                physics.remove_debris(d);
+                gone += 1;
+            }
+        }
+        if gone > 0 {
+            eprintln!("props: {gone} broken-off pieces and parts hibernated and were deleted");
+        }
+        // Placed props whose template has hibernation delete them, and not
+        // keep placed ones, go as they hibernate.
+        let placed: Vec<u32> = (self.shown.iter())
+            .filter_map(|(&e, p)| {
+                let id = p.template;
+                let keep = self.hibernation_deletes.get(&id).copied();
+                if !m2_engine::population::deleted_on_hibernation(keep, false) {
+                    return None;
+                }
+                let distance = self.hibernation.get(&id).copied();
+                let distance = distance.unwrap_or(m2_engine::population::HIBERNATION_DEFAULT);
+                let at = (self.knocked.get(&e))
+                    .and_then(|v| physics.debris_place(*v.first()?))
+                    .map_or(p.position, |m| m.w_axis.truncate());
+                piece_hibernates(at, focus, distance).then_some(e)
+            })
+            .collect();
+        if !placed.is_empty() {
+            eprintln!(
+                "props: {} placed props hibernated and were deleted (their templates' Flags)",
+                placed.len()
+            );
+            self.hide(physics, placed);
+        }
+    }
+
+    /// The `Distance` a spawned object of template `name` (a name hash)
+    /// hibernates by, if hibernation deletes it
+    /// ([`m2_engine::population::deleted_on_hibernation`]). One whose
+    /// template is not in the database is taken to be deleted at 100 m,
+    /// as an object without a record (invented).
+    fn deleting_distance(&self, name: u32, spawned: bool) -> Option<f32> {
+        use m2_engine::population::{HIBERNATION_DEFAULT, deleted_on_hibernation};
+        let Some(id) = self.template_ids.get(&name) else {
+            return Some(HIBERNATION_DEFAULT);
+        };
+        let keep = self.hibernation_deletes.get(id).copied();
+        deleted_on_hibernation(keep, spawned).then(|| {
+            self.hibernation
+                .get(id)
+                .copied()
+                .unwrap_or(HIBERNATION_DEFAULT)
+        })
+    }
+
     /// Loose pieces `gone` were taken away out of the world
     /// ([`Physics::take_out_of_world`]): a prop loose whole or thrown off
     /// all of whose pieces went is taken away with them, as the 360
@@ -2575,25 +2671,7 @@ impl Props {
                 self.drop_bodies(physics, e);
             }
         }
-        // Broken-off pieces the player has left behind hibernate and are
-        // deleted ([`piece_hibernates`]). Their slots stay, so the rest
-        // keep their places in the breakup's order; a gone piece is drawn
-        // as nothing.
-        let mut gone = 0;
-        for pieces in self.broken.values() {
-            for &d in pieces {
-                if physics
-                    .debris_place(d)
-                    .is_some_and(|m| piece_hibernates(m.w_axis.truncate(), focus))
-                {
-                    physics.remove_debris(d);
-                    gone += 1;
-                }
-            }
-        }
-        if gone > 0 {
-            eprintln!("props: {gone} broken-off pieces hibernated and were deleted");
-        }
+        self.delete_hibernated(physics, focus);
         // Gates swung open: their collision with their leaves open; one
         // whose model came in without a hinge stops swinging.
         let mut unhinged = Vec::new();
@@ -3812,24 +3890,17 @@ fn through_on_island(p: &Prop, shape: &CollisionShape) -> bool {
 /// wreck alone. A gate has no such animation: its wreck simply shows, and
 /// the Xbox 360 video keeps its arch standing after the bomb. How far the
 /// walls lean on the way down, as a share of the way under, is inferred.
-/// The `HibernationControl` `Distance` a broken-off piece hibernates by,
-/// metres. The debris templates (those with `_DebrisPhysics`, 96) give
-/// 50 to 400 m, 47 of them 75 (from samples); which template a model's
-/// piece is made from is not traced, so the commonest is taken
-/// (invented).
-const PIECE_HIBERNATION: f32 = 75.0;
-
-/// Whether a broken-off piece at `at` has hibernated, the player at
-/// `focus`: past 1.2 x its `Distance` plus 7 m, flat, as an awake object
-/// goes to sleep ([`m2_engine::population::hibernation_awake`]). From
-/// the 360 code: a piece is an object made when its prop breaks (its
-/// `InitialVelocity` its parent's, 0x8220A9A8), not placed in the level,
-/// and an object not placed that hibernates is deleted (unless its
-/// template's `NoDelOnHibernateIfPreplaced` keeps a placed one,
-/// `HibernationControl` 0x823F17D8).
-fn piece_hibernates(at: Vec3, focus: Vec3) -> bool {
+/// Whether an object at `at` whose template's `HibernationControl`
+/// `Distance` is `distance` has hibernated, the player at `focus`: past
+/// 1.2 x its `Distance` plus 7 m, flat, as an awake object goes to sleep
+/// ([`m2_engine::population::hibernation_awake`]). From the 360 code: a
+/// broken-off piece is an object of its model's `DebrisTemplate` made as
+/// its prop breaks (0x82230030), not placed in the level, and a spawned
+/// object whose template has `Flags` is deleted as it hibernates
+/// (0x823FF5C0); every debris template has it (from samples).
+fn piece_hibernates(at: Vec3, focus: Vec3, distance: f32) -> bool {
     let flat = (at - focus).with_y(0.0).length();
-    !m2_engine::population::hibernation_awake(true, flat, PIECE_HIBERNATION)
+    !m2_engine::population::hibernation_awake(true, flat, distance)
 }
 
 const SINK_ACCEL: f32 = 2.5;
@@ -4143,9 +4214,21 @@ mod tests {
     fn a_broken_off_piece_hibernates_past_its_distance_and_a_margin() {
         let focus = Vec3::new(10.0, 0.0, 0.0);
         // 1.2 x 75 + 7 = 97 m, flat: height doesn't count.
-        assert!(!super::piece_hibernates(Vec3::new(10.0, 50.0, 96.9), focus));
-        assert!(super::piece_hibernates(Vec3::new(10.0, 0.0, 97.1), focus));
-        assert!(super::piece_hibernates(Vec3::new(-90.0, 0.0, 0.0), focus));
+        assert!(!super::piece_hibernates(
+            Vec3::new(10.0, 50.0, 96.9),
+            focus,
+            75.0
+        ));
+        assert!(super::piece_hibernates(
+            Vec3::new(10.0, 0.0, 97.1),
+            focus,
+            75.0
+        ));
+        assert!(super::piece_hibernates(
+            Vec3::new(-90.0, 0.0, 0.0),
+            focus,
+            75.0
+        ));
     }
 
     /// A palm with wind parts shows its still set until a helicopter's
@@ -4559,6 +4642,43 @@ mod tests {
         // Those taken away are gone from the world.
         assert!(!props.shown.contains_key(&1), "the first tree went");
         assert!(props.take_disposed().len() > 300);
+    }
+
+    /// What hibernation deletes (0x823FF5C0): a part sent off (spawned)
+    /// whose template has `Flags`, at that template's `Distance`, not one
+    /// whose template lacks it; a placed prop whose template has `Flags`
+    /// without `NoDelOnHibernateIfPreplaced`, not one with it.
+    #[test]
+    fn hibernation_deletes_flagged_parts_and_unkept_placed_props() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let (detach, kept_part, pole, rifle) = (0xde7a_c400, 0xbeef_0000, 0x1, 0x2);
+        props.template_ids = HashMap::from([(detach, 10), (kept_part, 11)]);
+        props.hibernation = HashMap::from([(10, 50.0), (pole, 100.0), (rifle, 125.0)]);
+        props.hibernation_deletes = HashMap::from([(10, false), (pole, false), (rifle, true)]);
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 5.0);
+        let far = Mat4::from_translation(Vec3::new(90.0, 0.0, 0.0));
+        let a = physics.add_debris(&piece, far, Vec3::ZERO, Vec3::ZERO);
+        let b = physics.add_debris(&piece, far, Vec3::ZERO, Vec3::ZERO);
+        props.show_for_test(5, Vec3::ZERO);
+        props.sent.insert(5, vec![(1, 0, a), (2, 1, b)]);
+        props.sent_as.insert(a, detach);
+        props.sent_as.insert(b, kept_part);
+        // Two placed props 200 m off, past 1.2 x 125 + 7.
+        let away = Vec3::new(200.0, 0.0, 0.0);
+        for (e, t) in [(6, pole), (7, rifle)] {
+            props.show_for_test(e, away);
+            props.shown.get_mut(&e).unwrap().template = t;
+        }
+        props.shown.get_mut(&5).unwrap().position = Vec3::ZERO;
+        props.delete_hibernated(&mut physics, Vec3::ZERO);
+        // 90 m is past 1.2 x 50 + 7 for `detach`; the other has no `Flags`.
+        assert!(physics.debris_place(a).is_none());
+        assert!(physics.debris_place(b).is_some());
+        assert!(!props.shown.contains_key(&6), "the pole went");
+        assert!(props.shown.contains_key(&7), "the placed rifle is kept");
+    }
+
     /// A prop knocked loose whose pieces all fell out of the world is
     /// taken away with them (0x822569C0); one with a piece left stays.
     #[test]
