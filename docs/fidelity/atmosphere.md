@@ -237,7 +237,12 @@ Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](
 4. The priority gate in `End`. No shipped script sets `iPriority`; check
    the records' values before relying on it. *Done* (2026-12-12,
    `AtmosphereMix::script` returns `None` and the alpha logs "kept off").
-   The records' `Priority` values are still not surveyed.
+   Survey (2026-12-12, `survey atmospheres` and `template_parts`): the
+   PC's `AtmosphereBase` records (186 fields) have no `Priority` or
+   `TimeRestore` field, so `iPriority` (+0xB84) and `fTimeRestore` are
+   runtime-only; all 60 records (the default and every region's) start
+   at priority 0. No shipped script sets `iPriority`, so in shipped play
+   the gate never keeps a script's light off.
 5. `End` cut short: keep the light being left as it was, rather than
    starting from the light now. *Done* (2026-12-12).
 6. Restore: choose the region's setting again over `fTimeRestore`, then
