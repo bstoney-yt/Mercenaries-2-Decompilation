@@ -64,6 +64,7 @@ pub mod spawn_point;
 pub mod spawner_tweak;
 pub mod subtitles;
 pub mod support;
+pub mod tick_phases;
 pub mod vehicle_seats;
 pub mod vehicle_state;
 pub mod vo;

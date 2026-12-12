@@ -1386,6 +1386,7 @@ impl Mission {
     /// Advances game time by `dt` seconds: fires the events that are due
     /// and carries out what their callbacks asked for.
     pub fn tick(&mut self, dt: f64) {
+        let mut lap = crate::tick_phases::Lap::start();
         self.now += dt;
         let now = self.now;
         self.join_player();
@@ -1412,6 +1413,7 @@ impl Mission {
         }
         // What the scripts killed since the last tick dies as anything
         // else does: its own script's `OnDeath` hears of it.
+        lap.mark("lua: clocks and music");
         let killed = std::mem::take(&mut self.world.borrow_mut().script_killed);
         for guid in killed {
             self.object_hook(guid, ON_DEATH, death_args(guid));
@@ -1430,10 +1432,12 @@ impl Mission {
                 }
             }
         }
+        lap.mark("lua: deaths and waits");
         let scripted;
         {
             let mut w = self.world.borrow_mut();
             w.update_hibernation();
+            lap.mark("lua: hibernation");
             w.tick_raw_clips(dt as f32);
             w.tick_fades(dt as f32);
             w.hud.step_radar(dt as f32);
@@ -1452,6 +1456,7 @@ impl Mission {
         }
         // The object scripts of what the scripts spawned and removed
         // since the last tick ([`OBJECT_SCRIPTS`]).
+        lap.mark("lua: clips, fades, waves, skirmishes");
         let (spawned, removed) = scripted;
         for (guid, script, data, load) in spawned
             .into_iter()
@@ -1462,17 +1467,22 @@ impl Mission {
                 self.log.push(format!("  {f} (spawned {guid:#x})"));
             }
         }
+        lap.mark("lua: object scripts made");
         for t in self.events.take_trace() {
             self.log.push(format!("  t={:.1} event {t}", self.now));
         }
-        for e in self.events.update_shared(dt, &self.world) {
+        let fired = self.events.update_shared(dt, &self.world);
+        lap.mark("lua: events");
+        for e in fired {
             self.log.push(format!(
                 "  t={now:.1} {} callback: {}",
                 e.kind,
                 first_lines(&e.error.to_string())
             ));
         }
-        for e in use_alarms(&self.world, self.host.lua()) {
+        let alarms = use_alarms(&self.world, self.host.lua());
+        lap.mark("lua: alarms");
+        for e in alarms {
             self.log.push(format!("  t={now:.1} alarm: {e}"));
         }
         for kind in self.events.take_unhandled() {
@@ -1481,6 +1491,7 @@ impl Mission {
             ));
         }
         self.check_boundary(now);
+        lap.mark("lua: boundary");
         for e in crate::api::answer_asset_loads(&self.world) {
             self.log.push(format!(
                 "  t={now:.1} asset load callback: {}",
@@ -1493,6 +1504,7 @@ impl Mission {
                 first_lines(&e.to_string())
             ));
         }
+        lap.mark("lua: asset loads and drop tests");
         for (cue, error) in crate::vo::show_subtitles(&self.world, self.host.lua(), now) {
             self.log.push(match error {
                 None => format!("  t={now:.1} subtitle {cue}"),
@@ -1550,7 +1562,9 @@ impl Mission {
                 first_lines(&e.to_string())
             )),
         }
+        lap.mark("lua: voice and fade");
         self.settle(&format!("t={now:.1}"));
+        lap.mark("lua: settle (threads resumed)");
     }
 
     /// How black the scripts' fade has the screen, 0 to 1.
