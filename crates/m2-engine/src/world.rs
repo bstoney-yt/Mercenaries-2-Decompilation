@@ -491,6 +491,10 @@ pub struct Templates {
     /// The templates whose objects have a physics body, by id
     /// ([`crate::durability::physical`]).
     pub physical: HashSet<u32>,
+    /// The templates whose objects take no decals (a `DisableDecals`
+    /// component; from the 360 code, `Decal_Project` 0x821E59A8 gives up
+    /// on them, table 0x83655974).
+    pub no_decals: HashSet<u32>,
     /// The collision preset of each template whose objects aren't
     /// buildings, by id ([`crate::durability::presets`]).
     pub presets: HashMap<u32, crate::collision_layers::Preset>,
@@ -524,6 +528,10 @@ pub struct Templates {
     pub damage_keys: HashMap<u32, u32>,
     /// The particle and sound tables ([`crate::tuning::KeyTable`]).
     pub particle_table: Option<crate::tuning::KeyTable>,
+    /// The decal table and the surface-by-damage table of decal keys
+    /// (kind 5) ([`crate::decals`]).
+    pub decal_table: Option<crate::decals::DecalTable>,
+    pub decal_keys: Option<crate::decals::DecalKeys>,
     pub sound_table: Option<crate::tuning::KeyTable>,
     /// Each template's `ParticleKey`, by id.
     pub particle_keys: HashMap<u32, u32>,
@@ -1284,6 +1292,33 @@ impl Templates {
         };
         let particle_table = key_table(source, crate::tuning::PARTICLE_TABLE);
         let sound_table = key_table(source, crate::tuning::SOUND_TABLE);
+        // The decal tables are found by type: the decal table is the only
+        // asset of its type; the decal keys the key table of kind 5.
+        let (decal_assets, key_assets): (Vec<u32>, Vec<u32>) = {
+            let index = source.archive().index();
+            let of = |t: u32| -> Vec<u32> {
+                index
+                    .assets()
+                    .iter()
+                    .filter(|a| index.type_hash(a) == t)
+                    .map(|a| a.name_hash)
+                    .collect()
+            };
+            (of(crate::decals::DECAL_TABLE_TYPE), of(DAMAGE_TABLE_TYPE))
+        };
+        let decal_table = decal_assets.iter().find_map(|&h| {
+            source
+                .asset(h, crate::decals::DECAL_TABLE_TYPE)
+                .ok()
+                .and_then(|d| crate::decals::DecalTable::parse(&d))
+        });
+        let decal_keys = key_assets.iter().find_map(|&h| {
+            source
+                .asset(h, DAMAGE_TABLE_TYPE)
+                .ok()
+                .and_then(|d| crate::decals::DecalKeys::parse(&d))
+                .filter(|k| k.kind == 5)
+        });
         let chatter_of = crate::chatter_lines::chatter_sets(&db);
         let chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable> = chatter_of
             .values()
@@ -1469,6 +1504,13 @@ impl Templates {
             sound_keys: crate::durability::sound_keys(&db),
             prop_physics: crate::durability::prop_physics(&db),
             physical: crate::durability::physical(&db),
+            no_decals: db
+                .component("DisableDecals")
+                .and_then(|c| c.records())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
             presets: crate::durability::presets(&db),
             gravity_scales: crate::durability::gravity_scales(&db),
             wind: crate::wind_sway::templates(&db),
@@ -1496,6 +1538,8 @@ impl Templates {
             faction_markers: faction_markers(&db),
             damage,
             particle_table,
+            decal_table,
+            decal_keys,
             sound_table,
             particle_keys: crate::durability::particle_keys(&db),
             blast_scripts: HashMap::new(),

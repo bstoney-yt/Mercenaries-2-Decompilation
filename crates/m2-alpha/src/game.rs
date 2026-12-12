@@ -3370,6 +3370,9 @@ impl Game {
                     .stimuli
                     .crash(at, size, m2_engine::stimulus::CRASH_DIAGONAL, None);
             }
+            self.combat
+                .window_decals
+                .append(&mut scene.people.window_decals);
             crate::spans::time("on foot: hit world", || {
                 hit_world(
                     world,
@@ -5580,6 +5583,105 @@ fn park(physics: &mut Physics, vehicles: &mut [ParkedVehicle], player: &Player, 
 /// knock loose what comes loose and wear down what they reach
 /// ([`Destruction::blast`]); supply crates, delivered and placed, break
 /// open (a puff of dust off their boards).
+/// Cuts the decals the 360's decal manager would hold this frame
+/// ([`m2_engine::decals`]): the `WindowSpawner` decal of each spawner
+/// started with its record's word 104 set
+/// ([`m2_engine::decals::window_decal`]; queued by the people as
+/// [`crate::npc::People::window_decals`]), unless its owner takes no
+/// decals (`DisableDecals`). Rounds and blasts make none: on the 360
+/// their marks are their impact effects' particles. The surface's normal
+/// is the nearest gathered triangle's facing (inferred).
+fn make_decals(world: &World, props: &Props, combat: &mut Combat) {
+    use m2_engine::decals::{self, Decal};
+    let templates = &world.index.template_db;
+    let made = combat.decals.made;
+    let kind = decals::kind_of(decals::ODD_KIND);
+    for (place, rotation, owner) in std::mem::take(&mut combat.window_decals) {
+        if props
+            .get(owner)
+            .is_some_and(|(p, _)| templates.no_decals.contains(&p.template))
+        {
+            combat.decals.refused += 1;
+            continue;
+        }
+        if !combat.decals.may(kind) {
+            continue;
+        }
+        let (at, along) = decals::window_decal(place, rotation);
+        let found = world.physics.static_triangles(
+            at - Vec3::splat(kind.depth),
+            at + Vec3::splat(kind.depth),
+            decals::PER_PART,
+        );
+        let normal = nearest_facing(&found, at).unwrap_or(-along);
+        let Some(texture) = decal_texture(world, at, normal, decals::ODD_KIND) else {
+            continue;
+        };
+        let tris: Vec<[Vec3; 3]> = found.into_iter().map(|t| t.1).collect();
+        let size = kind.depth * 2.0;
+        let vertices = decals::cut(&tris, at, normal, size, size);
+        combat.decals.keep(
+            kind,
+            Decal {
+                texture,
+                vertices,
+                strength: 1.0,
+                fade: None,
+            },
+        );
+    }
+    let now = combat.decals.made;
+    if now > made && (now.is_power_of_two() || now.is_multiple_of(100)) {
+        eprintln!(
+            "decals: {now} cut, {} refused; {} small and {} large kept",
+            combat.decals.refused,
+            combat.decals.small.len(),
+            combat.decals.large.len()
+        );
+    }
+}
+
+/// The texture of the decal a `damage` hit at `at` on a surface facing
+/// `normal` leaves: the struck triangle's surface word by the damage key
+/// in the decal keys, through the decal table
+/// ([`m2_engine::decals::texture_for`]); `None` where the table gives no
+/// decal. Without the tables (not loaded), the game's generic marks.
+fn decal_texture(world: &World, at: Vec3, normal: Vec3, damage: u32) -> Option<u32> {
+    let db = &world.index.template_db;
+    let (Some(keys), Some(table)) = (&db.decal_keys, &db.decal_table) else {
+        let large = m2_engine::decals::kind_of(damage).large;
+        return Some(if large {
+            crate::decal_draw::LARGE_TEXTURE
+        } else {
+            crate::decal_draw::SMALL_TEXTURE
+        });
+    };
+    let surface = world
+        .physics
+        .cast_ray_surface(at + normal * 0.3, -normal, 0.6)
+        .map_or(0, |h| h.3);
+    m2_engine::decals::texture_for(keys, table, surface, damage)
+}
+
+/// The facing of the gathered triangle nearest `at` (its plane's
+/// distance, `at` within its edges first).
+fn nearest_facing(found: &[(StaticKey, [Vec3; 3])], at: Vec3) -> Option<Vec3> {
+    found
+        .iter()
+        .filter_map(|(_, t)| {
+            let n = (t[1] - t[0]).cross(t[2] - t[0]).try_normalize()?;
+            let d = (at - t[0]).dot(n).abs();
+            let p = at - n * (at - t[0]).dot(n);
+            let inside = (0..3).all(|k| {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                (b - a).cross(p - a).dot(n) >= -1e-4
+            });
+            Some((n, d + if inside { 0.0 } else { 1000.0 }))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(n, _)| n)
+}
+
 fn hit_world(
     world: &mut World,
     props: &mut Props,
@@ -5589,6 +5691,7 @@ fn hit_world(
     destruction: &mut Destruction,
     combat: &mut Combat,
 ) {
+    make_decals(world, props, combat);
     // Rounds, blows and blasts wear down what they reach, each as the
     // damage table's row for it says (a café chair breaks to a clip; a
     // box or a wall takes nothing of a round); what still stands and
