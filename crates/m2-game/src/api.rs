@@ -902,6 +902,9 @@ impl CustomPursuit {
             Value::String(s) => Some(s.to_string_lossy().to_string()),
             _ => None,
         };
+        // `mlua::Integer` is i64 on the host and i32 on i686: the cast
+        // narrows on one and is a no-op on the other.
+        #[allow(clippy::unnecessary_cast)]
         let int = |v: &Value| match v {
             Value::Integer(i) => Some(*i as i32),
             Value::Number(n) => Some(*n as i32),
