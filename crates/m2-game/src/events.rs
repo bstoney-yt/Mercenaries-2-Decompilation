@@ -778,6 +778,7 @@ impl Events {
     /// game to look whether something solid stands between each and the
     /// camera.
     pub fn sight_watched(&self, world: &dyn World) -> Vec<u32> {
+        let _memo = LabelMemo::start();
         let s = self.store.borrow();
         let mut out: Vec<u32> = s
             .pending
@@ -795,6 +796,7 @@ impl Events {
     /// spawned vehicles and barrels, each adding to its points when it
     /// does), for the autoplay to know what the scripts score.
     pub fn deaths_watched(&self, world: &dyn World) -> Vec<u32> {
+        let _memo = LabelMemo::start();
         let s = self.store.borrow();
         let mut out: Vec<u32> = s
             .pending
@@ -825,6 +827,7 @@ impl Events {
     }
 
     fn boundaries_watched(&self, world: &dyn World, mode: &str) -> Vec<u32> {
+        let _memo = LabelMemo::start();
         let s = self.store.borrow();
         let mut out: Vec<u32> = s
             .pending
@@ -1602,17 +1605,26 @@ impl LabelIndex {
 
 /// Keeps a [`LabelIndex`] while it lives. Only for while the world is
 /// borrowed and cannot change.
-struct LabelMemo;
+/// One started while another lives leaves that one's index in place.
+struct LabelMemo {
+    outer: bool,
+}
 
 impl LabelMemo {
     fn start() -> Self {
-        LABELLED.set(Some(None));
-        Self
+        let inner = LABELLED.with_borrow(Option::is_some);
+        if !inner {
+            LABELLED.set(Some(None));
+        }
+        Self { outer: !inner }
     }
 }
 
 impl Drop for LabelMemo {
     fn drop(&mut self) {
+        if !self.outer {
+            return;
+        }
         // An index read at a known generation is kept for the next update.
         if let Some(Some(index)) = LABELLED.take()
             && let Some(g) = index.generation
@@ -3468,5 +3480,44 @@ mod tests {
         ] {
             assert_eq!(index.labelled(expr), w.labelled(expr), "{expr}");
         }
+    }
+
+    #[test]
+    fn a_memo_started_inside_another_leaves_its_index() {
+        use crate::api::{Object, ScriptWorld};
+        let mut w = ScriptWorld::default();
+        let mut o = Object::new("x", [0.0; 3]);
+        o.labels = vec!["Tank".to_owned()];
+        w.objects.insert(3, o);
+        let outer = LabelMemo::start();
+        assert_eq!(labelled(&w, "Tank"), [3]);
+        drop(LabelMemo::start());
+        assert!(LABELLED.with_borrow(|m| matches!(m, Some(Some(_)))));
+        drop(outer);
+        assert!(LABELLED.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    fn deaths_watched_names_what_each_label_names() {
+        use crate::api::{Object, ScriptWorld};
+        let (host, events) = setup();
+        let mut w = ScriptWorld::default();
+        for (g, label) in [(3, "Tank"), (4, "Tank"), (5, "Barrel"), (6, "Crate")] {
+            let mut o = Object::new("x", [0.0; 3]);
+            o.labels = vec![label.to_owned()];
+            w.objects.insert(g, o);
+        }
+        host.lua()
+            .load(
+                "Event.Create(Event.ObjectDeath, { 'Tank' }, function() end)\n\
+                 Event.Create(Event.ObjectDeath, { 'Barrel' }, function() end)\n\
+                 Event.Create(Event.ObjectDeath, { 'Tank' }, function() end)",
+            )
+            .exec()
+            .unwrap();
+        // Read twice: the second from the index the first kept.
+        assert_eq!(events.deaths_watched(&w), [3, 4, 5]);
+        assert_eq!(events.deaths_watched(&w), [3, 4, 5]);
+        assert!(LABELLED.with_borrow(Option::is_none));
     }
 }
