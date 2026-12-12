@@ -10861,24 +10861,6 @@ pub fn is_flow_contract(id: &str) -> bool {
     m2_game::script::is_contract_module(id) && id.get(3..6) == Some("Con")
 }
 
-/// The way out of a faction HQ (from the scripts: `MrxHq` has no exit door
-/// for an outpost; she leaves when its briefing ends, which calls the HQ's
-/// `Exit` and `GlobalExit`). In the briefing's root menu
-/// (`[Briefing.RootMenuDialog]`, `Display`), the option `[Generic.Exit]`,
-/// counted from 1 as the scripts' callbacks get it. AllCon053 (nightly
-/// 2026-12-12): in the Allied outpost with her contract already on, the
-/// menu offered only `[Briefing.Shop]` and `[Generic.Exit]`.
-pub fn exit_pick(dialog: &OpenDialog) -> Option<i64> {
-    if dialog.method != "Display" || !dialog.text.contains("[Briefing.RootMenuDialog]") {
-        return None;
-    }
-    let n = dialog
-        .options
-        .iter()
-        .position(|o| o.trim() == "[Generic.Exit]")?;
-    Some(n as i64 + 1)
-}
-
 /// What a player taking a contract picks in a starter's box: in her menu
 /// (`Display`), the first option naming the title of a contract on
 /// `offered` (the HQ's reads `[yellow][shop.new] [white]"[OilCon020.Title]"`);
@@ -11409,31 +11391,6 @@ mod tests {
         let exit_only = box_of("Display", "[Briefing.RootMenuDialog]", &["[Generic.Exit]"]);
         assert_eq!(contract_pick(&exit_only, &offered), None);
         assert_eq!(contract_pick(&menu, &[]), None);
-    }
-
-    // With nothing to take, the root menu's way out is `[Generic.Exit]`
-    // (AllCon053's Allied outpost: Shop and Exit); terms boxes and other
-    // menus have none.
-    #[test]
-    fn the_root_menus_exit_is_her_way_out() {
-        let box_of = |method: &str, text: &str, options: &[&str]| OpenDialog {
-            seq: 4,
-            method: method.into(),
-            text: text.into(),
-            options: options.iter().map(|o| (*o).to_owned()).collect(),
-        };
-        let menu = box_of(
-            "Display",
-            "[Briefing.RootMenuDialog]",
-            &["[Briefing.Shop]", "[Generic.Exit]"],
-        );
-        assert_eq!(exit_pick(&menu), Some(2));
-        let terms = box_of("Scroll", "[OilCon020.Terms.Summary]", &["[Generic.Exit]"]);
-        assert_eq!(exit_pick(&terms), None);
-        let shop = box_of("Display", "[Briefing.Shop]", &["[Generic.Exit]"]);
-        assert_eq!(exit_pick(&shop), None);
-        let no_exit = box_of("Display", "[Briefing.RootMenuDialog]", &["[Briefing.Shop]"]);
-        assert_eq!(exit_pick(&no_exit), None);
     }
 
     // AllCon003: `MrxSupport.DenialMessage("medium")` for each bunker
