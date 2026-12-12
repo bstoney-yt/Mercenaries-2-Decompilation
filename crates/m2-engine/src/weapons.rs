@@ -392,6 +392,8 @@ pub struct Ammo {
     pub model: Option<u32>,
     /// It sticks where it lands (`Sticky`).
     pub sticky: bool,
+    /// Its round's `FlightNoise` ([`crate::ordnance::FlightNoise`]).
+    pub noise: Option<crate::ordnance::FlightNoise>,
 }
 
 /// How fast a round leaves a person's gun, m/s: its `Velocity` times its
@@ -1527,6 +1529,7 @@ struct Parts<'a> {
     stimulus: Table<'a>,
     links: Table<'a>,
     models: HashMap<u32, u32>,
+    noise: Table<'a>,
 }
 
 impl Parts<'_> {
@@ -1619,6 +1622,7 @@ impl Parts<'_> {
             homing,
             model: self.models.get(&id).copied().filter(|&m| m != 0),
             sticky: !self.sticky.of_template(id).is_empty(),
+            noise: crate::ordnance::FlightNoise::of(&self.noise, id),
         }
     }
 }
@@ -1636,6 +1640,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
         explosive: Table::new(db, "Explosive"),
         homing: Table::new(db, "HomingProjectile"),
         sticky: Table::new(db, "Sticky"),
+        noise: Table::new(db, "FlightNoise"),
         stimulus: Table::new(db, "Stimulus"),
         links: Table::new(db, "PhysicalLink"),
         models: db.hashes("ModelName"),
@@ -2227,6 +2232,7 @@ mod tests {
             homing: None,
             model: None,
             sticky: false,
+            noise: None,
         }
     }
 

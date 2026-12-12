@@ -2132,6 +2132,10 @@ enum Projectile {
         /// Its round's `GravityScale`: how much of the world's gravity
         /// bends its path ([`m2_engine::ordnance::step`]).
         gravity: f32,
+        /// Its round's `FlightNoise`, and the wobble it flies with once
+        /// launched ([`m2_engine::ordnance::step_wobbling`]).
+        noise: Option<m2_engine::ordnance::FlightNoise>,
+        wobble: Option<m2_engine::ordnance::Wobble>,
     },
     Grenade {
         at: Vec3,
@@ -5116,6 +5120,8 @@ impl Combat {
                     army: false,
                     round: None,
                     gravity: ammo.gravity,
+                    noise: ammo.noise,
+                    wobble: None,
                 });
                 self.effect(
                     Effect::Flash {
@@ -5462,6 +5468,8 @@ impl Combat {
             army: true,
             round,
             gravity: l.ammo.gravity,
+            noise: l.ammo.noise,
+            wobble: None,
         });
         self.effect(
             Effect::Flash {
@@ -6613,6 +6621,8 @@ impl Combat {
             army: false,
             round: None,
             gravity: self.launcher.ammo.map_or(0.0, |a| a.gravity),
+            noise: self.launcher.ammo.and_then(|a| a.noise),
+            wobble: None,
         });
         self.effect(
             Effect::Flash {
@@ -6949,6 +6959,8 @@ impl Combat {
                     army: self.crew_firing,
                     round,
                     gravity: ammo.gravity,
+                    noise: ammo.noise,
+                    wobble: None,
                 });
                 self.effect(
                     Effect::Flash {
@@ -7656,6 +7668,8 @@ impl Combat {
                 army: self.crew_firing,
                 round: None,
                 gravity,
+                noise: None,
+                wobble: None,
             });
             if let Some(v) = f.vehicles.get_mut(i) {
                 v.fired += 1;
@@ -8260,6 +8274,8 @@ impl Combat {
             army: false,
             round: None,
             gravity: ammo.gravity,
+            noise: ammo.noise,
+            wobble: None,
         });
     }
 
@@ -9037,6 +9053,7 @@ impl Combat {
             .collect();
         let scripted_mines = self.scripted_mines;
         let wires = self.wires.clone();
+        let mut seed = self.seed;
         self.projectiles.retain_mut(|p| match p {
             Projectile::Rocket {
                 at,
@@ -9052,6 +9069,8 @@ impl Combat {
                 round: _,
                 direct,
                 gravity,
+                noise,
+                wobble,
             } => {
                 // Turning after the vehicle it locked on, no faster than its
                 // turn rate; one gone, or too far off its nose, is lost and
@@ -9090,13 +9109,35 @@ impl Combat {
                         }
                     }
                 }
-                let (next, bent) = m2_engine::ordnance::step(
-                    *at,
-                    *velocity,
-                    *gravity,
-                    m2_engine::physics::WORLD_GRAVITY,
-                    dt,
-                );
+                // A round with a `FlightNoise` wobbles as it flies, its
+                // wobble drawn at its first step (its firer's stance is
+                // not passed: never crouched).
+                if let (Some(n), None) = (*noise, &wobble) {
+                    *wobble = Some(m2_engine::ordnance::Wobble::launch(
+                        n,
+                        *velocity,
+                        false,
+                        &mut || unit_random(&mut seed),
+                    ));
+                }
+                let (next, bent) = match wobble {
+                    Some(w) => m2_engine::ordnance::step_wobbling(
+                        *at,
+                        *velocity,
+                        *gravity,
+                        m2_engine::physics::WORLD_GRAVITY,
+                        dt,
+                        w,
+                        &mut || unit_random(&mut seed),
+                    ),
+                    None => m2_engine::ordnance::step(
+                        *at,
+                        *velocity,
+                        *gravity,
+                        m2_engine::physics::WORLD_GRAVITY,
+                        dt,
+                    ),
+                };
                 let step = next - *at;
                 let len = step.length();
                 let skip =
@@ -9317,6 +9358,7 @@ impl Combat {
                 true
             }
         });
+        self.seed = seed;
         for (k, (at, velocity)) in puffs.into_iter().enumerate() {
             self.effect(Effect::Smoke { at, size: 0.4 }, 0.8);
             // Rockets have no id: the k-th in flight (one at a time, as a
@@ -10412,14 +10454,13 @@ pub(crate) fn lob_round(from: Vec3, to: Vec3, speed: f32, scale: f32) -> Option<
     Some(aim(hi))
 }
 
-/// A thrown grenade's move over `dt`: the world's gravity on its
-/// velocity, then that velocity's step. A grenade is a physics prop
-/// (`Grenade Projectile`: `_PropPhysics` 8 kg, no gravity scaler; from
-/// samples), falling under the world's gravity, not flown by the ordnance
-/// step (inferred from the data).
-pub(crate) fn grenade_move(velocity: &mut Vec3, dt: f32) -> Vec3 {
-    velocity.y -= m2_engine::physics::WORLD_GRAVITY * dt;
-    *velocity * dt
+/// The next of [`Combat`]'s random numbers from `seed`, in [0, 1) (as
+/// `Combat::random`, shifted up by a half).
+fn unit_random(seed: &mut u64) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed >> 40) as f32 / (1u64 << 24) as f32
 }
 
 /// Both arcs at `speed` that lob a thrown thing from `from` down onto `to`
@@ -13079,6 +13120,7 @@ mod tests {
             max_velocity: 0.0,
             human_boost: 1.0,
             gravity: 0.0,
+            noise: None,
             damage: 30.0,
             damage_min: 0.0,
             falloff: (0.0, 0.0),
@@ -13132,6 +13174,7 @@ mod tests {
             max_velocity: 300.0,
             human_boost: 8.0,
             gravity: 0.0,
+            noise: None,
             damage: 6.0,
             damage_min: 3.0,
             falloff: (15.0, 50.0),
@@ -14141,6 +14184,7 @@ mod tests {
             max_velocity: 300.0,
             human_boost: 1.2,
             gravity: 0.0,
+            noise: None,
             damage: 6.0,
             damage_min: 3.0,
             falloff: (15.0, 50.0),
@@ -14366,6 +14410,7 @@ mod tests {
             max_velocity: 0.0,
             human_boost: 1.0,
             gravity: 0.0,
+            noise: None,
             damage: 0.0,
             damage_min: 0.0,
             falloff: (0.0, 0.0),
@@ -14454,6 +14499,7 @@ mod tests {
             homing: None,
             model: None,
             sticky: false,
+            noise: None,
         };
         let mut combat = Combat {
             carbine: Rifle {
