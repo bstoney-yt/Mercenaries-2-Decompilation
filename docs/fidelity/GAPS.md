@@ -29,8 +29,8 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: ported from the 360 (engine, gearbox, steering, tyres, springs, level speed, `_CarWheel` wheels, tanks, PIT, mass changer); mass changer as a linear correction is invented | Behavioral | P3 | Ghidra, Xenia |
 | [P2](#p2) | Explosion push ported (rigid bodies, people, wrecked vehicles); only a frag and a blast with no template push by an invented 300 | Behavioral | P3 | Footage |
-| [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
-| [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
+| [U1](#u1) | Flash renderer: census done; the movies use only what is drawn, so footage checks remain | Visual | P3 | Footage |
+| [U2](#u2) | Prompts already go to the game's widgets once its HUD runs; left in egui: the invented hijack key line and the pre-HUD stand-ins | Visual | P3 | Footage |
 | [M3](#m3) | Done: on-foot camera rig, clearance and aim assist are the 360's | Visual | P3 | Footage |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
 | [A4](#a4) | Partitions ported (`partition.rs`); layered clips and soldiers' moving aim take `UpperBody` over `LowerBody`; no twist bone in the 360 (sweeps); the waist twist is only the no-sweep fallback | Animation/movement | P2 | Data, Ghidra |
@@ -1127,7 +1127,26 @@ reported there.
 
 ### U1
 
-**Flash renderer coverage** · Visual discrepancy · P1
+**Flash renderer coverage** · Visual discrepancy · P3 (was P1)
+
+**Census (2026-12-09, `wad flashfeatures`).** The census covers every
+movie in `shell.wad` (16), `vz.wad` (64), `vz-patch.wad` (12),
+`Loading.wad` (3) and `English.wad` (none):
+
+- Blend modes: only multiply (mode 3), 115 placements. It is drawn.
+- `PlaceObject3` filters: none.
+- Morph shapes: 404, with 3,977 placements that set a ratio. They are
+  drawn at their ratio (`player.rs` `morphed`).
+- Gradient fills: drawn from the game's gradient textures
+  (`flash/gradient.rs`).
+- Gradient strokes (a `DefineShape4` line style with a gradient fill,
+  drawn in its first colour): none in any movie, shapes and morph shapes
+  alike (counted 2026-12-10 by instrumenting the line-style reader for
+  `flashfeatures`; not committed).
+
+So the features this entry listed as missing are either drawn or unused.
+What remains is a footage comparison of the menus. The text below is the
+entry as first written.
 
 1. **Original:** Recovered data: the menu, pause, loading, PDA and HUD
    pop-up movies themselves, which we parse and run. We haven't yet
@@ -1160,7 +1179,24 @@ reported there.
 
 ### U2
 
-**Prompts and loading lines in our own text** · Visual discrepancy · P1
+**Prompts and loading lines in our own text** · Visual discrepancy · P3 (was P1)
+
+**Recheck (2026-12-09, from the code).** Once the game's HUD runs, the
+use prompt goes to its `Context Action Text` widget
+(`action_prompt.rs`), and the tutorial box, objectives, fanfare and
+markers are the HUD's own. egui text then remains only for these:
+
+- The keyboard's key line under the hijack arrow (`ui.rs` `hijack_keys`).
+  It was added after playtest 12 and is invented. The game's own HUD
+  script (`MrxGuiHudActionHijack.ShowButton`) shows, without a pad, the
+  PC set of pictures (`_ControllerSpriteTextureMapping`:
+  `icon_hijack_button_A` and the others) and writes no key names (from
+  samples). Whether those pictures name keys is not checked; it needs
+  footage.
+- Stand-ins drawn before the HUD's scripts start (loading, the free
+  camera), and the developer overlays.
+
+The text below is the entry as first written.
 
 1. **Original:** Recovered data: the game's prompt strings (for example
    `Hijack %s`), its button-glyph page, and the loading screen's hints and
