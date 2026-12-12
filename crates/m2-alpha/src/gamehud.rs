@@ -773,6 +773,9 @@ const DEFAULT_RANGE: f32 = 150.0;
 pub struct HudState {
     /// Screen size in points.
     pub size: [f32; 2],
+    /// The road graph her GPS route is searched on (none before the
+    /// world is there).
+    pub road_graph: Option<std::sync::Arc<m2_engine::gps_route::RoadGraph>>,
     /// The pad's (or the touch controls') left stick, x right and y up,
     /// for the PDA's map.
     pub stick: [f32; 2],
@@ -1211,6 +1214,7 @@ impl HudState {
             sea_level: game.scene.world.as_ref().map(|w| w.settings.sea_level),
             saving: game.save_icon > 0.0,
             hero: Some((game.scene.hero, game.combat.max_hp)),
+            road_graph: game.road_graph(),
             binoculars: game.walking().and_then(|p| {
                 let scope = p.scope.map(|b| (b.zoom(), true));
                 p.binoculars
@@ -2368,6 +2372,12 @@ const RETICLE_STEP: f32 = 0.002;
 
 struct Thread {
     mission: Mission,
+    /// The GPS destination the map's beacon set (x, z), and her route
+    /// there ([`m2_engine::gps_route`]).
+    gps_dest: Option<[f32; 2]>,
+    gps: m2_engine::gps_route::GpsRoute,
+    /// The destination was cleared: the map's line goes.
+    gps_cleared: bool,
     /// The hero its player was last made ([`HudState::hero`]).
     hero: Option<Hero>,
     assets: AssetSource<BufReader<File>>,
@@ -2576,6 +2586,9 @@ impl Thread {
     ) -> Self {
         Self {
             mission,
+            gps_dest: None,
+            gps: m2_engine::gps_route::GpsRoute::default(),
+            gps_cleared: false,
             hero: None,
             assets,
             language,
@@ -2822,6 +2835,7 @@ impl Thread {
             // (`topbar`'s `onMove`/`onDown`, the map's on `_level1`).
             self.mouse(PDA_MOVIES[0], state, &mut log);
         }
+        self.gps_line(state, &mut log);
         self.play_flash(dt, &mut log);
         self.pause_answers(&mut log);
         let Some(screen) = gui_runtime::screen(self.mission.lua()) else {
@@ -3837,6 +3851,11 @@ impl Thread {
                     log.push(format!(
                         "flash: widget {id}: {command}({arg}): the GPS beacon"
                     ));
+                    self.gps_dest = parse_pair(&arg)
+                        .filter(|_| command == "destinationMarker")
+                        .map(|[x, z]| [x as f32, z as f32]);
+                    self.gps = m2_engine::gps_route::GpsRoute::default();
+                    self.gps_cleared = self.gps_dest.is_none();
                 }
                 Ok(false) => {
                     log.push(format!(
@@ -3850,6 +3869,55 @@ impl Thread {
                 }
                 Err(e) => log.push(format!("flash: widget {id}: {command}: {e}")),
             }
+        }
+    }
+
+    /// Her GPS route to the beacon on the map movie (from the 360 code,
+    /// 0x82439930, 0x82260278, 0x82388870): searched along the roads
+    /// again once she or the beacon has moved 1 m, and when its trail
+    /// changes the map gets `removeGPS` and a `GPSsystem` per line
+    /// ([`m2_engine::gps_route`]); a cleared beacon's line goes.
+    fn gps_line(&mut self, state: &HudState, log: &mut Vec<String>) {
+        let mut calls: Vec<Vec<avm1::Value>> = Vec::new();
+        if std::mem::take(&mut self.gps_cleared) {
+            calls.push(Vec::new());
+        }
+        if let (Some([x, z]), Some(graph), Some(at)) =
+            (self.gps_dest, &state.road_graph, state.position)
+        {
+            let to = m2_math::glam::Vec3::new(x, 0.0, z);
+            if self.gps.update(graph, at.into(), to) {
+                calls.push(Vec::new());
+                let lines = self.gps.trail.lines();
+                log.push(format!(
+                    "gps: route of {} points, {} lines to the map",
+                    self.gps.trail.points.len(),
+                    lines.len()
+                ));
+                for (first, [x1, z1, x2, z2]) in lines {
+                    calls.push(vec![
+                        avm1::Value::Bool(first),
+                        avm1::Value::Number(x1.into()),
+                        avm1::Value::Number(z1.into()),
+                        avm1::Value::Number(x2.into()),
+                        avm1::Value::Number(z2.into()),
+                    ]);
+                }
+            }
+        }
+        if calls.is_empty() {
+            return;
+        }
+        let Some(m) = self.flash.values_mut().find(|m| m.swf == PDA_MOVIES[1]) else {
+            return;
+        };
+        for args in calls {
+            let name = if args.is_empty() {
+                "removeGPS"
+            } else {
+                "GPSsystem"
+            };
+            m.rt.call(name, &args);
         }
     }
 

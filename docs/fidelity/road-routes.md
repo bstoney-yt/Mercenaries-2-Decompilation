@@ -155,7 +155,7 @@ gone, `SpawnFade_Finish` 0x82261E80 sets opacity 1 and drops the entry.
 | What | 360 | Rust |
 |---|---|---|
 | Routes for vehicles | A* over road junctions, cost by road type, \|dx\|+\|dz\| estimate | grid search over the ground (`route.rs`) |
-| GPS route | road route from her to the destination (Inferred) | destination only (`gamehud.rs`) |
+| GPS route | road route from her to the destination; 0x82439930 searches it, 0x82260278 hands it to the map | ported (`m2-engine` `gps_route.rs`): the A*, the way back, the end roads, the roads' points, the trail and the map's lines; the edge cost is the road path's length (Inferred: its float +0x38, which `Mover_FollowRoute` 0x822C1240 takes 1 over as a fraction a metre). Not traced: the end trims in `RoadRoute_BuildPoints` (0x8243E500, 0x8225F338) |
 | New vehicle | fades in over 0.75 s | appears at once |
 | Spawn rings | seeded from probes 100-200 m ahead, ±30° | rings from the road she was last on (`roads.rs`, invented) |
 | Dynamic roads | built from hardpoints, ends +4 m | not found |

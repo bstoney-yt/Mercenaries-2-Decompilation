@@ -41,7 +41,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
 | [U3](#u3) | Movie fit is the 360's "exact fit" for every movie, loading screen included (2026-12-10); left: a play check at other ratios | Visual | P3 | Footage |
 | [U4](#u4) | Native HUD text animation and clock wipes drawn whole | Visual | P2 | Data, footage |
-| [U5](#u5) | PDA buttons and mouse clicks not reaching the PDA in play (last audited 2026-10-21) | Functional bug | P2 | Play check |
+| [U5](#u5) | Routed in code (2026-12-12): live keys, the pad's buttons, sticks and held-direction repeat, and the mouse reach the PDA's movies; left: a play check | Functional bug | P3 | Play check |
 | [A8](#a8) | Decoder residuals: wavelet seam steps on 14 clips, unknown header fields | Visual | P3 | Data, Ghidra |
 | [P5](#p5) | Collision materials: friction and restitution per surface not read | Behavioral | P3 | Data, Ghidra |
 | [P6](#p6) | Projectile guidance law and drag not established from code (expiry ported: the world box) | Behavioral | P3 | Ghidra |
@@ -142,7 +142,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | claude/reward-pins (payouts) | Payouts pinned (`m2-game` example `rewards`); retry by the headless retry drivers |
 | 35 | Soft contacts (0.003, 10.0) | Row 20 | #1155; #1312 | Done: vehicles in leaves (#1155); layer 22 is a phantom box and layer 0 unused by templates (#1312); the proxy's impact list moved to row 38 |
 | 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
-| 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | #1103 (report comment) | Doc fix open; HUD pop-ups open |
+| 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | report comment on main (`report.rs`); pop-ups: Xenia read | Comment done; the session byte 0x82DE698C is a Xenia read, left to the Xenia thread |
 | 38 | A person's proxy's contact list: 0x82176830 (inferred the character proxy's contact-added callback; its vtable 0x820C8040 also holds 0x82175CF8, which runs the proxy step 0x8217E9D8) records 0x30-byte entries through 0x826191F0 for leaves, type-1 objects and property-0x2005 boxes | [contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md) | #1324 | Done: the list is the proxy step's own point collector (0x8217E9D8 sorts it, 0x826192D8, and adds it to its manifold, 0x8268DFA8); the alpha's controller collects the same surfaces. The 33 pushed bodies a step cap is not ported |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
@@ -1336,6 +1336,14 @@ entry is kept for its history.
    scripts' error count (0 today on the first mission) as the guard.
 
 ### U5
+**Update 2026-12-12 (from the code).** In play, with the PDA up, the
+keyboard's keys go to its movies (`gamehud.rs`, the PDA, fanfare, pause
+and store get `state.keys`), the pad's buttons and sticks as the 360's
+key table (`pad.rs` `PDA_BUTTON_KEYS`, `PDA_STICK_KEYS`), held arrows and
+left stick letters repeating as the 360's GUI layer repeats them
+(`KeyRepeat`, 0x82384A60), and the mouse to `topbar` (`mouse`). What is
+left is the play check this entry asks for. The rest of the entry is kept
+for its history.
 
 **PDA input** · Functional bug · P2
 

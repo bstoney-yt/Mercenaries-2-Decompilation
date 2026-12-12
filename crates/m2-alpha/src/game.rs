@@ -207,6 +207,9 @@ pub struct Game {
     pub paths: crate::paths::PathMoves,
     /// Traffic on the road network (`crate::roads`).
     pub roads: crate::roads::RoadTraffic,
+    /// The road graph the GPS route is searched on
+    /// ([`m2_engine::gps_route`]), made the first time it is asked for.
+    road_graph: Option<std::sync::Arc<m2_engine::gps_route::RoadGraph>>,
     /// With `M2_LIFE_CENSUS=<seconds>` (or `--traffic`): how often to log
     /// what lives near her ([`Game::life_census`]), the seconds run and
     /// the seconds since the last.
@@ -666,6 +669,7 @@ impl Game {
             path_hints: crate::path_hints::PathHints::default(),
             paths: crate::paths::PathMoves::default(),
             roads: crate::roads::RoadTraffic::default(),
+            road_graph: None,
             census: std::env::var("M2_LIFE_CENSUS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -4674,6 +4678,47 @@ impl Game {
             player.drop_at(player.character.position);
         }
         self.on_foot = !self.on_foot;
+    }
+
+    /// The road graph of the island's roads with a lane of traffic and
+    /// their junctions ([`m2_engine::gps_route::RoadGraph::build`]), made
+    /// once the world is there. **Inferred:** a junction's road slots are
+    /// its first four roads named (the 360 reads its first four slots;
+    /// the index keeps the named ones of six).
+    pub fn road_graph(&mut self) -> Option<std::sync::Arc<m2_engine::gps_route::RoadGraph>> {
+        use m2_engine::gps_route::{JunctionIn, RoadGraph, RoadIn};
+        if self.road_graph.is_none() {
+            let index = &self.scene.world.as_ref()?.index;
+            let roads: Vec<RoadIn> = index
+                .roads
+                .iter()
+                .map(|r| RoadIn {
+                    entity: r.entity,
+                    ends: r.ends,
+                    points: r.points.clone(),
+                    open: r
+                        .lanes
+                        .is_some_and(|l| !l.traffic(r.width / 2.0).is_empty()),
+                })
+                .collect();
+            let junctions: Vec<JunctionIn> = index
+                .junctions
+                .iter()
+                .map(|j| JunctionIn {
+                    entity: j.entity,
+                    at: j.position,
+                    roads: j.ports.iter().map(|p| p.0).collect(),
+                })
+                .collect();
+            let graph = RoadGraph::build(&roads, &junctions);
+            eprintln!(
+                "gps: road graph of {} junctions and {} roads",
+                graph.nodes.len(),
+                graph.edges.len()
+            );
+            self.road_graph = Some(std::sync::Arc::new(graph));
+        }
+        self.road_graph.clone()
     }
 
     pub fn walking(&self) -> Option<&crate::player::Player> {
