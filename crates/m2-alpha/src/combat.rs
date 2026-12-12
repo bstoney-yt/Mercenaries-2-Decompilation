@@ -2648,9 +2648,12 @@ pub struct Combat {
     /// The game's damage table: what each kind of round and blast does to
     /// people and vehicles.
     pub damage_table: Option<DamageTable>,
-    /// Bullet marks and scorches cut into the world
+    /// The decal manager's decals cut into the world
     /// ([`m2_engine::decals`]; made in [`crate::game`]'s `hit_world`).
     pub decals: m2_engine::decals::Decals,
+    /// Started window spawners' decals to cut: spawn place, rotation and
+    /// owner entity ([`m2_engine::decals::window_decal`]).
+    pub window_decals: Vec<(Vec3, m2_math::glam::Quat, u32)>,
     /// The loose pieces' `Crusher` `DamageModifier`s as first asked
     /// ([`Combat::limp_crushes`]; 1 for a piece that has none).
     pub debris_crushers: std::collections::HashMap<m2_engine::DebrisId, f32>,
@@ -3193,6 +3196,7 @@ impl Default for Combat {
             gl: Rifle::launcher(Weapon::GrenadeLauncher),
             damage_table: None,
             decals: Default::default(),
+            window_decals: Vec::new(),
             debris_crushers: std::collections::HashMap::new(),
             particle_table: None,
             bumping: Default::default(),

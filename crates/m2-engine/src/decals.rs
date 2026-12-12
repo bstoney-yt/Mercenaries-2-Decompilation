@@ -1,61 +1,63 @@
-//! Decals: bullet marks and scorches cut from the world's own triangles.
+//! Decals: marks cut from the world's own triangles by the 360's decal
+//! manager (0x82C2A56C), which holds spawner and object ground decals.
+//!
+//! **Not bullet holes or blast scorches.** From the 360 code: the
+//! manager's only insert is `Decal_Project` (0x821E59A8), and its three
+//! callers are a spawner starting (`Spawner_StartEffect` 0x82240118, see
+//! [`window_decal`]), a per-object height decal (0x82292AE8, from the
+//! world gather 0x82282530) and objects flagged in their +0x9C bits
+//! (0x82296940). No weapon, projectile-hit or explosion function calls
+//! it, and in Xenia the manager's lists stayed empty through five rifle
+//! bursts and a grenade. A round's or blast's mark on the 360 is its
+//! impact effect's own particles (the effect templates, spawned through
+//! 0x82409B38), which `m2-alpha` already throws up by surface.
 //!
 //! From the 360 code (the research thread's vfx map, `docs/fidelity/vfx.md`,
 //! and its decal-table answer):
 //!
-//! - **The box** (`Decal_Project` 0x821E59A8): built from the hit point
-//!   and the surface's normal. Nothing is cut where the struck object has
-//!   a `DisableDecals` component.
+//! - **The box** (`Decal_Project` 0x821E59A8): built from a point and a
+//!   direction. Nothing is cut where the object has a `DisableDecals`
+//!   component.
 //! - **The kind** sets the box's half-extent and its list ([`kind_of`]):
 //!   `Rocket`, `Explosion`, `RocketLarge` or `ExplosionLarge` 3.0 in the
 //!   large list; `WindowSpawner` (0x9620FEB7) 0.9, large; anything else
-//!   (a bullet) 0.16 in the small list. The box's size comes from these,
-//!   not from the decal record's own numbers.
-//! - **Which decal**: the struck surface's word (`CONCRETE`, `WOOD`, ...)
-//!   by the hit's damage key in the surface-by-damage table (the key
-//!   tables' kind 5, reader 0x821AF2F0, lookup 0x82398A20; a surface or
-//!   damage key the table lacks finds its first row or column) names a
-//!   record of the decal table (`decaltable`, reader 0x821AD850, lookup
-//!   0x821AD7C8), which gives the texture ([`DecalKeys`], [`DecalTable`]).
-//!   A cell of 0 makes no decal.
+//!   0.16 in the small list.
+//! - **Which decal**: the surface's word (`CONCRETE`, `WOOD`, ...) by the
+//!   kind in the surface-by-damage table (the key tables' kind 5, reader
+//!   0x821AF2F0, lookup 0x82398A20; a key the table lacks finds its first
+//!   row or column) names a record of the decal table (`decaltable`,
+//!   reader 0x821AD850, lookup 0x821AD7C8), which gives the texture
+//!   ([`DecalKeys`], [`DecalTable`]). A cell of 0 makes no decal.
 //! - **At most 2 small decals a frame** (counter 0x82C2A5C0).
 //! - **How many each list keeps** ([`Decals::frame`]): the manager
-//!   (0x82C2A56C, `DecalMgr_FrameUpdate` 0x821E6590) trims each list
-//!   once a frame (`DecalMgr_Expire` 0x821E7960), oldest first: down to
-//!   [`LIST_CAP`] decals, then on while its decals' total area is
-//!   [`AREA_BUDGET`] m² or more or their total bytes [`BYTE_BUDGET`] or
-//!   more. A decal's area is half the cross product of each of its
-//!   triangles, summed, and its bytes 84 a triangle (three 28-byte
-//!   vertices) (record +0x554, +0x558, set by 0x821EA1B0). Both lists
-//!   take the same limits. Decals have no lifetime and no fade: a trimmed
-//!   one goes at once. Only a low blast's ground marks are timed.
+//!   (`DecalMgr_FrameUpdate` 0x821E6590) trims each list once a frame
+//!   (`DecalMgr_Expire` 0x821E7960), oldest first: down to [`LIST_CAP`]
+//!   decals, then on while its decals' total area is [`AREA_BUDGET`] m²
+//!   or more or their total bytes [`BYTE_BUDGET`] or more. A decal's area
+//!   is half the cross product of each of its triangles, summed, and its
+//!   bytes 84 a triangle (three 28-byte vertices) (record +0x554, +0x558,
+//!   set by 0x821EA1B0). Both lists take the same limits. Decals have no
+//!   lifetime and no fade: a trimmed one goes at once.
 //! - **At most 500 triangles a part** (`Decal_ClipToPart` 0x821E4F40).
-//! - **Ground marks under a low blast** (`Explosion_GroundMarks`
-//!   0x82292AE8): within its size of what is under it, three marks with
-//!   `k = 1 - min(1, 0.25 height / size)`: 0.4 for 10 s over 8k m, 0.2
-//!   for 5 s over 6k m, 0.1 for 2.5 s over 4k m ([`ground_marks`]).
-//!   Higher, the explosion's own decal kind is cut where it struck.
 //!
-//! From the data: the decal table's 33 records (21 bullet marks of
-//! 0.08 x 0.08 x 0.02, 12 large of 3 x 3 x 0.3, each with its textures);
-//! the two surface-by-damage tables (kind 5, 34 surfaces by 8 damage
-//! keys; kind 6, 30 by 9, naming the bullet marks' second textures).
+//! From the data: the decal table's 33 records (21 small marks of 0.08 x
+//! 0.08 x 0.02, 12 large of 3 x 3 x 0.3, each with its textures); the two
+//! surface-by-damage tables (kind 5, 34 surfaces by 8 damage keys; kind
+//! 6, 30 by 9).
 //!
 //! Inferred or invented here:
 //!
 //! - Only the kind 5 table is used; what picks kind 6 instead is open.
-//! - A ground mark takes the `Explosion` cell for the surface under it,
-//!   and its radius for its half-extent.
-//! - Inferred: a decal the trim flags is gone that frame (the 360 flags
-//!   it and frees it at the next frame's `DecalMgr_Age`). A
-//!   ground mark's first number is taken as its opacity, fading out over
-//!   its seconds.
-//! - Only triangles facing the decal's normal are cut, and the cut lies
-//!   [`LIFT`] off them.
+//! - A decal the trim flags is gone that frame (the 360 flags it and
+//!   frees it at the next frame's `DecalMgr_Age`).
+//! - Only triangles facing the decal are cut, and the cut lies [`LIFT`]
+//!   off them.
 //! - The records' own sizes, their last three words (0 and two record
 //!   keys) and their second texture are not used.
+//! - Not ported: the other two callers (0x82292AE8's per-object height
+//!   decal, 0x82296940's flagged objects).
 
-use m2_math::glam::Vec3;
+use m2_math::glam::{Quat, Vec3};
 
 /// Triangles gathered from one part, at most.
 pub const PER_PART: usize = 500;
@@ -108,31 +110,26 @@ pub fn kind_of(key: u32) -> Kind {
     }
 }
 
-/// A ground mark under a blast: its opacity, seconds and radius.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GroundMark {
-    pub strength: f32,
-    pub seconds: f32,
-    pub radius: f32,
-}
+/// Where a spawner's start puts its `WindowSpawner` decal's centre, in
+/// the spawner's frame: 0.25 across and 1.4 up (the floats at 0x820DABDC
+/// and 0x820F8C94).
+pub const WINDOW_OFFSET: Vec3 = Vec3::new(0.25, 1.4, 0.0);
 
-/// The three ground marks of a blast `height` metres over what is under
-/// it, of size `size`; none when it is as high as its size or higher.
-pub fn ground_marks(height: f32, size: f32) -> Option<[GroundMark; 3]> {
-    if size <= 0.0 || height >= size {
-        return None;
-    }
-    let k = 1.0 - (0.25 * height.max(0.0) / size).min(1.0);
-    let mark = |strength, seconds, r: f32| GroundMark {
-        strength,
-        seconds,
-        radius: r * k,
-    };
-    Some([
-        mark(0.4, 10.0, 8.0),
-        mark(0.2, 5.0, 6.0),
-        mark(0.1, 2.5, 4.0),
-    ])
+/// A spawner's `WindowSpawner` decal ([`ODD_KIND`]) as its start places it:
+/// the centre and the direction it is cast along, for a spawn place `at`
+/// turned by `rotation`.
+///
+/// From the 360 code (`Spawner_StartEffect` 0x82240118, run when a
+/// spawner's start delay ends): a spawner whose live flags byte +0x93
+/// has bit 0x40 set casts one decal of kind 0x9620FEB7 through
+/// `Decal_Project` 0x821E59A8, unless its owner object has the component
+/// 0x9FA60C2C in store 0x83653C4C. The bit is the record's word at 104
+/// being non-zero (`Spawner_InitFromRecord` 0x82242048), the field the
+/// alpha reads as `rise_in`. The centre is the spawn place plus
+/// [`WINDOW_OFFSET`] turned by its rotation (0x82855A48); the direction is
+/// the rotation's own z axis (0x82855FB8).
+pub fn window_decal(at: Vec3, rotation: Quat) -> (Vec3, Vec3) {
+    (at + rotation * WINDOW_OFFSET, rotation * Vec3::Z)
 }
 
 /// A vertex of a cut decal: where, and where on its texture.
@@ -574,36 +571,19 @@ mod tests {
     }
 
     #[test]
-    fn a_low_blast_leaves_three_ground_marks() {
-        let m = ground_marks(0.0, 4.0).unwrap();
-        assert_eq!((m[0].strength, m[0].seconds, m[0].radius), (0.4, 10.0, 8.0));
-        assert_eq!((m[2].seconds, m[2].radius), (2.5, 4.0));
-        let half = ground_marks(2.0, 4.0).unwrap();
-        assert!((half[0].radius - 8.0 * 0.875).abs() < 1e-5);
-        assert!(ground_marks(4.0, 4.0).is_none());
-        let mut d = Decals::default();
-        d.keep(
-            kind_of(m2_assets::name_hash("Explosion")),
-            Decal {
-                vertices: vec![
-                    DecalVertex {
-                        at: Vec3::ZERO,
-                        uv: [0.0; 2]
-                    };
-                    3
-                ],
-                texture: 0,
-                strength: 0.4,
-                fade: Some((10.0, 10.0)),
-            },
-        );
-        d.frame(5.0);
-        assert!((d.large[0].alpha() - 0.2).abs() < 1e-5);
-        d.frame(5.1);
-        assert!(d.large.is_empty());
+    fn a_window_spawner_casts_its_decal_from_over_its_spawn_place() {
+        // Unturned: 0.25 across and 1.4 up, cast along +z.
+        let (at, dir) = window_decal(Vec3::new(10.0, 2.0, -3.0), Quat::IDENTITY);
+        assert!((at - Vec3::new(10.25, 3.4, -3.0)).length() < 1e-5, "{at}");
+        assert!((dir - Vec3::Z).length() < 1e-6);
+        // A quarter turn about up carries the offset and the direction
+        // round with it.
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let (at, dir) = window_decal(Vec3::ZERO, turn);
+        assert!((at - Vec3::new(0.0, 1.4, -0.25)).length() < 1e-5, "{at}");
+        assert!((dir - Vec3::X).length() < 1e-5, "{dir}");
     }
-    // The tables' layouts: a decal table of one record and a 2 x 2
-    // surface-by-damage table, its first row and column the stand-ins.
+
     #[test]
     fn the_tables_name_a_texture_by_surface_and_damage() {
         let mut d = vec![0u8; 0x28];

@@ -6579,6 +6579,10 @@ pub struct People {
     pub squads: HashMap<u32, m2_engine::population::Squad>,
     /// The squad each `SpawnerType` 3 spawner picked for the one it sent.
     squad_picks: HashMap<u32, u32>,
+    /// Spawners started this step whose record sets word 104: their spawn
+    /// place, rotation and owner, for their `WindowSpawner` decal
+    /// ([`m2_engine::decals::window_decal`]; the game drains it).
+    pub window_decals: Vec<(Vec3, Quat, u32)>,
     /// The pick decks (modes 2 to 4): per owner (`false`) or per list
     /// (`true`).
     decks: HashMap<(bool, u32), Option<m2_engine::spawner_look::Deck>>,
@@ -10691,7 +10695,17 @@ impl People {
                     }
                     self.stop_spawner(id);
                 }
-                Look::Started | Look::Wait => {}
+                // The start delay ended: a spawner whose record sets word
+                // 104 casts its `WindowSpawner` decal (`Spawner_StartEffect`
+                // 0x82240118). Its start template is not spawned yet.
+                Look::Started => {
+                    if rules.looks.rise_in {
+                        let rotation = hardpoint.flatten().map_or(s.rotation, |(_, q)| q);
+                        let owner = self.owner_of(id);
+                        self.window_decals.push((place, rotation, owner));
+                    }
+                }
+                Look::Wait => {}
             }
         }
         self.owners = owners;
