@@ -190,8 +190,8 @@ pub struct Rifle {
     /// How it sets her camera (`HumanCameraModifier`), if its template
     /// says.
     pub camera: Option<m2_engine::weapons::CameraFeel>,
-    /// Its scope's least and most magnification (`WeaponScope`).
-    pub scope: Option<(f32, f32)>,
+    /// Its scope's zoom (`WeaponScope`).
+    pub scope: Option<m2_engine::binocular_camera::ZoomParams>,
     /// How soldiers rate it, carried (`WeaponHint`), if its template says.
     pub hint: Option<m2_engine::weapons::FireHint>,
 }
@@ -397,12 +397,16 @@ fn crew_holds(unseen: f32) -> bool {
     unseen < CREW_LOST
 }
 
+/// A round's `HomingProjectile`: turn rate and widest angle (degrees),
+/// proximity radius (metres).
+type HomingRecord = (f32, f32, f32);
+
 /// Vehicle `v`'s armed seat `seat`'s wire-guided weapon, if one: its
 /// `HomingWeapon` record and its round's `HomingProjectile`.
 fn tow_of(
     v: &crate::scene::ParkedVehicle,
     seat: usize,
-) -> Option<(m2_engine::weapons::Seeker, Option<(f32, f32)>)> {
+) -> Option<(m2_engine::weapons::Seeker, Option<HomingRecord>)> {
     let &mount = armed_seats(v).get(seat)?;
     v.spec
         .armed
@@ -555,14 +559,6 @@ const GUNNER_RANGE: f32 = 80.0;
 /// whatever its `Hearing`. Here d is from where the shot was fired, which is
 /// never nearer than its line (the line isn't ported).
 const ALERT_RANGE: f32 = 120.0;
-/// Gunfire startles those this close, metres: the same hearing pass
-/// (0x822FA410) posts message 0x87BE5457 to every mind that hears the shot
-/// louder than 0.5 (0x820D9EDC), that is within 30 m (`30 / (d + 30)`).
-/// Inferred: that civilians run on it (its handler is not traced).
-const PANIC_RANGE: f32 = 30.0;
-/// A blast sends civilians this close running (invented: the blasts'
-/// startle is not traced).
-const BLAST_PANIC_RANGE: f32 = 40.0;
 /// A shot's loudness to a mind (0x822FA410), for [`ALERT_RANGE`].
 #[cfg(test)]
 fn shot_loudness(d: f32) -> f32 {
@@ -800,6 +796,51 @@ pub const COLLAPSE_WAYS: [Vec3; 8] = [
     Vec3::new(-0.707, 0.0, -0.707),
 ];
 
+/// Where a soldier's rocket leaves his launcher `l`.
+///
+/// From the 360 code: a shot starts at its weapon's fire node
+/// (`Gun_ShotLoop` 0x82283A10 → 0x8227F698: the weapon record's +0x34,
+/// placed on the weapon's skeleton by 0x8241E538), a frame that would
+/// otherwise fall back to the holder's own transform. Here that node is
+/// the launcher model's muzzle marker ([`MUZZLE`]), the model held as
+/// his gun is ([`Arsenal::in_hand`]). Invented: with no model to hold,
+/// from over his shoulder (his chest and 0.4 m), as before.
+pub fn npc_launcher_muzzle(
+    arsenal: &Arsenal,
+    n: &crate::npc::Npc,
+    l: &m2_engine::weapons::NpcLauncher,
+) -> Vec3 {
+    let shoulder = n.chest() + Vec3::Y * 0.4;
+    let (nodes, _) = n.rig.posed();
+    let held = Held {
+        body: n.model_matrix(),
+        nodes: &nodes,
+        grip: (n.hand, n.attach),
+        two_handed: n.rig.two_handed,
+    };
+    launcher_muzzle(arsenal, l.model, &held).unwrap_or(shoulder)
+}
+
+/// A person holding a weapon: drawn at `body`, posed `nodes`, their right
+/// hand and its attach point, and whether both hands hold it.
+pub struct Held<'a> {
+    pub body: Mat4,
+    pub nodes: &'a [Mat4],
+    pub grip: (Option<usize>, Option<usize>),
+    pub two_handed: bool,
+}
+
+/// The muzzle of launcher model `model` (else the RPG's) as `held` holds
+/// it, if the arsenal has one and it can be placed in the hands.
+fn launcher_muzzle(arsenal: &Arsenal, model: Option<u32>, held: &Held<'_>) -> Option<Vec3> {
+    let w = model
+        .and_then(|h| arsenal.by_model.get(&h))
+        .or(arsenal.rpg.as_ref())?;
+    arsenal
+        .in_hand(w, held.body, held.nodes, held.grip, held.two_handed)
+        .map(|m| m.transform_point3(w.muzzle))
+}
+
 /// The line an AI crew's TOW wire is asked along: where its mount's gun
 /// is and the way it points, as it is laid now.
 ///
@@ -907,10 +948,11 @@ pub const COLLAPSE_REACH: f32 = 10.0;
 /// (0x820CC0D4, 0x823977C8).
 pub const COLLAPSE_DAMAGE: f32 = 300.0;
 
-/// The `MaxForce` the blasts without a template (the alpha's own and the
-/// scripted bombs) throw people with: that of most of the game's
-/// explosions (`fx_Explosion_Large`, `Explosion (Small)`, ...: 300).
-/// Invented: these blasts are not the game's.
+/// The `MaxForce` a blast throws people with when no template's is read
+/// (a frag, which pushes with its blast, and a blast whose template the
+/// data lacks): that of most of the game's explosions
+/// (`fx_Explosion_Large`, `Explosion (Small)`, ...: 300). Invented: with
+/// the install's data every other blast throws by its own.
 const UNTEMPLATED_FORCE: f32 = 300.0;
 /// How hard a rifle round shoves the one it kills, m/s.
 const SHOT_PUSH: f32 = 2.0;
@@ -2031,10 +2073,11 @@ pub enum Flying {
 }
 
 /// Something that happened to her worth a word from her.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Remark {
-    /// She killed someone.
-    Kill,
+    /// She killed someone: the words true of them, as her victim
+    /// ([`crate::npc::People::victim_words`]), when known.
+    Kill(Vec<u32>),
     /// She wrecked a vehicle.
     Wreck,
     /// She was hit.
@@ -2127,6 +2170,13 @@ enum Projectile {
         /// has no blast (a chain cannon's or deck cannon's round: no
         /// `Explosive` reached from it, so the 360 makes no area damage).
         direct: f32,
+        /// Its round's `GravityScale`: how much of the world's gravity
+        /// bends its path ([`m2_engine::ordnance::step`]).
+        gravity: f32,
+        /// Its round's `FlightNoise`, and the wobble it flies with once
+        /// launched ([`m2_engine::ordnance::step_wobbling`]).
+        noise: Option<m2_engine::ordnance::FlightNoise>,
+        wobble: Option<m2_engine::ordnance::Wobble>,
     },
     Grenade {
         at: Vec3,
@@ -2161,6 +2211,11 @@ enum Projectile {
         velocity: Vec3,
         flown: f32,
         blast: Option<Blast>,
+        /// Its round's `GravityScale`, flown by the 360's ordnance step
+        /// ([`m2_engine::ordnance::step`]); `None` for a bomb let go from a
+        /// bay, which falls freely (inferred: the bay's `Bomb` template has
+        /// a scale of 0 and no speed, so the step would hold it still).
+        gravity: Option<f32>,
     },
     /// A thrown charge or mine: it sticks where it lands (C4) or lies
     /// there; C4 waits for the detonator (or its timer), a mine arms after
@@ -2319,6 +2374,20 @@ pub struct Thrown {
     pub settled: bool,
 }
 
+/// A rider of an AI vehicle her rounds can strike ([`Combat::rider_spots`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RiderSpot {
+    pub vehicle: usize,
+    pub seat: u32,
+    /// Their seat clip's origin on the seat, with the vehicle's turn: taken
+    /// as their phantom's frame (inferred).
+    pub frame: Mat4,
+    pub hp: f32,
+}
+
+/// What `GuiReticleUpdate` multiplies the spread by (360 0x820F8C40).
+const RETICLE_SPREAD: f32 = 1.8;
+
 /// The fight's state.
 #[derive(Debug)]
 pub struct Combat {
@@ -2436,9 +2505,9 @@ pub struct Combat {
     /// Every gun's shots' sound set and muzzle flash, by template (for
     /// the guns people carry, [`arm`](Self::arm)).
     feels: std::collections::HashMap<u32, Feel>,
-    /// Every gun's round's blast and `DamageKey`, by template (a tank
-    /// gun's shell, [`arm`](Self::arm)).
-    shells: std::collections::HashMap<u32, (Option<Blast>, Option<u32>, f32)>,
+    /// Every gun's round's blast, `DamageKey`, `Damage` and `GravityScale`,
+    /// by template (a tank gun's shell, [`arm`](Self::arm)).
+    shells: std::collections::HashMap<u32, (Option<Blast>, Option<u32>, f32, f32)>,
     /// Sounds made since the last call to [`take_sounds`](Self::take_sounds).
     sounds: Vec<Sound>,
     /// Wrecks smoke: (vehicle index, seconds to the next puff).
@@ -2484,12 +2553,21 @@ pub struct Combat {
     rider_of: Option<usize>,
     /// Set while the blasts of the wreck she was put out of go off.
     spare_her: bool,
+    /// The next blast's arc and facing (degrees, a heading), for one that
+    /// reaches only ahead of it: a muzzle blast ([`Feel::flash_blast`]).
+    blast_cone: Option<(f32, f32)>,
+    /// Muzzle blasts the shots set off, to go off on the next step: each
+    /// flash's blast, the muzzle and the shot's heading.
+    muzzle_blasts: Vec<(Blast, Vec3, f32)>,
     /// Where the last one went off, and what it pushes what it breaks
     /// with, where known.
     pub last_blast: Option<Vec3>,
     pub last_push: Option<m2_engine::durability::BlastPush>,
     /// Where blasts went off in the last step.
     pub went_off: Vec<Vec3>,
+    /// Which blast each of [`went_off`](Self::went_off) was, where known
+    /// (the world wears by its template's own `Explosive` and column).
+    pub went_off_as: Vec<Option<Blasted>>,
     /// The island's explosives whose models enter a state this step, to
     /// show what it starts: (placed object, state name hash).
     pub explosive_states: Vec<(usize, u32)>,
@@ -2570,6 +2648,9 @@ pub struct Combat {
     /// The game's damage table: what each kind of round and blast does to
     /// people and vehicles.
     pub damage_table: Option<DamageTable>,
+    /// The loose pieces' `Crusher` `DamageModifier`s as first asked
+    /// ([`Combat::limp_crushes`]; 1 for a piece that has none).
+    pub debris_crushers: std::collections::HashMap<m2_engine::DebrisId, f32>,
     /// The particle table: what a hit throws up by what it struck and
     /// how ([`m2_engine::tuning::KeyTable`]).
     pub particle_table: Option<m2_engine::tuning::KeyTable>,
@@ -2608,6 +2689,14 @@ pub struct Combat {
     pub fire_held: bool,
     /// Soldiers' rounds that went on into the car she drives and hit her.
     pub into_her_car: u32,
+    /// The riders seated in AI vehicles near her, as drawn
+    /// ([`crate::hijack::Rider`]): vehicle, seat (name hash), where their
+    /// seat clip's origin is (world), and the health they have left
+    /// (their template's `Health` to start). Kept by the hijacks' seating.
+    pub rider_spots: Vec<RiderSpot>,
+    /// Riders her rounds killed since the seating last read them: vehicle
+    /// and seat. Their seat empties ([`crate::hijack::Hijacks::seat`]).
+    pub rider_kills: Vec<(usize, u32)>,
     /// A homing launcher's lock: on which vehicle, and for how long.
     pub lock: Option<(VehicleId, f32)>,
     /// In a vehicle: which of its seats with weapons she rides in (0 the
@@ -2647,6 +2736,9 @@ pub struct Combat {
     /// Homing shots fired at her vehicle once locked (soldiers' and
     /// crews'), for the `--homing-check` log.
     pub homing_fired: u32,
+    /// Homing missiles burst by their proximity radius (0x82293280), for
+    /// the `--homing-check` log.
+    pub homing_bursts: u32,
     gunner_wait: Vec<f32>,
     /// Each such gunner's fire cycle ([`gunner_pulls`]).
     gunner_cycle: Vec<m2_engine::weapons::FireCycle>,
@@ -2713,6 +2805,9 @@ pub struct Combat {
     /// Crashes this step, each where and its size
     /// ([`m2_engine::durability::crash_size`]), for the AI's stimuli.
     pub crashes: Vec<(Vec3, f32)>,
+    /// Vehicles wrecked this step, by scene number, for the AI's death
+    /// stimuli ([`crate::npc::People::vehicle_destroyed`]).
+    pub wrecked_now: Vec<usize>,
     /// Every round that struck something this tick, for its sound
     /// ([`Hit`]).
     pub hit_events: Vec<Hit>,
@@ -3058,9 +3153,12 @@ impl Default for Combat {
             launched: None,
             rider_of: None,
             spare_her: false,
+            blast_cone: None,
+            muzzle_blasts: Vec::new(),
             last_blast: None,
             last_push: None,
             went_off: Vec::new(),
+            went_off_as: Vec::new(),
             explosive_states: Vec::new(),
             struck: Vec::new(),
             picked: Picked::default(),
@@ -3091,6 +3189,7 @@ impl Default for Combat {
             rpg: Rifle::launcher(Weapon::Rpg),
             gl: Rifle::launcher(Weapon::GrenadeLauncher),
             damage_table: None,
+            debris_crushers: std::collections::HashMap::new(),
             particle_table: None,
             bumping: Default::default(),
             bumping_statics: Default::default(),
@@ -3105,6 +3204,8 @@ impl Default for Combat {
             mine_guids: std::collections::HashMap::new(),
             fire_held: false,
             into_her_car: 0,
+            rider_spots: Vec::new(),
+            rider_kills: Vec::new(),
             lock: None,
             seat: 0,
             vehicle_gun: 0,
@@ -3120,6 +3221,7 @@ impl Default for Combat {
             homing_targets: Vec::new(),
             homing_check: false,
             homing_fired: 0,
+            homing_bursts: 0,
             gunner_wait: Vec::new(),
             gunner_cycle: Vec::new(),
             gunner_pulled: Vec::new(),
@@ -3147,6 +3249,7 @@ impl Default for Combat {
             table_impacts: 0,
             contacts: Vec::new(),
             crashes: Vec::new(),
+            wrecked_now: Vec::new(),
             hit_events: Vec::new(),
             firing: 0,
             vehicle_contacts_heard: 0,
@@ -3291,6 +3394,8 @@ pub fn left_blast(db: &m2_engine::Templates, t: u32) -> Option<Blast> {
         min_damage: e.least,
         max_force: e.force,
         key: (e.kind != 0).then_some(e.kind),
+        detail: 0,
+        arc: 0.0,
     })
 }
 
@@ -3489,7 +3594,12 @@ impl Combat {
         self.shells = arms
             .weapons
             .iter()
-            .map(|(&id, w)| (id, (w.ammo.burst(), w.ammo.key, w.ammo.damage)))
+            .map(|(&id, w)| {
+                (
+                    id,
+                    (w.ammo.burst(), w.ammo.key, w.ammo.damage, w.ammo.gravity),
+                )
+            })
             .collect();
         if let Some(c) = arms.named("Carbine") {
             self.carbine = Rifle::from_spec(c);
@@ -3608,6 +3718,26 @@ impl Combat {
     }
 
     /// Her health as the health box shows it: of 100.
+    /// Her drawn weapon's spread as `GuiReticleUpdate` passes it: from the
+    /// 360 code (0x8234E060), the larger of the weapon's cone (its record's
+    /// +0x10, degrees) and its spread now (0x82282F98), in radians, times
+    /// 1.8. The rifle's cone as it stands ([`m2_engine::weapons::Feel::cone`]);
+    /// the launcher's at rest. The record's +0x10 taken as `ScatterMin`
+    /// (inferred), which the cone never falls below.
+    pub fn reticle_spread(&self) -> Option<f32> {
+        let cone = match self.weapon {
+            Weapon::Rifle => {
+                let feel = &self.rifle.feel;
+                feel.cone(self.bloom.added).max(feel.scatter_min())
+            }
+            Weapon::Rpg | Weapon::GrenadeLauncher => {
+                let feel = &self.launcher.feel;
+                feel.cone(0.0).max(feel.scatter_min())
+            }
+        };
+        Some(cone.to_radians() * RETICLE_SPREAD)
+    }
+
     pub fn hp_percent(&self) -> f32 {
         self.hp * 100.0 / self.max_hp.max(1.0)
     }
@@ -3803,9 +3933,8 @@ impl Combat {
         }
     }
 
-    /// The scope of the weapon up in her hands, if it has one: its least
-    /// and most magnification.
-    pub fn scope(&self) -> Option<(f32, f32)> {
+    /// The scope of the weapon up in her hands, if it has one: its zoom.
+    pub fn scope(&self) -> Option<m2_engine::binocular_camera::ZoomParams> {
         if self.scope_off {
             return None;
         }
@@ -4044,6 +4173,12 @@ impl Combat {
                 owner: None,
                 surface: None,
             });
+        }
+        // A flash that is a blast of its own (a tank gun's, the
+        // artillery's): it goes off at the muzzle, ahead of the shot.
+        if let Some(b) = feel.and_then(|f| f.flash_blast) {
+            self.muzzle_blasts
+                .push((b, from, m2_engine::blast_cover::heading(dir)));
         }
         match feel.and_then(|f| f.flash) {
             Some(flash) => {
@@ -4397,6 +4532,14 @@ impl Combat {
         // Civilians worn down to a casualty last frame go down now
         // (0x822D9C10), by the knockdowns' stream.
         f.people.casualties_down(&mut self.knock_rng);
+        // The guns' muzzle blasts (their flashes' own `Explosive`): each
+        // reaches only within its `Arc` of the shot's heading.
+        for (b, at, facing) in std::mem::take(&mut self.muzzle_blasts) {
+            eprintln!("blast: muzzle blast {:08x} ({} degrees)", b.template, b.arc);
+            self.blast_cone = Some((b.arc, facing));
+            self.explode_keyed(f, at, Some(b), b.key);
+            self.blast_cone = None;
+        }
         // Locked, the trigger does nothing (and a burst stops).
         let trigger = if self.fire_lock {
             Trigger {
@@ -4423,6 +4566,7 @@ impl Combat {
             self.hurt_player(f, fell.damage, None);
         }
         self.went_off.clear();
+        self.went_off_as.clear();
         self.struck.clear();
         self.part_blasts(f);
         if let Some(i) = self.wreck_due.take()
@@ -5040,12 +5184,12 @@ impl Combat {
             m2_engine::weapons::Flight::Lobbed => {
                 let goal = Self::aim_point(f.physics, f.people, f.player, None);
                 let speed = ammo.velocity.max(1.0);
-                let velocity = lob_velocity(from, goal, speed, m2_engine::physics::GRAVITY)
-                    .unwrap_or(aim * speed);
+                let velocity = lob_round(from, goal, speed, ammo.gravity).unwrap_or(aim * speed);
                 self.projectiles.push(Projectile::Round {
                     at: from,
                     velocity,
                     flown: 0.0,
+                    gravity: Some(ammo.gravity),
                     blast: ammo.burst(),
                 });
                 self.sounds.push(Sound::Lob {
@@ -5069,6 +5213,9 @@ impl Combat {
                     key: ammo.key,
                     army: false,
                     round: None,
+                    gravity: ammo.gravity,
+                    noise: ammo.noise,
+                    wobble: None,
                 });
                 self.effect(
                     Effect::Flash {
@@ -5123,7 +5270,7 @@ impl Combat {
                 Some(from + aim * d),
             )
         {
-            self.remarks.push(Remark::Kill);
+            self.remarks.push(Remark::Kill(f.people.victim_words(j)));
         }
         self.fired.rifle += 1;
         self.effect(Effect::Tracer { from, to }, 0.07);
@@ -5218,14 +5365,14 @@ impl Combat {
         // holder was within a few metres (seen in the --homing-check run:
         // no lock from 40 m, one at 7 m).
         let (lo, hi) = v.spec.bounds;
-        let at = f
-            .physics
-            .vehicle_transform(id)?
-            .transform_point3((lo + hi) * 0.5);
+        let place = f.physics.vehicle_transform(id)?;
+        let at = place.transform_point3((lo + hi) * 0.5);
         Some(crate::homing::Mark {
             id,
             at,
             radius: (hi - lo).length() * 0.5,
+            // Its box, as the 360's cone measures a target (0x822938C0).
+            shape: Some((place, lo, hi)),
             signature,
         })
     }
@@ -5356,8 +5503,8 @@ impl Combat {
     }
 
     /// A soldier's rocket from his launcher at her ([`crate::npc::Npc::launcher`]):
-    /// from over his shoulder, at its template's speed from a person's
-    /// hands, bursting as its round says. He aims at his wandered aim
+    /// from its fire node as he holds it ([`npc_launcher_muzzle`]), at its
+    /// template's speed from a person's hands, bursting as its round says. He aims at his wandered aim
     /// point ([`AimWander`]) and the rocket strays within the launcher's
     /// own cone as every gun's round does (0x82283A10, 0x822838B0). A
     /// homing one is not locked on (invented: no lock is read for
@@ -5372,7 +5519,7 @@ impl Combat {
         let Some(aim) = target else { return };
         let n = &f.people.npcs[i];
         let Some(l) = n.launcher else { return };
-        let from = n.chest() + Vec3::Y * 0.4;
+        let from = npc_launcher_muzzle(f.arsenal, n, &l);
         let distance = from.distance(aim);
         let aimed = n.aim_wander.aim(from, aim);
         let feel = l.feel;
@@ -5393,8 +5540,10 @@ impl Combat {
             .filter(|&v| v > 0.0)
             .unwrap_or(ROCKET_SPEED);
         eprintln!(
-            "rocket: a soldier fires his {:#x} at {distance:.0} m",
-            l.template
+            "rocket: a soldier fires his {:#x} at {distance:.0} m, from {:.2} m up, {:.2} m out",
+            l.template,
+            from.y - n.character.position.y,
+            (from - n.character.position).with_y(0.0).length()
         );
         let round = if homing.is_some() {
             self.scripts.fired(l.ammo.template, from)
@@ -5414,6 +5563,9 @@ impl Combat {
             key: l.ammo.key,
             army: true,
             round,
+            gravity: l.ammo.gravity,
+            noise: l.ammo.noise,
+            wobble: None,
         });
         self.effect(
             Effect::Flash {
@@ -5429,12 +5581,15 @@ impl Combat {
         });
     }
 
-    /// A soldier's grenade lobbed from over his head down onto `at` (as
-    /// hard as she throws), or as far as it goes that way.
+    /// A soldier's grenade thrown at `at` as the 360 throws one
+    /// ([`soldier_lob`]), or as far as it goes that way.
     fn npc_throw(&mut self, f: &mut Field<'_>, i: usize, at: Vec3) {
-        let n = &f.people.npcs[i];
-        let from = n.character.position + Vec3::Y * 1.8;
-        eprintln!("grenade: a soldier throws from {from:.1} at {at:.1}");
+        let feet = f.people.npcs[i].character.position;
+        // The aim's spread: a way across and how far out (two draws of the
+        // engine's generator, stream 1, 0x8215E110 and 0x8215E260).
+        let turn = self.knock_rng.unit() * std::f32::consts::TAU;
+        let r = self.knock_rng.unit();
+        let spread = Vec3::new(turn.sin(), 0.0, turn.cos()) * (r * THROW_SPREAD);
         // His grenade falls as a thrown item does (0x82299110): the world's
         // pull and its template's `GravityScale`; he aims his lob with it.
         let scale = self
@@ -5445,19 +5600,8 @@ impl Combat {
                 t.gravity_scale
             });
         let gravity = m2_engine::physics::thrown_gravity(scale);
-        // The low lob, else the high one where the low one would meet
-        // something on the way (the cover he throws from: playtest
-        // 2026-11-14's grenades went off at the throwers' feet, behind
-        // their cover, unseen), else the low one anyway.
-        let clear = |v: Vec3| arc_clear(f.physics, from, v, at, gravity);
-        let velocity = match lob_velocities(from, at, THROW, gravity) {
-            Some((low, high)) if !clear(low) && clear(high) => {
-                eprintln!("grenade: the low lob is blocked: thrown high");
-                high
-            }
-            Some((low, _)) => low,
-            None => farthest(at - from, THROW),
-        };
+        let (from, velocity) = soldier_lob(feet, at, spread, gravity);
+        eprintln!("{}", throw_line(from, at, velocity));
         // The grenade template's blast (inferred: the same `Grenade` as
         // hers); without one read, the alpha's own blast.
         let blast = self
@@ -5811,6 +5955,79 @@ impl Combat {
             f.player.character.position,
         ));
         ray_capsule(start, dir, a, seg, r).is_some_and(|s| s <= 2.0 * INTO_VEHICLE_REACH)
+    }
+
+    /// Her round that struck an AI vehicle `t` along `dir` from `from`
+    /// goes on into it and strikes a rider there, as the 360's hit does
+    /// (`Hit_Apply` 0x8228BFA8, `Hit_IntoVehicle` 0x8228BD70): a round
+    /// that goes into a vehicle of its row
+    /// ([`m2_engine::weapons::goes_into_vehicle`]; a round of no key is a
+    /// `Bullet`) is cast from 2 m before the hit to 2 m after it, and the
+    /// first rider it meets takes the same hit: `damage` (its `Damage` at
+    /// the distance, times her `HeroMultiplier`) times the damage table's
+    /// `Human` cell for its key. A rider brought to 0 is killed and their
+    /// seat empties. A rider's body is the seated phantom's capsule
+    /// ([`m2_engine::weapons::SEATED_CAPSULE`], from a Xenia runtime read)
+    /// in their seat clip's frame (inferred as the phantom's). Inferred:
+    /// their row is `Human` (their template's own `ModifierKey` isn't read
+    /// here).
+    fn round_into_riders(
+        &mut self,
+        f: &mut Field<'_>,
+        (from, dir, t): (Vec3, Vec3, f32),
+        damage: f32,
+        key: Option<u32>,
+    ) {
+        use m2_engine::weapons::{INTO_VEHICLE_REACH, goes_into_vehicle};
+        let Some((_, Some(id))) = f.physics.cast_ray_vehicle(from, dir, t + 0.05, None) else {
+            return;
+        };
+        let Some(i) = f.vehicles.iter().position(|v| v.id == Some(id)) else {
+            return;
+        };
+        if Some(i) == f.player.driving {
+            return;
+        }
+        let Some(row) = f.vehicles[i].spec.tuning.key else {
+            return;
+        };
+        let round = key.unwrap_or_else(|| m2_assets::name_hash("Bullet"));
+        if !goes_into_vehicle(round, row) {
+            return;
+        }
+        let start = from + dir * (t - INTO_VEHICLE_REACH);
+        let struck = self
+            .rider_spots
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.vehicle == i && r.hp > 0.0)
+            .filter_map(|(k, r)| {
+                let (a, seg, radius) = m2_engine::weapons::seated_capsule(r.frame);
+                let s = ray_capsule(start, dir, a, seg, radius)?;
+                (s <= 2.0 * INTO_VEHICLE_REACH).then_some((k, s))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((k, _)) = struck else {
+            return;
+        };
+        let cell = self
+            .damage_table
+            .as_ref()
+            .and_then(|tb| tb.scale(m2_assets::name_hash("Human"), round))
+            .unwrap_or(1.0);
+        let r = &mut self.rider_spots[k];
+        r.hp -= damage * cell;
+        self.hits += 1;
+        eprintln!(
+            "combat: her round goes on into vehicle {i} and hits its {:08x} rider ({:.1} left)",
+            r.seat,
+            r.hp.max(0.0)
+        );
+        if r.hp <= 0.0 {
+            self.rider_kills.push((i, r.seat));
+            self.tally.kills += 1;
+            self.remarks.push(Remark::Kill(Vec::new()));
+        }
     }
 
     /// Vehicles running into her on foot, as the 360's proxy contacts do
@@ -6289,10 +6506,99 @@ impl Combat {
         self.hurt_player_as(f, damage, from, false)
     }
 
+    /// The damage table's cell for a person struck by a loose piece: the
+    /// `Human` row (a key the table lacks finds its first row, 0x82398890)
+    /// and the first column, as the pieces' own `DamageKey` is not read
+    /// yet (inferred: debris templates name none).
+    fn human_crush_cell(&self) -> f32 {
+        let Some(t) = self.damage_table.as_ref() else {
+            return 1.0;
+        };
+        let (rows, columns) = t.keys();
+        let human = m2_assets::name_hash("Human");
+        let row = rows.iter().position(|&k| k == human).unwrap_or(0);
+        let (Some(&r), Some(&c)) = (rows.get(row), columns.first()) else {
+            return 1.0;
+        };
+        t.scale(r, c).unwrap_or(1.0)
+    }
+
+    /// Loose pieces coming down on the limp, as the 360's collision damage
+    /// has it ([`m2_engine::crush`]; 0x8228B5F0, 0x82287CF8): each new
+    /// contact of a piece with a ragdoll's bone, its size from the bone's
+    /// and the piece's masses, the piece's `Crusher` modifier standing
+    /// when it comes down onto the body; damage by the `Human` row. A
+    /// crusher's hit on her goes past her health clamp
+    /// ([`Combat::hurt_player_crushed`]); people take theirs with no
+    /// attacker of hers. A living person's body is a shape phantom on the
+    /// 360 (0x82176F38, +0x2B4) and has no such contacts. Returns each
+    /// hit: (the person, `None` for her; the damage; whether a crusher).
+    ///
+    /// `crusher_of` answers for a piece not yet in
+    /// [`debris_crushers`](Self::debris_crushers): a broken-apart or
+    /// knocked-loose prop's piece, by the template it goes as
+    /// (`Props::sent_off_as`); its answer is kept.
+    pub fn limp_crushes(
+        &mut self,
+        f: &mut Field<'_>,
+        crusher_of: impl Fn(m2_engine::DebrisId) -> Option<f32>,
+    ) -> Vec<(Option<usize>, f32, bool)> {
+        let cell = self.human_crush_cell();
+        let mut out = Vec::new();
+        for i in 0..f.people.npcs.len() {
+            let Some(id) = f.people.npcs[i].ragdoll else {
+                continue;
+            };
+            for (damage, crushed, _) in self.crush_hits(f.physics, id, &crusher_of, cell) {
+                let n = &mut f.people.npcs[i];
+                if n.alive {
+                    n.hurt_by_nobody(damage);
+                }
+                out.push((Some(i), damage, crushed));
+            }
+        }
+        if let Some(id) = f.player.ragdoll {
+            for (damage, crushed, h) in self.crush_hits(f.physics, id, &crusher_of, cell) {
+                let from = f.player.character.position + h.normal;
+                if crushed {
+                    self.hurt_player_crushed(f, damage, from);
+                } else {
+                    self.hurt_player(f, damage, Some(from));
+                }
+                out.push((None, damage, crushed));
+            }
+        }
+        out
+    }
+
+    /// The new hits of loose pieces on ragdoll `id`
+    /// ([`Physics::ragdoll_debris_hits`]) that do damage: (damage, whether
+    /// a crusher's, the hit). A piece's modifier is looked up once.
+    fn crush_hits(
+        &mut self,
+        physics: &mut Physics,
+        id: m2_engine::RagdollId,
+        crusher_of: &impl Fn(m2_engine::DebrisId) -> Option<f32>,
+        cell: f32,
+    ) -> Vec<(f32, bool, m2_engine::physics::DebrisHit)> {
+        physics
+            .ragdoll_debris_hits(id)
+            .into_iter()
+            .filter_map(|h| {
+                let m = *self
+                    .debris_crushers
+                    .entry(h.debris)
+                    .or_insert_with(|| crusher_of(h.debris).unwrap_or(1.0));
+                let c = m2_engine::crush::crush_hit(&h, m)?;
+                let damage = m2_engine::crush::crush_damage(&c, cell);
+                (damage > 0.0).then_some((damage, c.crusher.is_some(), h))
+            })
+            .collect()
+    }
+
     /// Hurts her by a crusher's hit (falling debris whose template carries
     /// `Crusher`): from the 360 code (0x822889F8), past the health clamp
-    /// and without starting survival mode. Nothing in the port drops
-    /// debris on her yet; this is where such a hit goes.
+    /// and without starting survival mode ([`Combat::limp_crushes`]).
     pub fn hurt_player_crushed(&mut self, f: &mut Field<'_>, damage: f32, from: Vec3) -> f32 {
         self.hurt_player_as(f, damage, Some(from), true)
     }
@@ -6475,6 +6781,9 @@ impl Combat {
             key: self.launcher.ammo.and_then(|a| a.key),
             army: false,
             round: None,
+            gravity: self.launcher.ammo.map_or(0.0, |a| a.gravity),
+            noise: self.launcher.ammo.and_then(|a| a.noise),
+            wobble: None,
         });
         self.effect(
             Effect::Flash {
@@ -6531,14 +6840,15 @@ impl Combat {
         );
         let goal = cast_shot(f.physics, f.people, eye, dir, ROCKET_RANGE, None, None)
             .map_or(eye + dir * ROCKET_RANGE, |h| eye + dir * h.0);
-        let gravity = m2_engine::physics::GRAVITY;
+        let scale = self.launcher.ammo.map_or(1.0, |a| a.gravity);
         let speed = self.launcher.speed(LOB_SPEED);
-        let velocity = lob_velocity(from, goal, speed, gravity)
-            .unwrap_or_else(|| farthest(goal - from, speed));
+        let velocity =
+            lob_round(from, goal, speed, scale).unwrap_or_else(|| farthest(goal - from, speed));
         self.projectiles.push(Projectile::Round {
             at: from,
             velocity,
             flown: 0.0,
+            gravity: Some(self.launcher.ammo.map_or(1.0, |a| a.gravity)),
             blast: self.launcher.blast(),
         });
         self.effect(
@@ -6575,6 +6885,7 @@ impl Combat {
             velocity: f.physics.vehicle_velocity(id),
             flown: 0.0,
             blast: bay.blast,
+            gravity: None,
         });
         eprintln!("bomb bay: bomb {} dropped at {at:.1}", self.bombs_dropped);
     }
@@ -6725,7 +7036,7 @@ impl Combat {
                             Some(from + aim * d),
                         )
                     {
-                        self.remarks.push(Remark::Kill);
+                        self.remarks.push(Remark::Kill(f.people.victim_words(j)));
                     }
                     // A crew's round on her, on foot, as a soldier's is:
                     // near enough its line and nothing before her.
@@ -6764,13 +7075,13 @@ impl Combat {
             }
             m2_engine::weapons::Flight::Lobbed => {
                 let speed = ammo.velocity.max(1.0);
-                let velocity = lob_velocity(from, goal, speed, m2_engine::physics::GRAVITY)
-                    .unwrap_or(aim * speed);
+                let velocity = lob_round(from, goal, speed, ammo.gravity).unwrap_or(aim * speed);
                 let velocity = Quat::from_rotation_arc(aim, one) * velocity;
                 self.projectiles.push(Projectile::Round {
                     at: from,
                     velocity,
                     flown: 0.0,
+                    gravity: Some(ammo.gravity),
                     blast: ammo.burst(),
                 });
                 self.sounds.push(Sound::Lob {
@@ -6808,6 +7119,9 @@ impl Combat {
                     key: ammo.key,
                     army: self.crew_firing,
                     round,
+                    gravity: ammo.gravity,
+                    noise: ammo.noise,
+                    wobble: None,
                 });
                 self.effect(
                     Effect::Flash {
@@ -7478,11 +7792,22 @@ impl Combat {
             );
             let speed = gun.map_or(SHELL_SPEED, |g| g.velocity.max(1.0));
             let burn = gun.and_then(|g| g.flash).unwrap_or(CANNON_FLASH_TIME);
+            // Its muzzle flash's own blast (a tank gun's: 150 within 8 m,
+            // ahead of the barrel), as the 360 spawns the flash.
+            if let Some(b) = gun
+                .and_then(|g| self.feels.get(&g.weapon))
+                .and_then(|feel| feel.flash_blast)
+            {
+                self.muzzle_blasts
+                    .push((b, from, m2_engine::blast_cover::heading(barrel)));
+            }
             // Its gun template's round's blast and kind (a tank shell's
             // explosion); without one, the alpha's own blast.
-            let (blast, key, direct) = gun
+            // Its shell's `GravityScale` too (0 on the AMX-30's and the
+            // other cannon shells; 1 on the Blast Cannon's).
+            let (blast, key, direct, gravity) = gun
                 .and_then(|g| self.shells.get(&g.weapon).copied())
-                .unwrap_or((None, None, 0.0));
+                .unwrap_or((None, None, 0.0, 0.0));
             // A main gun that is a TOW (the M2A3's) flies on its wire.
             let homing = tow_of(v, self.seat)
                 .and_then(|(_, h)| h)
@@ -7503,6 +7828,9 @@ impl Combat {
                 key,
                 army: self.crew_firing,
                 round: None,
+                gravity,
+                noise: None,
+                wobble: None,
             });
             if let Some(v) = f.vehicles.get_mut(i) {
                 v.fired += 1;
@@ -7581,7 +7909,7 @@ impl Combat {
                     Some(from + aim * d),
                 )
             {
-                self.remarks.push(Remark::Kill);
+                self.remarks.push(Remark::Kill(f.people.victim_words(j)));
             }
             if let Some((t, None)) = hit {
                 let round = match ammo.key {
@@ -7613,7 +7941,7 @@ impl Combat {
             if let Some((_, Some(j))) = hit {
                 let soldier = f.people.npcs[j].soldier;
                 if f.people.npcs[j].hurt(MG_DAMAGE, aim * SHOT_PUSH) && soldier {
-                    self.remarks.push(Remark::Kill);
+                    self.remarks.push(Remark::Kill(f.people.victim_words(j)));
                 }
                 self.hits += 1;
             }
@@ -7675,6 +8003,7 @@ impl Combat {
             return;
         }
         v.wrecked = true;
+        self.wrecked_now.push(i);
         if let Some(id) = v.id {
             physics.wreck_vehicle(id);
             // Its death launch, on its rebuilt body, before this step's
@@ -8105,6 +8434,9 @@ impl Combat {
             key: ammo.key,
             army: false,
             round: None,
+            gravity: ammo.gravity,
+            noise: ammo.noise,
+            wobble: None,
         });
     }
 
@@ -8147,7 +8479,7 @@ impl Combat {
                         (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
                     }
                 } else if killed {
-                    self.remarks.push(Remark::Kill);
+                    self.remarks.push(Remark::Kill(Vec::new()));
                 }
             }
             None => {
@@ -8212,7 +8544,7 @@ impl Combat {
                     (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
                 }
             } else if killed {
-                self.remarks.push(Remark::Kill);
+                self.remarks.push(Remark::Kill(Vec::new()));
             }
             return;
         }
@@ -8285,18 +8617,46 @@ impl Combat {
     /// A blast at `at` reaching `radius` metres wears down the explosives
     /// it reaches by `damage` (of the distance to its side, metres) times
     /// what each one's row takes of kind `key`.
+    ///
+    /// With `rays` (the blast's `Detail`, as it is for people), it casts
+    /// them at each explosive's box first (0x82291B88's second loop takes
+    /// every body of a hurt type, a prop among them) and hurts by the
+    /// share that get through, a ray that meets the explosive's own shape
+    /// being clear (0x82292778). Inferred: its box is its middle with
+    /// `size` each way.
     fn blast_explosives(
         &mut self,
-        explosives: &mut [Explosive],
+        (explosives, physics): (&mut [Explosive], &Physics),
         at: Vec3,
         radius: f32,
         damage: impl Fn(f32) -> f32,
-        key: Option<u32>,
+        (key, rays): (Option<u32>, Option<m2_engine::blast_cover::Rays>),
     ) {
         for e in explosives.iter_mut() {
             let d = (e.at.distance(at) - e.size).max(0.0);
-            if !e.gone && d < radius {
-                let hit = damage(d) * self.on_explosive(e, key);
+            if e.gone || d >= radius {
+                continue;
+            }
+            let share = rays.map_or(1.0, |mode| {
+                let half = Vec3::splat(e.size.max(0.1));
+                let own = StaticKey::Object(e.object);
+                let clear: Vec<bool> =
+                    m2_engine::blast_cover::box_rays(mode, at, e.at - half, e.at + half)
+                        .into_iter()
+                        .map(|(from, to)| {
+                            let way = to - from;
+                            let len = way.length();
+                            len < 1e-3
+                                || match physics.cast_ray_keyed(from, way / len, len) {
+                                    None => true,
+                                    Some((_, _, hit)) => hit == Some(own),
+                                }
+                        })
+                        .collect();
+                m2_engine::blast_cover::share(mode, &clear)
+            });
+            if share > 0.0 {
+                let hit = damage(d) * self.on_explosive(e, key) * share;
                 self.wear_explosive(e, hit);
             }
         }
@@ -8445,7 +8805,7 @@ impl Combat {
             };
             let soldier = n.soldier;
             if n.hurt(taken, push) && soldier {
-                self.remarks.push(Remark::Kill);
+                self.remarks.push(Remark::Kill(crate::npc::victim_words(n)));
             }
             // Still alive: felled for the 360's knockdown time, spread by
             // a draw of the engine's generator (0x82423848 draws
@@ -8730,6 +9090,12 @@ impl Combat {
         match who {
             None => {
                 self.round_on_vehicle(f, (from, dir, t), (damage, shot.round), None);
+                // It goes on into a car's riders (0x8228BFA8, 0x8228BD70).
+                let (key, hero) = (
+                    shot.ammo.and_then(|a| a.key),
+                    shot.ammo.map_or(1.0, |a| a.hero),
+                );
+                self.round_into_riders(f, (from, dir, t), damage * hero, key);
                 self.hit_explosives_in(f.explosives, at, on_props);
                 let key = self.strike_world(f.physics, from, dir, t);
                 self.struck.push(Strike {
@@ -8741,11 +9107,29 @@ impl Combat {
                 });
             }
             Some(i) => {
+                // A thousand times past the head node (from the 360 code:
+                // 0x8228BB90, 0x8228BFA8).
+                let head = f.people.npcs[i].node_world(m2_engine::weapons::HEAD_NODE);
+                let headshot = head.is_some_and(|p| m2_engine::weapons::headshot(at, dir, p));
+                if headshot {
+                    eprintln!("rifle: headshot on person {i} at {flown:.1} m");
+                }
+                let scale = if headshot {
+                    m2_engine::weapons::HEADSHOT_SCALE
+                } else {
+                    1.0
+                };
                 let key = shot.ammo.and_then(|a| a.key);
                 let hero = shot.ammo.map_or(1.0, |a| a.hero);
-                if self.round_on_person(f.people, i, (damage, hero), key, dir * SHOT_PUSH, Some(at))
-                {
-                    self.remarks.push(Remark::Kill);
+                if self.round_on_person(
+                    f.people,
+                    i,
+                    (damage * scale, hero),
+                    key,
+                    dir * SHOT_PUSH,
+                    Some(at),
+                ) {
+                    self.remarks.push(Remark::Kill(f.people.victim_words(i)));
                 }
             }
         }
@@ -8781,7 +9165,7 @@ impl Combat {
             if t.age >= MARKER_SMOKE.0 && (t.age / MARKER_PUFF).floor() > puffed {
                 marks.push(t.at);
             }
-            t.velocity.y -= m2_engine::physics::GRAVITY * dt;
+            t.velocity.y -= m2_engine::physics::WORLD_GRAVITY * dt;
             let step = t.velocity * dt;
             if let Some((d, normal)) = f.physics.cast_ray(t.at, step, step.length()) {
                 t.at += step.normalize_or_zero() * (d - 0.05).max(0.0);
@@ -8820,6 +9204,7 @@ impl Combat {
         let her = self.target(f.player, true).filter(|_| !shielded);
         // Where soldiers' rockets and grenades burst.
         let mut armies = Vec::new();
+        let mut proximity_bursts = 0;
         // Where people and vehicles are, for mines.
         let near: Vec<Vec3> = f
             .people
@@ -8836,6 +9221,7 @@ impl Combat {
             .collect();
         let scripted_mines = self.scripted_mines;
         let wires = self.wires.clone();
+        let mut seed = self.seed;
         self.projectiles.retain_mut(|p| match p {
             Projectile::Rocket {
                 at,
@@ -8850,6 +9236,9 @@ impl Combat {
                 army,
                 round: _,
                 direct,
+                gravity,
+                noise,
+                wobble,
             } => {
                 // Turning after the vehicle it locked on, no faster than its
                 // turn rate; one gone, or too far off its nose, is lost and
@@ -8880,15 +9269,62 @@ impl Combat {
                         }
                         Guide::Wire(_) => wire.flatten(),
                     };
-                    match goal.and_then(|g| h.steer(*at, *velocity, g, dt)) {
-                        Some(v) => *velocity = v,
-                        None => {
+                    use crate::homing::Steer;
+                    match goal.map_or(Steer::Lost, |g| h.steer(*at, *velocity, g, dt)) {
+                        Steer::Fly(v) => *velocity = v,
+                        Steer::Lost => {
                             eprintln!("homing: a missile lost its target");
                             *homing = None;
                         }
+                        // Near enough its goal: it bursts where it is
+                        // (0x82293280, its `HomingProjectile` +8). Its
+                        // death (0x82289F40) spawns its `SpawnOnDeath` at
+                        // its own matrix (0x823F8370, copied by
+                        // 0x82856358 to the spawn 0x82409B38).
+                        Steer::Burst => {
+                            eprintln!(
+                                "homing: a missile bursts within {:.1} m of its goal",
+                                h.proximity
+                            );
+                            proximity_bursts += 1;
+                            if *army {
+                                armies.push(*at);
+                            }
+                            blasts.push((*at, *blast, *key));
+                            return false;
+                        }
                     }
                 }
-                let step = *velocity * dt;
+                // A round with a `FlightNoise` wobbles as it flies, its
+                // wobble drawn at its first step (its firer's stance is
+                // not passed: never crouched).
+                if let (Some(n), None) = (*noise, &wobble) {
+                    *wobble = Some(m2_engine::ordnance::Wobble::launch(
+                        n,
+                        *velocity,
+                        false,
+                        &mut || unit_random(&mut seed),
+                    ));
+                }
+                let (next, bent) = match wobble {
+                    Some(w) => m2_engine::ordnance::step_wobbling(
+                        *at,
+                        *velocity,
+                        *gravity,
+                        m2_engine::physics::WORLD_GRAVITY,
+                        dt,
+                        w,
+                        &mut || unit_random(&mut seed),
+                    ),
+                    None => m2_engine::ordnance::step(
+                        *at,
+                        *velocity,
+                        *gravity,
+                        m2_engine::physics::WORLD_GRAVITY,
+                        dt,
+                    ),
+                };
+                let step = next - *at;
                 let len = step.length();
                 let skip =
                     fired_by.and_then(|s| f.people.npcs.iter().position(|n| n.spawn == Some(s)));
@@ -8931,6 +9367,7 @@ impl Combat {
                     puffs.push((*at, *velocity));
                 }
                 *at += step;
+                *velocity = bent;
                 *flown += len;
                 // Out of the world: gone, without a burst (0x82295DF0).
                 in_world(*at)
@@ -8942,8 +9379,18 @@ impl Combat {
                 shot,
             } => {
                 let fall = shot.ammo.map_or(0.0, |a| a.gravity);
-                velocity.y -= m2_engine::physics::GRAVITY * fall * dt;
-                let step = *velocity * dt;
+                // Flown by the ordnance step as every round is (0x82295DF0):
+                // its speed kept, its path bent by the world's pull times
+                // its `GravityScale`.
+                let (next, bent) = m2_engine::ordnance::step(
+                    *at,
+                    *velocity,
+                    fall,
+                    m2_engine::physics::WORLD_GRAVITY,
+                    dt,
+                );
+                let step = next - *at;
+                *velocity = bent;
                 let dir = step.normalize_or_zero();
                 let len = step.length().min(round_reach(*at, dir)).max(0.0);
                 if let Some((d, who)) = cast_shot(f.physics, f.people, *at, dir, len, None, None) {
@@ -8964,8 +9411,18 @@ impl Combat {
                 round,
             } => {
                 let fall = round.gun.map_or(0.0, |g| g.fall);
-                velocity.y -= m2_engine::physics::GRAVITY * fall * dt;
-                let step = *velocity * dt;
+                // Flown by the ordnance step as every round is (0x82295DF0):
+                // its speed kept, its path bent by the world's pull times
+                // its `GravityScale`.
+                let (next, bent) = m2_engine::ordnance::step(
+                    *at,
+                    *velocity,
+                    fall,
+                    m2_engine::physics::WORLD_GRAVITY,
+                    dt,
+                );
+                let step = next - *at;
+                *velocity = bent;
                 let dir = step.normalize_or_zero();
                 let len = step.length().min(round_reach(*at, dir)).max(0.0);
                 let skip = round
@@ -8997,9 +9454,26 @@ impl Combat {
                 velocity,
                 flown,
                 blast,
+                gravity,
             } => {
-                velocity.y -= m2_engine::physics::GRAVITY * dt;
-                let step = *velocity * dt;
+                let (step, bent) = match *gravity {
+                    Some(scale) => {
+                        let (next, bent) = m2_engine::ordnance::step(
+                            *at,
+                            *velocity,
+                            scale,
+                            m2_engine::physics::WORLD_GRAVITY,
+                            dt,
+                        );
+                        (next - *at, bent)
+                    }
+                    None => {
+                        let mut v = *velocity;
+                        v.y -= m2_engine::physics::WORLD_GRAVITY * dt;
+                        (v * dt, v)
+                    }
+                };
+                *velocity = bent;
                 let len = step.length();
                 if let Some((d, _)) = cast_shot(f.physics, f.people, *at, step, len, None, None) {
                     blasts.push((*at + step.normalize_or_zero() * d, *blast, None));
@@ -9090,6 +9564,8 @@ impl Combat {
                 true
             }
         });
+        self.seed = seed;
+        self.homing_bursts += proximity_bursts;
         for (k, (at, velocity)) in puffs.into_iter().enumerate() {
             self.effect(Effect::Smoke { at, size: 0.4 }, 0.8);
             // Rockets have no id: the k-th in flight (one at a time, as a
@@ -9169,6 +9645,7 @@ impl Combat {
 
     /// A blast's fire, smoke and sound, `size` times a grenade's.
     fn burst(&mut self, at: Vec3, size: f32, of: Option<Blasted>) {
+        self.went_off_as.push(of);
         self.blasts += 1;
         self.last_blast = Some(at);
         self.went_off.push(at);
@@ -9392,20 +9869,26 @@ impl Combat {
         // The physics world's explosion action (0x82154F60) pushes plants
         // too.
         self.foliage_blasts.push((at, b.radius, b.max_force));
-        // Fire and smoke the size of a grenade's at its 5 m reach.
-        self.burst(
-            at,
-            (b.radius / 5.0).clamp(0.4, 3.0),
-            Some(Blasted::Id(b.template)),
-        );
-        self.game_fx.push(GameFx {
-            template: FxTemplate::Id(b.template),
-            at,
-            hold: None,
-            turn: None,
-            owner: None,
-            surface: None,
-        });
+        // A blast with an arc reaches only what lies within it
+        // ([`m2_engine::blast_cover::in_arc`], 0x82291B88): a muzzle
+        // blast, whose flash the shot already shows.
+        let cone = self.blast_cone.take();
+        if cone.is_none() {
+            // Fire and smoke the size of a grenade's at its 5 m reach.
+            self.burst(
+                at,
+                (b.radius / 5.0).clamp(0.4, 3.0),
+                Some(Blasted::Id(b.template)),
+            );
+            self.game_fx.push(GameFx {
+                template: FxTemplate::Id(b.template),
+                at,
+                hold: None,
+                turn: None,
+                owner: None,
+                surface: None,
+            });
+        }
         // Her cell: the damage table's `Hero` row for the blast's own key,
         // a key the table lacks finding its first column (0x82291640 ->
         // 0x823987D0); without a table, the cells as read.
@@ -9417,6 +9900,43 @@ impl Combat {
             _ => self.hero_damage.explosion,
         };
         let reach = b.radius.max(0.5);
+        let in_cone = |p: Vec3| {
+            cone.is_none_or(|(arc, facing)| m2_engine::blast_cover::in_arc(arc, facing, at, p))
+        };
+        // What stands between: the rays its `Detail` casts at each person
+        // before hurting them, the damage times the clear rays' share
+        // ([`m2_engine::blast_cover`], 0x82291B88 and 0x82292778). The
+        // 360 counts a target found when its box search (±reach) meets it,
+        // and hurts the step after; here the people in that box, at once.
+        let boxed = |p: Vec3| (p - at).abs().max_element() <= reach;
+        let targets = f
+            .people
+            .npcs
+            .iter()
+            .filter(|n| boxed(n.character.position))
+            .count()
+            + usize::from(boxed(f.player.character.position));
+        let mode = m2_engine::blast_cover::mode(b.detail, targets);
+        let physics: &Physics = f.physics;
+        let through = |feet: Vec3, facing: f32| {
+            let clear: Vec<bool> = m2_engine::blast_cover::rays(mode, at, feet, facing)
+                .into_iter()
+                .map(|(from, to)| {
+                    let way = to - from;
+                    let d = way.length();
+                    d < 1e-3 || physics.cast_ray(from, way / d, d).is_none()
+                })
+                .collect();
+            m2_engine::blast_cover::share(mode, &clear)
+        };
+        // Found by its box search: a person whose body (their capsule's
+        // box) meets the box ±reach about it, past the reach too in its
+        // corners, where the falloff leaves the template's least
+        // ([`m2_engine::blast_cover::found_damage`], 0x82291640).
+        let body =
+            |feet: Vec3, r: f32, h: f32| (feet - Vec3::new(r, 0.0, r), feet + Vec3::new(r, h, r));
+        let hit_by =
+            |d: f32| m2_engine::blast_cover::found_damage(b.damage, b.min_damage, reach, d);
         let mut killed = false;
         for j in 0..f.people.npcs.len() {
             // Their own row of the damage table for its `DamageKey`; all
@@ -9425,29 +9945,66 @@ impl Combat {
                 Some(_) => self.on_person(&f.people.npcs[j], b.key),
                 None => 1.0,
             };
+            let (is_found, cover) = {
+                let n = &f.people.npcs[j];
+                let c = &n.character;
+                let (lo, hi) = body(c.position, c.radius, c.height);
+                let is_found =
+                    m2_engine::blast_cover::found(at, reach, lo, hi) && in_cone(c.position);
+                (
+                    is_found,
+                    if is_found {
+                        through(c.position, n.feet())
+                    } else {
+                        1.0
+                    },
+                )
+            };
             let n = &mut f.people.npcs[j];
             let d = n.chest().distance(at);
-            if d < reach {
+            if is_found {
                 // No push of its own (0x8215C560 pushes only a ragdoll
                 // that runs): the launch throws them once limp.
                 killed |=
-                    n.hurt_by_blast(b.damage_at(d) * scale, Vec3::ZERO, b.key, at) && n.soldier;
-                self.launch_person(&mut f.people.npcs, j, at, (b.radius, b.max_force));
+                    n.hurt_by_blast(hit_by(d) * scale * cover, Vec3::ZERO, b.key, at) && n.soldier;
+                if d < reach {
+                    self.launch_person(&mut f.people.npcs, j, at, (b.radius, b.max_force));
+                }
                 f.people.npcs[j].panic(at);
             } else if d < reach * 3.0 {
                 n.panic(at);
             }
         }
-        self.blast_explosives(f.explosives, at, reach, |d| b.damage_at(d), b.key);
-        let d = (f.player.character.position + Vec3::Y).distance(at);
-        if d < reach * 2.0 && !(f.player.driving.is_none() && d < reach && !self.spare_her) {
+        self.blast_explosives(
+            (f.explosives, f.physics),
+            at,
+            reach,
+            |d| b.damage_at(d),
+            (b.key, Some(mode)),
+        );
+        // Where a blast finds her (0x82291B88's box search of the physics
+        // world): on foot, or seated in a `bIsRiderVulnerable` seat, whose
+        // rider's body stays in the world ([`Player::seat_exposed`]).
+        let her_at = match f.player.driving {
+            None => Some(f.player.character.position + Vec3::Y),
+            Some(_) => f.player.seat_exposed,
+        };
+        let d = her_at
+            .unwrap_or(f.player.character.position + Vec3::Y)
+            .distance(at);
+        let her_found = her_at.is_some_and(|p| {
+            let c = &f.player.character;
+            let (lo, hi) = body(p - Vec3::Y, c.radius, c.height);
+            m2_engine::blast_cover::found(at, reach, lo, hi) && in_cone(p)
+        });
+        if d < reach * 2.0 && !(her_found && !self.spare_her) {
             eprintln!(
                 "blast: {:08x} {d:.1} m off spares her: {}",
                 b.template,
                 if self.spare_her {
                     "the wreck she rode spares her"
-                } else if f.player.driving.is_some() {
-                    "she is in a vehicle"
+                } else if her_at.is_none() {
+                    "she is in a closed seat"
                 } else {
                     "past its reach"
                 }
@@ -9455,17 +10012,26 @@ impl Combat {
         }
         // Whoever is in its reach, on the ground or not: the 360's area
         // damage has no grounded test (0x82291B88's target filter is the
-        // body's type, an angle and a player's group). Not traced: whether
-        // a seated rider's body is among its targets (kept out here).
-        if f.player.driving.is_none() && d < reach && !self.spare_her {
+        // body's type, an angle and a player's group). A seated rider is
+        // among its targets only in an exposed seat (above).
+        if her_found && !self.spare_her {
             {
                 let before = self.hp;
-                let lost = self.hurt_player(f, b.damage_at(d) * hers, Some(at));
+                // Her feet: where she stands, or her open seat's place.
+                let feet = her_at.map_or(f.player.character.position, |p| p - Vec3::Y);
+                let cover = through(feet, f.player.facing);
+                if cover < 1.0 {
+                    eprintln!(
+                        "blast: {:08x}: {cover:.1} of it gets past what is between",
+                        b.template
+                    );
+                }
+                let lost = self.hurt_player(f, hit_by(d) * hers * cover, Some(at));
                 eprintln!("hurt: her health {before:.1} -> {:.1}", self.hp);
                 eprintln!(
                     "blast: {:08x} reaches her {d:.1} m off: {:.1} x {hers} = {lost:.1} lost",
                     b.template,
-                    b.damage_at(d)
+                    hit_by(d)
                 );
                 self.tally.taken_blasts += lost;
                 self.blast_staggers_her(f, at, b.key);
@@ -9479,11 +10045,37 @@ impl Combat {
             let (lo, hi) = v.spec.bounds;
             let centre = body.transform_point3((lo + hi) * 0.5);
             let d = (centre.distance(at) - (hi - lo).max_element() * 0.25).max(0.0);
+            if !in_cone(centre) {
+                continue;
+            }
             if d < reach && !v.wrecked {
+                // What stands between it and the blast: rays at its box
+                // (0x82291B88), clear when they meet nothing or it.
+                let (lo, hi) = world_box(body, v.spec.bounds);
+                let clear: Vec<bool> = m2_engine::blast_cover::box_rays(mode, at, lo, hi)
+                    .into_iter()
+                    .map(|(from, to)| {
+                        let way = to - from;
+                        let len = way.length();
+                        len < 1e-3
+                            || match f.physics.cast_ray_vehicle(from, way / len, len, None) {
+                                None => true,
+                                Some((_, hit)) => hit == Some(id),
+                            }
+                    })
+                    .collect();
+                let cover = m2_engine::blast_cover::share(mode, &clear);
                 let weak = self.weak_point(v, body, at, key);
                 if weak != 1.0 {
                     eprintln!("weak point: {} takes {weak:.1}x of the blast", v.spec.label);
                 }
+                if cover < 1.0 {
+                    eprintln!(
+                        "blast: {:.1} of it gets past what is between to {}",
+                        cover, v.spec.label
+                    );
+                }
+                let weak = weak * cover;
                 let damage =
                     b.damage_at(d) * blast_cell(self.damage_table.as_ref(), v, b.key) * weak;
                 let cell = blast_cell(self.damage_table.as_ref(), v, b.key) * weak;
@@ -9503,7 +10095,7 @@ impl Combat {
             }
         }
         if killed {
-            self.remarks.push(Remark::Kill);
+            self.remarks.push(Remark::Kill(Vec::new()));
         }
         alarm_within(f.people, at, BLAST_AUDIBILITY);
     }
@@ -9520,6 +10112,7 @@ impl Combat {
         self.blasts += 1;
         self.last_blast = Some(at);
         self.went_off.push(at);
+        self.went_off_as.push(Some(Blasted::Named(fx::BOMB)));
         self.sounds.push(Sound::Bomb {
             at,
             of: Some(Blasted::Named(fx::BOMB)),
@@ -9530,7 +10123,7 @@ impl Combat {
             at,
             BOMB,
             0.0,
-            false,
+            (false, None),
             (hers.explosion_large, "ExplosionLarge", push),
         );
         self.show_fx(fx::BOMB, at);
@@ -9539,7 +10132,7 @@ impl Combat {
             at + Vec3::Y,
             BOMB_FRAG,
             0.0,
-            true,
+            (true, None),
             (hers.bullet_large, "BulletLarge", None),
         );
         self.effect(
@@ -9601,12 +10194,17 @@ impl Combat {
         radius: f32,
         damage: f32,
         least: f32,
-        (template, push): (Option<u32>, Option<m2_engine::durability::BlastPush>),
+        (template, detail, push): (
+            Option<u32>,
+            Option<u32>,
+            Option<m2_engine::durability::BlastPush>,
+        ),
     ) {
         let of = template.map(Blasted::Id);
         self.blasts += 1;
         self.last_blast = Some(at);
         self.went_off.push(at);
+        self.went_off_as.push(of);
         self.sounds.push(if radius >= BOMB.0 {
             Sound::Bomb { at, of }
         } else {
@@ -9619,7 +10217,7 @@ impl Combat {
             at,
             (radius, damage),
             least,
-            false,
+            (false, detail),
             (hers, "Explosion", push),
         );
         self.show_fx(
@@ -9665,7 +10263,7 @@ impl Combat {
         radius: f32,
         damage: f32,
         least: f32,
-        template: u32,
+        (template, detail): (u32, Option<u32>),
     ) {
         self.sounds.push(Sound::Frag {
             at,
@@ -9678,7 +10276,7 @@ impl Combat {
             at,
             (radius, damage),
             least,
-            false,
+            (false, detail),
             (hers, "BulletLarge", None),
         );
     }
@@ -9692,6 +10290,7 @@ impl Combat {
         push: Option<m2_engine::durability::BlastPush>,
     ) {
         self.went_off.push(at);
+        self.went_off_as.push(Some(Blasted::Named(fx::FINAL)));
         self.sounds.push(Sound::Explosion {
             at,
             of: Some(Blasted::Named(fx::FINAL)),
@@ -9702,7 +10301,7 @@ impl Combat {
             at,
             BOMB_FINAL,
             0.0,
-            false,
+            (false, None),
             (hers, "ExplosionLarge", push),
         );
         self.show_fx(fx::FINAL, at);
@@ -9733,18 +10332,48 @@ impl Combat {
         at: Vec3,
         (radius, damage): (f32, f32),
         least: f32,
-        cover: bool,
+        (cover, detail): (bool, Option<u32>),
         (hers, key, push): (f32, &str, Option<m2_engine::durability::BlastPush>),
     ) {
         // The 360's falloff (0x82291640): `max(least, damage x (1 - d /
         // radius))` within the reach, `least` the template's `MinDamage`.
         let at_d = |d: f32| m2_engine::durability::blast_damage(damage, least, radius, d);
+        // With its template's `Detail` (an explosion template's blast):
+        // found by its box search, past the reach in its corners with
+        // `least`, and hurt by the share of its rays that get through
+        // ([`m2_engine::blast_cover`], 0x82291B88, 0x82292778, 0x82291640).
+        let found_d = |d: f32| m2_engine::blast_cover::found_damage(damage, least, radius, d);
+        let body =
+            |feet: Vec3, r: f32, h: f32| (feet - Vec3::new(r, 0.0, r), feet + Vec3::new(r, h, r));
+        let boxed = |p: Vec3| (p - at).abs().max_element() <= radius;
+        let mode = detail.map(|dt| {
+            let targets = f
+                .people
+                .npcs
+                .iter()
+                .filter(|n| boxed(n.character.position))
+                .count()
+                + usize::from(boxed(f.player.character.position));
+            m2_engine::blast_cover::mode(dt, targets)
+        });
         let key = Some(m2_assets::name_hash(key));
         let physics: &Physics = f.physics;
         let shielded = |to: Vec3| {
             let way = to - at;
             let d = way.length();
             cover && d > 1.0 && physics.cast_ray(at, way / d, d - 0.5).is_some()
+        };
+        let through = |feet: Vec3, facing: f32| {
+            let Some(mode) = mode else { return 1.0 };
+            let clear: Vec<bool> = m2_engine::blast_cover::rays(mode, at, feet, facing)
+                .into_iter()
+                .map(|(from, to)| {
+                    let way = to - from;
+                    let len = way.length();
+                    len < 1e-3 || physics.cast_ray(from, way / len, len).is_none()
+                })
+                .collect();
+            m2_engine::blast_cover::share(mode, &clear)
         };
         let mut killed = false;
         for j in 0..f.people.npcs.len() {
@@ -9753,18 +10382,47 @@ impl Combat {
             if d < radius * 2.0 {
                 f.people.npcs[j].panic(at);
             }
-            if d >= radius || shielded(chest) {
-                continue;
-            }
+            let hurt = if mode.is_some() {
+                let n = &f.people.npcs[j];
+                let c = &n.character;
+                let (lo, hi) = body(c.position, c.radius, c.height);
+                m2_engine::blast_cover::found(at, radius, lo, hi)
+                    .then(|| found_d(d) * through(c.position, n.feet()))
+            } else {
+                (d < radius && !shielded(chest)).then(|| at_d(d))
+            };
+            let Some(hurt) = hurt else { continue };
             let own = self.on_person(&f.people.npcs[j], key);
-            self.launch_person(&mut f.people.npcs, j, at, (radius, UNTEMPLATED_FORCE));
+            if d < radius {
+                // By its template's `MaxForce` where read (0x8215C560
+                // takes the explosion's own); the frag pushes with its
+                // blast, and a blast with no template at all is not the
+                // game's.
+                let force = push.map_or(UNTEMPLATED_FORCE, |p| p.force);
+                self.launch_person(&mut f.people.npcs, j, at, (radius, force));
+            }
             let n = &mut f.people.npcs[j];
-            killed |= n.hurt_by_blast(at_d(d) * own, Vec3::ZERO, key, at) && n.soldier;
+            killed |= n.hurt_by_blast(hurt * own, Vec3::ZERO, key, at) && n.soldier;
         }
-        let her = (f.player.driving.is_none() && f.player.landed)
-            .then(|| f.player.character.position + Vec3::Y)
-            .filter(|&p| p.distance(at) < radius && !shielded(p))
-            .map(|p| at_d(p.distance(at)) * hers);
+        // A blast finds what its box search of the physics world meets
+        // (0x82291B88: ±radius about it, 0x82153988): her body is there on
+        // foot, and seated only in a `bIsRiderVulnerable` seat (getting in
+        // takes it out of the world otherwise, 0x822A0958 and 0x821819E8).
+        let on_foot = (f.player.driving.is_none() && f.player.landed)
+            .then(|| f.player.character.position + Vec3::Y);
+        let seated = f.player.driving.and(f.player.seat_exposed);
+        let her = on_foot.or(seated).and_then(|p| {
+            let d = p.distance(at);
+            if mode.is_some() {
+                let c = &f.player.character;
+                let feet = p - Vec3::Y;
+                let (lo, hi) = body(feet, c.radius, c.height);
+                m2_engine::blast_cover::found(at, radius, lo, hi)
+                    .then(|| found_d(d) * through(feet, f.player.facing) * hers)
+            } else {
+                (d < radius && !shielded(p)).then(|| at_d(d) * hers)
+            }
+        });
         let mut wrecking = Vec::new();
         for (i, v) in f.vehicles.iter().enumerate() {
             let Some(body) = v.id.and_then(|id| physics.vehicle_transform(id)) else {
@@ -9773,17 +10431,37 @@ impl Combat {
             let (lo, hi) = v.spec.bounds;
             let centre = body.transform_point3((lo + hi) * 0.5);
             let d = centre.distance(at);
-            if d < radius && !shielded(centre) {
-                wrecking.push((i, centre, 1.0 - d / radius, d));
+            // With its `Detail`, rays at its box, clear on nothing or it.
+            let share = match (mode, v.id) {
+                (Some(mode), Some(id)) => {
+                    let (lo, hi) = world_box(body, v.spec.bounds);
+                    let clear: Vec<bool> = m2_engine::blast_cover::box_rays(mode, at, lo, hi)
+                        .into_iter()
+                        .map(|(from, to)| {
+                            let way = to - from;
+                            let len = way.length();
+                            len < 1e-3
+                                || match physics.cast_ray_vehicle(from, way / len, len, None) {
+                                    None => true,
+                                    Some((_, hit)) => hit == Some(id),
+                                }
+                        })
+                        .collect();
+                    m2_engine::blast_cover::share(mode, &clear)
+                }
+                _ => 1.0,
+            };
+            if d < radius && !shielded(centre) && share > 0.0 {
+                wrecking.push((i, centre, 1.0 - d / radius, d, share));
             }
         }
-        for (i, _, _, d) in wrecking {
+        for (i, _, _, d, share) in wrecking {
             let v = &mut f.vehicles[i];
             let Some(id) = v.id else { continue };
             if v.wrecked {
                 continue;
             }
-            let cell = blast_cell(self.damage_table.as_ref(), v, key);
+            let cell = blast_cell(self.damage_table.as_ref(), v, key) * share;
             if let Some(body) = f.physics.vehicle_transform(id) {
                 v.blast_parts(body, at, radius, |p| at_d(p) * cell);
             }
@@ -9807,15 +10485,22 @@ impl Combat {
                 }
             }
         }
-        self.blast_explosives(f.explosives, at, radius, at_d, key);
+        self.blast_explosives((f.explosives, f.physics), at, radius, at_d, (key, mode));
         if let Some(d) = her {
             // For checking what hurts her (autoplay logs).
-            eprintln!("blast: at {at:.1}, she takes {d:.0}");
+            eprintln!(
+                "blast: at {at:.1}, she takes {d:.0}{}",
+                if f.player.driving.is_some() {
+                    " in her open seat"
+                } else {
+                    ""
+                }
+            );
             self.tally.taken_blasts += self.hurt_player(f, d, Some(at));
             self.blast_staggers_her(f, at, key);
         }
         if killed {
-            self.remarks.push(Remark::Kill);
+            self.remarks.push(Remark::Kill(Vec::new()));
         }
     }
 
@@ -9926,13 +10611,66 @@ fn ground_under(physics: &Physics, at: Vec3) -> Option<Vec3> {
         .map(|(d, _)| from - Vec3::Y * d)
 }
 
-/// The velocity at `speed` that lobs a round from `from` down onto `to`
-/// under `gravity`: the lower of its two arcs, if it reaches.
-fn lob_velocity(from: Vec3, to: Vec3, speed: f32, gravity: f32) -> Option<Vec3> {
-    lob_velocities(from, to, speed, gravity).map(|(low, _)| low)
+/// The velocity at `speed` that lands a round of `GravityScale` `scale`
+/// from `from` on `to`, as the 360's ordnance step flies it
+/// ([`m2_engine::ordnance::step`]: its speed kept, its path bent by the
+/// world's gravity times the scale): the lower arc, found by halving the
+/// elevation's range; `None` where even 45 degrees up does not reach.
+/// A round of no scale is aimed straight at it.
+pub(crate) fn lob_round(from: Vec3, to: Vec3, speed: f32, scale: f32) -> Option<Vec3> {
+    let d = to - from;
+    let flat = d.with_y(0.0);
+    let x = flat.length();
+    if scale <= 0.0 || x < 1e-3 {
+        return Some(d.normalize_or(Vec3::NEG_Y) * speed);
+    }
+    let way = flat / x;
+    let aim = |up: f32| way * (speed * up.cos()) + Vec3::Y * (speed * up.sin());
+    // Its height above `from` where it has come `x` across, flown at the
+    // game's tick; `None` if it comes down past `d.y` short of that.
+    let height_at = |up: f32| -> Option<f32> {
+        const DT: f32 = 1.0 / 120.0;
+        let (mut at, mut v) = (Vec3::ZERO, aim(up));
+        for _ in 0..2400 {
+            let (next, bent) =
+                m2_engine::ordnance::step(at, v, scale, m2_engine::physics::WORLD_GRAVITY, DT);
+            let (a, b) = (at.dot(way), next.dot(way));
+            if b >= x {
+                let t = ((x - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
+                return Some(at.y + (next.y - at.y) * t);
+            }
+            if next.y < d.y - 50.0 || b < a {
+                return None;
+            }
+            (at, v) = (next, bent);
+        }
+        None
+    };
+    let (mut lo, mut hi) = (-1.2f32, std::f32::consts::FRAC_PI_4);
+    if height_at(hi).is_none_or(|h| h < d.y) {
+        return None;
+    }
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if height_at(mid).is_some_and(|h| h >= d.y) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(aim(hi))
 }
 
-/// Both arcs at `speed` that lob a round from `from` down onto `to`
+/// The next of [`Combat`]'s random numbers from `seed`, in [0, 1) (as
+/// `Combat::random`, shifted up by a half).
+fn unit_random(seed: &mut u64) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Both arcs at `speed` that lob a thrown thing from `from` down onto `to`
 /// under `gravity`, the lower first, if it reaches.
 fn lob_velocities(from: Vec3, to: Vec3, speed: f32, gravity: f32) -> Option<(Vec3, Vec3)> {
     let d = to - from;
@@ -9957,30 +10695,60 @@ fn lob_velocities(from: Vec3, to: Vec3, speed: f32, gravity: f32) -> Option<(Vec
     ))
 }
 
-/// How near its mark, metres across, a lob may come down on something
-/// and still count as clear ([`arc_clear`]; invented).
-const ARC_NEAR: f32 = 3.0;
-
-/// Whether a round thrown from `from` at `velocity` under `gravity`
-/// flies on to within [`ARC_NEAR`] of `to` (across) before it meets
-/// anything solid, stepped a thirtieth of a second at a time for at most
-/// 4 s.
-fn arc_clear(physics: &Physics, from: Vec3, velocity: Vec3, to: Vec3, gravity: f32) -> bool {
-    const STEP: f32 = 1.0 / 30.0;
-    let (mut at, mut v) = (from, velocity);
-    for _ in 0..120 {
-        if (at - to).with_y(0.0).length() <= ARC_NEAR {
-            return true;
+/// A soldier's throw, as the 360's grenade gate solves it (0x822C6B78,
+/// its arcs from 0x822CB3D0): from his eye, [`THROW_EYE`] over his feet,
+/// at `15 + (d - 10) / 30 x 5` m/s for the target `d` metres off; aimed
+/// [`THROW_SHORT`] short of the target along the line to it unless the
+/// target is more than [`THROW_CLIMB`] above his eye, then moved by
+/// `spread` (up to [`THROW_SPREAD`] across). The low arc, unless the
+/// target is that far up and the high arc's flight is within
+/// [`THROW_HIGH_TIME`]. Nothing checks the way is clear: the 360's solve
+/// is the arc alone. Returns where it leaves his hand and its velocity.
+fn soldier_lob(feet: Vec3, target: Vec3, spread: Vec3, gravity: f32) -> (Vec3, Vec3) {
+    let eye = feet + Vec3::Y * THROW_EYE;
+    let to = target - eye;
+    let d = to.length();
+    let speed = (d - 10.0) * (1.0 / 30.0) * 5.0 + 15.0;
+    let climbs = to.y > THROW_CLIMB;
+    let aim = if climbs {
+        target
+    } else {
+        eye + to.normalize_or_zero() * (d - THROW_SHORT)
+    } + spread;
+    let velocity = match lob_velocities(eye, aim, speed, gravity) {
+        Some((low, high)) => {
+            let flat = (aim - eye).with_y(0.0).length();
+            let time = flat / high.with_y(0.0).length().max(1e-3);
+            if climbs && time <= THROW_HIGH_TIME {
+                high
+            } else {
+                low
+            }
         }
-        v.y -= gravity * STEP;
-        let step = v * STEP;
-        if physics.cast_ray(at, step, step.length()).is_some() {
-            return (at - to).with_y(0.0).length() <= ARC_NEAR;
-        }
-        at += step;
-    }
-    false
+        None => farthest(aim - eye, speed),
+    };
+    (eye, velocity)
 }
+
+/// The log line of a soldier's throw from `from` at `at` with `velocity`
+/// ([`soldier_lob`]): a game check's sign that the 360's solve ran.
+fn throw_line(from: Vec3, at: Vec3, velocity: Vec3) -> String {
+    format!(
+        "grenade: a soldier throws from {from:.1} at {at:.1}, at {:.1} m/s as the 360 solves it",
+        velocity.length()
+    )
+}
+
+/// The soldier's throw's numbers (0x822C6B78): his eye over his feet
+/// (0x820D2F68), how short of the target he aims (0x820C77A4), the climb
+/// past which he aims at it and may throw high (0x820B7B6C), the spread
+/// of the aim (0x820C77A4) and the high arc's longest flight, seconds
+/// (0x820C7A20).
+const THROW_EYE: f32 = 1.34;
+const THROW_SHORT: f32 = 2.0;
+const THROW_CLIMB: f32 = 4.0;
+const THROW_SPREAD: f32 = 2.0;
+const THROW_HIGH_TIME: f32 = 3.0;
 
 /// Whether her knockdowns take a player's time down
 /// ([`m2_engine::melee::PLAYER_KNOCKDOWN_SECONDS`], 0.5 s spread a fifth
@@ -10074,10 +10842,10 @@ fn alarm(people: &mut People, at: Vec3) {
         if n.soldier && !n.ai.flags.pacifist && d < ALERT_RANGE {
             n.alert = true;
         }
-        if !n.soldier && d < PANIC_RANGE {
-            n.panic(at);
-        }
     }
+    // A shot frightens civilians within 20 m of it, forced (the 360's
+    // AIPed shot message, 0x82305438).
+    people.alert_civilians(at, m2_engine::civ_panic::SHOT_REACH, true);
 }
 
 /// A blast's `Audibility`: the `Explosion` template's (from samples; most
@@ -10094,10 +10862,9 @@ fn alarm_within(people: &mut People, at: Vec3, audibility: f32) {
         if n.soldier && !n.ai.flags.pacifist && d < audibility * n.ai.hearing {
             n.alert = true;
         }
-        if !n.soldier && d < BLAST_PANIC_RANGE {
-            n.panic(at);
-        }
     }
+    // An impact frightens civilians within 20 m of it, forced (0x823052A0).
+    people.alert_civilians(at, m2_engine::civ_panic::SHOT_REACH, true);
 }
 
 /// What a shot from `origin` along `dir` hits first within `far`: the
@@ -10270,6 +11037,24 @@ pub fn survival_check() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// From the 360 code (0x8234E060): the reticle's spread is the gun's
+    /// cone, made radians, times 1.8; the rifle's as its shots widen it.
+    #[test]
+    fn the_reticle_spread_is_the_cone_in_radians_times_1_8() {
+        use super::{Combat, Weapon};
+        let mut c = Combat::default();
+        c.rifle.feel.scatter = [0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 0.5];
+        let rest = c.reticle_spread().unwrap();
+        assert!((rest - 2f32.to_radians() * 1.8).abs() < 1e-6, "{rest}");
+        c.bloom.added = 1.0;
+        let wide = c.reticle_spread().unwrap();
+        assert!((wide - 3f32.to_radians() * 1.8).abs() < 1e-6, "{wide}");
+        c.weapon = Weapon::Rpg;
+        c.launcher.feel.scatter = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0];
+        let rpg = c.reticle_spread().unwrap();
+        assert!((rpg - 1f32.to_radians() * 1.8).abs() < 1e-6, "{rpg}");
+    }
+
     /// PmcCon032 hands her the grenade launcher alone: it goes up in the
     /// launcher's place, a clip in, so it lobs its bursting rounds; a gun
     /// that fires rounds still takes the rifle's place.
@@ -10512,6 +11297,8 @@ mod tests {
             min_damage: 0.0,
             max_force: 300.0,
             key: Some(m2_assets::name_hash("Explosion")),
+            detail: 0,
+            arc: 0.0,
         }
     }
 
@@ -10572,6 +11359,110 @@ mod tests {
         assert!((hi - Vec3::new(12.0, 2.5, 1.0)).length() < 1e-4);
     }
 
+    /// A tank gun's muzzle blast (its flash's `Explosive`, 180 degrees)
+    /// hurts her ahead of the muzzle, not behind it (0x82291B88's arc).
+    #[test]
+    fn a_muzzle_blast_hurts_only_ahead_of_the_gun() {
+        let lost = |ahead: bool| {
+            let mut physics = crate::npc::tests::ground();
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            for _ in 0..usize::from(crate::player::SETTLED) {
+                player.update(&physics, crate::player::Intent::default(), 1.0 / 60.0);
+            }
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+            let mut combat = Combat {
+                hp: 120.0,
+                max_hp: 120.0,
+                ..Combat::default()
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            let her = field.player.character.position;
+            let muzzle = her + Vec3::new(0.0, 1.0, if ahead { -3.0 } else { 3.0 });
+            let b = Blast {
+                template: 0x8000_8021,
+                radius: 8.0,
+                damage: 150.0,
+                min_damage: 0.0,
+                max_force: 0.0,
+                key: None,
+                detail: 2,
+                arc: 180.0,
+            };
+            // The gun points +z: she is ahead of it at -3, behind at +3.
+            combat
+                .muzzle_blasts
+                .push((b, muzzle, m2_engine::blast_cover::heading(Vec3::Z)));
+            combat.step(&mut field, Trigger::default(), 1.0 / 60.0);
+            120.0 - combat.hp
+        };
+        assert!(lost(true) > 0.0);
+        assert_eq!(lost(false), 0.0);
+    }
+
+    /// A wall between a blast and her stops what its rays can't get
+    /// past (0x82292778): with one ray (`Detail` 1) at her chest, all of
+    /// it; with none (`Detail` 2), nothing.
+    #[test]
+    fn a_wall_between_a_blast_and_her_stops_it() {
+        let lost = |detail: u32, wall: bool| {
+            let mut physics = crate::npc::tests::ground();
+            if wall {
+                physics.add_static(
+                    StaticKey::Entity(77),
+                    &m2_engine::CollisionShape::cuboid(Vec3::new(0.2, 3.0, 3.0)),
+                    Vec3::new(1.5, 0.0, 0.0),
+                    Quat::IDENTITY,
+                );
+                physics.step(1.0 / 60.0);
+            }
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            for _ in 0..usize::from(crate::player::SETTLED) {
+                player.update(&physics, crate::player::Intent::default(), 1.0 / 60.0);
+            }
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+            let mut combat = Combat {
+                hp: 120.0,
+                max_hp: 120.0,
+                ..Combat::default()
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            let at = field.player.character.position + Vec3::new(3.0, 1.0, 0.0);
+            let b = Blast {
+                template: 1,
+                radius: 7.0,
+                damage: 100.0,
+                min_damage: 0.0,
+                max_force: 0.0,
+                key: None,
+                detail,
+                arc: 0.0,
+            };
+            combat.explode_keyed(&mut field, at, Some(b), None);
+            120.0 - combat.hp
+        };
+        assert!(lost(1, false) > 0.0);
+        assert_eq!(lost(1, true), 0.0);
+        assert!((lost(2, true) - lost(2, false)).abs() < 1e-3 && lost(2, true) > 0.0);
+    }
+
     // A car's wreck on her: `fx_Explosion_Large` (7 m, 160 to 150, her
     // `Explosion` cell 0.2) and its `Explosion (RPG Frag)` (15 m, 300 to
     // 40, her `Bullet` cell 0.25), each `max(least, damage x falloff)`
@@ -10587,6 +11478,8 @@ mod tests {
             min_damage,
             max_force,
             key: Some(m2_assets::name_hash(key)),
+            detail: 0,
+            arc: 0.0,
         };
         let a = blast(0x8000_5695, 7.0, 160.0, 150.0, 300.0, "Explosion");
         let b = blast(0x8000_a27b, 15.0, 300.0, 40.0, 500.0, "Bullet");
@@ -11711,6 +12604,67 @@ mod tests {
         assert_eq!(at.w_axis.x, 8.0);
     }
 
+    // A soldier's rocket leaves his launcher's fire node as he holds it
+    // (0x8227F698); with no launcher model to hold, from over his shoulder.
+    #[test]
+    fn a_soldiers_rocket_leaves_his_launchers_muzzle() {
+        let post = crate::npc::Brain::Post { facing: 0.0 };
+        let mut n = crate::npc::Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(3.0, 0.0, 4.0),
+            0.0,
+            post,
+            Some(1),
+        );
+        n.hand = Some(0);
+        let l = crate::npc::tests::soldier_launcher();
+        assert_eq!(l.model, None);
+        let shoulder = n.chest() + Vec3::Y * 0.4;
+        assert_eq!(
+            super::npc_launcher_muzzle(&Arsenal::default(), &n, &l),
+            shoulder
+        );
+        let arsenal = Arsenal {
+            rpg: Some(WeaponModel {
+                model: crate::npc::tests::empty_model(),
+                muzzle: Vec3::Z * 0.8,
+                eject: None,
+                grip: Mat4::IDENTITY,
+                grip_hand: None,
+                grip_front: None,
+                carry: None,
+                hang: HANG_DOWN,
+            }),
+            ..Arsenal::default()
+        };
+        // Carried in his right hand at (0.3, 1.2, 0.1) on his body,
+        // turned to face +x: the muzzle 0.8 m along the hand's own +z.
+        let body = Mat4::from_rotation_translation(
+            m2_math::glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(3.0, 0.0, 4.0),
+        );
+        let nodes = [Mat4::from_translation(Vec3::new(0.3, 1.2, 0.1))];
+        let held = super::Held {
+            body,
+            nodes: &nodes,
+            grip: (Some(0), None),
+            two_handed: true,
+        };
+        let from = super::launcher_muzzle(&arsenal, None, &held).expect("held");
+        let want = body.transform_point3(Vec3::new(0.3, 1.2, 0.9));
+        assert!(from.distance(want) < 1e-5, "{from} {want}");
+        // A model the arsenal lacks: the RPG's stands in.
+        assert_eq!(
+            super::launcher_muzzle(&arsenal, Some(0x1234), &held),
+            Some(from)
+        );
+        assert_eq!(
+            super::launcher_muzzle(&Arsenal::default(), None, &held),
+            None
+        );
+    }
+
     // Held in both hands, the barrel runs from the rear hand to the front
     // one as they are posed now, whatever the aim's grip was fitted to,
     // with the grip where it sits in the rear hand.
@@ -12074,30 +13028,38 @@ mod tests {
     }
 
     #[test]
-    fn a_soldier_lobs_high_over_the_wall_in_front_of_him() {
-        let gravity = m2_engine::physics::GRAVITY;
-        let mut physics = ground();
-        let (from, to) = (Vec3::new(0.0, 1.8, 0.0), Vec3::new(0.0, 0.0, 14.0));
-        let (low, high) = lob_velocities(from, to, THROW, gravity).unwrap();
-        assert!(high.y > low.y);
-        // Both land on the mark.
-        for v in [low, high] {
-            let t = (to.z - from.z) / v.z;
-            let y = from.y + v.y * t - 0.5 * gravity * t * t;
-            assert!(y.abs() < 1e-2, "{v:?} lands at {y}");
-        }
-        assert!(arc_clear(&physics, from, low, to, gravity));
-        // A wall 2.5 m high 1.5 m ahead of him: the low lob meets it,
-        // the high one clears it.
-        physics.add_static(
-            StaticKey::Object(9),
-            &m2_engine::CollisionShape::cuboid(Vec3::new(3.0, 1.25, 0.2)),
-            Vec3::new(0.0, 1.25, 1.5),
-            m2_math::glam::Quat::IDENTITY,
-        );
-        physics.step(1.0 / 60.0);
-        assert!(!arc_clear(&physics, from, low, to, gravity));
-        assert!(arc_clear(&physics, from, high, to, gravity));
+    fn a_soldier_throws_as_the_360_solves_it() {
+        // The solve itself, at a pull its 17 m/s reaches 20 m under.
+        let gravity = m2_engine::physics::WORLD_GRAVITY;
+        let feet = Vec3::ZERO;
+        let land = |from: Vec3, v: Vec3, y: f32| {
+            // Where it comes down to height `y`.
+            let a = -0.5 * gravity;
+            let t = (-v.y - (v.y * v.y - 4.0 * a * (from.y - y)).sqrt()) / (2.0 * a);
+            from + v * t + Vec3::Y * (a * t * t)
+        };
+        // 22 m off on the flat: from his eye at 15 + 12/30 x 5 = 17 m/s,
+        // the low arc, 2 m short of her.
+        let her = Vec3::new(0.0, 0.0, 22.0);
+        let (from, v) = soldier_lob(feet, her, Vec3::ZERO, gravity);
+        assert_eq!(from, Vec3::Y * THROW_EYE);
+        // (The distance is from his eye: 22.04 m.)
+        assert!((v.length() - 17.0).abs() < 0.02, "{v:?}");
+        // The game check's line (PR body: "m/s as the 360 solves it").
+        assert!(throw_line(from, her, v).ends_with("at 17.0 m/s as the 360 solves it"));
+        let to = her - from;
+        let aim = from + to.normalize() * (to.length() - THROW_SHORT);
+        assert!((land(from, v, aim.y) - aim).length() < 0.05);
+        let (_, high) = lob_velocities(from, aim, v.length(), gravity).unwrap();
+        assert!(v.y < high.y, "low arc on the flat");
+        // The spread moves the mark.
+        let (_, spread) = soldier_lob(feet, her, Vec3::X * 1.5, gravity);
+        assert!((land(from, spread, aim.y) - (aim + Vec3::X * 1.5)).length() < 0.05);
+        // 6 m up on a roof 12 m off: at her, and high if its flight is
+        // short enough.
+        let roof = Vec3::new(0.0, 7.5, 12.0);
+        let (_, up) = soldier_lob(feet, roof, Vec3::ZERO, gravity);
+        assert!((land(from, up, roof.y) - roof).length() < 0.05);
     }
 
     #[test]
@@ -12344,7 +13306,14 @@ mod tests {
                 arsenal: &arsenal,
                 explosives: &mut [],
             };
-            combat.harm_at(&mut field, Vec3::new(0.0, 1.0, 0.0), 10.0, 100.0, least, 0);
+            combat.harm_at(
+                &mut field,
+                Vec3::new(0.0, 1.0, 0.0),
+                10.0,
+                100.0,
+                least,
+                (0, None),
+            );
             combat.tally.taken_blasts
         };
         let none = taken(0.0);
@@ -12352,6 +13321,94 @@ mod tests {
         assert!(none > 0.0);
         // 9 m of 10: a tenth of 100 against the least 30.
         assert!((least / none - 3.0).abs() < 0.05, "{none} vs {least}");
+    }
+
+    /// Seated, a blast finds her only in a `bIsRiderVulnerable` seat,
+    /// whose rider's body stays in the physics world (0x82291B88's box
+    /// search, 0x822A0958): at the seat, not in a closed one.
+    #[test]
+    fn a_blast_finds_her_seated_only_in_an_exposed_seat() {
+        let taken = |exposed: Option<Vec3>| {
+            let mut physics = Physics::new();
+            let mut player = Player::new(50.0, 0.0, 50.0, None);
+            player.landed = true;
+            player.driving = Some(0);
+            player.seat_exposed = exposed;
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+            // An exposed seat is a `bIsPlayerVulnerable` one too.
+            let mut combat = Combat {
+                her_seat_vulnerable: exposed.is_some(),
+                ..Combat::default()
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.harm_at(
+                &mut field,
+                Vec3::new(0.0, 1.0, 0.0),
+                10.0,
+                100.0,
+                0.0,
+                (0, None),
+            );
+            combat.tally.taken_blasts
+        };
+        assert_eq!(taken(None), 0.0);
+        assert!(taken(Some(Vec3::new(3.0, 1.0, 0.0))) > 0.0);
+        // The seat's place, not her stored one, is what the blast reaches.
+        assert_eq!(taken(Some(Vec3::new(30.0, 1.0, 0.0))), 0.0);
+    }
+
+    /// An air strike's blast with its template's `Detail`: a wall stops
+    /// a one-ray blast, and she is found in its search box's corner,
+    /// past the reach, taking its least (0x82291B88, 0x82291640).
+    #[test]
+    fn an_air_strikes_blast_has_cover_and_box_corners() {
+        let taken = |at: Vec3, wall: bool, least: f32| {
+            let mut physics = crate::npc::tests::ground();
+            if wall {
+                physics.add_static(
+                    StaticKey::Entity(77),
+                    &m2_engine::CollisionShape::cuboid(Vec3::new(0.2, 3.0, 3.0)),
+                    Vec3::new(1.5, 0.0, 0.0),
+                    Quat::IDENTITY,
+                );
+                physics.step(1.0 / 60.0);
+            }
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            for _ in 0..usize::from(crate::player::SETTLED) {
+                player.update(&physics, crate::player::Intent::default(), 1.0 / 60.0);
+            }
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+            let mut combat = Combat::default();
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            let at = field.player.character.position + at;
+            combat.harm_at(&mut field, at, 10.0, 100.0, least, (0, Some(1)));
+            combat.tally.taken_blasts
+        };
+        let near = Vec3::new(3.0, 1.0, 0.0);
+        assert!(taken(near, false, 0.0) > 0.0);
+        assert_eq!(taken(near, true, 0.0), 0.0);
+        // 9 m across and 9 m along: 12.7 m off, in the 10 m box's corner.
+        let corner = Vec3::new(9.0, 1.0, 9.0);
+        assert!(taken(corner, false, 30.0) > 0.0);
+        assert_eq!(taken(corner, false, 0.0), 0.0);
     }
 
     /// A round with no blast (a chain cannon's: no `Explosive` reached
@@ -12386,6 +13443,7 @@ mod tests {
             max_velocity: 0.0,
             human_boost: 1.0,
             gravity: 0.0,
+            noise: None,
             damage: 30.0,
             damage_min: 0.0,
             falloff: (0.0, 0.0),
@@ -12424,6 +13482,88 @@ mod tests {
         assert_eq!(people.npcs[1].character.velocity, before[1].1, "nor pushed");
         assert_eq!(combat.hp, hp, "she is not hurt");
         assert_eq!(player.character.velocity, her_v, "nor pushed");
+    }
+
+    /// Her rifle's round flies (no hitscan, 0x82297230): at 340 m/s a
+    /// soldier 30 m off is struck on its sixth 1/60 s step, not before, and
+    /// takes its damage over the 30 m it flew (0x82296940): 4.5 of the
+    /// carbine round's 6, as 10 m off it takes all 6.
+    #[test]
+    fn her_rifle_round_flies_and_falls_off_with_the_metres_it_flew() {
+        let dt = 1.0 / 60.0;
+        let carbine = m2_engine::weapons::Ammo {
+            template: 1,
+            velocity: 42.5,
+            max_velocity: 300.0,
+            human_boost: 8.0,
+            gravity: 0.0,
+            noise: None,
+            damage: 6.0,
+            damage_min: 3.0,
+            falloff: (15.0, 50.0),
+            dropoff: 0.1,
+            hero: 1.0,
+            key: None,
+            blast: None,
+            timer: None,
+            timer_blast: None,
+            homing: None,
+            model: None,
+            sticky: false,
+        };
+        let lost = |off: f32| -> (Vec<f32>, f32) {
+            let mut physics = ground();
+            let mut player = Player::new(0.0, 0.0, -50.0, None);
+            let mut people = People::default();
+            people.npcs.push(Npc::new(
+                0,
+                &rig(),
+                Vec3::new(0.0, 1.0, off),
+                std::f32::consts::PI,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            ));
+            for _ in 0..3 {
+                people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+            }
+            let arsenal = Arsenal::default();
+            let mut vehicles = Vec::new();
+            let mut combat = Combat::default();
+            let hp = people.npcs[0].hp;
+            let from = people.npcs[0].chest() - Vec3::Z * off;
+            combat.projectiles.push(Projectile::Bullet {
+                at: from,
+                velocity: Vec3::Z * carbine.human_speed(),
+                flown: 0.0,
+                shot: Shot {
+                    ammo: Some(carbine),
+                    damage: 0.0,
+                    firing: 0,
+                    round: Round::Bullet,
+                },
+            });
+            let mut after = Vec::new();
+            for _ in 0..8 {
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.fly(&mut field, dt);
+                after.push(hp - people.npcs[0].hp);
+            }
+            let last = *after.last().unwrap();
+            (after, last)
+        };
+        let (steps, far) = lost(30.0);
+        let first = steps.iter().position(|&l| l > 0.0);
+        assert_eq!(first, Some(5), "{steps:?}");
+        let (_, near) = lost(10.0);
+        assert!(near > 0.0 && far > 0.0);
+        assert!((far / near - 0.75).abs() < 0.02, "{far} {near}");
     }
 
     /// Her limp body lasts while she is down and goes when she is up
@@ -12526,6 +13666,109 @@ mod tests {
         combat.hurt_player(&mut field, 1.0e6, None);
         assert!(field.player.down);
         assert_eq!(field.player.ragdoll, None);
+    }
+
+    /// A limp body under a falling block: what [`Combat::limp_crushes`]
+    /// does to her (`her`) or a person, with the block as a crusher of
+    /// `modifier` (none: plain debris). Returns (hits, her or the person's
+    /// health after, her survival).
+    /// (hits as [`Combat::limp_crushes`] gives them, health, survival)
+    type Crushed = (Vec<(Option<usize>, f32, bool)>, f32, bool);
+
+    fn crushed_limp(her: bool, modifier: Option<f32>) -> Crushed {
+        crushed_limp_by(her, modifier, false)
+    }
+
+    /// As [`crushed_limp`], the piece's modifier given up front
+    /// (`debris_crushers`) or, `looked_up`, only by the lookup
+    /// `limp_crushes` is handed (a broken-apart or knocked-loose piece).
+    fn crushed_limp_by(her: bool, modifier: Option<f32>, looked_up: bool) -> Crushed {
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let nodes = [
+            Mat4::from_translation(Vec3::new(0.0, 0.2, 0.0)),
+            Mat4::from_translation(Vec3::new(0.5, 0.2, 0.0)),
+            Mat4::from_translation(Vec3::new(1.0, 0.2, 0.0)),
+        ];
+        let doll = physics.add_ragdoll(&[None, Some(0), Some(1)], &nodes, Vec3::ZERO);
+        if her {
+            player.ragdoll = Some(doll);
+        } else {
+            let mut n = crate::npc::Npc::new(
+                0,
+                &crate::npc::tests::rig(),
+                Vec3::ZERO,
+                0.0,
+                crate::npc::Brain::Post { facing: 0.0 },
+                Some(1),
+            );
+            n.ragdoll = Some(doll);
+            people.npcs.push(n);
+        }
+        for _ in 0..60 {
+            physics.step(1.0 / 60.0);
+        }
+        physics.ragdoll_debris_hits(doll);
+        let block = m2_engine::LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.4, 0.2, 0.4), 500.0);
+        let piece = physics.add_debris(
+            &block,
+            Mat4::from_translation(Vec3::new(0.5, 3.6, 0.0)),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let mut combat = Combat {
+            hp: 100.0,
+            max_hp: 120.0,
+            health_clamp: true,
+            ..Combat::default()
+        };
+        if let Some(m) = modifier
+            && !looked_up
+        {
+            combat.debris_crushers.insert(piece, m);
+        }
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut explosives = [];
+        let mut hits = Vec::new();
+        for _ in 0..180 {
+            physics.step(1.0 / 60.0);
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut explosives,
+            };
+            let lookup =
+                |d: m2_engine::DebrisId| (looked_up && d == piece).then_some(modifier).flatten();
+            hits.extend(combat.limp_crushes(&mut field, lookup));
+        }
+        let health = if her { combat.hp } else { people.npcs[0].hp };
+        (hits, health, combat.survival)
+    }
+
+    /// From the 360 code (0x8228B5F0, 0x822889F8): a crusher coming down
+    /// on the limp kills through her clamp; plain debris of the same fall
+    /// does no more than its hundredth.
+    #[test]
+    fn a_crusher_coming_down_on_the_limp_kills_through_the_clamp() {
+        let (hits, hp, survival) = crushed_limp(true, Some(1000.0));
+        assert!(matches!(hits.as_slice(), [(None, _, true)]), "{hits:?}");
+        assert!(hp <= 0.0 && !survival, "{hp} {survival}");
+        let (hits, hp, _) = crushed_limp(true, None);
+        assert!(hits.iter().all(|h| !h.2), "{hits:?}");
+        assert!(hp > 90.0, "{hp}");
+        // A piece known only by the lookup (broken apart or knocked loose)
+        // crushes the same.
+        let (hits, hp, survival) = crushed_limp_by(true, Some(1000.0), true);
+        assert!(matches!(hits.as_slice(), [(None, _, true)]), "{hits:?}");
+        assert!(hp <= 0.0 && !survival, "{hp} {survival}");
+        let (hits, hp, _) = crushed_limp(false, Some(1000.0));
+        assert!(matches!(hits.as_slice(), [(Some(0), _, true)]), "{hits:?}");
+        assert!(hp <= 0.0, "{hp}");
     }
 
     /// Hurts her by each of `hits` (damage, dealt by someone) with
@@ -12707,6 +13950,8 @@ mod tests {
                 min_damage: 95.0,
                 max_force: 450.0,
                 key: None,
+                detail: 0,
+                arc: 0.0,
             }),
             damaged_at: Some(440.0),
             damaged: false,
@@ -13234,6 +14479,85 @@ mod tests {
         );
     }
 
+    // Her round that strikes a `Car` goes on 2 m into it and hits the
+    // rider seated there (the 360's 0x8228BFA8, 0x8228BD70); a rocket's
+    // doesn't, nor one into a vehicle of another row; two of 60 kill a
+    // rider of 100.
+    #[test]
+    fn her_rounds_go_on_into_a_car_and_kill_its_rider() {
+        use m2_engine::tuning::VehicleTuning;
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let spec = crate::npc::tests::tank(VehicleTuning {
+            key: Some(m2_assets::name_hash("Car")),
+            ..VehicleTuning::default()
+        });
+        let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        physics.step(dt);
+        let mut vehicles = vec![ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fired: 0,
+            mg_fired: 0,
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            fake_wheels: None,
+        }];
+        let mut player = Player::new(0.0, 0.0, 30.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let seat = m2_assets::name_hash("seat_driver");
+        let from = Vec3::new(8.0, 1.0, 0.0);
+        let dir = Vec3::NEG_X;
+        let t = physics
+            .cast_ray_vehicle(from, dir, 20.0, None)
+            .map(|h| h.0)
+            .expect("the hull is struck");
+        // The rider sits just inside the side the round strikes.
+        combat.rider_spots.push(RiderSpot {
+            vehicle: 0,
+            seat,
+            frame: Mat4::from_translation(Vec3::new(8.0 - t - 1.0, 0.0, 0.0)),
+            hp: 100.0,
+        });
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        let rocket = Some(m2_assets::name_hash("Rocket"));
+        combat.round_into_riders(&mut field, (from, dir, t), 60.0, rocket);
+        assert_eq!(combat.rider_spots[0].hp, 100.0);
+        combat.round_into_riders(&mut field, (from, dir, t), 60.0, None);
+        assert_eq!(combat.rider_spots[0].hp, 40.0);
+        assert!(combat.rider_kills.is_empty());
+        combat.round_into_riders(&mut field, (from, dir, t), 60.0, None);
+        assert_eq!(combat.rider_kills, vec![(0, seat)]);
+        // Into an `Armor` row a `Bullet` doesn't go.
+        field.vehicles[0].spec.tuning.key = Some(m2_assets::name_hash("Armor"));
+        combat.rider_spots[0].hp = 100.0;
+        combat.round_into_riders(&mut field, (from, dir, t), 60.0, None);
+        assert_eq!(combat.rider_spots[0].hp, 100.0);
+    }
+
     // Her round flies (the 360 has no hitscan): the carbine's at 340 m/s
     // (300 `Velocity` x `HumanBoost`, no `MaxVelocity` cap) reaches a
     // soldier 100 m off in about 0.29 s, and hurts him by its damage at
@@ -13262,6 +14586,7 @@ mod tests {
             max_velocity: 300.0,
             human_boost: 1.2,
             gravity: 0.0,
+            noise: None,
             damage: 6.0,
             damage_min: 3.0,
             falloff: (15.0, 50.0),
@@ -13338,31 +14663,37 @@ mod tests {
 
     #[test]
     fn a_lobbed_round_comes_down_where_it_is_aimed() {
-        let g = m2_engine::physics::GRAVITY;
+        let g = m2_engine::physics::WORLD_GRAVITY;
         let from = Vec3::new(0.0, 1.5, 0.0);
-        for to in [
-            Vec3::new(0.0, 0.0, 25.0),
-            Vec3::new(10.0, 4.0, 10.0),
-            Vec3::new(0.0, -6.0, 3.0),
-        ] {
-            let v = lob_velocity(from, to, LOB_SPEED, g).expect("in reach");
-            assert!((v.length() - LOB_SPEED).abs() < 1e-3);
-            // Flown in small steps, it passes within a hand of the mark.
-            let (mut at, mut vel, mut closest) = (from, v, f32::MAX);
-            for _ in 0..4000 {
-                vel.y -= g * 0.001;
-                at += vel * 0.001;
-                closest = closest.min(at.distance(to));
+        for scale in [1.0, 0.65] {
+            for to in [
+                Vec3::new(0.0, 0.0, 25.0),
+                Vec3::new(10.0, 4.0, 10.0),
+                Vec3::new(0.0, -6.0, 3.0),
+            ] {
+                let v = lob_round(from, to, LOB_SPEED, scale).expect("in reach");
+                assert!((v.length() - LOB_SPEED).abs() < 1e-3);
+                // Flown by the ordnance step, it passes within a hand of
+                // the mark.
+                let (mut at, mut vel, mut closest) = (from, v, f32::MAX);
+                for _ in 0..4000 {
+                    (at, vel) = m2_engine::ordnance::step(at, vel, scale, g, 0.001);
+                    closest = closest.min(at.distance(to));
+                }
+                assert!(closest < 0.15, "{scale} {to}: {closest}");
+                // The lower arc: no higher than it need be.
+                assert!(v.y < LOB_SPEED * 0.75, "{to}: {v}");
             }
-            assert!(closest < 0.1, "{to}: {closest}");
-            // The lower arc: no higher than it need be.
-            assert!(v.y < LOB_SPEED * 0.75, "{to}: {v}");
         }
-        // Beyond its reach (about 40 m on the level): nothing; then it is
-        // lobbed as far as it goes.
-        assert!(lob_velocity(from, Vec3::new(0.0, 0.0, 60.0), LOB_SPEED, g).is_none());
+        // Beyond its reach (pi/2 v^2/g, about 70 m on the level at 20 m/s):
+        // nothing; then it is lobbed as far as it goes.
+        assert!(lob_round(from, Vec3::new(0.0, 0.0, 90.0), LOB_SPEED, 1.0).is_none());
         let far = farthest(Vec3::Z * 60.0, LOB_SPEED);
         assert!((far.y - far.z).abs() < 1e-4 && far.x == 0.0);
+        // A round of no scale is aimed straight.
+        let to = Vec3::new(0.0, 0.0, 30.0);
+        let v = lob_round(from, to, LOB_SPEED, 0.0).unwrap();
+        assert!((v.normalize() - (to - from).normalize()).length() < 1e-5);
     }
 
     /// From the 360 code: a launcher's clip is changed as the rifle's is
@@ -13481,6 +14812,7 @@ mod tests {
             max_velocity: 0.0,
             human_boost: 1.0,
             gravity: 0.0,
+            noise: None,
             damage: 0.0,
             damage_min: 0.0,
             falloff: (0.0, 0.0),
@@ -13569,6 +14901,7 @@ mod tests {
             homing: None,
             model: None,
             sticky: false,
+            noise: None,
         };
         let mut combat = Combat {
             carbine: Rifle {
@@ -13687,9 +15020,16 @@ mod tests {
         combat.fire_lock = false;
         assert!(pulls(&mut combat, &mut player, &mut step), "freed");
 
-        combat.rifle.scope = Some((2.0, 8.0));
+        let zoom = m2_engine::binocular_camera::ZoomParams {
+            min: 4.0,
+            max: 8.0,
+            rate: 2.0,
+            start: 4.0,
+            continuous: false,
+        };
+        combat.rifle.scope = Some(zoom);
         combat.weapon = Weapon::Rifle;
-        assert_eq!(combat.scope(), Some((2.0, 8.0)));
+        assert_eq!(combat.scope(), Some(zoom));
         combat.scope_off = true;
         assert_eq!(combat.scope(), None);
     }
@@ -13954,15 +15294,17 @@ mod tests {
         assert!((shot_loudness(0.0) - 1.0).abs() < 1e-6);
         assert!(shot_loudness(119.0) > 0.0);
         assert_eq!(shot_loudness(121.0), 0.0);
-        // Louder than a half, it startles (0x87BE5457): within 30 m.
-        assert!(shot_loudness(PANIC_RANGE - 0.1) > 0.5);
-        assert!(shot_loudness(PANIC_RANGE + 0.1) < 0.5);
+        // Louder than a half within 30 m.
+        assert!(shot_loudness(29.9) > 0.5);
+        assert!(shot_loudness(30.1) < 0.5);
     }
 
     #[test]
-    fn gunfire_sends_civilians_within_30_m_running() {
+    fn gunfire_flags_civilians_within_20_m_to_panic() {
+        // The 360's shot message (0x82305438): civilians within 20 m of
+        // the shot are flagged, forced; those further aren't.
         let mut people = People::default();
-        for (k, d) in [(1, 25.0), (2, 35.0)] {
+        for (k, d) in [(1, 15.0), (2, 25.0)] {
             let post = crate::npc::Brain::Post { facing: 0.0 };
             let at = Vec3::new(d, 0.0, 0.0);
             let mut n = crate::npc::Npc::new(0, &crate::npc::tests::rig(), at, 0.0, post, Some(k));
@@ -13970,8 +15312,8 @@ mod tests {
             people.npcs.push(n);
         }
         alarm(&mut people, Vec3::ZERO);
-        assert!(people.npcs[0].flees(), "25 m: startled");
-        assert!(!people.npcs[1].flees(), "35 m: not");
+        assert!(people.npcs[0].panic_flag.is_some(), "15 m: flagged");
+        assert!(people.npcs[1].panic_flag.is_none(), "25 m: not");
     }
 
     #[test]

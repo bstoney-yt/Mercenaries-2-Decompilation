@@ -84,6 +84,17 @@ pub fn template_hibernation(db: &m2_assets::layer::Layer<'_>) -> HashMap<String,
         .collect()
 }
 
+/// Each template's `AiBehavior` switches, by name in lower case.
+pub fn template_ai_flags(
+    db: &m2_assets::layer::Layer<'_>,
+) -> HashMap<String, m2_engine::ai::AiFlags> {
+    let names = db.names();
+    m2_engine::ai::behaviour(db)
+        .into_iter()
+        .filter_map(|(id, f)| Some((names.get(&id)?.to_ascii_lowercase(), f)))
+        .collect()
+}
+
 /// The distance from `a` to `b` across the ground (x and z).
 fn flat(a: Vec3, b: Vec3) -> f32 {
     (a - b).with_y(0.0).length()
@@ -433,6 +444,8 @@ pub enum Command {
         guid: u32,
         target: Option<u32>,
         near: f32,
+        /// The whole role ([`crate::follow_role`]); `None` with no target.
+        role: Option<crate::follow_role::FollowRole>,
     },
     /// Open a gate or door (`Object.OpenGate`): PmcCon001's villa doors
     /// as the player comes near them.
@@ -584,6 +597,9 @@ pub enum Command {
     /// Atmosphere changes from now on happen at once (true) or ease in
     /// over their records' time (false).
     AtmosphereImmediate(bool),
+    /// A mission script's `Graphics.Atmosphere.Begin`..`End`: its light,
+    /// eased in over `End`'s time ([`crate::atmosphere_natives`]).
+    ScriptLight(m2_engine::atmosphere::ScriptAtmosphere),
     /// The loading screen up (true) or down (`Net.SetLoadingScreen`): the
     /// teleport helpers and state changes put it up before a move; the
     /// engine takes it down once the place has loaded.
@@ -1238,6 +1254,12 @@ static LABELS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 #[derive(Debug, Default)]
 pub struct ScriptWorld {
     pub objects: HashMap<u32, Object>,
+    /// The scripts' quality references (`Object.AddQualityRef`), by
+    /// handle: the object whose model is held and the level it is held at
+    /// (0 finest to 3 coarsest).
+    pub quality_refs: std::collections::BTreeMap<u32, (u32, u8)>,
+    /// The handle the next quality reference gets.
+    pub next_quality_ref: u32,
     /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
     /// label index while it stays ([`crate::events::World::labels_generation`]).
     labels_generation: u64,
@@ -1300,6 +1322,8 @@ pub struct ScriptWorld {
     /// Those whose last goal asked to keep a helicopter's rotor turning
     /// ([`Command::KeepRotor`]).
     rotor_kept: HashSet<u32>,
+    /// Each person's `Follow` role's callback, with its data.
+    role_callbacks: Vec<(u32, Function, Option<Table>)>,
     /// Drop zone tests asked for (`Ai.TestDropZone`) and not yet
     /// answered: their number, callback, the point tested and the test.
     drop_tests: Vec<(u32, Function, [f32; 3], DropZone)>,
@@ -1323,6 +1347,16 @@ pub struct ScriptWorld {
     /// The layers' data-authored links by parent entity: (link name hash,
     /// child entity), made into [`Self::links`] as the parent is placed.
     pub physical_links: HashMap<u32, Vec<(u32, u32)>>,
+    /// The layers' squad links by unit
+    /// ([`crate::mission::GameData::squad_links`]), entered in
+    /// [`Self::squad_units`] as the unit is placed.
+    pub squad_links: HashMap<u32, u32>,
+    /// The squad link table (the 360's 0x8365269C): each unit's squad.
+    /// A unit is in one squad at most (`AddUnit` drops its old link).
+    pub squad_units: HashMap<u32, u32>,
+    /// The squads whose members the scripts have read, each logged once
+    /// (`squad: <name> has N members`, for the game check).
+    pub squads_read: HashSet<u32>,
     /// The child templates spawned with a template, by its name in lower
     /// case ([`crate::mission::GameData::template_children`]).
     pub template_children: HashMap<String, Vec<(u32, String)>>,
@@ -1455,6 +1489,9 @@ pub struct ScriptWorld {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Templates' `AiBehavior` switches by name in lower case
+    /// ([`template_ai_flags`]): where `Ai.GetState` starts.
+    pub template_ai_flags: HashMap<String, m2_engine::ai::AiFlags>,
     /// Placed objects' own `HibernationControl` `Distance`, by guid
     /// (ahead of their template's).
     pub placed_hibernation: HashMap<u32, u16>,
@@ -1647,6 +1684,12 @@ pub struct ScriptWorld {
     pub honk_heard: f32,
     /// The player's camera as the game last fed it; `None` until it has.
     pub camera: Option<Camera>,
+    /// The light now and whether it is easing, as the game last told
+    /// (`Graphics.Atmosphere.GetValue`, `IsInterpolating`).
+    pub light_now: Option<(m2_engine::atmosphere::Atmosphere, bool)>,
+    /// A `Graphics.Atmosphere.Begin` block open: the light it began from
+    /// and the values set since ([`crate::atmosphere_natives`]).
+    pub light_block: Option<crate::atmosphere_natives::Block>,
     /// Objects the game found behind something solid from the camera at
     /// its last look (it looks at those `ObjectIsVisible` events wait
     /// for: [`crate::mission::Mission::sight_watched`]).
@@ -2601,6 +2644,15 @@ fn keep_rotor(w: &mut ScriptWorld, t: &Table, guid: u32) -> mlua::Result<()> {
 /// result)`: it gets the pilot out of the helicopter, and takes a result
 /// of 0 for a landing that failed). Returns any errors.
 pub fn goal_finished(world: &Shared, guid: u32) -> Vec<mlua::Error> {
+    goal_ended(world, guid, true)
+}
+
+/// Calls the goal callbacks of `guid`'s ended AI goals as
+/// [`goal_finished`] does, with 1 when the goal was done and 0 when it
+/// failed. From the 360 code: a goal whose task ends calls its callback
+/// with its data, who had it, and 1 for a task done (3) or 0 for one
+/// failed (4) (0x822D94D8 → 0x822D95F0 → 0x822D05C8 → 0x822CF1A0).
+pub fn goal_ended(world: &Shared, guid: u32, done_ok: bool) -> Vec<mlua::Error> {
     let done: Vec<_> = {
         let mut w = world.borrow_mut();
         let (done, keep) = std::mem::take(&mut w.goal_callbacks)
@@ -2615,7 +2667,38 @@ pub fn goal_finished(world: &Shared, guid: u32) -> Vec<mlua::Error> {
             Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
             None => Vec::new(),
         };
-        args.extend([guid_value(Some(guid)), Value::Integer(1)]);
+        args.extend([
+            guid_value(Some(guid)),
+            Value::Integer(mlua::Integer::from(u8::from(done_ok))),
+        ]);
+        if let Err(e) = f.call::<()>(MultiValue::from_vec(args)) {
+            errors.push(e);
+        }
+    }
+    errors
+}
+
+/// `guid`'s `Follow` role ended for `reason` (`"targetdead"`,
+/// `"targettoofar"`, ...): its callback runs with its data, who had the
+/// role, then the reason (from the 360 code, 0x822D12A8), and is dropped.
+/// Returns any errors.
+pub fn role_ended(world: &Shared, lua: &Lua, guid: u32, reason: &str) -> Vec<mlua::Error> {
+    let done: Vec<_> = {
+        let mut w = world.borrow_mut();
+        let (done, keep) = std::mem::take(&mut w.role_callbacks)
+            .into_iter()
+            .partition(|(g, _, _)| *g == guid);
+        w.role_callbacks = keep;
+        done
+    };
+    let mut errors = Vec::new();
+    for (_, f, data) in done {
+        let mut args: Vec<Value> = match data {
+            Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
+            None => Vec::new(),
+        };
+        let reason = lua.create_string(reason).map_or(Value::Nil, Value::String);
+        args.extend([guid_value(Some(guid)), reason]);
         if let Err(e) = f.call::<()>(MultiValue::from_vec(args)) {
             errors.push(e);
         }
@@ -2711,24 +2794,36 @@ fn num(v: Option<&Value>) -> Option<f32> {
     }
 }
 
-/// The people of squad `squad` (an object's name, `oc001.obj1.vzsquad1`)
-/// among `objects` (guid, name): those placed as `oc001.obj1.vz1 0x...`,
-/// its name less `squad`, in guid order. Inferred from the layers' names.
-fn squad_members<'a>(squad: &str, objects: impl Iterator<Item = (u32, &'a str)>) -> Vec<u32> {
-    let squad = squad.rfind(" 0x").map_or(squad, |i| &squad[..i]);
-    let Some(i) = squad.rfind("squad") else {
-        return Vec::new();
-    };
-    let unit = format!("{}{}", &squad[..i], &squad[i + "squad".len()..]);
-    let mut out: Vec<u32> = objects
-        .filter(|(_, n)| {
-            n.strip_prefix(unit.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(" 0x"))
-        })
-        .map(|(g, _)| g)
-        .collect();
-    out.sort_unstable();
-    out
+/// `Ai.Squad`'s actions, by the hash of their `Action` name, as
+/// `lua_Ai_Squad` (0x82310428) tells them apart.
+mod squad_action {
+    pub const ADD_UNIT: u32 = 0x902B_FF30;
+    pub const ADD_UNITS: u32 = 0x71CF_B7D3;
+    pub const REMOVE_UNIT: u32 = 0xD7AD_DDEF;
+    pub const REMOVE_SQUAD: u32 = 0xB975_4669;
+    pub const GET_UNITS: u32 = 0x784A_FFE8;
+    pub const GET_ACTIVE_UNITS: u32 = 0xCB9C_0BCE;
+    pub const GET_UNIT_COUNT: u32 = 0xBD2C_9DCA;
+    pub const GET_ACTIVE_UNIT_COUNT: u32 = 0x1530_7D18;
+}
+
+impl ScriptWorld {
+    /// Squad `squad`'s units: the links naming it, in guid order
+    /// (inferred: the 360 walks its link table's order), the active ones
+    /// only if `active`. From the 360 code, a unit is active while it has
+    /// an `Ai` component (0x822F8F50, table 0x836535B0); inferred: while
+    /// it is a living object.
+    fn squad_units_of(&self, squad: u32, active: bool) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .squad_units
+            .iter()
+            .filter(|&(_, &s)| s == squad)
+            .map(|(&u, _)| u)
+            .filter(|u| !active || self.objects.get(u).is_some_and(|o| o.alive))
+            .collect();
+        out.sort_unstable();
+        out
+    }
 }
 
 /// `Vehicle.OpenDoor(v, door)` or `Vehicle.CloseDoor`: the door is a part's
@@ -4660,6 +4755,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
 
     crate::ported_misc::install(&lib, &add)?;
+    crate::ported_play::install(lua, &lib, &add)?;
+    crate::atmosphere_natives::install(lua, &lib, &add)?;
     let player = lib("Player")?;
     // From the 360 code (0x8233d400 -> 0x8243d4d0): true when the
     // boundary has a shape (already held or added), false without one;
@@ -5456,39 +5553,132 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             Value::String(s) if s.as_bytes().eq_ignore_ascii_case(b"follow")
         );
         let target = id(t.raw_get::<Value>("Target").ok().as_ref()).filter(|_| follow);
-        let near = num(t.raw_get::<Value>("MoveDistance").ok().as_ref()).unwrap_or(4.0);
-        w.commands.push(Command::Follow { guid, target, near });
+        // From the 360 code (0x8230F770): `Follow` needs its `Target`, and
+        // takes `MoveDistance` 7 when it gives none
+        // ([`crate::follow_role`]).
+        let role = crate::follow_role::FollowRole::read(t, target);
+        if follow && role.is_none() {
+            return values([Value::Integer(0)]);
+        }
+        let near = role.map_or(crate::follow_role::MOVE_DISTANCE, |r| r.move_distance);
+        // A new role replaces the person's last, and its callback.
+        w.role_callbacks.retain(|(g, _, _)| *g != guid);
+        if follow && let Value::Function(f) = t.raw_get::<Value>("Callback")? {
+            let data = t.raw_get::<Option<Table>>("CallbackData")?;
+            w.role_callbacks.push((guid, f, data));
+        }
+        w.commands.push(Command::Follow {
+            guid,
+            target,
+            near,
+            role,
+        });
         // From the 360 code (0x82310d50): a number, 1 when there was an AI
         // to give the role to (0 when not).
         values([Value::Integer(mlua::Integer::from(
             w.objects.contains_key(&guid),
         ))])
     })?;
-    // `Ai.Squad{ SquadGuid, Action = "GetUnits" }`: the squad's people
-    // (OilCon001 waits on `oc001.obj1.vzsquad1`'s to fall). Inferred from
-    // the layer's names, not read from a link: a squad `<p>.<side>squad<n>`
-    // is the people placed as `<p>.<side><n> 0x...` (`vz_state_oilcon001_
-    // part1`: `oc001.obj1.vz1 0x10001d9b` ...). Other actions do nothing.
+    // `Ai.Squad{ SquadGuid (or Squad), Action, Guid / Guids }` over the
+    // squad link table ([`ScriptWorld::squad_units`]). From the 360 code
+    // (`lua_Ai_Squad` 0x82310428): no squad answers false; the action is
+    // told by its name's hash:
+    // - `AddUnit` (`Guid`): the unit's links dropped, one to the squad
+    //   entered (0x82313C30); true. `AddUnits` (`Guids`, a list): each,
+    //   true if all were.
+    // - `RemoveUnit` (`Guid`): its link to the squad dropped; true.
+    // - `RemoveSquad`: every link to the squad dropped; nothing back.
+    // - `GetUnits` / `GetActiveUnits`: the units (the active ones only);
+    //   `GetUnitCount` / `GetActiveUnitCount`: how many.
+    // OilCon001 waits on `oc001.obj1.vzsquad1`'s units to fall: its
+    // links (`SquadUnitLink`) name the officer too, not only the people
+    // named `oc001.obj1.vz1`. Not ported: the squad's most members (hash
+    // 0x082BB08F, `Max`), the squad's move order (0x7481E995, with a
+    // place and `Force`) and 0xF9E6FB73, which reads the move.
     add(&ai, "Squad", |w, lua, a| {
         let Some(Value::Table(t)) = a.first() else {
             return values([]);
         };
-        let get = matches!(
-            t.raw_get::<Value>("Action")?,
-            Value::String(s) if s.as_bytes().eq_ignore_ascii_case(b"getunits")
-        );
-        let squad = id(t.raw_get::<Value>("SquadGuid").ok().as_ref())
-            .and_then(|g| w.objects.get(&g))
-            .map(|o| o.name.clone());
-        let (true, Some(squad)) = (get, squad) else {
-            return values([]);
+        let squad = id(t.raw_get::<Value>("SquadGuid").ok().as_ref()).or_else(|| {
+            match t.raw_get::<Value>("Squad").ok()? {
+                Value::String(n) => w.by_name(&n.to_string_lossy()),
+                v => id(Some(&v)),
+            }
+        });
+        let Some(squad) = squad.filter(|&s| s != 0) else {
+            return values([Value::Boolean(false)]);
         };
-        let units = squad_members(&squad, w.objects.iter().map(|(&g, o)| (g, o.name.as_str())));
-        let list = lua.create_table()?;
-        for (i, g) in units.into_iter().enumerate() {
-            list.raw_set(i + 1, guid_value(Some(g)))?;
+        let action = match t.raw_get::<Value>("Action")? {
+            Value::String(s) => m2_assets::name_hash(&s.to_string_lossy()),
+            Value::Integer(i) => i as u32,
+            _ => 0,
+        };
+        let unit = id(t.raw_get::<Value>("Guid").ok().as_ref()).filter(|&u| u != 0);
+        let list = |units: Vec<u32>| -> mlua::Result<MultiValue> {
+            let list = lua.create_table()?;
+            for (i, g) in units.into_iter().enumerate() {
+                list.raw_set(i + 1, guid_value(Some(g)))?;
+            }
+            values([Value::Table(list)])
+        };
+        use squad_action::*;
+        // The first read of a squad's members is logged (for the game
+        // check; invented).
+        if matches!(
+            action,
+            GET_UNITS | GET_ACTIVE_UNITS | GET_UNIT_COUNT | GET_ACTIVE_UNIT_COUNT
+        ) && w.squads_read.insert(squad)
+        {
+            let n = w.squad_units_of(squad, false).len();
+            let name = w.objects.get(&squad).map_or("", |o| o.name.as_str());
+            eprintln!("squad: {name} has {n} members");
         }
-        values([Value::Table(list)])
+        match action {
+            ADD_UNIT => {
+                let Some(unit) = unit else {
+                    return values([]);
+                };
+                w.squad_units.insert(unit, squad);
+                values([Value::Boolean(true)])
+            }
+            ADD_UNITS => {
+                let Value::Table(units) = t.raw_get::<Value>("Guids")? else {
+                    return values([]);
+                };
+                let mut all = true;
+                for v in units.sequence_values::<Value>() {
+                    match id(Some(&v?)).filter(|&u| u != 0) {
+                        Some(u) => {
+                            w.squad_units.insert(u, squad);
+                        }
+                        None => all = false,
+                    }
+                }
+                values([Value::Boolean(all)])
+            }
+            REMOVE_UNIT => {
+                let Some(unit) = unit else {
+                    return values([]);
+                };
+                if w.squad_units.get(&unit) == Some(&squad) {
+                    w.squad_units.remove(&unit);
+                }
+                values([Value::Boolean(true)])
+            }
+            REMOVE_SQUAD => {
+                w.squad_units.retain(|_, s| *s != squad);
+                values([])
+            }
+            GET_UNITS => list(w.squad_units_of(squad, false)),
+            GET_ACTIVE_UNITS => list(w.squad_units_of(squad, true)),
+            GET_UNIT_COUNT => values([Value::Integer(
+                w.squad_units_of(squad, false).len() as mlua::Integer
+            )]),
+            GET_ACTIVE_UNIT_COUNT => values([Value::Integer(
+                w.squad_units_of(squad, true).len() as mlua::Integer
+            )]),
+            _ => values([]),
+        }
     })?;
     add(&ai, "Deploy", |w, _, a| {
         let Some(Value::Table(t)) = a.first() else {
@@ -9297,24 +9487,76 @@ mod tests {
         assert_eq!(dropped, "0x00000052");
     }
 
+    // `lua_Ai_Squad` (0x82310428) tells its actions apart by these
+    // hashes of their names.
     #[test]
-    fn a_squad_is_the_people_placed_under_its_name() {
-        let objects = [
-            (0x1d96, "oc001.obj1.oc1 0x10001d96"),
-            (0x1d9e, "oc001.obj1.vz1 0x10001d9e"),
-            (0x1d9b, "oc001.obj1.vz1 0x10001d9b"),
-            (0x1daa, "M151 .50Cal (VZ) 0x10001daa"),
-            (0x1dab, "oc001.obj1.vz10 0x10001dab"),
-        ];
+    fn squad_actions_are_told_by_their_names_hash() {
+        use super::squad_action::*;
+        for (name, hash) in [
+            ("AddUnit", ADD_UNIT),
+            ("AddUnits", ADD_UNITS),
+            ("RemoveUnit", REMOVE_UNIT),
+            ("RemoveSquad", REMOVE_SQUAD),
+            ("GetUnits", GET_UNITS),
+            ("GetActiveUnits", GET_ACTIVE_UNITS),
+            ("GetUnitCount", GET_UNIT_COUNT),
+            ("GetActiveUnitCount", GET_ACTIVE_UNIT_COUNT),
+        ] {
+            assert_eq!(m2_assets::name_hash(name), hash, "{name}");
+        }
+    }
+
+    // A squad's units are the links naming it (`SquadUnitLink`, values
+    // from OilCon001's layer: the VZ Officer 0x10001d77 is in
+    // `oc001.obj1.vzsquad1`, though not named for it); the active ones
+    // are those alive; `AddUnit` moves a unit from its old squad
+    // (0x82313C30), `RemoveUnit` and `RemoveSquad` drop links.
+    #[test]
+    fn a_squad_is_the_units_linked_to_it() {
+        let (host, world) = setup();
+        let (squad, other) = (0x1000_1d95, 0x1000_1d94);
+        {
+            let mut w = world.borrow_mut();
+            w.insert(squad, Object::new("oc001.obj1.vzsquad1", [0.0; 3]));
+            w.insert(other, Object::new("oc001.obj1.ocsquad1", [0.0; 3]));
+            for (g, n) in [
+                (0x1000_1d77, "VZ Officer 0x10001d77"),
+                (0x1000_1d9b, "oc001.obj1.vz1 0x10001d9b"),
+                (0x1000_1d9e, "oc001.obj1.vz1 0x10001d9e"),
+                (0x1000_1d96, "oc001.obj1.oc1 0x10001d96"),
+            ] {
+                w.insert(g, Object::new(n, [0.0; 3]));
+            }
+            w.objects.get_mut(&0x1000_1d9e).unwrap().alive = false;
+            w.squad_units = HashMap::from([
+                (0x1000_1d77, squad),
+                (0x1000_1d9b, squad),
+                (0x1000_1d9e, squad),
+                (0x1000_1d96, other),
+            ]);
+        }
+        let run = |code: &str| -> Vec<i64> { host.lua().load(code).eval::<Vec<i64>>().unwrap() };
+        let pre = "local s = Pg.GetGuidByName('oc001.obj1.vzsquad1')                    local o = Pg.GetGuidByName('oc001.obj1.ocsquad1') ";
         assert_eq!(
-            super::squad_members("oc001.obj1.vzsquad1", objects.into_iter()),
-            [0x1d9b, 0x1d9e]
+            run(&format!(
+                "{pre} return {{ #Ai.Squad{{SquadGuid = s, Action = 'GetUnits'}},                  #Ai.Squad{{SquadGuid = s, Action = 'GetActiveUnits'}},                  Ai.Squad{{SquadGuid = s, Action = 'GetUnitCount'}},                  Ai.Squad{{Squad = 'oc001.obj1.vzsquad1', Action = 'GetActiveUnitCount'}} }}"
+            )),
+            [3, 2, 3, 2]
         );
+        // The officer moves to the other squad; one leaves; then the squad
+        // goes.
         assert_eq!(
-            super::squad_members("oc001.obj1.ocsquad1", objects.into_iter()),
-            [0x1d96]
+            run(&format!(
+                "{pre} Ai.Squad{{SquadGuid = o, Action = 'AddUnit', Guid = Pg.GetGuidByName('VZ Officer 0x10001d77')}}                  Ai.Squad{{SquadGuid = s, Action = 'RemoveUnit', Guid = Pg.GetGuidByName('oc001.obj1.vz1 0x10001d9b')}}                  local a = Ai.Squad{{SquadGuid = s, Action = 'GetUnitCount'}}                  local b = Ai.Squad{{SquadGuid = o, Action = 'GetUnitCount'}}                  Ai.Squad{{SquadGuid = o, Action = 'RemoveSquad'}}                  return {{ a, b, Ai.Squad{{SquadGuid = o, Action = 'GetUnitCount'}} }}"
+            )),
+            [1, 2, 0]
         );
-        assert!(super::squad_members("PirSquad", objects.into_iter()).is_empty());
+        let none: bool = host
+            .lua()
+            .load("return Ai.Squad{ Action = 'GetUnits' } == false")
+            .eval()
+            .unwrap();
+        assert!(none);
     }
 
     #[test]
@@ -9779,6 +10021,32 @@ mod tests {
         );
     }
 
+    // From the 360 code (0x822D94D8): a `PathMove` that fails (its task
+    // gives 4, stuck past its `Timeout`) calls back with 0.
+    #[test]
+    fn a_failed_path_move_calls_back_with_0() {
+        let (host, world) = setup();
+        world
+            .borrow_mut()
+            .insert(60, Object::new("Path_Test", [0.0, 0.0, 0.0]));
+        host.lua()
+            .load(
+                r#"Ai.Goal({ AIGuid = Sys.StringToGuid("0x1"), Goal = "PathMove",
+                    Target = Pg.GetGuidByName("Path_Test"), Timeout = 5,
+                    Callback = function(me, who, result) heard = result end,
+                    CallbackData = { "tank" } })"#,
+            )
+            .exec()
+            .unwrap();
+        assert!(matches!(
+            world.borrow_mut().take_commands().last(),
+            Some(Command::Goal { path: Some(p), .. }) if p.timeout == 5.0
+        ));
+        assert!(goal_ended(&world, 1, false).is_empty());
+        let result: i64 = host.lua().load("return heard").eval().unwrap();
+        assert_eq!(result, 0);
+    }
+
     #[test]
     fn strikes_collect_what_is_near_by_kind_and_measure_to_points() {
         let (host, world) = setup();
@@ -9834,6 +10102,35 @@ mod tests {
         assert_eq!((china, all, same, other), (1, 2, true, false));
     }
 
+    // From the 360 code (0x822D12A8): a follow role's callback hears its
+    // data, the follower, and why the role ended.
+    #[test]
+    fn a_follow_role_callback_hears_why_it_ended() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"Ai.Role({ AIGuid = Sys.StringToGuid("0x1"), Role = "Follow",
+                    Target = Sys.StringToGuid("0x1"), Callback = function(me, who, why)
+                        heard = { me, why } end, CallbackData = { "escort" } })"#,
+            )
+            .exec()
+            .unwrap();
+        assert!(role_ended(&world, host.lua(), 1, "targettoofar").is_empty());
+        let (me, why): (String, String) =
+            host.lua().load("return heard[1], heard[2]").eval().unwrap();
+        assert_eq!((me.as_str(), why.as_str()), ("escort", "targettoofar"));
+        // Heard once: the role is over.
+        host.lua().load("heard = nil").exec().unwrap();
+        assert!(role_ended(&world, host.lua(), 1, "targettoofar").is_empty());
+        assert!(
+            host.lua()
+                .load("return heard")
+                .eval::<Value>()
+                .unwrap()
+                .is_nil()
+        );
+    }
+
     #[test]
     fn a_follow_role_reaches_the_game_and_another_role_ends_it() {
         // `MrxFollow` gives a released VIP `Follow` on her, and `Idle`
@@ -9848,21 +10145,24 @@ mod tests {
             )
             .exec()
             .unwrap();
-        assert_eq!(
-            world.borrow_mut().take_commands(),
+        let commands = world.borrow_mut().take_commands();
+        assert!(matches!(
+            commands.as_slice(),
             [
                 Command::Follow {
                     guid: 0x70,
                     target: Some(1),
-                    near: 4.0
+                    near: 4.0,
+                    role: Some(r),
                 },
                 Command::Follow {
                     guid: 0x70,
                     target: None,
-                    near: 4.0
+                    near: 7.0,
+                    role: None,
                 }
-            ]
-        );
+            ] if r.max_distance == 30.0 && r.min_distance == 2.0
+        ));
     }
 
     // `Object.FadeOut(object, seconds, true)` (OilCon001's executive): it

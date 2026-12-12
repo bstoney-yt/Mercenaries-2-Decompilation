@@ -4,7 +4,9 @@
 //! mind+0x274) keeps the anchor's point at +0x7A8, +0x7AC, +0x7B0, an
 //! anchor object at +0x7B8 and its radius at +0x7BC; `Ai.Anchor`
 //! (82310EB8) writes them, and a spawner of `SpawnerType` 3 gives the one
-//! it sends its own place with a radius of [`SPAWNER_RADIUS`] (82243320).
+//! it sends its squad's place with a radius of [`SPAWNER_RADIUS`] as it
+//! hands them to the squad (82243320; the place is the squad source's,
+//! the spawner's +0x34).
 //!
 //! - It holds only with a radius of 0 or more ([`Anchor::holds`]; the
 //!   record's flag byte at +0x7C4, bit 0x40, switches it off too, which
@@ -23,9 +25,11 @@
 //! the test is over the ground). [`Anchor::hold`], which applies the
 //! clamp to a velocity for a mover that steers by one, is the port's.
 //!
-//! Not ported: the mind's state that walks an AI back once it is beyond
-//! 0.6 of the radius (822B49C8), and the goal a `SpawnerType` 3 spawner
-//! gives the one it sends (to its place, at haste 0.5).
+//! 822B49C8, once taken for a walk back, is `HumanInvestigate`'s step:
+//! its walk to a noise stops once beyond 0.6 of the radius
+//! ([`crate::ai_investigate`]). The goal a `SpawnerType` 3 spawner gives
+//! the one it sends (to the squad's place) is a route there in the port
+//! (`m2-alpha` `npc::People::join_squad`).
 
 use m2_math::glam::{Vec2, Vec3};
 

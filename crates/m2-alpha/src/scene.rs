@@ -165,6 +165,9 @@ pub struct Rig {
     /// `Inventory_ResetPrimary`).
     pub stowed: bool,
     pub equipped: bool,
+    /// The clip played once reached its end and not yet taken: the
+    /// driver's `Complete` (0xB6741F78, 0x82420A00).
+    pub completed: bool,
     /// A hero's: the name hashes of the clips of the hero's own group.
     pub own: Arc<HashSet<u32>>,
     /// A hero's: the name hashes of the clips only in the other heroes'
@@ -832,6 +835,7 @@ impl Rig {
                 posted: Vec::new(),
                 stowed: false,
                 equipped: false,
+                completed: false,
                 ..self.clone()
             });
         }
@@ -914,6 +918,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             time_scales: self.time_scales.clone(),
         })
     }
@@ -934,6 +939,7 @@ impl Rig {
     pub fn for_character(
         &self,
         on_foot: &m2_assets::animation_table::AnimationTable,
+        actions: Option<&m2_assets::animation_table::AnimationTable>,
         who: (u32, u32),
         class: u32,
     ) -> Self {
@@ -957,6 +963,28 @@ impl Rig {
         for key in keys {
             if let Some(p) = pick(key).filter(|p| p.clip != key) {
                 theirs.insert(key, p.clip);
+            }
+        }
+        // The actions the people play by name ([`npc::FightClips::ACTION_KEYS`]):
+        // the stance and action table's handle, the on-foot table's clip
+        // for them; kept by the action's hash.
+        // The `Crouched` locomotion's handles, kept by the handle
+        // ([`npc::FightClips::CROUCH_HANDLES`]).
+        for h in npc::FightClips::CROUCH_HANDLES {
+            if let Some(p) = m2_assets::animation_table::handle_clip(on_foot, h, who, class, |c| {
+                index(c).is_some()
+            }) {
+                theirs.insert(h, p.clip);
+            }
+        }
+        if let Some(actions) = actions {
+            use m2_assets::animation_table::{action_handle, handle_clip};
+            for (stance, action) in npc::FightClips::ACTION_KEYS {
+                if let Some(p) = action_handle(actions, stance, action)
+                    .and_then(|h| handle_clip(on_foot, h, who, class, |c| index(c).is_some()))
+                {
+                    theirs.insert(npc::FightClips::action_key(stance, action), p.clip);
+                }
             }
         }
         let mut rig = self.clone();
@@ -1048,6 +1076,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
@@ -1094,6 +1123,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             ..self.clone()
         };
         rig.set_gait(Gait::Idle);
@@ -1114,6 +1144,7 @@ impl Rig {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        self.completed |= self.animator.completes_within(dt, &self.clips);
         let met = self.cues.len();
         self.animator.events_ahead(dt, &self.clips, &mut self.cues);
         for &(c, e) in &self.cues[met..] {
@@ -1763,8 +1794,10 @@ pub struct Scene {
     /// everyone's clips give ([`Rig::shared`]). Made once: switching hero
     /// leaves the people be.
     people_rig: Option<Rig>,
-    /// The on-foot table the people's clips are picked from.
+    /// The on-foot table the people's clips are picked from, and the
+    /// stance and action table that gives their actions' handles.
     on_foot: Option<m2_assets::animation_table::AnimationTable>,
+    stance_actions: Option<m2_assets::animation_table::AnimationTable>,
     /// Online co-op: the other player's hero ([`Scene::load_puppet`]).
     pub puppet: Option<crate::puppet::Puppet>,
     /// Drivable vehicles near the spawn.
@@ -2025,7 +2058,7 @@ impl LoosePart {
         if self.velocity == Vec3::ZERO {
             return;
         }
-        self.velocity.y -= 9.81 * dt;
+        self.velocity.y -= m2_engine::physics::WORLD_GRAVITY * dt;
         self.offset += self.velocity * dt;
         self.angle += self.spin * dt;
         if self.centre.y + self.offset.y <= self.ground {
@@ -2073,7 +2106,7 @@ impl Chunk {
         if self.velocity == Vec3::ZERO {
             return;
         }
-        self.velocity.y -= 9.81 * dt;
+        self.velocity.y -= m2_engine::physics::WORLD_GRAVITY * dt;
         let step = self.velocity * dt;
         if step.y < 0.0
             && let Some(d) = ground(self.at, -step.y)
@@ -2239,6 +2272,20 @@ impl ParkedVehicle {
     /// A template with no `Health` (3 of 779 with vehicle physics, all
     /// props: survey `runover`) is never wrecked: in the 360 damage is
     /// taken by the `Health` component, and it has none. Inferred.
+    /// Its health as its health record holds it, (current, most), in its
+    /// own units (`GuiHealthUpdate` in its seat). A vehicle without a
+    /// `Health` (most infinite) gives its share as (0..=100, 100).
+    pub fn health_record(&self) -> [f32; 2] {
+        let most = self.most_health();
+        if !most.is_finite() {
+            return [self.health(), 100.0];
+        }
+        if self.wrecked {
+            return [0.0, most];
+        }
+        [(most - self.damage).clamp(0.0, most), most]
+    }
+
     pub fn most_health(&self) -> f32 {
         self.spec
             .tuning
@@ -2722,6 +2769,7 @@ impl Scene {
             outfit: None,
             people_rig: None,
             on_foot: None,
+            stance_actions: None,
             puppet: None,
             vehicles: Vec::new(),
             park: true,
@@ -2909,6 +2957,7 @@ impl Scene {
         self.props.template_hashes = world.index.template_db.name_hashes.clone();
         self.props.debris_masses = world.index.template_db.debris_masses.clone();
         self.props.debris_fudges = world.index.template_db.debris_fudges.clone();
+        self.props.crushers = world.index.template_db.crushers.clone();
         self.props.whole_models = std::env::var_os("M2_WHOLE_PROP_MODELS").is_some();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
         self.world = Some(world);
@@ -3079,6 +3128,10 @@ impl Scene {
                 .asset(table::CHARACTER_ANIMATIONS, table::ANIMATION_TABLE_TYPE)
                 .ok()
                 .and_then(|a| AnimationTable::parse(&a).ok());
+            self.stance_actions = source
+                .asset(table::ACTIONS, table::ANIMATION_TABLE_TYPE)
+                .ok()
+                .and_then(|a| AnimationTable::parse(&a).ok());
         }
         // How long people's `ThreatReaction` lasts (their scared look):
         // its clip on the people's rig, by both tables.
@@ -3225,8 +3278,8 @@ impl Scene {
         let carry_paces = templates
             .and_then(|t| t.carry_paces(hero.template()))
             .unwrap_or(crate::player::CARRY_PACES);
-        let swim_speeds = [swim[0], swim[1], swim[2]];
-        let swim_full = swim[2].max(swim[3]);
+        let swim_speeds = swim;
+        let swim_full = m2_engine::on_foot::swim::swim_full(swim[2], swim[3]);
         // The weapons already loaded were held by the last body's
         // skeleton.
         if let Some((_, rig)) = &mut model {
@@ -3979,7 +4032,7 @@ impl Scene {
                     let Some(table) = &self.on_foot else {
                         return rig.for_skeleton(skeleton);
                     };
-                    let theirs = rig.for_character(table, who, held);
+                    let theirs = rig.for_character(table, self.stance_actions.as_ref(), who, held);
                     let gait = |g| {
                         theirs
                             .gait_clip(g)
@@ -4002,8 +4055,7 @@ impl Scene {
                     .filter(|_| named)
                     .and_then(|db| db.own_rifle(&p.role))
                     .map(|(name, gun)| (name.to_owned(), gun));
-                // Their template's own swimming paces (they swim ashore
-                // at its `SwimJogSpeed`, the middle of them, as she does).
+                // Their template's own swimming paces.
                 let swim = db.filter(|_| named).and_then(|db| db.swim_speeds(&p.role));
                 match template {
                     Some(rig) => {

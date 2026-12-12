@@ -355,6 +355,22 @@ pub fn pitch_spring(pitch: f32, rate: &mut f32, want: f32, dt: f32) -> f32 {
     want + (c + t) * e
 }
 
+/// How much of the way to the wanted pitch her turret is asked per metre
+/// its aim point lies ahead of the muzzle (`Turret_StepPitch` 0x822749E8:
+/// 0.2, so all the way from 5 m).
+pub const CLOSE_AIM_PER_METRE: f32 = 0.2;
+
+/// The pitch her turret is asked toward when its aim point lies `ahead`
+/// metres in front of its muzzle: `want` blended with where it is,
+/// `pitch`, by min(0.2 `ahead`, 1), `ahead` never below 0. From the 360
+/// code (`Turret_StepPitch` 0x822749E8): only a player's turret (one with
+/// a camera record) does this, so within 5 m of the muzzle the barrel
+/// barely dips toward what she aims at.
+pub fn close_aim(want: f32, pitch: f32, ahead: f32) -> f32 {
+    let w = (CLOSE_AIM_PER_METRE * ahead.max(0.0)).min(1.0);
+    pitch + (want - pitch) * w
+}
+
 /// How to build and draw one vehicle model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleSpec {
@@ -1571,6 +1587,40 @@ impl VehicleSpec {
                     .is_some_and(|g| g.rate_of_fire < CANNON_RATE))
     }
 
+    /// The frame a seat's turret camera holds its limits about, in the
+    /// vehicle's space: the rest transform of turret record `turret`'s
+    /// `BoneYaw` node (its `BonePitch` node when it has no yaw bone),
+    /// relative to its parent. `None` when the vehicle has no such record
+    /// or node.
+    ///
+    /// From the 360 code: the turret camera's update (0x824C9198) finds
+    /// the node (+0x688) by name in the vehicle's skeleton (0x82429658)
+    /// and reads its transform from the skeleton's node table
+    /// (0x824296C0: `{position, rotation, scale}`, 0x30 bytes a node),
+    /// made a matrix (0x82424E60) and put on the vehicle's world matrix.
+    /// The limits (0x824C95F0) are about that frame's yaw and pitch.
+    /// Inferred: the table is the skeleton's rest pose (it is reached
+    /// through the object that holds the node names, not the posed
+    /// instance's matrices), so the turret's own turn is not in it.
+    pub fn camera_base(&self, turret: u32) -> Option<Mat4> {
+        let record = self
+            .seating
+            .as_deref()?
+            .turrets
+            .iter()
+            .find(|r| r.name == turret)?;
+        let node = record.bone_yaw.or(record.bone_pitch)?;
+        let i = self.node_names.iter().position(|&n| n == node)?;
+        let at = *self.rest.get(i)?;
+        let parent = self
+            .node_parents
+            .get(i)
+            .copied()
+            .flatten()
+            .and_then(|p| self.rest.get(usize::from(p)).copied());
+        Some(parent.map_or(at, |p| p.inverse() * at))
+    }
+
     /// Where the turret turns about, model space: its pivot, or its
     /// mount (its first node's origin).
     pub fn turret_mount(&self) -> Option<Vec3> {
@@ -1816,6 +1866,16 @@ fn fit_plane(points: &[(Vec3, f32)]) -> Option<(f32, f32, f32)> {
 
 #[cfg(test)]
 mod tests {
+
+    // 0x822749E8: her turret's wanted pitch is blended by min(0.2 d, 1),
+    // d the aim point's distance ahead of the muzzle.
+    #[test]
+    fn her_turret_barely_dips_at_what_is_close_to_its_muzzle() {
+        assert!((close_aim(0.4, 0.0, 2.5) - 0.2).abs() < 1e-6, "half way");
+        assert_eq!(close_aim(0.4, 0.1, 5.0), 0.4);
+        assert_eq!(close_aim(0.4, 0.1, 80.0), 0.4);
+        assert_eq!(close_aim(-0.3, 0.1, -1.0), 0.1, "behind: stays");
+    }
     // A released turret goes back to straight ahead at its yaw speed and
     // pitch spring, then rests (Turret_Step 0x82275608, flag 0x20).
     #[test]
@@ -2225,6 +2285,30 @@ mod tests {
             up[2].abs_diff_eq(s.rest[2], 1e-6),
             "the pintle doesn't tilt"
         );
+    }
+
+    #[test]
+    fn a_turret_camera_is_held_about_its_turret_node_at_rest() {
+        let mut s = m151();
+        let turret = 0xedac_857b;
+        // The pintle (the record's BoneYaw), relative to its parent.
+        let base = s.camera_base(turret).unwrap();
+        assert!(base.abs_diff_eq(s.rest[0].inverse() * s.rest[2], 1e-6));
+        // On a hull pitched 0.2 rad nose up and turned 0.5 rad, the base
+        // is the hull's yaw and pitch: the limits ride with its slope.
+        let hull = Mat4::from_rotation_y(0.5) * Mat4::from_rotation_x(-0.2);
+        let (yaw, pitch) = crate::pad_camera::turret_base(hull * base);
+        assert!(
+            (yaw - 0.5).abs() < 1e-5 && (pitch - 0.2).abs() < 1e-5,
+            "{yaw} {pitch}"
+        );
+        assert_eq!(s.camera_base(0x1234_5678), None, "no such record");
+        // With no yaw bone, the pitch bone's.
+        let mut seating = (**s.seating.as_ref().unwrap()).clone();
+        seating.turrets[0].bone_yaw = None;
+        s.seating = Some(std::sync::Arc::new(seating));
+        let pitch_node = s.camera_base(turret).unwrap();
+        assert!(pitch_node.abs_diff_eq(s.rest[2].inverse() * s.rest[3], 1e-6));
     }
 
     #[test]

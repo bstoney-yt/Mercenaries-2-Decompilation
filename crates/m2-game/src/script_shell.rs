@@ -24,8 +24,16 @@
 //!   answers the byte at `0x82B767CD`, 1 in the image.
 //! - `Player.GetAvailableCostumes` (`0x8233FCC8`) answers the profile byte
 //!   at options +0x222.
-//! - `Object.RemoveQualityRef` (`0x82333170`) releases the object's model
-//!   quality reference and always answers nil, even on success.
+//! - `Object.AddQualityRef(obj, level)` (`0x82333050`) holds the object's
+//!   model at a quality level: a new request handle for its model (type
+//!   0x5B724250), set to the level (`ResReq_SetLevel` 0x82847968) and
+//!   submitted (`ResReq_Submit` 0x82847810), answered as userdata. Without
+//!   an object, a level, or an object the game knows, it answers nothing.
+//!   [`QUALITY_REF_BASE`] and the clamp to levels 0-3 are invented (the
+//!   handle is a pointer in the 360; its level field holds 0-7).
+//! - `Object.RemoveQualityRef(ref)` (`0x82333170`) releases that handle
+//!   (`ResReq_Release` 0x828476C0) and always answers nil, even on
+//!   success.
 //! - `Graphics.AA.SetThreshold` (`0x8231A310`) reads a number and stores
 //!   nothing. `Graphics.Bloom.SetBlurRadius`/`SetThreshold`/`SetMultiplier`
 //!   and `Graphics.Contrast.SetLimit`/`SetMultiplier` store their number at
@@ -198,12 +206,43 @@ fn player_get_available_costumes(
     Ok(number(0.0))
 }
 
-// Object.RemoveQualityRef(obj)
-fn object_remove_quality_ref(
-    _w: &mut ScriptWorld,
+/// The first quality reference's handle (invented: it only has to be
+/// userdata no guid is).
+pub const QUALITY_REF_BASE: u32 = 0xF100_0000;
+
+// Object.AddQualityRef(obj, level)
+fn object_add_quality_ref(
+    w: &mut ScriptWorld,
     _lua: &Lua,
-    _args: &[Value],
+    args: &[Value],
 ) -> mlua::Result<MultiValue> {
+    let Some(guid) = args.first().and_then(crate::events::as_guid) else {
+        return Ok(none());
+    };
+    let Some(level) = num_arg(args, 2) else {
+        return Ok(none());
+    };
+    if !w.objects.contains_key(&guid) {
+        return Ok(none());
+    }
+    let handle = QUALITY_REF_BASE.wrapping_add(w.next_quality_ref);
+    w.next_quality_ref = w.next_quality_ref.wrapping_add(1);
+    w.quality_refs
+        .insert(handle, (guid, level.clamp(0.0, 3.0) as u8));
+    Ok(MultiValue::from_vec(vec![crate::events::guid_value(
+        handle,
+    )]))
+}
+
+// Object.RemoveQualityRef(ref)
+fn object_remove_quality_ref(
+    w: &mut ScriptWorld,
+    _lua: &Lua,
+    args: &[Value],
+) -> mlua::Result<MultiValue> {
+    if let Some(handle) = args.first().and_then(crate::events::as_guid) {
+        w.quality_refs.remove(&handle);
+    }
     Ok(nil())
 }
 
@@ -334,7 +373,10 @@ pub(crate) fn install(
 
     // Object library
     let object = lib("Object")?;
-    let object_handlers: [(&str, Handler); 1] = [("RemoveQualityRef", object_remove_quality_ref)];
+    let object_handlers: [(&str, Handler); 2] = [
+        ("AddQualityRef", object_add_quality_ref),
+        ("RemoveQualityRef", object_remove_quality_ref),
+    ];
     for (name, f) in object_handlers {
         add(&object, name, f)?;
     }
@@ -483,5 +525,32 @@ mod tests {
             texts(object_remove_quality_ref(&mut w, &lua, &[Value::Integer(5)]).unwrap()),
             ["nil"]
         );
+    }
+
+    #[test]
+    fn a_quality_ref_holds_an_objects_model_until_removed() {
+        let lua = Lua::new();
+        let mut w = ScriptWorld::default();
+        w.objects.insert(7, crate::api::Object::default());
+        let g = crate::events::guid_value(7);
+        // No level, or an object the game doesn't know: nothing.
+        assert!(
+            object_add_quality_ref(&mut w, &lua, std::slice::from_ref(&g))
+                .unwrap()
+                .is_empty()
+        );
+        let other = crate::events::guid_value(8);
+        assert!(
+            object_add_quality_ref(&mut w, &lua, &[other, Value::Integer(0)])
+                .unwrap()
+                .is_empty()
+        );
+        let r = object_add_quality_ref(&mut w, &lua, &[g, Value::Integer(0)]).unwrap();
+        let handle = r.into_iter().next().unwrap();
+        assert!(matches!(handle, Value::LightUserData(_)));
+        assert_eq!(w.quality_refs.values().collect::<Vec<_>>(), [&(7, 0)]);
+        let back = object_remove_quality_ref(&mut w, &lua, &[handle]).unwrap();
+        assert_eq!(texts(back), ["nil"]);
+        assert!(w.quality_refs.is_empty());
     }
 }

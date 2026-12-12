@@ -384,6 +384,10 @@ pub struct Templates {
     /// [`explosion_fudges`](Self::explosion_fudges) by name hash: how
     /// hard a blast pushes a part sent off as that template.
     pub debris_fudges: HashMap<u32, f32>,
+    /// Each template's `Crusher` `DamageModifier`
+    /// ([`crate::crush::crusher_modifiers`]), by id and by name hash: what
+    /// a loose piece going as that template does to what it lands on.
+    pub crushers: (HashMap<u32, f32>, HashMap<u32, f32>),
     /// Every template's name hash: a `CreateObject` key an object has no
     /// `OSMParameter` for names a template by these.
     pub name_hashes: std::sync::Arc<std::collections::HashSet<u32>>,
@@ -663,6 +667,7 @@ impl Templates {
             launcher: self.launcher_of(id),
             cycle: None,
             path_count: 0,
+            rules: None,
         })
     }
 
@@ -1369,6 +1374,14 @@ impl Templates {
                     })
                     .collect()
             },
+            crushers: {
+                let by_id = crate::crush::crusher_modifiers(&db);
+                let by_name = by_id
+                    .iter()
+                    .filter_map(|(id, &m)| Some((m2_assets::name_hash(names.get(id)?), m)))
+                    .collect();
+                (by_id, by_name)
+            },
             debris_fudges: crate::durability::explosion_fudges(&db)
                 .into_iter()
                 .filter_map(|(id, k)| Some((m2_assets::name_hash(names.get(&id)?), k)))
@@ -1714,6 +1727,9 @@ pub struct SpawnPoint {
     /// it spawns on the route, not at its own place
     /// ([`crate::population::Spawner::path_count`]).
     pub path_count: u8,
+    /// For a spawner: how it looks to send the next
+    /// ([crate::spawner_look]).
+    pub rules: Option<crate::spawner_look::Rules>,
 }
 
 /// Passers-by on the roads (`WorldIndex::walker_at`) have entities
@@ -1750,6 +1766,8 @@ pub struct WorldIndex {
     /// spawner records. An entity's second and later records have spawn
     /// entities of their own ([`crate::population::EXTRA_SPAWNERS`]).
     pub spawner_slots: HashMap<u32, crate::population::SpawnerSlot>,
+    /// The squads the layers place, by entity ([`crate::population::Squad`]).
+    pub squads: HashMap<u32, crate::population::Squad>,
     /// The radius each placed person is anchored within about their
     /// place, by entity: the entity's own `Anchor` record's `AnchorDist`,
     /// else its template's ([`crate::population::anchor_dists`]; from the
@@ -1815,6 +1833,10 @@ pub struct WorldIndex {
     pub roads: Vec<Road>,
     /// Where roads meet (`RoadIntersection`).
     pub junctions: Vec<Junction>,
+    /// Links from a junction (or a point of its own) to up to two others
+    /// (`IntersectionToIntersection`), which join the GPS road graph's
+    /// pieces ([`crate::gps_route`]).
+    pub junction_links: Vec<JunctionLink>,
     /// The areas' traffic and passers-by (`PopulationDensity`).
     pub zones: Vec<crate::population::DensityZone>,
 }
@@ -1909,6 +1931,17 @@ pub struct Junction {
     pub entity: u32,
     pub position: Vec3,
     pub ports: Vec<(u32, Vec3)>,
+}
+
+/// An `IntersectionToIntersection` record: the entity it is on, where
+/// that is, and the two entities (0 for none) it links on to. From the 360
+/// code: the GPS graph's build (0x8225F4B8) reads the record's two words
+/// as those entities.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JunctionLink {
+    pub entity: u32,
+    pub at: Vec3,
+    pub to: [u32; 2],
 }
 
 /// A placed entity of the static layers, as a building of a merged batch.
@@ -2381,6 +2414,10 @@ impl WorldIndex {
             }
         }
         let names = layer.names();
+        self.squads.extend(crate::population::layer_squads(
+            layer,
+            &templates.population.squad_sizes,
+        ));
         let mut seen: HashSet<u32> = HashSet::new();
         // Every spawner record the layer's entities carry: an entity's
         // first is the entity's own spawner, its later ones spawners with
@@ -2508,6 +2545,10 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map_or(0, |s| s.path_count),
+                rules: own_spawners
+                    .get(&id)
+                    .or_else(|| templates.population.spawners.get(&p.parent))
+                    .map(crate::population::Spawner::rules),
             }
         };
         let own_anchors = layer
@@ -2576,6 +2617,7 @@ impl WorldIndex {
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
                         path_count: spawner.path_count,
+                        rules: Some(spawner.rules()),
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -2723,6 +2765,7 @@ impl WorldIndex {
                     far: None,
                     path_count: 0,
                     path_spacing: 0.0,
+                    looks: Default::default(),
                 },
                 vehicles: vec![(name.to_owned(), 1.0)],
                 route: Vec::new(),
@@ -3923,6 +3966,8 @@ mod tests {
             min_damage: 0.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         crate::weapons::WeaponSpec {
             template,
@@ -3955,6 +4000,7 @@ mod tests {
                 homing: None,
                 model: None,
                 sticky: false,
+                noise: None,
             },
             lock_on: None,
             seeker: None,
@@ -4470,10 +4516,25 @@ impl WorldIndex {
     /// place, at 28). Read off the install (free roam round F3): the
     /// roads' paths end at these ports.
     fn add_junctions(&mut self, layer: &Layer<'_>) {
+        let placements = layer.placements();
+        if let Some(c) = layer.component("IntersectionToIntersection") {
+            for (entity, rec) in c.records().unwrap_or_default() {
+                let (Some(p), Some(a), Some(b)) =
+                    (placements.get(&entity), rec.get(0..4), rec.get(4..8))
+                else {
+                    continue;
+                };
+                let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                self.junction_links.push(JunctionLink {
+                    entity,
+                    at: Vec3::from(p.position),
+                    to: [word(a), word(b)],
+                });
+            }
+        }
         let Some(c) = layer.component("RoadIntersection") else {
             return;
         };
-        let placements = layer.placements();
         for (entity, rec) in c.records().unwrap_or_default() {
             let Some(p) = placements.get(&entity) else {
                 continue;
@@ -4558,6 +4619,7 @@ impl WorldIndex {
             launcher: None,
             cycle: None,
             path_count: 0,
+            rules: None,
         })
     }
 }

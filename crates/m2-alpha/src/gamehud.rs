@@ -773,6 +773,9 @@ const DEFAULT_RANGE: f32 = 150.0;
 pub struct HudState {
     /// Screen size in points.
     pub size: [f32; 2],
+    /// The road graph her GPS route is searched on (none before the
+    /// world is there).
+    pub road_graph: Option<std::sync::Arc<m2_engine::gps_route::RoadGraph>>,
     /// The pad's (or the touch controls') left stick, x right and y up,
     /// for the PDA's map.
     pub stick: [f32; 2],
@@ -783,6 +786,16 @@ pub struct HudState {
     /// Health, 0..=100: hers, or the vehicle's she is in.
     pub hp: f32,
     pub in_vehicle: bool,
+    /// Health as the health record holds it, (current, most): hers, or
+    /// the vehicle's she rides, in its own units (`GuiHealthUpdate`).
+    pub health: [f32; 2],
+    /// The vehicle she rides: its health, (current, most)
+    /// (`GuiVehicleHealthUpdate`).
+    pub vehicle_health: Option<[f32; 2]>,
+    /// Her drawn weapon's spread as the reticle takes it: the larger of
+    /// its cone and its spread now, radians, times 1.8. `None`: no weapon
+    /// the port knows the spread of.
+    pub spread: Option<f32>,
     /// The hero she is and her health when whole: the HUD's scripts know
     /// her player by them ([`crate::mission::set_hero`]). `None` leaves
     /// them be (the HUD starts as [`GameHud::start`]'s hero).
@@ -1144,9 +1157,16 @@ impl HudState {
             .into_iter()
             .map(|(damage, from)| (damage, direction(at, from)))
             .collect();
+        let vehicle_health = vehicle.map(|v| v.health_record());
         Self {
             hp: vehicle.map_or(game.combat.hp_percent(), |v| v.health()),
             in_vehicle: vehicle.is_some(),
+            health: vehicle_health.unwrap_or([game.combat.hp, game.combat.max_hp]),
+            vehicle_health,
+            spread: vehicle
+                .is_none()
+                .then(|| game.combat.reticle_spread())
+                .flatten(),
             weapon: game.combat.weapon,
             gun: {
                 let r = &game.combat.rifle;
@@ -1194,8 +1214,9 @@ impl HudState {
             sea_level: game.scene.world.as_ref().map(|w| w.settings.sea_level),
             saving: game.save_icon > 0.0,
             hero: Some((game.scene.hero, game.combat.max_hp)),
+            road_graph: game.road_graph(),
             binoculars: game.walking().and_then(|p| {
-                let scope = p.scope.map(|z| (z, true));
+                let scope = p.scope.map(|b| (b.zoom(), true));
                 p.binoculars
                     .map(|b| (b.zoom(), false))
                     .or(scope)
@@ -2259,8 +2280,12 @@ fn run(
             }
         };
         if tx.send(out).is_err() {
-            return;
+            break;
         }
+    }
+    // The events log's last word as the HUD stops.
+    for line in gui_runtime::fired_summary() {
+        eprintln!("hud events at end: {line}");
     }
 }
 
@@ -2273,7 +2298,13 @@ struct Told {
     action: Option<(u32, String)>,
     /// The save icon was asked up ([`HudState::saving`]).
     saving: bool,
-    hp: Option<(i32, bool)>,
+    /// `GuiHealthUpdate`'s values as last told.
+    hp: Option<([f32; 2], bool)>,
+    /// `GuiVehicleHealthUpdate`'s: the vehicle's health, and whether she
+    /// rode it.
+    vehicle_health: Option<([f32; 2], bool)>,
+    /// `GuiReticleUpdate`'s seven values as last told (None for nil).
+    reticle_values: Option<[Option<f32>; 7]>,
     /// The gun in her hands, whether she holds the designator, and whether
     /// she drives a vehicle with a cannon.
     weapon: Option<(Weapon, bool, bool, bool)>,
@@ -2302,7 +2333,6 @@ struct Told {
     pmc: Option<Pmc>,
     vehicle: Option<Option<String>>,
     vehicle_templates: Option<Vec<String>>,
-    target: Option<Option<(i32, i32, i32)>>,
     reticle: Option<Option<[f32; 2]>>,
     regions: Option<Vec<RadarRegion>>,
     /// The support item ready (how many, whether free), and the menu.
@@ -2342,6 +2372,12 @@ const RETICLE_STEP: f32 = 0.002;
 
 struct Thread {
     mission: Mission,
+    /// The GPS destination the map's beacon set (x, z), and her route
+    /// there ([`m2_engine::gps_route`]).
+    gps_dest: Option<[f32; 2]>,
+    gps: m2_engine::gps_route::GpsRoute,
+    /// The destination was cleared: the map's line goes.
+    gps_cleared: bool,
     /// The hero its player was last made ([`HudState::hero`]).
     hero: Option<Hero>,
     assets: AssetSource<BufReader<File>>,
@@ -2385,6 +2421,10 @@ struct Thread {
     /// Whether its script showed it, as last logged.
     pda_scripted: Option<bool>,
     pda_hid_logged: bool,
+    /// Seconds of play the HUD has stepped, and when the events it fired
+    /// are next written out ([`EVENTS_LOG_EVERY`]).
+    hud_time: f64,
+    events_due: f64,
     contract_in_pda: Option<Vec<(String, String)>>,
     /// The zones the radar's script holds, as last read.
     zones: Vec<Zone>,
@@ -2546,6 +2586,9 @@ impl Thread {
     ) -> Self {
         Self {
             mission,
+            gps_dest: None,
+            gps: m2_engine::gps_route::GpsRoute::default(),
+            gps_cleared: false,
             hero: None,
             assets,
             language,
@@ -2569,6 +2612,8 @@ impl Thread {
             since_toggle: u32::MAX,
             pda_scripted: None,
             pda_hid_logged: false,
+            hud_time: 0.0,
+            events_due: EVENTS_LOG_EVERY,
             contract_in_pda: None,
             zones: Vec::new(),
             roads: Vec::new(),
@@ -2690,12 +2735,32 @@ impl Thread {
         if state.pause != self.pause {
             self.pause = state.pause;
             let phase = if state.pause { "Enter" } else { "Exit" };
+            // From the 360 code: the states bus's `pause` with `enter` or
+            // `exit` fires `GuiPauseStateChange` (0x8234ECD0: true on
+            // enter), and the `Pause` state's change `GuiGameStateChange`.
+            match gui_runtime::fire(self.mission.lua(), "GuiPauseStateChange", state.pause) {
+                Ok(n) => log.push(format!(
+                    "pause: GuiPauseStateChange {} ({n} handlers)",
+                    state.pause
+                )),
+                Err(e) => log.push(format!("pause: GuiPauseStateChange: {e}")),
+            }
             match gui_runtime::fire(self.mission.lua(), "GuiGameStateChange", ("Pause", phase)) {
                 Ok(n) => log.push(format!("pause: game state Pause {phase} ({n} handlers)")),
                 Err(e) => log.push(format!("pause: game state Pause {phase}: {e}")),
             }
         }
+        self.mission.set_game_paused(state.pause);
         let dt = state.dt.min(MAX_STEP);
+        // The measurement log: each kind the HUD's scripts were told, how
+        // often, and what it passed first and last.
+        self.hud_time += dt;
+        if self.hud_time >= self.events_due {
+            self.events_due += EVENTS_LOG_EVERY;
+            for line in gui_runtime::fired_summary() {
+                eprintln!("hud events at {:.0}s: {line}", self.hud_time);
+            }
+        }
         if let Err(e) = self.feed_support(state, dt) {
             log.push(format!("support: {e}"));
         }
@@ -2770,6 +2835,7 @@ impl Thread {
             // (`topbar`'s `onMove`/`onDown`, the map's on `_level1`).
             self.mouse(PDA_MOVIES[0], state, &mut log);
         }
+        self.gps_line(state, &mut log);
         self.play_flash(dt, &mut log);
         self.pause_answers(&mut log);
         let Some(screen) = gui_runtime::screen(self.mission.lua()) else {
@@ -3785,6 +3851,11 @@ impl Thread {
                     log.push(format!(
                         "flash: widget {id}: {command}({arg}): the GPS beacon"
                     ));
+                    self.gps_dest = parse_pair(&arg)
+                        .filter(|_| command == "destinationMarker")
+                        .map(|[x, z]| [x as f32, z as f32]);
+                    self.gps = m2_engine::gps_route::GpsRoute::default();
+                    self.gps_cleared = self.gps_dest.is_none();
                 }
                 Ok(false) => {
                     log.push(format!(
@@ -3798,6 +3869,55 @@ impl Thread {
                 }
                 Err(e) => log.push(format!("flash: widget {id}: {command}: {e}")),
             }
+        }
+    }
+
+    /// Her GPS route to the beacon on the map movie (from the 360 code,
+    /// 0x82439930, 0x82260278, 0x82388870): searched along the roads
+    /// again once she or the beacon has moved 1 m, and when its trail
+    /// changes the map gets `removeGPS` and a `GPSsystem` per line
+    /// ([`m2_engine::gps_route`]); a cleared beacon's line goes.
+    fn gps_line(&mut self, state: &HudState, log: &mut Vec<String>) {
+        let mut calls: Vec<Vec<avm1::Value>> = Vec::new();
+        if std::mem::take(&mut self.gps_cleared) {
+            calls.push(Vec::new());
+        }
+        if let (Some([x, z]), Some(graph), Some(at)) =
+            (self.gps_dest, &state.road_graph, state.position)
+        {
+            let to = m2_math::glam::Vec3::new(x, 0.0, z);
+            if self.gps.update(graph, at.into(), to) {
+                calls.push(Vec::new());
+                let lines = self.gps.trail.lines([at[0], at[2]]);
+                log.push(format!(
+                    "gps: route of {} points, {} lines to the map",
+                    self.gps.trail.points.len(),
+                    lines.len()
+                ));
+                for (first, [x1, z1, x2, z2]) in lines {
+                    calls.push(vec![
+                        avm1::Value::Bool(first),
+                        avm1::Value::Number(x1.into()),
+                        avm1::Value::Number(z1.into()),
+                        avm1::Value::Number(x2.into()),
+                        avm1::Value::Number(z2.into()),
+                    ]);
+                }
+            }
+        }
+        if calls.is_empty() {
+            return;
+        }
+        let Some(m) = self.flash.values_mut().find(|m| m.swf == PDA_MOVIES[1]) else {
+            return;
+        };
+        for args in calls {
+            let name = if args.is_empty() {
+                "removeGPS"
+            } else {
+                "GPSsystem"
+            };
+            m.rt.call(name, &args);
         }
     }
 
@@ -4092,10 +4212,25 @@ impl Thread {
             }
             self.told.hp = None;
         }
-        let hp = (s.hp.round() as i32, s.in_vehicle);
+        // From the 360 code (0x8234D888): the health record's own
+        // (current, most), the vehicle's in a seat, and whether in one;
+        // told as any of them changes.
+        let hp = (s.health, s.in_vehicle);
         if self.told.hp != Some(hp) {
             self.told.hp = Some(hp);
-            fire(lua, "GuiHealthUpdate", (hp.0, 100, hp.1))?;
+            fire(lua, "GuiHealthUpdate", (hp.0[0], hp.0[1], hp.1))?;
+        }
+        // From the 360 code (0x8234DC78): the ridden vehicle's (current,
+        // most) and true, as they change; once more with false as she
+        // gets out, the last values kept.
+        let vehicle_health = match (s.vehicle_health, self.told.vehicle_health) {
+            (Some(h), told) if told != Some((h, true)) => Some((h, true)),
+            (None, Some((h, true))) => Some((h, false)),
+            _ => None,
+        };
+        if let Some((h, riding)) = vehicle_health {
+            self.told.vehicle_health = Some((h, riding));
+            fire(lua, "GuiVehicleHealthUpdate", (h[0], h[1], riding))?;
         }
         // Before the vehicle box hears of the vehicle: it shows the gauge
         // then if disguises work.
@@ -4121,7 +4256,10 @@ impl Thread {
                 }
                 None => (Value::Boolean(false), Value::Nil),
             };
-            fire(lua, "GuiVehicleNameUpdate", (name, faction))?;
+            // From the 360 code (0x82350678): third, whether disguises
+            // work for her (disguises on, and her disguise flag 0x40).
+            let disguises = s.vehicle_disguise && s.disguise.is_some_and(|d| d.1);
+            fire(lua, "GuiVehicleNameUpdate", (name, faction, disguises))?;
         }
         // The disguise gauge in the vehicle box shows only while disguises
         // work (`Player.GetVehicleDisguise`); the engine tells it how much
@@ -4399,29 +4537,34 @@ impl Thread {
                 fire(lua, "GuiReticlePositionChange", t)?;
             }
         }
-        // (target, centre x, y, spread x, y, health, maximum), again as the
-        // aim moves too, not only as who is under it changes: the centre
-        // is the aim point, -1..=1 as `GuiReticlePositionChange` has it
-        // (inferred: the handler isn't read here), for the crosshair to sit
-        // where shots go rather than at the layout's middle. No spread (0,
-        // inferred: the guns' spreads aren't read). No health fades the
-        // target-health arc (opaque as laid out); a health shows that share
-        // of the target's own most.
-        if moved || self.told.target != Some(s.target) {
-            self.told.target = Some(s.target);
-            let number = |v: f32| Value::Number(v.into());
-            let (x, y) = s
-                .reticle
-                .map_or((Value::Nil, Value::Nil), |[x, y]| (number(x), number(y)));
-            let (kind, hp, most) = match s.target {
-                Some((kind, hp, most)) => (
-                    kind,
-                    Value::Integer(hp as mlua::Integer),
-                    Value::Integer(most as mlua::Integer),
+        // From the 360 code (0x8234E060, on fire 0x8234E7D8): seven
+        // values, told as any changes:
+        // - the standing of who is under the aim: -90, 0 or 90 (0 with
+        //   no one). The port knows enemies only: -90 for them, 0 for the
+        //   rest (inferred: 0x82457AE8's 0 read as hostile, 2 friendly);
+        // - x, y: only while she uses a seat's weapon, where it aims on
+        //   the screen; nil on foot (the on-foot crosshair moves by
+        //   `GuiReticlePositionChange`);
+        // - the spread, width and height alike: max(cone, spread now) x
+        //   1.8 radians; nil without a weapon;
+        // - the target's health and most, or -1 and -1.
+        let values = reticle_values(s);
+        if self.told.reticle_values != Some(values) {
+            self.told.reticle_values = Some(values);
+            let v = |x: Option<f32>| x.map_or(Value::Nil, |x| Value::Number(x.into()));
+            fire(
+                lua,
+                "GuiReticleUpdate",
+                (
+                    v(values[0]),
+                    v(values[1]),
+                    v(values[2]),
+                    v(values[3]),
+                    v(values[4]),
+                    v(values[5]),
+                    v(values[6]),
                 ),
-                None => (0, Value::Nil, Value::Nil),
-            };
-            fire(lua, "GuiReticleUpdate", (kind, x, y, 0, 0, hp, most))?;
+            )?;
         }
         for &(damage, direction) in &s.hurts {
             fire(lua, "GuiPlayerReceiveDamage", (direction, damage))?;
@@ -4598,6 +4741,15 @@ impl Thread {
                 lua.load(SUPPORT_MENU)
                     .set_name("=m2-hud support menu")
                     .call::<()>(sup.menu)?;
+                // From the 360 code: the states bus's `SupportMenu` state
+                // for her fires `GuiSupportMenuEnter` on `Enter`
+                // (0x8234F998) and `GuiGameStateChange` with the state
+                // and the transition (0x8234FD98).
+                if sup.menu {
+                    fire(lua, "GuiSupportMenuEnter", ())?;
+                }
+                let phase = if sup.menu { "Enter" } else { "Exit" };
+                fire(lua, "GuiGameStateChange", ("SupportMenu", phase))?;
             }
             self.told.menu = Some(sup.menu);
         }
@@ -5096,6 +5248,29 @@ fn ammo(
     };
     ammo.map(i64::from)
 }
+
+/// `GuiReticleUpdate`'s seven values for `s` (see [`Thread::feed`]): the
+/// standing, x, y, the spread twice, the target's health and most.
+fn reticle_values(s: &HudState) -> [Option<f32>; 7] {
+    let (standing, hp, most) = match s.target {
+        Some((kind, hp, most)) => (if kind < 0 { -90.0 } else { 0.0 }, hp as f32, most as f32),
+        None => (0.0, -1.0, -1.0),
+    };
+    let at = s.reticle.filter(|_| s.in_vehicle);
+    [
+        Some(standing),
+        at.map(|a| a[0]),
+        at.map(|a| a[1]),
+        s.spread,
+        s.spread,
+        Some(hp),
+        Some(most),
+    ]
+}
+
+/// How often, in seconds of play, the events the HUD was told are written
+/// to the log (`hud events at ..`), for comparing runs.
+const EVENTS_LOG_EVERY: f64 = 30.0;
 
 fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<()> {
     gui_runtime::fire(lua, event, args).map(|_| ())
@@ -7458,6 +7633,45 @@ mod tests {
         assert_eq!(read("LeftAnalogY"), 0.25);
         assert_eq!(read("RightAnalogX"), 0.0);
         assert_eq!(read("RightAnalogY"), -1.0);
+    }
+
+    /// From the 360 code (0x8234E060): standing, x, y, spread twice,
+    /// health and most; -1 and -1 with no one under the aim, and x, y only
+    /// for a seat's weapon.
+    #[test]
+    fn the_reticle_gets_the_360s_seven_values() {
+        let on_foot = HudState {
+            reticle: Some([0.1, -0.2]),
+            spread: Some(0.05),
+            ..HudState::default()
+        };
+        assert_eq!(
+            super::reticle_values(&on_foot),
+            [
+                Some(0.0),
+                None,
+                None,
+                Some(0.05),
+                Some(0.05),
+                Some(-1.0),
+                Some(-1.0)
+            ]
+        );
+        let enemy = HudState {
+            target: Some((-1, 40, 75)),
+            ..on_foot.clone()
+        };
+        assert_eq!(super::reticle_values(&enemy)[0], Some(-90.0));
+        assert_eq!(super::reticle_values(&enemy)[5..], [Some(40.0), Some(75.0)]);
+        let seat = HudState {
+            in_vehicle: true,
+            spread: None,
+            ..on_foot
+        };
+        assert_eq!(
+            super::reticle_values(&seat)[..5],
+            [Some(0.0), Some(0.1), Some(-0.2), None, None]
+        );
     }
 
     #[test]

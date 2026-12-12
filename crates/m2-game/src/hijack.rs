@@ -800,7 +800,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
     })?;
 
     // The hijack waits for the atmosphere to stop changing before it
-    // brightens the bloom; nothing changes it here.
+    // brightens the bloom.
     if let Value::Table(graphics) = globals.get::<Value>("Graphics")? {
         let atmosphere = match graphics.raw_get::<Value>("Atmosphere")? {
             Value::Table(t) => t,
@@ -812,7 +812,14 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
                 t
             }
         };
-        atmosphere.raw_set("IsInterpolating", lua.create_function(|_, ()| Ok(false))?)?;
+        // The mission host answers it from the game's light
+        // ([`crate::atmosphere_natives`]); a host without it, false.
+        if !matches!(
+            atmosphere.raw_get::<Value>("IsInterpolating")?,
+            Value::Function(_)
+        ) {
+            atmosphere.raw_set("IsInterpolating", lua.create_function(|_, ()| Ok(false))?)?;
+        }
     }
     Ok(())
 }
