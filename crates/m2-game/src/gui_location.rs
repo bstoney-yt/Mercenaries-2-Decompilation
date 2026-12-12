@@ -105,10 +105,10 @@ pub fn find(world: &ScriptWorld, guid: u32) -> Option<(f32, f32)> {
                 m2_assets::name_hash(l),
             );
             object
-                .label_hashes
+                .label_hashes()
                 .iter()
                 .any(|h| *h == lower || *h == as_is)
-                || object.labels.iter().any(|n| n.eq_ignore_ascii_case(l))
+                || object.labels().iter().any(|n| n.eq_ignore_ascii_case(l))
         });
     let world_box = world
         .bounds
@@ -239,21 +239,12 @@ mod tests {
             });
             w.player = Some(1);
             w.objects.insert(1, Object::default());
-            w.objects.insert(
-                2,
-                Object {
-                    position: [0.0, 0.0, -10.0],
-                    labels: vec!["Soldier".into()],
-                    ..Object::default()
-                },
-            );
-            w.objects.insert(
-                3,
-                Object {
-                    position: [50.0, 0.0, -10.0],
-                    ..Object::default()
-                },
-            );
+            let mut soldier = Object::default().with_labels(["Soldier"]);
+            soldier.position = [0.0, 0.0, -10.0];
+            w.objects.insert(2, soldier);
+            let mut other = Object::default();
+            other.position = [50.0, 0.0, -10.0];
+            w.objects.insert(3, other);
         }
         let n: (Option<f64>, Option<f64>, usize, usize, bool) = host
             .lua()

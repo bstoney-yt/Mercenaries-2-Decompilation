@@ -146,9 +146,13 @@ pub struct Object {
     pub health: f32,
     pub max_health: f32,
     pub alive: bool,
-    pub labels: Vec<String>,
+    /// Labels the scripts gave it ([`labels`](Self::labels)). Private, as
+    /// are its hashed labels: once it is placed they change only through
+    /// [`ScriptWorld::edit_labels`], which says so for the events' label
+    /// index ([`crate::events::World::labels_generation`]).
+    labels: Vec<String>,
     /// Labels from the data (its template's and its own), as name hashes.
-    pub label_hashes: Vec<u32>,
+    label_hashes: Vec<u32>,
     /// The vehicle it rides in.
     pub vehicle: Option<u32>,
     /// Seated in `vehicle` other than at its controls: a passenger,
@@ -188,6 +192,32 @@ pub struct Object {
 }
 
 impl Object {
+    /// The labels the scripts gave it (`Object.AddLabel`), and the hero's.
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    /// Its labels from the data (its template's and its own), as name
+    /// hashes.
+    pub fn label_hashes(&self) -> &[u32] {
+        &self.label_hashes
+    }
+
+    /// It with `labels` added, for one not yet placed: placing it
+    /// ([`ScriptWorld::insert`]) says its labels changed.
+    #[must_use]
+    pub fn with_labels<S: Into<String>>(mut self, labels: impl IntoIterator<Item = S>) -> Self {
+        self.labels.extend(labels.into_iter().map(Into::into));
+        self
+    }
+
+    /// It with `hashes` as its data labels, for one not yet placed.
+    #[must_use]
+    pub fn with_label_hashes(mut self, hashes: impl IntoIterator<Item = u32>) -> Self {
+        self.label_hashes = hashes.into_iter().collect();
+        self
+    }
+
     /// Whether it has every label of `terms` that isn't negated and none
     /// that is ([`crate::events::class_terms`]).
     pub fn is_of(&self, terms: &[(u32, bool)]) -> bool {
@@ -1920,6 +1950,20 @@ impl ScriptWorld {
     /// Says an object's labels changed (or one came or went) outside
     /// [`insert`](Self::insert) and [`remove_object`](Self::remove_object),
     /// which say so themselves: the events read the labels afresh.
+    /// Changes a placed object's labels (the scripts' and the data's) and
+    /// says so ([`labels_changed`](Self::labels_changed)): the one way they
+    /// change once it is placed. `edit`'s answer, or `None` without it.
+    pub fn edit_labels<R>(
+        &mut self,
+        guid: u32,
+        edit: impl FnOnce(&mut Vec<String>, &mut Vec<u32>) -> R,
+    ) -> Option<R> {
+        let o = self.objects.get_mut(&guid)?;
+        let answer = edit(&mut o.labels, &mut o.label_hashes);
+        self.labels_changed();
+        Some(answer)
+    }
+
     pub fn labels_changed(&mut self) {
         self.labels_generation =
             LABELS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2072,7 +2116,7 @@ impl ScriptWorld {
         let mut object = Object::new(&what, position);
         object.yaw = yaw;
         if let Some(l) = self.template_labels.get(&what.to_ascii_lowercase()) {
-            object.label_hashes.clone_from(l);
+            object = object.with_label_hashes(l.iter().copied());
         }
         self.insert(guid, object);
         self.fresh.push(guid);
@@ -2120,7 +2164,7 @@ impl ScriptWorld {
                 o.vehicle = Some(guid);
                 o.seated_instantly = true;
                 if let Some(l) = self.template_labels.get(&rider.to_ascii_lowercase()) {
-                    o.label_hashes.clone_from(l);
+                    o = o.with_label_hashes(l.iter().copied());
                 }
                 self.insert(g, o);
                 self.commands.push(Command::Spawn {
@@ -2169,7 +2213,7 @@ impl ScriptWorld {
             let guid = self.spawn_guid();
             let mut o = Object::new(&name, at);
             if let Some(l) = self.template_labels.get(&name.to_ascii_lowercase()) {
-                o.label_hashes.clone_from(l);
+                o = o.with_label_hashes(l.iter().copied());
             }
             self.insert(guid, o);
             self.inventory.carried.insert(
@@ -2533,22 +2577,14 @@ impl World for ScriptWorld {
         !self.is_alive(guid) && !self.removed_alive.contains(&guid)
     }
     fn labels_generation(&self) -> Option<u64> {
-        // With the world's place, its object count and how many labels
-        // they hold, so that a world whose objects or labels were changed
-        // without saying so ([`ScriptWorld::labels_changed`]) is read
-        // afresh: counting is far cheaper than reading every label.
+        // With the world's place and its object count, so that a world
+        // whose objects came or went without saying so is read afresh.
+        // Whatever changes an object's labels says so
+        // ([`ScriptWorld::labels_changed`]): counting every object's labels
+        // here went over all of them each update (76,000 with a
+        // contract's layers in: 0.8 ms a tick on ChiCon002).
         let at = std::ptr::from_ref(self) as u64;
-        let held: u64 = self
-            .objects
-            .values()
-            .map(|o| (o.labels.len() + o.label_hashes.len()) as u64)
-            .sum();
-        Some(
-            self.labels_generation
-                ^ ((self.objects.len() as u64) << 40)
-                ^ (held << 20)
-                ^ at.rotate_left(20),
-        )
+        Some(self.labels_generation ^ ((self.objects.len() as u64) << 40) ^ at.rotate_left(20))
     }
     fn death_epoch(&self) -> Option<u64> {
         // How many objects there are, how many lie dead, and how many
@@ -4796,13 +4832,12 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Boolean(has)])
     })?;
     add(&object, "AddLabel", |w, _, a| {
-        if let (Some(o), Some(Value::String(l))) =
-            (id(a.first()).and_then(|g| w.objects.get_mut(&g)), a.get(1))
+        if let (Some(g), Some(Value::String(l))) = (id(a.first()), a.get(1))
+            && w.objects.contains_key(&g)
         {
             let l = l.to_string_lossy();
-            if !o.labels.contains(&l) {
-                o.labels.push(l);
-                w.labels_changed();
+            if !w.objects[&g].labels.contains(&l) {
+                w.edit_labels(g, |labels, _| labels.push(l));
             }
             // From the 360 code (0x82330700): true once it had a label and
             // an object.
@@ -4811,14 +4846,15 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Boolean(false)])
     })?;
     add(&object, "RemoveLabel", |w, _, a| {
-        if let (Some(o), Some(Value::String(l))) =
-            (id(a.first()).and_then(|g| w.objects.get_mut(&g)), a.get(1))
+        if let (Some(g), Some(Value::String(l))) = (id(a.first()), a.get(1))
+            && w.objects.contains_key(&g)
         {
             let l = l.to_string_lossy();
-            o.labels.retain(|x| *x != l);
             let h = m2_assets::name_hash(&l);
-            o.label_hashes.retain(|&x| x != h);
-            w.labels_changed();
+            w.edit_labels(g, |labels, hashes| {
+                labels.retain(|x| *x != l);
+                hashes.retain(|&x| x != h);
+            });
             // From the 360 code (0x823307f8): true once it had a label and
             // an object, false without.
             return values([Value::Boolean(true)]);
@@ -7346,7 +7382,7 @@ mod tests {
             w.insert(1, hero);
             w.player = Some(1);
             let mut jeep = Object::new("_global_veh_jeep 0x0001", [0.0, 0.0, 0.0]);
-            jeep.labels.push("Vehicle".into());
+            jeep = jeep.with_labels(["Vehicle"]);
             w.insert(50, jeep);
             // The template database's templates the tests' scripts name.
             w.template_names = [
@@ -8711,7 +8747,7 @@ mod tests {
         assert_eq!(n(&host), 1);
         // A newcomer with the label from its template is seen too.
         let mut o = Object::new("VZ Soldier", [0.0; 3]);
-        o.labels.push("Marked".into());
+        o = o.with_labels(["Marked"]);
         world.borrow_mut().insert(62, o);
         host.lua().load("Object.Kill(62)").exec().unwrap();
         events.update_shared(0.1, &world);
@@ -9569,7 +9605,7 @@ mod tests {
         {
             let mut w = world.borrow_mut();
             let mut statue = Object::new("_pmcoutpost_column", [0.0; 3]);
-            statue.labels.push("PMCCon031StatueGL".into());
+            statue = statue.with_labels(["PMCCon031StatueGL"]);
             w.insert(70, statue);
             w.insert(71, Object::new("_pmcoutpost_column", [0.0; 3]));
         }
@@ -9592,12 +9628,12 @@ mod tests {
     fn a_label_expression_takes_alternatives_in_brackets() {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
-        w.objects.get_mut(&1).unwrap().labels.push("Hero".into());
+        w.edit_labels(1, |labels, _| labels.push("Hero".into()));
         let mut allied = Object::new("al_veh_m151", [0.0; 3]);
-        allied.labels.extend(["Allied".into(), "Vehicle".into()]);
+        allied = allied.with_labels(["Allied", "Vehicle"]);
         w.insert(60, allied);
         let mut soldier = Object::new("al_soldier", [0.0; 3]);
-        soldier.labels.push("Allied".into());
+        soldier = soldier.with_labels(["Allied"]);
         w.insert(61, soldier);
         // The friendly gates' filter: the hero, or an Allied vehicle.
         assert_eq!(w.labelled("Hero||(Allied&&Vehicle)"), vec![1, 60]);
@@ -10328,10 +10364,10 @@ mod tests {
         {
             let mut w = world.borrow_mut();
             let mut tank = Object::new("Tank", [20.0, 0.0, 0.0]);
-            tank.labels.extend(["Vehicle".into(), "Tank".into()]);
+            tank = tank.with_labels(["Vehicle", "Tank"]);
             w.insert(60, tank);
             let mut far = Object::new("Tank", [500.0, 0.0, 0.0]);
-            far.labels.push("Tank".into());
+            far = far.with_labels(["Tank"]);
             w.insert(61, far);
         }
         let (tanks, ground, flying, d): (i64, i64, i64, f64) = host
@@ -10359,7 +10395,7 @@ mod tests {
             let mut w = world.borrow_mut();
             for (g, name) in [(70, "Chinese Soldier"), (71, "VZ Heavy (Light MG)")] {
                 let mut o = Object::new(name, [5.0, 0.0, 0.0]);
-                o.labels.push("Soldier".into());
+                o = o.with_labels(["Soldier"]);
                 w.insert(g, o);
             }
         }

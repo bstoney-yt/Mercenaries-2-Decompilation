@@ -3579,9 +3579,9 @@ mod tests {
         use crate::api::{Object, ScriptWorld};
         let mut w = ScriptWorld::default();
         let mut add = |g: u32, labels: &[&str], hashed: &[&str]| {
-            let mut o = Object::new("x", [0.0; 3]);
-            o.labels = labels.iter().map(|l| (*l).to_owned()).collect();
-            o.label_hashes = hashed.iter().map(|l| m2_assets::name_hash(l)).collect();
+            let o = Object::new("x", [0.0; 3])
+                .with_labels(labels.iter().copied())
+                .with_label_hashes(hashed.iter().map(|l| m2_assets::name_hash(l)));
             w.objects.insert(g, o);
         };
         add(1, &["Prisoner"], &[]);
@@ -3604,9 +3604,8 @@ mod tests {
     fn a_memo_started_inside_another_leaves_its_index() {
         use crate::api::{Object, ScriptWorld};
         let mut w = ScriptWorld::default();
-        let mut o = Object::new("x", [0.0; 3]);
-        o.labels = vec!["Tank".to_owned()];
-        w.objects.insert(3, o);
+        w.objects
+            .insert(3, Object::new("x", [0.0; 3]).with_labels(["Tank"]));
         let outer = LabelMemo::start();
         assert_eq!(labelled(&w, "Tank"), [3]);
         drop(LabelMemo::start());
@@ -3621,9 +3620,8 @@ mod tests {
         let (host, events) = setup();
         let mut w = ScriptWorld::default();
         for (g, label) in [(3, "Tank"), (4, "Tank"), (5, "Barrel"), (6, "Crate")] {
-            let mut o = Object::new("x", [0.0; 3]);
-            o.labels = vec![label.to_owned()];
-            w.objects.insert(g, o);
+            w.objects
+                .insert(g, Object::new("x", [0.0; 3]).with_labels([label]));
         }
         host.lua()
             .load(

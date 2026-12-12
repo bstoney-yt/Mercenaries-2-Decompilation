@@ -169,10 +169,11 @@ pub(crate) fn install(
         let (Some(guid), Some(kind)) = (a.first().and_then(as_guid), hash(a.get(1))) else {
             return values([Value::Nil]);
         };
-        if let Some(o) = w.objects.get_mut(&guid)
-            && !o.label_hashes.contains(&DISPOSER_LABEL)
+        if w.objects
+            .get(&guid)
+            .is_some_and(|o| !o.label_hashes().contains(&DISPOSER_LABEL))
         {
-            o.label_hashes.push(DISPOSER_LABEL);
+            w.edit_labels(guid, |_, hashes| hashes.push(DISPOSER_LABEL));
         }
         w.commands
             .push(Command::Ported(PortedCommand::Dispose { guid, kind }));
@@ -233,7 +234,7 @@ mod tests {
         let mut w = world.borrow_mut();
         assert!(w.wait_for_in_game);
         assert_eq!(w.persisted.get(&1), Some(&([1.0, 2.0, 3.0], 0.0)));
-        assert!(w.objects[&50].label_hashes.contains(&DISPOSER_LABEL));
+        assert!(w.objects[&50].label_hashes().contains(&DISPOSER_LABEL));
         let ported: Vec<PortedCommand> = w
             .take_commands()
             .into_iter()

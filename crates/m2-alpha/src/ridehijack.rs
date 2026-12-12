@@ -287,11 +287,12 @@ mod tests {
         let m = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
         m.lua().load(SCRIPT).exec().unwrap();
         let mut w = m.world().borrow_mut();
-        let object = |name: &str, vehicle| Object {
-            name: name.into(),
-            alive: true,
-            vehicle,
-            ..Object::default()
+        let object = |name: &str, vehicle| {
+            let mut o = Object::default();
+            o.name = name.into();
+            o.alive = true;
+            o.vehicle = vehicle;
+            o
         };
         w.objects.insert(MI35, object("Mi35 (Solano Hijack)", None));
         w.objects.insert(SOLANO, object("Solano", Some(MI35)));
