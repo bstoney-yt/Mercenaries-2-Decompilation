@@ -86,7 +86,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | #1079 | Done |
 | 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | #1080 | Done |
 | 6 | Soldiers lead a moving target (four places every 0.25 s) | Row 31 | #1082 | Done |
-| 7 | Soldier AI: call the ported planner (0x822EA9A8) and finish the combat mover | [ai-planner.md](ai-planner.md), [combat-mover.md](combat-mover.md) | fighting thread's PRs | Partial |
+| 7 | Soldier AI: call the ported planner (0x822EA9A8) and finish the combat mover | [ai-planner.md](ai-planner.md), [combat-mover.md](combat-mover.md) | #825, #840-#844, #1045 | Done: the chase plans from `world_state` with the board chain; the mover's rounds c-d and animations merged |
 | 8 | Animation changes: per-transition crossfades, playback rate vs ground speed, one clip-selection path, upper/lower-body layering | A1-A4 below, [animation-graph-nodes.md](animation-graph-nodes.md) (locomotion weights ease at 0.3, strafe 0.2, clip term 0.7) | #1020, #1170, #1268 (A1, A2, A4) | Partial: A1, A2 and A4 on main; A3's one clip-selection path open |
 | 9 | Standing vs walking: speed² ≤ 0.01 on the proxy's level velocity | Row 4 | on main (`blend::STILL`) | Done |
 | 10 | Bash repeat: next bash when the last bash clip ends, no other cooldown | Row 42 | #1083 | **Inv.** `BASH_GAP` |
