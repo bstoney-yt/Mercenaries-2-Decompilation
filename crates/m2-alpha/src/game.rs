@@ -42,9 +42,6 @@ struct Spot<'a> {
 /// How quickly her lens eases to its gun's share aiming and back, a second
 /// (invented).
 const LENS_EASE: f32 = 8.0;
-/// How fast a flown helicopter's rotors turn, radians a second (about five
-/// turns; invented, the rotor blur hides it).
-const ROTOR_SPIN: f32 = 30.0;
 /// How fast a turret turns after the camera, radians a second, when its
 /// template doesn't say (invented). Its gun tilts by the 360's pitch
 /// spring ([`m2_engine::vehicle::pitch_spring`]), which has no speed.
@@ -1045,29 +1042,6 @@ impl Game {
                 }
                 self.step(Intent::default(), dt);
                 return;
-            }
-            // Aim assist on a pad or the touch controls (not the mouse):
-            // aiming or firing on foot draws the view to the hostile
-            // nearest the crosshair ([`crate::aim`]).
-            if input.pad()
-                && (intent.trigger.aim || intent.trigger.fire)
-                && intent.look.length() < crate::aim::LET_GO
-                && let Some(p) = self.scene.player.as_ref().filter(|p| p.driving.is_none())
-            {
-                let people = &self.scene.people;
-                let targets = people
-                    .npcs
-                    .iter()
-                    .filter(|n| n.alive && n.faction.is_some_and(|f| people.fights_for(f)))
-                    .map(|n| {
-                        n.character.position + Vec3::Y * n.character.height * crate::aim::CHEST
-                    });
-                // The crosshair's pitch (above the camera's: shots fly
-                // along it, [`crate::player::Player::aim_forward`]).
-                let aim_pitch = p.aim_forward().y.clamp(-1.0, 1.0).asin();
-                if let Some(turn) = crate::aim::assist(p.eye(), p.yaw, aim_pitch, targets, dt) {
-                    intent.look += turn;
-                }
             }
             let toggle = input.take_pressed(Action::Binoculars);
             // Driving, the same key is the layouts' camera reset (R3).
@@ -2458,8 +2432,8 @@ impl Game {
                 // A gunship flies by its pilot ([`crate::gunships`]): not
                 // held, parked or still.
                 if v.spot.is_some_and(|(e, _, _)| self.gunships.owns(e)) {
-                    if !v.wrecked {
-                        v.rolled += ROTOR_SPIN * dt;
+                    if let Some(spin) = world.physics.rotor_speed(id) {
+                        v.rolled = m2_engine::vehicle::rotor_angle(v.rolled, spin, dt);
                     }
                     continue;
                 }
@@ -2494,9 +2468,11 @@ impl Game {
                     }
                 }
                 if v.spec.is_helicopter() {
-                    // Her helicopter's rotors turn; parked ones stand.
-                    if driven == Some(i) && !v.wrecked {
-                        v.rolled += ROTOR_SPIN * dt;
+                    // Every helicopter's rotors turn by its rotor's speed,
+                    // flown or not: a parked one's winds down as its
+                    // rotor does ([`m2_engine::vehicle::rotor_angle`]).
+                    if let Some(spin) = world.physics.rotor_speed(id) {
+                        v.rolled = m2_engine::vehicle::rotor_angle(v.rolled, spin, dt);
                     }
                 } else {
                     // As the chassis moves forward: a parked or held

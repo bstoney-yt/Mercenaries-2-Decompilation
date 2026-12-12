@@ -734,6 +734,37 @@ pub const BOAT: &str = "boat";
 /// [`Physics::fly`]: crate::Physics::fly
 pub const HELICOPTER: &str = "helicopter";
 
+/// How far a helicopter's drawn rotors turn in a second at full rotor
+/// speed, radians (from the 360 code: the `Rotor` component's animation
+/// track, `SpinComp_Update` 0x8239FC68, turns by the float 30.0 at
+/// 0x820BB1F8).
+pub const ROTOR_TURN: f32 = 30.0;
+
+/// The `Rotor` component's `SpinDir` when its record gives none (the
+/// registered default 1.0, 0x820BAEE8, `Comp_ReadSlow_Rotor` 0x823E9270).
+/// The vehicles' own records are not read.
+pub const ROTOR_SPIN_DIR: f32 = 1.0;
+
+/// A helicopter's drawn rotor angle after `dt` seconds at rotor speed
+/// `spin` (0 to 1, the physics' own: [`crate::physics::Physics::rotor_speed`]),
+/// wrapped to a turn.
+///
+/// From the 360 code: the `Rotor` component's track (`SpinComp_Update`
+/// 0x8239FC68, built for every object with a `Rotor` record by
+/// 0x82418E40) adds `SpinDir x speed x dt x 30` to its angle each frame,
+/// where the speed is the physics body's vfunc +0x64 (0x8218BAD0 for a
+/// helicopter: its sim's rotor speed, +0x3C, which `HeliSim_SpinRotor`
+/// 0x821A2150 winds up and down). So every helicopter's rotors turn as
+/// fast as its rotor spins, flown, parked or wrecked: a landed one's run
+/// down with its rotor.
+///
+/// Not ported: the same track shows the blur disc while the speed is over
+/// 0.3 (0x820BAF0C) and the bare blades while it is under 0.9
+/// (0x820D3254); the alpha draws both always.
+pub fn rotor_angle(angle: f32, spin: f32, dt: f32) -> f32 {
+    (angle + ROTOR_SPIN_DIR * spin * dt * ROTOR_TURN).rem_euclid(std::f32::consts::TAU)
+}
+
 /// A rotor as drawn: the nodes that spin with it (its blades and their
 /// blur, [`vehicle::rotors`]), where it spins about and on what axis,
 /// model space.
@@ -1866,6 +1897,17 @@ fn fit_plane(points: &[(Vec3, f32)]) -> Option<(f32, f32, f32)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rotors_turn_with_the_rotor_speed() {
+        // Full speed: 30 rad/s, so a sixtieth turns half a radian.
+        assert!((rotor_angle(0.0, 1.0, 1.0 / 60.0) - 0.5).abs() < 1e-6);
+        // Half speed, half as far; a still rotor stands.
+        assert!((rotor_angle(1.0, 0.5, 0.1) - 2.5).abs() < 1e-6);
+        assert_eq!(rotor_angle(2.0, 0.0, 0.1), 2.0);
+        // Wrapped to a turn.
+        let a = rotor_angle(6.0, 1.0, 0.1);
+        assert!((a - (9.0 - std::f32::consts::TAU)).abs() < 1e-5, "{a}");
+    }
 
     // 0x822749E8: her turret's wanted pitch is blended by min(0.2 d, 1),
     // d the aim point's distance ahead of the muzzle.

@@ -49,7 +49,6 @@
 #![cfg_attr(all(windows, feature = "windowed"), windows_subsystem = "windows")]
 
 mod action_prompt;
-mod aim;
 #[cfg(target_os = "android")]
 mod android;
 mod autoplay;
