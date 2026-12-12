@@ -165,6 +165,9 @@ pub struct Rig {
     /// `Inventory_ResetPrimary`).
     pub stowed: bool,
     pub equipped: bool,
+    /// The clip played once reached its end and not yet taken: the
+    /// driver's `Complete` (0xB6741F78, 0x82420A00).
+    pub completed: bool,
     /// A hero's: the name hashes of the clips of the hero's own group.
     pub own: Arc<HashSet<u32>>,
     /// A hero's: the name hashes of the clips only in the other heroes'
@@ -832,6 +835,7 @@ impl Rig {
                 posted: Vec::new(),
                 stowed: false,
                 equipped: false,
+                completed: false,
                 ..self.clone()
             });
         }
@@ -914,6 +918,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             time_scales: self.time_scales.clone(),
         })
     }
@@ -1071,6 +1076,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
@@ -1117,6 +1123,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             ..self.clone()
         };
         rig.set_gait(Gait::Idle);
@@ -1137,6 +1144,7 @@ impl Rig {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        self.completed |= self.animator.completes_within(dt, &self.clips);
         let met = self.cues.len();
         self.animator.events_ahead(dt, &self.clips, &mut self.cues);
         for &(c, e) in &self.cues[met..] {
@@ -3256,8 +3264,8 @@ impl Scene {
         let carry_paces = templates
             .and_then(|t| t.carry_paces(hero.template()))
             .unwrap_or(crate::player::CARRY_PACES);
-        let swim_speeds = [swim[0], swim[1], swim[2]];
-        let swim_full = swim[2].max(swim[3]);
+        let swim_speeds = swim;
+        let swim_full = m2_engine::on_foot::swim::swim_full(swim[2], swim[3]);
         // The weapons already loaded were held by the last body's
         // skeleton.
         if let Some((_, rig)) = &mut model {
@@ -4033,8 +4041,7 @@ impl Scene {
                     .filter(|_| named)
                     .and_then(|db| db.own_rifle(&p.role))
                     .map(|(name, gun)| (name.to_owned(), gun));
-                // Their template's own swimming paces (they swim ashore
-                // at its `SwimJogSpeed`, the middle of them, as she does).
+                // Their template's own swimming paces.
                 let swim = db.filter(|_| named).and_then(|db| db.swim_speeds(&p.role));
                 match template {
                     Some(rig) => {

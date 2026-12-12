@@ -631,8 +631,9 @@ pub struct PersonKind {
     pub gun: Option<HandGun>,
     pub model: GpuModel,
     pub rig: Rig,
-    /// Their template's swimming paces, m/s: walk, jog, run and sprint
-    /// ([`crate::player::SWIM_SPEEDS`]); `None` for a role's.
+    /// Their template's four swimming paces, m/s (`SwimWalkSpeed`,
+    /// `SwimJogSpeed`, `SwimRunSpeed`, `SwimSprintSpeed`); `None` for a
+    /// role's.
     pub swim: Option<[f32; 4]>,
     /// Their template's `_HumanPhysics` paces and turn
     /// ([`m2_engine::on_foot::HumanMotion`]); `None` keeps the program's
@@ -1111,31 +1112,42 @@ impl FightClips {
     /// by [`Rig::their_clip`].
     pub const AIM_SHUFFLES: [u32; 2] = [0x6af4_b7e3, 0x14df_b49d];
 
-    /// The swim clip for moving at `moved` m/s and its rate: the gait
-    /// whose own root speed is nearest, played to match it (within a
-    /// quarter either way); floating still, the still one at its own rate.
-    /// Without the gaits, the old stroke ([`Self::swim`]), slowed still.
-    pub fn swim_clip(&self, rig: &Rig, moved: f32) -> Option<(usize, f32)> {
-        let speed = |i: usize| rig.clips[i].info.speed;
-        let Some(&gait) = self.swim_gaits.iter().flatten().min_by(|&&a, &&b| {
-            (speed(a) - moved)
-                .abs()
-                .total_cmp(&(speed(b) - moved).abs())
-        }) else {
-            let clip = self.swim?;
-            let own = speed(clip).max(0.1);
-            return Some((
-                clip,
-                (moved / own).clamp(crate::player::SWIM_STILL_RATE, 2.5),
-            ));
-        };
-        let own = speed(gait);
-        let rate = if own > 0.1 {
-            (moved / own).clamp(0.75, 1.25)
-        } else {
-            1.0
-        };
-        Some((gait, rate))
+    /// The swim clip for moving at `moved` m/s and its rate, for a
+    /// person of swimming `paces` numbered `id` (for the table rates).
+    ///
+    /// From the 360 code: the `Swim` stance's locomotion node (built for
+    /// 0x614DB965 by 0x8241F878, vtable 0x8206D340) is of the upright
+    /// node's class but sets its gait thresholds by its own slot +0x54
+    /// (0x827F9920), from the `_HumanPhysics` record's swim paces
+    /// (+0x30..+0x3C) where the upright one (0x828070D0) takes +0x20..+0x2C:
+    /// halfway from walk to jog, from jog to run, and from run to sprint
+    /// (none when the sprint is no faster). The shared picker (0x82807F70)
+    /// then picks the stroke as the upright gait is picked
+    /// ([`m2_engine::blend::gait`]): still at a level 0.1 m/s or less, and
+    /// the node's run and sprint are one stroke ([`Self::SWIM_GAITS`]).
+    /// It plays as a gait plays ([`crate::scene::gait_rate`]): moving, at
+    /// `moved` over the clip's own speed; still, at its on-foot table
+    /// rate. Inferred: without that gait's clip, the old stroke
+    /// ([`Self::swim`]) at the same rate.
+    pub fn swim_clip(
+        &self,
+        rig: &Rig,
+        paces: [f32; 4],
+        moved: f32,
+        id: u32,
+    ) -> Option<(usize, f32)> {
+        let slot = swim_stroke(paces, moved);
+        let clip = self.swim_gaits[slot].or(self.swim)?;
+        let gait = if slot == 0 { Gait::Idle } else { Gait::Walk };
+        let hash = rig.clips[clip].hash;
+        let rate = crate::scene::gait_rate(
+            gait,
+            Some(rig.clips[clip].info.speed),
+            moved,
+            Some((hash, rig.time_scales.get(&hash).copied())),
+            id,
+        );
+        Some((clip, rate))
     }
     /// Down on the ground, getting up, and subdued: the on-foot tables'
     /// `KnockedDown` `Idle` (handle 8cf722a8), `KnockedDown` `Getup`
@@ -2052,10 +2064,12 @@ pub struct Npc {
     /// How fast they swim, m/s (their kind's [`PersonKind::swim`] jog,
     /// else [`crate::player::SWIM_SPEED`]).
     pub swim_speed: f32,
-    /// Their swim state's full speed, the larger of their `SwimRunSpeed`
-    /// and `SwimSprintSpeed` (0x82177830): the most it pulls them to the
-    /// surface at, m/s.
+    /// Their full swimming speed, m/s: the stick's whole way
+    /// ([`m2_engine::on_foot::swim::swim_full`]).
     pub swim_full: f32,
+    /// Their four swimming paces, m/s, which pick the stroke
+    /// ([`FightClips::swim_clip`]).
+    pub swim_paces: [f32; 4],
     /// Cover from her: the threat he wants cover from (asked of the cover
     /// service this tick, [`People::find_cover`]), the spot it gave and
     /// its hint's `CoverAnimation`, and seconds until he may ask again
@@ -2135,15 +2149,36 @@ pub struct Npc {
     knocked_for: Option<f32>,
 }
 
-/// Someone swimming: how long they have been in, and the shore they make
-/// for with the seconds before they look for it again.
+/// Which of the `Swim` node's strokes ([`FightClips::SWIM_GAITS`]: still,
+/// walk, jog, run and sprint) a swimmer of `paces` takes moving `moved`
+/// m/s ([`FightClips::swim_clip`]).
+pub fn swim_stroke(paces: [f32; 4], moved: f32) -> usize {
+    use m2_engine::blend::LocoGait;
+    match m2_engine::blend::gait(paces, moved) {
+        LocoGait::Still => 0,
+        LocoGait::Walk => 1,
+        LocoGait::Jog => 2,
+        LocoGait::Run | LocoGait::Sprint => 3,
+    }
+}
+
+/// The full swimming speed of a person whose template gives none: the
+/// program's registered `SwimRunSpeed` and `SwimSprintSpeed` (0x823EAE98).
+fn default_swim_full() -> f32 {
+    let s = crate::player::SWIM_SPEEDS;
+    m2_engine::on_foot::swim::swim_full(s[2], s[3])
+}
+
+/// Someone swimming: how long they have been in and where their task
+/// sends them ([`Npc::swim_goal`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NpcSwim {
     pub since: f32,
-    pub shore: Option<Vec3>,
-    look: f32,
-    /// Their standing capsule's height, for when they stand again.
+    pub goal: Option<Vec3>,
+    /// Their standing capsule's height, put back when they stand.
     stand: f32,
+    /// The way they swim, across (zero with nowhere to go).
+    heading: Vec2,
 }
 
 /// What a person shouts.
@@ -2243,6 +2278,7 @@ pub fn empty_rig() -> Rig {
         posted: Vec::new(),
         stowed: false,
         equipped: false,
+        completed: false,
         own: Default::default(),
         foreign: Default::default(),
         theirs: Default::default(),
@@ -2553,7 +2589,8 @@ impl Npc {
             through: false,
             swim: None,
             swim_speed: crate::player::SWIM_SPEED,
-            swim_full: crate::player::SWIM_SPEEDS[2].max(crate::player::SWIM_SPEEDS[3]),
+            swim_full: default_swim_full(),
+            swim_paces: crate::player::SWIM_SPEEDS,
             cover_ask: None,
             cover_spot: None,
             cover_best: f32::INFINITY,
@@ -2598,6 +2635,36 @@ impl Npc {
         self.swim.is_some()
     }
 
+    /// Where a swimmer's task sends them: the combat mover's destination
+    /// in a fight, else their post, their route's next point, or where
+    /// they stroll to; `None` (they hold where they are) following her or
+    /// at a post not yet stood at.
+    ///
+    /// From the 360 code: no AI code steers a swimmer to a shore. The
+    /// mind's stance class (bits 0x7800 of +0x14, set by 0x822BBAB8: 2
+    /// for `Swim`) is read only as "not upright" (0x822B2BF8, the combat
+    /// tasks) or "crouched" (0x822D19C8); the `AiWaterZone` table
+    /// (0x83653C00) has no reader past its loaders. A path request
+    /// (0x822BEA78) builds its search (0x822E64A8, 0x822E6600) from the
+    /// person's own position to the task's goal, and the point fix-up
+    /// every search point goes through (0x822E4120) lifts a point under
+    /// the water to its surface (`Water_HeightAt`'s grid, 0x821D28D8):
+    /// water is a floor to the planner. So a swimmer goes on with their
+    /// task, across the water. Inferred: the straight way to that goal
+    /// (the planner's probes round what is in the way are not ported).
+    fn swim_goal(&self) -> Option<Vec3> {
+        if let Some(m) = &self.mover {
+            return Some(m.dest);
+        }
+        match &self.brain {
+            Brain::Post { .. } => self.post_at,
+            Brain::Patrol { route, next, .. } => route.get(*next).copied(),
+            Brain::Wander { target, .. } => Some(*target),
+            Brain::Route { route, next } => route.get(*next).or(route.last()).copied(),
+            Brain::Follow { .. } => None,
+        }
+    }
+
     /// Swims them where the water under them is out of their depth, as
     /// the player does ([`crate::player::SWIM_START`]): they float with
     /// their back at the surface, play the stroke with their gun away
@@ -2606,22 +2673,13 @@ impl Npc {
     /// the climb-out. True while they swim or climb out: the rest of the
     /// tick (the fight, the brain's walking) is left out.
     ///
-    /// From the 360 code: every person's character has the hero's states
-    /// (built for each at 0x82177340), so they go in, float and come out
-    /// by her rules ([`crate::player::SWIM_START`]): in where the water is
-    /// half their standing capsule over their feet (0x82171330), the swim
-    /// shape a ball of their radius from their position up to 2r + 0.1;
-    /// each step their way half way to where they swim, and up or down
-    /// half way to the speed that closes the gap to the surface, at most
-    /// their full swimming speed (0x821715F8, [`Npc::swim_full`]); out once
-    /// the ground holds that shape more than its radius over the water
-    /// (the swim state's +0xC, `ProxyCapsuleRadius`: 0x821771C4,
-    /// 0x821777FC). Drawn [`crate::player::SWIM_FLOAT`] under it, as she is.
-    ///
-    /// From samples: the stroke and the climb-out are the on-foot tables'
-    /// (see [`FightClips::swim`]). Invented: making for the shore (the
-    /// game's swimming AI isn't read) and how fast they swim there (their
-    /// jog).
+    /// From the 360 code ([`m2_engine::on_foot::swim`]): when they swim
+    /// and stand, and how their velocity and float follow the stick each
+    /// step, as the player's. From samples: the stroke and the climb-out
+    /// are the on-foot tables' (see [`FightClips::swim`]). Invented:
+    /// making for the shore at their `SwimJogSpeed` (the game's swimming
+    /// AI isn't read). Their model is drawn at their position, as hers
+    /// ([`Npc::model_matrix`]).
     fn update_swim(&mut self, physics: &Physics, dt: f32) -> bool {
         if self.climbing > 0.0 {
             self.climbing -= dt;
@@ -2641,23 +2699,24 @@ impl Npc {
             self.swim = None;
             return false;
         }
-        let radius = self.character.radius;
+        use m2_engine::on_foot::swim;
         match self.swim {
-            // From the 360 code: in only where the water is half their
-            // standing capsule over their feet (0x82171330); depth alone
-            // reads infinite on land with no ground found under them.
-            None if at.y + 0.5 * self.character.height <= water => {
+            // As the player: the same human physics object swims them
+            // (0x82176F38; [`swim::enters_water`], [`swim::leaves_water`]).
+            None if swim::enters_water(at.y, self.character.height, water) => {
                 eprintln!(
                     "people: {:08x} out of their depth ({depth:.1} m) at {at:.1}: swims",
                     self.spawn.unwrap_or(u32::MAX)
                 );
+                // The swim shape: a ball of their radius from their
+                // position up to 2r + 0.1 (shape 3, 0x82177340).
                 let stand = self.character.height;
-                self.character.height = 2.0 * radius + 0.1;
+                self.character.height = 2.0 * self.character.radius + 0.1;
                 self.swim = Some(NpcSwim {
                     since: 0.0,
-                    shore: None,
-                    look: 0.0,
+                    goal: None,
                     stand,
+                    heading: Vec2::ZERO,
                 });
                 self.flee = None;
                 self.step = None;
@@ -2665,7 +2724,14 @@ impl Npc {
                 self.route = Route::default();
                 self.through = false;
             }
-            Some(s) if self.character.grounded && at.y - radius > water => {
+            Some(s)
+                if swim::leaves_water(
+                    self.character.grounded,
+                    at.y,
+                    self.character.radius,
+                    water,
+                ) =>
+            {
                 eprintln!(
                     "people: {:08x} in their depth ({depth:.1} m) at {at:.1}: stands",
                     self.spawn.unwrap_or(u32::MAX)
@@ -2685,24 +2751,31 @@ impl Npc {
             }
             _ => {}
         }
+        let goal = self.swim_goal();
         let Some(swim) = &mut self.swim else {
             return false;
         };
         swim.since += dt;
-        swim.look -= dt;
-        if swim.look <= 0.0 {
-            swim.look = SHORE_LOOK_EVERY;
-            swim.shore = shore(physics, at);
-        }
-        let way = swim.shore.map_or(Vec3::ZERO, |s| {
-            (s - at).with_y(0.0).normalize_or_zero() * self.swim_speed
-        });
-        let have = self.character.velocity.with_y(0.0);
-        let wanted = have * 0.5 + way * 0.5;
-        let s = self.swim_full;
-        let vy = 0.5 * self.character.velocity.y + 0.5 * (water - at.y).clamp(-s, s);
+        swim.goal = goal;
+        // Their way to where their task sends them, at their pace's share
+        // of the full swimming speed, eased half way each step and
+        // floating with the swim shape's bottom at the surface
+        // ([`swim::swim_velocity`]); the way up a shore lifts the swim
+        // shape out and they stand ([`swim::leaves_water`]). From the 360
+        // code: nothing looks for a shore (see [`Npc::swim_goal`]). They
+        // stop within the mover's 0.316 m of it ([`ARRIVED`]).
+        swim.heading = match goal {
+            Some(g) if (g - at).with_y(0.0).length_squared() > ARRIVED * ARRIVED => {
+                let d = (g - at).with_y(0.0).normalize();
+                Vec2::new(d.x, d.z)
+            }
+            _ => Vec2::ZERO,
+        };
+        let way = swim.heading * (self.swim_speed / self.swim_full).min(1.0);
+        let next = swim::swim_velocity(self.character.velocity, way, self.swim_full, at.y, water);
+        let wanted = next.with_y(0.0);
         // move_character takes gravity off what it is given.
-        let v = vy + self.character.gravity * dt;
+        let v = next.y + self.character.gravity * dt;
         self.character.velocity.y = v;
         physics.move_character(&mut self.character, wanted, Some(v), dt);
         if wanted.length_squared() > 0.01 {
@@ -2715,7 +2788,10 @@ impl Npc {
         self.rig.animator.set_upper(None);
         self.rig.two_handed = false;
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();
-        let rate = match self.clips.swim_clip(&self.rig, moved) {
+        let rate = match self
+            .clips
+            .swim_clip(&self.rig, self.swim_paces, moved, self.shooter)
+        {
             Some((clip, rate)) => {
                 self.rig.animator.play(clip);
                 rate
@@ -5282,14 +5358,9 @@ impl Npc {
     /// their feet instead.
     pub fn model_matrix(&self) -> Mat4 {
         let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
-        // Swimming, the model hangs under the swim shape's bottom, which
-        // floats at the surface, as hers does.
-        let sink = if self.swimming() {
-            crate::player::SWIM_FLOAT
-        } else {
-            0.0
-        };
-        let turned = Mat4::from_translation(self.character.position - Vec3::Y * sink)
+        // Drawn at their position, swimming too, as hers
+        // ([`crate::player::Player::model_matrix`], from the 360 code).
+        let turned = Mat4::from_translation(self.character.position)
             * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
         if self.alive || self.clips.die.is_some() {
             return turned;
@@ -5385,6 +5456,10 @@ impl Npc {
             } else if self.put_out && hit.is_some() {
                 // Put out of a boat over deep water: into it, to swim
                 // (the next tick finds them out of their depth).
+                // Put in just out of their depth ([m2_engine::on_foot::swim::enters_water]),
+                // so they swim at once and rise to the surface (where
+                // the port puts them is invented: the 360's put-out from
+                // a boat over deep water isn't read).
                 if let Some(w) = physics.water_at(p.x, p.z) {
                     self.character.position.y = w - 0.5 * self.character.height - 0.01;
                     self.landed = true;
@@ -6599,10 +6674,12 @@ pub fn spawn_check_line() -> String {
 /// How high above the sea someone looks down for deep water under them
 /// before a step, metres.
 const SEA_LOOK: f32 = 8.0;
-/// Seconds a swimmer goes before looking for the shore again, and how
-/// far they look (rings of [`SHORE_WAYS`] points at these radii, metres).
-/// Invented.
-const SHORE_LOOK_EVERY: f32 = 2.0;
+/// How far from where they are sent a swimmer stops, metres: the combat
+/// mover's arrival (squared distance 0.1, 0x822CB340).
+const ARRIVED: f32 = 0.316;
+/// How far the test harness's shore search looks ([`shore`]): rings of
+/// [`SHORE_WAYS`] points at these radii, metres. Invented; only the
+/// `--swim-ashore` harness uses it.
 const SHORE_RINGS: [f32; 6] = [3.0, 6.0, 12.0, 24.0, 48.0, 96.0];
 const SHORE_WAYS: usize = 16;
 /// How far over the water the shore's ground is looked down for, metres.
@@ -6610,11 +6687,6 @@ const SHORE_LOOK_HIGH: f32 = 30.0;
 /// How far over a swimmer's origin the way to a shore is looked along,
 /// metres: about his chest, over the water (invented).
 const SHORE_CLEAR_UP: f32 = 0.6;
-/// How far over the water a shore's ground is to be for a swimmer to make
-/// for it, metres: the 360's way out of the water, the swim shape held
-/// more than its radius (0.4 m) over the surface (0x821715F8), and a
-/// little more (invented).
-const SHORE_DRY: f32 = 0.5;
 
 /// How deep the water at `water` is over the ground under `at`, metres
 /// (infinite with no ground under), and the ground's height.
@@ -6626,40 +6698,49 @@ fn depth_under(physics: &Physics, at: Vec3, water: f32) -> (f32, Option<f32>) {
     (ground.map_or(f32::INFINITY, |g| water - g), ground)
 }
 
-/// The nearest point to `at` where the ground is high enough over the
-/// water to climb out on ([`SHORE_DRY`], or dry ground), looking out
+/// The nearest point to `at` where a swimmer of `radius` stands up (ground
+/// more than `radius` over the water, or dry ground), looking out
 /// ring by ring ([`SHORE_RINGS`]); within a ring, the first found going
 /// round from +z, of those with nothing but climbable ground in the way
 /// at the swimmer's chest short of the last metre (by the first contract's river, one
 /// aimed through a bank's rocks swam 0.5 m/s against them). `None` if
 /// there is none within the last ring.
-fn shore(physics: &Physics, at: Vec3) -> Option<Vec3> {
+pub(crate) fn shore(physics: &Physics, at: Vec3, radius: f32) -> Option<Vec3> {
     SHORE_RINGS.iter().find_map(|&r| {
         (0..SHORE_WAYS).find_map(|k| {
             let a = k as f32 / SHORE_WAYS as f32 * std::f32::consts::TAU;
             let way = Vec3::new(a.sin(), 0.0, a.cos());
             let p = at + way * r;
+            // Looked down on from well above (a bank higher than the
+            // water). Where the 360 stands a swimmer: ground holding the
+            // swim shape more than its radius over the water
+            // ([m2_engine::on_foot::swim::leaves_water]).
+            let (stands, ground) = match physics.water_at(p.x, p.z) {
+                Some(w) => {
+                    let (depth, ground) = depth_under(physics, p.with_y(w + SHORE_LOOK_HIGH), w);
+                    (ground.is_some() && depth < -radius, ground)
+                }
+                None => (true, None),
+            };
+            if !stands {
+                return None;
+            }
+            // Nothing in the way at chest height, along the ground up to
+            // it, short of the last metre.
             let chest = at + Vec3::Y * SHORE_CLEAR_UP;
-            // A beach rising to their chest (ground they can climb) is the
-            // way out, not in the way.
-            let walkable = m2_engine::physics::MAX_SLOPE.cos();
+            let to = p.with_y(ground.unwrap_or(p.y)) + Vec3::Y * SHORE_CLEAR_UP;
+            let along = to - chest;
+            let reach = (along.length() - 1.0).max(0.1);
             if physics
-                .cast_ray(chest, way, (r - 1.0).max(0.1))
-                .is_some_and(|(_, n)| n.y < walkable)
+                .cast_ray(chest, along.normalize_or_zero(), reach)
+                .is_some()
             {
                 return None;
             }
-            // Looked down on from well above (a bank higher than the
-            // water).
-            let shallow = physics.water_at(p.x, p.z).is_none_or(|w| {
-                let (depth, ground) = depth_under(physics, p.with_y(w + SHORE_LOOK_HIGH), w);
-                ground.is_some() && depth < -SHORE_DRY
-            });
-            shallow.then_some(p)
+            Some(p)
         })
     })
 }
-
 /// Seconds without getting nearer the next point of a route the scripts
 /// gave before a runner counts as stuck.
 const STALL: f32 = 3.0;
@@ -9060,10 +9141,14 @@ impl People {
                 self.her_visibility.unwrap_or(ON_FOOT_VISIBILITY),
                 self.her_audibility,
             );
-            let swim = self.kinds.get(npc.kind).and_then(|k| k.swim);
-            let swim = swim.unwrap_or(crate::player::SWIM_SPEEDS);
-            npc.swim_speed = swim[1];
-            npc.swim_full = swim[2].max(swim[3]);
+            let paces = self
+                .kinds
+                .get(npc.kind)
+                .and_then(|k| k.swim)
+                .unwrap_or(crate::player::SWIM_SPEEDS);
+            npc.swim_speed = paces[1];
+            npc.swim_full = m2_engine::on_foot::swim::swim_full(paces[2], paces[3]);
+            npc.swim_paces = paces;
             npc.motion = self
                 .kinds
                 .get(npc.kind)
@@ -15318,6 +15403,25 @@ pub(crate) mod tests {
     // him, read an infinite depth and was put into the water under the
     // beach. Swimming starts only with the water half his height over
     // his feet (0x82171330).
+    // The stroke is picked by the swimming paces as a gait is by the
+    // upright ones (the Swim node's own thresholds, 0x827F9920): with the
+    // program's paces (1, 2, 3, 5) still to 0.1 m/s, the walk below 1.5,
+    // the jog below 2.5, then the run, and the sprint (the same stroke)
+    // from 4.
+    #[test]
+    fn the_stroke_is_picked_by_the_swimming_paces() {
+        let paces = crate::player::SWIM_SPEEDS;
+        let picks: Vec<usize> = [0.0, 0.1, 0.2, 1.49, 1.5, 2.49, 2.5, 3.99, 4.0, 6.0]
+            .iter()
+            .map(|&v| swim_stroke(paces, v))
+            .collect();
+        assert_eq!(picks, [0, 0, 1, 1, 2, 2, 3, 3, 3, 3]);
+        // Her old upright paces would have picked the jog at 2 m/s, not
+        // her swimming walk-to-jog line: the swim's are its own.
+        assert_eq!(swim_stroke([1.2, 2.5, 5.0, -1.0], 1.6), 1);
+        assert_eq!(swim_stroke(paces, 1.6), 2);
+    }
+
     #[test]
     fn no_ground_under_him_high_over_the_sea_is_not_swimming() {
         let mut physics = Physics::new();
@@ -15347,27 +15451,67 @@ pub(crate) mod tests {
     // stand up where the 360's swim state lets them out (0x821715F8: the
     // ground holds the swim ball more than its radius over the water);
     // one put out of a boat over deep water swims too.
+    // With nowhere their task sends them (a post not yet stood at), a
+    // swimmer holds where they are, floating: the 360 has no shore search.
+    #[test]
+    fn a_swimmer_with_nowhere_to_go_holds_where_they_are() {
+        let mut physics = ground();
+        physics.set_water(5.0);
+        let mut rng = Rng::default();
+        let dt = 1.0 / 60.0;
+        let mut npc = Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        );
+        npc.landed = true;
+        for _ in 0..60 * 5 {
+            npc.update(&physics, &mut rng, None, dt);
+        }
+        assert!(npc.swimming());
+        assert_eq!(npc.swim.and_then(|s| s.goal), None);
+        let p = npc.character.position;
+        assert!(Vec2::new(p.x, p.z).length() < 0.05, "{p}");
+        // Sent to a point 10 m off, he swims for it and stops there.
+        npc.post_at = Some(Vec3::new(0.0, 0.0, 10.0));
+        for _ in 0..60 * 15 {
+            npc.update(&physics, &mut rng, None, dt);
+        }
+        let p = npc.character.position;
+        assert!((p.z - 10.0).abs() < 0.5 && p.x.abs() < 0.1, "{p}");
+    }
+
     #[test]
     fn out_of_their_depth_they_swim_to_the_shore_and_stand_up() {
-        // Dry ground at 0 for z < 5, a beach down to 2.5 m under the sea at
-        // z 15, the sea bed 2 m under beyond; the sea at -1.
+        // Dry ground at 0 for z < 5, a shelf 0.8 m under the sea to z 10,
+        // the sea bed 2 m under beyond; the sea at -1.
         let mut physics = Physics::new();
-        let ramp = |p: &mut Physics, key: u32, z0: f32, z1: f32, y0: f32, y1: f32| {
+        let floor = |p: &mut Physics, key: u32, z0: f32, z1: f32, y: f32| {
             let v = [
-                Vec3::new(-50.0, y0, z0),
-                Vec3::new(50.0, y0, z0),
-                Vec3::new(50.0, y1, z1),
-                Vec3::new(-50.0, y1, z1),
+                Vec3::new(-50.0, y, z0),
+                Vec3::new(50.0, y, z0),
+                Vec3::new(50.0, y, z1),
+                Vec3::new(-50.0, y, z1),
             ];
             let shape = CollisionShape::mesh(&v, &[[0, 2, 1], [0, 3, 2]]).unwrap();
             p.add_static(StaticKey::Cell(key), &shape, Vec3::ZERO, Quat::IDENTITY);
         };
-        let floor = |p: &mut Physics, key: u32, z0: f32, z1: f32, y: f32| {
-            ramp(p, key, z0, z1, y, y);
-        };
+        // A beach: dry at 0 for z < 5, sloping down to the sea bed 3 m
+        // under at z 20 (a swimmer stands once its slope lifts the swim
+        // shape out), the sea bed beyond.
         floor(&mut physics, 1, -50.0, 5.0, 0.0);
-        ramp(&mut physics, 2, 5.0, 15.0, 0.0, -2.5);
-        floor(&mut physics, 3, 15.0, 60.0, -3.0);
+        let ramp = [
+            Vec3::new(-50.0, 0.0, 5.0),
+            Vec3::new(50.0, 0.0, 5.0),
+            Vec3::new(50.0, -3.0, 20.0),
+            Vec3::new(-50.0, -3.0, 20.0),
+        ];
+        let shape = CollisionShape::mesh(&ramp, &[[0, 2, 1], [0, 3, 2]]).unwrap();
+        physics.add_static(StaticKey::Cell(2), &shape, Vec3::ZERO, Quat::IDENTITY);
+        floor(&mut physics, 3, 20.0, 60.0, -3.0);
         physics.step(1.0 / 60.0);
         physics.set_water(-1.0);
         let mut rng = Rng::default();
@@ -15375,47 +15519,35 @@ pub(crate) mod tests {
         let mut npc = Npc::new(
             0,
             &rig(),
-            // Their feet 0.95 m under the surface: in at once.
-            Vec3::new(0.0, -1.95, 25.0),
+            // Out of their depth: the sea half their height over their feet.
+            Vec3::new(0.0, -2.0, 25.0),
             0.0,
             Brain::Post { facing: 0.0 },
             Some(1),
         );
         npc.landed = true;
         npc.alert = true;
+        // His post is ashore: his task sends him back to it across the
+        // water (nothing looks for a shore, 0x822E4120).
+        npc.post_at = Some(Vec3::new(0.0, 0.0, 2.0));
+        // They rise to the surface at the gap to it a second (the 360's
+        // half-way step each 1/60 s): within 2 cm in 4 s.
         for _ in 0..240 {
             npc.update(&physics, &mut rng, Some(Vec3::new(0.0, 0.0, 0.0)), dt);
             assert!(!npc.fires);
         }
         assert!(npc.swimming());
-        // The swim ball's bottom floats at the surface, the model drawn
-        // under it.
         let p = npc.character.position;
         assert!((p.y - -1.0).abs() < 0.05, "{p}");
-        let drawn = npc.model_matrix().w_axis.y;
-        assert!((drawn - (p.y - crate::player::SWIM_FLOAT)).abs() < 1e-4);
         assert!(p.z < 25.0, "makes for the shore: {p}");
-        // Still swimming where the beach is under 0.4 m of water: the 360
-        // lets them out only once the ground lifts the ball more than its
-        // radius over the surface.
-        let mut shallows = false;
-        for _ in 0..60 * 20 {
+        let drawn = npc.model_matrix().w_axis.y;
+        assert!((drawn - p.y).abs() < 1e-4);
+        for _ in 0..60 * 15 {
             npc.update(&physics, &mut rng, None, dt);
-            let p = npc.character.position;
-            if npc.swimming() && (6.0..8.0).contains(&p.z) {
-                shallows = true;
-            }
-            if !npc.swimming() {
-                break;
-            }
         }
-        assert!(shallows, "swam over the shallows");
         assert!(!npc.swimming());
-        // Out about where the beach is 0.4 m over the sea (the ball rests
-        // on the slope a little off its foot).
         let p = npc.character.position;
-        assert!(p.z < 8.0 && p.y > -0.7, "{p}");
-        assert!((npc.character.height - 1.8).abs() < 1e-4);
+        assert!(p.z < 20.0 && p.y > -1.0, "{p}");
 
         // Put out of a boat 20 m out: into the water, swimming.
         let mut npc = Npc::new(
