@@ -2294,6 +2294,19 @@ impl Game {
                         // gun on its own body is drawn where it has got to
                         // ([`m2_engine::Physics::gun_pitch`]).
                         let from = v.id.and_then(|id| physics.gun_target(id)).unwrap_or(v.gun);
+                        // Hers: close to the muzzle the wanted pitch is
+                        // only part asked (0x822749E8). The muzzle is
+                        // the barrel's length on along the gun as laid
+                        // (inferred: pivot to muzzle marker, when the
+                        // marker tilts with the gun; else at the pivot).
+                        let barrel = v
+                            .spec
+                            .muzzle
+                            .filter(|_| v.spec.muzzle_on_gun)
+                            .map_or(0.0, |m| (m - pivot).length());
+                        let laid = Vec3::new(0.0, from.sin(), from.cos());
+                        let ahead = (local - laid * barrel).dot(laid);
+                        let want = m2_engine::vehicle::close_aim(want, from, ahead);
                         let rate = &mut self.combat.turret_motion.entry(i).or_default().gun_rate;
                         v.gun =
                             m2_engine::vehicle::pitch_spring(from, rate, want, dt).clamp(down, up);

@@ -8,7 +8,7 @@
 //! ([`m2_engine::ordnance`]): a "Cluster Bomb Projectile" at 80 m/s,
 //! leaving "Explosion (Cluster Bomb)".
 
-use m2_engine::physics::GRAVITY;
+use m2_engine::physics::WORLD_GRAVITY;
 use m2_engine::{Physics, Templates};
 use m2_game::airstrike::{Fuse, Launch};
 use m2_game::api::Command;
@@ -100,9 +100,15 @@ struct Shell {
     /// The cone it sees its target in and how fast it turns (degrees).
     homing: Option<(f32, f32)>,
     target: Option<Vec3>,
+    /// The object it makes for (a laser's target), followed as it moves
+    /// ([`Strikes::target_moved`]).
+    target_object: Option<u32>,
     fuse: Fuse,
     travelled: f32,
     age: f32,
+    /// Its `FlightNoise` wobble ([`m2_engine::ordnance::step_wobbling`]),
+    /// with its own random numbers' state.
+    wobble: Option<(m2_engine::ordnance::Wobble, u64)>,
     /// Its template's timer: it goes off this long after it is made.
     timer: Option<f32>,
 }
@@ -391,6 +397,18 @@ fn flyby_path(from: Vec3, to: Vec3) -> Vec<Vec3> {
 }
 impl Strikes {
     /// Starts what command `c` flies, if it is a strike's.
+    /// Object `guid` (a laser's target on its beam) is now at `at`: the
+    /// shells making for it make for there (from the 360 code: the
+    /// target object follows the beam, `Gun_UpdateTargetMarker`
+    /// 0x82391090, and the homing reads where it stands).
+    pub fn target_moved(&mut self, guid: u32, at: Vec3) {
+        for s in &mut self.shells {
+            if s.target_object == Some(guid) {
+                s.target = Some(at);
+            }
+        }
+    }
+
     pub fn start(&mut self, c: &Command, templates: &Templates) {
         match c {
             Command::Flyby {
@@ -432,6 +450,12 @@ impl Strikes {
                 self.wanted.extend(model);
                 let speed = info.map_or(0.0, |i| i.speed);
                 let velocity = match launch {
+                    // At its template's speed if it has one, along the
+                    // script's velocity; else at that velocity's own speed
+                    // (0x82391B88, from the 360 code).
+                    Launch::Velocity(v) if speed > 0.0 => {
+                        Vec3::from(*v).normalize_or(Vec3::NEG_Y) * speed
+                    }
                     Launch::Velocity(v) => Vec3::from(*v),
                     Launch::Along(d) => {
                         Vec3::from(*d).normalize_or(Vec3::NEG_Y)
@@ -442,7 +466,15 @@ impl Strikes {
                     Launch::Cone { way, .. } if speed > 0.0 => Vec3::from(*way) * speed,
                     Launch::Cone { velocity, .. } => Vec3::from(*velocity),
                 };
+                let mut seed = u64::from(*guid) << 1 | 1;
+                let wobble = info.and_then(|i| i.noise).map(|n| {
+                    let w = m2_engine::ordnance::Wobble::launch(n, velocity, false, &mut || {
+                        next_random(&mut seed)
+                    });
+                    (w, seed)
+                });
                 self.shells.push(Shell {
+                    wobble,
                     guid: *guid,
                     template,
                     model,
@@ -451,6 +483,7 @@ impl Strikes {
                     gravity: info.map_or(1.0, |i| i.gravity),
                     homing: info.and_then(|i| i.homing),
                     target: target.map(|(_, p)| Vec3::from(p)),
+                    target_object: target.and_then(|(g, _)| g),
                     fuse: fuse.clone(),
                     travelled: 0.0,
                     age: 0.0,
@@ -507,8 +540,24 @@ impl Strikes {
             if let (Some((cone, turn)), Some(target)) = (s.homing, s.target) {
                 home(&mut s.velocity, s.at, target, cone, turn, dt);
             }
-            s.velocity.y -= GRAVITY * s.gravity * dt;
-            let step = s.velocity * dt;
+            // Flown by the 360's ordnance step, as every round is: the
+            // air strikes' spawners (`Airstrike.SpawnOrdnance`,
+            // `SpawnCarpetBombLine` 0x82391B88, `ConeSpawn` 0x823923B8)
+            // make their ordnance through 0x82297C00, which the ordnance
+            // update (0x82298E50) flies with 0x822973D0 (from the 360 code).
+            let (next, bent) = match &mut s.wobble {
+                Some((w, seed)) => m2_engine::ordnance::step_wobbling(
+                    s.at,
+                    s.velocity,
+                    s.gravity,
+                    WORLD_GRAVITY,
+                    dt,
+                    w,
+                    &mut || next_random(seed),
+                ),
+                None => m2_engine::ordnance::step(s.at, s.velocity, s.gravity, WORLD_GRAVITY, dt),
+            };
+            let step = next - s.at;
             let length = step.length();
             let dir = step.normalize_or(Vec3::NEG_Y);
             let hit = physics
@@ -535,6 +584,7 @@ impl Strikes {
             }
             .or_else(|| s.timer.filter(|&t| s.age >= t).map(|_| s.at));
             s.at += step;
+            s.velocity = bent;
             s.travelled += length;
             if let Some(at) = off {
                 burst.push((s.guid, s.template, at));
@@ -588,6 +638,14 @@ fn home(velocity: &mut Vec3, at: Vec3, target: Vec3, cone: f32, turn: f32, dt: f
     *velocity = now.slerp(want, t).normalize_or(now) * speed;
 }
 
+/// The next random number from `seed`, in [0, 1) (xorshift).
+fn next_random(seed: &mut u64) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed >> 40) as f32 / (1u64 << 24) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,6 +661,29 @@ mod tests {
         let mut v = Vec3::Z * 10.0;
         home(&mut v, Vec3::ZERO, -Vec3::Z * 100.0, 30.0, 90.0, 0.5);
         assert_eq!(v, Vec3::Z * 10.0);
+    }
+
+    /// A shell making for a laser's target makes for where the beam has
+    /// moved it.
+    #[test]
+    fn a_shell_follows_its_laser_target() {
+        let mut s = Strikes::default();
+        s.start(
+            &Command::Ordnance {
+                guid: 9,
+                what: "Laser Guided Bomb".into(),
+                at: [0.0, 80.0, -100.0],
+                launch: m2_game::airstrike::Launch::Velocity([0.0, -60.0, 90.0]),
+                fuse: m2_game::airstrike::Fuse::Impact,
+                target: Some((Some(4), [0.0, 0.0, 0.0])),
+                owner: Some(1),
+            },
+            &Templates::default(),
+        );
+        s.target_moved(4, Vec3::new(20.0, 0.0, 5.0));
+        assert_eq!(s.shells[0].target, Some(Vec3::new(20.0, 0.0, 5.0)));
+        s.target_moved(5, Vec3::ZERO);
+        assert_eq!(s.shells[0].target, Some(Vec3::new(20.0, 0.0, 5.0)));
     }
 
     /// A bomb let go is where it has fallen to, for its radar blip, and
