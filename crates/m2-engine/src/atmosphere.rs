@@ -1585,24 +1585,28 @@ impl Atmosphere {
     /// The sunlight's colour, as the game's code reckons it each frame
     /// (from the 360 code, 0x821B5000, called from 0x821B5608): what the
     /// air leaves of sunlight at the sun's height, per wavelength `l`,
-    /// `exp(-0.008735 m l^-2.255) * exp(-b m l^-1.9125)`, with
+    /// `exp(-0.008735 m l^-4.08) * exp(-b m l^-1.3)`, with
     /// `b = 0.04608366 T - 0.04586026` for `ScatterTurbinity` `T` and the
-    /// optical mass `m = 1 / (cos z + 0.15 (93.885 - z)^-1.9066249)` for
+    /// optical mass `m = 1 / (cos z + 0.15 (93.885 - z)^-1.253)` for
     /// the sun's angle `z` from overhead (degrees in the second term),
     /// times `LightMultiplier` and `LightIntensity`, each channel at
-    /// least 0. `ScatterTurbinity` is 0 in all records but one, which
-    /// makes `b` below 0: the light comes out a little stronger and bluer
-    /// than `LightMultiplier` as the sun sinks, as the code has it.
+    /// least 0. The three exponents are doubles (`lfd`, 0x820F8DD8 -4.08,
+    /// 0x820F8DE8 -1.3, 0x820F8E00 -1.253); first read as floats from
+    /// their high words (-2.255, -1.9125, -1.9066), which made the sun
+    /// half again too strong and blue. Checked against the 360's light
+    /// state +0x40 in Xenia: (1.20931, 1.16706, 1.03621) at angle 0.9423,
+    /// `LightIntensity` 1.15, and (1.5559, 1.51616, 1.39048) at 0.6282,
+    /// 1.5 (the title).
     pub fn sun_light(&self) -> Vec3 {
         // The sun's angle from overhead, as in `sun_direction`'s source
         // (0x821B5608): |LightTime - 0.5| times 3.141.
         let z = (self.light_time[0] - 0.5).abs() * HALF_TURN;
         let b = 0.046_083_66 * self.turbidity - 0.045_860_26;
         let deg = z * 57.295_83;
-        let m = 1.0 / (z.cos() + 0.15 * (93.885 - deg).max(1e-3).powf(-1.906_625));
+        let m = 1.0 / (z.cos() + 0.15 * (93.885 - deg).max(1e-3).powf(-1.253));
         let left = SUN_WAVELENGTHS.map(|l| {
-            let rayleigh = (-0.008_735 * m * l.powf(-2.255)).exp();
-            let haze = (-b * m * l.powf(-1.9125)).exp();
+            let rayleigh = (-0.008_735 * m * l.powf(-4.08)).exp();
+            let haze = (-b * m * l.powf(-1.3)).exp();
             rayleigh * haze
         });
         (Vec3::from_array(left) * self.light_color * self.light_intensity).max(Vec3::ZERO)
@@ -1784,17 +1788,25 @@ mod tests {
     #[test]
     fn sunlight_is_the_codes_colour_times_light_intensity() {
         // The island's default record: LightTime 0.2, LightIntensity 1.15,
-        // white LightMultiplier, ScatterTurbinity 0 (0x821B5000 by hand:
-        // optical mass 1.70 at 54 degrees from overhead).
+        // white LightMultiplier, ScatterTurbinity 0: the 360's light state
+        // +0x40 read in Xenia at the PmcCon001 start.
         let default = Atmosphere {
             light_intensity: 1.15,
             ..plain(0.2, 0.0)
         };
         let sun = default.sun_light();
-        let want = Vec3::new(1.320, 1.371, 1.468);
-        assert!((sun - want).abs().max_element() < 0.01, "{sun}");
-        // With no turbidity the sun overhead is a little over white and
-        // grows stronger and bluer as it sinks.
+        let want = Vec3::new(1.209_31, 1.167_06, 1.036_21);
+        assert!((sun - want).abs().max_element() < 1e-4, "{sun}");
+        // The title: angle 0.6282 (LightTime 0.3), LightIntensity 1.5.
+        let title = Atmosphere {
+            light_intensity: 1.5,
+            ..plain(0.3, 0.0)
+        }
+        .sun_light();
+        let want = Vec3::new(1.5559, 1.516_16, 1.390_48);
+        assert!((title - want).abs().max_element() < 1e-4, "{title}");
+        // With no turbidity the sun overhead is near white and warms as it
+        // sinks: red holds, blue falls.
         let noon = Atmosphere {
             light_intensity: 1.15,
             ..plain(0.5, 0.0)
@@ -1802,10 +1814,10 @@ mod tests {
         .sun_light()
             / 1.15;
         assert!(
-            (noon - Vec3::new(1.085, 1.11, 1.154)).abs().max_element() < 0.01,
+            (noon - Vec3::new(1.030, 1.009, 0.940)).abs().max_element() < 0.01,
             "{noon}"
         );
-        assert!(sun.z / 1.15 > noon.z && sun.z > sun.x);
+        assert!(sun.z / 1.15 < noon.z && sun.x > sun.z);
         // It scales with LightIntensity and LightMultiplier.
         let dim = Atmosphere {
             light_intensity: 0.3,
@@ -1855,8 +1867,8 @@ mod tests {
         };
         let want = Vec3::splat(0.06) * a.sun_light() * 32.0;
         assert!((a.sun_disc() - want).abs().max_element() < 1e-5);
-        // The island's default: about 2.5 to 2.8 in each channel.
-        assert!(a.sun_disc().min_element() > 2.4 && a.sun_disc().max_element() < 2.9);
+        // The island's default: about 2.0 to 2.3 in each channel.
+        assert!(a.sun_disc().min_element() > 1.9 && a.sun_disc().max_element() < 2.4);
         let mut lighting = Lighting::default();
         a.apply(&mut lighting);
         assert_eq!(lighting.sun_disc, a.sun_disc());
