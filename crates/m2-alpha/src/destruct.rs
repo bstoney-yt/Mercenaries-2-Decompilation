@@ -826,6 +826,42 @@ impl Destruction {
         broke
     }
 
+    /// A person walking at `velocity` (their `mass` kg) bumped into prop
+    /// `key`, a body of its own, with an impact of `size`
+    /// ([`m2_engine::physics::PersonBump`], 0x82178AD8): the crash rules
+    /// on it, as the 360 posts it to the same collision queue as a
+    /// vehicle's (0x821639B8, queue 0x8320C6F0). A hundredth of it, nothing
+    /// under [`m2_engine::durability::CRASH_FLOOR`] (0x8228B5F0), wears the
+    /// prop by its row of the damage table for the person's `DamageKey`
+    /// (`kind`, 0x82287CF8). True if it broke.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crash_person(
+        &mut self,
+        world: &mut World,
+        props: &mut Props,
+        install: &Install,
+        key: StaticKey,
+        size: f32,
+        kind: u32,
+        (velocity, mass): (Vec3, f32),
+    ) -> bool {
+        let base = m2_engine::durability::crash_base(size);
+        if base <= 0.0 || kind == 0 {
+            return false;
+        }
+        let cause = Cause::Crash {
+            velocity,
+            mass,
+            sound: 0,
+        };
+        let broke = self.wear_by(world, props, Some(install), key, (base, kind, 0.0), cause);
+        eprintln!(
+            "destruct: a person bumped prop {key:?}: size {size:.1}, {base:.2} before its cell{}",
+            if broke { ", it breaks" } else { "" }
+        );
+        broke
+    }
+
     /// Wears down what `blast` reaches ([`wear`](Self::wear)), the
     /// island's placed objects and the state layers' props, by its damage
     /// where it reaches each (as far as its box's middle less half its

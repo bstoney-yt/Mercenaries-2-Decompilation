@@ -145,6 +145,9 @@ pub struct RoadTraffic {
     reloading: HashMap<u32, Vec3>,
     /// Her place last frame, for her speed.
     last_focus: Option<Vec3>,
+    /// Each one's wanted lane (the one it came out in) and its
+    /// lane-change flag ([`road_driver::choose_lane`]).
+    lane_wanted: HashMap<u32, (usize, bool)>,
     /// The people timers (0x8380ECD4, 0x8380ECE0), the placer's turn
     /// counter (0x8380ECD0) and the passers-by made so far.
     people_timers: m2_engine::population::PeopleTimers,
@@ -294,7 +297,10 @@ impl RoadTraffic {
             |z| (z.vehicles, z.people),
         );
         let mode = Mode::of(zv, zp, height, afloat_or_flying);
-        let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle);
+        // A pursuit on (a faction after her, [`crate::npc::People::pursuit`];
+        // inferred to be the 360's pursuit flag 0x82F0BF08): no doubling.
+        let pursuit = !scene.people.pursuit.is_empty();
+        let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle, pursuit);
 
         // Those that go (0x82263590): a rotating few looked at a frame,
         // at most two taken.
@@ -478,6 +484,44 @@ impl RoadTraffic {
         for w in walkers {
             scene.people.place_walker(w);
         }
+    }
+
+    /// A retry load's transients (`World_RemoveTransients`, 0x82211670):
+    /// every road vehicle goes, as the 360 removes every object its
+    /// traffic manager made (flag 0x40, set at 0x82265810), the ones she
+    /// has driven too (inferred: only she and what hangs under her keep
+    /// theirs, 0x82211598, and she is out of her seat by then here). They
+    /// rest under their entities to come again, as those taken away do.
+    /// Returns how many went.
+    pub fn remove_for_load(
+        &mut self,
+        vehicles: &mut [ParkedVehicle],
+        mut physics: Option<&mut Physics>,
+    ) -> usize {
+        let mut gone = 0;
+        for v in vehicles {
+            let Some((e, _, _)) = v.spot else {
+                continue;
+            };
+            if !self.cars.contains_key(&e) {
+                continue;
+            }
+            if let Some(id) = v.id.take()
+                && let Some(physics) = physics.as_deref_mut()
+            {
+                physics.remove_vehicle(id);
+            }
+            self.resting.insert(e);
+            gone += 1;
+        }
+        self.cars.clear();
+        self.looks.clear();
+        self.drivers.clear();
+        self.reactions.clear();
+        self.loading.clear();
+        self.reloading.clear();
+        self.taken.clear();
+        gone
     }
 
     /// Whether `entity` is a road vehicle taken away, waiting to come
@@ -767,7 +811,6 @@ impl RoadTraffic {
                 }
             }
             let r = &roads[car.road];
-            let target = lane_point(r, car.next, car.forward, car.lane);
             let heading = at
                 .transform_vector3(Vec3::Z)
                 .with_y(0.0)
@@ -775,6 +818,48 @@ impl RoadTraffic {
             let forward = flat(heading).normalize_or_zero();
             let top = v.spec.tuning.max_speed.unwrap_or(DEFAULT_TOP);
             let speed = physics.vehicle_speed(id);
+            // Its lane (`RoadDriver_ChooseLane` 0x822AA748): the gap to
+            // the car ahead in each lane its way, the lanes beside it open
+            // when no car of theirs is near the point 8 m back
+            // (0x822BA250); out round a slow car, back to its own lane.
+            let lanes = r.lane_offsets().len().clamp(1, road_driver::LANES);
+            let (wanted, changing) = *self
+                .lane_wanted
+                .entry(entity)
+                .or_insert((car.lane.min(lanes - 1), false));
+            let same_way =
+                |o: &&OnRoad| o.entity != entity && o.road == car.road && o.forward == car.forward;
+            let ahead_in = |n: usize| {
+                mine.iter()
+                    .filter(same_way)
+                    .filter(|o| o.lane == n && flat(o.at - here).dot(forward) > 0.0)
+                    .map(|o| {
+                        (
+                            flat(o.at - here).length(),
+                            flat(o.velocity).dot(forward).max(0.0),
+                        )
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+            };
+            let merge = here - heading * road_driver::LANE_MERGE_BACK;
+            let mut open = [false; road_driver::LANES];
+            for n in [car.lane.wrapping_sub(1), car.lane + 1] {
+                if n < lanes {
+                    open[n] = !mine.iter().filter(same_way).any(|o| {
+                        o.lane == n && flat(o.at - merge).length() < road_driver::LANE_MERGE_NEAR
+                    });
+                }
+            }
+            let (remaining, length) = along(r, car, here);
+            let progress = 1.0 - remaining / length.max(1e-3);
+            let near = road_driver::near_end(remaining, length, road_driver::LANE_END);
+            if let Some((lane, flag)) =
+                road_driver::choose_lane(car.lane, wanted, changing, open, ahead_in, progress, near)
+            {
+                car.lane = lane;
+                self.lane_wanted.insert(entity, (wanted, flag));
+            }
+            let target = lane_point(r, car.next, car.forward, car.lane);
             self.cars.insert(entity, car);
             // The 360's road driver (0x822AAD80, [`road_driver`]): 20 m/s,
             // 10 near its road's end, none short of an end that leads
@@ -1450,6 +1535,39 @@ mod tests {
     }
 
     // 0x822B9A30's clamp: before the first point or past the last.
+    // A retry load takes every road vehicle, the one she drove too, and
+    // leaves the rest; they rest under their entities to come again
+    // (`World_RemoveTransients` 0x82211670 removes what the traffic
+    // manager marked, 0x82265810).
+    #[test]
+    fn a_retry_load_takes_the_road_traffic_and_leaves_the_rest() {
+        use crate::scene::tests::parked;
+        let car = |road| Car {
+            road,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        let mut t = RoadTraffic::default();
+        let (out, hers, coming) = (BASE, BASE + 1, BASE + 2);
+        for e in [out, hers, coming] {
+            t.cars.insert(e, car(0));
+        }
+        t.taken.insert(hers);
+        t.loading.insert(coming, 1.0);
+        let mut vehicles = vec![
+            parked(Some(out), None),
+            parked(Some(0x55), None),
+            parked(Some(hers), None),
+            parked(Some(coming), None),
+        ];
+        assert_eq!(t.remove_for_load(&mut vehicles, None), 3);
+        assert!(t.cars.is_empty() && t.taken.is_empty() && t.loading.is_empty());
+        assert!(t.resting(out) && t.resting(hers) && t.resting(coming));
+        assert!(!t.resting(0x55), "a layer's vehicle is no transient");
+        assert!(!t.owns(&vehicles[0]));
+    }
+
     #[test]
     fn it_knows_when_it_is_off_its_roads_ends() {
         let p: Vec<Vec3> = [(0.0, 0.0), (0.0, 50.0), (10.0, 100.0)]

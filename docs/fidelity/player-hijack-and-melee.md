@@ -41,8 +41,8 @@ and knockdown are in the port's `m2-engine` `melee.rs`.
   press is worth a full point however slowly the player taps.
 - **No melee combos.** Each new press of the bash button sends one bash.
   The bash is refused only while the attacker is already in a bash
-  action. There is no other cooldown and no chain. Traced. **Gap:** the
-  port waits an invented 0.8 s (`BASH_GAP`) between bashes.
+  action. There is no other cooldown and no chain. Traced. Ported
+  (`combat.rs` `takes_bash`; the invented 0.8 s `BASH_GAP` is gone).
 - **Melee damage and knockdown** are as the port has them. The damage is
   the struck object's `MeleeBash` cell of the damage table. A person hit
   is shoved and knocked down for `BashKnockdownSeconds` (6 s) spread by
@@ -186,11 +186,11 @@ can start as soon as the last one's action ends.
 | What | 360 | Port today |
 |---|---|---|
 | Hijack sections, buttons, time limits | Vehicle scripts | Scripts run as they are |
-| Tug of war | `HandleTapMinigame`: 1 − v per tap, driver every `nDriverDifficulty` s | Same script; v always 0 |
-| Wrong button in a tap or alternate test | Fails | Ignored |
+| Tug of war | `HandleTapMinigame`: 1 − v per tap, driver every `nDriverDifficulty` s | Same script; v is the seconds since the last tap (`m2-game` `hijack.rs` `check_minigame`) — matches |
+| Wrong button in a tap or alternate test | Fails | Fails (pad codes 1 to 24) — matches |
 | Hold test | Running updates; fails on release | Success only |
 | Stick-turn test `r` | Present | Missing (no shipped hijack found using it) |
-| Bash repeat | Refused only during a bash action | **Invented** `BASH_GAP` 0.8 s |
+| Bash repeat | Refused only during a bash action | Same (`takes_bash`) |
 | Bash damage, shove, knockdown | Damage table, `Bash` record, 0x82423848 | Ported (`melee.rs`) |
 
 ## Port checklist

@@ -153,7 +153,7 @@ through it, under a helicopter, and during a blast.
 | Rotor, wind, fake wheel, physics-actor tracks | per-component tracks with update + apply | fake wheels ported (`m2_engine::fake_wheel`, every wheel every frame); the others not ported |
 | Transition / sequence tables | loaded as resources | not parsed |
 | Building collapse | dormant | nothing to do |
-| Foliage-push slots | 10 shared sources: people 5 m, helicopters 40 m, blasts | not found in the port |
+| Foliage-push slots | 10 shared sources: people 5 m, helicopters 40 m, blasts | `m2_engine::foliage_push` (people, helicopters; wind parts swap still/swaying sets, no sway yet) |
 
 ## Port checklist
 
@@ -167,8 +167,9 @@ through it, under a helicopter, and during a blast.
 3. Local rotation: angle about the component axis applied to the bind
    pose.
 4. `TransitionTable` rows: two name hashes, value, mode (None/1/2),
-   value, name hash, as listed above; parse in `m2-assets` when the
-   animation graph needs them.
+   value, name hash, as listed above. Nothing to parse on PC: no asset
+   of kind 0x5CC0D3D4 is in vz, vz-patch, shell, English or Loading.wad
+   (`wad types`, 2026-12-05), so the PC game is taken to run with no transition rows (inferred).
 
 ## Measurement
 

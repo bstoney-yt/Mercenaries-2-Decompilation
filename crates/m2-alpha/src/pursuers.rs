@@ -41,9 +41,14 @@
 //! puts her while she is unsensed is [`TargetRecord`]'s
 //! ([`m2_engine::target_record`]). Inferred: the gunners aim at her where she is (0x822C95D8's lead
 //! and line-of-fire checks are not ported); the 360 thinks at its own
-//! rate (not traced), the alpha every step. Invented: once the pursuit is
-//! over a car stops (0x822AA568) and is taken out of play past
-//! [`crate::gunships::VANISH`] from her, as the gunships are.
+//! rate (not traced), the alpha every step.
+//!
+//! From the 360 code: each pursuit tick, a car or tank more than 200 m
+//! from her, or a boat more than 400 m, is taken off the pursuit and
+//! removed (`Pursuer_CheckRange` 0x82236588,
+//! [`m2_engine::pursuit_units`]). Invented: once the pursuit is over a car
+//! stops (0x822AA568); one still out within its leash is taken out of play
+//! past [`crate::gunships::VANISH`] from her, as the gunships are.
 
 use std::collections::HashSet;
 
@@ -88,6 +93,9 @@ struct Look<'a> {
     ahead: f32,
     /// The `AiHintNode` points of what a search meets ([`crate::path_hints`]).
     hints: Hints<'a>,
+    /// The people in the world's queries ([`Pursuers::people`]): its look
+    /// ahead meets them ([`m2_engine::gunner_aim::people_in_sweep`]).
+    people: &'a [m2_engine::gunner_aim::PersonBody],
 }
 
 /// A path search's world: the alpha's physics, passing through the car
@@ -293,9 +301,20 @@ impl AttackWorld for Look<'_> {
         let end = if forward { self.nose } else { -self.tail };
         let face = m.transform_point3(Vec3::Z * end) + Vec3::Y * (self.size.height * 0.5 + lift);
         let half = Vec3::new(self.size.width * 0.5, self.size.height * 0.5, 0.01);
-        self.physics
+        let clear = self
+            .physics
             .sweep_obstacle(face, face + ahead * reach, half, Some(self.car))
-            .is_none()
+            .is_none();
+        // The look's mask has the people's layer: a person there takes the
+        // room as a wall does.
+        clear
+            && !m2_engine::gunner_aim::people_in_sweep(
+                face,
+                ahead,
+                reach,
+                (half.x, half.y),
+                self.people,
+            )
     }
 
     fn line_clear(&mut self, from: Vec3, to: Vec3) -> bool {
@@ -325,6 +344,16 @@ impl Kind {
             Kind::Car => 0,
             Kind::Tank => 1,
             Kind::Boat => 2,
+        }
+    }
+
+    /// Its spawn type for the pursuit's rules
+    /// ([`m2_engine::pursuit_units`]).
+    pub fn unit(self) -> m2_engine::pursuit_units::Kind {
+        match self {
+            Kind::Car => m2_engine::pursuit_units::Kind::Car,
+            Kind::Tank => m2_engine::pursuit_units::Kind::Tank,
+            Kind::Boat => m2_engine::pursuit_units::Kind::Boat,
         }
     }
 
@@ -420,6 +449,8 @@ fn self_log(logged: &mut bool) -> bool {
 pub struct Assaults {
     out: std::collections::HashMap<usize, Assault>,
     rng: u32,
+    /// The people in the world's queries this frame ([`Pursuers::people`]).
+    pub people: Vec<m2_engine::gunner_aim::PersonBody>,
 }
 
 impl Assaults {
@@ -479,6 +510,7 @@ impl Assaults {
                 },
                 route: &mut a.route,
                 hints,
+                people: &self.people,
                 ahead: path_search::lookahead((hi - lo).max_element(), car.speed().abs(), dt),
             };
             if v.spec.kind == "tank" {
@@ -923,7 +955,21 @@ impl Pursuers {
                 forward,
                 velocity: physics.vehicle_velocity(id),
             };
-            if p.leaving && car.at.distance(her) > vanish {
+            // The pursuit's leash (`Pursuer_CheckRange` 0x82236588, each
+            // pursuit tick): past 200 m from her (400 m for a boat) it is
+            // taken off the pursuit and removed.
+            let d = car.at.distance(her);
+            if m2_engine::pursuit_units::off_leash(p.kind.unit(), d) {
+                eprintln!(
+                    "pursuers: {} {:#x} {d:.0} m from her, off its leash: removed",
+                    p.kind.table_name(),
+                    p.entity
+                );
+                self.gone.insert(p.entity);
+                drop.push(i);
+                continue;
+            }
+            if p.leaving && d > vanish {
                 self.gone.insert(p.entity);
                 drop.push(i);
                 continue;
@@ -1071,6 +1117,7 @@ impl Pursuers {
                     },
                     route: &mut p.route,
                     hints,
+                    people: &self.people,
                     ahead: path_search::lookahead(
                         (v.spec.bounds.1 - v.spec.bounds.0).max_element(),
                         car.speed().abs(),
@@ -1130,6 +1177,7 @@ impl Pursuers {
                         },
                         route: &mut p.route,
                         hints,
+                        people: &self.people,
                         ahead: path_search::lookahead(
                             (v.spec.bounds.1 - v.spec.bounds.0).max_element(),
                             car.speed().abs(),

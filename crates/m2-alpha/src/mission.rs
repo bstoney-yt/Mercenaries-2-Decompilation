@@ -41,6 +41,7 @@ use m2_engine::{
 };
 use m2_game::api::{Camera, Command, VISIBLE_RANGE};
 use m2_game::events::World as _;
+use m2_game::follow_role::FollowStep;
 use m2_game::hud::ObjectiveMessage;
 use m2_game::layers::LayerOp;
 use m2_game::mission::{GameData, Mission, PLAYER};
@@ -284,18 +285,33 @@ pub struct Trespass {
 
 /// The radios ([`m2_engine::music_source`]): within a radio's reach (one
 /// whose layer is in and whose playlist the scripts filled) its playlist
-/// plays over the score, a song per visit in the playlist's order; out of
-/// reach the score comes back. Invented: the song per visit (the engine's
-/// own playlist order and its blend are not read) and the cut from the
-/// score to it.
+/// plays over the score, a song per visit; out of reach the score comes
+/// back. The song is a random one of the playlist, never the one just
+/// played (audio research, docs/fidelity/audio-system.md). Invented: how
+/// the draw skips the last song (here one draw over the others), the song
+/// per visit, and the cut from the score to it.
 #[derive(Debug, Default)]
 struct Radio {
     /// The score's cue as the scripts last set it.
     score: Option<String>,
     /// The radio playing over it (its entity, cue, place and reach).
     playing: Option<(u32, String, Vec3, f32)>,
-    /// How many radio songs started.
-    turn: usize,
+    /// The random numbers the song draw takes (the engine's generator).
+    seed: u32,
+    /// The song last started, which the next draw leaves out.
+    last: Option<String>,
+}
+
+/// Song `k` of `len` drawn by `random`, never `last` (when there is
+/// another).
+fn draw_song(len: usize, last: Option<usize>, random: u32) -> usize {
+    match last.filter(|&l| l < len && len > 1) {
+        Some(l) => {
+            let k = random as usize % (len - 1);
+            if k >= l { k + 1 } else { k }
+        }
+        None => random as usize % len.max(1),
+    }
 }
 
 impl Radio {
@@ -319,8 +335,16 @@ impl Radio {
                 if list.is_empty() {
                     return None;
                 }
-                let cue = list[self.turn % list.len()].clone();
-                self.turn += 1;
+                self.seed = self
+                    .seed
+                    .wrapping_mul(0x0019_660d)
+                    .wrapping_add(0x3c6e_f35f);
+                let last = self
+                    .last
+                    .as_ref()
+                    .and_then(|l| list.iter().position(|c| c == l));
+                let cue = list[draw_song(list.len(), last, self.seed >> 16)].clone();
+                self.last = Some(cue.clone());
                 eprintln!(
                     "mission: radio {:#x} at {:.0} plays {cue} ({} in its playlist)",
                     s.entity,
@@ -965,6 +989,171 @@ fn vehicle_faction(m: &Mission) -> Option<&'static str> {
         .find(|f| f.eq_ignore_ascii_case(&abbrev))
 }
 
+/// The faction of the scripts' object `guid` by the faction manager's
+/// abbreviation (`MrxFactionManager.GetFactionAbbrev` of
+/// `MrxUtil.GetFaction`): `None` for a civilian's or the PMC's, or before
+/// the scripts run.
+fn object_faction(m: &Mission, guid: u32) -> Option<&'static str> {
+    let abbrev: Option<String> = m
+        .lua()
+        .load(format!(
+            "local u, f = rawget(_G, 'MrxUtil'), rawget(_G, 'MrxFactionManager') \
+             if type(u) ~= 'table' or type(f) ~= 'table' then return nil end \
+             local ok, faction = pcall(u.GetFaction, Sys.StringToGuid('{guid:#x}')) \
+             if not ok or faction == nil then return nil end \
+             local ok2, a = pcall(f.GetFactionAbbrev, faction) \
+             if ok2 and type(a) == 'string' then return a end \
+             return nil"
+        ))
+        .eval()
+        .ok()
+        .flatten();
+    let abbrev = abbrev?;
+    ["All", "Chi", "Gur", "Oil", "Pir", "Vza"]
+        .into_iter()
+        .find(|f| f.eq_ignore_ascii_case(&abbrev))
+}
+
+/// How far a rider event is perceived from, metres. Inferred: the 360
+/// makes the stimulus with no radius of its own (0x822F2EC8) and posts
+/// the rider message 0xAC892801 with 50 alongside it; that 50 is taken
+/// as the reach.
+pub const RIDER_HEARD: f32 = 50.0;
+
+/// One of her deeds against a faction's thing, for its people to tally.
+struct ObjectDeed {
+    guid: u32,
+    template: String,
+    event: u32,
+    amount: f32,
+    ridden: Option<bool>,
+    at: Vec3,
+    heard: f32,
+}
+
+/// Her deeds against the factions' vehicles this tick, for their people
+/// ([`crate::npc::People::witness`]): from the 360 code (0x822DF388,
+/// `docs/fidelity/reporters.md`),
+///
+/// - a vehicle she last hurt wrecked: event 1 (its death on the death
+///   queue), heard from [`m2_engine::stimulus::OBJECT_EVENT_HEARD`];
+/// - her car meeting one: event 0 at the contact's
+///   [`m2_engine::infractions::crash_amount`], heard as the contact is
+///   ([`m2_engine::stimulus::crash_radii`]);
+/// - her taking one to drive: event 2 (the rider event), heard from
+///   [`RIDER_HEARD`].
+///
+/// A vehicle with a `FactionValue` counts by it; one without counts as
+/// ridden while its template seats a crew (inferred: the 360 asks whether
+/// its percept carries a rider now).
+fn vehicle_deeds(game: &mut Game) -> Vec<ObjectDeed> {
+    use m2_engine::{infractions as inf, stimulus as st};
+    let mut out = Vec::new();
+    let Some(world) = game.scene.world.as_ref() else {
+        game.combat.meetings.clear();
+        return out;
+    };
+    let physics = &world.physics;
+    let at_of = |v: &crate::scene::ParkedVehicle| {
+        v.id.and_then(|id| physics.vehicle_transform(id))
+            .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO))
+    };
+    let ridden = |v: &crate::scene::ParkedVehicle| Some(!v.crew.is_empty());
+    for v in &game.scene.vehicles {
+        if let (true, Some(id), Some(g)) = (v.wrecked, v.id, v.guid)
+            && game.combat.hurt_by_her.remove(&id)
+        {
+            out.push(ObjectDeed {
+                guid: g,
+                template: v.spec.label.clone(),
+                event: inf::DESTROY,
+                amount: 1.0,
+                ridden: ridden(v),
+                at: at_of(v),
+                heard: st::OBJECT_EVENT_HEARD,
+            });
+        }
+    }
+    let driven = game.scene.player.as_ref().and_then(|p| p.driving);
+    for (struck, other, size, at) in std::mem::take(&mut game.combat.meetings) {
+        let Some(v) = game.scene.vehicles.get(struck) else {
+            continue;
+        };
+        if driven != Some(other) || driven == Some(struck) || v.wrecked {
+            continue;
+        }
+        let Some(g) = v.guid else { continue };
+        let (lo, hi) = v.spec.bounds;
+        out.push(ObjectDeed {
+            guid: g,
+            template: v.spec.label.clone(),
+            event: inf::DAMAGE,
+            amount: inf::crash_amount(size),
+            ridden: ridden(v),
+            at,
+            heard: st::crash_radii(size, (hi - lo).length()).0,
+        });
+    }
+    if driven != game.deed_seat
+        && let Some(i) = driven
+        && let Some(v) = game.scene.vehicles.get(i)
+        && let Some(g) = v.guid
+    {
+        out.push(ObjectDeed {
+            guid: g,
+            template: v.spec.label.clone(),
+            event: inf::HIJACK,
+            amount: 1.0,
+            ridden: Some(true),
+            at: at_of(v),
+            heard: RIDER_HEARD,
+        });
+    }
+    game.deed_seat = driven;
+    out
+}
+
+/// Hands deeds against the factions' things to their people: each
+/// thing's faction as the scripts have it, its `FactionValue` from its
+/// template ([`m2_engine::infractions::Victim`]).
+fn tell_object_deeds(game: &mut Game, mission: &Mission, deeds: Vec<ObjectDeed>) {
+    use m2_engine::infractions::Victim;
+    for d in deeds {
+        let Some(faction) = object_faction(mission, d.guid) else {
+            continue;
+        };
+        let value = game.scene.world.as_ref().and_then(|w| {
+            w.index
+                .template_db
+                .faction_values
+                .get(&d.template.to_ascii_lowercase())
+                .copied()
+        });
+        let target = match (value, d.ridden) {
+            (Some(v), _) => Victim::Valued(v),
+            (None, Some(ridden)) => Victim::Unvalued { ridden },
+            // A thing that is no vehicle without a value counts whole
+            // (inferred: 0x822F0DE0's percept kinds 4 and 0xC are taken
+            // as vehicles').
+            (None, None) => Victim::Valued(1.0),
+        };
+        eprintln!(
+            "witness: her deed {} against {faction}'s {} ({:#x})",
+            d.event, d.template, d.guid
+        );
+        game.scene.people.object_deed(crate::npc::Infraction {
+            faction,
+            event: d.event,
+            amount: d.amount,
+            target,
+            at: d.at,
+            heard: d.heard,
+            victim: None,
+            witnesses: 0,
+        });
+    }
+}
+
 /// Runs the callback of dialog box `seq` ([`DIALOG_BOXES`]) for option
 /// `picked`: `callback(unpack(args), picked)`, as the game's box's own
 /// `_CloseAndCallCallback` calls it.
@@ -986,14 +1175,6 @@ fn choice_code(seq: u64, picked: i64) -> String {
 /// People this near a marker's target are listed with it, metres; story
 /// characters' spawns this near the player.
 const MARK_NEAR: f32 = 6.0;
-/// A witness this near what she did reports it, metres; he gets through
-/// this many seconds after he is offered (his call-in line, measured at
-/// 3.7 s for `OCSoldier01.Reporting.CallIn03`), and is given up on after
-/// this many if the faction manager hasn't finished with him (invented:
-/// the game's own choice of reporter and his call aren't read).
-const REPORT_WITNESS: f32 = 80.0;
-const REPORT_CALL_IN: f32 = 4.0;
-const REPORT_GIVE_UP: f32 = 30.0;
 const STORY_REACH: f32 = 450.0;
 /// The player's verify photo clips, by hero ([`Command::DoAction`]), and
 /// how long an action without a clip lasts (invented).
@@ -1493,6 +1674,15 @@ impl MissionLink {
                 eprintln!("mission: could not free the recruits: {e}");
             }
         }
+    }
+
+    /// Whether the scripts asked to leave play since the last call
+    /// (`Pg.ResetSingletonDone`, from `vz`'s quit to the front end).
+    pub fn take_leave_play(&mut self) -> bool {
+        let State::Running(m) = &mut self.state else {
+            return false;
+        };
+        std::mem::take(&mut m.world().borrow_mut().misc.singleton_done)
     }
 
     /// The saves the scripts asked for since the last call, by slot
@@ -2320,6 +2510,13 @@ impl MissionLink {
             State::Running(m) => self.marker_models(&m.world().borrow()),
             _ => Vec::new(),
         };
+        // The scripts' quality references, for the props' levels.
+        if let State::Running(m) = &self.state {
+            let w = m.world().borrow();
+            game.scene
+                .props
+                .set_quality_holds(w.quality_refs.values().copied());
+        }
         if let Some((_, _, age)) = &mut self.message {
             *age += dt;
         }
@@ -2356,6 +2553,8 @@ impl MissionLink {
         let State::Running(mission) = &mut self.state else {
             return;
         };
+        // Who can't wake yet: those whose models are still to come in.
+        mission.world().borrow_mut().unready = game.scene.unready_guids();
         // `Graphics.Effect.CameraFade`'s constants, for the particles.
         if let Some(p) = game.scene.particles.as_mut() {
             let mut w = mission.world().borrow_mut();
@@ -2375,7 +2574,13 @@ impl MissionLink {
                 ask.params, ask.seconds
             );
         }
-        game.focus.step(dt, m2_engine::camera_focus::OWN);
+        // Through the binoculars or a scope the camera's own focus is the
+        // binocular camera's (0x824BF700).
+        game.binocular_rays();
+        let own = game
+            .binocular_lens_focus()
+            .unwrap_or(m2_engine::camera_focus::OWN);
+        game.focus.step(dt, own);
         // `Graphics.Camera.SetFovParams`, `SetNearFar` and their restores
         // for the first view: a new call starts that set's blend, and both
         // run on every tick (0x824B8208).
@@ -2692,6 +2897,50 @@ impl MissionLink {
         for (spawn, at) in game.scene.people.take_route_ends() {
             mission.arrived(spawn, at.to_array());
         }
+        // Those with a `Follow` role on her (0x822D12A8): they give it up
+        // past its `MaxDistance` (or when she is gone), get into her
+        // vehicle and out of it when she is on foot.
+        let her = game.scene.player.as_ref().map(|p| {
+            let at = p
+                .driving
+                .and_then(|i| game.scene.vehicles.get(i)?.id)
+                .zip(game.scene.world.as_ref())
+                .and_then(|(id, w)| w.physics.vehicle_transform(id))
+                .map_or(p.character.position, |m| m.w_axis.truncate());
+            (at, p.driving.is_some())
+        });
+        for (guid, step) in game.scene.people.follow_steps(her) {
+            let at = her.map_or(Vec3::ZERO, |h| h.0);
+            match step {
+                FollowStep::End(why) => {
+                    eprintln!("people: {guid:08x} gives up following her: {why}");
+                    game.scene.people.follow(guid, None, None);
+                    mission.role_ended(guid, why);
+                }
+                FollowStep::GetIn | FollowStep::GetOut(_) => {
+                    let entering = step == FollowStep::GetIn;
+                    if let Some(world) = &mut game.scene.world
+                        && game
+                            .scene
+                            .people
+                            .board(&mut world.physics, guid, entering, at)
+                    {
+                        eprintln!(
+                            "people: {guid:08x} {} her vehicle, following her",
+                            if entering { "gets into" } else { "gets out of" }
+                        );
+                        if !entering
+                            && !is_spawn(world, guid)
+                            && let Some((template, model)) =
+                                scripted_person(mission, &world.index.template_db, guid)
+                        {
+                            game.scene.people.bring_scripted(guid, &template, model, at);
+                        }
+                    }
+                }
+                FollowStep::Stay | FollowStep::MoveTo(_) => {}
+            }
+        }
         if let Some((to, at)) = self.vehicles.player_goal
             && game.scene.player.as_ref().is_some_and(|p| {
                 p.driving.is_none() && p.character.position.distance(at) < GOAL_REACH
@@ -2849,6 +3098,11 @@ impl MissionLink {
                         );
                     } else if text.eq_ignore_ascii_case("[ContextAction.Carry]") && n.carry(true) {
                         eprintln!("mission: she picks {g:#x} up");
+                        // `Carrying` `Pickup`: a driven action.
+                        if let Some(p) = game.scene.player.as_mut() {
+                            let clip = p.moves.carry_pickup;
+                            p.start_driven(clip, false);
+                        }
                     }
                 }
             }
@@ -2896,9 +3150,33 @@ impl MissionLink {
             mission.seat_in(g, heli);
         }
         lap.mark("scripts: carry");
-        // Keyed actions run out: `HumanActionComplete` fires.
+        // Keyed actions run out: `HumanActionComplete` fires. Hers with a
+        // clip ends on the driver's `Complete`, as her clip played once
+        // reaches its end (0x82420A00); or, inferred, once something else
+        // has taken over her body.
+        let her_clip = game
+            .scene
+            .player
+            .as_mut()
+            .and_then(|p| p.model.as_mut())
+            .map(|(_, rig)| {
+                (
+                    std::mem::take(&mut rig.completed),
+                    rig.animator.current().map(|c| c.0),
+                )
+            });
         for a in &mut game.actions {
-            a.2 -= dt;
+            if a.2.is_infinite() {
+                if let (Some((done, playing)), Some(clip)) = (her_clip, game.action_clip) {
+                    if done || playing != Some(clip) {
+                        a.2 = 0.0;
+                    }
+                } else {
+                    a.2 = 0.0;
+                }
+            } else {
+                a.2 -= dt;
+            }
         }
         let (done, left): (Vec<_>, Vec<_>) = std::mem::take(&mut game.actions)
             .into_iter()
@@ -2996,38 +3274,101 @@ impl MissionLink {
             }
         }
         lap.mark("scripts: states");
-        // Her infractions against the factions, for their witnesses to
-        // report: the first one of a faction not already reporting, a
-        // witness of theirs near it (not the victim) is offered to the
-        // faction manager ([`m2_game::report`]).
-        let infractions = game.scene.people.take_infractions();
-        for inf in infractions {
-            let label = crate::npc::faction_label(inf.faction);
-            mission.record_infraction(label, inf.kind);
-            if inf.faction == "Vza" || game.reporters.iter().any(|r| r.1 == inf.faction) {
-                continue;
+        // Her deeds, as each witness of the victim's faction tallied them
+        // ([`crate::npc::People::witness`], 0x822DEFC0); then the AI
+        // manager's reporter slots pick at most one reporter a faction,
+        // the best scorer near her by his own tally, a faction waiting
+        // 120 s from the start of its last report
+        // ([`m2_engine::reporters`], 0x822F7158).
+        let deeds = vehicle_deeds(game);
+        tell_object_deeds(game, mission, deeds);
+        game.scene.people.witness();
+        for inf in game.scene.people.take_infractions() {
+            eprintln!(
+                "mission: {} against {}: {} witness(es) tally it",
+                inf.kind().name(),
+                crate::npc::faction_label(inf.faction),
+                inf.witnesses
+            );
+        }
+        {
+            use m2_engine::reporters::{Candidate, NEAR_FLAT, NEAR_HEIGHT, ReportEvent};
+            let (config, delays) = {
+                let mut w = mission.world().borrow_mut();
+                (w.reports.init, std::mem::take(&mut w.reports.delays))
+            };
+            let c = &mut game.report_slots.config;
+            if let Some(n) = config.0 {
+                c.simultaneous = n.max(0) as usize;
             }
-            let witness = game
+            if let Some(t) = config.1 {
+                c.loss_threshold = t;
+            }
+            if let Some(p) = config.2 {
+                c.goal_priority = p;
+            }
+            for (g, s) in delays {
+                game.report_slots.set_delay(g, s);
+            }
+            let her = game.scene.player.as_ref().map(|p| p.character.position);
+            let reporting: HashSet<u32> = game.reporters.iter().map(|r| r.0).collect();
+            let candidates: Vec<Candidate> = game
                 .scene
                 .people
                 .npcs
                 .iter()
-                .filter(|n| n.alive && n.faction == Some(inf.faction) && n.spawn != inf.victim)
+                .filter(|n| n.alive)
                 .filter_map(|n| {
-                    let d = n.character.position.distance(inf.at);
-                    (d <= REPORT_WITNESS).then_some((d, n.spawn?))
+                    let f = n.faction.filter(|&f| f != "Vza")?;
+                    let who = n.spawn.filter(|g| !reporting.contains(g))?;
+                    let total = n.tally.total();
+                    let near = her.is_some_and(|h| {
+                        let d = n.character.position - h;
+                        d.with_y(0.0).length() <= NEAR_FLAT && d.y.abs() <= NEAR_HEIGHT
+                    });
+                    Some(Candidate {
+                        who,
+                        faction: m2_assets::name_hash(f),
+                        near,
+                        priority: n.goals.top().map_or(0.0, |g| g.priority),
+                        total,
+                    })
                 })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, g)| g);
-            if let Some(g) = witness {
-                if mission.begin_report(g, label) {
-                    eprintln!(
-                        "mission: {g:#x} of {label} goes to report her ({})",
-                        inf.kind
-                    );
-                    game.reporters.push((g, inf.faction, 0.0));
-                } else {
-                    eprintln!("mission: {g:#x} of {label} was turned down as a reporter");
+                .collect();
+            let npcs = &game.scene.people.npcs;
+            let fit = |g: u32| npcs.iter().any(|n| n.spawn == Some(g) && n.alive);
+            let events = game.report_slots.update(dt, fit, &candidates);
+            for e in events {
+                match e {
+                    ReportEvent::Start { who, .. } => {
+                        let Some((f, tally)) = game
+                            .scene
+                            .people
+                            .npcs
+                            .iter()
+                            .find(|n| n.spawn == Some(who))
+                            .and_then(|n| Some((n.faction?, n.tally)))
+                        else {
+                            continue;
+                        };
+                        let label = crate::npc::faction_label(f);
+                        if mission.begin_report(who, tally) {
+                            eprintln!(
+                                "mission: {who:#x} of {label} reports her: {} deed(s), total {:.2}",
+                                tally.deeds(),
+                                tally.total()
+                            );
+                            game.reporters.push((who, f, 0.0));
+                        } else {
+                            eprintln!("mission: {who:#x} of {label} was turned down as a reporter");
+                            game.report_slots.end(who);
+                        }
+                    }
+                    ReportEvent::Lost { who } => {
+                        eprintln!("mission: reporter {who:#x} was stopped before he reported");
+                        mission.stop_report(who);
+                        game.reporters.retain(|r| r.0 != who);
+                    }
                 }
             }
         }
@@ -3116,23 +3457,20 @@ impl MissionLink {
             }
         }
         game.scene.people.set_disguise(game.disguise.holds());
-        // Reporters: each calls in, then gets through (state 1) and the
-        // faction manager's own timer finishes his report; one killed
-        // first, or that it never finishes with, is stopped (state 2).
+        // Reporters: each gets through (state 1) at the next planner pass
+        // after his report goal starts (`AiState_Report_Begin` 0x822C5078;
+        // inferred: the next tick); the faction manager's own timer
+        // finishes his report.
         let mut through = Vec::new();
-        let mut stopped = Vec::new();
+        for &(g, _, _) in &game.reporters {
+            if let Some(n) = game.scene.people.npcs.iter().find(|n| n.spawn == Some(g)) {
+                mission.update_report_tally(g, n.tally);
+            }
+        }
         for (g, _, t) in &mut game.reporters {
             let before = *t;
             *t += dt;
-            let alive = game
-                .scene
-                .people
-                .npcs
-                .iter()
-                .any(|n| n.spawn == Some(*g) && n.alive);
-            if !alive || *t >= REPORT_GIVE_UP {
-                stopped.push(*g);
-            } else if before < REPORT_CALL_IN && *t >= REPORT_CALL_IN {
+            if before == 0.0 {
                 through.push(*g);
             }
         }
@@ -3140,13 +3478,35 @@ impl MissionLink {
             eprintln!("mission: reporter {g:#x} got through");
             mission.report_through(g);
         }
-        for g in stopped {
-            eprintln!("mission: reporter {g:#x} was stopped before he reported");
-            mission.stop_report(g);
-            game.reporters.retain(|r| r.0 != g);
-        }
         for (g, done) in mission.take_report_ends() {
+            // `Report.Completed` clears the tallies of his whole faction
+            // (0x822F6E18), so the same deeds are not reported twice.
+            let faction = game
+                .reporters
+                .iter()
+                .find(|r| r.0 == g)
+                .map(|r| r.1)
+                .or_else(|| {
+                    let npcs = &game.scene.people.npcs;
+                    npcs.iter()
+                        .find(|n| n.spawn == Some(g))
+                        .and_then(|n| n.faction)
+                });
+            if done && let Some(f) = faction {
+                let mut cleared = 0;
+                for n in game.scene.people.npcs.iter_mut() {
+                    if n.faction == Some(f) && n.tally.deeds() > 0 {
+                        n.tally.clear();
+                        cleared += 1;
+                    }
+                }
+                eprintln!(
+                    "mission: {} reported: {cleared} tallies of theirs cleared",
+                    crate::npc::faction_label(f)
+                );
+            }
             game.reporters.retain(|r| r.0 != g);
+            game.report_slots.end(g);
             eprintln!(
                 "mission: the faction manager is done with reporter {g:#x} (reported: {done})"
             );
@@ -3234,6 +3594,19 @@ impl MissionLink {
                 let w = mission.world().borrow();
                 crate::npc::faction_by_label(w.template_name(g)?)
             });
+            // What the scripts hold back (0x822371F8 reads the flags of
+            // `RestrictAllPursuit`, `RestrictPursuitFaction` and
+            // `RestrictPursuitType`): by the kind's index (Human, Car,
+            // Tank, Boat, Helicopter).
+            let sends = {
+                let w = mission.world().borrow();
+                let restrict = w.pursuit.restrict;
+                let index = clock
+                    .faction
+                    .and_then(|g| w.template_name(g))
+                    .and_then(m2_game::api::pursuit_faction);
+                move |kind: usize| restrict.sends(index, kind)
+            };
             // For a test run: `M2_TEST_PURSUIT=<faction label>,<level 0-2>`
             // keeps that faction's pursuit on (`VZ,0`).
             if let Ok(test) = std::env::var("M2_TEST_PURSUIT")
@@ -3249,6 +3622,8 @@ impl MissionLink {
                 let n = counts.helicopters(f, standing, clock.level.max(0) as usize);
                 (f, n)
             });
+            // No helicopter while they are held back.
+            let wanted = wanted.map(|(f, n)| (f, if sends(4) { n } else { 0 }));
             if let Some((f, n)) = wanted
                 && n > self.reinforcements.out(f) + game.gunships.out(f)
             {
@@ -3294,7 +3669,10 @@ impl MissionLink {
                 let standing = pursuit_standing(game, her);
                 let level = clock.level.max(0) as usize;
                 use crate::pursuers::Kind;
-                for kind in [Kind::Car, Kind::Tank, Kind::Boat] {
+                for (kind, index) in [(Kind::Car, 1), (Kind::Tank, 2), (Kind::Boat, 3)] {
+                    if !sends(index) {
+                        continue;
+                    }
                     let n = counts.units(f, standing, kind.table_name(), level);
                     if n > game.pursuers.out(f, kind)
                         && game.pursuers.may_send(kind, standing)
@@ -3336,6 +3714,41 @@ impl MissionLink {
             // and goes home; [`crate::reinforce`]).
             self.reinforcements
                 .keep(|g| mission.world().borrow().objects.contains_key(&g));
+            // The pursuit's leash (0x82236588): a helicopter more than
+            // 400 m from her is taken off the pursuit and removed, with
+            // whoever is still aboard.
+            for copter in self.reinforcements.copters() {
+                let (far, aboard) = {
+                    let w = mission.world().borrow();
+                    let far = w
+                        .objects
+                        .get(&copter)
+                        .map(|o| Vec3::from(o.position).distance(her));
+                    let mut aboard: Vec<u32> = w
+                        .objects
+                        .iter()
+                        .filter(|(_, o)| o.vehicle == Some(copter))
+                        .map(|(&g, _)| g)
+                        .collect();
+                    aboard.sort_unstable();
+                    (far, aboard)
+                };
+                let Some(d) = far.filter(|&d| {
+                    crate::reinforce::units::off_leash(crate::reinforce::units::Kind::Heli, d)
+                }) else {
+                    continue;
+                };
+                eprintln!(
+                    "reinforcements: helicopter {copter:#x} {d:.0} m from her, off its leash: removed with {} aboard",
+                    aboard.len()
+                );
+                self.reinforcements.drop_copter(copter);
+                for g in aboard.into_iter().chain([copter]) {
+                    if let Err(e) = mission.run(&format!("Object.Remove({g})"), "leash") {
+                        eprintln!("reinforcements: {g:#x} not taken away: {e}");
+                    }
+                }
+            }
             for copter in self.reinforcements.take_off() {
                 let aboard: Vec<u32> = {
                     let w = mission.world().borrow();
@@ -3991,6 +4404,7 @@ impl MissionLink {
             let ram = driving
                 .filter(|_| self.speed >= RAM_SPEED)
                 .map(|(at, _)| at);
+            let mut building_deeds = Vec::new();
             for (g, at) in &targets {
                 let props = &game.scene.props;
                 // A bomb's spot is on the ground under where it was
@@ -4018,8 +4432,26 @@ impl MissionLink {
                         Some(h) => mission.kill_by(*g, h),
                         None => mission.kill(*g),
                     }
+                    // Its death is her deed for its faction's people
+                    // (event 1, heard from 40 m), by its `FactionValue`.
+                    let template = props.get(*g).and_then(|(p, _)| {
+                        let w = game.scene.world.as_ref()?;
+                        w.index.template_db.names.get(&p.template).cloned()
+                    });
+                    if let Some(template) = template {
+                        building_deeds.push(ObjectDeed {
+                            guid: *g,
+                            template,
+                            event: m2_engine::infractions::DESTROY,
+                            amount: 1.0,
+                            ridden: None,
+                            at: props.centre(*g).unwrap_or(*at),
+                            heard: m2_engine::stimulus::OBJECT_EVENT_HEARD,
+                        });
+                    }
                 }
             }
+            tell_object_deeds(game, mission, std::mem::take(&mut building_deeds));
             game.scene.props.sturdy = sturdy;
             // A target knocked loose (shoved over by a vehicle, thrown by a
             // blast) is destroyed too.
@@ -4039,6 +4471,14 @@ impl MissionLink {
             game.combat.scripted_health = true;
             if std::mem::take(&mut game.combat.revived) {
                 mission.player_died();
+                // Stood up by the alpha (no revive from the scripts in
+                // time): her object lives again, as their `Object.Revive`
+                // would have it. Left dead, every later death watch on her
+                // fired at once (GurCon002, nightly 2026-12-10: the
+                // cathedral delivery's `ObjectDeath` on her cancelled the
+                // contract 3 s after it began) and her later deaths never
+                // reached the scripts.
+                mission.revive(PLAYER, game.combat.hp);
             }
             // Dead with the clamp off: her object dies, and the scripts'
             // `PlayerDied` takes it from there ([`crate::death`]).
@@ -4087,9 +4527,26 @@ impl MissionLink {
                 );
                 self.stock_look = 0;
             }
-            // An aimed designator came down: the support manager takes the
-            // spot as it takes a thrown marker's (the laser's own callback,
-            // `LaserFinished`, isn't called).
+            // Her laser on: its target object on the beam's end, and the
+            // ordnance making for it with it.
+            if let Some(at) = game.support.beam {
+                let g = mission.laser_beam(PLAYER, at.to_array());
+                game.scene.strikes.target_moved(g, at);
+            }
+            // The laser locked: the callback it was handed with
+            // (`LaserFinished`) takes the target object.
+            let laser = support::Aim::Laser.designator();
+            if game.support.designated.is_some_and(|d| d.0 == laser) && mission.laser_locked(PLAYER)
+            {
+                game.support.designated = None;
+                eprintln!("mission: her laser locks; its callback has the target");
+                self.stock_look = 0;
+            }
+            if game.support.laser_released {
+                mission.laser_released(PLAYER);
+            }
+            // An aimed designator came down with no callback for it: the
+            // support manager takes the spot as it takes a thrown marker's.
             if let Some((what, at)) = game.support.designated.take() {
                 let at = ground_under(game, at);
                 let g = mission.designator_thrown(PLAYER, what, at.to_array());
@@ -4497,6 +4954,13 @@ impl MissionLink {
                     Command::Save { slot } => {
                         eprintln!("mission: the scripts ask for a save ({slot})");
                         self.saves.push(slot.clone());
+                    }
+                    // An `AiBehavior` switch the scripts set on a person
+                    // (`Ai.SetState`): their fighting goes by it.
+                    Command::AiState { guid, state, on }
+                        if game.scene.people.set_ai_state(*guid, state, *on) =>
+                    {
+                        eprintln!("mission: {guid:#x}'s {state} is {on}");
                     }
                     _ => {}
                 }
@@ -6533,6 +6997,7 @@ fn look(game: &Game, mission: &mut Mission, sighted: &mut HashMap<u32, bool>) {
         range: VISIBLE_RANGE,
     };
     mission.set_camera(camera);
+    mission.world().borrow_mut().light_now = game.light_now();
     let watched = mission.sight_watched();
     sighted.retain(|g, _| watched.contains(g));
     if watched.is_empty() {
@@ -9187,10 +9652,15 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             return false;
         }
         // Someone following her (`Ai.Role` `Follow`: a VIP to deliver).
-        Command::Follow { guid, target, near } => {
+        Command::Follow {
+            guid,
+            target,
+            near,
+            role,
+        } => {
             game.scene
                 .people
-                .follow(*guid, target.is_some().then_some(*near));
+                .follow(*guid, target.is_some().then_some(*near), *role);
             return false;
         }
         // One the scripts seated in a vehicle of theirs (a soldier
@@ -9597,6 +10067,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
+        Command::CarelessDelivery(guid) => {
+            game.scene.flights.careless(*guid);
+            return false;
+        }
         Command::OpenGate(guid) => {
             let name = mission
                 .world()
@@ -9666,8 +10140,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         .position(|c| c.hash == h && !rig.foreign.contains(&h))
                 })
             {
-                seconds = rig.clips[i].info.duration;
+                seconds = f32::INFINITY;
                 rig.animator.play_once(i);
+                rig.completed = false;
+                game.action_clip = Some(i);
             }
             eprintln!("mission: she plays {action} ({seconds:.1} s)");
             game.actions.push((*guid, action.clone(), seconds));
@@ -9680,6 +10156,11 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             for n in &mut game.scene.people.npcs {
                 if n.carry(false) {
                     eprintln!("mission: {guid:#x} puts down {:?}", n.spawn);
+                    // `Carrying` `Drop`: a driven action.
+                    if let Some(p) = game.scene.player.as_mut() {
+                        let clip = p.moves.carry_drop;
+                        p.start_driven(clip, false);
+                    }
                 }
             }
         }
@@ -9732,6 +10213,18 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         Command::AtmosphereImmediate(on) => {
             game.sky.immediate = *on;
+            return false;
+        }
+        // A mission script's `Graphics.Atmosphere` block (the hijack's
+        // bloom contrast): laid over the region's light.
+        Command::ScriptLight(light) => {
+            let unused = game.script_light(light);
+            eprintln!(
+                "atmosphere: the scripts set the light ({} values, in over {} s, restored over {:?} s; not drawn: {unused:?})",
+                light.edits.len(),
+                light.interpolate,
+                light.restore
+            );
             return false;
         }
         // Up until the place has loaded (the engine's to take down).
@@ -10629,6 +11122,20 @@ fn send_pursuit_car(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_radio_never_plays_its_last_song_twice() {
+        let mut last = None;
+        let mut seen = [0usize; 3];
+        for r in 0..300u32 {
+            let k = super::draw_song(3, last, r.wrapping_mul(2654435761) >> 7);
+            assert_ne!(Some(k), last);
+            seen[k] += 1;
+            last = Some(k);
+        }
+        assert!(seen.iter().all(|&n| n > 50), "{seen:?}");
+        assert_eq!(super::draw_song(1, Some(0), 7), 0, "one song repeats");
+    }
+
     #[test]
     fn a_cinematic_line_moves_only_its_face_animation() {
         assert!(super::line_flaps(false));
@@ -11716,6 +12223,7 @@ mod tests {
                 homing: None,
                 model: None,
                 sticky: false,
+                noise: None,
             },
             lock_on: None,
             seeker: None,

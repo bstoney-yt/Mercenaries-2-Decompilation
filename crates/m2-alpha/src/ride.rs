@@ -145,6 +145,7 @@ pub fn board(
         stayed: None,
     };
     if b.role == Role::Driver {
+        hostile_riders_get_out(ride, s, people, &mut b);
         return Some(b);
     }
     let driver = s
@@ -167,7 +168,33 @@ pub fn board(
         }
         SlideOver::Stay(why) => b.stayed = Some(why),
     }
+    hostile_riders_get_out(ride, s, people, &mut b);
     Some(b)
+}
+
+/// From the 360 code (`Mind_RefreshVehicleState` 0x822D8F10, each
+/// think): a passenger or a gunner (mind states 6 and 7) with a hostile
+/// boarder (0x822C2560) takes goal `exit` (0x1D) at priority 9.0 and holds
+/// the boarder's percept for 3 s. Here the riders of the other passengers'
+/// and gunners' seats of a faction that fights her are put out as she sits
+/// down (the crew keeps no minds; inferred: the 9.0 `exit` beats whatever
+/// else a rider holds, so they get out at once).
+fn hostile_riders_get_out(ride: Ride<'_>, s: &VehicleSeats, people: &People, b: &mut Boarding) {
+    for seat in &s.seats {
+        if Some(seat.name) == b.seat || b.out.contains(&Some(seat.name)) {
+            continue;
+        }
+        if seat.role() == Role::Driver {
+            continue;
+        }
+        let hostile = ride
+            .rider(seat.name)
+            .and_then(faction_of)
+            .is_some_and(|f| people.fights_for(f));
+        if hostile {
+            b.out.push(Some(seat.name));
+        }
+    }
 }
 
 /// Whether getting into `ride` by `entrance` only puts her aboard: the
@@ -225,6 +252,21 @@ pub fn seat_camera(ride: Ride<'_>, seat: Option<u32>) -> Option<m2_engine::seats
         None => s.driver()?,
     };
     s.seats[i].camera
+}
+
+/// The yaw and pitch (up positive) seat camera `camera`'s limits are
+/// about, on a vehicle of `spec` at world transform `at`: its turret
+/// node's rest frame on the vehicle
+/// ([`m2_engine::vehicle::VehicleSpec::camera_base`],
+/// [`m2_engine::pad_camera::turret_base`]), or the vehicle's own frame
+/// when the record or node is missing.
+pub fn seat_camera_base(
+    spec: &m2_engine::vehicle::VehicleSpec,
+    camera: &m2_engine::seats::SeatCamera,
+    at: m2_math::glam::Mat4,
+) -> (f32, f32) {
+    let node = camera.turret.and_then(|t| spec.camera_base(t));
+    m2_engine::pad_camera::turret_base(node.map_or(at, |n| at * n))
 }
 
 #[cfg(test)]
@@ -365,6 +407,34 @@ mod tests {
         assert_eq!(b.slid_from, None);
     }
 
+    // 0x822D8F10: a passenger or gunner with a hostile boarder takes the
+    // `exit` goal at 9.0. She takes the wheel from a VZ driver: the VZ
+    // gunner and passenger get out too; a friend at the gun stays.
+    #[test]
+    fn foes_aboard_get_out_when_she_boards() {
+        let foes = crew(&[
+            ("seat_driver", "VZ Soldier"),
+            ("seat_gunner_rearcenter", "VZ Soldier"),
+            ("seat_front_right", "VZ Soldier"),
+        ]);
+        let b = enter(&m151(), &foes, "entrance_driver").unwrap();
+        let mut out = b.out.clone();
+        out.sort_unstable();
+        let mut all = vec![
+            Some(name_hash("seat_driver")),
+            Some(name_hash("seat_gunner_rearcenter")),
+            Some(name_hash("seat_front_right")),
+        ];
+        all.sort_unstable();
+        assert_eq!(out, all);
+        let mixed = crew(&[
+            ("seat_driver", "VZ Soldier"),
+            ("seat_gunner_rearcenter", "Guerilla Soldier"),
+        ]);
+        let b = enter(&m151(), &mixed, "entrance_driver").unwrap();
+        assert_eq!(b.out, [Some(name_hash("seat_driver"))]);
+    }
+
     // A prisoner is stowed only in a seat no one holds (`Entrance_FreeSeat`
     // 0x822A6A90): never a hijack, and not without seat data.
     #[test]
@@ -449,6 +519,7 @@ mod tests {
             pitch: (-0.19, 0.85),
             yaw_keep: [0.95, 0.91],
             pitch_keep: [0.97, 0.9],
+            turret: None,
         };
         let mut gunner = seat("seat_gunner", "entrance_rear", false, true, &[]);
         gunner.camera = Some(cam);

@@ -84,6 +84,17 @@ pub fn template_hibernation(db: &m2_assets::layer::Layer<'_>) -> HashMap<String,
         .collect()
 }
 
+/// Each template's `AiBehavior` switches, by name in lower case.
+pub fn template_ai_flags(
+    db: &m2_assets::layer::Layer<'_>,
+) -> HashMap<String, m2_engine::ai::AiFlags> {
+    let names = db.names();
+    m2_engine::ai::behaviour(db)
+        .into_iter()
+        .filter_map(|(id, f)| Some((names.get(&id)?.to_ascii_lowercase(), f)))
+        .collect()
+}
+
 /// The distance from `a` to `b` across the ground (x and z).
 fn flat(a: Vec3, b: Vec3) -> f32 {
     (a - b).with_y(0.0).length()
@@ -154,7 +165,7 @@ pub struct Object {
     /// ([`ScriptWorld::update_hibernation`]).
     pub awake: bool,
     /// Its own hibernation distance, whole metres, when a script set one
-    /// (`Object.SetHibernationDistance`); else [`HIBERNATION_DISTANCE`].
+    /// (`Object.SetHibernationDistance`); else its template's.
     /// From the 360 code: the engine keeps it per object as a 16-bit
     /// count, which `Object.GetHibernationDistance` reads back.
     pub hibernation_distance: Option<u16>,
@@ -220,11 +231,12 @@ impl Object {
             .collect()
     }
 
-    /// How near the player must come to wake it, metres: its own
-    /// distance, else [`HIBERNATION_DISTANCE`].
+    /// Its hibernation `Distance`, metres, as `Object.GetHibernationDistance`
+    /// answers it: the scripts' own, else its template's; -1 without
+    /// hibernation data (from the 360 code: 0x82330DE0, -1.0 at
+    /// 0x82DE896C).
     pub fn hibernation_distance(&self) -> f32 {
-        self.distance()
-            .map_or(HIBERNATION_DISTANCE as f32, f32::from)
+        self.distance().map_or(-1.0, f32::from)
     }
 
     /// Its `Distance`: the scripts' own, else its template's.
@@ -234,12 +246,10 @@ impl Object {
     }
 
     /// How near the player it wakes, flat: [`HIBERNATION_SCALE`] x its
-    /// `Distance` (the scripts' or its template's); without one,
-    /// [`HIBERNATION_DISTANCE`] (invented).
+    /// `Distance` (the scripts' or its template's), without one x
+    /// [`HIBERNATION_DISTANCE`] (from the 360 code, `Hib_RadiusFor`).
     pub fn wake_radius(&self) -> f32 {
-        self.distance().map_or(HIBERNATION_DISTANCE as f32, |d| {
-            f32::from(d) * HIBERNATION_SCALE
-        })
+        self.distance().map_or(HIBERNATION_DISTANCE, f32::from) * HIBERNATION_SCALE
     }
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
@@ -426,10 +436,17 @@ pub enum Command {
         guid: u32,
         target: Option<u32>,
         near: f32,
+        /// The whole role ([`crate::follow_role`]); `None` with no target.
+        role: Option<crate::follow_role::FollowRole>,
     },
     /// Open a gate or door (`Object.OpenGate`): PmcCon001's villa doors
     /// as the player comes near them.
     OpenGate(u32),
+    /// The `Ai.Deliver` order just given to helicopter pilot `0` is
+    /// careless: its load is dropped on the move (the order's sixth
+    /// value, the scripts' `bCareless`; 0x82311C50 reads it as a bool,
+    /// 0x822DC468 sets the goal's +0x3C by it).
+    CarelessDelivery(u32),
     /// A road junction is opened to traffic or closed (`Pg.EnableIntersection(on,
     /// object)`): ChiCon002 closes the two segments of the Maracaibo
     /// bridge it is about to bring down.
@@ -572,6 +589,9 @@ pub enum Command {
     /// Atmosphere changes from now on happen at once (true) or ease in
     /// over their records' time (false).
     AtmosphereImmediate(bool),
+    /// A mission script's `Graphics.Atmosphere.Begin`..`End`: its light,
+    /// eased in over `End`'s time ([`crate::atmosphere_natives`]).
+    ScriptLight(m2_engine::atmosphere::ScriptAtmosphere),
     /// The loading screen up (true) or down (`Net.SetLoadingScreen`): the
     /// teleport helpers and state changes put it up before a move; the
     /// engine takes it down once the place has loaded.
@@ -818,6 +838,99 @@ pub struct Pursuit {
     /// The engine's own pursuit, which sends the faction's units
     /// ([`PursuitClock`]).
     pub clock: PursuitClock,
+    /// What the scripts hold back from being sent
+    /// ([`PursuitRestrictions`]).
+    pub restrict: PursuitRestrictions,
+}
+
+/// The kinds of unit a pursuit sends, in the 360's order (0x8223A8C0
+/// turns the scripts' names into these: `Human`, `Car`, `Tank`, `Boat`,
+/// `Helicopter` or `Heli`).
+pub const PURSUIT_KINDS: [&str; 5] = ["Human", "Car", "Tank", "Boat", "Helicopter"];
+
+/// The six factions' order (`Faction_InitIndex` 0x82236010), by their
+/// templates' names.
+pub const PURSUIT_FACTIONS: [&str; 6] = ["Allied", "China", "Guerilla", "OC", "Pirate", "VZ"];
+
+/// A pursuit kind's index from its name (0x8223A8C0); none for others.
+pub fn pursuit_kind(name: &str) -> Option<usize> {
+    match name.to_ascii_lowercase().as_str() {
+        "human" => Some(0),
+        "car" => Some(1),
+        "tank" => Some(2),
+        "boat" => Some(3),
+        "helicopter" | "heli" => Some(4),
+        _ => None,
+    }
+}
+
+/// A faction's index from its template's name (`Faction_Index`
+/// 0x822360C0); none for others.
+pub fn pursuit_faction(name: &str) -> Option<usize> {
+    PURSUIT_FACTIONS
+        .iter()
+        .position(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// The scripts' restrictions on what a pursuit sends, as the 360 keeps
+/// them: one flag for all (0x8313414D, `Pg.RestrictAllPursuit`), one per
+/// faction (six bytes at 0x82F0BEE0, `RestrictPursuitFaction`) and one
+/// per kind of unit (five at 0x82F0BEE8, `RestrictPursuitType`), cleared
+/// by group (`ClearPursuitRestrictions`, 0x82239F58). The pursuit's send
+/// (0x822371F8) sends nothing while the first or the pursuing faction's
+/// is set, and no unit of a kind whose flag is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PursuitRestrictions {
+    pub all: bool,
+    pub factions: [bool; 6],
+    pub kinds: [bool; 5],
+}
+
+impl PursuitRestrictions {
+    /// Sets flag `i` of `flags` by the scripts' `mode`: 1 held, 0 free,
+    /// -1 every other held and this one free (0x82339BF8, 0x82339D18).
+    fn set<const N: usize>(flags: &mut [bool; N], i: usize, mode: i64) {
+        match mode {
+            -1 => {
+                *flags = [true; N];
+                flags[i] = false;
+            }
+            0 => flags[i] = false,
+            1 => flags[i] = true,
+            _ => {}
+        }
+    }
+
+    /// `RestrictPursuitFaction(faction, mode)` by the faction's index.
+    pub fn faction(&mut self, i: usize, mode: i64) {
+        Self::set(&mut self.factions, i, mode);
+    }
+
+    /// `RestrictPursuitType(kind, mode)` by the kind's index.
+    pub fn kind(&mut self, i: usize, mode: i64) {
+        Self::set(&mut self.kinds, i, mode);
+    }
+
+    /// `ClearPursuitRestrictions(all, factions, kinds)`.
+    pub fn clear(&mut self, all: bool, factions: bool, kinds: bool) {
+        if all {
+            self.all = false;
+        }
+        if factions {
+            self.factions = [false; 6];
+        }
+        if kinds {
+            self.kinds = [false; 5];
+        }
+    }
+
+    /// Whether a pursuit by faction `faction` (its index; none for one
+    /// out of the six) may send units of kind `kind` (its index).
+    pub fn sends(&self, faction: Option<usize>, kind: usize) -> bool {
+        !self.all
+            && !faction.is_some_and(|f| self.factions.get(f) == Some(&true))
+            && !self.kinds.get(kind).copied().unwrap_or(false)
+    }
 }
 
 /// The engine's pursuit, as the 360 code keeps it (its manager at
@@ -855,6 +968,10 @@ pub struct PursuitClock {
     pub max_seconds: i32,
     /// The highest level it may reach.
     pub max_level: i32,
+    /// A custom pursuit is under way (0x83134155, `SetCustomPursuit`):
+    /// the level stays where it started, and it ends when its seconds run
+    /// out.
+    pub custom: bool,
     /// The part of a second run since the last whole one.
     carry: f32,
 }
@@ -870,6 +987,7 @@ impl Default for PursuitClock {
             times: (200, 400),
             max_seconds: 700,
             max_level: 2,
+            custom: false,
             carry: 0.0,
         }
     }
@@ -912,9 +1030,10 @@ impl PursuitClock {
     }
 
     /// `SetPursuit(faction, level, force)`: starts one at `level` (1 to 3);
-    /// one under way stays unless `force`. False if it didn't start.
+    /// one under way stays unless `force`. False if it didn't start (a
+    /// custom or locked one under way, 0x82238398).
     pub fn set(&mut self, faction: u32, level: i32, force: bool) -> bool {
-        if self.locked || (self.active && !force) || level < 1 {
+        if self.custom || self.locked || (self.active && !force) || level < 1 {
             return false;
         }
         self.end();
@@ -949,7 +1068,9 @@ impl PursuitClock {
         self.locked = true;
     }
 
-    /// Runs on by `dt` seconds.
+    /// Runs on by `dt` seconds (0x82238020): a custom one ends once its
+    /// seconds are gone, any other drops a level at a time to the level
+    /// its seconds make.
     pub fn step(&mut self, dt: f32) {
         if !self.active {
             return;
@@ -961,13 +1082,128 @@ impl PursuitClock {
             return;
         }
         self.seconds -= whole as i32;
-        while self.active && self.level_of(self.seconds) < self.level {
-            if self.level == 0 {
-                self.end();
-            } else {
-                self.level -= 1;
-                self.seconds = self.start_of(self.level);
+        if self.custom {
+            if self.seconds < 1 {
+                self.level_down();
             }
+            return;
+        }
+        while self.active && self.level_of(self.seconds) < self.level {
+            self.level_down();
+        }
+    }
+
+    /// One level up (`Pursuit_LevelUp` 0x82238320): not while custom or
+    /// locked, nor from level 3 (index 2); at most its highest level, its
+    /// seconds then where that level starts.
+    pub fn level_up(&mut self) {
+        if self.custom || self.locked || self.level >= 2 {
+            return;
+        }
+        self.level = (self.level + 1).min(self.max_level);
+        self.seconds = self.start_of(self.level);
+    }
+
+    /// One level down (`Pursuit_LevelDown` 0x822382A8): a custom one is
+    /// cleared; at the lowest level it ends; else a level down, its
+    /// seconds where that level starts.
+    pub fn level_down(&mut self) {
+        if self.custom {
+            self.clear_custom();
+        } else if self.level <= 0 {
+            self.end();
+        } else {
+            self.level -= 1;
+            self.seconds = self.start_of(self.level);
+        }
+    }
+
+    /// Adds `seconds` (`Pursuit_AddSeconds` 0x822381F8; less than 0
+    /// takes them): under way and unlocked, up to the most it may have,
+    /// then a level up at a time while the seconds make a higher level.
+    pub fn add_seconds(&mut self, seconds: i32) {
+        if !self.active || self.locked {
+            return;
+        }
+        if seconds < 0 {
+            return self.take_seconds(-seconds);
+        }
+        self.seconds = (self.seconds + seconds).min(self.max_seconds);
+        while self.level_of(self.seconds) > self.level {
+            let was = self.level;
+            self.level_up();
+            // A custom one at its level never rises (the 360 would loop).
+            if self.level == was {
+                break;
+            }
+        }
+    }
+
+    /// Takes `seconds` (`Pursuit_RemoveSeconds` 0x82238168): under way
+    /// and unlocked, then a level down at a time while the seconds make
+    /// a lower level (ending it below the first).
+    pub fn take_seconds(&mut self, seconds: i32) {
+        if !self.active || self.locked {
+            return;
+        }
+        if seconds < 0 {
+            return self.add_seconds(-seconds);
+        }
+        self.seconds -= seconds;
+        while self.active && self.level_of(self.seconds) < self.level {
+            self.level_down();
+        }
+    }
+
+    /// `SetMaxPursuitLevel(level)` (0x82339F28): 1 to 3; one under way
+    /// above it comes down to it.
+    pub fn set_max_level(&mut self, level: i32) {
+        if !(1..=3).contains(&level) {
+            return;
+        }
+        self.max_level = level - 1;
+        if self.active && self.max_level < self.level {
+            self.level = self.max_level;
+        }
+    }
+
+    /// `SetMaxPursuitTime(seconds)` (0x82339FE0): above 0; one under way
+    /// with as many or more comes down to it.
+    pub fn set_max_seconds(&mut self, seconds: i32) {
+        if seconds <= 0 {
+            return;
+        }
+        self.max_seconds = seconds;
+        if self.active && seconds <= self.seconds {
+            self.seconds = seconds;
+        }
+    }
+
+    /// A custom pursuit (`Pursuit_SetCustom` 0x8223A4F8): any under way
+    /// ends; it runs at the middle level, for `seconds`, or with none (the
+    /// scripts' seconds below 0) for 100 s, locked until cleared.
+    pub fn start_custom(&mut self, faction: Option<u32>, seconds: Option<i32>) {
+        self.clear_custom();
+        self.end();
+        self.custom = true;
+        self.faction = faction;
+        self.active = true;
+        self.level = 1;
+        match seconds {
+            Some(s) => self.seconds = s,
+            None => {
+                self.seconds = 100;
+                self.locked = true;
+            }
+        }
+    }
+
+    /// `ClearCustomPursuit` (`Pursuit_ClearCustom` 0x8223A838): ends a
+    /// custom pursuit under way; any other runs on.
+    pub fn clear_custom(&mut self) {
+        if self.custom {
+            self.end();
+            self.custom = false;
         }
     }
 
@@ -1010,6 +1246,12 @@ static LABELS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 #[derive(Debug, Default)]
 pub struct ScriptWorld {
     pub objects: HashMap<u32, Object>,
+    /// The scripts' quality references (`Object.AddQualityRef`), by
+    /// handle: the object whose model is held and the level it is held at
+    /// (0 finest to 3 coarsest).
+    pub quality_refs: std::collections::BTreeMap<u32, (u32, u8)>,
+    /// The handle the next quality reference gets.
+    pub next_quality_ref: u32,
     /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
     /// label index while it stays ([`crate::events::World::labels_generation`]).
     labels_generation: u64,
@@ -1040,6 +1282,10 @@ pub struct ScriptWorld {
     fresh: Vec<u32>,
     /// Objects waiting to wake ([`m2_engine::hibernation::WakeQueue`]).
     pub wake_queue: m2_engine::hibernation::WakeQueue,
+    /// Objects whose components are not ready to wake, as the game sets
+    /// them each frame: their models still being read
+    /// ([`Self::update_hibernation`]).
+    pub unready: HashSet<u32>,
     /// Who may ride something: those riding at the last pass over every
     /// object ([`Self::update_hibernation`]) and those put aboard or
     /// spawned aboard since (a few may have got out). Lets the crews
@@ -1065,6 +1311,8 @@ pub struct ScriptWorld {
     pub layers: crate::layers::LayerState,
     /// Goal callbacks waiting for the AI to finish: guid, callback, data.
     goal_callbacks: Vec<(u32, Function, Option<Table>)>,
+    /// Each person's `Follow` role's callback, with its data.
+    role_callbacks: Vec<(u32, Function, Option<Table>)>,
     /// Drop zone tests asked for (`Ai.TestDropZone`) and not yet
     /// answered: their number, callback, the point tested and the test.
     drop_tests: Vec<(u32, Function, [f32; 3], DropZone)>,
@@ -1230,6 +1478,12 @@ pub struct ScriptWorld {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Templates' `AiBehavior` switches by name in lower case
+    /// ([`template_ai_flags`]): where `Ai.GetState` starts.
+    pub template_ai_flags: HashMap<String, m2_engine::ai::AiFlags>,
+    /// Placed objects' own `HibernationControl` `Distance`, by guid
+    /// (ahead of their template's).
+    pub placed_hibernation: HashMap<u32, u16>,
     /// Templates' `NodeHealth` records by name in lower case, and the
     /// node tables built from them, by object ([`crate::node_damage`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -1419,6 +1673,12 @@ pub struct ScriptWorld {
     pub honk_heard: f32,
     /// The player's camera as the game last fed it; `None` until it has.
     pub camera: Option<Camera>,
+    /// The light now and whether it is easing, as the game last told
+    /// (`Graphics.Atmosphere.GetValue`, `IsInterpolating`).
+    pub light_now: Option<(m2_engine::atmosphere::Atmosphere, bool)>,
+    /// A `Graphics.Atmosphere.Begin` block open: the light it began from
+    /// and the values set since ([`crate::atmosphere_natives`]).
+    pub light_block: Option<crate::atmosphere_natives::Block>,
     /// Objects the game found behind something solid from the camera at
     /// its last look (it looks at those `ObjectIsVisible` events wait
     /// for: [`crate::mission::Mission::sight_watched`]).
@@ -1839,9 +2099,7 @@ impl ScriptWorld {
     }
 
     /// Wakes the objects the player has come within their hibernation
-    /// distance of (its own, [`Object::hibernation_distance`]; every
-    /// other object's [`HIBERNATION_DISTANCE`] until the templates' own
-    /// are read) and puts to sleep those she has left
+    /// distance of ([`Object::wake_radius`]) and puts to sleep those she has left
     /// [`HIBERNATION_MARGIN`] beyond it: what `Object.IsAwake` and
     /// `Event.ObjectHibernation` read. The engine hibernates what is far
     /// from the player (inferred from the scripts: PmcCon001's gate
@@ -1876,15 +2134,16 @@ impl ScriptWorld {
         let (at, riding) = (Vec3::from(her.position), her.vehicle);
         // Each object's template `Distance`, looked up once: the template
         // it was placed as, else the one it is named after.
-        if !self.template_hibernation.is_empty() {
+        if !self.template_hibernation.is_empty() || !self.placed_hibernation.is_empty() {
             for (g, o) in &mut self.objects {
                 if o.template_distance.is_none() {
                     let name = self.placed_as.get(g).unwrap_or(&o.name);
-                    o.template_distance = Some(
-                        self.template_hibernation
-                            .get(&name.to_ascii_lowercase())
-                            .copied(),
-                    );
+                    o.template_distance =
+                        Some(self.placed_hibernation.get(g).copied().or_else(|| {
+                            self.template_hibernation
+                                .get(&name.to_ascii_lowercase())
+                                .copied()
+                        }));
                 }
             }
         }
@@ -1935,10 +2194,27 @@ impl ScriptWorld {
             queue.cancel(p);
         }
         // The ready ones wake, first in first out, within the frame's
-        // budget (in microseconds, inferred). Every object here is ready:
-        // the components' own checks are not ported.
+        // budget (in microseconds, inferred). From the 360 code
+        // (`Hib_CanWake` 0x8225A368): an object is ready once each of its
+        // components that takes part says so (17 of the 100 managers
+        // registered by 0x82405920; each asks the resource manager whether
+        // what the component names, its model, animation set or script,
+        // is resident), and its attached objects are. Here the game names
+        // those still reading their model ([`Self::unready`]); the
+        // watchdog forces the rest.
         let start = std::time::Instant::now();
-        let frame = queue.frame(|_, _| true, || start.elapsed().as_secs_f32() * 1.0e6, false);
+        let unready = &self.unready;
+        static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(g) = queue.pending().find(|g| unready.contains(g))
+            && !HELD.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!("hibernation: {g:#x}'s wake waits for its model to be read");
+        }
+        let frame = queue.frame(
+            |g, force| force || !unready.contains(&g),
+            || start.elapsed().as_secs_f32() * 1.0e6,
+            false,
+        );
         for g in frame.woken {
             if let Some(o) = self.objects.get_mut(&g) {
                 o.awake = true;
@@ -2359,6 +2635,34 @@ pub fn goal_finished(world: &Shared, guid: u32) -> Vec<mlua::Error> {
     errors
 }
 
+/// `guid`'s `Follow` role ended for `reason` (`"targetdead"`,
+/// `"targettoofar"`, ...): its callback runs with its data, who had the
+/// role, then the reason (from the 360 code, 0x822D12A8), and is dropped.
+/// Returns any errors.
+pub fn role_ended(world: &Shared, lua: &Lua, guid: u32, reason: &str) -> Vec<mlua::Error> {
+    let done: Vec<_> = {
+        let mut w = world.borrow_mut();
+        let (done, keep) = std::mem::take(&mut w.role_callbacks)
+            .into_iter()
+            .partition(|(g, _, _)| *g == guid);
+        w.role_callbacks = keep;
+        done
+    };
+    let mut errors = Vec::new();
+    for (_, f, data) in done {
+        let mut args: Vec<Value> = match data {
+            Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
+            None => Vec::new(),
+        };
+        let reason = lua.create_string(reason).map_or(Value::Nil, Value::String);
+        args.extend([guid_value(Some(guid)), reason]);
+        if let Err(e) = f.call::<()>(MultiValue::from_vec(args)) {
+            errors.push(e);
+        }
+    }
+    errors
+}
+
 fn id(v: Option<&Value>) -> Option<u32> {
     crate::events::as_guid(v?)
 }
@@ -2405,8 +2709,11 @@ pub const FACTIONS: [&str; 9] = [
 /// How many VO sequences the engine keeps (from the 360 code: 0x20).
 const VO_SEQUENCES: usize = 32;
 
-/// [`Object.GetHibernationDistance`]'s answer, metres.
-const HIBERNATION_DISTANCE: f64 = 155.0;
+/// The `Distance` an object without hibernation data wakes by, metres:
+/// [`HIBERNATION_SCALE`] x it is its wake radius (120 m). From the 360
+/// code: `Hib_RadiusFor` 0x8227A4D8 takes 100.0 (0x820D9F18) for an
+/// object with no `HibernationControl` record.
+const HIBERNATION_DISTANCE: f32 = m2_engine::population::HIBERNATION_DEFAULT;
 
 /// A distance as `Object.SetHibernationDistance` keeps it: truncated to
 /// whole metres (the PowerPC's float-to-integer conversion), low 16 bits
@@ -3095,21 +3402,186 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         w.pursuit.level = w.pursuit.level.max(1);
         w.pursuit.faction = Some(f);
         let seconds = (!forever).then(|| num(a.get(1)).unwrap_or(0.0));
+        // The engine's clock: the middle level, its seconds or 100 s
+        // locked (0x8223A4F8).
+        w.pursuit
+            .clock
+            .start_custom(Some(f), seconds.map(|s| s as i32));
         w.commands.push(Command::Pursuit {
             faction: name,
             seconds,
         });
         values([])
     })?;
-    for clear in ["ClearPursuitLock", "ClearCustomPursuit"] {
-        add(&pg, clear, |w, _, _| {
+    // (end): true ends the pursuit (0x82237F70), false only unlocks it
+    // (0x82339230).
+    add(&pg, "ClearPursuitLock", |w, _, a| {
+        if matches!(a.first(), Some(Value::Boolean(false))) {
+            w.pursuit.clock.locked = false;
+            pursuit_follows(w);
+            return values([]);
+        }
+        w.pursuit.level = 0;
+        w.pursuit.faction = None;
+        w.pursuit.clock.end();
+        w.commands.push(Command::PursuitClear);
+        values([])
+    })?;
+    // A custom pursuit under way ends; any other runs on (0x8223A838).
+    add(&pg, "ClearCustomPursuit", |w, _, _| {
+        if w.pursuit.clock.custom || !w.pursuit.clock.active {
             w.pursuit.level = 0;
             w.pursuit.faction = None;
-            // Over (0x82339230 ends it as 0x82237F70).
-            w.pursuit.clock.end();
+            w.pursuit.clock.clear_custom();
             w.commands.push(Command::PursuitClear);
-            values([])
-        })?;
+        }
+        values([])
+    })?;
+    // (amount, start, faction): `amount` levels up or down
+    // (`Pg.AdjustPursuitLevel` 0x82339498): nothing while the pursuit is
+    // locked, nor for another faction than the one under way (false);
+    // with none under way and `start`, one at level `amount`, forced
+    // (but never for the first faction, the Allies: the 360 tests the
+    // faction's index for 0). Answers true, false, or nothing for bad
+    // arguments or an amount of 0.
+    add(&pg, "AdjustPursuitLevel", |w, _, a| {
+        values(adjust_pursuit(w, a, None, |c, n| {
+            if n > 0 {
+                (0..n).for_each(|_| c.level_up());
+            } else {
+                for _ in n..0 {
+                    if !c.active {
+                        break;
+                    }
+                    c.level_down();
+                }
+            }
+        }))
+    })?;
+    // (seconds, start, faction): as `AdjustPursuitLevel`, the seconds
+    // added or taken (`Pg.AdjustPursuitTimer` 0x82339668); with none
+    // under way and `start`, one at level 1.
+    add(&pg, "AdjustPursuitTimer", |w, _, a| {
+        values(adjust_pursuit(w, a, Some(1), |c, n| {
+            if n > 0 {
+                c.add_seconds(n)
+            } else {
+                c.take_seconds(-n)
+            }
+        }))
+    })?;
+    add(&pg, "SetMaxPursuitLevel", |w, _, a| {
+        if let Some(n) = num(a.first()) {
+            w.pursuit.clock.set_max_level(n as i32);
+            pursuit_follows(w);
+        }
+        values([])
+    })?;
+    add(&pg, "SetMaxPursuitTime", |w, _, a| {
+        if let Some(n) = num(a.first()) {
+            w.pursuit.clock.set_max_seconds(n as i32);
+            pursuit_follows(w);
+        }
+        values([])
+    })?;
+    add(&pg, "RestrictAllPursuit", |w, _, a| {
+        if let Some(Value::Boolean(b)) = a.first() {
+            w.pursuit.restrict.all = *b;
+        }
+        values([])
+    })?;
+    // (faction, mode): 1 held, 0 free, -1 all others held.
+    add(&pg, "RestrictPursuitFaction", |w, _, a| {
+        let i = id(a.first())
+            .and_then(|f| w.template_name(f))
+            .and_then(pursuit_faction);
+        if let (Some(i), Some(mode)) = (i, num(a.get(1))) {
+            w.pursuit.restrict.faction(i, mode as i64);
+        }
+        values([])
+    })?;
+    // (kind, mode): the kind by name (`"Tank"`).
+    add(&pg, "RestrictPursuitType", |w, _, a| {
+        let i = match a.first() {
+            Some(Value::String(s)) => s.to_str().ok().and_then(|s| pursuit_kind(&s)),
+            _ => None,
+        };
+        if let (Some(i), Some(mode)) = (i, num(a.get(1))) {
+            w.pursuit.restrict.kind(i, mode as i64);
+        }
+        values([])
+    })?;
+    // (all, factions, kinds): which groups to clear.
+    add(&pg, "ClearPursuitRestrictions", |w, _, a| {
+        let flag = |i: usize| matches!(a.get(i), Some(Value::Boolean(true)));
+        w.pursuit.restrict.clear(flag(0), flag(1), flag(2));
+        values([])
+    })?;
+    // The game follows the engine's clock after a native changed it: the
+    // pursuit under way for its seconds left (none while locked), or none.
+    fn pursuit_follows(w: &mut ScriptWorld) {
+        let c = w.pursuit.clock;
+        let name = c
+            .faction
+            .filter(|_| c.active)
+            .and_then(|g| w.template_name(g).map(str::to_owned));
+        match name {
+            Some(faction) => {
+                w.pursuit.level = c.shown_level();
+                w.pursuit.faction = c.faction;
+                let seconds = w.pursuit.seconds();
+                w.commands.push(Command::Pursuit { faction, seconds });
+            }
+            None => {
+                w.pursuit.level = 0;
+                w.pursuit.faction = None;
+                w.commands.push(Command::PursuitClear);
+            }
+        }
+    }
+    // The adjust natives' shared part (0x82339498, 0x82339668): `adjust`
+    // runs on the clock with the amount when the pursuit is under way.
+    // With none under way and `start`, one starts at `level` (none: the
+    // amount).
+    fn adjust_pursuit(
+        w: &mut ScriptWorld,
+        a: &[Value],
+        level: Option<i32>,
+        adjust: impl FnOnce(&mut PursuitClock, i32),
+    ) -> Vec<Value> {
+        let (Some(n), Some(Value::Boolean(start))) = (num(a.first()), a.get(1)) else {
+            return Vec::new();
+        };
+        let n = n as i32;
+        let faction = id(a.get(2));
+        let index = match faction {
+            Some(f) => match w.template_name(f).and_then(pursuit_faction) {
+                Some(i) => Some(i),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        let c = &mut w.pursuit.clock;
+        let others = c.active
+            && index.is_some()
+            && faction.and_then(|f| c.faction.map(|g| g != f)) == Some(true);
+        if c.locked || others {
+            return vec![Value::Boolean(false)];
+        }
+        if n == 0 {
+            return Vec::new();
+        }
+        if c.active {
+            adjust(c, n);
+        } else if n > 0
+            && *start
+            && let (Some(f), Some(i)) = (faction, index)
+            && i != 0
+        {
+            c.set(f, level.unwrap_or(n), true);
+        }
+        pursuit_follows(w);
+        vec![Value::Boolean(true)]
     }
     // (faction, seconds, force): the engine's pursuit restarted with that
     // many seconds left (0x823393B0 -> 0x82238570), at the level they
@@ -3767,6 +4239,11 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&report, "Init", |w, _, a| {
         if let Some(Value::Table(t)) = a.first() {
             w.reports.callback = t.get::<Option<Function>>("Callback").ok().flatten();
+            w.reports.init = (
+                t.get::<Option<i64>>("SimultaneousReporters").ok().flatten(),
+                t.get::<Option<f32>>("LossThreshold").ok().flatten(),
+                t.get::<Option<f32>>("GoalPriority").ok().flatten(),
+            );
         }
         values([])
     })?;
@@ -3790,9 +4267,18 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let g = id(a.first()).unwrap_or(0);
         values([Value::Table(w.reports.infractions(lua, g)?)])
     })?;
-    // (reporter, seconds): a reporter kept from reporting for a while (the
-    // faction manager delays a disabled one by 3 s); not used yet.
-    add(&report, "SetDelay", |_, _, _| values([]))?;
+    // (reporter, seconds; 15 by default): his slot's timer (0x82340918).
+    add(&report, "SetDelay", |w, _, a| {
+        if let Some(g) = id(a.first()) {
+            let s = match a.get(1) {
+                Some(Value::Number(n)) => *n as f32,
+                Some(Value::Integer(n)) => *n as f32,
+                _ => 15.0,
+            };
+            w.reports.delays.push((g, s));
+        }
+        values([])
+    })?;
     // Weapons as objects: a loadout of templates, each weapon with its own
     // reserve of ammunition.
     crate::links::install(&lib, &add)?;
@@ -4226,6 +4712,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
 
     crate::ported_misc::install(&lib, &add)?;
+    crate::ported_play::install(lua, &lib, &add)?;
+    crate::atmosphere_natives::install(lua, &lib, &add)?;
     let player = lib("Player")?;
     // From the 360 code (0x8233d400 -> 0x8243d4d0): true when the
     // boundary has a shape (already held or added), false without one;
@@ -5022,8 +5510,26 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             Value::String(s) if s.as_bytes().eq_ignore_ascii_case(b"follow")
         );
         let target = id(t.raw_get::<Value>("Target").ok().as_ref()).filter(|_| follow);
-        let near = num(t.raw_get::<Value>("MoveDistance").ok().as_ref()).unwrap_or(4.0);
-        w.commands.push(Command::Follow { guid, target, near });
+        // From the 360 code (0x8230F770): `Follow` needs its `Target`, and
+        // takes `MoveDistance` 7 when it gives none
+        // ([`crate::follow_role`]).
+        let role = crate::follow_role::FollowRole::read(t, target);
+        if follow && role.is_none() {
+            return values([Value::Integer(0)]);
+        }
+        let near = role.map_or(crate::follow_role::MOVE_DISTANCE, |r| r.move_distance);
+        // A new role replaces the person's last, and its callback.
+        w.role_callbacks.retain(|(g, _, _)| *g != guid);
+        if follow && let Value::Function(f) = t.raw_get::<Value>("Callback")? {
+            let data = t.raw_get::<Option<Table>>("CallbackData")?;
+            w.role_callbacks.push((guid, f, data));
+        }
+        w.commands.push(Command::Follow {
+            guid,
+            target,
+            near,
+            role,
+        });
         // From the 360 code (0x82310d50): a number, 1 when there was an AI
         // to give the role to (0 when not).
         values([Value::Integer(mlua::Integer::from(
@@ -5390,6 +5896,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             haste: num(a.get(4)),
             path: None,
         });
+        if location.is_some() && matches!(a.get(5), Some(Value::Boolean(true))) {
+            w.commands.push(Command::CarelessDelivery(guid));
+        }
         // From the 360 code (0x82311c50): false, once it has a place to go;
         // nothing without one.
         if location.is_none() {
@@ -6629,7 +7138,9 @@ mod tests {
         let mut w = world.borrow_mut();
         w.update_hibernation();
         assert!(w.is_awake(50));
-        let far = HIBERNATION_DISTANCE as f32 + 5.0;
+        // Without hibernation data: 1.2 x 100 m (`Hib_RadiusFor`).
+        let far = HIBERNATION_DISTANCE * HIBERNATION_SCALE + 5.0;
+        assert!((far - 125.0).abs() < 1e-3);
         // Just past the distance: still awake (the margin), then asleep.
         w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
         w.update_hibernation();
@@ -6739,6 +7250,42 @@ mod tests {
         }
     }
 
+    // `Hib_CanWake` 0x8225A368: one whose components aren't ready stays
+    // asleep, waiting, until they are (or the watchdog forces it).
+    #[test]
+    fn an_object_still_reading_its_model_waits_to_wake() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        let far = HIBERNATION_DISTANCE * HIBERNATION_SCALE + HIBERNATION_MARGIN + 5.0;
+        w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
+        w.update_hibernation();
+        assert!(!w.is_awake(50));
+        w.unready.insert(50);
+        w.objects.get_mut(&1).unwrap().position = [10.0, 0.0, 0.0];
+        for _ in 0..3 {
+            w.update_hibernation();
+            assert!(!w.is_awake(50));
+            assert!(w.wake_queue.is_pending(50));
+        }
+        w.unready.clear();
+        w.update_hibernation();
+        assert!(w.is_awake(50));
+    }
+
+    // The 360 looks the record up per object: a placed object's own
+    // record is ahead of its template's.
+    #[test]
+    fn a_placed_objects_own_record_is_ahead_of_its_templates() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        let name = w.objects[&50].name.to_ascii_lowercase();
+        w.template_hibernation.insert(name, 50);
+        w.placed_hibernation.insert(50, 300);
+        w.update_hibernation();
+        assert_eq!(w.objects[&50].hibernation_distance(), 300.0);
+        assert!((w.objects[&50].wake_radius() - 360.0).abs() < 1e-3);
+    }
+
     #[test]
     fn a_scripts_hibernation_distance_is_kept_per_object_in_whole_metres() {
         // PmcCon004's APC drop: Object.SetHibernationDistance(apc, 300).
@@ -6755,11 +7302,12 @@ mod tests {
             )
             .eval()
             .unwrap();
-        assert_eq!(before, HIBERNATION_DISTANCE);
+        // No hibernation data: -1 (0x82330DE0).
+        assert_eq!(before, -1.0);
         // Cut to whole metres, for that object alone.
         assert!(set);
         assert_eq!(after, 300.0);
-        assert_eq!(other, HIBERNATION_DISTANCE);
+        assert_eq!(other, -1.0);
         // No such object: nothing kept, and -1 for its distance.
         assert!(!missing);
         assert_eq!(unknown, -1.0);
@@ -6773,7 +7321,7 @@ mod tests {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
         w.objects.get_mut(&50).unwrap().hibernation_distance = Some(300);
-        let gone = HIBERNATION_DISTANCE as f32 + HIBERNATION_MARGIN + 20.0;
+        let gone = HIBERNATION_DISTANCE * HIBERNATION_SCALE + HIBERNATION_MARGIN + 20.0;
         w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
@@ -7307,6 +7855,99 @@ mod tests {
                 Command::PursuitClear,
             ]
         );
+    }
+
+    // The scripts' adjustments (0x82339498, 0x82339668 and the clock's
+    // level and seconds steps): with level times 120 and 300 and at most
+    // 700 s, levels start at 60, 210 and 400 s.
+    #[test]
+    fn the_scripts_adjust_the_pursuit_as_the_360_does() {
+        let (host, world) = setup();
+        let run = |code: &str| host.lua().load(code).exec().unwrap();
+        run("Pg.SetPursuitLevelTimes(120, 300)\n\
+             oc, allied = Pg.GetGuidByName('OC'), Pg.GetGuidByName('Allied')\n\
+             Pg.SetPursuit(oc, 1, true)\n\
+             function at() local s = Pg.GetPursuitState() return s.Level, s.SecondsLeft end\n\
+             __up = Pg.AdjustPursuitLevel(1, false)\n\
+             __l2, __s2 = at()\n\
+             Pg.AdjustPursuitTimer(200, false)\n\
+             __l3, __s3 = at()\n\
+             __other = Pg.AdjustPursuitLevel(1, false, allied)\n\
+             Pg.AdjustPursuitTimer(-350, false)\n\
+             __l4, __s4 = at()\n\
+             Pg.SetMaxPursuitLevel(1)\n\
+             __l5 = at()\n\
+             Pg.AdjustPursuitLevel(-1, false)\n\
+             __l6 = at()\n\
+             __none = Pg.AdjustPursuitLevel(0, false)\n\
+             Pg.SetMaxPursuitLevel(3)\n\
+             Pg.AdjustPursuitLevel(2, true, oc)\n\
+             __l7 = at()\n\
+             Pg.ClearPursuitLock(true)\n\
+             Pg.AdjustPursuitLevel(2, true, allied)\n\
+             __l8 = at()\n\
+             Pg.LockPursuit(oc, 1)\n\
+             __locked = Pg.AdjustPursuitLevel(1, false)");
+        let g = host.lua().globals();
+        let int = |k: &str| g.get::<i64>(k).unwrap();
+        assert!(g.get::<bool>("__up").unwrap());
+        assert_eq!((int("__l2"), int("__s2")), (2, 210));
+        // 410 s make level 3: a level up, its seconds where it starts.
+        assert_eq!((int("__l3"), int("__s3")), (3, 400));
+        assert!(!g.get::<bool>("__other").unwrap());
+        // 50 s make level 1: a level down, to where level 2 starts, which
+        // makes level 2.
+        assert_eq!((int("__l4"), int("__s4")), (2, 210));
+        assert_eq!(int("__l5"), 1);
+        assert_eq!(int("__l6"), 0);
+        assert!(g.get::<Value>("__none").unwrap().is_nil());
+        assert_eq!(int("__l7"), 2);
+        // The Allies, the first faction, are never started this way.
+        assert_eq!(int("__l8"), 0);
+        assert!(!g.get::<bool>("__locked").unwrap());
+        drop(world);
+    }
+
+    // A custom pursuit holds its level and ends with its seconds; with
+    // none it is locked at 100 s (0x8223A4F8, 0x82238020).
+    #[test]
+    fn a_custom_pursuit_keeps_its_level_and_ends_with_its_seconds() {
+        let mut c = PursuitClock::default();
+        c.start_custom(Some(7), Some(3));
+        assert_eq!((c.level, c.seconds, c.locked), (1, 3, false));
+        c.level_up();
+        c.add_seconds(600);
+        assert_eq!(c.level, 1);
+        assert!(!c.set(7, 2, true));
+        c.take_seconds(600);
+        c.step(1.0);
+        assert!(!c.active && !c.custom);
+        c.start_custom(Some(7), None);
+        assert_eq!((c.seconds, c.locked), (100, true));
+        c.step(200.0);
+        assert!(c.active);
+        c.clear_custom();
+        assert!(!c.active);
+    }
+
+    // The restrictions' three groups (0x82339B88, 0x82339BF8,
+    // 0x82339D18, 0x82239F58) as the send reads them (0x822371F8).
+    #[test]
+    fn restrictions_hold_back_what_a_pursuit_sends() {
+        let mut r = PursuitRestrictions::default();
+        let vz = pursuit_faction("VZ");
+        assert_eq!(vz, Some(5));
+        assert!(r.sends(vz, pursuit_kind("Heli").unwrap()));
+        r.kind(pursuit_kind("Tank").unwrap(), 1);
+        assert!(!r.sends(vz, 2) && r.sends(vz, 1));
+        r.faction(3, -1);
+        assert!(!r.sends(vz, 1) && r.sends(Some(3), 1));
+        r.clear(false, true, false);
+        assert!(r.sends(vz, 1) && !r.sends(vz, 2));
+        r.all = true;
+        assert!(!r.sends(None, 0));
+        r.clear(true, true, true);
+        assert_eq!(r, PursuitRestrictions::default());
     }
 
     // The faction manager's `IncrementPursuit`: a level, then 5 s, which
@@ -9388,6 +10029,35 @@ mod tests {
         assert_eq!((china, all, same, other), (1, 2, true, false));
     }
 
+    // From the 360 code (0x822D12A8): a follow role's callback hears its
+    // data, the follower, and why the role ended.
+    #[test]
+    fn a_follow_role_callback_hears_why_it_ended() {
+        let (host, world) = setup();
+        host.lua()
+            .load(
+                r#"Ai.Role({ AIGuid = Sys.StringToGuid("0x1"), Role = "Follow",
+                    Target = Sys.StringToGuid("0x1"), Callback = function(me, who, why)
+                        heard = { me, why } end, CallbackData = { "escort" } })"#,
+            )
+            .exec()
+            .unwrap();
+        assert!(role_ended(&world, host.lua(), 1, "targettoofar").is_empty());
+        let (me, why): (String, String) =
+            host.lua().load("return heard[1], heard[2]").eval().unwrap();
+        assert_eq!((me.as_str(), why.as_str()), ("escort", "targettoofar"));
+        // Heard once: the role is over.
+        host.lua().load("heard = nil").exec().unwrap();
+        assert!(role_ended(&world, host.lua(), 1, "targettoofar").is_empty());
+        assert!(
+            host.lua()
+                .load("return heard")
+                .eval::<Value>()
+                .unwrap()
+                .is_nil()
+        );
+    }
+
     #[test]
     fn a_follow_role_reaches_the_game_and_another_role_ends_it() {
         // `MrxFollow` gives a released VIP `Follow` on her, and `Idle`
@@ -9402,21 +10072,24 @@ mod tests {
             )
             .exec()
             .unwrap();
-        assert_eq!(
-            world.borrow_mut().take_commands(),
+        let commands = world.borrow_mut().take_commands();
+        assert!(matches!(
+            commands.as_slice(),
             [
                 Command::Follow {
                     guid: 0x70,
                     target: Some(1),
-                    near: 4.0
+                    near: 4.0,
+                    role: Some(r),
                 },
                 Command::Follow {
                     guid: 0x70,
                     target: None,
-                    near: 4.0
+                    near: 7.0,
+                    role: None,
                 }
-            ]
-        );
+            ] if r.max_distance == 30.0 && r.min_distance == 2.0
+        ));
     }
 
     // `Object.FadeOut(object, seconds, true)` (OilCon001's executive): it

@@ -50,6 +50,10 @@ pub const BOOTSTRAP: u32 = 0xb442_0059;
 /// (`MrxSupportCopterDelivery._HeliReady`).
 pub const LAND: &str = "HeliLand";
 
+/// The name of a laser's target object (the port's: the 360 spawns a
+/// homing target, `HomingTarget_Spawn`, whose template is not read).
+pub const LASER_TARGET: &str = "laser target";
+
 /// The base block's layer (`vz_base_P000_Q3.block`), always resident.
 const BASE_LAYER: &str = "vz_base";
 /// Activates the player's character as the engine does its object
@@ -387,6 +391,13 @@ pub struct GameData {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`crate::api::template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Templates' `AiBehavior` switches by name in lower case
+    /// ([`crate::api::template_ai_flags`]).
+    pub template_ai_flags: HashMap<String, m2_engine::ai::AiFlags>,
+    /// Placed objects' own `HibernationControl` `Distance` (a layer's
+    /// record for the object), by guid: ahead of its template's (the 360
+    /// looks the record up per object, `Hib_RadiusFor` 0x8227A4D8).
+    pub placed_hibernation: HashMap<u32, u16>,
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -509,6 +520,7 @@ impl GameData {
                     data.template_cash = crate::cash::template_cash(&db);
                     data.template_crushers = crate::crusher::template_crushers(&db);
                     data.template_hibernation = crate::api::template_hibernation(&db);
+                    data.template_ai_flags = crate::api::template_ai_flags(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
                     template_scripts = db.hashes("ObjectScript");
@@ -557,6 +569,13 @@ impl GameData {
                         .map(|c| riders(c))
                         .unwrap_or_default();
                     let placements = layer.placements();
+                    if let Some(c) = layer.component("HibernationControl") {
+                        data.placed_hibernation.extend(
+                            m2_engine::population::hibernation(c)
+                                .into_iter()
+                                .map(|(g, d)| (g, d as u16)),
+                        );
+                    }
                     for (parent, link) in crate::links::physical_links(&layer) {
                         data.physical_links.entry(parent).or_default().push(link);
                     }
@@ -815,6 +834,8 @@ impl Mission {
             template_cash,
             template_crushers,
             template_hibernation,
+            template_ai_flags,
+            placed_hibernation,
             template_nodes,
             template_names,
             template_drivers,
@@ -851,6 +872,8 @@ impl Mission {
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
             w.template_hibernation = template_hibernation;
+            w.template_ai_flags = template_ai_flags;
+            w.placed_hibernation = placed_hibernation;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
@@ -1653,24 +1676,16 @@ impl Mission {
         self.world.borrow_mut().hijack.press(button, now);
     }
 
-    /// She did an infraction of `kind` (a [`crate::report::KINDS`] key) to
-    /// the faction labelled `faction` (`OC`, `Allied`): its next reporter
-    /// reports it.
-    pub fn record_infraction(&mut self, faction: &str, kind: &'static str) {
-        self.world.borrow_mut().reports.record(faction, kind);
-    }
-
-    /// Offers witness `reporter` of the faction labelled `faction` to the
-    /// faction manager as its reporter (with what the faction has against
-    /// her so far): true if he reports, false if it turned him down or no
-    /// manager listens.
-    pub fn begin_report(&mut self, reporter: u32, faction: &str) -> bool {
+    /// Offers witness `reporter` to the faction manager as his faction's
+    /// reporter, with his tally against her: true if he reports, false if
+    /// it turned him down or no manager listens.
+    pub fn begin_report(&mut self, reporter: u32, tally: m2_engine::infractions::Tally) -> bool {
         {
             let mut w = self.world.borrow_mut();
             if w.reports.callback.is_none() {
                 return false;
             }
-            w.reports.offer(reporter, faction);
+            w.reports.offer(reporter, tally);
         }
         if let Err(e) = crate::report::tell(&self.world, reporter, 0) {
             self.world.borrow_mut().printed.push(format!("report: {e}"));
@@ -1680,6 +1695,11 @@ impl Mission {
             .reports
             .reporting
             .contains_key(&reporter)
+    }
+
+    /// A reporter's tally as it stands now (`GetInfractions` reads it).
+    pub fn update_report_tally(&mut self, reporter: u32, tally: m2_engine::infractions::Tally) {
+        self.world.borrow_mut().reports.update(reporter, tally);
     }
 
     /// Reporter `reporter` got through and is reporting (state 1): the
@@ -1972,6 +1992,21 @@ impl Mission {
         self.settle(&format!("t={:.1}, delivered", self.now));
     }
 
+    /// Reports that `guid`'s `Follow` role ended for `reason`
+    /// ([`crate::follow_role`]): its callback runs ([`api::role_ended`]),
+    /// and what the scripts do about it is carried out at once.
+    pub fn role_ended(&mut self, guid: u32, reason: &str) {
+        self.log.push(format!(
+            "t={:.1} {guid:#x}'s follow role ends: {reason}",
+            self.now
+        ));
+        for e in api::role_ended(&self.world, self.host.lua(), guid, reason) {
+            self.log
+                .push(format!("  role callback: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, role ended", self.now));
+    }
+
     /// The support catalogue as the scripts hold it now, with her stock
     /// of each item ([`crate::support`]).
     pub fn support_items(&self) -> Vec<crate::support::SupportItem> {
@@ -2169,6 +2204,61 @@ impl Mission {
         guid
     }
 
+    /// `owner`'s laser is on, its beam ending at `at`: its target object
+    /// goes there, made the first time (`HomingTarget_Spawn` under
+    /// `LaserDesignator_Update` 0x823911F0; `Gun_UpdateTargetMarker`
+    /// 0x82391090 moves it each frame). Its guid.
+    pub fn laser_beam(&mut self, owner: u32, at: [f32; 3]) -> u32 {
+        let mut w = self.world.borrow_mut();
+        let guid = match w.strikes.laser_targets.get(&owner) {
+            Some(&g) => g,
+            None => {
+                let g = w.spawn_guid();
+                w.insert(g, api::Object::new(LASER_TARGET, at));
+                w.strikes.laser_targets.insert(owner, g);
+                g
+            }
+        };
+        if let Some(o) = w.objects.get_mut(&guid) {
+            o.position = at;
+            o.rotation = None;
+        }
+        guid
+    }
+
+    /// `owner`'s laser locked: the callback its designator was handed
+    /// with (`LaserFinished`) runs once, with its data and then the
+    /// target object. Whether there was one.
+    pub fn laser_locked(&mut self, owner: u32) -> bool {
+        let (callback, target) = {
+            let mut w = self.world.borrow_mut();
+            (
+                w.strikes.lasers.remove(&owner),
+                w.strikes.laser_targets.get(&owner).copied(),
+            )
+        };
+        let (Some((f, data)), Some(target)) = (callback, target) else {
+            return false;
+        };
+        let mut args: Vec<mlua::Value> = match data {
+            Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
+            None => Vec::new(),
+        };
+        args.push(crate::events::guid_value(target));
+        if let Err(e) = f.call::<()>(mlua::MultiValue::from_vec(args)) {
+            self.log
+                .push(format!("  laser locked: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, laser locked", self.now));
+        true
+    }
+
+    /// `owner`'s laser was turned off after its lock: the target object
+    /// is let go (its guid cleared; the object stays where it was).
+    pub fn laser_released(&mut self, owner: u32) {
+        self.world.borrow_mut().strikes.laser_targets.remove(&owner);
+    }
+
     /// The designator `guid` has lain at `at` its template's time
     /// (`TriggerOnTimer`: 4 s for the smoke grenade): the support manager
     /// marks the spot there (`OnTimer`), and the support's own script
@@ -2338,6 +2428,17 @@ impl Mission {
         if let Err(e) = self.run("Hero.OnDeath(Player.GetCharacter(1))", "hero died") {
             self.log
                 .push(format!("  hero died: {}", first_lines(&e.to_string())));
+        }
+    }
+
+    /// The object up again with `health`, as `Object.Revive` has it (from
+    /// the 360 code: the native, 0x8222C9B8 under it, marks it alive with
+    /// its health): until then a death watch on it (`ObjectDeath`) finds
+    /// it dead at once, and its next death is no death to the scripts.
+    pub fn revive(&mut self, guid: u32, health: f32) {
+        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
+            o.alive = true;
+            o.health = health;
         }
     }
 
@@ -3808,6 +3909,45 @@ mod tests {
         assert!(!m.answer_retry_load(), "once");
     }
 
+    /// 0x823911F0: a laser designator's callback (`LaserFinished`,
+    /// handed to `Airstrike.EquipDesignator`) runs once at the lock, with
+    /// its data and then the target object, which follows the beam.
+    #[test]
+    fn a_laser_lock_hands_its_callback_the_target_on_the_beam() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                r#"
+                calls = 0
+                local item = { name = "laser item" }
+                local function finished(self, target)
+                    calls = calls + 1
+                    who = self.name
+                    seen = target
+                    x, y, z = Object.GetPosition(target)
+                end
+                Airstrike.EquipDesignator(Player.GetCharacter(1), "Laser Designator", finished, { item }, false)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = m.laser_beam(PLAYER, [10.0, 1.0, 20.0]);
+        assert_eq!(m.laser_beam(PLAYER, [12.0, 1.0, 21.0]), g, "one target");
+        assert!(m.laser_locked(PLAYER));
+        let lua = m.lua();
+        let get = |n: &str| lua.globals().get::<mlua::Value>(n).unwrap();
+        assert_eq!(lua.globals().get::<u32>("calls").unwrap(), 1);
+        assert_eq!(lua.globals().get::<String>("who").unwrap(), "laser item");
+        assert_eq!(crate::events::as_guid(&get("seen")), Some(g));
+        assert_eq!(lua.globals().get::<f32>("x").unwrap(), 12.0);
+        // Once only; the target keeps following the beam until let go.
+        assert!(!m.laser_locked(PLAYER));
+        m.laser_beam(PLAYER, [30.0, 1.0, 5.0]);
+        assert_eq!(m.world.borrow().objects[&g].position, [30.0, 1.0, 5.0]);
+        m.laser_released(PLAYER);
+        assert_ne!(m.laser_beam(PLAYER, [0.0; 3]), g);
+    }
+
     /// An island tree no layer places becomes an object of its template's
     /// script as it burns, which then hears its states: the palms' script
     /// plays its burnt material animation on `FireDebrisState`.
@@ -4784,6 +4924,51 @@ mod tests {
         assert_eq!(g.get::<u32>("states").unwrap(), 1);
     }
 
+    // Revived (the alpha standing her up when no `Object.Revive` came),
+    // her death watches wait for her next death, and that death counts
+    // (GurCon002, nightly 2026-12-10: left dead, the delivery objective's
+    // watch on her cancelled the contract at once).
+    #[test]
+    fn a_revived_player_is_no_death_until_she_dies_again() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let g = m.lua().globals();
+        m.lua()
+            .load(
+                r#"
+                deaths, later = 0, 0
+                Event.CreatePersistent(Event.ObjectDeath, { Player.GetCharacter(1) },
+                    function() deaths = deaths + 1 end, {})
+                "#,
+            )
+            .exec()
+            .unwrap();
+        m.tick(0.25);
+        m.kill(PLAYER);
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 1);
+        m.revive(PLAYER, 100.0);
+        assert!(crate::events::World::is_alive(&*m.world.borrow(), PLAYER));
+        m.lua()
+            .load(
+                r#"
+                Event.Create(Event.ObjectDeath, { Player.GetAnyCharacter() },
+                    function() later = later + 1 end, {})
+                "#,
+            )
+            .exec()
+            .unwrap();
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("later").unwrap(), 0);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 1);
+        m.kill(PLAYER);
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("later").unwrap(), 1);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 2);
+    }
+
     // The satellite bomb's square (`MrxSupport.BlipAircraft`): put on the
     // bomb with a death event to take it off. The bomb going off kills
     // it, and the square goes (playtest of e8749a2a: it stayed for good).
@@ -5527,7 +5712,7 @@ mod tests {
     fn a_witness_reports_what_his_faction_saw_and_the_manager_settles_it() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
         // No manager yet: nobody reports.
-        assert!(!m.begin_report(7, "OC"));
+        assert!(!m.begin_report(7, m2_engine::infractions::Tally::default()));
         // As `MrxFactionManager` does: turn down reporter 8; for one that
         // gets through (state 1) start a timer whose end (`__finish` here,
         // the HUD's `FactionDisplay` timer there) settles his report.
@@ -5540,6 +5725,7 @@ mod tests {
                 __finish = function()
                   local t = Report.GetInfractions(g)
                   __hurt, __killed = t.DamagePerson[2], t.DestroyPerson[2]
+                  __hurt_count = t.DamagePerson[1]
                   Report.Completed(g)
                 end
               end
@@ -5547,27 +5733,34 @@ mod tests {
             "init",
         )
         .unwrap();
-        m.record_infraction("OC", "DamagePerson");
-        m.record_infraction("OC", "DamagePerson");
-        m.record_infraction("OC", "DestroyPerson");
-        m.record_infraction("Allied", "DamagePerson");
-        assert!(!m.begin_report(8, "OC"));
+        use m2_engine::infractions::{Kind, Tally};
+        let mut seen = Tally::default();
+        seen.add(Kind::DamagePerson, 1.0);
+        seen.add(Kind::DamagePerson, 0.5);
+        seen.add(Kind::DestroyPerson, 1.0);
+        assert!(!m.begin_report(8, seen));
         assert_eq!(m.take_report_ends(), vec![(8, false)]);
-        // 8 took OC's tally with him; it starts again for 7.
-        m.record_infraction("OC", "DamagePerson");
-        assert!(m.begin_report(7, "OC"));
+        let mut seen7 = Tally::default();
+        seen7.add(Kind::DamagePerson, 1.0);
+        assert!(m.begin_report(7, seen7));
         m.report_through(7);
+        // He goes on perceiving while he reports: what he is asked is his
+        // tally as it stands.
+        seen7.add(Kind::DestroyPerson, 1.0);
+        m.update_report_tally(7, seen7);
         assert!(m.take_report_ends().is_empty());
         m.run("__finish()", "finish").unwrap();
         assert_eq!(m.take_report_ends(), vec![(7, true)]);
         // One stopped before he is done loses his report.
-        m.record_infraction("OC", "Hijack");
-        assert!(m.begin_report(9, "OC"));
+        let mut hijack = Tally::default();
+        hijack.add(Kind::Hijack, 1.0);
+        assert!(m.begin_report(9, hijack));
         m.stop_report(9);
         assert_eq!(m.take_report_ends(), vec![(9, false)]);
         let g = m.lua().globals();
-        assert_eq!(g.get::<i64>("__hurt").unwrap(), 1);
-        assert_eq!(g.get::<i64>("__killed").unwrap(), 0);
+        assert_eq!(g.get::<f64>("__hurt").unwrap(), 1.0);
+        assert_eq!(g.get::<f64>("__killed").unwrap(), 1.0);
+        assert_eq!(g.get::<i64>("__hurt_count").unwrap(), 1);
         let heard: Vec<i64> = g
             .get::<Table>("__heard")
             .unwrap()
@@ -5575,47 +5768,40 @@ mod tests {
             .map(|v| v.unwrap())
             .collect();
         assert_eq!(heard, vec![0, 0, 1, 0, 2]);
-        // Allied's tally waits for an Allied reporter.
-        assert_eq!(m.world.borrow().reports.seen["Allied"]["DamagePerson"], 1);
     }
 
     #[test]
-    fn a_factions_infraction_multiplier_scales_what_its_witnesses_report() {
+    fn a_factions_infraction_multiplier_does_not_scale_what_its_witnesses_report() {
         let data = GameData {
-            template_names: ["oc", "guerilla"].map(String::from).into(),
+            template_names: ["oc"].map(String::from).into(),
             ..GameData::default()
         };
         let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
-        // As a faction contract's start does (2f0b1589), and a mission
-        // that lets the Guerillas' witnesses see nothing (08dcd9af).
+        // As a faction contract's start does (2f0b1589): the 360 keeps it
+        // for the feeling penalty (0x8363A2D8), GetInfractions reads the
+        // tally as it is (0x823406B8).
         m.run(
             r#"Report.Init({ Callback = function() end })
-            Ai.SetInfractionMultiplier(Pg.GetGuidByName("OC"), 0.2)
-            Ai.SetInfractionMultiplier(Pg.GetGuidByName("Guerilla"), 0)"#,
+            Ai.SetInfractionMultiplier(Pg.GetGuidByName("OC"), 0.2)"#,
             "init",
         )
         .unwrap();
+        use m2_engine::infractions::{Kind, Tally};
+        let mut seen = Tally::default();
         for _ in 0..5 {
-            m.record_infraction("OC", "DamagePerson");
+            seen.add(Kind::DamagePerson, 1.0);
         }
-        m.record_infraction("Guerilla", "DestroyPerson");
-        m.record_infraction("Allied", "DamagePerson");
-        assert!(m.begin_report(7, "OC"));
-        assert!(m.begin_report(8, "Guerilla"));
-        assert!(m.begin_report(9, "Allied"));
+        assert!(m.begin_report(7, seen));
         m.run(
-            r#"__oc = Report.GetInfractions(Sys.StringToGuid('0x7')).DamagePerson[2]
-            __gur = Report.GetInfractions(Sys.StringToGuid('0x8')).DestroyPerson[2]
-            __all = Report.GetInfractions(Sys.StringToGuid('0x9')).DamagePerson[2]"#,
+            r#"local t = Report.GetInfractions(Sys.StringToGuid('0x7')).DamagePerson
+            __count, __amount = t[1], t[2]"#,
             "ask",
         )
         .unwrap();
         let g = m.lua().globals();
-        let oc: f64 = g.get("__oc").unwrap();
-        assert!((oc - 1.0).abs() < 1e-6, "5 x 0.2, got {oc}");
-        assert_eq!(g.get::<f64>("__gur").unwrap(), 0.0);
-        // Never set: as seen.
-        assert_eq!(g.get::<i64>("__all").unwrap(), 1);
+        assert_eq!(g.get::<i64>("__count").unwrap(), 5);
+        assert_eq!(g.get::<f64>("__amount").unwrap(), 5.0);
+        assert_eq!(m.world.borrow().reports.multipliers["oc"], 0.2);
     }
 
     #[test]

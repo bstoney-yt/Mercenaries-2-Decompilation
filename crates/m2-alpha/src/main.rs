@@ -106,10 +106,12 @@ mod particles;
 mod path_hints;
 mod paths;
 mod pause;
+mod ped_panic;
 mod photo;
 mod pickup_marker;
 mod placed;
 mod player;
+mod prompt_row;
 mod props;
 mod puppet;
 mod pursuers;
@@ -234,6 +236,9 @@ struct Options {
     /// target once it is tracked (`--job-near <m>`, a test shortcut).
     job_near: Option<f32>,
     drive: bool,
+    /// With `--drive`: back up flat out instead of driving ahead, and
+    /// log the fastest it backs up (`drive: reverse`).
+    drive_reverse: bool,
     /// With `--screenshot` on foot: jump just before the picture.
     jump: bool,
     /// With `--screenshot` on foot: press jump ten times a second all the
@@ -610,6 +615,10 @@ struct Options {
     /// there, and log each second whether he swims (`npc-swim:` lines).
     /// For testing.
     npc_swim: Option<f32>,
+    /// With `--gait` on the island: once she has swum this many seconds,
+    /// she turns for the nearest shore she can stand on and swims there
+    /// (`swim-ashore:` lines). For testing.
+    swim_ashore: Option<f32>,
     /// With `--mission --after-contract`: this many seconds after the
     /// contract, take the pause menu's Medevac (if the scripts allow it).
     medevac: Option<f32>,
@@ -964,6 +973,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--job-near" => o.job_near = Some(value()?.parse()?),
             "--drive" => o.drive = true,
+            "--drive-reverse" => {
+                o.drive = true;
+                o.drive_reverse = true;
+            }
             "--gunner" => o.gunner = true,
             "--jump" => o.jump = true,
             "--jump-spam" => o.jump_spam = true,
@@ -1355,7 +1368,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.fire = true;
                 o.fire_rounds = Some(value()?.parse().context("--fire-rounds expects a count")?)
             }
-            "--homing-check" => o.homing_check = true,
+            "--homing-check" => {
+                o.homing_check = true;
+                o.drive = true;
+            }
             "--paradrop-check" => o.paradrop_check = true,
             "--ditch-check" => {
                 o.ditch_check = true;
@@ -1489,6 +1505,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--contracts" => {
                 o.contracts = value()?.parse().context("--contracts expects a count")?
+            }
+            "--swim-ashore" => {
+                o.swim_ashore = Some(value()?.parse().context("--swim-ashore expects seconds")?)
             }
             "--npc-swim" => {
                 o.npc_swim = Some(value()?.parse().context("--npc-swim expects metres")?)
@@ -3974,6 +3993,11 @@ fn screenshot(
         let (mut swimmer, mut swim_gave_up): (Option<u32>, bool) = (None, false);
         // `--knock-nearest`: the person picked (index into the people).
         let mut knocked: Option<usize> = None;
+        // `--swim-ashore`: how long she has swum.
+        let mut swum = 0.0f32;
+        // `--swim-ashore`: her first turn for the shore (heading, tick),
+        // logged each frame until she faces it.
+        let mut turn_to: Option<(f32, usize)> = None;
         let knock_tick = options
             .knock_nearest
             .map(|(s, how)| ((s * 60.0).round() as usize, how));
@@ -4025,10 +4049,10 @@ fn screenshot(
                     n.character.position
                 );
             }
-            if let Some((at, _)) = knock_tick
+            if let Some((at, how)) = knock_tick
                 && i == at
             {
-                knocked = knock_pick(&mut game);
+                knocked = knock_pick(&mut game, how);
             }
             if let (Some((at, how)), Some(k)) = (knock_tick, knocked)
                 && i == at + 12
@@ -4180,6 +4204,33 @@ fn screenshot(
             {
                 eprintln!("--pickup: she has no pickup clip, or is busy");
             }
+            // `--swim-ashore`: after so long in the water, each second she
+            // turns for the nearest shore she can stand on.
+            if let (Some(after), Some(p)) = (options.swim_ashore, game.scene.player.as_mut()) {
+                swum = if p.swimming() { swum + tick } else { 0.0 };
+                if swum >= after
+                    && i % 60 == 0
+                    && let Some(w) = game.scene.world.as_ref()
+                {
+                    let at = p.character.position;
+                    match npc::shore(&w.physics, at, p.character.radius) {
+                        Some(s) => {
+                            let face = (s.x - at.x).atan2(s.z - at.z);
+                            if turn_to.is_none() {
+                                turn_to = Some((face, i));
+                            }
+                            p.yaw = face;
+                            eprintln!(
+                                "swim-ashore: {swum:.0} s in, turning to the shore at {s:.1}, {:.1} m off",
+                                (s - at).with_y(0.0).length()
+                            );
+                        }
+                        None => {
+                            eprintln!("swim-ashore: {swum:.0} s in, no shore found from {at:.1}")
+                        }
+                    }
+                }
+            }
             let mut intent = Intent {
                 jump,
                 hold_jump: jump,
@@ -4189,6 +4240,28 @@ fn screenshot(
             // Her gun's lens and scope as she aims (as play does).
             game.aim_lens(&mut intent, 0, tick);
             game.step(intent, tick);
+            // `--swim-ashore`: her heading each frame of that first turn,
+            // to time it (`swim-turn:` lines), until within a degree.
+            if let (Some((face, from)), Some(p)) = (turn_to, game.scene.player.as_ref())
+                && from != usize::MAX
+            {
+                let off = (p.facing - face + std::f32::consts::PI)
+                    .rem_euclid(std::f32::consts::TAU)
+                    - std::f32::consts::PI;
+                eprintln!(
+                    "swim-turn: {:.3} s heading {:.1} deg, {:.1} deg off the shore",
+                    (i - from) as f32 * tick,
+                    p.facing.to_degrees(),
+                    off.to_degrees()
+                );
+                if off.abs() < 1f32.to_radians() {
+                    eprintln!(
+                        "swim-turn: faced the shore in {:.3} s",
+                        (i - from) as f32 * tick
+                    );
+                    turn_to = Some((face, usize::MAX));
+                }
+            }
             // With `--walk-seconds`, where she is each second: how deep the
             // sea is over her feet, and whether she swims.
             if options.walk_seconds.is_some()
@@ -4196,12 +4269,19 @@ fn screenshot(
                 && let (Some(p), Some(w)) = (&game.scene.player, &game.scene.world)
             {
                 let at = p.character.position;
+                let body = p.model_matrix().w_axis.y;
                 eprintln!(
-                    "walk: {:.0} s at {at:.1}, sea {} over her feet, {}",
+                    "walk: {:.0} s at {at:.1}, sea {} over her feet, model origin {}, {}",
                     (i + 1) as f32 / 60.0,
                     w.physics
                         .water()
                         .map_or("none".to_owned(), |s| format!("{:.2} m", s - at.y)),
+                    w.physics
+                        .water_at(at.x, at.z)
+                        .map_or("-".to_owned(), |s| format!(
+                            "{:.2} m under the surface",
+                            s - body
+                        )),
                     if p.swimming() {
                         "swimming"
                     } else {
@@ -4237,7 +4317,7 @@ fn screenshot(
                     .current()
                     .map_or(0, |(c, _)| n.rig.clips[c].hash);
                 eprintln!(
-                    "npc-swim: {:.0} s {:08x} at {at:.2}, water {} over his feet, ground {} under the surface, {}, clip {clip:08x}, {:.1} m from her",
+                    "npc-swim: {:.0} s {:08x} at {at:.2}, water {} over his feet, ground {} under the surface, model origin {}, shore {:?}, {}, clip {clip:08x}, {:.1} m from her",
                     (i + 1) as f32 / 60.0,
                     n.spawn.unwrap_or(0),
                     water.map_or("none".to_owned(), |s| format!("{:.2} m", s - at.y)),
@@ -4245,6 +4325,11 @@ fn screenshot(
                         (Some(s), Some(g)) => format!("{:.2} m", s - g),
                         _ => "-".to_owned(),
                     },
+                    water.map_or("-".to_owned(), |s| format!(
+                        "{:.2} m under the surface",
+                        s - n.model_matrix().w_axis.y
+                    )),
+                    n.swim.and_then(|s| s.goal),
                     if n.swimming() {
                         "swimming"
                     } else {
@@ -6093,6 +6178,11 @@ fn mission_for_screenshot(
     } else {
         seconds
     };
+    // `--record`: on long enough for its last frame, at `to` itself (the
+    // loop's last tick is one short of `seconds`).
+    let seconds = options
+        .record
+        .map_or(seconds, |r| seconds.max(r.to + 2.0 * tick));
     let mut auto = options.autoplay.then(autoplay::Autoplay::default);
     // How long the scripts' transit map has been up.
     let mut transit_up = 0.0f32;
@@ -6458,11 +6548,13 @@ fn mission_for_screenshot(
         }
         // With --shop-check she buys and calls in every support item.
         if let Some(sc) = &mut shop_check {
-            let ashore = !link
-                .view()
-                .objectives
-                .iter()
-                .any(|o| o.contains("Land on the beach"))
+            // Ashore once the scripts have set her objectives and none is
+            // still the landing: at the start, before they set any, she is
+            // still at sea in the boat (#1069's run had her climb out
+            // there and swim).
+            let objectives = link.view().objectives;
+            let ashore = !objectives.is_empty()
+                && !objectives.iter().any(|o| o.contains("Land on the beach"))
                 && game.scene.player.as_ref().is_some_and(|p| p.landed);
             if let Some(i) = sc.step(game, &mut link, ashore, tick) {
                 intent = i;
@@ -8106,11 +8198,15 @@ fn knock_other(game: &mut Game, k: usize, how: KnockHow) {
 
 /// `--knock-nearest`: puts her 1.2 m from the nearest soldier on their
 /// feet (the nearest person if there is no soldier), facing them. Their
-/// index into the people, if anyone is about.
-fn knock_pick(game: &mut Game) -> Option<usize> {
+/// index into the people, if anyone is about. A knockdown of her own
+/// (`k`) takes the nearest person of any kind: the nearest soldier may
+/// be hundreds of metres off in a fight, where the one knocked down was
+/// shot dead lying there before he could get up (#1314's first check).
+fn knock_pick(game: &mut Game, how: KnockHow) -> Option<usize> {
     let her = game.scene.player.as_ref()?.character.position;
     let up = |n: &npc::Npc| n.alive && n.landed && !n.held && n.down.is_none();
-    let any_soldier = game.scene.people.npcs.iter().any(|n| up(n) && n.soldier);
+    let any_soldier =
+        how != KnockHow::Knock && game.scene.people.npcs.iter().any(|n| up(n) && n.soldier);
     let (k, there) = game
         .scene
         .people
@@ -8201,6 +8297,9 @@ fn knock_log(game: &Game, k: usize, second: usize) {
             .map_or(0, |(c, _)| n.rig.clips[c].hash),
         limp.map_or("none".to_owned(), |p| format!("at {p:.1}")),
     );
+    if !n.alive {
+        eprintln!("knock-check: the one knocked down is dead");
+    }
 }
 
 /// `--use-nearest`: the nearest usable thing calls the person nearest
@@ -8611,7 +8710,7 @@ fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
         if g.target.is_some() && input.take_pressed(Action::Use) {
             let label = g
                 .target
-                .and_then(|i| game.scene.vehicles.get(i))
+                .and_then(|(i, _)| game.scene.vehicles.get(i))
                 .map(|v| v.spec.label.clone())
                 .unwrap_or_default();
             if g.fire() {
@@ -8940,7 +9039,7 @@ const HOMING_CHECK_RANGE: f32 = 40.0;
 /// How long `--homing-check` waits for the lock, the shot and the hit, s.
 const HOMING_CHECK_SECONDS: f32 = 60.0;
 
-/// `--homing-check` (with `--drive`): her vehicle parked, the nearest
+/// `--homing-check` (it turns on `--drive`): her vehicle parked, the nearest
 /// soldier is put [`HOMING_CHECK_RANGE`] in front of it holding a locking
 /// launcher up, and the run waits up to [`HOMING_CHECK_SECONDS`] for his
 /// lock, his shot and its hit. Logs `homing-check: PASS ...` or
@@ -9176,6 +9275,7 @@ fn homing_check(game: &mut Game, tick: f32) {
             .map_or(at, |b| b.transform_point3((lo + hi) * 0.5))
     };
     let fired = game.combat.homing_fired;
+    let bursts = game.combat.homing_bursts;
     let (mut locked, mut shot) = (None, None);
     let mut damage = game.scene.vehicles[vi].damage;
     let ticks = (HOMING_CHECK_SECONDS / tick).round() as usize;
@@ -9246,8 +9346,13 @@ fn homing_check(game: &mut Game, tick: f32) {
         if let (Some(from), Some(fire)) = (locked, shot)
             && hurt > 0.0
         {
+            let how = if game.combat.homing_bursts > bursts {
+                "burst by its proximity radius"
+            } else {
+                "on contact"
+            };
             eprintln!(
-                "homing-check: PASS lock {:.2} s, hit {:.2} s after the shot ({hurt:.0} damage)",
+                "homing-check: PASS lock {:.2} s, hit {:.2} s after the shot ({hurt:.0} damage,                  {how})",
                 fire - from,
                 now - fire
             );
@@ -9638,18 +9743,61 @@ fn drive_for_screenshot(
         .iter()
         .map(|n| n.character.position)
         .collect();
-    for i in 0..240 {
+    let mut reverse_fastest = 0.0f32;
+    // Backing up runs until its speed levels off (under 0.1 m/s gained
+    // over the last 2 s), for at most 30 s; ahead, 4 s.
+    let mut reverse_speeds: Vec<f32> = Vec::new();
+    let steps = if options.drive_reverse { 1800 } else { 240 };
+    for i in 0..steps {
         let steer = match (game.scene.world.as_ref(), driven(game)) {
             (Some(w), Some((id, hull))) if !ploughing => {
                 autoplay::steer_round(&w.physics, id, hull)
             }
             _ => 0.0,
         };
+        // Backing up: straight back, the stick held down (the gearbox
+        // goes into reverse once she is all but still).
         let throttle = Intent {
-            movement: m2_math::glam::Vec2::new(steer, 1.0),
+            movement: if options.drive_reverse {
+                m2_math::glam::Vec2::NEG_Y
+            } else {
+                m2_math::glam::Vec2::new(steer, 1.0)
+            },
             ..Intent::default()
         };
         game.step(throttle, tick);
+        if options.drive_reverse
+            && let Some((_, speed)) = game.driving()
+        {
+            reverse_fastest = reverse_fastest.max(speed.abs());
+            // A knock (over 3 m/s lost in a tick: a bump, a kerb, the
+            // ground's lip) ends the measure: what it held before it is
+            // its top backing up there.
+            if let Some(&last) = reverse_speeds.last()
+                && last - speed.abs() > 3.0
+            {
+                eprintln!(
+                    "drive: reverse knocked from {last:.1} to {:.1} m/s after {:.1} s; it held {:.1} m/s ({:.0} km/h) before",
+                    speed.abs(),
+                    reverse_speeds.len() as f32 * tick,
+                    reverse_fastest,
+                    reverse_fastest * 3.6
+                );
+                break;
+            }
+            reverse_speeds.push(speed.abs());
+            let n = reverse_speeds.len();
+            // Level: within 0.1 m/s, up or down, over the last 2 s.
+            if n > 240 && (reverse_speeds[n - 1] - reverse_speeds[n - 121]).abs() < 0.1 {
+                eprintln!(
+                    "drive: reverse levels off at {:.1} m/s ({:.0} km/h) after {:.1} s",
+                    reverse_speeds[n - 1],
+                    reverse_speeds[n - 1] * 3.6,
+                    n as f32 * tick
+                );
+                break;
+            }
+        }
         if let Some(h) = &mut seats {
             h.seat(game, tick);
         }
@@ -9702,6 +9850,12 @@ fn drive_for_screenshot(
             driven_now.is_some_and(|v| v.wrecked),
             ploughing,
         );
+        if options.drive_reverse {
+            eprintln!(
+                "drive: reverse fastest {reverse_fastest:.1} m/s ({:.0} km/h)",
+                reverse_fastest * 3.6
+            );
+        }
         match verdict {
             Ok(()) => eprintln!("drive: PASS"),
             Err(why) => eprintln!("drive: FAIL {why}"),
@@ -10027,6 +10181,7 @@ const M151_GUNNER: (u32, m2_engine::seats::SeatCamera) = (
         pitch: (-0.19, 0.85),
         yaw_keep: [0.95, 0.91],
         pitch_keep: [0.97, 0.9],
+        turret: None,
     },
 );
 
@@ -15121,7 +15276,9 @@ impl Running {
             });
             // With the keyboard, which keys the arrow means (playtest 12:
             // no tap of 9 rounds reached the scripts).
-            if v.running && !self.input.pad() {
+            // Only with the Key Names setting (ours): the game shows its
+            // icon alone.
+            if v.running && !self.input.pad() && config.options.key_prompts {
                 info.hijack_keys = v
                     .prompts
                     .first()
@@ -15426,15 +15583,14 @@ impl Running {
                     .as_ref()?
                     .physics
                     .vehicle_transform(v.id?)?;
-                let f = at.transform_vector3(m2_math::glam::Vec3::Z);
                 Some((
                     m2_engine::pad_camera::TurretLookTuning::from(&c),
-                    f.x.atan2(f.z),
+                    crate::ride::seat_camera_base(&v.spec, &c, at),
                 ))
             });
         self.pad.turret_base = manned
-            .map(|(_, facing)| facing)
-            .or(driven.map(|(_, heading)| heading));
+            .map(|(_, facing)| (facing, 0.0))
+            .or(driven.map(|(_, base)| base));
         let driven = driven.map(|(t, _)| t);
         let turret = manned.map(|(t, _)| t).or(driven);
         if turret != self.pad.turret_tuning {
@@ -15453,6 +15609,15 @@ impl Running {
             self.pad.tank_camera = Default::default();
         }
         self.pad.tank_tuning = tank;
+        // Its drive and pitch hold reach the camera's look (0x824C8AD0).
+        self.pad.tank_drive = if tank.is_some() {
+            self.game.throttle
+        } else {
+            0.0
+        };
+        if let Some(p) = self.game.scene.player.as_mut() {
+            self.pad.tank_pitch_held |= std::mem::take(&mut p.tank_pitch_held);
+        }
         // Her pitch, and the held item's camera row (its template's
         // `HumanCameraModifier`; none known: row 0).
         if let Some(p) = self.game.scene.player.as_ref() {
@@ -16242,6 +16407,21 @@ impl Running {
             mission_sounds(&mut self.audio, m);
         }
         self.answer_saves(config.options.autosave);
+        // The scripts leave play (`Pg.ResetSingletonDone`, `vz`'s quit):
+        // as the pause menu's Quit. From the 360 code: the game's flow
+        // leaves its playing state when the flag is set (0x82210480).
+        if self
+            .mission
+            .as_mut()
+            .is_some_and(mission::MissionLink::take_leave_play)
+        {
+            if self.flow.is_some() {
+                eprintln!("mission: the scripts leave play: back to the front end");
+                self.to_front_end = true;
+            } else {
+                eprintln!("mission: the scripts leave play (no front end up: play goes on)");
+            }
+        }
         world_sounds(
             &mut self.audio,
             &mut self.game,
@@ -16327,15 +16507,19 @@ fn world_sounds(
     }
     for (i, shout, at) in game.scene.people.take_shouts() {
         let sets = match shout {
-            npc::Shout::Line(cue) => {
-                audio.bark_line(cue, at);
-                continue;
-            }
             npc::Shout::Alert => sound::VZ_SOLDIERS,
             npc::Shout::Flee if game.scene.people.is_woman(i) => sound::CIVILIAN_WOMEN,
             npc::Shout::Flee => sound::CIVILIANS,
         };
-        audio.shout(sets[i % sets.len()], Some(at));
+        // The kinds' priorities (table 0x831335C0) are not mapped: 0.
+        audio.shout(sets[i % sets.len()], at, ear, 0);
+    }
+    for post in game.scene.people.take_posts() {
+        audio.post_line(post, ear);
+    }
+    audio.flush_barks(dt);
+    for tag in audio.take_lines_ended() {
+        game.scene.people.line_ended(tag);
     }
     let sounds = game.combat.take_sounds();
     let db = game.scene.world.as_ref().map(|w| &w.index.template_db);
@@ -16361,6 +16545,24 @@ fn world_sounds(
     let others = game.others_engines(ear);
     audio.others_engines(&others, ear);
     let driving = game.driving().is_some();
+    // Her own chatter table, from her template's `ChatterSet`, for her
+    // remarks.
+    if audio.hero_chatter_of() != Some(audio.hero)
+        && let Some(world) = game.scene.world.as_ref()
+    {
+        let templates = &world.index.template_db;
+        let table = templates
+            .chatter_of
+            .get(&audio.hero.template().to_ascii_lowercase())
+            .and_then(|h| templates.chatter_tables.get(h))
+            .cloned();
+        eprintln!(
+            "voice: {}'s chatter table: {} sets",
+            audio.hero,
+            table.as_ref().map_or(0, |t| t.sets.len())
+        );
+        audio.set_hero_chatter(audio.hero, table);
+    }
     let mut remarks = game.combat.take_remarks();
     if driving && !*was_driving && game.car_remark_due() {
         remarks.push(combat::Remark::Vehicle);
@@ -16373,7 +16575,7 @@ fn world_sounds(
         // Her mouth flaps while her line plays, as every speaker's does
         // (0x822782D8, 0x822531D8: the voice systems post `Flap` for
         // whoever speaks, the player as anyone).
-        if let Some(seconds) = audio.remark(remark)
+        if let Some(seconds) = audio.remark(&remark)
             && let Some(p) = game.scene.player.as_mut()
         {
             eprintln!("face: she remarks ({remark:?}) for {seconds:.1} s");
@@ -19209,6 +19411,8 @@ fn prop_limits_check(
                             min_damage: e.least,
                             max_force: e.force,
                             key: (e.kind != 0).then_some(e.kind),
+                            detail: 0,
+                            arc: 0.0,
                         },
                     ))
                 })

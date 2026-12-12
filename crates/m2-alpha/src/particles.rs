@@ -534,6 +534,12 @@ impl ParticleDraw {
         self.sim.follow(place);
     }
 
+    /// The plants' push sources for the next step
+    /// ([`Particles::set_push_sources`]).
+    pub fn set_push_sources(&mut self, pool: &m2_engine::foliage_push::Pool) {
+        self.sim.set_push_sources(pool);
+    }
+
     pub fn step(&mut self, dt: f32) {
         self.sim.step(&self.lib, dt);
         self.clock += dt;
@@ -690,7 +696,10 @@ const LINK_DEPTH: usize = 3;
 
 /// Template `id` and everything its links set off, each with its offset
 /// from `id` (offsets add down the chain), `id` first, each template once.
-fn link_tree(id: u32, links: &HashMap<u32, Vec<m2_engine::lights::Link>>) -> Vec<(u32, Vec3)> {
+pub(crate) fn link_tree(
+    id: u32,
+    links: &HashMap<u32, Vec<m2_engine::lights::Link>>,
+) -> Vec<(u32, Vec3)> {
     let mut out = vec![(id, Vec3::ZERO)];
     let mut level = vec![(id, Vec3::ZERO)];
     for _ in 0..LINK_DEPTH {

@@ -80,8 +80,13 @@ const GROUND_SLACK: f32 = 15.0;
 /// that let it go hovering over it (a look from high above met that
 /// first, and the crate stood on it, 10 m up).
 const FLOOR_REACH: f32 = 1.0;
-/// Downward acceleration of a crate let go, m/s².
-const GRAVITY: f32 = 9.81;
+/// Downward acceleration of a crate let go, m/s²: the world's. The
+/// `Supply Drop (...)` crates are physics props in the data (`_PropPhysics`
+/// 150 kg, no `PhysicsPropertyGravityScaler`; from samples), so on the 360
+/// they fall as rigid bodies under the world's gravity, 9 m/s² (0x82164A58;
+/// inferred from the data: the prop's body code is not traced). Here the
+/// fall is kept straight down until it lands (invented: no tumble).
+const GRAVITY: f32 = m2_engine::physics::WORLD_GRAVITY;
 /// A delivered crate's health (the first contract's supply drop's
 /// template gives it 100): blows and rounds that take it to nothing break
 /// it open, as does a blast this near, metres.
@@ -272,6 +277,9 @@ struct Flight {
     /// How low its load's underside comes over the drop point before it
     /// lets go, m (the order's value, 0.5 when none: 0x822DC468).
     drop: f32,
+    /// The order is careless: the load is dropped on the move
+    /// ([`HeliPilot::deliver`]).
+    careless: bool,
     /// A landing's search for its spot ([`HeliPilot::land_near`]), and
     /// whether, sent home from it, it has taken off again.
     search: Option<m2_engine::heli_land::LandingSearch>,
@@ -420,6 +428,7 @@ impl Flights {
             pilot_ai: None,
             turn: None,
             drop: DROP_DEFAULT,
+            careless: false,
             search: None,
             up: false,
         });
@@ -430,6 +439,13 @@ impl Flights {
     pub fn drop_height(&mut self, pilot: u32, height: f32) {
         for f in self.flights.iter_mut().filter(|f| f.pilot == pilot) {
             f.drop = if height > 0.0 { height } else { DROP_DEFAULT };
+        }
+    }
+
+    /// Pilot `pilot`'s order is careless ([`HeliPilot::deliver`]).
+    pub fn careless(&mut self, pilot: u32) {
+        for f in self.flights.iter_mut().filter(|f| f.pilot == pilot) {
+            f.careless = true;
         }
     }
 
@@ -988,6 +1004,7 @@ impl Flights {
                 at,
                 below: f.at.y - under,
                 under: true,
+                velocity: Vec3::ZERO,
             }
         });
         let id = match f.body {
@@ -1028,7 +1045,9 @@ impl Flights {
         let Some(pilot) = f.pilot_ai.as_mut() else {
             return false;
         };
-        pilot.load = slung;
+        // The load hangs fixed under it (invented, above): it goes as
+        // the helicopter goes.
+        pilot.load = slung.map(|s| Slung { velocity, ..s });
         pilot.airborne = airborne;
         pilot.sense(at, turn, velocity, ground, dt);
         let mut sight = Sight {
@@ -1070,7 +1089,8 @@ impl Flights {
                 stick
             }
             _ => {
-                let (stick, gone) = pilot.deliver(f.to, f.drop, half_wide, size, &mut sight, dt);
+                let (stick, gone) =
+                    pilot.deliver(f.to, f.drop, f.careless, half_wide, size, &mut sight, dt);
                 let late = f.clock > INBOUND_LONGEST && f.phase == Phase::Inbound;
                 if (gone || late) && !f.released {
                     if late {

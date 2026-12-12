@@ -1195,7 +1195,7 @@ impl HudState {
             saving: game.save_icon > 0.0,
             hero: Some((game.scene.hero, game.combat.max_hp)),
             binoculars: game.walking().and_then(|p| {
-                let scope = p.scope.map(|z| (z, true));
+                let scope = p.scope.map(|b| (b.zoom(), true));
                 p.binoculars
                     .map(|b| (b.zoom(), false))
                     .or(scope)
@@ -2370,6 +2370,8 @@ struct Thread {
     /// set up (widget, restarts).
     pause_native: crate::pause::Native,
     pause_movie: Option<(u32, u32)>,
+    /// Our Key Names row on the pause menu's Game options page.
+    prompt_row: crate::prompt_row::PromptRow,
     /// The player's options as last told the HUD's scripts.
     options_told: Option<(bool, bool, bool, bool)>,
     /// The PDA's movement keys held ([`PDA_STICK_KEYS`]), and the stick
@@ -2558,6 +2560,7 @@ impl Thread {
             keys: Vec::new(),
             pause: false,
             pause_native: crate::pause::Native::default(),
+            prompt_row: crate::prompt_row::PromptRow::default(),
             pause_movie: None,
             options_told: None,
             pda_held: HashSet::new(),
@@ -3415,7 +3418,32 @@ impl Thread {
             let at = [(p[0] - r[0]) * w / bw, (p[1] - r[1]) * h / bh];
             m.rt.mouse_move(at);
         }
+        // Our Key Names row: the pointer over it lights it, a press on a
+        // box picks it, and the movie hears neither.
+        let mut row_press = false;
+        if swf == PAUSE_MOVIE {
+            let on = self.pause_native.key_prompts();
+            let at = m.rt.avm.mouse;
+            use crate::prompt_row::Key;
+            if state.pointer.is_some() {
+                self.prompt_row.pointer(&mut m.rt, at, false, on);
+            }
+            if state.clicks.contains(&true) {
+                match self.prompt_row.pointer(&mut m.rt, at, true, on) {
+                    Key::Pass => {}
+                    Key::Taken => row_press = true,
+                    Key::Set(on) => {
+                        row_press = true;
+                        log.push(format!("pause: Key Names {on}"));
+                        self.pause_native.set_key_prompts(on);
+                    }
+                }
+            }
+        }
         for &down in &state.clicks {
+            if row_press {
+                break;
+            }
             let at = m.rt.avm.mouse;
             log.push(format!(
                 "{swf}: mouse {} at [{:.0}, {:.0}], over {:?}",
@@ -3677,7 +3705,18 @@ impl Thread {
                     !store || m.swf == STORE_MOVIE
                 }
             }) {
-                if down {
+                if down && m.swf == PAUSE_MOVIE {
+                    // Our Key Names row takes its own keys.
+                    let on = self.pause_native.key_prompts();
+                    match self.prompt_row.key(&mut m.rt, code, on) {
+                        crate::prompt_row::Key::Pass => m.rt.key_down(code),
+                        crate::prompt_row::Key::Taken => {}
+                        crate::prompt_row::Key::Set(on) => {
+                            log.push(format!("pause: Key Names {on}"));
+                            self.pause_native.set_key_prompts(on);
+                        }
+                    }
+                } else if down {
                     m.rt.key_down(code);
                 } else {
                     m.rt.key_up(code);
@@ -3695,6 +3734,10 @@ impl Thread {
             if m.since_status >= 1.0 {
                 m.since_status = 0.0;
                 status.push((id, paused));
+            }
+            if m.swf == PAUSE_MOVIE {
+                let on = self.pause_native.key_prompts();
+                self.prompt_row.sync(&mut m.rt, on);
             }
             m.rt.sync_text();
             for line in m.rt.avm.log.drain(..) {
@@ -3766,31 +3809,19 @@ impl Thread {
         shown: &impl Fn(&&DrawItem) -> bool,
         log: &mut Vec<String>,
     ) {
-        let mut rects: HashMap<u32, ([f32; 4], bool)> = HashMap::new();
+        let mut rects: HashMap<u32, [f32; 4]> = HashMap::new();
         for item in items.iter().filter(shown) {
-            if let DrawItem::Flash {
-                widget,
-                rect,
-                fullscreen,
-                ..
-            } = item
-            {
-                rects.insert(*widget, (*rect, *fullscreen));
+            if let DrawItem::Flash { widget, rect, .. } = item {
+                rects.insert(*widget, *rect);
             }
         }
         let movies = self.movies.borrow();
         for (id, m) in &mut self.flash {
-            let at = rects.get(id).copied();
-            let rect = at.map(|(r, _)| r);
-            let triangles = match at {
-                Some((r, fit)) => {
+            let rect = rects.get(id).copied();
+            let triangles = match rect {
+                Some(r) => {
                     let mut out = Vec::new();
                     let mut want = Vec::new();
-                    let r = if fit {
-                        show_all(r, m.rt.player.lib.size)
-                    } else {
-                        r
-                    };
                     flash_prims(m, &movies, r, &mut out, &mut want);
                     out.len()
                 }
@@ -3989,6 +4020,7 @@ impl Thread {
             let mut screen = screen.borrow_mut();
             screen.set_camera_heading(heading);
             screen.set_pad(s.pad || FORCE_PAD.load(Ordering::Relaxed));
+            screen.set_key_prompts(s.pause_settings.key_prompts);
         }
         // The keys the texts' control words name, as the bindings are (and
         // again should they change): before any text this frame is set.
@@ -4864,24 +4896,14 @@ impl Thread {
                     minimap(&view, state, &self.zones, &self.roads, out, want);
                 }
             }
-            DrawItem::Flash {
-                widget,
-                rect,
-                fullscreen,
-                ..
-            } => {
+            DrawItem::Flash { widget, rect, .. } => {
                 if let Some(m) = self.flash.get(widget) {
-                    // The pause menu fills the screen, its stage stretched
-                    // across (the PC footage: its 850 x 720 stage spans
-                    // the 1280 x 720 picture, 1.5 times wider than high).
-                    let fit = *fullscreen && m.swf != PAUSE_MOVIE;
-                    let rect = if fit {
-                        show_all(*rect, m.rt.player.lib.size)
-                    } else {
-                        *rect
-                    };
-                    m.drawn.set(Some(rect));
-                    flash_prims(m, &self.movies.borrow(), rect, out, want);
+                    // Every movie's stage is stretched over its widget's
+                    // box ([`flash_prims`]), the pause menu's 850 x 720
+                    // across the whole 1280 x 720 picture as the PC
+                    // footage shows.
+                    m.drawn.set(Some(*rect));
+                    flash_prims(m, &self.movies.borrow(), *rect, out, want);
                 }
             }
             // Not drawn yet (see the module docs).
@@ -5390,6 +5412,15 @@ fn radar_map(
     ))
 }
 
+/// The pause menu's movie, read from the install (for tests driving it).
+#[cfg(test)]
+pub fn pause_library(install: &Install) -> Option<Rc<flash::Library>> {
+    let f = File::open(install.data.join("vz.wad")).ok()?;
+    let mut assets = AssetSource::new(BufReader::new(f)).ok()?;
+    let data = assets.asset(name_hash(PAUSE_MOVIE), MOVIE_TYPE).ok()?;
+    Some(Rc::new(flash::Library::new(&movie_from_asset(&data).ok()?)))
+}
+
 /// The radar movie's own map (see [`minimap::MovieMap`]), if it reads.
 fn movie_map(assets: &mut AssetSource<BufReader<File>>) -> Option<minimap::MovieMap> {
     let data = assets.asset(name_hash(RADAR_MOVIE), MOVIE_TYPE).ok()?;
@@ -5592,10 +5623,7 @@ fn movie_name(file: &str) -> String {
 }
 
 /// A movie's triangles stretched over the widget's box `rect` (screen
-/// points), as Scaleform fits a movie to its widget; each a quad with its
-/// last corner doubled. A fullscreen widget's movie (but the pause menu's)
-/// is drawn in [`show_all`]'s box, keeping its stage's shape, centred, as
-/// Scaleform's default "show all" scale mode does.
+/// points), each a quad with its last corner doubled ([`exact_fit`]).
 fn flash_prims(
     m: &FlashMovie,
     movies: &Movies,
@@ -5607,14 +5635,7 @@ fn flash_prims(
     if mw <= 0.0 || mh <= 0.0 {
         return;
     }
-    let matrix = flash::Matrix {
-        a: (rect[2] - rect[0]) / mw,
-        b: 0.0,
-        c: 0.0,
-        d: (rect[3] - rect[1]) / mh,
-        tx: rect[0],
-        ty: rect[1],
-    };
+    let matrix = exact_fit(rect, [mw, mh]);
     let empty = flash::FontBook::default();
     let fonts = movies.fonts.as_ref().unwrap_or(&empty);
     let mut triangles = Vec::new();
@@ -5622,14 +5643,23 @@ fn flash_prims(
     triangle_prims(&triangles, out, want);
 }
 
-/// The largest box of the stage's shape `size` centred in `rect`.
-fn show_all(rect: [f32; 4], size: [f32; 2]) -> [f32; 4] {
-    let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
-    let scale = (w / size[0]).min(h / size[1]);
-    let (sw, sh) = (size[0] * scale, size[1] * scale);
-    let x = rect[0] + (w - sw) / 2.0;
-    let y = rect[1] + (h - sh) / 2.0;
-    [x, y, x + sw, y + sh]
+/// The stage `size` stretched over `rect`, whatever its shape: Flash's
+/// "exact fit" scale mode, which the 360 sets on every movie the game
+/// loads (from the 360 code: `GuiMovie_Update` 0x823831F0 calls the new
+/// movie view's +0x58 with 2, the slot Scaleform's `Stage.scaleMode`
+/// setter calls, 0x827654B8, whose getter, 0x827651B8, names 2
+/// "exactFit"; no movie of the game sets `Stage.scaleMode`). Before,
+/// fullscreen movies kept their stage's shape ("show all", inferred),
+/// which left the 850 x 720 menus pillarboxed at 16:9.
+fn exact_fit(rect: [f32; 4], size: [f32; 2]) -> flash::Matrix {
+    flash::Matrix {
+        a: (rect[2] - rect[0]) / size[0],
+        b: 0.0,
+        c: 0.0,
+        d: (rect[3] - rect[1]) / size[1],
+        tx: rect[0],
+        ty: rect[1],
+    }
 }
 
 thread_local! {
@@ -6709,16 +6739,38 @@ mod tests {
         assert_eq!(as_guid(&t.get::<Value>("vPlayer").unwrap()), Some(1));
     }
 
+    /// Every movie's stage meets its box's corners at every screen
+    /// shape (U3's five resolutions): the 850 x 720 menus and the
+    /// 1280 x 720 HUD alike.
     #[test]
-    fn a_fullscreen_movie_keeps_its_shape() {
-        assert_eq!(
-            show_all([0.0, 0.0, 1280.0, 720.0], [640.0, 480.0]),
-            [160.0, 0.0, 1120.0, 720.0]
-        );
-        assert_eq!(
-            show_all([0.0, 0.0, 1280.0, 720.0], [1280.0, 720.0]),
-            [0.0, 0.0, 1280.0, 720.0]
-        );
+    fn a_movie_is_stretched_over_its_box_at_every_screen_shape() {
+        for (w, h) in [
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (1920.0, 1200.0),
+            (1024.0, 768.0),
+        ] {
+            for stage in [[850.0, 720.0], [1280.0, 720.0], [640.0, 480.0]] {
+                let m = exact_fit([0.0, 0.0, w, h], stage);
+                let near = |a: [f32; 2], b: [f32; 2]| {
+                    assert!(
+                        (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3,
+                        "{a:?} against {b:?}: {stage:?} at {w}x{h}"
+                    );
+                };
+                near(m.apply([0.0, 0.0]), [0.0, 0.0]);
+                near(m.apply(stage), [w, h]);
+                // The stage's middle at the screen's middle.
+                near(
+                    m.apply([stage[0] / 2.0, stage[1] / 2.0]),
+                    [w / 2.0, h / 2.0],
+                );
+            }
+        }
+        // A widget's own box: its corners, not the screen's.
+        let m = exact_fit([100.0, 50.0, 300.0, 150.0], [400.0, 100.0]);
+        assert_eq!(m.apply([400.0, 100.0]), [300.0, 150.0]);
     }
 
     #[test]

@@ -287,10 +287,19 @@ impl Aimer {
         m
     }
 
-    /// Turns and tilts `aim` (yaw, pitch) toward `want` by at most its
-    /// speeds over `dt` seconds, within its limits. A turret that turns
-    /// all the way round takes the short way.
-    pub fn step(&self, aim: (f32, f32), want: (f32, f32), dt: f32) -> (f32, f32) {
+    /// Turns and tilts `aim` (yaw, pitch) toward `want` over `dt` seconds,
+    /// within its limits: the yaw at most its speed (a turret that turns
+    /// all the way round takes the short way), the pitch by the 360's
+    /// spring ([`pitch_spring`], its rate `pitch_rate` kept between
+    /// steps; `MaxPitchSpeed` is not read, as the 360's isn't). A pitch
+    /// held at a limit stops there (its rate zeroed).
+    pub fn step(
+        &self,
+        aim: (f32, f32),
+        pitch_rate: &mut f32,
+        want: (f32, f32),
+        dt: f32,
+    ) -> (f32, f32) {
         let r = &self.record;
         let yaw = if r.full_circle() {
             let mut turn = (want.0 - aim.0).rem_euclid(std::f32::consts::TAU);
@@ -303,9 +312,63 @@ impl Aimer {
             aim.0 + (goal - aim.0).clamp(-r.yaw_speed * dt, r.yaw_speed * dt)
         };
         let goal = want.1.clamp(r.pitch.0, r.pitch.1);
-        let pitch = aim.1 + (goal - aim.1).clamp(-r.pitch_speed * dt, r.pitch_speed * dt);
-        (yaw, pitch)
+        let pitch = pitch_spring(aim.1, pitch_rate, goal, dt);
+        let held = pitch.clamp(r.pitch.0, r.pitch.1);
+        if held != pitch {
+            *pitch_rate = 0.0;
+        }
+        (yaw, held)
     }
+
+    /// One step of `dt` seconds of a released turret turning back to
+    /// straight ahead by the same rules as [`Aimer::step`] (yaw and pitch
+    /// 0, within its limits); whether it has come to rest. From the 360
+    /// code (`Turret_Step` 0x82275608): leaving the turret sets its
+    /// return-to-centre flag (0x20), which drives it toward 0 and clears
+    /// once both its rates are 0. Invented: "0" here is a yaw step under
+    /// 1e-6 rad and a pitch rate under 1e-4 rad/s.
+    pub fn centre(&self, aim: &mut (f32, f32), pitch_rate: &mut f32, dt: f32) -> bool {
+        let before = aim.0;
+        *aim = self.step(*aim, pitch_rate, (0.0, 0.0), dt);
+        (aim.0 - before).abs() < 1e-6 && pitch_rate.abs() < 1e-4
+    }
+}
+
+/// How stiff a turret's pitch spring is, per second (`Turret_StepPitch`
+/// 0x822749E8: 8).
+pub const PITCH_STIFFNESS: f32 = 8.0;
+
+/// A turret's pitch `pitch` one step of `dt` seconds on toward `want`, its
+/// rate `rate` (radians a second) carried between steps. From the 360 code
+/// (`Turret_StepPitch` 0x822749E8; the pitch at the turret's +0x10, its
+/// rate at +0x18): the critically damped smoothing step of stiffness
+/// [`PITCH_STIFFNESS`], x = 8 dt, e = 1 / (1 + x + 0.48 x^2 + 0.235 x^3),
+/// c = pitch - want, t = (rate + 8 c) dt, rate = (rate - 8 t) e, pitch =
+/// want + (c + t) e. It never overshoots, and has no speed cap.
+pub fn pitch_spring(pitch: f32, rate: &mut f32, want: f32, dt: f32) -> f32 {
+    let w = PITCH_STIFFNESS;
+    let x = w * dt;
+    let e = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+    let c = pitch - want;
+    let t = (*rate + w * c) * dt;
+    *rate = (*rate - w * t) * e;
+    want + (c + t) * e
+}
+
+/// How much of the way to the wanted pitch her turret is asked per metre
+/// its aim point lies ahead of the muzzle (`Turret_StepPitch` 0x822749E8:
+/// 0.2, so all the way from 5 m).
+pub const CLOSE_AIM_PER_METRE: f32 = 0.2;
+
+/// The pitch her turret is asked toward when its aim point lies `ahead`
+/// metres in front of its muzzle: `want` blended with where it is,
+/// `pitch`, by min(0.2 `ahead`, 1), `ahead` never below 0. From the 360
+/// code (`Turret_StepPitch` 0x822749E8): only a player's turret (one with
+/// a camera record) does this, so within 5 m of the muzzle the barrel
+/// barely dips toward what she aims at.
+pub fn close_aim(want: f32, pitch: f32, ahead: f32) -> f32 {
+    let w = (CLOSE_AIM_PER_METRE * ahead.max(0.0)).min(1.0);
+    pitch + (want - pitch) * w
 }
 
 /// How to build and draw one vehicle model.
@@ -1524,6 +1587,40 @@ impl VehicleSpec {
                     .is_some_and(|g| g.rate_of_fire < CANNON_RATE))
     }
 
+    /// The frame a seat's turret camera holds its limits about, in the
+    /// vehicle's space: the rest transform of turret record `turret`'s
+    /// `BoneYaw` node (its `BonePitch` node when it has no yaw bone),
+    /// relative to its parent. `None` when the vehicle has no such record
+    /// or node.
+    ///
+    /// From the 360 code: the turret camera's update (0x824C9198) finds
+    /// the node (+0x688) by name in the vehicle's skeleton (0x82429658)
+    /// and reads its transform from the skeleton's node table
+    /// (0x824296C0: `{position, rotation, scale}`, 0x30 bytes a node),
+    /// made a matrix (0x82424E60) and put on the vehicle's world matrix.
+    /// The limits (0x824C95F0) are about that frame's yaw and pitch.
+    /// Inferred: the table is the skeleton's rest pose (it is reached
+    /// through the object that holds the node names, not the posed
+    /// instance's matrices), so the turret's own turn is not in it.
+    pub fn camera_base(&self, turret: u32) -> Option<Mat4> {
+        let record = self
+            .seating
+            .as_deref()?
+            .turrets
+            .iter()
+            .find(|r| r.name == turret)?;
+        let node = record.bone_yaw.or(record.bone_pitch)?;
+        let i = self.node_names.iter().position(|&n| n == node)?;
+        let at = *self.rest.get(i)?;
+        let parent = self
+            .node_parents
+            .get(i)
+            .copied()
+            .flatten()
+            .and_then(|p| self.rest.get(usize::from(p)).copied());
+        Some(parent.map_or(at, |p| p.inverse() * at))
+    }
+
     /// Where the turret turns about, model space: its pivot, or its
     /// mount (its first node's origin).
     pub fn turret_mount(&self) -> Option<Vec3> {
@@ -1769,6 +1866,56 @@ fn fit_plane(points: &[(Vec3, f32)]) -> Option<(f32, f32, f32)> {
 
 #[cfg(test)]
 mod tests {
+
+    // 0x822749E8: her turret's wanted pitch is blended by min(0.2 d, 1),
+    // d the aim point's distance ahead of the muzzle.
+    #[test]
+    fn her_turret_barely_dips_at_what_is_close_to_its_muzzle() {
+        assert!((close_aim(0.4, 0.0, 2.5) - 0.2).abs() < 1e-6, "half way");
+        assert_eq!(close_aim(0.4, 0.1, 5.0), 0.4);
+        assert_eq!(close_aim(0.4, 0.1, 80.0), 0.4);
+        assert_eq!(close_aim(-0.3, 0.1, -1.0), 0.1, "behind: stays");
+    }
+    // A released turret goes back to straight ahead at its yaw speed and
+    // pitch spring, then rests (Turret_Step 0x82275608, flag 0x20).
+    #[test]
+    fn a_released_turret_turns_back_to_centre_and_rests() {
+        let s = m151();
+        let a = &s.aimers[0];
+        let r = |d: f32| d.to_radians();
+        let (mut aim, mut rate) = ((r(50.0), r(20.0)), 0.0);
+        let dt = 1.0 / 60.0;
+        let mut steps = 0;
+        while !a.centre(&mut aim, &mut rate, dt) {
+            steps += 1;
+            assert!(steps < 600, "{aim:?}");
+        }
+        // 50 degrees at 100 a second is half a second (30 steps); the
+        // pitch spring settles under 1e-4 rad/s by about 1.6 s (96).
+        assert!((90..=110).contains(&steps), "{steps}");
+        assert!(aim.0.abs() < 1e-6 && aim.1.abs() < 1e-3, "{aim:?}");
+    }
+
+    // The 360's pitch spring (0x822749E8): a 10 degree rise from rest is
+    // 59% done after 0.25 s at 60 Hz, and never overshoots.
+    #[test]
+    fn a_turret_pitch_rises_by_the_360s_spring_without_overshoot() {
+        let want = 10f32.to_radians();
+        let (mut pitch, mut rate) = (0.0, 0.0);
+        let dt = 1.0 / 60.0;
+        let mut most = 0.0f32;
+        for step in 1..=600 {
+            pitch = super::pitch_spring(pitch, &mut rate, want, dt);
+            most = most.max(pitch);
+            if step == 15 {
+                let done = pitch / want;
+                assert!((done - 0.59).abs() < 0.01, "{done}");
+            }
+        }
+        assert!(most <= want + 1e-6, "{most}");
+        assert!((pitch - want).abs() < 1e-5);
+    }
+
     use super::*;
     use m2_assets::name_hash;
 
@@ -1822,10 +1969,20 @@ mod tests {
             (p - Vec3::new(0.0, 1.25 + 0.15, 0.3 * 0.866_025_4)).length() < 1e-4,
             "{p}"
         );
-        // Stepped at its speeds toward a want past its limits.
-        let (yaw, pitch) = aimer.step((0.0, 0.0), (3.0, 1.0), 0.5);
+        // Stepped toward a want past its limits: the yaw at its speed, the
+        // pitch by the spring toward its upper limit, never past it.
+        let mut rate = 0.0;
+        let (yaw, pitch) = aimer.step((0.0, 0.0), &mut rate, (3.0, 1.0), 0.5);
         assert!((yaw - 2.0943952 * 0.5).abs() < 1e-5);
-        assert!((pitch - std::f32::consts::FRAC_PI_6).abs() < 1e-5);
+        assert!(
+            pitch > 0.0 && pitch < std::f32::consts::FRAC_PI_6,
+            "{pitch}"
+        );
+        let mut aim = (yaw, pitch);
+        for _ in 0..600 {
+            aim = aimer.step(aim, &mut rate, (3.0, 1.0), 1.0 / 60.0);
+        }
+        assert!((aim.1 - std::f32::consts::FRAC_PI_6).abs() < 1e-5);
         // A model without either bone has none.
         let bare = crate::seats::TurretRecord {
             bone_yaw: Some(7),
@@ -2131,6 +2288,30 @@ mod tests {
     }
 
     #[test]
+    fn a_turret_camera_is_held_about_its_turret_node_at_rest() {
+        let mut s = m151();
+        let turret = 0xedac_857b;
+        // The pintle (the record's BoneYaw), relative to its parent.
+        let base = s.camera_base(turret).unwrap();
+        assert!(base.abs_diff_eq(s.rest[0].inverse() * s.rest[2], 1e-6));
+        // On a hull pitched 0.2 rad nose up and turned 0.5 rad, the base
+        // is the hull's yaw and pitch: the limits ride with its slope.
+        let hull = Mat4::from_rotation_y(0.5) * Mat4::from_rotation_x(-0.2);
+        let (yaw, pitch) = crate::pad_camera::turret_base(hull * base);
+        assert!(
+            (yaw - 0.5).abs() < 1e-5 && (pitch - 0.2).abs() < 1e-5,
+            "{yaw} {pitch}"
+        );
+        assert_eq!(s.camera_base(0x1234_5678), None, "no such record");
+        // With no yaw bone, the pitch bone's.
+        let mut seating = (**s.seating.as_ref().unwrap()).clone();
+        seating.turrets[0].bone_yaw = None;
+        s.seating = Some(std::sync::Arc::new(seating));
+        let pitch_node = s.camera_base(turret).unwrap();
+        assert!(pitch_node.abs_diff_eq(s.rest[2].inverse() * s.rest[3], 1e-6));
+    }
+
+    #[test]
     fn aimed_at_a_point_the_gun_points_at_it() {
         let s = m151();
         let body = Mat4::from_translation(Vec3::new(10.0, 0.0, 20.0));
@@ -2151,15 +2332,22 @@ mod tests {
         let a = &s.aimers[0];
         let r = |d: f32| d.to_radians();
         // A second at 100 degrees a second gets no further than 70 left.
-        let (yaw, pitch) = a.step((0.0, 0.0), (r(120.0), r(-80.0)), 1.0);
-        assert!((yaw - r(70.0)).abs() < 1e-5 && (pitch - r(-30.0)).abs() < 1e-5);
+        // Its pitch springs most of the way to its 30 degree lower limit.
+        let mut rate = 0.0;
+        let (yaw, pitch) = a.step((0.0, 0.0), &mut rate, (r(120.0), r(-80.0)), 1.0);
+        assert!((yaw - r(70.0)).abs() < 1e-5);
+        assert!(
+            pitch < r(-28.0) && pitch >= r(-30.0),
+            "{}",
+            pitch.to_degrees()
+        );
         // A tenth of a second turns 10 degrees.
-        let (yaw, _) = a.step((0.0, 0.0), (r(60.0), 0.0), 0.1);
+        let (yaw, _) = a.step((0.0, 0.0), &mut 0.0, (r(60.0), 0.0), 0.1);
         assert!((yaw - r(10.0)).abs() < 1e-5);
         // All the way round: from 170 to -170 is 20 degrees through 180.
         let mut ring = a.clone();
         ring.record.yaw = (r(-180.0), r(180.0));
-        let (yaw, _) = ring.step((r(170.0), 0.0), (r(-170.0), 0.0), 1.0);
+        let (yaw, _) = ring.step((r(170.0), 0.0), &mut 0.0, (r(-170.0), 0.0), 1.0);
         assert!((yaw - r(190.0)).abs() < 1e-4, "{}", yaw.to_degrees());
     }
 

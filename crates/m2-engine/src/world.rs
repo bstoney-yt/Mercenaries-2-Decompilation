@@ -313,6 +313,9 @@ pub struct Templates {
     pub stimulus_modifiers: HashMap<String, crate::ai::StimulusModifier>,
     /// Templates' `Stimulus` `Audibility`, by lower-case name.
     pub audibilities: HashMap<String, f32>,
+    /// Templates' `FactionValue`, by lower-case name: what a deed against
+    /// one of them counts ([`crate::infractions`]).
+    pub faction_values: HashMap<String, f32>,
     /// Templates' chatter tables, by lower-case name
     /// ([`crate::chatter_lines::chatter_sets`]).
     pub chatter_of: HashMap<String, u32>,
@@ -320,6 +323,10 @@ pub struct Templates {
     pub chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable>,
     /// How much those with `Health` take, by id.
     pub durability: HashMap<u32, crate::durability::Durability>,
+    /// The fire templates (`Ignitor`), by id ([`crate::fire`]).
+    pub fires: HashMap<u32, crate::fire::FireTemplate>,
+    /// The templates with `Flammable`.
+    pub flammable: HashSet<u32>,
     /// The blasts of those with `Explosive`, by id.
     pub explosions: HashMap<u32, crate::durability::Explosion>,
     /// The compiled script (`ObjectScript`) of every template that runs
@@ -357,6 +364,13 @@ pub struct Templates {
     /// How near a player wakes each template that says so, by id: its
     /// `HibernationControl` `Distance` ([`crate::population::hibernation`]).
     pub hibernation: HashMap<u32, f32>,
+    /// The radius each template's AI is anchored within about where it
+    /// is made, by id: its `Anchor` `AnchorDist`
+    /// ([`crate::population::anchor_dists`]).
+    pub anchors: HashMap<u32, f32>,
+    /// Each template's `AnchorResetDist`, by id
+    /// ([`crate::population::anchor_resets`]).
+    pub anchor_resets: HashMap<u32, f32>,
     /// Each template's quality distances, by id, for those with a
     /// `HibernationControl` ([`crate::population::quality_distances`]).
     pub quality: HashMap<u32, crate::population::QualityDistances>,
@@ -370,6 +384,10 @@ pub struct Templates {
     /// [`explosion_fudges`](Self::explosion_fudges) by name hash: how
     /// hard a blast pushes a part sent off as that template.
     pub debris_fudges: HashMap<u32, f32>,
+    /// Each template's `Crusher` `DamageModifier`
+    /// ([`crate::crush::crusher_modifiers`]), by id and by name hash: what
+    /// a loose piece going as that template does to what it lands on.
+    pub crushers: (HashMap<u32, f32>, HashMap<u32, f32>),
     /// Every template's name hash: a `CreateObject` key an object has no
     /// `OSMParameter` for names a template by these.
     pub name_hashes: std::sync::Arc<std::collections::HashSet<u32>>,
@@ -479,6 +497,9 @@ pub struct Templates {
     /// Each template's gravity scale where it gives one, by id
     /// ([`crate::durability::gravity_scales`]).
     pub gravity_scales: HashMap<u32, f32>,
+    /// Each template's `BoneCtrlWind` bones and angles, by id
+    /// ([`crate::wind_sway::templates`]).
+    pub wind: HashMap<u32, Vec<(u32, f32)>>,
     /// What each projectile does where it lands, by id
     /// ([`crate::durability::projectiles`]).
     pub projectiles: HashMap<u32, crate::durability::Projectile>,
@@ -494,6 +515,13 @@ pub struct Templates {
     pub fake_masses: HashMap<u32, crate::durability::FakeMass>,
     /// The game's damage table, if found.
     pub damage: Option<DamageTable>,
+    /// The `DamageKey` people's templates give (name hash; 0 for none):
+    /// the damage table's column a prop a person bumps into takes
+    /// ([`crate::durability::person_key`]).
+    pub person_key: u32,
+    /// Each template's `DamageKey` (name hash), by id, where it names one
+    /// ([`crate::durability::damage_keys`]).
+    pub damage_keys: HashMap<u32, u32>,
     /// The particle and sound tables ([`crate::tuning::KeyTable`]).
     pub particle_table: Option<crate::tuning::KeyTable>,
     pub sound_table: Option<crate::tuning::KeyTable>,
@@ -1346,6 +1374,14 @@ impl Templates {
                     })
                     .collect()
             },
+            crushers: {
+                let by_id = crate::crush::crusher_modifiers(&db);
+                let by_name = by_id
+                    .iter()
+                    .filter_map(|(id, &m)| Some((m2_assets::name_hash(names.get(id)?), m)))
+                    .collect();
+                (by_id, by_name)
+            },
             debris_fudges: crate::durability::explosion_fudges(&db)
                 .into_iter()
                 .filter_map(|(id, k)| Some((m2_assets::name_hash(names.get(&id)?), k)))
@@ -1372,10 +1408,13 @@ impl Templates {
             relations: crate::ai::relations(&db),
             stimulus_modifiers: crate::ai::stimulus_modifiers(&db),
             audibilities: crate::ai::audibilities(&db),
+            faction_values: crate::infractions::faction_values(&db),
             chatter_tables,
             chatter_of,
             durability: crate::durability::read(&db),
             explosions: crate::durability::explosions(&db),
+            fires: crate::fire::read(&db),
+            flammable: crate::fire::flammable(&db),
             hijack: crate::hijack::read(&db),
             music_sources: crate::music_source::read(&db),
             spawn_sounds,
@@ -1401,6 +1440,14 @@ impl Templates {
                 .component("HibernationControl")
                 .map(|c| crate::population::hibernation(c))
                 .unwrap_or_default(),
+            anchors: db
+                .component("Anchor")
+                .map(crate::population::anchor_dists)
+                .unwrap_or_default(),
+            anchor_resets: db
+                .component("Anchor")
+                .map(crate::population::anchor_resets)
+                .unwrap_or_default(),
             quality: db
                 .component("HibernationControl")
                 .map(|c| crate::population::quality_distances(c))
@@ -1424,10 +1471,13 @@ impl Templates {
             physical: crate::durability::physical(&db),
             presets: crate::durability::presets(&db),
             gravity_scales: crate::durability::gravity_scales(&db),
+            wind: crate::wind_sway::templates(&db),
             projectiles: crate::durability::projectiles(&db),
             modifiers: crate::durability::modifier_keys(&db),
             buoyancy: crate::durability::buoyancy(&db),
             fake_masses: crate::durability::fake_masses(&db),
+            person_key: crate::durability::person_key(&db),
+            damage_keys: crate::durability::damage_keys(&db),
             health: crate::tuning::healths(&db),
             speeds: crate::tuning::human_speeds(&db),
             swim_speeds: crate::tuning::human_swim_speeds(&db),
@@ -1718,6 +1768,15 @@ pub struct WorldIndex {
     pub spawner_slots: HashMap<u32, crate::population::SpawnerSlot>,
     /// The squads the layers place, by entity ([`crate::population::Squad`]).
     pub squads: HashMap<u32, crate::population::Squad>,
+    /// The radius each placed person is anchored within about their
+    /// place, by entity: the entity's own `Anchor` record's `AnchorDist`,
+    /// else its template's ([`crate::population::anchor_dists`]; from the
+    /// 360 code, 0x822D7310 as the AI is set up). Only those that hold
+    /// (0 or more).
+    pub anchors: HashMap<u32, f32>,
+    /// For each of [`anchors`](Self::anchors), its record's
+    /// `AnchorResetDist` ([`crate::population::anchor_resets`]).
+    pub anchor_resets: HashMap<u32, f32>,
     /// Every placed entity of the static layers by id: the buildings of
     /// the merged town batches are among them (see
     /// [`Model::tiny_members`](m2_assets::Model::tiny_members)).
@@ -2477,6 +2536,14 @@ impl WorldIndex {
                     .map(crate::population::Spawner::rules),
             }
         };
+        let own_anchors = layer
+            .component("Anchor")
+            .map(crate::population::anchor_dists)
+            .unwrap_or_default();
+        let own_resets = layer
+            .component("Anchor")
+            .map(crate::population::anchor_resets)
+            .unwrap_or_default();
         for component in ["PopulationSimpleSpawner", "Ai", "AiPatrol"] {
             let Some(c) = layer.component(component) else {
                 continue;
@@ -2496,6 +2563,25 @@ impl WorldIndex {
                 }
                 if !seen.insert(id) {
                     continue;
+                }
+                // A person the layer places (not a spawner: whom it sends
+                // are set up from its list).
+                // Its own record, else its template's: the radius and its
+                // reset distance from the same one.
+                let record = match own_anchors.get(&id) {
+                    Some(&r) => Some((r, own_resets.get(&id).copied())),
+                    None => templates
+                        .anchors
+                        .get(&p.parent)
+                        .map(|&r| (r, templates.anchor_resets.get(&p.parent).copied())),
+                };
+                if component != "PopulationSimpleSpawner"
+                    && let Some((radius, reset)) = record.filter(|(r, _)| *r >= 0.0)
+                {
+                    self.anchors.insert(id, radius);
+                    if let Some(reset) = reset {
+                        self.anchor_resets.insert(id, reset);
+                    }
                 }
                 self.spawns.push(spawn(id, p));
             }
@@ -3865,6 +3951,8 @@ mod tests {
             min_damage: 0.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         crate::weapons::WeaponSpec {
             template,
@@ -3897,6 +3985,7 @@ mod tests {
                 homing: None,
                 model: None,
                 sticky: false,
+                noise: None,
             },
             lock_on: None,
             seeker: None,
