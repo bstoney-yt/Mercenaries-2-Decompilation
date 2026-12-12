@@ -155,7 +155,25 @@ gone, `SpawnFade_Finish` 0x82261E80 sets opacity 1 and drops the entry.
 | What | 360 | Rust |
 |---|---|---|
 | Routes for vehicles | A* over road junctions, cost by road type, \|dx\|+\|dz\| estimate | grid search over the ground (`route.rs`) |
-| GPS route | road route from her to the destination (Inferred) | destination only (`gamehud.rs`) |
+| GPS route | road route from her to the destination; 0x82439930 searches it, 0x82260278 hands it to the map | ported (`m2-engine` `gps_route.rs`): the A*, the way back, the end roads, the roads' points, the trail and the map's lines; the edge cost is the road path's length (Inferred: its float +0x38, which `Mover_FollowRoute` 0x822C1240 takes 1 over as a fraction a metre). Not traced: the end trims in `RoadRoute_BuildPoints` (0x8243E500, 0x8225F338) |
+
+**GPS graph on the PC data (measured 2026-12-12, `m2-engine` example
+`gpsroute`; `GPS_NO_LINKS=1` for the first column).** The 360 joins the
+road pieces with the `IntersectionToIntersection` records (0x8225F4B8,
+203 on PC): a road already between the two entities becomes two-way,
+otherwise a one-way link costing their distance (0x8225F8C0) is added.
+
+| | roads only | with the links |
+|---|---|---|
+| Edges, nodes | 1,388, 1,138 | 1,491 + links, 1,138 + link points |
+| Pieces (largest) | 84 (364, 247, 111) | 43 (991, 28, 23) |
+| (0,0) to (2788,-384) | stops 5 roads in, 884 m of trail | reaches the goal: 42 roads, 7,587 m |
+| (-1500,1200) to (2788,-384) | stops after 23 roads | reaches the goal: 47 roads, 8,019 m |
+| (2000,2000) to (-2000,-1000) | stops after 53 roads | goal is in a 4-junction piece: stops at the reached junction nearest it (the 360's rule) |
+
+**Open:** 70 junctions still sit within 5 m of one in another piece;
+whether the 360 joins those some other way is not traced. The trail now
+holds road points only (no straight leg to the destination).
 | New vehicle | fades in over 0.75 s | appears at once |
 | Spawn rings | seeded from probes 100-200 m ahead, ±30° | rings from the road she was last on (`roads.rs`, invented) |
 | Dynamic roads | built from hardpoints, ends +4 m | not found |

@@ -39,12 +39,20 @@ mod homing;
 mod mines;
 pub use homing::{ANTI_AIR, HOMING_MISSILE, HomingKind, HomingPost};
 
+/// What a spawner's owner's script hears on each spawn
+/// ([`Mission::spawner_sent`]).
+pub const SPAWN_CALLBACK: &str = "OccupiedBuildingSpawnCallback";
+
 /// The script that starts the game (`Init`, then `LoadGame`).
 pub const BOOTSTRAP: u32 = 0xb442_0059;
 
 /// The goal a support helicopter is given to land at her mark
 /// (`MrxSupportCopterDelivery._HeliReady`).
 pub const LAND: &str = "HeliLand";
+
+/// The name of a laser's target object (the port's: the 360 spawns a
+/// homing target, `HomingTarget_Spawn`, whose template is not read).
+pub const LASER_TARGET: &str = "laser target";
 
 /// The base block's layer (`vz_base_P000_Q3.block`), always resident.
 const BASE_LAYER: &str = "vz_base";
@@ -367,6 +375,9 @@ pub struct GameData {
     /// The layers' `PhysicalLink` records by parent entity: (link name
     /// hash, child entity) ([`crate::links::physical_links`]).
     pub physical_links: HashMap<u32, Vec<(u32, u32)>>,
+    /// The layers' `SquadUnitLink` records: each unit's squad
+    /// ([`crate::links::squad_unit_links`]).
+    pub squad_links: HashMap<u32, u32>,
     /// The child templates spawned with a template, by its name in lower
     /// case: (link name hash, child template)
     /// ([`crate::links::template_children`]).
@@ -380,6 +391,13 @@ pub struct GameData {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`crate::api::template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Templates' `AiBehavior` switches by name in lower case
+    /// ([`crate::api::template_ai_flags`]).
+    pub template_ai_flags: HashMap<String, m2_engine::ai::AiFlags>,
+    /// Placed objects' own `HibernationControl` `Distance` (a layer's
+    /// record for the object), by guid: ahead of its template's (the 360
+    /// looks the record up per object, `Hib_RadiusFor` 0x8227A4D8).
+    pub placed_hibernation: HashMap<u32, u16>,
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -502,6 +520,7 @@ impl GameData {
                     data.template_cash = crate::cash::template_cash(&db);
                     data.template_crushers = crate::crusher::template_crushers(&db);
                     data.template_hibernation = crate::api::template_hibernation(&db);
+                    data.template_ai_flags = crate::api::template_ai_flags(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
                     template_scripts = db.hashes("ObjectScript");
@@ -550,8 +569,20 @@ impl GameData {
                         .map(|c| riders(c))
                         .unwrap_or_default();
                     let placements = layer.placements();
+                    if let Some(c) = layer.component("HibernationControl") {
+                        data.placed_hibernation.extend(
+                            m2_engine::population::hibernation(c)
+                                .into_iter()
+                                .map(|(g, d)| (g, d as u16)),
+                        );
+                    }
                     for (parent, link) in crate::links::physical_links(&layer) {
                         data.physical_links.entry(parent).or_default().push(link);
+                    }
+                    for (unit, squad) in crate::links::squad_unit_links(&layer) {
+                        // A unit's first link: the one a mind's start
+                        // takes (0x822F9F38).
+                        data.squad_links.entry(unit).or_insert(squad);
                     }
                     let mut own = labels_of(layer.component("Label"));
                     for (guid, entity) in layer.names() {
@@ -798,10 +829,13 @@ impl Mission {
             template_labels,
             template_scripts,
             physical_links,
+            squad_links,
             template_children,
             template_cash,
             template_crushers,
             template_hibernation,
+            template_ai_flags,
+            placed_hibernation,
             template_nodes,
             template_names,
             template_drivers,
@@ -833,10 +867,13 @@ impl Mission {
                 .map(|(a, b, r)| ((a.to_ascii_lowercase(), b.to_ascii_lowercase()), r))
                 .collect();
             w.physical_links = physical_links;
+            w.squad_links = squad_links;
             w.template_children = template_children;
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
             w.template_hibernation = template_hibernation;
+            w.template_ai_flags = template_ai_flags;
+            w.placed_hibernation = placed_hibernation;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
@@ -1339,6 +1376,12 @@ impl Mission {
             ),
         });
         self.settle("player joined");
+    }
+
+    /// Whether the game is paused, for the events that pass the game's
+    /// time ([`crate::events::Events::set_game_paused`]).
+    pub fn set_game_paused(&self, paused: bool) {
+        self.events.set_game_paused(paused);
     }
 
     /// Advances game time by `dt` seconds: fires the events that are due
@@ -1955,6 +1998,38 @@ impl Mission {
         self.settle(&format!("t={:.1}, delivered", self.now));
     }
 
+    /// Reports that `guid`'s AI goal ended without a place to arrive at
+    /// (a `PathMove` driven to its end, or given up on): its callbacks run
+    /// with 1 for done or 0 for failed ([`api::goal_ended`]), and what the
+    /// scripts do about it is carried out at once.
+    pub fn goal_ended(&mut self, guid: u32, done: bool) {
+        self.log.push(format!(
+            "t={:.1} {guid:#x}'s goal {}",
+            self.now,
+            if done { "done" } else { "failed" }
+        ));
+        for e in api::goal_ended(&self.world, guid, done) {
+            self.log
+                .push(format!("  goal callback: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, goal ended", self.now));
+    }
+
+    /// Reports that `guid`'s `Follow` role ended for `reason`
+    /// ([`crate::follow_role`]): its callback runs ([`api::role_ended`]),
+    /// and what the scripts do about it is carried out at once.
+    pub fn role_ended(&mut self, guid: u32, reason: &str) {
+        self.log.push(format!(
+            "t={:.1} {guid:#x}'s follow role ends: {reason}",
+            self.now
+        ));
+        for e in api::role_ended(&self.world, self.host.lua(), guid, reason) {
+            self.log
+                .push(format!("  role callback: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, role ended", self.now));
+    }
+
     /// The support catalogue as the scripts hold it now, with her stock
     /// of each item ([`crate::support`]).
     pub fn support_items(&self) -> Vec<crate::support::SupportItem> {
@@ -2150,6 +2225,61 @@ impl Mission {
         // What its template spawns with it: the beacon's light.
         self.spawn_children(guid, what, at);
         guid
+    }
+
+    /// `owner`'s laser is on, its beam ending at `at`: its target object
+    /// goes there, made the first time (`HomingTarget_Spawn` under
+    /// `LaserDesignator_Update` 0x823911F0; `Gun_UpdateTargetMarker`
+    /// 0x82391090 moves it each frame). Its guid.
+    pub fn laser_beam(&mut self, owner: u32, at: [f32; 3]) -> u32 {
+        let mut w = self.world.borrow_mut();
+        let guid = match w.strikes.laser_targets.get(&owner) {
+            Some(&g) => g,
+            None => {
+                let g = w.spawn_guid();
+                w.insert(g, api::Object::new(LASER_TARGET, at));
+                w.strikes.laser_targets.insert(owner, g);
+                g
+            }
+        };
+        if let Some(o) = w.objects.get_mut(&guid) {
+            o.position = at;
+            o.rotation = None;
+        }
+        guid
+    }
+
+    /// `owner`'s laser locked: the callback its designator was handed
+    /// with (`LaserFinished`) runs once, with its data and then the
+    /// target object. Whether there was one.
+    pub fn laser_locked(&mut self, owner: u32) -> bool {
+        let (callback, target) = {
+            let mut w = self.world.borrow_mut();
+            (
+                w.strikes.lasers.remove(&owner),
+                w.strikes.laser_targets.get(&owner).copied(),
+            )
+        };
+        let (Some((f, data)), Some(target)) = (callback, target) else {
+            return false;
+        };
+        let mut args: Vec<mlua::Value> = match data {
+            Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
+            None => Vec::new(),
+        };
+        args.push(crate::events::guid_value(target));
+        if let Err(e) = f.call::<()>(mlua::MultiValue::from_vec(args)) {
+            self.log
+                .push(format!("  laser locked: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, laser locked", self.now));
+        true
+    }
+
+    /// `owner`'s laser was turned off after its lock: the target object
+    /// is let go (its guid cleared; the object stays where it was).
+    pub fn laser_released(&mut self, owner: u32) {
+        self.world.borrow_mut().strikes.laser_targets.remove(&owner);
     }
 
     /// The designator `guid` has lain at `at` its template's time
@@ -2445,6 +2575,30 @@ impl Mission {
             self.log.push(format!("  {e} {template}"));
         }
         true
+    }
+
+    /// A spawner of object `owner`'s sent someone:
+    /// `DangerousBuilding.OccupiedBuildingSpawnCallback(owner)` is called,
+    /// whatever the owner's own script, as the spawners' updates do after
+    /// each spawn (0x82240918, 0x82240FC8, 0x822418A8: the module by its
+    /// hash [`DANGEROUS_BUILDING`], the function by name, the owner its
+    /// one argument). A script error is logged.
+    pub fn spawner_sent(&mut self, owner: u32) {
+        let lua = self.host.lua();
+        let call = lua
+            .globals()
+            .get::<Table>("DangerousBuilding")
+            .and_then(|m| m.get::<Option<Function>>(SPAWN_CALLBACK))
+            .and_then(|f| match f {
+                Some(f) => f.call::<()>(crate::events::guid_value(owner)),
+                None => Ok(()),
+            });
+        if let Err(e) = call {
+            self.log.push(format!(
+                "  DangerousBuilding.{SPAWN_CALLBACK} of {owner:#x}: {}",
+                first_lines(&e.to_string())
+            ));
+        }
     }
 
     /// One of object `guid`'s state machines (`machine`, its name's hash)
@@ -3258,6 +3412,11 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
                     });
                 }
             }
+            // Its squad (`SquadUnitLink`), entered in the squad link table
+            // as it loads (the component's loader 0x823A1918).
+            if let Some(&squad) = w.squad_links.get(&e.guid) {
+                w.squad_units.insert(e.guid, squad);
+            }
             if e.script == Some(FRIENDLY_GATE) {
                 w.gates.insert(e.guid);
             }
@@ -3771,6 +3930,45 @@ mod tests {
         assert!(!w.heli_waves.running(), "the waves stop (0x8223B390)");
         drop(w);
         assert!(!m.answer_retry_load(), "once");
+    }
+
+    /// 0x823911F0: a laser designator's callback (`LaserFinished`,
+    /// handed to `Airstrike.EquipDesignator`) runs once at the lock, with
+    /// its data and then the target object, which follows the beam.
+    #[test]
+    fn a_laser_lock_hands_its_callback_the_target_on_the_beam() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                r#"
+                calls = 0
+                local item = { name = "laser item" }
+                local function finished(self, target)
+                    calls = calls + 1
+                    who = self.name
+                    seen = target
+                    x, y, z = Object.GetPosition(target)
+                end
+                Airstrike.EquipDesignator(Player.GetCharacter(1), "Laser Designator", finished, { item }, false)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = m.laser_beam(PLAYER, [10.0, 1.0, 20.0]);
+        assert_eq!(m.laser_beam(PLAYER, [12.0, 1.0, 21.0]), g, "one target");
+        assert!(m.laser_locked(PLAYER));
+        let lua = m.lua();
+        let get = |n: &str| lua.globals().get::<mlua::Value>(n).unwrap();
+        assert_eq!(lua.globals().get::<u32>("calls").unwrap(), 1);
+        assert_eq!(lua.globals().get::<String>("who").unwrap(), "laser item");
+        assert_eq!(crate::events::as_guid(&get("seen")), Some(g));
+        assert_eq!(lua.globals().get::<f32>("x").unwrap(), 12.0);
+        // Once only; the target keeps following the beam until let go.
+        assert!(!m.laser_locked(PLAYER));
+        m.laser_beam(PLAYER, [30.0, 1.0, 5.0]);
+        assert_eq!(m.world.borrow().objects[&g].position, [30.0, 1.0, 5.0]);
+        m.laser_released(PLAYER);
+        assert_ne!(m.laser_beam(PLAYER, [0.0; 3]), g);
     }
 
     /// An island tree no layer places becomes an object of its template's
@@ -4850,7 +5048,7 @@ mod tests {
         assert_eq!(blip.icon, "pickup_crate_2");
         assert_eq!(blip.colour, [255; 4]);
         assert_eq!((blip.height, blip.near, blip.far), (0.5, 16.0, 20.0));
-        assert_eq!(blip.sizes[0], 48.0);
+        assert_eq!(blip.size, 48.0);
         drop(w);
         m.lua().load("Marker.Remove(h)").exec().unwrap();
         assert!(m.world.borrow().hud.markers.is_empty());
@@ -4964,6 +5162,31 @@ mod tests {
         bb.script_data = Some(3);
         assert!(activate(&lua, &[bb], true).is_empty());
         assert_eq!(lua.globals().get::<u32>("got").unwrap(), 3);
+    }
+
+    // The 360's spawners call the module by its hash, the function by
+    // name (0x820D23F4), with the owner.
+    #[test]
+    fn a_spawn_calls_the_dangerous_building_s_callback() {
+        assert_eq!(
+            m2_assets::name_hash("DangerousBuilding"),
+            DANGEROUS_BUILDING
+        );
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.host
+            .lua()
+            .load("DangerousBuilding = { OccupiedBuildingSpawnCallback = function(g) spawned = g end }")
+            .exec()
+            .unwrap();
+        m.spawner_sent(0x1234);
+        assert!(
+            m.host
+                .lua()
+                .globals()
+                .get::<mlua::Value>("spawned")
+                .unwrap()
+                != mlua::Value::Nil
+        );
     }
 
     #[test]

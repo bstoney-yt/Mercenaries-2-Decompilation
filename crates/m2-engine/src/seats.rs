@@ -328,6 +328,13 @@ pub struct SeatCamera {
     /// `YawInputInertia`, `YawNoInputInertia`; the pitch's the same.
     pub yaw_keep: [f32; 2],
     pub pitch_keep: [f32; 2],
+    /// `TurretName` (+0x58): the `Turret` record whose node the limits
+    /// are about ([`crate::vehicle::VehicleSpec::camera_base`]). From the
+    /// 360 code: the camera factory (0x8243EAC0, at 0x8243F058) looks the
+    /// name up in the vehicle's turret store (0x83652054) and hands the
+    /// camera that record's `BoneYaw`, or its `BonePitch` when it has
+    /// none, which the camera keeps at +0x688.
+    pub turret: Option<u32>,
 }
 
 /// A seat's `SeatParameters` bits the scripts read and the alpha does
@@ -340,11 +347,12 @@ pub struct SeatFlags {
     pub hijack_blocker: bool,
     pub rider_invisible: bool,
     pub rider_vulnerable: bool,
+    /// `bIsPlayerVulnerable` (`SeatParameters` bit 18, 0x40000): a player
+    /// seated here takes damage at all (the damage event 0x822889F8 drops
+    /// any hit on a seated player whose seat lacks it).
+    pub player_vulnerable: bool,
     pub rider_bashable: bool,
     pub stowable: bool,
-    /// `bIsPlayerVulnerable` (bit 18, 0x40000; default off): a player
-    /// riding it can be hurt ([`shields_player`]).
-    pub player_vulnerable: bool,
     /// Its template has a `ControllerLadder` (the store 0x83653518 that
     /// `Vehicle.IsSeatALadder`, 0x82347408, asks).
     pub ladder: bool,
@@ -822,6 +830,49 @@ pub fn ditch_velocity(vehicle_velocity: Vec3, out: Vec3) -> Vec3 {
     vehicle_velocity.normalize_or_zero() * 2.0 + Vec3::Y * 1.5 + out.normalize_or_zero() * 1.5
 }
 
+/// How far up or down an object may go before it is taken away, m
+/// (`Removal_CheckHeight` 0x822569C0: past ±2,048 it goes to the
+/// removal queue 0x8357F9B8, unless the player drives it).
+pub const WORLD_HEIGHT: f32 = 2048.0;
+
+/// Whether height `y` is out of the world ([`WORLD_HEIGHT`]).
+pub fn out_of_world(y: f32) -> bool {
+    !(-WORLD_HEIGHT..=WORLD_HEIGHT).contains(&y)
+}
+
+/// What happens to a rider just out of an entrance, by their height over
+/// the ground under them (`Rider_LeaveEntrance` 0x822A25A0,
+/// `Rider_SnapToGroundOrFall` 0x822A23F8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Leave {
+    /// [`FALL_FROM`] or more over it, or no ground found within
+    /// [`GROUND_REACH`]: a fall begins (event 0x9E33AD21 on the animation
+    /// bus; inferred a fall).
+    Fall,
+    /// Put on the ground, this far down (negative: up out of it).
+    Ground(f32),
+    /// Under [`SNAP_FROM`] over it: left where they are.
+    Stay,
+}
+
+/// A rider this far or more over the ground falls, metres.
+pub const FALL_FROM: f32 = 3.0;
+/// A rider under this over the ground is left there, metres.
+pub const SNAP_FROM: f32 = 0.1;
+/// How far down the ground is looked for, metres (0x822ED5D8).
+pub const GROUND_REACH: f32 = 1000.0;
+
+/// [`Leave`] for a rider `over` metres above the ground under them
+/// (`None`: none found).
+pub fn leave_entrance(over: Option<f32>) -> Leave {
+    match over {
+        None => Leave::Fall,
+        Some(d) if d >= FALL_FROM => Leave::Fall,
+        Some(d) if (0.0..SNAP_FROM).contains(&d) => Leave::Stay,
+        Some(d) => Leave::Ground(d),
+    }
+}
+
 /// Every vehicle template's seats and entrances, by template id.
 pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
     let mut doors = crate::vehicle_door::read(db);
@@ -894,6 +945,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                             pitch: (f("PitchMin")?, f("PitchMax")?),
                             yaw_keep: [f("YawInputInertia")?, f("YawNoInputInertia")?],
                             pitch_keep: [f("PitchInputInertia")?, f("PitchNoInputInertia")?],
+                            turret: nonzero(camera_turret.word(c, h("TurretName"))),
                         })
                     });
                 Some(Seat {
@@ -927,9 +979,9 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                             hijack_blocker: b("bIsHijackBlocker"),
                             rider_invisible: b("bIsRiderInvisible"),
                             rider_vulnerable: b("bIsRiderVulnerable"),
+                            player_vulnerable: b("bIsPlayerVulnerable"),
                             rider_bashable: b("bIsRiderBashable"),
                             stowable: b("bIsStowable"),
-                            player_vulnerable: b("bIsPlayerVulnerable"),
                             ladder: !ladder.of_template(template).is_empty(),
                         }
                     },
@@ -1183,6 +1235,29 @@ mod tests {
     }
 
     use super::*;
+
+    // 0x822569C0: past ±2,048 m it is taken away.
+    #[test]
+    fn an_object_past_2048_m_up_or_down_is_out_of_the_world() {
+        assert!(!out_of_world(0.0));
+        assert!(!out_of_world(2048.0));
+        assert!(!out_of_world(-2048.0));
+        assert!(out_of_world(2048.5));
+        assert!(out_of_world(-3000.0));
+    }
+
+    // 0x822A23F8: 3 m or more over the ground (or none under): a fall;
+    // 0.1 to 3 m, or below it: onto it; under 0.1 m: left.
+    #[test]
+    fn a_rider_out_of_an_entrance_falls_lands_or_stays_by_height() {
+        assert_eq!(leave_entrance(None), Leave::Fall);
+        assert_eq!(leave_entrance(Some(20.0)), Leave::Fall);
+        assert_eq!(leave_entrance(Some(3.0)), Leave::Fall);
+        assert_eq!(leave_entrance(Some(2.9)), Leave::Ground(2.9));
+        assert_eq!(leave_entrance(Some(0.1)), Leave::Ground(0.1));
+        assert_eq!(leave_entrance(Some(0.05)), Leave::Stay);
+        assert_eq!(leave_entrance(Some(-0.3)), Leave::Ground(-0.3));
+    }
 
     const DRIVER_TPL: u32 = 0x8000_63dc;
     const RIGHT_TPL: u32 = 0x8000_63dd;

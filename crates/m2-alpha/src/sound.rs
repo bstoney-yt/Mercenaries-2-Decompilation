@@ -181,7 +181,16 @@ pub enum CategoryChange {
 pub struct GameAudio {
     pub out: AudioOut,
     streams: Option<Arc<Streams>>,
-    music: Option<VoiceId>,
+    /// The music's two decks ([`m2_engine::music_decks`]): their state,
+    /// each one's voice, its decoded stream, a start waiting for its
+    /// stream to decode, and whether its cue loops.
+    decks: m2_engine::music_decks::Decks,
+    music: [Option<VoiceId>; 2],
+    deck_buffers: [Option<SoundBuffer>; 2],
+    deck_start: [Option<f32>; 2],
+    deck_looped: [bool; 2],
+    /// When the decks were last stepped.
+    decks_at: Option<Instant>,
     /// The music stream asked for (by hash) and whether it loops: a
     /// decoded stream that is not it was overtaken and is dropped.
     music_wanted: Option<(u32, bool)>,
@@ -254,8 +263,24 @@ pub struct GameAudio {
     said: (Sender<Spoken>, Receiver<Spoken>),
     /// When each line now playing or decoding ends.
     speaking: Vec<Instant>,
+    /// The barks heard this frame ([`m2_engine::chatter`]).
+    chatter: m2_engine::chatter::Chatter<Bark>,
+    /// Bark lines (by stream) waiting before they may play again.
+    bark_waits: m2_engine::chatter::Waits,
+    /// Chatter lines (by id) waiting before they may play again.
+    line_waits: m2_engine::chatter::Waits,
+    /// The talker slots held ([`m2_engine::chatter::Talkers`]), each with
+    /// the chatter line it played, if one.
+    talkers: m2_engine::chatter::Talkers<Option<crate::npc::LineTag>>,
+    /// Chatter lines whose hold ran out, for [`GameAudio::take_lines_ended`].
+    lines_ended: Vec<crate::npc::LineTag>,
     /// Who the player is: whose voice set their remarks come from.
     pub hero: Hero,
+    /// Her own chatter table ([`GameAudio::set_hero_chatter`]).
+    hero_chatter: Option<m2_assets::chatter::ChatterTable>,
+    /// Her table's lines waiting after being said, until when.
+    hero_waits: HashMap<u32, Instant>,
+    hero_chatter_of: Option<Hero>,
     /// When the hero may speak again.
     quiet_until: Instant,
     /// Scripted lines playing, by the mission's id for them, with when
@@ -275,6 +300,9 @@ pub struct GameAudio {
     /// nothing found for it); keys are read on a thread the first time one
     /// is heard ([`KeySounds::resolve`]).
     keys: HashMap<u32, Option<Arc<KeySounds>>>,
+    /// Each voice group's memory between starts, by (voice set, cue)
+    /// ([`GameAudio::voice_stream`]).
+    voice_memory: HashMap<(u32, u32), m2_assets::voice::VariantMemory>,
     /// The sounds playing on objects ([`GameAudio::object_sound`]): by
     /// object and cue hash, the voice (none for a cue not read yet: it
     /// starts once it is, if still wanted).
@@ -676,10 +704,58 @@ type Spoken = (SoundBuffer, Option<Vec3>, Falloff, f32, Option<u32>);
 pub const VZ_SOLDIERS: [u32; 2] = [0x5078_7bff, 0x467a_aad8];
 pub const CIVILIANS: [u32; 2] = [0x6b0c_3b0b, 0x910e_b574];
 pub const CIVILIAN_WOMEN: [u32; 2] = [0x3a6e_c728, 0xc46b_cecf];
+/// The chatter event and facts her own table answers `remark` with, when
+/// it has one. From samples (each hero's table, read by its keys' name
+/// hashes): `Destroy` sets name the dead (a faction's people, or
+/// `Civilians`) with `Self` as the second key, and one names `Self` alone;
+/// `Damage` sets name `Self` hurt by an `Enemy`; `Hijack` sets name a
+/// vehicle (or any) with `Self` second. Inferred from those keys: her
+/// kill is a `Destroy` of the dead by her, her going down a `Destroy` of
+/// herself, a hit a `Damage` of her by an enemy, getting into a vehicle a
+/// `Hijack`. A wreck isn't mapped: the port keeps no side for a vehicle
+/// to name it by.
+pub fn hero_event(remark: &Remark) -> Option<(u32, m2_engine::chatter_lines::Facts)> {
+    use m2_engine::chatter_lines::{DAMAGE, DESTROY, Facts, HIJACK, TargetWord};
+    let me = vec![TargetWord::Myself.hash()];
+    Some(match remark {
+        Remark::Kill(victim) => (
+            DESTROY,
+            Facts {
+                target: victim.clone(),
+                second: me,
+                ..Facts::default()
+            },
+        ),
+        Remark::Down => (
+            DESTROY,
+            Facts {
+                target: me,
+                ..Facts::default()
+            },
+        ),
+        Remark::Hurt => (
+            DAMAGE,
+            Facts {
+                target: me,
+                second: vec![TargetWord::Enemy.hash()],
+                ..Facts::default()
+            },
+        ),
+        Remark::Vehicle => (
+            HIJACK,
+            Facts {
+                second: me,
+                ..Facts::default()
+            },
+        ),
+        Remark::Wreck => return None,
+    })
+}
+
 /// The hero's lines for what happens to them, by cue (a line, or a group
 /// of variants to pick from) in their voice set ([`Hero::voice_set`]),
 /// chosen by reading their subtitles.
-pub fn hero_cues(hero: Hero, remark: Remark) -> &'static [u32] {
+pub fn hero_cues(hero: Hero, remark: &Remark) -> &'static [u32] {
     match hero {
         Hero::Jennifer => jennifer_cues(remark),
         Hero::Mattias => mattias_cues(remark),
@@ -688,10 +764,10 @@ pub fn hero_cues(hero: Hero, remark: Remark) -> &'static [u32] {
 }
 
 /// Mattias's, in `vo_mattias` (heroes round 03, by their subtitles).
-fn mattias_cues(remark: Remark) -> &'static [u32] {
+fn mattias_cues(remark: &Remark) -> &'static [u32] {
     match remark {
         // Two pairs about dead Venezuelan troops, two said to anyone.
-        Remark::Kill => &[
+        Remark::Kill(_) => &[
             0xfac0_4d90,
             0xe4c2_6985,
             0xdab1_10a6,
@@ -721,9 +797,9 @@ fn mattias_cues(remark: Remark) -> &'static [u32] {
 }
 
 /// Chris's, in `vo_Chris` (heroes round 03, by their subtitles).
-fn chris_cues(remark: Remark) -> &'static [u32] {
+fn chris_cues(remark: &Remark) -> &'static [u32] {
     match remark {
-        Remark::Kill => &[
+        Remark::Kill(_) => &[
             0x5f13_cf48,
             0xc916_b4bd,
             0x6911_a06f,
@@ -752,11 +828,11 @@ fn chris_cues(remark: Remark) -> &'static [u32] {
 }
 
 /// Jennifer's, in `vo_Jen`.
-fn jennifer_cues(remark: Remark) -> &'static [u32] {
+fn jennifer_cues(remark: &Remark) -> &'static [u32] {
     match remark {
         // Two about dead Venezuelan troops (everyone she fights here) and
         // two said to anyone.
-        Remark::Kill => &[0xdcad_44ab, 0x02af_bf14, 0x5157_a743, 0x8eee_b3db],
+        Remark::Kill(_) => &[0xdcad_44ab, 0x02af_bf14, 0x5157_a743, 0x8eee_b3db],
         // There is no line for wrecking a vehicle: one of the kill lines
         // that suits it.
         Remark::Wreck => &[0x8eee_b3db],
@@ -778,19 +854,26 @@ fn jennifer_cues(remark: Remark) -> &'static [u32] {
 }
 /// How often she says something about it (she doesn't remark on every
 /// hit), and the least time between her remarks, seconds.
-fn remark_chance(remark: Remark) -> f32 {
+fn remark_chance(remark: &Remark) -> f32 {
     match remark {
-        Remark::Kill => 0.3,
+        Remark::Kill(_) => 0.3,
         Remark::Wreck | Remark::Vehicle => 0.8,
         Remark::Hurt => 0.3,
         Remark::Down => 1.0,
     }
 }
 const REMARK_GAP: f32 = 10.0;
+/// A bark in the chatter manager's list: a stand-in shout of a voice set,
+/// or a chatter line.
+#[derive(Clone, Debug)]
+enum Bark {
+    Set(u32, Vec3),
+    Line(crate::npc::LinePost),
+}
+
 /// Shouts are the sets' short lines said where the speaker stands.
 const SHOUT_LONGEST: f32 = 3.5;
-/// Most lines said at once.
-const MAX_SPEAKING: usize = 2;
+
 /// How much sooner than its length a scripted line may stop on its own
 /// before it counts as cut off (the mixer's blocks; inferred).
 const LINE_SLACK: Duration = Duration::from_millis(250);
@@ -1385,7 +1468,12 @@ impl GameAudio {
         let mut audio = Self {
             out,
             streams,
-            music: None,
+            decks: Default::default(),
+            music: [None; 2],
+            deck_buffers: [None, None],
+            deck_start: [None; 2],
+            deck_looped: [false; 2],
+            decks_at: None,
             music_wanted: None,
             music_place: None,
             next_track: 0,
@@ -1465,7 +1553,15 @@ impl GameAudio {
             ui_playing: HashMap::new(),
             hushed: HashSet::new(),
             speaking: Vec::new(),
+            chatter: Default::default(),
+            bark_waits: Default::default(),
+            line_waits: Default::default(),
+            talkers: Default::default(),
+            lines_ended: Vec::new(),
             hero: Hero::default(),
+            hero_chatter: None,
+            hero_waits: HashMap::new(),
+            hero_chatter_of: None,
             quiet_until: Instant::now(),
             clip_sounds: None,
             clip_sounds_loading: install.map(|install| {
@@ -1497,6 +1593,7 @@ impl GameAudio {
                 rx
             }),
             keys: HashMap::new(),
+            voice_memory: HashMap::new(),
             on_objects: HashMap::new(),
             key_loads: channel(),
             key_asked: HashSet::new(),
@@ -1649,25 +1746,146 @@ impl GameAudio {
             eprintln!("music: {cue} not found, what plays goes on");
             return;
         }
-        if let Some(id) = self.music.take() {
-            self.out.with(|m| m.stop(id));
-        }
-        self.music_wanted = None;
         let Some((cue, Some((stream, looped)))) = found else {
+            self.stop_music();
             eprintln!("music: stopped");
             return;
         };
-        let hash = self
+        let Some(hash) = self
             .streams
             .as_ref()
             .and_then(|s| s.music.streams.get(stream))
-            .map(|s| s.hash);
-        eprintln!(
-            "music: {cue}, stream {stream}{}",
-            if looped { ", looped" } else { "" }
-        );
-        self.music_wanted = hash.map(|h| (h, looped));
-        self.decode("music", stream);
+            .map(|s| s.hash)
+        else {
+            return;
+        };
+        if self.change_music(hash, looped) {
+            eprintln!(
+                "music: {cue}, stream {stream}{}",
+                if looped { ", looped" } else { "" }
+            );
+            self.decode("music", stream);
+        } else {
+            eprintln!("music: {cue} not taken, both decks busy (as the 360's switch)");
+        }
+    }
+
+    /// Stops both decks at once.
+    fn stop_music(&mut self) {
+        for k in 0..2 {
+            if let Some(id) = self.music[k].take() {
+                self.out.with(|m| m.stop(id));
+            }
+        }
+        self.decks = Default::default();
+        self.deck_buffers = [None, None];
+        self.deck_start = [None; 2];
+        self.music_wanted = None;
+    }
+
+    /// Asks the decks for stream `hash` (0x8282F230): false when both are
+    /// busy and the change is not taken.
+    fn change_music(&mut self, hash: u32, looped: bool) -> bool {
+        let positions = self.deck_positions();
+        let markers = self.streams.as_ref().and_then(|s| s.markers.as_ref());
+        let actions = self.decks.switch(hash, false, positions, markers);
+        if actions.is_empty() {
+            return false;
+        }
+        if let Some(k) = (0..2).find(|&k| self.decks.decks[k].stream == Some(hash)) {
+            self.deck_looped[k] = looped;
+        }
+        self.music_wanted = Some((hash, looped));
+        self.apply_music(actions);
+        true
+    }
+
+    /// Each deck's play position now.
+    fn deck_positions(&mut self) -> [f32; 2] {
+        let voices = self.music;
+        self.out
+            .with(|m| voices.map(|v| v.and_then(|v| m.play_position(v)).unwrap_or(0.0)))
+    }
+
+    /// Plays what the decks ask for on the mixer.
+    fn apply_music(&mut self, actions: Vec<m2_engine::music_decks::Action>) {
+        use m2_engine::music_decks::Action;
+        for a in actions {
+            match a {
+                Action::Load { deck, .. } => {
+                    self.deck_buffers[deck] = None;
+                    self.deck_start[deck] = None;
+                }
+                Action::Start { deck, at } => match self.deck_buffers[deck].clone() {
+                    Some(buffer) => self.start_deck(deck, buffer, at),
+                    None => self.deck_start[deck] = Some(at),
+                },
+                Action::Level { deck, level } => {
+                    if let Some(id) = self.music[deck] {
+                        self.out.with(|m| m.set_gain(id, MUSIC_GAIN * level));
+                    }
+                }
+                Action::Stop { deck } => {
+                    if let Some(id) = self.music[deck].take() {
+                        self.out.with(|m| m.stop(id));
+                    }
+                    self.deck_buffers[deck] = None;
+                    self.deck_start[deck] = None;
+                }
+            }
+        }
+    }
+
+    /// Plays `buffer` on `deck` from `at` seconds, silent (0x8282E3D0).
+    fn start_deck(&mut self, deck: usize, buffer: SoundBuffer, at: f32) {
+        let play = match self.music_place {
+            Some((p, reach)) => Play::at(buffer, p).falloff(radio_falloff(reach)),
+            None => Play::flat(buffer),
+        }
+        .gain(0.0)
+        .category(Category::Music);
+        let play = if self.deck_looped[deck] {
+            play.looped()
+        } else {
+            play
+        };
+        if let Some(old) = self.music[deck].take() {
+            self.out.with(|m| m.stop(old));
+        }
+        let id = self.out.with(|m| {
+            let id = m.play(play);
+            m.seek(id, at);
+            id
+        });
+        self.music[deck] = Some(id);
+        self.deck_start[deck] = None;
+        eprintln!("music: deck {deck} in at {at:.2} s");
+    }
+
+    /// Steps the decks (0x8282E6C8).
+    fn step_music(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .decks_at
+            .replace(now)
+            .map_or(0.0, |t| (now - t).as_secs_f32());
+        let positions = self.deck_positions();
+        let voices = self.music;
+        let pending = self.deck_start;
+        let waiting = self
+            .decks
+            .decks
+            .map(|d| d.state == m2_engine::music_decks::State::Waiting);
+        let mut playing = [false; 2];
+        for k in 0..2 {
+            playing[k] = match voices[k] {
+                Some(v) => self.out.with(|m| m.is_playing(v)),
+                // Its stream still decoding: still to come.
+                None => pending[k].is_some() || waiting[k],
+            };
+        }
+        let actions = self.decks.update(dt, positions, playing);
+        self.apply_music(actions);
     }
 
     /// Plays the interface's sound cue `cue` (`ui_HUD_Objective_New`),
@@ -1722,9 +1940,11 @@ impl GameAudio {
             eprintln!("ui sound: {cue} not found");
             return;
         }
+        // By the cue record's mode ([`KeySounds::start`]).
         let pick = self.random();
-        let i = ((pick * found.sounds.len() as f32) as usize).min(found.sounds.len() - 1);
-        let buffer = found.sounds[i].0.clone();
+        let Some(buffer) = found.start(pick).cloned() else {
+            return;
+        };
         let looped = named_loop(cue);
         eprintln!(
             "ui sound: {cue} ({:.2} s{}, the world's: {})",
@@ -1797,7 +2017,7 @@ impl GameAudio {
             }
         };
         let pick = self.random();
-        let Some(buffer) = found.pick(pick).cloned() else {
+        let Some(buffer) = found.start(pick).cloned() else {
             return;
         };
         let (gain, pitch) = found.started(self.random(), self.random());
@@ -1832,7 +2052,7 @@ impl GameAudio {
         for (guid, key) in waiting {
             self.on_objects.remove(&(guid, key));
             if let (Some(Some(found)), Some(place)) = (self.keys.get(&key).cloned(), at(guid))
-                && let Some(buffer) = found.pick(self.random()).cloned()
+                && let Some(buffer) = found.start(self.random()).cloned()
             {
                 let (gain, pitch) = found.started(self.random(), self.random());
                 let mut play = Play {
@@ -1929,25 +2149,117 @@ impl GameAudio {
         }
     }
 
-    /// Says a short line of voice set `set` where `at` is (`None`: flat,
-    /// the player's own), unless enough people are talking already.
-    pub fn shout(&mut self, set: u32, at: Option<Vec3>) {
-        let now = Instant::now();
-        self.speaking.retain(|end| *end > now);
-        if self.speaking.len() >= MAX_SPEAKING {
-            return;
+    /// A bark of voice set `set` said at `at` with `priority`, heard by
+    /// her at `ear` only within the chatter radius (50 m): it joins the
+    /// frame's list ([`GameAudio::flush_barks`]).
+    pub fn shout(&mut self, set: u32, at: Vec3, ear: Vec3, priority: u8) {
+        self.chatter
+            .add(ear, at, None, priority, Bark::Set(set, at));
+    }
+
+    /// A chatter line posted ([`crate::npc::LinePost`]), heard by her at
+    /// `ear` within its radius: it joins the frame's list.
+    pub fn post_line(&mut self, post: crate::npc::LinePost, ear: Vec3) {
+        let (at, radius, priority) = (post.at, post.radius, post.priority);
+        self.chatter
+            .add(ear, at, Some(radius), priority, Bark::Line(post));
+    }
+
+    /// The frame's barks (`Chatter_Flush` 0x82253FC0): none while a talker
+    /// slot is held; otherwise tried forced first, then by priority, until
+    /// one plays; the rest are dropped. One that plays holds a slot for
+    /// 15 s ([`m2_engine::chatter::HOLD`]). Waits and holds run down by
+    /// `dt`.
+    pub fn flush_barks(&mut self, dt: f32) {
+        self.bark_waits.tick(dt);
+        self.line_waits.tick(dt);
+        let ended = self.talkers.tick(dt);
+        self.lines_ended.extend(ended.into_iter().flatten());
+        let talking = self.talkers.talking();
+        for bark in self.chatter.flush(talking) {
+            let played = match bark {
+                Bark::Set(set, at) => self.bark(set, Some(at)).then_some(None),
+                Bark::Line(post) => {
+                    // The manager's pick, whether a voice then plays it
+                    // or not (no voice banks loaded: an offscreen check).
+                    eprintln!(
+                        "chatter: {} is picked for event {:08x}{}",
+                        post.tag.speaker,
+                        post.tag.event,
+                        if self.voices.is_some() {
+                            ""
+                        } else {
+                            " (no voices loaded)"
+                        }
+                    );
+                    self.play_line(&post).then_some(Some(post.tag))
+                }
+            };
+            if let Some(tag) = played {
+                self.talkers.start(tag);
+                break;
+            }
         }
+    }
+
+    /// The chatter lines whose talker hold ran out since the last call
+    /// ([`crate::npc::People::line_ended`]).
+    pub fn take_lines_ended(&mut self) -> Vec<crate::npc::LineTag> {
+        std::mem::take(&mut self.lines_ended)
+    }
+
+    /// Plays a line of `post`'s sets (`Chatter_TryPlay` 0x82253B70): one
+    /// not waiting ([`m2_engine::chatter_lines::choose`]) whose cue a
+    /// voice set holds; it then waits its own time. Whether one played.
+    /// Inferred: a line whose cue no resident voice set has is passed
+    /// over for the next.
+    fn play_line(&mut self, post: &crate::npc::LinePost) -> bool {
+        let mut tried: Vec<u32> = Vec::new();
+        loop {
+            let waits = self.line_waits.clone();
+            let mut rolls = [0.0f32; 64];
+            for r in &mut rolls {
+                *r = self.random();
+            }
+            let mut k = 0;
+            let Some((id, wait)) = m2_engine::chatter_lines::choose(
+                &post.sets,
+                &|l| waits.waiting(l) || tried.contains(&l),
+                &mut || {
+                    k += 1;
+                    rolls[(k - 1) % rolls.len()]
+                },
+            ) else {
+                return false;
+            };
+            if self.play_cue(id, post.at) {
+                self.line_waits.start(id, wait);
+                eprintln!(
+                    "chatter: {} says {id:08x} for event {:08x}",
+                    post.tag.speaker, post.tag.event
+                );
+                return true;
+            }
+            tried.push(id);
+        }
+    }
+
+    /// Says a short line of voice set `set` where `at` is (`None`: flat),
+    /// one not waiting; whether one was said. The line then waits 5 s
+    /// (the port's stand-in shouts have no chatter record).
+    fn bark(&mut self, set: u32, at: Option<Vec3>) -> bool {
         let Some(voices) = self.voices.clone() else {
-            return;
+            return false;
         };
         let Some(table) = voices.set(set) else {
-            return;
+            return false;
         };
         let lines: Vec<_> = table
             .lines
             .iter()
             .filter(|l| {
                 l.is_positional()
+                    && !self.bark_waits.waiting(l.stream)
                     && voices
                         .index
                         .streams
@@ -1957,7 +2269,7 @@ impl GameAudio {
             .cloned()
             .collect();
         if lines.is_empty() {
-            return;
+            return false;
         }
         let pick = ((self.random() * lines.len() as f32) as usize).min(lines.len() - 1);
         let line = lines[pick].clone();
@@ -1966,66 +2278,117 @@ impl GameAudio {
             far: line.max_distance.max(line.min_distance + 1.0),
             exponent: None,
         };
+        self.bark_waits.start(line.stream, 0.0);
         self.speak(voices, line.stream, at, falloff, line.volume, None);
+        true
     }
 
-    /// A person barks chatter line `cue` where `at` is: the cue is found in
-    /// any resident voice set (from samples, a chatter table's line ids are
-    /// cues of its people's voice set: `VZ Soldier`'s in set 0x467AAAD8),
-    /// one of a group's variants at random; nothing unless fewer than
-    /// [`MAX_SPEAKING`] are talking.
-    pub fn bark_line(&mut self, cue: u32, at: Vec3) {
-        let now = Instant::now();
-        self.speaking.retain(|end| *end > now);
-        if self.speaking.len() >= MAX_SPEAKING {
-            return;
+    /// The stream line or group `cue` of voice set `table` plays for a
+    /// draw of 0 to 1, with its level, near and far distances and whether
+    /// it is heard from where it is said: a line's one stream, a group's
+    /// by its record's mode ([`m2_assets::voice::Group::pick_stream`]: in
+    /// order, at random by weight, or shuffled), remembered per cue
+    /// between starts as the 360's sound engine does.
+    fn voice_stream(
+        &mut self,
+        table: &m2_assets::CueTable,
+        cue: u32,
+        draw: f32,
+    ) -> Option<(u32, f32, f32, f32, bool)> {
+        if let Some(l) = table.lines.iter().find(|l| l.cue == cue) {
+            return Some((
+                l.stream,
+                l.volume,
+                l.min_distance,
+                l.max_distance,
+                l.is_positional(),
+            ));
         }
+        let g = table.groups.iter().find(|g| g.cue == cue)?;
+        let memory = self.voice_memory.entry((table.hash, cue)).or_default();
+        let stream = g.pick_stream(memory, draw)?;
+        // The first few groups with a choice to make, for checking the
+        // modes in play.
+        static VARIANT_LOGS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if g.streams.len() > 1
+            && VARIANT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+        {
+            eprintln!(
+                "sound: voice group {cue:08x} of set {:08x}: {} variants ({:?}), plays stream {stream}",
+                table.hash,
+                g.streams.len(),
+                g.variation
+            );
+        }
+        Some((
+            stream,
+            g.volume,
+            g.min_distance,
+            g.max_distance,
+            g.is_positional(),
+        ))
+    }
+
+    /// Plays cue `cue` where `at` is: found in any resident voice set
+    /// (from samples, a chatter table's line ids are cues of its people's
+    /// voice set: `VZ Soldier`'s in set 0x467AAAD8), one of a group's
+    /// variants at random. Whether it was found.
+    fn play_cue(&mut self, cue: u32, at: Vec3) -> bool {
         let Some(voices) = self.voices.clone() else {
-            return;
+            return false;
         };
-        let Some((streams, volume, near, far)) = voices.sets.iter().find_map(|t| {
-            let (volume, near, far) = t
-                .lines
-                .iter()
-                .find(|l| l.cue == cue)
-                .map(|l| (l.volume, l.min_distance, l.max_distance))
-                .or_else(|| {
-                    t.groups
-                        .iter()
-                        .find(|g| g.cue == cue)
-                        .map(|g| (g.volume, g.min_distance, g.max_distance))
-                })?;
-            Some((t.streams(cue)?, volume, near, far))
+        let draw = self.random();
+        let Some((stream, volume, near, far)) = voices.sets.iter().find_map(|t| {
+            self.voice_stream(t, cue, draw)
+                .map(|(s, v, n, f, _)| (s, v, n, f))
         }) else {
-            return;
+            return false;
         };
-        if streams.is_empty() {
-            return;
-        }
-        let pick = ((self.random() * streams.len() as f32) as usize).min(streams.len() - 1);
         let falloff = Falloff {
             near: near.max(1.0),
             far: far.max(near + 1.0),
             exponent: None,
         };
-        self.speak(voices, streams[pick], Some(at), falloff, volume, None);
+        self.speak(voices, stream, Some(at), falloff, volume, None);
+        true
     }
 
-    /// The hero says something about `remark`, now and then: a cue from
-    /// [`hero_cues`] (one of a group's variants), flat, as their own.
-    /// Returns how long the line lasts, seconds, if one is said (their
-    /// mouth flaps for as long, [`crate::player::Player::speak_for`]).
-    pub fn remark(&mut self, remark: Remark) -> Option<f32> {
+    /// The hero says something about `remark`, now and then: a line of her
+    /// own chatter table ([`hero_event`]: her template's `ChatterSet`, as
+    /// the 360's people bark, `Chatter_TryPlay` 0x82253B70), else, for
+    /// what her table has no event for, a cue from [`hero_cues`]; one of a
+    /// group's variants, flat, as their own. Returns how long the line
+    /// lasts, seconds, if one is said (their mouth flaps for as long,
+    /// [`crate::player::Player::speak_for`]).
+    pub fn remark(&mut self, remark: &Remark) -> Option<f32> {
         let now = Instant::now();
         // Going down cuts in; anything else waits its turn.
-        if (now < self.quiet_until && remark != Remark::Down)
+        if (now < self.quiet_until && *remark != Remark::Down)
             || self.random() >= remark_chance(remark)
         {
             return None;
         }
         let voices = self.voices.clone()?;
         let table = voices.set(self.hero.voice_set())?;
-        let streams: Vec<(u32, f32)> = hero_cues(self.hero, remark)
+        let line = match (self.hero_chatter.clone(), hero_event(remark)) {
+            (Some(chatter), Some((event, facts))) => {
+                let sets = m2_engine::chatter_lines::matching(&chatter, event, &facts);
+                let waits = self.hero_waits.clone();
+                let waiting = move |id: u32| waits.get(&id).is_some_and(|until| *until > now);
+                let (id, wait) =
+                    m2_engine::chatter_lines::choose(&sets, &waiting, &mut || self.random())?;
+                self.hero_waits
+                    .insert(id, now + Duration::from_secs_f32(wait.max(0.0)));
+                eprintln!(
+                    "voice: {} says line {id:08x} of her table for {remark:?}",
+                    self.hero
+                );
+                vec![id]
+            }
+            _ => hero_cues(self.hero, remark).to_vec(),
+        };
+        let streams: Vec<(u32, f32)> = line
             .iter()
             .filter_map(|&cue| {
                 let volume = table
@@ -2054,6 +2417,23 @@ impl GameAudio {
         Some(seconds)
     }
 
+    /// Her own chatter table (her hero template's `ChatterSet`), for her
+    /// remarks.
+    pub fn set_hero_chatter(
+        &mut self,
+        hero: Hero,
+        table: Option<m2_assets::chatter::ChatterTable>,
+    ) {
+        self.hero_chatter = table;
+        self.hero_chatter_of = Some(hero);
+        self.hero_waits.clear();
+    }
+
+    /// Which hero's chatter table [`Self::set_hero_chatter`] last took.
+    pub fn hero_chatter_of(&self) -> Option<Hero> {
+        self.hero_chatter_of
+    }
+
     /// Plays the scripts' line `cue` (`Fiona-In-Mission-Contract-Vz01-146`,
     /// found by its name hash in any voice set) as line `id`: flat, or
     /// where `at` is if the line is heard from where it is said. Returns
@@ -2069,25 +2449,11 @@ impl GameAudio {
             return self.say_from_bank(id, cue, hash, at);
         }
         let voices = self.voices.clone()?;
-        let (streams, volume, near, far, positional) = voices.sets.iter().find_map(|t| {
-            let (volume, near, far, positional) = t
-                .lines
-                .iter()
-                .find(|l| l.cue == hash)
-                .map(|l| (l.volume, l.min_distance, l.max_distance, l.is_positional()))
-                .or_else(|| {
-                    t.groups
-                        .iter()
-                        .find(|g| g.cue == hash)
-                        .map(|g| (g.volume, g.min_distance, g.max_distance, g.is_positional()))
-                })?;
-            Some((t.streams(hash)?, volume, near, far, positional))
-        })?;
-        if streams.is_empty() {
-            return None;
-        }
-        let pick = ((self.random() * streams.len() as f32) as usize).min(streams.len() - 1);
-        let stream = streams[pick];
+        let draw = self.random();
+        let (stream, volume, near, far, positional) = voices
+            .sets
+            .iter()
+            .find_map(|t| self.voice_stream(t, hash, draw))?;
         let seconds = voices.index.streams.get(stream as usize)?.seconds();
         let falloff = Falloff {
             near: near.max(1.0),
@@ -2119,11 +2485,13 @@ impl GameAudio {
     /// read has it.
     fn say_from_bank(&mut self, id: u32, cue: &str, hash: u32, at: Option<Vec3>) -> Option<f32> {
         self.take_voice_banks();
-        let Some((bank, sounds, volume, near, far, positional)) =
+        let draw = self.random();
+        let memory = &mut self.voice_memory;
+        let Some((bank, buffer, volume, near, far, positional)) =
             self.voice_banks.values().find_map(|b| {
-                let (sounds, volume, near, far, positional) = b.line(hash)?;
-                let sounds: Vec<SoundBuffer> = sounds.into_iter().cloned().collect();
-                Some((b.name.clone(), sounds, volume, near, far, positional))
+                // A group's take by its record's mode ([`VoiceBank::take`]).
+                let (sound, volume, near, far, positional) = b.take(hash, memory, draw)?;
+                Some((b.name.clone(), sound.clone(), volume, near, far, positional))
             })
         else {
             eprintln!(
@@ -2133,8 +2501,6 @@ impl GameAudio {
             );
             return None;
         };
-        let pick = ((self.random() * sounds.len() as f32) as usize).min(sounds.len() - 1);
-        let buffer = sounds[pick].clone();
         let seconds = buffer.seconds();
         let now = Instant::now();
         self.quiet_until = self
@@ -3744,8 +4110,8 @@ impl GameAudio {
 
     /// Starts the next music track, or stops the music.
     pub fn toggle_music(&mut self) {
-        if let Some(id) = self.music.take() {
-            self.out.with(|m| m.stop(id));
+        if self.music.iter().any(Option::is_some) {
+            self.stop_music();
             return;
         }
         let Some(count) = self.streams.as_ref().map(|s| s.music.streams.len()) else {
@@ -3756,13 +4122,18 @@ impl GameAudio {
         }
         let track = self.next_track % count;
         self.next_track += 1;
-        self.music_wanted = self
+        let Some(hash) = self
             .streams
             .as_ref()
             .and_then(|s| s.music.streams.get(track))
-            .map(|s| (s.hash, false));
-        eprintln!("music: track {track} of {count}");
-        self.decode("music", track);
+            .map(|s| s.hash)
+        else {
+            return;
+        };
+        if self.change_music(hash, false) {
+            eprintln!("music: track {track} of {count}");
+            self.decode("music", track);
+        }
     }
 
     /// Starts what finished decoding and moves the listener.
@@ -3822,21 +4193,20 @@ impl GameAudio {
                     continue;
                 }
                 self.music_wanted = None;
-                let play = match self.music_place {
-                    Some((at, reach)) => Play::at(buffer, at).falloff(radio_falloff(reach)),
-                    None => Play::flat(buffer),
+                // The deck it was asked for keeps it, and starts if its
+                // start came while it decoded.
+                if let Some(k) = (0..2).find(|&k| self.decks.decks[k].stream == Some(hash)) {
+                    self.deck_looped[k] = looped;
+                    self.deck_buffers[k] = Some(buffer.clone());
+                    if let Some(at) = self.deck_start[k] {
+                        self.start_deck(k, buffer, at);
+                    }
                 }
-                .gain(MUSIC_GAIN)
-                .category(Category::Music);
-                let play = if looped { play.looped() } else { play };
-                if let Some(old) = self.music.take() {
-                    self.out.with(|m| m.stop(old));
-                }
-                self.music = Some(self.out.with(|m| m.play(play)));
                 continue;
             }
             self.bed_decoded(buffer);
         }
+        self.step_music();
         // Locked, the listener stays where it was (from the 360 code,
         // the listener's update 0x8236D4D8: the camera's place is taken
         // only while the lock, the manager's byte at +0x50, is clear).
@@ -4145,6 +4515,7 @@ mod tests {
             exponent: 1.0,
             envelope: None,
             variants: vec![(table, stream, 1.0)],
+            variation: m2_assets::voice::Variation::Single,
         };
         m2_assets::CueTable {
             hash: table,
@@ -4156,6 +4527,7 @@ mod tests {
                 min_distance: 10.0,
                 max_distance: 1000.0,
                 streams: vec![(89, 1.0)],
+                variation: m2_assets::voice::Variation::Random,
             }],
             records: vec![
                 record("", 0),
@@ -4205,5 +4577,62 @@ mod tests {
         assert_eq!((b.hash, looped), (89, false));
         assert!(ui.find("ui_signal_ding_up").is_none());
         assert!(named_loop("sfx_survival_lp") && !named_loop("ui_HUD_Objective_New"));
+    }
+    #[test]
+    fn her_remarks_find_her_tables_sets_by_their_keys() {
+        use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
+        use m2_engine::chatter_lines::{DAMAGE, DESTROY, TargetWord, faction_word, matching};
+        let me = TargetWord::Myself.hash();
+        let vz = faction_word("VZ").unwrap();
+        let line = |id| ChatterLine {
+            id,
+            weight: 1.0,
+            missions: [0; 3],
+            flags: 0x10,
+            second: 100.0,
+        };
+        let set = |keys: [u32; 6], id| ChatterSet {
+            keys,
+            lines: vec![line(id)],
+        };
+        // As in each hero's table: a VZ soldier killed by her, a civilian
+        // killed by her, her own death, a hit on her by an enemy.
+        let table = ChatterTable {
+            version: 3,
+            sets: vec![
+                set([DESTROY, vz, me, NO_KEY, NO_KEY, NO_KEY], 1),
+                set(
+                    [
+                        DESTROY,
+                        TargetWord::Civilians.hash(),
+                        me,
+                        NO_KEY,
+                        NO_KEY,
+                        NO_KEY,
+                    ],
+                    2,
+                ),
+                set([DESTROY, me, NO_KEY, NO_KEY, NO_KEY, NO_KEY], 3),
+                set(
+                    [DAMAGE, me, TargetWord::Enemy.hash(), NO_KEY, NO_KEY, NO_KEY],
+                    4,
+                ),
+            ],
+        };
+        let ids = |r: &Remark| {
+            let (event, facts) = hero_event(r).unwrap();
+            matching(&table, event, &facts)
+                .iter()
+                .map(|s| s.lines[0].id)
+                .collect::<Vec<_>>()
+        };
+        let vz_soldier = vec![TargetWord::Soldier.hash(), vz];
+        assert_eq!(ids(&Remark::Kill(vz_soldier)), [1]);
+        assert_eq!(ids(&Remark::Kill(vec![TargetWord::Civilians.hash()])), [2]);
+        assert_eq!(ids(&Remark::Down), [3]);
+        assert_eq!(ids(&Remark::Hurt), [4]);
+        // A kill with nobody known answers no set.
+        assert!(ids(&Remark::Kill(Vec::new())).is_empty());
+        assert!(hero_event(&Remark::Wreck).is_none());
     }
 }

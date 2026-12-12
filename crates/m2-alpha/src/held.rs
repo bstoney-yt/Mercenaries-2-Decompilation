@@ -116,6 +116,10 @@ pub struct Held {
     /// [`m2_engine::stagger::Direction`]: the `Upright` `StaggerShort`,
     /// `StaggerInPlace` and `StaggerLong` rows of each `DamageDirection`.
     pub staggers: [[Option<usize>; 4]; 3],
+    /// Whether each stagger's row is `Driven` (its clip moving her): the
+    /// `StaggerLong` rows are, `gravity`
+    /// ([`m2_assets::animation_table::action_driven_hurt`]).
+    pub staggers_driven: [[table::Driven; 4]; 3],
 }
 
 /// The upright locomotion node's second idle: entry 12 of its handle
@@ -188,6 +192,12 @@ pub struct Moves {
     /// How the grab and the hold lie over her legs (their `Upright` rows:
     /// `UpperBody` over 0x7467CD6E).
     pub grab_layers: Option<std::sync::Arc<m2_engine::partition::Layering>>,
+    /// `Carrying` `Pickup` and `Drop`: lifting someone onto her shoulder
+    /// and putting them down. Both rows are `Driven` `true`
+    /// ([`m2_assets::animation_table::action_driven`]): the clip's root
+    /// moves her ([`crate::player::Player::start_driven`]).
+    pub carry_pickup: Option<usize>,
+    pub carry_drop: Option<usize>,
     /// The human state table, if the archive has it: which stance and
     /// action each message leads to ([`m2_engine::human_state`]).
     pub states: Option<std::sync::Arc<m2_assets::human_states::HumanStates>>,
@@ -528,12 +538,17 @@ pub fn resolve(
                 table::handle_clip_in_use(t, h, who, class, (table::GRENADE, C4_DETONATOR), fits)?;
             index(p.clip)
         });
+        let staggers_driven = m2_engine::stagger::Stagger::ALL.map(|s| {
+            m2_engine::stagger::Direction::ALL
+                .map(|d| table::action_driven_hurt(actions, "Upright", s.name(), Some(d.hash())))
+        });
         held.push(Held {
             grab,
             hold,
             detonate,
             windup,
             staggers,
+            staggers_driven,
             settled: by_handle(SETTLED_HANDLE),
             fidget: by_handle(m2_assets::name_hash(FIDGET_HANDLE)),
             sweeps,
@@ -598,6 +613,12 @@ pub fn resolve(
                 m2_engine::partition::Layering::new(&rig.skeleton, a, l, driven)
             })
             .map(std::sync::Arc::new),
+        carry_pickup: table::action_handle(actions, "Carrying", "Pickup")
+            .and_then(|h| table::handle_clip(t, h, who, table::RIFLE, fits))
+            .and_then(|p| index(p.clip)),
+        carry_drop: table::action_handle(actions, "Carrying", "Drop")
+            .and_then(|h| table::handle_clip(t, h, who, table::RIFLE, fits))
+            .and_then(|p| index(p.clip)),
         states: None,
     }
 }
@@ -650,6 +671,8 @@ pub(crate) mod tests {
             bash_layers: None,
             detonate_layers: None,
             grab_layers: None,
+            carry_pickup: None,
+            carry_drop: None,
             states: None,
         }
     }

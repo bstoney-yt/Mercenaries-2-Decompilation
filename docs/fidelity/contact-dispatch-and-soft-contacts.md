@@ -124,7 +124,14 @@ profiler tags. Those tags name the property types (From the 360 code):
   car's side and 2.0 (0x820C77A4) on the prop's side. Inferred, by the
   same reading as `FakeMass`, where a side's factor scales that body's
   inverse mass: the car feels a physics-actor prop at half its mass.
-  Not ported (the Rapier solver has no per-contact mass scale).
+  Traced (2026-12-11): the listener 0x8219B038 puts it on every contact
+  with another object's body unless that body's +0xD8 is 6 or 7
+  (inferred: Havok's thin-box and character motions) or its owner
+  (property 0x2001) is a car (vtable +0xE0 = 2, the PIT path).
+  Ported as a correction after Rapier's solve (`physics.rs`
+  `change_masses_at_cars`, `mass_changed`): linear normal impulse
+  only, invented; friction and spin stay as Rapier solved them. An
+  80 kg crate hit at 6 m/s: 5.43 m/s top without, 5.61 with.
 - Still unread: how the solver turns 0.003 and 10.0 into a soft
   response. The solver's constraint build is vector code. I searched
   0x82600000-0x82700000 for compares with 0x17: the 22 hits are either
@@ -217,9 +224,35 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
   at a hedge as at a wall stays. Inferred: that the proxy's surface
   solve reads no per-layer softness (no other reader of layer 19 was
   found).
-- **Leaves' impacts (0x82176830, inferred to be a world collision
-  listener that records impact events in a list, 0x826191F0, entries
-  of 0x30).** For a contact whose other body is on layer 19, it adds
+- **Leaves' impacts (0x82176830, which records entries of 0x30 in its
+  own list at +0x10/+0x14 through 0x826191F0).** 2026-12-11: its
+  vtable (0x820C8040; 0x82176830 at +0x28) also holds 0x82175CF8,
+  whose callee 0x8217E9D8 runs the character proxy's step (tags
+  `StUpdateManifold`, `StSlexMove`). Inferred: 0x82176830 is the
+  proxy's contact-added callback, not a world listener, which would
+  undo "neither caller is on the proxy's path" above. Its last step
+  (0x826191F0) takes any contact whose other object is of type 1 (with
+  +0x224 set) or has property 0x2005 (a layer-22 box), not only leaves.
+  **Its reader (2026-12-12):** the list is the proxy's own point
+  collector. The proxy step 0x8217E9D8 empties two collectors (its
+  owner's +0x3E8 and +0x3EC: count +0x14 to 0, early-out +4 to 1.0),
+  fills them with the step's world query 0x8217E3B0 (from the owner's
+  +0x90), then, when the first holds points, sorts them (0x826192D8,
+  a quicksort 0x82619320 over the 0x30-byte entries) and adds them to
+  the proxy's manifold (0x8268DFA8), before its manifold update (vtable
+  +0xC, `StUpdateManifold`). 0x826191F0 is that collector's grow-and-
+  append (the array at +0x10, count +0x14, capacity +0x18); its other
+  reference is a vtable slot (0x820C7F9C), no second reader. So the
+  list is the surfaces the proxy stands and slides on, and 0x82176830
+  is the filter on what joins it: nothing on a trigger (no property
+  0x2001), nothing on a body flagged +0x131, and, for a movable body
+  whose mass test (0x82178FB0) passes, at most 33 pushes a step
+  (+0x1A4 over 0x20) handed to the character (0x82179060, 0x8217DD68,
+  0x82178AD8) instead of joining the list. The alpha's character
+  controller collects its own contacts the same way (every surface the
+  filter lets through stops it), so nothing is left to read back.
+  Not ported: the 33-a-step cap on pushed bodies (the alpha's person
+  pushes no bodies through its proxy). Earlier reading: For a contact whose other body is on layer 19, it adds
   the contact's vector to a running sum (+0x1D4). It records an
   impact event only when the speed into the contact is over 3 m/s
   (0x820C7A20), with the excess over 3 as its strength. Not ported:
@@ -231,11 +264,19 @@ The gaps are VMX128 load and store forms (`lvx128` `0x1xxxx0C3`,
 2. Bodies that report contacts: make their contact points soft (0.003,
    10.0). The rule is decoded (above), and the bodies are leaves (layer
    19). Ported for vehicles (#1155). A person's proxy has none
-   (above). Layers 0 and 22 are not ported. The 2026-12-05 pass named the property family.
-2a. Car against a physics-actor prop: mass changer 1.0 (car) / 2.0
-   (prop), Inferred as the prop felt at half its mass. Port once the
-   physics has a per-contact mass scale (the same need as `FakeMass`
-   on real bodies, GAPS P7).
+   (above). Layer 22 (2026-12-11): its one maker found is 0x82154D60,
+   called by 0x82404728 with 0x16: a box round an object's place
+   (its size from a tunable), tagged with property 0x2005 and listed
+   at 0x83656B0C. Inferred: a phantom, which makes no contact
+   constraint, so no soft contact; nothing to port. Layer 0 is a
+   shape with flag bit 4 on any body (0x8216C308). From samples
+   (`bodylayers` over all 6,126 templates' models): no shape has flag
+   bit 4 (the flags found are 0, 3, 5, 7, 8, 0x23, 0x25, 0x27, 0x28 and
+   0x60), so no template body is on layer 0 and there is nothing to
+   port for it. Terrain and other world statics were not counted. The 2026-12-05 pass named the property family.
+2a. Car against a loose body: mass changer 1.0 (car) / 2.0 (body),
+   inferred as the body felt at half its mass. Ported (above), as a
+   linear correction after the solve.
 3. Trailer ease-back: the armed static is ported (`physics.rs`
    `ease_axles`: 0.9, 0.5 if the first wheel brakes, 0 for good after the
    first falling coefficient). Still to do: run the parked-settle check

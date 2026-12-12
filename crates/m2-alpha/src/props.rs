@@ -186,6 +186,10 @@ pub struct Props {
     pub whole_models: bool,
     /// Each shown prop's quality band, as last worked out.
     bands: HashMap<u32, u8>,
+    /// The scripts' quality references (`Object.AddQualityRef`): the
+    /// finest level each held object's model is held at
+    /// ([`Self::set_quality_holds`]).
+    holds: HashMap<u32, u8>,
     /// The level each loaded model was read at.
     levels: HashMap<u32, u8>,
     /// The level the props of each model ask for (the finest of theirs)
@@ -261,6 +265,11 @@ pub struct Props {
     /// How hard a blast pushes a part sent off as each template, by name
     /// hash (its `ExplosionFudge`).
     pub debris_fudges: HashMap<u32, f32>,
+    /// Each template's `Crusher` `DamageModifier`, by id and by name hash
+    /// ([`m2_engine::crush`]).
+    pub crushers: (HashMap<u32, f32>, HashMap<u32, f32>),
+    /// The template each part sent off goes as, by its body (name hash).
+    sent_as: HashMap<DebrisId, u32>,
     /// The parts sent off and flying or lying, by entity: (the part's
     /// node, its piece in [`SentOff`] order, its body).
     sent: HashMap<u32, Vec<(u16, usize, DebrisId)>>,
@@ -2751,7 +2760,12 @@ impl Props {
             if d > reach {
                 continue;
             }
-            let level = quality_level(band).unwrap_or(3);
+            // A model the scripts hold at a level is read at least that
+            // finely (from the 360 code: `Object.AddQualityRef` adds a
+            // level reference to the object's model, 0x82333050).
+            let level = quality_level(band)
+                .unwrap_or(3)
+                .min(self.holds.get(&e).copied().unwrap_or(3));
             wanted
                 .entry(p.model)
                 .and_modify(|w| *w = (w.0.min(level), w.1.min(d)))
@@ -2759,6 +2773,16 @@ impl Props {
         }
         self.bands = bands;
         wanted
+    }
+
+    /// The scripts' quality references now: `(object, level)` pairs; an
+    /// object held more than once takes the finest.
+    pub fn set_quality_holds(&mut self, holds: impl IntoIterator<Item = (u32, u8)>) {
+        self.holds.clear();
+        for (e, level) in holds {
+            let h = self.holds.entry(e).or_insert(level);
+            *h = (*h).min(level);
+        }
     }
 
     /// Asks the loaders again for loaded models whose props now ask for
@@ -3381,8 +3405,41 @@ impl Props {
                 }
             );
             self.sent.entry(e).or_default().push((node, i, id));
+            self.sent_as.insert(id, made);
             self.changed();
         }
+    }
+
+    /// The `Crusher` `DamageModifier` of the template loose body `body`
+    /// goes as, if a prop's and that template carries one
+    /// ([`m2_engine::crush`]; from #743):
+    ///
+    /// - a part its states sent off: the template its `CreateObject`
+    ///   names (the object's `OSMParameter` of that key, else the
+    ///   template so named);
+    /// - a piece of a prop broken apart all at once: the prop's
+    ///   `DebrisTemplate` (inferred: what its state machine makes its
+    ///   debris as);
+    /// - a prop knocked loose whole: its own template (it is the object
+    ///   itself, moving).
+    pub fn crusher_of(&self, body: DebrisId) -> Option<f32> {
+        let (by_id, by_name) = &self.crushers;
+        if let Some(made) = self.sent_as.get(&body) {
+            return by_name.get(made).copied();
+        }
+        let template = |e: &u32| self.shown.get(e).map(|p| p.template);
+        if let Some((e, _)) = self.broken.iter().find(|(_, v)| v.contains(&body)) {
+            let debris = m2_assets::model::DEBRIS_TEMPLATE;
+            let made = template(e)
+                .and_then(|t| self.create_keys.get(&t))
+                .and_then(|o| o.iter().find(|x| x.0 == debris))
+                .map_or(debris, |x| x.1);
+            return by_name.get(&made).copied();
+        }
+        self.knocked
+            .iter()
+            .find(|(_, v)| v.contains(&body))
+            .and_then(|(e, _)| by_id.get(&template(e)?).copied())
     }
 
     /// The parts' states applied since last asked
@@ -4221,6 +4278,12 @@ mod tests {
         // Going away it keeps its band 7 m past the edge.
         assert_eq!(props.band_levels(Vec3::new(-25.0, 0.0, 0.0))[&7].0, 1);
         assert_eq!(props.band_levels(Vec3::new(-30.0, 0.0, 0.0))[&7].0, 2);
+        // The scripts hold prop 3's model at level 0 (`Object.AddQualityRef`):
+        // read finest though it stands at 500 m; released, coarse again.
+        props.set_quality_holds([(3, 0), (3, 2)]);
+        assert_eq!(props.band_levels(Vec3::ZERO)[&8].0, 0);
+        props.set_quality_holds([]);
+        assert_eq!(props.band_levels(Vec3::ZERO)[&8].0, 3);
 
         // Loaded at other levels: 7 read whole, 8 whole but in play.
         let (ask, asked) = std::sync::mpsc::channel();

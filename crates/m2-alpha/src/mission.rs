@@ -41,6 +41,7 @@ use m2_engine::{
 };
 use m2_game::api::{Camera, Command, VISIBLE_RANGE};
 use m2_game::events::World as _;
+use m2_game::follow_role::FollowStep;
 use m2_game::hud::ObjectiveMessage;
 use m2_game::layers::LayerOp;
 use m2_game::mission::{GameData, Mission, PLAYER};
@@ -238,6 +239,14 @@ pub struct MarkerView {
     /// Its size as the scripts ask (the call's first size, 32 in the first
     /// contract's).
     pub size: f32,
+    /// Its edge distance, metres (-1: never held on the screen's edge;
+    /// [`crate::blip::place`]).
+    pub edge: f32,
+    /// Its group, of which only the nearest few are drawn
+    /// ([`crate::blip::within_limit`]).
+    pub group: Option<String>,
+    /// Its pulse's colour while it pulses (`Marker.Pulse`).
+    pub pulse: Option<[u8; 3]>,
 }
 
 impl MarkerView {
@@ -284,18 +293,33 @@ pub struct Trespass {
 
 /// The radios ([`m2_engine::music_source`]): within a radio's reach (one
 /// whose layer is in and whose playlist the scripts filled) its playlist
-/// plays over the score, a song per visit in the playlist's order; out of
-/// reach the score comes back. Invented: the song per visit (the engine's
-/// own playlist order and its blend are not read) and the cut from the
-/// score to it.
+/// plays over the score, a song per visit; out of reach the score comes
+/// back. The song is a random one of the playlist, never the one just
+/// played (audio research, docs/fidelity/audio-system.md). Invented: how
+/// the draw skips the last song (here one draw over the others), the song
+/// per visit, and the cut from the score to it.
 #[derive(Debug, Default)]
 struct Radio {
     /// The score's cue as the scripts last set it.
     score: Option<String>,
     /// The radio playing over it (its entity, cue, place and reach).
     playing: Option<(u32, String, Vec3, f32)>,
-    /// How many radio songs started.
-    turn: usize,
+    /// The random numbers the song draw takes (the engine's generator).
+    seed: u32,
+    /// The song last started, which the next draw leaves out.
+    last: Option<String>,
+}
+
+/// Song `k` of `len` drawn by `random`, never `last` (when there is
+/// another).
+fn draw_song(len: usize, last: Option<usize>, random: u32) -> usize {
+    match last.filter(|&l| l < len && len > 1) {
+        Some(l) => {
+            let k = random as usize % (len - 1);
+            if k >= l { k + 1 } else { k }
+        }
+        None => random as usize % len.max(1),
+    }
 }
 
 impl Radio {
@@ -319,8 +343,16 @@ impl Radio {
                 if list.is_empty() {
                     return None;
                 }
-                let cue = list[self.turn % list.len()].clone();
-                self.turn += 1;
+                self.seed = self
+                    .seed
+                    .wrapping_mul(0x0019_660d)
+                    .wrapping_add(0x3c6e_f35f);
+                let last = self
+                    .last
+                    .as_ref()
+                    .and_then(|l| list.iter().position(|c| c == l));
+                let cue = list[draw_song(list.len(), last, self.seed >> 16)].clone();
+                self.last = Some(cue.clone());
                 eprintln!(
                     "mission: radio {:#x} at {:.0} plays {cue} ({} in its playlist)",
                     s.entity,
@@ -1655,6 +1687,15 @@ impl MissionLink {
         }
     }
 
+    /// Whether the scripts asked to leave play since the last call
+    /// (`Pg.ResetSingletonDone`, from `vz`'s quit to the front end).
+    pub fn take_leave_play(&mut self) -> bool {
+        let State::Running(m) = &mut self.state else {
+            return false;
+        };
+        std::mem::take(&mut m.world().borrow_mut().misc.singleton_done)
+    }
+
     /// The saves the scripts asked for since the last call, by slot
     /// ([`Command::Save`]).
     pub fn take_saves(&mut self) -> Vec<String> {
@@ -2480,6 +2521,13 @@ impl MissionLink {
             State::Running(m) => self.marker_models(&m.world().borrow()),
             _ => Vec::new(),
         };
+        // The scripts' quality references, for the props' levels.
+        if let State::Running(m) = &self.state {
+            let w = m.world().borrow();
+            game.scene
+                .props
+                .set_quality_holds(w.quality_refs.values().copied());
+        }
         if let Some((_, _, age)) = &mut self.message {
             *age += dt;
         }
@@ -2516,6 +2564,8 @@ impl MissionLink {
         let State::Running(mission) = &mut self.state else {
             return;
         };
+        // Who can't wake yet: those whose models are still to come in.
+        mission.world().borrow_mut().unready = game.scene.unready_guids();
         // `Graphics.Effect.CameraFade`'s constants, for the particles.
         if let Some(p) = game.scene.particles.as_mut() {
             let mut w = mission.world().borrow_mut();
@@ -2535,7 +2585,13 @@ impl MissionLink {
                 ask.params, ask.seconds
             );
         }
-        game.focus.step(dt, m2_engine::camera_focus::OWN);
+        // Through the binoculars or a scope the camera's own focus is the
+        // binocular camera's (0x824BF700).
+        game.binocular_rays();
+        let own = game
+            .binocular_lens_focus()
+            .unwrap_or(m2_engine::camera_focus::OWN);
+        game.focus.step(dt, own);
         // `Graphics.Camera.SetFovParams`, `SetNearFar` and their restores
         // for the first view: a new call starts that set's blend, and both
         // run on every tick (0x824B8208).
@@ -2852,6 +2908,55 @@ impl MissionLink {
         for (spawn, at) in game.scene.people.take_route_ends() {
             mission.arrived(spawn, at.to_array());
         }
+        // Vehicles the scripts sent along a path drove it to its end, or
+        // gave up past the goal's `Timeout` ([`crate::paths`]).
+        for (by, done) in game.paths.take_ended() {
+            mission.goal_ended(by, done);
+        }
+        // Those with a `Follow` role on her (0x822D12A8): they give it up
+        // past its `MaxDistance` (or when she is gone), get into her
+        // vehicle and out of it when she is on foot.
+        let her = game.scene.player.as_ref().map(|p| {
+            let at = p
+                .driving
+                .and_then(|i| game.scene.vehicles.get(i)?.id)
+                .zip(game.scene.world.as_ref())
+                .and_then(|(id, w)| w.physics.vehicle_transform(id))
+                .map_or(p.character.position, |m| m.w_axis.truncate());
+            (at, p.driving.is_some())
+        });
+        for (guid, step) in game.scene.people.follow_steps(her) {
+            let at = her.map_or(Vec3::ZERO, |h| h.0);
+            match step {
+                FollowStep::End(why) => {
+                    eprintln!("people: {guid:08x} gives up following her: {why}");
+                    game.scene.people.follow(guid, None, None);
+                    mission.role_ended(guid, why);
+                }
+                FollowStep::GetIn | FollowStep::GetOut(_) => {
+                    let entering = step == FollowStep::GetIn;
+                    if let Some(world) = &mut game.scene.world
+                        && game
+                            .scene
+                            .people
+                            .board(&mut world.physics, guid, entering, at)
+                    {
+                        eprintln!(
+                            "people: {guid:08x} {} her vehicle, following her",
+                            if entering { "gets into" } else { "gets out of" }
+                        );
+                        if !entering
+                            && !is_spawn(world, guid)
+                            && let Some((template, model)) =
+                                scripted_person(mission, &world.index.template_db, guid)
+                        {
+                            game.scene.people.bring_scripted(guid, &template, model, at);
+                        }
+                    }
+                }
+                FollowStep::Stay | FollowStep::MoveTo(_) => {}
+            }
+        }
         if let Some((to, at)) = self.vehicles.player_goal
             && game.scene.player.as_ref().is_some_and(|p| {
                 p.driving.is_none() && p.character.position.distance(at) < GOAL_REACH
@@ -3009,6 +3114,11 @@ impl MissionLink {
                         );
                     } else if text.eq_ignore_ascii_case("[ContextAction.Carry]") && n.carry(true) {
                         eprintln!("mission: she picks {g:#x} up");
+                        // `Carrying` `Pickup`: a driven action.
+                        if let Some(p) = game.scene.player.as_mut() {
+                            let clip = p.moves.carry_pickup;
+                            p.start_driven(clip, false);
+                        }
                     }
                 }
             }
@@ -3056,9 +3166,33 @@ impl MissionLink {
             mission.seat_in(g, heli);
         }
         lap.mark("scripts: carry");
-        // Keyed actions run out: `HumanActionComplete` fires.
+        // Keyed actions run out: `HumanActionComplete` fires. Hers with a
+        // clip ends on the driver's `Complete`, as her clip played once
+        // reaches its end (0x82420A00); or, inferred, once something else
+        // has taken over her body.
+        let her_clip = game
+            .scene
+            .player
+            .as_mut()
+            .and_then(|p| p.model.as_mut())
+            .map(|(_, rig)| {
+                (
+                    std::mem::take(&mut rig.completed),
+                    rig.animator.current().map(|c| c.0),
+                )
+            });
         for a in &mut game.actions {
-            a.2 -= dt;
+            if a.2.is_infinite() {
+                if let (Some((done, playing)), Some(clip)) = (her_clip, game.action_clip) {
+                    if done || playing != Some(clip) {
+                        a.2 = 0.0;
+                    }
+                } else {
+                    a.2 = 0.0;
+                }
+            } else {
+                a.2 -= dt;
+            }
         }
         let (done, left): (Vec<_>, Vec<_>) = std::mem::take(&mut game.actions)
             .into_iter()
@@ -4165,6 +4299,11 @@ impl MissionLink {
                 eprintln!("mission: {g:#x}'s part {machine:08x} goes to {state:08x}");
                 mission.object_state_changed(g, machine, state);
             }
+            // Each spawn: the dangerous buildings' script hears of the
+            // spawner's owner.
+            for owner in std::mem::take(&mut game.scene.people.spawned_by) {
+                mission.spawner_sent(owner);
+            }
             for (g, at, yaw) in game.scene.flights.places(&game.scene.vehicles) {
                 mission.place(g, at.to_array(), yaw);
             }
@@ -4457,9 +4596,26 @@ impl MissionLink {
                 );
                 self.stock_look = 0;
             }
-            // An aimed designator came down: the support manager takes the
-            // spot as it takes a thrown marker's (the laser's own callback,
-            // `LaserFinished`, isn't called).
+            // Her laser on: its target object on the beam's end, and the
+            // ordnance making for it with it.
+            if let Some(at) = game.support.beam {
+                let g = mission.laser_beam(PLAYER, at.to_array());
+                game.scene.strikes.target_moved(g, at);
+            }
+            // The laser locked: the callback it was handed with
+            // (`LaserFinished`) takes the target object.
+            let laser = support::Aim::Laser.designator();
+            if game.support.designated.is_some_and(|d| d.0 == laser) && mission.laser_locked(PLAYER)
+            {
+                game.support.designated = None;
+                eprintln!("mission: her laser locks; its callback has the target");
+                self.stock_look = 0;
+            }
+            if game.support.laser_released {
+                mission.laser_released(PLAYER);
+            }
+            // An aimed designator came down with no callback for it: the
+            // support manager takes the spot as it takes a thrown marker's.
             if let Some((what, at)) = game.support.designated.take() {
                 let at = ground_under(game, at);
                 let g = mission.designator_thrown(PLAYER, what, at.to_array());
@@ -4867,6 +5023,13 @@ impl MissionLink {
                     Command::Save { slot } => {
                         eprintln!("mission: the scripts ask for a save ({slot})");
                         self.saves.push(slot.clone());
+                    }
+                    // An `AiBehavior` switch the scripts set on a person
+                    // (`Ai.SetState`): their fighting goes by it.
+                    Command::AiState { guid, state, on }
+                        if game.scene.people.set_ai_state(*guid, state, *on) =>
+                    {
+                        eprintln!("mission: {guid:#x}'s {state} is {on}");
                     }
                     _ => {}
                 }
@@ -6170,8 +6333,8 @@ impl MissionLink {
         let objectives = objective_texts(mission, hud);
         let markers = hud
             .markers
-            .values()
-            .filter_map(|m| {
+            .iter()
+            .filter_map(|(handle, m)| {
                 let g = m.target?;
                 let o = w.objects.get(&g)?;
                 let at = self
@@ -6186,7 +6349,10 @@ impl MissionLink {
                     near: m.near,
                     far: m.far,
                     flat: m.flat,
-                    size: m.sizes[0],
+                    size: m.size,
+                    edge: m.edge,
+                    group: m.group.clone(),
+                    pulse: hud.pulses.get(handle).copied(),
                 })
             })
             .collect();
@@ -6903,6 +7069,7 @@ fn look(game: &Game, mission: &mut Mission, sighted: &mut HashMap<u32, bool>) {
         range: VISIBLE_RANGE,
     };
     mission.set_camera(camera);
+    mission.world().borrow_mut().light_now = game.light_now();
     let watched = mission.sight_watched();
     sighted.retain(|g, _| watched.contains(g));
     if watched.is_empty() {
@@ -8144,7 +8311,7 @@ fn follow_markers(
                 m.height,
                 m.near,
                 m.far,
-                m.sizes,
+                (m.size, m.edge),
                 m.flat,
                 if marked.contains_key(&g) {
                     ", over the soldier it placed"
@@ -9557,10 +9724,15 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             return false;
         }
         // Someone following her (`Ai.Role` `Follow`: a VIP to deliver).
-        Command::Follow { guid, target, near } => {
+        Command::Follow {
+            guid,
+            target,
+            near,
+            role,
+        } => {
             game.scene
                 .people
-                .follow(*guid, target.is_some().then_some(*near));
+                .follow(*guid, target.is_some().then_some(*near), *role);
             return false;
         }
         // One the scripts seated in a vehicle of theirs (a soldier
@@ -9799,7 +9971,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         route[0],
                         route[route.len() - 1]
                     );
-                    game.paths.start(v, route, lap, order.mode, *haste);
+                    game.paths
+                        .start(v, *guid, route, lap, order.mode, *haste, order.timeout);
                 }
                 // A person on foot (the villa's wave soldiers, coming in
                 // through the garage and over the walls): they run it.
@@ -10040,8 +10213,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         .position(|c| c.hash == h && !rig.foreign.contains(&h))
                 })
             {
-                seconds = rig.clips[i].info.duration;
+                seconds = f32::INFINITY;
                 rig.animator.play_once(i);
+                rig.completed = false;
+                game.action_clip = Some(i);
             }
             eprintln!("mission: she plays {action} ({seconds:.1} s)");
             game.actions.push((*guid, action.clone(), seconds));
@@ -10054,6 +10229,11 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             for n in &mut game.scene.people.npcs {
                 if n.carry(false) {
                     eprintln!("mission: {guid:#x} puts down {:?}", n.spawn);
+                    // `Carrying` `Drop`: a driven action.
+                    if let Some(p) = game.scene.player.as_mut() {
+                        let clip = p.moves.carry_drop;
+                        p.start_driven(clip, false);
+                    }
                 }
             }
         }
@@ -10106,6 +10286,18 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         Command::AtmosphereImmediate(on) => {
             game.sky.immediate = *on;
+            return false;
+        }
+        // A mission script's `Graphics.Atmosphere` block (the hijack's
+        // bloom contrast): laid over the region's light.
+        Command::ScriptLight(light) => {
+            let unused = game.script_light(light);
+            eprintln!(
+                "atmosphere: the scripts set the light ({} values, in over {} s, restored over {:?} s; not drawn: {unused:?})",
+                light.edits.len(),
+                light.interpolate,
+                light.restore
+            );
             return false;
         }
         // Up until the place has loaded (the engine's to take down).
@@ -11003,6 +11195,20 @@ fn send_pursuit_car(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_radio_never_plays_its_last_song_twice() {
+        let mut last = None;
+        let mut seen = [0usize; 3];
+        for r in 0..300u32 {
+            let k = super::draw_song(3, last, r.wrapping_mul(2654435761) >> 7);
+            assert_ne!(Some(k), last);
+            seen[k] += 1;
+            last = Some(k);
+        }
+        assert!(seen.iter().all(|&n| n > 50), "{seen:?}");
+        assert_eq!(super::draw_song(1, Some(0), 7), 0, "one song repeats");
+    }
+
     #[test]
     fn a_cinematic_line_moves_only_its_face_animation() {
         assert!(super::line_flaps(false));
@@ -12090,6 +12296,7 @@ mod tests {
                 homing: None,
                 model: None,
                 sticky: false,
+                noise: None,
             },
             lock_on: None,
             seeker: None,
@@ -12478,6 +12685,9 @@ mod tests {
             far: 175.0,
             flat: false,
             size: 32.0,
+            edge: -1.0,
+            group: None,
+            pulse: None,
         };
         assert_eq!(m.label(), "deliverable");
         // Close by it shows in full: the beta hid it within `near`.
@@ -12512,6 +12722,9 @@ mod tests {
             far: m2_game::hud::MARKER_FAR,
             flat: false,
             size: 32.0,
+            edge: -1.0,
+            group: None,
+            pulse: None,
         };
         // 5 m off: shown (the beta's 5 m default hid it there).
         assert_eq!(m.alpha_from(Vec3::new(3.0, 0.0, 0.0)), 1.0);

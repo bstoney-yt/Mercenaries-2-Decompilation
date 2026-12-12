@@ -32,6 +32,10 @@ const STOCK_WAIT: f32 = 3.0;
 const CALL_WAIT: f32 = 60.0;
 /// After something came, a few seconds for the rest of it (seconds).
 const LINGER: f32 = 3.0;
+/// The support key is pressed again this often while the menu stays shut
+/// (seconds): one press can fall on a tick she can't call (a step off a
+/// kerb leaves her unlanded), as `--verify-check` found for its own call.
+const MENU_RETRY: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
@@ -41,8 +45,9 @@ enum Stage {
     Paid(f32),
     /// Bought; waiting for it in the menu.
     Stocking(f32),
-    /// The support menu opened; choosing it next tick.
-    Menu,
+    /// The support key pressed for menu line `.0`, `.1` seconds ago;
+    /// chosen once the menu is up.
+    Menu(usize, f32),
     /// Called in: the designator, then what comes (seconds since).
     Calling(f32),
     /// Something came: a little longer (seconds left).
@@ -102,6 +107,8 @@ pub struct ShopCheck {
     marked: Option<SupportCounts>,
     /// Fire pressed last tick (presses alternate).
     tapped: bool,
+    /// Logged her getting out of a vehicle before the first item.
+    getting_out: bool,
     pub done: Vec<Outcome>,
 }
 
@@ -116,6 +123,7 @@ impl ShopCheck {
             now: Outcome::default(),
             marked: None,
             tapped: false,
+            getting_out: false,
             done: Vec::new(),
         }
     }
@@ -148,7 +156,23 @@ impl ShopCheck {
                 if !link.running() {
                     return None;
                 }
-                let ready = ashore && game.on_foot && !game.input_locked;
+                // Ashore in the boat (autoplay can leave her sat in it,
+                // stalled on the beach), she gets out first: in a vehicle
+                // the support menu does not open (only the PDA does,
+                // [`Game::call_support`]).
+                let driving = game.scene.player.as_ref().and_then(|p| p.driving).is_some();
+                if ashore && driving && game.on_foot && !game.input_locked {
+                    if !self.getting_out {
+                        self.getting_out = true;
+                        eprintln!("shop-check: ashore in a vehicle: she gets out first");
+                    }
+                    self.stage = Stage::Settling(0.0);
+                    self.tapped = !self.tapped;
+                    intent.use_pressed = self.tapped;
+                    intent.hold_jump = true;
+                    return Some(intent);
+                }
+                let ready = ashore && !driving && game.on_foot && !game.input_locked;
                 let t = if ready { t + dt } else { 0.0 };
                 self.stage = Stage::Settling(t);
                 if t < SETTLE {
@@ -163,6 +187,14 @@ impl ShopCheck {
                         .collect()
                 };
                 eprintln!("shop-check: {} items to try", self.keys.len());
+                // Nothing to try is a failed check, not an empty pass: the
+                // names asked for match no key of the scripts' catalogue.
+                if self.keys.is_empty() {
+                    eprintln!(
+                        "shop-check: FAIL: no support item matches {:?} (keys are the catalogue's, as `carpetbomb`, `clusterbomb`)",
+                        self.asked
+                    );
+                }
                 self.begin(game, link);
             }
             Stage::Paid(t) => {
@@ -189,20 +221,39 @@ impl ShopCheck {
                     Some(i) => {
                         game.support.selected = i;
                         intent.trigger.support = true;
-                        self.stage = Stage::Menu;
+                        self.stage = Stage::Menu(i, 0.0);
                     }
                     None if t > STOCK_WAIT => self.finish(game, link, "not in the support menu"),
                     None => self.stage = Stage::Stocking(t + dt),
                 }
             }
-            Stage::Menu => {
+            Stage::Menu(i, t) => {
                 if game.support.phase == Phase::Menu {
                     intent.use_pressed = true;
                     self.now.called = true;
                     self.marked = None;
                     self.stage = Stage::Calling(0.0);
+                } else if t > STOCK_WAIT {
+                    let why = format!("the support menu did not open ({})", menu_state(game));
+                    self.finish(game, link, &why);
+                } else if game.support.pda {
+                    // Her PDA came up meanwhile: shut first.
+                    self.tapped = !self.tapped;
+                    intent.trigger.pda = self.tapped;
+                    self.stage = Stage::Menu(i, t + dt);
                 } else {
-                    self.finish(game, link, "the support menu did not open");
+                    let again = (t / MENU_RETRY).floor() != ((t + dt) / MENU_RETRY).floor();
+                    if again {
+                        eprintln!(
+                            "shop-check: {}: the support menu is shut after {:.1} s ({}); pressed again",
+                            self.now.key,
+                            t + dt,
+                            menu_state(game)
+                        );
+                        game.support.selected = i;
+                        intent.trigger.support = true;
+                    }
+                    self.stage = Stage::Menu(i, t + dt);
                 }
             }
             Stage::Calling(t) => {
@@ -263,7 +314,18 @@ impl ShopCheck {
         }
         // A satellite item's view and wheel ([`Support::equip`]):
         // confirmed where it opens, then each wedge pressed as the needle
-        // comes into it.
+        // comes into it. Its mark goes through `designated`, not the
+        // designating phase, so it is named here: without it the count of
+        // what came was never started and a strike that flew and burst
+        // read as nothing come.
+        if matches!(
+            game.support.phase,
+            Phase::Viewing { .. } | Phase::Timing { .. }
+        ) {
+            self.now
+                .designator
+                .get_or_insert_with(|| "satellite".into());
+        }
         match game.support.phase {
             Phase::Viewing { .. } => {
                 self.tapped = !self.tapped;
@@ -381,8 +443,42 @@ impl ShopCheck {
                 count(&|o| o.strike),
             ),
             format!("shop-check: not delivered: {}", failed.join(" ")),
+            self.verdict(),
         ]
     }
+
+    /// The line a check passes on: `verified` only when something was
+    /// called in and came, and no item's menu stayed shut (a run where the
+    /// menu never opens calls nothing in, and proves nothing).
+    pub fn verdict(&self) -> String {
+        let came = self.done.iter().filter(|o| o.delivered()).count();
+        let shut = self.done.iter().filter(|o| o.bought && !o.called).count();
+        if came > 0 && shut == 0 {
+            format!("shop-check: verified: {came} of {} came", self.done.len())
+        } else {
+            format!(
+                "shop-check: unverified: {came} came, {shut} bought but never called in, of {} tried",
+                self.done.len()
+            )
+        }
+    }
+}
+
+/// Why she may not be able to open the support menu now, for the log:
+/// the call needs her on foot, landed, not aboard and not down
+/// ([`Game::call_support`]), and the PDA shut.
+fn menu_state(game: &Game) -> String {
+    let p = game.scene.player.as_ref();
+    format!(
+        "phase {:?}, pda {}, on foot {}, landed {}, driving {}, down {}, controls locked {}",
+        game.support.phase,
+        game.support.pda,
+        game.on_foot,
+        p.is_some_and(|p| p.landed),
+        p.is_some_and(|p| p.driving.is_some()),
+        p.is_some_and(|p| p.down),
+        game.input_locked,
+    )
 }
 
 /// What came between `before` and `now`.
@@ -422,5 +518,38 @@ mod tests {
             ..crate_
         };
         assert!(!unpaid.delivered());
+    }
+
+    // A run that calls nothing in proves nothing: `verified` only when
+    // something came and no bought item's menu stayed shut.
+    #[test]
+    fn the_verdict_needs_something_come_and_no_shut_menu() {
+        let mut check = ShopCheck::new(Vec::new());
+        assert!(check.verdict().starts_with("shop-check: unverified"));
+        let came = Outcome {
+            key: "aa".into(),
+            price: 7500.0,
+            cash: (8500.0, 1000.0),
+            bought: true,
+            called: true,
+            came: SupportCounts {
+                arrived: 1,
+                ..SupportCounts::default()
+            },
+            ..Outcome::default()
+        };
+        check.done.push(came.clone());
+        assert_eq!(check.verdict(), "shop-check: verified: 1 of 1 came");
+        // Bought, but the menu never opened: not verified.
+        check.done.push(Outcome {
+            called: false,
+            came: SupportCounts::default(),
+            ..came
+        });
+        assert!(
+            check
+                .verdict()
+                .starts_with("shop-check: unverified: 1 came, 1 bought")
+        );
     }
 }

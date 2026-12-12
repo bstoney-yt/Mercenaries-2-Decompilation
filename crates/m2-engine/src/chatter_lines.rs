@@ -18,11 +18,18 @@
 //!   with lines of weight 0 among them, a roll under 5 in 1,000 picks one
 //!   of those evenly, otherwise the pick is weighted.
 //!
+//! - A line once played waits (`Chatter_StartCooldown` 0x82253808) for
+//!   its record's +4, which the table reader (0x821ACB00) makes the line's
+//!   last value rounded up ([`line_wait`]; 100 s for tables before
+//!   version 3); 0 or less is 5 s ([`crate::chatter::DEFAULT_WAIT`]).
+//! - A bark's priority is its event kind's (table 0x831335C0, filled by
+//!   0x821A9BF8; [`priority`]).
+//!
 //! The words are found by their name hashes (`Merc`, `Soldier`, `Tank`,
 //! ...: [`m2_assets::name_hash`] of each matches the keys the tables
-//! hold). Ours knows the target words of [`TargetWord`] only, and no
-//! second or third object (keys 2 and 3 reject); lines with any mission
-//! gate are passed over (the port keeps no mission states for chatter).
+//! hold). Ours knows the words of [`TargetWord`] and the factions' people
+//! ([`faction_word`]) only; lines with any mission gate are passed over
+//! (the port keeps no mission states for chatter).
 
 use std::collections::HashMap;
 
@@ -51,6 +58,10 @@ pub fn chatter_sets(db: &Layer<'_>) -> HashMap<String, u32> {
 pub struct Facts {
     /// The words true of the target (name hashes: [`TargetWord`]).
     pub target: Vec<u32>,
+    /// The words true of the bark's second object (key 2).
+    pub second: Vec<u32>,
+    /// The words true of its third object (key 3).
+    pub third: Vec<u32>,
     /// How the speaker stands to the target: hostile, friendly, or
     /// neither known.
     pub hostile: Option<bool>,
@@ -75,6 +86,18 @@ pub enum TargetWord {
     Boat,
     Plane,
     Motorcycle,
+    /// The target is the speaker.
+    Myself,
+    /// Any vehicle.
+    Vehicle,
+    /// A car of over 3,000 kg (inferred: the body's mass).
+    Truck,
+    /// A person tagged `Civ`.
+    Civilians,
+    /// A person the speaker's side is at peace with, not himself.
+    Friend,
+    /// One the speaker's side is at war with.
+    Enemy,
 }
 
 impl TargetWord {
@@ -94,8 +117,52 @@ impl TargetWord {
             Self::Boat => "Boat",
             Self::Plane => "Plane",
             Self::Motorcycle => "Motorcycle",
+            Self::Myself => "Self",
+            Self::Vehicle => "Vehicle",
+            Self::Truck => "Truck",
+            Self::Civilians => "Civilians",
+            Self::Friend => "Friend",
+            Self::Enemy => "Enemy",
         })
     }
+}
+
+/// The word true of a person of faction tag `tag` (`Chatter_TargetMatches`:
+/// a `Human` tagged `China`, `Pirate`, `Guerilla`, `VZ`, `OC` or `Allied`;
+/// the words' own names are not known, only their hashes).
+pub fn faction_word(tag: &str) -> Option<u32> {
+    Some(match tag {
+        "China" => 0x26ec_3650,
+        "Pirate" => 0x3e55_4af8,
+        "Guerilla" => 0x6c42_d8c8,
+        "VZ" => 0x5ffb_1cb3,
+        "OC" => 0xb6fd_8360,
+        "Allied" => 0xc864_e4a2,
+        _ => return None,
+    })
+}
+
+/// `Damage`: an object percept of a contact (`Chatter_FromStimulus`).
+pub const DAMAGE: u32 = 0xf443_4ade;
+/// `Destroy`: of an object's death.
+pub const DESTROY: u32 = 0x8ae3_d3bd;
+/// `Hijack`: said by one thrown out of his seat (0x822F2EC8).
+pub const HIJACK: u32 = 0xac89_2801;
+
+/// A chatter event's priority (its kind's byte of table 0x831335C0, as
+/// 0x821A9BF8 fills it): those the port posts; 0 for the rest.
+pub fn priority(event: u32) -> u8 {
+    match event {
+        DAMAGE | DESTROY | 0x8564_8f87 => 2,
+        0x7962_caf5 | 0x939e_5ed5 | 0xbf0c_1f5d | 0xdc70_60f2 | 0x5bb1_2a5a | 0x2e0d_7e3f
+        | HIJACK => 1,
+        _ => 0,
+    }
+}
+
+/// A line's wait once played, s: its last value rounded up (0x821ACB00).
+pub fn line_wait(second: f32) -> f32 {
+    second.ceil()
 }
 
 /// Whether `set` answers `event` with `facts` (0x821AC6F8).
@@ -107,6 +174,8 @@ pub fn matches(set: &ChatterSet, event: u32, facts: &Facts) -> bool {
     let friendly = m2_assets::name_hash("Friendly");
     set.tests().all(|(place, key)| match place {
         1 => facts.target.contains(&key),
+        2 => facts.second.contains(&key),
+        3 => facts.third.contains(&key),
         4 if key == hostile => facts.hostile == Some(true),
         4 if key == friendly => facts.hostile == Some(false),
         5 => facts.speaker_tag == Some(key),
@@ -150,28 +219,34 @@ pub fn pick_line(
     allowed.iter().rev().find(|l| l.weight > 0.0).map(|l| l.id)
 }
 
-/// A line of `table` for `event` (0x82253F10, 0x82253B70): from a random
-/// matching set on, the first that gives one. `roll` gives 0..1 each call.
-pub fn choose(
-    table: &ChatterTable,
-    event: u32,
-    facts: &Facts,
-    waiting: &dyn Fn(u32) -> bool,
-    roll: &mut dyn FnMut() -> f32,
-) -> Option<u32> {
-    let sets: Vec<_> = table
+/// The sets of `table` that answer `event` with `facts` (0x821AC370).
+pub fn matching(table: &ChatterTable, event: u32, facts: &Facts) -> Vec<ChatterSet> {
+    table
         .sets
         .iter()
         .filter(|s| matches(s, event, facts))
-        .collect();
+        .cloned()
+        .collect()
+}
+
+/// A line of `sets` (0x82253B70): from a random one on, the first that
+/// gives one; its id and wait ([`line_wait`]). `roll` gives 0..1 each
+/// call.
+pub fn choose(
+    sets: &[ChatterSet],
+    waiting: &dyn Fn(u32) -> bool,
+    roll: &mut dyn FnMut() -> f32,
+) -> Option<(u32, f32)> {
     if sets.is_empty() {
         return None;
     }
     let start = ((roll() * sets.len() as f32) as usize).min(sets.len() - 1);
     (0..sets.len()).find_map(|k| {
-        let s = sets[(start + k) % sets.len()];
+        let s = &sets[(start + k) % sets.len()];
         let (a, b) = (roll(), roll());
-        pick_line(s, waiting, a, b)
+        let id = pick_line(s, waiting, a, b)?;
+        let line = s.lines.iter().find(|l| l.id == id)?;
+        Some((id, line_wait(line.second)))
     })
 }
 
@@ -207,6 +282,7 @@ mod tests {
             target: vec![tank],
             hostile: Some(true),
             speaker_tag: None,
+            ..Facts::default()
         };
         assert!(matches(&s, SPOT, &facts));
         assert!(!matches(&s, 0xbf0c_1f5d, &facts));
@@ -216,7 +292,25 @@ mod tests {
         assert!(matches(&plain, SPOT, &Facts::default()));
         let second = set([SPOT, NO_KEY, tank, NO_KEY, NO_KEY, NO_KEY], vec![]);
         assert!(!matches(&second, SPOT, &facts));
+        facts.second = vec![tank];
+        assert!(matches(&second, SPOT, &facts));
+        assert_eq!(TargetWord::Myself.hash(), 0x5940_9867);
         assert_eq!(TargetWord::Merc.hash(), 0xd681_012a);
+    }
+
+    // 0x821A9BF8 / 0x821ACB00: the kinds' priorities; a line's wait is
+    // its last value rounded up.
+    #[test]
+    fn priorities_and_waits_are_the_tables() {
+        assert_eq!(priority(DAMAGE), 2);
+        assert_eq!(priority(DESTROY), 2);
+        assert_eq!(priority(HIJACK), 1);
+        assert_eq!(priority(SPOT), 1);
+        assert_eq!(priority(0x1234), 0);
+        assert_eq!(line_wait(100.0), 100.0);
+        assert_eq!(line_wait(2.2), 3.0);
+        assert_eq!(line_wait(0.0), 0.0);
+        assert_eq!(faction_word("VZ"), Some(0x5ffb_1cb3));
     }
 
     // 0x821AC400: disabled, waiting and gated lines are passed over; the
@@ -243,13 +337,10 @@ mod tests {
             sets: vec![s.clone(), z],
         };
         let mut r = [0.0f32, 0.5, 0.95].into_iter().cycle();
-        let got = choose(&table, SPOT, &Facts::default(), &none, &mut || {
-            r.next().unwrap()
-        });
-        assert_eq!(got, Some(2));
-        assert_eq!(
-            choose(&table, 1, &Facts::default(), &none, &mut || 0.0),
-            None
-        );
+        let sets = matching(&table, SPOT, &Facts::default());
+        let got = choose(&sets, &none, &mut || r.next().unwrap());
+        assert_eq!(got, Some((2, 100.0)));
+        let none_match = matching(&table, 1, &Facts::default());
+        assert_eq!(choose(&none_match, &none, &mut || 0.0), None);
     }
 }

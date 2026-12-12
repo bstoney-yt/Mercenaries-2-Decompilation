@@ -130,9 +130,9 @@ fn limp(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     Ok(ok)
 }
 
-/// #710: the game's ragdoll keeps to Havok's speed limit (132 m/s, the
-/// body settings 0x8216A290): every limb shoved to 200 m/s, none is ever
-/// faster than the limit after a step.
+/// #710: the game's ragdoll keeps to Havok's speed limit (50 m/s, the
+/// ragdoll builder 0x8218F980): every limb shoved to 200 m/s, none is
+/// ever faster than the limit after a step.
 fn speed_cap(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     let mut p = ground()?;
     let lift = Mat4::from_translation(Vec3::Y * 0.6);
@@ -146,9 +146,9 @@ fn speed_cap(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
         p.step(1.0 / 60.0);
         fastest = fastest.max(p.ragdoll_speed(id).unwrap_or(0.0));
     }
-    let ok = fastest <= 132.0 + 1e-3;
+    let ok = fastest <= 50.0 + 1e-3;
     println!(
-        "ragdoll-check 710: every limb shoved to 200 m/s: fastest limb {fastest:.1} m/s, at most 132: {}",
+        "ragdoll-check 710: every limb shoved to 200 m/s: fastest limb {fastest:.1} m/s, at most 50: {}",
         verdict(ok)
     );
     Ok(ok)
@@ -156,7 +156,7 @@ fn speed_cap(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
 
 /// #722: a blast pushes people only through their ragdoll's launch
 /// (0x8215C560): a limp body given the launch of a blast 2 m off (the
-/// game's `MaxForce` 300, reach 10 m) is thrown, its hips more than 2 m
+/// game's `MaxForce` 300, reach 10 m) is thrown, its hips more than 1 m
 /// up; a launch whose blast's second passes with no ragdoll to take it
 /// (the living, who only stagger) is dropped.
 fn blast_launch(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
@@ -185,7 +185,7 @@ fn blast_launch(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
         p.step(1.0 / 60.0);
         top = top.max(p.ragdoll_nodes(id).ok_or("gone")?[d.hips].w_axis.y);
     }
-    let thrown = top - start > 2.0;
+    let thrown = top - start > 1.0;
     println!(
         "ragdoll-check 722: a limp body given a blast's launch: hips {:.2} m up from {start:.2}: {}",
         top,

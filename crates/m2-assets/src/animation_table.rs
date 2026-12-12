@@ -608,9 +608,10 @@ pub fn action_handle(actions: &AnimationTable, stance: &str, action: &str) -> Op
 /// 0x82420A00) starts the driven mode when the row says so
 /// (`AnimDriver_IsDriven` 0x824216D8): mode 1 for `true`, 2 for `gravity`.
 /// From samples: 654 rows `true`, 33 `gravity`, the rest none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Driven {
     /// Code moves the character.
+    #[default]
     No,
     /// The clip's root moves it (`true`).
     Clip,
@@ -626,6 +627,18 @@ pub const DRIVEN_GRAVITY: u32 = 0x14bd_1bbd;
 /// Whether a character in `stance` doing `action` is moved by its clip,
 /// as the stance and action table's row for it says ([`Driven`]).
 pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Driven {
+    action_driven_hurt(actions, stance, action, None)
+}
+
+/// As [`action_driven`], for the row of damage direction `direction`
+/// (as [`action_handle_hurt`]): `StaggerLong`'s four `gravity` rows are
+/// one for each direction.
+pub fn action_driven_hurt(
+    actions: &AnimationTable,
+    stance: &str,
+    action: &str,
+    direction: Option<u32>,
+) -> Driven {
     let row = actions.lookup_row(&[
         ("Stance", Some(crate::name_hash(stance))),
         ("Action", Some(crate::name_hash(action))),
@@ -634,7 +647,7 @@ pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Dr
         ("Seat", None),
         ("Target", None),
         ("ActionDirection", None),
-        ("DamageDirection", None),
+        ("DamageDirection", direction),
     ]);
     let cell = row.and_then(|r| actions.cell(r, actions.column("Driven")?));
     match cell {
@@ -679,6 +692,25 @@ pub fn action_masks_of(actions: &AnimationTable, stance: u32, action: u32) -> Op
             .filter(|&v| v != ANY)
     };
     Some((cell("ActionMask")?, cell("LocomotionMask")?))
+}
+
+/// Whether the row for a character in `stance` doing `action` loops its
+/// clip: its `Looping` cell (+0x28) is `True` (the same word hash as
+/// [`DRIVEN_TRUE`]). From the 360 code: the driver (0x82420A00) steps the
+/// graph with the loop flag only then; `False` and the catch-all do not
+/// loop. From samples: `True` in 195 of 1,019 rows.
+pub fn action_looping(actions: &AnimationTable, stance: &str, action: &str) -> bool {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(crate::name_hash(stance))),
+        ("Action", Some(crate::name_hash(action))),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", None),
+    ]);
+    row.and_then(|r| actions.cell(r, actions.column("Looping")?)) == Some(DRIVEN_TRUE)
 }
 
 /// As [`handle_clip`], but a handle no row of the on-foot table gives

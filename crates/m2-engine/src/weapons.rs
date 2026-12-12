@@ -62,6 +62,11 @@ const CLASS: u32 = 0xd641_1a49;
 /// off its nose it keeps a target in (degrees).
 const TURN_SPEED: u32 = 0xcefb_c415;
 const MAX_ANGLE: u32 = 0xa10e_79fa;
+/// `HomingProjectile`'s third field (@8, name unknown): the radius within
+/// which the missile bursts on nearing its goal (360 0x82293280 compares
+/// its square with the distance's; the Vehicle AT Missile's 0.5, the
+/// Grapple Hook's 1, the rest 0).
+const PROXIMITY: u32 = 0xda65_39b3;
 /// `HomingWeapon`'s lock cone, degrees (its name not found; the 360's
 /// weapon-equipped event sizes the lock-on frame by it, `0x8234F458`).
 const LOCK_CONE: u32 = 0x6749_c828;
@@ -121,6 +126,12 @@ pub struct Feel {
     /// Its muzzle flash's template (`MuzzleFlashTemplate`:
     /// `global_particle_muzzleflash_blue` for the carbine).
     pub flash: Option<u32>,
+    /// That template's own `Explosive`, if it has one: the 360 spawns the
+    /// flash as an object at the muzzle (Gun_ShotLoop 0x82283A10, flag
+    /// 0x40, through 0x82409B38), so it goes off as a blast, in its `Arc`
+    /// about the muzzle's facing. From samples: the tank guns', the
+    /// artillery's, the recoilless rifle's and a ship gun's.
+    pub flash_blast: Option<Blast>,
     /// The effect of a spent case thrown out (`ShellEjectTemplate`:
     /// `global_particle_shellsmall`), and the model node it flies from
     /// (`ShellEjectHardpoint`, see [`SHELL_HARDPOINT`]).
@@ -331,6 +342,13 @@ pub struct Blast {
     pub max_force: f32,
     /// Its `DamageKey` (`Explosion`, `ExplosionLarge`).
     pub key: Option<u32>,
+    /// Its `Explosive` `Detail`: how many rays it casts at a person before
+    /// hurting them ([`crate::blast_cover::mode`]); 0 when not read.
+    pub detail: u32,
+    /// Its `Explosive` `Arc`, degrees: above 0, it reaches only what lies
+    /// within half that of its facing ([`crate::blast_cover::in_arc`]); 0
+    /// all round.
+    pub arc: f32,
 }
 
 impl Blast {
@@ -373,12 +391,17 @@ pub struct Ammo {
     /// if it is an explosion (a grenade's, C4's).
     pub timer: Option<(f32, Option<u32>)>,
     pub timer_blast: Option<Blast>,
-    /// A homing round's turn rate and widest angle, degrees.
-    pub homing: Option<(f32, f32)>,
+    /// A homing round's `HomingProjectile`: turn rate (degrees a second),
+    /// widest angle (degrees) and the proximity radius it bursts within
+    /// of its goal (metres; 0 for none). Read by 0x82293660 into the
+    /// missile's record +0x20, +0x28, +0x24.
+    pub homing: Option<(f32, f32, f32)>,
     /// Its model, if it has one of its own.
     pub model: Option<u32>,
     /// It sticks where it lands (`Sticky`).
     pub sticky: bool,
+    /// Its round's `FlightNoise` ([`crate::ordnance::FlightNoise`]).
+    pub noise: Option<crate::ordnance::FlightNoise>,
 }
 
 /// How fast a round leaves a person's gun, m/s: its `Velocity` times its
@@ -390,15 +413,11 @@ pub fn person_speed(velocity: f32, human_boost: f32) -> f32 {
 }
 
 impl Ammo {
-    /// Its speed fired by a person: `Velocity` times `HumanBoost`, no more
-    /// than `MaxVelocity`.
+    /// Its speed fired by a person: `Velocity` times `HumanBoost`
+    /// (0x82297CF0 reads `ControllerVelocity` +8 and +0x14). From the 360
+    /// code: `MaxVelocity` does not cap it there.
     pub fn human_speed(&self) -> f32 {
-        let v = self.velocity * self.human_boost.max(1.0);
-        if self.max_velocity > 0.0 {
-            v.min(self.max_velocity)
-        } else {
-            v
-        }
+        self.velocity * self.human_boost.max(1.0)
     }
 
     /// The explosion it becomes: where it strikes, else when its timer
@@ -424,6 +443,29 @@ impl Ammo {
         (self.damage - self.dropoff * metres).max(self.damage_min)
     }
 }
+
+/// Whether a round striking at `hit` along `dir` (unit) passes the head
+/// node at `head` (`Hit_IsHeadshot` 0x8228BB90, from the 360 code): the
+/// line from the hit point to the head, `d` metres, is within the angle
+/// whose cosine is `d / sqrt(d² + 0.025)` of the round's: about
+/// [`HEADSHOT_REACH`] off its line. A player's headshot does
+/// [`HEADSHOT_SCALE`] times the damage (`Hit_Apply` 0x8228BFA8).
+pub fn headshot(hit: Vec3, dir: Vec3, head: Vec3) -> bool {
+    let to = head - hit;
+    let d = to.length();
+    if d < 1e-6 {
+        return true;
+    }
+    to.dot(dir) / d >= d / (d * d + HEADSHOT_REACH * HEADSHOT_REACH).sqrt()
+}
+
+/// How far off a round's line the head node may be for a headshot,
+/// metres: sqrt(0.025) (0x8228BB90).
+pub const HEADSHOT_REACH: f32 = 0.158_113_88;
+/// What a player's headshot multiplies the damage by (0x8228BFA8).
+pub const HEADSHOT_SCALE: f32 = 1000.0;
+/// The head node's name hash (0x8228BB90).
+pub const HEAD_NODE: u32 = 0x705c_4508;
 
 /// How a weapon's rounds travel, as its ammunition says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -517,11 +559,13 @@ pub struct WeaponSpec {
     /// How it sets her camera (`HumanCameraModifier`), if its template
     /// says.
     pub camera: Option<CameraFeel>,
-    /// Its scope's magnifications, least and most (`WeaponScope`'s
-    /// `MinZoomLevel` and `MaxZoomLevel`, names found by hashing, gap-list
-    /// sweep: the sniper rifles' 4 and 8, the anti-material rifle's 5 and
-    /// 10; no other gun has a scope).
-    pub scope: Option<(f32, f32)>,
+    /// Its scope's zoom (`WeaponScope`: `MinZoomLevel`, `MaxZoomLevel`,
+    /// `ZoomMultiplier`, `StartingZoom`, `bContinuous`, the names its
+    /// reader 0x823EF900 asks for in its record's order; the sniper
+    /// rifles' 4 and 8, the anti-material rifle's 5 and 10; no other gun
+    /// has a scope). The 360 looks through it with the binocular camera
+    /// ([`crate::binocular_camera`]).
+    pub scope: Option<crate::binocular_camera::ZoomParams>,
 }
 
 /// A gun's aim assist, from its `HumanCameraModifier`: the named fields
@@ -670,6 +714,9 @@ const KINDS: [u32; 2] = [0x63e6_6df5, 0xf34f_9919];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NpcLauncher {
     pub template: u32,
+    /// Its template's model (name hash): where its rounds leave from, its
+    /// fire node as he holds it.
+    pub model: Option<u32>,
     /// Its `HomingWeapon` record: a homing launcher locks before it fires.
     pub seeker: Option<Seeker>,
     pub hint: FireHint,
@@ -687,6 +734,7 @@ impl NpcLauncher {
         matches!(w.flight(), Flight::Straight | Flight::Homing).then_some(())?;
         Some(Self {
             template: w.template,
+            model: w.model,
             seeker: w.seeker,
             hint: w.hint?,
             rate_of_fire: 60.0 / w.gap().max(1e-3),
@@ -1493,6 +1541,7 @@ struct Parts<'a> {
     stimulus: Table<'a>,
     links: Table<'a>,
     models: HashMap<u32, u32>,
+    noise: Table<'a>,
 }
 
 impl Parts<'_> {
@@ -1518,6 +1567,8 @@ impl Parts<'_> {
             min_damage: f("MinDamage").unwrap_or(0.0),
             max_force: f("MaxForce").unwrap_or(0.0),
             key: self.damage_key(id),
+            detail: Self::first(&self.explosive, id, name_hash("Detail")).unwrap_or(0),
+            arc: f("Arc").unwrap_or(0.0),
         })
     }
 
@@ -1560,6 +1611,7 @@ impl Parts<'_> {
             Some((
                 self.homing.float(r, TURN_SPEED)?,
                 self.homing.float(r, MAX_ANGLE)?,
+                self.homing.float(r, PROXIMITY).unwrap_or(0.0),
             ))
         })();
         Ammo {
@@ -1583,6 +1635,7 @@ impl Parts<'_> {
             homing,
             model: self.models.get(&id).copied().filter(|&m| m != 0),
             sticky: !self.sticky.of_template(id).is_empty(),
+            noise: crate::ordnance::FlightNoise::of(&self.noise, id),
         }
     }
 }
@@ -1600,6 +1653,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
         explosive: Table::new(db, "Explosive"),
         homing: Table::new(db, "HomingProjectile"),
         sticky: Table::new(db, "Sticky"),
+        noise: Table::new(db, "FlightNoise"),
         stimulus: Table::new(db, "Stimulus"),
         links: Table::new(db, "PhysicalLink"),
         models: db.hashes("ModelName"),
@@ -1627,9 +1681,18 @@ pub fn read(db: &Layer<'_>) -> Arms {
     let ui = Table::new(db, "WeaponUI");
     let camera = Table::new(db, "HumanCameraModifier");
     let scope = Table::new(db, "WeaponScope");
+    // A field the record lacks takes the reader's default (0x823EF900):
+    // 1, 7, 1, 2 and off.
     let scope_of = |id: u32| {
-        let f = |name: &str| Parts::float(&scope, id, name_hash(name)).filter(|v| *v > 0.0);
-        Some((f("MinZoomLevel")?, f("MaxZoomLevel")?))
+        scope.of_template(id).first()?;
+        let f = |name: &str, or: f32| Parts::float(&scope, id, name_hash(name)).unwrap_or(or);
+        Some(crate::binocular_camera::ZoomParams {
+            min: f("MinZoomLevel", 1.0),
+            max: f("MaxZoomLevel", 7.0),
+            rate: f("ZoomMultiplier", 1.0),
+            start: f("StartingZoom", 2.0),
+            continuous: Parts::first(&scope, id, name_hash("bContinuous")).is_some_and(|w| w != 0),
+        })
     };
     let assist_of = |id: u32| {
         let f = |name: &str| Parts::float(&camera, id, name_hash(name));
@@ -1703,6 +1766,9 @@ pub fn read(db: &Layer<'_>) -> Arms {
                             .filter(|&s| s != 0),
                         flash: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
                             .filter(|&f| f != 0),
+                        flash_blast: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
+                            .filter(|&f| f != 0)
+                            .and_then(|f| parts.own_blast(f)),
                         shell: Parts::first(&effects, id, SHELL).filter(|&s| s != 0),
                         shell_hardpoint: Parts::first(&effects, id, SHELL_HARDPOINT)
                             .filter(|&h| h != 0),
@@ -2179,6 +2245,7 @@ mod tests {
             homing: None,
             model: None,
             sticky: false,
+            noise: None,
         }
     }
 
@@ -2225,6 +2292,8 @@ mod tests {
             min_damage: 0.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         let shell = Ammo {
             blast: Some(blast),
@@ -2245,7 +2314,7 @@ mod tests {
     // hands, under its 300 m/s most. A round whose dropoff is 0 keeps its
     // damage.
     #[test]
-    fn a_round_falls_off_with_range_and_flies_at_its_human_speed() {
+    fn a_round_falls_off_per_metre_and_flies_at_its_human_speed() {
         assert_eq!(
             [DAMAGE_DROPOFF, DAMAGE_MINIMUM, FALLOFF_NEAR, FALLOFF_FAR],
             [
@@ -2277,7 +2346,26 @@ mod tests {
             ..ammo(60.0, 15.0, (50.0, 100.0))
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
-        assert_eq!(a.human_speed(), 300.0);
+        assert_eq!(a.human_speed(), 340.0);
+    }
+
+    // Hit_IsHeadshot (0x8228BB90): a line passing within about 0.16 m of
+    // the head node.
+    #[test]
+    fn a_round_past_the_head_node_is_a_headshot() {
+        let head = Vec3::new(0.0, 1.7, 10.0);
+        let dir = Vec3::Z;
+        // Struck at the face, the head 0.1 m behind: on its line.
+        assert!(headshot(Vec3::new(0.0, 1.7, 9.9), dir, head));
+        // 0.15 m off the line, 1 m before the head: within reach.
+        assert!(headshot(Vec3::new(0.0, 1.55, 9.0), dir, head));
+        // 0.17 m off: not.
+        assert!(!headshot(Vec3::new(0.0, 1.53, 9.0), dir, head));
+        // Struck in the chest, half a metre under: not.
+        assert!(!headshot(Vec3::new(0.0, 1.2, 9.9), dir, head));
+        // The head behind the round's way: not.
+        assert!(!headshot(Vec3::new(0.0, 1.7, 10.5), dir, head));
+        assert_eq!((HEADSHOT_SCALE, HEAD_NODE), (1000.0, 0x705c_4508));
     }
 
     // The 360's cooldown carries: a 600-a-minute gun (0.1 s) held at
