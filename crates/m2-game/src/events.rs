@@ -401,8 +401,56 @@ struct Pending {
     /// An `ObjectDeath`'s [`World::death_epoch`] at its last check: until
     /// it moves, nothing died, and the event is not checked again.
     death_epoch: Option<u64>,
+    /// Its parameters name `ANY_CHARACTER` or `ALL_CHARACTERS`, which
+    /// stand for her at each check ([`with_wildcards`]). Read once as it
+    /// is made: the 360 parses an event's parameters at `Create` (each
+    /// kind's parse function, such as 0x82352728), so changes a script
+    /// makes to the table afterwards don't reach it.
+    wild: bool,
+    /// The parameters as read once at `Create`, for the kinds checked
+    /// here without the scripts' table ([`Parsed`]).
+    parsed: Option<Parsed>,
     /// The scripts' state, to make tables to pass.
     lua: LuaHandle,
+}
+
+/// An event's parameters read once as it is made, as the 360's parse
+/// functions read them into the event at `Create`: checking it then
+/// reads none of the scripts' values. Only `ObjectHibernation`, some
+/// 2000 of which wait at once in a contract (object scripts each wait for
+/// their object to wake or sleep), all checked every frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Parsed {
+    /// `{ object, mode }`: holds while the object is awake (`awake`) or
+    /// hibernating (see the kind's check in [`check`]).
+    Hibernation { object: u32, awake: bool },
+}
+
+impl Parsed {
+    /// Kind `kind`'s parameters `params`, where checking them needs none
+    /// of the scripts' values; none for any other kind, or for a wildcard
+    /// subject (it stands for her at each check).
+    fn of(kind: &str, params: &Table) -> Option<Self> {
+        match kind {
+            "ObjectHibernation" => {
+                let v: Value = params.raw_get(1).ok()?;
+                if is_wildcard(&v) {
+                    return None;
+                }
+                Some(Self::Hibernation {
+                    object: as_id(&v)?,
+                    awake: text(params, 2).is_some_and(|t| t.starts_with('a')),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn holds(self, world: &dyn World) -> bool {
+        match self {
+            Self::Hibernation { object, awake } => world.is_awake(object) == awake,
+        }
+    }
 }
 
 /// A pending event's values of the scripts': its parameters, its callback
@@ -604,6 +652,8 @@ impl Events {
                         s.trace
                             .push(format!("{name} {id} {kind}{{{}}}", shown.join(", ")));
                     }
+                    let wild = has_wildcard(&params);
+                    let parsed = Parsed::of(&kind, &params);
                     if let Some(kept) = &s.kept {
                         let entry = lua.create_table_with_capacity(3, 0)?;
                         entry.raw_set(1, params)?;
@@ -629,6 +679,8 @@ impl Events {
                         updated: None,
                         checked: false,
                         death_epoch: None,
+                        wild,
+                        parsed,
                         lua: LuaHandle(lua.weak()),
                     });
                     Ok(MultiValue::from_vec(vec![Value::Number(f64::from(id))]))
@@ -1028,6 +1080,25 @@ impl Events {
             let before: Vec<u32> = s.pending.iter().map(|p| p.id).collect();
             let deaths = world.death_epoch();
             for mut p in std::mem::take(&mut s.pending) {
+                // Read at `Create`: checked as the general path below
+                // checks a condition (`Check::Holds` with nothing to
+                // pass), without reading the scripts' table.
+                if let Some(parsed) = p.parsed {
+                    seqs.insert(p.id, p.seq);
+                    let holds = parsed.holds(world);
+                    let rising = holds && !p.held;
+                    p.held = holds;
+                    if rising {
+                        fired.push((p.id, p.kind.clone(), Vec::new()));
+                        if p.persistent {
+                            p.last = now;
+                            keep.push(p);
+                        }
+                    } else {
+                        keep.push(p);
+                    }
+                    continue;
+                }
                 // An event whose values are gone can't be checked or run.
                 let Some(mut h) = s.live(&p) else {
                     continue;
@@ -1048,7 +1119,9 @@ impl Events {
                     p.death_epoch = deaths;
                 }
                 // The wildcard characters stand for her ([`with_wildcards`]).
-                with_wildcards(&mut h, &p, world);
+                if p.wild {
+                    with_wildcards(&mut h, &p, world);
+                }
                 seqs.insert(p.id, p.seq);
                 let checked = check(&p, &h, (now, real_now, s.paused), &posted, accepted, world);
                 let extra = match checked {
@@ -1339,10 +1412,7 @@ pub const ALL_CHARACTERS: u32 = 0xf000_0001;
 /// one player both are her. Other natives handed a wildcard find no object
 /// in it, as on the 360.
 fn with_wildcards(h: &mut Live, p: &Pending, world: &dyn World) {
-    let wild = |v: &Value| {
-        matches!(as_guid(v), Some(ANY_CHARACTER | ALL_CHARACTERS))
-            && matches!(v, Value::LightUserData(_))
-    };
+    let wild = is_wildcard;
     let values: Vec<(Value, Value)> = h
         .params
         .pairs::<Value, Value>()
@@ -1366,6 +1436,20 @@ fn with_wildcards(h: &mut Live, p: &Pending, world: &dyn World) {
     }
     h.params = copy;
 }
+/// `ANY_CHARACTER` or `ALL_CHARACTERS` as the scripts pass them.
+fn is_wildcard(v: &Value) -> bool {
+    matches!(as_guid(v), Some(ANY_CHARACTER | ALL_CHARACTERS))
+        && matches!(v, Value::LightUserData(_))
+}
+
+/// Whether any of an event's parameters is a wildcard ([`is_wildcard`]).
+fn has_wildcard(params: &Table) -> bool {
+    params
+        .pairs::<Value, Value>()
+        .filter_map(Result::ok)
+        .any(|(_, v)| is_wildcard(&v))
+}
+
 /// A guid as scripts see it: userdata, as in the game (scripts check
 /// `type(target) == "userdata"`). Light userdata compares by value, so the
 /// same guid is equal to itself and works as a table key.
@@ -3213,6 +3297,40 @@ mod tests {
             ["awake 0", "hibernate 0", "hibernated 0", "none 0", "s 0"]
         );
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn hibernation_reads_its_parameters_once_as_it_is_made() {
+        let (host, events) = setup();
+        // From the 360 code: the kind's parse (0x82352728) reads the
+        // table at `Create`. Changing it afterwards changes nothing; a
+        // persistent one fires each time the object wakes again.
+        host.lua()
+            .load(
+                r#"
+                local p = { 3, "awake" }
+                Event.CreatePersistent(Event.ObjectHibernation, p,
+                    function() table.insert(log, "woke") end)
+                p[1] = 4
+                p[2] = "hibernated"
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let mut world = TestWorld::default();
+        world.positions.insert(4, [0.0, 0.0, 0.0]);
+        events.update(0.1, &world);
+        assert!(log(&host).is_empty());
+        world.positions.insert(3, [0.0, 0.0, 0.0]);
+        events.update(0.1, &world);
+        events.update(0.1, &world);
+        assert_eq!(log(&host), ["woke"]);
+        world.positions.remove(&3);
+        events.update(0.1, &world);
+        world.positions.insert(3, [0.0, 0.0, 0.0]);
+        events.update(0.1, &world);
+        assert_eq!(log(&host), ["woke", "woke"]);
+        assert_eq!(events.len(), 1);
     }
 
     #[test]
