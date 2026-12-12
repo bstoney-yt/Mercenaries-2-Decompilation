@@ -423,6 +423,120 @@ pub fn plan_forced(now: State, goal: State, forced: &[&str]) -> Option<(Vec<&'st
     Some((chain, cost + tail))
 }
 
+/// How a person stands (the mind's 4-bit stance, from bit 11 of +0x14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stance {
+    #[default]
+    Upright,
+    /// Stance 1 (inferred: crouched).
+    Crouched,
+    /// Stance 2 (inferred: prone).
+    Prone,
+}
+
+/// The seat kinds the mind keeps (the top byte of +0x14).
+pub mod seat {
+    pub const ON_FOOT: u8 = 0;
+    pub const TANK: u8 = 2;
+    pub const HELI: u8 = 3;
+    pub const BOAT: u8 = 4;
+    pub const PASSENGER: u8 = 6;
+    pub const MOUNTED_GUN: u8 = 7;
+}
+
+/// What `Mind_BuildWorldState` (0x822E97F0) reads of a person.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Person {
+    pub stance: Stance,
+    /// The template that always counts as crouched (0x1E5B33F7).
+    pub always_low: bool,
+    /// Flag 0x80 of mind +0x70D (inferred: airborne).
+    pub airborne: bool,
+    /// Seat kind ([`seat`]), and whether they are in a vehicle (+0x39C).
+    pub seat: u8,
+    pub in_vehicle: bool,
+    /// The held weapon's record flag 0x800 (+0x3EC); its meaning is open.
+    pub weapon_flag: bool,
+    /// Speed, m/s (the velocity at +0x37C).
+    pub speed: f32,
+    /// A target (+0x7FC), and the mind's three other records (+0x804,
+    /// +0x800, +0x808: bits 45, 46, 47; 47 a vehicle to board, as
+    /// `HumanBoard` needs it).
+    pub target: bool,
+    pub records: [bool; 3],
+    /// Flag 1 of +0x18 (the target getting away).
+    pub getting_away: bool,
+}
+
+/// Speed under which a person counts as stopped (bit 21), and over
+/// which as fast (bit 24).
+pub const STOPPED_UNDER: f32 = 1.45;
+pub const FAST_OVER: f32 = 5.0;
+
+/// The planner's current state for `p` (`Mind_BuildWorldState`
+/// 0x822E97F0): bits 1 to 59 all known, false unless set from the person.
+pub fn world_state(p: &Person) -> State {
+    let mut s = State {
+        known: (1u64 << 59) - 1,
+        value: 0,
+    };
+    let mut set = |b: u8, on: bool| {
+        if on {
+            s = s.with(b, true);
+        }
+    };
+    let seat_kind = p.seat;
+    set(1, !matches!(p.stance, Stance::Crouched | Stance::Prone));
+    set(2, p.stance == Stance::Crouched || p.always_low);
+    set(3, p.stance == Stance::Prone);
+    set(4, p.airborne);
+    set(bit::ON_FOOT, seat_kind == seat::ON_FOOT);
+    set(6, p.in_vehicle);
+    set(7, p.in_vehicle && seat_kind == seat::HELI);
+    set(8, p.in_vehicle && seat_kind == seat::TANK);
+    set(9, p.in_vehicle && seat_kind == seat::BOAT);
+    set(
+        bit::IN_VEHICLE,
+        p.in_vehicle
+            && !matches!(
+                seat_kind,
+                seat::ON_FOOT | seat::PASSENGER | seat::MOUNTED_GUN
+            ),
+    );
+    set(11, seat_kind == seat::MOUNTED_GUN);
+    set(12, seat_kind == seat::PASSENGER);
+    set(bit::ARMED, true);
+    set(14, p.weapon_flag);
+    set(bit::STOPPED, p.speed < STOPPED_UNDER);
+    set(24, p.speed > FAST_OVER);
+    set(44, p.target);
+    set(45, p.records[0]);
+    set(46, p.records[1]);
+    set(47, p.records[2]);
+    set(58, p.getting_away);
+    s
+}
+
+/// The tasks `Plan_ForceBoardChain` (0x822EB0E0) forces when the goal
+/// wants a person at the controls (bit 10) and they are on foot (bit 5).
+pub const BOARD_CHAIN: &[&str] = &["HumanRun", "HumanStop", "HumanBoard"];
+
+/// The plan `Plan_Create` (0x822EA340) builds: the goal's forced chain
+/// ([`plan_forced`]), and before it, for a goal at the controls asked of
+/// someone on foot, run, stop and board ([`BOARD_CHAIN`]), each step
+/// built back from the one after; the search then plans from `now` to
+/// the first of them.
+pub fn plan_for(now: State, goal: State, forced: &[&str]) -> Option<(Vec<&'static Task>, f32)> {
+    let wants_controls = goal.get(bit::IN_VEHICLE) == Some(true);
+    let on_foot = now.value & State::mask(bit::ON_FOOT) != 0;
+    if wants_controls && on_foot {
+        let chain: Vec<&str> = BOARD_CHAIN.iter().chain(forced).copied().collect();
+        plan_forced(now, goal, &chain)
+    } else {
+        plan_forced(now, goal, forced)
+    }
+}
+
 /// Backwards from `goal`: each step picks a task that sets an unmet goal
 /// bit to its wanted value without undoing another goal bit, and its
 /// preconditions join what is still wanted.
@@ -489,6 +603,58 @@ fn search(
 
 #[cfg(test)]
 mod tests {
+
+    // A soldier standing still on foot next to a car (bit 47), told to
+    // take its controls: the 360 forces run, stop, board.
+    #[test]
+    fn a_soldier_by_a_car_runs_stops_and_boards() {
+        let p = Person {
+            records: [false, false, true],
+            ..Person::default()
+        };
+        let now = world_state(&p);
+        assert_eq!(now.get(bit::ON_FOOT), Some(true));
+        assert_eq!(now.get(bit::STOPPED), Some(true));
+        assert_eq!(now.get(bit::IN_VEHICLE), Some(false));
+        let goal = State::default().with(bit::IN_VEHICLE, true);
+        let (chain, cost) = plan_for(now, goal, &[]).expect("a plan");
+        let names: Vec<_> = chain.iter().map(|t| t.name).collect();
+        assert_eq!(names, BOARD_CHAIN);
+        assert_eq!(cost, 2.0 * (8.0 + 0.5 + 1.0));
+    }
+
+    #[test]
+    fn the_world_state_reads_seat_stance_and_speed() {
+        let tank = world_state(&Person {
+            seat: seat::TANK,
+            in_vehicle: true,
+            speed: 6.0,
+            stance: Stance::Crouched,
+            ..Person::default()
+        });
+        for (b, v) in [
+            (1, false),
+            (2, true),
+            (5, false),
+            (6, true),
+            (8, true),
+            (10, true),
+            (21, false),
+            (24, true),
+            (13, true),
+        ] {
+            assert_eq!(tank.get(b), Some(v), "bit {b}");
+        }
+        let rider = world_state(&Person {
+            seat: seat::PASSENGER,
+            in_vehicle: true,
+            ..Person::default()
+        });
+        assert_eq!(rider.get(10), Some(false));
+        assert_eq!(rider.get(12), Some(true));
+        assert_eq!(rider.get(59), Some(false), "known to 59");
+        assert_eq!(rider.get(60), None);
+    }
 
     // A `report` goal on foot: the radio call is the plan's last step,
     // and the search only has to reach its preconditions.
