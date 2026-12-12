@@ -368,22 +368,27 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    object's `ParticlesPerSqMeterScale` (taken as 1), mesh effects on
    vehicles and people, and the range gate (0x82257B70) that also
    starts them.
-9. **Rotor wash:** start the terrain effect below 15 m at size
-   (h ÷ 15 × 0.6 + 0.4) × 30. Not ported. From the samples: 0xC78204C1
-   and 0xC05BD005 are `global_particle_rotorwash` and
-   `global_particle_rotorwash_water`, each `Duration` 10 s with
-   `AutoDelete`. Traced (2026-12-12): each call of 0x821DA650 makes a new
-   entity from the template (0x82409B38) and sets its slot to kind 6,
-   radius = the size, density 0.04. 0x8218C508 is slot +0xC4 of the
-   vtable at 0x820C88A0 (the only reference, 0x820C88A4); how often that
-   slot runs is not traced. Started every frame, 10 s effects would
-   pile up past 600, so the cadence has to be found before porting.
-   0x82409B38 does not reuse: it takes the next entity id (+0x10, plus
-   one) on every call. With the effect pool's 768 slots (inferred,
-   [vfx.md](vfx.md)), a start every frame would fill it in about 13 s,
-   so the slot's caller (an indirect call through the physics actor's
-   +0xC4, the base slot the car fills with 0x82189FB0) most likely does
-   not run every frame. Not traced yet.
+9. **Rotor wash:** *Done* (2026-12-12, `particles::rotor_wash`, the
+   alpha's `blow_foliage`). Traced: the frame update 0x8221E340 calls
+   0x82272598(dt), which calls every listener's vtable +0xC4 once a frame
+   when dt > 0; the helicopter's is 0x8218C508 (vtable 0x820C88A0). It has
+   no timer: below 15 m (+0x158, 0x820B7B44) with its vtable +100 value
+   above 0.1 (0x820BB468) it calls 0x821DA650 every frame, which makes a
+   new entity (0x82409B38, never reused) with placement kind 6, half-size
+   (h ÷ 15 × 0.6 + 0.4) × 30 (+0x784) and density 0.04 (+0x78C, the
+   kind-6 `ParticlesPerSqMeterScale`, not a lifetime). The template is
+   0xC78204C1 `global_particle_rotorwash`, or 0xC05BD005 `..._water` when
+   +0x15C is set: 0x8218C7A0 sets it when its ground query (0x82194CC0)
+   finds no ground. Both run 10 s with `AutoDelete`.
+   What keeps it bounded: only 64 terrain effects get a ground patch a
+   frame (0x821DD6F0), and the rest give off nothing. Measured in
+   `a_hovering_helicopters_wash_levels_off`: hovering at 5 m at 60 frames
+   a second, 660 effects run at 13 s and at most 663 to 20 s, under the
+   768-slot pool. (The 360 ran 30 frames a second, so about half that.)
+   Inferred: +0x158 is the height over the ground below and vtable +100
+   the rotor's speed (the port uses `rotor_speed`); over the sea the port
+   measures from the surface. Invented: the ground point is straight
+   below (0x8218C7A0's query is not decoded), as the foliage push has it.
 10. Correct the module header: the 2,000 and 15,000 caps are the
     game's. *Done* (2026-12-12).
 

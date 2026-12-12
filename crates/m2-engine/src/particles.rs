@@ -1206,6 +1206,45 @@ pub enum Placement {
     },
 }
 
+/// `global_particle_rotorwash`, started over ground.
+pub const ROTOR_WASH: u32 = 0xC782_04C1;
+/// `global_particle_rotorwash_water`, started over water.
+pub const ROTOR_WASH_WATER: u32 = 0xC05B_D005;
+/// Below this height (+0x158 below 0x820B7B44) a helicopter blows up
+/// a wash.
+pub const ROTOR_WASH_HEIGHT: f32 = 15.0;
+/// And only while its rotor value (vtable +100) is above this
+/// (0x820BB468).
+pub const ROTOR_WASH_SPIN: f32 = 0.1;
+/// The wash's ground density (+0x78C, `ParticlesPerSqMeterScale`;
+/// 0x820F9508).
+pub const ROTOR_WASH_DENSITY: f32 = 0.04;
+
+/// A helicopter's rotor wash this frame (from the 360 code: `HeliPhys`
+/// vtable +0xC4, 0x8218C508, which the frame update 0x8221E340 calls
+/// through 0x82272598 once a frame for every listener while dt > 0):
+/// below [`ROTOR_WASH_HEIGHT`] with its rotor value above
+/// [`ROTOR_WASH_SPIN`] it starts a new terrain effect (kind 6,
+/// 0x821DA650) every frame, with no rate limit, of half-size
+/// (h ÷ 15 × 0.6 + 0.4) × 30 and density [`ROTOR_WASH_DENSITY`]; the
+/// water twin when its ground query found no ground (+0x15C, set in
+/// 0x8218C7A0). Returns the template's name hash and the half-size.
+///
+/// Inferred: `height` (+0x158) is the height over the ground under it and
+/// `spin` (vtable +100) the rotor's speed; what sets +0x158 is not read.
+pub fn rotor_wash(height: f32, spin: f32, over_water: bool) -> Option<(u32, f32)> {
+    if !(height < ROTOR_WASH_HEIGHT && spin > ROTOR_WASH_SPIN) {
+        return None;
+    }
+    let size = (height / ROTOR_WASH_HEIGHT * 0.6 + 0.4) * 30.0;
+    let template = if over_water {
+        ROTOR_WASH_WATER
+    } else {
+        ROTOR_WASH
+    };
+    Some((template, size))
+}
+
 /// The ground under a terrain effect (from the 360 code, 0x821D9D40,
 /// rebuilt every frame): the 12 points of a 4 by 4 grid without its
 /// corners, over `[x - r, x + r]` by `[z - r, z + r]` in steps of `2r / 3`,
@@ -2923,6 +2962,61 @@ mod tests {
         }
         p.step(&lib, 0.1);
         assert_eq!(p.live(), 10);
+    }
+
+    /// 0x8218C508: below 15 m with the rotor above 0.1, a wash of
+    /// half-size (h / 15 x 0.6 + 0.4) x 30; the water twin over water.
+    #[test]
+    fn a_helicopter_blows_up_a_wash_only_low_with_its_rotor_turning() {
+        assert_eq!(rotor_wash(0.0, 1.0, false), Some((ROTOR_WASH, 12.0)));
+        let (t, size) = rotor_wash(7.5, 1.0, true).unwrap();
+        assert_eq!(t, ROTOR_WASH_WATER);
+        assert!((size - 21.0).abs() < 1e-4, "{size}");
+        assert_eq!(rotor_wash(15.0, 1.0, false), None);
+        assert_eq!(rotor_wash(5.0, 0.1, false), None);
+        assert!(rotor_wash(14.99, 0.11, false).is_some());
+    }
+
+    /// Measured: hovering 5 m up at 60 frames a second, a new wash every
+    /// frame (the 360's cadence) with the template's 10 s run. The live
+    /// count levels off at about 660 effects (10 s x 60, plus each one's
+    /// last particles dying), under the 768-slot pool, and holds there;
+    /// only 64 of them get a ground patch each frame (0x821DD6F0).
+    #[test]
+    fn a_hovering_helicopters_wash_levels_off() {
+        let mut e = burst();
+        e.rate = plain(100.0);
+        e.life = plain(2.0);
+        let mut lib = library(e);
+        lib.runs.insert(
+            0x8000_0001,
+            vec![EffectRun {
+                duration: 10.0,
+                var: 0.0,
+                auto_delete: true,
+                per_metre: 0.0,
+                mesh: None,
+            }],
+        );
+        let mut p = Particles::default();
+        let dt = 1.0 / 60.0;
+        let (_, size) = rotor_wash(5.0, 1.0, false).unwrap();
+        let mut at_13 = 0;
+        let mut most = 0;
+        for frame in 0..(20 * 60) {
+            p.spawn_terrain(&lib, 0x8000_0001, Vec3::ZERO, size, ROTOR_WASH_DENSITY);
+            p.update_terrain(&flat);
+            p.step(&lib, dt);
+            if frame == 13 * 60 {
+                at_13 = p.running();
+            }
+            if frame >= 13 * 60 {
+                most = most.max(p.running());
+            }
+        }
+        assert!(most < 768, "{most}");
+        assert!(most - at_13 <= 10, "{at_13} then {most}");
+        eprintln!("hovering 5 m: {at_13} effects at 13 s, at most {most} to 20 s");
     }
 
     #[test]

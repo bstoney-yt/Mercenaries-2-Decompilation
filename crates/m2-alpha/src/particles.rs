@@ -91,6 +91,11 @@ pub struct ParticleDraw {
     /// `Graphics.Effect.Terrain` calls the scripts made, not yet started
     /// ([`ParticleDraw::run_terrain`]).
     pub terrain_asks: Vec<m2_game::script_effects::TerrainEffect>,
+    /// Helicopters' rotor washes this frame (one each a frame while low,
+    /// [`m2_engine::particles::rotor_wash`]); started without a log line.
+    pub wash_asks: Vec<m2_game::script_effects::TerrainEffect>,
+    /// Washes started, for the log line every 10 s.
+    washes: (usize, f32),
 }
 
 /// A light an effect lit: where, what, how old, and for a held effect
@@ -203,6 +208,8 @@ impl ParticleDraw {
             held_asks: HashMap::new(),
             camera_fade: m2_game::script_effects::FADE_ON,
             terrain_asks: Vec::new(),
+            wash_asks: Vec::new(),
+            washes: (0, 0.0),
         })
     }
 
@@ -507,7 +514,34 @@ impl ParticleDraw {
                 ask.template, ask.at, ask.radius, ask.density
             );
         }
+        for ask in std::mem::take(&mut self.wash_asks) {
+            if let Some(id) = self.template_by_hash(ask.template, templates) {
+                self.washes.0 += self.sim.spawn_terrain(
+                    &self.lib,
+                    id,
+                    Vec3::from(ask.at),
+                    ask.radius,
+                    ask.density,
+                );
+            }
+        }
         self.sim.update_terrain(ground);
+    }
+
+    /// Logs the washes started over the last 10 s, with the effects
+    /// running now.
+    pub fn log_washes(&mut self, dt: f32) {
+        self.washes.1 += dt;
+        if self.washes.1 >= 10.0 {
+            if self.washes.0 > 0 {
+                eprintln!(
+                    "effects: {} rotor-wash effects started in 10 s; {} effects running",
+                    self.washes.0,
+                    self.sim.running()
+                );
+            }
+            self.washes = (0, 0.0);
+        }
     }
 
     /// Stops the effects of template `template` (name hash) started on

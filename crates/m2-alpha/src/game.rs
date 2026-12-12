@@ -3659,6 +3659,7 @@ impl Game {
                 .cast_ray(top, Vec3::NEG_Y, GROUND_QUERY_TOP * 2.0)
                 .map(|(d, n)| (GROUND_QUERY_TOP - d, n))
         });
+        p.log_washes(dt);
         // The effects on a vehicle or a prop take its transform this
         // frame (0x83656008's link table).
         let (vehicles, props) = (&scene.vehicles, &scene.props);
@@ -4923,6 +4924,7 @@ impl Game {
             *last = at;
             push.step(&mut props.foliage, at, moved, speed);
         }
+        let mut washes = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
             let Some(spin) = v.id.and_then(|id| world.physics.rotor_speed(id)) else {
                 continue;
@@ -4935,14 +4937,34 @@ impl Game {
             };
             // Its ground point: straight below it (invented: the 360's
             // ground query 0x8218C7A0 is not decoded), else where it is.
-            let ground =
-                v.id.and_then(|id| world.physics.cast_ray_past(at, Vec3::NEG_Y, 200.0, id))
-                    .map_or(at, |(d, _)| at - Vec3::Y * d);
+            let hit =
+                v.id.and_then(|id| world.physics.cast_ray_past(at, Vec3::NEG_Y, 200.0, id));
+            let ground = hit.map_or(at, |(d, _)| at - Vec3::Y * d);
             props
                 .rotor_pushes
                 .entry(i)
                 .or_default()
                 .step(&mut props.foliage, ground, spin);
+            // Its rotor wash, every frame while low (0x8218C508). Over
+            // the sea (no ground hit, or ground under the sea level) the
+            // water twin at the surface (inferred: the 360 sets its water
+            // flag when its ground query finds no ground).
+            let sea = world.settings.sea_level;
+            let water = hit.is_none() || ground.y < sea;
+            let surface = if water { ground.y.max(sea) } else { ground.y };
+            if let Some((template, radius)) =
+                m2_engine::particles::rotor_wash(at.y - surface, spin, water)
+            {
+                washes.push(m2_game::script_effects::TerrainEffect {
+                    template,
+                    radius,
+                    density: m2_engine::particles::ROTOR_WASH_DENSITY,
+                    at: [ground.x, surface, ground.z],
+                });
+            }
+        }
+        if let Some(p) = self.scene.particles.as_mut() {
+            p.wash_asks.extend(washes);
         }
         let swapped = props.blow(&props.foliage.clone(), dt);
         if swapped > 0 && std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
