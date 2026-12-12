@@ -5628,10 +5628,12 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             }
             GET_UNITS => list(w.squad_units_of(squad, false)),
             GET_ACTIVE_UNITS => list(w.squad_units_of(squad, true)),
-            GET_UNIT_COUNT => values([Value::Integer(w.squad_units_of(squad, false).len() as i64)]),
-            GET_ACTIVE_UNIT_COUNT => {
-                values([Value::Integer(w.squad_units_of(squad, true).len() as i64)])
-            }
+            GET_UNIT_COUNT => values([Value::Integer(
+                w.squad_units_of(squad, false).len() as mlua::Integer
+            )]),
+            GET_ACTIVE_UNIT_COUNT => values([Value::Integer(
+                w.squad_units_of(squad, true).len() as mlua::Integer
+            )]),
             _ => values([]),
         }
     })?;
