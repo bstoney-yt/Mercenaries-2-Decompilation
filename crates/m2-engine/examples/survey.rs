@@ -1238,14 +1238,17 @@ fn atmospheres(world: &WorldIndex, names: &Names, arg: &str) {
         }
     }
     let words = words_of(arg);
-    let mix = m2_engine::atmosphere::AtmosphereMix::default();
     for s in &world.starts {
         let lower = s.name.to_ascii_lowercase();
         if !words.iter().any(|w| lower.contains(w.as_str())) {
             continue;
         }
+        // Arriving there from outside every region, as a start does.
+        let mut mix = m2_engine::atmosphere::AtmosphereMix::default();
+        let neutral = m2_engine::atmosphere::Atmosphere::neutral();
+        mix.update(&neutral, regions, s.position, 0.0);
         let over = mix
-            .over(regions, s.position)
+            .over(regions)
             .map_or("the default".to_owned(), |(r, k)| {
                 format!("{} #{k}", regions[r].name)
             });

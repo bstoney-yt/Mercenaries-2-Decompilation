@@ -187,9 +187,12 @@ Traced:
 So a script's light ends when the player crosses into or out of a region,
 and the region's light comes in over its own `InterpolateTime`.
 
-The port picks the smallest region holding the player (Inferred in
-`atmosphere.rs`) and lays a script's light over the region's, so the
-script's light survives a crossing. Both differ from the 360.
+The port now picks as the 360 does (`AtmosphereMix::pick`, 2026-12-12):
+a bit per region against last frame's, entering picks, leaving picks
+again in list order, and the regions keep the layer's order. A crossing
+freezes the light now, a script's included, and ends the script's
+light. (Before, it picked the smallest region holding the player, an
+inferred rule, and a script's light outlived a crossing.)
 
 ## The scripts that use it
 
@@ -235,8 +238,10 @@ Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](
 9. Regions as the 360 picks them: the region last entered; on leaving,
    the last listed of those still holding the player; none, the "no
    region" light. Up to 64 regions, in layer order, shapes of kind 2 or 4.
+   *Done* (2026-12-12) except the 64 cap and the shape-kind filter,
+   which the port does not read; the shipped layer's regions all load.
 10. A crossing replaces a script's light: freeze the blend and ease to the
-    region's record over its `InterpolateTime`.
+    region's record over its `InterpolateTime`. *Done* (2026-12-12).
 
 ## Function index
 

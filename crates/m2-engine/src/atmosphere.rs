@@ -1164,7 +1164,12 @@ pub fn read_regions(
     };
     let name_field = c.fields.iter().find(|f| f.name_hash == name_hash("Name"));
     let mut settings: HashMap<u32, Vec<(u32, Atmosphere)>> = HashMap::new();
+    // The 360 lists the regions in layer order (0x8224D320).
+    let mut order: Vec<u32> = Vec::new();
     for (entity, rec) in records {
+        if !settings.contains_key(&entity) {
+            order.push(entity);
+        }
         let name = name_field
             .and_then(|f| rec.get(usize::from(f.offset)..usize::from(f.offset) + 4))
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -1195,7 +1200,7 @@ pub fn read_regions(
             Some(AtmosphereRegion::new(entity, name, outline, settings))
         })
         .collect();
-    out.sort_unstable_by_key(|r| r.entity);
+    out.sort_by_key(|r| order.iter().position(|&e| e == r.entity));
     out
 }
 
@@ -1219,6 +1224,11 @@ pub struct AtmosphereMix {
     length: f32,
     /// A script's light over the region's ([`ScriptAtmosphere`]).
     script: Option<ScriptLight>,
+    /// Whether the player was in each region last frame, in list order.
+    inside: Vec<bool>,
+    /// The region whose light was chosen last (`None`: the "no region"
+    /// light).
+    picked: Option<usize>,
 }
 
 /// A script's light as it eases in and back out: eased from, the script's,
@@ -1246,20 +1256,39 @@ impl AtmosphereMix {
         }
     }
 
-    /// The region and record over `at`, if any: of the regions holding it,
-    /// the smallest.
-    pub fn over(&self, regions: &[AtmosphereRegion], at: Vec3) -> Option<(usize, usize)> {
-        let (i, r) = regions
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.contains(at.x, at.z))
-            .min_by(|a, b| a.1.area.total_cmp(&b.1.area))?;
+    /// The region and record whose light is chosen, if any.
+    pub fn over(&self, regions: &[AtmosphereRegion]) -> Option<(usize, usize)> {
+        let i = self.picked.filter(|&i| i < regions.len())?;
+        let r = &regions[i];
         let setting = self
             .chosen
             .get(&r.entity)
             .and_then(|n| r.settings.iter().position(|(s, _)| s == n))
             .unwrap_or_else(|| r.default_setting());
         Some((i, setting))
+    }
+
+    /// Which region's light the player at `at` is in, as the 360 picks it
+    /// each frame (0x8243D0C8): a bit per region against last frame's,
+    /// in list order; entering one picks it, whatever its size; leaving
+    /// one picks again every region still holding the player, in order,
+    /// so the last listed wins, and none the "no region" light.
+    fn pick(&mut self, regions: &[AtmosphereRegion], at: Vec3) {
+        if self.inside.len() != regions.len() {
+            self.inside = vec![false; regions.len()];
+            self.picked = None;
+        }
+        for i in 0..regions.len() {
+            let now = regions[i].contains(at.x, at.z);
+            let was = std::mem::replace(&mut self.inside[i], now);
+            if now && !was {
+                self.picked = Some(i);
+            } else if was && !now {
+                self.picked = (0..regions.len())
+                    .rev()
+                    .find(|&j| j != i && regions[j].contains(at.x, at.z));
+            }
+        }
     }
 
     /// Moves on by `dt` seconds with the player at `at`: when the region or
@@ -1272,7 +1301,8 @@ impl AtmosphereMix {
         at: Vec3,
         dt: f32,
     ) -> Option<Option<(usize, usize)>> {
-        let key = self.over(regions, at);
+        self.pick(regions, at);
+        let key = self.over(regions);
         let target = key.map_or(*default, |(r, s)| regions[r].settings[s].1);
         self.t += dt;
         if let Some(s) = &mut self.script {
@@ -1284,7 +1314,11 @@ impl AtmosphereMix {
         match &self.to {
             Some((k, _)) if *k == key => None,
             Some(_) => {
-                self.from = Some(self.region_light(default));
+                // Choosing a setting (0x8224CD48) freezes the change
+                // running at its blend, a script's light included: a
+                // crossing ends the script's light.
+                self.from = Some(self.current(default));
+                self.script = None;
                 self.length = if self.immediate {
                     0.0
                 } else {
@@ -1754,18 +1788,24 @@ mod tests {
         );
     }
 
+    // Regions as the 360 picks them (0x8243D0C8): the one last entered,
+    // whatever its size; leaving one picks again those still holding the
+    // player, in list order, the last listed winning; none, the "no
+    // region" light. A crossing ends a script's light (0x8224CD48).
     #[test]
-    fn the_smallest_region_holding_the_player_lights_them() {
+    fn the_region_last_entered_lights_the_player() {
         let default = plain(0.2, 0.0);
         let night = name_hash("night");
-        let regions = vec![
+        let big = || {
             square(
                 1,
                 0.0,
                 0.0,
                 100.0,
                 vec![(name_hash("Default"), plain(0.9, 0.0))],
-            ),
+            )
+        };
+        let small = || {
             square(
                 2,
                 10.0,
@@ -1775,23 +1815,60 @@ mod tests {
                     (name_hash("Default"), plain(0.1, 0.0)),
                     (night, plain(0.1, 4.0)),
                 ],
-            ),
-        ];
-        assert_eq!(regions[0].area, 40_000.0);
-        let mut mix = AtmosphereMix::default();
-        mix.update(&default, &regions, Vec3::new(500.0, 0.0, 0.0), 0.1);
-        assert_eq!(mix.current(&default).light_time[0], 0.2);
-        mix.update(&default, &regions, Vec3::new(-50.0, 0.0, 0.0), 0.1);
-        assert_eq!(mix.current(&default).light_time[0], 0.9);
-        mix.update(&default, &regions, Vec3::new(15.0, 0.0, 15.0), 0.1);
-        assert_eq!(mix.current(&default).light_time[0], 0.1);
+            )
+        };
+        let regions = vec![big(), small()];
+        let light = |m: &AtmosphereMix| m.current(&default).light_time[0];
+        let (out, in_big, in_both) = (
+            Vec3::new(500.0, 0.0, 0.0),
+            Vec3::new(-50.0, 0.0, 0.0),
+            Vec3::new(15.0, 0.0, 15.0),
+        );
+        let mut mix = AtmosphereMix {
+            immediate: true,
+            ..AtmosphereMix::default()
+        };
+        mix.update(&default, &regions, out, 0.1);
+        assert_eq!(light(&mix), 0.2);
+        mix.update(&default, &regions, in_big, 0.1);
+        assert_eq!(light(&mix), 0.9);
+        mix.update(&default, &regions, in_both, 0.1);
+        assert_eq!(light(&mix), 0.1, "entered last");
+        mix.update(&default, &regions, in_big, 0.1);
+        assert_eq!(light(&mix), 0.9, "left the small one: the big one again");
+        // Into both at once from outside: the last listed. Listed the
+        // other way round, the big one, though it is the larger.
+        mix.update(&default, &regions, out, 0.1);
+        mix.update(&default, &regions, in_both, 0.1);
+        assert_eq!(mix.over(&regions), Some((1, 0)));
+        let turned = vec![small(), big()];
+        let mut other = AtmosphereMix::default();
+        other.update(&default, &turned, out, 0.1);
+        other.update(&default, &turned, in_both, 0.1);
+        assert_eq!(other.over(&turned), Some((1, 0)));
+        assert_eq!(other.current(&default).light_time[0], 0.9);
         // A script's pick is eased into over its record's time.
+        mix.immediate = false;
         assert!(mix.choose(&regions, 2, "night"));
         assert!(!mix.choose(&regions, 2, "warzone"));
-        mix.update(&default, &regions, Vec3::new(15.0, 0.0, 15.0), 0.1);
-        mix.update(&default, &regions, Vec3::new(15.0, 0.0, 15.0), 2.0);
-        assert_eq!(mix.over(&regions, Vec3::new(15.0, 0.0, 15.0)), Some((1, 1)));
+        mix.update(&default, &regions, in_both, 0.1);
+        mix.update(&default, &regions, in_both, 2.0);
+        assert_eq!(mix.over(&regions), Some((1, 1)));
         assert_eq!(mix.current(&default).interpolate_time, 4.0);
+        // A script's light ends at a crossing: the region's light comes in
+        // from the light the script left, over its record's time.
+        mix.update(&default, &regions, in_both, 10.0);
+        let script = ScriptAtmosphere {
+            edits: vec![("fLightTime".into(), EditValue::Float(0.5))],
+            interpolate: 0.0,
+            restore: None,
+        };
+        mix.script(&default, &script);
+        assert!(mix.scripted());
+        mix.update(&default, &regions, in_big, 0.0);
+        assert!(!mix.scripted(), "the crossing ended it");
+        // The big one's record eases in over 0 s: its light at once.
+        assert_eq!(light(&mix), 0.9);
     }
 
     #[test]
