@@ -6198,6 +6198,8 @@ fn mission_for_screenshot(
     // active.
     let mut on_offer: Vec<String> = Vec::new();
     let mut box_up = 0.0f32;
+    // Looks at an open box that offered her nothing to take.
+    let mut box_empty = 0u32;
     let mut accepting: Option<String> = None;
     let mut offered_actions: Vec<u32> = Vec::new();
     let mut delivery_key: Vec<(u32, usize, usize)> = Vec::new();
@@ -6855,14 +6857,33 @@ fn mission_for_screenshot(
                                 accepting = Some(id);
                                 link.hud_choice(d.seq, n);
                             }
-                            None => eprintln!(
-                                "accept: the box {:?} ({}) of {:?} offers no contract on offer",
-                                d.text, d.method, d.options
-                            ),
+                            None => {
+                                eprintln!(
+                                    "accept: the box {:?} ({}) of {:?} offers no contract on offer",
+                                    d.text, d.method, d.options
+                                );
+                                // Nothing to take on three looks (6 s): out
+                                // by the menu's Exit, as a player leaves a
+                                // faction HQ ([`mission::exit_pick`]).
+                                box_empty += 1;
+                                if box_empty >= 3
+                                    && let Some(n) = mission::exit_pick(&d)
+                                {
+                                    eprintln!(
+                                        "accept: in the box {:?}, nothing to take: she picks {n}, the way out",
+                                        d.text
+                                    );
+                                    box_empty = 0;
+                                    link.hud_choice(d.seq, n);
+                                }
+                            }
                         }
                     }
                 }
-                None => box_up = 0.0,
+                None => {
+                    box_up = 0.0;
+                    box_empty = 0;
+                }
             }
             if let (Some(id), Some((now, _))) = (&accepting, link.contract())
                 && now.eq_ignore_ascii_case(id)
