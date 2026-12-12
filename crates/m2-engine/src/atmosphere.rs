@@ -1663,20 +1663,22 @@ fn gamma_light() -> bool {
     *GAMMA_LIGHT.get_or_init(|| std::env::var("M2_LIGHTING").map_or(true, |v| v != "linear"))
 }
 
-/// A record colour word's red, green, blue and alpha, 0 to 1. The light's
-/// colours (ambient and rim) are read as `0xAARRGGBB`, the water's and
-/// post pass's as the bytes red, green, blue, alpha (red the low byte):
-/// read all as `0xAARRGGBB` the islands' night water and grade are warm
-/// against their blue cloud tone and footage and the daytime grades blue;
-/// read all the other way the daytime ambient light is sky blue, the town
-/// pink-grey and the jungle grey against footage. Read this way the town
-/// and jungle are warm and the night blue (PC round F). Inferred;
-/// `M2_COLOURS=argb` and `M2_COLOURS=rgba` read them all one way, for
-/// comparison.
+/// A record colour word's red, green, blue and alpha, 0 to 1: the bytes
+/// red, green, blue, alpha, red the low byte, for every record colour,
+/// the light's (ambient cube, rim) as the water's and post pass's.
+///
+/// From the 360's runtime state (Xenia, the island default record at the
+/// PmcCon001 start, 2026-12-12): its light state's ambient cube faces
+/// (+0x80..+0xD0) hold `+x` (0.3725, 0.3843, 0.4627), `+y` (0.6431,
+/// 0.6745, 0.6902) with alpha 0.502, where reading the light's words as
+/// `0xAARRGGBB` (the alpha's earlier inference, PC round F) gave the same
+/// bytes with red and blue swapped and a warm cast. `M2_COLOURS=argb`
+/// still reads them all the other way, for comparison.
 fn channels(v: u32, lit: Lit) -> [f32; 4] {
     static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let mode = MODE.get_or_init(|| std::env::var("M2_COLOURS").unwrap_or_default());
-    let argb = mode == "argb" || (mode != "rgba" && lit == Lit::Light);
+    let _ = lit;
+    let argb = mode == "argb";
     let byte = |shift: u32| ((v >> shift) & 0xff) as f32 / 255.0;
     if argb {
         [byte(16), byte(8), byte(0), byte(24)]
@@ -1763,6 +1765,20 @@ mod tests {
         assert!(low.y < 0.0 && high.y < 0.0);
         assert!(low.normalize().dot(-SUN_SETS.normalize()) > 0.9);
         assert!(high.normalize().y < -0.99);
+    }
+
+    #[test]
+    fn light_colours_read_red_from_the_low_byte_as_the_360_does() {
+        // The island default's +x ambient face, as the 360 holds it at
+        // run time: (0.3725, 0.3843, 0.4627), alpha 0.502 (bytes 95, 98,
+        // 118, 128); the word's low byte is the red.
+        let [r, g, b, a] = channels(0x8076_625f, Lit::Light);
+        assert!((r - 0.3725).abs() < 1e-3, "{r}");
+        assert!((g - 0.3843).abs() < 1e-3, "{g}");
+        assert!((b - 0.4627).abs() < 1e-3, "{b}");
+        assert!((a - 0.502).abs() < 1e-3, "{a}");
+        // The same word for the post pass reads the same.
+        assert_eq!(channels(0x8076_625f, Lit::Post), [r, g, b, a]);
     }
 
     #[test]
