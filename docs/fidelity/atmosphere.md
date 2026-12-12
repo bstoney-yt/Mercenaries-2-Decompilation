@@ -115,8 +115,14 @@ Each of `Gradient0`..`4` is four words: `Index1`, `Index2`, `Color1`,
 to `2` build the water ramp the same way (+0xAC..). Between two records the
 ramps blend texel by texel (0x821F6BA8). Traced.
 
-The port reads only `Gradient0_Color2` as the ramp's middle, with its alpha
-byte as the ramp's weight (Inferred, in `atmosphere.rs`). The scripts set
+The port builds the ramp (2026-12-12, `build_ramp`, `blend_ramps`) as the
+360 does and rebuilds it when a script sets a segment colour. Survey: all
+60 records have two segments, texels 0 to 128 and 128 to 255 (segments 2
+to 4 empty). The post pass takes its colour at the pixel's luminance from
+the ramp (a 256 by 1 texture; Inferred: the lookup by luminance). The
+weight is still `Gradient0_Color2`'s alpha byte (Inferred); what the
+texels' own alpha does is open. Earlier the port drew black, that colour
+and white; without a record ramp (the satellite view) it still does. The scripts set
 both `Gradient0_Color2` and `Gradient1_Color1`, which meet in the middle of
 the ramp, to blue 255, alpha 0.
 
@@ -187,9 +193,12 @@ Traced:
 So a script's light ends when the player crosses into or out of a region,
 and the region's light comes in over its own `InterpolateTime`.
 
-The port picks the smallest region holding the player (Inferred in
-`atmosphere.rs`) and lays a script's light over the region's, so the
-script's light survives a crossing. Both differ from the 360.
+The port now picks as the 360 does (`AtmosphereMix::pick`, 2026-12-12):
+a bit per region against last frame's, entering picks, leaving picks
+again in list order, and the regions keep the layer's order. A crossing
+freezes the light now, a script's included, and ends the script's
+light. (Before, it picked the smallest region holding the player, an
+inferred rule, and a script's light outlived a crossing.)
 
 ## The scripts that use it
 
@@ -213,30 +222,50 @@ Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](
      argument is 0 s.
    - `GetValue` reads the snapshot `Begin` took. The hijack needs its
      values back exactly.
+   *Done* on main (`m2-game` `atmosphere_natives.rs`, 0326a2c1);
+   `GetColorValue` and `GetIntValue` are not registered (no shipped
+   script calls them).
 2. Map the two dropped keys:
    - `uiAmbientColor` and `fAmbientColorMultiplier`. Its consumer is Open,
      so store it and report it.
    - `uiGradient1_Color1` as the start of the second ramp segment.
    - Better: build the 256-texel ramp from all five segments.
+   *Done*, the ramp too (2026-12-12, folded from #981): `Atmosphere`
+   keeps `ambient_color`, `ambient_color_multiplier`, `gradient1_color1`
+   and `priority`; a script's values land and read back. The ramp is
+   built from all five segments (see "The ramps").
 3. Snapshot rules: a settled `Begin` keeps the target's `fTimeRestore` and
    `iPriority`; a `Begin` during a change takes the blend, with -1 and 0,
-   and the target's colours.
+   and the target's colours. *Partly done* (2026-12-12): during a
+   change the script's light starts from the blend with `iPriority` 0;
+   the snapshot is taken at `End`, which the shipped scripts call right
+   after `Begin`.
 4. The priority gate in `End`. No shipped script sets `iPriority`; check
-   the records' values before relying on it.
+   the records' values before relying on it. *Done* (2026-12-12,
+   `AtmosphereMix::script` returns `None` and the alpha logs "kept off").
+   Survey (2026-12-12, `survey atmospheres` and `template_parts`): the
+   PC's `AtmosphereBase` records (186 fields) have no `Priority` or
+   `TimeRestore` field, so `iPriority` (+0xB84) and `fTimeRestore` are
+   runtime-only; all 60 records (the default and every region's) start
+   at priority 0. No shipped script sets `iPriority`, so in shipped play
+   the gate never keeps a script's light off.
 5. `End` cut short: keep the light being left as it was, rather than
-   starting from the light now.
+   starting from the light now. *Done* (2026-12-12).
 6. Restore: choose the region's setting again over `fTimeRestore`, then
    clear it to -1. The port already does this.
 7. Respawn the target's ambient effects on a script's `End` too, as on a
-   setting change.
+   setting change. *Done* (2026-12-12): the alpha restarts them when a
+   mission script's or a blast's `End` applies (`Game::restart_ambient`).
 8. `SetTime`, `SetTimeSpeed`, `SetLightIntensity`, the scatter setters,
    `SetAmbientColor` and `SetAmbientCube` can stay empty: only the non-VZ
    default calls them, and inside a block they do nothing on the 360 too.
 9. Regions as the 360 picks them: the region last entered; on leaving,
    the last listed of those still holding the player; none, the "no
    region" light. Up to 64 regions, in layer order, shapes of kind 2 or 4.
+   *Done* (2026-12-12) except the 64 cap and the shape-kind filter,
+   which the port does not read; the shipped layer's regions all load.
 10. A crossing replaces a script's light: freeze the blend and ease to the
-    region's record over its `InterpolateTime`.
+    region's record over its `InterpolateTime`. *Done* (2026-12-12).
 
 ## Function index
 

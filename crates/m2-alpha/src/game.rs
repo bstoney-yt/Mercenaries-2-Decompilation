@@ -3657,6 +3657,7 @@ impl Game {
                 .cast_ray(top, Vec3::NEG_Y, GROUND_QUERY_TOP * 2.0)
                 .map(|(d, n)| (GROUND_QUERY_TOP - d, n))
         });
+        p.log_washes(dt);
         // The effects on a vehicle or a prop take its transform this
         // frame (0x83656008's link table).
         let (vehicles, props) = (&scene.vehicles, &scene.props);
@@ -4752,17 +4753,35 @@ impl Game {
     }
 
     /// Lays a mission script's light over the region's (`Graphics.
-    /// Atmosphere.End`); the values not drawn here.
-    pub fn script_light(&mut self, light: &ScriptAtmosphere) -> Vec<String> {
+    /// Atmosphere.End`); the values not drawn here. `None`: a change of
+    /// higher priority is running, and the light is kept off.
+    pub fn script_light(&mut self, light: &ScriptAtmosphere) -> Option<Vec<String>> {
         let Some(default) = self
             .scene
             .world
             .as_ref()
             .and_then(|w| w.index.atmosphere.as_ref())
         else {
-            return Vec::new();
+            return Some(Vec::new());
         };
-        self.sky.script(default, light)
+        let unused = self.sky.script(default, light)?;
+        self.restart_ambient();
+        Some(unused)
+    }
+
+    /// Deletes the ambient effects and starts the light's target's again,
+    /// as `End` does when it applies (from the 360 code, 0x8224D650 called
+    /// from 0x82319288), as a change of region or record does too.
+    fn restart_ambient(&mut self) {
+        let (Some(world), Some(p)) = (&self.scene.world, self.scene.particles.as_mut()) else {
+            return;
+        };
+        let Some(default) = &world.index.atmosphere else {
+            return;
+        };
+        let ambient = self.sky.target(default).ambient;
+        let started = p.set_ambient(&ambient, &world.index.template_db);
+        eprintln!("atmosphere: a script's light: {started} ambient effects started again");
     }
 
     /// The light now and whether it is easing, for the scripts
@@ -4782,10 +4801,12 @@ impl Game {
             return;
         };
         let regions = &world.index.atmosphere_regions;
+        let mut applied = false;
         for (left, light) in &mut self.script_lights {
             *left -= dt;
             if *left <= 0.0 {
                 let unused = self.sky.script(default, light);
+                applied |= unused.is_some();
                 eprintln!(
                     "atmosphere: a blast's script sets the light (restored over {:?} s; not drawn: {unused:?})",
                     light.restore
@@ -4793,6 +4814,12 @@ impl Game {
             }
         }
         self.script_lights.retain(|(left, _)| *left > 0.0);
+        // Its `End` starts the ambient effects again (0x8224D650).
+        if applied && let Some(p) = self.scene.particles.as_mut() {
+            let ambient = self.sky.target(default).ambient;
+            let started = p.set_ambient(&ambient, &world.index.template_db);
+            eprintln!("atmosphere: a script's light: {started} ambient effects started again");
+        }
         let changed = self.sky.update(default, regions, focus, dt);
         self.screen_scroll
             .step(&self.sky.current(default).screen, dt);
@@ -4895,6 +4922,7 @@ impl Game {
             *last = at;
             push.step(&mut props.foliage, at, moved, speed);
         }
+        let mut washes = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
             let Some(spin) = v.id.and_then(|id| world.physics.rotor_speed(id)) else {
                 continue;
@@ -4907,14 +4935,34 @@ impl Game {
             };
             // Its ground point: straight below it (invented: the 360's
             // ground query 0x8218C7A0 is not decoded), else where it is.
-            let ground =
-                v.id.and_then(|id| world.physics.cast_ray_past(at, Vec3::NEG_Y, 200.0, id))
-                    .map_or(at, |(d, _)| at - Vec3::Y * d);
+            let hit =
+                v.id.and_then(|id| world.physics.cast_ray_past(at, Vec3::NEG_Y, 200.0, id));
+            let ground = hit.map_or(at, |(d, _)| at - Vec3::Y * d);
             props
                 .rotor_pushes
                 .entry(i)
                 .or_default()
                 .step(&mut props.foliage, ground, spin);
+            // Its rotor wash, every frame while low (0x8218C508). Over
+            // the sea (no ground hit, or ground under the sea level) the
+            // water twin at the surface (inferred: the 360 sets its water
+            // flag when its ground query finds no ground).
+            let sea = world.settings.sea_level;
+            let water = hit.is_none() || ground.y < sea;
+            let surface = if water { ground.y.max(sea) } else { ground.y };
+            if let Some((template, radius)) =
+                m2_engine::particles::rotor_wash(at.y - surface, spin, water)
+            {
+                washes.push(m2_game::script_effects::TerrainEffect {
+                    template,
+                    radius,
+                    density: m2_engine::particles::ROTOR_WASH_DENSITY,
+                    at: [ground.x, surface, ground.z],
+                });
+            }
+        }
+        if let Some(p) = self.scene.particles.as_mut() {
+            p.wash_asks.extend(washes);
         }
         let swapped = props.blow(&props.foliage.clone(), dt);
         if swapped > 0 && std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on") {
@@ -5125,6 +5173,7 @@ fn satellite_look(lighting: &mut m2_render::Lighting) {
     // The game's tone map takes the monochrome ramp, the fitted pass its
     // saturation.
     lighting.monochrome = Some(Vec4::new(0.46, 0.46, 0.44, 0.9));
+    lighting.monochrome_ramp = None;
     lighting.saturation *= 0.1;
     lighting.grain = 0.07;
 }
