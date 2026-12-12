@@ -4568,6 +4568,8 @@ pub struct Physics {
     human_ragdoll: Option<std::sync::Arc<m2_assets::ragdoll::HumanRagdoll>>,
     /// Loose props' pieces, oldest first.
     debris: Vec<Option<r::RigidBodyHandle>>,
+    /// Loose pieces taken away out of the world, not yet asked for.
+    out_of_world: Vec<DebrisId>,
     /// The loose pieces' and ragdoll bones' velocities as the last step
     /// began, for how fast a contact closed ([`Physics::ragdoll_debris_hits`]).
     velocity_before: HashMap<r::RigidBodyHandle, Vec3>,
@@ -4630,10 +4632,6 @@ pub struct Physics {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DebrisId(usize);
 
-/// A loose piece this far down has fallen through the island (its ground
-/// streamed out) and is held.
-const DEBRIS_FLOOR: f32 = -500.0;
-
 impl fmt::Debug for Physics {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Physics")
@@ -4683,6 +4681,7 @@ impl Physics {
             sweeps: HashMap::new(),
             human_ragdoll: None,
             debris: Vec::new(),
+            out_of_world: Vec::new(),
             velocity_before: HashMap::new(),
             next_system: 0,
             pushes: std::sync::Mutex::new(HashMap::new()),
@@ -5597,22 +5596,29 @@ impl Physics {
         }
     }
 
-    /// Holds loose pieces fallen through the island. The 360 holds no
-    /// count of them tumbling: what a blast throws is kept in check by
-    /// taking whole objects away ([`crate::disposer`]), and the rest
-    /// sleeps by the world's rule.
+    /// Takes away loose pieces gone out of the world: past ±2,048 m
+    /// high or low ([`crate::seats::out_of_world`]), as the 360 removes
+    /// any object there (from the 360 code: `Removal_CheckHeight`
+    /// 0x822569C0, run for each object through its method table
+    /// 0x82105E50, hands it to the removal queue 0x822567D0). One that
+    /// fell through the island (its ground streamed out) falls on until
+    /// then. They are listed for [`take_out_of_world`](Self::take_out_of_world).
     fn settle_debris(&mut self) {
-        for h in self.debris.iter().rev().flatten() {
-            let Some(b) = self.world.bodies.get_mut(*h) else {
-                continue;
-            };
-            if !b.is_dynamic() {
-                continue;
-            }
-            if b.translation().y < DEBRIS_FLOOR {
-                b.set_body_type(r::RigidBodyType::Fixed, false);
-            }
+        let gone: Vec<usize> = (self.debris.iter().enumerate())
+            .filter_map(|(i, h)| Some((i, self.world.bodies.get((*h)?)?)))
+            .filter(|(_, b)| b.is_dynamic() && crate::seats::out_of_world(b.translation().y))
+            .map(|(i, _)| i)
+            .collect();
+        for i in gone {
+            self.remove_debris(DebrisId(i));
+            self.out_of_world.push(DebrisId(i));
         }
+    }
+
+    /// The loose pieces taken away out of the world since last asked
+    /// ([`settle_debris`](Self::settle_debris)).
+    pub fn take_out_of_world(&mut self) -> Vec<DebrisId> {
+        std::mem::take(&mut self.out_of_world)
     }
 
     /// Holds loose pieces to Havok's caps on a body's speeds, as the game
@@ -11088,6 +11094,33 @@ mod tests {
         assert!(top < 1.0, "45 degrees held off 50: up {top}");
     }
     use super::*;
+
+    /// A loose piece fallen through the island falls on (it is not held
+    /// at some floor) until it is out of the world, past 2,048 m down,
+    /// where it is taken away and listed, as the 360 removes any object
+    /// there (0x822569C0).
+    #[test]
+    fn a_piece_falling_out_of_the_world_is_taken_away() {
+        let mut p = Physics::new();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 50.0);
+        let d = p.add_debris(
+            &piece,
+            Mat4::from_translation(Vec3::new(0.0, -1900.0, 0.0)),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let mut steps = 0;
+        while p.debris_place(d).is_some() {
+            p.step(1.0 / 60.0);
+            steps += 1;
+            assert!(steps < 60 * 30, "still falling");
+            if p.debris_place(d).is_some_and(|m| m.w_axis.y < -600.0) {
+                assert!(p.debris_asleep(d) == Some(false), "not held");
+            }
+        }
+        assert_eq!(p.take_out_of_world(), vec![d]);
+        assert!(p.take_out_of_world().is_empty());
+    }
 
     /// A part made at a bone starts at the object's place times the
     /// root's inverse times the bone's (0x82230030): a root swung a

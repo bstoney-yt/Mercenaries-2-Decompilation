@@ -1607,6 +1607,38 @@ impl Props {
         std::mem::take(&mut self.disposed)
     }
 
+    /// Loose pieces `gone` were taken away out of the world
+    /// ([`Physics::take_out_of_world`]): a prop loose whole or thrown off
+    /// all of whose pieces went is taken away with them, as the 360
+    /// removes each object out of the world (0x822569C0). A breakup's
+    /// pieces that went are drawn as nothing.
+    pub fn out_of_world(&mut self, physics: &mut Physics, gone: &[DebrisId]) {
+        let gone: HashSet<DebrisId> = gone.iter().copied().collect();
+        let all_gone = |v: &Vec<DebrisId>| {
+            v.iter().any(|d| gone.contains(d))
+                && v.iter().all(|&d| physics.debris_place(d).is_none())
+        };
+        let whole: Vec<u32> = (self.knocked.iter())
+            .filter(|(_, v)| all_gone(v))
+            .map(|(&e, _)| e)
+            .collect();
+        let thrown: Vec<u32> = (self.island_thrown.iter())
+            .filter(|(_, (d, _))| gone.contains(d))
+            .map(|(&k, _)| k)
+            .collect();
+        for k in thrown {
+            self.island_thrown.remove(&k);
+            self.disposed_island.push((k & !ISLAND) as usize);
+        }
+        if !whole.is_empty() {
+            eprintln!(
+                "props: {} fell out of the world and are taken away",
+                whole.len()
+            );
+            self.hide(physics, whole);
+        }
+    }
+
     /// How many the disposer holds.
     pub fn disposer_held(&self) -> usize {
         self.disposer.len()
@@ -4527,6 +4559,27 @@ mod tests {
         // Those taken away are gone from the world.
         assert!(!props.shown.contains_key(&1), "the first tree went");
         assert!(props.take_disposed().len() > 300);
+    /// A prop knocked loose whose pieces all fell out of the world is
+    /// taken away with them (0x822569C0); one with a piece left stays.
+    #[test]
+    fn a_prop_whose_pieces_fell_out_of_the_world_goes() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 50.0);
+        let at = |y: f32| Mat4::from_translation(Vec3::new(0.0, y, 0.0));
+        let gone = physics.add_debris(&piece, at(-3000.0), Vec3::ZERO, Vec3::ZERO);
+        let also = physics.add_debris(&piece, at(-3000.0), Vec3::ZERO, Vec3::ZERO);
+        let kept = physics.add_debris(&piece, at(10.0), Vec3::ZERO, Vec3::ZERO);
+        props.show_for_test(1, Vec3::ZERO);
+        props.show_for_test(2, Vec3::ZERO);
+        props.knocked.insert(1, vec![gone]);
+        props.knocked.insert(2, vec![also, kept]);
+        physics.step(1.0 / 60.0);
+        let out = physics.take_out_of_world();
+        assert_eq!(out.len(), 2);
+        props.out_of_world(&mut physics, &out);
+        assert!(!props.shown.contains_key(&1), "all its pieces went");
+        assert!(props.shown.contains_key(&2), "one piece is left");
     }
 
     /// Goods standing on a scripts' vehicle's bed have no collision of
