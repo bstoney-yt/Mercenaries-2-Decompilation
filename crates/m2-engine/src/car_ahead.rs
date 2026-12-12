@@ -17,7 +17,8 @@
 //!   vehicle class (0x82255118).
 //! - **Choosing** ([`choose`], `RoadDriver_ChooseReaction` 0x822AB710):
 //!   nothing while the time is over 2 s (0x820C77A4); else one roll
-//!   picks, in order: 2 with no vehicle class; 7 over 1.975 s (0x820F9250)
+//!   picks, in order: 2 with no vehicle class; 7 over 1.8 s (the double
+//!   at 0x820F9250, first misread as the float 1.975)
 //!   and under 0.75 (0x820CAF1C); 3 within 0.5 m (0x820D9EDC) of the line
 //!   and under 0.25 (0x820DABDC); 5 within 1 m (0x820BAEE8) and under 0.4
 //!   (0x820C7734); else 4.
@@ -109,6 +110,10 @@ pub fn measure(
     })
 }
 
+/// Over this long to reach the car ahead, a roll under 0.75 picks
+/// reaction 7, seconds (the double 1.8 at 0x820F9250, loaded with `lfd`).
+pub const LONG: f32 = 1.8;
+
 /// Picks a reaction for `m` with a roll `r` (0..1); `None` while it is
 /// more than [`WITHIN`] away.
 pub fn choose(m: &Measure, r: f32) -> Option<u8> {
@@ -118,7 +123,7 @@ pub fn choose(m: &Measure, r: f32) -> Option<u8> {
     let side = m.side.abs();
     Some(if m.no_class {
         2
-    } else if m.time > 1.975 && r < 0.75 {
+    } else if m.time > LONG && r < 0.75 {
         7
     } else if side < 0.5 && r < 0.25 {
         3
@@ -275,6 +280,7 @@ impl ReactState {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn m(time: f32, side: f32) -> Measure {
@@ -286,6 +292,15 @@ mod tests {
             side,
             no_class: false,
         }
+    }
+
+    // The 1.8 s line is the double at 0x820F9250 (its high word as a float
+    // reads 1.975).
+    #[test]
+    fn reaction_seven_is_picked_over_one_point_eight_seconds() {
+        assert_eq!(choose(&m(1.81, 0.0), 0.7), Some(7));
+        assert_ne!(choose(&m(1.79, 0.0), 0.7), Some(7));
+        assert_ne!(choose(&m(1.9, 0.0), 0.9), None);
     }
 
     // 0x822AB710's table, in its order, and nothing beyond 2 s.
