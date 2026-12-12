@@ -1,60 +1,77 @@
 //! The scripts' own save data: what the bootstrap's `GenerateSaveData`
 //! gathers from every module's `SaveSingleton` (the factions' relations,
 //! the contracts done, her stockpile...), as Lua text the game can keep
-//! in its save file and read back with Lua's own `load`. Guids (the
-//! engine's userdata) are written as `Sys.StringToGuid("0x...")`;
-//! functions and anything else that can't be written, and tables met a
-//! second time on the way down, are left out.
+//! in its save file and read back with Lua's own `load`.
+//!
+//! **From the 360 code** (`SaveData_Write` 0x8230BF60,
+//! [`docs/fidelity/script-host.md`](../../../docs/fidelity/script-host.md)):
+//! the text is written as the 360 writes it.
+//! - The outermost table opens with `{` and a newline. Each entry is
+//!   `[key] = value,` and a newline. A table value opens the same way and
+//!   closes with `},` and a newline; the outermost closes with `}` and a
+//!   newline.
+//! - Keys may be guids, numbers or strings (`SaveData_CanWrite`
+//!   0x8230BD40); values those, booleans or tables. Anything else (a
+//!   boolean key, a function) is left out.
+//! - Values (`SaveData_WriteValue` 0x8230BDD0): numbers as C's `%f` (six
+//!   decimals: 0.1234567 comes back 0.123457), strings in double quotes
+//!   **unescaped** (a quote or a newline in one spoils the text, as on the
+//!   360), booleans `true`/`false`, guids `Sys.StringToGuid( '0x%p' )`.
+//!
+//! **Inferred:** `%p` as the 360's C library writes it, eight upper-case
+//! hex digits. **Invented:** a table met again on the way down (a cycle)
+//! is left out, where the 360's writer is not seen to guard against one;
+//! the 96 KiB buffer's limit is not kept.
 //!
 //! The text is packed into the 360's save record as the engine packs its
-//! own ([`crate::save_record`]); how the 360 itself writes the scripts'
-//! tables out as text is not followed (this writer is the port's). Loading
-//! it hands it back to the bootstrap
+//! own ([`crate::save_record`]). Loading it hands it back to the bootstrap
 //! (`LoadSingleton(data)` instead of a new game's `LoadSingleton(nil)`:
 //! [`Mission::load_save`](crate::mission::Mission::load_save)), which
 //! gives each module its part as the game does.
 
 use mlua::Lua;
 
-/// Lua that writes a value as Lua text (`__m2_save_text(v)`).
+/// Lua that writes a table as the 360's save text (`__m2_save_text(t)`).
 const WRITER: &str = r#"
-local function write(v, seen, out)
+local format, tostring, type, pairs = string.format, tostring, type, pairs
+local function key_ok(k)
+    local t = type(k)
+    return t == "number" or t == "string" or t == "userdata"
+end
+local function value_ok(v)
     local t = type(v)
-    if t == "number" then
-        if v ~= v then out[#out + 1] = "0/0"
-        elseif v == math.huge then out[#out + 1] = "math.huge"
-        elseif v == -math.huge then out[#out + 1] = "-math.huge"
-        else out[#out + 1] = string.format("%.17g", v) end
-    elseif t == "string" then
-        out[#out + 1] = string.format("%q", v)
-    elseif t == "boolean" then
-        out[#out + 1] = tostring(v)
-    elseif t == "userdata" then
-        local hex = string.match(tostring(v), "(%x+)$")
-        out[#out + 1] = hex and ('Sys.StringToGuid("0x' .. hex .. '")') or "nil"
-    elseif t == "table" and not seen[v] then
-        seen[v] = true
-        out[#out + 1] = "{"
-        for k, x in pairs(v) do
-            local tk, tx = type(k), type(x)
-            if (tk == "string" or tk == "number" or tk == "boolean")
-                and tx ~= "function" and tx ~= "thread" then
-                out[#out + 1] = "["
-                write(k, seen, out)
-                out[#out + 1] = "]="
-                write(x, seen, out)
-                out[#out + 1] = ","
-            end
-        end
-        out[#out + 1] = "}"
-        seen[v] = nil
+    return key_ok(v) or t == "boolean" or t == "table"
+end
+local function scalar(v)
+    local t = type(v)
+    if t == "number" then return format("%f", v)
+    elseif t == "string" then return '"' .. v .. '"'
+    elseif t == "boolean" then return tostring(v)
     else
-        out[#out + 1] = "nil"
+        local hex = string.match(tostring(v), "(%x+)$")
+        return format("Sys.StringToGuid( '0x%08X' )", hex and tonumber(hex, 16) or 0)
     end
 end
-function __m2_save_text(v)
-    local out = {}
-    write(v, {}, out)
+local function body(t, seen, out)
+    seen[t] = true
+    for k, v in pairs(t) do
+        if key_ok(k) and value_ok(v) and not (type(v) == "table" and seen[v]) then
+            out[#out + 1] = "[" .. scalar(k) .. "] = "
+            if type(v) == "table" then
+                out[#out + 1] = "{\n"
+                body(v, seen, out)
+                out[#out + 1] = "},\n"
+            else
+                out[#out + 1] = scalar(v) .. ",\n"
+            end
+        end
+    end
+    seen[t] = nil
+end
+function __m2_save_text(t)
+    local out = { "{\n" }
+    if type(t) == "table" then body(t, {}, out) end
+    out[#out + 1] = "}\n"
     return table.concat(out)
 end
 "#;
@@ -203,34 +220,116 @@ mod tests {
         );
     }
 
-    #[test]
-    fn save_data_written_reads_back_the_same() {
-        let lua = Lua::new();
-        lua.load(
-            r#"
-            Sys = { StringToGuid = function(s) return "guid " .. tonumber(s) end }
-            Scripts = { ["00000001"] = { GenerateSaveData = function()
-                local t = { nCash = 25000, sName = "Line one\nline \"two\"",
-                    tList = { 1, 2.5, true }, fCallback = print, [7] = -0.125 }
-                t.tSelf = t
+    /// Writes `body` (Lua building a table `t`) as the save text.
+    fn written(lua: &Lua, body: &str) -> String {
+        lua.load(format!(
+            r#"Scripts = {{ ["00000001"] = {{ GenerateSaveData = function()
+                {body}
                 return t
-            end } }
-            "#,
-        )
+            end }} }}"#
+        ))
         .exec()
         .unwrap();
-        let text = generate(&lua, 1).unwrap();
+        generate(lua, 1).unwrap()
+    }
+
+    #[test]
+    fn the_save_text_is_laid_out_as_the_360_writes_it() {
+        let lua = Lua::new();
+        let text = written(
+            &lua,
+            r#"t = { nCash = 25000 }
+               t.tList = { 0.1234567 }"#,
+        );
+        let mut lines: Vec<&str> = text.lines().collect();
+        // pairs' order aside: the outer braces, then the entries.
+        assert_eq!(lines.remove(0), "{");
+        assert_eq!(lines.pop(), Some("}"));
+        assert!(text.ends_with("}\n"));
+        let at = lines.iter().position(|l| *l == "[\"tList\"] = {").unwrap();
+        assert_eq!(lines[at + 1], "[1.000000] = 0.123457,");
+        assert_eq!(lines[at + 2], "},");
+        assert!(lines.contains(&"[\"nCash\"] = 25000.000000,"));
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn boolean_keys_functions_and_cycles_are_left_out() {
+        let lua = Lua::new();
+        let text = written(
+            &lua,
+            r#"t = { [true] = 1, bOn = false, fCallback = print }
+               t.tSelf = t"#,
+        );
+        assert_eq!(text, "{\n[\"bOn\"] = false,\n}\n");
+    }
+
+    #[test]
+    fn guids_are_written_as_the_360_writes_them() {
+        let lua = Lua::new();
+        // Guids are light userdata, as the port's engine calls give them.
+        let g = mlua::Value::LightUserData(mlua::LightUserData(0x9f305 as *mut _));
+        lua.globals().set("__g", g).unwrap();
+        let text = written(&lua, "t = { [__g] = __g }");
+        assert_eq!(
+            text,
+            "{\n[Sys.StringToGuid( '0x0009F305' )] = Sys.StringToGuid( '0x0009F305' ),\n}\n"
+        );
+        // And read back through the game's own call.
+        lua.load(r#"Sys = { StringToGuid = function(s) return tonumber(s) end }"#)
+            .exec()
+            .unwrap();
         lua.globals().set("__text", text).unwrap();
-        let (cash, name, second, seven, self_, f): (i64, String, f64, f64, bool, bool) = lua
+        let v: f64 = lua
+            .load("local t = loadstring('return ' .. __text)() return t[0x9f305]")
+            .eval()
+            .unwrap();
+        assert_eq!(v, f64::from(0x9f305));
+    }
+
+    #[test]
+    fn save_data_written_reads_back_with_six_decimals() {
+        let lua = Lua::new();
+        let text = written(
+            &lua,
+            r#"t = { nCash = 25000, sName = "Mattias", tList = { 1, 2.5, true, 0.1234567 },
+                   fCallback = print, [7] = -0.125, [true] = "gone" }"#,
+        );
+        lua.globals().set("__text", text).unwrap();
+        let (cash, name, second, third, fourth, seven, f, b): (
+            f64,
+            String,
+            f64,
+            bool,
+            f64,
+            f64,
+            bool,
+            bool,
+        ) = lua
             .load(
                 "local t = loadstring('return ' .. __text)() \
-                 return t.nCash, t.sName, t.tList[2], t[7], t.tSelf == nil, t.fCallback == nil",
+                 return t.nCash, t.sName, t.tList[2], t.tList[3], t.tList[4], t[7], \
+                 t.fCallback == nil, t[true] == nil",
             )
             .eval()
             .unwrap();
         assert_eq!(
-            (cash, name.as_str(), second, seven, self_, f),
-            (25000, "Line one\nline \"two\"", 2.5, -0.125, true, true)
+            (cash, name.as_str(), second, third, fourth, seven, f, b),
+            (25000.0, "Mattias", 2.5, true, 0.123457, -0.125, true, true)
+        );
+    }
+
+    #[test]
+    fn a_quote_in_a_string_spoils_the_text_as_on_the_360() {
+        let lua = Lua::new();
+        let text = written(&lua, r#"t = { s = 'say "hi"' }"#);
+        assert_eq!(text, "{\n[\"s\"] = \"say \"hi\"\",\n}\n");
+        lua.globals().set("__text", text).unwrap();
+        assert!(
+            lua.load("return loadstring('return ' .. __text)")
+                .eval::<Option<mlua::Function>>()
+                .unwrap()
+                .is_none()
         );
     }
 }
