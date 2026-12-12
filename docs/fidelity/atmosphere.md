@@ -243,7 +243,8 @@ Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](
 6. Restore: choose the region's setting again over `fTimeRestore`, then
    clear it to -1. The port already does this.
 7. Respawn the target's ambient effects on a script's `End` too, as on a
-   setting change.
+   setting change. *Done* (2026-12-12): the alpha restarts them when a
+   mission script's or a blast's `End` applies (`Game::restart_ambient`).
 8. `SetTime`, `SetTimeSpeed`, `SetLightIntensity`, the scatter setters,
    `SetAmbientColor` and `SetAmbientCube` can stay empty: only the non-VZ
    default calls them, and inside a block they do nothing on the 360 too.

@@ -4765,7 +4765,24 @@ impl Game {
         else {
             return Some(Vec::new());
         };
-        self.sky.script(default, light)
+        let unused = self.sky.script(default, light)?;
+        self.restart_ambient();
+        Some(unused)
+    }
+
+    /// Deletes the ambient effects and starts the light's target's again,
+    /// as `End` does when it applies (from the 360 code, 0x8224D650 called
+    /// from 0x82319288), as a change of region or record does too.
+    fn restart_ambient(&mut self) {
+        let (Some(world), Some(p)) = (&self.scene.world, self.scene.particles.as_mut()) else {
+            return;
+        };
+        let Some(default) = &world.index.atmosphere else {
+            return;
+        };
+        let ambient = self.sky.target(default).ambient;
+        let started = p.set_ambient(&ambient, &world.index.template_db);
+        eprintln!("atmosphere: a script's light: {started} ambient effects started again");
     }
 
     /// The light now and whether it is easing, for the scripts
@@ -4785,10 +4802,12 @@ impl Game {
             return;
         };
         let regions = &world.index.atmosphere_regions;
+        let mut applied = false;
         for (left, light) in &mut self.script_lights {
             *left -= dt;
             if *left <= 0.0 {
                 let unused = self.sky.script(default, light);
+                applied |= unused.is_some();
                 eprintln!(
                     "atmosphere: a blast's script sets the light (restored over {:?} s; not drawn: {unused:?})",
                     light.restore
@@ -4796,6 +4815,12 @@ impl Game {
             }
         }
         self.script_lights.retain(|(left, _)| *left > 0.0);
+        // Its `End` starts the ambient effects again (0x8224D650).
+        if applied && let Some(p) = self.scene.particles.as_mut() {
+            let ambient = self.sky.target(default).ambient;
+            let started = p.set_ambient(&ambient, &world.index.template_db);
+            eprintln!("atmosphere: a script's light: {started} ambient effects started again");
+        }
         let changed = self.sky.update(default, regions, focus, dt);
         self.screen_scroll
             .step(&self.sky.current(default).screen, dt);

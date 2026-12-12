@@ -1435,7 +1435,7 @@ impl AtmosphereMix {
 
     /// The target of the change now: a script's light while it eases in,
     /// else the region's record.
-    fn target(&self, default: &Atmosphere) -> Atmosphere {
+    pub fn target(&self, default: &Atmosphere) -> Atmosphere {
         match &self.script {
             Some(s) if s.t < s.interpolate => s.to,
             _ => self.to.map_or(*default, |(_, a)| a),
