@@ -8259,6 +8259,7 @@ impl Combat {
             key: ammo.key,
             army: false,
             round: None,
+            gravity: ammo.gravity,
         });
     }
 
