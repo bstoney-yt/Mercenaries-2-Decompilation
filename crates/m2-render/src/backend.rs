@@ -249,6 +249,10 @@ pub struct Lighting {
     /// a display value, at mid luminance) to white, as the game's post
     /// pass does.
     pub monochrome: Option<Vec4>,
+    /// The game's 256-texel monochrome ramp (RGBA bytes, display values)
+    /// the frame takes its colour from by luminance, at `monochrome`'s
+    /// alpha; `None`: black through `monochrome`'s colour to white.
+    pub monochrome_ramp: Option<[[u8; 4]; 256]>,
     /// Scale on the alpha of searchlight beams ([`MaterialDesc::beam`]):
     /// 0 puts them out, 1 shows them as drawn.
     pub beam_gain: f32,
@@ -467,6 +471,7 @@ impl Default for Lighting {
             adaptation: None,
             tone_map: None,
             monochrome: None,
+            monochrome_ramp: None,
             beam_gain: 1.0,
             motion_blur: 0.0,
             grain: 0.0,

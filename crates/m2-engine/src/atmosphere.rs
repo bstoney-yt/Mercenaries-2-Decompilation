@@ -182,6 +182,52 @@ pub struct Atmosphere {
     /// when that change's target has no higher priority
     /// ([`AtmosphereMix::script`]).
     pub priority: i32,
+    /// `Gradient0`..`4` (+0xDC, 16 bytes apart): each `Index1`, `Index2`,
+    /// `Color1`, `Color2`; `None` when the record has none.
+    pub gradients: Option<[[u32; 4]; 5]>,
+    /// The post pass's 256-texel monochrome ramp (+0x380) built from
+    /// [`gradients`](Self::gradients) ([`build_ramp`]), RGBA bytes.
+    pub ramp: Option<Ramp>,
+}
+
+/// A 256-texel RGBA ramp.
+pub type Ramp = [[u8; 4]; 256];
+
+/// The ramp the five gradient segments make, as the 360 builds it
+/// (0x8224E500 calling 0x8224BF40 for each, then 0x821F6D60): for each
+/// segment in order, texels `Index1` to `Index2` take the colours eased
+/// evenly from `Color1` to `Color2`, each byte cut down to a whole
+/// number; a segment whose `Index2` is not above its `Index1` sets none,
+/// and a later one writes over an earlier. Inferred: texels no segment
+/// sets stay 0 (what the record held before isn't read), and the indices
+/// are kept inside the ramp.
+pub fn build_ramp(gradients: &[[u32; 4]; 5]) -> Ramp {
+    let mut ramp = [[0u8; 4]; 256];
+    for &[i1, i2, c1, c2] in gradients {
+        let (i1, i2) = (i1.min(255) as usize, i2.min(255) as usize);
+        if i2 <= i1 {
+            continue;
+        }
+        let (a, b) = (channels(c1, Lit::Post), channels(c2, Lit::Post));
+        let step = 1.0 / (i2 - i1) as f32;
+        for (k, texel) in ramp[i1..=i2].iter_mut().enumerate() {
+            let t = step * k as f32;
+            *texel = std::array::from_fn(|c| ((a[c] + (b[c] - a[c]) * t) * 255.0) as u8);
+        }
+    }
+    ramp
+}
+
+/// Two ramps `t` of the way from `a` to `b`, texel by texel and byte by
+/// byte, kept in 0..1 and cut down to a whole byte (from the 360 code,
+/// 0x821F6BA8).
+pub fn blend_ramps(a: &Ramp, b: &Ramp, t: f32) -> Ramp {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|c| {
+            let (x, y) = (f32::from(a[i][c]) / 255.0, f32::from(b[i][c]) / 255.0);
+            (((y - x) * t + x).clamp(0.0, 1.0) * 255.0) as u8
+        })
+    })
 }
 
 /// A record's screen overlay (`ScreenEffect0Speed`, `...Density`,
@@ -490,7 +536,7 @@ impl Atmosphere {
                 *face = c;
             }
         }
-        Self {
+        let mut a = Self {
             ambient_cube,
             light_intensity: float("LightIntensity").unwrap_or(1.0),
             rim: colour("RimColor").unwrap_or(Vec3::ZERO),
@@ -584,6 +630,16 @@ impl Atmosphere {
             ambient_color_multiplier: float("AmbientColorMultiplier").unwrap_or(1.0),
             gradient1_color1: field("Gradient1_Color1"),
             priority: field("Priority").map_or(0, |v| v as i32),
+            gradients: (|| {
+                let mut g = [[0u32; 4]; 5];
+                for (i, seg) in g.iter_mut().enumerate() {
+                    for (j, part) in ["Index1", "Index2", "Color1", "Color2"].iter().enumerate() {
+                        seg[j] = field(&format!("Gradient{i}_{part}"))?;
+                    }
+                }
+                Some(g)
+            })(),
+            ramp: None,
             night: if field("Name") == Some(name_hash("night")) {
                 1.0
             } else {
@@ -645,7 +701,9 @@ impl Atmosphere {
                     ])
                 })()
             },
-        }
+        };
+        a.ramp = a.gradients.as_ref().map(build_ramp);
+        a
     }
 
     /// Settings `t` of the way from `self` to `to` (0 is `self`).
@@ -712,6 +770,11 @@ impl Atmosphere {
             ambient_color_multiplier: f(self.ambient_color_multiplier, to.ambient_color_multiplier),
             gradient1_color1: to.gradient1_color1,
             priority: to.priority,
+            gradients: to.gradients,
+            ramp: match (&self.ramp, &to.ramp) {
+                (Some(a), Some(b)) => Some(blend_ramps(a, b, t)),
+                (a, b) => b.or(*a),
+            },
             water_ramp: match (self.water_ramp, to.water_ramp) {
                 (Some(a), Some(b)) => Some(std::array::from_fn(|i| a[i].lerp(b[i], t))),
                 (_, b) => b,
@@ -765,6 +828,8 @@ impl Atmosphere {
             ambient_color_multiplier: 1.0,
             gradient1_color1: None,
             priority: 0,
+            gradients: None,
+            ramp: None,
         }
     }
 
@@ -832,6 +897,9 @@ impl Atmosphere {
                 }
                 (EditValue::Colour(w), "Gradient1_Color1") => {
                     a.gradient1_color1 = Some(w);
+                    if let Some(g) = &mut a.gradients {
+                        g[1][2] = w;
+                    }
                     true
                 }
                 // `SetIntValue` comes as a number too.
@@ -860,6 +928,9 @@ impl Atmosphere {
                     true
                 }
                 (EditValue::Colour(w), "Gradient0_Color2") => {
+                    if let Some(g) = &mut a.gradients {
+                        g[0][3] = w;
+                    }
                     a.monochrome = Some(Vec4::from_array(channels(w, Lit::Post)));
                     true
                 }
@@ -925,6 +996,10 @@ impl Atmosphere {
             if !set {
                 unused.push(name.clone());
             }
+        }
+        // The ramp is built again from the segments (0x8224E500).
+        if a.gradients.is_some() {
+            a.ramp = a.gradients.as_ref().map(build_ramp);
         }
         (a, unused)
     }
@@ -1056,6 +1131,7 @@ impl Atmosphere {
         // The post shader blends towards the monochrome ramp (see
         // `from_record`).
         lighting.monochrome = self.monochrome;
+        lighting.monochrome_ramp = self.ramp;
         // The searchlights shine in the night record's air only: PC footage
         // shows their beams from dusk through the night and none by day, so
         // they follow how far the night's ramp has come in (inferred; the
@@ -1661,6 +1737,8 @@ mod tests {
             ambient_color_multiplier: 1.0,
             gradient1_color1: None,
             priority: 0,
+            gradients: None,
+            ramp: None,
         }
     }
 
@@ -2026,6 +2104,37 @@ mod tests {
         assert_eq!(b.ambient_color, 0x0403_0201);
         assert_eq!(b.gradient1_color1, Some(0x0807_0605));
         assert_eq!(b.value("fAmbientColorMultiplier"), Some(2.0));
+    }
+
+    // From the 360 code (0x821F6D60): texels Index1..=Index2 ease evenly
+    // from Color1 to Color2, bytes cut down; a segment with Index2 not
+    // above Index1 sets nothing; later segments write over earlier ones.
+    #[test]
+    fn the_monochrome_ramp_is_filled_segment_by_segment() {
+        let white = 0xffff_ffff;
+        let mut g = [[0u32; 4]; 5];
+        g[0] = [0, 100, 0, white];
+        g[1] = [100, 255, white, 0xff00_0000];
+        g[2] = [50, 50, 0x0000_00ff, 0x0000_00ff];
+        g[3] = [60, 40, 0x0000_00ff, 0x0000_00ff];
+        let r = build_ramp(&g);
+        assert_eq!(r[0], [0, 0, 0, 0]);
+        // 50 of 100: 127.5 cut down to 127 (segment 2 sets nothing).
+        assert_eq!(r[50], [127, 127, 127, 127]);
+        // Texel 100 is segment 1's first: white.
+        assert_eq!(r[100], [255; 4]);
+        assert_eq!(r[255], [0, 0, 0, 255]);
+        let half = blend_ramps(&r, &[[255; 4]; 256], 0.5);
+        assert_eq!(half[0], [127, 127, 127, 127]);
+        // A script's middle colour rebuilds the ramp.
+        let a = Atmosphere {
+            gradients: Some(g),
+            ramp: Some(r),
+            ..plain(0.2, 0.0)
+        };
+        let (b, _) = a.edited(&[("uiGradient0_Color2".into(), EditValue::colour(0, 0, 255, 0))]);
+        // Black to blue over 0..=100: 99 of 100 of the way.
+        assert_eq!(b.ramp.unwrap()[99], [0, 0, 252, 0]);
     }
 
     #[test]

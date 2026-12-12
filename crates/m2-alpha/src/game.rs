@@ -5175,6 +5175,7 @@ fn satellite_look(lighting: &mut m2_render::Lighting) {
     // The game's tone map takes the monochrome ramp, the fitted pass its
     // saturation.
     lighting.monochrome = Some(Vec4::new(0.46, 0.46, 0.44, 0.9));
+    lighting.monochrome_ramp = None;
     lighting.saturation *= 0.1;
     lighting.grain = 0.07;
 }

@@ -115,8 +115,14 @@ Each of `Gradient0`..`4` is four words: `Index1`, `Index2`, `Color1`,
 to `2` build the water ramp the same way (+0xAC..). Between two records the
 ramps blend texel by texel (0x821F6BA8). Traced.
 
-The port reads only `Gradient0_Color2` as the ramp's middle, with its alpha
-byte as the ramp's weight (Inferred, in `atmosphere.rs`). The scripts set
+The port builds the ramp (2026-12-12, `build_ramp`, `blend_ramps`) as the
+360 does and rebuilds it when a script sets a segment colour. Survey: all
+60 records have two segments, texels 0 to 128 and 128 to 255 (segments 2
+to 4 empty). The post pass takes its colour at the pixel's luminance from
+the ramp (a 256 by 1 texture; Inferred: the lookup by luminance). The
+weight is still `Gradient0_Color2`'s alpha byte (Inferred); what the
+texels' own alpha does is open. Earlier the port drew black, that colour
+and white; without a record ramp (the satellite view) it still does. The scripts set
 both `Gradient0_Color2` and `Gradient1_Color1`, which meet in the middle of
 the ramp, to blue 255, alpha 0.
 
@@ -224,10 +230,10 @@ Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](
      so store it and report it.
    - `uiGradient1_Color1` as the start of the second ramp segment.
    - Better: build the 256-texel ramp from all five segments.
-   *Done* except the ramp (2026-12-12, folded from #981): `Atmosphere`
+   *Done*, the ramp too (2026-12-12, folded from #981): `Atmosphere`
    keeps `ambient_color`, `ambient_color_multiplier`, `gradient1_color1`
    and `priority`; a script's values land and read back. The ramp is
-   still the port's one colour (`Gradient0_Color2`).
+   built from all five segments (see "The ramps").
 3. Snapshot rules: a settled `Begin` keeps the target's `fTimeRestore` and
    `iPriority`; a `Begin` during a change takes the blend, with -1 and 0,
    and the target's colours. *Partly done* (2026-12-12): during a

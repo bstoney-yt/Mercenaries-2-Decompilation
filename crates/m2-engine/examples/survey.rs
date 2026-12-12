@@ -1165,7 +1165,7 @@ fn main() -> Result<(), Error> {
 fn atmospheres(world: &WorldIndex, names: &Names, arg: &str) {
     let show = |a: &m2_engine::Atmosphere| {
         format!(
-            "time {:.3} li {:.2} light {:.2},{:.2},{:.2} tone {:.2},{:.2},{:.2} cover {:.2} up {:.2},{:.2},{:.2} interp {:.1} dark {:.0} inscat {:.1} haze {:?} bloom {:?} tone map {:?} priority {} ambient colour {:08x} x {} gradient1 colour1 {:08x?}",
+            "time {:.3} li {:.2} light {:.2},{:.2},{:.2} tone {:.2},{:.2},{:.2} cover {:.2} up {:.2},{:.2},{:.2} interp {:.1} dark {:.0} inscat {:.1} haze {:?} bloom {:?} tone map {:?} priority {} ambient colour {:08x} x {} gradient1 colour1 {:08x?} gradients {:?} ramp {}",
             a.light_time[0],
             a.light_intensity,
             a.light_color.x,
@@ -1187,7 +1187,10 @@ fn atmospheres(world: &WorldIndex, names: &Names, arg: &str) {
             a.priority,
             a.ambient_color,
             a.ambient_color_multiplier,
-            a.gradient1_color1
+            a.gradient1_color1,
+            a.gradients.map(|g| g.map(|s| (s[0], s[1]))),
+            a.ramp
+                .map_or("none".to_owned(), |r| format!("mid {:?}", r[128]))
         )
     };
     if let Some(a) = &world.atmosphere {
