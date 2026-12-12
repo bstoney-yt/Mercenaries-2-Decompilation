@@ -23,10 +23,10 @@ available, (6) Correction, (7) Verification and (8) Risk.
 
 | Id | Gap | Class | Pri | PC check |
 |---|---|---|---|---|
-| [A1](#a1) | One fixed crossfade for every animation change | Animation/movement | P1 | Data, Ghidra, footage |
-| [A2](#a2) | Clip playback rate vs. ground speed: rate rule ported, limits surveyed (2026-12-09); foot-slide metric open | Animation/movement | P1 | Data, Ghidra |
+| [A1](#a1) | Done: action blends are the 360's blend-time table (`m2_engine::blend`, 0x8241FCA8) and gaits fade over its 0.3 s; left: a footage check | Animation/movement | P3 | Footage |
+| [A2](#a2) | Done: clip rate is the 360's (`moved / clip speed`, no clamp; standing rows' time-scale limits); left: the foot-slide metric | Animation/movement | P3 | Metric |
 | [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
-| [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
+| [M2](#m2) | Done: paces read from the template's `_HumanPhysics` (`Upright*Speed`); left: a footage pace check | Behavioral | P3 | Footage |
 | [P1](#p1) | Vehicle handling: ported from the 360 (engine, gearbox, steering, tyres, springs, level speed, `_CarWheel` wheels, tanks, PIT, mass changer); mass changer as a linear correction is invented | Behavioral | P3 | Ghidra, Xenia |
 | [P2](#p2) | Explosion push ported (rigid bodies, people, wrecked vehicles); only a frag and a blast with no template push by an invented 300 | Behavioral | P3 | Footage |
 | [U1](#u1) | Flash renderer: census done; the movies use only what is drawn, so footage checks remain | Visual | P3 | Footage |
@@ -49,8 +49,6 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [I1](#i1) | Layer `Anchor` component: `AnchorDist` ported; `AnchorResetDist` and the threat-release bits unread | Behavioral | P2 | Ghidra, data |
-| [U6](#u6) | Flash text: one color per field, no kerning, HTML reduced to `<font color>` | Visual | P3 | Data census |
-| [I1](#i1) | Layer `Anchor` component not ported: anchor distances and threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
 
@@ -283,6 +281,15 @@ setting only in 0x8239B3C0 and 0x8239CD40, so the port must not add it. The heli
 8. **Risk:** High, because every character uses the `Animator`. Guard it
    with the per-transition fallback and a roster-wide check of all three
    heroes and the soldier rigs before merging.
+
+**Update 2026-12-12:** items 1 to 6 above are out of date. The blend time
+is traced and ported (`crates/m2-engine/src/blend.rs`): the human
+animation driver (0x82420A00) asks the blend-time function 0x8241FCA8
+for each action change (0.2 s by default, a snap into jumps, landings,
+exits, get-ups and the hijacks, 1/15 s into staggers and from a landing
+to `Idle`), and the locomotion node fades between gaits over 0.3 s. The
+`transitions` table (`ab8fe34b`) has no reader in the 360 program. Left:
+the frame-stepped footage comparison (item 7); moved to P3.
 
 ### A2
 
@@ -1459,6 +1466,16 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Found replaced on 2026-12-12** (removed from this list): the sea
+waves (`m2_engine::sea`, 20 waves); the laser lock (1.0 s, 0x823911F0);
+soldiers' close bursts and pause jitter (the fire cycle, 0x822F0098); the
+bash gap; the pad's invented aim pull (`aim.rs`, removed: the 360's
+sticky yaw, `m2_engine::aim_assist`, already ran for every player);
+grenade bounce (#1143); the pursuers' vanish distance (#1308); the
+driverless helicopters' still rotor (the `Rotor` track's 30 x speed,
+`m2_engine::vehicle::rotor_angle`); two superseded duplicate lines
+(collapse, civilian casualty).
+
 **Replaced today by the 360's behavior** (removed from this list):
 the parked brake-and-hold rule for empty vehicles (#742, inputs cleared);
 the Y seat switch and armed-seat cycle in vehicles (#716); the engine
@@ -1468,13 +1485,8 @@ healing (#1064), the vehicle disguise (#1063), the eight sea waves (#1062)
 and the `STILL` standing test, all on `main`.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
-- Eight sea waves in `shader.rs` (queue 3; #1062 replaces it).
-- Laser lock `LASE_TIME` 1.5 s (`support.rs`, queue 7).
-- Passers-by at fixed points, `MAX_WALKERS` 24, `MAX_SOLDIERS` 48, 450/500 m (`npc.rs`, queue 35); pursuer `VANISH` 900 m (queue 37).
-- Soldiers' close bursts within 15 m (`FireHint::CLOSE`) and ±25% pause jitter (`PAUSE_JITTER`) (`npc.rs`, `combat.rs`, queue 32).
-- HVT subdue `SUBDUE_SECONDS`, carry pose and `LOAD_REACH` (`npc.rs`, `mission.rs`, queue 38 and 39).
-- Bash repeat gap `BASH_GAP` 0.8 s (`combat.rs`, queue 42).
-- Aim assist as an angle window drawing rounds onto the chest, `AimAssist::CLOSE` 10 m / `FAR` 100 m, `ASSIST_CHEST` 1.2 m (`weapons.rs`, `combat.rs` `assisted_aim`, queue 46); #1066 replaces it).
+- Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35).
+- HVT carry pose over her right shoulder (`mission.rs`), and `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38).
 
 **Ragdolls and falls**
 - Spawned people snap to the ground instead of falling from where they
@@ -1483,10 +1495,6 @@ and the `STILL` standing test, all on `main`.
   shape (#731). The lines now start at the feet, the person's object
   position (vfunc +0x3C, 0x82181BB0), and the query takes the capsule's
   box.
-- Civilian casualty meter: +0xFF4 taken as 0, `ResolveCivCasualty`'s cause
-  passed as nil, the person's own random stream for the time down (#731).
-- Collapse knockdown: tested against the building's oriented box, with
-  lines from the chest (#731).
 - Civilian casualty meter: the attacker passed to `ResolveCivCasualty` is
   her or nil (the 360 passes whoever hurt them; the script only asks
   whether it is a player). +0xFF4 (the vehicle ridden), the two nil
@@ -1514,7 +1522,7 @@ and the `STILL` standing test, all on `main`.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
-- A still rotor on driverless helicopters (hibernation is ported: [hibernation.md](hibernation.md)).
+- Rotor blur disc and bare blades both always drawn: the 360's `Rotor` track shows the blur over 0.3 of rotor speed and the blades under 0.9 (0x8239FC68); which of `vehicle::MAIN_ROTOR`'s two nodes is the blur is unverified.
 - Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - #680 crate lift onto a truck bed.
@@ -1528,8 +1536,6 @@ and the `STILL` standing test, all on `main`.
   goes to the one thing its line struck, world object, person or vehicle,
   by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does,
   2026-12-09.)
-- Thrown grenades bounce at 0.4 (`BOUNCE`); #1143 replaces it with the
-  360's dead contact (restitution 0) and friction.
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #754 search cap; #758.
