@@ -107,8 +107,18 @@ Arguments: the faction, the seconds, and a table of what to send. Traced:
 - `Pg.ClearCustomPursuit` (`Pursuit_ClearCustom`, 0x8223A838) ends the
   pursuit if a custom one was running and empties the lists.
 
-Open: what the second index (0 to 5) is. Inferred: the faction whose
-units each entry names.
+The second index (0 to 5) is her state. Each entry of the table is
+`{state, units, counts}`: `state` is looked up (0x8223B568) in the map
+0x82237790 fills from the pursuit counts table's `Player Is` names
+(Heli, Tank, Boat, OffRoad, Stopped, Driving); `units` is a list of
+`{kind, template, n}` (0x8233A118, at most 1,024 entries, a template
+that doesn't resolve skipped); `counts` a list of `{kind, n}`
+(0x8233A320, n below 1 skipped). Traced. While one is under way the send
+(0x822371F8) takes each kind's count from the custom counts for her
+state, not the ordinary table's level, and the helicopter send
+(0x8223A410) its template from the custom list for her state and kind.
+From the samples: six mission scripts start one through
+`MrxFactionManager.SetCustomPursuit`, always with -1 s.
 
 ### Restrictions
 
@@ -117,8 +127,8 @@ units each entry names.
 0x82F0BEE0), one per unit kind (five bytes at 0x82F0BEE8), and one for
 all (0x8313414D). `Pg.ClearPursuitRestrictions`
 (`Pursuit_ClearRestrictions`, 0x82239F58) clears the chosen groups.
-Traced for the writes. Where the send reads them is open; Inferred: the
-reinforcement send in 0x822371F8.
+Traced: the send (0x822371F8) reads them each tick, all first, then the
+pursuing faction's, then each kind's before that kind's send.
 
 ## Skirmishes
 
@@ -236,12 +246,13 @@ The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
 | Relation store | natives only | `api.rs` `relations` |
 | Pursuit clock | 0x82238020 and the rest | ported (`PursuitClock`) |
 | Pursuit level and timer adjust | 0x82238320, 0x822382A8, 0x822381F8, 0x82238168 | ported (`PursuitClock::level_up` and the rest; `AdjustPursuitLevel`, `AdjustPursuitTimer`, `SetMaxPursuitLevel`, `SetMaxPursuitTime`); no game script calls them |
-| Custom pursuit | lists by kind, 100 s held when seconds < 0 | the clock's middle level, 100 s locked when seconds < 0; its units sent by the ordinary table, not its lists |
+| Custom pursuit | lists by her state and kind, 100 s held when seconds < 0 | ported: the clock's middle level, 100 s locked when seconds < 0; its own counts and shuffled lists by her state and kind (`m2-game` `CustomPursuit`, `m2-alpha` `reinforce::CustomLists`); an unknown template is dropped when sent rather than when read |
+| Leash | 200 m, 400 m boats and helicopters, every tick | ported for cars, boats and gunships, pursuit or not (`pursuers.rs`, `gunships.rs`) |
 | Restrictions | three flag groups | ported (`PursuitRestrictions`, read by the send); no game script calls them |
 | `ClearPursuitLock(false)` | only unlocks (0x82339230) | ported |
 | Skirmishes | pairing, grid spawn, `moveto` orders | ported, dormant as in shipped play (`m2-game` `skirmish.rs`, #966) |
 | Support menu, prices, fuel | scripts | the game's scripts |
-| Strike natives | `Airstrike.*` | ported except `SpawnPlaneNew`, `FindExitPoint` |
+| Strike natives | `Airstrike.*` | ported except `SpawnPlaneNew`, `FindExitPoint`: stubs, no shipped script calls them (checked over every script in `vz.wad`) |
 
 ## Port checklist
 
@@ -299,8 +310,6 @@ The engine's `Airstrike` natives are in `airstrike.rs` and `strikes.rs`
 
 ## Still open
 
-- The second index of the custom pursuit's lists; where the send reads
-  the restrictions.
 - The skirmish template row's two extra numbers; the two extra person
   tests. (No shipped script calls the skirmish natives:
   [lua-natives.md](lua-natives.md).)

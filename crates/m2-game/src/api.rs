@@ -841,6 +841,12 @@ pub struct Pursuit {
     /// What the scripts hold back from being sent
     /// ([`PursuitRestrictions`]).
     pub restrict: PursuitRestrictions,
+    /// A custom pursuit's lists, while one is under way
+    /// ([`CustomPursuit`]).
+    pub custom: Option<CustomPursuit>,
+    /// Counts the custom pursuits started, so a reader knows a new one
+    /// (its lists shuffled afresh).
+    pub custom_serial: u32,
 }
 
 /// The kinds of unit a pursuit sends, in the 360's order (0x8223A8C0
@@ -851,6 +857,135 @@ pub const PURSUIT_KINDS: [&str; 5] = ["Human", "Car", "Tank", "Boat", "Helicopte
 /// The six factions' order (`Faction_InitIndex` 0x82236010), by their
 /// templates' names.
 pub const PURSUIT_FACTIONS: [&str; 6] = ["Allied", "China", "Guerilla", "OC", "Pirate", "VZ"];
+
+/// Her states a custom pursuit's lists are kept by: the pursuit counts
+/// table's `Player Is` names (0x82B7C698), in the 360's order. The map
+/// the custom table's entries are looked up in (0x8356CCB0, read by
+/// 0x8223B568) is the one 0x82237790 fills from that table.
+pub const PURSUIT_STATES: [&str; 6] = ["Heli", "Tank", "Boat", "OffRoad", "Stopped", "Driving"];
+
+/// Most unit entries a custom pursuit's table is read for (0x8233A118
+/// stops at 1,024).
+pub const CUSTOM_UNITS_MAX: usize = 1024;
+
+/// A custom pursuit's own lists (`Pg.SetCustomPursuit` 0x8233A858).
+///
+/// From the 360 code: the table is a list of entries `{state, units,
+/// counts}` (`lua_ParseCustomPursuit` 0x8233A458). `state` is one of
+/// [`PURSUIT_STATES`] by name (any case); an entry with another is
+/// skipped. `counts` is a list of `{kind, n}`: how many of that kind it
+/// wants out while she is in that state (0x8233A320; n below 1 skipped,
+/// a later one for the same kind replaces an earlier one). `units` is a
+/// list of `{kind, template, n}`: the template goes into that state and
+/// kind's list n times (0x8233A118). `Pursuit_SetCustom` (0x8223A4F8)
+/// starts nothing when the counts sum to less than 1, or no template was
+/// listed; each list is then shuffled (0x82235E70) and sent from round
+/// and round (0x82235E08), with no levels: the counts stand in for the
+/// ordinary table's three (0x822371F8). From the samples: the six mission
+/// scripts that start one (`MrxFactionManager.SetCustomPursuit`) pass
+/// `-1` s and tables of the kind above (for example M151s, by her
+/// state, with their own counts).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomPursuit {
+    /// Wanted out, by her state's index ([`PURSUIT_STATES`]) and the
+    /// kind's ([`PURSUIT_KINDS`]). Kept as the 360 keeps them, a byte.
+    pub counts: [[i8; 5]; 6],
+    /// The templates, by her state's index and the kind's, each listed as
+    /// many times as its entry says.
+    pub lists: [[Vec<String>; 5]; 6],
+}
+
+impl CustomPursuit {
+    /// Reads the scripts' table (`None`: nothing would start).
+    pub fn read(table: &Table) -> Option<Self> {
+        let text = |v: &Value| match v {
+            Value::String(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        };
+        // `mlua::Integer` is i64 on the host and i32 on i686: the cast
+        // narrows on one and is a no-op on the other.
+        #[allow(clippy::unnecessary_cast)]
+        let int = |v: &Value| match v {
+            Value::Integer(i) => Some(*i as i32),
+            Value::Number(n) => Some(*n as i32),
+            _ => None,
+        };
+        let mut out = Self::default();
+        let mut listed = 0usize;
+        let mut templates = 0i64;
+        for entry in table.sequence_values::<Value>().map_while(Result::ok) {
+            let Value::Table(entry) = entry else {
+                continue;
+            };
+            let Some(state) = entry
+                .raw_get::<Value>(1)
+                .ok()
+                .as_ref()
+                .and_then(text)
+                .and_then(|n| {
+                    PURSUIT_STATES
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case(&n))
+                })
+            else {
+                continue;
+            };
+            if let Ok(Value::Table(counts)) = entry.raw_get::<Value>(3) {
+                for c in counts.sequence_values::<Value>().map_while(Result::ok) {
+                    let Value::Table(c) = c else { continue };
+                    let n = c
+                        .raw_get::<Value>(2)
+                        .ok()
+                        .as_ref()
+                        .and_then(int)
+                        .unwrap_or(0);
+                    let kind = c
+                        .raw_get::<Value>(1)
+                        .ok()
+                        .as_ref()
+                        .and_then(text)
+                        .and_then(|k| pursuit_kind(&k));
+                    if let (true, Some(kind)) = (n >= 1, kind) {
+                        out.counts[state][kind] = n as i8;
+                    }
+                }
+            }
+            if let Ok(Value::Table(units)) = entry.raw_get::<Value>(2) {
+                for u in units.sequence_values::<Value>().map_while(Result::ok) {
+                    if listed >= CUSTOM_UNITS_MAX {
+                        break;
+                    }
+                    let Value::Table(u) = u else { continue };
+                    let field = |i: usize| u.raw_get::<Value>(i).ok();
+                    let kind = field(1)
+                        .as_ref()
+                        .and_then(text)
+                        .and_then(|k| pursuit_kind(&k));
+                    let template = field(2).as_ref().and_then(text).filter(|t| !t.is_empty());
+                    let (Some(kind), Some(template)) = (kind, template) else {
+                        continue;
+                    };
+                    let n = field(3).as_ref().and_then(int).unwrap_or(0);
+                    listed += 1;
+                    templates += i64::from(n);
+                    for _ in 0..n.max(0) {
+                        out.lists[state][kind].push(template.clone());
+                    }
+                }
+            }
+        }
+        let wanted: i32 = out.counts.iter().flatten().map(|&n| i32::from(n)).sum();
+        (wanted >= 1 && templates >= 1).then_some(out)
+    }
+
+    /// Wanted out of `kind` while she is in `state` (their indices).
+    pub fn wanted(&self, state: usize, kind: usize) -> usize {
+        self.counts
+            .get(state)
+            .and_then(|k| k.get(kind))
+            .map_or(0, |&n| n.max(0) as usize)
+    }
+}
 
 /// A pursuit kind's index from its name (0x8223A8C0); none for others.
 pub fn pursuit_kind(name: &str) -> Option<usize> {
@@ -3411,6 +3546,24 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         else {
             return values([]);
         };
+        // Any custom pursuit under way ends first; a table that lists
+        // nothing to send starts none (0x8233A858, 0x8223A4F8).
+        if w.pursuit.clock.custom {
+            w.pursuit.level = 0;
+            w.pursuit.faction = None;
+            w.pursuit.clock.clear_custom();
+            w.commands.push(Command::PursuitClear);
+        }
+        w.pursuit.custom = None;
+        let custom = match a.get(2) {
+            Some(Value::Table(t)) => CustomPursuit::read(t),
+            _ => None,
+        };
+        let Some(custom) = custom else {
+            return values([]);
+        };
+        w.pursuit.custom = Some(custom);
+        w.pursuit.custom_serial = w.pursuit.custom_serial.wrapping_add(1);
         w.pursuit.level = w.pursuit.level.max(1);
         w.pursuit.faction = Some(f);
         let seconds = (!forever).then(|| num(a.get(1)).unwrap_or(0.0));
@@ -3447,6 +3600,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             w.pursuit.clock.clear_custom();
             w.commands.push(Command::PursuitClear);
         }
+        // The lists are emptied whatever was under way (0x8223A838).
+        w.pursuit.custom = None;
         values([])
     })?;
     // (amount, start, faction): `amount` levels up or down
@@ -7942,6 +8097,50 @@ mod tests {
         assert!(c.active);
         c.clear_custom();
         assert!(!c.active);
+    }
+
+    // A custom pursuit's table as the 360 reads it (0x8233A458,
+    // 0x8233A320, 0x8233A118, 0x8223A4F8): lists by her state and kind,
+    // counts replacing one another, unknown states and kinds skipped, and
+    // nothing started without a count or a template.
+    #[test]
+    fn a_custom_pursuit_keeps_its_own_lists_by_her_state_and_kind() {
+        let (host, world) = setup();
+        let run = |code: &str| host.lua().load(code).exec().unwrap();
+        let vz = world.borrow_mut().template("VZ");
+        host.lua().globals().set("vz", vz).unwrap();
+        run("Pg.SetCustomPursuit(vz, -1, {\
+               {'Driving', {{'Car', 'M151', 1}, {'Plane', 'X', 4}}, {{'Car', 2}, {'Car', 3}}},\
+               {'offroad', {{'Car', 'M151', 2}, {'Tank', 'T', 1}}, {{'Car', 2}, {'Tank', 0}}},\
+               {'Swimming', {{'Car', 'M151', 9}}, {{'Car', 9}}}})");
+        {
+            let w = world.borrow();
+            let c = w.pursuit.custom.as_ref().expect("started");
+            let (driving, offroad) = (5, 3);
+            assert_eq!(c.wanted(driving, 1), 3);
+            assert_eq!(c.wanted(offroad, 1), 2);
+            assert_eq!(c.wanted(offroad, 2), 0);
+            assert_eq!(c.lists[driving][1], ["M151"]);
+            assert_eq!(c.lists[offroad][1], ["M151", "M151"]);
+            assert_eq!(c.lists[offroad][2], ["T"]);
+            assert!(c.lists.iter().flatten().map(Vec::len).sum::<usize>() == 4);
+            assert!(w.pursuit.clock.custom && w.pursuit.clock.locked);
+            assert_eq!(w.pursuit.custom_serial, 1);
+        }
+        // No count: nothing starts, and the one under way has ended.
+        run("Pg.SetCustomPursuit(vz, -1, {{'Driving', {{'Car', 'M151', 1}}, {}}})");
+        {
+            let w = world.borrow();
+            assert!(w.pursuit.custom.is_none() && !w.pursuit.clock.active);
+        }
+        // No template: nothing starts either.
+        run("Pg.SetCustomPursuit(vz, -1, {{'Driving', {}, {{'Car', 1}}}})");
+        assert!(world.borrow().pursuit.custom.is_none());
+        run("Pg.SetCustomPursuit(vz, 30, {{'Stopped', {{'Boat', 'B', 1}}, {{'Boat', 1}}}})");
+        assert_eq!(world.borrow().pursuit.custom_serial, 2);
+        run("Pg.ClearCustomPursuit()");
+        let w = world.borrow();
+        assert!(w.pursuit.custom.is_none() && !w.pursuit.clock.active);
     }
 
     // The restrictions' three groups (0x82339B88, 0x82339BF8,

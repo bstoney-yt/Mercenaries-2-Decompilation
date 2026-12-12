@@ -59,9 +59,6 @@ pub const CLEAR: f32 = 15.0;
 const COMING: f32 = 40.0;
 /// The 360 lifts the velocity it starts with by this (0x82239DA0).
 const COMING_UP: f32 = 8.0;
-/// Leaving, a gunship is gone this far from her, m (invented, as a
-/// delivery's, [`crate::flights`]).
-pub const VANISH: f32 = 900.0;
 
 /// One faction's lists: by her state and kind of unit (their names'
 /// hashes), a list a level.
@@ -320,8 +317,10 @@ impl Gunships {
     /// where it comes in as soon as its vehicle has loaded, its pilot then
     /// attacking her (at `her`, moving `her_velocity`) and asking its gun
     /// to fire ([`shots`](Self::shots)); leaving, it flies on 1000 m the
-    /// way it heads and is taken out of the scene's vehicles' way past
-    /// `vanish` metres from her. Returns the scene vehicles to drop.
+    /// way it heads. Leaving or not, one past the pursuit's leash for a
+    /// helicopter (400 m from her, `Pursuer_CheckRange` 0x82236588, run
+    /// each pursuit tick whether a pursuit is under way or not) is taken
+    /// off the pursuit and removed. Returns the scene vehicles to drop.
     #[allow(clippy::too_many_arguments)]
     pub fn fly(
         &mut self,
@@ -329,7 +328,6 @@ impl Gunships {
         vehicles: &mut [ParkedVehicle],
         her: Vec3,
         her_velocity: Vec3,
-        vanish: f32,
         mut rand: impl FnMut() -> f32,
         dt: f32,
     ) -> Vec<usize> {
@@ -382,7 +380,12 @@ impl Gunships {
                 continue;
             };
             let (_, turn, at) = m.to_scale_rotation_translation();
-            if g.leaving && at.distance(her) > vanish {
+            let d = at.distance(her);
+            if m2_engine::pursuit_units::off_leash(m2_engine::pursuit_units::Kind::Heli, d) {
+                eprintln!(
+                    "gunships: {} {d:.0} m from her, past the helicopter leash: removed",
+                    g.template
+                );
                 drop.push(i);
                 continue;
             }
