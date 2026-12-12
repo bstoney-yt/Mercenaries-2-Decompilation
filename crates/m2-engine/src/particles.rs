@@ -43,7 +43,9 @@
 //!
 //! From the 360 code: how particles move once given off, by the effect's
 //! forces and their emitter's mass and per-kind scales ([`ForceSpec`],
-//! [`LiveForce`], [`push`]).
+//! [`LiveForce`], [`push`]), and how an effect with a wind force takes the
+//! nearest foliage-push sources and its particles are pushed by them
+//! ([`pick_push_sources`], [`source_push`], [`push_sourced`]).
 //!
 //! Invented (no data decides them yet): how long a constant-rate emitter runs in a one-off effect
 //! ([`ONE_OFF`]), which way a particle leaves its shape (along its
@@ -128,6 +130,11 @@ pub struct EmitterSpec {
     pub speed_var: f32,
     pub spread: Attr,
     pub spread_var: f32,
+    /// How much of its effect's velocity a particle takes on, in
+    /// hundredths (keyed; the emitter block's +0xFC). From the 360 code
+    /// (0x821D7E50): velocity + effect velocity x inherited x 0.01.
+    pub inherit: Attr,
+    pub inherit_var: f32,
     /// A particle's mass and how much each kind of force moves it
     /// (`forcegravity`, `forcedrag`, `forcewind`, and the two unnamed
     /// attractor and vortex scales), each with its spread; none keyed in
@@ -150,6 +157,223 @@ pub struct EmitterSpec {
     pub textures: usize,
     pub found: usize,
     pub colour: Vec<ColourKey>,
+}
+
+/// A face a mesh effect gives off over, in its owner's space: a corner
+/// and two edges, the area its count takes, and the face's normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshFace {
+    pub corner: Vec3,
+    pub edges: [Vec3; 2],
+    pub area: f32,
+    pub normal: Vec3,
+}
+
+/// What a mesh effect gives off over (kinds 1, 4 and 5), as the 360 walks
+/// it: a model's triangles (`Mesh`) or the sides of its box (`BBox4Sides`,
+/// `BBox5Sides`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshSource {
+    pub faces: Vec<MeshFace>,
+    /// Box sides rather than triangles.
+    pub boxed: bool,
+    /// Particles a square metre: `ParticlesPerSqMeter` x the object's
+    /// `ParticlesPerSqMeterScale` (slot +0x78C).
+    pub density: f32,
+    /// Box sides are lowered by this along the world's up
+    /// (`BoxLowerExtension`, slot +0x790).
+    pub lower: f32,
+    pub continuous: bool,
+}
+
+/// Below this a face gives nothing (0x820F8BB8, 1e-5).
+const MESH_FACE_MIN: f32 = 1.0e-5;
+
+impl MeshSource {
+    /// Over triangles, each three corners in the owner's space in the
+    /// strip's winding order and the area the count takes
+    /// ([`crate::model::mesh_triangles`]). From the 360 code (0x821E9D68):
+    /// edges from the first corner, and the normal (e2 x e1) normalised.
+    pub fn triangles(tris: &[([Vec3; 3], f32)], density: f32, continuous: bool) -> Self {
+        let faces = tris
+            .iter()
+            .map(|&([a, b, c], area)| {
+                let (e1, e2) = (b - a, c - a);
+                MeshFace {
+                    corner: a,
+                    edges: [e1, e2],
+                    area,
+                    normal: e2.cross(e1).normalize_or_zero(),
+                }
+            })
+            .collect();
+        Self {
+            faces,
+            boxed: false,
+            density,
+            lower: 0.0,
+            continuous,
+        }
+    }
+
+    /// Over the sides of the box `min`..`max` (the owner's space): from
+    /// the 360 code (0x821EA888's box pass, 0x821EB2A8 the same), four
+    /// sides from the bottom up `(max.y - min.y) x upper`
+    /// (`BoxUpperLimit`), and with `top` (kind 5) the top at that height;
+    /// the whole lowered by `lower` (`BoxLowerExtension`).
+    pub fn boxed(
+        (min, max): (Vec3, Vec3),
+        top: bool,
+        lower: f32,
+        upper: f32,
+        density: f32,
+        continuous: bool,
+    ) -> Self {
+        let size = max - min;
+        let (x, y, z) = (Vec3::X * size.x, Vec3::Y * size.y * upper, Vec3::Z * size.z);
+        let face = |corner: Vec3, edges: [Vec3; 2], normal: Vec3| MeshFace {
+            corner,
+            edges,
+            area: edges[0].length() * edges[1].length(),
+            normal,
+        };
+        let mut faces = vec![
+            face(min, [y, x], Vec3::NEG_Z),
+            face(min + z, [y, x], Vec3::Z),
+            face(min, [y, z], Vec3::NEG_X),
+            face(min + x, [y, z], Vec3::X),
+        ];
+        if top {
+            faces.push(face(min + y, [x, z], Vec3::Y));
+        }
+        Self {
+            faces,
+            boxed: true,
+            density,
+            lower,
+            continuous,
+        }
+    }
+
+    /// How many it gives off this step, at most `limit`: from the 360
+    /// code (`MeshEmit_Count` 0x821E9B98, the walk 0x821EA888 read from its
+    /// VMX128 code), for triangles the sum of density x area, each term
+    /// only when above 0, truncated; for box sides (0x821E9C20) each
+    /// side's density x area plus a random 0 to 1, summed and truncated.
+    fn count(&self, random: &mut dyn FnMut() -> f32, limit: usize) -> usize {
+        if !self.boxed {
+            let mut sum = 0.0f32;
+            for f in &self.faces {
+                let v = self.density * f.area;
+                if v > 0.0 {
+                    sum += v;
+                }
+            }
+            return (sum as usize).min(limit);
+        }
+        let mut sum = 0.0f32;
+        for f in &self.faces {
+            sum += f.area * self.density + random();
+        }
+        (sum.max(0.0) as usize).min(limit)
+    }
+
+    /// Where `n` of them start, with their faces' normals: from the 360
+    /// code (`MeshEmit_Place` 0x821E9CB8; 0x821E9D68 for a triangle,
+    /// 0x821EA008 for a box side), each face with more than 1e-5 of area
+    /// gives trunc(density x area + a random 0 to 1) points, a corner plus
+    /// the edges times two randoms (on a triangle, both taken from 1 when
+    /// they sum past 1). They fill `n` places from the first; past the
+    /// last the filling starts again from the first with a step two
+    /// longer, so the later points take over some of the earlier places.
+    /// No more than were given, nor than `n`.
+    fn place(&self, random: &mut dyn FnMut() -> f32, n: usize) -> Vec<(Vec3, Vec3)> {
+        let mut out: Vec<(Vec3, Vec3)> = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
+        let (mut at, mut step) = (0usize, 1usize);
+        for f in &self.faces {
+            if f.area <= MESH_FACE_MIN {
+                continue;
+            }
+            let k = (self.density * f.area + random()).max(0.0) as usize;
+            for _ in 0..k {
+                if at >= n {
+                    at = 0;
+                    step += 2;
+                }
+                let (mut u, mut v) = (random(), random());
+                if !self.boxed && u + v > 1.0 {
+                    (u, v) = (1.0 - u, 1.0 - v);
+                }
+                let point = (f.corner + f.edges[0] * u + f.edges[1] * v, f.normal);
+                if at < out.len() {
+                    out[at] = point;
+                } else {
+                    out.push(point);
+                }
+                at += step;
+            }
+        }
+        out
+    }
+}
+
+/// An object's surface under a hardpoint, for the mesh effects started
+/// there: its triangles and box ([`crate::model::mesh_triangles`],
+/// [`crate::model::mesh_box`]) without its hidden nodes and with them
+/// (`UseInvisibleNodes`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Surface {
+    pub shown: SurfacePart,
+    pub all: SurfacePart,
+}
+
+/// Triangles (corners, area) and box of a [`Surface`].
+pub type SurfacePart = (Vec<([Vec3; 3], f32)>, Option<(Vec3, Vec3)>);
+
+impl Surface {
+    /// `model`'s surface under `hardpoint` (a name hash, 0 for all), with
+    /// `hidden` per node.
+    pub fn of(model: &m2_assets::model::Model<'_>, hardpoint: u32, hidden: &[bool]) -> Self {
+        let part = |all: bool| {
+            let h = (!all).then_some(hidden);
+            (
+                crate::model::mesh_triangles(model, hardpoint, all, h),
+                crate::model::mesh_box(model, hardpoint, all, h),
+            )
+        };
+        Self {
+            shown: part(false),
+            all: part(true),
+        }
+    }
+
+    /// What an effect of `run` gives off over here: from the 360 code
+    /// (0x8222FA68) its kind from `EmissionShape` (0 triangles, 1 four box
+    /// sides, 2 five), at `ParticlesPerSqMeter` (the object's
+    /// `ParticlesPerSqMeterScale`, `RedEffectTweak`, is not ported: 1).
+    /// `None` for another shape, or nothing to give off over.
+    pub fn source(&self, run: &MeshRun) -> Option<MeshSource> {
+        let (tris, bounds) = if run.use_invisible {
+            &self.all
+        } else {
+            &self.shown
+        };
+        match run.shape {
+            0 if !tris.is_empty() => Some(MeshSource::triangles(tris, run.density, run.continuous)),
+            1 | 2 => Some(MeshSource::boxed(
+                (*bounds)?,
+                run.shape == 2,
+                run.box_lower,
+                run.box_upper,
+                run.density,
+                run.continuous,
+            )),
+            _ => None,
+        }
+    }
 }
 
 impl EmitterSpec {
@@ -204,6 +428,8 @@ impl EmitterSpec {
             speed_var: num(setting::SPEED_VAR),
             spread: attr(setting::SPREAD),
             spread_var: num(setting::SPREAD_VAR),
+            inherit: attr(setting::INHERIT_VEL),
+            inherit_var: num(setting::INHERIT_VEL_VAR),
             mass: spread(setting::MASS, setting::MASS_VAR),
             gravity: spread(setting::FORCE_GRAVITY, setting::FORCE_GRAVITY_VAR),
             drag: spread(setting::FORCE_DRAG, setting::FORCE_DRAG_VAR),
@@ -499,10 +725,36 @@ pub fn push(
     u: f32,
     dt: f32,
 ) -> (Vec3, Vec3) {
+    push_sourced(forces, e, at, velocity, u, dt, &[])
+}
+
+/// [`push`], with the push sources its effect took this frame
+/// ([`pick_push_sources`]) adding their [`source_push`] to the forces'
+/// push before the step. From the 360 code (0x827DE510, after the force
+/// loop): the response is the emitter's `forcewind` at the particle's draw
+/// (the value the loop's wind case leaves on the stack, 0x827DDD64), 0 for
+/// an effect with no wind force.
+pub fn push_sourced(
+    forces: &[LiveForce],
+    e: &EmitterSpec,
+    at: Vec3,
+    velocity: Vec3,
+    u: f32,
+    dt: f32,
+    sources: &[PushSlot],
+) -> (Vec3, Vec3) {
     let mass = e.mass.at(u);
     let mut sums = Sums::default();
     for f in forces {
         f.add(e, at, velocity, u, mass, &mut sums);
+    }
+    if !sources.is_empty() {
+        let response = if forces.iter().any(|f| f.kind == ForceKind::Wind) {
+            e.wind.at(u)
+        } else {
+            0.0
+        };
+        sums.push += source_push(sources, at, response);
     }
     let k = if sums.wind > 0.0 {
         sums.drag * sums.wind
@@ -518,6 +770,98 @@ pub fn push(
     let step = dt / mass;
     let v = velocity + (sums.push - velocity * (k * speed)) * step / (1.0 + k * step);
     (v, at + v * dt)
+}
+
+/// How many push sources an effect takes (0x821D8D28).
+pub const PUSH_SLOTS: usize = 4;
+/// A taken source's strength, cut to 1, is kept this many times over
+/// (0x82DE8C2C).
+pub const PUSH_SCALE: f32 = 1000.0;
+
+/// A push source as an effect took it ([`pick_push_sources`]): the
+/// effect's +0x620 + 0x14 x slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PushSlot {
+    pub at: Vec3,
+    pub radius: f32,
+    /// The source's strength cut to 1, times [`PUSH_SCALE`].
+    pub strength: f32,
+}
+
+/// The push sources an effect whose box runs from `lo` to `hi` takes for a
+/// frame, from the foliage-push pool's live `sources` in pool order.
+///
+/// From the 360 code (`Effect_CalcBounds` 0x821D8D28, called by
+/// `Effect_UpdateBounds` 0x821D8F20 for every running effect before its
+/// particles move): only for an effect with the start flag (+0x809 bit
+/// 0x80, copied by `Effect_Start` 0x821D7B10 from its resource's +0x94 bit
+/// 0x40, which the loader 0x821E0C00 sets for a wind force's chunk), and
+/// only while the world's wind record exists. The box's middle and half
+/// its diagonal: a source counts when its distance from that middle is
+/// below its radius plus the half diagonal. The first [`PUSH_SLOTS`] that
+/// count fill the slots; after that one goes into the first slot whose
+/// source was farther, else it is left out. Each slot keeps the source's
+/// place, its radius and its strength cut to 1 times [`PUSH_SCALE`]; how
+/// many were taken is the effect's +0x804 bits 24-27.
+pub fn pick_push_sources<'a>(
+    sources: impl IntoIterator<Item = &'a crate::foliage_push::Slot>,
+    lo: Vec3,
+    hi: Vec3,
+) -> Vec<PushSlot> {
+    let half = (hi - lo) * 0.5;
+    let middle = lo + half;
+    let reach = half.length();
+    let mut slots: Vec<PushSlot> = Vec::with_capacity(PUSH_SLOTS);
+    let mut far = [0.0f32; PUSH_SLOTS];
+    for s in sources {
+        let d = middle.distance(s.position);
+        if d >= s.radius + reach {
+            continue;
+        }
+        let slot = PushSlot {
+            at: s.position,
+            radius: s.radius,
+            strength: s.strength.min(1.0) * PUSH_SCALE,
+        };
+        let k = if slots.len() < PUSH_SLOTS {
+            slots.push(slot);
+            slots.len() - 1
+        } else if let Some(k) = far.iter().position(|&f| f > d) {
+            slots[k] = slot;
+            k
+        } else {
+            continue;
+        };
+        far[k] = d;
+    }
+    slots
+}
+
+/// What an effect's push sources add to the push on one of its particles
+/// at `at`, `response` its emitter's response ([`push_sourced`]).
+///
+/// From the 360 code (the particle step's last loop, 0x827DE510 to
+/// 0x827DE59C, VMX128 read by hand): for each source, `r` the particle's
+/// place less the source's and `d` its length (the 360 takes it as
+/// `(r.r)^0.5`, 0x8206A260), `r x strength x fall x response / (1 + r.r)`
+/// (the 1 at 0x8206A270), `fall` being `1 - d / radius`, nothing past the
+/// radius. The 360 takes `1 / radius` and `1 / (1 + r.r)` by its
+/// reciprocal estimate; here they are exact.
+pub fn source_push(sources: &[PushSlot], at: Vec3, response: f32) -> Vec3 {
+    sources
+        .iter()
+        .map(|s| {
+            let r = at - s.at;
+            let r2 = r.length_squared();
+            let d = r2.sqrt();
+            let fall = if d > s.radius {
+                0.0
+            } else {
+                1.0 - d / s.radius
+            };
+            r * (s.strength * fall * response) / (1.0 + r2)
+        })
+        .sum()
 }
 
 /// Every effect, the atlas, and which effects each template shows.
@@ -615,16 +959,53 @@ pub struct EffectRun {
     pub duration: f32,
     pub var: f32,
     pub auto_delete: bool,
+    /// `ParticlesPerMeter`: particles a second more per metre a second of
+    /// the effect's speed (from the 360 code, 0x821DBE70).
+    pub per_metre: f32,
+    /// Its surface emission, when `ParticlesPerSqMeter` is above 0
+    /// ([`MeshRun`]).
+    pub mesh: Option<MeshRun>,
+}
+
+/// How an effect gives off over its object's surface, from its
+/// `RedEffectComponent`: from the 360 code, `Effect_StartOnHardpoint`
+/// (0x8222FA68) makes it a mesh effect when `ParticlesPerSqMeter` (+0x1C)
+/// times the object's `ParticlesPerSqMeterScale` is above 0, its kind from
+/// `EmissionShape` (+0x24: 0 `Mesh` kind 1, 1 `BBox4Sides` kind 4,
+/// 2 `BBox5Sides` kind 5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshRun {
+    /// `ParticlesPerSqMeter`.
+    pub density: f32,
+    /// `EmissionShape`: 0, 1 or 2.
+    pub shape: u32,
+    /// `UseInvisibleNodes`.
+    pub use_invisible: bool,
+    /// `EmissionDuration` is `Continuous` (1): it keeps giving off; else
+    /// once only.
+    pub continuous: bool,
+    /// `BoxLowerExtension`, `BoxUpperLimit`.
+    pub box_lower: f32,
+    pub box_upper: f32,
 }
 
 /// Each template's effects' runs, in [`template_effects`]' order.
 pub fn template_runs(db: &Layer<'_>) -> HashMap<u32, Vec<EffectRun>> {
     let t = Table::new(db, "RedEffectComponent");
-    let (name, duration, var, auto) = (
+    let (name, duration, var, auto, per_metre) = (
         name_hash("Name"),
         name_hash("Duration"),
         name_hash("DurationVar"),
         name_hash("AutoDelete"),
+        name_hash("ParticlesPerMeter"),
+    );
+    let (density, shape, invisible, emission, lower, upper) = (
+        name_hash("ParticlesPerSqMeter"),
+        name_hash("EmissionShape"),
+        name_hash("UseInvisibleNodes"),
+        name_hash("EmissionDuration"),
+        name_hash("BoxLowerExtension"),
+        name_hash("BoxUpperLimit"),
     );
     t.templates()
         .map(|id| {
@@ -636,6 +1017,18 @@ pub fn template_runs(db: &Layer<'_>) -> HashMap<u32, Vec<EffectRun>> {
                     duration: t.float(r, duration).unwrap_or(0.0),
                     var: t.float(r, var).unwrap_or(0.0),
                     auto_delete: t.word(r, auto).is_some_and(|w| w != 0),
+                    per_metre: t.float(r, per_metre).unwrap_or(0.0),
+                    mesh: t
+                        .float(r, density)
+                        .filter(|d| *d > 0.0)
+                        .map(|density| MeshRun {
+                            density,
+                            shape: t.word(r, shape).unwrap_or(0),
+                            use_invisible: t.word(r, invisible).is_some_and(|w| w != 0),
+                            continuous: t.word(r, emission) == Some(1),
+                            box_lower: t.float(r, lower).unwrap_or(0.0),
+                            box_upper: t.float(r, upper).unwrap_or(0.0),
+                        }),
                 })
                 .collect();
             (id, runs)
@@ -718,6 +1111,19 @@ struct Instance {
     /// The ground under a terrain effect this frame
     /// ([`Particles::update_terrain`]).
     patch: Option<GroundPatch>,
+    /// What it is attached to, and its place and turn on it
+    /// ([`Particles::attach`]): each frame it takes the owner's transform
+    /// ([`Particles::follow`]).
+    owner: Option<(u64, Vec3, Quat)>,
+    /// Where it was last step, and its velocity: its change of place over
+    /// the step (the slot's +0x7B8).
+    last_at: Option<Vec3>,
+    velocity: Vec3,
+    /// Its `ParticlesPerMeter` ([`EffectRun::per_metre`]).
+    per_metre: f32,
+    /// What it gives off over, for a mesh effect ([`Particles::spawn_mesh`]),
+    /// and whether it still does (the slot's +0x7A5 bit 0x40).
+    mesh: Option<(std::sync::Arc<MeshSource>, bool)>,
 }
 
 /// Where an effect's particles start.
@@ -924,9 +1330,20 @@ pub struct Particles {
     /// The camera's place and its right, up and forward ways, for the
     /// effects kept about it ([`Particles::set_camera`]).
     camera: Option<[Vec3; 4]>,
+    /// The foliage-push pool's live sources this frame
+    /// ([`Particles::set_push_sources`]), in pool order.
+    push_sources: Vec<crate::foliage_push::Slot>,
 }
 
 impl Particles {
+    /// The foliage-push pool's sources for the next steps: the effects
+    /// with a wind force take the nearest of them ([`pick_push_sources`])
+    /// and their particles are pushed ([`source_push`]).
+    pub fn set_push_sources(&mut self, pool: &crate::foliage_push::Pool) {
+        self.push_sources.clear();
+        self.push_sources.extend(pool.sources().copied());
+    }
+
     /// Starts `effect` at `at`, `scale` times its size; constant-rate
     /// emitters run `seconds` ([`ONE_OFF`] if 0). False if the library
     /// has no such effect.
@@ -965,7 +1382,13 @@ impl Particles {
         } else {
             run.duration
         };
-        self.start(lib, effect, at, until.max(0.0), scale)
+        if !self.start(lib, effect, at, until.max(0.0), scale) {
+            return false;
+        }
+        if let Some(i) = self.instances.last_mut() {
+            i.per_metre = run.per_metre;
+        }
+        true
     }
 
     fn start(&mut self, lib: &Library, effect: u32, at: Vec3, until: f32, scale: f32) -> bool {
@@ -985,6 +1408,11 @@ impl Particles {
             turn: Quat::IDENTITY,
             placement: Placement::Shape,
             patch: None,
+            owner: None,
+            last_at: None,
+            velocity: Vec3::ZERO,
+            per_metre: 0.0,
+            mesh: None,
         });
         true
     }
@@ -1010,6 +1438,54 @@ impl Particles {
         }
     }
 
+    /// Attaches the effects started since index `first` ([`running`]) to
+    /// `owner`, at `local` (place and turn on it): from the next
+    /// [`follow`](Self::follow) on they take its whole transform, and a
+    /// held one's later calls no longer place it. From the 360 code: an
+    /// effect is linked to its object, hardpoint or bone (link table
+    /// 0x83656008, `Effect_StartOnHardpoint` 0x8222FA68) and each frame
+    /// takes its owner's world transform (0x821DBE70, 0x823F8370).
+    ///
+    /// [`running`]: Self::running
+    pub fn attach(&mut self, first: usize, owner: u64, local: (Vec3, Quat)) {
+        let (at, turn) = local;
+        for i in self.instances.iter_mut().skip(first) {
+            i.owner = Some((owner, at, turn));
+        }
+    }
+
+    /// Stops the effects attached to `owner` that `effect` picks: they
+    /// give off no more particles, and those living run out. From the 360
+    /// code: `StopEmitter` (0x8222FD78) queues every effect linked to the
+    /// object and made from the template for removal (kind 2, 0x822567D0);
+    /// that its live particles run out rather than vanish is inferred.
+    pub fn stop_owned(&mut self, owner: u64, effect: &dyn Fn(u32) -> bool) -> usize {
+        let mut stopped = 0;
+        for i in &mut self.instances {
+            if i.owner.is_some_and(|(o, _, _)| o == owner) && effect(i.effect) {
+                i.until = i.until.min(i.age);
+                i.key = None;
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    /// Moves every attached effect to its owner's transform, where
+    /// `place` gives it (world place and turn); one whose owner `place`
+    /// doesn't know stays where it was.
+    pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
+        for i in &mut self.instances {
+            let Some((owner, at, turn)) = i.owner else {
+                continue;
+            };
+            if let Some((p, q)) = place(owner) {
+                i.at = p + q * at;
+                i.turn = q * turn;
+            }
+        }
+    }
+
     /// Keeps `effect` going at `at` for source `key` (a fire, a smoking
     /// wreck): started on the first call, moved to `at` and kept up for
     /// [`HOLD`] more seconds on each later one. A held effect's keyed
@@ -1020,7 +1496,10 @@ impl Particles {
             .iter_mut()
             .find(|i| i.key == Some(key) && i.effect == effect)
         {
-            i.at = at;
+            // An attached one is placed by its owner ([`Self::follow`]).
+            if i.owner.is_none() {
+                i.at = at;
+            }
             i.until = i.age + HOLD;
             return true;
         }
@@ -1148,6 +1627,29 @@ impl Particles {
         true
     }
 
+    /// Starts `effect` as a mesh effect over `source` (its owner's surface
+    /// or box), placed and turned with its owner (`at`, `turn`), for as
+    /// long as `run` says ([`Self::spawn_run`]). From the 360 code
+    /// (0x8222FA68): such an effect gives off over the faces rather than
+    /// its emitters' shapes.
+    pub fn spawn_mesh(
+        &mut self,
+        lib: &Library,
+        effect: u32,
+        (at, turn): (Vec3, Quat),
+        run: EffectRun,
+        source: std::sync::Arc<MeshSource>,
+    ) -> bool {
+        if !self.spawn_run(lib, effect, at, run, 1.0) {
+            return false;
+        }
+        if let Some(i) = self.instances.last_mut() {
+            i.turn = turn;
+            i.mesh = Some((source, true));
+        }
+        true
+    }
+
     /// Deletes every effect kept about the camera, its particles with it,
     /// as the game deletes a record's ambient effects on a change.
     pub fn clear_about_camera(&mut self) {
@@ -1157,6 +1659,16 @@ impl Particles {
                 Placement::AboutCamera { .. } | Placement::GroundAboutCamera { .. }
             )
         });
+    }
+
+    /// Drops every running effect, its particles with it: how many ran.
+    /// A load resets the effects library so (from the 360 code: the reset
+    /// 0x8230C740 calls the library's slot 9, 0x83133E7C; inferred: it
+    /// drops the running effects).
+    pub fn clear(&mut self) -> usize {
+        let n = self.instances.len();
+        self.instances.clear();
+        n
     }
 
     /// Particles alive.
@@ -1194,6 +1706,13 @@ impl Particles {
                 continue;
             };
             inst.age += dt;
+            // Its velocity, its change of place since the last step
+            // (0x821DBE70; the 360 divides by the mean of its last two
+            // frame times).
+            if dt > 0.0 {
+                inst.velocity = inst.last_at.map_or(Vec3::ZERO, |l| (inst.at - l) / dt);
+            }
+            inst.last_at = Some(inst.at);
             // An effect kept about the camera moves with it (0x821DA498).
             if let (
                 Placement::AboutCamera { .. } | Placement::GroundAboutCamera { .. },
@@ -1209,15 +1728,34 @@ impl Particles {
                 .iter()
                 .map(|f| f.live(frame, inst.at, inst.scale))
                 .collect();
-            // Move and age what is there, by the effect's forces ([`push`]).
+            // The push sources it takes, from its box as its particles
+            // left it last step, with its own place (0x821D8F20: the box
+            // starts at the effect's place and its particles widen it as
+            // they move); only with a wind force ([`pick_push_sources`]).
+            let sources = if !self.push_sources.is_empty()
+                && live.iter().any(|f| f.kind == ForceKind::Wind)
+            {
+                let (lo, hi) = inst
+                    .particles
+                    .iter()
+                    .fold((inst.at, inst.at), |(lo, hi), p| {
+                        (lo.min(p.at), hi.max(p.at))
+                    });
+                pick_push_sources(&self.push_sources, lo, hi)
+            } else {
+                Vec::new()
+            };
+            // Move and age what is there, by the effect's forces and push
+            // sources ([`push_sourced`]).
             for p in &mut inst.particles {
                 let e = &spec.emitters[usize::from(p.emitter)];
                 p.age += dt;
-                (p.velocity, p.at) = push(&live, e, p.at, p.velocity, p.draw, dt);
+                (p.velocity, p.at) = push_sourced(&live, e, p.at, p.velocity, p.draw, dt, &sources);
                 p.turn += p.spin * dt;
             }
             inst.particles.retain(|p| p.age < p.life);
             // Give off new ones.
+            let mut mesh_gave = false;
             for (k, e) in spec.emitters.iter().enumerate() {
                 let held = inst.key.is_some();
                 let giving = if e.bursts() && !held {
@@ -1232,8 +1770,12 @@ impl Particles {
                     (true, end) if end > 0.0 => frame % end,
                     _ => frame,
                 };
+                // owed += (rate x strength + ParticlesPerMeter x speed) x
+                // dt, never below 0 (0x821DBE70; strength 1, as no range
+                // gate is ported).
                 let rate = (e.rate.at(clock) + self.spread(e.rate_var)).max(0.0);
-                inst.owed[k] += rate * dt;
+                let rate = rate + inst.per_metre * inst.velocity.length();
+                inst.owed[k] = (inst.owed[k] + rate * dt).max(0.0);
                 // Over the ground (0x821D98B8, kind 6): only with more
                 // than one owed and a patch, at most the patch's count a
                 // frame, and what isn't given stays owed.
@@ -1262,6 +1804,7 @@ impl Particles {
                                 // ground's (see `onto_ground`).
                                 self.onto_ground(&mut p, e, at + Vec3::Y * inst.at.y, normal);
                             }
+                            self.inherit(&mut p, e, frame, inst.velocity);
                             inst.particles.push(p);
                         }
                         total += n;
@@ -1315,8 +1858,40 @@ impl Particles {
                             inst.placement,
                         );
                         self.onto_ground(&mut p, e, at + Vec3::Y * lift, normal);
+                        self.inherit(&mut p, e, frame, inst.velocity);
                         inst.particles.push(p);
                         total += 1;
+                    }
+                    continue;
+                }
+                // Over its object's surface (0x821D95F8, kinds 1, 4, 5):
+                // only while it still gives off and more than nothing is
+                // owed; what was given is taken off what is owed.
+                if let Some((source, live)) = inst.mesh.clone() {
+                    if live && inst.owed[k] > 0.0 {
+                        let limit = EMITTER_BUDGET.min(BUDGET.saturating_sub(total));
+                        let n = source.count(&mut || self.random(), limit);
+                        let points = source.place(&mut || self.random(), n);
+                        for &(at, normal) in &points {
+                            let mut p = self.emit(
+                                e,
+                                k as u16,
+                                (inst.at, inst.turn),
+                                inst.scale,
+                                frame,
+                                inst.placement,
+                            );
+                            let mut world = inst.at + inst.turn * at;
+                            if source.boxed {
+                                world.y -= source.lower;
+                            }
+                            self.onto_ground(&mut p, e, world, inst.turn * normal);
+                            self.inherit(&mut p, e, frame, inst.velocity);
+                            inst.particles.push(p);
+                        }
+                        total += points.len();
+                        mesh_gave |= !points.is_empty();
+                        inst.owed[k] = (inst.owed[k] - points.len() as f32).max(0.0);
                     }
                     continue;
                 }
@@ -1327,7 +1902,7 @@ impl Particles {
                         continue;
                     }
                     given += 1;
-                    let p = self.emit(
+                    let mut p = self.emit(
                         e,
                         k as u16,
                         (inst.at, inst.turn),
@@ -1335,9 +1910,19 @@ impl Particles {
                         frame,
                         inst.placement,
                     );
+                    self.inherit(&mut p, e, frame, inst.velocity);
                     inst.particles.push(p);
                     total += 1;
                 }
+            }
+            // A mesh effect given once (`EmissionDuration` not
+            // `Continuous`) stops after the first step that gave any
+            // (0x821DBE70 clears bit 0x40).
+            if mesh_gave
+                && let Some((source, live)) = &mut inst.mesh
+                && !source.continuous
+            {
+                *live = false;
             }
         }
         // Done once nothing more will come and nothing is left.
@@ -1420,6 +2005,18 @@ impl Particles {
             emitter,
             draw: (0.5 - (self.random() * 256.0).floor().min(255.0) / 255.0) * 2.0,
         }
+    }
+
+    /// Adds its effect's `velocity` times its emitter's inherited share
+    /// (keyed at the effect's age, hundredths) to a fresh particle's
+    /// velocity. From the 360 code (0x821D7E50). Inferred: the share is a
+    /// percentage (the 0.01).
+    fn inherit(&mut self, p: &mut Particle, e: &EmitterSpec, frame: f32, velocity: Vec3) {
+        if velocity == Vec3::ZERO {
+            return;
+        }
+        let share = e.inherit.at(frame) + self.spread(e.inherit_var);
+        p.velocity += velocity * share * 0.01;
     }
 
     /// Puts a fresh particle at `at` on a ground patch, flying out about
@@ -1676,6 +2273,8 @@ mod tests {
             speed_var: 0.0,
             spread: plain(0.0),
             spread_var: 0.0,
+            inherit: plain(0.0),
+            inherit_var: 0.0,
             mass: Spread {
                 value: 1.0,
                 var: 0.0,
@@ -1876,6 +2475,104 @@ mod tests {
             "{:?}",
             q.velocity
         );
+    }
+
+    fn source(x: f32, strength: f32, radius: f32) -> crate::foliage_push::Slot {
+        crate::foliage_push::Slot {
+            position: Vec3::new(x, 1.0, 1.0),
+            strength,
+            radius,
+            id: 0,
+            held: false,
+        }
+    }
+
+    /// `Effect_CalcBounds` (0x821D8D28): a box from 0 to 2 has its middle
+    /// at 1 and reaches 3^0.5. Sources past their radius plus that are
+    /// left out; the first four fill the slots, strength cut to 1 x 1000;
+    /// a nearer one then takes the first slot holding a farther one, not
+    /// the farthest; one farther than all is left out.
+    #[test]
+    fn an_effect_takes_its_push_sources_as_the_360_does() {
+        let reach = 3.0f32.sqrt();
+        let mut pool = vec![
+            source(1.0 + reach + 2.0, 1.0, 1.9), // just out of reach
+            source(5.0, 0.5, 5.0),               // 4 m: slot 0
+            source(3.0, 2.0, 5.0),               // 2 m: slot 1, cut to 1
+            source(7.0, 1.0, 9.0),               // 6 m: slot 2
+            source(4.0, 1.0, 5.0),               // 3 m: slot 3
+        ];
+        let picked = pick_push_sources(&pool, Vec3::ZERO, Vec3::splat(2.0));
+        let xs: Vec<f32> = picked.iter().map(|s| s.at.x).collect();
+        assert_eq!(xs, [5.0, 3.0, 7.0, 4.0]);
+        assert_eq!(picked[0].strength, 500.0);
+        assert_eq!(picked[1].strength, PUSH_SCALE);
+        assert_eq!(picked[0].radius, 5.0);
+        // 2.5 m: slot 0 (4 m) is the first farther, though slot 2 (6 m) is
+        // the farthest.
+        pool.push(source(3.5, 1.0, 5.0));
+        // 10 m: farther than all, left out.
+        pool.push(source(11.0, 1.0, 20.0));
+        let picked = pick_push_sources(&pool, Vec3::ZERO, Vec3::splat(2.0));
+        let xs: Vec<f32> = picked.iter().map(|s| s.at.x).collect();
+        assert_eq!(xs, [3.5, 3.0, 7.0, 4.0]);
+    }
+
+    /// The particle step's source loop (0x827DE510): 2 m from a source of
+    /// strength 1000 and radius 4, response 0.5: 2 x 1000 x (1 - 2/4) x
+    /// 0.5 / (1 + 4) = 100 along the way out; nothing past the radius.
+    #[test]
+    fn a_push_source_pushes_a_particle_as_the_360_step_does() {
+        let s = PushSlot {
+            at: Vec3::ZERO,
+            radius: 4.0,
+            strength: PUSH_SCALE,
+        };
+        let f = source_push(&[s], Vec3::new(2.0, 0.0, 0.0), 0.5);
+        assert!(f.abs_diff_eq(Vec3::new(100.0, 0.0, 0.0), 1e-3), "{f}");
+        assert_eq!(source_push(&[s], Vec3::new(0.0, 4.5, 0.0), 0.5), Vec3::ZERO);
+        // Two sources add up.
+        let both = source_push(&[s, s], Vec3::new(2.0, 0.0, 0.0), 0.5);
+        assert!(both.abs_diff_eq(f * 2.0, 1e-3));
+        // In the step: mass 2, dt 0.1, still: 100 N gives 5 m/s. Only an
+        // effect with a wind force responds (the wind case sets the
+        // response), even with the world's wind at 0 as the alpha has it.
+        let mut e = burst();
+        e.mass = spread(2.0);
+        e.wind = spread(0.5);
+        let at = Vec3::new(2.0, 0.0, 0.0);
+        let wind = force(ForceKind::Wind, 1.0).live(0.0, Vec3::ZERO, 1.0);
+        let (v, _) = push_sourced(&[wind], &e, at, Vec3::ZERO, 0.0, 0.1, &[s]);
+        assert!(v.abs_diff_eq(Vec3::new(5.0, 0.0, 0.0), 1e-3), "{v}");
+        let gravity = force(ForceKind::Gravity, 0.0).live(0.0, Vec3::ZERO, 1.0);
+        let (v, _) = push_sourced(&[gravity], &e, at, Vec3::ZERO, 0.0, 0.1, &[s]);
+        assert_eq!(v, Vec3::ZERO);
+    }
+
+    /// In [`Particles::step`]: a source beside a running effect pushes the
+    /// particles of an effect with a wind force away from it, and not
+    /// those of one without.
+    #[test]
+    fn push_sources_move_only_wind_carried_particles() {
+        let mut e = burst();
+        e.speed = plain(0.0);
+        e.wind = spread(1.0);
+        let run = |forces: Vec<ForceSpec>| {
+            let lib = library_with(e.clone(), forces);
+            let mut p = Particles::default();
+            let mut pool = crate::foliage_push::Pool::default();
+            pool.add(Vec3::new(-1.0, 0.0, 0.0), 1.0, 5.0, false);
+            p.set_push_sources(&pool);
+            p.spawn(&lib, 7, Vec3::ZERO, 0.0, 1.0);
+            for _ in 0..5 {
+                p.step(&lib, 0.05);
+            }
+            p.instances[0].particles[0].velocity
+        };
+        let pushed = run(vec![force(ForceKind::Wind, 0.0)]);
+        assert!(pushed.x > 1.0, "{pushed}");
+        let still = run(vec![force(ForceKind::Drag, 0.0)]);
+        assert_eq!(still, Vec3::ZERO);
     }
 
     fn library_with(e: EmitterSpec, forces: Vec<ForceSpec>) -> Library {
@@ -2270,6 +2967,8 @@ mod tests {
             duration,
             var,
             auto_delete,
+            per_metre: 0.0,
+            mesh: None,
         };
         lib.runs = HashMap::from([(0x8000_0001, vec![run(25.0, 10.0, true)])]);
         let mut p = Particles::default();
@@ -2292,5 +2991,204 @@ mod tests {
         let mut e = burst();
         e.frames.clear();
         assert!(sprite(&e, Vec3::ZERO, 0.5, 1.0, 0.0, 0.0).is_none());
+    }
+
+    // The handoff's measure: 1 s at 60 steps. ParticlesPerMeter 0 gives
+    // trunc(rate); 2 with the effect moving at 10 m/s gives 20 more;
+    // inherited 50 at (10, 0, 0) adds 5 m/s along x to every particle.
+    #[test]
+    fn speed_adds_to_the_rate_and_particles_inherit_the_effects_velocity() {
+        let mut e = burst();
+        e.rate = plain(30.0);
+        e.life = plain(5.0);
+        e.inherit = plain(50.0);
+        let lib = library(e);
+        let run = |per_metre| EffectRun {
+            duration: 10.0,
+            var: 0.0,
+            auto_delete: false,
+            per_metre,
+            mesh: None,
+        };
+        let dt = 1.0 / 60.0;
+        let count = |per_metre: f32, speed: f32| {
+            let mut p = Particles::default();
+            assert!(p.spawn_run(&lib, 7, Vec3::ZERO, run(per_metre), 1.0));
+            p.attach(0, 1, (Vec3::ZERO, Quat::IDENTITY));
+            let mut x = 0.0;
+            // A first step to know where it was.
+            p.follow(&|_| Some((Vec3::X * x, Quat::IDENTITY)));
+            p.step(&lib, dt);
+            let before = p.live();
+            for _ in 0..60 {
+                x += speed * dt;
+                p.follow(&|_| Some((Vec3::X * x, Quat::IDENTITY)));
+                p.step(&lib, dt);
+            }
+            (p.live() - before, p)
+        };
+        let (still, _) = count(0.0, 0.0);
+        assert!((29..=30).contains(&still), "{still}");
+        let (moving_no_ppm, _) = count(0.0, 10.0);
+        assert!((29..=30).contains(&moving_no_ppm), "{moving_no_ppm}");
+        let (moving, p) = count(2.0, 10.0);
+        assert!((49..=50).contains(&moving), "{moving}");
+        // Speed 0 of their own: each one's velocity is the inherited 5 m/s.
+        let v: Vec<Vec3> = p.instances[0]
+            .particles
+            .iter()
+            .skip(1)
+            .map(|q| q.velocity)
+            .collect();
+        assert!(!v.is_empty());
+        assert!(
+            v.iter()
+                .all(|v| (v.x - 5.0).abs() < 1e-3 && v.y.abs() < 1e-3),
+            "{v:?}"
+        );
+    }
+
+    // An attached effect takes its owner's whole transform each frame:
+    // its place on the owner turned with it.
+    #[test]
+    fn an_attached_effect_takes_its_owners_transform() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        p.hold(&lib, 9, 7, Vec3::ZERO, 1.0);
+        p.attach(0, 4, (Vec3::Z, Quat::IDENTITY));
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        p.follow(&|o| (o == 4).then_some((Vec3::new(10.0, 0.0, 0.0), turn)));
+        let i = &p.instances[0];
+        assert!(
+            (i.at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5,
+            "{:?}",
+            i.at
+        );
+        assert!(i.turn.abs_diff_eq(turn, 1e-6));
+        // A later call of its source doesn't move it; its owner does.
+        p.hold(&lib, 9, 7, Vec3::splat(50.0), 1.0);
+        assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
+        // An owner no longer known leaves it where it was.
+        p.follow(&|_| None);
+        assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
+    }
+
+    fn quad() -> Vec<([Vec3; 3], f32)> {
+        vec![
+            ([Vec3::ZERO, Vec3::X, Vec3::new(1.0, 0.0, 1.0)], 0.5),
+            ([Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0), Vec3::Z], 0.5),
+        ]
+    }
+
+    #[test]
+    fn a_mesh_gives_density_times_area_capped() {
+        let mut zero = || 0.0;
+        // 1 m^2 at 3 a square metre.
+        let m = MeshSource::triangles(&quad(), 3.0, true);
+        assert_eq!(m.count(&mut zero, 2000), 3);
+        // Truncated, not rounded: 2.5 m^2 x 1.
+        let big = MeshSource::triangles(&[([Vec3::ZERO; 3], 2.5)], 1.0, true);
+        assert_eq!(big.count(&mut zero, 2000), 2);
+        // Capped at the emitter's limit; nothing below zero.
+        assert_eq!(
+            MeshSource::triangles(&quad(), 3000.0, true).count(&mut zero, 2000),
+            2000
+        );
+        assert_eq!(
+            MeshSource::triangles(&quad(), -3.0, true).count(&mut zero, 2000),
+            0
+        );
+    }
+
+    #[test]
+    fn mesh_points_lie_on_their_faces_and_refill_from_the_first() {
+        let m = MeshSource::triangles(&quad(), 4.0, true);
+        let mut r = [0.9f32, 0.2, 0.7, 0.6, 0.1, 0.3].into_iter().cycle();
+        let mut random = || r.next().unwrap_or(0.0);
+        let n = m.count(&mut random, 2000);
+        assert_eq!(n, 4);
+        let points = m.place(&mut random, n);
+        assert_eq!(points.len(), 4);
+        for (at, normal) in &points {
+            assert!(
+                at.y.abs() < 1e-6 && (0.0..=1.0).contains(&at.x) && (0.0..=1.0).contains(&at.z)
+            );
+            // e2 x e1 of a strip triangle in its winding order.
+            assert!((normal.y.abs() - 1.0).abs() < 1e-6);
+        }
+        // More points than places: the later ones take some over.
+        let few = m.place(&mut random, 1);
+        assert_eq!(few.len(), 1);
+    }
+
+    #[test]
+    fn a_box_gives_off_from_four_sides_or_five() {
+        let b = MeshSource::boxed(
+            (Vec3::ZERO, Vec3::new(2.0, 4.0, 3.0)),
+            false,
+            0.5,
+            0.5,
+            1.0,
+            true,
+        );
+        assert_eq!(b.faces.len(), 4);
+        // Sides 2 m high (half of 4), 2 and 3 m wide.
+        let areas: Vec<f32> = b.faces.iter().map(|f| f.area).collect();
+        assert_eq!(areas, vec![4.0, 4.0, 6.0, 6.0]);
+        assert_eq!(b.count(&mut || 0.0, 2000), 20);
+        let top = MeshSource::boxed(
+            (Vec3::ZERO, Vec3::new(2.0, 4.0, 3.0)),
+            true,
+            0.5,
+            0.5,
+            1.0,
+            true,
+        );
+        assert_eq!(top.faces.len(), 5);
+        assert_eq!(top.faces[4].corner, Vec3::new(0.0, 2.0, 0.0));
+        assert_eq!(top.faces[4].normal, Vec3::Y);
+    }
+
+    #[test]
+    fn a_mesh_effect_given_once_covers_its_surface_one_step() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let run = EffectRun {
+            duration: 10.0,
+            var: 0.0,
+            auto_delete: false,
+            per_metre: 0.0,
+            mesh: None,
+        };
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, false));
+        let at = Vec3::new(100.0, 0.0, 0.0);
+        assert!(p.spawn_mesh(&lib, 7, (at, Quat::IDENTITY), run, source));
+        p.step(&lib, 1.0 / 60.0);
+        let first = p.live();
+        assert_eq!(first, 4, "1 m^2 at density 4");
+        // On the face, carried to the effect's place.
+        assert!(
+            p.positions()
+                .iter()
+                .all(|q| (q.x - 100.0) >= -1e-4 && (q.x - 100.0) <= 1.0001)
+        );
+        p.step(&lib, 1.0 / 60.0);
+        assert_eq!(p.live(), first, "once only");
+    }
+
+    #[test]
+    fn stopping_an_owners_effect_ends_its_emission_only() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        p.spawn(&lib, 7, Vec3::ZERO, 100.0, 1.0);
+        p.attach(0, 4, (Vec3::ZERO, Quat::IDENTITY));
+        p.spawn(&lib, 7, Vec3::ZERO, 100.0, 1.0);
+        p.attach(1, 5, (Vec3::ZERO, Quat::IDENTITY));
+        p.instances[0].age = 3.0;
+        // Another owner's, or another effect, is left alone.
+        assert_eq!(p.stop_owned(4, &|e| e == 8), 0);
+        assert_eq!(p.stop_owned(4, &|e| e == 7), 1);
+        assert_eq!(p.instances[0].until, 3.0);
+        assert_eq!(p.instances[1].until, 100.0);
     }
 }

@@ -174,7 +174,8 @@ A slot (`HibGrid_AddSlot` 0x8227AEF8) holds:
   managers (two lists: 0x82F0D470 and 0x82F14EC8), hibernates attached
   objects, and releases its 0x83657D44 record (0x8225AAC0).
 - `Hib_RegisterComponentManager` 0x8225AC30 adds a manager (id at +8, under
-  0x200) to 0x82F0D470; the runtime type registry 0x82405920 registers them.
+  0x200) to 0x82F0D470; the runtime type registry 0x82405920 registers them
+  (each manager and its methods: [runtime-managers.md](runtime-managers.md)).
 - `Obj_RemoveHibernate` 0x8225ACB8 is the `Object.Remove` path: it marks the
   object (+0x1A bit 4) and hibernates it.
 
@@ -196,19 +197,49 @@ Five pairs of callbacks, one per link kind: `HibLink_OnAttach0..4`
 
 | What | 360 | Rust (`main`) |
 |---|---|---|
-| Wake radius, script objects (`m2-game` `update_hibernation`) | 1.2 x `Distance`, flat, per viewer | 155 m (invented) |
-| Margin before sleeping again | 7 m (0x820D329C) | 10 m (`api.rs` `HIBERNATION_MARGIN`, invented) |
+| Wake radius, script objects (`m2-game` `update_hibernation`) | 1.2 x `Distance`, flat, per viewer; 100 m (0x820D9F18) without a record | 1.2 x the scripts' `Distance`, else the placed object's own record, else its template's, flat; 1.2 x 100 m without one (2026-12-11) |
+| Margin before sleeping again | 7 m (0x820D329C) | 7 m (ported 2026-12-09) |
 | Wake radius, goods (`m2-alpha` `game.rs`) | 1.2 x `Distance` | 1.2 x `Distance` (ported) |
-| `Object.GetHibernationDistance` without a record | -1 | 155 |
-| Wake timing | queued, budgeted, waits for components to be ready | same frame |
-| Attached objects | follow the parent | rider, vehicle and carried weapons kept awake by special cases |
-| Template `Distance` for script objects | read per template | default only, until the templates are read |
+| `Object.GetHibernationDistance` without a record | -1 (0x82DE896C) | -1 (2026-12-11) |
+| Wake timing | queued, budgeted, waits for components to be ready | queued first in first out with the 1000 + 300 budget and the 0x200/0x800 watchdog (`m2-engine` `hibernation.rs`, `m2-game` `update_hibernation`, 2026-12-09); a vehicle whose model is being read waits for it (2026-12-11; below) |
+| Attached objects | follow the parent | riders take their vehicle's state and carried weapons their holder's, down the chain (2026-12-09) |
+| Template `Distance` for script objects | read per template | read per template (placed-as, else the object's name) |
+| A sleeping vehicle's model | request released (`ObjModel_ReleaseTree` 0x8226D968 when its band drops to 0); the shared model and its parts' textures freed at the last holder | ported (`m2-alpha` `Scene::hibernate_vehicles`): buffers and material holds let go past 1.2 x `Distance` + 7 m, read again inside 1.2 x `Distance`; at most 4 read at once (invented, in place of the wake budget) |
 
 Porting this is a contained job: one radius rule for every object (from
 the template records `m2-engine::population::hibernation` already reads),
 a pending queue with a per-frame budget, and "attached objects follow the
 parent". The component managers' ready checks would map to our own
 systems (bodies built, models loaded).
+
+## Ready checks (recovered code, 2026-12-11)
+
+`Hib_CanWake` 0x8225A368 asks each registered component manager whose
+participation flag is set (the manager's vtable +0x14, stored at
+0x82F0D270[i] by the register function 0x8225AC30) and whose component the
+object has (its bit in the object's component mask, store 0x836512A4) to
+answer vtable +0x10 for the object; any false holds the wake. Then each
+attached object (link stores 0x83656008, 0x83656100, 0x83653DF8,
+0x836540FC, 0x83656B58) must pass the same test.
+
+The managers are registered in one list by 0x82405920 (100 of them). 17
+take part: `RtDebris`, `ScrubObject`, `Pickup`, `WeaponProjectileBase`,
+`EntranceParameters`, `HumanAnimationSystem`, `VehicleAnimationSet`,
+`AnimationResponse`, `RuntimeScrub`, `TerrainObject`,
+`LowResTerrainObject`, `LightObject` and `FlareObject` (these two always
+ready), `ObjectScript`, and three not named in the program. Each check
+asks the resource manager (0x82846620) whether the resources its record
+names are resident (state 2 or 4): models (type 0x5B724250), animation
+tables, scripts. The rest answer false at +0x14 and are never asked.
+
+In the port the components' resources are read when the object is placed,
+except a sleeping vehicle's model, which is let go and read again on
+waking (`Scene::hibernate_vehicles`). So the one check that can fail here
+is that one: `Scene::unready_guids` names the vehicles whose model is
+being read, `ScriptWorld::unready` holds them, and `update_hibernation`
+leaves them pending until it is in (the watchdog forces them as the 360's
+does). Inferred: that the port's other components, read up front, would
+always answer ready.
 
 ## Still open
 

@@ -106,10 +106,12 @@ mod particles;
 mod path_hints;
 mod paths;
 mod pause;
+mod ped_panic;
 mod photo;
 mod pickup_marker;
 mod placed;
 mod player;
+mod prompt_row;
 mod props;
 mod puppet;
 mod pursuers;
@@ -192,6 +194,10 @@ struct Options {
     /// With `--model`: degrees to turn the models (90 shows their side).
     turn: f32,
     spawn: Option<(f32, f32)>,
+    /// `--face-deg <d>` with `--screenshot` on foot: she starts facing
+    /// that way, degrees from +z towards +x (90 is +x), the camera behind
+    /// her, so a gait walks her that way.
+    face_deg: Option<f32>,
     /// Who to play (`--hero`), over the settings'.
     hero: Option<Hero>,
     /// Online co-op (`--host`, `--join <invite>`), with `--coop-local`
@@ -230,6 +236,9 @@ struct Options {
     /// target once it is tracked (`--job-near <m>`, a test shortcut).
     job_near: Option<f32>,
     drive: bool,
+    /// With `--drive`: back up flat out instead of driving ahead, and
+    /// log the fastest it backs up (`drive: reverse`).
+    drive_reverse: bool,
     /// With `--screenshot` on foot: jump just before the picture.
     jump: bool,
     /// With `--screenshot` on foot: press jump ten times a second all the
@@ -790,6 +799,8 @@ struct Options {
     sea: Option<f32>,
     size: Option<(u32, u32)>,
     vsync: Option<bool>,
+    /// `--gpu`: the adapter to draw with (index or part of its name).
+    gpu: Option<String>,
     fullscreen: bool,
     /// `--display`: windowed, borderless or exclusive.
     display: Option<display::DisplayMode>,
@@ -896,6 +907,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     format!("--hero expects mattias, jennifer or chris, not {v}")
                 })?);
             }
+            "--face-deg" => o.face_deg = Some(value()?.parse()?),
             "--spawn" => {
                 let v = value()?;
                 let (x, z) = v.split_once(',').context("--spawn expects X,Z")?;
@@ -923,6 +935,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 })
             }
             "--fullscreen" => o.fullscreen = true,
+            "--gpu" => o.gpu = Some(value()?),
             "--display" => {
                 o.display = Some(
                     value()?
@@ -956,6 +969,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--job-near" => o.job_near = Some(value()?.parse()?),
             "--drive" => o.drive = true,
+            "--drive-reverse" => {
+                o.drive = true;
+                o.drive_reverse = true;
+            }
             "--gunner" => o.gunner = true,
             "--jump" => o.jump = true,
             "--jump-spam" => o.jump_spam = true,
@@ -1347,7 +1364,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.fire = true;
                 o.fire_rounds = Some(value()?.parse().context("--fire-rounds expects a count")?)
             }
-            "--homing-check" => o.homing_check = true,
+            "--homing-check" => {
+                o.homing_check = true;
+                o.drive = true;
+            }
             "--paradrop-check" => o.paradrop_check = true,
             "--ditch-check" => {
                 o.ditch_check = true;
@@ -1502,9 +1522,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 23] = [
+    const PLAIN: [&str; 24] = [
         "--install",
         "--config",
+        "--gpu",
         "--size",
         "--fullscreen",
         "--display",
@@ -2032,6 +2053,9 @@ fn run(
 ) -> anyhow::Result<()> {
     spans::start_profiler();
     let mut options = parse_args(args)?;
+    if let Some(g) = &options.gpu {
+        m2_render::gpu::pick::set_choice(g);
+    }
     if options.log_check {
         errlog::check();
     }
@@ -3081,6 +3105,9 @@ fn hud_info(
     info
 }
 
+/// Woken vehicles pictured in a `--screenshot` run (`-wakeN`).
+const VEHICLE_WAKE_SHOTS: usize = 8;
+
 /// How often the GPU memory line is logged, seconds of wall clock.
 const GPU_LOG_EVERY: u64 = 60;
 
@@ -3111,6 +3138,64 @@ fn log_gpu_memory(backend: &WgpuBackend, game: &Game) {
         m.materials,
         game.scene.world.as_ref().map(|w| w.stats())
     );
+    eprintln!("gpu memory by owner: {}", gpu_owners(backend, &game.scene));
+}
+
+/// Whose models hold the textures on the GPU: per owner its models, and
+/// the textures they hold and those textures' MB (a texture two owners
+/// share counts in both), then the textures no model holds.
+fn gpu_owners(backend: &WgpuBackend, scene: &scene::Scene) -> String {
+    use std::collections::HashSet;
+    let materials = &scene.materials;
+    let mut all = HashSet::new();
+    let mut owner = |name: &str, models: &mut dyn Iterator<Item = &m2_engine::GpuModel>| {
+        let mut held = HashSet::new();
+        let mut count = 0;
+        for m in models {
+            count += 1;
+            for &id in m.material_ids() {
+                held.extend(materials.material_textures_held(id).iter().copied());
+            }
+        }
+        let bytes: u64 = (held.iter())
+            .filter_map(|&h| materials.uploaded(h))
+            .filter_map(|u| backend.texture_bytes(u.handle))
+            .sum();
+        let textures = held.len();
+        all.extend(held);
+        format!(
+            "{name} {count} models, {textures} textures {:.0} MB",
+            bytes as f64 / (1024.0 * 1024.0)
+        )
+    };
+    let island = match &scene.world {
+        Some(w) => owner("island", &mut w.gpu_models()),
+        None => owner("island", &mut std::iter::empty()),
+    };
+    let props = owner("state layers", &mut scene.props.gpu_models());
+    let moving = owner("moving", &mut scene.moving_gpu_models());
+    let flights = owner("flights", &mut scene.flights.gpu_models());
+    let asleep = (scene.vehicles.iter())
+        .filter(|v| v.model.is_unloaded())
+        .count();
+    let vehicles = owner(
+        "vehicles",
+        &mut scene
+            .vehicles
+            .iter()
+            .map(|v| &v.model)
+            .filter(|m| !m.is_unloaded()),
+    );
+    let m = backend.memory();
+    let held: u64 = (all.iter())
+        .filter_map(|&h| materials.uploaded(h))
+        .filter_map(|u| backend.texture_bytes(u.handle))
+        .sum();
+    format!(
+        "{island}; {props}; {moving}; {flights}; {vehicles}, {asleep} asleep; held by none {} textures {:.0} MB",
+        m.textures.saturating_sub(all.len()),
+        m.texture_bytes.saturating_sub(held) as f64 / (1024.0 * 1024.0)
+    )
 }
 
 /// What the frames have made of pipelines, for `--pipelines-check`.
@@ -3904,6 +3989,13 @@ fn screenshot(
         let knock_tick = options
             .knock_nearest
             .map(|(s, how)| ((s * 60.0).round() as usize, how));
+        // `--face-deg`: the way she starts facing, the camera behind her.
+        if let (Some(d), Some(p)) = (options.face_deg, game.scene.player.as_mut()) {
+            let yaw = d.to_radians();
+            p.facing = yaw;
+            p.yaw = yaw;
+            eprintln!("face: she starts facing {d:.0} degrees from +z");
+        }
         // Where she was asked to start, and where she is.
         if let (Some((x, z)), Some(p)) = (options.spawn, game.scene.player.as_ref()) {
             let at = p.character.position;
@@ -3945,10 +4037,10 @@ fn screenshot(
                     n.character.position
                 );
             }
-            if let Some((at, _)) = knock_tick
+            if let Some((at, how)) = knock_tick
                 && i == at
             {
-                knocked = knock_pick(&mut game);
+                knocked = knock_pick(&mut game, how);
             }
             if let (Some((at, how)), Some(k)) = (knock_tick, knocked)
                 && i == at + 12
@@ -6013,6 +6105,11 @@ fn mission_for_screenshot(
     } else {
         seconds
     };
+    // `--record`: on long enough for its last frame, at `to` itself (the
+    // loop's last tick is one short of `seconds`).
+    let seconds = options
+        .record
+        .map_or(seconds, |r| seconds.max(r.to + 2.0 * tick));
     let mut auto = options.autoplay.then(autoplay::Autoplay::default);
     // How long the scripts' transit map has been up.
     let mut transit_up = 0.0f32;
@@ -6080,6 +6177,9 @@ fn mission_for_screenshot(
     let mut opened: HashSet<(u32, u32)> = HashSet::new();
     // When to picture each, which, and its number.
     let mut pickup_shots: Vec<(u32, (u32, u32), usize)> = Vec::new();
+    // Vehicles woken so far, and the pictures due (tick, vehicle, number).
+    let mut woken = 0usize;
+    let mut wake_shots: Vec<(u32, usize, usize)> = Vec::new();
     // And the satellite's view as the timing wheel comes up for each
     // call (`-satelliteN`), her PDA as she opens it (`-pdaN`), and her own
     // view two seconds after each bomb lands (`-bombN`) and eight
@@ -6375,11 +6475,13 @@ fn mission_for_screenshot(
         }
         // With --shop-check she buys and calls in every support item.
         if let Some(sc) = &mut shop_check {
-            let ashore = !link
-                .view()
-                .objectives
-                .iter()
-                .any(|o| o.contains("Land on the beach"))
+            // Ashore once the scripts have set her objectives and none is
+            // still the landing: at the start, before they set any, she is
+            // still at sea in the boat (#1069's run had her climb out
+            // there and swim).
+            let objectives = link.view().objectives;
+            let ashore = !objectives.is_empty()
+                && !objectives.iter().any(|o| o.contains("Land on the beach"))
                 && game.scene.player.as_ref().is_some_and(|p| p.landed);
             if let Some(i) = sc.step(game, &mut link, ashore, tick) {
                 intent = i;
@@ -6591,7 +6693,34 @@ fn mission_for_screenshot(
                                 "verify-check: put 5 m from the extraction helicopter {heli:#x} at {there:.1}"
                             );
                             extraction = 3;
+                            extraction_seen = 0.0;
                         }
+                    }
+                }
+                // By it, carrying the prisoner: a metre out from its
+                // nearest entrance with a seat free, facing it, the use key
+                // stows them (`StowHvt`), asked each second.
+                3 => {
+                    extraction_seen += tick;
+                    let her = game.scene.player.as_ref().filter(|p| p.carrying);
+                    if extraction_seen >= 1.0
+                        && let Some(her) = her.map(|p| p.character.position)
+                        && let Some((heli, _)) =
+                            link.labelled("ExtractionHelicopter").first().copied()
+                        && let Some((door, centre)) = game.stow_entrance(heli, her)
+                        && let Some(p) = game.scene.player.as_mut()
+                    {
+                        extraction_seen = 0.0;
+                        let out = (door - centre)
+                            .with_y(0.0)
+                            .normalize_or(m2_math::glam::Vec3::X);
+                        p.drop_at(door + out);
+                        p.yaw = (-out.x).atan2(-out.z);
+                        p.facing = p.yaw;
+                        intent.use_pressed = true;
+                        eprintln!(
+                            "verify-check: at the extraction helicopter's door {door:.1}, use"
+                        );
                     }
                 }
                 _ => {}
@@ -6617,10 +6746,13 @@ fn mission_for_screenshot(
             )?;
             eprintln!("part-destroy-check: pictured the fortress {name}");
         }
+        // The clips' sound cues the sound took this tick, for the tally
+        // below: taking them twice would leave one side none.
+        let mut played_cues = None;
         if let Some(audio) = &mut audio {
             spans::time("sound", || {
                 mission_sounds(audio, &mut link);
-                world_sounds(audio, game, &mut was_driving, tick);
+                played_cues = Some(world_sounds(audio, game, &mut was_driving, tick));
                 audio.run_silent(tick);
             });
         }
@@ -7415,7 +7547,13 @@ fn mission_for_screenshot(
                 tutorial_shown = shown;
             }
         }
-        for c in game.scene.take_cues(game.focus(), CUE_REACH) {
+        let (focus, held) = (game.focus(), game.combat.held_sound_set());
+        let combat = &game.combat;
+        let cues = played_cues.take().unwrap_or_else(|| {
+            game.scene
+                .take_cues(focus, CUE_REACH, held, |t| combat.gun_sound_set(t))
+        });
+        for c in cues {
             let e = heard.entry((c.category, c.name)).or_default();
             if c.hers {
                 e.0 += 1;
@@ -7452,6 +7590,18 @@ fn mission_for_screenshot(
                 game.scene.vehicles.len(),
                 spans::describe(&spans::take(), ticks_a_minute as f32, 20)
             );
+            // What the physics holds (`physics census:`): the dead bodies
+            // still awake were most of a crowded tick (GurCon005).
+            if let Some(w) = game.scene.world.as_ref() {
+                let npcs = &game.scene.people.npcs;
+                eprintln!(
+                    "physics census: {} alive of {} people, {} dead bodies cleared; {}",
+                    npcs.iter().filter(|n| n.alive).count(),
+                    npcs.len(),
+                    game.scene.people.corpses_cleared,
+                    w.physics.census()
+                );
+            }
             pace_since = Instant::now();
         }
         if auto.is_some() {
@@ -7564,6 +7714,80 @@ fn mission_for_screenshot(
                         Some(m) if game.scene.flights.has_model(m) => format!("{m:08x} drawn"),
                         Some(m) => format!("{m:08x} not loaded: not drawn"),
                         None => "none".into(),
+                    }
+                );
+            }
+            // Sleeping vehicles woken as she nears (`-wakeN`, the first
+            // VEHICLE_WAKE_SHOTS, a second after each comes back, from 12 m
+            // off): whether each is drawn whole again, and how long its
+            // model took.
+            for (v, took) in game.scene.take_woken() {
+                let at = game.scene.vehicles.get(v).and_then(|veh| match veh.id {
+                    Some(id) => (game.scene.world.as_ref())
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map(|m| m.w_axis.truncate()),
+                    None => veh.spot.map(|(_, at, _)| at),
+                });
+                let Some(at) = at else { continue };
+                woken += 1;
+                let away = (at - game.focus()).with_y(0.0).length();
+                eprintln!(
+                    "vehicle woke: {} ({v}) {away:.0} m from her, model back in {took:.2} s",
+                    game.scene.vehicles[v].spec.label
+                );
+                if woken <= VEHICLE_WAKE_SHOTS {
+                    wake_shots.push((i + (1.0 / tick) as u32, v, woken));
+                }
+            }
+            for (_, v, n) in wake_shots
+                .iter()
+                .filter(|s| s.0 == i)
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                let veh = &game.scene.vehicles[v];
+                let at = match veh.id {
+                    Some(id) => (game.scene.world.as_ref())
+                        .and_then(|w| w.physics.vehicle_transform(id))
+                        .map(|m| m.w_axis.truncate()),
+                    None => veh.spot.map(|(_, at, _)| at),
+                };
+                let Some(at) = at else { continue };
+                let (label, asleep) = (veh.spec.label.clone(), veh.model.is_unloaded());
+                // From 12 m off on her side and 4 m up, kept 2 m over the
+                // ground, so a hill between doesn't fill the picture.
+                let toward = (game.focus() - at)
+                    .with_y(0.0)
+                    .try_normalize()
+                    .unwrap_or(m2_math::glam::Vec3::X);
+                let mut eye = at + toward * 12.0 + m2_math::glam::Vec3::Y * 4.0;
+                if let Some(world) = &game.scene.world {
+                    let top = eye + m2_math::glam::Vec3::Y * 300.0;
+                    if let Some((t, _)) =
+                        world
+                            .physics
+                            .cast_ray(top, m2_math::glam::Vec3::NEG_Y, 600.0)
+                    {
+                        eye.y = eye.y.max(top.y - t + 2.0);
+                    }
+                }
+                let look = at + m2_math::glam::Vec3::Y * 1.0;
+                delivery_picture(
+                    backend,
+                    game,
+                    fov,
+                    aspect,
+                    at,
+                    look,
+                    Some(eye),
+                    &picture(format!("wake{n}")),
+                )?;
+                eprintln!(
+                    "wake picture {n}: {label} at {at:.0}, {}",
+                    if asleep {
+                        "asleep again: not drawn"
+                    } else {
+                        "drawn"
                     }
                 );
             }
@@ -7901,11 +8125,15 @@ fn knock_other(game: &mut Game, k: usize, how: KnockHow) {
 
 /// `--knock-nearest`: puts her 1.2 m from the nearest soldier on their
 /// feet (the nearest person if there is no soldier), facing them. Their
-/// index into the people, if anyone is about.
-fn knock_pick(game: &mut Game) -> Option<usize> {
+/// index into the people, if anyone is about. A knockdown of her own
+/// (`k`) takes the nearest person of any kind: the nearest soldier may
+/// be hundreds of metres off in a fight, where the one knocked down was
+/// shot dead lying there before he could get up (#1314's first check).
+fn knock_pick(game: &mut Game, how: KnockHow) -> Option<usize> {
     let her = game.scene.player.as_ref()?.character.position;
     let up = |n: &npc::Npc| n.alive && n.landed && !n.held && n.down.is_none();
-    let any_soldier = game.scene.people.npcs.iter().any(|n| up(n) && n.soldier);
+    let any_soldier =
+        how != KnockHow::Knock && game.scene.people.npcs.iter().any(|n| up(n) && n.soldier);
     let (k, there) = game
         .scene
         .people
@@ -7996,6 +8224,9 @@ fn knock_log(game: &Game, k: usize, second: usize) {
             .map_or(0, |(c, _)| n.rig.clips[c].hash),
         limp.map_or("none".to_owned(), |p| format!("at {p:.1}")),
     );
+    if !n.alive {
+        eprintln!("knock-check: the one knocked down is dead");
+    }
 }
 
 /// `--use-nearest`: the nearest usable thing calls the person nearest
@@ -8406,7 +8637,7 @@ fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
         if g.target.is_some() && input.take_pressed(Action::Use) {
             let label = g
                 .target
-                .and_then(|i| game.scene.vehicles.get(i))
+                .and_then(|(i, _)| game.scene.vehicles.get(i))
                 .map(|v| v.spec.label.clone())
                 .unwrap_or_default();
             if g.fire() {
@@ -8735,7 +8966,7 @@ const HOMING_CHECK_RANGE: f32 = 40.0;
 /// How long `--homing-check` waits for the lock, the shot and the hit, s.
 const HOMING_CHECK_SECONDS: f32 = 60.0;
 
-/// `--homing-check` (with `--drive`): her vehicle parked, the nearest
+/// `--homing-check` (it turns on `--drive`): her vehicle parked, the nearest
 /// soldier is put [`HOMING_CHECK_RANGE`] in front of it holding a locking
 /// launcher up, and the run waits up to [`HOMING_CHECK_SECONDS`] for his
 /// lock, his shot and its hit. Logs `homing-check: PASS ...` or
@@ -8822,16 +9053,22 @@ fn disguise_check() -> bool {
         );
         let ran_over = people.vehicle_hits.contains(&0);
         let mut d = Disguise::default();
-        let tick = |hurt| Tick {
+        let tick = |hit| Tick {
             enabled: true,
             vehicle: Some(0),
             faction: Some("Vza"),
-            honks: 0,
-            near: 0,
-            hurt_someone: hurt,
+            scale: Some(m2_engine::vehicle_disguise::DisguiseScale::default()),
+            hit,
+            ..Tick::default()
         };
-        d.update(tick(false), 1.0 / 60.0);
-        let holds = d.update(tick(ran_over), 1.0 / 60.0).is_some_and(|(_, h)| h);
+        // Disguised first: the gauge fills over its 10 s unwatched.
+        for _ in 0..660 {
+            d.update(tick(false), 1.0 / 60.0);
+        }
+        let holds = d
+            .update(tick(ran_over), 1.0 / 60.0)
+            .0
+            .is_some_and(|(_, h)| h);
         (ran_over, holds)
     };
     let mut all = true;
@@ -8965,6 +9202,7 @@ fn homing_check(game: &mut Game, tick: f32) {
             .map_or(at, |b| b.transform_point3((lo + hi) * 0.5))
     };
     let fired = game.combat.homing_fired;
+    let bursts = game.combat.homing_bursts;
     let (mut locked, mut shot) = (None, None);
     let mut damage = game.scene.vehicles[vi].damage;
     let ticks = (HOMING_CHECK_SECONDS / tick).round() as usize;
@@ -9035,8 +9273,13 @@ fn homing_check(game: &mut Game, tick: f32) {
         if let (Some(from), Some(fire)) = (locked, shot)
             && hurt > 0.0
         {
+            let how = if game.combat.homing_bursts > bursts {
+                "burst by its proximity radius"
+            } else {
+                "on contact"
+            };
             eprintln!(
-                "homing-check: PASS lock {:.2} s, hit {:.2} s after the shot ({hurt:.0} damage)",
+                "homing-check: PASS lock {:.2} s, hit {:.2} s after the shot ({hurt:.0} damage,                  {how})",
                 fire - from,
                 now - fire
             );
@@ -9427,18 +9670,61 @@ fn drive_for_screenshot(
         .iter()
         .map(|n| n.character.position)
         .collect();
-    for i in 0..240 {
+    let mut reverse_fastest = 0.0f32;
+    // Backing up runs until its speed levels off (under 0.1 m/s gained
+    // over the last 2 s), for at most 30 s; ahead, 4 s.
+    let mut reverse_speeds: Vec<f32> = Vec::new();
+    let steps = if options.drive_reverse { 1800 } else { 240 };
+    for i in 0..steps {
         let steer = match (game.scene.world.as_ref(), driven(game)) {
             (Some(w), Some((id, hull))) if !ploughing => {
                 autoplay::steer_round(&w.physics, id, hull)
             }
             _ => 0.0,
         };
+        // Backing up: straight back, the stick held down (the gearbox
+        // goes into reverse once she is all but still).
         let throttle = Intent {
-            movement: m2_math::glam::Vec2::new(steer, 1.0),
+            movement: if options.drive_reverse {
+                m2_math::glam::Vec2::NEG_Y
+            } else {
+                m2_math::glam::Vec2::new(steer, 1.0)
+            },
             ..Intent::default()
         };
         game.step(throttle, tick);
+        if options.drive_reverse
+            && let Some((_, speed)) = game.driving()
+        {
+            reverse_fastest = reverse_fastest.max(speed.abs());
+            // A knock (over 3 m/s lost in a tick: a bump, a kerb, the
+            // ground's lip) ends the measure: what it held before it is
+            // its top backing up there.
+            if let Some(&last) = reverse_speeds.last()
+                && last - speed.abs() > 3.0
+            {
+                eprintln!(
+                    "drive: reverse knocked from {last:.1} to {:.1} m/s after {:.1} s; it held {:.1} m/s ({:.0} km/h) before",
+                    speed.abs(),
+                    reverse_speeds.len() as f32 * tick,
+                    reverse_fastest,
+                    reverse_fastest * 3.6
+                );
+                break;
+            }
+            reverse_speeds.push(speed.abs());
+            let n = reverse_speeds.len();
+            // Level: within 0.1 m/s, up or down, over the last 2 s.
+            if n > 240 && (reverse_speeds[n - 1] - reverse_speeds[n - 121]).abs() < 0.1 {
+                eprintln!(
+                    "drive: reverse levels off at {:.1} m/s ({:.0} km/h) after {:.1} s",
+                    reverse_speeds[n - 1],
+                    reverse_speeds[n - 1] * 3.6,
+                    n as f32 * tick
+                );
+                break;
+            }
+        }
         if let Some(h) = &mut seats {
             h.seat(game, tick);
         }
@@ -9491,6 +9777,12 @@ fn drive_for_screenshot(
             driven_now.is_some_and(|v| v.wrecked),
             ploughing,
         );
+        if options.drive_reverse {
+            eprintln!(
+                "drive: reverse fastest {reverse_fastest:.1} m/s ({:.0} km/h)",
+                reverse_fastest * 3.6
+            );
+        }
         match verdict {
             Ok(()) => eprintln!("drive: PASS"),
             Err(why) => eprintln!("drive: FAIL {why}"),
@@ -9816,6 +10108,7 @@ const M151_GUNNER: (u32, m2_engine::seats::SeatCamera) = (
         pitch: (-0.19, 0.85),
         yaw_keep: [0.95, 0.91],
         pitch_keep: [0.97, 0.9],
+        turret: None,
     },
 );
 
@@ -13676,7 +13969,7 @@ fn satellite_for_screenshot(
     }
     eprintln!(
         "satellite: the bomb {}; her health {hp:.0} -> {:.0}, people standing {alive} -> {}, \
-         script light {}, shaking {:.2} s",
+         script light {}, a shake of {:.2} s",
         if landed { "landed" } else { "never landed" },
         game.combat.hp,
         game.scene.people.npcs.iter().filter(|n| n.alive).count(),
@@ -13685,7 +13978,11 @@ fn satellite_for_screenshot(
         } else {
             "gone"
         },
-        game.support.shake.1
+        game.support
+            .shake
+            .shakes
+            .first()
+            .map_or(0.0, |s| s.duration)
     );
     Ok(())
 }
@@ -14906,7 +15203,9 @@ impl Running {
             });
             // With the keyboard, which keys the arrow means (playtest 12:
             // no tap of 9 rounds reached the scripts).
-            if v.running && !self.input.pad() {
+            // Only with the Key Names setting (ours): the game shows its
+            // icon alone.
+            if v.running && !self.input.pad() && config.options.key_prompts {
                 info.hijack_keys = v
                     .prompts
                     .first()
@@ -15211,15 +15510,14 @@ impl Running {
                     .as_ref()?
                     .physics
                     .vehicle_transform(v.id?)?;
-                let f = at.transform_vector3(m2_math::glam::Vec3::Z);
                 Some((
                     m2_engine::pad_camera::TurretLookTuning::from(&c),
-                    f.x.atan2(f.z),
+                    crate::ride::seat_camera_base(&v.spec, &c, at),
                 ))
             });
         self.pad.turret_base = manned
-            .map(|(_, facing)| facing)
-            .or(driven.map(|(_, heading)| heading));
+            .map(|(_, facing)| (facing, 0.0))
+            .or(driven.map(|(_, base)| base));
         let driven = driven.map(|(t, _)| t);
         let turret = manned.map(|(t, _)| t).or(driven);
         if turret != self.pad.turret_tuning {
@@ -15238,6 +15536,15 @@ impl Running {
             self.pad.tank_camera = Default::default();
         }
         self.pad.tank_tuning = tank;
+        // Its drive and pitch hold reach the camera's look (0x824C8AD0).
+        self.pad.tank_drive = if tank.is_some() {
+            self.game.throttle
+        } else {
+            0.0
+        };
+        if let Some(p) = self.game.scene.player.as_mut() {
+            self.pad.tank_pitch_held |= std::mem::take(&mut p.tank_pitch_held);
+        }
         // Her pitch, and the held item's camera row (its template's
         // `HumanCameraModifier`; none known: row 0).
         if let Some(p) = self.game.scene.player.as_ref() {
@@ -15245,6 +15552,7 @@ impl Running {
             // camera's own ([`m2_engine::pad_camera::HeliFollow`]).
             self.pad.pitch = p.pitch - p.heli_lift;
             self.pad.yaw = p.yaw;
+            self.pad.assist_target = !p.look_targets.is_empty();
         }
         let held = match self.game.combat.weapon {
             combat::Weapon::Rifle => self.game.combat.rifle.name.clone(),
@@ -16026,6 +16334,21 @@ impl Running {
             mission_sounds(&mut self.audio, m);
         }
         self.answer_saves(config.options.autosave);
+        // The scripts leave play (`Pg.ResetSingletonDone`, `vz`'s quit):
+        // as the pause menu's Quit. From the 360 code: the game's flow
+        // leaves its playing state when the flag is set (0x82210480).
+        if self
+            .mission
+            .as_mut()
+            .is_some_and(mission::MissionLink::take_leave_play)
+        {
+            if self.flow.is_some() {
+                eprintln!("mission: the scripts leave play: back to the front end");
+                self.to_front_end = true;
+            } else {
+                eprintln!("mission: the scripts leave play (no front end up: play goes on)");
+            }
+        }
         world_sounds(
             &mut self.audio,
             &mut self.game,
@@ -16086,7 +16409,14 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
 /// ambience, shouts, the fight, clip sounds, engines, rotors, strike
 /// aircraft and her remarks. The window and the offscreen runs
 /// (`--sound`) alike.
-fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut bool, dt: f32) {
+/// Returns the clips' sound cues it played, so a caller tallying them
+/// (`clip cues met`) need not take them from the scene a second time.
+fn world_sounds(
+    audio: &mut sound::GameAudio,
+    game: &mut Game,
+    was_driving: &mut bool,
+    dt: f32,
+) -> Vec<scene::Cue> {
     let (ear, facing) = game.listener();
     audio.update(ear, facing);
     // Every ambience region the listener is in asks for its ambience,
@@ -16108,7 +16438,15 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             npc::Shout::Flee if game.scene.people.is_woman(i) => sound::CIVILIAN_WOMEN,
             npc::Shout::Flee => sound::CIVILIANS,
         };
-        audio.shout(sets[i % sets.len()], Some(at));
+        // The kinds' priorities (table 0x831335C0) are not mapped: 0.
+        audio.shout(sets[i % sets.len()], at, ear, 0);
+    }
+    for post in game.scene.people.take_posts() {
+        audio.post_line(post, ear);
+    }
+    audio.flush_barks(dt);
+    for tag in audio.take_lines_ended() {
+        game.scene.people.line_ended(tag);
     }
     let sounds = game.combat.take_sounds();
     let db = game.scene.world.as_ref().map(|w| &w.index.template_db);
@@ -16121,7 +16459,11 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
             audio.ui_sound(cue);
         }
     }
-    let cues = game.scene.take_cues(ear, CUE_REACH);
+    let cues = game
+        .scene
+        .take_cues(ear, CUE_REACH, game.combat.held_sound_set(), |t| {
+            game.combat.gun_sound_set(t)
+        });
     audio.play_cues(&cues);
     let engine = game.engine();
     audio.engine(engine, dt);
@@ -16130,6 +16472,24 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
     let others = game.others_engines(ear);
     audio.others_engines(&others, ear);
     let driving = game.driving().is_some();
+    // Her own chatter table, from her template's `ChatterSet`, for her
+    // remarks.
+    if audio.hero_chatter_of() != Some(audio.hero)
+        && let Some(world) = game.scene.world.as_ref()
+    {
+        let templates = &world.index.template_db;
+        let table = templates
+            .chatter_of
+            .get(&audio.hero.template().to_ascii_lowercase())
+            .and_then(|h| templates.chatter_tables.get(h))
+            .cloned();
+        eprintln!(
+            "voice: {}'s chatter table: {} sets",
+            audio.hero,
+            table.as_ref().map_or(0, |t| t.sets.len())
+        );
+        audio.set_hero_chatter(audio.hero, table);
+    }
     let mut remarks = game.combat.take_remarks();
     if driving && !*was_driving && game.car_remark_due() {
         remarks.push(combat::Remark::Vehicle);
@@ -16142,13 +16502,14 @@ fn world_sounds(audio: &mut sound::GameAudio, game: &mut Game, was_driving: &mut
         // Her mouth flaps while her line plays, as every speaker's does
         // (0x822782D8, 0x822531D8: the voice systems post `Flap` for
         // whoever speaks, the player as anyone).
-        if let Some(seconds) = audio.remark(remark)
+        if let Some(seconds) = audio.remark(&remark)
             && let Some(p) = game.scene.player.as_mut()
         {
             eprintln!("face: she remarks ({remark:?}) for {seconds:.1} s");
             p.speak_for(seconds);
         }
     }
+    cues
 }
 
 impl ApplicationHandler for App {
@@ -16844,6 +17205,11 @@ mod tests {
     #[test]
     fn autoplay_avoid_lists_the_contracts_left_on_offer() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_args(&args(&["--gpu", "1", "--install", "x"])).unwrap();
+        assert_eq!(o.gpu.as_deref(), Some("1"));
+        // Still a plain launch: the whole game.
+        assert!(o.alpha);
+        assert!(parse_args(&args(&["--gpu"])).is_err());
         let o = parse_args(&args(&["--autoplay-avoid", "OilCon020,PmcCon031"])).unwrap();
         assert_eq!(o.autoplay_avoid, ["OilCon020", "PmcCon031"]);
         assert!(parse_args(&args(&[])).unwrap().autoplay_avoid.is_empty());
@@ -18972,6 +19338,8 @@ fn prop_limits_check(
                             min_damage: e.least,
                             max_force: e.force,
                             key: (e.kind != 0).then_some(e.kind),
+                            detail: 0,
+                            arc: 0.0,
                         },
                     ))
                 })

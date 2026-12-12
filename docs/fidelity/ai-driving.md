@@ -10,6 +10,10 @@ maps what the port does not have yet:
 - how a road driver reacts to a car close ahead: creeping, swerving,
   braking, spinning out.
 
+The path follower's reach and point search, giving up when stuck, the
+`Follow` role and how convoys and escorts are built are on
+[ai-vehicle-following.md](ai-vehicle-following.md).
+
 Addresses are in the Xbox 360 program (base 0x82000000). Everything is
 described in our own words; no decompiler output is reproduced. Evidence
 labels are from [README.md](README.md). Names in `code font` are the names
@@ -121,8 +125,12 @@ think (0x822B78D8) calls it too. Traced:
 ## Reacting to a car close ahead
 
 `RoadDriver_ReactToCarAhead` (0x822AB820) runs before the traffic driver
-each think. It applies only when the mind's +0x70E bit 2 is set.
-Traced; what sets that bit is open.
+each think. It applies only when the mind's +0x70E bit 0x2 is set.
+Traced (2026-12-09): the mind's set-up (0x822BDAD0) sets that bit when
+its object has **no soldier record** (store 0x83654DCC), so only drivers
+who are not soldiers (traffic, civilians) react to a car close ahead.
+The 0x4 bit of the same byte is the plan runner's (0x822EA668): cleared
+when a plan step starts, set when it ends.
 
 ### Measuring (`RoadDriver_MeasureCarAhead`, 0x822AB0B0)
 
@@ -178,6 +186,30 @@ Traced for the inputs and thresholds. The words "creep", "spin",
 "swerve", "brake", "spin out" and "jink" are ours, from what the inputs
 do. Inferred.
 
+## Port today (2026-12-09)
+
+- Lane choice (checklist 2) is in the port: `road_driver::choose_lane`,
+  run each think in `roads.rs`.
+- Re-traced in 0x822AA748:
+  - lanes 0 to 3 are scored in order and the first best is kept (from
+    -1);
+  - clear scores 30 (0x820BB1F8), else the gap + 0.2 × its speed
+    (0x820B8054); the wanted lane gets +8 (0x820CA19C);
+  - nothing happens below 0.0001 or above 0.9999 of the road
+    (0x820F8BB0), or within 15 m of its end;
+  - a best that is the wanted lane changes only while the flag is set;
+  - a best that is neither the wanted nor the current lane changes and
+    sets the flag.
+- Inferred:
+  - the wanted lane is the lane it came out in;
+  - the open neighbours are those with no car of theirs within 15 m of
+    the point 8 m back (the 6 m side offset is not applied);
+  - the blend counter and route rebuild are the port's own steering to
+    the new lane's points.
+- Not ported: checklist 1, 3's side offset, 4 (it only moves to a wanted
+  lane, and a car in its wanted lane with the flag clear is already
+  there), and 5.
+
 ## Port checklist
 
 1. Wrap the traffic driver in the `CarDriveRoads` think:
@@ -197,6 +229,11 @@ do. Inferred.
    same way.
 5. Reactions to a car ahead within 2 s, 50 m and 8 m of height: the
    choice table and the seven reactions above, with their animations.
+   Ported (2026-12-09): `m2-engine/src/car_ahead.rs`, run for every road
+   traffic car in `m2-alpha/src/roads.rs` (all of them have drivers
+   without a soldier record, so all pass the gate). Not ported: the
+   driver animations, and the off-road counter (the port's traffic is
+   always following its road points; it has no follower off-road flag).
 
 ## Function index
 
@@ -221,8 +258,9 @@ do. Inferred.
 
 ## Still open
 
-- What sets the reaction gate (mind+0x70E bit 2) and reaction 1.
+- Reaction 1 (the gate is settled above).
 - What the three driver animations show.
 - The mind's +0x528 and the road's +0x20 scale.
 - The junction flow control (stop lines), already noted open in
-  `road_driver.rs`.
+  `road_driver.rs`; the 360's side is now mapped in
+  [roads.md](roads.md#passing-a-junction-traced-0x82234778).

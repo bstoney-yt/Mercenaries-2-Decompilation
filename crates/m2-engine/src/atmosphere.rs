@@ -703,6 +703,85 @@ impl Atmosphere {
     /// scaled by the record's multiplier. Also returns the names that set
     /// nothing here (fields the alpha doesn't draw, such as
     /// `uiAmbientColor`).
+    /// A plain light where no record is read: grey ambient, every
+    /// multiplier 1, nothing optional (no haze layers, tone map, ramps).
+    /// For tools and tests of what the scripts do to the light.
+    pub fn neutral() -> Self {
+        Self {
+            ambient_cube: [Vec3::splat(0.2); 6],
+            light_intensity: 1.0,
+            rim: Vec3::ZERO,
+            rim_threshold: 0.0,
+            multipliers: [1.0; 7],
+            inscattering: 0.0,
+            extinction: 0.0,
+            mie: 0.0,
+            ray: 0.0,
+            turbidity: 0.0,
+            hg_g: 0.0,
+            haze_layers: None,
+            tone: Vec3::ONE,
+            cloud_darkness: 0.0,
+            bloom: [0.0; 4],
+            light_time: [0.0; 2],
+            coverage: 0.0,
+            cloud_scales: [1.0; 3],
+            wind: [0.0; 2],
+            light_color: Vec3::ONE,
+            sun_emissive: Vec3::ZERO,
+            interpolate_time: 0.0,
+            water_ramp: None,
+            tone_map: None,
+            monochrome: None,
+            night: 0.0,
+            ambient: [AmbientEffect::default(); 5],
+            screen: ScreenEffect::default(),
+        }
+    }
+
+    /// The float field `name` names, as `GetValue` reads it back (the
+    /// names [`edited`](Self::edited) sets; `fBloomContastLimit`); `None`
+    /// for a name it doesn't hold here.
+    pub fn value(&self, name: &str) -> Option<f32> {
+        let field = name.strip_prefix('f').unwrap_or(name);
+        let pick = |names: [&str; 4], values: [f32; 4]| {
+            names.iter().position(|n| *n == field).map(|i| values[i])
+        };
+        match field {
+            "LightIntensity" => Some(self.light_intensity),
+            "InterpolateTime" => Some(self.interpolate_time),
+            "AtmosphereForce" | "AtmosphereLimit" | "HazeForce" | "HazeLimit" => pick(
+                [
+                    "AtmosphereForce",
+                    "AtmosphereLimit",
+                    "HazeForce",
+                    "HazeLimit",
+                ],
+                self.haze_layers?,
+            ),
+            "BloomAmount" | "BloomMultiplier" | "BloomThreshold" | "BloomBlurRadius" => pick(
+                [
+                    "BloomAmount",
+                    "BloomMultiplier",
+                    "BloomThreshold",
+                    "BloomBlurRadius",
+                ],
+                self.bloom,
+            ),
+            _ => {
+                let t = self.tone_map.as_ref()?;
+                match field {
+                    "BloomTargetLuminance" => Some(t.target),
+                    "BloomAdaptiveLuminancePercent" => Some(t.retention),
+                    "BloomAdaptiveLuminanceScale" => Some(t.speed),
+                    "BloomContastLimit" => Some(t.contrast_limit),
+                    "BloomContastMultiplier" => Some(t.contrast),
+                    _ => None,
+                }
+            }
+        }
+    }
+
     pub fn edited(&self, edits: &[(String, EditValue)]) -> (Self, Vec<String>) {
         let mut a = *self;
         let mut unused = Vec::new();
@@ -1242,6 +1321,18 @@ impl AtmosphereMix {
             restore: script.restore.filter(|r| *r >= 0.0),
         });
         unused
+    }
+
+    /// Whether the light is easing (`Graphics.Atmosphere.IsInterpolating`):
+    /// between regions or records, or into a script's light. Inferred
+    /// from the manager's "a change is running" flag (+0x18), which the
+    /// 360 clears when a change is done.
+    pub fn interpolating(&self) -> bool {
+        let region = self.from.is_some() && self.t < self.length;
+        let script = self.script.as_ref().is_some_and(|s| {
+            s.t < s.interpolate || s.restore.is_some_and(|r| s.t < s.interpolate + r)
+        });
+        region || script
     }
 
     /// Whether a script's light is showing.

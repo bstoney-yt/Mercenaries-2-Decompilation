@@ -41,8 +41,9 @@
 //! key.
 //!
 //! R3 puts the binoculars up on foot (the layout's zoom: [`Action::Binoculars`]).
-//! In a vehicle it does nothing here: the layout's camera reset has no
-//! counterpart yet, and none of the layouts rights an overturned vehicle
+//! In a vehicle it is the layout's camera reset (the same action; the
+//! game turns it into the reset, [`crate::player::ChaseDrive::reset`]).
+//! None of the layouts rights an overturned vehicle
 //! (playtest 2026-11-14: R3 flipped the car over, the alpha's own
 //! [`Action::Reset`], which stays on the keys).
 //! Invented where the alpha has a thing the layout doesn't: LT raises the
@@ -214,8 +215,10 @@ pub const DRIVING: &[(Button, Action)] = &[
     (Button::LeftTrigger, Action::MoveUp),
     (Button::RightTrigger, Action::Fire),
     (Button::RightBumper, Action::SwitchWeapon),
+    (Button::DpadRight, Action::ViewSwitch),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -231,6 +234,7 @@ pub const TANK: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -249,6 +253,7 @@ pub const HELICOPTER: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -380,13 +385,19 @@ pub struct Pad {
     /// `CameraTank`) and its state ([`Mode::Tank`]).
     pub tank_tuning: Option<m2_engine::pad_camera::TankLookTuning>,
     pub tank_camera: m2_engine::pad_camera::TankLook,
+    /// The tank's drive axis now (its throttle; pushed, the camera lines
+    /// up and its eased inputs go to 0, 0x824C8AD0), and its pitch at or
+    /// past a limit last update (the eased pitch input to 0, 0x824C86E0).
+    pub tank_drive: f32,
+    pub tank_pitch_held: bool,
     /// An emplaced gun's: its turret camera's tuning while she mans one
     /// with a `CameraTurret`, and its state.
     pub turret_tuning: Option<m2_engine::pad_camera::TurretLookTuning>,
     pub turret_camera: m2_engine::pad_camera::TurretLook,
-    /// The gun's base heading while she mans one (its turret camera's
-    /// limits are about it), and her view's yaw now.
-    pub turret_base: Option<f32>,
+    /// The yaw and pitch (up positive) her turret camera's limits are
+    /// about while she mans a gun or rides a seat with one
+    /// ([`m2_engine::pad_camera::turret_base`]), and her view's yaw now.
+    pub turret_base: Option<(f32, f32)>,
     pub yaw: f32,
     /// A helicopter's: its pilot camera's tuning while she flies one with
     /// a `CameraHelicopter`, and its state.
@@ -394,6 +405,11 @@ pub struct Pad {
     pub heli_camera: m2_engine::pad_camera::HeliLook,
     /// She is aiming in: the camera's aimed presets.
     pub aiming: bool,
+    /// The aim assist has someone in view to pull toward (0x824C42E0's
+    /// candidates, [`crate::player::Player::look_targets`]): the base
+    /// ramp's target ([`m2_engine::pad_camera::LookCamera::step`]).
+    /// Inferred: that 0x824C5200's flag for the ramp is this.
+    pub assist_target: bool,
     /// The held item's camera row ([`m2_engine::pad_camera::camera_row`]),
     /// and her pitch now, radians (the camera's 0..1 is found from it).
     pub camera_row: usize,
@@ -615,6 +631,14 @@ impl Pad {
         ] {
             input.set_stick_push(action, push > PUSH);
         }
+        // The stick's length the aim assist reads on foot (0x824C5098).
+        input.look_stick = if mode == Mode::OnFoot && self.turret_tuning.is_none() {
+            let [x, y] = s.right_raw;
+            let [x, y] = m2_engine::pad_camera::stick(x, y);
+            x.hypot(y)
+        } else {
+            0.0
+        };
         // Look. On foot as the 360's camera turns ([`look_on_foot`]);
         // elsewhere squared, so small pushes aim finely.
         if let Some(t) = self.turret_tuning {
@@ -627,8 +651,8 @@ impl Pad {
             let y = if self.invert { -y } else { y };
             let stick = cam::stick(x, y);
             if let Some(base) = self.turret_base {
-                let yaw_at = cam::turret_at(self.yaw, base, t.yaw);
-                let pitch_at = cam::turret_at(self.pitch, 0.0, t.pitch_up());
+                let yaw_at = cam::turret_at(self.yaw, base.0, t.yaw);
+                let pitch_at = cam::turret_at(self.pitch, base.1, t.pitch_up());
                 self.turret_camera.hold(stick, yaw_at, pitch_at);
             }
             let (yaw, pitch) = self.turret_camera.step(stick, &t, dt as f32);
@@ -651,8 +675,23 @@ impl Pad {
             let [x, y] = s.right_raw;
             let y = if self.invert { -y } else { y };
             let stick = m2_engine::pad_camera::stick(x, y);
+            // Driving, or R3's camera reset (posted as it is let go,
+            // 0x8242E7A0; here as it is pressed), lines it up.
+            let reset = Button::RightStick.held(&s) && !Button::RightStick.held(&self.last);
+            if reset || self.tank_drive * self.tank_drive >= m2_engine::pad_camera::TANK_DRIVE_HELD
+            {
+                self.tank_camera.line_up();
+            }
+            if std::mem::take(&mut self.tank_pitch_held) {
+                self.tank_camera.pitch.value = 0.0;
+            }
             let (yaw, pitch) = self.tank_camera.step(stick, &t, dt as f32);
             input.pad_turn(f64::from(yaw), f64::from(pitch));
+            input.set_tank_stick([
+                self.tank_camera.yaw.value,
+                self.tank_camera.pitch.value,
+                stick[1],
+            ]);
         } else if mode == Mode::Car {
             // As the 360's car camera turns: the camera's own dead zone,
             // eased, linear ([`m2_engine::pad_camera::CarLook`]).
@@ -687,7 +726,7 @@ impl Pad {
             sens,
             self.camera_row,
             self.aiming,
-            false,
+            self.assist_target,
             dt,
         );
         // The camera's 0..1 moved, through its offsets' angles.

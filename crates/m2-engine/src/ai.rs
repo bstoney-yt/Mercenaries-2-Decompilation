@@ -36,6 +36,29 @@ pub struct AiFlags {
     pub pacifist: bool,
 }
 
+impl AiFlags {
+    /// The switch named `name` (`"NoCapture"`, any case); `None` for a
+    /// name that isn't one of the `AiBehavior` fields.
+    pub fn get(&self, name: &str) -> Option<bool> {
+        let mut copy = *self;
+        FLAGS
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, switch)| *switch(&mut copy))
+    }
+
+    /// Sets the switch named `name` (any case); whether there is one.
+    pub fn set(&mut self, name: &str, on: bool) -> bool {
+        match FLAGS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Some((_, switch)) => {
+                *switch(self) = on;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Picks one switch of [`AiFlags`].
 type Switch = fn(&mut AiFlags) -> &mut bool;
 
@@ -273,6 +296,16 @@ pub(crate) fn flags(table: &Table<'_>, record: &[u8]) -> AiFlags {
         }
     }
     flags
+}
+
+/// Every template's `AiBehavior` switches, by template id: those
+/// with the component only.
+pub fn behaviour(db: &Layer<'_>) -> HashMap<u32, AiFlags> {
+    let table = Table::new(db, "AiBehavior");
+    table
+        .templates()
+        .filter_map(|id| Some((id, flags(&table, table.of_template(id).first()?))))
+        .collect()
 }
 
 /// Every template with an `Ai` component's profile, by template id.
