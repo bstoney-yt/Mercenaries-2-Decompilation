@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use m2_assets::model::ModelInfo;
+use m2_engine::disposer::{Admit, Pool, pool_for};
 use m2_engine::durability::BlastPush;
 use m2_engine::gate::Gate;
 use m2_engine::model::MODEL_TEXTURE_WIDTH;
@@ -352,9 +353,18 @@ pub struct Props {
     /// Wrecked since [`take_fallen`](Self::take_fallen): what falls with
     /// them is brought down too (`DestructionLink`).
     fallen: Vec<u32>,
-    /// What blasts threw, kept in check: past the 360's 40 the lightest
-    /// is taken away ([`m2_engine::disposer`]).
-    disposer: m2_engine::disposer::Disposer,
+    /// What blasts threw and placed objects that came loose, kept in
+    /// check: past each of the 360's five pools' cap the lightest is
+    /// taken away ([`m2_engine::disposer`]).
+    disposer: m2_engine::disposer::Pools,
+    /// Placed objects no pool took in as they were to come loose: they
+    /// stay as they stand, for good (0x8220A928).
+    refused: HashSet<u32>,
+    /// The templates labelled `tree`, and those with the label that
+    /// sends an object to the fourth pool
+    /// ([`m2_engine::disposer::pool_for`]), by id.
+    pub trees: HashSet<u32>,
+    pub fourth_pool: HashSet<u32>,
     /// Seconds played ([`advance`](Self::advance)), and the eye's last
     /// place ([`update`](Self::update)): what the disposer weighs by.
     clock: f32,
@@ -1016,7 +1026,9 @@ impl Props {
             true => self.any_loose_mass(physics, entity),
             false => self.loose_mass(physics, entity),
         };
-        mass.is_some() && self.fling(physics, entity, velocity, spin)
+        mass.is_some()
+            && self.admit_loose(physics, entity)
+            && self.fling(physics, entity, velocity, spin)
     }
 
     /// Tests: `entity` shown at `at`, its model loaded (an empty one).
@@ -1500,7 +1512,34 @@ impl Props {
     pub fn blast_thrown(&mut self, physics: &mut Physics, entity: u32) {
         self.thrown += 1;
         let seen = self.seen(physics, entity).unwrap_or(0.0);
-        self.dispose_for(physics, entity, seen);
+        self.dispose_for(physics, Pool::Light, entity, seen);
+    }
+
+    /// Placed `entity` is to come loose: it asks the disposer for a place
+    /// (from the 360 code: 0x8220A9A8 -> 0x822099B8, the pool by
+    /// [`pool_for`] from its labels and its loose mass in tonnes, which
+    /// reading is inferred). False if refused: it is marked so and stays
+    /// as it stands.
+    fn admit_loose(&mut self, physics: &mut Physics, entity: u32) -> bool {
+        if self.disposer.holds(entity) {
+            return true;
+        }
+        if self.refused.contains(&entity) {
+            return false;
+        }
+        let template = self.shown.get(&entity).map_or(0, |p| p.template);
+        let tonnes = self.loose(entity).map_or(1.0, |l| l.mass / 1000.0);
+        let pool = pool_for(
+            self.fourth_pool.contains(&template),
+            self.trees.contains(&template),
+            tonnes,
+        );
+        let seen = self.seen(physics, entity).unwrap_or(0.0);
+        if self.dispose_for(physics, pool, entity, seen) == Admit::Refused {
+            self.refused.insert(entity);
+            return false;
+        }
+        true
     }
 
     /// A blast threw the island's placed object `i` (a body of its own):
@@ -1511,13 +1550,12 @@ impl Props {
         let key = i as u32 | ISLAND;
         self.island_thrown.insert(key, (first, half));
         let seen = self.seen(physics, key).unwrap_or(0.0);
-        self.dispose_for(physics, key, seen);
+        self.dispose_for(physics, Pool::Light, key, seen);
     }
 
-    fn dispose_for(&mut self, physics: &mut Physics, key: u32, seen: f32) {
-        if let m2_engine::disposer::Admit::Disposing(old) =
-            self.disposer.admit(key, self.clock, seen)
-        {
+    fn dispose_for(&mut self, physics: &mut Physics, pool: Pool, key: u32, seen: f32) -> Admit {
+        let admit = self.disposer.admit(pool, key, self.clock, seen);
+        if let Admit::Disposing(old) = admit {
             eprintln!(
                 "props: the disposer takes {old:#x} away for {key:#x} ({} held)",
                 self.disposer.len()
@@ -1530,6 +1568,7 @@ impl Props {
             }
             self.disposed.push(old);
         }
+        admit
     }
 
     /// The island's placed objects the disposer took away since last
@@ -1571,6 +1610,20 @@ impl Props {
     /// How many the disposer holds.
     pub fn disposer_held(&self) -> usize {
         self.disposer.len()
+    }
+
+    /// How many each of the disposer's five pools holds, and how many
+    /// placed objects it refused.
+    pub fn disposer_pools(&self) -> ([usize; 5], usize) {
+        let pools = [
+            Pool::Light,
+            Pool::Heavy,
+            Pool::Third,
+            Pool::Labelled,
+            Pool::Trees,
+        ]
+        .map(|p| self.disposer.len_of(p));
+        (pools, self.refused.len())
     }
 
     /// How many props blasts have thrown ([`blast_thrown`](Self::blast_thrown)).
@@ -1659,6 +1712,17 @@ impl Props {
         // show, its bodies go and the wreck comes where it now stands;
         // without, it stays as its bodies (nothing more to break).
         if self.as_body.contains(&entity) && !self.unbody(physics, entity) {
+            return false;
+        }
+        // One a vehicle knocks loose that has no wreck to show asks the
+        // disposer for a place first; refused, it stands
+        // ([`admit_loose`](Self::admit_loose)). What a blast throws goes
+        // to the first pool after ([`blast_thrown`](Self::blast_thrown)).
+        if matches!(hit, Hit::Crash(..))
+            && !self.knocked.contains_key(&entity)
+            && !self.has_wreck(entity)
+            && !self.admit_loose(physics, entity)
+        {
             return false;
         }
         // Its box in the world, for a blast's push on it whole.
@@ -1817,16 +1881,19 @@ impl Props {
     /// where they had taken it (its first body's place, as it started
     /// against the prop's), true; else false and it stays as it is.
     fn unbody(&mut self, physics: &mut Physics, entity: u32) -> bool {
-        let has_wreck = self
-            .shown
-            .get(&entity)
-            .and_then(|p| self.models.get(&p.model)?.as_ref())
-            .is_some_and(|m| m.gpu.has_wreck());
-        if !has_wreck {
+        if !self.has_wreck(entity) {
             return false;
         }
         self.drop_bodies(physics, entity);
         true
+    }
+
+    /// Whether `entity`'s model has a wreck to show.
+    fn has_wreck(&self, entity: u32) -> bool {
+        self.shown
+            .get(&entity)
+            .and_then(|p| self.models.get(&p.model)?.as_ref())
+            .is_some_and(|m| m.gpu.has_wreck())
     }
 
     /// `entity`, a body of its own from the start, gives up its bodies:
@@ -2456,6 +2523,26 @@ impl Props {
             );
         }
         self.disposer.update(self.clock, |e| seen.get(&e).copied());
+        // A placed object put up as sleeping bodies of its own comes loose
+        // when something first wakes it: it asks the disposer for a place
+        // then; refused, it gives its bodies up and stands where they took
+        // it, for good ([`admit_loose`](Self::admit_loose)).
+        let woke: Vec<u32> = self
+            .as_body
+            .iter()
+            .copied()
+            .filter(|e| !self.disposer.holds(*e) && !self.refused.contains(e))
+            .filter(|e| {
+                let first = self.knocked.get(e).and_then(|v| v.first());
+                first.and_then(|&d| physics.debris_asleep(d)) == Some(false)
+            })
+            .collect();
+        for e in woke {
+            if !self.admit_loose(physics, e) {
+                eprintln!("props: {e:#x} comes loose, but the disposer refuses it: it stands");
+                self.drop_bodies(physics, e);
+            }
+        }
         // Broken-off pieces the player has left behind hibernate and are
         // deleted ([`piece_hibernates`]). Their slots stay, so the rest
         // keep their places in the breakup's order; a gone piece is drawn
@@ -2535,6 +2622,7 @@ impl Props {
                 && !self.swings.contains_key(&e)
                 && !self.cargo.contains_key(&e)
                 && !self.held.contains(&e)
+                && !self.refused.contains(&e)
             {
                 self.make_body(physics, e);
                 continue;
@@ -4389,6 +4477,57 @@ mod tests {
     }
     use super::*;
     use m2_engine::{CollisionShape, LoosePiece};
+
+    /// A placed object coming loose asks the disposer for a place by the
+    /// 360's choice (0x822099B8): trees the fifth pool, those labelled
+    /// 0x4AD655B0 the fourth, the rest (with no model to weigh, 1 t) the
+    /// first. One refused stays refused; past a pool's cap the lightest
+    /// is taken away, so no more than 172 are ever loose.
+    #[test]
+    fn placed_objects_come_loose_into_the_360s_pools_and_no_more() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        props.trees.insert(0x7ee);
+        props.fourth_pool.insert(0xf0e1);
+        let show = |props: &mut Props, e: u32, template: u32| {
+            props.show_for_test(e, Vec3::new(e as f32, 0.0, 0.0));
+            props.shown.get_mut(&e).unwrap().template = template;
+        };
+        show(&mut props, 1, 0x7ee);
+        show(&mut props, 2, 0xf0e1);
+        show(&mut props, 3, 0);
+        for e in 1..=3 {
+            assert!(props.admit_loose(&mut physics, e));
+        }
+        assert_eq!(props.disposer_pools(), ([1, 0, 0, 1, 1], 0));
+        // The first pool takes 16 between two updates: the 17th is
+        // refused, and stays refused after.
+        for e in 10..25 {
+            show(&mut props, e, 0);
+            assert!(props.admit_loose(&mut physics, e));
+        }
+        show(&mut props, 99, 0);
+        assert!(!props.admit_loose(&mut physics, 99));
+        props.disposer.update(1.0, |_| Some(0.5));
+        assert!(!props.admit_loose(&mut physics, 99), "refused for good");
+        assert_eq!(props.disposer_pools().1, 1);
+        // Hundreds of trees and others coming loose over many updates.
+        for round in 0..30u32 {
+            for k in 0..20 {
+                let e = 1000 + round * 100 + k;
+                show(&mut props, e, if k % 2 == 0 { 0x7ee } else { 0 });
+                props.admit_loose(&mut physics, e);
+            }
+            props.disposer.update(round as f32 + 2.0, |_| Some(0.5));
+            assert!(props.disposer_held() <= m2_engine::disposer::MOST_HELD);
+        }
+        let (pools, _) = props.disposer_pools();
+        assert_eq!(pools[4], 20, "the trees' pool holds its 20");
+        assert_eq!(pools[0], 40, "the first pool its 40");
+        // Those taken away are gone from the world.
+        assert!(!props.shown.contains_key(&1), "the first tree went");
+        assert!(props.take_disposed().len() > 300);
+    }
 
     /// Goods standing on a scripts' vehicle's bed have no collision of
     /// their own until loaded (Xenia p769a: the El Grande slept with its

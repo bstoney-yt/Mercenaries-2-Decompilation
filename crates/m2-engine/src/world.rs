@@ -441,6 +441,9 @@ pub struct Templates {
     /// 0x71246D6D), by id: what a landing spot's upper clearance check
     /// passes through ([`crate::heli_land`]).
     pub trees: HashSet<u32>,
+    /// The templates labelled 0x4AD655B0, by id: what goes to the
+    /// disposer's fourth pool ([`crate::disposer::FOURTH_POOL_LABEL`]).
+    pub fourth_pool: HashSet<u32>,
     /// Each template's `Health`, by id, where it has one.
     pub health: HashMap<u32, f32>,
     /// Each person template's walk, run and sprint speeds, by id
@@ -1437,6 +1440,7 @@ impl Templates {
             leavings: crate::pickup::read(&db),
             ruined: ruined(&db),
             trees: labelled(&db, TREE_LABEL),
+            fourth_pool: labelled(&db, crate::disposer::FOURTH_POOL_LABEL),
             motions: crate::motion::read_templates(&db),
             population: crate::population::Population::read(&db),
             ai: crate::ai::read(&db),

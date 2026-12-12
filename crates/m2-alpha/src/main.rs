@@ -7711,6 +7711,24 @@ fn mission_for_screenshot(
                     game.scene.people.corpses_cleared,
                     w.physics.census()
                 );
+                // The disposer's pools (`loose held:`): at most 172 loose
+                // objects about, as on the 360 ([`m2_engine::disposer`]).
+                let (pools, refused) = game.scene.props.disposer_pools();
+                let held: usize = pools.iter().sum();
+                let most = m2_engine::disposer::MOST_HELD;
+                eprintln!(
+                    "loose held: {held} of at most {most} (pools {pools:?}), {refused} refused"
+                );
+                // The game check's verdict, once ten minutes are played.
+                let played = i as f32 * tick;
+                if (played / 60.0).round() as u32 == 10 {
+                    let verdict = if held <= most { "PASS" } else { "FAIL" };
+                    eprintln!(
+                        "loose-check: {verdict} after {played:.0} s: {held} loose held of at most {most}, \
+                         {} blasts threw, {refused} refused",
+                        game.scene.props.blast_thrown_count()
+                    );
+                }
             }
             pace_since = Instant::now();
         }
