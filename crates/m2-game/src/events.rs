@@ -3567,9 +3567,9 @@ mod tests {
         use crate::api::{Object, ScriptWorld};
         let mut w = ScriptWorld::default();
         let mut add = |g: u32, labels: &[&str], hashed: &[&str]| {
-            let mut o = Object::new("x", [0.0; 3]);
-            o.labels = labels.iter().map(|l| (*l).to_owned()).collect();
-            o.label_hashes = hashed.iter().map(|l| m2_assets::name_hash(l)).collect();
+            let o = Object::new("x", [0.0; 3])
+                .with_labels(labels.iter().copied())
+                .with_label_hashes(hashed.iter().map(|l| m2_assets::name_hash(l)));
             w.objects.insert(g, o);
         };
         add(1, &["Prisoner"], &[]);

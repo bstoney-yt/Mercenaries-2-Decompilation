@@ -893,10 +893,9 @@ impl Mission {
             }
             w.landing_zones.insert(1, one);
             w.landing_zones.insert(2, two);
-            let mut player = Object::new(hero, at);
-            player.player_controlled = true;
             // Scripts tell the heroes apart by these labels.
-            player.labels.push(hero.to_ascii_lowercase());
+            let mut player = Object::new(hero, at).with_labels([hero.to_ascii_lowercase()]);
+            player.player_controlled = true;
             w.insert(PLAYER, player);
             w.player = Some(PLAYER);
         }
@@ -2407,12 +2406,13 @@ impl Mission {
             let n = labels.len();
             if let Some(p) = w.objects.get_mut(&PLAYER) {
                 let old = std::mem::replace(&mut p.name, hero.to_owned());
-                p.labels.retain(|l| !l.eq_ignore_ascii_case(&old));
-                p.labels.push(hero.to_ascii_lowercase());
-                p.label_hashes = labels;
                 p.max_health = max;
                 p.health = max;
-                w.labels_changed();
+                w.edit_labels(PLAYER, |names, hashes| {
+                    names.retain(|l| !l.eq_ignore_ascii_case(&old));
+                    names.push(hero.to_ascii_lowercase());
+                    *hashes = labels;
+                });
             }
             n
         };
@@ -3395,10 +3395,9 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
     let mut w = world.borrow_mut();
     for e in entities {
         if load {
-            let mut o = Object::new(&e.name, e.at);
+            let mut o = Object::new(&e.name, e.at).with_label_hashes(e.labels.iter().copied());
             o.yaw = e.yaw;
             o.rotation = Some(e.rotation);
-            o.label_hashes.clone_from(&e.labels);
             o.faction = e.faction;
             w.insert(e.guid, o);
             // Its data-authored links (`PhysicalLink`), made as it is
@@ -3491,7 +3490,7 @@ fn seat_crew(
         o.vehicle = Some(vehicle);
         o.seated_instantly = true;
         if let Some(l) = w.template_labels.get(&template.to_ascii_lowercase()) {
-            o.label_hashes.clone_from(l);
+            o = o.with_label_hashes(l.iter().copied());
         }
         w.insert(guid, o);
         out.push(guid);
@@ -4662,8 +4661,8 @@ mod tests {
         let w = m.world().borrow();
         let p = &w.objects[&PLAYER];
         assert_eq!(p.name, "Chris");
-        assert!(p.label_hashes.is_empty());
-        assert_eq!(p.labels, ["Scripted", "chris"]);
+        assert!(p.label_hashes().is_empty());
+        assert_eq!(p.labels(), ["Scripted", "chris"]);
     }
 
     #[test]

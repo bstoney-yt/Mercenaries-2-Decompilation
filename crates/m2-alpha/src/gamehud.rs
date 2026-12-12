@@ -4201,11 +4201,12 @@ impl Thread {
                 .find_map(|t| world.template_labels.get(&t.to_ascii_lowercase()))
                 .cloned()
                 .unwrap_or_default();
-            if let Some(v) = world.objects.get_mut(&VEHICLE_GUID)
-                && v.label_hashes != labels
+            if world
+                .objects
+                .get(&VEHICLE_GUID)
+                .is_some_and(|v| v.label_hashes() != labels)
             {
-                v.label_hashes = labels;
-                world.labels_changed();
+                world.edit_labels(VEHICLE_GUID, |_, hashes| *hashes = labels);
             }
             if let Some(me) = world.objects.get_mut(&m2_game::mission::PLAYER) {
                 me.vehicle = s.in_vehicle.then_some(VEHICLE_GUID);

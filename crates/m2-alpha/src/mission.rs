@@ -5404,7 +5404,7 @@ impl MissionLink {
         let labelled = w
             .objects
             .values()
-            .filter(|o| !o.labels.is_empty() || !o.label_hashes.is_empty())
+            .filter(|o| !o.labels().is_empty() || !o.label_hashes().is_empty())
             .count();
         Some((w.objects.len(), labelled))
     }

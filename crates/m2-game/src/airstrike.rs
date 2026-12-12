@@ -206,7 +206,7 @@ fn flyby(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> 
     let lower = what.to_ascii_lowercase();
     let mut plane = Object::new(&what, from);
     if let Some(l) = w.template_labels.get(&lower) {
-        plane.label_hashes.clone_from(l);
+        plane = plane.with_label_hashes(l.iter().copied());
     }
     w.insert(guid, plane);
     w.note_script(guid, &lower);
@@ -749,7 +749,7 @@ mod tests {
                 std::mem::take(&mut w.script_spawns),
                 [(tank, 0xc686_ae99, Some(7)), (jet, 0x1e47_a21c, None)]
             );
-            assert_eq!(w.objects[&jet].label_hashes, [0xabcd]);
+            assert_eq!(w.objects[&jet].label_hashes(), [0xabcd]);
             assert!(w.script_removals.is_empty());
         }
         host.lua()
