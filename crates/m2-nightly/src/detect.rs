@@ -150,8 +150,7 @@ pub struct Thresholds {
     /// story's beaches log about -36 (sea level), so this is far below it.
     pub floor_y: f64,
     /// `pace: autoplay` ms a tick over this is a slow minute (a healthy
-    /// offscreen run logs about 10): the game alone, the autoplay's own
-    /// time taken off, where the line gives it.
+    /// offscreen run logs about 10).
     pub tick_ms_ceiling: f64,
     /// `pace: <n> fps` under this is a slow stretch (windowed runs).
     pub fps_floor: f64,
@@ -223,7 +222,7 @@ struct Pace {
 }
 
 /// `pace: autoplay <t> s of play: <r> s of play a second, <ms> ms a tick, ...`
-/// (its `game alone <ms> ms a tick` instead, where logged) or `pace: <fps> fps over <s> s, ...` (timed by the last autoplay line).
+/// or `pace: <fps> fps over <s> s, ...` (timed by the last autoplay line).
 fn pace(line: &str, clock: f64) -> Option<Pace> {
     let rest = line.strip_prefix("pace: ")?;
     if let Some(rest) = rest.strip_prefix("autoplay ") {
@@ -232,13 +231,9 @@ fn pace(line: &str, clock: f64) -> Option<Pace> {
             .trim()
             .parse::<f64>()
             .ok()?;
-        // The game's own time, the autoplay's taken off, where the line
-        // gives it: what a player would feel. Older logs give the whole.
-        let alone =
-            between(rest, ", game alone ", " ms a tick").and_then(|n| n.trim().parse::<f64>().ok());
         return Some(Pace {
             t,
-            value: alone.unwrap_or(ms),
+            value: ms,
             tick: true,
         });
     }
