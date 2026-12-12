@@ -19,6 +19,16 @@
 //!   0x821AD7C8), which gives the texture ([`DecalKeys`], [`DecalTable`]).
 //!   A cell of 0 makes no decal.
 //! - **At most 2 small decals a frame** (counter 0x82C2A5C0).
+//! - **How many each list keeps** ([`Decals::frame`]): the manager
+//!   (0x82C2A56C, `DecalMgr_FrameUpdate` 0x821E6590) trims each list
+//!   once a frame (`DecalMgr_Expire` 0x821E7960), oldest first: down to
+//!   [`LIST_CAP`] decals, then on while its decals' total area is
+//!   [`AREA_BUDGET`] m² or more or their total bytes [`BYTE_BUDGET`] or
+//!   more. A decal's area is half the cross product of each of its
+//!   triangles, summed, and its bytes 84 a triangle (three 28-byte
+//!   vertices) (record +0x554, +0x558, set by 0x821EA1B0). Both lists
+//!   take the same limits. Decals have no lifetime and no fade: a trimmed
+//!   one goes at once. Only a low blast's ground marks are timed.
 //! - **At most 500 triangles a part** (`Decal_ClipToPart` 0x821E4F40).
 //! - **Ground marks under a low blast** (`Explosion_GroundMarks`
 //!   0x82292AE8): within its size of what is under it, three marks with
@@ -36,12 +46,8 @@
 //! - Only the kind 5 table is used; what picks kind 6 instead is open.
 //! - A ground mark takes the `Explosion` cell for the surface under it,
 //!   and its radius for its half-extent.
-//! - How long decals last and how many each list keeps: [`SMALL_KEPT`]
-//!   and [`LARGE_KEPT`], the oldest going first. From the 360 code
-//!   (`Decals_Init` 0x821E6958, `Decals_FrameReset` 0x821E7A30): the two
-//!   lists are linked lists (+0x1C, +0x34) drawn from node pools set up
-//!   by 0x8256ED30, whose capacity is not traced; the frame's vertices
-//!   are capped by the buffer (`decal_draw::CAPACITY`). A
+//! - Inferred: a decal the trim flags is gone that frame (the 360 flags
+//!   it and frees it at the next frame's `DecalMgr_Age`). A
 //!   ground mark's first number is taken as its opacity, fading out over
 //!   its seconds.
 //! - Only triangles facing the decal's normal are cut, and the cut lies
@@ -61,9 +67,14 @@ pub const ODD_DEPTH: f32 = 0.9;
 pub const SMALL_DEPTH: f32 = 0.16;
 /// `WindowSpawner` (0x9620FEB7).
 pub const ODD_KIND: u32 = 0x9620_feb7;
-/// Decals each list keeps (invented).
-pub const SMALL_KEPT: usize = 96;
-pub const LARGE_KEPT: usize = 24;
+/// Decals a list keeps, at most (0x821E7960).
+pub const LIST_CAP: usize = 50;
+/// A list's decals' area kept under this, m² (0x820C77FC).
+pub const AREA_BUDGET: f32 = 15_000.0;
+/// A list's decals' vertex bytes kept under this (0x3E800).
+pub const BYTE_BUDGET: usize = 256_000;
+/// Vertex bytes a triangle takes: three 28-byte vertices (0x821EA1B0).
+pub const TRIANGLE_BYTES: usize = 0x54;
 /// How far a cut decal lies off its surface, metres (invented).
 pub const LIFT: f32 = 0.01;
 
@@ -330,6 +341,20 @@ pub struct Decal {
 }
 
 impl Decal {
+    /// Its surface area, m²: half the cross product of each triangle's
+    /// edges, summed (record +0x554, 0x821EA1B0).
+    pub fn area(&self) -> f32 {
+        self.vertices
+            .chunks_exact(3)
+            .map(|t| 0.5 * (t[1].at - t[0].at).cross(t[2].at - t[0].at).length())
+            .sum()
+    }
+
+    /// Its vertex bytes: 84 a triangle (record +0x558).
+    pub fn bytes(&self) -> usize {
+        self.vertices.len() / 3 * TRIANGLE_BYTES
+    }
+
     /// Its opacity now.
     pub fn alpha(&self) -> f32 {
         match self.fade {
@@ -352,7 +377,8 @@ pub struct Decals {
 }
 
 impl Decals {
-    /// A new frame: the small limit starts over; timed decals age.
+    /// A new frame: the small limit starts over, timed decals (a blast's
+    /// ground marks) age, and each list is trimmed ([`trim`]).
     pub fn frame(&mut self, dt: f32) {
         self.small_this_frame = 0;
         for list in [&mut self.small, &mut self.large] {
@@ -363,6 +389,7 @@ impl Decals {
                 }
                 None => true,
             });
+            trim(list);
         }
     }
 
@@ -380,22 +407,33 @@ impl Decals {
         true
     }
 
-    /// Keeps `decal` in its list, the oldest going when the list is full.
+    /// Keeps `decal` at the end of its list (trimmed at the next frame).
     pub fn keep(&mut self, kind: Kind, decal: Decal) {
         if decal.vertices.is_empty() {
             return;
         }
-        let (list, cap) = if kind.large {
-            (&mut self.large, LARGE_KEPT)
+        if kind.large {
+            self.large.push(decal);
         } else {
-            (&mut self.small, SMALL_KEPT)
-        };
-        if list.len() >= cap {
-            list.remove(0);
+            self.small.push(decal);
         }
-        list.push(decal);
         self.made += 1;
     }
+}
+
+/// Drops a list's oldest decals as `DecalMgr_Expire` (0x821E7960) flags
+/// them: first all but [`LIST_CAP`], then more while the rest's area is
+/// [`AREA_BUDGET`] or more or their bytes [`BYTE_BUDGET`] or more.
+pub fn trim(list: &mut Vec<Decal>) {
+    let mut drop = list.len().saturating_sub(LIST_CAP);
+    let mut area: f32 = list[drop..].iter().map(Decal::area).sum();
+    let mut bytes: usize = list[drop..].iter().map(Decal::bytes).sum();
+    while drop < list.len() && (area >= AREA_BUDGET || bytes >= BYTE_BUDGET) {
+        area -= list[drop].area();
+        bytes -= list[drop].bytes();
+        drop += 1;
+    }
+    list.drain(..drop);
 }
 
 #[cfg(test)]
@@ -449,11 +487,18 @@ mod tests {
             strength: s,
             fade: None,
         };
-        for i in 0..LARGE_KEPT + 3 {
+        // 0x821E7960: at most 50 a list, the oldest going, at the frame.
+        for i in 0..LIST_CAP + 3 {
             d.keep(large, mark(i as f32));
         }
-        assert_eq!(d.large.len(), LARGE_KEPT);
+        assert_eq!(d.large.len(), LIST_CAP + 3);
+        d.frame(0.0);
+        assert_eq!(d.large.len(), LIST_CAP);
         assert_eq!(d.large[0].strength, 3.0);
+        // No lifetime: a minute on, all still there at full strength.
+        d.frame(60.0);
+        assert_eq!(d.large.len(), LIST_CAP);
+        assert_eq!(d.large[0].alpha(), 3.0);
     }
 
     // A mark on the floor: the triangle under it cut to the box, lifted
@@ -480,6 +525,52 @@ mod tests {
         // Beyond the box's depth: nothing.
         let deep = floor.map(|p| p - Vec3::Y * 0.5);
         assert!(cut(&[deep], Vec3::ZERO, Vec3::Y, 1.0, 0.2).is_empty());
+    }
+
+    /// A square `side` across of two triangles, `n` times over
+    /// (`2n` triangles).
+    fn squares(side: f32, n: usize) -> Decal {
+        let v = |x: f32, z: f32| DecalVertex {
+            at: Vec3::new(x, 0.0, z),
+            uv: [0.0; 2],
+        };
+        let mut vertices = Vec::new();
+        for _ in 0..n {
+            vertices.extend([v(0.0, 0.0), v(side, 0.0), v(side, side)]);
+            vertices.extend([v(0.0, 0.0), v(side, side), v(0.0, side)]);
+        }
+        Decal {
+            texture: 0,
+            vertices,
+            strength: 1.0,
+            fade: None,
+        }
+    }
+
+    // 0x821E7960 and the record's +0x554 / +0x558 (0x821EA1B0): a list
+    // is trimmed, oldest first, until its area is under 15,000 m² and its
+    // bytes under 256,000, at 84 bytes a triangle.
+    #[test]
+    fn a_list_keeps_under_its_area_and_byte_budgets() {
+        let d = squares(2.0, 3);
+        assert!((d.area() - 12.0).abs() < 1e-4);
+        assert_eq!(d.bytes(), 6 * 84);
+        // Area: blast marks of 3,600 m² (60 m across): 5 make 18,000, so
+        // the oldest go until 4 (14,400) are left.
+        let mut list: Vec<Decal> = (0..5).map(|_| squares(60.0, 1)).collect();
+        list[4].strength = 0.5;
+        trim(&mut list);
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[3].strength, 0.5);
+        // Exactly the budget is too much.
+        let mut list: Vec<Decal> = (0..2).map(|_| squares(7500f32.sqrt(), 1)).collect();
+        trim(&mut list);
+        assert_eq!(list.len(), 1);
+        // Bytes: 1,000 triangles (84,000 bytes) of small area each; 4
+        // make 336,000, so the oldest goes and 3 (252,000) are left.
+        let mut list: Vec<Decal> = (0..4).map(|_| squares(0.01, 500)).collect();
+        trim(&mut list);
+        assert_eq!(list.len(), 3);
     }
 
     #[test]
