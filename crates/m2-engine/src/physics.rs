@@ -4608,6 +4608,9 @@ pub struct Physics {
     cargo_bodies: Vec<r::RigidBodyHandle>,
     /// How long the last [`step`](Self::step) took, milliseconds.
     pub last_step_ms: f32,
+    /// What each part of the steps since the last
+    /// [`take_step_parts`](Self::take_step_parts) took, for the pace log.
+    step_parts: Vec<(&'static str, std::time::Duration)>,
     /// The water's surface boats float on, if there is any.
     water: Option<f32>,
     /// The game's water heights: rivers, pools and lakes above the sea
@@ -4692,6 +4695,7 @@ impl Physics {
             cargo_sleep: Vec::new(),
             cargo_bodies: Vec::new(),
             last_step_ms: 0.0,
+            step_parts: Vec::new(),
             water: None,
             inland: None,
             time: 0.0,
@@ -4857,6 +4861,21 @@ impl Physics {
         }
     }
 
+    /// Adds the time since `since` to part `name` of the steps.
+    fn part(&mut self, name: &'static str, since: std::time::Instant) {
+        let took = since.elapsed();
+        match self.step_parts.iter_mut().find(|p| p.0 == name) {
+            Some(p) => p.1 += took,
+            None => self.step_parts.push((name, took)),
+        }
+    }
+
+    /// What each part of the steps since the last call took, by part:
+    /// for the pace log, to see which part grows.
+    pub fn take_step_parts(&mut self) -> Vec<(&'static str, std::time::Duration)> {
+        std::mem::take(&mut self.step_parts)
+    }
+
     /// A count of what the simulation holds, for the pace log: ragdolls
     /// (all, and with a limb awake), their limbs awake, debris awake,
     /// vehicles, dynamic bodies awake of all, and contact pairs touching.
@@ -4872,7 +4891,18 @@ impl Physics {
             .iter()
             .filter(|d| d.bodies.iter().flatten().any(awake))
             .count();
-        let debris_awake = self.debris.iter().flatten().filter(|h| awake(h)).count();
+        // Awake: dynamic and not asleep. A piece that fell below the
+        // floor is made fixed ([`Physics::settle_debris`]): a fixed body
+        // never sleeps, so it is counted apart.
+        let (debris_awake, debris_fixed) =
+            self.debris
+                .iter()
+                .flatten()
+                .fold((0, 0), |(a, f), h| match bodies.get(*h) {
+                    Some(b) if !b.is_dynamic() => (a, f + 1),
+                    Some(b) if !b.is_sleeping() => (a + 1, f),
+                    _ => (a, f),
+                });
         let dynamic = bodies.iter().filter(|(_, b)| b.is_dynamic());
         let (all, dynamic_awake) = dynamic.fold((0, 0), |(n, a), (_, b)| {
             (n + 1, a + usize::from(!b.is_sleeping()))
@@ -4884,12 +4914,13 @@ impl Physics {
             .filter(|p| p.has_any_active_contact())
             .count();
         format!(
-            "{} ragdolls ({} awake, {} limbs awake), {} debris awake, {} vehicles, \
+            "{} ragdolls ({} awake, {} limbs awake), {} debris awake ({} fixed), {} vehicles, \
              {}/{} dynamic bodies awake, {} touching pairs",
             dolls.len(),
             dolls_awake,
             limbs_awake,
             debris_awake,
+            debris_fixed,
             self.vehicles.iter().flatten().count(),
             dynamic_awake,
             all,
@@ -4915,7 +4946,9 @@ impl Physics {
         self.give_pushes();
         self.rest_props(dt);
         self.rest_ragdolls(dt);
+        self.part("physics: before (pushes, props, ragdolls rest)", started);
         self.step_inner(dt);
+        let after = std::time::Instant::now();
         for h in std::mem::take(&mut self.prop_sleep) {
             if let Some(b) = self.world.bodies.get_mut(h) {
                 b.sleep();
@@ -4966,6 +4999,7 @@ impl Physics {
                 b.wake_up(true);
             }
         }
+        self.part("physics: after (sleep, cargo)", after);
         self.last_step_ms = started.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -5054,6 +5088,7 @@ impl Physics {
     }
 
     fn step_inner(&mut self, dt: f32) {
+        let mark = std::time::Instant::now();
         self.world.integration_parameters.dt = dt;
         self.time += dt;
         let now = self.time;
@@ -5160,24 +5195,35 @@ impl Physics {
                 }
             }
         }
+        self.part("physics: vehicles (wheels, springs)", mark);
+        let mark = std::time::Instant::now();
         self.drive_turrets(dt);
         self.float_boats(dt);
         self.fly_helicopters(dt);
         self.cap_debris_speeds();
         self.weigh_down_ragdolls(dt);
         self.drive_ragdolls(dt);
+        self.part("physics: turrets, boats, helis, ragdolls", mark);
+        let mark = std::time::Instant::now();
         self.sweep_fast_movers(dt);
+        self.part("physics: fast movers swept", mark);
+        let mark = std::time::Instant::now();
         self.world.step_with_events(
             &HavokFriction {
                 off_ragdoll: &self.off_ragdoll,
             },
             &(),
         );
+        self.part("physics: rapier step", mark);
+        let mark = std::time::Instant::now();
         self.soften_in_leaves();
         self.change_masses_at_cars();
         self.cap_ragdoll_speeds();
         self.settle_debris();
+        self.part("physics: leaves, masses, debris settle", mark);
+        let mark = std::time::Instant::now();
         self.strike_cars();
+        self.part("physics: cars struck", mark);
     }
 
     /// Cars that strike others this step start the struck cars' PIT

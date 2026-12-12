@@ -2036,6 +2036,9 @@ impl Game {
                     }
                 }
                 crate::spans::time("physics: step", || physics.step_frame(dt));
+                for (part, took) in physics.take_step_parts() {
+                    crate::spans::add(part, took);
+                }
                 match id.and_then(|(id, v)| Some((physics.vehicle_transform(id)?, v, id))) {
                     Some((at, v, id)) => {
                         let speed = physics.vehicle_speed(id);
@@ -2310,6 +2313,9 @@ impl Game {
             } else {
                 self.halts.clear();
                 crate::spans::time("physics: step", || physics.step_frame(dt));
+                for (part, took) in physics.take_step_parts() {
+                    crate::spans::add(part, took);
+                }
             }
         }
         split("game: player and physics");
