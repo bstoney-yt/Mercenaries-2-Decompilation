@@ -216,18 +216,30 @@ Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](
      argument is 0 s.
    - `GetValue` reads the snapshot `Begin` took. The hijack needs its
      values back exactly.
+   *Done* on main (`m2-game` `atmosphere_natives.rs`, 0326a2c1);
+   `GetColorValue` and `GetIntValue` are not registered (no shipped
+   script calls them).
 2. Map the two dropped keys:
    - `uiAmbientColor` and `fAmbientColorMultiplier`. Its consumer is Open,
      so store it and report it.
    - `uiGradient1_Color1` as the start of the second ramp segment.
    - Better: build the 256-texel ramp from all five segments.
+   *Done* except the ramp (2026-12-12, folded from #981): `Atmosphere`
+   keeps `ambient_color`, `ambient_color_multiplier`, `gradient1_color1`
+   and `priority`; a script's values land and read back. The ramp is
+   still the port's one colour (`Gradient0_Color2`).
 3. Snapshot rules: a settled `Begin` keeps the target's `fTimeRestore` and
    `iPriority`; a `Begin` during a change takes the blend, with -1 and 0,
-   and the target's colours.
+   and the target's colours. *Partly done* (2026-12-12): during a
+   change the script's light starts from the blend with `iPriority` 0;
+   the snapshot is taken at `End`, which the shipped scripts call right
+   after `Begin`.
 4. The priority gate in `End`. No shipped script sets `iPriority`; check
-   the records' values before relying on it.
+   the records' values before relying on it. *Done* (2026-12-12,
+   `AtmosphereMix::script` returns `None` and the alpha logs "kept off").
+   The records' `Priority` values are still not surveyed.
 5. `End` cut short: keep the light being left as it was, rather than
-   starting from the light now.
+   starting from the light now. *Done* (2026-12-12).
 6. Restore: choose the region's setting again over `fTimeRestore`, then
    clear it to -1. The port already does this.
 7. Respawn the target's ambient effects on a script's `End` too, as on a

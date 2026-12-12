@@ -10235,13 +10235,17 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // A mission script's `Graphics.Atmosphere` block (the hijack's
         // bloom contrast): laid over the region's light.
         Command::ScriptLight(light) => {
-            let unused = game.script_light(light);
-            eprintln!(
-                "atmosphere: the scripts set the light ({} values, in over {} s, restored over {:?} s; not drawn: {unused:?})",
-                light.edits.len(),
-                light.interpolate,
-                light.restore
-            );
+            match game.script_light(light) {
+                Some(unused) => eprintln!(
+                    "atmosphere: the scripts set the light ({} values, in over {} s, restored over {:?} s; not drawn: {unused:?})",
+                    light.edits.len(),
+                    light.interpolate,
+                    light.restore
+                ),
+                None => eprintln!(
+                    "atmosphere: the scripts' light is kept off: a change of higher priority is running"
+                ),
+            }
             return false;
         }
         // Up until the place has loaded (the engine's to take down).

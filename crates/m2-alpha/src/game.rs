@@ -4754,15 +4754,16 @@ impl Game {
     }
 
     /// Lays a mission script's light over the region's (`Graphics.
-    /// Atmosphere.End`); the values not drawn here.
-    pub fn script_light(&mut self, light: &ScriptAtmosphere) -> Vec<String> {
+    /// Atmosphere.End`); the values not drawn here. `None`: a change of
+    /// higher priority is running, and the light is kept off.
+    pub fn script_light(&mut self, light: &ScriptAtmosphere) -> Option<Vec<String>> {
         let Some(default) = self
             .scene
             .world
             .as_ref()
             .and_then(|w| w.index.atmosphere.as_ref())
         else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         self.sky.script(default, light)
     }
