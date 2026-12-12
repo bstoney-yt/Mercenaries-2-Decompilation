@@ -355,6 +355,22 @@ pub fn pitch_spring(pitch: f32, rate: &mut f32, want: f32, dt: f32) -> f32 {
     want + (c + t) * e
 }
 
+/// How much of the way to the wanted pitch her turret is asked per metre
+/// its aim point lies ahead of the muzzle (`Turret_StepPitch` 0x822749E8:
+/// 0.2, so all the way from 5 m).
+pub const CLOSE_AIM_PER_METRE: f32 = 0.2;
+
+/// The pitch her turret is asked toward when its aim point lies `ahead`
+/// metres in front of its muzzle: `want` blended with where it is,
+/// `pitch`, by min(0.2 `ahead`, 1), `ahead` never below 0. From the 360
+/// code (`Turret_StepPitch` 0x822749E8): only a player's turret (one with
+/// a camera record) does this, so within 5 m of the muzzle the barrel
+/// barely dips toward what she aims at.
+pub fn close_aim(want: f32, pitch: f32, ahead: f32) -> f32 {
+    let w = (CLOSE_AIM_PER_METRE * ahead.max(0.0)).min(1.0);
+    pitch + (want - pitch) * w
+}
+
 /// How to build and draw one vehicle model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleSpec {
@@ -1850,6 +1866,16 @@ fn fit_plane(points: &[(Vec3, f32)]) -> Option<(f32, f32, f32)> {
 
 #[cfg(test)]
 mod tests {
+
+    // 0x822749E8: her turret's wanted pitch is blended by min(0.2 d, 1),
+    // d the aim point's distance ahead of the muzzle.
+    #[test]
+    fn her_turret_barely_dips_at_what_is_close_to_its_muzzle() {
+        assert!((close_aim(0.4, 0.0, 2.5) - 0.2).abs() < 1e-6, "half way");
+        assert_eq!(close_aim(0.4, 0.1, 5.0), 0.4);
+        assert_eq!(close_aim(0.4, 0.1, 80.0), 0.4);
+        assert_eq!(close_aim(-0.3, 0.1, -1.0), 0.1, "behind: stays");
+    }
     // A released turret goes back to straight ahead at its yaw speed and
     // pitch spring, then rests (Turret_Step 0x82275608, flag 0x20).
     #[test]

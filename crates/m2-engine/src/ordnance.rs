@@ -573,3 +573,27 @@ mod wobble_tests {
         assert!((c.angles.x - 10f32.to_radians()).abs() < 1e-6);
     }
 }
+
+#[cfg(test)]
+mod shell_arc_tests {
+    use super::*;
+
+    // GAPS row 25's measure: a shell of scale 1 fired level at 72 m/s,
+    // flown at 60 Hz, has come down about 36 m by 200 m out, after about
+    // 2.85 s (the step keeps its speed, so it curls down sooner than a
+    // parabola's 34.7 m).
+    #[test]
+    fn a_level_shell_of_scale_one_drops_36_m_by_200_m() {
+        let (mut at, mut v, mut t) = (Vec3::ZERO, Vec3::new(0.0, 0.0, 72.0), 0.0f32);
+        let dt = 1.0 / 60.0;
+        while at.z < 200.0 {
+            let (next, bent) = step(at, v, 1.0, 9.0, dt);
+            (at, v) = (next, bent);
+            t += dt;
+            assert!(t < 10.0);
+        }
+        assert!((v.length() - 72.0).abs() < 1e-3, "speed kept");
+        assert!((-at.y - 36.0).abs() < 1.0, "drop {}", -at.y);
+        assert!((t - 2.85).abs() < 0.05, "time {t}");
+    }
+}

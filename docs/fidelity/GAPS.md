@@ -77,7 +77,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | Rank | What | Detail | Open PR | Today |
 |---|---|---|---|---|
 | 1 | Damage drop over range: `max(DamageMinimum, Damage − DamageDropoff × min(d − start, stop))`, then `HeroMultiplier` | Row 44 | on main (`Ammo::damage_at`) | Done |
-| 2 | Headshots ×1000 for her rounds | Row 45 | #1065, #959 | None |
+| 2 | Headshots ×1000 for her rounds | Row 45 | #1065 | Done (`weapons::headshot`; #959 closed as its duplicate) |
 | 3 | Aim assist as a sticky camera yaw pull | Row 46 | #1066 | #1066 (my #1287 closed as its duplicate) |
 | 4 | Soldiers' bursts and pauses by range; pause doubled out of view; no jitter | Row 32 | this round (`claude/soldier-fire-cycle`) | Ported |
 | 5 | Soldiers' reach 1.1 × `FireRange`, give up after 2 s unseen (5 s vehicles) | Row 33 | this round (`claude/soldier-reach`, on #1079) | Ported |
@@ -98,8 +98,8 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | claude/passers-by-keep (keep test, 70 m arrival) | Keep test ported; rings and 2 outside zones open |
 | 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | claude/pursuit-population | **Ported** (`walker_cap`, `road_population::wanted`) |
 | 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | claude/pickup-reach-3d | **Ported** (`flights::in_reach`, `within_by`) |
-| 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 (older, check) | **Bug** straight |
-| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | #1087 | Rate cap |
+| 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 | Done: every round flies `ordnance::step` (weapons PR) |
+| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | #1087 | Done: spring and close aim |
 | 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | #1088 | Read as 0 |
 | 19 | Support strikes: `ConeSpawn` order, carpet line, laser lock 1.0 s, fuses and flyby, helicopter delivery drop | Rows 5, 6, 7, 15, 8 | #1068, #1069, #1067, #1018, #1070 | **Bug** / **Inv.** |
 | 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #984 (carry clips), #1089 (subdue) | Subdue and `StowHvt` ported; carry pose **Inv.** |
@@ -111,8 +111,8 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 13 | Passers-by kept to the zone count from the far and near rings | Row 35 | #1085, #1108 (keep test, rings and placer) | Keep test, rings and placer ported; 2 outside zones open |
 | 14 | No new passers-by and no doubled traffic during a pursuit | Row 36 | #1084 | Done (`walker_cap`, `road_population::wanted`) |
 | 15 | On-foot pickup reach in 3D, max(`Radius`, 1 m), store order | Row 9 | #1086 | Done (`flights::in_reach`, `within_by`) |
-| 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 (older, check) | **Bug** straight |
-| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | none | Spring ported (`vehicle.rs` `pitch_spring`); close-aim blend open |
+| 16 | Tank and vehicle shells arc by `GravityScale` × 9.0 | Row 25 | #715 | Done: every round flies `ordnance::step` (weapons PR) |
+| 17 | Turret pitch as a critically damped spring (ω = 8) | Row 26 | none | Spring ported (`vehicle.rs` `pitch_spring`); close aim ported (`vehicle::close_aim`, her main gun) |
 | 18 | Missing turret speeds mean 20°/s; released turrets re-centre | Row 27 | #1088 | Done: defaults read (`seats.rs` `turret_angle`); her seat's turret re-centres when let go |
 | 19 | Support strikes: `ConeSpawn` order, carpet line, laser lock 1.0 s, fuses and flyby, helicopter delivery drop | Rows 5, 6, 7, 15, 8 | #1068, #1070, #1069, #1067, #1018 | ConeSpawn order and helicopter drop ported; carpet line, laser lock and fuses open |
 | 20 | Subdue and carry as the engine runs them; `StowHvt` prompt | Rows 38, 39 | #1089, #1090, claude/melee-ported | Done: subdue, `StowHvt`, and the carry pickup and drop driven by their clips (#984 folded into claude/melee-ported) |
@@ -194,8 +194,8 @@ details are in the linked page.
 | 22 | `TransitionTable` rows parsed (two hashes, value, mode, value, hash) | table loaders | `m2-assets` | Every row of the shipped tables parses | Closed: the PC data ships none (kind 0x5CC0D3D4 is in none of the 5 wads; `wad types`) |
 | 23 | Report penalty: no cap on the loss (the -60 floor only limits a gain) | report script | `m2-game` `report.rs` comment | Comment only; play already right | Doc fix |
 | 24 | HUD pop-ups: read 0x82DE698C in single player in Xenia; close the Grapple fallback note | `SendEvent_ObjectiveMessage` | `m2-alpha` `gamehud.rs` | Xenia read | Open |
-| 25 | Shell arc (round 78; by visibility it belongs beside row 3): rounds with `GravityScale` bend under the world's 9.0 × scale at constant speed in sub-steps of at most 0.08 s; default scale 0 ([vehicle-weapons.md](vehicle-weapons.md)) | `Projectile_Integrate` 0x82295DF0, `Schema_ProjectilePhysics` 0x823EFEF0 | `m2-alpha` `combat.rs` (`Projectile::Rocket`), `m2-engine` `tuning.rs` default | 72 m/s level, scale 1, 60 Hz: 36.0 m drop by 200 m in 2.85 s | **Bug** shells fly straight; `tuning.rs` defaults the scale to 1 |
-| 26 | Turret pitch is a critically damped spring (ω = 8), not a rate cap; player turrets blend the wanted pitch by min(0.2 × d, 1) near the muzzle | `Turret_StepPitch` 0x822749E8 | `m2-engine` `vehicle.rs` `Aimer`, `m2-alpha` `game.rs` | A 10° rise from rest is 59% done after 0.25 s, never overshoots | Spring ported (seat turrets, manned guns, main gun); close-aim blend not ported |
+| 25 | Shell arc (round 78; by visibility it belongs beside row 3): rounds with `GravityScale` bend under the world's 9.0 × scale at constant speed in sub-steps of at most 0.08 s; default scale 0 ([vehicle-weapons.md](vehicle-weapons.md)) | `Projectile_Integrate` 0x82295DF0, `Schema_ProjectilePhysics` 0x823EFEF0 | `m2-alpha` `combat.rs` (`Projectile::Rocket`), `m2-engine` `tuning.rs` default | 72 m/s level, scale 1, 60 Hz: 36.0 m drop by 200 m in 2.85 s | Ported: every round, shells included, flies `m2_engine::ordnance::step` with its own `GravityScale` (`Ammo` default 0); test `a_level_shell_of_scale_one_drops_36_m_by_200_m` |
+| 26 | Turret pitch is a critically damped spring (ω = 8), not a rate cap; player turrets blend the wanted pitch by min(0.2 × d, 1) near the muzzle | `Turret_StepPitch` 0x822749E8 | `m2-engine` `vehicle.rs` `Aimer`, `m2-alpha` `game.rs` | A 10° rise from rest is 59% done after 0.25 s, never overshoots | Spring ported (seat turrets, manned guns, main gun); close aim ported for her main gun (`vehicle::close_aim`; the barrel length is pivot to muzzle marker, inferred) |
 | 27 | Missing `MaxYawSpeed`/`MaxPitchSpeed` mean 20°/s; a released turret returns to centre | `Comp_ReadSlow_Turret` 0x823EC738, `Turret_Step` 0x82275608 | `m2-engine` `seats.rs` | A record without the speeds turns 90° in 4.5 s | Ported: speeds 20°/s, limits ±90°; her seat's turret re-centres (`game.rs` `release_turrets`); the free hinge is not modelled |
 | 28 | Sea height for physics: level + the first five waves (amplitude over 0.05 m, up to 0.444 m), not the first only (round 79; with row 3) ([flight.md](flight.md)) | `Water_HeightAt` 0x821D15A0 | `m2-engine` `sea.rs` `height` (PR #1062) | Height = level + Σ of waves 0..4's lift at any (x, z, t) | **Bug** in #1062: first wave only |
 | 29 | Boat floats: each float takes the highest water over its `NumSamplesPerSpringX` × `NumSamplesPerSpringZ` grid (default 1 × 1), eased by `SpringWaterSmoothing` | `Boat_SampleWater` 0x82199548, 0x82199D40 | `m2-engine` `physics.rs` `float_hull` | A boat across a wave crest: bow and stern floats read different heights | One height for all four |

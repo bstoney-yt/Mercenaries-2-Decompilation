@@ -3599,7 +3599,12 @@ impl Combat {
         self.shells = arms
             .weapons
             .iter()
-            .map(|(&id, w)| (id, (w.ammo.burst(), w.ammo.key, w.ammo.damage, w.ammo.gravity)))
+            .map(|(&id, w)| {
+                (
+                    id,
+                    (w.ammo.burst(), w.ammo.key, w.ammo.damage, w.ammo.gravity),
+                )
+            })
             .collect();
         if let Some(c) = arms.named("Carbine") {
             self.carbine = Rifle::from_spec(c);
@@ -5581,7 +5586,7 @@ impl Combat {
             });
         let gravity = m2_engine::physics::thrown_gravity(scale);
         let (from, velocity) = soldier_lob(feet, at, spread, gravity);
-        eprintln!("grenade: a soldier throws from {from:.1} at {at:.1}");
+        eprintln!("{}", throw_line(from, at, velocity));
         // The grenade template's blast (inferred: the same `Grenade` as
         // hers); without one read, the alpha's own blast.
         let blast = self
@@ -10710,6 +10715,15 @@ fn soldier_lob(feet: Vec3, target: Vec3, spread: Vec3, gravity: f32) -> (Vec3, V
     (eye, velocity)
 }
 
+/// The log line of a soldier's throw from `from` at `at` with `velocity`
+/// ([`soldier_lob`]): a game check's sign that the 360's solve ran.
+fn throw_line(from: Vec3, at: Vec3, velocity: Vec3) -> String {
+    format!(
+        "grenade: a soldier throws from {from:.1} at {at:.1}, at {:.1} m/s as the 360 solves it",
+        velocity.length()
+    )
+}
+
 /// The soldier's throw's numbers (0x822C6B78): his eye over his feet
 /// (0x820D2F68), how short of the target he aims (0x820C77A4), the climb
 /// past which he aims at it and may throw high (0x820B7B6C), the spread
@@ -12999,6 +13013,8 @@ mod tests {
         assert_eq!(from, Vec3::Y * THROW_EYE);
         // (The distance is from his eye: 22.04 m.)
         assert!((v.length() - 17.0).abs() < 0.02, "{v:?}");
+        // The game check's line (PR body: "m/s as the 360 solves it").
+        assert!(throw_line(from, her, v).ends_with("at 17.0 m/s as the 360 solves it"));
         let to = her - from;
         let aim = from + to.normalize() * (to.length() - THROW_SHORT);
         assert!((land(from, v, aim.y) - aim).length() < 0.05);
