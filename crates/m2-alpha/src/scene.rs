@@ -165,6 +165,9 @@ pub struct Rig {
     /// `Inventory_ResetPrimary`).
     pub stowed: bool,
     pub equipped: bool,
+    /// The clip played once reached its end and not yet taken: the
+    /// driver's `Complete` (0xB6741F78, 0x82420A00).
+    pub completed: bool,
     /// A hero's: the name hashes of the clips of the hero's own group.
     pub own: Arc<HashSet<u32>>,
     /// A hero's: the name hashes of the clips only in the other heroes'
@@ -832,6 +835,7 @@ impl Rig {
                 posted: Vec::new(),
                 stowed: false,
                 equipped: false,
+                completed: false,
                 ..self.clone()
             });
         }
@@ -914,6 +918,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             time_scales: self.time_scales.clone(),
         })
     }
@@ -1048,6 +1053,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
@@ -1094,6 +1100,7 @@ impl Rig {
             posted: Vec::new(),
             stowed: false,
             equipped: false,
+            completed: false,
             ..self.clone()
         };
         rig.set_gait(Gait::Idle);
@@ -1114,6 +1121,7 @@ impl Rig {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        self.completed |= self.animator.completes_within(dt, &self.clips);
         let met = self.cues.len();
         self.animator.events_ahead(dt, &self.clips, &mut self.cues);
         for &(c, e) in &self.cues[met..] {

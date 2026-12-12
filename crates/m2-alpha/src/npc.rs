@@ -2138,6 +2138,7 @@ pub fn empty_rig() -> Rig {
         posted: Vec::new(),
         stowed: false,
         equipped: false,
+        completed: false,
         own: Default::default(),
         foreign: Default::default(),
         theirs: Default::default(),

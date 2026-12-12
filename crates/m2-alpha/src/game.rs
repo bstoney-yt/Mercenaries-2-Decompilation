@@ -436,6 +436,8 @@ pub struct Game {
     /// verify photo `VerifyCamera`), each with its seconds left, ended for the
     /// scripts' `HumanActionComplete` ([`crate::mission`]).
     pub actions: Vec<(u32, String, f32)>,
+    /// Her clip for the keyed action under way, whose `Complete` ends it.
+    pub action_clip: Option<usize>,
 }
 
 /// A camera shot the scripts asked for (`Camera.SetShot`): the engine's
@@ -747,6 +749,7 @@ impl Game {
             rumble: Vec::new(),
             vehicles_hit_someone: Vec::new(),
             actions: Vec::new(),
+            action_clip: None,
             scripts_seated: false,
         }
     }
@@ -1566,7 +1569,14 @@ impl Game {
                         c.climb.feet(&c.moves),
                         c.climb.floor_probe(),
                     );
-                    match c.tick(intent.movement.y, let_go, floor, dt) {
+                    // The stage clip's `Complete`, when her rig plays it.
+                    let clip = c.climb.clip();
+                    let complete = player.model.as_mut().and_then(|(_, rig)| {
+                        let has = rig.clips.iter().any(|k| k.hash == clip);
+                        let done = std::mem::take(&mut rig.completed);
+                        has.then_some(done)
+                    });
+                    match c.tick(intent.movement.y, let_go, floor, complete, dt) {
                         Some(off) => {
                             let (m2_engine::ladder::Off::Stepped(at)
                             | m2_engine::ladder::Off::LetGo(at)) = off;
