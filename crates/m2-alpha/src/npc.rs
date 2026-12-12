@@ -9770,7 +9770,17 @@ impl People {
                             n.spawn,
                         ));
                     }
-                    if n.hurt(damage, push) {
+                    // Another's vehicle hurts them on its driver's
+                    // account, not hers: no pursuit and no death deed
+                    // of hers follow (AllCon001, nightly 2026-12-12: an
+                    // Allied vehicle's hit at the Allied HQ became her
+                    // `DestroyPerson` and the contract was cancelled).
+                    let hers = (n.hurt_by_her, n.killed_by_her);
+                    let dead = n.hurt(damage, push);
+                    if her_car != Some(car) {
+                        (n.hurt_by_her, n.killed_by_her) = hers;
+                    }
+                    if dead {
                         killed += usize::from(n.soldier);
                     } else {
                         struck.push((k, car));
@@ -15278,9 +15288,14 @@ pub(crate) mod tests {
         }
         let bounds = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 1.5, 2.0));
         let car = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 10.0), bounds, 1000.0);
-        // Not her car: the hit is no deed of hers.
+        // Not her car: the hit is no deed of hers, nor the death after it,
+        // and nobody is provoked.
         people.traffic(&[car], None);
         assert!(people.deeds.is_empty());
+        assert!(!people.npcs[0].alive);
+        people.pursue(0.1);
+        assert!(people.take_infractions().is_empty());
+        assert!(people.pursuit.is_empty());
         // Her car: the hit (event 0) is heard from 50 m, the death
         // (event 1) from 40 m.
         let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 1.5), 0.0, stroll(), None);
