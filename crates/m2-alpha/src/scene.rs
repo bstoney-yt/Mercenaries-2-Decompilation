@@ -2952,6 +2952,19 @@ impl Scene {
         let y = world.index.rough_height(x, z) + 40.0;
         self.focus = (Vec3::new(x, y, z), Vec3::new(x, y - 20.0, z + 60.0));
         self.props.physics_props = world.index.template_db.prop_physics.clone();
+        self.props.trees = world.index.template_db.trees.clone();
+        self.props.fourth_pool = world.index.template_db.fourth_pool.clone();
+        let db = &world.index.template_db;
+        self.props.hibernation = db.hibernation.clone();
+        self.props.hibernation_deletes = db.hibernation_deletes.clone();
+        let mut ids: Vec<(&u32, &String)> = db.names.iter().collect();
+        ids.sort();
+        self.props.template_ids = HashMap::new();
+        for (&id, name) in ids.into_iter().rev() {
+            self.props
+                .template_ids
+                .insert(m2_assets::name_hash(name), id);
+        }
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
         self.props.wind_records = world.index.template_db.wind.clone();
         self.props.fake_masses = world.index.template_db.fake_masses.clone();

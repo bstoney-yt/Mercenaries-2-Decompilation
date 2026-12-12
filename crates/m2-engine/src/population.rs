@@ -777,6 +777,45 @@ pub fn hibernation(c: &Component<'_>) -> HashMap<u32, f32> {
         .collect()
 }
 
+/// The templates whose objects are deleted as they hibernate, by id, and
+/// for each whether a placed one is kept (its `HibernationControl`
+/// `Flags` bit set; `NoDelOnHibernateIfPreplaced`). From the 360 code
+/// (0x823FF5C0, its trigger on hibernation inferred): an object whose
+/// record has `Flags` (+5 bit 7) goes to the removal queue (0x822567D0)
+/// when it was spawned (guid bit 0x40000000) or its record lacks
+/// `NoDelOnHibernateIfPreplaced` (+5 bit 6); see
+/// [`deleted_on_hibernation`]. From samples: every `_DebrisPhysics`
+/// template has `Flags` (96), 68 of the 567 `_PropPhysics` ones (weapons
+/// and pickups kept when placed; projectiles and the parts props send
+/// off, `detach`, `PropDestructTemplate`, not), 8 helicopters (the
+/// deliveries') and no car, tank or boat.
+pub fn hibernation_deletes(c: &Component<'_>) -> HashMap<u32, bool> {
+    let bit = |name: &str| {
+        let h = name_hash(name);
+        c.fields
+            .iter()
+            .find(|f| f.name_hash == h)
+            .map(|f| (usize::from(f.offset), f.bit_shift))
+    };
+    let (Some(flags), Some(keep)) = (bit("Flags"), bit("NoDelOnHibernateIfPreplaced")) else {
+        return HashMap::new();
+    };
+    let on = |r: &[u8], (at, shift): (usize, u8)| r.get(at).is_some_and(|b| b >> shift & 1 == 1);
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, r)| on(r, flags))
+        .map(|(id, r)| (id, on(r, keep)))
+        .collect()
+}
+
+/// Whether an object hibernation deletes: its template's entry in
+/// [`hibernation_deletes`] (`keep_placed`, `None` for a template without
+/// `Flags`), and whether it was `spawned` rather than placed.
+pub fn deleted_on_hibernation(keep_placed: Option<bool>, spawned: bool) -> bool {
+    keep_placed.is_some_and(|keep| spawned || !keep)
+}
+
 /// An object's `HibernationControl` `Distance` without one, metres, and
 /// how much farther than it a player wakes it in single player (the 360
 /// code; split-screen doubles it).
@@ -1223,6 +1262,16 @@ pub fn person_spot(flat: f32, rise: f32, seen: bool, from_viewer: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // 0x823FF5C0: only a template with `Flags` deletes; then a spawned
+    // object always goes, a placed one unless `NoDelOnHibernateIfPreplaced`.
+    #[test]
+    fn hibernation_deletes_by_flags_then_spawned_or_not_kept() {
+        use super::deleted_on_hibernation as del;
+        assert!(!del(None, true) && !del(None, false));
+        assert!(del(Some(false), true) && del(Some(false), false));
+        assert!(del(Some(true), true) && !del(Some(true), false));
+    }
+
     // A passer-by stays within 50 m, goes past 100 m, and between goes
     // only when nobody sees them (0x82263318).
     #[test]
