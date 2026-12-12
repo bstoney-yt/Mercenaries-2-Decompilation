@@ -3126,6 +3126,9 @@ impl Game {
                     _ => None,
                 })
             };
+            // Where the camera looks, for how well she sees a fleeing
+            // civilian ([`m2_engine::civ_panic`]).
+            self.scene.people.panic_view = Some((self.camera.position, self.camera.forward()));
             // The vehicles a soldier may take to chase her: upright, not
             // wrecked, nobody aboard, not hers or the pursuit's, placed by
             // the island's layers. The entrance is the driver's side, 1 m
