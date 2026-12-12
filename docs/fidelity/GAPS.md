@@ -29,8 +29,8 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [M2](#m2) | Walk, run and sprint speeds fitted to clip bands, not taken from the hero templates | Behavioral | P1 | Data, Ghidra |
 | [P1](#p1) | Vehicle handling: ported from the 360 (engine, gearbox, steering, tyres, springs, level speed, `_CarWheel` wheels, tanks, PIT, mass changer); mass changer as a linear correction is invented | Behavioral | P3 | Ghidra, Xenia |
 | [P2](#p2) | Explosion push ported (rigid bodies, people, wrecked vehicles); only a frag and a blast with no template push by an invented 300 | Behavioral | P3 | Footage |
-| [U1](#u1) | Flash renderer: gradients drawn in their first color, no filters, only multiply blend | Visual | P1 | Data census, footage |
-| [U2](#u2) | Action prompts and loading lines drawn by our own egui text, not the game's widgets | Visual | P1 | Data, footage |
+| [U1](#u1) | Flash renderer: census done; the movies use only what is drawn, so footage checks remain | Visual | P3 | Footage |
+| [U2](#u2) | Prompts already go to the game's widgets once its HUD runs; left in egui: the invented hijack key line and the pre-HUD stand-ins | Visual | P3 | Footage |
 | [M3](#m3) | Done: on-foot camera rig, clearance and aim assist are the 360's | Visual | P3 | Footage |
 | [A3](#a3) | Locomotion clips chosen by three different paths; gait handles inferred from speed | Animation/movement | P2 | Data, Ghidra |
 | [A4](#a4) | Partitions ported (`partition.rs`); layered clips and soldiers' moving aim take `UpperBody` over `LowerBody`; no twist bone in the 360 (sweeps); the waist twist is only the no-sweep fallback | Animation/movement | P2 | Data, Ghidra |
@@ -41,7 +41,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
 | [U3](#u3) | Movie fit is the 360's "exact fit" for every movie, loading screen included (2026-12-10); left: a play check at other ratios | Visual | P3 | Footage |
 | [U4](#u4) | Native HUD text animation and clock wipes drawn whole | Visual | P2 | Data, footage |
-| [U5](#u5) | PDA buttons and mouse clicks not reaching the PDA in play (last audited 2026-10-21) | Functional bug | P2 | Play check |
+| [U5](#u5) | Routed in code (2026-12-12): live keys, the pad's buttons, sticks and held-direction repeat, and the mouse reach the PDA's movies; left: a play check | Functional bug | P3 | Play check |
 | [A8](#a8) | Decoder residuals: wavelet seam steps on 14 clips, unknown header fields | Visual | P3 | Data, Ghidra |
 | [P5](#p5) | Collision materials: friction and restitution per surface not read | Behavioral | P3 | Data, Ghidra |
 | [P6](#p6) | Projectile guidance law and drag not established from code (expiry ported: the world box) | Behavioral | P3 | Ghidra |
@@ -142,7 +142,7 @@ what `main` does. Items merged since 2026-12-03 are listed at the end.
 | 34 | Contract payouts and retry pinned by a script test | Row 40 | claude/reward-pins (payouts) | Payouts pinned (`m2-game` example `rewards`); retry by the headless retry drivers |
 | 35 | Soft contacts (0.003, 10.0) | Row 20 | #1155; #1312 | Done: vehicles in leaves (#1155); layer 22 is a phantom box and layer 0 unused by templates (#1312); the proxy's impact list moved to row 38 |
 | 36 | Backward gait hysteresis; `TransitionTable` rows parsed | Rows 21, 22 | row 21 on main (`on_foot::AimLegs`); row 22: no `TransitionTable` asset in any wad | Done / no data |
-| 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | #1103 (report comment) | Doc fix open; HUD pop-ups open |
+| 37 | Report penalty comment; HUD pop-ups read in Xenia | Rows 23, 24 | report comment on main (`report.rs`); pop-ups: Xenia read | Comment done; the session byte 0x82DE698C is a Xenia read, left to the Xenia thread |
 | 38 | A person's proxy's contact list: 0x82176830 (inferred the character proxy's contact-added callback; its vtable 0x820C8040 also holds 0x82175CF8, which runs the proxy step 0x8217E9D8) records 0x30-byte entries through 0x826191F0 for leaves, type-1 objects and property-0x2005 boxes | [contact-dispatch-and-soft-contacts.md](contact-dispatch-and-soft-contacts.md) | #1324 | Done: the list is the proxy step's own point collector (0x8217E9D8 sorts it, 0x826192D8, and adds it to its manifold, 0x8268DFA8); the alpha's controller collects the same surfaces. The 33 pushed bodies a step cap is not ported |
 
 **Merged since 2026-12-03**: healing (row 1, #1064); vehicle disguise
@@ -1127,7 +1127,26 @@ reported there.
 
 ### U1
 
-**Flash renderer coverage** · Visual discrepancy · P1
+**Flash renderer coverage** · Visual discrepancy · P3 (was P1)
+
+**Census (2026-12-09, `wad flashfeatures`).** The census covers every
+movie in `shell.wad` (16), `vz.wad` (64), `vz-patch.wad` (12),
+`Loading.wad` (3) and `English.wad` (none):
+
+- Blend modes: only multiply (mode 3), 115 placements. It is drawn.
+- `PlaceObject3` filters: none.
+- Morph shapes: 404, with 3,977 placements that set a ratio. They are
+  drawn at their ratio (`player.rs` `morphed`).
+- Gradient fills: drawn from the game's gradient textures
+  (`flash/gradient.rs`).
+- Gradient strokes (a `DefineShape4` line style with a gradient fill,
+  drawn in its first colour): none in any movie, shapes and morph shapes
+  alike (counted 2026-12-10 by instrumenting the line-style reader for
+  `flashfeatures`; not committed).
+
+So the features this entry listed as missing are either drawn or unused.
+What remains is a footage comparison of the menus. The text below is the
+entry as first written.
 
 1. **Original:** Recovered data: the menu, pause, loading, PDA and HUD
    pop-up movies themselves, which we parse and run. We haven't yet
@@ -1160,7 +1179,24 @@ reported there.
 
 ### U2
 
-**Prompts and loading lines in our own text** · Visual discrepancy · P1
+**Prompts and loading lines in our own text** · Visual discrepancy · P3 (was P1)
+
+**Recheck (2026-12-09, from the code).** Once the game's HUD runs, the
+use prompt goes to its `Context Action Text` widget
+(`action_prompt.rs`), and the tutorial box, objectives, fanfare and
+markers are the HUD's own. egui text then remains only for these:
+
+- The keyboard's key line under the hijack arrow (`ui.rs` `hijack_keys`).
+  It was added after playtest 12 and is invented. The game's own HUD
+  script (`MrxGuiHudActionHijack.ShowButton`) shows, without a pad, the
+  PC set of pictures (`_ControllerSpriteTextureMapping`:
+  `icon_hijack_button_A` and the others) and writes no key names (from
+  samples). Whether those pictures name keys is not checked; it needs
+  footage.
+- Stand-ins drawn before the HUD's scripts start (loading, the free
+  camera), and the developer overlays.
+
+The text below is the entry as first written.
 
 1. **Original:** Recovered data: the game's prompt strings (for example
    `Hijack %s`), its button-glyph page, and the loading screen's hints and
@@ -1300,6 +1336,14 @@ entry is kept for its history.
    scripts' error count (0 today on the first mission) as the guard.
 
 ### U5
+**Update 2026-12-12 (from the code).** In play, with the PDA up, the
+keyboard's keys go to its movies (`gamehud.rs`, the PDA, fanfare, pause
+and store get `state.keys`), the pad's buttons and sticks as the 360's
+key table (`pad.rs` `PDA_BUTTON_KEYS`, `PDA_STICK_KEYS`), held arrows and
+left stick letters repeating as the 360's GUI layer repeats them
+(`KeyRepeat`, 0x82384A60), and the mouse to `topbar` (`mouse`). What is
+left is the play check this entry asks for. The rest of the entry is kept
+for its history.
 
 **PDA input** · Functional bug · P2
 

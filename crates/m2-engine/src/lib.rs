@@ -63,6 +63,7 @@ pub mod fake_wheel;
 pub mod fire;
 pub mod foliage_push;
 pub mod gate;
+pub mod gps_route;
 pub mod grapple;
 pub mod grapple_aim;
 pub mod gun_sounds;

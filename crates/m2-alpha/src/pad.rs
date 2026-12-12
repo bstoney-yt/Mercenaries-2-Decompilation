@@ -348,6 +348,69 @@ pub const PDA_BUTTON_KEYS: [(Button, i32); 12] = [
 /// further up): past [`PUSH`], as the hijacks' pushes.
 pub const PDA_STICK_KEYS: [[i32; 4]; 2] = [[65, 68, 87, 83], [76, 222, 80, 186]];
 
+/// A key held this long (seconds) starts repeating
+/// (`GuiMovie_UpdateKeyRepeat` 0x82384A60, 0x820DABDC).
+pub const REPEAT_AFTER: f32 = 0.25;
+
+/// The keys that repeat while held, as two axes each: the arrows (the
+/// d-pad's: left 37, right 39; up 38, down 40) and the left stick's
+/// letters (`A` 65, `D` 68; `W` 87, `S` 83). The right stick's letters
+/// and the buttons don't repeat.
+const REPEATING: [[i32; 2]; 4] = [[37, 39], [38, 40], [65, 68], [87, 83]];
+
+/// The GUI layer's key repeat, from the 360 code. Its button handler
+/// (0x82384E48) keeps one direction per axis: a press sets it (-1 or 1)
+/// and zeroes the axis' clock; a release clears it only if it is that
+/// direction's. Each frame after the queued presses (0x823847E0) the
+/// repeat (0x82384A60) adds the frame's time to each held axis' clock
+/// until it passes [`REPEAT_AFTER`]; from then on, every frame, it sends
+/// that key up and down again (the movie's `Key` listener hears another
+/// press each frame).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeyRepeat {
+    /// Per [`REPEATING`] axis: the direction held (-1, 0 or 1) and how
+    /// long, seconds.
+    axes: [(i8, f32); 4],
+}
+
+impl KeyRepeat {
+    /// Takes this frame's key presses and releases (`keys`, Flash key
+    /// codes, down or up) and the frame's `dt`; answers the repeats to
+    /// send after them.
+    pub fn step(&mut self, keys: &[(i32, bool)], dt: f32) -> Vec<(i32, bool)> {
+        for &(code, down) in keys {
+            for (axis, codes) in REPEATING.iter().enumerate() {
+                let Some(way) = codes.iter().position(|&c| c == code) else {
+                    continue;
+                };
+                let dir = if way == 0 { -1 } else { 1 };
+                let (held, clock) = &mut self.axes[axis];
+                if down {
+                    *held = dir;
+                    *clock = 0.0;
+                } else if *held == dir {
+                    *held = 0;
+                    *clock = 0.0;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (axis, (held, clock)) in self.axes.iter_mut().enumerate() {
+            if *held == 0 {
+                continue;
+            }
+            if *clock <= REPEAT_AFTER {
+                *clock += dt;
+            } else {
+                let code = REPEATING[axis][usize::from(*held > 0)];
+                out.push((code, false));
+                out.push((code, true));
+            }
+        }
+        out
+    }
+}
+
 /// A key the front end and the menus take from the pad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey {
@@ -433,6 +496,9 @@ pub struct Pad {
     /// not as menu keys.
     pub pda: bool,
     pub pda_keys: Vec<(i32, bool)>,
+    /// The held arrows' and left stick letters' repeat for the PDA's
+    /// movies ([`KeyRepeat`]).
+    pub repeat: KeyRepeat,
     /// The motors are running.
     motors: bool,
     /// The joystick table, once it differs from the pad's own layout.
@@ -506,7 +572,7 @@ impl Pad {
             let took = m2_sys::xinput::vibrate(left, right);
             self.motors = on && took;
         }
-        let keys = self.keys(&s);
+        let keys = self.keys(&s, dt as f32);
         self.feed(input, s, mode, dt);
         // The touch controls' sprint is switched on, not held: she sprints
         // on foot whenever she moves while it is.
@@ -520,16 +586,21 @@ impl Pad {
     /// The menu keys reading `s` presses, the stick's steps too while a
     /// dialog box is up; while the PDA is open, none: its keys are
     /// gathered in `pda_keys` instead.
-    fn keys(&mut self, s: &PadState) -> Vec<MenuKey> {
+    fn keys(&mut self, s: &PadState, dt: f32) -> Vec<MenuKey> {
         if self.capture {
             if self.captured.is_none() {
                 self.captured = Self::pressed(&self.last, s);
             }
             return Vec::new();
         }
+        if !self.pda {
+            self.repeat = KeyRepeat::default();
+        }
         if self.pda {
             let pda = Self::pda_keys(&self.last, s);
+            let again = self.repeat.step(&pda, dt);
             self.pda_keys.extend(pda);
+            self.pda_keys.extend(again);
             return Vec::new();
         }
         let mut keys = Self::menu_keys(&self.last, s);
@@ -1379,14 +1450,65 @@ mod tests {
         );
     }
 
+    /// A held arrow repeats every frame once held past 0.25 s, as an up
+    /// and a down; a release, or the other way pressed, starts again
+    /// (0x82384E48, 0x82384A60).
+    #[test]
+    fn a_held_arrow_repeats_every_frame_after_a_quarter_second() {
+        let mut r = KeyRepeat::default();
+        let dt = 0.1;
+        assert!(r.step(&[(39, true)], dt).is_empty());
+        assert!(r.step(&[], dt).is_empty());
+        assert!(r.step(&[], dt).is_empty(), "0.3 s on its clock now");
+        assert_eq!(r.step(&[], dt), [(39, false), (39, true)]);
+        assert_eq!(r.step(&[], dt), [(39, false), (39, true)], "every frame");
+        // The other way: its own clock from 0.
+        assert!(r.step(&[(37, true)], dt).is_empty());
+        // Letting go of the first way leaves the second held.
+        assert!(r.step(&[(39, false)], dt).is_empty());
+        r.step(&[], dt);
+        assert_eq!(r.step(&[], dt), [(37, false), (37, true)]);
+        assert!(r.step(&[(37, false)], dt).is_empty());
+        assert!(r.step(&[], 1.0).is_empty(), "let go");
+    }
+
+    /// The left stick's letters repeat on their own axes beside the
+    /// arrows; the right stick's letters and the buttons don't.
+    #[test]
+    fn the_left_sticks_letters_repeat_and_the_buttons_dont() {
+        let mut r = KeyRepeat::default();
+        r.step(&[(83, true), (38, true), (13, true), (80, true)], 0.3);
+        assert_eq!(
+            r.step(&[], 0.1),
+            [(38, false), (38, true), (83, false), (83, true)]
+        );
+    }
+
+    /// With the PDA open, the pad's held d-pad repeats into its keys.
+    #[test]
+    fn with_the_pda_open_a_held_dpad_repeats() {
+        let mut pad = Pad {
+            pda: true,
+            ..Pad::default()
+        };
+        let down = press(xb::DPAD_DOWN);
+        for _ in 0..3 {
+            pad.keys(&down, 0.1);
+            pad.last = down;
+        }
+        assert_eq!(pad.pda_keys, [(40, true)]);
+        pad.keys(&down, 0.1);
+        assert_eq!(pad.pda_keys, [(40, true), (40, false), (40, true)]);
+    }
+
     /// With the PDA open, the pad's A and d-pad go to it as keys only,
     /// not as menu keys too (one Enter, not two).
     #[test]
     fn with_the_pda_open_the_buttons_are_its_keys() {
         let mut pad = Pad::default();
-        assert_eq!(pad.keys(&press(xb::A)), [MenuKey::Enter]);
+        assert_eq!(pad.keys(&press(xb::A), 0.0), [MenuKey::Enter]);
         pad.pda = true;
-        assert!(pad.keys(&press(xb::A)).is_empty());
+        assert!(pad.keys(&press(xb::A), 0.0).is_empty());
         assert_eq!(pad.pda_keys, [(13, true)]);
     }
 

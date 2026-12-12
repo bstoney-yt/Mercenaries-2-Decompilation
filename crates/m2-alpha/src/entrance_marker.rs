@@ -32,6 +32,14 @@ pub const NEAR_VEHICLE: f32 = 100.0;
 /// Entrances within this far of her are marked, and markers within this
 /// far of the camera drawn (metres; the 360's default, 100 squared).
 pub const REACH: f32 = 10.0;
+/// Through the binoculars (the HUD's second view, 10000 squared; from the
+/// 360 code, 0x82374FB0 and the binocular camera's kind 4).
+pub const BINOCULAR_REACH: f32 = 100.0;
+
+/// The reach for the view: through the binoculars or not.
+pub fn reach(binoculars: bool) -> f32 {
+    if binoculars { BINOCULAR_REACH } else { REACH }
+}
 /// How far over the entrance's point the marker stands (metres).
 pub const LIFT: f32 = 1.0;
 /// The marker's size, in the 360's pixels (its default, 0x10).
