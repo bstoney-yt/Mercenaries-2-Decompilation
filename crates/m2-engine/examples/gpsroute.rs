@@ -31,7 +31,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let install = Install::find(Path::new(root))?;
     let mut source = install.open_world()?;
     let world = WorldIndex::build(&mut source)?;
-    let graph = RoadGraph::of_world(&world.roads, &world.junctions);
+    // GPS_NO_LINKS=1: without the `IntersectionToIntersection` links, to
+    // compare.
+    let links = if std::env::var("GPS_NO_LINKS").is_ok() {
+        &[][..]
+    } else {
+        &world.junction_links[..]
+    };
+    println!("{} junction links", links.len());
+    let graph = RoadGraph::of_world(&world.roads, &world.junctions, links);
     println!(
         "{} roads, {} junctions indexed; graph of {} roads and {} junctions",
         world.roads.len(),
@@ -139,6 +147,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("no junctions");
         return Ok(());
     };
+    let size = |i: usize| roots.iter().filter(|&&r| r == roots[i]).count();
+    println!(
+        "start's piece {} junctions, goal's piece {} junctions, same piece {}",
+        size(a),
+        size(b),
+        roots[a] == roots[b]
+    );
     let way = graph.search(a, b);
     let roads = graph.roads(&way, from, to);
     let cost: u32 = roads.iter().filter_map(|&e| graph.edges[e].cost[0]).sum();
@@ -162,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "trail of {} points, {:.0} m long, {} lines; straight {:.0} m",
         points.len(),
         along,
-        route.trail.lines().len(),
+        route.trail.lines([from.x, from.z]).len(),
         from.distance(to)
     );
     Ok(())

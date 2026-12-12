@@ -3888,7 +3888,7 @@ impl Thread {
             let to = m2_math::glam::Vec3::new(x, 0.0, z);
             if self.gps.update(graph, at.into(), to) {
                 calls.push(Vec::new());
-                let lines = self.gps.trail.lines();
+                let lines = self.gps.trail.lines([at[0], at[2]]);
                 log.push(format!(
                     "gps: route of {} points, {} lines to the map",
                     self.gps.trail.points.len(),

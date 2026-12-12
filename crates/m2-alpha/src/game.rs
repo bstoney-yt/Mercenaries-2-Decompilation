@@ -4691,7 +4691,11 @@ impl Game {
     pub fn road_graph(&mut self) -> Option<std::sync::Arc<m2_engine::gps_route::RoadGraph>> {
         if self.road_graph.is_none() {
             let index = &self.scene.world.as_ref()?.index;
-            let graph = m2_engine::gps_route::RoadGraph::of_world(&index.roads, &index.junctions);
+            let graph = m2_engine::gps_route::RoadGraph::of_world(
+                &index.roads,
+                &index.junctions,
+                &index.junction_links,
+            );
             eprintln!(
                 "gps: road graph of {} junctions and {} roads",
                 graph.nodes.len(),

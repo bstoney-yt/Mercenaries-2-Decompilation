@@ -1827,6 +1827,10 @@ pub struct WorldIndex {
     pub roads: Vec<Road>,
     /// Where roads meet (`RoadIntersection`).
     pub junctions: Vec<Junction>,
+    /// Links from a junction (or a point of its own) to up to two others
+    /// (`IntersectionToIntersection`), which join the GPS road graph's
+    /// pieces ([`crate::gps_route`]).
+    pub junction_links: Vec<JunctionLink>,
     /// The areas' traffic and passers-by (`PopulationDensity`).
     pub zones: Vec<crate::population::DensityZone>,
 }
@@ -1921,6 +1925,17 @@ pub struct Junction {
     pub entity: u32,
     pub position: Vec3,
     pub ports: Vec<(u32, Vec3)>,
+}
+
+/// An `IntersectionToIntersection` record: the entity it is on, where
+/// that is, and the two entities (0 for none) it links on to. From the 360
+/// code: the GPS graph's build (0x8225F4B8) reads the record's two words
+/// as those entities.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JunctionLink {
+    pub entity: u32,
+    pub at: Vec3,
+    pub to: [u32; 2],
 }
 
 /// A placed entity of the static layers, as a building of a merged batch.
@@ -4485,10 +4500,25 @@ impl WorldIndex {
     /// place, at 28). Read off the install (free roam round F3): the
     /// roads' paths end at these ports.
     fn add_junctions(&mut self, layer: &Layer<'_>) {
+        let placements = layer.placements();
+        if let Some(c) = layer.component("IntersectionToIntersection") {
+            for (entity, rec) in c.records().unwrap_or_default() {
+                let (Some(p), Some(a), Some(b)) =
+                    (placements.get(&entity), rec.get(0..4), rec.get(4..8))
+                else {
+                    continue;
+                };
+                let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                self.junction_links.push(JunctionLink {
+                    entity,
+                    at: Vec3::from(p.position),
+                    to: [word(a), word(b)],
+                });
+            }
+        }
         let Some(c) = layer.component("RoadIntersection") else {
             return;
         };
-        let placements = layer.placements();
         for (entity, rec) in c.records().unwrap_or_default() {
             let Some(p) = placements.get(&entity) else {
                 continue;

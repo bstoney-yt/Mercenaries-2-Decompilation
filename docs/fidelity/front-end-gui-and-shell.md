@@ -81,10 +81,14 @@ game's states in [game-flow.md](game-flow.md).
   header, and keeps up to **512 blips** (`Minimap_AddBlip` 0x82370BD0).
 - Traced: **the GPS line** (`GpsTrail_AddPoint` 0x82388798,
   `Gps_SendLines` 0x82388870). The route is kept as up to **256 points**
-  (x, z), newest first. A point is added only when it is **30 m or
-  more** from the last one (its squared distance against 900; corrected
-  2026-12-12, this page said "within"); when the list is full the oldest
-  eight are dropped. The map movie gets `removeGPS`, then one
+  (x, z), laid from the destination end, so the newest is her end. A
+  point **less than 30 m** from the last one added is **skipped** (its
+  squared distance against 900, 0x820F8C14; corrected 2026-12-12, this
+  page said "added only when within 30 m", the inverse). When the list is
+  full it shifts by eight, which drops the eight points at the
+  destination end (**inferred**; a Xenia run is to check it). The points
+  are road polyline points only; neither her place nor the destination
+  is added, so the line stops on the road nearest the destination. The map movie gets `removeGPS`, then one
   `GPSsystem(start, x1, z1, x2, z2)` per pair of neighbouring points, the
   newest pair first and marked as the start, with (x + 35, z + 40)
   applied. The points are the road route's ([road-routes.md](road-routes.md)).
@@ -119,8 +123,9 @@ game's states in [game-flow.md](game-flow.md).
   upward (|y|), and rotates it. `Object_BoxCentreWorld` 0x82396988 gives
   the world centre of an object's physics box.
 - The port: its HUD and menus have no Flash player. It has the alarm
-  flow and the GPS destination events, but no GPS line of 30 m points,
-  no partner distance tag, and no stick-as-arrow-keys repeat.
+  flow and the GPS destination events, the GPS road route and its line
+  on the map (`gps_route.rs`, 2026-12-12) and the held-direction repeat
+  (`pad.rs` `KeyRepeat`); no partner distance tag.
 
 ## The rest (recovered code)
 
@@ -151,7 +156,7 @@ game's states in [game-flow.md](game-flow.md).
 | What | 360 | Rust |
 |---|---|---|
 | Alarm message | 0 on, 1 off, 2 flip, then `OnUse` | same (`alarm.rs`) |
-| GPS line | 256 points, 30 m or more apart, along the road route | ported (`m2-engine` `gps_route.rs`, `gamehud.rs` `gps_line`) |
+| GPS line | 256 points, one under 30 m from the last skipped, road points only, joined by `IntersectionToIntersection` links | ported (`m2-engine` `gps_route.rs`, `gamehud.rs` `gps_line`) |
 | Partner tag | 2 m up, distance shown past 50 m | none |
 | Menu key repeat | held arrows and left stick letters repeat every frame after 0.25 s | ported for the PDA's movies (`pad.rs` `KeyRepeat`) |
 | Airstrike plane placement | clamped to world box less 1.5 × radius | not checked |

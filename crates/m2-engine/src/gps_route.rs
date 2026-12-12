@@ -8,6 +8,14 @@
 //!   the junctions its record names at its ends, with a cost each way; a
 //!   node for every junction with at least one such road among its first
 //!   four road slots, at the junction's place.
+//! - The links (0x8225F4B8): every `IntersectionToIntersection` record
+//!   joins the entity it is on (a junction, or a node of its own at its
+//!   place) to up to two others. A road already joining the two becomes
+//!   two-way (its back cost set to its forward cost); otherwise a new
+//!   edge goes one way from the record's entity, its cost the distance
+//!   between the two (0x8225F8C0, 3D, cut to whole metres). Either way the
+//!   edge takes the entity's first free road slot. These join the road
+//!   pieces: without them the PC data's graph is 84 pieces.
 //! - An edge's cost (0x8225E9A0, `RoadGraph_SetEdgeCost` 0x8225F9B8) is a
 //!   float of the road's path resource (`bcfe6314`, +0x38) cut to a whole
 //!   number. **Inferred from its other reader** (`Mover_FollowRoute`
@@ -32,23 +40,36 @@
 //!   junctions that passes nearest that end (`RoadRoute_PickEndRoad`
 //!   0x822612B0, a road's distance its nearest polyline point's,
 //!   `Road_NearestPoint` 0x8225FC00).
-//! - A road's part of the route (`Road_AppendPoints` 0x8225FE90): its
-//!   polyline points from the one nearest where the route comes on to the
-//!   one nearest where it goes off, either way along it.
-//! - The trail (`GpsTrail_AddPoint` 0x82388798): at most 256 points, a
-//!   point added only when it is 30 m or more from the last one added
-//!   (the squared distance against 900); when full, the eight oldest go.
+//! - The route's points (`RoadRoute_BuildPoints` 0x82260330,
+//!   `Road_AppendPoints` 0x8225FE90): road polyline points only, laid
+//!   from the destination end. Each road gives its points from the one
+//!   nearest where the route comes on to the one nearest where it goes
+//!   off (`|dx| + |dz|`), either way along it; the end road's last point
+//!   is the one nearest the destination. Neither her place nor the
+//!   destination is added: the line stops on the road. A road with no
+//!   polyline (a link) gives its two ends' places.
+//! - With no junction or no way at all, the trail is the destination
+//!   alone (the 360's straight-line case), drawn as one line from her.
+//! - The trail (`GpsTrail_AddPoint` 0x82388798): at most 256 points; a
+//!   point less than 30 m from the last one added is skipped (the squared
+//!   distance against 900, 0x820F8C14). It is laid destination first, so
+//!   the newest point is her end.
 //! - The lines (`Gps_SendLines` 0x82388870): the map movie's `removeGPS`,
-//!   then a `GPSsystem` per pair of neighbouring points, the newest pair
-//!   first and marked as the start, each end moved by (+35, +40) in x and
-//!   z.
+//!   then a `GPSsystem` per pair of neighbouring points from her end, the
+//!   first marked as the start, each end moved by (+35, +40) in x and z;
+//!   a trail of one point is one line from her to it.
 //!
-//! **Inferred:** the order the route's points are laid in from her to the
-//! destination (start, the roads from the start junction on, the
-//! destination); the 360's `RoadRoute_BuildPoints` (0x82260330) also
-//! trims the ends by a test (0x8243E500) and a road search (0x8225F338)
-//! that are not traced. The heap's pop is taken to be the usual one (the
-//! last entry to the root, sifted down).
+//! **Inferred:** a full trail shifting by eight and so dropping the eight
+//! points at the destination end (the oldest), to be checked in Xenia;
+//! the heap's pop (the last entry to the root, sifted down); the route of
+//! a single junction (the road of its slots passing nearest the
+//! destination, from her to the destination along it).
+//!
+//! **Not ported:** the slot's GPS area volumes (slot +0x250, count
+//! +0x2D8, 0x8243E500), which give the straight line when the start
+//! junction is in none of them (no such volumes are read yet); the
+//! rebuild gate on the trail's length against the route's cost; the
+//! minimap's own drawing of the trail (0x82388DC0).
 //!
 //! [road-routes.md]: ../../../docs/fidelity/road-routes.md
 //! [front-end-gui-and-shell.md]: ../../../docs/fidelity/front-end-gui-and-shell.md
@@ -125,19 +146,32 @@ pub struct RoadGraph {
     pub edges: Vec<Edge>,
 }
 
+/// An `IntersectionToIntersection` link as the graph takes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkIn {
+    pub entity: u32,
+    pub at: Vec3,
+    /// The entities it links on to (0 for none).
+    pub to: [u32; 2],
+}
+
 /// A path's length, metres.
 fn length(points: &[Vec3]) -> f32 {
     points.windows(2).map(|w| w[0].distance(w[1])).sum()
 }
 
 impl RoadGraph {
-    /// Builds the graph from the roads and junctions (0x8225E9A0).
-    pub fn build(roads: &[RoadIn], junctions: &[JunctionIn]) -> Self {
+    /// Builds the graph from the roads, junctions and links (0x8225E9A0,
+    /// 0x8225F4B8, 0x8225EFA0).
+    pub fn build(roads: &[RoadIn], junctions: &[JunctionIn], links: &[LinkIn]) -> Self {
         let mut edges = Vec::new();
+        // Each edge's ends as entities, until the nodes are made.
+        let mut ends: Vec<[u32; 2]> = Vec::new();
         let mut by_road = HashMap::new();
         for r in roads.iter().filter(|r| r.open && r.points.len() >= 2) {
             let cost = length(&r.points) as u32;
             by_road.insert(r.entity, edges.len());
+            ends.push(r.ends);
             edges.push(Edge {
                 road: r.entity,
                 ends: [None; 2],
@@ -146,7 +180,7 @@ impl RoadGraph {
             });
         }
         let mut nodes = Vec::new();
-        let mut by_junction = HashMap::new();
+        let mut by_entity = HashMap::new();
         for j in junctions {
             let mut slots = [None; 4];
             for (slot, road) in slots.iter_mut().zip(&j.roads) {
@@ -155,18 +189,56 @@ impl RoadGraph {
             if slots.iter().all(Option::is_none) || nodes.len() >= MOST_JUNCTIONS {
                 continue;
             }
-            by_junction.insert(j.entity, nodes.len());
+            by_entity.insert(j.entity, nodes.len());
             nodes.push(Node {
                 entity: j.entity,
                 at: j.at,
                 roads: slots,
             });
         }
-        for (r, e) in roads
-            .iter()
-            .filter_map(|r| Some((r, by_road.get(&r.entity)?)))
-        {
-            edges[*e].ends = r.ends.map(|j| by_junction.get(&j).copied());
+        // Where every entity a link names is.
+        let mut places: HashMap<u32, Vec3> = junctions.iter().map(|j| (j.entity, j.at)).collect();
+        places.extend(links.iter().map(|l| (l.entity, l.at)));
+        for l in links {
+            let node = match by_entity.get(&l.entity) {
+                Some(&n) => n,
+                None if nodes.len() < MOST_JUNCTIONS => {
+                    by_entity.insert(l.entity, nodes.len());
+                    nodes.push(Node {
+                        entity: l.entity,
+                        at: l.at,
+                        roads: [None; 4],
+                    });
+                    nodes.len() - 1
+                }
+                None => continue,
+            };
+            for to in l.to.into_iter().filter(|&t| t != 0) {
+                let pair = |e: &[u32; 2]| *e == [l.entity, to] || *e == [to, l.entity];
+                let edge = match ends.iter().position(pair) {
+                    Some(e) => {
+                        edges[e].cost[1] = edges[e].cost[0];
+                        e
+                    }
+                    None => {
+                        let there = places.get(&to).copied();
+                        ends.push([l.entity, to]);
+                        edges.push(Edge {
+                            road: 0,
+                            ends: [None; 2],
+                            cost: [there.map(|p| l.at.distance(p) as u32), None],
+                            points: there.map_or_else(Vec::new, |p| vec![l.at, p]),
+                        });
+                        edges.len() - 1
+                    }
+                };
+                if let Some(slot) = nodes[node].roads.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some(edge);
+                }
+            }
+        }
+        for (edge, e) in edges.iter_mut().zip(&ends) {
+            edge.ends = e.map(|j| by_entity.get(&j).copied());
         }
         Self { nodes, edges }
     }
@@ -177,7 +249,11 @@ impl RoadGraph {
     /// a road with no `LaneData` is left out). **Inferred:** a junction's road slots are its first
     /// four roads named (the 360 reads its first four slots; the index
     /// keeps the named ones of six).
-    pub fn of_world(roads: &[crate::world::Road], junctions: &[crate::world::Junction]) -> Self {
+    pub fn of_world(
+        roads: &[crate::world::Road],
+        junctions: &[crate::world::Junction],
+        links: &[crate::world::JunctionLink],
+    ) -> Self {
         let roads: Vec<RoadIn> = roads
             .iter()
             .map(|r| RoadIn {
@@ -200,7 +276,15 @@ impl RoadGraph {
                 roads: j.ports.iter().map(|p| p.0).collect(),
             })
             .collect();
-        Self::build(&roads, &junctions)
+        let links: Vec<LinkIn> = links
+            .iter()
+            .map(|l| LinkIn {
+                entity: l.entity,
+                at: l.at,
+                to: l.to,
+            })
+            .collect();
+        Self::build(&roads, &junctions, &links)
     }
 
     /// The node nearest `at` by `|dx| + |dz|` cut to a whole number, the
@@ -423,22 +507,42 @@ impl RoadGraph {
         }
     }
 
-    /// The route's points from `from` to `to`: `from`, each road's part
-    /// from junction to junction (the first from `from`, the last to
-    /// `to`), then `to`.
+    /// The route's road points from the destination end to her end
+    /// (0x82260330): each road's part, the last from the point nearest
+    /// `to` to its junction, the first from its junction to the point
+    /// nearest `from`; neither `from` nor `to` itself.
     pub fn points(&self, way: &[usize], from: Vec3, to: Vec3) -> Vec<Vec3> {
         let roads = self.roads(way, from, to);
-        let mut out = vec![from];
-        for (k, &e) in roads.iter().enumerate() {
-            let a = if k == 0 { from } else { self.nodes[way[k]].at };
-            let b = if k + 1 == roads.len() {
+        if roads.is_empty() {
+            // One junction: the road of its slots passing nearest the
+            // destination (inferred).
+            let Some(&n) = way.first() else {
+                return Vec::new();
+            };
+            let near = |e: usize| {
+                self.edges[e]
+                    .points
+                    .iter()
+                    .map(|&p| flat(p, to))
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let best = self.nodes[n]
+                .roads
+                .into_iter()
+                .flatten()
+                .min_by(|&a, &b| near(a).total_cmp(&near(b)));
+            return best.map_or_else(Vec::new, |e| self.part(e, to, from));
+        }
+        let mut out = Vec::new();
+        for (k, &e) in roads.iter().enumerate().rev() {
+            let a = if k + 1 == roads.len() {
                 to
             } else {
                 self.nodes[way[k + 1]].at
             };
+            let b = if k == 0 { from } else { self.nodes[way[k]].at };
             out.extend(self.part(e, a, b));
         }
-        out.push(to);
         out
     }
 }
@@ -465,7 +569,8 @@ impl Trail {
         self.points.insert(0, [x, z]);
     }
 
-    /// The trail of a route's points, added in order.
+    /// The trail of a route's points, added in order (the destination
+    /// end first).
     pub fn of(points: &[Vec3]) -> Self {
         let mut t = Self::default();
         for p in points {
@@ -475,10 +580,14 @@ impl Trail {
     }
 
     /// The map movie's `GPSsystem` calls (0x82388870): per neighbouring
-    /// pair, newest first, whether it is the first, and its ends moved by
-    /// [`MAP_OFFSET`].
-    pub fn lines(&self) -> Vec<(bool, [f32; 4])> {
+    /// pair, newest (her end) first, whether it is the first, and its ends
+    /// moved by [`MAP_OFFSET`]; a trail of one point is one line from her
+    /// (`her`, x and z) to it.
+    pub fn lines(&self, her: [f32; 2]) -> Vec<(bool, [f32; 4])> {
         let [ox, oz] = MAP_OFFSET;
+        if let [[x, z]] = self.points[..] {
+            return vec![(true, [her[0] + ox, her[1] + oz, x + ox, z + oz])];
+        }
         self.points
             .windows(2)
             .enumerate()
@@ -504,17 +613,20 @@ impl GpsRoute {
     /// Routes from `from` to `to` over `graph`; whether the trail is new
     /// (the lines are to be sent again).
     pub fn update(&mut self, graph: &RoadGraph, from: Vec3, to: Vec3) -> bool {
+        // 0x820BAEE8 (1.0) against the squared distance moved.
         if let Some((f, t)) = self.ends
-            && flat(f, from) < MOVED
-            && flat(t, to) < MOVED
+            && f.distance_squared(from) < MOVED * MOVED
+            && t.distance_squared(to) < MOVED * MOVED
         {
             return false;
         }
         self.ends = Some((from, to));
         let points = match (graph.nearest(from), graph.nearest(to)) {
             (Some(a), Some(b)) => graph.points(&graph.search(a, b), from, to),
-            _ => vec![from, to],
+            _ => Vec::new(),
         };
+        // No way at all: the destination alone, a straight line from her.
+        let points = if points.is_empty() { vec![to] } else { points };
         let trail = Trail::of(&points);
         let new = trail != self.trail;
         self.trail = trail;
@@ -560,7 +672,7 @@ mod tests {
             junction(12, [100.0, 100.0], &[2, 3, 5]),
             junction(13, [0.0, 100.0], &[3, 4]),
         ];
-        RoadGraph::build(&roads, &junctions)
+        RoadGraph::build(&roads, &junctions, &[])
     }
 
     /// An edge costs its road's length, cut to whole metres.
@@ -600,7 +712,7 @@ mod tests {
             junction(12, [300.0, 0.0], &[2]),
             junction(13, [400.0, 0.0], &[2]),
         ];
-        let g = RoadGraph::build(&roads, &junctions);
+        let g = RoadGraph::build(&roads, &junctions, &[]);
         assert_eq!(g.search(0, 3), [0, 1]);
     }
 
@@ -616,6 +728,7 @@ mod tests {
                 junction(10, [0.0, 0.0], &[1]),
                 junction(11, [100.0, 0.0], &[1]),
             ],
+            &[],
         );
         assert!(g.edges.is_empty() && g.nodes.is_empty());
     }
@@ -628,59 +741,136 @@ mod tests {
             .collect();
         let mut junctions = vec![junction(10, [0.0, 0.0], &[1, 2, 3, 4, 5])];
         junctions.extend((1..=5).map(|i| junction(20 + i, [i as f32 * 10.0, 0.0], &[i])));
-        let g = RoadGraph::build(&roads, &junctions);
+        let g = RoadGraph::build(&roads, &junctions, &[]);
         assert_eq!(g.nodes[0].roads.iter().flatten().count(), 4);
     }
 
-    /// The route's points: her place, the roads' polylines from junction
-    /// to junction, the destination.
+    /// The route's points are road points only, from the destination
+    /// end: the end road's point nearest the destination first, the start
+    /// road's point nearest her last; neither place itself.
     #[test]
-    fn the_route_follows_the_roads_polylines() {
+    fn the_route_is_road_points_from_the_destination_end() {
         let g = square();
-        let to = Vec3::new(100.0, 0.0, 100.0);
-        let points = g.points(&g.search(0, 2), Vec3::ZERO, to);
+        let from = Vec3::new(-3.0, 0.0, 4.0);
+        let to = Vec3::new(104.0, 0.0, 97.0);
+        let points = g.points(&g.search(0, 2), from, to);
         let flat: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.z]).collect();
+        assert_eq!(
+            flat.first(),
+            Some(&[100.0, 100.0]),
+            "nearest the destination"
+        );
+        assert_eq!(flat.last(), Some(&[0.0, 0.0]), "nearest her");
         assert!(flat.contains(&[50.0, 0.0]) && flat.contains(&[100.0, 50.0]));
-        assert_eq!(flat.first(), Some(&[0.0, 0.0]));
-        assert_eq!(flat.last(), Some(&[100.0, 100.0]));
+        assert!(!flat.contains(&[from.x, from.z]) && !flat.contains(&[to.x, to.z]));
     }
 
-    /// The trail takes a point only 30 m or more from the last, newest
-    /// first, and drops the eight oldest when full.
+    /// A point less than 30 m from the last one added is skipped; 30 m
+    /// or more is kept (0x820F8C14 holds 900).
     #[test]
-    fn the_trail_keeps_points_30_m_apart_and_256_at_most() {
+    fn a_point_under_30_m_from_the_last_is_skipped() {
         let mut t = Trail::default();
         t.add(0.0, 0.0);
         t.add(29.0, 0.0);
-        assert_eq!(t.points.len(), 1, "29 m: not added");
+        t.add(0.0, 29.9);
+        assert_eq!(t.points.len(), 1, "both under 30 m: skipped");
         t.add(30.0, 0.0);
         assert_eq!(t.points, [[30.0, 0.0], [0.0, 0.0]]);
+        // Against the last added, not the first.
+        t.add(45.0, 0.0);
+        assert_eq!(t.points.len(), 2);
+    }
+
+    /// The trail holds 256 points; one more drops the eight oldest (the
+    /// destination end, as it is laid destination first; inferred).
+    #[test]
+    fn the_trail_holds_256_and_drops_eight_from_the_destination_end() {
         let mut t = Trail::default();
         for i in 0..256 {
             t.add(i as f32 * 30.0, 0.0);
         }
-        assert_eq!(t.points.len(), 256);
+        assert_eq!(t.points.len(), TRAIL_MOST);
+        assert_eq!(
+            t.points[255],
+            [0.0, 0.0],
+            "the first laid, the destination end"
+        );
         t.add(256.0 * 30.0, 0.0);
         assert_eq!(t.points.len(), 249);
         assert_eq!(t.points[0], [7680.0, 0.0]);
         assert_eq!(t.points[248], [8.0 * 30.0, 0.0], "the eight oldest gone");
     }
 
-    /// The lines: newest pair first and marked, ends moved by (35, 40).
+    /// The lines: from her end, the first marked, ends moved by (35, 40);
+    /// one point is one line from her.
     #[test]
-    fn the_lines_go_newest_first_moved_for_the_map() {
+    fn the_lines_go_from_her_end_moved_for_the_map() {
         let t = Trail::of(&[
-            Vec3::ZERO,
-            Vec3::new(40.0, 0.0, 0.0),
             Vec3::new(80.0, 0.0, 0.0),
+            Vec3::new(40.0, 0.0, 0.0),
+            Vec3::ZERO,
         ]);
         assert_eq!(
-            t.lines(),
+            t.lines([0.0, 0.0]),
             [
-                (true, [115.0, 40.0, 75.0, 40.0]),
-                (false, [75.0, 40.0, 35.0, 40.0])
+                (true, [35.0, 40.0, 75.0, 40.0]),
+                (false, [75.0, 40.0, 115.0, 40.0])
             ]
         );
+        let one = Trail::of(&[Vec3::new(500.0, 0.0, 100.0)]);
+        assert_eq!(
+            one.lines([10.0, 20.0]),
+            [(true, [45.0, 60.0, 535.0, 140.0])]
+        );
+    }
+
+    /// A link joins two pieces: a road already between them turns two-way,
+    /// else a one-way edge from the link's entity, costing the distance.
+    #[test]
+    fn links_join_the_pieces_one_way_unless_a_road_joins_them() {
+        let roads = [
+            road(1, [10, 11], &[[0.0, 0.0], [100.0, 0.0]]),
+            road(2, [12, 13], &[[130.0, 0.0], [230.0, 0.0]]),
+        ];
+        let junctions = [
+            junction(10, [0.0, 0.0], &[1]),
+            junction(11, [100.0, 0.0], &[1]),
+            junction(12, [130.0, 0.0], &[2]),
+            junction(13, [230.0, 0.0], &[2]),
+        ];
+        let link = LinkIn {
+            entity: 11,
+            at: Vec3::new(100.0, 0.0, 0.0),
+            to: [12, 0],
+        };
+        let g = RoadGraph::build(&roads, &junctions, std::slice::from_ref(&link));
+        assert_eq!(g.search(0, 3), [0, 1, 2, 3], "through the link");
+        let e = g.edges.last().unwrap();
+        assert_eq!((e.road, e.cost), (0, [Some(30), None]));
+        assert_eq!(g.search(3, 0), [3, 2], "not back against it");
+        // A link along an existing road makes it two-way.
+        let mut one_way = road(1, [10, 11], &[[0.0, 0.0], [100.0, 0.0]]);
+        one_way.ends = [10, 11];
+        let g = RoadGraph::build(
+            &[one_way],
+            &junctions[..2],
+            &[LinkIn {
+                entity: 10,
+                at: Vec3::ZERO,
+                to: [11, 0],
+            }],
+        );
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(g.edges[0].cost, [Some(100), Some(100)]);
+    }
+
+    /// With no junction at all, the trail is the destination alone.
+    #[test]
+    fn with_no_roads_the_trail_is_the_destination() {
+        let mut r = GpsRoute::default();
+        let to = Vec3::new(50.0, 0.0, 60.0);
+        r.update(&RoadGraph::default(), Vec3::ZERO, to);
+        assert_eq!(r.trail.points, [[50.0, 60.0]]);
     }
 
     /// A route is searched again only once an end moves 1 m.
