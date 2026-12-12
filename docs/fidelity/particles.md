@@ -20,16 +20,17 @@ now given to these functions in the project's Ghidra database
 |---|---|---|
 | Effect format, atlas, template link | samples | yes |
 | Keyed settings on a 60-a-second clock | 0x821DF920 | yes (`FRAME`) |
-| Per-emitter 2,000 and world 15,000 particle caps | 0x821DBE70 | yes (the module header still calls the budgets invented) |
+| Per-emitter 2,000 and world 15,000 particle caps | 0x821DBE70 | yes |
 | Cone of directions (tilt even in angle, turn even in 2π) | 0x821D7880 | yes |
+| Start point on the shape (u = rand, v = rand × (1 − u)) | 0x821D98B8 | yes (2026-12-12) |
 | A particle's life, keyed at the effect's age, never below 0 | 0x821DAE60 | yes |
 | Forces, sprite size | 0x827DD6A0, 0x821E3F38 | yes |
 | Ground about the camera (kind 7), terrain (kind 6), about the camera (kinds 2, 3) | 0x821D98B8 | yes |
 | Run time `Duration ± DurationVar` | 0x821D7B10 | partly: see the checklist |
 | Rate from the object's speed, strength, inherited velocity | 0x821DBE70, 0x821DEBE0 | yes for speed and inherited velocity (`ParticlesPerMeter`, `INHERIT_VEL`); strength is always 1 |
 | Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | partly: `attach` and `follow` (whole transform). Vehicle part effects and exhaust ride on their vehicle; hardpoints by name, bones and state verbs are not wired yet |
-| Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | no |
-| Keyed emitter transform | 0x821E0A88 | no (read once) |
+| Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | partly: props' scripted emitters (`MeshSource`); not on vehicles or people, no range gate |
+| Keyed emitter transform, scale | 0x821E0A88 | yes (2026-12-12): `EmitterSpec::place_at`; 147 of 820 emitters (49 effects) are keyed, 60 have a scale other than 1 |
 
 ## What an effect is made of
 
@@ -267,6 +268,16 @@ At start (0x821D7B10) the run time is `Duration` + (0.5 − rand) × 2 ×
 - Inferred: the keep byte means particles are still alive. So an effect
   without `AutoDelete` runs until its owner removes it.
 
+The template's `RedEffectComponent` has a clock of its own
+(`EffectComponent_Tick` 0x821DA9D8, 2026-12-12). Traced: the component's
+age grows each tick; while it is no more than `Duration` (+0x10) it calls
+its callback (+0x1C) with that age. Past it, with `AutoDelete` (+0x18)
+the entity is queued for removal (kind 2, 0x822567D0), and once only an
+event 0x27DE7135 is posted. So `Duration` ends the component's calls,
+and the varied run time ends the slot. What the callback does to the
+slot's emission is not traced. The port gives off for the shorter of the
+two (`EffectRun`), which fits if the calls are what keep it emitting.
+
 A finished effect is released by the frame step ([vfx.md](vfx.md)).
 
 ## Port checklist
@@ -281,9 +292,15 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
 4. **Inherited velocity:** add effect velocity × inherited × 0.01; keep
    the effect's velocity as its change of position ÷ dt. *Done.*
 5. **Spawn point (kind 0):** a = rand, b = rand × (1 − a), not the even
-   square-root pick.
+   square-root pick. *Done* (`Particles::on_shape`, 2026-12-12; read
+   again at 0x821D98B8: corner +0x10, edges +0x1C and +0x28 of the
+   0x34-byte triangle). The pull-back by rand × a caller's vector is not
+   ported: what the vector is remains inferred.
 6. **Emitter transform:** evaluate `TRFM` place, turn and scale at the
-   effect's age.
+   effect's age. *Done* (2026-12-12; read again at 0x821E0A88: nine keyed
+   settings, turns times a degrees-to-radians constant, then scale,
+   turn, place). The Euler order stays the port's (yaw, pitch, roll,
+   `EulerRot::YXZ`): the builder 0x82854680 is not read.
 7. **Attachment:** link effects to objects, hardpoints and bones; follow
    the whole transform each frame, or the position only with flag 0x80.
    Use `ObjectState.StartEmitter` and `StopEmitter` and animation events.
@@ -352,9 +369,18 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    vehicles and people, and the range gate (0x82257B70) that also
    starts them.
 9. **Rotor wash:** start the terrain effect below 15 m at size
-   (h ÷ 15 × 0.6 + 0.4) × 30.
+   (h ÷ 15 × 0.6 + 0.4) × 30. Not ported. From the samples: 0xC78204C1
+   and 0xC05BD005 are `global_particle_rotorwash` and
+   `global_particle_rotorwash_water`, each `Duration` 10 s with
+   `AutoDelete`. Traced (2026-12-12): each call of 0x821DA650 makes a new
+   entity from the template (0x82409B38) and sets its slot to kind 6,
+   radius = the size, density 0.04. 0x8218C508 is slot +0xC4 of the
+   vtable at 0x820C88A0 (the only reference, 0x820C88A4); how often that
+   slot runs is not traced. Started every frame, 10 s effects would
+   pile up past 600, so the cadence (or a reuse in 0x82409B38) has to be
+   found before porting.
 10. Correct the module header: the 2,000 and 15,000 caps are the
-    game's.
+    game's. *Done* (2026-12-12).
 
 **Measure:** a test that runs one emitter for 1 s at 60 steps a second
 and counts particles. With `ParticlesPerMeter` 0 it must give

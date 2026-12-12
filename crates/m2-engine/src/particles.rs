@@ -47,9 +47,13 @@
 //! nearest foliage-push sources and its particles are pushed by them
 //! ([`pick_push_sources`], [`source_push`], [`push_sourced`]).
 //!
+//! From the 360 code: the particle budgets, 2,000 an emitter and 15,000
+//! in the world (0x821DBE70), and where on its shape's triangle a
+//! particle starts ([`Particles::on_shape`], 0x821D98B8).
+//!
 //! Invented (no data decides them yet): how long a constant-rate emitter runs in a one-off effect
-//! ([`ONE_OFF`]), which way a particle leaves its shape (along its
-//! patch's normal; inferred) and the particle budgets.
+//! ([`ONE_OFF`]). Inferred: a particle leaves its shape along its
+//! patch's normal.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -115,6 +119,13 @@ pub struct EmitterSpec {
     pub pose: Quat,
     /// The way it points (its turn applied to up).
     pub axis: Vec3,
+    /// `TRFM`'s scale, applied to its shape before its turn and place.
+    pub scale3: Vec3,
+    /// `TRFM`'s nine settings when any is keyed: then its place, turn and
+    /// scale are read at the effect's age each time it gives off (from
+    /// the 360 code, `Emitter_KeyedTransform` 0x821E0A88); `None` keeps
+    /// `offset`, `pose` and `scale3`.
+    pub keyed: Option<Box<[Attr; 9]>>,
     /// The shape its particles start on, as the effect's `EMTR` stores
     /// it (from samples); empty for the 9 emitters without one, which
     /// start at the emitter. That a particle flies out along its patch's
@@ -377,6 +388,27 @@ impl Surface {
 }
 
 impl EmitterSpec {
+    /// Its place, turn and scale `frame` frames into the effect: keyed
+    /// as `Emitter_KeyedTransform` (0x821E0A88) reads them, turns in
+    /// degrees; else as read.
+    pub fn place_at(&self, frame: f32) -> (Vec3, Quat, Vec3) {
+        let Some(k) = &self.keyed else {
+            return (self.offset, self.pose, self.scale3);
+        };
+        let v = |i: usize| k[i].at(frame);
+        let turn = Quat::from_euler(
+            EulerRot::YXZ,
+            v(4).to_radians(),
+            v(3).to_radians(),
+            v(5).to_radians(),
+        );
+        (
+            Vec3::new(v(0), v(1), v(2)),
+            turn,
+            Vec3::new(v(6), v(7), v(8)),
+        )
+    }
+
     fn read(e: &effect::Emitter, fx: &Effect, atlas: &Atlas) -> Self {
         let p = &e.particle;
         let mut up_to = 0.0;
@@ -402,6 +434,20 @@ impl EmitterSpec {
         };
         let t = &e.transform;
         let place = |name| effect::find(t, name).map_or(0.0, |a| a.at(0.0));
+        let [.., sx, sy, sz] = effect::TRANSFORM_ORDER;
+        let unit = |name| effect::find(t, name).map_or(1.0, |a| a.at(0.0));
+        let scale3 = Vec3::new(unit(sx), unit(sy), unit(sz));
+        let keyed = t.iter().any(Attr::keyed).then(|| {
+            Box::new(effect::TRANSFORM_ORDER.map(|name| {
+                effect::find(t, name).cloned().unwrap_or_else(|| {
+                    let mut a = zero(name);
+                    if [sx, sy, sz].contains(&name) {
+                        a.value = 1.0f32.to_le_bytes();
+                    }
+                    a
+                })
+            }))
+        });
         let turn = Quat::from_euler(
             EulerRot::YXZ,
             place(setting::ROT_Y).to_radians(),
@@ -417,6 +463,8 @@ impl EmitterSpec {
             ),
             pose: turn,
             axis: turn * Vec3::Y,
+            scale3,
+            keyed,
             shape,
             size: attr(setting::SIZE),
             size_var: num(setting::SIZE_VAR),
@@ -1976,10 +2024,13 @@ impl Particles {
             }
             _ => None,
         };
+        // Its place, turn and scale at the effect's age (0x821E0A88: scale,
+        // then turn, then place).
+        let (offset, pose, scale3) = e.place_at(frame);
         let (start, axis) = match (about, self.on_shape(e)) {
             (Some(_), _) => (Vec3::ZERO, Vec3::NEG_Y),
-            (None, Some((p, n))) => (e.pose * p, e.pose * n),
-            (None, None) => (Vec3::ZERO, e.axis),
+            (None, Some((p, n))) => (pose * (p * scale3), pose * n),
+            (None, None) => (Vec3::ZERO, pose * Vec3::Y),
         };
         // An effect set off in its source's frame is turned with it (not
         // one about the camera, whose start is the world's).
@@ -1995,7 +2046,7 @@ impl Particles {
         let speed = e.speed.at(frame) + self.spread(e.speed_var);
         let life = (e.life.at(frame) + self.spread(e.life_var)).max(0.0);
         Particle {
-            at: about.unwrap_or(at + turn * (e.offset + start) * scale),
+            at: about.unwrap_or(at + turn * (offset + start) * scale),
             velocity: dir * speed * scale,
             age: 0.0,
             life,
@@ -2042,8 +2093,8 @@ impl Particles {
     }
 
     /// A point on emitter `e`'s shape, in the shape's own space, and the
-    /// normal of the patch it is on: patches by their area, points evenly
-    /// within one. `None` for an emitter without a shape.
+    /// normal of the patch it is on: patches by their area, then a point
+    /// within one as the game picks it. `None` for an emitter without a shape.
     fn on_shape(&mut self, e: &EmitterSpec) -> Option<(Vec3, Vec3)> {
         let total = e.shape.last()?.up_to;
         let pick = self.random() * total;
@@ -2052,15 +2103,14 @@ impl Particles {
             .iter()
             .find(|p| p.up_to >= pick)
             .or(e.shape.last())?;
-        // Even over a triangle: the square root keeps the far corners
-        // from crowding.
-        let r1 = self.random().sqrt();
-        let r2 = self.random();
+        // From the 360 code (`Emit_PlaceForKind` 0x821D98B8, kind 0): the
+        // corner plus u along the first edge and v along the second, with
+        // u = rand and v = rand x (1 - u). Not even over the triangle:
+        // points crowd the far end of the second edge, as the game's do.
+        let u = self.random();
+        let v = self.random() * (1.0 - u);
         let [a, b, c] = patch.corners;
-        Some((
-            a * (1.0 - r1) + b * (r1 * (1.0 - r2)) + c * (r1 * r2),
-            patch.normal,
-        ))
+        Some((a + (b - a) * u + (c - a) * v, patch.normal))
     }
 
     /// Every live particle's position, for measurements.
@@ -2262,6 +2312,8 @@ mod tests {
             offset: Vec3::Y,
             pose: Quat::IDENTITY,
             axis: Vec3::Y,
+            scale3: Vec3::ONE,
+            keyed: None,
             shape: Vec::new(),
             size: keyed(&[(0.0, 1.0), (99.0, 3.0)]),
             size_var: 0.0,
@@ -2588,6 +2640,67 @@ mod tests {
             by_template: HashMap::from([(0x8000_0001, vec![7, 99])]),
             ..Library::default()
         }
+    }
+
+    /// A keyed `TRFM` is read at the effect's age, as 0x821E0A88 reads it
+    /// each time it gives off: rising 10 m over its first second (60
+    /// frames) and turning a quarter about up, with a scale of 2 along x,
+    /// the shape's point (1, 0, 0) starts 2 m out along -z and 10 m up
+    /// at frame 60, and at the origin's place at frame 0.
+    #[test]
+    fn a_keyed_emitter_transform_is_read_at_the_effects_age() {
+        let mut nine: [Attr; 9] = std::array::from_fn(|_| plain(0.0));
+        nine[1] = keyed(&[(0.0, 0.0), (60.0, 10.0)]);
+        nine[4] = keyed(&[(0.0, 0.0), (60.0, 90.0)]);
+        nine[6] = plain(2.0);
+        nine[7] = plain(1.0);
+        nine[8] = plain(1.0);
+        let mut e = burst();
+        e.keyed = Some(Box::new(nine));
+        let (at, turn, scale) = e.place_at(60.0);
+        assert!(at.abs_diff_eq(Vec3::new(0.0, 10.0, 0.0), 1e-4), "{at:?}");
+        let point = turn * (Vec3::X * scale);
+        assert!(
+            point.abs_diff_eq(Vec3::new(0.0, 0.0, -2.0), 1e-4),
+            "{point:?}"
+        );
+        let (at0, turn0, _) = e.place_at(0.0);
+        assert_eq!(at0, Vec3::ZERO);
+        assert!(turn0.abs_diff_eq(Quat::IDENTITY, 1e-6));
+        // Unkeyed: as read.
+        e.keyed = None;
+        assert_eq!(e.place_at(60.0), (Vec3::Y, Quat::IDENTITY, Vec3::ONE));
+    }
+
+    /// Where on its triangle a particle starts, as the 360 picks it
+    /// (0x821D98B8): u = rand along the first edge, v = rand x (1 - u)
+    /// along the second. On the triangle (0, X, Z) the mean point is
+    /// (1/2, 0, 1/4), where an even pick's would be (1/3, 0, 1/3); every
+    /// point stays on the triangle.
+    #[test]
+    fn a_shape_point_is_picked_as_the_game_picks_it() {
+        let mut e = burst();
+        e.shape = vec![Patch {
+            corners: [Vec3::ZERO, Vec3::X, Vec3::Z],
+            normal: Vec3::Y,
+            up_to: 0.5,
+        }];
+        let mut p = Particles::default();
+        let n = 20_000;
+        let mut sum = Vec3::ZERO;
+        for _ in 0..n {
+            let (at, normal) = p.on_shape(&e).expect("a shape");
+            assert_eq!(normal, Vec3::Y);
+            assert!(
+                at.x >= 0.0 && at.z >= 0.0 && at.x + at.z <= 1.0 + 1e-5,
+                "{at:?}"
+            );
+            sum += at;
+        }
+        let mean = sum / n as f32;
+        assert!((mean.x - 0.5).abs() < 0.01, "{mean:?}");
+        assert!((mean.z - 0.25).abs() < 0.01, "{mean:?}");
+        assert_eq!(mean.y, 0.0);
     }
 
     /// An emitter with a shape of two patches, one four times the other's
