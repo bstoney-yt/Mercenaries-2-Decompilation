@@ -2035,7 +2035,7 @@ impl Game {
                         physics.right_vehicle(id);
                     }
                 }
-                physics.step_frame(dt);
+                crate::spans::time("physics: step", || physics.step_frame(dt));
                 match id.and_then(|(id, v)| Some((physics.vehicle_transform(id)?, v, id))) {
                     Some((at, v, id)) => {
                         let speed = physics.vehicle_speed(id);
@@ -2309,7 +2309,7 @@ impl Game {
                 }
             } else {
                 self.halts.clear();
-                physics.step_frame(dt);
+                crate::spans::time("physics: step", || physics.step_frame(dt));
             }
         }
         split("game: player and physics");
@@ -2529,21 +2529,25 @@ impl Game {
             };
             self.assaults.people =
                 query_people(&self.scene.people, &self.scene.riders, &self.scene.vehicles);
-            self.assaults.drive(
-                &mut world.physics,
-                &mut self.scene.vehicles,
-                &foes,
-                |v| template_db.vehicle_labels_for(&v.spec.label, v.spec.model),
-                &hints,
-                dt,
-            );
-            self.traffic.drive(
-                &mut world.physics,
-                &self.scene.vehicles,
-                driven,
-                &self.assaults,
-                dt,
-            );
+            crate::spans::time("vehicles: armies drive", || {
+                self.assaults.drive(
+                    &mut world.physics,
+                    &mut self.scene.vehicles,
+                    &foes,
+                    |v| template_db.vehicle_labels_for(&v.spec.label, v.spec.model),
+                    &hints,
+                    dt,
+                );
+            });
+            crate::spans::time("vehicles: traffic drive", || {
+                self.traffic.drive(
+                    &mut world.physics,
+                    &self.scene.vehicles,
+                    driven,
+                    &self.assaults,
+                    dt,
+                );
+            });
             // Out of the world: a vehicle whose height goes past ±2,048 m
             // is taken away, unless she drives it (`Removal_CheckHeight`
             // 0x822569C0, [`m2_engine::seats::out_of_world`]).
@@ -2831,9 +2835,10 @@ impl Game {
             // Vehicles running into each other hurt each other and the
             // parts where they met.
             self.combat.driven = self.scene.player.as_ref().and_then(|p| p.driving);
-            let crashes = self
-                .combat
-                .vehicle_crashes(&mut world.physics, &mut self.scene.vehicles);
+            let crashes = crate::spans::time("vehicles: crashes", || {
+                self.combat
+                    .vehicle_crashes(&mut world.physics, &mut self.scene.vehicles)
+            });
             for (struck, other, closing, damage, _) in crashes {
                 let v = &self.scene.vehicles[struck];
                 eprintln!(
