@@ -2648,6 +2648,9 @@ pub struct Combat {
     /// The game's damage table: what each kind of round and blast does to
     /// people and vehicles.
     pub damage_table: Option<DamageTable>,
+    /// Bullet marks and scorches cut into the world
+    /// ([`m2_engine::decals`]; made in [`crate::game`]'s `hit_world`).
+    pub decals: m2_engine::decals::Decals,
     /// The loose pieces' `Crusher` `DamageModifier`s as first asked
     /// ([`Combat::limp_crushes`]; 1 for a piece that has none).
     pub debris_crushers: std::collections::HashMap<m2_engine::DebrisId, f32>,
@@ -3189,6 +3192,7 @@ impl Default for Combat {
             rpg: Rifle::launcher(Weapon::Rpg),
             gl: Rifle::launcher(Weapon::GrenadeLauncher),
             damage_table: None,
+            decals: Default::default(),
             debris_crushers: std::collections::HashMap::new(),
             particle_table: None,
             bumping: Default::default(),
@@ -4529,6 +4533,7 @@ impl Combat {
     /// One fixed tick: her weapons, the soldiers' shots, projectiles,
     /// health and effects.
     pub fn step(&mut self, f: &mut Field<'_>, trigger: Trigger, dt: f32) {
+        self.decals.frame(dt);
         // Civilians worn down to a casualty last frame go down now
         // (0x822D9C10), by the knockdowns' stream.
         f.people.casualties_down(&mut self.knock_rng);

@@ -67,6 +67,7 @@ mod config;
 mod coop;
 mod cover;
 mod death;
+mod decal_draw;
 mod destruct;
 mod disguise;
 mod display;

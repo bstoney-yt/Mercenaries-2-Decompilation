@@ -54,6 +54,7 @@ pub mod collision_layers;
 pub mod crush;
 pub mod danger;
 pub mod death;
+pub mod decals;
 pub mod destroy_route;
 pub mod disposer;
 pub mod durability;
