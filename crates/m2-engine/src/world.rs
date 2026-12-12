@@ -470,6 +470,10 @@ pub struct Templates {
     pub damage: Option<DamageTable>,
     /// The particle and sound tables ([`crate::tuning::KeyTable`]).
     pub particle_table: Option<crate::tuning::KeyTable>,
+    /// The decal table and the surface-by-damage table of decal keys
+    /// (kind 5) ([`crate::decals`]).
+    pub decal_table: Option<crate::decals::DecalTable>,
+    pub decal_keys: Option<crate::decals::DecalKeys>,
     pub sound_table: Option<crate::tuning::KeyTable>,
     /// Each template's `ParticleKey`, by id.
     pub particle_keys: HashMap<u32, u32>,
@@ -1160,6 +1164,33 @@ impl Templates {
         };
         let particle_table = key_table(source, crate::tuning::PARTICLE_TABLE);
         let sound_table = key_table(source, crate::tuning::SOUND_TABLE);
+        // The decal tables are found by type: the decal table is the only
+        // asset of its type; the decal keys the key table of kind 5.
+        let (decal_assets, key_assets): (Vec<u32>, Vec<u32>) = {
+            let index = source.archive().index();
+            let of = |t: u32| -> Vec<u32> {
+                index
+                    .assets()
+                    .iter()
+                    .filter(|a| index.type_hash(a) == t)
+                    .map(|a| a.name_hash)
+                    .collect()
+            };
+            (of(crate::decals::DECAL_TABLE_TYPE), of(DAMAGE_TABLE_TYPE))
+        };
+        let decal_table = decal_assets.iter().find_map(|&h| {
+            source
+                .asset(h, crate::decals::DECAL_TABLE_TYPE)
+                .ok()
+                .and_then(|d| crate::decals::DecalTable::parse(&d))
+        });
+        let decal_keys = key_assets.iter().find_map(|&h| {
+            source
+                .asset(h, DAMAGE_TABLE_TYPE)
+                .ok()
+                .and_then(|d| crate::decals::DecalKeys::parse(&d))
+                .filter(|k| k.kind == 5)
+        });
         let model_of = db.hashes("ModelName");
         let engines = engine_banks(&db);
         let mut kinds: HashMap<u32, VehicleKind> = HashMap::new();
@@ -1316,6 +1347,8 @@ impl Templates {
             faction_markers: faction_markers(&db),
             damage,
             particle_table,
+            decal_table,
+            decal_keys,
             sound_table,
             particle_keys: crate::durability::particle_keys(&db),
             blast_scripts: HashMap::new(),

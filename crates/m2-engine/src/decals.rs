@@ -1,15 +1,23 @@
 //! Decals: bullet marks and scorches cut from the world's own triangles.
 //!
-//! From the 360 code (the research thread's vfx map, `docs/fidelity/vfx.md`):
+//! From the 360 code (the research thread's vfx map, `docs/fidelity/vfx.md`,
+//! and its decal-table answer):
 //!
 //! - **The box** (`Decal_Project` 0x821E59A8): built from the hit point
 //!   and the surface's normal. Nothing is cut where the struck object has
-//!   a `DisableDecals` component; its parts' `DisableDecal`,
-//!   `Disable3DDecal` and `DisableImpact` flags are read as well.
-//! - **The kind** sets the box's depth and its list ([`kind_of`]): a
-//!   `Rocket`, `Explosion`, `RocketLarge` or `ExplosionLarge` 3.0 m deep
-//!   in the large list; kind 0x9620FEB7 0.9 m deep, then as a `Rocket`;
-//!   anything else (a bullet) 0.2 m deep in the small list.
+//!   a `DisableDecals` component.
+//! - **The kind** sets the box's half-extent and its list ([`kind_of`]):
+//!   `Rocket`, `Explosion`, `RocketLarge` or `ExplosionLarge` 3.0 in the
+//!   large list; `WindowSpawner` (0x9620FEB7) 0.9, large; anything else
+//!   (a bullet) 0.16 in the small list. The box's size comes from these,
+//!   not from the decal record's own numbers.
+//! - **Which decal**: the struck surface's word (`CONCRETE`, `WOOD`, ...)
+//!   by the hit's damage key in the surface-by-damage table (the key
+//!   tables' kind 5, reader 0x821AF2F0, lookup 0x82398A20; a surface or
+//!   damage key the table lacks finds its first row or column) names a
+//!   record of the decal table (`decaltable`, reader 0x821AD850, lookup
+//!   0x821AD7C8), which gives the texture ([`DecalKeys`], [`DecalTable`]).
+//!   A cell of 0 makes no decal.
 //! - **At most 2 small decals a frame** (counter 0x82C2A5C0).
 //! - **At most 500 triangles a part** (`Decal_ClipToPart` 0x821E4F40).
 //! - **Ground marks under a low blast** (`Explosion_GroundMarks`
@@ -18,19 +26,24 @@
 //!   for 5 s over 6k m, 0.1 for 2.5 s over 4k m ([`ground_marks`]).
 //!   Higher, the explosion's own decal kind is cut where it struck.
 //!
+//! From the data: the decal table's 33 records (21 bullet marks of
+//! 0.08 x 0.08 x 0.02, 12 large of 3 x 3 x 0.3, each with its textures);
+//! the two surface-by-damage tables (kind 5, 34 surfaces by 8 damage
+//! keys; kind 6, 30 by 9, naming the bullet marks' second textures).
+//!
 //! Inferred or invented here:
 //!
-//! - Which texture a decal shows: the game picks it through its decal
-//!   table (`decaltable`, not decoded); here the generic bullet mark for
-//!   the small list and the generic large mark for the large list.
-//! - A decal's footprint: [`SMALL_SIZE`] and [`LARGE_SIZE`] metres across
-//!   (the 360's box sizes are not read); a ground mark's is its radius.
+//! - Only the kind 5 table is used; what picks kind 6 instead is open.
+//! - A ground mark takes the `Explosion` cell for the surface under it,
+//!   and its radius for its half-extent.
 //! - How long decals last and how many each list keeps: [`SMALL_KEPT`]
-//!   and [`LARGE_KEPT`], the oldest going first (the lists' caps are open
-//!   in the research). A ground mark's first number is taken as its
-//!   opacity, fading out over its seconds.
+//!   and [`LARGE_KEPT`], the oldest going first (open in the research). A
+//!   ground mark's first number is taken as its opacity, fading out over
+//!   its seconds.
 //! - Only triangles facing the decal's normal are cut, and the cut lies
 //!   [`LIFT`] off them.
+//! - The records' own sizes, their last three words (0 and two record
+//!   keys) and their second texture are not used.
 
 use m2_math::glam::Vec3;
 
@@ -38,22 +51,19 @@ use m2_math::glam::Vec3;
 pub const PER_PART: usize = 500;
 /// Small decals started in one frame, at most.
 pub const SMALL_PER_FRAME: u32 = 2;
-/// Box depths: the large kinds, kind 0x9620FEB7's, and the small.
+/// Box half-extents: the large kinds, `WindowSpawner`'s, and the small.
 pub const LARGE_DEPTH: f32 = 3.0;
 pub const ODD_DEPTH: f32 = 0.9;
-pub const SMALL_DEPTH: f32 = 0.2;
-/// Kind 0x9620FEB7 (its name isn't known).
+pub const SMALL_DEPTH: f32 = 0.16;
+/// `WindowSpawner` (0x9620FEB7).
 pub const ODD_KIND: u32 = 0x9620_feb7;
-/// Footprints across, metres (invented).
-pub const SMALL_SIZE: f32 = 0.25;
-pub const LARGE_SIZE: f32 = 3.0;
 /// Decals each list keeps (invented).
 pub const SMALL_KEPT: usize = 96;
 pub const LARGE_KEPT: usize = 24;
 /// How far a cut decal lies off its surface, metres (invented).
 pub const LIFT: f32 = 0.01;
 
-/// A decal's list and box depth.
+/// A decal's list and its box's half-extent (`depth`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Kind {
     pub large: bool,
@@ -190,10 +200,126 @@ fn clip(poly: &[Vec3], axis: usize, limit: f32, side: f32) -> Vec<Vec3> {
     out
 }
 
+/// A record of the decal table: its key, its own sizes, its two
+/// textures, and its last three words (unused).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalRecord {
+    pub key: u32,
+    pub size: [f32; 3],
+    pub textures: [u32; 2],
+    pub tail: [u32; 3],
+}
+
+/// The decal table (`decaltable`, type 0x3B0AABF8): its `DECL` chunk, a
+/// word of count (high half) and version, then nine words a record.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecalTable {
+    pub records: Vec<DecalRecord>,
+}
+
+/// The decal table's asset type.
+pub const DECAL_TABLE_TYPE: u32 = 0x3b0a_abf8;
+
+fn word(data: &[u8], at: usize) -> Option<u32> {
+    let b = data.get(at..at + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+impl DecalTable {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let tag = data.windows(4).position(|w| w == b"DECL")?;
+        let count = (word(data, tag + 0x14)? >> 16) as usize;
+        let first = tag + 0x18;
+        let records = (0..count)
+            .map(|i| {
+                let at = first + 36 * i;
+                let w = |k: usize| word(data, at + 4 * k);
+                Some(DecalRecord {
+                    key: w(0)?,
+                    size: [
+                        f32::from_bits(w(1)?),
+                        f32::from_bits(w(2)?),
+                        f32::from_bits(w(3)?),
+                    ],
+                    textures: [w(4)?, w(5)?],
+                    tail: [w(6)?, w(7)?, w(8)?],
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { records })
+    }
+
+    pub fn get(&self, key: u32) -> Option<&DecalRecord> {
+        self.records.iter().find(|r| r.key == key)
+    }
+}
+
+/// A surface-by-damage table of decal keys (the key tables' kinds 5 and
+/// 6, type 0xDE982D61): rows of surface words, columns of damage keys,
+/// each cell's first word a decal record's key.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecalKeys {
+    /// Its `INFO` kind (5 or 6).
+    pub kind: u32,
+    rows: Vec<u32>,
+    columns: Vec<u32>,
+    cells: Vec<u32>,
+}
+
+impl DecalKeys {
+    /// Its `INFO` kind is the word at +0x44; rows and columns at +0x48
+    /// and +0x4c, their keys from +0x50, then the cells (20 bytes each
+    /// in both of the game's).
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let kind = word(data, 0x44)?;
+        let (rows, columns) = (word(data, 0x48)? as usize, word(data, 0x4c)? as usize);
+        if rows == 0 || columns == 0 || rows * columns > 1 << 16 {
+            return None;
+        }
+        let keys = |from: usize, n: usize| {
+            (0..n)
+                .map(|i| word(data, from + 4 * i))
+                .collect::<Option<Vec<_>>>()
+        };
+        let start = 0x50 + 4 * (rows + columns);
+        let stride = data.len().checked_sub(start)? / (rows * columns);
+        if stride < 4 {
+            return None;
+        }
+        Some(Self {
+            kind,
+            rows: keys(0x50, rows)?,
+            columns: keys(0x50 + 4 * rows, columns)?,
+            cells: (0..rows * columns)
+                .map(|i| word(data, start + stride * i))
+                .collect::<Option<Vec<_>>>()?,
+        })
+    }
+
+    /// The decal key for `surface` struck by `damage`; missing keys find
+    /// the first row or column; `None` for 0.
+    pub fn get(&self, surface: u32, damage: u32) -> Option<u32> {
+        let r = self.rows.iter().position(|&k| k == surface).unwrap_or(0);
+        let c = self.columns.iter().position(|&k| k == damage).unwrap_or(0);
+        self.cells
+            .get(r * self.columns.len() + c)
+            .copied()
+            .filter(|&k| k != 0)
+    }
+}
+
+/// The texture of the decal for `surface` struck by `damage`.
+pub fn texture_for(keys: &DecalKeys, table: &DecalTable, surface: u32, damage: u32) -> Option<u32> {
+    let key = keys.get(surface, damage)?;
+    table.get(key).map(|r| r.textures[0]).filter(|&t| t != 0)
+}
+
 /// A decal in a list: its triangles, its opacity now, and its time left
 /// (none: until pushed out).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decal {
+    /// Its texture (name hash).
+    pub texture: u32,
     pub vertices: Vec<DecalVertex>,
     pub strength: f32,
     pub fade: Option<(f32, f32)>,
@@ -284,12 +410,13 @@ mod tests {
         );
         assert_eq!(kind_of(h("ExplosionLarge")).depth, 3.0);
         assert_eq!(kind_of(ODD_KIND).depth, 0.9);
+        assert_eq!(m2_assets::name_hash("WindowSpawner"), ODD_KIND);
         assert!(kind_of(ODD_KIND).large);
         assert_eq!(
             kind_of(h("Bullet")),
             Kind {
                 large: false,
-                depth: 0.2
+                depth: 0.16
             }
         );
         assert_eq!(h("Rocket"), 0x5434_c7ed);
@@ -314,6 +441,7 @@ mod tests {
                 };
                 3
             ],
+            texture: 0,
             strength: s,
             fade: None,
         };
@@ -369,6 +497,7 @@ mod tests {
                     };
                     3
                 ],
+                texture: 0,
                 strength: 0.4,
                 fade: Some((10.0, 10.0)),
             },
@@ -377,5 +506,48 @@ mod tests {
         assert!((d.large[0].alpha() - 0.2).abs() < 1e-5);
         d.frame(5.1);
         assert!(d.large.is_empty());
+    }
+    // The tables' layouts: a decal table of one record and a 2 x 2
+    // surface-by-damage table, its first row and column the stand-ins.
+    #[test]
+    fn the_tables_name_a_texture_by_surface_and_damage() {
+        let mut d = vec![0u8; 0x28];
+        d.extend_from_slice(b"DECL");
+        d.extend_from_slice(&[0; 16]);
+        d.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        for w in [
+            7u32,
+            0x3da3_d70a,
+            0x3da3_d70a,
+            0x3ca3_d70a,
+            0xabcd,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        let table = DecalTable::parse(&d).unwrap();
+        assert_eq!(table.records.len(), 1);
+        assert!((table.records[0].size[0] - 0.08).abs() < 1e-6);
+        let mut k = vec![0u8; 0x44];
+        for w in [5u32, 2, 2, 10, 11, 20, 21] {
+            k.extend_from_slice(&w.to_le_bytes());
+        }
+        for cell in [0u32, 7, 0, 0] {
+            k.extend_from_slice(&cell.to_le_bytes());
+            k.extend_from_slice(&[0; 16]);
+        }
+        let keys = DecalKeys::parse(&k).unwrap();
+        assert_eq!(keys.kind, 5);
+        assert_eq!(texture_for(&keys, &table, 10, 21), Some(0xabcd));
+        assert_eq!(
+            texture_for(&keys, &table, 99, 21),
+            Some(0xabcd),
+            "first row"
+        );
+        assert_eq!(texture_for(&keys, &table, 11, 21), None);
+        assert_eq!(texture_for(&keys, &table, 10, 20), None);
     }
 }
