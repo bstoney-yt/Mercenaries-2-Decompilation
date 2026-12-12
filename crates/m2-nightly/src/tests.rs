@@ -272,6 +272,27 @@ fn sustained_slow_ticks_are_a_cliff_but_a_spike_is_not() {
 }
 
 #[test]
+fn the_whole_tick_is_judged_though_the_game_alone_is_logged() {
+    // The pace line also gives the game alone and the autoplay apart;
+    // the cliff still judges the whole tick, the autoplay's time in it.
+    let slow = |log: &str, at: &str| {
+        log.replacen(
+            &format!("{at} s of play: 1.60 s of play a second, 10.5 ms a tick, 30 people, 6 vehicles;"),
+            &format!(
+                "{at} s of play: 0.30 s of play a second, 55.0 ms a tick, 30 people, 6 vehicles, game alone 28.0 ms a tick, autoplay 27.0 ms a tick;"
+            ),
+            1,
+        )
+    };
+    let three = ["120", "180", "240"]
+        .iter()
+        .fold(passing_log(), |l, at| slow(&l, at));
+    let a = analyse(&three, &clean(), &th());
+    assert_eq!(kinds(&a.failures), vec![Kind::FpsCliff]);
+    assert_eq!(a.worst_tick_ms, Some(55.0));
+}
+
+#[test]
 fn windowed_fps_lines_count_too() {
     let mut log = passing_log();
     for _ in 0..3 {

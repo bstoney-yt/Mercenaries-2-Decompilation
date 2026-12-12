@@ -1411,6 +1411,24 @@ pub const INFINITE_RESERVE: u32 = 999;
 /// 82446B68).
 pub const TETHER_DIAMETER_START: f64 = 400.0;
 
+/// The objects by the key of their names ([`ScriptWorld::by_name`]).
+#[derive(Debug)]
+struct NameIndex {
+    /// The labels generation and object count it was read at.
+    stamp: (u64, usize),
+    by: HashMap<u64, Vec<u32>>,
+}
+
+/// A name's key, the same whatever its letters' case.
+fn name_key(name: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for b in name.bytes() {
+        h.write_u8(b.to_ascii_lowercase());
+    }
+    h.finish()
+}
+
 /// The scripts' view of the game, and what they asked of it.
 /// Generations of the objects' labels ([`ScriptWorld::labels_changed`]),
 /// unique across worlds.
@@ -1428,6 +1446,9 @@ pub struct ScriptWorld {
     /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
     /// label index while it stays ([`crate::events::World::labels_generation`]).
     labels_generation: u64,
+    /// The objects by name ([`ScriptWorld::by_name`]), read at a labels
+    /// generation and object count.
+    names: std::cell::RefCell<Option<NameIndex>>,
     /// Each object's mass as its physics reports it, kg
     /// (`Object.GetMass`), as the game last said: its vehicles'.
     pub masses: HashMap<u32, f32>,
@@ -2004,13 +2025,34 @@ impl ScriptWorld {
 
     /// The object called `name` (layer entity names are unique enough;
     /// the first match wins).
+    ///
+    /// From an index of the names, read again when an object comes, goes
+    /// or is renamed ([`labels_changed`](Self::labels_changed)) or the
+    /// count of objects moves: a scan over every object took 13 us of
+    /// each `ObjectProximity` check's 15 on ChiCon002, at a few dozen
+    /// checks a tick. Each candidate is checked against its name now.
     pub fn by_name(&self, name: &str) -> Option<u32> {
-        self.objects
+        let stamp = (self.labels_generation, self.objects.len());
+        let mut names = self.names.borrow_mut();
+        if names.as_ref().is_none_or(|n| n.stamp != stamp) {
+            let mut by: HashMap<u64, Vec<u32>> = HashMap::new();
+            for (&g, o) in &self.objects {
+                by.entry(name_key(&o.name)).or_default().push(g);
+            }
+            *names = Some(NameIndex { stamp, by });
+        }
+        names
+            .as_ref()?
+            .by
+            .get(&name_key(name))?
             .iter()
-            .filter(|(g, o)| {
-                o.name.eq_ignore_ascii_case(name) && !self.inventory.carried.contains_key(g)
+            .copied()
+            .filter(|g| {
+                self.objects
+                    .get(g)
+                    .is_some_and(|o| o.name.eq_ignore_ascii_case(name))
+                    && !self.inventory.carried.contains_key(g)
             })
-            .map(|(&g, _)| g)
             .min()
     }
 
@@ -4144,6 +4186,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             && let Some(o) = w.objects.get_mut(&g)
         {
             o.name = name.to_string_lossy();
+            w.labels_changed();
             // From the 360 code (0x8232f000): true.
             return values([Value::Boolean(true)]);
         }
@@ -7295,6 +7338,39 @@ fn lua_int(i: mlua::Integer) -> i64 {
 mod tests {
     use super::*;
     use crate::script::ScriptHost;
+
+    #[test]
+    fn by_name_finds_what_a_scan_finds_as_objects_come_go_and_are_renamed() {
+        let mut w = ScriptWorld::default();
+        w.insert(5, Object::new("Tower", [0.0; 3]));
+        w.insert(3, Object::new("tower", [0.0; 3]));
+        w.insert(9, Object::new("Gate", [0.0; 3]));
+        // Any case; the least guid of those so named.
+        assert_eq!(w.by_name("TOWER"), Some(3));
+        assert_eq!(w.by_name("gate"), Some(9));
+        assert_eq!(w.by_name("Bridge"), None);
+        // Carried: left out.
+        w.inventory.carried.insert(
+            3,
+            crate::inventory::Carried {
+                owner: 9,
+                template: 0,
+                reserve: 0,
+            },
+        );
+        assert_eq!(w.by_name("Tower"), Some(5));
+        // Taken out of the map straight: the count moves.
+        w.objects.remove(&5);
+        assert_eq!(w.by_name("Tower"), None);
+        // Renamed, as `Object.SetName` does it.
+        w.objects.get_mut(&9).unwrap().name = "Bridge".to_owned();
+        w.labels_changed();
+        assert_eq!(w.by_name("Gate"), None);
+        assert_eq!(w.by_name("bridge"), Some(9));
+        // Come in straight, with the count moving.
+        w.objects.insert(11, Object::new("Gate", [0.0; 3]));
+        assert_eq!(w.by_name("Gate"), Some(11));
+    }
 
     fn setup() -> (ScriptHost, Shared) {
         let host = ScriptHost::new().unwrap();
