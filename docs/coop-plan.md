@@ -5,8 +5,26 @@ island together over the internet. The host sends a friend one link; the
 friend downloads the beta, runs it, and joins. As in the original's online
 co-op, it is two players, not split screen.
 
-Everything here is invented for this project: the original PC game's own
-online code is not read or reused.
+**Status (2026-12-12): the transport stays, the protocol is being replaced.**
+Brendan chose to keep the iroh link below as an *invented transport*. It
+stands in for the 360's XNet secure links and NAT traversal, which do not
+exist on PC. Everything sent over it, and which side controls what, is
+being replaced by the Xbox 360 game's own rules, ported from its code.
+The order of that work is in
+`Z:\mercs2\scratch\handoff\multiplayer-order.md` (local):
+
+1. transport and session;
+2. bit stream and channels (`m2-net::wire`);
+3. object replication;
+4. gameplay sync;
+5. lobby;
+6. the EA online layer.
+
+The protocol, the authority split and the stages described below are the
+original invented design. They stay until each piece replaces them.
+
+The original PC game's own online code is not read or reused. The
+behaviour comes from the Xbox 360 program.
 
 ## What the download holds
 
@@ -18,7 +36,7 @@ the messages carry positions, ids and numbers (see `m2-net/src/proto.rs`).
 
 ## How the two games talk (`m2-net`)
 
-- **Transport:** [iroh](https://iroh.computer) (QUIC). Each game is an
+- **Transport (invented, kept):** [iroh](https://iroh.computer) (QUIC). Each game is an
   endpoint named by a public key. iroh punches through both routers when
   it can (no port forwarding), and otherwise passes the encrypted packets
   through a relay server. Measured on the test PC (round 1, two games on
