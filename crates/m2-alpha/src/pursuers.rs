@@ -41,9 +41,14 @@
 //! puts her while she is unsensed is [`TargetRecord`]'s
 //! ([`m2_engine::target_record`]). Inferred: the gunners aim at her where she is (0x822C95D8's lead
 //! and line-of-fire checks are not ported); the 360 thinks at its own
-//! rate (not traced), the alpha every step. Invented: once the pursuit is
-//! over a car stops (0x822AA568) and is taken out of play past
-//! [`crate::gunships::VANISH`] from her, as the gunships are.
+//! rate (not traced), the alpha every step.
+//!
+//! From the 360 code: each pursuit tick, a car or tank more than 200 m
+//! from her, or a boat more than 400 m, is taken off the pursuit and
+//! removed (`Pursuer_CheckRange` 0x82236588,
+//! [`m2_engine::pursuit_units`]). Invented: once the pursuit is over a car
+//! stops (0x822AA568); one still out within its leash is taken out of play
+//! past [`crate::gunships::VANISH`] from her, as the gunships are.
 
 use std::collections::HashSet;
 
@@ -105,6 +110,9 @@ struct Look<'a> {
     dt: f32,
     /// The `AiHintNode` points of what a search meets ([`crate::path_hints`]).
     hints: Hints<'a>,
+    /// The people in the world's queries ([`Pursuers::people`]): its look
+    /// ahead meets them ([`m2_engine::gunner_aim::people_in_sweep`]).
+    people: &'a [m2_engine::gunner_aim::PersonBody],
 }
 
 /// A path search's world: the alpha's physics, passing through the car
@@ -314,9 +322,20 @@ impl AttackWorld for Look<'_> {
         let end = if forward { self.nose } else { -self.tail };
         let face = m.transform_point3(Vec3::Z * end) + Vec3::Y * (self.size.height * 0.5 + lift);
         let half = Vec3::new(self.size.width * 0.5, self.size.height * 0.5, 0.01);
-        self.physics
+        let clear = self
+            .physics
             .sweep_obstacle(face, face + ahead * reach, half, Some(self.car))
-            .is_none()
+            .is_none();
+        // The look's mask has the people's layer: a person there takes the
+        // room as a wall does.
+        clear
+            && !m2_engine::gunner_aim::people_in_sweep(
+                face,
+                ahead,
+                reach,
+                (half.x, half.y),
+                self.people,
+            )
     }
 
     fn line_clear(&mut self, from: Vec3, to: Vec3) -> bool {
@@ -346,6 +365,16 @@ impl Kind {
             Kind::Car => 0,
             Kind::Tank => 1,
             Kind::Boat => 2,
+        }
+    }
+
+    /// Its spawn type for the pursuit's rules
+    /// ([`m2_engine::pursuit_units`]).
+    pub fn unit(self) -> m2_engine::pursuit_units::Kind {
+        match self {
+            Kind::Car => m2_engine::pursuit_units::Kind::Car,
+            Kind::Tank => m2_engine::pursuit_units::Kind::Tank,
+            Kind::Boat => m2_engine::pursuit_units::Kind::Boat,
         }
     }
 
@@ -409,6 +438,9 @@ struct Pursuer {
     /// ([`m2_engine::gunner_aim::Report`]), by [`armed_seats`](crate::combat::armed_seats).
     reports: Vec<Report>,
     leaving: bool,
+    /// Taken by a soldier chasing her ([`Pursuers::commandeer`]): not the
+    /// pursuit's to call off.
+    commandeered: bool,
 }
 
 /// One army's patrol vehicle gone after its foe: see [`Assaults`].
@@ -441,6 +473,8 @@ fn self_log(logged: &mut bool) -> bool {
 pub struct Assaults {
     out: std::collections::HashMap<usize, Assault>,
     rng: u32,
+    /// The people in the world's queries this frame ([`Pursuers::people`]).
+    pub people: Vec<m2_engine::gunner_aim::PersonBody>,
 }
 
 impl Assaults {
@@ -504,6 +538,7 @@ impl Assaults {
                 window: path_follower::window((hi - lo).max_element(), car.velocity.length(), dt),
                 dt,
                 hints,
+                people: &self.people,
             };
             if v.spec.kind == "tank" {
                 if self_log(&mut a.logged) {
@@ -521,7 +556,8 @@ impl Assaults {
                 };
                 a.tank.feel(std::mem::take(&mut v.hit), dt);
                 let t = a.tank.think(&hull, &sight, &mut world, dt);
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: t.throttle,
@@ -583,7 +619,7 @@ impl Assaults {
             };
             let ahead = physics.vehicle_gear(id).is_none_or(|(g, _)| g != 0);
             a.held.take(&input, ahead);
-            physics.drive(id, a.held.controls());
+            crate::traffic::drive_ai(physics, id, a.held.controls());
         }
     }
 }
@@ -613,6 +649,12 @@ pub struct Pursuers {
     rng: u32,
     /// What their gunners have seen of her motion ([`m2_engine::gunner_aim::Watch`]).
     watch: m2_engine::gunner_aim::Watch,
+    /// The people in the world's sight lines this frame: those on foot,
+    /// and the riders of vulnerable seats
+    /// ([`m2_engine::gunner_aim::people_block`]).
+    pub people: Vec<m2_engine::gunner_aim::PersonBody>,
+    /// Sight checks a person blocked, for the log.
+    pub blocked_by_people: u32,
 }
 
 impl Pursuers {
@@ -780,6 +822,7 @@ impl Pursuers {
             record: TargetRecord::default(),
             reports: Vec::new(),
             leaving: false,
+            commandeered: false,
         });
         // 0x82239AD0: 5 s, a boat's 2.
         self.gate[kind.gate()] = if kind == Kind::Boat { 2 } else { GATE };
@@ -790,10 +833,47 @@ impl Pursuers {
         entity
     }
 
+    /// A soldier of `faction` took the scene's vehicle placed for
+    /// `entity` (already in play) to chase her: its driver now runs
+    /// `CarPursue` (0x822ADE08) as the pursuit's cars do. Inferred: the
+    /// chase is the soldier's, not the pursuit's, so it is never called
+    /// off; its car goes once wrecked.
+    pub fn commandeer(&mut self, entity: u32, faction: &'static str, template: String, at: Vec3) {
+        if self.owns(entity) {
+            return;
+        }
+        self.out.push(Pursuer {
+            entity,
+            kind: Kind::Car,
+            faction,
+            template,
+            arrival: Arrival {
+                at,
+                facing: Vec3::Z,
+                velocity: Vec3::ZERO,
+            },
+            driver: CarDriver::default(),
+            held: CarInputs::default(),
+            attacks: false,
+            attack: CarAttack::default(),
+            tank: TankAttack::default(),
+            boat: BoatAttack::default(),
+            route: None,
+            follower: Follower::default(),
+            sight_wait: 0.0,
+            sees: false,
+            unseen: 0.0,
+            record: TargetRecord::default(),
+            reports: Vec::new(),
+            leaving: false,
+            commandeered: true,
+        });
+    }
+
     /// The pursuit of `faction` is over (or there is none): its cars stop.
     pub fn call_off(&mut self, faction: Option<&str>) {
         for p in &mut self.out {
-            if faction.is_none_or(|f| f != p.faction) {
+            if !p.commandeered && faction.is_none_or(|f| f != p.faction) {
                 p.leaving = true;
             }
         }
@@ -904,7 +984,21 @@ impl Pursuers {
                 forward,
                 velocity: physics.vehicle_velocity(id),
             };
-            if p.leaving && car.at.distance(her) > vanish {
+            // The pursuit's leash (`Pursuer_CheckRange` 0x82236588, each
+            // pursuit tick): past 200 m from her (400 m for a boat) it is
+            // taken off the pursuit and removed.
+            let d = car.at.distance(her);
+            if m2_engine::pursuit_units::off_leash(p.kind.unit(), d) {
+                eprintln!(
+                    "pursuers: {} {:#x} {d:.0} m from her, off its leash: removed",
+                    p.kind.table_name(),
+                    p.entity
+                );
+                self.gone.insert(p.entity);
+                drop.push(i);
+                continue;
+            }
+            if p.leaving && d > vanish {
                 self.gone.insert(p.entity);
                 drop.push(i);
                 continue;
@@ -1004,7 +1098,8 @@ impl Pursuers {
                         car.at.distance(her)
                     );
                 }
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: b.throttle,
@@ -1050,6 +1145,7 @@ impl Pursuers {
                         height: v.spec.bounds.1.y,
                     },
                     route: &mut p.route,
+                    people: &self.people,
                     follower: &mut p.follower,
                     reach: follow_reach(&v.spec, &car),
                     window: path_follower::window(
@@ -1071,7 +1167,8 @@ impl Pursuers {
                         car.at.distance(her)
                     );
                 }
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     m2_engine::physics::VehicleControls {
                         throttle: t.throttle,
@@ -1111,6 +1208,7 @@ impl Pursuers {
                             height: v.spec.bounds.1.y,
                         },
                         route: &mut p.route,
+                        people: &self.people,
                         follower: &mut p.follower,
                         reach: follow_reach(&v.spec, &car),
                         window: path_follower::window(
@@ -1167,7 +1265,7 @@ impl Pursuers {
                         if p.leaving { " (leaving)" } else { "" }
                     );
                 }
-                physics.drive(id, p.held.controls());
+                crate::traffic::drive_ai(physics, id, p.held.controls());
                 if p.leaving {
                     continue;
                 }
@@ -1181,13 +1279,26 @@ impl Pursuers {
                 let eye = at + Vec3::Y * ((lo.y + hi.y) * 0.5);
                 let aim_at = her + Vec3::Y;
                 let half = (hi.x - lo.x).min(hi.z - lo.z) * 0.5;
+                let mut by_people = false;
                 p.sees = m2_engine::gunner_aim::sight_lines(eye, aim_at, half, 0.25)
                     .iter()
                     .any(|&(a, b)| {
                         // Stopping 1 m short: she or her vehicle is no block.
                         let end = b - (b - a).normalize_or_zero();
-                        physics.sight_clear(a, end, Some(id))
+                        let clear = physics.sight_clear(a, end, Some(id));
+                        // People on the line stop it too (layer 21).
+                        let person =
+                            clear && m2_engine::gunner_aim::people_block(a, end, &self.people);
+                        by_people |= person;
+                        clear && !person
                     });
+                if !p.sees && by_people {
+                    self.blocked_by_people += 1;
+                    eprintln!(
+                        "pursuers: {}'s {} sight of her blocked by a person",
+                        p.faction, p.template
+                    );
+                }
             }
             if p.sees {
                 p.record.sensed(her, her_velocity);

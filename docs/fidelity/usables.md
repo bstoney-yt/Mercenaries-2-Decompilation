@@ -32,6 +32,45 @@ search of the program's strings found no other outpost, capture or
 respawn names. Porting outposts means running their scripts, which the
 port already does.
 
+## Outpost alerts and reinforcements (round 76)
+
+An outpost's "alert" is not one value. It is four separate mechanisms,
+already mapped in other pages and the port. This is the chain end to end:
+
+1. **Soldiers notice her** through their senses: sight, and gunshots
+   and explosions heard ([ai-minds.md](ai-minds.md), stimuli in
+   [stimuli.md](stimuli.md)). A gunshot is heard with strength
+   30 / (d + 30) (`AiMgr_ReadGunshots` 0x822FA410, round 73). Once a
+   soldier has someone to fight, he can raise an alarm.
+2. **The alarm tower.** A soldier of the tower's faction within 50 m,
+   with someone to fight, runs to the tower and raises it (goal
+   `triggeralarm`, priority 9.9; `alarm_goal.rs`). Traced.
+3. **What the alarm calls** (the `Alarm` object script, From samples;
+   `m2-game` `alarm.rs`): it turns on the spawners of every building
+   labelled `Occupied` within 100 m of the tower, sounds the siren for
+   60 s, and lowers itself when none of those buildings stands. So the
+   reinforcements come **out of the nearby occupied buildings**, by
+   their own spawners ([spawners.md](spawners.md)).
+4. **Occupied buildings also wake on their own** (`DangerousBuilding`
+   script, From samples, read in round 76): any loss of health turns
+   that building's spawners on (an `ObjectHealth` "<" event), whether or
+   not an alarm was raised. A building's radar blip turns from grey to
+   red as it turns on. Other `DangerousBuilding`s can be picked to wake
+   at random (`TurnOnRandomDB`): they spawn once from the list
+   `Spawnlist (VZ Tower)` while she is within 100 m (2D), and their
+   ground spawners are switched off. Whether one wakes is a die roll
+   weighted by its `Rarity` (Inferred: about 1 in `Rarity`; a negative
+   rarity never wakes).
+5. **Pursuit** is separate. It comes only from a witness report while
+   the faction is at -100 ([factions.md](factions.md),
+   `reinforce.rs`): units by the faction's pursuit table, and the pursuit
+   helicopter arriving 350 m out and 70 m up.
+
+There is no outpost-wide alert level in the engine. Traced: the only
+engine pieces are the alarm flag and its queue (0x822B5490, 0x823976A8),
+the alarm goal and the spawners. The rest is the scripts above, which the
+port runs.
+
 ## No overheating
 
 No schema field, string or constant for heat, overheating or cooling

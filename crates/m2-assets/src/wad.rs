@@ -215,6 +215,19 @@ impl Block {
     pub fn stored_len(&self) -> u64 {
         u64::from(self.stored_sectors) * SECTOR_SIZE
     }
+    /// Its read priority `P`, 0 (read first) to 15: bits 8-11 of the
+    /// INDX record's u16 at +6. From the 360 code (`ReadReq_Init`
+    /// 0x82849848 copies it to a read's +0x18, `ResMgr_StartReads`
+    /// 0x82846768 reads lowest first); from samples: it equals the `_P###`
+    /// in the block's path, and is 3 minus its quality tier.
+    pub fn priority(&self) -> u8 {
+        ((self.unk_sectors_hi >> 8) & 0xF) as u8
+    }
+
+    /// Decoded bytes, rounded up to sectors.
+    pub fn decoded_len(&self) -> u64 {
+        u64::from(self.sectors) * SECTOR_SIZE
+    }
 }
 
 /// One asset table entry.
@@ -236,6 +249,18 @@ impl Asset {
     /// The used entries of [`alt_blocks`](Self::alt_blocks).
     pub fn alt_blocks(&self) -> impl Iterator<Item = u16> + '_ {
         self.alt_blocks.iter().copied().filter(|&b| b != NO_BLOCK)
+    }
+
+    /// Its block for quality level `level`, 0 (finest) to 3 (coarsest),
+    /// if it has one: `alt_blocks` holds levels 0-2 and `block` level 3
+    /// (from the 360 code: `Archive_MakeReadReq` 0x828486B0; from samples:
+    /// the blocks' paths end `_Q0` to `_Q3` to match).
+    pub fn level_block(&self, level: usize) -> Option<u16> {
+        match level {
+            0..=2 => Some(self.alt_blocks[level]).filter(|&b| b != NO_BLOCK),
+            3 => Some(self.block),
+            _ => None,
+        }
     }
 }
 
@@ -532,6 +557,34 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn a_blocks_priority_is_bits_8_to_11_and_an_assets_levels_go_finest_first() {
+        let block = |hi: u16| Block {
+            path: String::new(),
+            start_sector: 0,
+            sectors: 2,
+            unk_sectors_hi: hi,
+            stored_sectors: 1,
+            flags: 0,
+        };
+        // `..._P003_Q0.block`: P3, the finest tier, read last.
+        assert_eq!(block(0x0300).priority(), 3);
+        assert_eq!(block(0x0000).priority(), 0);
+        assert_eq!(block(0xF3FF).priority(), 3, "only bits 8-11");
+        assert_eq!(block(0).decoded_len(), 2 * SECTOR_SIZE);
+        let a = Asset {
+            name_hash: 1,
+            alt_blocks: [7, NO_BLOCK, 9],
+            block: 12,
+            type_index: 0,
+        };
+        assert_eq!(a.level_block(0), Some(7));
+        assert_eq!(a.level_block(1), None);
+        assert_eq!(a.level_block(2), Some(9));
+        assert_eq!(a.level_block(3), Some(12));
+        assert_eq!(a.level_block(4), None);
+    }
     use crate::testutil::{SegmentKind, WadBuilder};
 
     fn payload(len: usize, seed: u8) -> Vec<u8> {

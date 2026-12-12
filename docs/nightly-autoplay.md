@@ -83,11 +83,28 @@ rule: no process named `m2-alpha*` (the Xenia launcher's exe is
 `m2-alpha-xenia.exe` for this) or `xenia*` for 3 checks a minute apart. If
 the lock or the slot stays held until the window closes, the contracts left
 are recorded as skipped. Its own m2-alpha runs at below-normal priority
-with no window.
+with no window. With two GPUs it holds one slot's lock (the legacy one,
+`gpu.lock`, if free; see `docs/game-check.md`), runs every contract with
+`--gpu <slot>`, and its slot rule counts only games on that GPU, so game
+checks can use the other GPU through the night.
 
 **Window.** `--deadline-unix` (the wrapper's `-StopAt 07:00`) is a hard
 stop: the run playing is stopped and recorded as `aborted` (not a failure),
 no new run starts with under 5 minutes left, the lock is released.
+
+## Footage and contact sheets
+
+Each contract records a frame of play every second (`--record
+0,<mission seconds>,1`). After the run, `m2-nightly` turns them into
+contact sheets, one minute to a sheet (10 by 6 tiles at a quarter size,
+each stamped `m:ss` of play), as `<id>/<id>-sheet-NNN.png`, and deletes the
+frames (`crates/m2-nightly/src/sheets.rs`).
+
+The morning re-triage checks every tile of every sheet for what the logs
+can't show (a rider on a vehicle's roof, holes in the sky, people running
+in place, the camera inside a wall), notes the contract and time, compares
+with the previous night's sheets for the same contract, and files what it
+finds (or adds it to the known-bugs issue #698).
 
 ## Issues
 

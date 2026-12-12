@@ -257,6 +257,9 @@ const LANDING_DRY: f32 = 0.3;
 /// How far (metres) short of a way out, towards her, the water must be
 /// shallow enough to stand in. Invented.
 const LANDING_WADE: f32 = 2.0;
+/// How deep the water there may be, metres (invented: about where she
+/// wades rather than swims, as the swim rule gives no depth of its own).
+const LANDING_WADE_DEEP: f32 = 0.68;
 /// Ways out she doesn't get out at before she is hopped out. Invented.
 const STRANDED_HOP: u32 = 2;
 /// A thing to blow up lower than this (metres) over the waterline is on
@@ -6153,7 +6156,7 @@ fn landing(physics: &Physics, at: Vec3, toward: Vec3, tried: &[Vec3]) -> Option<
                 // (round 32's AllCon002: 2900 tries at banks 1 m up).
                 let back = spot + (at - spot).with_y(0.0).normalize_or_zero() * LANDING_WADE;
                 let (by, _) = ground(back.x, back.z, water)?;
-                (water - by < crate::player::SWIM_STOP * 0.8).then_some(spot)
+                (water - by < LANDING_WADE_DEEP).then_some(spot)
             })
             .min_by(|a, b| a.distance(toward).total_cmp(&b.distance(toward)))
     })
@@ -6564,26 +6567,19 @@ fn gun_point(game: &Game, m: &crate::combat::Manned, target: u32, at: Vec3) -> O
 }
 
 /// The way the emplaced gun `m`'s round leaves its muzzle for `at`: a
-/// lobbed one on the lower of its arcs (as `Combat::manned_fire` fires it;
-/// 45 degrees up when out of its reach), else straight at it.
+/// lobbed one on the lower of its arcs as the ordnance step flies it (as
+/// `Combat::manned_fire` fires it; 45 degrees up when out of its reach),
+/// else straight at it.
 fn launch_dir(m: &crate::combat::Manned, at: Vec3) -> Vec3 {
     let d = at - m.pivot;
     if m.weapon.flight() != m2_engine::weapons::Flight::Lobbed {
         return d.normalize_or_zero();
     }
-    let (g, v2) = (
-        m2_engine::physics::GRAVITY,
-        m.weapon.ammo.velocity.max(1.0).powi(2),
-    );
-    let flat = d.with_y(0.0);
-    let x = flat.length().max(0.1);
-    let room = v2 * v2 - g * (g * x * x + 2.0 * d.y * v2);
-    let up = if room < 0.0 {
-        std::f32::consts::FRAC_PI_4
-    } else {
-        ((v2 - room.sqrt()) / (g * x)).atan()
-    };
-    (flat / x * up.cos() + Vec3::Y * up.sin()).normalize_or_zero()
+    let speed = m.weapon.ammo.velocity.max(1.0);
+    crate::combat::lob_round(m.pivot, at, speed, m.weapon.ammo.gravity).map_or_else(
+        || (d.with_y(0.0).normalize_or(Vec3::Z) + Vec3::Y).normalize(),
+        |v| v / speed,
+    )
 }
 
 /// An angle wrapped to -π..π.
@@ -8022,6 +8018,8 @@ mod tests {
             min_damage: 10.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         crate::combat::Manned {
             entity: 1,
@@ -8061,6 +8059,7 @@ mod tests {
                     homing: None,
                     model: None,
                     sticky: false,
+                    noise: None,
                 },
                 lock_on: None,
                 seeker: None,

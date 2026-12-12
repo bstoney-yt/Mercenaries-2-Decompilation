@@ -23,7 +23,7 @@ use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::path_follower::{self, Follower};
 use m2_engine::path_move::Mover;
 use m2_engine::world::TrafficPoint;
-use m2_engine::{Catalogue, Physics, VehicleControls, WorldIndex};
+use m2_engine::{Catalogue, Driver, Physics, VehicleControls, VehicleId, WorldIndex};
 use m2_engine::{path_search, tank_attack};
 use m2_math::glam::{Vec2, Vec3};
 
@@ -319,7 +319,8 @@ impl Traffic {
             if done {
                 // At its path's end a boat lets go of its helm and throttle
                 // (0x822A7C30); a car parks.
-                physics.drive(
+                drive_ai(
+                    physics,
                     id,
                     VehicleControls {
                         parked: !boat,
@@ -373,7 +374,8 @@ impl Traffic {
                 // opens its throttle 0.1 a m/s short of that.
                 let want = task.min(reference * 0.1309 / (off.abs() + 0.1309));
                 let speed = physics.vehicle_speed(id);
-                physics.drive(
+                drive_ai(
+                    physics,
                     id,
                     VehicleControls {
                         throttle: ((want - speed) * 0.1).clamp(-1.0, 1.0),
@@ -432,9 +434,19 @@ impl Traffic {
                 held.take(&input, ahead_gear);
                 held.controls()
             };
-            physics.drive(id, controls);
+            drive_ai(physics, id, controls);
         }
     }
+}
+
+/// Drives a vehicle an AI has the wheel of: a car goes on the 360's AI
+/// handling first, as `CarPhys_PostStep` (0x8218A6F0) puts it
+/// ([`Physics::set_driver`]).
+pub(crate) fn drive_ai(physics: &mut Physics, id: VehicleId, controls: VehicleControls) {
+    if physics.set_driver(id, Some(Driver::Ai)) {
+        eprintln!("ai handling: {id:?} on the AI handling");
+    }
+    physics.drive(id, controls);
 }
 
 /// The way on along `route`: the stretch into point `next` and those
@@ -904,6 +916,7 @@ mod tests {
             gun: 0.0,
             aims: Vec::new(),
             rolled: 0.0,
+            fake_wheels: None,
             fired: 0,
             mg_fired: 0,
             damage: 0.0,

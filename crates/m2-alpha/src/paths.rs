@@ -126,6 +126,12 @@ impl PathMoves {
         haste: Option<f32>,
         timeout: f32,
     ) {
+        // The mover's trail keeps the path's points at least √0.3 m apart
+        // ([`m2_engine::path_trail::spaced`]).
+        let (route, lap) = (
+            m2_engine::path_trail::spaced(&route),
+            m2_engine::path_trail::spaced(&lap),
+        );
         if route.is_empty() {
             return;
         }
@@ -213,7 +219,8 @@ impl PathMoves {
                 return true;
             }
             if m.next >= m.route.len() {
-                physics.drive(
+                crate::traffic::drive_ai(
+                    physics,
                     id,
                     VehicleControls {
                         parked: true,
@@ -313,7 +320,7 @@ impl PathMoves {
                 );
             }
             m.steps += 1;
-            physics.drive(id, controls);
+            crate::traffic::drive_ai(physics, id, controls);
             true
         });
     }

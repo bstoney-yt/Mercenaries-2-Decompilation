@@ -406,7 +406,9 @@ mod tests {
             start: StartDraw::FLAT,
             positional: false,
             exponent: 1.0,
+            envelope: None,
             variants: vec![(hash, stream, 1.0)],
+            variation: m2_assets::voice::Variation::Single,
         };
         let mut other = record("not_music", 3);
         other.variants = vec![(name_hash("ui_hud"), 3, 1.0)];
@@ -420,6 +422,7 @@ mod tests {
                 min_distance: 10.0,
                 max_distance: 1000.0,
                 streams: vec![(2, 1.0)],
+                variation: m2_assets::voice::Variation::Random,
             }],
             records: vec![record("", 0), record("whatever", 1), record("", 2), other],
             cues: vec![PlainCue {

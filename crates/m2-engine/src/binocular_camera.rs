@@ -35,10 +35,47 @@
 //!   controller's +0x414 is 1, inferred to be crouched) plus 0.2 m along
 //!   the horizontal look it came up with (0x824BEFC8, +0x67C..+0x684).
 //!
-//! Not ported: the depth of field it sets from the distance to what is in
-//! front of it (+0x5E0..+0x5EC), the external turn offsets (messages
-//! 0x997CAD30 and 0xE34ED4B5, from the scope's sway, into +0x614 and
-//! +0x610), and the turn added through the base camera's +0x400/+0x404.
+//! - **Depth of field** (0x824BF700, the lens's update). While her player
+//!   slot has an aim record (store 0x83657FA8), the camera's focus block
+//!   (+0x5DC..+0x5EC) is set from the distance `d` from the camera to the
+//!   record's aim point (+0x114): soft nearer than 0 (+0x5DC), sharp from
+//!   `d`/2 (+0x5E0, `d` less `d` x 0.5, 0x820D9EDC), soft from 1.5 `d`
+//!   (+0x5E4) to 3.5 `d` (+0x5E8, the far start plus 4 x the half,
+//!   0x820B7B6C) and beyond, by `0.6 + 0.4 x (zoom - min) / (max - min)`
+//!   (+0x5EC; 0x82B7D82C, 0x820F9864): the further in, the softer.
+//!   The aim point is where the slot's view ray last hit (0x8243B250,
+//!   which 0x824386F0 hands +0x114): a ray from the active camera along
+//!   its forward out to 200 m (0x820B7FB4; mask 0x223F6FDA), queued and
+//!   read the next frame, the point kept when it hits nothing
+//!   ([`BinocularCamera::aim_hit`]). Inferred: the five are, in order,
+//!   the view's focus block as the scripts' `SetFocusParams` gives it
+//!   (the camera's own default (0, 0.1, 100, 300, 0.3) sits in the same
+//!   order), and the block is the camera's own until the first hit.
+//!
+//! - **A gun's scope.** Raised, the same state takes the scope's
+//!   `WeaponScope` record (store 0x83652890: `MinZoomLevel`,
+//!   `MaxZoomLevel`, `ZoomMultiplier`, `StartingZoom`, `bContinuous`,
+//!   0x824366CC) and marks itself a sniper's (+0x11). Each update of a
+//!   sniper's (0x82442D00) hands the camera the holder's two aim offsets
+//!   (her `RTHuman` record, store 0x83657304: +0x28 as message 0x997CAD30
+//!   into +0x614, the pitch's, and +0x2C as 0xE34ED4B5 into +0x610, the
+//!   yaw's). They turn only the view drawn ([`BinocularCamera::offset`]):
+//!   the pitch's held to the limits, the yaw's dropped onto the edge it
+//!   pushes at when the turn so far plus it is over the limit.
+//! - **A shot's kick.** Each round her gun fires (0x82283A10) posts
+//!   message 0xD2E200D7 with 1.0; the camera's handler (0x824BE280, kind 4
+//!   only: this camera) draws `r` in 0..1 and adds
+//!   `(r - 0.5) x 0.3 x 0.025` to its pending yaw (+0x400) and
+//!   `0.00375` up to its pending pitch (+0x404) (0x820BAF0C, 0x82DE8C38,
+//!   0x820F8EC0); the next update adds them to the view's yaw and pitch
+//!   outright, with no limit and not counted in the turn so far
+//!   ([`BinocularCamera::kick`]).
+//!
+//! Not ported: who writes the `RTHuman` aim offsets (+0x28, +0x2C; the
+//! gun's fire 0x8227F958 reads them, no writer found among the record's
+//! users), so the port hands 0; the kick's two other sums (+0x4A4, +0x498)
+//! are not read by this camera's update. Inferred: the kick's `r` is the
+//! port's own draw (the 360's is its shared random stream 1).
 
 use m2_math::glam::Vec3;
 
@@ -60,6 +97,23 @@ pub const EYE_HEIGHT: [f32; 2] = [2.0, 1.0];
 pub const EYE_AHEAD: f32 = 0.2;
 /// A stepped zoom covers its step in a quarter second (0x820B7B6C, 4).
 pub const STEP_SPEED: f32 = 4.0;
+/// The depth of field's half spread about the aim point, a share of its
+/// distance (0x820D9EDC).
+pub const FOCUS_SPREAD: f32 = 0.5;
+/// How far past the far start the far end lies, in half spreads
+/// (0x820B7B6C).
+pub const FOCUS_FAR_REACH: f32 = 4.0;
+/// The depth of field's amount at the least zoom, and what the most adds
+/// (0x82B7D82C, 0x820F9864).
+pub const FOCUS_AMOUNT: (f32, f32) = (0.6, 0.4);
+/// How far the slot's view ray reaches, metres (0x820B7FB4).
+pub const AIM_RANGE: f32 = 200.0;
+/// A shot's kick: the yaw spread about the middle of the draw, its share
+/// as a turn, and the pitch's turn, radians (0x820BAF0C, 0x82DE8C38,
+/// 0x820F8EC0).
+pub const KICK_YAW_SPREAD: f32 = 0.3;
+pub const KICK_YAW_SHARE: f32 = 0.025;
+pub const KICK_PITCH: f32 = 0.003_75;
 
 /// A zoom's range and how it moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +201,15 @@ pub struct BinocularCamera {
     /// The stick's look, and its eased values.
     pub input: [f32; 2],
     pub eased: [Inertia3; 2],
+    /// The slot's aim point (+0x114): where its view ray last hit.
+    pub aim_point: Option<Vec3>,
+    /// The focus block (+0x5DC..+0x5EC): near start and end, far start and
+    /// end, amount ([`crate::camera_focus`]).
+    pub focus: [f32; 5],
+    /// The pending turn the next step adds, yaw and pitch (+0x400, +0x404).
+    pub turn: [f32; 2],
+    /// The view-only offsets, yaw and pitch (+0x610, +0x614).
+    pub offset: [f32; 2],
 }
 
 impl BinocularCamera {
@@ -164,7 +227,50 @@ impl BinocularCamera {
             turned: 0.0,
             input: [0.0; 2],
             eased: [Inertia3::default(); 2],
+            aim_point: None,
+            focus: crate::camera_focus::OWN,
+            turn: [0.0; 2],
+            offset: [0.0; 2],
         }
+    }
+
+    /// A round fired through it (0x824BE280 on message 0xD2E200D7 with
+    /// 1.0), `r` a draw in 0..1.
+    pub fn kick(&mut self, r: f32) {
+        self.turn[0] += (r - 0.5) * KICK_YAW_SPREAD * KICK_YAW_SHARE;
+        self.turn[1] += KICK_PITCH;
+    }
+
+    /// The view ray's result from the frame before (0x8243B250): `hit`
+    /// the point it struck, `None` when it struck nothing within
+    /// [`AIM_RANGE`] (the point is kept).
+    pub fn aim_hit(&mut self, hit: Option<Vec3>) {
+        if hit.is_some() {
+            self.aim_point = hit;
+        }
+    }
+
+    /// The lens's update (0x824BF700) for the camera at `eye`: the depth
+    /// of field from the distance to the aim point, if there is one.
+    pub fn update_focus(&mut self, eye: Vec3) {
+        let Some(at) = self.aim_point else {
+            return;
+        };
+        let d = eye.distance(at);
+        let half = d * FOCUS_SPREAD;
+        let span = self.params.max - self.params.min;
+        let share = if span != 0.0 {
+            (self.zoom - self.params.min) / span
+        } else {
+            0.0
+        };
+        self.focus = [
+            0.0,
+            d - half,
+            d + half,
+            d + half + half * FOCUS_FAR_REACH,
+            share * FOCUS_AMOUNT.1 + FOCUS_AMOUNT.0,
+        ];
     }
 
     /// A stepped zoom, in (`dir` > 0) or out, unless one is under way or
@@ -184,6 +290,10 @@ impl BinocularCamera {
 
     /// A step of `dt` seconds (0x824BF3E0).
     pub fn step(&mut self, dt: f32) {
+        // The pending turn first, outright.
+        let [yaw, pitch] = std::mem::take(&mut self.turn);
+        self.pitch += pitch;
+        self.yaw += yaw;
         self.eased[0].step(self.input[0], &LOOK_KEEP, dt);
         self.eased[1].step(self.input[1], &LOOK_KEEP, dt);
         let pitch_turn = self.eased[1].value / self.zoom * dt;
@@ -221,10 +331,27 @@ impl BinocularCamera {
         fov / self.zoom.max(1e-4)
     }
 
+    /// The view's yaw and pitch with the view-only offsets on (0x824BF3E0).
+    pub fn view_angles(&self) -> (f32, f32) {
+        let [dy, dp] = self.offset;
+        let pitch = if dp != 0.0 {
+            (self.pitch + dp).clamp(PITCH_LIMITS.0, PITCH_LIMITS.1)
+        } else {
+            self.pitch
+        };
+        let yaw = if dy == 0.0 || (self.turned + dy).abs() <= YAW_LIMIT {
+            self.yaw + dy
+        } else {
+            wrap(self.entry_yaw + YAW_LIMIT.copysign(dy))
+        };
+        (yaw, pitch)
+    }
+
     /// Which way it looks.
     pub fn forward(&self) -> Vec3 {
-        let (sy, cy) = self.yaw.sin_cos();
-        let (sp, cp) = self.pitch.sin_cos();
+        let (yaw, pitch) = self.view_angles();
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
         Vec3::new(sy * cp, sp, cy * cp)
     }
 
@@ -334,5 +461,55 @@ mod tests {
         let c = BinocularCamera::start(BINOCULARS, 0.0, 0.0);
         assert_eq!(c.eye(Vec3::ZERO, false), Vec3::new(0.0, 2.0, 0.2));
         assert_eq!(c.eye(Vec3::ZERO, true), Vec3::new(0.0, 1.0, 0.2));
+    }
+
+    #[test]
+    fn the_focus_closes_round_what_the_view_ray_hit() {
+        let mut c = BinocularCamera::start(BINOCULARS, 0.0, 0.0);
+        // No hit yet: the camera's own focus.
+        c.update_focus(Vec3::ZERO);
+        assert_eq!(c.focus, crate::camera_focus::OWN);
+        // A wall 40 m off at the least zoom: sharp from 20 m, soft from
+        // 60 m to 140 m, by 0.6.
+        c.aim_hit(Some(Vec3::new(0.0, 0.0, 40.0)));
+        c.update_focus(Vec3::ZERO);
+        assert_eq!(c.focus, [0.0, 20.0, 60.0, 140.0, 0.6]);
+        // Nothing hit: the point is kept. All the way in: by 1.
+        c.aim_hit(None);
+        c.zoom = BINOCULARS.max;
+        c.update_focus(Vec3::ZERO);
+        assert_eq!(c.focus, [0.0, 20.0, 60.0, 140.0, 1.0]);
+        // Half way: by 0.8.
+        c.zoom = 4.5;
+        c.update_focus(Vec3::ZERO);
+        assert!((c.focus[4] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_shot_through_it_kicks_the_view_up_once() {
+        let mut c = BinocularCamera::start(BINOCULARS, 0.0, 0.0);
+        // The middle of the draw: straight up 0.00375 rad, on the next
+        // step and only then.
+        c.kick(0.5);
+        assert_eq!(c.pitch, 0.0);
+        c.step(TICK);
+        assert!((c.pitch - KICK_PITCH).abs() < 1e-7 && c.yaw == 0.0);
+        c.step(TICK);
+        assert!((c.pitch - KICK_PITCH).abs() < 1e-7);
+        // The draw's end: 0.00375 rad of yaw, the most either way.
+        c.kick(1.0);
+        c.step(TICK);
+        assert!((c.yaw - 0.003_75).abs() < 1e-7, "{}", c.yaw);
+    }
+
+    #[test]
+    fn the_offsets_turn_only_the_view_and_stop_at_its_edge() {
+        let mut c = BinocularCamera::start(BINOCULARS, 0.0, 0.0);
+        c.offset = [0.2, 0.1];
+        assert_eq!(c.view_angles(), (0.2, 0.1));
+        assert_eq!((c.yaw, c.pitch), (0.0, 0.0));
+        // Past the limit, the edge it pushes at; the pitch held.
+        c.offset = [-2.0, 5.0];
+        assert_eq!(c.view_angles(), (-YAW_LIMIT, PITCH_LIMITS.1));
     }
 }

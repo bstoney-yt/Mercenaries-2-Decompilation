@@ -277,10 +277,21 @@ impl Aim {
     }
 }
 
-/// Fire is held on the spot this long to lase it (seconds; invented: the
-/// laser's script takes the point the engine hands it, `LaserFinished`,
-/// and says nothing of how long).
-pub const LASE_TIME: f32 = 1.5;
+/// The laser locks after it has been on this long (seconds).
+///
+/// From the 360 code (round 64, `docs/fidelity/support-strikes.md`;
+/// `LaserDesignator_Update` 0x823911F0 under `Gun_Update` 0x8227F958):
+/// the laser is on while fire is held with a valid aim; turning on sets
+/// the timer to 0 and it adds the frame time while on. On the frame it
+/// first reaches 1.0 (0x820BAEE8) the designator's callback (the one
+/// `Airstrike.EquipDesignator` stored: the laser item's `LaserFinished`)
+/// runs once with the target object. Moving the beam does not reset the
+/// timer; only turning the laser off and on does. Each frame on, the
+/// target object goes to the beam's end (`Gun_UpdateTargetMarker`
+/// 0x82391090), before the lock and after it; turned off after the lock,
+/// the designator is taken from her (`Designator_Remove`) and the target
+/// let go.
+pub const LASE_TIME: f32 = 1.0;
 
 /// A support item she holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,8 +466,15 @@ pub struct Support {
     /// scripts to call in.
     pub call_in: Option<String>,
     /// Where an aimed designator came down: its template and the spot
-    /// (on the ground she stands on, for the satellite's).
+    /// (on the ground she stands on, for the satellite's). For the laser,
+    /// the lock: the spot is the beam's end as it locks.
     pub designated: Option<(&'static str, Vec3)>,
+    /// The laser is on this tick, its beam ending here: the target object
+    /// goes there ([`LASE_TIME`]).
+    pub beam: Option<Vec3>,
+    /// The laser was turned off after its lock this tick: the target is
+    /// let go.
+    pub laser_released: bool,
     /// The satellite view and its wheel under way are for a designator the
     /// scripts handed her: its confirmed spot goes back to them
     /// ([`designated`](Self::designated)), and their item's own script
@@ -693,6 +711,8 @@ impl Support {
 
     /// One tick of `dt` seconds with her at `her`.
     pub fn step(&mut self, call: Call, her: Vec3, dt: f32) {
+        self.beam = None;
+        self.laser_released = false;
         self.landed.clear();
         self.posts.clear();
         self.cues.clear();
@@ -783,16 +803,27 @@ impl Support {
                 open,
                 held,
             } => match (call.fire, call.aim_at) {
-                (true, Some(p)) if held + dt >= LASE_TIME => {
-                    self.designated = Some((Aim::Laser.designator(), p));
+                // On: the target object on the beam's end, the timer
+                // running; the lock on the frame it first reaches its
+                // time, after which the laser may stay on.
+                (true, Some(p)) => {
+                    self.beam = Some(p);
+                    if held < LASE_TIME && held + dt >= LASE_TIME {
+                        self.designated = Some((Aim::Laser.designator(), p));
+                    }
+                    Phase::Designating {
+                        aim: Aim::Laser,
+                        at: Vec2::new(p.x, p.z),
+                        open: open + dt,
+                        held: held + dt,
+                    }
+                }
+                // Off after the lock: the designator is put away.
+                _ if held >= LASE_TIME => {
+                    self.laser_released = true;
                     Phase::Idle
                 }
-                (true, Some(p)) => Phase::Designating {
-                    aim: Aim::Laser,
-                    at: Vec2::new(p.x, p.z),
-                    open: open + dt,
-                    held: held + dt,
-                },
+                // Off before it: the next press starts from 0.
                 _ => Phase::Designating {
                     aim: Aim::Laser,
                     at,
@@ -1612,7 +1643,56 @@ mod tests {
             "{ticks}"
         );
         assert_eq!(s.designated, Some(("Laser Designator", spot)));
+        assert_eq!(s.beam, Some(spot));
+        // After the lock the laser stays on, its beam moving on (the
+        // target object goes with it); the lock is not made again.
+        s.designated = None;
+        let moved = spot + Vec3::new(5.0, 0.0, -3.0);
+        for _ in 0..30 {
+            step(
+                &mut s,
+                Call {
+                    aim_at: Some(moved),
+                    ..lase
+                },
+                her,
+                &mut posts,
+            );
+        }
+        assert_eq!(s.beam, Some(moved));
+        assert_eq!(s.designated, None);
+        assert!(s.lasing());
+        // Let go after it: the target is let go and the designator put
+        // away.
+        step(&mut s, Call::default(), her, &mut posts);
+        assert!(s.laser_released && s.beam.is_none());
         assert_eq!(s.phase, Phase::Idle);
+    }
+
+    // 0x823911F0: moving the beam doesn't reset the timer; the lock comes
+    // on the 60th tick at 60 Hz.
+    #[test]
+    fn the_laser_locks_after_one_second_on_however_the_beam_moves() {
+        let her = Vec3::ZERO;
+        let mut s = Support::default();
+        assert!(s.equip("Laser Designator"));
+        let mut ticks = 0;
+        while s.designated.is_none() && ticks < 200 {
+            let x = ticks as f32 * 0.7;
+            let lase = Call {
+                fire: true,
+                aim_at: Some(Vec3::new(x, 0.0, 30.0 - x)),
+                ..Call::default()
+            };
+            s.step(lase, her, 1.0 / 60.0);
+            ticks += 1;
+        }
+        assert!((59..=61).contains(&ticks), "{ticks}");
+        let x = (ticks - 1) as f32 * 0.7;
+        assert_eq!(
+            s.designated,
+            Some(("Laser Designator", Vec3::new(x, 0.0, 30.0 - x)))
+        );
     }
 
     #[test]

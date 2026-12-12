@@ -79,6 +79,16 @@ pub const RAGDOLL_SYSTEM: u32 = RAGDOLL;
 pub const HIPS: u32 = 0x24c5_009c;
 pub const CHEST: u32 = 0x4c77_33ed;
 
+/// The small link between the hips and the chest. The asset gives it no
+/// mass, which would make its Havok body a fixed one, so the 360's
+/// ragdoll builder (0x8218F980) looks it up by this name and sets its
+/// mass to [`SPINE_LINK_MASS`] before the ragdoll goes into the world.
+pub const SPINE_LINK: u32 = 0x66a2_6cff;
+
+/// The spine link's mass, kilograms (from the 360 code: 0x8218F980's
+/// call through the body's motion, `20.0` at 0x820BB204).
+pub const SPINE_LINK_MASS: f32 = 20.0;
+
 /// One rigid body of the ragdoll, on one of the model's nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RagdollBone {
@@ -101,6 +111,18 @@ pub struct RagdollBone {
     /// `HIER` transforms composed, column-major): the space the joints'
     /// axes are given in. Identity where read without the model.
     pub bind: [f32; 16],
+}
+
+impl RagdollBone {
+    /// The mass its body is built with, kilograms: the asset's, except
+    /// the [`SPINE_LINK`]'s, which the game sets to [`SPINE_LINK_MASS`].
+    pub fn built_mass(&self) -> f32 {
+        if self.node_hash == SPINE_LINK {
+            SPINE_LINK_MASS
+        } else {
+            self.mass
+        }
+    }
 }
 
 /// A bone's collision shape.
@@ -248,9 +270,15 @@ impl HumanRagdoll {
         Ok(r)
     }
 
-    /// The whole body's mass, kilograms.
+    /// The whole body's mass, kilograms, as the asset has it.
     pub fn mass(&self) -> f32 {
         self.bones.iter().map(|b| b.mass).sum()
+    }
+
+    /// The whole body's mass once built, kilograms: each bone's
+    /// [`RagdollBone::built_mass`].
+    pub fn built_mass(&self) -> f32 {
+        self.bones.iter().map(RagdollBone::built_mass).sum()
     }
 
     /// The bone on the node of name hash `node`.
@@ -379,6 +407,16 @@ mod tests {
                 .collect(),
             constraints: vec![constraint(2, 0, RAGDOLL_JOINT), constraint(4, 2, HINGE)],
         }
+    }
+
+    #[test]
+    fn the_spine_link_is_built_at_twenty_kilograms() {
+        let mut r = HumanRagdoll::from_physics(&leg()).unwrap();
+        r.bones[1].mass = 0.0;
+        r.bones[1].node_hash = SPINE_LINK;
+        assert_eq!(r.bones[1].built_mass(), SPINE_LINK_MASS);
+        assert_eq!(r.bones[0].built_mass(), r.bones[0].mass);
+        assert!((r.built_mass() - (r.mass() + 20.0)).abs() < 1e-4);
     }
 
     #[test]
