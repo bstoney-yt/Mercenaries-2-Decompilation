@@ -3918,7 +3918,6 @@ impl Npc {
         boarded: &mut Vec<(Option<u32>, usize, Option<&'static str>)>,
     ) {
         use m2_engine::ai_goals::GoalKind;
-        use m2_engine::ai_plan::State;
         use m2_engine::ai_plan_run::{Ended, PlanRun};
         let acting = self.goals.acting().map(|g| (g.kind, g.target));
         if acting != self.plan_for {
@@ -3934,22 +3933,14 @@ impl Npc {
             return;
         };
         if self.plan.is_none() {
-            let speed = self.character.velocity.with_y(0.0).length();
-            let now = State::default()
-                .with(5, true)
-                .with(1, true)
-                .with(47, true)
-                .with(44, true)
-                .with(58, true)
-                .with(6, false)
-                .with(7, false)
-                .with(8, false)
-                .with(9, false)
-                .with(10, false)
-                .with(25, false)
-                .with(21, speed < STOPPED_BELOW);
-            let goal = State::default().with(35, true);
-            match m2_engine::ai_plan::plan(now, goal) {
+            // From his own state (0x822E97F0) to the controls of the
+            // vehicle (bit 10, the `Board` request's goal): `Plan_Create`
+            // forces run, stop and board for someone on foot (0x822EB0E0).
+            // Inferred: a `drive` goal asks the controls first; the
+            // pursuit's drivers take it from there once he is in.
+            let now = m2_engine::ai_plan::world_state(&self.plan_person());
+            let goal = m2_engine::ai_plan::Request::Board.goal();
+            match m2_engine::ai_plan::plan_for(now, goal, &[]) {
                 Some((steps, cost)) => {
                     eprintln!(
                         "minds: person {} plans {} (cost {cost:.1}) to take vehicle {index}",
@@ -3978,6 +3969,32 @@ impl Npc {
                 eprintln!("minds: person {}'s plan ends: {end:?}", self.uid);
                 self.board_to = None;
             }
+        }
+    }
+
+    /// What the planner's world state is built from for him
+    /// (`Mind_BuildWorldState` 0x822E97F0, [`m2_engine::ai_plan::world_state`]):
+    /// on foot (a soldier in a seat plans no chase here), his stance as his
+    /// body is set, his speed on the ground, and for the chase the records
+    /// a `drive` goal gives him: a target (bit 44), a vehicle to board (47)
+    /// and the target getting away (58). Inferred: the weapon flag (14,
+    /// record flag 0x800, meaning open) is off.
+    fn plan_person(&self) -> m2_engine::ai_plan::Person {
+        use m2_engine::ai_plan::{Person, Stance};
+        Person {
+            stance: if self.rig.prone {
+                Stance::Prone
+            } else if self.rig.crouched {
+                Stance::Crouched
+            } else {
+                Stance::Upright
+            },
+            seat: m2_engine::ai_plan::seat::ON_FOOT,
+            speed: self.character.velocity.with_y(0.0).length(),
+            target: true,
+            records: [false, false, true],
+            getting_away: true,
+            ..Person::default()
         }
     }
 
@@ -4890,7 +4907,9 @@ impl Npc {
         let low = match self.mover.map(|m| m.stance) {
             _ if holding_cover && cover_idle.is_some() => cover_idle,
             Some(MoverStance::Crouch) => None,
-            Some(MoverStance::Low) if self.fire_cycle.burst > 0.0 => clips.prone_fire.or(clips.stances[1]),
+            Some(MoverStance::Low) if self.fire_cycle.burst > 0.0 => {
+                clips.prone_fire.or(clips.stances[1])
+            }
             Some(MoverStance::Low) => clips.stances[1],
             _ => None,
         }
@@ -13219,6 +13238,23 @@ pub(crate) mod tests {
     // 10 m from the soldier on to her. He takes `drive` (9.6), plans run,
     // stop, board, pursue, runs to its entrance and boards it; with the
     // jeep gone from the usable list his plan's abort test ends it.
+    // His chase plan is built from his own state (0x822E97F0) toward the
+    // controls, with run, stop and board forced (0x822EB0E0): even when
+    // he is already stopped, he plans the stop (before: run and board,
+    // from a hand-made state).
+    #[test]
+    fn a_soldier_plans_run_stop_board_from_his_own_state() {
+        let post = Brain::Post { facing: 0.0 };
+        let n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+        let now = m2_engine::ai_plan::world_state(&n.plan_person());
+        let goal = m2_engine::ai_plan::Request::Board.goal();
+        let (steps, _) = m2_engine::ai_plan::plan_for(now, goal, &[]).unwrap();
+        let names: Vec<_> = steps.iter().map(|t| t.name).collect();
+        assert_eq!(names, ["HumanRun", "HumanStop", "HumanBoard"]);
+        // As [`Npc::run_plan`] logs it (the game check's pass line).
+        assert_eq!(names.join(" > "), "HumanRun > HumanStop > HumanBoard");
+    }
+
     #[test]
     fn a_soldier_runs_to_a_vehicle_and_boards_it_to_chase_her() {
         let physics = ground();
