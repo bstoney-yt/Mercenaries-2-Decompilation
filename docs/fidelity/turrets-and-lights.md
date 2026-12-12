@@ -65,7 +65,12 @@ by `Turret_Create` (see [usables.md](usables.md)).
   box less **10 m**, with its height held to **±990 m**
   (`Hib_SanitizeXform` 0x8227A028). A rotation whose length is more than
   0.1 off 1 is reset to none.
-- The port: turrets turn straight to their aim with no sweep test; its
+- The port (2026-12-09): her vehicle's main turret picks its way round
+  as `Turret_PickTurnWay` does (`m2_engine::turret_way`), the arcs
+  tested against the world's fixed bodies with her gun's present pitch
+  for both ends (inferred) and the hull's tilt ignored (inferred);
+  material 0x2003 is not kept, so nothing is let through. Before that
+  turrets turned straight to their aim with no sweep test. Its
   lamps light the brake lamps while braking and the reversing lamps while
   rolling backwards faster than 0.3 m/s (`scene.rs`, Inferred), not from
   reverse gear and X.
@@ -81,6 +86,7 @@ motor on, 0x4 blocked).
   the chain (`Turret_SetChainFlag` 0x82273BE8). When locked it turns on
   the motor of the turret that drives each bone (`Turret_MotorOnForBone`
   0x822742D0, `Turret_SetMotor` 0x82274420).
+- How fast a turret turns and tilts each frame: [vehicle-weapons.md](vehicle-weapons.md).
 - `Turret_DriveBones` 0x82272688 turns the yaw and pitch bones by the
   angles about each bone's axis (VMX code, partly undecompiled).
 - `Turret_ReleaseConstraints` 0x822737C8 and

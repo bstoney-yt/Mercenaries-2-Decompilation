@@ -91,6 +91,7 @@ pub(crate) fn install(
             Some(Value::Integer(i)) => *i as f32,
             _ => return values([Value::Nil]),
         };
+        w.misc.shadow_base_distance = Some(d);
         w.commands.push(Command::ShadowBaseDistance(d));
         values([])
     })?;

@@ -313,8 +313,20 @@ pub struct Templates {
     pub stimulus_modifiers: HashMap<String, crate::ai::StimulusModifier>,
     /// Templates' `Stimulus` `Audibility`, by lower-case name.
     pub audibilities: HashMap<String, f32>,
+    /// Templates' `FactionValue`, by lower-case name: what a deed against
+    /// one of them counts ([`crate::infractions`]).
+    pub faction_values: HashMap<String, f32>,
+    /// Templates' chatter tables, by lower-case name
+    /// ([`crate::chatter_lines::chatter_sets`]).
+    pub chatter_of: HashMap<String, u32>,
+    /// The chatter tables they name, by asset hash.
+    pub chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable>,
     /// How much those with `Health` take, by id.
     pub durability: HashMap<u32, crate::durability::Durability>,
+    /// The fire templates (`Ignitor`), by id ([`crate::fire`]).
+    pub fires: HashMap<u32, crate::fire::FireTemplate>,
+    /// The templates with `Flammable`.
+    pub flammable: HashSet<u32>,
     /// The blasts of those with `Explosive`, by id.
     pub explosions: HashMap<u32, crate::durability::Explosion>,
     /// The compiled script (`ObjectScript`) of every template that runs
@@ -344,12 +356,41 @@ pub struct Templates {
     pub connect_points: HashMap<u32, Vec<crate::winch::ConnectPoint>>,
     /// Each template's `_CarWheel`s, by id ([`crate::tuning::car_wheels`]).
     pub car_wheels: HashMap<u32, Vec<crate::tuning::CarWheel>>,
+    /// Each template's `BoneCtrlFakeWheel`s, by id ([`crate::fake_wheel`]).
+    pub fake_wheels: HashMap<u32, Vec<crate::fake_wheel::FakeWheelRecord>>,
     /// The emitter each `EffectModel` template draws as a model, by its
     /// name hash.
     pub effect_models: HashMap<u32, crate::vehicle_parts::ModelEmitter>,
     /// How near a player wakes each template that says so, by id: its
     /// `HibernationControl` `Distance` ([`crate::population::hibernation`]).
     pub hibernation: HashMap<u32, f32>,
+    /// The radius each template's AI is anchored within about where it
+    /// is made, by id: its `Anchor` `AnchorDist`
+    /// ([`crate::population::anchor_dists`]).
+    pub anchors: HashMap<u32, f32>,
+    /// Each template's `AnchorResetDist`, by id
+    /// ([`crate::population::anchor_resets`]).
+    pub anchor_resets: HashMap<u32, f32>,
+    /// Each template's quality distances, by id, for those with a
+    /// `HibernationControl` ([`crate::population::quality_distances`]).
+    pub quality: HashMap<u32, crate::population::QualityDistances>,
+    /// Each template's `OSMParameter` names, by id: the `CreateObject`
+    /// keys its objects resolve ([`crate::part_runner::create_keys`]).
+    pub create_keys: HashMap<u32, Vec<(u32, u32)>>,
+    /// Each template's `_DebrisPhysics` `Mass` (kg) where it gives one
+    /// (above 0; -1 is none), by its name hash: what a part sent off as
+    /// that template weighs (0x823FD540 -> 0x8218B728).
+    pub debris_masses: HashMap<u32, f32>,
+    /// [`explosion_fudges`](Self::explosion_fudges) by name hash: how
+    /// hard a blast pushes a part sent off as that template.
+    pub debris_fudges: HashMap<u32, f32>,
+    /// Each template's `Crusher` `DamageModifier`
+    /// ([`crate::crush::crusher_modifiers`]), by id and by name hash: what
+    /// a loose piece going as that template does to what it lands on.
+    pub crushers: (HashMap<u32, f32>, HashMap<u32, f32>),
+    /// Every template's name hash: a `CreateObject` key an object has no
+    /// `OSMParameter` for names a template by these.
+    pub name_hashes: std::sync::Arc<std::collections::HashSet<u32>>,
     /// Each hero template's grappling hook, by id ([`crate::grapple`]).
     pub grapple: HashMap<u32, crate::grapple::Grapple>,
     /// Where each template's entrances are got in by (`DriverHatch`), by
@@ -396,6 +437,10 @@ pub struct Templates {
     /// `AMX30_RUIN`), each with the model of its intact twin, whose
     /// `Health` is not 0 (round EC).
     pub ruined: HashSet<u32>,
+    /// The templates labelled `tree` (a `Label` record whose name is
+    /// 0x71246D6D), by id: what a landing spot's upper clearance check
+    /// passes through ([`crate::heli_land`]).
+    pub trees: HashSet<u32>,
     /// Each template's `Health`, by id, where it has one.
     pub health: HashMap<u32, f32>,
     /// Each person template's walk, run and sprint speeds, by id
@@ -404,6 +449,9 @@ pub struct Templates {
     /// Each person template's swimming speeds (walk, jog, run, sprint), by
     /// id ([`crate::tuning::human_swim_speeds`]).
     pub swim_speeds: HashMap<u32, [f32; 4]>,
+    /// Each person template's carry paces (walk, jog), by id
+    /// ([`crate::tuning::human_carry_paces`]).
+    pub carry_paces: HashMap<u32, [f32; 2]>,
     /// Each person template's jump, gravity, turn and paces, by id
     /// ([`crate::tuning::human_motion`]).
     pub human_motion: HashMap<u32, crate::on_foot::HumanMotion>,
@@ -420,7 +468,7 @@ pub struct Templates {
     pub face_actors: HashMap<u32, u32>,
     /// Each item template's camera row's inputs, by id
     /// ([`crate::tuning::camera_modifiers`]).
-    pub camera_modifiers: HashMap<u32, (u32, f32)>,
+    pub camera_modifiers: HashMap<u32, (u32, f32, usize)>,
     /// Each template's turret camera, by id
     /// ([`crate::tuning::turret_cameras`]).
     pub turret_cameras: HashMap<u32, crate::pad_camera::TurretLookTuning>,
@@ -453,6 +501,9 @@ pub struct Templates {
     /// Each template's gravity scale where it gives one, by id
     /// ([`crate::durability::gravity_scales`]).
     pub gravity_scales: HashMap<u32, f32>,
+    /// Each template's `BoneCtrlWind` bones and angles, by id
+    /// ([`crate::wind_sway::templates`]).
+    pub wind: HashMap<u32, Vec<(u32, f32)>>,
     /// What each projectile does where it lands, by id
     /// ([`crate::durability::projectiles`]).
     pub projectiles: HashMap<u32, crate::durability::Projectile>,
@@ -468,6 +519,13 @@ pub struct Templates {
     pub fake_masses: HashMap<u32, crate::durability::FakeMass>,
     /// The game's damage table, if found.
     pub damage: Option<DamageTable>,
+    /// The `DamageKey` people's templates give (name hash; 0 for none):
+    /// the damage table's column a prop a person bumps into takes
+    /// ([`crate::durability::person_key`]).
+    pub person_key: u32,
+    /// Each template's `DamageKey` (name hash), by id, where it names one
+    /// ([`crate::durability::damage_keys`]).
+    pub damage_keys: HashMap<u32, u32>,
     /// The particle and sound tables ([`crate::tuning::KeyTable`]).
     pub particle_table: Option<crate::tuning::KeyTable>,
     /// The decal table and the surface-by-damage table of decal keys
@@ -617,6 +675,7 @@ impl Templates {
             launcher: self.launcher_of(id),
             cycle: None,
             path_count: 0,
+            rules: None,
         })
     }
 
@@ -714,6 +773,14 @@ impl Templates {
             .find_map(|id| self.swim_speeds.get(id).copied())
     }
 
+    /// Template `name`'s `CarryWalkSpeed` and `CarryJogSpeed`, whatever
+    /// its case.
+    pub fn carry_paces(&self, name: &str) -> Option<[f32; 2]> {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.carry_paces.get(id).copied())
+    }
+
     /// Template `name`'s `TossGetupSeconds`, whatever its case.
     pub fn toss_getup_seconds(&self, name: &str) -> Option<f32> {
         self.ids(name)
@@ -749,9 +816,17 @@ impl Templates {
     /// ([`crate::pad_camera::camera_row`]), whatever its case.
     pub fn camera_row(&self, name: &str) -> Option<usize> {
         self.ids(name).iter().find_map(|id| {
-            let &(category, yaw) = self.camera_modifiers.get(id)?;
+            let &(category, yaw, _) = self.camera_modifiers.get(id)?;
             Some(crate::pad_camera::camera_row(category, yaw))
         })
+    }
+
+    /// Item template `name`'s aim-assist set
+    /// ([`crate::aim_assist::pick`]), whatever its case.
+    pub fn aim_assist_set(&self, name: &str) -> Option<usize> {
+        self.ids(name)
+            .iter()
+            .find_map(|id| Some(self.camera_modifiers.get(id)?.2))
     }
 
     pub fn face_actor(&self, name: &str) -> Option<u32> {
@@ -853,6 +928,23 @@ impl Templates {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// The `BoneCtrlFakeWheel`s of template `name` (an object's own), else
+    /// of the lowest id of `model`'s templates that have them.
+    pub fn fake_wheels_for(&self, name: &str, model: u32) -> &[crate::fake_wheel::FakeWheelRecord] {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.fake_wheels.get(id))
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.fake_wheels.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.fake_wheels.get(&id))
+            })
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The `ConnectPoint`s of template `name` (an object's own), else of
     /// the lowest id of `model`'s templates that have them.
     pub fn connect_points_for(&self, name: &str, model: u32) -> &[crate::winch::ConnectPoint] {
@@ -891,6 +983,42 @@ impl Templates {
             .or_else(|| self.tuning_for_model(model))
     }
 
+    /// The `HibernationControl` `Distance` of template `name` (a vehicle's
+    /// own), else of the lowest id of `model`'s templates that have one,
+    /// else [`crate::population::HIBERNATION_DEFAULT`]. The island's
+    /// vehicle templates give 100 to 400 m, most 200 or 250.
+    pub fn hibernation_for(&self, name: &str, model: u32) -> f32 {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.hibernation.get(id).copied())
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.hibernation.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.hibernation.get(&id).copied())
+            })
+            .unwrap_or(crate::population::HIBERNATION_DEFAULT)
+    }
+
+    /// The quality distances of template `name` (a vehicle's own), else of
+    /// the lowest id of `model`'s templates that have them, else the
+    /// defaults, as [`Self::hibernation_for`] finds the `Distance`.
+    pub fn quality_for(&self, name: &str, model: u32) -> crate::population::QualityDistances {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.quality.get(id).copied())
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.quality.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.quality.get(&id).copied())
+            })
+            .unwrap_or_default()
+    }
     /// The exhausts of template `name` (a vehicle's own), else of the
     /// lowest id of `model`'s templates that have them.
     pub fn exhausts_for(&self, name: &str, model: u32) -> &[crate::vehicle_parts::Exhaust] {
@@ -1191,6 +1319,19 @@ impl Templates {
                 .and_then(|d| crate::decals::DecalKeys::parse(&d))
                 .filter(|k| k.kind == 5)
         });
+        let chatter_of = crate::chatter_lines::chatter_sets(&db);
+        let chatter_tables: HashMap<u32, m2_assets::chatter::ChatterTable> = chatter_of
+            .values()
+            .copied()
+            .collect::<HashSet<u32>>()
+            .into_iter()
+            .filter_map(|h| {
+                let data = source
+                    .asset(h, m2_assets::chatter::CHATTER_TABLE_TYPE)
+                    .ok()?;
+                Some((h, m2_assets::chatter::ChatterTable::parse(&data).ok()?))
+            })
+            .collect();
         let model_of = db.hashes("ModelName");
         let engines = engine_banks(&db);
         let mut kinds: HashMap<u32, VehicleKind> = HashMap::new();
@@ -1256,6 +1397,33 @@ impl Templates {
                 .collect(),
             infos,
             piece_masses: crate::durability::piece_masses(&db, &names),
+            create_keys: crate::part_runner::create_keys(&db),
+            debris_masses: {
+                let t = crate::tuning::Table::new(&db, "_DebrisPhysics");
+                let mass = m2_assets::name_hash("Mass");
+                t.templates()
+                    .filter_map(|id| {
+                        let kg = t.float(t.of_template(id).first()?, mass)?;
+                        let n = names.get(&id)?;
+                        (kg > 0.0).then(|| (m2_assets::name_hash(n), kg))
+                    })
+                    .collect()
+            },
+            crushers: {
+                let by_id = crate::crush::crusher_modifiers(&db);
+                let by_name = by_id
+                    .iter()
+                    .filter_map(|(id, &m)| Some((m2_assets::name_hash(names.get(id)?), m)))
+                    .collect();
+                (by_id, by_name)
+            },
+            debris_fudges: crate::durability::explosion_fudges(&db)
+                .into_iter()
+                .filter_map(|(id, k)| Some((m2_assets::name_hash(names.get(&id)?), k)))
+                .collect(),
+            name_hashes: std::sync::Arc::new(
+                names.values().map(|n| m2_assets::name_hash(n)).collect(),
+            ),
             explosion_fudges: crate::durability::explosion_fudges(&db),
             names: names
                 .into_iter()
@@ -1268,14 +1436,20 @@ impl Templates {
             part_healths: crate::vehicle_damage::read(&db),
             leavings: crate::pickup::read(&db),
             ruined: ruined(&db),
+            trees: labelled(&db, TREE_LABEL),
             motions: crate::motion::read_templates(&db),
             population: crate::population::Population::read(&db),
             ai: crate::ai::read(&db),
             relations: crate::ai::relations(&db),
             stimulus_modifiers: crate::ai::stimulus_modifiers(&db),
             audibilities: crate::ai::audibilities(&db),
+            faction_values: crate::infractions::faction_values(&db),
+            chatter_tables,
+            chatter_of,
             durability: crate::durability::read(&db),
             explosions: crate::durability::explosions(&db),
+            fires: crate::fire::read(&db),
+            flammable: crate::fire::flammable(&db),
             hijack: crate::hijack::read(&db),
             music_sources: crate::music_source::read(&db),
             spawn_sounds,
@@ -1285,6 +1459,7 @@ impl Templates {
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),
             car_wheels: crate::tuning::car_wheels(&db),
+            fake_wheels: crate::fake_wheel::read(&db),
             effect_models: crate::vehicle_parts::effect_models(&db)
                 .into_iter()
                 .filter_map(|(name, model, emitter, fx)| {
@@ -1299,6 +1474,18 @@ impl Templates {
             hibernation: db
                 .component("HibernationControl")
                 .map(|c| crate::population::hibernation(c))
+                .unwrap_or_default(),
+            anchors: db
+                .component("Anchor")
+                .map(crate::population::anchor_dists)
+                .unwrap_or_default(),
+            anchor_resets: db
+                .component("Anchor")
+                .map(crate::population::anchor_resets)
+                .unwrap_or_default(),
+            quality: db
+                .component("HibernationControl")
+                .map(|c| crate::population::quality_distances(c))
                 .unwrap_or_default(),
             grapple: crate::grapple::read(&db),
             entrance_points: crate::hijack::entrance_points(&db),
@@ -1326,13 +1513,17 @@ impl Templates {
                 .collect(),
             presets: crate::durability::presets(&db),
             gravity_scales: crate::durability::gravity_scales(&db),
+            wind: crate::wind_sway::templates(&db),
             projectiles: crate::durability::projectiles(&db),
             modifiers: crate::durability::modifier_keys(&db),
             buoyancy: crate::durability::buoyancy(&db),
             fake_masses: crate::durability::fake_masses(&db),
+            person_key: crate::durability::person_key(&db),
+            damage_keys: crate::durability::damage_keys(&db),
             health: crate::tuning::healths(&db),
             speeds: crate::tuning::human_speeds(&db),
             swim_speeds: crate::tuning::human_swim_speeds(&db),
+            carry_paces: crate::tuning::human_carry_paces(&db),
             human_motion: crate::tuning::human_motion(&db),
             toss_getup: crate::tuning::toss_getup_seconds(&db),
             cover_hints: crate::tuning::cover_hints(&db),
@@ -1390,6 +1581,31 @@ fn localized_names(db: &Layer<'_>) -> HashMap<u32, u32> {
 }
 
 /// The templates whose `Health` is 0 (its first field, an f32).
+/// `Label`'s field: the label's name hash.
+const LABEL_FIELD: u32 = 0xfd08_4cce;
+
+/// The label `tree` (`name_hash("tree")`), which the 360's landing-spot
+/// search looks for (0x822CDB60 compares 0x71246D6D).
+pub const TREE_LABEL: u32 = 0x7124_6d6d;
+
+/// The templates with a `Label` record named `label`, by id.
+fn labelled(db: &Layer<'_>, label: u32) -> HashSet<u32> {
+    let Some(c) = db.component("Label") else {
+        return HashSet::new();
+    };
+    let at = c
+        .fields
+        .iter()
+        .find(|f| f.name_hash == LABEL_FIELD)
+        .map_or(0, |f| usize::from(f.offset));
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, r)| r.get(at..at + 4) == Some(&label.to_le_bytes()[..]))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 fn ruined(db: &Layer<'_>) -> HashSet<u32> {
     db.component("Health")
         .and_then(|c| c.records())
@@ -1435,7 +1651,17 @@ const HIDDEN_BELOW: f32 = -1000.0;
 
 /// Components whose entities are never a template placement: roads,
 /// paths, regions, lights, sounds and such.
-const NOT_TEMPLATES: [&str; 16] = [
+///
+/// Not `PopulationSimpleSpawner`: a spawner may stand in a model of its
+/// own, its template's (an outpost's guard tower and the defender made on
+/// it, `_ocoutpost_guardtower`). From the 360 code: the layer loader makes
+/// each entity once with its template's physics (0x823E6AB8 ->
+/// 0x82408C30 -> the template's physics creator), its spawner one more
+/// component of it. From samples: OilCon050's two tower posts
+/// (`PointTraffic_OC_Soldiers` 0x13c335, 0x13c336) stand 7.3 m up on
+/// two of `vz_state_oc_depot`'s 26 towers, none of which had a model here,
+/// so the soldiers made there fell to their deaths over and over.
+const NOT_TEMPLATES: [&str; 15] = [
     "Road",
     "RoadIntersection",
     "Path",
@@ -1446,7 +1672,6 @@ const NOT_TEMPLATES: [&str; 16] = [
     "TerrainObject",
     "LowResTerrainObject",
     "PopulationDensity",
-    "PopulationSimpleSpawner",
     "MusicRegion",
     "MusicSource",
     "SoundAmbience",
@@ -1546,9 +1771,12 @@ pub struct SpawnPoint {
     /// it spawns on the route, not at its own place
     /// ([`crate::population::Spawner::path_count`]).
     pub path_count: u8,
+    /// For a spawner: how it looks to send the next
+    /// ([crate::spawner_look]).
+    pub rules: Option<crate::spawner_look::Rules>,
 }
 
-/// Passers-by on the roads (`WorldIndex::add_walkers`) have entities
+/// Passers-by on the roads (`WorldIndex::walker_at`) have entities
 /// from here up, which no layer uses.
 pub const WALKER_BASE: u32 = 0xf100_0000;
 
@@ -1557,11 +1785,8 @@ pub fn is_walker(entity: u32) -> bool {
     entity & 0xff00_0000 == WALKER_BASE
 }
 
-/// One passer-by per this many metres of road with a walkway in a zone
-/// with people, who walks to and fro along this much of it (metres;
-/// invented: the zones say how many are out, not where; the walkway
-/// they keep to is the road's own, [`Road::walk_offsets`]).
-const WALKER_EVERY: f32 = 90.0;
+/// How much of the road a passer-by walks to and fro along, metres
+/// (invented: the 360's people walk the walkway's own paths, not read).
 const WALKER_STRETCH: f32 = 60.0;
 
 /// Where everything on the island is.
@@ -1585,6 +1810,17 @@ pub struct WorldIndex {
     /// spawner records. An entity's second and later records have spawn
     /// entities of their own ([`crate::population::EXTRA_SPAWNERS`]).
     pub spawner_slots: HashMap<u32, crate::population::SpawnerSlot>,
+    /// The squads the layers place, by entity ([`crate::population::Squad`]).
+    pub squads: HashMap<u32, crate::population::Squad>,
+    /// The radius each placed person is anchored within about their
+    /// place, by entity: the entity's own `Anchor` record's `AnchorDist`,
+    /// else its template's ([`crate::population::anchor_dists`]; from the
+    /// 360 code, 0x822D7310 as the AI is set up). Only those that hold
+    /// (0 or more).
+    pub anchors: HashMap<u32, f32>,
+    /// For each of [`anchors`](Self::anchors), its record's
+    /// `AnchorResetDist` ([`crate::population::anchor_resets`]).
+    pub anchor_resets: HashMap<u32, f32>,
     /// Every placed entity of the static layers by id: the buildings of
     /// the merged town batches are among them (see
     /// [`Model::tiny_members`](m2_assets::Model::tiny_members)).
@@ -1641,6 +1877,10 @@ pub struct WorldIndex {
     pub roads: Vec<Road>,
     /// Where roads meet (`RoadIntersection`).
     pub junctions: Vec<Junction>,
+    /// Links from a junction (or a point of its own) to up to two others
+    /// (`IntersectionToIntersection`), which join the GPS road graph's
+    /// pieces ([`crate::gps_route`]).
+    pub junction_links: Vec<JunctionLink>,
     /// The areas' traffic and passers-by (`PopulationDensity`).
     pub zones: Vec<crate::population::DensityZone>,
 }
@@ -1735,6 +1975,17 @@ pub struct Junction {
     pub entity: u32,
     pub position: Vec3,
     pub ports: Vec<(u32, Vec3)>,
+}
+
+/// An `IntersectionToIntersection` record: the entity it is on, where
+/// that is, and the two entities (0 for none) it links on to. From the 360
+/// code: the GPS graph's build (0x8225F4B8) reads the record's two words
+/// as those entities.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JunctionLink {
+    pub entity: u32,
+    pub at: Vec3,
+    pub to: [u32; 2],
 }
 
 /// A placed entity of the static layers, as a building of a merged batch.
@@ -1852,6 +2103,20 @@ impl WorldIndex {
             Some(s) if o.template == 0 => self.tree_templates.get(s).copied().unwrap_or(0),
             _ => o.template,
         }
+    }
+
+    /// Whether the static collider `key` belongs to an object whose
+    /// template is labelled `tree` ([`Templates::trees`]): a placed
+    /// object (the island's trees by their species' template), or a
+    /// state layer's.
+    pub fn is_tree(&self, key: crate::physics::StaticKey) -> bool {
+        use crate::physics::StaticKey;
+        let template = match key {
+            StaticKey::Object(i) => self.object_template(i),
+            StaticKey::Entity(e) => self.state_objects.get(&e).map_or(0, |o| o.template),
+            StaticKey::Cell(_) | StaticKey::Member(..) => 0,
+        };
+        template != 0 && self.template_db.trees.contains(&template)
     }
 
     /// Reads every entity layer in the archive.
@@ -1982,14 +2247,11 @@ impl WorldIndex {
         }
         world.add_trees(source, &assets.templates, &lines);
         world.template_db = assets.templates;
-        let before = world.spawns.len();
-        world.add_walkers();
         eprintln!(
-            "roads: {} roads, {} junctions, {} traffic zones, {} passers-by placed",
+            "roads: {} roads, {} junctions, {} traffic zones",
             world.roads.len(),
             world.junctions.len(),
             world.zones.len(),
-            world.spawns.len() - before
         );
         let mut paths: HashMap<u32, Vec<Vec3>> = HashMap::new();
         let mut path_points = |asset: u32| -> Vec<Vec3> {
@@ -2196,6 +2458,10 @@ impl WorldIndex {
             }
         }
         let names = layer.names();
+        self.squads.extend(crate::population::layer_squads(
+            layer,
+            &templates.population.squad_sizes,
+        ));
         let mut seen: HashSet<u32> = HashSet::new();
         // Every spawner record the layer's entities carry: an entity's
         // first is the entity's own spawner, its later ones spawners with
@@ -2323,8 +2589,20 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map_or(0, |s| s.path_count),
+                rules: own_spawners
+                    .get(&id)
+                    .or_else(|| templates.population.spawners.get(&p.parent))
+                    .map(crate::population::Spawner::rules),
             }
         };
+        let own_anchors = layer
+            .component("Anchor")
+            .map(crate::population::anchor_dists)
+            .unwrap_or_default();
+        let own_resets = layer
+            .component("Anchor")
+            .map(crate::population::anchor_resets)
+            .unwrap_or_default();
         for component in ["PopulationSimpleSpawner", "Ai", "AiPatrol"] {
             let Some(c) = layer.component(component) else {
                 continue;
@@ -2345,6 +2623,25 @@ impl WorldIndex {
                 if !seen.insert(id) {
                     continue;
                 }
+                // A person the layer places (not a spawner: whom it sends
+                // are set up from its list).
+                // Its own record, else its template's: the radius and its
+                // reset distance from the same one.
+                let record = match own_anchors.get(&id) {
+                    Some(&r) => Some((r, own_resets.get(&id).copied())),
+                    None => templates
+                        .anchors
+                        .get(&p.parent)
+                        .map(|&r| (r, templates.anchor_resets.get(&p.parent).copied())),
+                };
+                if component != "PopulationSimpleSpawner"
+                    && let Some((radius, reset)) = record.filter(|(r, _)| *r >= 0.0)
+                {
+                    self.anchors.insert(id, radius);
+                    if let Some(reset) = reset {
+                        self.anchor_resets.insert(id, reset);
+                    }
+                }
                 self.spawns.push(spawn(id, p));
             }
         }
@@ -2364,6 +2661,7 @@ impl WorldIndex {
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
                         path_count: spawner.path_count,
+                        rules: Some(spawner.rules()),
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -2511,6 +2809,7 @@ impl WorldIndex {
                     far: None,
                     path_count: 0,
                     path_spacing: 0.0,
+                    looks: Default::default(),
                 },
                 vehicles: vec![(name.to_owned(), 1.0)],
                 route: Vec::new(),
@@ -3711,6 +4010,8 @@ mod tests {
             min_damage: 0.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         crate::weapons::WeaponSpec {
             template,
@@ -3743,6 +4044,7 @@ mod tests {
                 homing: None,
                 model: None,
                 sticky: false,
+                noise: None,
             },
             lock_on: None,
             seeker: None,
@@ -3766,6 +4068,21 @@ mod tests {
         // Whatever else it has that isn't a prop still leaves it out.
         assert!(leaves_out("Path", true));
         assert!(leaves_out("Ai", true));
+    }
+
+    // A spawner stands in its template's model (the 360's layer loader
+    // makes every entity with its template's physics): OilCon050's OC
+    // guard towers, whose posts are 7.3 m up, are put up with their
+    // defender's spawner; a person's own components still leave theirs
+    // out.
+    #[test]
+    fn a_spawner_still_stands_in_its_templates_model() {
+        let left_out = |c: &str| {
+            (NOT_TEMPLATES.contains(&c) || NOT_PROPS.contains(&c)) && leaves_out(c, false)
+        };
+        assert!(!left_out("PopulationSimpleSpawner"));
+        assert!(left_out("Ai"));
+        assert!(left_out("PopulationDensity"));
     }
 
     #[test]
@@ -4243,10 +4560,25 @@ impl WorldIndex {
     /// place, at 28). Read off the install (free roam round F3): the
     /// roads' paths end at these ports.
     fn add_junctions(&mut self, layer: &Layer<'_>) {
+        let placements = layer.placements();
+        if let Some(c) = layer.component("IntersectionToIntersection") {
+            for (entity, rec) in c.records().unwrap_or_default() {
+                let (Some(p), Some(a), Some(b)) =
+                    (placements.get(&entity), rec.get(0..4), rec.get(4..8))
+                else {
+                    continue;
+                };
+                let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                self.junction_links.push(JunctionLink {
+                    entity,
+                    at: Vec3::from(p.position),
+                    to: [word(a), word(b)],
+                });
+            }
+        }
         let Some(c) = layer.component("RoadIntersection") else {
             return;
         };
-        let placements = layer.placements();
         for (entity, rec) in c.records().unwrap_or_default() {
             let Some(p) = placements.get(&entity) else {
                 continue;
@@ -4277,78 +4609,64 @@ impl WorldIndex {
 }
 
 impl WorldIndex {
-    /// Passers-by along the roads, where an area's traffic zone
-    /// ([`crate::population::DensityZone`]) has people: one per
-    /// [`WALKER_EVERY`] metres, each a spawner of the list of the zone
-    /// that rules there (whichever layers are in), walking to and fro
-    /// along a stretch of the road's edge, the sides taken in turn. Each
-    /// stands while its zone's layer is in.
-    fn add_walkers(&mut self) {
+    /// A passer-by who comes out on road `road` (an index into
+    /// [`WorldIndex::roads`]) `along` metres from its start, on its outer
+    /// walkway on side `side` (1 or -1), as spawn entity `entity`: a
+    /// spawner of the people list of the zone that rules there (whichever
+    /// layers are in), walking to and fro along a stretch of the walkway,
+    /// standing while that zone's layer is in. None where the road has no
+    /// walkway or no zone there sends people. From the 360 code: the
+    /// placer puts people on a lane of the road's walkway kind (0x8226A438)
+    /// and takes their template from the list of the zone at the spot
+    /// (0x8226C618 through 0x82233A30 and 0x82249B90).
+    pub fn walker_at(&self, road: usize, along: f32, side: f32, entity: u32) -> Option<SpawnPoint> {
+        let road = self.roads.get(road)?;
+        let &out = road.walk_offsets().last()?;
+        let length = path_length(&road.points);
+        let (mid, _) = point_along(&road.points, along.clamp(0.0, length));
+        let zone = crate::population::zone_at(&self.zones, mid.x, mid.z)
+            .filter(|z| z.people > 0 && z.people_list != 0)?;
         let templates = &self.template_db;
-        let mut lists: HashMap<u32, Vec<(String, u32, f32)>> = HashMap::new();
-        let mut walkers = Vec::new();
-        for road in &self.roads {
-            // On its outer walkway; a road without one has none walking.
-            let Some(&out) = road.walk_offsets().last() else {
-                continue;
-            };
-            let length = path_length(&road.points);
-            let mut along = WALKER_EVERY / 2.0;
-            while along + WALKER_STRETCH / 2.0 < length {
-                let s = along;
-                along += WALKER_EVERY;
-                let (mid, _) = point_along(&road.points, s);
-                let Some(zone) = crate::population::zone_at(&self.zones, mid.x, mid.z)
-                    .filter(|z| z.people > 0 && z.people_list != 0)
-                else {
-                    continue;
-                };
-                let list = lists.entry(zone.people_list).or_insert_with(|| {
-                    templates
-                        .list_of(zone.people_list)
-                        .into_iter()
-                        .filter_map(|(name, w)| {
-                            let info = templates.get(&name)?;
-                            let model = info.model.filter(|_| info.human)?;
-                            Some((name, model, w))
-                        })
-                        .collect()
-                });
-                if list.is_empty() {
-                    continue;
-                }
-                let side = if walkers.len() % 2 == 0 { 1.0 } else { -1.0 };
-                let from = (s - WALKER_STRETCH / 2.0).max(0.0);
-                let route: Vec<Vec3> = (0..=6)
-                    .map(|i| {
-                        let t = from + WALKER_STRETCH * i as f32 / 6.0;
-                        let (at, dir) = point_along(&road.points, t);
-                        at + Vec3::new(dir.z, 0.0, -dir.x) * out * side
-                    })
-                    .collect();
-                walkers.push(SpawnPoint {
-                    entity: WALKER_BASE + walkers.len() as u32,
-                    name: format!("walker of {}", zone.name),
-                    template: None,
-                    position: route[0],
-                    rotation: Quat::IDENTITY,
-                    route,
-                    layer: Some(zone.layer),
-                    static_layer: zone.static_layer,
-                    model: None,
-                    list: list.clone(),
-                    ai: None,
-                    gun: None,
-                    launcher: None,
-                    cycle: None,
-                    path_count: 0,
-                });
-            }
+        let list: Vec<(String, u32, f32)> = templates
+            .list_of(zone.people_list)
+            .into_iter()
+            .filter_map(|(name, w)| {
+                let info = templates.get(&name)?;
+                let model = info.model.filter(|_| info.human)?;
+                Some((name, model, w))
+            })
+            .collect();
+        if list.is_empty() {
+            return None;
         }
-        self.spawns.extend(walkers);
+        let from = (along - WALKER_STRETCH / 2.0).clamp(0.0, (length - WALKER_STRETCH).max(0.0));
+        let at = |t: f32| {
+            let (at, dir) = point_along(&road.points, t.min(length));
+            at + Vec3::new(dir.z, 0.0, -dir.x) * out * side
+        };
+        // It comes out where it was placed, then walks its stretch.
+        let mut route = vec![at(along)];
+        route.extend((0..=6).map(|i| at(from + WALKER_STRETCH * i as f32 / 6.0)));
+        Some(SpawnPoint {
+            entity,
+            name: format!("walker of {}", zone.name),
+            template: None,
+            position: route[0],
+            rotation: Quat::IDENTITY,
+            route,
+            layer: Some(zone.layer),
+            static_layer: zone.static_layer,
+            model: None,
+            list,
+            ai: None,
+            gun: None,
+            launcher: None,
+            cycle: None,
+            path_count: 0,
+            rules: None,
+        })
     }
 }
-
 /// How long a path is along the ground, metres.
 pub fn path_length(points: &[Vec3]) -> f32 {
     points.windows(2).map(|w| w[0].distance(w[1])).sum()

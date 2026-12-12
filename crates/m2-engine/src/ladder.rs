@@ -258,14 +258,21 @@ impl Climb {
     /// One tick: `stick` up (+) or down (-), `let_go` pressed, `floor`
     /// within [`floor_probe`](Self::floor_probe) under her feet. `Some`
     /// once she is off.
+    ///
+    /// `complete` is the animation driver's `Complete` for the stage's
+    /// clip, when one plays: `Ladder_Update` (0x824313F8) moves the stage
+    /// on when it comes. `None` (no clip playing) moves it on at the
+    /// clip's length ([`Moves`]).
     pub fn tick(
         &mut self,
         m: &Moves,
         stick: f32,
         let_go: bool,
         floor: bool,
+        complete: Option<bool>,
         dt: f32,
     ) -> Option<Off> {
+        let ended = |t: f32, length: f32| complete.unwrap_or(t >= length);
         let l = self.ladder;
         if let_go && !matches!(self.phase, Phase::Dismounting { .. }) {
             return Some(Off::LetGo(self.feet(m)));
@@ -274,20 +281,20 @@ impl Climb {
             Phase::Mounting { top, t } => {
                 *t += dt;
                 let length = if *top { m.mount_top } else { m.mount_bottom };
-                if *t >= length {
+                if ended(*t, length) {
                     self.phase = Phase::Still;
                 }
             }
             Phase::Up(t) => {
                 *t += dt;
-                if *t >= m.up_cycle {
+                if ended(*t, m.up_cycle) {
                     self.rung += 2;
                     self.phase = Phase::Still;
                 }
             }
             Phase::Down(t) => {
                 *t += dt;
-                if *t >= m.down_cycle {
+                if ended(*t, m.down_cycle) {
                     self.rung -= 2;
                     self.was_down = true;
                     self.phase = Phase::Still;
@@ -300,7 +307,7 @@ impl Climb {
                 } else {
                     m.dismount_bottom
                 };
-                if *t >= length {
+                if ended(*t, length) {
                     let at = if *top {
                         l.top + l.facing * m.off_top.0 + Vec3::Y * m.off_top.1
                     } else {
@@ -364,6 +371,23 @@ impl Climb {
 
 #[cfg(test)]
 mod tests {
+
+    // With a clip playing, a stage moves on at its `Complete`, not at its
+    // length.
+    #[test]
+    fn a_stage_moves_on_at_its_clips_complete() {
+        let m = Moves::default();
+        let l = Ladder::between(Vec3::ZERO, Vec3::Y * 10.0, Vec3::Z)
+            .unwrap()
+            .0;
+        let mut c = Climb::start(l, false, &m);
+        // Well past the mount's length, no Complete yet: still mounting.
+        c.tick(&m, 0.0, false, false, Some(false), 10.0);
+        assert!(matches!(c.phase, Phase::Mounting { .. }));
+        c.tick(&m, 0.0, false, false, Some(true), 0.016);
+        assert!(!matches!(c.phase, Phase::Mounting { .. }));
+    }
+
     use super::*;
 
     fn tower() -> Ladder {
@@ -394,7 +418,7 @@ mod tests {
         let dt = 1.0 / 60.0;
         let mut t = 0.0;
         while t < secs {
-            if let Some(o) = c.tick(m, stick, false, false, dt) {
+            if let Some(o) = c.tick(m, stick, false, false, None, dt) {
                 return Some(o);
             }
             t += dt;
@@ -439,7 +463,10 @@ mod tests {
         let mut c = Climb::start(tower(), false, &m);
         run(&mut c, &m, 1.0, 3.0);
         let at = c.feet(&m);
-        assert_eq!(c.tick(&m, 0.0, true, false, 0.016), Some(Off::LetGo(at)));
+        assert_eq!(
+            c.tick(&m, 0.0, true, false, None, 0.016),
+            Some(Off::LetGo(at))
+        );
         assert!(at.y > 1.0 && (at.z + HANG_BACK).abs() < 1e-5);
     }
 
@@ -451,12 +478,12 @@ mod tests {
         // Down to rung 21, then a floor (a roof the ladder passes) is
         // under her feet.
         while c.rung > 21 {
-            assert_eq!(c.tick(&m, -1.0, false, false, dt), None);
+            assert_eq!(c.tick(&m, -1.0, false, false, None, dt), None);
         }
         assert_eq!(c.floor_probe(), 0.25);
         let mut off = None;
         for _ in 0..120 {
-            off = c.tick(&m, -1.0, false, true, dt);
+            off = c.tick(&m, -1.0, false, true, None, dt);
             if off.is_some() {
                 break;
             }

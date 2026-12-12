@@ -4,7 +4,9 @@
 //! mind+0x274) keeps the anchor's point at +0x7A8, +0x7AC, +0x7B0, an
 //! anchor object at +0x7B8 and its radius at +0x7BC; `Ai.Anchor`
 //! (82310EB8) writes them, and a spawner of `SpawnerType` 3 gives the one
-//! it sends its own place with a radius of [`SPAWNER_RADIUS`] (82243320).
+//! it sends its squad's place with a radius of [`SPAWNER_RADIUS`] as it
+//! hands them to the squad (82243320; the place is the squad source's,
+//! the spawner's +0x34).
 //!
 //! - It holds only with a radius of 0 or more ([`Anchor::holds`]; the
 //!   record's flag byte at +0x7C4, bit 0x40, switches it off too, which
@@ -23,9 +25,11 @@
 //! the test is over the ground). [`Anchor::hold`], which applies the
 //! clamp to a velocity for a mover that steers by one, is the port's.
 //!
-//! Not ported: the mind's state that walks an AI back once it is beyond
-//! 0.6 of the radius (822B49C8), and the goal a `SpawnerType` 3 spawner
-//! gives the one it sends (to its place, at haste 0.5).
+//! 822B49C8, once taken for a walk back, is `HumanInvestigate`'s step:
+//! its walk to a noise stops once beyond 0.6 of the radius
+//! ([`crate::ai_investigate`]). The goal a `SpawnerType` 3 spawner gives
+//! the one it sends (to the squad's place) is a route there in the port
+//! (`m2-alpha` `npc::People::join_squad`).
 
 use m2_math::glam::{Vec2, Vec3};
 
@@ -47,6 +51,18 @@ impl Anchor {
     /// Whether it holds the AI at all.
     pub fn holds(&self) -> bool {
         self.radius >= 0.0
+    }
+
+    /// Moves it to `at` (where its AI stands) when that is `reset` metres
+    /// or more from its point, as the 360's anchor update does for an
+    /// anchor with no anchor object (0x822D7498: squared distance, all
+    /// three axes, against `AnchorResetDist` squared). Whether it moved.
+    pub fn reset(&mut self, reset: f32, at: Vec3) -> bool {
+        if !self.holds() || (at - self.at).length_squared() < reset * reset {
+            return false;
+        }
+        self.at = at;
+        true
     }
 
     /// Whether `point` is outside it (822C0740).
@@ -102,6 +118,29 @@ mod tests {
         at: Vec3::new(100.0, 5.0, 100.0),
         radius: 50.0,
     };
+
+    // 0x822D7498: carried as far as `AnchorResetDist` (all three axes),
+    // the anchor comes to where the AI stands; a reset of 0 keeps it on
+    // them; an anchor that holds nothing never moves.
+    #[test]
+    fn an_anchor_carried_past_its_reset_distance_comes_to_its_ai() {
+        let mut a = HOME;
+        assert!(!a.reset(100.0, Vec3::new(199.0, 5.0, 100.0)));
+        assert_eq!(a.at, HOME.at);
+        let far = Vec3::new(100.0, 5.0, 200.0);
+        assert!(a.reset(100.0, far));
+        assert_eq!(a.at, far);
+        // Height counts.
+        let mut b = HOME;
+        assert!(b.reset(100.0, Vec3::new(100.0, 105.0, 100.0)));
+        let mut c = HOME;
+        assert!(c.reset(0.0, Vec3::new(101.0, 5.0, 100.0)));
+        let mut off = Anchor {
+            radius: -1.0,
+            ..HOME
+        };
+        assert!(!off.reset(0.0, far));
+    }
 
     #[test]
     fn outside_is_measured_over_the_ground() {

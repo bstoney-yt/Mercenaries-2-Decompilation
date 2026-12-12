@@ -62,16 +62,34 @@ constants in the code; each one named below matched exactly.
   0x8225C530) tries **8 headings, 45° apart**, starting from their own
   heading plus a given angle, at a given distance, and takes the first
   clear spot. When none is clear they stay where they are.
-- Traced: when a vehicle is **taken over** (`HumanSM_TakeOverVehicle`
-  0x8225C070), the driver who loses it stops talking and event
-  0x85648F87 is posted for them at priority 50. Inferred: the hijacked
-  driver's line.
+- Traced: when a **subdue** ends (`Subdue_Finish` 0x8225C070, round 82
+  corrects the earlier reading as a vehicle takeover), the subdued person
+  stops talking and event 0x85648F87 is posted for them at priority 50.
+  Inferred: their subdued line. See
+  [contract-flow-and-hvt-capture.md](contract-flow-and-hvt-capture.md).
 - Traced: an object whose height goes past **±2,048 m** is sent to the
   removal queue 0x8357F9B8, unless the player is driving it
   (`Removal_CheckHeight` 0x822569C0).
-- The port: barks play through the sound system without a chatter
-  manager; no 50 m range, no priority order, no line waits, no target
-  words. The PC build has its own vsync setting.
+- Traced: a line's wait is its record's +4, which the table reader
+  (0x821ACB00) makes the line's last value rounded up (100 s in tables
+  before version 3, and in nearly every line of the shipped tables). A
+  bark that plays holds a talker slot for **15 s** (0x820B7B44); while
+  any slot is held, nothing else plays. When the hold runs out
+  (`Chatter_TickTalking`), a line posted with a stimulus (mode 2 or 3)
+  sends it to the speaker's mind. `Chatter_StopSpeaker` (0x82252F30, from
+  the death handler and event bus 0x835A7A10) ends a hold early with no
+  stimulus; what posts to that bus is not traced.
+- Traced: `Chatter_FromStimulus` (0x822D2B20) remarks on a mind's new
+  percepts: an object's (`Spot` or 0x939E5ED5), a contact's (0x23,
+  `Damage`: the struck object the target, the striking vehicle's driver
+  or the contact's +0x38 the second, the striker the third, 50 m), a
+  death's (0x2B, `Destroy`: what 0x823F7B88 finds of the record's +0x48,
+  50 m). `Hijack` is posted by the hijack itself (0x822F2EC8, from
+  `Vehicle.HijackComplete`): the first one thrown out speaks, of himself,
+  the hijacker the second object.
+- The port: the chatter manager above (`m2_engine::chatter`) with the
+  chatter lines (`m2_engine::chatter_lines`) choosing their line when they
+  play. The PC build has its own vsync setting.
 
 ## Target words (`Chatter_TargetMatches`, recovered code)
 
@@ -169,13 +187,16 @@ adaptive mode. Open: which preset the shipped settings file picks.
 `HumanSM_Subscribe` 0x8225B958 joins the animation bus 0x8323F3C8 as
 `PgSysHumanStateMachine`.
 
-- `HumanSM_TakeOverVehicle` 0x8225C070 and `HumanSM_EnterVehicle`
-  0x8225C890 work on the vehicle's controller (store 0x836571D4, when
-  its virtual +0xE0 gives 1): they clear its driver flag, seat the new
-  person (0x8225BCC8, 0x8225B9A8) and set seat flags (store 0x83657304,
-  +0x3C). The takeover also stops the old driver's chatter and posts
-  event 0x85648F87 for them through `Chatter_Post` 0x82253960.
-- `HumanSM_MarkSeatTaken` 0x8225C458 sets the seat flags alone.
+- `Subdue_Finish` 0x8225C070 and `Carry_Drop` 0x8225C890 (renamed in
+  round 82 from `HumanSM_TakeOverVehicle` and `HumanSM_EnterVehicle`)
+  work on the held person's character controller (store 0x836571D4, when
+  its virtual +0xE0 gives 1). They free it, unlink and detach the pair
+  (`HumanPair_Attach` 0x8225BCC8, `HumanPair_Link` 0x8225B9A8) and clear
+  the human record's flags (store 0x83657304, +0x3C). The subdue's end
+  also stops the subdued person's chatter and posts event 0x85648F87 for
+  them through `Chatter_Post` 0x82253960.
+- `Carry_PickedUp` 0x8225C458 (was `HumanSM_MarkSeatTaken`) sets the
+  carrier's flags alone.
 - `HumanSM_PlaceAtSeatExit` 0x8225BBE8: when the spot is not clear and
   the seat has its flag 4 (+0x324), the person goes to the seat's stored
   exit point (+0x328).
@@ -208,14 +229,14 @@ adaptive mode. Open: which preset the shipped settings file picks.
 
 | What | 360 | Rust |
 |---|---|---|
-| Bark range | 50 m from a player (per bark) | none |
-| Barks at once | one; priority 3, 2, 1, 0; losers dropped | each plays when posted |
-| Line waits | 5 s default, 256 at most | none |
-| Target words | the words of the table above | none |
-| Death line | the `Destroy` set | none |
+| Bark range | 50 m from a player (per bark) | the same (`m2-engine` `chatter.rs`, 2026-12-09) |
+| Barks at once | one; priority 3, 2, 1, 0; losers dropped; a 15 s talker hold | the same; chatter lines by their kind's priority, the stand-in shouts 0 |
+| Line waits | the line's own (+4), 5 s if 0, 256 at most | the same for chatter lines; 5 s for the stand-in shouts |
+| Target words | the words of the table above | `Self`, `Merc`, `Hero`, 0xF5DB72BE, hero names, `Soldier`, `Civilians`, the factions' people, `Friend`, `Enemy`, `Vehicle` and the classes, `Truck`; keys 2 and 3 |
+| Death line | the `Destroy` set | seen deaths and wrecks (`Destroy`), not the dying's own line |
 | Frame pacing | presets, 1-6 refreshes a frame | PC vsync on or off |
 | Exit spot | 8 headings 45° apart, first clear | not checked |
-| Out of world | removed past ±2,048 m | not checked |
+| Out of world | removed past ±2,048 m | vehicles removed past ±2,048 m unless she drives them (`seats::out_of_world`, 2026-12-09); props and people not checked |
 
 ## Port checklist
 

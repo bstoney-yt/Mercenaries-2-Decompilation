@@ -114,7 +114,7 @@ def strip_md(s: str) -> str:
 
 def read_coverage() -> dict:
     text = (ROOT / "docs/coverage.md").read_text(encoding="utf-8")
-    out: dict = {"measured_on": None, "measured": {}, "areas": [], "systems": [], "pace": []}
+    out: dict = {"measured_on": None, "measured": {}, "areas": [], "systems": [], "pace": [], "log": []}
     m = re.search(r"measured on\s+(\d{4}-\d{2}-\d{2})", text)
     if m:
         out["measured_on"] = m.group(1)
@@ -133,6 +133,14 @@ def read_coverage() -> dict:
                     out["measured"]["recent_prs"] = num(count)
                 elif w.startswith("functions newly cited"):
                     out["measured"]["recent_new"] = num(count.split("(")[0])
+        elif head[:4] == ["date", "change", "functions newly cited", "covered after"]:
+            # The change log after the baseline: each mapping PR adds a row
+            # with the covered count after it.
+            for r in rows:
+                d = re.match(r"\d{4}-\d{2}-\d{2}", strip_md(r[0]))
+                n = re.match(r"([\d,]+)", strip_md(r[3]))
+                if d and n:
+                    out["log"].append({"date": d.group(0), "cited": num(n.group(1))})
         elif head[:4] == ["group", "functions", "covered", "share"]:
             for r in rows:
                 name = strip_md(r[0])
@@ -144,12 +152,21 @@ def read_coverage() -> dict:
         elif head[:2] == ["system", "rating"]:
             for r in rows:
                 rating = strip_md(r[1]).lower()
-                status = "missing" if rating.startswith("missing") else rating.split()[0]
+                first = re.split(r"[\s,;:(]", rating)[0]
+                # Every rating starts with its word; anything else is a
+                # table edit to fix, never silently counted as missing.
+                if first not in ("ported", "partial", "missing"):
+                    raise SystemExit(
+                        f"docs/coverage.md, Gameplay systems: rating of {strip_md(r[0])!r} must start with "
+                        f"ported, partial or missing (got {strip_md(r[1])!r})"
+                    )
+                status = first
                 out["systems"].append(
                     {
                         "system": strip_md(r[0]),
                         "status": status,
                         "parked": "parked" in rating,
+                        "queue_cell": strip_md(r[3]) if len(r) > 3 and head[3:4] == ["port queue"] else "",
                     }
                 )
         elif head and head[0].startswith("week starting"):
@@ -165,7 +182,104 @@ def read_coverage() -> dict:
                             "new_gameplay": num(r[3]),
                         }
                     )
+    newest_figures(out, text)
     return out
+
+
+def newest_figures(cov: dict, text: str) -> None:
+    """Keep the headline figures current without a full re-measure: the
+    covered count is the newest of the "Measured" table, the change log's
+    last "Covered after", and the area table (re-measured with its own
+    date). Mapping PRs update those as they merge."""
+    meas = cov["measured"]
+    cands = []
+    if cov["measured_on"] and meas.get("cited"):
+        cands.append((cov["measured_on"], meas["cited"], "measured table"))
+    if cov["log"]:
+        last = max(cov["log"], key=lambda r: r["date"])
+        cands.append((last["date"], last["cited"], "change log"))
+    m = re.search(r"re-measured\s+(\d{4}-\d{2}-\d{2})", section(text, "Split by area"))
+    if m and cov["areas"]:
+        cands.append((m.group(1), sum(a["cited"] for a in cov["areas"]), "area table"))
+    if not cands:
+        return
+    date, cited, source = max(cands, key=lambda c: (c[0], c[1]))
+    meas["cited"] = cited
+    cov["measured_on"] = date
+    cov["cited_source"] = source
+
+
+def refs_in(cell: str) -> tuple[list[int], list[str]]:
+    prs = [int(n) for n in re.findall(r"#(\d+)", cell)]
+    branches = re.findall(r"\bclaude/[A-Za-z0-9._-]+[A-Za-z0-9]", cell)
+    return prs, branches
+
+
+def read_port_queue(merged: set[int], branches: set[str]) -> dict:
+    """The ranked port queue (docs/fidelity/GAPS.md): which items are done.
+    An item counts as done when its "Today" cell starts with Done or
+    Ported, or when every pull request (`#123`) and branch (`claude/x`)
+    named in its "Open PR" cell has merged on main, so the figure rises as
+    porting PRs merge, before anyone edits the row. A rank listed on
+    several rows is done when any of them is."""
+    text = (ROOT / "docs/fidelity/GAPS.md").read_text(encoding="utf-8")
+    body = section(text, "Ranked port queue")
+    done: dict[int, bool] = {}
+    by_prs: dict[int, bool] = {}
+    for table in md_tables(body):
+        head = [strip_md(c).lower() for c in table[0]]
+        if head[:2] != ["rank", "what"] or "today" not in head:
+            continue
+        i_pr = head.index("open pr") if "open pr" in head else None
+        i_today = head.index("today")
+        for r in table[1:]:
+            if len(r) <= i_today or not re.fullmatch(r"\d+", strip_md(r[0])):
+                continue
+            rank = int(strip_md(r[0]))
+            today = strip_md(r[i_today]).lower()
+            by_doc = bool(re.match(r"(done|ported)\b", today))
+            # A cell that qualifies its PRs ("#997 (blasts only)") covers
+            # only part of the item: only the row's own Done counts then.
+            cell = r[i_pr] if i_pr is not None else ""
+            prs, brs = refs_in(cell)
+            whole = i_pr is not None and "(" not in cell
+            via_prs = whole and bool(prs or brs) and all(n in merged for n in prs) and all(b in branches for b in brs)
+            done[rank] = done.get(rank, False) or by_doc or via_prs
+            by_prs[rank] = by_prs.get(rank, False) or (via_prs and not by_doc)
+    m = re.search(r"\*\*Merged since [^*]+\*\*:(.*?)(?:\n\n|$)", body, re.S)
+    merged_extra = len(re.findall(r"#\d+", m.group(1))) if m else 0
+    return {
+        "total": len(done),
+        "done": sum(1 for v in done.values() if v),
+        "done_by_prs": sum(1 for k, v in done.items() if v and by_prs[k]),
+        "merged_extra": merged_extra,
+        "ranks": {k: v for k, v in sorted(done.items())},
+    }
+
+
+def apply_queue_to_systems(cov: dict, pq: dict, merged: set[int], branches: set[str]) -> None:
+    """Recount the systems' ratings from what has merged. Each system's
+    "Port queue" cell in docs/coverage.md lists the queue ranks and pull
+    requests that stand between it and ported. When all of them are done
+    or merged, a partial or missing system counts as ported; when some
+    are, a missing one counts as partial. A hand rating is never lowered,
+    and a system with an empty cell keeps its hand rating."""
+    for s in cov["systems"]:
+        cell = s.pop("queue_cell", "")
+        ranks = [int(n) for n in re.findall(r"(?<![#\d])(\d+)(?![\d])", re.sub(r"#\d+|claude/\S+", "", cell))]
+        prs, brs = refs_in(cell)
+        unknown = [k for k in ranks if k not in pq["ranks"]]
+        if unknown:
+            raise SystemExit(f"docs/coverage.md, Gameplay systems: {s['system']!r} names port-queue rank(s) {unknown} that GAPS.md does not have")
+        steps = [pq["ranks"][k] for k in ranks] + [n in merged for n in prs] + [b in branches for b in brs]
+        s["hand_status"] = s["status"]
+        s["queue"] = {"done": sum(steps), "total": len(steps)}
+        if not steps or s["parked"]:
+            continue
+        if all(steps) and s["status"] in ("partial", "missing"):
+            s["status"] = "ported"
+        elif any(steps) and s["status"] == "missing":
+            s["status"] = "partial"
 
 
 def read_gaps() -> dict:
@@ -205,6 +319,47 @@ def read_contracts() -> dict:
         "total": sum(c.values()),
         "by_status": {k: c.get(k, 0) for k in order},
     }
+
+
+def read_autoplay() -> dict | None:
+    """The autoplay sweep's results (docs/autoplay-results.toml): each pass
+    with its counts, taken from its [[result]] rows where it has any, else
+    from its own totals."""
+    path = ROOT / "docs/autoplay-results.toml"
+    if not path.exists():
+        return None
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    rows = data.get("result", [])
+    passes = []
+    for p in data.get("pass", []):
+        mine = [r for r in rows if r.get("pass") == p.get("name")]
+        total = int(p.get("contracts", 0))
+        if mine:
+            passed = sum(1 for r in mine if r.get("result") == "pass")
+            failed = sum(1 for r in mine if r.get("result") == "fail")
+        else:
+            passed, failed = int(p.get("passed", 0)), int(p.get("failed", 0))
+        passes.append(
+            {
+                "name": p.get("name", ""),
+                "build": p.get("build", ""),
+                "state": p.get("state", ""),
+                "total": total,
+                "passed": passed,
+                "failed": failed,
+                "pending": max(0, total - passed - failed),
+                "results": sorted(
+                    (
+                        {"id": r.get("id", ""), "result": r.get("result", ""), "reason": r.get("reason", "")}
+                        for r in mine
+                    ),
+                    key=lambda r: (r["result"] != "fail", r["id"]),
+                ),
+            }
+        )
+    if not passes:
+        return None
+    return {"updated": data.get("updated"), "passes": passes}
 
 
 def read_milestones() -> list[dict]:
@@ -280,11 +435,14 @@ def read_github(repo_url: str) -> dict:
 def read_history() -> dict:
     # Merged PRs: merge commits on main's first-parent line.
     merges = []
+    merged_branches: set[str] = set()
     for line in git("log", "--first-parent", "--merges", "--format=%ad\t%s", "--date=short").splitlines():
         d, _, subj = line.partition("\t")
-        m = re.match(r"Merge pull request #(\d+)", subj)
+        m = re.match(r"Merge pull request #(\d+)(?: from [^/\s]+/(\S+))?", subj)
         if m:
             merges.append((dt.date.fromisoformat(d), int(m.group(1))))
+            if m.group(2):
+                merged_branches.add(m.group(2))
 
     # Commits: count, and the share made with an AI agent (author or a
     # Co-Authored-By trailer naming Claude). No names leave this function.
@@ -367,6 +525,8 @@ def read_history() -> dict:
     return {
         "first_commit": first.isoformat(),
         "merged_prs": len(merges),
+        "merged_numbers": sorted({n for _, n in merges}),
+        "merged_branches": sorted(merged_branches),
         "commits": len(commits),
         "ai_share": (sum(1 for _, a in commits if a) / len(commits)) if commits else 0.0,
         "weeks": series,
@@ -579,7 +739,7 @@ NAV = [
     ("systems.html", "Systems"),
     ("timeline.html", "Timeline"),
     ("join.html", "Join"),
-    ("contribute.html", "Map functions"),
+    ("contribute.html", "Help out"),
 ]
 
 
@@ -655,6 +815,7 @@ def build_index(d: dict) -> str:
     port_total = sum(a["functions"] for a in port_areas)
     port_cited = sum(a["cited"] for a in port_areas)
     sys_c = Counter(s["status"] for s in cov["systems"])
+    pq = d["port_queue"]
     weeks = hist["weeks"]
     last4 = sum(w["prs"] for w in weeks[-4:])
 
@@ -689,7 +850,9 @@ def build_index(d: dict) -> str:
             stat(
                 "Systems ported",
                 f"{sys_c.get('ported',0)}<span class='of'> / {len(cov['systems'])}</span>",
-                f"{sys_c.get('partial',0)} partial, {sys_c.get('missing',0)} missing",
+                f"{sys_c.get('partial',0)} partial, {sys_c.get('missing',0)} missing. "
+                f"Port queue: {pq['done']} of {pq['total']} items done"
+                + (f" ({pq['done_by_prs']} by merged PRs)" if pq["done_by_prs"] else ""),
             ),
             stat("Merged pull requests", fmt(hist["merged_prs"]), f"{fmt(last4)} in the last four weeks"),
             stat(
@@ -740,6 +903,60 @@ def build_index(d: dict) -> str:
         f'<li><i class="sw seg-{k}"></i>{esc(STATUS_LABEL[k])} <b>{v}</b></li>' for k, v in con["by_status"].items()
     )
 
+    auto = d.get("autoplay")
+    if auto:
+        AUTO_LABEL = {"pass": "Completed", "fail": "Not completed", "pending": "Not run yet"}
+        AUTO_SEG = {"pass": "playable", "fail": "not-yet", "pending": "unknown"}
+        lines = []
+        for i, p in enumerate(auto["passes"]):
+            counts = {"pass": p["passed"], "fail": p["failed"], "pending": p["pending"]}
+            bar = "".join(
+                f'<span class="seg seg-{AUTO_SEG[k]}" style="flex:{v}" title="{esc(AUTO_LABEL[k])}: {v}"></span>'
+                for k, v in counts.items()
+                if v
+            )
+            legend = "".join(
+                f'<li><i class="sw seg-{AUTO_SEG[k]}"></i>{esc(AUTO_LABEL[k])} <b>{v}</b></li>'
+                for k, v in counts.items()
+                if v or k != "pending"
+            )
+            meta = [f"{p['total']} contracts"]
+            if p["build"]:
+                meta.append(f"build <code>{esc(p['build'])}</code>")
+            if p["state"] == "running":
+                meta.append("in progress")
+            rows = "".join(
+                f'<li><i class="sw seg-{AUTO_SEG.get(r["result"], "unknown")}"></i><code>{esc(r["id"])}</code> '
+                f"{esc(AUTO_LABEL.get(r['result'], r['result']))}"
+                + (f": {esc(r['reason'])}" if r["reason"] else "")
+                + "</li>"
+                for r in p["results"]
+            )
+            detail = (
+                f'<details class="runs"><summary>Each contract ({len(p["results"])})</summary><ul>{rows}</ul></details>'
+                if rows
+                else ""
+            )
+            lines.append(
+                f'<h3 class="pass">{esc(p["name"])} <span>{" &middot; ".join(meta)}</span></h3>'
+                f'<div class="stack{" slim" if i else ""}">{bar}</div><ul class="legend">{legend}</ul>{detail}'
+            )
+        con_card = f"""
+    <h2>Story contracts: autoplay sweep</h2>
+    <p class="disclaimer"><b>Automated testing, not playtests.</b> These results come from the autoplayer, the
+    project's test player, playing every contract by itself on the dev machine. A contract it didn't complete may
+    be the autoplayer's own fault (it can't do everything a player can), not a bug in the game.</p>
+    {''.join(lines)}
+    <p class="note">From <code>docs/autoplay-results.toml</code> (updated {esc(auto['updated'] or '')}); this card
+    refreshes on its own as results land. Hand-checked statuses: <code>docs/contracts-status.toml</code>.</p>"""
+    else:
+        con_card = f"""
+    <h2>Story contracts</h2>
+    <div class="stack">{con_bits}</div>
+    <ul class="legend">{con_legend}</ul>
+    <p class="note">{con['total']} contracts, from <code>docs/contracts-status.toml</code> (updated {esc(con['updated'] or '')}).
+    Nothing is marked playable without a recorded run: nightly autoplay, a check run or a playtest.</p>"""
+
     body = (
         hero
         + stats
@@ -771,12 +988,7 @@ def build_index(d: dict) -> str:
     {pace_chart}
     <p class="note">Functions first cited by that week's merged pull requests (docs/coverage.md, "Pace").</p>
   </article>
-  <article class="card">
-    <h2>Story contracts</h2>
-    <div class="stack">{con_bits}</div>
-    <ul class="legend">{con_legend}</ul>
-    <p class="note">{con['total']} contracts, from <code>docs/contracts-status.toml</code> (updated {esc(con['updated'] or '')}).
-    Nothing is marked playable without a recorded run: nightly autoplay, a check run or a playtest.</p>
+  <article class="card">{con_card}
   </article>
 </section>
 """
@@ -817,6 +1029,14 @@ def follow_card(d: dict) -> str:
 """
 
 
+def queue_note(s: dict) -> str:
+    q = s.get("queue") or {}
+    if not q.get("total"):
+        return ""
+    moved = " · recounted from merges" if s["status"] != s.get("hand_status", s["status"]) else ""
+    return f'<span class="sys-q">{q["done"]} of {q["total"]} port-queue steps done{moved}</span>'
+
+
 def build_systems(d: dict) -> str:
     cov, gaps = d["coverage"], d["gaps"]
     order = {"ported": 0, "partial": 1, "missing": 2}
@@ -824,7 +1044,7 @@ def build_systems(d: dict) -> str:
     tiles = "".join(
         f"""<div class="sys sys-{esc(s['status'])}{' parked' if s['parked'] else ''}">
   <span class="sys-badge">{esc(STATUS_LABEL.get(s['status'], s['status']))}{' · parked' if s['parked'] else ''}</span>
-  <span class="sys-name">{esc(s['system'])}</span>
+  <span class="sys-name">{esc(s['system'])}</span>{queue_note(s)}
 </div>"""
         for s in systems
     )
@@ -842,7 +1062,8 @@ def build_systems(d: dict) -> str:
   <h1>Which parts of the game run on the original's rules.</h1>
   <p class="lede"><strong>Ported</strong>: the 360's algorithm is in Rust. <strong>Partial</strong>: it runs, with parts
   invented or still open. <strong>Missing</strong>: no 360-based code yet. Ratings are the project's own judgement,
-  kept in <code>docs/coverage.md</code>.</p>
+  kept in <code>docs/coverage.md</code>, and recounted on every merge: a system moves up on its own once the
+  port-queue items and pull requests listed for it have all merged.</p>
 </section>
 <section class="systems">{tiles}</section>
 
@@ -1088,7 +1309,7 @@ def build_contribute(d: dict) -> str:
         guide_src = f'<p class="note">Rendered from <a href="{esc(repo)}/blob/main/docs/CONTRIBUTING-RE.md">docs/CONTRIBUTING-RE.md</a>.</p>'
     else:
         guide = (
-            "<h2>Helping map the 360 program</h2><p>The contributor guide for function findings is being written. "
+            "<h2>Helping finish the port</h2><p>The contributor guide for function findings is being written. "
             f'Until it lands, see the <a href="{esc(repo)}#contributing">Contributing section of the README</a> '
             f'and <a href="{esc(repo)}/blob/main/docs/coverage.md">docs/coverage.md</a> for where the open work is.</p>'
         )
@@ -1102,8 +1323,9 @@ def build_contribute(d: dict) -> str:
     return f"""
 <section class="hero small">
   <p class="eyebrow">Contribute</p>
-  <h1>Help map the program. No Rust needed.</h1>
-  <p class="lede">A good finding is an address, what the function does, and how you know. The
+  <h1>Help replace the guesses. No Rust needed.</h1>
+  <p class="lede">Mapping is done; the port still invents some values. A good finding is the
+  original's rule for one of them, or a footage measurement, and how you know. The
   <a href="systems.html">systems page</a> shows where the gaps are.</p>
 </section>
 {agents}
@@ -1136,11 +1358,14 @@ def main() -> int:
         "coverage_history": read_coverage_history(coverage),
         "gaps": read_gaps(),
         "contracts": read_contracts(),
+        "autoplay": read_autoplay(),
+        "port_queue": read_port_queue(set(hist["merged_numbers"]), set(hist["merged_branches"])),
         "history": hist,
         "milestones": read_milestones(),
         "links": read_links(),
         "github": read_github(args.repo_url),
     }
+    apply_queue_to_systems(coverage, data["port_queue"], set(hist["merged_numbers"]), set(hist["merged_branches"]))
 
     if not coverage["measured"].get("functions"):
         print("docs/coverage.md: measured table not found", file=sys.stderr)
@@ -1157,7 +1382,7 @@ def main() -> int:
         "systems.html": ("Systems", build_systems),
         "timeline.html": ("Timeline", build_timeline),
         "join.html": ("Join", build_join),
-        "contribute.html": ("Map functions", build_contribute),
+        "contribute.html": ("Help out", build_contribute),
     }
     for name, (title, fn) in pages.items():
         (out / name).write_text(page(name, title, fn(data), data), encoding="utf-8")

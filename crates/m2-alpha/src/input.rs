@@ -439,6 +439,12 @@ pub struct Input {
     pad_look: (f64, f64),
     /// The pad's on-foot camera turn, radians (yaw right, pitch up).
     pad_turn: (f64, f64),
+    /// The right stick's length on foot, as the camera reads it (its dead
+    /// zone cut, [`m2_engine::pad_camera::stick`]); 0 elsewhere.
+    pub look_stick: f32,
+    /// In a tank: its camera's eased look inputs and the pitch stick
+    /// ([`crate::player::ChaseDrive::stick`]).
+    tank_stick: Option<[f32; 3]>,
 }
 
 impl Input {
@@ -530,6 +536,17 @@ impl Input {
         self.pad_turn.1 += pitch;
     }
 
+    /// The pad drives a tank camera: its eased yaw and pitch inputs and
+    /// the pitch stick.
+    pub fn set_tank_stick(&mut self, stick: [f32; 3]) {
+        self.tank_stick = Some(stick);
+    }
+
+    /// The tank camera's stick as last set since the last call.
+    pub fn take_tank_stick(&mut self) -> Option<[f32; 3]> {
+        self.tank_stick.take()
+    }
+
     /// The pad's turn since the last call ([`pad_turn`](Self::pad_turn)).
     pub fn take_pad_turn(&mut self) -> (f64, f64) {
         std::mem::take(&mut self.pad_turn)
@@ -579,6 +596,7 @@ impl Input {
         self.stick = [0.0; 2];
         self.pad_look = (0.0, 0.0);
         self.pad_turn = (0.0, 0.0);
+        self.look_stick = 0.0;
     }
 
     pub fn held(&self, action: Action) -> bool {

@@ -59,9 +59,6 @@ pub const CLEAR: f32 = 15.0;
 const COMING: f32 = 40.0;
 /// The 360 lifts the velocity it starts with by this (0x82239DA0).
 const COMING_UP: f32 = 8.0;
-/// Leaving, a gunship is gone this far from her, m (invented, as a
-/// delivery's, [`crate::flights`]).
-pub const VANISH: f32 = 900.0;
 
 /// One faction's lists: by her state and kind of unit (their names'
 /// hashes), a list a level.
@@ -190,6 +187,8 @@ struct Gunship {
     leaving: bool,
     /// Its watch on her: her record's +0x8C.
     watch: Watch,
+    /// Where it last saw her: its idle goal once it has lost her.
+    last_seen: Option<Vec3>,
 }
 
 /// How long a pilot has gone without sensing her: her record's +0x8C,
@@ -298,6 +297,7 @@ impl Gunships {
             velocity: toward * COMING + Vec3::Y * COMING_UP,
             leaving: false,
             watch: Watch::default(),
+            last_seen: None,
         });
         self.sent += 1;
         entity
@@ -317,8 +317,10 @@ impl Gunships {
     /// where it comes in as soon as its vehicle has loaded, its pilot then
     /// attacking her (at `her`, moving `her_velocity`) and asking its gun
     /// to fire ([`shots`](Self::shots)); leaving, it flies on 1000 m the
-    /// way it heads and is taken out of the scene's vehicles' way past
-    /// `vanish` metres from her. Returns the scene vehicles to drop.
+    /// way it heads. Leaving or not, one past the pursuit's leash for a
+    /// helicopter (400 m from her, `Pursuer_CheckRange` 0x82236588, run
+    /// each pursuit tick whether a pursuit is under way or not) is taken
+    /// off the pursuit and removed. Returns the scene vehicles to drop.
     #[allow(clippy::too_many_arguments)]
     pub fn fly(
         &mut self,
@@ -326,7 +328,6 @@ impl Gunships {
         vehicles: &mut [ParkedVehicle],
         her: Vec3,
         her_velocity: Vec3,
-        vanish: f32,
         mut rand: impl FnMut() -> f32,
         dt: f32,
     ) -> Vec<usize> {
@@ -379,7 +380,12 @@ impl Gunships {
                 continue;
             };
             let (_, turn, at) = m.to_scale_rotation_translation();
-            if g.leaving && at.distance(her) > vanish {
+            let d = at.distance(her);
+            if m2_engine::pursuit_units::off_leash(m2_engine::pursuit_units::Kind::Heli, d) {
+                eprintln!(
+                    "gunships: {} {d:.0} m from her, past the helicopter leash: removed",
+                    g.template
+                );
                 drop.push(i);
                 continue;
             }
@@ -404,6 +410,9 @@ impl Gunships {
                         physics.line_clear(a, end, Some(id))
                     })
             });
+            if unseen == 0.0 {
+                g.last_seen = Some(her);
+            }
             let round_speed = v
                 .spec
                 .armed
@@ -412,10 +421,20 @@ impl Gunships {
                 .map(|m| m.weapon.ammo.velocity)
                 .filter(|s| *s > 0.0);
             let stick = {
-                let mut sight = Sight { physics, own: id };
+                let mut sight = Sight {
+                    physics,
+                    own: id,
+                    trees: None,
+                };
                 if g.leaving {
                     let ahead = Vec3::new(pilot.heading.sin(), 0.0, pilot.heading.cos());
                     pilot.fly_round_to(at + ahead * 1000.0, 1.0, true, true, size, &mut sight, dt)
+                } else if lost_her(unseen) {
+                    // No target: the planner's one task left for a pilot
+                    // at the controls is `HeliIdle` (goal 54); it goes to
+                    // where it last saw her and hovers there.
+                    let goal = g.last_seen.unwrap_or(at);
+                    pilot.idle(goal, None, None, &mut rand, dt)
                 } else {
                     let target = AttackTarget {
                         at: her,
@@ -451,9 +470,36 @@ impl Gunships {
     }
 }
 
+/// Whether a pilot has lost her: her record, unrefreshed for its lifetime
+/// ([`m2_engine::ai_sense::RECORD_LIFETIME`], 30 s), is gone, so its mind
+/// has no target and `HeliAttack` (which needs one, condition 44) gives
+/// way to `HeliIdle` (conditions 6, 7, 10; goal 54; `ai-planner.md`).
+/// Inferred: the pilot's record of her lasts as a soldier's does.
+pub fn lost_her(unseen: f32) -> bool {
+    unseen >= m2_engine::ai_sense::RECORD_LIFETIME
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pilot_that_has_not_seen_her_for_30_s_idles() {
+        assert!(!lost_her(29.9));
+        assert!(lost_her(30.0));
+        let mut w = Watch::default();
+        let mut t = 0.0;
+        for _ in 0..301 {
+            t = w.tick(0.1, || false);
+        }
+        assert!(lost_her(t));
+        // Seen again at its next look: back on her.
+        let mut back = t;
+        for _ in 0..11 {
+            back = w.tick(0.1, || true);
+        }
+        assert!(!lost_her(back));
+    }
 
     // Her record's +0x8C: looked for once a second, 0 while a look found
     // her, counting up by the think while none has.

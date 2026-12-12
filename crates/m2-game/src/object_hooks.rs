@@ -205,6 +205,7 @@ mod tests {
             template: None,
             alarm: false,
             association: None,
+            skirmish: None,
             crew: Vec::new(),
         };
         // No script, no record, whatever its data.

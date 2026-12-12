@@ -37,7 +37,11 @@
 //! - A ground mark takes the `Explosion` cell for the surface under it,
 //!   and its radius for its half-extent.
 //! - How long decals last and how many each list keeps: [`SMALL_KEPT`]
-//!   and [`LARGE_KEPT`], the oldest going first (open in the research). A
+//!   and [`LARGE_KEPT`], the oldest going first. From the 360 code
+//!   (`Decals_Init` 0x821E6958, `Decals_FrameReset` 0x821E7A30): the two
+//!   lists are linked lists (+0x1C, +0x34) drawn from node pools set up
+//!   by 0x8256ED30, whose capacity is not traced; the frame's vertices
+//!   are capped by the buffer (`decal_draw::CAPACITY`). A
 //!   ground mark's first number is taken as its opacity, fading out over
 //!   its seconds.
 //! - Only triangles facing the decal's normal are cut, and the cut lies
