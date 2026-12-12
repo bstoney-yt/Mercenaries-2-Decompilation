@@ -1478,8 +1478,9 @@ and the `STILL` standing test, all on `main`.
 **Weapons and combat**
 - Melee shove: which wrapper a standing person's body list (+0x4C) holds
   (the path to it, 0x82181858 and 0x8216DD38, is decoded; its mass, the
-  proxy's `Mass` 100, is traced); rocket offset. (The TOW crew wire now
-  runs along the mount's gun node, 0x82295400. A rocket's own damage now
+  proxy's `Mass` 100, is traced). (A soldier's rocket now leaves his
+  launcher's fire node, 0x8227F698. The TOW crew wire now runs along the
+  mount's gun node, 0x82295400. A rocket's own damage now
   goes to the one thing its line struck, world object, person or vehicle,
   by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does,
   2026-12-09.)
