@@ -10,6 +10,7 @@ pub mod character_binding;
 pub mod cheat;
 pub mod crusher;
 pub mod events;
+pub mod follow_role;
 pub mod gui;
 pub mod gui_anim;
 pub mod gui_location;

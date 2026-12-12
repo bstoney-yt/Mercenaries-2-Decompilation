@@ -1448,6 +1448,13 @@ fn shape_box(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> 
 }
 
 impl CollisionShape {
+    /// This shape with `leaves`' mesh as its leaves
+    /// ([`CollisionShape::leaves`]).
+    pub fn with_leaves(mut self, leaves: &CollisionShape) -> Self {
+        self.leaves = Some(leaves.shape.clone());
+        self
+    }
+
     /// A box reaching `half` each way from its centre.
     pub fn cuboid(half: Vec3) -> Self {
         let half = half.max(Vec3::splat(0.01));
@@ -10045,6 +10052,7 @@ impl Physics {
                 point: vec3(p.translation),
                 id: (u64::from(g) << 32) | u64::from(i),
                 ground: false,
+                ledge: false,
                 pose: (vec3(p.translation), Quat::from_array(p.rotation.to_array())),
                 min: vec3(b.mins),
                 max: vec3(b.maxs),
@@ -10056,6 +10064,7 @@ impl Physics {
             point: vec3(p.translation),
             id: (u64::from(g) << 32) | u64::from(i),
             ground: matches!(self.keys.get(&handle), Some(StaticKey::Cell(_))),
+            ledge: false,
             pose: (vec3(p.translation), Quat::from_array(p.rotation.to_array())),
             min: vec3(b.mins),
             max: vec3(b.maxs),
@@ -10192,6 +10201,36 @@ impl Physics {
             .filter(|o| !o.ground)
             .map(|o| o.id);
         Some((hit, body))
+    }
+
+    /// The body (not the terrain) a person's search stands in (0x822E46B0:
+    /// a ray from 1 m over `at` to 20 m under it, the path layers), by its
+    /// entity's box.
+    pub fn path_under(
+        &self,
+        at: Vec3,
+        skip: Option<VehicleId>,
+    ) -> Option<crate::path_search::Obstacle> {
+        let top = at + Vec3::Y;
+        let ray = r::Ray::new(vector(top), vector(Vec3::NEG_Y));
+        let (handle, _) = self.skipping_past(skip, true, &[], |filter| {
+            self.world
+                .query_pipeline_with_filter(filter)
+                .cast_ray(&ray, 21.0, true)
+        })?;
+        self.body_obstacle(handle).filter(|o| !o.ground)
+    }
+
+    /// The height of what a ray straight down `len` metres from `top`
+    /// meets first on the path layers, terrain included (0x822E4358).
+    pub fn path_floor(&self, top: Vec3, len: f32, skip: Option<VehicleId>) -> Option<f32> {
+        let ray = r::Ray::new(vector(top), vector(Vec3::NEG_Y));
+        self.skipping_past(skip, true, &[], |filter| {
+            self.world
+                .query_pipeline_with_filter(filter)
+                .cast_ray(&ray, len, true)
+        })
+        .map(|(_, toi)| top.y - toi)
     }
 
     /// The first solid thing along a ray, passing through vehicle `skip`:

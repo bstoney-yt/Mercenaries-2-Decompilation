@@ -41,6 +41,7 @@ use m2_engine::{
 };
 use m2_game::api::{Camera, Command, VISIBLE_RANGE};
 use m2_game::events::World as _;
+use m2_game::follow_role::FollowStep;
 use m2_game::hud::ObjectiveMessage;
 use m2_game::layers::LayerOp;
 use m2_game::mission::{GameData, Mission, PLAYER};
@@ -2896,6 +2897,50 @@ impl MissionLink {
         for (spawn, at) in game.scene.people.take_route_ends() {
             mission.arrived(spawn, at.to_array());
         }
+        // Those with a `Follow` role on her (0x822D12A8): they give it up
+        // past its `MaxDistance` (or when she is gone), get into her
+        // vehicle and out of it when she is on foot.
+        let her = game.scene.player.as_ref().map(|p| {
+            let at = p
+                .driving
+                .and_then(|i| game.scene.vehicles.get(i)?.id)
+                .zip(game.scene.world.as_ref())
+                .and_then(|(id, w)| w.physics.vehicle_transform(id))
+                .map_or(p.character.position, |m| m.w_axis.truncate());
+            (at, p.driving.is_some())
+        });
+        for (guid, step) in game.scene.people.follow_steps(her) {
+            let at = her.map_or(Vec3::ZERO, |h| h.0);
+            match step {
+                FollowStep::End(why) => {
+                    eprintln!("people: {guid:08x} gives up following her: {why}");
+                    game.scene.people.follow(guid, None, None);
+                    mission.role_ended(guid, why);
+                }
+                FollowStep::GetIn | FollowStep::GetOut(_) => {
+                    let entering = step == FollowStep::GetIn;
+                    if let Some(world) = &mut game.scene.world
+                        && game
+                            .scene
+                            .people
+                            .board(&mut world.physics, guid, entering, at)
+                    {
+                        eprintln!(
+                            "people: {guid:08x} {} her vehicle, following her",
+                            if entering { "gets into" } else { "gets out of" }
+                        );
+                        if !entering
+                            && !is_spawn(world, guid)
+                            && let Some((template, model)) =
+                                scripted_person(mission, &world.index.template_db, guid)
+                        {
+                            game.scene.people.bring_scripted(guid, &template, model, at);
+                        }
+                    }
+                }
+                FollowStep::Stay | FollowStep::MoveTo(_) => {}
+            }
+        }
         if let Some((to, at)) = self.vehicles.player_goal
             && game.scene.player.as_ref().is_some_and(|p| {
                 p.driving.is_none() && p.character.position.distance(at) < GOAL_REACH
@@ -3105,9 +3150,33 @@ impl MissionLink {
             mission.seat_in(g, heli);
         }
         lap.mark("scripts: carry");
-        // Keyed actions run out: `HumanActionComplete` fires.
+        // Keyed actions run out: `HumanActionComplete` fires. Hers with a
+        // clip ends on the driver's `Complete`, as her clip played once
+        // reaches its end (0x82420A00); or, inferred, once something else
+        // has taken over her body.
+        let her_clip = game
+            .scene
+            .player
+            .as_mut()
+            .and_then(|p| p.model.as_mut())
+            .map(|(_, rig)| {
+                (
+                    std::mem::take(&mut rig.completed),
+                    rig.animator.current().map(|c| c.0),
+                )
+            });
         for a in &mut game.actions {
-            a.2 -= dt;
+            if a.2.is_infinite() {
+                if let (Some((done, playing)), Some(clip)) = (her_clip, game.action_clip) {
+                    if done || playing != Some(clip) {
+                        a.2 = 0.0;
+                    }
+                } else {
+                    a.2 = 0.0;
+                }
+            } else {
+                a.2 -= dt;
+            }
         }
         let (done, left): (Vec<_>, Vec<_>) = std::mem::take(&mut game.actions)
             .into_iter()
@@ -9578,10 +9647,15 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             return false;
         }
         // Someone following her (`Ai.Role` `Follow`: a VIP to deliver).
-        Command::Follow { guid, target, near } => {
+        Command::Follow {
+            guid,
+            target,
+            near,
+            role,
+        } => {
             game.scene
                 .people
-                .follow(*guid, target.is_some().then_some(*near));
+                .follow(*guid, target.is_some().then_some(*near), *role);
             return false;
         }
         // One the scripts seated in a vehicle of theirs (a soldier
@@ -10061,8 +10135,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         .position(|c| c.hash == h && !rig.foreign.contains(&h))
                 })
             {
-                seconds = rig.clips[i].info.duration;
+                seconds = f32::INFINITY;
                 rig.animator.play_once(i);
+                rig.completed = false;
+                game.action_clip = Some(i);
             }
             eprintln!("mission: she plays {action} ({seconds:.1} s)");
             game.actions.push((*guid, action.clone(), seconds));

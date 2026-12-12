@@ -44,13 +44,17 @@
 use std::collections::{HashMap, HashSet};
 
 use m2_engine::ai_anchor::{ANCHORING_SPAWNER, Anchor, SPAWNER_RADIUS};
-use m2_engine::ai_mover::{Mover, PROBE, Sense, Side, Spot, State as MoverState, side_point};
+use m2_engine::ai_investigate::{Do as InvestigateDo, Investigate, Sense as InvestigateSense};
+use m2_engine::ai_mover::{
+    Mover, PROBE, Sense, Side, Spot, Stance as MoverStance, State as MoverState, side_point,
+};
 use m2_engine::population::SpawnerSlot;
 use m2_engine::stagger::{Direction, Stagger};
 use m2_engine::tuning::HandGun;
 use m2_engine::weapons::{FireCycle, FireHint, NpcLauncher, Trigger};
 use m2_engine::world::{SpawnPoint, is_walker};
 use m2_engine::{AiProfile, BoundClip, Character, Gait, GpuModel, Physics, RagdollId};
+use m2_game::follow_role::{FollowRole, FollowStep, Leader};
 use m2_game::spawner_tweak::SpawnerRecord;
 use m2_math::glam::{Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -402,10 +406,11 @@ pub const SEEN_FROM: f32 = 1.6;
 /// Chest height, where shots aim, metres.
 const CHEST: f32 = 1.3;
 const LOOK_EVERY: f32 = 0.2;
-/// Seconds a soldier hunts without sight of her before calming down
-/// (invented: the 360's combat mover has no such timer; round (d) of the
-/// mover port replaces it).
-const GIVE_UP: f32 = 20.0;
+/// Seconds a soldier fights on without sight of her before calming down:
+/// his record of her outlives its last update this long, and once it is
+/// freed `HumanCombat` fails (0x822B3130 with no record; the lifetime is
+/// [`m2_engine::ai_sense::RECORD_LIFETIME`], 0x822D51E8).
+const GIVE_UP: f32 = m2_engine::ai_sense::RECORD_LIFETIME;
 /// A person's re-path (0x822BF7A8 -> 0x822BF5E0 -> 0x822BF400): a new way
 /// is searched for when the goal moved more than `REPATH_K` x his squared
 /// flat distance to it plus `REPATH_ADD` (squared, x/z) from the goal the
@@ -629,8 +634,9 @@ pub struct PersonKind {
     pub gun: Option<HandGun>,
     pub model: GpuModel,
     pub rig: Rig,
-    /// Their template's swimming paces, m/s: walk, jog, run and sprint
-    /// ([`crate::player::SWIM_SPEEDS`]); `None` for a role's.
+    /// Their template's four swimming paces, m/s (`SwimWalkSpeed`,
+    /// `SwimJogSpeed`, `SwimRunSpeed`, `SwimSprintSpeed`); `None` for a
+    /// role's.
     pub swim: Option<[f32; 4]>,
     /// Their template's `_HumanPhysics` paces and turn
     /// ([`m2_engine::on_foot::HumanMotion`]); `None` keeps the program's
@@ -645,6 +651,18 @@ struct PanicRun {
     age: f32,
     unseen: f32,
     seen: f32,
+}
+
+/// The cover stance a fighter's way into cover led to, which his
+/// `ExitCover` is played in (the human state table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverStance {
+    /// `UprightCoverLeft`.
+    Left,
+    /// `UprightCoverRight`.
+    Right,
+    /// `CrouchCover`.
+    Kneel,
 }
 
 /// What a person is doing.
@@ -769,6 +787,22 @@ pub struct FightClips {
     /// ([`FightClips::SUBDUE`], [`FightClips::SUBDUE_DEFENDER`]).
     pub subdue: Option<usize>,
     pub subdue_defender: Option<usize>,
+    /// The combat mover's side-steps, left and right
+    /// ([`m2_engine::ai_mover::Side`]): the clips of `Upright`
+    /// `SidestepLeft` and `SidestepRight` for them, by both tables
+    /// ([`Self::ACTION_KEYS`], [`crate::scene::Rig::for_character`]).
+    pub side_steps: [Option<usize>; 2],
+    /// The idles of the mover's other two stances, `Crouched` and `Prone`
+    /// ([`m2_engine::ai_mover::Stance`]).
+    pub stances: [Option<usize>; 2],
+    /// The cover actions' clips ([`Self::cover_clip`]).
+    pub cover: [Option<usize>; 10],
+    /// The `Crouched` stance's locomotion ([`Self::CROUCH_HANDLES`]):
+    /// standing, walking, and its upper-body `FireWeapon` over them.
+    pub crouch: [Option<usize>; 3],
+    /// The cover stances' idles, by [`CoverStance`]: `UprightCoverLeft`,
+    /// `UprightCoverRight` and `CrouchCover` `Idle` (full-body loops).
+    pub cover_idles: [Option<usize>; 3],
 }
 
 /// The clips of the 14 directions a person dies in on foot
@@ -1090,31 +1124,42 @@ impl FightClips {
     /// by [`Rig::their_clip`].
     pub const AIM_SHUFFLES: [u32; 2] = [0x6af4_b7e3, 0x14df_b49d];
 
-    /// The swim clip for moving at `moved` m/s and its rate: the gait
-    /// whose own root speed is nearest, played to match it (within a
-    /// quarter either way); floating still, the still one at its own rate.
-    /// Without the gaits, the old stroke ([`Self::swim`]), slowed still.
-    pub fn swim_clip(&self, rig: &Rig, moved: f32) -> Option<(usize, f32)> {
-        let speed = |i: usize| rig.clips[i].info.speed;
-        let Some(&gait) = self.swim_gaits.iter().flatten().min_by(|&&a, &&b| {
-            (speed(a) - moved)
-                .abs()
-                .total_cmp(&(speed(b) - moved).abs())
-        }) else {
-            let clip = self.swim?;
-            let own = speed(clip).max(0.1);
-            return Some((
-                clip,
-                (moved / own).clamp(crate::player::SWIM_STILL_RATE, 2.5),
-            ));
-        };
-        let own = speed(gait);
-        let rate = if own > 0.1 {
-            (moved / own).clamp(0.75, 1.25)
-        } else {
-            1.0
-        };
-        Some((gait, rate))
+    /// The swim clip for moving at `moved` m/s and its rate, for a
+    /// person of swimming `paces` numbered `id` (for the table rates).
+    ///
+    /// From the 360 code: the `Swim` stance's locomotion node (built for
+    /// 0x614DB965 by 0x8241F878, vtable 0x8206D340) is of the upright
+    /// node's class but sets its gait thresholds by its own slot +0x54
+    /// (0x827F9920), from the `_HumanPhysics` record's swim paces
+    /// (+0x30..+0x3C) where the upright one (0x828070D0) takes +0x20..+0x2C:
+    /// halfway from walk to jog, from jog to run, and from run to sprint
+    /// (none when the sprint is no faster). The shared picker (0x82807F70)
+    /// then picks the stroke as the upright gait is picked
+    /// ([`m2_engine::blend::gait`]): still at a level 0.1 m/s or less, and
+    /// the node's run and sprint are one stroke ([`Self::SWIM_GAITS`]).
+    /// It plays as a gait plays ([`crate::scene::gait_rate`]): moving, at
+    /// `moved` over the clip's own speed; still, at its on-foot table
+    /// rate. Inferred: without that gait's clip, the old stroke
+    /// ([`Self::swim`]) at the same rate.
+    pub fn swim_clip(
+        &self,
+        rig: &Rig,
+        paces: [f32; 4],
+        moved: f32,
+        id: u32,
+    ) -> Option<(usize, f32)> {
+        let slot = swim_stroke(paces, moved);
+        let clip = self.swim_gaits[slot].or(self.swim)?;
+        let gait = if slot == 0 { Gait::Idle } else { Gait::Walk };
+        let hash = rig.clips[clip].hash;
+        let rate = crate::scene::gait_rate(
+            gait,
+            Some(rig.clips[clip].info.speed),
+            moved,
+            Some((hash, rig.time_scales.get(&hash).copied())),
+            id,
+        );
+        Some((clip, rate))
     }
     /// Down on the ground, getting up, and subdued: the on-foot tables'
     /// `KnockedDown` `Idle` (handle 8cf722a8), `KnockedDown` `Getup`
@@ -1233,8 +1278,102 @@ impl FightClips {
             cower: Self::COWER.map(find),
             subdue: find(Self::SUBDUE),
             subdue_defender: find(Self::SUBDUE_DEFENDER),
+            side_steps: [("Upright", "SidestepLeft"), ("Upright", "SidestepRight")]
+                .map(|(s, a)| Self::by_action(rig, s, a)),
+            stances: [("Crouched", "Idle"), ("Prone", "Idle")]
+                .map(|(s, a)| Self::by_action(rig, s, a)),
+            cover: std::array::from_fn(|k| {
+                let (s, a) = Self::ACTION_KEYS[4 + k];
+                Self::by_action(rig, s, a)
+            }),
+            crouch: Self::CROUCH_HANDLES.map(|h| {
+                let clip = *rig.theirs.get(&h)?;
+                rig.clips.iter().position(|c| c.hash == clip)
+            }),
+            cover_idles: [
+                Self::by_action(rig, "UprightCoverLeft", "Idle"),
+                Self::by_action(rig, "UprightCoverRight", "Idle"),
+                Self::by_action(rig, "CrouchCover", "Idle"),
+            ],
         }
     }
+
+    /// The actions whose clips a person's rig keeps
+    /// ([`crate::scene::Rig::for_character`], by [`Self::action_key`]),
+    /// stance and action: the combat mover's side-steps (0x822C7730 posts
+    /// them; their hashes are [`m2_engine::ai_mover::Side::action`]) and
+    /// the idles of the stances its `crouch` and `GoProne` messages lead to
+    /// (the human state table: `Crouched`, `Prone`).
+    pub const ACTION_KEYS: [(&'static str, &'static str); 18] = [
+        ("Upright", "SidestepLeft"),
+        ("Upright", "SidestepRight"),
+        ("Crouched", "Idle"),
+        ("Prone", "Idle"),
+        ("Upright", "EnterCoverLeft"),
+        ("Upright", "EnterCoverRight"),
+        ("Upright", "EnterCoverLeftInPlace"),
+        ("Upright", "EnterCoverRightInPlace"),
+        ("Upright", "EnterCoverKneel"),
+        ("UprightCoverLeft", "ExitCover"),
+        ("UprightCoverRight", "ExitCover"),
+        ("CrouchCover", "ExitCover"),
+        ("Upright", "DiveLeft"),
+        ("Upright", "DiveRight"),
+        ("Prone", "FireWeapon"),
+        ("UprightCoverLeft", "Idle"),
+        ("UprightCoverRight", "Idle"),
+        ("CrouchCover", "Idle"),
+    ];
+
+    /// The cover actions a spot gives ([`m2_engine::ai_mover::spot_clips`]),
+    /// in [`Self::ACTION_KEYS`] from its fifth: `ExitCover` by the cover
+    /// stance its way in led to (`EnterCoverLeft*` to `UprightCoverLeft`,
+    /// `*Right*` to `UprightCoverRight`, `EnterCoverKneel` to
+    /// `CrouchCover`).
+    pub fn cover_clip(&self, action: u32, stance: CoverStance) -> Option<usize> {
+        use m2_engine::ai_mover as m;
+        let k = match action {
+            m::ENTER_COVER_LEFT => 0,
+            m::ENTER_COVER_RIGHT => 1,
+            m::ENTER_COVER_LEFT_IN_PLACE => 2,
+            m::ENTER_COVER_RIGHT_IN_PLACE => 3,
+            m::ENTER_COVER_KNEEL => 4,
+            m::EXIT_COVER => match stance {
+                CoverStance::Left => 5,
+                CoverStance::Right => 6,
+                CoverStance::Kneel => 7,
+            },
+            m::DIVE_LEFT => 8,
+            m::DIVE_RIGHT => 9,
+            _ => return None,
+        };
+        self.cover[k]
+    }
+
+    /// The `Crouched` stance's locomotion node (built by 0x8280EC68, the
+    /// `Upright` node's class with its own gait list at 0x82B4DBC0): its
+    /// standing `Crouch_Idle` (d491dd44) and `Crouch_Walk_Forward`
+    /// (5e7adcc3), the one gait its pick (0x8280ECF8) ever gives; and
+    /// `Crouched` `FireWeapon`'s upper-body handle (a79a368c), played
+    /// over them (the stance and action table: `ActionMask` `UpperBody`,
+    /// `LocomotionMask` db9c23dc). A rig keeps their clips by the handle.
+    pub const CROUCH_HANDLES: [u32; 3] = [0xd491_dd44, 0x5e7a_dcc3, 0xa79a_368c];
+
+    /// How a rig keeps an action's clip: stance and action together (an
+    /// action's name is not unique across stances).
+    pub fn action_key(stance: &str, action: &str) -> u32 {
+        m2_assets::name_hash(&format!("{stance}.{action}"))
+    }
+
+    fn by_action(rig: &Rig, stance: &str, action: &str) -> Option<usize> {
+        let clip = *rig.theirs.get(&Self::action_key(stance, action))?;
+        rig.clips.iter().position(|c| c.hash == clip)
+    }
+    /// The side-steps' action hashes (for checking).
+    #[cfg(test)]
+    pub const SIDESTEP_LEFT: u32 = 0x9424_7d15;
+    #[cfg(test)]
+    pub const SIDESTEP_RIGHT: u32 = 0x0c69_7af4;
 
     /// When in `clip` a throw lets go of the grenade (its
     /// `releasegrenade` event), if it has one.
@@ -1745,6 +1884,11 @@ pub struct Npc {
     /// In a fight, the 360's combat mover ([`m2_engine::ai_mover`]); and
     /// a side-step under way: where to and for how much longer.
     mover: Option<Mover>,
+    /// The side-step's walk, m/s, while its clip plays (none: his
+    /// `CombatSpeed`).
+    step_speed: Option<f32>,
+    /// Heard, not seen: the 360's investigation of the noise.
+    investigate: Option<Investigate>,
     step: Option<(Vec3, f32)>,
     /// Set by a tick when a soldier throws a grenade, at where; the
     /// fight lobs it.
@@ -1793,6 +1937,8 @@ pub struct Npc {
     /// of him, seen from above: 0x822EC720), as last set by
     /// [`People::camera`]; out of view his pauses are doubled.
     in_view: bool,
+    /// A patrol's look ahead for what is in its way ([`Walker`]).
+    walker: Walker,
     since_shot: f32,
     /// Running from gunfire: where to, and for how much longer.
     flee: Option<(Vec3, f32)>,
@@ -1942,10 +2088,12 @@ pub struct Npc {
     /// How fast they swim, m/s (their kind's [`PersonKind::swim`] jog,
     /// else [`crate::player::SWIM_SPEED`]).
     pub swim_speed: f32,
-    /// Their swim state's full speed, the larger of their `SwimRunSpeed`
-    /// and `SwimSprintSpeed` (0x82177830): the most it pulls them to the
-    /// surface at, m/s.
+    /// Their full swimming speed, m/s: the stick's whole way
+    /// ([`m2_engine::on_foot::swim::swim_full`]).
     pub swim_full: f32,
+    /// Their four swimming paces, m/s, which pick the stroke
+    /// ([`FightClips::swim_clip`]).
+    pub swim_paces: [f32; 4],
     /// Cover from her: the threat he wants cover from (asked of the cover
     /// service this tick, [`People::find_cover`]), the spot it gave and
     /// its hint's `CoverAnimation`, and seconds until he may ask again
@@ -1957,6 +2105,12 @@ pub struct Npc {
     cover_best: f32,
     cover_stuck: f32,
     pub cover_kind: u8,
+    /// Its actions ([`m2_engine::ai_mover::spot_clips`], from the cover
+    /// service), the cover stance his way in led to, and seconds of a
+    /// cover clip left to play.
+    pub cover_clips: [u32; 3],
+    cover_stance: CoverStance,
+    cover_clip: f32,
     /// The cover object his spot is on and how long he has been heading
     /// there, for his claim ([`People::renew_cover_claims`]).
     pub cover_claim: Option<(u32, f32)>,
@@ -2019,15 +2173,36 @@ pub struct Npc {
     knocked_for: Option<f32>,
 }
 
-/// Someone swimming: how long they have been in, and the shore they make
-/// for with the seconds before they look for it again.
+/// Which of the `Swim` node's strokes ([`FightClips::SWIM_GAITS`]: still,
+/// walk, jog, run and sprint) a swimmer of `paces` takes moving `moved`
+/// m/s ([`FightClips::swim_clip`]).
+pub fn swim_stroke(paces: [f32; 4], moved: f32) -> usize {
+    use m2_engine::blend::LocoGait;
+    match m2_engine::blend::gait(paces, moved) {
+        LocoGait::Still => 0,
+        LocoGait::Walk => 1,
+        LocoGait::Jog => 2,
+        LocoGait::Run | LocoGait::Sprint => 3,
+    }
+}
+
+/// The full swimming speed of a person whose template gives none: the
+/// program's registered `SwimRunSpeed` and `SwimSprintSpeed` (0x823EAE98).
+fn default_swim_full() -> f32 {
+    let s = crate::player::SWIM_SPEEDS;
+    m2_engine::on_foot::swim::swim_full(s[2], s[3])
+}
+
+/// Someone swimming: how long they have been in and where their task
+/// sends them ([`Npc::swim_goal`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NpcSwim {
     pub since: f32,
-    pub shore: Option<Vec3>,
-    look: f32,
-    /// Their standing capsule's height, for when they stand again.
+    pub goal: Option<Vec3>,
+    /// Their standing capsule's height, put back when they stand.
     stand: f32,
+    /// The way they swim, across (zero with nowhere to go).
+    heading: Vec2,
 }
 
 /// What a person shouts.
@@ -2127,6 +2302,7 @@ pub fn empty_rig() -> Rig {
         posted: Vec::new(),
         stowed: false,
         equipped: false,
+        completed: false,
         own: Default::default(),
         foreign: Default::default(),
         theirs: Default::default(),
@@ -2395,6 +2571,8 @@ impl Npc {
             unseen: 0.0,
             look: 0.0,
             mover: None,
+            step_speed: None,
+            investigate: None,
             step: None,
             throws: None,
             outfit: Vec::new(),
@@ -2414,6 +2592,7 @@ impl Npc {
             route: Route::default(),
             fire_cycle: FireCycle::default(),
             in_view: true,
+            walker: Walker::default(),
             since_shot: f32::INFINITY,
             flee: None,
             panic_flag: None,
@@ -2438,12 +2617,16 @@ impl Npc {
             through: false,
             swim: None,
             swim_speed: crate::player::SWIM_SPEED,
-            swim_full: crate::player::SWIM_SPEEDS[2].max(crate::player::SWIM_SPEEDS[3]),
+            swim_full: default_swim_full(),
+            swim_paces: crate::player::SWIM_SPEEDS,
             cover_ask: None,
             cover_spot: None,
             cover_best: f32::INFINITY,
             cover_stuck: 0.0,
             cover_kind: 0,
+            cover_clips: [0; 3],
+            cover_stance: CoverStance::Left,
+            cover_clip: 0.0,
             cover_claim: None,
             cover_retry: 0.0,
             motion: m2_engine::on_foot::HumanMotion::default(),
@@ -2480,6 +2663,36 @@ impl Npc {
         self.swim.is_some()
     }
 
+    /// Where a swimmer's task sends them: the combat mover's destination
+    /// in a fight, else their post, their route's next point, or where
+    /// they stroll to; `None` (they hold where they are) following her or
+    /// at a post not yet stood at.
+    ///
+    /// From the 360 code: no AI code steers a swimmer to a shore. The
+    /// mind's stance class (bits 0x7800 of +0x14, set by 0x822BBAB8: 2
+    /// for `Swim`) is read only as "not upright" (0x822B2BF8, the combat
+    /// tasks) or "crouched" (0x822D19C8); the `AiWaterZone` table
+    /// (0x83653C00) has no reader past its loaders. A path request
+    /// (0x822BEA78) builds its search (0x822E64A8, 0x822E6600) from the
+    /// person's own position to the task's goal, and the point fix-up
+    /// every search point goes through (0x822E4120) lifts a point under
+    /// the water to its surface (`Water_HeightAt`'s grid, 0x821D28D8):
+    /// water is a floor to the planner. So a swimmer goes on with their
+    /// task, across the water. Inferred: the straight way to that goal
+    /// (the planner's probes round what is in the way are not ported).
+    fn swim_goal(&self) -> Option<Vec3> {
+        if let Some(m) = &self.mover {
+            return Some(m.dest);
+        }
+        match &self.brain {
+            Brain::Post { .. } => self.post_at,
+            Brain::Patrol { route, next, .. } => route.get(*next).copied(),
+            Brain::Wander { target, .. } => Some(*target),
+            Brain::Route { route, next } => route.get(*next).or(route.last()).copied(),
+            Brain::Follow { .. } => None,
+        }
+    }
+
     /// Swims them where the water under them is out of their depth, as
     /// the player does ([`crate::player::SWIM_START`]): they float with
     /// their back at the surface, play the stroke with their gun away
@@ -2488,22 +2701,13 @@ impl Npc {
     /// the climb-out. True while they swim or climb out: the rest of the
     /// tick (the fight, the brain's walking) is left out.
     ///
-    /// From the 360 code: every person's character has the hero's states
-    /// (built for each at 0x82177340), so they go in, float and come out
-    /// by her rules ([`crate::player::SWIM_START`]): in where the water is
-    /// half their standing capsule over their feet (0x82171330), the swim
-    /// shape a ball of their radius from their position up to 2r + 0.1;
-    /// each step their way half way to where they swim, and up or down
-    /// half way to the speed that closes the gap to the surface, at most
-    /// their full swimming speed (0x821715F8, [`Npc::swim_full`]); out once
-    /// the ground holds that shape more than its radius over the water
-    /// (the swim state's +0xC, `ProxyCapsuleRadius`: 0x821771C4,
-    /// 0x821777FC). Drawn [`crate::player::SWIM_FLOAT`] under it, as she is.
-    ///
-    /// From samples: the stroke and the climb-out are the on-foot tables'
-    /// (see [`FightClips::swim`]). Invented: making for the shore (the
-    /// game's swimming AI isn't read) and how fast they swim there (their
-    /// jog).
+    /// From the 360 code ([`m2_engine::on_foot::swim`]): when they swim
+    /// and stand, and how their velocity and float follow the stick each
+    /// step, as the player's. From samples: the stroke and the climb-out
+    /// are the on-foot tables' (see [`FightClips::swim`]). Invented:
+    /// making for the shore at their `SwimJogSpeed` (the game's swimming
+    /// AI isn't read). Their model is drawn at their position, as hers
+    /// ([`Npc::model_matrix`]).
     fn update_swim(&mut self, physics: &Physics, dt: f32) -> bool {
         if self.climbing > 0.0 {
             self.climbing -= dt;
@@ -2523,23 +2727,24 @@ impl Npc {
             self.swim = None;
             return false;
         }
-        let radius = self.character.radius;
+        use m2_engine::on_foot::swim;
         match self.swim {
-            // From the 360 code: in only where the water is half their
-            // standing capsule over their feet (0x82171330); depth alone
-            // reads infinite on land with no ground found under them.
-            None if at.y + 0.5 * self.character.height <= water => {
+            // As the player: the same human physics object swims them
+            // (0x82176F38; [`swim::enters_water`], [`swim::leaves_water`]).
+            None if swim::enters_water(at.y, self.character.height, water) => {
                 eprintln!(
                     "people: {:08x} out of their depth ({depth:.1} m) at {at:.1}: swims",
                     self.spawn.unwrap_or(u32::MAX)
                 );
+                // The swim shape: a ball of their radius from their
+                // position up to 2r + 0.1 (shape 3, 0x82177340).
                 let stand = self.character.height;
-                self.character.height = 2.0 * radius + 0.1;
+                self.character.height = 2.0 * self.character.radius + 0.1;
                 self.swim = Some(NpcSwim {
                     since: 0.0,
-                    shore: None,
-                    look: 0.0,
+                    goal: None,
                     stand,
+                    heading: Vec2::ZERO,
                 });
                 self.flee = None;
                 self.step = None;
@@ -2547,7 +2752,14 @@ impl Npc {
                 self.route = Route::default();
                 self.through = false;
             }
-            Some(s) if self.character.grounded && at.y - radius > water => {
+            Some(s)
+                if swim::leaves_water(
+                    self.character.grounded,
+                    at.y,
+                    self.character.radius,
+                    water,
+                ) =>
+            {
                 eprintln!(
                     "people: {:08x} in their depth ({depth:.1} m) at {at:.1}: stands",
                     self.spawn.unwrap_or(u32::MAX)
@@ -2567,24 +2779,31 @@ impl Npc {
             }
             _ => {}
         }
+        let goal = self.swim_goal();
         let Some(swim) = &mut self.swim else {
             return false;
         };
         swim.since += dt;
-        swim.look -= dt;
-        if swim.look <= 0.0 {
-            swim.look = SHORE_LOOK_EVERY;
-            swim.shore = shore(physics, at);
-        }
-        let way = swim.shore.map_or(Vec3::ZERO, |s| {
-            (s - at).with_y(0.0).normalize_or_zero() * self.swim_speed
-        });
-        let have = self.character.velocity.with_y(0.0);
-        let wanted = have * 0.5 + way * 0.5;
-        let s = self.swim_full;
-        let vy = 0.5 * self.character.velocity.y + 0.5 * (water - at.y).clamp(-s, s);
+        swim.goal = goal;
+        // Their way to where their task sends them, at their pace's share
+        // of the full swimming speed, eased half way each step and
+        // floating with the swim shape's bottom at the surface
+        // ([`swim::swim_velocity`]); the way up a shore lifts the swim
+        // shape out and they stand ([`swim::leaves_water`]). From the 360
+        // code: nothing looks for a shore (see [`Npc::swim_goal`]). They
+        // stop within the mover's 0.316 m of it ([`ARRIVED`]).
+        swim.heading = match goal {
+            Some(g) if (g - at).with_y(0.0).length_squared() > ARRIVED * ARRIVED => {
+                let d = (g - at).with_y(0.0).normalize();
+                Vec2::new(d.x, d.z)
+            }
+            _ => Vec2::ZERO,
+        };
+        let way = swim.heading * (self.swim_speed / self.swim_full).min(1.0);
+        let next = swim::swim_velocity(self.character.velocity, way, self.swim_full, at.y, water);
+        let wanted = next.with_y(0.0);
         // move_character takes gravity off what it is given.
-        let v = vy + self.character.gravity * dt;
+        let v = next.y + self.character.gravity * dt;
         self.character.velocity.y = v;
         physics.move_character(&mut self.character, wanted, Some(v), dt);
         if wanted.length_squared() > 0.01 {
@@ -2597,7 +2816,10 @@ impl Npc {
         self.rig.animator.set_upper(None);
         self.rig.two_handed = false;
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();
-        let rate = match self.clips.swim_clip(&self.rig, moved) {
+        let rate = match self
+            .clips
+            .swim_clip(&self.rig, self.swim_paces, moved, self.shooter)
+        {
             Some((clip, rate)) => {
                 self.rig.animator.play(clip);
                 rate
@@ -3830,7 +4052,6 @@ impl Npc {
         boarded: &mut Vec<(Option<u32>, usize, Option<&'static str>)>,
     ) {
         use m2_engine::ai_goals::GoalKind;
-        use m2_engine::ai_plan::State;
         use m2_engine::ai_plan_run::{Ended, PlanRun};
         let acting = self.goals.acting().map(|g| (g.kind, g.target));
         if acting != self.plan_for {
@@ -3846,22 +4067,14 @@ impl Npc {
             return;
         };
         if self.plan.is_none() {
-            let speed = self.character.velocity.with_y(0.0).length();
-            let now = State::default()
-                .with(5, true)
-                .with(1, true)
-                .with(47, true)
-                .with(44, true)
-                .with(58, true)
-                .with(6, false)
-                .with(7, false)
-                .with(8, false)
-                .with(9, false)
-                .with(10, false)
-                .with(25, false)
-                .with(21, speed < STOPPED_BELOW);
-            let goal = State::default().with(35, true);
-            match m2_engine::ai_plan::plan(now, goal) {
+            // From his own state (0x822E97F0) to the controls of the
+            // vehicle (bit 10, the `Board` request's goal): `Plan_Create`
+            // forces run, stop and board for someone on foot (0x822EB0E0).
+            // Inferred: a `drive` goal asks the controls first; the
+            // pursuit's drivers take it from there once he is in.
+            let now = m2_engine::ai_plan::world_state(&self.plan_person());
+            let goal = m2_engine::ai_plan::Request::Board.goal();
+            match m2_engine::ai_plan::plan_for(now, goal, &[]) {
                 Some((steps, cost)) => {
                     eprintln!(
                         "minds: person {} plans {} (cost {cost:.1}) to take vehicle {index}",
@@ -3890,6 +4103,32 @@ impl Npc {
                 eprintln!("minds: person {}'s plan ends: {end:?}", self.uid);
                 self.board_to = None;
             }
+        }
+    }
+
+    /// What the planner's world state is built from for him
+    /// (`Mind_BuildWorldState` 0x822E97F0, [`m2_engine::ai_plan::world_state`]):
+    /// on foot (a soldier in a seat plans no chase here), his stance as his
+    /// body is set, his speed on the ground, and for the chase the records
+    /// a `drive` goal gives him: a target (bit 44), a vehicle to board (47)
+    /// and the target getting away (58). Inferred: the weapon flag (14,
+    /// record flag 0x800, meaning open) is off.
+    fn plan_person(&self) -> m2_engine::ai_plan::Person {
+        use m2_engine::ai_plan::{Person, Stance};
+        Person {
+            stance: if self.rig.prone {
+                Stance::Prone
+            } else if self.rig.crouched {
+                Stance::Crouched
+            } else {
+                Stance::Upright
+            },
+            seat: m2_engine::ai_plan::seat::ON_FOOT,
+            speed: self.character.velocity.with_y(0.0).length(),
+            target: true,
+            records: [false, false, true],
+            getting_away: true,
+            ..Person::default()
         }
     }
 
@@ -4063,14 +4302,66 @@ impl Npc {
                 .is_none();
         }
         // All the way to her: the 360's request runs to the subject
-        // (0x822E8DF8).
-        physics.cast_ray(eye, to / distance, distance).is_none()
+        // (0x822E8DF8). Its mask, 0xA008651A (layers 1, 3, 4, 8, 10, 13,
+        // 14, 19, 29, 31), has layer 19, which the alpha's leaves are on
+        // ([`m2_engine::CollisionShape::leaves`]): foliage stops his sight,
+        // as the gunners' ([`Physics::sight_clear`]). It has no layer 21:
+        // people never stop it (the alpha's people are no colliders).
+        physics.sight_clear(eye, target, None)
     }
 
     /// The 10 s mark a destination whose check failed leaves in his list
     /// (0x822C7CF0; read by nothing, as in the 360).
     pub fn destination_refused(&mut self, at: Vec3) {
         self.dither.mark_for(at, 10.0);
+    }
+
+    /// A patrol's move along its leg to `node` at `speed` ([`Walker`]):
+    /// straight at the node, unless his sweep met something, then his
+    /// way past it.
+    fn walk_leg(
+        &mut self,
+        physics: &Physics,
+        rng: &mut Rng,
+        node: Vec3,
+        speed: f32,
+        dt: f32,
+    ) -> Vec3 {
+        let at = self.character.position;
+        self.walker.probe -= dt;
+        if self.walker.probe <= 0.0 {
+            let feet = physics.path_ground(at, None).map_or(at, |(g, _)| g);
+            let to = (node - at).with_y(0.0);
+            let ahead = m2_engine::path_search::lookahead(2.0 * self.character.radius, speed, dt)
+                .min(to.length());
+            let point = feet + to.normalize_or_zero() * ahead;
+            let up = Vec3::Y * (SEARCH_HEIGHT * 0.5 + 0.25);
+            let half = Vec3::new(2.0 * self.character.radius, SEARCH_HEIGHT - 0.25, 0.1) * 0.5;
+            match physics.sweep_obstacle(feet + up, point + up, half, None) {
+                Some(o) if !o.ground => {
+                    self.walker.probe = PROBE_BLOCKED;
+                    if self.walker.past.is_none() {
+                        let past = past_obstacle(&o, feet, node);
+                        self.walker.past = Some(past);
+                        eprintln!(
+                            "patrol-walk: {:08x} met something at {:.1} on its leg; finding a way past it to {past:.1}",
+                            self.spawn.unwrap_or(0),
+                            o.point
+                        );
+                    }
+                }
+                _ => self.walker.probe = PROBE_CLEAR + rng.range(0.0, 1.0),
+            }
+        }
+        match self.walker.past {
+            Some(past) if (past - at).with_y(0.0).length() > 0.6 => self.steer_to(past, speed, dt),
+            _ => {
+                if self.walker.past.take().is_some() {
+                    self.route = Route::default();
+                }
+                (node - at).with_y(0.0).normalize_or_zero() * speed
+            }
+        }
     }
 
     /// The velocity his move toward `goal` at `speed` asks for this tick,
@@ -4201,7 +4492,7 @@ impl Npc {
         self.unseen += dt;
         // Heard or hit without seeing her: he goes to the noise.
         let goal = self.last_seen.unwrap_or(threat);
-        if self.unseen > GIVE_UP + self.remember {
+        if self.unseen > GIVE_UP {
             return false;
         }
         let smart = self.smart;
@@ -4293,7 +4584,56 @@ impl Npc {
                 false
             }
         };
-        if hiding || covered {
+        // Heard or hit, never seen: the 360's `HumanInvestigate`
+        // ([`m2_engine::ai_investigate`]): he turns to the noise, looks
+        // about, walks to it at most 10 s (no further than 0.6 of his
+        // anchor), calls out, and is done. Inferred: that a soldier who
+        // hears her without a sighting investigates (the request's poster
+        // is not traced), and that every soldier's area point is set (an
+        // unanchored one walks the 10 s).
+        if self.last_seen.is_some() {
+            self.investigate = None;
+        }
+        let investigating = self.last_seen.is_none() && !hiding && !covered;
+        if investigating {
+            let inv = self
+                .investigate
+                .get_or_insert_with(|| Investigate::start(true));
+            let mut off = (to.x.atan2(to.z) - self.facing).rem_euclid(std::f32::consts::TAU);
+            if off > std::f32::consts::PI {
+                off = std::f32::consts::TAU - off;
+            }
+            let anchor = self.anchor.filter(Anchor::holds);
+            let sense = InvestigateSense {
+                dt,
+                off,
+                has_area: true,
+                beyond_share: anchor.is_some_and(|a| {
+                    (at - a.at).with_y(0.0).length()
+                        > a.radius * m2_engine::ai_investigate::AREA_SHARE
+                }),
+                target: threat,
+            };
+            match inv.step(&sense) {
+                InvestigateDo::Stand => {}
+                InvestigateDo::Look => {
+                    eprintln!("people: {:08x} looks about", self.spawn.unwrap_or(u32::MAX));
+                }
+                InvestigateDo::Walk(to) => {
+                    wanted = self.steer_to(to, self.push(1.0), dt);
+                }
+                InvestigateDo::Done { callout } => {
+                    eprintln!(
+                        "people: {:08x} done investigating{}",
+                        self.spawn.unwrap_or(u32::MAX),
+                        if callout { " (calls out)" } else { "" }
+                    );
+                    self.investigate = None;
+                    return false;
+                }
+            }
+        }
+        if hiding || covered || investigating {
             self.mover = None;
             self.step = None;
             self.rig.crouched = false;
@@ -4314,7 +4654,7 @@ impl Npc {
                 // Inferred: a ray from his chest for each of the 360's two
                 // swept probes (0x8215A770).
                 let from = self.chest();
-                [Side::Right, Side::Left].map(|side| {
+                [Side::Left, Side::Right].map(|side| {
                     let way = side_point(at, side_axis, side) - at;
                     physics
                         .cast_ray(from, way.normalize_or_zero(), PROBE)
@@ -4329,7 +4669,7 @@ impl Npc {
                 has_shot: seen && distance <= self.fire_hint().range,
                 out_of_area: self.anchor.is_some_and(|a| a.outside(goal)),
                 busy: self.striking > 0.0,
-                one_shot: self.step.is_some(),
+                one_shot: self.step.is_some() || self.cover_clip > 0.0,
                 // Not traced: the area's flags (+0xC bits 3, 4) and mind
                 // +0x70F bit 3 taken as clear.
                 may_crouch: true,
@@ -4341,6 +4681,7 @@ impl Npc {
                 spot: self.cover_spot.map(|at| Spot {
                     at,
                     animation: self.cover_kind,
+                    clips: self.cover_clips,
                 }),
                 // The cover service answers every ask before his next tick
                 // (`serve_cover`); one still out (none served it) counts
@@ -4405,6 +4746,32 @@ impl Npc {
                 self.grenade_pause = pause;
                 self.grenade_pause_set = Some(pause);
             }
+            self.cover_clip = (self.cover_clip - dt).max(0.0);
+            if let Some(action) = out.play {
+                // A cover action of the spot's (or a Popup spot's
+                // `ExitCover`): its clip once, a one-shot while it runs
+                // (0x822C04A0 lists every one). The way in sets the cover
+                // stance its `ExitCover` is in.
+                use m2_engine::ai_mover as m;
+                self.cover_stance = match action {
+                    m::ENTER_COVER_LEFT | m::ENTER_COVER_LEFT_IN_PLACE => CoverStance::Left,
+                    m::ENTER_COVER_RIGHT | m::ENTER_COVER_RIGHT_IN_PLACE => CoverStance::Right,
+                    m::ENTER_COVER_KNEEL => CoverStance::Kneel,
+                    _ => self.cover_stance,
+                };
+                let played = clips.cover_clip(action, self.cover_stance).map(|c| {
+                    self.rig.animator.set_upper(None);
+                    self.rig.animator.play_once(c);
+                    self.rig.animator.seek(0.0);
+                    self.rig.clips[c].info.duration
+                });
+                eprintln!(
+                    "people: {:08x} cover action {action:08x} ({})",
+                    self.spawn.unwrap_or(u32::MAX),
+                    played.map_or("no clip".to_owned(), |d| format!("clip {d:.2} s"))
+                );
+                self.cover_clip = played.unwrap_or(0.0);
+            }
             if let Some(at) = out.throw {
                 eprintln!(
                     "people: {:08x} throws a grenade {:.0} m",
@@ -4414,15 +4781,35 @@ impl Npc {
                 self.throws = Some(at);
             }
             if let Some(side) = out.side_step {
-                // Invented: the side-step action's clip is not wired, so he
-                // steps the probe's 2 m at his `CombatSpeed`.
+                // The side-step's action (`Upright` `SidestepLeft` or
+                // `SidestepRight`, [`FightClips::side_steps`]): its clip
+                // plays once, and while it does he is in a one-shot
+                // (0x822C04A0). His people's clips have their root motion
+                // taken off, so the step's way is walked over the clip's
+                // length: the probe's 2 m (inferred: the clip's own reach
+                // is not read). With no clip, the walk alone at his
+                // `CombatSpeed` (invented).
                 let target = side_point(at, side_axis, side);
+                let index = match side {
+                    Side::Left => 0,
+                    Side::Right => 1,
+                };
+                let clip = clips.side_steps[index].map(|c| {
+                    self.rig.animator.set_upper(None);
+                    self.rig.animator.play_once(c);
+                    self.rig.animator.seek(0.0);
+                    self.rig.clips[c].info.duration
+                });
                 eprintln!(
-                    "people: {:08x} side-steps {side:?}",
-                    self.spawn.unwrap_or(u32::MAX)
+                    "people: {:08x} side-steps {side:?} ({})",
+                    self.spawn.unwrap_or(u32::MAX),
+                    clip.map_or("no clip: walked".to_owned(), |d| format!("clip {d:.2} s"))
                 );
-                let fast = self.push(self.ai.combat_speed).max(0.1);
-                self.step = Some((target, PROBE / fast + 0.5));
+                let time = clip
+                    .filter(|&d| d > 0.1)
+                    .unwrap_or_else(|| PROBE / self.push(self.ai.combat_speed).max(0.1) + 0.5);
+                self.step = Some((target, time));
+                self.step_speed = clip.map(|_| PROBE / time);
             }
             if smart.enabled && smart.flank && standing && seen && dest.distance(at) < 1e-3 {
                 // Smarter (the alpha's own): his own side of her, by his
@@ -4441,7 +4828,10 @@ impl Npc {
                 if *left <= 0.0 || (target - at).with_y(0.0).length() < 0.3 {
                     self.step = None;
                 } else {
-                    wanted = self.steer_to(target, self.push(self.ai.combat_speed), dt);
+                    let speed = self
+                        .step_speed
+                        .unwrap_or_else(|| self.push(self.ai.combat_speed));
+                    wanted = self.steer_to(target, speed, dt);
                 }
             } else if (dest - at).with_y(0.0).length() > MOVER_THERE {
                 wanted = self.steer_to(dest, self.push(speed), dt);
@@ -4616,6 +5006,48 @@ impl Npc {
             shuffles,
             dt,
         );
+        // The stance the combat mover asks of his body (its +0x90: the
+        // `crouch` and `GoProne` messages, 0x822C8530): standing still in
+        // it, its stance's idle (the human state table's `Crouched` and
+        // `Prone` `Idle`). Moving, upright (inferred: the crouched and
+        // prone moves are not wired).
+        // `Crouched` `Idle` is the locomotion's (its handle `None`, the
+        // crouched locomotion mask db9c23dc, not ported), so crouching
+        // shows only where a table gives it a clip. Prone, firing, its
+        // `FireWeapon` loop. Holding cover (at the spot, or down at a
+        // Popup spot) between its clips, the cover stance's `Idle`.
+        let holding_cover = self.cover_clip <= 0.0
+            && self.mover.is_some_and(|m| {
+                m.state() == MoverState::AtSpot
+                    || (m.state() == MoverState::Popup && m.stance == MoverStance::Crouch)
+            });
+        let cover_idle = if self.mover.is_some_and(|m| m.state() == MoverState::Popup) {
+            clips.cover_idles[2]
+        } else {
+            clips.cover_idles[match self.cover_stance {
+                CoverStance::Left => 0,
+                CoverStance::Right => 1,
+                CoverStance::Kneel => 2,
+            }]
+        };
+        let crouched = self.mover.is_some_and(|m| m.stance == MoverStance::Crouch)
+            && !holding_cover
+            && shuffling.is_none();
+        let crouch_base = if gait == Gait::Idle {
+            clips.crouch[0]
+        } else {
+            clips.crouch[1]
+        };
+        let low = match self.mover.map(|m| m.stance) {
+            _ if holding_cover && cover_idle.is_some() => cover_idle,
+            Some(MoverStance::Crouch) => None,
+            Some(MoverStance::Low) if self.fire_cycle.burst > 0.0 => {
+                clips.prone_fire.or(clips.stances[1])
+            }
+            Some(MoverStance::Low) => clips.stances[1],
+            _ => None,
+        }
+        .filter(|_| gait == Gait::Idle && shuffling.is_none());
         if self.striking > 0.0 {
             // A blow or a stance change playing out.
         } else if let Some(clip) = clips.prone.filter(|_| self.rig.prone) {
@@ -4629,9 +5061,23 @@ impl Npc {
             self.rig.play_gait(clip);
             self.rig.aim = None;
         } else {
-            match shuffling {
-                Some((c, fresh, _)) => self.rig.shuffle_legs(c, fresh, &clips),
-                None => self.rig.hold_rifle(gait, &clips, carry),
+            match (shuffling, low) {
+                // Crouched: the stance's locomotion, its `FireWeapon` over
+                // the upper body while a burst is on.
+                _ if crouched && crouch_base.is_some() => {
+                    if let Some(c) = crouch_base {
+                        self.rig.play_gait(c);
+                    }
+                    let fire = clips.crouch[2].filter(|_| self.fire_cycle.burst > 0.0);
+                    let upper = fire.zip(self.rig.layers.clone());
+                    self.rig.animator.set_upper(upper);
+                }
+                (_, Some(c)) => {
+                    self.rig.animator.set_upper(None);
+                    self.rig.play_gait(c);
+                }
+                (Some((c, fresh, _)), None) => self.rig.shuffle_legs(c, fresh, &clips),
+                (None, None) => self.rig.hold_rifle(gait, &clips, carry),
             }
         }
         if (ahead || shuffling.is_some()) && self.striking <= 0.0 && !self.rig.prone {
@@ -4894,6 +5340,7 @@ impl Npc {
         self.last_seen = None;
         self.unseen = 0.0;
         self.mover = None;
+        self.investigate = None;
         self.step = None;
         self.route = Route::default();
         self.cover = None;
@@ -4969,14 +5416,9 @@ impl Npc {
     /// their feet instead.
     pub fn model_matrix(&self) -> Mat4 {
         let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
-        // Swimming, the model hangs under the swim shape's bottom, which
-        // floats at the surface, as hers does.
-        let sink = if self.swimming() {
-            crate::player::SWIM_FLOAT
-        } else {
-            0.0
-        };
-        let turned = Mat4::from_translation(self.character.position - Vec3::Y * sink)
+        // Drawn at their position, swimming too, as hers
+        // ([`crate::player::Player::model_matrix`], from the 360 code).
+        let turned = Mat4::from_translation(self.character.position)
             * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
         if self.alive || self.clips.die.is_some() {
             return turned;
@@ -5072,6 +5514,10 @@ impl Npc {
             } else if self.put_out && hit.is_some() {
                 // Put out of a boat over deep water: into it, to swim
                 // (the next tick finds them out of their depth).
+                // Put in just out of their depth ([m2_engine::on_foot::swim::enters_water]),
+                // so they swim at once and rise to the surface (where
+                // the port puts them is invented: the 360's put-out from
+                // a boat over deep water isn't read).
                 if let Some(w) = physics.water_at(p.x, p.z) {
                     self.character.position.y = w - 0.5 * self.character.height - 0.01;
                     self.landed = true;
@@ -5278,6 +5724,8 @@ impl Npc {
             self.returning = false;
         }
         let scan = self.scan_facing(at);
+        // The node a patrol walks to this tick, and at what speed.
+        let mut leg: Option<(Vec3, f32)> = None;
         match &mut self.brain {
             _ if self.flee.is_some() => {}
             // Running to a vehicle to board (`HumanRun`, full speed).
@@ -5338,8 +5786,9 @@ impl Npc {
                         } else {
                             *next = n as usize;
                         }
+                        self.walker.leg_done();
                     } else {
-                        wanted = flat.normalize() * speed;
+                        leg = Some((route[*next], speed));
                     }
                 }
             }
@@ -5423,6 +5872,11 @@ impl Npc {
             };
             self.reached = true;
             self.ended = true;
+        }
+        if let Some((node, speed)) = leg {
+            wanted = self.walk_leg(physics, rng, node, speed, dt);
+        } else {
+            self.walker = Walker::default();
         }
         // Called over to a thing: to its seat's entrance, at a walk.
         if let Some(way) = self.walk_to_use(dt) {
@@ -5610,6 +6064,80 @@ pub struct Route {
     pending: Option<Box<m2_engine::path_search::Pending>>,
 }
 
+/// A patrol's look along its leg for what is in its way, as the 360's
+/// on-foot mover keeps it (0x822E2770 on the list 0x822C1390 made).
+///
+/// From the 360 code: the mover steers at a point ahead on its list
+/// (0x822D19C8). 0x822E2770 sweeps a box toward that point (0x82166880,
+/// the path layers 0x6008651E) again 0.5 s after it met something, else
+/// 0.5 to 1.5 s (at random) after. While it meets something, 0x822BED80
+/// asks for a way past it: to the point on the list 1.6 m beyond the
+/// furthest of what a 0.8 m wide, 1.5 m high box swept 8 m on along the
+/// list meets (0x822E2DF8, 0x822E38F0), by the path search
+/// (0x822E64A8), whose way 0x822BF1C0 splices into the list. Nothing in
+/// it keeps him off a drop; the search's ledge check does
+/// ([`m2_engine::path_search::Pending::begin_on_foot`]).
+///
+/// Stand-ins: the sweep's box is the search's (his width, 1.25 m high,
+/// 0x822E6FD8's), toward the point [`m2_engine::path_search::lookahead`]
+/// on along the leg; the goal past the obstacle is on the leg, at most
+/// its node (the 360's list goes on past it), measured from the met
+/// body's own box rather than a second 8 m box sweep; the way is
+/// followed with [`Npc::steer_to`] (no way found: straight at the goal,
+/// as there).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Walker {
+    /// Seconds to the next sweep.
+    probe: f32,
+    /// The point past what was in the way that he is finding his way to.
+    past: Option<Vec3>,
+}
+
+/// After a sweep that met something, the next is this soon, seconds
+/// (0x822E2770).
+pub const PROBE_BLOCKED: f32 = 0.5;
+/// After a clear sweep, the next is this soon plus up to a second more
+/// at random (0x822E2770).
+pub const PROBE_CLEAR: f32 = 0.5;
+/// How far beyond the far side of what is in the way the goal is, metres
+/// (0x822E2DF8's 1.6).
+pub const PAST_BEYOND: f32 = 1.6;
+
+impl Walker {
+    /// Reached the node: the next leg starts clear.
+    fn leg_done(&mut self) {
+        self.past = None;
+    }
+}
+
+/// The goal past `o` for someone at `from` walking toward `node`
+/// (0x822E2DF8): [`PAST_BEYOND`] beyond the furthest of `o`'s box corners
+/// along the leg, at most `node`; `node` when nothing of it lies ahead.
+pub fn past_obstacle(o: &m2_engine::path_search::Obstacle, from: Vec3, node: Vec3) -> Vec3 {
+    let leg = (node - from).with_y(0.0);
+    let len = leg.length();
+    if len < 1e-3 {
+        return node;
+    }
+    let dir = leg / len;
+    let (at, turn) = o.pose;
+    let far = (0..8)
+        .map(|i| {
+            let c = Vec3::new(
+                if i & 4 != 0 { o.max.x } else { o.min.x },
+                if i & 2 != 0 { o.max.y } else { o.min.y },
+                if i & 1 != 0 { o.max.z } else { o.min.z },
+            );
+            (at + turn * c - from).with_y(0.0).dot(dir)
+        })
+        .fold(f32::MIN, f32::max);
+    if far <= 0.0 {
+        return node;
+    }
+    let d = (far + PAST_BEYOND).min(len);
+    from + dir * d + Vec3::Y * (node.y - from.y) * (d / len)
+}
+
 /// Where the soldiers' fight time goes, by part, since last logged (the
 /// `soldier time:` line every 30 s), and how many fight ticks moved him:
 /// for finding what #752/#754 made dearer. Measuring only.
@@ -5774,6 +6302,12 @@ impl m2_engine::path_search::PathWorld for OnFoot<'_> {
     }
     fn body(&mut self, id: u64) -> Option<m2_engine::path_search::Obstacle> {
         self.physics.obstacle(id)
+    }
+    fn under(&mut self, at: Vec3) -> Option<m2_engine::path_search::Obstacle> {
+        self.physics.path_under(at, None)
+    }
+    fn floor_at(&mut self, top: Vec3, len: f32) -> Option<f32> {
+        self.physics.path_floor(top, len, None)
     }
 }
 
@@ -5958,6 +6492,8 @@ pub struct People {
     /// Those the scripts have following her, by spawn entity, and how near
     /// they keep ([`People::follow`]).
     following: HashMap<u32, f32>,
+    /// Their `Follow` roles ([`m2_game::follow_role`]), by spawn entity.
+    roles: HashMap<u32, FollowRole>,
     /// Followers riding her vehicle (`Vehicle.Enter` by `MrxFollow`): out
     /// of play until they get out ([`People::board`]).
     aboard: HashSet<u32>,
@@ -6239,10 +6775,12 @@ pub fn spawn_check_line() -> String {
 /// How high above the sea someone looks down for deep water under them
 /// before a step, metres.
 const SEA_LOOK: f32 = 8.0;
-/// Seconds a swimmer goes before looking for the shore again, and how
-/// far they look (rings of [`SHORE_WAYS`] points at these radii, metres).
-/// Invented.
-const SHORE_LOOK_EVERY: f32 = 2.0;
+/// How far from where they are sent a swimmer stops, metres: the combat
+/// mover's arrival (squared distance 0.1, 0x822CB340).
+const ARRIVED: f32 = 0.316;
+/// How far the test harness's shore search looks ([`shore`]): rings of
+/// [`SHORE_WAYS`] points at these radii, metres. Invented; only the
+/// `--swim-ashore` harness uses it.
 const SHORE_RINGS: [f32; 6] = [3.0, 6.0, 12.0, 24.0, 48.0, 96.0];
 const SHORE_WAYS: usize = 16;
 /// How far over the water the shore's ground is looked down for, metres.
@@ -6250,11 +6788,6 @@ const SHORE_LOOK_HIGH: f32 = 30.0;
 /// How far over a swimmer's origin the way to a shore is looked along,
 /// metres: about his chest, over the water (invented).
 const SHORE_CLEAR_UP: f32 = 0.6;
-/// How far over the water a shore's ground is to be for a swimmer to make
-/// for it, metres: the 360's way out of the water, the swim shape held
-/// more than its radius (0.4 m) over the surface (0x821715F8), and a
-/// little more (invented).
-const SHORE_DRY: f32 = 0.5;
 
 /// How deep the water at `water` is over the ground under `at`, metres
 /// (infinite with no ground under), and the ground's height.
@@ -6266,40 +6799,49 @@ fn depth_under(physics: &Physics, at: Vec3, water: f32) -> (f32, Option<f32>) {
     (ground.map_or(f32::INFINITY, |g| water - g), ground)
 }
 
-/// The nearest point to `at` where the ground is high enough over the
-/// water to climb out on ([`SHORE_DRY`], or dry ground), looking out
+/// The nearest point to `at` where a swimmer of `radius` stands up (ground
+/// more than `radius` over the water, or dry ground), looking out
 /// ring by ring ([`SHORE_RINGS`]); within a ring, the first found going
 /// round from +z, of those with nothing but climbable ground in the way
 /// at the swimmer's chest short of the last metre (by the first contract's river, one
 /// aimed through a bank's rocks swam 0.5 m/s against them). `None` if
 /// there is none within the last ring.
-fn shore(physics: &Physics, at: Vec3) -> Option<Vec3> {
+pub(crate) fn shore(physics: &Physics, at: Vec3, radius: f32) -> Option<Vec3> {
     SHORE_RINGS.iter().find_map(|&r| {
         (0..SHORE_WAYS).find_map(|k| {
             let a = k as f32 / SHORE_WAYS as f32 * std::f32::consts::TAU;
             let way = Vec3::new(a.sin(), 0.0, a.cos());
             let p = at + way * r;
+            // Looked down on from well above (a bank higher than the
+            // water). Where the 360 stands a swimmer: ground holding the
+            // swim shape more than its radius over the water
+            // ([m2_engine::on_foot::swim::leaves_water]).
+            let (stands, ground) = match physics.water_at(p.x, p.z) {
+                Some(w) => {
+                    let (depth, ground) = depth_under(physics, p.with_y(w + SHORE_LOOK_HIGH), w);
+                    (ground.is_some() && depth < -radius, ground)
+                }
+                None => (true, None),
+            };
+            if !stands {
+                return None;
+            }
+            // Nothing in the way at chest height, along the ground up to
+            // it, short of the last metre.
             let chest = at + Vec3::Y * SHORE_CLEAR_UP;
-            // A beach rising to their chest (ground they can climb) is the
-            // way out, not in the way.
-            let walkable = m2_engine::physics::MAX_SLOPE.cos();
+            let to = p.with_y(ground.unwrap_or(p.y)) + Vec3::Y * SHORE_CLEAR_UP;
+            let along = to - chest;
+            let reach = (along.length() - 1.0).max(0.1);
             if physics
-                .cast_ray(chest, way, (r - 1.0).max(0.1))
-                .is_some_and(|(_, n)| n.y < walkable)
+                .cast_ray(chest, along.normalize_or_zero(), reach)
+                .is_some()
             {
                 return None;
             }
-            // Looked down on from well above (a bank higher than the
-            // water).
-            let shallow = physics.water_at(p.x, p.z).is_none_or(|w| {
-                let (depth, ground) = depth_under(physics, p.with_y(w + SHORE_LOOK_HIGH), w);
-                ground.is_some() && depth < -SHORE_DRY
-            });
-            shallow.then_some(p)
+            Some(p)
         })
     })
 }
-
 /// Seconds without getting nearer the next point of a route the scripts
 /// gave before a runner counts as stuck.
 const STALL: f32 = 3.0;
@@ -6669,7 +7211,7 @@ impl People {
                 height: SEARCH_HEIGHT,
             };
             let mut world = OnFoot { physics, hints };
-            npc.route.pending = Some(Box::new(m2_engine::path_search::Pending::begin(
+            npc.route.pending = Some(Box::new(m2_engine::path_search::Pending::begin_on_foot(
                 &mut world,
                 size,
                 npc.character.position,
@@ -8842,10 +9384,14 @@ impl People {
                 self.her_visibility.unwrap_or(ON_FOOT_VISIBILITY),
                 self.her_audibility,
             );
-            let swim = self.kinds.get(npc.kind).and_then(|k| k.swim);
-            let swim = swim.unwrap_or(crate::player::SWIM_SPEEDS);
-            npc.swim_speed = swim[1];
-            npc.swim_full = swim[2].max(swim[3]);
+            let paces = self
+                .kinds
+                .get(npc.kind)
+                .and_then(|k| k.swim)
+                .unwrap_or(crate::player::SWIM_SPEEDS);
+            npc.swim_speed = paces[1];
+            npc.swim_full = m2_engine::on_foot::swim::swim_full(paces[2], paces[3]);
+            npc.swim_paces = paces;
             npc.motion = self
                 .kinds
                 .get(npc.kind)
@@ -9300,13 +9846,30 @@ impl People {
     /// The scripts have the person of spawn `entity` follow her, keeping
     /// within `near` metres (`Ai.Role` `Follow`), or stop (`None`: another
     /// role). One not yet in play follows once they come.
-    pub fn follow(&mut self, entity: u32, near: Option<f32>) {
+    /// With `role`, what the role does each think ([`People::follow_steps`]).
+    pub fn follow(&mut self, entity: u32, near: Option<f32>, role: Option<FollowRole>) {
         match near {
             Some(near) => {
                 self.following.insert(entity, near);
             }
             None => {
                 self.following.remove(&entity);
+            }
+        }
+        match role.filter(|_| near.is_some()) {
+            Some(r) => {
+                eprintln!(
+                    "people: {entity:08x} follows her (role: move {:.1} m, max {:.1} m, priority \
+                     {:.2}{})",
+                    r.move_distance,
+                    r.max_distance,
+                    r.priority,
+                    if r.hard { ", hard" } else { "" }
+                );
+                self.roles.insert(entity, r);
+            }
+            None => {
+                self.roles.remove(&entity);
             }
         }
         for n in self.npcs.iter_mut().filter(|n| n.spawn == Some(entity)) {
@@ -9324,6 +9887,53 @@ impl People {
                 "stops following her"
             }
         );
+    }
+
+    /// One think of each `Follow` role (0x822D12A8), with her place and
+    /// whether she drives (`None`: she is gone): what each follower in
+    /// play or aboard does that is more than standing or walking after her
+    /// (those their [`Brain::Follow`] does). A role that ends is dropped
+    /// here. Inferred: her vehicle has a seat for them (seats aren't kept
+    /// for riders).
+    pub fn follow_steps(&mut self, her: Option<(Vec3, bool)>) -> Vec<(u32, FollowStep)> {
+        let mut steps = Vec::new();
+        for (&e, role) in &self.roles {
+            let aboard = self.aboard.contains(&e);
+            let leader = match her {
+                None => Leader::Gone,
+                Some((at, driving)) => {
+                    let from = if aboard {
+                        Some(at)
+                    } else {
+                        self.npcs
+                            .iter()
+                            .find(|n| n.spawn == Some(e) && n.alive)
+                            .map(|n| n.character.position)
+                    };
+                    let Some(from) = from else { continue };
+                    let distance = from.with_y(0.0).distance(at.with_y(0.0));
+                    if driving {
+                        Leader::InVehicle {
+                            distance,
+                            ours: aboard,
+                            seat: true,
+                        }
+                    } else {
+                        Leader::OnFoot { distance }
+                    }
+                }
+            };
+            match role.think(leader, aboard) {
+                FollowStep::Stay | FollowStep::MoveTo(_) => {}
+                step => steps.push((e, step)),
+            }
+        }
+        for (e, step) in &steps {
+            if let FollowStep::End(_) = step {
+                self.roles.remove(e);
+            }
+        }
+        steps
     }
 
     /// Those following her in play within `reach` metres (flat) of `at`,
@@ -10907,6 +11517,87 @@ pub(crate) mod tests {
         super::empty_rig()
     }
 
+    /// A crate across a patrol's leg: his sweep meets it, he finds his
+    /// way past it (0x822E2770, 0x822E2DF8) and walks on to his node,
+    /// never through it.
+    #[test]
+    fn a_patrol_finds_his_way_round_a_crate() {
+        let mut physics = ground();
+        // 4 m wide, 1.5 m high, 1 m deep, across the leg at z 6.
+        let shape = CollisionShape::cuboid(Vec3::new(2.0, 0.75, 0.5));
+        physics.add_static(
+            StaticKey::Entity(5),
+            &shape,
+            Vec3::new(0.0, 0.75, 6.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let route = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 12.0)];
+        let brain = Brain::Patrol {
+            route,
+            next: 1,
+            step: 1,
+            wait: 0.0,
+        };
+        let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        let mut rng = Rng::default();
+        let dt = 1.0 / 60.0;
+        let (mut furthest, mut aside, mut searched): (f32, f32, bool) = (0.0, 0.0, false);
+        for _ in 0..60 * 30 {
+            npc.update(&physics, &mut rng, None, dt);
+            if npc.route.asked {
+                searched = true;
+                People::find_way(&physics, &|_| Vec::new(), &mut npc);
+            }
+            let p = npc.character.position;
+            furthest = furthest.max(p.z);
+            if (5.5..6.5).contains(&p.z) {
+                aside = aside.max(p.x.abs());
+            }
+        }
+        assert!(searched, "his sweep met the crate");
+        assert!(furthest > 11.0, "got past it to his node: {furthest}");
+        assert!(aside > 2.0, "round it, not through it: {aside}");
+    }
+
+    /// Nothing in his way: the sweep finds nothing and he asks no way.
+    #[test]
+    fn a_clear_patrol_leg_asks_no_way() {
+        let physics = ground();
+        let route = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 12.0)];
+        let brain = Brain::Patrol {
+            route,
+            next: 1,
+            step: 1,
+            wait: 0.0,
+        };
+        let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        let mut rng = Rng::default();
+        for _ in 0..60 * 5 {
+            npc.update(&physics, &mut rng, None, 1.0 / 60.0);
+            assert!(!npc.route.asked);
+        }
+    }
+
+    /// The goal past what is in the way: 1.6 m beyond its far side along
+    /// the leg (0x822E2DF8), at most the node.
+    #[test]
+    fn the_goal_past_a_crate_is_beyond_its_far_side() {
+        let o = m2_engine::path_search::Obstacle {
+            point: Vec3::ZERO,
+            id: 1,
+            ground: false,
+            ledge: false,
+            pose: (Vec3::new(0.0, 0.0, 6.0), Quat::IDENTITY),
+            min: Vec3::new(-2.0, 0.0, -0.5),
+            max: Vec3::new(2.0, 1.5, 0.5),
+        };
+        let g = past_obstacle(&o, Vec3::ZERO, Vec3::new(0.0, 0.0, 12.0));
+        assert!((g - Vec3::new(0.0, 0.0, 8.1)).length() < 1e-4, "{g}");
+        let g = past_obstacle(&o, Vec3::ZERO, Vec3::new(0.0, 0.0, 7.0));
+        assert_eq!(g, Vec3::new(0.0, 0.0, 7.0));
+    }
+
     #[test]
     fn a_passer_by_nearly_run_over_steps_aside_then_waits_out_the_block() {
         let physics = ground();
@@ -12244,6 +12935,35 @@ pub(crate) mod tests {
         assert!(unseen.iter().all(|g| (g - 11.3).abs() < 0.1), "{unseen:?}");
     }
 
+    // 0x822E8DF8's mask 0xA008651A has layer 19, the leaves': a hedge
+    // between him and her stops his sight (before, he saw through it). Its
+    // mask has no layer 21: a person between stops nothing.
+    #[test]
+    fn a_soldier_does_not_see_through_leaves() {
+        let mut physics = ground();
+        let post = Brain::Post { facing: 0.0 };
+        let n = Npc::new(0, &rig(), Vec3::new(0.0, 0.0, 0.0), 0.0, post, Some(1));
+        let her = Vec3::new(0.0, 1.5, 20.0);
+        assert!(n.sees(&physics, her, false), "nothing between");
+        let wall = [
+            Vec3::new(-3.0, 0.0, 10.0),
+            Vec3::new(3.0, 0.0, 10.0),
+            Vec3::new(3.0, 4.0, 10.0),
+            Vec3::new(-3.0, 4.0, 10.0),
+        ];
+        let far = [
+            Vec3::new(100.0, 0.0, 100.0),
+            Vec3::new(101.0, 0.0, 100.0),
+            Vec3::new(101.0, 1.0, 100.0),
+        ];
+        let shape = CollisionShape::mesh(&far, &[[0, 1, 2]])
+            .unwrap()
+            .with_leaves(&CollisionShape::mesh(&wall, &[[0, 1, 2], [0, 2, 3]]).unwrap());
+        physics.add_static(StaticKey::Cell(9), &shape, Vec3::ZERO, Quat::IDENTITY);
+        physics.step(1.0 / 60.0);
+        assert!(!n.sees(&physics, her, false), "the hedge stops it");
+    }
+
     #[test]
     fn alert_soldiers_turn_and_fire_civilians_run() {
         let physics = ground();
@@ -12850,6 +13570,23 @@ pub(crate) mod tests {
     // 10 m from the soldier on to her. He takes `drive` (9.6), plans run,
     // stop, board, pursue, runs to its entrance and boards it; with the
     // jeep gone from the usable list his plan's abort test ends it.
+    // His chase plan is built from his own state (0x822E97F0) toward the
+    // controls, with run, stop and board forced (0x822EB0E0): even when
+    // he is already stopped, he plans the stop (before: run and board,
+    // from a hand-made state).
+    #[test]
+    fn a_soldier_plans_run_stop_board_from_his_own_state() {
+        let post = Brain::Post { facing: 0.0 };
+        let n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+        let now = m2_engine::ai_plan::world_state(&n.plan_person());
+        let goal = m2_engine::ai_plan::Request::Board.goal();
+        let (steps, _) = m2_engine::ai_plan::plan_for(now, goal, &[]).unwrap();
+        let names: Vec<_> = steps.iter().map(|t| t.name).collect();
+        assert_eq!(names, ["HumanRun", "HumanStop", "HumanBoard"]);
+        // As [`Npc::run_plan`] logs it (the game check's pass line).
+        assert_eq!(names.join(" > "), "HumanRun > HumanStop > HumanBoard");
+    }
+
     #[test]
     fn a_soldier_runs_to_a_vehicle_and_boards_it_to_chase_her() {
         let physics = ground();
@@ -13345,6 +14082,98 @@ pub(crate) mod tests {
             hid.throws = None;
         }
         assert!(throws(&mut hid, &wall, her, &mut rng).is_empty());
+    }
+
+    #[test]
+    fn the_side_steps_play_the_clips_the_tables_give_their_actions() {
+        // `Upright` `SidestepLeft` / `SidestepRight`: the rig keeps their
+        // clips by the action's hash (`Rig::for_character`).
+        // A clip the rig doesn't have is no slot.
+        let mut r = rig();
+        let mut theirs = (*r.theirs).clone();
+        theirs.insert(
+            FightClips::action_key("Upright", "SidestepLeft"),
+            0x1234_5678,
+        );
+        r.theirs = std::sync::Arc::new(theirs);
+        assert_eq!(FightClips::find(&r).side_steps, [None, None]);
+        assert_ne!(
+            FightClips::action_key("Crouched", "Idle"),
+            FightClips::action_key("Prone", "Idle")
+        );
+        // The Crouched locomotion node's handles, by their names' hashes.
+        assert_eq!(
+            FightClips::CROUCH_HANDLES[0],
+            m2_assets::name_hash("Crouch_Idle")
+        );
+        assert_eq!(
+            FightClips::CROUCH_HANDLES[1],
+            m2_assets::name_hash("Crouch_Walk_Forward")
+        );
+        assert_eq!(FightClips::find(&rig()).crouch, [None; 3]);
+        assert_eq!(
+            m2_engine::ai_mover::Side::Left.action(),
+            FightClips::SIDESTEP_LEFT
+        );
+        assert_eq!(
+            m2_engine::ai_mover::Side::Right.action(),
+            FightClips::SIDESTEP_RIGHT
+        );
+        assert_eq!(
+            m2_assets::name_hash("SidestepLeft"),
+            FightClips::SIDESTEP_LEFT
+        );
+        assert_eq!(
+            m2_assets::name_hash("SidestepRight"),
+            FightClips::SIDESTEP_RIGHT
+        );
+    }
+
+    #[test]
+    fn a_soldier_who_only_heard_her_investigates_then_calms_down() {
+        // `HumanInvestigate` (0x822B49C8): turn, look about after 2 s,
+        // walk to the noise 2 s later for at most 10 s, done.
+        let mut wall = ground();
+        let shape = CollisionShape::mesh(
+            &[
+                Vec3::new(-5.0, 0.0, -12.0),
+                Vec3::new(5.0, 0.0, -12.0),
+                Vec3::new(5.0, 4.0, -12.0),
+                Vec3::new(-5.0, 4.0, -12.0),
+            ],
+            &[[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]],
+        )
+        .unwrap();
+        wall.add_static(StaticKey::Cell(2), &shape, Vec3::ZERO, Quat::IDENTITY);
+        wall.step(1.0 / 60.0);
+        let mut rng = Rng::default();
+        let dt = 1.0 / 60.0;
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, post, Some(1));
+        n.update(&wall, &mut rng, None, dt);
+        n.alert = true;
+        let her = Some(Vec3::new(0.0, 1.2, -30.0));
+        let start = n.character.position;
+        for _ in 0..60 * 3 {
+            n.update(&wall, &mut rng, her, dt);
+        }
+        assert!(n.last_seen.is_none(), "behind the wall");
+        assert!(n.investigate.is_some());
+        assert!(
+            (n.character.position - start).with_y(0.0).length() < 0.3,
+            "turning, looking"
+        );
+        for _ in 0..60 * 3 {
+            n.update(&wall, &mut rng, her, dt);
+        }
+        assert!(
+            n.character.position.z < start.z - 0.5,
+            "walking to the noise"
+        );
+        for _ in 0..60 * 10 {
+            n.update(&wall, &mut rng, her, dt);
+        }
+        assert!(!n.alert, "done, calm again");
     }
 
     #[test]
@@ -14165,9 +14994,37 @@ pub(crate) mod tests {
         assert!(!people.routes.contains_key(&2));
 
         // Following her is a role, not a goal.
-        people.follow(1, Some(3.0));
+        people.follow(1, Some(3.0), None);
         assert!(!people.clear_goals(1));
         assert!(matches!(people.npcs[0].brain, Brain::Follow { .. }));
+
+        // With the role's settings (0x822D12A8): within its MaxDistance
+        // nothing more; she drives off: in after her; past it: given up.
+        let role = FollowRole {
+            target: 1,
+            min_distance: 10.0,
+            move_distance: 12.0,
+            max_distance: 50.0,
+            priority: 2.7,
+            idle_priority: -0.9,
+            hard: false,
+        };
+        people.follow(1, Some(12.0), Some(role));
+        let me = people.npcs[0].character.position;
+        let off = |d: f32| Some((me + Vec3::X * d, false));
+        assert!(people.follow_steps(off(40.0)).is_empty());
+        assert_eq!(
+            people.follow_steps(Some((me + Vec3::X * 5.0, true))),
+            [(1, FollowStep::GetIn)]
+        );
+        assert_eq!(
+            people.follow_steps(off(60.0)),
+            [(1, FollowStep::End(m2_game::follow_role::TARGET_TOO_FAR))]
+        );
+        assert!(
+            people.follow_steps(off(60.0)).is_empty(),
+            "the role is over"
+        );
     }
 
     // `Object.SetUnkillable`: hurt, never below 1 health (0x822889F8),
@@ -14837,6 +15694,25 @@ pub(crate) mod tests {
     // him, read an infinite depth and was put into the water under the
     // beach. Swimming starts only with the water half his height over
     // his feet (0x82171330).
+    // The stroke is picked by the swimming paces as a gait is by the
+    // upright ones (the Swim node's own thresholds, 0x827F9920): with the
+    // program's paces (1, 2, 3, 5) still to 0.1 m/s, the walk below 1.5,
+    // the jog below 2.5, then the run, and the sprint (the same stroke)
+    // from 4.
+    #[test]
+    fn the_stroke_is_picked_by_the_swimming_paces() {
+        let paces = crate::player::SWIM_SPEEDS;
+        let picks: Vec<usize> = [0.0, 0.1, 0.2, 1.49, 1.5, 2.49, 2.5, 3.99, 4.0, 6.0]
+            .iter()
+            .map(|&v| swim_stroke(paces, v))
+            .collect();
+        assert_eq!(picks, [0, 0, 1, 1, 2, 2, 3, 3, 3, 3]);
+        // Her old upright paces would have picked the jog at 2 m/s, not
+        // her swimming walk-to-jog line: the swim's are its own.
+        assert_eq!(swim_stroke([1.2, 2.5, 5.0, -1.0], 1.6), 1);
+        assert_eq!(swim_stroke(paces, 1.6), 2);
+    }
+
     #[test]
     fn no_ground_under_him_high_over_the_sea_is_not_swimming() {
         let mut physics = Physics::new();
@@ -14866,27 +15742,67 @@ pub(crate) mod tests {
     // stand up where the 360's swim state lets them out (0x821715F8: the
     // ground holds the swim ball more than its radius over the water);
     // one put out of a boat over deep water swims too.
+    // With nowhere their task sends them (a post not yet stood at), a
+    // swimmer holds where they are, floating: the 360 has no shore search.
+    #[test]
+    fn a_swimmer_with_nowhere_to_go_holds_where_they_are() {
+        let mut physics = ground();
+        physics.set_water(5.0);
+        let mut rng = Rng::default();
+        let dt = 1.0 / 60.0;
+        let mut npc = Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        );
+        npc.landed = true;
+        for _ in 0..60 * 5 {
+            npc.update(&physics, &mut rng, None, dt);
+        }
+        assert!(npc.swimming());
+        assert_eq!(npc.swim.and_then(|s| s.goal), None);
+        let p = npc.character.position;
+        assert!(Vec2::new(p.x, p.z).length() < 0.05, "{p}");
+        // Sent to a point 10 m off, he swims for it and stops there.
+        npc.post_at = Some(Vec3::new(0.0, 0.0, 10.0));
+        for _ in 0..60 * 15 {
+            npc.update(&physics, &mut rng, None, dt);
+        }
+        let p = npc.character.position;
+        assert!((p.z - 10.0).abs() < 0.5 && p.x.abs() < 0.1, "{p}");
+    }
+
     #[test]
     fn out_of_their_depth_they_swim_to_the_shore_and_stand_up() {
-        // Dry ground at 0 for z < 5, a beach down to 2.5 m under the sea at
-        // z 15, the sea bed 2 m under beyond; the sea at -1.
+        // Dry ground at 0 for z < 5, a shelf 0.8 m under the sea to z 10,
+        // the sea bed 2 m under beyond; the sea at -1.
         let mut physics = Physics::new();
-        let ramp = |p: &mut Physics, key: u32, z0: f32, z1: f32, y0: f32, y1: f32| {
+        let floor = |p: &mut Physics, key: u32, z0: f32, z1: f32, y: f32| {
             let v = [
-                Vec3::new(-50.0, y0, z0),
-                Vec3::new(50.0, y0, z0),
-                Vec3::new(50.0, y1, z1),
-                Vec3::new(-50.0, y1, z1),
+                Vec3::new(-50.0, y, z0),
+                Vec3::new(50.0, y, z0),
+                Vec3::new(50.0, y, z1),
+                Vec3::new(-50.0, y, z1),
             ];
             let shape = CollisionShape::mesh(&v, &[[0, 2, 1], [0, 3, 2]]).unwrap();
             p.add_static(StaticKey::Cell(key), &shape, Vec3::ZERO, Quat::IDENTITY);
         };
-        let floor = |p: &mut Physics, key: u32, z0: f32, z1: f32, y: f32| {
-            ramp(p, key, z0, z1, y, y);
-        };
+        // A beach: dry at 0 for z < 5, sloping down to the sea bed 3 m
+        // under at z 20 (a swimmer stands once its slope lifts the swim
+        // shape out), the sea bed beyond.
         floor(&mut physics, 1, -50.0, 5.0, 0.0);
-        ramp(&mut physics, 2, 5.0, 15.0, 0.0, -2.5);
-        floor(&mut physics, 3, 15.0, 60.0, -3.0);
+        let ramp = [
+            Vec3::new(-50.0, 0.0, 5.0),
+            Vec3::new(50.0, 0.0, 5.0),
+            Vec3::new(50.0, -3.0, 20.0),
+            Vec3::new(-50.0, -3.0, 20.0),
+        ];
+        let shape = CollisionShape::mesh(&ramp, &[[0, 2, 1], [0, 3, 2]]).unwrap();
+        physics.add_static(StaticKey::Cell(2), &shape, Vec3::ZERO, Quat::IDENTITY);
+        floor(&mut physics, 3, 20.0, 60.0, -3.0);
         physics.step(1.0 / 60.0);
         physics.set_water(-1.0);
         let mut rng = Rng::default();
@@ -14894,47 +15810,35 @@ pub(crate) mod tests {
         let mut npc = Npc::new(
             0,
             &rig(),
-            // Their feet 0.95 m under the surface: in at once.
-            Vec3::new(0.0, -1.95, 25.0),
+            // Out of their depth: the sea half their height over their feet.
+            Vec3::new(0.0, -2.0, 25.0),
             0.0,
             Brain::Post { facing: 0.0 },
             Some(1),
         );
         npc.landed = true;
         npc.alert = true;
+        // His post is ashore: his task sends him back to it across the
+        // water (nothing looks for a shore, 0x822E4120).
+        npc.post_at = Some(Vec3::new(0.0, 0.0, 2.0));
+        // They rise to the surface at the gap to it a second (the 360's
+        // half-way step each 1/60 s): within 2 cm in 4 s.
         for _ in 0..240 {
             npc.update(&physics, &mut rng, Some(Vec3::new(0.0, 0.0, 0.0)), dt);
             assert!(!npc.fires);
         }
         assert!(npc.swimming());
-        // The swim ball's bottom floats at the surface, the model drawn
-        // under it.
         let p = npc.character.position;
         assert!((p.y - -1.0).abs() < 0.05, "{p}");
-        let drawn = npc.model_matrix().w_axis.y;
-        assert!((drawn - (p.y - crate::player::SWIM_FLOAT)).abs() < 1e-4);
         assert!(p.z < 25.0, "makes for the shore: {p}");
-        // Still swimming where the beach is under 0.4 m of water: the 360
-        // lets them out only once the ground lifts the ball more than its
-        // radius over the surface.
-        let mut shallows = false;
-        for _ in 0..60 * 20 {
+        let drawn = npc.model_matrix().w_axis.y;
+        assert!((drawn - p.y).abs() < 1e-4);
+        for _ in 0..60 * 15 {
             npc.update(&physics, &mut rng, None, dt);
-            let p = npc.character.position;
-            if npc.swimming() && (6.0..8.0).contains(&p.z) {
-                shallows = true;
-            }
-            if !npc.swimming() {
-                break;
-            }
         }
-        assert!(shallows, "swam over the shallows");
         assert!(!npc.swimming());
-        // Out about where the beach is 0.4 m over the sea (the ball rests
-        // on the slope a little off its foot).
         let p = npc.character.position;
-        assert!(p.z < 8.0 && p.y > -0.7, "{p}");
-        assert!((npc.character.height - 1.8).abs() < 1e-4);
+        assert!(p.z < 20.0 && p.y > -1.0, "{p}");
 
         // Put out of a boat 20 m out: into the water, swimming.
         let mut npc = Npc::new(

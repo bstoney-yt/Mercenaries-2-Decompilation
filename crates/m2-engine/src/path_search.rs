@@ -67,8 +67,8 @@
 //! stand as a sensor only the sweeps and AI sight lines meet
 //! ([`CollisionShape::leaves`](crate::physics::CollisionShape::leaves)).
 //!
-//! Two of the 360's checks don't apply to a vehicle's search, so they are
-//! not ported:
+//! Two of the 360's checks don't apply to a vehicle's search; the second
+//! applies to a person's and is made there ([`Pending::begin_on_foot`]):
 //! - A body of the search's goal entity (its +0x14, the mind's +0x340) is
 //!   no obstacle (0x822E74A8). Only CarAttack's move on a message (event
 //!   4, 0x822ACB28) gives 0x822BF7A8 a goal entity; TankAttack and the
@@ -177,6 +177,10 @@ pub struct Obstacle {
     pub id: u64,
     /// The ground (the 360's kind 1, its body's kind 0xD).
     pub ground: bool,
+    /// The edge leaves the box of the body under its start over a fall
+    /// of more than 2 m (the 360's kind 6, 0x822E4358): a person's search
+    /// goes on only by that body's hints, not round its corners.
+    pub ledge: bool,
     /// Its box: its pose and its own bounds.
     pub pose: (Vec3, Quat),
     pub min: Vec3,
@@ -196,6 +200,71 @@ pub trait PathWorld {
     fn hints(&mut self, id: u64) -> Vec<(u32, Vec3)>;
     /// Body `id`'s box, as [`Obstacle`] gives one (its point unused).
     fn body(&mut self, id: u64) -> Option<Obstacle>;
+    /// The body (not the ground) a ray from 1 m over `at` to 20 m under
+    /// it meets first (0x822E46B0), as [`Obstacle`] gives one. None: no
+    /// ledge checks.
+    fn under(&mut self, _at: Vec3) -> Option<Obstacle> {
+        None
+    }
+    /// How high the first thing a ray straight down `len` metres from
+    /// `top` meets stands, ground included (one of 0x822E4358's pair).
+    fn floor_at(&mut self, _top: Vec3, _len: f32) -> Option<f32> {
+        None
+    }
+}
+
+/// How far a person's search lets an edge fall where it leaves the body
+/// under its start (0x822E6FD8 against 0x820F8C50's -2).
+pub const LEDGE_FALL: f32 = 2.0;
+
+/// Where the segment `a` to `b`, from inside `o`'s box, leaves it, as a
+/// fraction of the way (0x822EBB28); None when `a` is not inside or `b`
+/// is. Across only (inferred: the edge is swept above a roof the person
+/// stands on, over its box's top).
+pub fn leaves_box(o: &Obstacle, a: Vec3, b: Vec3) -> Option<f32> {
+    let (at, turn) = o.pose;
+    let inv = turn.inverse();
+    let (la, lb) = (inv * (a - at), inv * (b - at));
+    let inside = |p: Vec3| o.min.x <= p.x && p.x <= o.max.x && o.min.z <= p.z && p.z <= o.max.z;
+    if !inside(la) || inside(lb) {
+        return None;
+    }
+    let d = lb - la;
+    let mut t = 1.0f32;
+    for k in [0, 2] {
+        if d[k] > 0.0 {
+            t = t.min((o.max[k] - la[k]) / d[k]);
+        } else if d[k] < 0.0 {
+            t = t.min((o.min[k] - la[k]) / d[k]);
+        }
+    }
+    Some(t.clamp(0.0, 1.0))
+}
+
+/// 0x822E46B0 and 0x822E4358: whether the edge `a` to `b` (both at sweep
+/// height) leaves the box of the body under `a` where the floor 1 m on
+/// past the edge stands more than [`LEDGE_FALL`] below the floor 1 m
+/// before it (two rays 50 m down from 1 m over the higher end): the
+/// ledge, at its point of leaving and that fraction of the way.
+fn ledge(world: &mut impl PathWorld, a: Vec3, b: Vec3) -> Option<(Obstacle, f32)> {
+    let mut o = world.under(a)?;
+    let t = leaves_box(&o, a, b)?;
+    let exit = a.lerp(b, t);
+    let dir = (b - a).with_y(0.0).normalize_or_zero();
+    let top = a.y.max(b.y) + 1.0;
+    let floor = |w: &mut dyn FnMut(Vec3) -> Option<f32>, p: Vec3| {
+        w(Vec3::new(p.x, top, p.z)).unwrap_or(top - 50.0)
+    };
+    let mut cast = |p: Vec3| world.floor_at(p, 50.0);
+    let before = floor(&mut cast, exit - dir);
+    let after = floor(&mut cast, exit + dir);
+    if after - before >= -LEDGE_FALL {
+        return None;
+    }
+    o.point = exit;
+    o.ground = false;
+    o.ledge = true;
+    Some((o, t))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -232,6 +301,8 @@ impl Size {
 struct Search<'w, W: PathWorld> {
     world: &'w mut W,
     size: Size,
+    /// A person's search: edges are checked for ledges (+0x1545).
+    ledges: bool,
     goal: Vec3,
     goal_on: Option<u64>,
     nodes: Vec<Node>,
@@ -383,6 +454,17 @@ impl<W: PathWorld> Search<'_, W> {
             self.add_grounded(parent, o.point, key, 0.2);
             return;
         }
+        if !o.ledge {
+            self.round(parent, o);
+        }
+        for (hash, at) in self.world.hints(o.id) {
+            self.add_grounded(parent, at, (o.id, 0x1_0000_0000 | u64::from(hash)), 0.7);
+        }
+    }
+
+    /// The corners of `o` from `parent`, each dropped onto what it stands
+    /// on (0x822E6C90).
+    fn round(&mut self, parent: usize, o: &Obstacle) {
         let from = self.nodes[parent].at;
         let clear = self.size.clearance() * 1.8;
         for (side, (at, corner)) in Self::corners(o, from, clear).into_iter().enumerate() {
@@ -398,9 +480,6 @@ impl<W: PathWorld> Search<'_, W> {
                 let (at, corner) = round[side];
                 on = self.add_grounded(parent, at, (body.id, corner), 0.2);
             }
-        }
-        for (hash, at) in self.world.hints(o.id) {
-            self.add_grounded(parent, at, (o.id, 0x1_0000_0000 | u64::from(hash)), 0.7);
         }
     }
 
@@ -425,7 +504,23 @@ impl<W: PathWorld> Search<'_, W> {
         let up = Vec3::Y * (self.size.height * 0.5 + 0.25);
         let half = Vec3::new(self.size.width, self.size.height - 0.25, 0.1) * 0.5;
         let (a, b) = (self.nodes[p].at, self.nodes[n].at);
-        if let Some(o) = self.world.sweep(a + up, b + up, half) {
+        // 0x822E6FD8: a person's edge leaving the body under it over a
+        // fall is met there, unless the sweep meets something sooner.
+        let ledge = if self.ledges {
+            ledge(self.world, a + up, b + up)
+        } else {
+            None
+        };
+        let met = self.world.sweep(a + up, b + up, half);
+        let met = match (met, ledge) {
+            (Some(o), Some((l, t))) => {
+                let at = |q: Vec3| (q - (a + up)).length() / ((b - a).length().max(1e-4));
+                Some(if at(o.point) < t { o } else { l })
+            }
+            (Some(o), None) => Some(o),
+            (None, l) => l.map(|(l, _)| l),
+        };
+        if let Some(o) = met {
             self.detour(p, &o);
             return;
         }
@@ -470,6 +565,7 @@ const MOST_STEPS: u32 = 256;
 #[derive(Clone, Debug)]
 pub struct Pending {
     size: Size,
+    ledges: bool,
     goal: Vec3,
     goal_on: Option<u64>,
     nodes: Vec<Node>,
@@ -488,6 +584,7 @@ impl Pending {
         let (goal, goal_on) = world.ground(goal).unwrap_or((goal, None));
         let mut p = Self {
             size,
+            ledges: false,
             goal,
             goal_on,
             nodes: vec![
@@ -516,6 +613,16 @@ impl Pending {
         p
     }
 
+    /// [`begin`](Self::begin) for a person on foot: an edge that leaves
+    /// the body under its start over a fall of more than [`LEDGE_FALL`]
+    /// goes on only by that body's hints (the search's +0x1545, which
+    /// 0x822BEA78 sets when the mind has no vehicle).
+    pub fn begin_on_foot(world: &mut impl PathWorld, size: Size, start: Vec3, goal: Vec3) -> Self {
+        let mut p = Self::begin(world, size, start, goal);
+        p.ledges = true;
+        p
+    }
+
     /// Expands at most `budget` nodes. `Some` once the search is over:
     /// the way, or `None` when it found none (out of nodes to try, or past
     /// its [`MOST_STEPS`]). Also how many nodes it expanded this time.
@@ -523,6 +630,7 @@ impl Pending {
         let mut s = Search {
             world,
             size: self.size,
+            ledges: self.ledges,
             goal: self.goal,
             goal_on: self.goal_on,
             nodes: std::mem::take(&mut self.nodes),
@@ -624,6 +732,89 @@ mod tests {
     use super::*;
 
     // A flat world with one 10 m box standing across the way.
+
+    /// A platform 20 m across and `top` m high (body 0x99), the ground
+    /// round it at 0, nothing in the way.
+    struct Platform {
+        top: f32,
+    }
+    impl Platform {
+        fn on(&self, at: Vec3) -> bool {
+            at.x.abs() <= 10.0 && at.z.abs() <= 10.0
+        }
+        fn body(&self) -> Obstacle {
+            Obstacle {
+                point: Vec3::ZERO,
+                id: 0x99,
+                ground: false,
+                ledge: false,
+                pose: (Vec3::ZERO, Quat::IDENTITY),
+                min: Vec3::new(-10.0, 0.0, -10.0),
+                max: Vec3::new(10.0, self.top, 10.0),
+            }
+        }
+    }
+    impl PathWorld for Platform {
+        fn sweep(&mut self, _: Vec3, _: Vec3, _: Vec3) -> Option<Obstacle> {
+            None
+        }
+        fn ground(&mut self, at: Vec3) -> Option<(Vec3, Option<u64>)> {
+            Some(if self.on(at) {
+                (at.with_y(self.top), Some(0x99))
+            } else {
+                (at.with_y(0.0), None)
+            })
+        }
+        fn hints(&mut self, _: u64) -> Vec<(u32, Vec3)> {
+            Vec::new()
+        }
+        fn body(&mut self, _: u64) -> Option<Obstacle> {
+            Some(Platform::body(self))
+        }
+        fn under(&mut self, at: Vec3) -> Option<Obstacle> {
+            (self.on(at) && at.y + 1.0 >= self.top && at.y - 20.0 <= self.top)
+                .then(|| Platform::body(self))
+        }
+        fn floor_at(&mut self, top: Vec3, len: f32) -> Option<f32> {
+            let y = if self.on(top) { self.top } else { 0.0 };
+            (top.y - y <= len).then_some(y)
+        }
+    }
+
+    /// A person's search won't step off the body under him over more
+    /// than 2 m of fall (0x822E4358, kind 6) where a vehicle's goes
+    /// straight; a lower step he takes.
+    #[test]
+    fn a_persons_way_does_not_step_off_a_ledge() {
+        let size = Size {
+            width: 0.7,
+            height: 1.5,
+        };
+        let (start, goal) = (Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, 0.0, 30.0));
+        let mut high = Platform { top: 5.0 };
+        assert!(find(&mut high, size, start, goal).is_some());
+        let mut p = Pending::begin_on_foot(&mut high, size, start, goal);
+        assert_eq!(p.step(&mut high, u32::MAX).0, Some(None));
+        let mut low = Platform { top: 1.5 };
+        let mut p = Pending::begin_on_foot(&mut low, size, start.with_y(1.5), goal);
+        assert!(p.step(&mut low, u32::MAX).0.flatten().is_some());
+    }
+
+    /// Where a segment from inside a box leaves it.
+    #[test]
+    fn a_segment_leaves_a_box_at_its_face() {
+        let o = Platform { top: 5.0 }.body();
+        let t = leaves_box(&o, Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 2.0, 20.0));
+        assert!((t.unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(
+            leaves_box(&o, Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 2.0, 5.0)),
+            None
+        );
+        assert_eq!(
+            leaves_box(&o, Vec3::new(0.0, 2.0, 15.0), Vec3::new(0.0, 2.0, 20.0)),
+            None
+        );
+    }
     struct Wall;
     impl PathWorld for Wall {
         fn sweep(&mut self, from: Vec3, to: Vec3, half: Vec3) -> Option<Obstacle> {
@@ -653,6 +844,7 @@ mod tests {
                 point: from + d * t0,
                 id: 7,
                 ground: false,
+                ledge: false,
                 pose: (Vec3::new(0.0, 0.0, 21.0), Quat::IDENTITY),
                 min: Vec3::new(-5.0, 0.0, -1.0),
                 max: Vec3::new(5.0, 4.0, 1.0),
@@ -789,6 +981,7 @@ mod tests {
                 point: from + d * t0,
                 id: 7,
                 ground: false,
+                ledge: false,
                 pose: (Vec3::new(0.0, 0.0, 14.0), Quat::IDENTITY),
                 min: Vec3::new(-30.0, 0.0, -4.0),
                 max: Vec3::new(30.0, 4.0, 4.0),
@@ -824,6 +1017,7 @@ mod tests {
             point: Vec3::ZERO,
             id: 1,
             ground: false,
+            ledge: false,
             pose: (Vec3::new(0.0, 5.0, 10.0), Quat::IDENTITY),
             min: Vec3::new(-2.0, 0.0, -1.0),
             max: Vec3::new(2.0, 3.0, 1.0),
