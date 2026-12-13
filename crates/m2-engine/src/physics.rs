@@ -5140,7 +5140,13 @@ impl Physics {
                 // is never put to sleep alone: rapier would go on moving
                 // it (gravity) while its tracks no longer hold it up
                 // (PmcCon001: the villa tank fell through the HQ's floor).
-                let still = !v.wrecked && rest.step(vec3(b.center_of_mass()), now);
+                // A wreck sleeps by the same rule: from the 360 code, its
+                // body is set up again reduced (0x821831B0, one body on
+                // its chassis part) from the rigid-body defaults, and no
+                // set-up of a car or its wreck calls the deactivation-off
+                // setter (0x82629CF0). Before, a wreck never slept: 80
+                // wrecks on a plane cost 0.63 ms a step, all awake.
+                let still = rest.step(vec3(b.center_of_mass()), now);
                 rest_hand_off(b, still);
             }
             let filter = ground().exclude_rigid_body(v.controller.chassis);
@@ -15313,6 +15319,24 @@ mod tests {
             "moved {}",
             (to - from).length()
         );
+    }
+
+    // A wreck keeps Havok's spatial deactivation too (its reduced set-up,
+    // 0x821831B0, calls no 0x82629CF0): wrecked, it settles onto its
+    // chassis and sleeps once still, and stays asleep.
+    #[test]
+    fn a_wreck_sleeps_once_it_has_settled() {
+        let (mut p, id) = parked_car(false, 0.5);
+        p.wreck_vehicle(id);
+        let mut slept_at = None;
+        for i in 0..(6.0 / DT) as u32 {
+            p.step(DT);
+            if slept_at.is_none() && p.vehicle_asleep(id) {
+                slept_at = Some(i);
+            }
+        }
+        assert!(slept_at.is_some(), "a wreck never slept");
+        assert!(p.vehicle_asleep(id), "woke again with nothing touching it");
     }
 
     // A car added asleep (as a layer's is, activation 0) is asleep from
