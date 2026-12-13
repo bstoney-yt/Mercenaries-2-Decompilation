@@ -1406,6 +1406,9 @@ pub struct MissionLink {
     stock_look: u32,
     /// The counts last given to the score's action level (for the log).
     music_aware: [u32; 4],
+    /// The minute of play the scripts' pending events were last counted
+    /// for the log.
+    events_counted: u32,
     /// The homing missiles fired on her vehicle that are the scripts'
     /// objects: their guids by round ([`homing_to_scripts`]).
     homing_rounds: HashMap<u32, u32>,
@@ -1589,6 +1592,7 @@ impl MissionLink {
             saves: Vec::new(),
             stock_look: 0,
             music_aware: [0; 4],
+            events_counted: 0,
             homing_rounds: HashMap::new(),
             stock_counts: Vec::new(),
             aimed: Vec::new(),
@@ -4697,6 +4701,21 @@ impl MissionLink {
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
             for (phase, took) in m2_game::tick_phases::take() {
                 crate::spans::add(phase, took);
+            }
+            // Once a minute: the pending events by kind, and the scripts'
+            // objects, for what the events' checks go over.
+            let minute = (mission.now() / 60.0) as u32;
+            if minute > self.events_counted {
+                self.events_counted = minute;
+                let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+                for k in mission.pending_events() {
+                    *kinds.entry(k).or_default() += 1;
+                }
+                let objects = mission.world().borrow().objects.len();
+                eprintln!(
+                    "events census: {} pending, {objects} script objects: {kinds:?}",
+                    kinds.values().sum::<usize>()
+                );
             }
             // The scripts' own interface runs too: its animations finish
             // and their callbacks run (`MrxGuiCinematic.ShowMovie` plays

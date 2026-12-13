@@ -3162,6 +3162,11 @@ end
         self.events.kinds()
     }
 
+    /// Pending events with their parameters, for diagnostics.
+    pub fn pending_events_described(&self) -> Vec<String> {
+        self.events.describe()
+    }
+
     /// The names the scripts' pending `ScriptEvent` events wait for.
     pub fn awaited_posts(&self) -> Vec<String> {
         self.events.awaited()
