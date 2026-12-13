@@ -4187,7 +4187,7 @@ impl Thread {
                 .objects
                 .get_mut(&m2_game::mission::PLAYER)
             {
-                me.position = [x, y, z];
+                *me.position = [x, y, z];
             }
         }
         // Into the vehicle before her health is told, as the health box
@@ -4209,7 +4209,7 @@ impl Thread {
                 world.edit_labels(VEHICLE_GUID, |_, hashes| *hashes = labels);
             }
             if let Some(me) = world.objects.get_mut(&m2_game::mission::PLAYER) {
-                me.vehicle = s.in_vehicle.then_some(VEHICLE_GUID);
+                *me.vehicle = s.in_vehicle.then_some(VEHICLE_GUID);
             }
             self.told.hp = None;
         }
@@ -4981,7 +4981,7 @@ impl Thread {
                 let rgb = u32::from_str_radix(colour.trim_start_matches("0x"), 16).ok()?;
                 Some(Zone::new(
                     region,
-                    at.position,
+                    *at.position,
                     at.yaw,
                     rgb,
                     alpha as f32,

@@ -1882,10 +1882,10 @@ impl Mission {
     /// Moves the player (and anything it rides in).
     pub fn put_player(&mut self, at: [f32; 3]) {
         let mut w = self.world.borrow_mut();
-        let vehicle = w.objects.get(&PLAYER).and_then(|o| o.vehicle);
+        let vehicle = w.objects.get(&PLAYER).and_then(|o| *o.vehicle);
         for g in [Some(PLAYER), vehicle].into_iter().flatten() {
             if let Some(o) = w.objects.get_mut(&g) {
-                o.position = at;
+                *o.position = at;
                 o.rotation = None;
             }
         }
@@ -1897,7 +1897,7 @@ impl Mission {
         if let Some(o) = self.world.borrow_mut().objects.get_mut(&PLAYER)
             && o.vehicle != vehicle
         {
-            o.vehicle = vehicle;
+            *o.vehicle = vehicle;
             o.seated_instantly = false;
             o.not_driving = false;
         }
@@ -1910,7 +1910,7 @@ impl Mission {
         if let Some(o) = self.world.borrow_mut().objects.get_mut(&PLAYER)
             && o.vehicle != Some(vehicle)
         {
-            o.vehicle = Some(vehicle);
+            *o.vehicle = Some(vehicle);
             o.seated_instantly = false;
             o.not_driving = true;
         }
@@ -1926,7 +1926,7 @@ impl Mission {
     /// her vehicle).
     pub fn unseat(&mut self, guid: u32) {
         if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
-            o.vehicle = None;
+            *o.vehicle = None;
             o.seated_instantly = false;
         }
     }
@@ -1938,7 +1938,7 @@ impl Mission {
         let w = self.world.borrow();
         w.labelled(label)
             .into_iter()
-            .filter_map(|g| Some((g, w.objects.get(&g)?.position)))
+            .filter_map(|g| Some((g, *w.objects.get(&g)?.position)))
             .collect()
     }
 
@@ -1977,7 +1977,7 @@ impl Mission {
     pub fn place(&mut self, guid: u32, at: [f32; 3], yaw: f32) {
         let mut w = self.world.borrow_mut();
         if let Some(o) = w.objects.get_mut(&guid) {
-            o.position = at;
+            *o.position = at;
             o.yaw = yaw;
             o.rotation = None;
         } else if let Some(e) = w.entities.get_mut(&guid) {
@@ -2256,7 +2256,7 @@ impl Mission {
             }
         };
         if let Some(o) = w.objects.get_mut(&guid) {
-            o.position = at;
+            *o.position = at;
             o.rotation = None;
         }
         guid
@@ -2303,7 +2303,7 @@ impl Mission {
         let owner = {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&guid) {
-                o.position = at;
+                *o.position = at;
                 o.rotation = None;
             }
             w.strikes.designators.get(&guid).copied()
@@ -2372,7 +2372,7 @@ impl Mission {
         let callbacks = {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&guid) {
-                o.position = at;
+                *o.position = at;
                 o.rotation = None;
             }
             w.strikes.take(guid, arrival)
@@ -2513,7 +2513,7 @@ impl Mission {
         let riders: Vec<u32> = {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&vehicle) {
-                o.vehicle = None;
+                *o.vehicle = None;
             }
             let mut riders: Vec<u32> = w
                 .objects
@@ -2524,7 +2524,7 @@ impl Mission {
             riders.sort_unstable();
             for g in &riders {
                 if let Some(o) = w.objects.get_mut(g) {
-                    o.vehicle = None;
+                    *o.vehicle = None;
                     o.not_driving = false;
                     o.seated_instantly = false;
                 }
@@ -2587,7 +2587,7 @@ impl Mission {
             // In play where she is (it was just destroyed before her), so
             // awake: what `Event.ObjectIsReady` waits for (inferred).
             let mut o = Object::new(&template, at);
-            o.awake = true;
+            *o.awake = true;
             w.insert(guid, o);
             w.scripted.insert(guid, script);
             (script, data)
@@ -2963,7 +2963,7 @@ end
                 let at = w
                     .objects
                     .get(&g)
-                    .map(|o| o.position)
+                    .map(|o| *o.position)
                     .or_else(|| w.entities.get(&g).copied());
                 (g, at, a.text.clone(), a.reach)
             })
@@ -2995,6 +2995,14 @@ end
     /// an object (`HqInterior`, a building): its starter, Fiona, rides
     /// it, and `WifPmcInterior` finds her as `Vehicle.GetRiders(it)[1]`.
     pub fn crews_aboard(&self) -> Vec<CrewAboard> {
+        self.crews_aboard_of(|_| true)
+    }
+
+    /// [`Self::crews_aboard`] for the objects `keep` keeps only: the
+    /// others' riders aren't matched to seats nor their names copied (the
+    /// alpha asks each tick for the props' crews alone, a few among the
+    /// hundreds of crewed vehicles a contract's layers hold).
+    pub fn crews_aboard_of(&self, keep: impl Fn(u32) -> bool) -> Vec<CrewAboard> {
         let w = self.world.borrow();
         // Who rides what, in one pass over the objects: once the story
         // has moved on (`--skip-to`) the layers hold thousands of crews,
@@ -3009,10 +3017,11 @@ end
             .into_iter()
             .filter_map(|r| Some((r, w.objects.get(&r)?)))
         {
-            if let Some(v) = o.vehicle
+            if let Some(v) = *o.vehicle
                 && o.alive
                 && Some(r) != w.player
                 && w.crews.contains_key(&v)
+                && keep(v)
             {
                 by_vehicle.entry(v).or_default().push((r, &o.name));
             }
@@ -3054,7 +3063,7 @@ end
             .filter_map(|(&r, &from)| {
                 let o = w.objects.get(&r)?;
                 (o.alive && o.vehicle.is_none())
-                    .then(|| (r, from, o.name.clone(), o.position, o.yaw))
+                    .then(|| (r, from, o.name.clone(), *o.position, o.yaw))
             })
             .collect();
         out.sort_unstable_by_key(|e| e.0);
@@ -3523,7 +3532,7 @@ fn seat_crew(
     for (_, template) in seats {
         let guid = w.spawn_guid();
         let mut o = Object::new(template, at);
-        o.vehicle = Some(vehicle);
+        *o.vehicle = Some(vehicle);
         o.seated_instantly = true;
         if let Some(l) = w.template_labels.get(&template.to_ascii_lowercase()) {
             o = o.with_label_hashes(l.iter().copied());
@@ -4709,7 +4718,7 @@ mod tests {
         let w = m.world().borrow();
         let p = &w.objects[&PLAYER];
         assert_eq!(
-            (p.vehicle, p.position, p.yaw),
+            (*p.vehicle, *p.position, p.yaw),
             (Some(77), [1.0, 2.0, 3.0], 0.5)
         );
     }
@@ -4807,7 +4816,7 @@ mod tests {
                 let mut w = m.world().borrow_mut();
                 w.insert(80, Object::new("copter", [0.0, 100.0, 0.0]));
                 let mut pilot = Object::new("pilot", [0.0, 100.0, 0.0]);
-                pilot.vehicle = Some(80);
+                *pilot.vehicle = Some(80);
                 w.insert(81, pilot);
                 w.insert(82, Object::new("crate", [0.0, 95.0, 0.0]));
             }
@@ -4881,7 +4890,7 @@ mod tests {
             let walker = w.spawn("Soldier".into(), [0.0; 3], 0.0);
             for g in [pilot, soldier, PLAYER] {
                 if let Some(o) = w.objects.get_mut(&g) {
-                    o.vehicle = Some(heli);
+                    *o.vehicle = Some(heli);
                 }
             }
             w.objects.get_mut(&soldier).unwrap().not_driving = true;
@@ -5729,7 +5738,8 @@ mod tests {
                 .objects
                 .get_mut(&PLAYER)
                 .unwrap()
-                .position = p;
+                .position
+                .set(p);
             m.tick(0.1);
         };
         at(&mut m, [10.0, 0.0, 10.0]);

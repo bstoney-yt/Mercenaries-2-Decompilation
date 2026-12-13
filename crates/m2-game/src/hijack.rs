@@ -497,7 +497,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
     add(&human, "ForceExitSeatNoSnap", |w, _, a| {
         if let Some(guid) = id(a.first()) {
             if let Some(o) = w.objects.get_mut(&guid) {
-                o.vehicle = None;
+                *o.vehicle = None;
             }
             w.commands.push(Command::ExitVehicle(guid));
         }
@@ -558,7 +558,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
         // the attached object.
         let template = (crate::api::FIRST_TEMPLATE..crate::api::FIRST_SPAWNED).contains(&child);
         let name = w.objects.get(&child).map(|o| o.name.clone());
-        let at = w.objects.get(&parent).map(|o| o.position);
+        let at = w.objects.get(&parent).map(|o| *o.position);
         let prop = match (name, at) {
             (Some(name), Some(at)) if template => Some(w.spawn(name, at, 0.0)),
             (Some(_), Some(_)) => Some(child),
@@ -637,7 +637,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
             .hardpoints
             .get(&(guid, m2_assets::name_hash(&name)))
             .copied()
-            .or_else(|| w.objects.get(&guid).map(|o| o.position));
+            .or_else(|| w.objects.get(&guid).map(|o| *o.position));
         Ok(MultiValue::from_vec(match at {
             Some(p) => p.map(|c| Value::Number(f64::from(c))).to_vec(),
             None => Vec::new(),
@@ -729,7 +729,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
         if let Some((_, _, vehicle)) = w.hijack.current.take()
             && let Some(o) = w.objects.get_mut(&hero)
         {
-            o.vehicle = Some(vehicle);
+            *o.vehicle = Some(vehicle);
             o.not_driving = false;
             w.riders.push(hero);
         }

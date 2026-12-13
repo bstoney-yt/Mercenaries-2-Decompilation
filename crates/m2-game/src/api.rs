@@ -14,7 +14,7 @@
 //! Target, Priority, Force, Callback, CallbackData }`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 pub use m2_engine::heli_land::DropZone;
@@ -23,6 +23,7 @@ use mlua::{Function, Lua, MultiValue, Table, Value};
 
 use crate::events::World;
 use crate::script::safe_function;
+use crate::watched::Watched;
 
 /// Guids handed to objects scripts spawn start here, above any layer's
 /// entity ids.
@@ -95,6 +96,161 @@ pub fn template_ai_flags(
         .collect()
 }
 
+/// The objects hibernation tests, kept compact: the 360's grid blocks
+/// (0x82279480 sets the grid up, 256-unit cells of up to 32 objects each,
+/// their places packed), which every frame are all tested
+/// (0x8227A8C0, 0x8285B030). Each placed object's flat place, wake radius
+/// and state, from which those that would sleep or wake are found without
+/// reading every object. An object written to through its [`Watched`]
+/// values is looked at again at the next update; one whose place was
+/// written to since it was listed is a mover from then on, tested from
+/// where it is ([`HibList::movers`]).
+#[derive(Debug, Default)]
+struct HibList {
+    /// Its world's tag for [`Watched`] values (0 until first used).
+    world: u32,
+    entries: Vec<HibEntry>,
+    /// Each listed object's place in `entries`.
+    slot: HashMap<u32, usize>,
+    /// Those that moved since they were listed: tested where they are.
+    movers: BTreeSet<u32>,
+    /// Who rides something.
+    riders: BTreeSet<u32>,
+    /// Every object looked at (listed, a mover, or neither: a template).
+    known: HashSet<u32>,
+    /// Come since the last update, to be looked at.
+    came: Vec<u32>,
+}
+
+/// One listed object ([`HibList`]).
+#[derive(Clone, Copy, Debug)]
+struct HibEntry {
+    guid: u32,
+    /// Where it stands, x and z: the test is flat.
+    at: [f32; 2],
+    radius: f32,
+    awake: bool,
+}
+
+impl HibList {
+    /// The world's tag, given on first use.
+    fn world(&mut self) -> u32 {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        if self.world == 0 {
+            self.world = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.world
+    }
+
+    /// Leaves `guid` out.
+    fn forget(&mut self, guid: u32) {
+        self.known.remove(&guid);
+        self.movers.remove(&guid);
+        self.riders.remove(&guid);
+        self.came.retain(|&g| g != guid);
+        if let Some(i) = self.slot.remove(&guid) {
+            self.entries.swap_remove(i);
+            if let Some(e) = self.entries.get(i) {
+                self.slot.insert(e.guid, i);
+            }
+        }
+    }
+
+    /// Looks at `guid` as it is now.
+    fn look(&mut self, guid: u32, o: &mut Object) {
+        let world = self.world();
+        o.position.tie(world, guid);
+        o.awake.tie(world, guid);
+        o.vehicle.tie(world, guid);
+        o.hibernation_distance.tie(world, guid);
+        self.known.insert(guid);
+        if o.vehicle.is_some() {
+            self.riders.insert(guid);
+        } else {
+            self.riders.remove(&guid);
+        }
+        let at = [o.position[0], o.position[2]];
+        let entry = HibEntry {
+            guid,
+            at,
+            radius: o.wake_radius(),
+            awake: *o.awake,
+        };
+        if (FIRST_TEMPLATE..FIRST_SPAWNED).contains(&guid) || self.movers.contains(&guid) {
+            return;
+        }
+        match self.slot.get(&guid) {
+            // Moved since it was listed: a mover from now on.
+            Some(&i) if self.entries[i].at != at => {
+                self.forget_entry(guid);
+                self.movers.insert(guid);
+            }
+            Some(&i) => self.entries[i] = entry,
+            None => {
+                self.slot.insert(guid, self.entries.len());
+                self.entries.push(entry);
+            }
+        }
+    }
+
+    fn forget_entry(&mut self, guid: u32) {
+        if let Some(i) = self.slot.remove(&guid) {
+            self.entries.swap_remove(i);
+            if let Some(e) = self.entries.get(i) {
+                self.slot.insert(e.guid, i);
+            }
+        }
+    }
+
+    /// Brings the list up to date with `objects`: all of them afresh when
+    /// it lost count (objects put in or taken out of the map directly),
+    /// else those come, those written to, and `also`.
+    fn sync(&mut self, objects: &mut HashMap<u32, Object>, also: &[u32]) {
+        let world = self.world();
+        let touched = crate::watched::touched(world);
+        for g in std::mem::take(&mut self.came) {
+            if let Some(o) = objects.get_mut(&g) {
+                self.look(g, o);
+            }
+        }
+        if self.known.len() != objects.len() {
+            self.known.retain(|g| objects.contains_key(g));
+            let gone: Vec<u32> = self
+                .slot
+                .keys()
+                .chain(self.movers.iter())
+                .chain(self.riders.iter())
+                .filter(|g| !objects.contains_key(g))
+                .copied()
+                .collect();
+            for g in gone {
+                self.forget(g);
+            }
+            for (&g, o) in objects.iter_mut() {
+                self.look(g, o);
+            }
+            return;
+        }
+        for g in touched.into_iter().chain(also.iter().copied()) {
+            match objects.get_mut(&g) {
+                Some(o) => self.look(g, o),
+                None => self.forget(g),
+            }
+        }
+    }
+
+    /// The listed objects that would sleep (`true`) or wake (`false`)
+    /// with the player at `at`.
+    fn changes(&self, at: Vec3) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.entries.iter().filter_map(move |e| {
+            let d = flat(Vec3::new(e.at[0], 0.0, e.at[1]), at);
+            let sleeps = e.awake && d > e.radius + HIBERNATION_MARGIN;
+            let wakes = !e.awake && d <= e.radius;
+            (sleeps || wakes).then_some((e.guid, sleeps))
+        })
+    }
+}
+
 /// The distance from `a` to `b` across the ground (x and z).
 fn flat(a: Vec3, b: Vec3) -> f32 {
     (a - b).with_y(0.0).length()
@@ -136,7 +292,9 @@ impl Camera {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Object {
     pub name: String,
-    pub position: [f32; 3],
+    /// Where it stands. Written through [`Watched`], so its world's
+    /// hibernation list hears that it moved.
+    pub position: Watched<[f32; 3]>,
     /// Radians about the vertical axis.
     pub yaw: f32,
     /// Its whole turn (x, y, z, w) as its layer authored it, while it
@@ -153,8 +311,9 @@ pub struct Object {
     labels: Vec<String>,
     /// Labels from the data (its template's and its own), as name hashes.
     label_hashes: Vec<u32>,
-    /// The vehicle it rides in.
-    pub vehicle: Option<u32>,
+    /// The vehicle it rides in ([`Watched`]: the hibernation list keeps
+    /// who rides).
+    pub vehicle: Watched<Option<u32>>,
     /// Seated in `vehicle` other than at its controls: a passenger,
     /// gunner or commander (`Vehicle.Enter`'s seat `"p"`, `"g"`, `"c"`,
     /// the letters `Vehicle.GetRiders` filters by), or she boarding the
@@ -167,12 +326,12 @@ pub struct Object {
     pub player_controlled: bool,
     /// Simulated near the player rather than hibernating
     /// ([`ScriptWorld::update_hibernation`]).
-    pub awake: bool,
+    pub awake: Watched<bool>,
     /// Its own hibernation distance, whole metres, when a script set one
     /// (`Object.SetHibernationDistance`); else its template's.
     /// From the 360 code: the engine keeps it per object as a 16-bit
     /// count, which `Object.GetHibernationDistance` reads back.
-    pub hibernation_distance: Option<u16>,
+    pub hibernation_distance: Watched<Option<u16>>,
     /// Its template's `HibernationControl` `Distance`, once looked up
     /// (`Some(None)`: the template has none).
     pub template_distance: Option<Option<u16>>,
@@ -286,11 +445,11 @@ impl Object {
         Self {
             fuel: 100.0,
             name: name.to_owned(),
-            position,
+            position: position.into(),
             health: 100.0,
             max_health: 100.0,
             alive: true,
-            awake: true,
+            awake: true.into(),
             ..Self::default()
         }
     }
@@ -1457,6 +1616,9 @@ pub struct ScriptWorld {
     /// template `Distance` was last looked up ([`update_hibernation`]
     /// (Self::update_hibernation)): only a newcomer lacks one.
     distances_read: Option<(u64, usize)>,
+    /// The objects hibernation looks at, kept compact
+    /// ([`Self::update_hibernation`]).
+    hib: HibList,
     /// Each object's mass as its physics reports it, kg
     /// (`Object.GetMass`), as the game last said: its vehicles'.
     pub masses: HashMap<u32, f32>,
@@ -1994,7 +2156,10 @@ impl ScriptWorld {
         if object.vehicle.is_some() {
             self.riders.push(guid);
         }
-        self.objects.insert(guid, object);
+        if self.objects.insert(guid, object).is_some() {
+            self.hib.forget(guid);
+        }
+        self.hib.came.push(guid);
         self.names_stepped(kept, |by| by.entry(key).or_default().push(guid));
     }
 
@@ -2006,6 +2171,7 @@ impl ScriptWorld {
         self.life_changed();
         let gone = self.objects.remove(&guid);
         if let Some(o) = &gone {
+            self.hib.forget(guid);
             let key = name_key(&o.name);
             self.names_stepped(kept, |by| {
                 if let Some(at) = by.get_mut(&key) {
@@ -2066,7 +2232,7 @@ impl ScriptWorld {
         name: Option<u32>,
     ) {
         if let Some(o) = self.objects.get_mut(&guid) {
-            o.vehicle = Some(vehicle);
+            *o.vehicle = Some(vehicle);
             o.seated_instantly = instant;
             o.not_driving = not_driving;
             self.riders.push(guid);
@@ -2125,7 +2291,7 @@ impl ScriptWorld {
     fn place_of(&self, guid: u32) -> Option<[f32; 3]> {
         self.objects
             .get(&guid)
-            .map(|o| o.position)
+            .map(|o| *o.position)
             .or_else(|| self.entities.get(&guid).copied())
     }
 
@@ -2160,7 +2326,7 @@ impl ScriptWorld {
         let g = FIRST_TEMPLATE + self.templates.len() as u32;
         self.templates.insert(key, g);
         let mut o = Object::new(name, [0.0; 3]);
-        o.awake = false;
+        *o.awake = false;
         self.insert(g, o);
         g
     }
@@ -2195,7 +2361,7 @@ impl ScriptWorld {
         if let Some(driver) = driver {
             let pilot = self.spawn_guid();
             let mut o = Object::new(&driver, position);
-            o.vehicle = Some(guid);
+            *o.vehicle = Some(guid);
             o.seated_instantly = true;
             self.insert(pilot, o);
             self.commands.push(Command::Spawn {
@@ -2226,7 +2392,7 @@ impl ScriptWorld {
             {
                 let g = self.spawn_guid();
                 let mut o = Object::new(&rider, position);
-                o.vehicle = Some(guid);
+                *o.vehicle = Some(guid);
                 o.seated_instantly = true;
                 if let Some(l) = self.template_labels.get(&rider.to_ascii_lowercase()) {
                     o = o.with_label_hashes(l.iter().copied());
@@ -2268,7 +2434,7 @@ impl ScriptWorld {
             self.inventory.carried.remove(&w);
             self.take_object(w);
         }
-        let at = self.objects.get(&who).map_or([0.0; 3], |o| o.position);
+        let at = self.objects.get(&who).map_or([0.0; 3], |o| *o.position);
         let (mut list, mut names) = (Vec::new(), Vec::new());
         for &template in templates {
             let Some(name) = self.objects.get(&template).map(|o| o.name.clone()) else {
@@ -2416,17 +2582,6 @@ impl ScriptWorld {
     /// The same pass finds who rides something, for [`Self::riders`].
     pub fn update_hibernation(&mut self) {
         let fresh = std::mem::take(&mut self.fresh);
-        self.riders.clear();
-        let Some(her) = self.player.and_then(|p| self.objects.get(&p)) else {
-            self.riders.extend(
-                self.objects
-                    .iter()
-                    .filter(|(_, o)| o.vehicle.is_some())
-                    .map(|(&g, _)| g),
-            );
-            return;
-        };
-        let (at, riding) = (Vec3::from(her.position), her.vehicle);
         // Each object's template `Distance`, looked up once: the template
         // it was placed as, else the one it is named after. Only objects
         // that came since the last look-up lack one: with none come
@@ -2434,6 +2589,7 @@ impl ScriptWorld {
         // pass over every object is skipped (85,500 on ChiCon002: 0.5 ms
         // a tick).
         let stamp = (self.labels_generation, self.objects.len());
+        let mut looked_up = Vec::new();
         if (!self.template_hibernation.is_empty() || !self.placed_hibernation.is_empty())
             && self.distances_read != Some(stamp)
         {
@@ -2447,41 +2603,64 @@ impl ScriptWorld {
                                 .get(&name.to_ascii_lowercase())
                                 .copied()
                         }));
+                    looked_up.push(*g);
                 }
             }
         }
+        // The list is brought up to date: newcomers, those gone, and those
+        // whose place, state, ride or distance was written to since.
+        self.hib.sync(&mut self.objects, &looked_up);
+        self.riders.clear();
+        self.riders.extend(self.hib.riders.iter().copied());
+        let Some(her) = self.player.and_then(|p| self.objects.get(&p)) else {
+            return;
+        };
+        let (at, riding) = (Vec3::from(her.position), *her.vehicle);
         // Attached objects (a rider, a carried weapon) are left out: they
         // take their parent's state below (`HibLink_OnAttach0..4`).
         let mut queue = std::mem::take(&mut self.wake_queue);
-        for (g, o) in &mut self.objects {
-            if o.vehicle.is_some() {
-                self.riders.push(*g);
-            }
-            // Whether it would sleep or wake, first: few do in a tick, and
-            // only those need the checks of who keeps theirs (look-ups in
-            // the carried weapons and the fresh spawns, which cost a 1440p
-            // story tick more than all the rest of the pass).
-            let wake = o.wake_radius();
-            let d = flat(Vec3::from(o.position), at);
-            let sleeps = o.awake && d > wake + HIBERNATION_MARGIN;
-            let wakes = !o.awake && d <= wake;
-            if !(sleeps || wakes)
-                || Some(*g) == self.player
-                || Some(*g) == riding
-                || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(g)
+        // Whether each would sleep or wake, first: few do in a tick, and
+        // only those need the checks of who keeps theirs (look-ups in
+        // the carried weapons and the fresh spawns, which cost a 1440p
+        // story tick more than all the rest of the pass). From the 360
+        // code: the placed objects are tested from their packed places in
+        // the grid's blocks, every block every frame (0x8227A8C0 sends
+        // them all to the job 0x8285B958, whose 0x8285B030 posts only
+        // those whose state changes, 0x82279F28); here the compact list
+        // stands for the blocks, and those that moved since they were
+        // placed are tested from where they are.
+        let candidates: Vec<(u32, bool)> = self
+            .hib
+            .changes(at)
+            .chain(self.hib.movers.iter().filter_map(|g| {
+                let o = self.objects.get(g)?;
+                let d = flat(Vec3::from(o.position), at);
+                let wake = o.wake_radius();
+                let sleeps = *o.awake && d > wake + HIBERNATION_MARGIN;
+                let wakes = !*o.awake && d <= wake;
+                (sleeps || wakes).then_some((*g, sleeps))
+            }))
+            .collect();
+        for (g, sleeps) in candidates {
+            let Some(o) = self.objects.get_mut(&g) else {
+                continue;
+            };
+            if Some(g) == self.player
+                || Some(g) == riding
+                || (FIRST_TEMPLATE..FIRST_SPAWNED).contains(&g)
                 || o.vehicle.is_some()
-                || self.inventory.carried.contains_key(g)
-                || fresh.contains(g)
+                || self.inventory.carried.contains_key(&g)
+                || fresh.contains(&g)
             {
                 continue;
             }
             // Leaving: hibernates at once. Coming in: joins the pending
             // queue (`Hib_UpdateFrame` 0x8225AE18).
             if sleeps {
-                o.awake = false;
-                queue.cancel(*g);
+                *o.awake = false;
+                queue.cancel(g);
             } else {
-                queue.request(*g);
+                queue.request(g);
             }
         }
         // One waiting that has gone out of reach again hibernates.
@@ -2520,7 +2699,7 @@ impl ScriptWorld {
         );
         for g in frame.woken {
             if let Some(o) = self.objects.get_mut(&g) {
-                o.awake = true;
+                *o.awake = true;
             }
         }
         self.wake_queue = queue;
@@ -2539,14 +2718,14 @@ impl ScriptWorld {
             |c| {
                 objects
                     .get(&c)
-                    .and_then(|o| o.vehicle)
+                    .and_then(|o| *o.vehicle)
                     .or_else(|| carried.get(&c).map(|w| w.owner))
             },
-            |r| objects.get(&r).map(|o| o.awake),
+            |r| objects.get(&r).map(|o| *o.awake),
         );
         for (c, awake) in follow {
             if let Some(o) = self.objects.get_mut(&c) {
-                o.awake = awake;
+                *o.awake = awake;
             }
         }
     }
@@ -2554,7 +2733,7 @@ impl ScriptWorld {
 
 impl World for ScriptWorld {
     fn position(&self, guid: u32) -> Option<[f32; 3]> {
-        self.objects.get(&guid).map(|o| o.position)
+        self.objects.get(&guid).map(|o| *o.position)
     }
     fn is_alive(&self, guid: u32) -> bool {
         self.objects.get(&guid).is_some_and(|o| o.alive)
@@ -2563,7 +2742,7 @@ impl World for ScriptWorld {
         self.objects.get(&guid)?.killer
     }
     fn vehicle_of(&self, guid: u32) -> Option<u32> {
-        self.objects.get(&guid)?.vehicle
+        *self.objects.get(&guid)?.vehicle
     }
     fn grounded(&self, guid: u32) -> bool {
         !self.airborne.contains(&guid)
@@ -2572,7 +2751,7 @@ impl World for ScriptWorld {
         self.player
     }
     fn is_awake(&self, guid: u32) -> bool {
-        self.objects.get(&guid).is_some_and(|o| o.awake)
+        self.objects.get(&guid).is_some_and(|o| *o.awake)
     }
     fn raw_clip_left(&self, guid: u32) -> Option<f32> {
         self.raw_clips.get(&guid).copied().flatten()
@@ -2588,7 +2767,7 @@ impl World for ScriptWorld {
         let at = o
             .vehicle
             .and_then(|v| self.objects.get(&v))
-            .map_or(o.position, |v| v.position);
+            .map_or(*o.position, |v| *v.position);
         Some(!o.hidden && at[1] > HIDDEN_BELOW && camera.sees(at) && !self.unseen.contains(&guid))
     }
     fn seated_instantly(&self, guid: u32) -> bool {
@@ -2617,7 +2796,7 @@ impl World for ScriptWorld {
         let p = o
             .vehicle
             .and_then(|v| self.objects.get(&v))
-            .map_or(o.position, |v| v.position);
+            .map_or(*o.position, |v| *v.position);
         Some(region.contains([at.position[0], at.position[2]], at.yaw, p[0], p[2]))
     }
     fn winch(&self, cargo: u32) -> Option<Option<u32>> {
@@ -2769,7 +2948,7 @@ pub fn arrived(world: &Shared, guid: u32, at: [f32; 3]) -> Vec<mlua::Error> {
             .chain(cargo.iter().copied())
         {
             if let Some(o) = w.objects.get_mut(&g) {
-                o.position = at;
+                *o.position = at;
                 o.rotation = None;
             }
         }
@@ -3192,7 +3371,7 @@ fn heli_waves(t: &mlua::Table) -> mlua::Result<Vec<crate::heliwaves::Wave>> {
 impl crate::heliwaves::WaveWorld for ScriptWorld {
     fn player(&self) -> Option<([f32; 3], f32)> {
         let o = self.objects.get(&self.player?)?;
-        Some((o.position, o.yaw))
+        Some((*o.position, o.yaw))
     }
     fn spawn(&mut self, template: u32, at: [f32; 3], yaw: f32) -> Option<u32> {
         let name = self.objects.get(&template)?.name.clone();
@@ -3202,7 +3381,7 @@ impl crate::heliwaves::WaveWorld for ScriptWorld {
         self.objects
             .get(&guid)
             .filter(|o| o.alive)
-            .map(|o| o.position)
+            .map(|o| *o.position)
     }
 }
 
@@ -3224,7 +3403,7 @@ impl crate::skirmish::SkirmishWorld for ScriptWorld {
         }
     }
     fn object(&self, guid: u32) -> Option<([f32; 3], f32)> {
-        self.objects.get(&guid).map(|o| (o.position, o.yaw))
+        self.objects.get(&guid).map(|o| (*o.position, o.yaw))
     }
     fn spawn(&mut self, template: u32, at: [f32; 3], yaw: f32) -> Option<u32> {
         let name = self.objects.get(&template)?.name.clone();
@@ -4253,7 +4432,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         {
             let position = [x, y, z];
             if let Some(o) = w.objects.get_mut(&guid) {
-                o.position = position;
+                *o.position = position;
                 o.rotation = None;
             }
             w.commands.push(Command::Move { guid, position });
@@ -4305,7 +4484,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let (Some(guid), Some(t)) = (id(a.first()), target) else {
             return values([]);
         };
-        let Some(to) = w.objects.get(&t).map(|o| (o.position, o.yaw)) else {
+        let Some(to) = w.objects.get(&t).map(|o| (*o.position, o.yaw)) else {
             return values([]);
         };
         let hardpoint = match a.get(2) {
@@ -4316,7 +4495,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         };
         let (position, yaw) = (hardpoint.unwrap_or(to.0), to.1);
         if let Some(o) = w.objects.get_mut(&guid) {
-            o.position = position;
+            *o.position = position;
             o.rotation = None;
             o.yaw = yaw;
         }
@@ -4349,7 +4528,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let set = match (id(a.first()), num(a.get(1))) {
             (Some(g), Some(d)) => match w.objects.get_mut(&g) {
                 Some(o) => {
-                    o.hibernation_distance = Some(hibernation_metres(d));
+                    *o.hibernation_distance = Some(hibernation_metres(d));
                     true
                 }
                 None => false,
@@ -5522,7 +5701,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&vehicle, "Exit", |w, _, a| {
         if let Some(guid) = id(a.get(1)).or_else(|| id(a.first())) {
             if let Some(o) = w.objects.get_mut(&guid) {
-                o.vehicle = None;
+                *o.vehicle = None;
                 o.seated_instantly = false;
                 o.not_driving = false;
             }
@@ -6021,16 +6200,16 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         if passengers && let Some(driver) = w.driver_of(vehicle) {
             riders.retain(|&r| r != driver);
         }
-        let at = w.objects.get(&vehicle).map_or([0.0; 3], |o| o.position);
+        let at = w.objects.get(&vehicle).map_or([0.0; 3], |o| *o.position);
         for (i, g) in riders.into_iter().enumerate() {
             // Round the vehicle, 4 m out, a step apart.
             let a = i as f32 * 0.7;
             let position = [at[0] + 4.0 * a.sin(), at[1], at[2] + 4.0 * a.cos()];
             if let Some(o) = w.objects.get_mut(&g) {
-                o.vehicle = None;
+                *o.vehicle = None;
                 o.seated_instantly = false;
                 o.not_driving = false;
-                o.position = position;
+                *o.position = position;
                 o.rotation = None;
             }
             w.commands.push(Command::ExitVehicle(g));
@@ -7556,15 +7735,15 @@ mod tests {
         let far = HIBERNATION_DISTANCE * HIBERNATION_SCALE + 5.0;
         assert!((far - 125.0).abs() < 1e-3);
         // Just past the distance: still awake (the margin), then asleep.
-        w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [far + HIBERNATION_MARGIN, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [far + HIBERNATION_MARGIN, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(50));
         // She keeps hers.
         assert!(w.is_awake(1));
-        w.objects.get_mut(&1).unwrap().position = [far - 10.0, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [far - 10.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
     }
@@ -7579,7 +7758,7 @@ mod tests {
     ) -> Vec<u32> {
         let mut riders = Vec::new();
         let her = w.player.and_then(|p| objects.get(&p)).unwrap();
-        let (at, riding) = (Vec3::from(her.position), her.vehicle);
+        let (at, riding) = (Vec3::from(her.position), *her.vehicle);
         for (g, o) in objects.iter_mut() {
             let wake = o.wake_radius();
             if o.vehicle.is_some() {
@@ -7595,21 +7774,21 @@ mod tests {
                 continue;
             }
             let d = flat(Vec3::from(o.position), at);
-            if o.awake && d > wake + HIBERNATION_MARGIN {
-                o.awake = false;
-            } else if !o.awake && d <= wake {
-                o.awake = true;
+            if *o.awake && d > wake + HIBERNATION_MARGIN {
+                *o.awake = false;
+            } else if !*o.awake && d <= wake {
+                *o.awake = true;
             }
         }
         // Riders take their vehicle's state (the woken ones all fit in
         // the budget here).
         for r in &riders {
-            let mut root = objects[r].vehicle;
-            while let Some(v) = root.and_then(|v| objects.get(&v)?.vehicle) {
+            let mut root = *objects[r].vehicle;
+            while let Some(v) = root.and_then(|v| *objects.get(&v)?.vehicle) {
                 root = Some(v);
             }
-            if let Some(awake) = root.and_then(|v| objects.get(&v)).map(|o| o.awake) {
-                objects.get_mut(r).unwrap().awake = awake;
+            if let Some(awake) = root.and_then(|v| objects.get(&v)).map(|o| *o.awake) {
+                *objects.get_mut(r).unwrap().awake = awake;
             }
         }
         riders
@@ -7636,22 +7815,23 @@ mod tests {
                 "thing",
                 [r * 600.0 - 300.0, 0.0, (next() % 600) as f32 - 300.0],
             );
-            o.awake = next() % 2 == 0;
+            *o.awake = next() % 2 == 0;
             if next() % 11 == 0 {
-                o.vehicle = Some(50);
+                *o.vehicle = Some(50);
             }
             if next() % 13 == 0 {
-                o.hibernation_distance = Some((next() % 400) as u16);
+                *o.hibernation_distance = Some((next() % 400) as u16);
             }
             w.objects.insert(g, o);
         }
-        w.objects.get_mut(&1).unwrap().vehicle = Some(50);
+        *w.objects.get_mut(&1).unwrap().vehicle = Some(50);
         for step in 0..5 {
             w.fresh = (0..40).map(|i| 1000 + i * 37 + step).collect();
             let mut before = w.objects.clone();
             let fresh = w.fresh.clone();
-            let riders = hibernation_as_before(&w, &mut before, &fresh);
+            let mut riders = hibernation_as_before(&w, &mut before, &fresh);
             w.update_hibernation();
+            riders.sort_unstable();
             assert_eq!(riders, w.riders, "step {step}");
             let changed = w
                 .objects
@@ -7664,6 +7844,91 @@ mod tests {
         }
     }
 
+    // The compact list against the pass over every object while objects
+    // move, wake, sleep, board and leave, come and go between updates,
+    // through the world's methods and straight in the map.
+    #[test]
+    fn the_hibernation_list_follows_objects_moved_and_changed_between_updates() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        let mut seed = 777u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 8
+        };
+        for i in 0..2000u32 {
+            let g = if i % 9 == 0 {
+                FIRST_TEMPLATE + i
+            } else {
+                2000 + i
+            };
+            let mut o = Object::new(
+                "thing",
+                [
+                    (next() % 800) as f32 - 400.0,
+                    0.0,
+                    (next() % 800) as f32 - 400.0,
+                ],
+            );
+            *o.awake = next() % 2 == 0;
+            if next() % 17 == 0 {
+                *o.vehicle = Some(50);
+            }
+            w.insert(g, o);
+        }
+        for step in 0..12u32 {
+            // Changes between updates.
+            let guids: Vec<u32> = w.objects.keys().copied().collect();
+            for _ in 0..150 {
+                let g = guids[next() as usize % guids.len()];
+                let r = next();
+                let Some(o) = w.objects.get_mut(&g) else {
+                    continue;
+                };
+                match r % 6 {
+                    0 => o.position[0] += (r % 300) as f32 - 150.0,
+                    1 => o.position.set([(r % 700) as f32 - 350.0, 1.0, 20.0]),
+                    2 => *o.awake = !*o.awake,
+                    3 => *o.vehicle = if o.vehicle.is_some() { None } else { Some(50) },
+                    4 => *o.hibernation_distance = Some((r % 300) as u16),
+                    _ => o.position[1] += 1.0,
+                }
+            }
+            match step % 4 {
+                0 => {
+                    let g = 9000 + step;
+                    w.insert(g, Object::new("new", [(step * 40) as f32, 0.0, 0.0]));
+                }
+                1 => {
+                    let g = guids[next() as usize % guids.len()];
+                    w.take_object(g);
+                }
+                2 => {
+                    // Straight in the map, past the world's methods.
+                    let g = 9500 + step;
+                    w.objects.insert(g, Object::new("direct", [5.0, 0.0, 5.0]));
+                }
+                _ => {
+                    let g = guids[next() as usize % guids.len()];
+                    w.objects.remove(&g);
+                }
+            }
+            let mut before = w.objects.clone();
+            let mut riders = hibernation_as_before(&w, &mut before, &[]);
+            w.update_hibernation();
+            riders.sort_unstable();
+            assert_eq!(riders, w.riders, "step {step}");
+            let differ: Vec<u32> = w
+                .objects
+                .iter()
+                .filter(|(g, o)| o.awake != before[*g].awake)
+                .map(|(g, _)| *g)
+                .collect();
+            assert!(differ.is_empty(), "step {step}: {differ:?}");
+            w.objects.get_mut(&1).unwrap().position[2] += 60.0;
+        }
+    }
+
     // `Hib_CanWake` 0x8225A368: one whose components aren't ready stays
     // asleep, waiting, until they are (or the watchdog forces it).
     #[test]
@@ -7671,11 +7936,11 @@ mod tests {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
         let far = HIBERNATION_DISTANCE * HIBERNATION_SCALE + HIBERNATION_MARGIN + 5.0;
-        w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(50));
         w.unready.insert(50);
-        w.objects.get_mut(&1).unwrap().position = [10.0, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [10.0, 0.0, 0.0];
         for _ in 0..3 {
             w.update_hibernation();
             assert!(!w.is_awake(50));
@@ -7753,20 +8018,20 @@ mod tests {
     fn an_object_with_a_longer_hibernation_distance_stays_awake_further_off() {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
-        w.objects.get_mut(&50).unwrap().hibernation_distance = Some(300);
+        *w.objects.get_mut(&50).unwrap().hibernation_distance = Some(300);
         let gone = HIBERNATION_DISTANCE * HIBERNATION_SCALE + HIBERNATION_MARGIN + 20.0;
-        w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
         // 1.2 x 300 = 360 m, flat: height doesn't count.
-        w.objects.get_mut(&1).unwrap().position = [359.0, 500.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [359.0, 500.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
-        w.objects.get_mut(&1).unwrap().position = [360.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [360.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(50));
         // It wakes at its own radius, not the usual one.
-        w.objects.get_mut(&1).unwrap().position = [355.0, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [355.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(50));
     }
@@ -7777,18 +8042,18 @@ mod tests {
         let mut w = world.borrow_mut();
         w.template_hibernation.insert("thing".into(), 50);
         let mut o = Object::new("Thing", [0.0; 3]);
-        o.awake = false;
+        *o.awake = false;
         w.objects.insert(7000, o.clone());
         w.objects.insert(7001, o);
-        w.objects.get_mut(&7001).unwrap().hibernation_distance = Some(200);
+        *w.objects.get_mut(&7001).unwrap().hibernation_distance = Some(200);
         // 1.2 x 50 = 60 m from her: the template's wakes, so does the
         // scripts' 240 m one.
-        w.objects.get_mut(&1).unwrap().position = [59.0, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [59.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.is_awake(7000) && w.is_awake(7001));
         assert_eq!(w.objects[&7000].hibernation_distance(), 50.0);
         // Past 60 + 7: the template's sleeps; the scripts' holds.
-        w.objects.get_mut(&1).unwrap().position = [68.0, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [68.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(7000) && w.is_awake(7001));
     }
@@ -7801,11 +8066,11 @@ mod tests {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
         let mut car = Object::new("car", [0.0; 3]);
-        car.hibernation_distance = Some(100);
-        car.awake = false;
+        *car.hibernation_distance = Some(100);
+        *car.awake = false;
         let mut rider = Object::new("rider", [500.0, 0.0, 0.0]);
-        rider.vehicle = Some(7100);
-        rider.awake = true;
+        *rider.vehicle = Some(7100);
+        *rider.awake = true;
         let gun = Object::new("gun", [900.0, 0.0, 0.0]);
         w.objects.insert(7100, car);
         w.objects.insert(7101, rider);
@@ -7820,12 +8085,12 @@ mod tests {
         );
         // She is far from the car: it sleeps, and so do its rider and his
         // gun, though she stands by them.
-        w.objects.get_mut(&1).unwrap().position = [900.0, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [900.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(!w.is_awake(7100) && !w.is_awake(7101) && !w.is_awake(7102));
         // She comes within 120 m of the car: it wakes through the queue,
         // and they with it.
-        w.objects.get_mut(&1).unwrap().position = [110.0, 0.0, 0.0];
+        *w.objects.get_mut(&1).unwrap().position = [110.0, 0.0, 0.0];
         w.update_hibernation();
         assert!(w.wake_queue.is_empty());
         assert!(w.is_awake(7100) && w.is_awake(7101) && w.is_awake(7102));
@@ -7853,7 +8118,7 @@ mod tests {
         // her, and the drop waits for it to be awake before sending it.
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
-        w.objects.get_mut(&1).unwrap().position = [0.0; 3];
+        *w.objects.get_mut(&1).unwrap().position = [0.0; 3];
         let far = [0.0, 80.0, 175.0];
         let copter = w.spawn("Alouette3 Transport (VZA Intro) (Driver)".into(), far, 0.0);
         w.update_hibernation();
@@ -8819,7 +9084,7 @@ mod tests {
             .unwrap();
         assert!(events.update_shared(0.1, &world).is_empty());
         assert!(world.borrow().objects[&50].alive);
-        world.borrow_mut().objects.get_mut(&1).unwrap().position = [1.0, 0.0, 1.0];
+        *world.borrow_mut().objects.get_mut(&1).unwrap().position = [1.0, 0.0, 1.0];
         assert!(events.update_shared(0.1, &world).is_empty());
         assert!(!world.borrow().objects[&50].alive);
     }
@@ -8922,7 +9187,7 @@ mod tests {
         );
         assert_eq!(seen(&host), ["in"]);
         // Out again, and the list made afresh by the next hibernation pass.
-        world.borrow_mut().objects.get_mut(&250).unwrap().vehicle = None;
+        *world.borrow_mut().objects.get_mut(&250).unwrap().vehicle = None;
         world.borrow_mut().update_hibernation();
         events.update_shared(0.1, &world);
         assert_eq!(seen(&host), ["in", "out"]);
@@ -8934,7 +9199,7 @@ mod tests {
         let (host, world) = setup();
         let epoch = || world.borrow().death_epoch();
         let still = epoch();
-        world.borrow_mut().objects.get_mut(&50).unwrap().position = [5.0; 3];
+        *world.borrow_mut().objects.get_mut(&50).unwrap().position = [5.0; 3];
         assert_eq!(epoch(), still, "a move is no death");
         host.lua().load("Object.Kill(50)").exec().unwrap();
         let killed = epoch();
@@ -8987,7 +9252,7 @@ mod tests {
             world.borrow_mut().put_aboard(1, vehicle, false);
             events.update_shared(0.1, &world);
             assert_eq!(seen(&host), [want], "in {vehicle}");
-            world.borrow_mut().objects.get_mut(&1).unwrap().vehicle = None;
+            *world.borrow_mut().objects.get_mut(&1).unwrap().vehicle = None;
             events.update_shared(0.1, &world);
         }
     }
@@ -9025,7 +9290,7 @@ mod tests {
         assert_eq!(grappling, Value::Nil);
         assert!(world.borrow().grapple_enabled);
         events.update_shared(0.1, &world);
-        world.borrow_mut().objects.get_mut(&1).unwrap().position = [1.0, 0.0, 1.0];
+        *world.borrow_mut().objects.get_mut(&1).unwrap().position = [1.0, 0.0, 1.0];
         events.update_shared(0.1, &world);
         let mut near: Vec<String> = lua
             .globals()
@@ -9335,7 +9600,10 @@ mod tests {
         assert!(events.update_shared(0.1, &world).is_empty());
         let log: String = host.lua().globals().get("log").unwrap();
         assert_eq!(log, "car out ");
-        assert_eq!(world.borrow().objects.get(&1).and_then(|o| o.vehicle), None);
+        assert_eq!(
+            world.borrow().objects.get(&1).and_then(|o| *o.vehicle),
+            None
+        );
     }
 
     #[test]
@@ -9634,7 +9902,7 @@ mod tests {
         assert!(events.update_shared(0.1, &world).is_empty());
         let arrived: Option<String> = host.lua().globals().get("arrived").unwrap();
         assert_eq!(arrived, None);
-        world.borrow_mut().objects.get_mut(&1).unwrap().position = [103.0, 9.0, 98.0];
+        *world.borrow_mut().objects.get_mut(&1).unwrap().position = [103.0, 9.0, 98.0];
         assert!(events.update_shared(0.1, &world).is_empty());
         let arrived: String = host.lua().globals().get("arrived").unwrap();
         assert_eq!(arrived, "0x00000001@0x00000046");
@@ -9728,7 +9996,7 @@ mod tests {
         assert!(events.update_shared(0.1, &world).is_empty());
         assert!(crossed().is_empty());
         let walk = |at: [f32; 3]| {
-            world.borrow_mut().objects.get_mut(&1).unwrap().position = at;
+            *world.borrow_mut().objects.get_mut(&1).unwrap().position = at;
             assert!(events.update_shared(0.1, &world).is_empty());
         };
         walk([103.0, 0.0, 98.0]);
@@ -9757,7 +10025,7 @@ mod tests {
                     },
                 );
                 if mode == "exit" {
-                    w.objects.get_mut(&1).unwrap().position = [101.0, 0.0, 101.0];
+                    *w.objects.get_mut(&1).unwrap().position = [101.0, 0.0, 101.0];
                 }
             }
             let events = crate::events::Events::default();
@@ -9786,7 +10054,7 @@ mod tests {
             } else {
                 [120.0, 0.0, 99.0]
             };
-            world.borrow_mut().objects.get_mut(&1).unwrap().position = to;
+            *world.borrow_mut().objects.get_mut(&1).unwrap().position = to;
             assert!(events.update_shared(0.1, &world).is_empty());
             let crossed: String = host.lua().globals().get("crossed").unwrap();
             assert_eq!(crossed, format!("zone 0x00000001@0x00000046 {mode}"));
@@ -9883,7 +10151,7 @@ mod tests {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
         w.gates.insert(70);
-        w.objects.get_mut(&1).unwrap().vehicle = Some(50);
+        *w.objects.get_mut(&1).unwrap().vehicle = Some(50);
         // She and her jeep go unheard by the gate, not by anything else;
         // others are seen as ever.
         assert!(w.unheard_at_gate(1, 70) && w.unheard_at_gate(50, 70));
@@ -9985,7 +10253,7 @@ mod tests {
             let mut w = world.borrow_mut();
             w.insert(80, Object::new("copter", [0.0, 100.0, 0.0]));
             let mut pilot = Object::new("pilot", [0.0, 100.0, 0.0]);
-            pilot.vehicle = Some(80);
+            *pilot.vehicle = Some(80);
             w.insert(81, pilot);
             w.insert(82, Object::new("crate", [0.0, 95.0, 0.0]));
         }
@@ -10116,7 +10384,7 @@ mod tests {
             let mut w = world.borrow_mut();
             w.insert(80, Object::new("copter", [0.0, 100.0, 0.0]));
             let mut pilot = Object::new("pilot", [0.0, 100.0, 0.0]);
-            pilot.vehicle = Some(80);
+            *pilot.vehicle = Some(80);
             w.insert(81, pilot);
             w.insert(82, Object::new("post", [0.0, 95.0, 0.0]));
         }

@@ -283,7 +283,7 @@ pub fn in_vehicle(w: &mut ScriptWorld, obj: u32) -> (Option<u32>, Option<u32>) {
     let Some(o) = w.objects.get(&obj) else {
         return (None, None);
     };
-    let (riding, driving) = (o.vehicle, !o.not_driving);
+    let (riding, driving) = (*o.vehicle, !o.not_driving);
     let seated = w
         .seats
         .seat_of(obj)
@@ -430,7 +430,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
                 let v = w.seats.get(s).map(|s| (s.vehicle, s.params.driver));
                 match v {
                     Some((vehicle, driver))
-                        if w.objects.get(&r).and_then(|o| o.vehicle) == Some(vehicle) =>
+                        if w.objects.get(&r).and_then(|o| *o.vehicle) == Some(vehicle) =>
                     {
                         let moved = w.seats.transfer(r, s);
                         if let Err(why) = moved {
