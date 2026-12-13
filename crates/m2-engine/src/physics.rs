@@ -113,8 +113,25 @@ fn insert_collider(
 /// It also drops a ragdoll limb's contacts with the triangles of a fixed
 /// model's shapes on layers the ragdoll's layer does not meet
 /// ([`collision_layers::meets_ragdolls`]; [`CollisionShape::off_ragdoll`]).
+///
+/// And a winch cable's link meets the ground one way only: pushed up out
+/// of it, never down under it, so a link the hook dragged under a terrain
+/// cell (its helicopter set down with the hook at the ground) rises back
+/// through it when the cable is pulled up. Invented: the 360 puts links on
+/// layer 27 (0x821962B8), whose Havok filter against the ground is not
+/// traced; a helicopter in VzaCon001 (#1363, 2026-12-13) sat with its
+/// links held under the ground and could not climb with its load.
+///
+/// Likewise the ground never pushes a helicopter's body down: one whose
+/// box (its rotor's span) has an edge under a bank rises out of it rather
+/// than being held there (invented, the same VzaCon001 helicopter set
+/// down against a slope, an edge 0.7 m under it, could not climb at full
+/// lift).
 struct HavokFriction<'a> {
     off_ragdoll: &'a HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
+    keys: &'a HashMap<r::ColliderHandle, StaticKey>,
+    links: &'a [r::ColliderHandle],
+    rotors: &'a [r::ColliderHandle],
 }
 
 impl r::PhysicsHooks for HavokFriction<'_> {
@@ -146,7 +163,33 @@ impl r::PhysicsHooks for HavokFriction<'_> {
         let (limb_a, limb_b) = (limb(a), limb(b));
         let (h1, h2) = (context.collider1, context.collider2);
         let mixed = (a.friction() * b.friction()).max(0.0).sqrt();
+        let cell = |h| matches!(self.keys.get(&h), Some(StaticKey::Cell(_)));
+        // How the ground may push the body (+1 the second, -1 the first,
+        // along the normal) and the least upward share it keeps: a link
+        // only up, a helicopter anything but down.
+        let one_way = |h| {
+            if self.links.contains(&h) {
+                Some(0.0)
+            } else if self.rotors.contains(&h) {
+                Some(-0.1)
+            } else {
+                None
+            }
+        };
+        let link_side = if cell(h1) {
+            one_way(h2).map(|least| (1.0, least))
+        } else if cell(h2) {
+            one_way(h1).map(|least| (-1.0, least))
+        } else {
+            None
+        };
         if let Some(m) = context.rigid_mut() {
+            if let Some((side, least)) = link_side
+                && m.normal.y * side <= least
+            {
+                m.solver_contacts.clear();
+                return;
+            }
             let through = (limb_a && passed(h2, m.manifold.subshape2))
                 || (limb_b && passed(h1, m.manifold.subshape1));
             if through {
@@ -2230,6 +2273,16 @@ pub const PLANE_SPEED: f32 = 12.0;
 /// them as on the flat (a play-tester: the game's tank "should be able to climb
 /// almost any hill"; the steepness is invented).
 const CLIMB_TRACKED: f32 = 0.87;
+
+/// What a pilot's sweep ([`Physics::cast_box_pilot`]) found: how far it
+/// went before it met something and what.
+struct PilotSweep {
+    hit: Option<(f32, r::ColliderHandle)>,
+}
+
+/// How much higher, at most, a pilot's sweep box is lifted to clear the
+/// ground it starts in (invented: past it, its sweep is left as it is).
+const PILOT_SWEEP_RISE: f32 = 40.0;
 
 /// How quickly a helicopter's rotor spins up with the climb held, of its
 /// full speed a second (from the 360 code, 0x821A2150).
@@ -5220,9 +5273,18 @@ impl Physics {
         self.sweep_fast_movers(dt);
         self.part("physics: fast movers swept", mark);
         let mark = std::time::Instant::now();
+        let links = self.cable_link_colliders();
+        let rotors: Vec<r::ColliderHandle> = (self.vehicles.iter().flatten())
+            .filter(|v| v.rotor.is_some())
+            .filter_map(|v| self.world.bodies.get(v.controller.chassis))
+            .flat_map(|b| b.colliders().iter().copied())
+            .collect();
         self.world.step_with_events(
             &HavokFriction {
                 off_ragdoll: &self.off_ragdoll,
+                keys: &self.keys,
+                links: &links,
+                rotors: &rotors,
             },
             &(),
         );
@@ -9970,7 +10032,25 @@ impl Physics {
         skip: Option<VehicleId>,
     ) -> Option<f32> {
         self.pilot_sweep(origin, turn, half, direction, max, skip)
+            .hit
             .map(|(t, _)| t)
+    }
+
+    /// Whether a pilot's sweep box ([`cast_box_pilot`](Self::cast_box_pilot))
+    /// starts in the ground: a terrain cell, passing vehicle `skip`'s bodies.
+    pub fn pilot_box_in_ground(
+        &self,
+        origin: Vec3,
+        turn: Quat,
+        half: Vec3,
+        skip: Option<VehicleId>,
+    ) -> bool {
+        let cube = r::Cuboid::new(vector(half.max(Vec3::splat(1e-3))));
+        self.skipping_past(skip, true, &[], |filter| {
+            self.world
+                .intersect_shape(pose(origin, turn), &cube, filter)
+                .any(|(h, _)| matches!(self.keys.get(&h), Some(StaticKey::Cell(_))))
+        })
     }
 
     /// [`cast_box_pilot`](Self::cast_box_pilot) with what it met, for
@@ -9985,7 +10065,9 @@ impl Physics {
         max: f32,
         skip: Option<VehicleId>,
     ) -> Option<(f32, String)> {
-        let (t, h) = self.pilot_sweep(origin, turn, half, direction, max, skip)?;
+        let (t, h) = self
+            .pilot_sweep(origin, turn, half, direction, max, skip)
+            .hit?;
         let what = if let Some(k) = self.keys.get(&h) {
             format!("{k:?}")
         } else {
@@ -10014,7 +10096,7 @@ impl Physics {
         direction: Vec3,
         max: f32,
         skip: Option<VehicleId>,
-    ) -> Option<(f32, r::ColliderHandle)> {
+    ) -> PilotSweep {
         let cube = r::Cuboid::new(vector(half.max(Vec3::splat(1e-3))));
         let options = rapier3d::parry::query::ShapeCastOptions {
             max_time_of_impact: max,
@@ -10028,27 +10110,71 @@ impl Physics {
         // (inferred from the call; the cast itself is VMX code Ghidra
         // cannot follow). Before, a pilot down among a building's parts
         // or trees read every sweep as blocked at 0 m and never got out
-        // (VzaCon001's vehicle drop, 2026-12-13). The ground is kept
-        // (invented): a helicopter sitting on it, or with its load lying
-        // on it, starts every sweep touching it and must still see the
-        // rise it would fly into.
+        // (VzaCon001's vehicle drop, 2026-12-13).
         let start: Vec<r::ColliderHandle> = self.skipping_past(skip, true, &[], |filter| {
             self.world
                 .intersect_shape(pose(origin, turn), &cube, filter)
                 .map(|(h, _)| h)
-                .filter(|h| !matches!(self.keys.get(h), Some(StaticKey::Cell(_))))
                 .collect()
         });
-        self.skipping_past(skip, true, &start, |filter| {
-            self.world.cast_shape(
-                &pose(origin, turn),
-                vector(direction.normalize_or_zero()),
-                &cube,
-                options,
-                filter,
-            )
-        })
-        .map(|(h, hit)| (hit.time_of_impact, h))
+        let cast = |from: Vec3, past: &[r::ColliderHandle]| {
+            self.skipping_past(skip, true, past, |filter| {
+                self.world.cast_shape(
+                    &pose(from, turn),
+                    vector(direction.normalize_or_zero()),
+                    &cube,
+                    options,
+                    filter,
+                )
+            })
+            .map(|(h, hit)| (hit.time_of_impact, h))
+        };
+        let hit = cast(origin, &start);
+        // A terrain cell is one body for a whole stretch of ground, so
+        // passing the cell it starts in would pass every rise ahead too:
+        // the cells it starts in are swept again from as little higher as
+        // clears them (invented; what the 360 does is not known: its pilot
+        // climbs out of ground its box starts in, see
+        // `HeliPilot::fly_round_to`, 2026-12-13).
+        let cells: Vec<r::ColliderHandle> = start
+            .iter()
+            .copied()
+            .filter(|h| matches!(self.keys.get(h), Some(StaticKey::Cell(_))))
+            .collect();
+        if cells.is_empty() {
+            return PilotSweep { hit };
+        }
+        let inside = |up: f32| {
+            self.skipping_past(skip, true, &[], |filter| {
+                self.world
+                    .intersect_shape(pose(origin + Vec3::Y * up, turn), &cube, filter)
+                    .any(|(h, _)| cells.contains(&h))
+            })
+        };
+        let (mut lo, mut hi) = (0.0f32, PILOT_SWEEP_RISE);
+        if inside(hi) {
+            return PilotSweep { hit };
+        }
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            if inside(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let others: Vec<r::ColliderHandle> = start
+            .iter()
+            .copied()
+            .filter(|h| !cells.contains(h))
+            .collect();
+        let raised =
+            cast(origin + Vec3::Y * (hi + 0.01), &others).filter(|(_, h)| cells.contains(h));
+        let hit = match (hit, raised) {
+            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        PilotSweep { hit }
     }
 
     /// What a path search's sweep met ([`crate::path_search`]): a box of

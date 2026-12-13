@@ -251,6 +251,11 @@ pub trait PilotWorld {
     /// `half` turned `turn` goes from `origin` before it meets something
     /// (1 if nothing).
     fn sweep(&mut self, origin: Vec3, turn: Quat, half: Vec3, way: Vec3, max: f32) -> f32;
+    /// Whether that box, at `origin`, starts in the ground.
+    fn in_ground(&mut self, origin: Vec3, turn: Quat, half: Vec3) -> bool {
+        let _ = (origin, turn, half);
+        false
+    }
     /// Whether the landing clearance disc of `radius` (0.1 m tall)
     /// swept from `top` down `down` metres meets anything
     /// ([`crate::heli_land`]'s clearance checks).
@@ -304,6 +309,11 @@ impl PilotWorld for Sight<'_> {
         self.physics
             .cast_box_pilot(origin, turn, half, way, max, Some(self.own))
             .map_or(1.0, |t| (t / max).clamp(0.0, 1.0))
+    }
+
+    fn in_ground(&mut self, origin: Vec3, turn: Quat, half: Vec3) -> bool {
+        self.physics
+            .pilot_box_in_ground(origin, turn, half, Some(self.own))
     }
 
     fn column(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
@@ -1042,7 +1052,18 @@ impl HeliPilot {
             let reach = (made * sweep.max(0.0) * 2.0).max(20.0);
             self.steer_heading -= fan_turn(self.at, way, reach, world) * std::f32::consts::PI * dt;
         }
-        self.fly_to(point, haste, facing)
+        self.fly_to(point, haste, facing);
+        // Its box starting in the ground (the helicopter or its load down
+        // on it): a full climb till it is clear (invented; what the 360's
+        // cast does with a start in the ground is VMX code Ghidra cannot
+        // follow, GAPS). Before, the sweep read the ground at 0 m, called
+        // it blocked for good and its steer climb wound round and round,
+        // the lift going up and down with it (VzaCon001's drops on #1363,
+        // 2026-12-13).
+        if world.in_ground(origin, self.turn, Vec3::new(wide, tall, wide) * 0.5) {
+            self.stick.lift = self.carry;
+        }
+        self.stick
     }
 
     /// The velocity along its own z, x and y it flies `d` at `haste`
@@ -1339,6 +1360,63 @@ mod tests {
             p.steer_climb
         );
         assert_eq!(p.steering, 2.0);
+    }
+
+    /// Its box starts in the ground everywhere.
+    struct Buried;
+
+    impl PilotWorld for Buried {
+        fn ground(&mut self, _: Vec3, _: Vec3) -> Option<Vec3> {
+            None
+        }
+        fn sweep(&mut self, _: Vec3, _: Quat, _: Vec3, _: Vec3, _: f32) -> f32 {
+            1.0
+        }
+        fn in_ground(&mut self, _: Vec3, _: Quat, _: Vec3) -> bool {
+            true
+        }
+    }
+
+    // Its sweep box starting in the ground (down on it with its load), it
+    // climbs at full lift, its sticks scaled by its load (invented, #1363).
+    #[test]
+    fn a_pilot_whose_box_starts_in_the_ground_climbs_at_full_lift() {
+        let mut p = pilot();
+        p.load = Some(Slung {
+            at: Vec3::new(0.0, 0.5, 0.0),
+            below: 1.0,
+            under: true,
+            velocity: Vec3::ZERO,
+            mass: 1000.0,
+        });
+        p.sense(
+            Vec3::new(0.0, 1.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            1.0 / 60.0,
+        );
+        // Its point is level with it, ahead: on its own it would not climb.
+        let stick = p.fly_round_to(
+            Vec3::new(0.0, 0.0, 200.0),
+            1.0,
+            true,
+            false,
+            (3.0, 12.0),
+            &mut Buried,
+            1.0 / 60.0,
+        );
+        assert!((stick.lift - 0.6).abs() < 1e-6, "{stick:?}");
+        let level = p.fly_round_to(
+            Vec3::new(0.0, 0.0, 200.0),
+            1.0,
+            true,
+            false,
+            (3.0, 12.0),
+            &mut Open,
+            1.0 / 60.0,
+        );
+        assert!(level.lift < 0.6, "{level:?}");
     }
 
     // It takes off with the climb held until 10 m up and off the ground,

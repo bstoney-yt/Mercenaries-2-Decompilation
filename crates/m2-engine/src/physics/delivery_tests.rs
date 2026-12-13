@@ -10,7 +10,7 @@
 //! Softtop (VZ)` (its hull box, 1000 kg). No game data is read.
 
 use super::*;
-use crate::heli_pilot::{CARELESS_REACH, HeliPilot, Sight, Slung, careless_landing};
+use crate::heli_pilot::{CARELESS_REACH, HeliPilot, PilotStick, Sight, Slung, careless_landing};
 use crate::tuning::{FlightTuning, PilotTuning};
 
 const DT: f32 = 1.0 / 60.0;
@@ -343,4 +343,40 @@ fn a_pilots_sweep_passes_what_it_starts_inside() {
         p.cast_box_pilot(Vec3::ZERO, Quat::IDENTITY, half, Vec3::NEG_Z, 20.0, None),
         None
     );
+}
+
+// A link dragged under the ground rises back up through it (invented,
+// #1363: a landed helicopter's hook at the ground left its links held
+// under it, its load with them).
+#[test]
+fn a_cable_link_under_the_ground_rises_through_it() {
+    let mut p = Physics::new();
+    p.add_static(
+        StaticKey::Cell(1),
+        &CollisionShape::cuboid(Vec3::new(100.0, 0.1, 100.0)),
+        Vec3::new(0.0, -0.1, 0.0),
+        Quat::IDENTITY,
+    );
+    let spec = alouette();
+    let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, 0.5, 0.0), Quat::IDENTITY);
+    p.set_ai_pilot(heli, true);
+    p.start_rotor(heli);
+    // Its winch half a metre under its belly: the cable starts in the slab.
+    let cable = p
+        .add_cable(heli, Vec3::new(0.0, -0.55, 0.0), LINK_RADIUS, LINK_MASS)
+        .unwrap();
+    p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
+    for _ in 0..240 {
+        p.pilot_helicopter(
+            heli,
+            PilotStick {
+                lift: 1.0,
+                ..PilotStick::default()
+            },
+        );
+        p.step(DT);
+    }
+    let y = p.vehicle_transform(heli).unwrap().w_axis.y;
+    let hook = p.cable_hook(cable).unwrap();
+    assert!(y > 5.0 && hook.y > 2.0, "held at {y}, hook {hook}");
 }

@@ -10,7 +10,7 @@
 //! how far across it let go.
 //!
 //! ```text
-//! cargo run --release -p m2-engine --example deliveryspot -- "<install dir>" vehicle|crate [seconds]
+//! cargo run --release -p m2-engine --example deliveryspot -- "<install dir>" vehicle|crate[-stall] [seconds]
 //! ```
 //!
 //! Prints numbers only.
@@ -31,6 +31,18 @@ const DT: f32 = 1.0 / 60.0;
 const NAME: &str = "Alouette3 Transport (VZ)";
 const CARGO: &str = "M151 Softtop (VZ)";
 /// The vehicle drop's start and point; the weapon crate's (careless).
+/// Where the checks' helicopters stuck, on the ground, and their loads
+/// (the vehicle's, the crate's).
+const STALLS: [(Vec3, Vec3); 2] = [
+    (
+        Vec3::new(-1384.9, -11.1, 2883.4),
+        Vec3::new(-1386.5, -13.0, 2881.0),
+    ),
+    (
+        Vec3::new(-1359.8, -37.1, 2707.4),
+        Vec3::new(-1359.1, -37.3, 2706.7),
+    ),
+];
 const DROPS: [(Vec3, Vec3, bool); 2] = [
     (
         Vec3::new(-1343.3, 54.7, 3054.9),
@@ -67,7 +79,7 @@ fn shape_of<R: std::io::Read + std::io::Seek>(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(root) = std::env::args().nth(1) else {
-        eprintln!("usage: deliveryspot <install dir> vehicle|crate [seconds]");
+        eprintln!("usage: deliveryspot <install dir> vehicle|crate[-stall] [seconds]");
         std::process::exit(2);
     };
     let install = Install::find(Path::new(&root))?;
@@ -106,8 +118,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let spec = spec_of(NAME, m2_engine::vehicle::HELICOPTER).ok_or("no Alouette3")?;
     let car = spec_of(CARGO, "car").ok_or("no M151")?;
-    let crate_drop = std::env::args().nth(2).as_deref() == Some("crate");
-    let (start, point, careless) = DROPS[usize::from(crate_drop)];
+    let mode = std::env::args().nth(2).unwrap_or_default();
+    let crate_drop = mode.starts_with("crate");
+    let (mut start, point, careless) = DROPS[usize::from(crate_drop)];
+    // Where a check left it stuck: the helicopter and its load on the
+    // ground (#1363's 54fb11c4 vehicle run at 61 s, 65326500 crate run at
+    // 60 s).
+    let mut lying = None;
+    if mode.ends_with("-stall") {
+        let (heli, load) = STALLS[usize::from(crate_drop)];
+        start = heli;
+        lying = Some(load);
+    }
     let seconds: f32 = std::env::args()
         .nth(3)
         .and_then(|a| a.parse().ok())
@@ -144,6 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &spec,
         (!crate_drop).then_some(&car),
         (start, point, careless),
+        lying,
         seconds,
     );
     Ok(())
@@ -154,6 +177,7 @@ fn fly(
     spec: &VehicleSpec,
     car: Option<&VehicleSpec>,
     (start, point, careless): (Vec3, Vec3, bool),
+    lying: Option<Vec3>,
     seconds: f32,
 ) {
     // It turns to its point from the start (as the log's first lines show it heading).
@@ -183,14 +207,15 @@ fn fly(
     let (hung, low, mass) = match car {
         Some(car) => {
             let top = car.hull.1.y;
-            let v = p.add_vehicle_turned(car, hook - Vec3::Y * (top + 0.4), turn);
+            let at = lying.map_or(hook - Vec3::Y * (top + 0.4), |l| l + Vec3::Y * 0.3);
+            let v = p.add_vehicle_turned(car, at, turn);
             assert!(p.cable_attach(cable, v, Vec3::Y * top));
             (Hung::Vehicle(v), car.hull.0.y, car.mass)
         }
         None => {
             let half = Vec3::new(0.6, 0.5, 0.6);
             let piece = m2_engine::physics::LoosePiece::block(None, Vec3::ZERO, half, 150.0);
-            let at = hook - Vec3::Y * (half.y + 0.4);
+            let at = lying.map_or(hook - Vec3::Y * (half.y + 0.4), |l| l + Vec3::Y * 0.3);
             let d = p.add_prop_body(&piece, m2_math::glam::Mat4::from_translation(at), false);
             assert!(p.cable_attach_debris(cable, d, Vec3::Y * half.y));
             (Hung::Crate(d), -half.y, 150.0)

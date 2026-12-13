@@ -233,6 +233,15 @@ impl Physics {
         self.cable(id).map_or(0, |c| c.links.len())
     }
 
+    /// Every cable link's collider ([`HavokFriction`]'s one-way ground).
+    pub(super) fn cable_link_colliders(&self) -> Vec<r::ColliderHandle> {
+        (self.cables.iter().flatten())
+            .flat_map(|c| &c.links)
+            .filter_map(|&h| self.world.bodies.get(h))
+            .flat_map(|b| b.colliders().iter().copied())
+            .collect()
+    }
+
     /// Where the hook is: link 0 (0x82196238).
     pub fn cable_hook(&self, id: CableId) -> Option<Vec3> {
         let b = self.world.bodies.get(*self.cable(id)?.links.first()?)?;
