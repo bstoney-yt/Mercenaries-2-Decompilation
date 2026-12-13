@@ -94,6 +94,28 @@ impl Physics {
         self.cables.get(id.0)?.as_ref()
     }
 
+    /// What hangs from helicopter body `heli` on its cables: each link
+    /// and the cargo on the hook. Its own pilot's queries pass through
+    /// them, as through the helicopter itself.
+    ///
+    /// From the 360 code: hooking cargo (0x82195C30 -> 0x82195E58) puts
+    /// the cable's link in the cargo's collision system group (layer
+    /// 0x1b), so cable and cargo never meet. Inferred: the pilot's sweep
+    /// and clearance checks don't meet them either. A delivery from the
+    /// port that did (since crates became bodies on the cable) found its
+    /// own crate ahead of and under it at every step and never set off for
+    /// its point (VzaCon001).
+    pub(super) fn hung_from(&self, heli: r::RigidBodyHandle) -> Vec<r::RigidBodyHandle> {
+        let mut out = Vec::new();
+        for c in self.cables.iter().flatten().filter(|c| c.heli == heli) {
+            out.extend(c.links.iter().copied());
+            if let Some(j) = c.cargo.and_then(|[a, _]| self.world.impulse_joints.get(a)) {
+                out.push(j.body1());
+            }
+        }
+        out
+    }
+
     /// Pays out `n` links at the winch (0x821962B8).
     pub fn cable_pay_out(&mut self, id: CableId, n: usize) {
         for _ in 0..n {
@@ -410,6 +432,45 @@ mod tests {
         // Reeled in all the way, the cargo goes with the hook link.
         p.cable_reel_in(c, 7);
         assert!(!p.cable_has_cargo(c));
+    }
+
+    // The helicopter's own queries pass what hangs from it: a sweep ahead
+    // from its box and a disc down from under it meet neither the crate on
+    // its cable nor the cable, as they would meet a crate standing there.
+    #[test]
+    fn its_own_queries_pass_the_crate_hanging_from_it() {
+        let (mut p, heli) = heli_over_ground();
+        let piece = LoosePiece::block(None, Vec3::new(0.0, 0.5, 0.0), Vec3::splat(0.5), 150.0);
+        let place = Mat4::from_translation(Vec3::new(0.0, 18.0, 0.0));
+        let crate_ = p.add_prop_body(&piece, place, false);
+        let c = p
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .unwrap();
+        p.cable_pay_out(c, 10);
+        assert!(p.cable_attach_debris(c, crate_, Vec3::new(0.0, 1.0, 0.0)));
+        // One step to settle the query pipeline; the helicopter (a car
+        // here, with no rotor) is not left to fall.
+        p.step(1.0 / 60.0);
+        let top = p.vehicle_transform(heli).unwrap().w_axis.truncate();
+        let at = p.debris_place(crate_).unwrap().w_axis.truncate();
+        assert!(top.y - at.y > 5.0, "hangs under it: {top} {at}");
+        // A tall box as the pilot sweeps it, from its middle, toward a
+        // point ahead and down past its load.
+        let way = (Vec3::new(30.0, at.y - top.y, 0.0)).normalize();
+        let half = Vec3::new(2.0, (top.y - at.y) * 0.5 + 1.0, 2.0);
+        let middle = (top + at) * 0.5;
+        let swept = p.cast_box(middle, Quat::IDENTITY, half, way, 20.0, Some(heli));
+        assert_eq!(swept, None, "the sweep met what hangs from it");
+        // Its clearance down: past the crate to the ground.
+        assert!(
+            !p.disc_meets_below(top - Vec3::Y * 1.5, top.y - at.y + 1.0, 0.5, Some(heli)),
+            "the disc met its crate"
+        );
+        // The ground under it is the ground, not its crate.
+        let ground = p.ground_under(heli, top).unwrap();
+        assert!(ground.abs() < 0.1, "{ground}");
+        // Anyone else's queries still meet the crate.
+        assert!(p.disc_meets_below(top - Vec3::Y * 1.5, top.y - at.y + 1.0, 0.5, None));
     }
 
     // A crate is a loose body on the cable (0x82195C30 hooks any body):

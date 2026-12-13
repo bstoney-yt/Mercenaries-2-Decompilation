@@ -9787,6 +9787,9 @@ impl Physics {
             out.push(h.body);
             out.extend(h.gun.as_ref().map(|g| g.body));
         }
+        // What hangs from it on a cable ([`Self::hung_from`]): a
+        // helicopter's ground under it is the ground, not its crate.
+        out.extend(self.hung_from(v.controller.chassis));
         out
     }
 
@@ -9841,9 +9844,14 @@ impl Physics {
             .and_then(|v| self.vehicles.get(v.0))
             .and_then(Option::as_ref)
             .map(|v| v.controller.chassis);
-        let keep = |h: r::ColliderHandle, _: &r::Collider| match self.keys.get(&h) {
-            Some(&k) => !leave_out(k),
-            None => true,
+        // Nor what hangs from it on a cable ([`Self::hung_from`]).
+        let hung = skip_body.map_or_else(Vec::new, |b| self.hung_from(b));
+        let keep = |h: r::ColliderHandle, c: &r::Collider| {
+            c.parent().is_none_or(|p| !hung.contains(&p))
+                && match self.keys.get(&h) {
+                    Some(&k) => !leave_out(k),
+                    None => true,
+                }
         };
         let mut filter = solid().predicate(&keep);
         if let Some(b) = skip_body {
@@ -10119,6 +10127,8 @@ impl Physics {
                 b.push(g.body);
             }
         }
+        // What hangs from it on a cable ([`Self::hung_from`]).
+        b.extend(self.hung_from(v.controller.chassis));
         b
     }
 
