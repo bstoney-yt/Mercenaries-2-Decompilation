@@ -4695,6 +4695,9 @@ impl MissionLink {
             mission.set_hostile_aware(aware);
             homing_to_scripts(game, mission, &mut self.homing_rounds);
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
+            for (phase, took) in m2_game::tick_phases::take() {
+                crate::spans::add(phase, took);
+            }
             // The scripts' own interface runs too: its animations finish
             // and their callbacks run (`MrxGuiCinematic.ShowMovie` plays
             // a cutscene's movie only once its fade-in animation is done,

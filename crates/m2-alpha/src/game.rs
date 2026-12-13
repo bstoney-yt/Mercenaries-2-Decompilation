@@ -2394,6 +2394,7 @@ impl Game {
         }
         // What a magnet might take, gathered only while one could: each
         // vehicle with its `ConnectPoint`s' nodes.
+        split("vehicles: first steps, beds, stream");
         let cargo = if self.winches.magnet_ready() {
             self.winch_cargo()
         } else {
@@ -2433,6 +2434,7 @@ impl Game {
         // People walking and helicopters' rotors push plants: trees and
         // bushes with wind parts show their swaying set while pushed.
         self.blow_foliage(dt);
+        split("vehicles: winches, cargo, sink, foliage");
         if let Some(world) = &mut self.scene.world {
             let driven = self
                 .scene
@@ -2505,6 +2507,7 @@ impl Game {
                 }
             }
             // The armies' patrols with a foe leave their paths for it.
+            split("vehicles: each one's hold and detail");
             let foes: Vec<_> = self
                 .combat
                 .crew_foes(driven.is_some())
@@ -2565,6 +2568,7 @@ impl Game {
             // Out of the world: a vehicle whose height goes past ±2,048 m
             // is taken away, unless she drives it (`Removal_CheckHeight`
             // 0x822569C0, [`m2_engine::seats::out_of_world`]).
+            split("vehicles: foes, armies and traffic");
             for (i, v) in self.scene.vehicles.iter_mut().enumerate() {
                 let Some(id) = v.id else { continue };
                 let y = world.physics.vehicle_transform(id).map(|m| m.w_axis.y);
@@ -2650,6 +2654,7 @@ impl Game {
                 // (0x822F0098).
                 self.scene.people.camera = self.combat.pilot_view;
             }
+            split("vehicles: pursuits and gunships");
             self.paths
                 .drive(&mut world.physics, &self.scene.vehicles, driven, dt);
             let walking = self
@@ -2666,7 +2671,10 @@ impl Game {
                 walking,
                 dt,
             );
-            run_over_pickups(world, &mut self.scene.flights, &self.scene.vehicles);
+            split("vehicles: paths and roads");
+            crate::spans::time("knocks: pickups run over", || {
+                run_over_pickups(world, &mut self.scene.flights, &self.scene.vehicles);
+            });
             // Where she is, for the goods' hibernation (`knock_loose`).
             let hero = self
                 .scene
@@ -2682,6 +2690,7 @@ impl Game {
                 self.scene.install.as_ref(),
                 hero,
             );
+            let bumped = std::time::Instant::now();
             let bumps = world.physics.take_person_bumps();
             if !bumps.is_empty() {
                 let her = self.scene.player.as_ref().map(|p| p.character.position);
@@ -2697,8 +2706,10 @@ impl Game {
                     bumps,
                 );
             }
+            crate::spans::add("knocks: people bumped", bumped.elapsed());
             // Log only: for a while after goods are loaded, each frame,
             // whether their vehicle and they sleep (what wakes a load).
+            split("vehicles: pickups, knocks, bumps");
             let loaded = self.scene.props.cargo_count();
             if loaded != self.cargo_watch.0 {
                 self.cargo_watch = (loaded, CARGO_WAKE_LOG);
@@ -2848,6 +2859,7 @@ impl Game {
             }
             // Vehicles running into each other hurt each other and the
             // parts where they met.
+            split("vehicles: cargo carried");
             self.combat.driven = self.scene.player.as_ref().and_then(|p| p.driving);
             let crashes = crate::spans::time("vehicles: crashes", || {
                 self.combat
@@ -2895,6 +2907,7 @@ impl Game {
             // Every new meeting of the two kinds above is heard, damaging or
             // not (0x8235E3A8): the sound table's cue for the two sides'
             // `SoundKey`s, three a frame.
+            split("vehicles: crashes and hits");
             let hits = std::mem::take(&mut self.combat.hit_events);
             let hero = self.scene.hero.template().to_owned();
             for (at, cue, cell) in hit_cues(
@@ -2921,6 +2934,7 @@ impl Game {
             // What came down (to a vehicle, the traffic's too, or a blast
             // last tick) comes down whether she is on foot or the free
             // camera flies: its island copy has lost its collision already.
+            split("vehicles: hit and contact cues");
             self.destruction.burn(
                 world,
                 &mut self.scene.props,
@@ -2933,6 +2947,7 @@ impl Game {
                 &mut self.combat,
                 self.scene.install.as_ref(),
             );
+            split("vehicles: destruction");
             self.scene.props.advance(dt);
             // Those whose collapse ended leave their `CollapseState`, and
             // are heard as what leaving it sends says (the crash after
@@ -6541,12 +6556,16 @@ fn knock_loose(
 ) -> Vec<(m2_engine::VehicleId, String, f32)> {
     let mut knocked = Vec::new();
     let mut met = Vec::new();
+    // Its parts' times ([`crate::spans`]).
+    let zero = std::time::Duration::ZERO;
+    let (mut on_beds, mut hits, mut runs) = (zero, zero, zero);
     for (index, (v, bed)) in vehicles
         .iter()
         .zip(beds.iter().chain(std::iter::repeat(&None)))
         .enumerate()
     {
         let Some(id) = v.id else { continue };
+        let lap = std::time::Instant::now();
         // The scripts' vehicles with a load bed take up what stands on it
         // as soon as they are placed, standing or not: the scripts count
         // the goods on the bed from then on (PirCon002 counted none, and
@@ -6634,6 +6653,11 @@ fn knock_loose(
                 }
             }
         }
+        let lap = {
+            let now = std::time::Instant::now();
+            on_beds += now - lap;
+            now
+        };
         let before = world.physics.vehicle_velocity_before(id);
         // Props that are bodies of their own it met in the step: the
         // crash rules on the real contact (its closing speed and both
@@ -6669,6 +6693,11 @@ fn knock_loose(
                 }
             }
         }
+        let lap = {
+            let now = std::time::Instant::now();
+            hits += now - lap;
+            now
+        };
         let mut speed = before.length();
         if world.physics.vehicle_pulling(id) {
             speed = speed.max(PUSH_SPEED);
@@ -6709,7 +6738,12 @@ fn knock_loose(
             world.physics.set_vehicle_spin(id, spin * keep);
             knocked.push((id, v.spec.label.clone(), before.y));
         }
+        runs += lap.elapsed();
     }
+    crate::spans::add("knocks: beds", on_beds);
+    crate::spans::add("knocks: bodies met", hits);
+    crate::spans::add("knocks: run into", runs);
+    let met_at = std::time::Instant::now();
     let pairs: Vec<(usize, m2_engine::DebrisId)> = met.iter().map(|m| (m.0, m.1)).collect();
     let fresh = props.met_bodies(&pairs);
     if let Some(install) = install {
@@ -6719,6 +6753,7 @@ fn knock_loose(
             }
         }
     }
+    crate::spans::add("knocks: crashes on bodies", met_at.elapsed());
     knocked
 }
 
