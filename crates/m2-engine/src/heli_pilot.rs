@@ -268,7 +268,7 @@ impl PilotWorld for Sight<'_> {
 
     fn sweep(&mut self, origin: Vec3, turn: Quat, half: Vec3, way: Vec3, max: f32) -> f32 {
         self.physics
-            .cast_box(origin, turn, half, way, max, Some(self.own))
+            .cast_box_pilot(origin, turn, half, way, max, Some(self.own))
             .map_or(1.0, |t| (t / max).clamp(0.0, 1.0))
     }
 

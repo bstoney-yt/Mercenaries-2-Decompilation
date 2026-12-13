@@ -9947,6 +9947,46 @@ impl Physics {
         .map(|(_, hit)| hit.time_of_impact)
     }
 
+    /// [`cast_box`](Self::cast_box) as an AI pilot sweeps its way: on the
+    /// path layers, the terrain included, passing through vehicle `skip`
+    /// and what hangs from it on a cable.
+    ///
+    /// From the 360 code: the pilot's sweep (0x822D3CB0, from
+    /// 0x822D43A8) casts its box with the layer mask 0x6008651E, the path
+    /// search's own ([`collision_layers::PATH_MASK`], whose ground rays
+    /// meet the terrain, 0x822E4358), leaving out the helicopter and the
+    /// object it carries (the mind's +0xBC: 0x82166958 with both on its
+    /// ignore list). Before, the port's pilots swept past the terrain
+    /// (inferred then, for attack runs); a careless delivery, which aims
+    /// at its point's height, then flew its load into the ground on the
+    /// way (VzaCon001).
+    pub fn cast_box_pilot(
+        &self,
+        origin: Vec3,
+        turn: Quat,
+        half: Vec3,
+        direction: Vec3,
+        max: f32,
+        skip: Option<VehicleId>,
+    ) -> Option<f32> {
+        let cube = r::Cuboid::new(vector(half.max(Vec3::splat(1e-3))));
+        let options = rapier3d::parry::query::ShapeCastOptions {
+            max_time_of_impact: max,
+            stop_at_penetration: false,
+            ..Default::default()
+        };
+        self.skipping_past(skip, true, &[], |filter| {
+            self.world.cast_shape(
+                &pose(origin, turn),
+                vector(direction.normalize_or_zero()),
+                &cube,
+                options,
+                filter,
+            )
+        })
+        .map(|(_, hit)| hit.time_of_impact)
+    }
+
     /// What a path search's sweep met ([`crate::path_search`]): a box of
     /// half extents `half` from `from` to `to`, turned to face along it,
     /// passing through vehicle `skip`'s bodies, meeting no terrain (inferred,

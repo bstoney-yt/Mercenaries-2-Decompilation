@@ -1346,6 +1346,17 @@ impl Flights {
                             f.pilot
                         );
                     }
+                    // How far across from its point the load goes (the
+                    // game check's measure of a delivery).
+                    let across = pilot
+                        .load
+                        .map_or(f32::NAN, |l| (f.to - l.at).with_y(0.0).length());
+                    eprintln!(
+                        "delivery: {} lets go {across:.1} m across from its point{}{}",
+                        f.pilot,
+                        if across <= 2.0 { " (within 2 m)" } else { "" },
+                        if f.careless { ", careless" } else { "" }
+                    );
                     f.released = true;
                     f.phase = Phase::Leaving;
                     f.clock = 0.0;
