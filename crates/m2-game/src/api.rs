@@ -2773,6 +2773,13 @@ impl World for ScriptWorld {
     fn seated_instantly(&self, guid: u32) -> bool {
         self.objects.get(&guid).is_some_and(|o| o.seated_instantly)
     }
+    /// Those seated as of the last hibernation update (which lists them
+    /// all, [`ScriptWorld::update_hibernation`]) and since, through
+    /// [`ScriptWorld::seat_named`] and [`ScriptWorld::insert`]; and the
+    /// player, whose seat the game sets straight.
+    fn seated(&self) -> Option<Vec<u32>> {
+        Some(self.riders.iter().copied().chain(self.player).collect())
+    }
     fn labels(&self, guid: u32) -> Vec<u32> {
         self.objects
             .get(&guid)
@@ -9129,6 +9136,61 @@ mod tests {
         host.lua().load("Object.Kill(62)").exec().unwrap();
         events.update_shared(0.1, &world);
         assert_eq!(n(&host), 2);
+    }
+
+    // As each vehicle's script waits on `{ "Human", self, "Driver", ... }`:
+    // only the seated are looked at, and they fire as before.
+    #[test]
+    fn a_seat_event_over_a_label_of_riders_fires_for_those_getting_in_and_out() {
+        let (host, world) = setup();
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        {
+            let mut w = world.borrow_mut();
+            for g in 100..400 {
+                w.insert(g, Object::new("Soldier", [0.0; 3]).with_labels(["Human"]));
+            }
+            w.insert(250, Object::new("Rider", [0.0; 3]).with_labels(["Human"]));
+            w.insert(90, Object::new("Crate", [0.0; 3]));
+        }
+        host.lua()
+            .load(
+                r#"
+                seen = {}
+                Event.CreatePersistent(Event.ObjectInSeat, { "Human", 50, "Driver", "enter" },
+                    function() seen[#seen + 1] = "in" end)
+                Event.CreatePersistent(Event.ObjectInSeat, { "Human", 50, "Driver", "exit" },
+                    function() seen[#seen + 1] = "out" end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let seen = |host: &crate::script::ScriptHost| -> Vec<String> {
+            let t = host.lua().globals().get::<Table>("seen").unwrap();
+            t.sequence_values::<String>().map(Result::unwrap).collect()
+        };
+        events.update_shared(0.1, &world);
+        assert!(seen(&host).is_empty());
+        // Not of the label: nothing.
+        world.borrow_mut().seat(90, 50, false, false);
+        events.update_shared(0.1, &world);
+        assert!(seen(&host).is_empty());
+        world.borrow_mut().seat(250, 50, false, false);
+        let errors = events.update_shared(0.1, &world);
+        assert!(
+            errors.is_empty(),
+            "{:?}",
+            errors
+                .iter()
+                .map(|e| e.error.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(seen(&host), ["in"]);
+        // Out again, and the list made afresh by the next hibernation pass.
+        world.borrow_mut().objects.get_mut(&250).unwrap().vehicle = None;
+        world.borrow_mut().update_hibernation();
+        events.update_shared(0.1, &world);
+        assert_eq!(seen(&host), ["in", "out"]);
     }
 
     #[test]

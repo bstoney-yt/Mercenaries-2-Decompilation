@@ -155,6 +155,13 @@ pub trait World {
     fn seated_instantly(&self, _guid: u32) -> bool {
         false
     }
+    /// Everything seated in a vehicle (possibly with some no longer
+    /// seated, never one left out), if the world keeps such a list: a
+    /// seat event over a label then looks only at those, not at every
+    /// object of the label.
+    fn seated(&self) -> Option<Vec<u32>> {
+        None
+    }
     /// An object's labels (`"Boat"`, `"Tank"`) as name hashes, for class
     /// expressions.
     fn labels(&self, _guid: u32) -> Vec<u32> {
@@ -1712,6 +1719,7 @@ impl LabelMemo {
         let inner = LABELLED.with_borrow(Option::is_some);
         if !inner {
             LABELLED.set(Some(None));
+            ABOARD.set(Some(None));
         }
         Self { outer: !inner }
     }
@@ -1722,6 +1730,7 @@ impl Drop for LabelMemo {
         if !self.outer {
             return;
         }
+        ABOARD.set(None);
         // An index read at a known generation is kept for the next update.
         if let Some(Some(index)) = LABELLED.take()
             && let Some(g) = index.generation
@@ -1729,6 +1738,46 @@ impl Drop for LabelMemo {
             KEPT.set(Some((g, index)));
         }
     }
+}
+
+/// Each vehicle's riders, by vehicle.
+type Aboard = HashMap<u32, Vec<u32>>;
+
+thread_local! {
+    /// Who rides each vehicle ([`World::seated`]), made at most once an
+    /// update while a [`LabelMemo`] lives: `Some(None)` until first asked.
+    static ABOARD: std::cell::RefCell<Option<Option<Aboard>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The riders of the vehicles `pick` keeps (all of them for `None`), from
+/// the update's list of who rides what; `None` when there is no such list
+/// (outside an update, or a world that doesn't keep one).
+fn aboard(world: &dyn World, pick: Option<u32>, keep: impl Fn(u32) -> bool) -> Option<Vec<u32>> {
+    ABOARD.with_borrow_mut(|memo| {
+        let memo = memo.as_mut()?;
+        if memo.is_none() {
+            let mut by_vehicle: HashMap<u32, Vec<u32>> = HashMap::new();
+            for r in world.seated()? {
+                if let Some(v) = world.vehicle_of(r) {
+                    let riders = by_vehicle.entry(v).or_default();
+                    if !riders.contains(&r) {
+                        riders.push(r);
+                    }
+                }
+            }
+            *memo = Some(by_vehicle);
+        }
+        let by_vehicle = memo.as_ref()?;
+        Some(match pick {
+            Some(v) => by_vehicle.get(&v).cloned().unwrap_or_default(),
+            None => by_vehicle
+                .iter()
+                .filter(|(v, _)| keep(**v))
+                .flat_map(|(_, r)| r.iter().copied())
+                .collect(),
+        })
+    })
 }
 
 /// The objects with `label` ([`World::labelled`]), from the index while
@@ -2028,8 +2077,42 @@ fn check(
                 Ok(other) => as_id(other).is_none_or(|want| want == 0 || want == v),
                 Err(_) => true,
             };
+            // Riders named by a label (`"Human"`: every character, some
+            // thousands with a contract's layers in): only those seated, or
+            // seated at the last check, can get in or out. Going over the
+            // whole label for each vehicle's seat events grew to 5 ms a
+            // tick on ChiCon002 as its vehicles came in (each vehicle's
+            // script waits on `{ "Human", vehicle, "Driver", ... }`).
+            let one = match &vehicle {
+                Ok(Value::String(_)) | Err(_) => None,
+                Ok(other) => as_id(other).filter(|&v| v != 0),
+            };
+            let on_board = match h.params.raw_get::<Value>(1) {
+                Ok(Value::String(label))
+                    if !label.to_string_lossy().eq_ignore_ascii_case("hero") =>
+                {
+                    aboard(world, one, wanted).map(|seated| (label, seated))
+                }
+                _ => None,
+            };
+            let riders = match on_board {
+                Some((label, seated)) => {
+                    let label = label.to_string_lossy();
+                    let named = (!any_labelled(world, &label))
+                        .then(|| world.named(&label))
+                        .flatten();
+                    seated
+                        .into_iter()
+                        .chain(p.held_by.iter().copied())
+                        .filter(|&r| class_matches(&label, &world.labels(r)) || named == Some(r))
+                        .collect::<BTreeSet<u32>>()
+                        .into_iter()
+                        .collect()
+                }
+                _ => objects(&h.params, 1, world),
+            };
             Check::Seats(
-                objects(&h.params, 1, world)
+                riders
                     .into_iter()
                     .map(|r| {
                         let seated = world.vehicle_of(r).filter(|&v| wanted(v));
