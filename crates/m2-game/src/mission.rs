@@ -2995,6 +2995,14 @@ end
     /// an object (`HqInterior`, a building): its starter, Fiona, rides
     /// it, and `WifPmcInterior` finds her as `Vehicle.GetRiders(it)[1]`.
     pub fn crews_aboard(&self) -> Vec<CrewAboard> {
+        self.crews_aboard_of(|_| true)
+    }
+
+    /// [`Self::crews_aboard`] for the objects `keep` keeps only: the
+    /// others' riders aren't matched to seats nor their names copied (the
+    /// alpha asks each tick for the props' crews alone, a few among the
+    /// hundreds of crewed vehicles a contract's layers hold).
+    pub fn crews_aboard_of(&self, keep: impl Fn(u32) -> bool) -> Vec<CrewAboard> {
         let w = self.world.borrow();
         // Who rides what, in one pass over the objects: once the story
         // has moved on (`--skip-to`) the layers hold thousands of crews,
@@ -3013,6 +3021,7 @@ end
                 && o.alive
                 && Some(r) != w.player
                 && w.crews.contains_key(&v)
+                && keep(v)
             {
                 by_vehicle.entry(v).or_default().push((r, &o.name));
             }
