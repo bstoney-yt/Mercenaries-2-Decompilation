@@ -1031,6 +1031,23 @@ fn blast_cell(table: Option<&DamageTable>, v: &ParkedVehicle, key: Option<u32>) 
     }
 }
 
+/// How far a blast at `at` is from a vehicle placed at `body` whose
+/// box is `lo..hi` (its own frame): from the blast to the nearest point
+/// of the box, none from inside it.
+///
+/// From the 360 code: area damage (0x82291640) takes the blast's centre
+/// into the body's frame (0x82856220) and measures it to the box of the
+/// body's shape (0x82291578: per axis, how far it lies outside the box),
+/// then falls off by that distance over the blast's radius. Inferred:
+/// the shape's box is the model's bounds. Before, the port used the
+/// distance to the box's middle less a quarter of its longest side
+/// (invented): a grenade beside an ambulance's flank reached it as if
+/// against its side, at almost all of its damage.
+fn box_distance(body: Mat4, (lo, hi): (Vec3, Vec3), at: Vec3) -> f32 {
+    let local = body.inverse().transform_point3(at);
+    local.distance(local.clamp(lo, hi))
+}
+
 /// Pushes vehicle `v` (`id`, placed at `body`) by blast `push` as the
 /// 360 pushes a moving rigid body ([`BlastPush::rigid_pushes`],
 /// 0x8215CBC8): five impulses up its world box, each per kg times its
@@ -10057,7 +10074,7 @@ impl Combat {
             };
             let (lo, hi) = v.spec.bounds;
             let centre = body.transform_point3((lo + hi) * 0.5);
-            let d = (centre.distance(at) - (hi - lo).max_element() * 0.25).max(0.0);
+            let d = box_distance(body, (lo, hi), at);
             if !in_cone(centre) {
                 continue;
             }
@@ -10443,7 +10460,7 @@ impl Combat {
             };
             let (lo, hi) = v.spec.bounds;
             let centre = body.transform_point3((lo + hi) * 0.5);
-            let d = centre.distance(at);
+            let d = box_distance(body, (lo, hi), at);
             // With its `Detail`, rays at its box, clear on nothing or it.
             let share = match (mode, v.id) {
                 (Some(mode), Some(id)) => {
@@ -10491,8 +10508,7 @@ impl Combat {
                     continue;
                 };
                 let (lo, hi) = v.spec.bounds;
-                let centre = body.transform_point3((lo + hi) * 0.5);
-                let d = (centre.distance(push.at) - (hi - lo).max_element() * 0.25).max(0.0);
+                let d = box_distance(body, (lo, hi), push.at);
                 if d < push.radius {
                     blast_push_vehicle(f.physics, v, id, body, push);
                 }
@@ -13334,6 +13350,33 @@ mod tests {
     /// An air strike's frag falls off as the 360 falls a blast off
     /// (0x82291640): near its edge she takes its template's `MinDamage`,
     /// not the little the falloff leaves.
+    // The 360 measures area damage to the body's box (0x82291640 ->
+    // 0x82291578): a hand grenade (160 over 5 m) 1 m off an ambulance's
+    // flank, 2.1 m from its middle, does 128 before its cell, not the 144
+    // the old middle-less-a-quarter distance gave (ChiCon009, #1333: with
+    // `Car`'s 0.5 of an `Explosion`, 64 against 72).
+    #[test]
+    fn a_blast_is_measured_to_the_vehicles_box() {
+        let bounds = (Vec3::new(-1.1, 0.0, -3.2), Vec3::new(1.1, 2.6, 3.2));
+        let turned = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(10.0, 0.0, 5.0),
+        );
+        // Beside its flank, in its own frame (2.1, 0.3, 0).
+        let at = turned.transform_point3(Vec3::new(2.1, 0.3, 0.0));
+        let d = box_distance(turned, bounds, at);
+        assert!((d - 1.0).abs() < 1e-4, "{d}");
+        let damage = m2_engine::durability::blast_damage(160.0, 0.0, 5.0, d);
+        assert!((damage - 128.0).abs() < 1e-2, "{damage}");
+        // Off its nose the same 2.1 m from its middle: 1 m short of it,
+        // inside its length, so none at all from the box.
+        let inside = turned.transform_point3(Vec3::new(0.0, 0.3, 2.1));
+        assert_eq!(box_distance(turned, bounds, inside), 0.0);
+        // Past a corner: both ways out.
+        let corner = turned.transform_point3(Vec3::new(4.1, 1.0, 7.2));
+        assert!((box_distance(turned, bounds, corner) - 5.0).abs() < 1e-4);
+    }
+
     #[test]
     fn a_blast_near_its_edge_does_its_least() {
         let taken = |least: f32| {
