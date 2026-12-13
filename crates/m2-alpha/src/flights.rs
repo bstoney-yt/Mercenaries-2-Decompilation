@@ -79,9 +79,6 @@ const HEADING: f32 = 3.0;
 const LEAN: f32 = 0.06;
 const LEAN_DRAG: f32 = 0.006;
 const LEAN_MOST: f32 = 0.35;
-/// Rotor speeds, radians a second: main and tail.
-const MAIN_ROTOR: f32 = 30.0;
-const TAIL_ROTOR: f32 = 90.0;
 /// A load whose model hasn't loaded is taken to be this tall, metres.
 const LOAD_HEIGHT: f32 = 2.0;
 /// The ground found under the drop point counts if within this far of
@@ -314,7 +311,11 @@ struct Flight {
     phase: Phase,
     /// Seconds in the phase.
     clock: f32,
+    /// Its rotors' angle, radians ([`m2_engine::vehicle::rotor_angle`]).
     rotor: f32,
+    /// Its rotor speed, of full: its body's when it flies one, else 1
+    /// (inferred: a flight moved along its path is under way).
+    rotor_speed: f32,
     released: bool,
     /// A landing (the scripts' `HeliLand`), not a delivery: it sets down
     /// on the drop point and stays there until sent home.
@@ -500,6 +501,7 @@ impl Flights {
             phase: Phase::Inbound,
             clock: 0.0,
             rotor: 0.0,
+            rotor_speed: 1.0,
             released: false,
             lands: false,
             body: None,
@@ -1222,7 +1224,8 @@ impl Flights {
         let airborne = physics.helicopter_airborne(id).unwrap_or(true);
         let f = &mut self.flights[i];
         f.clock += dt;
-        f.rotor = (f.rotor + dt) % 1000.0;
+        f.rotor_speed = physics.rotor_speed(id).unwrap_or(1.0);
+        f.rotor = m2_engine::vehicle::rotor_angle(f.rotor, f.rotor_speed, dt);
         f.at = at;
         f.turn = Some(turn);
         let ahead = turn * Vec3::Z;
@@ -1434,7 +1437,8 @@ impl Flights {
             let hover = self.hover_height(&self.flights[i], vehicles);
             let f = &mut self.flights[i];
             f.clock += dt;
-            f.rotor = (f.rotor + dt) % 1000.0;
+            f.rotor_speed = 1.0;
+            f.rotor = m2_engine::vehicle::rotor_angle(f.rotor, f.rotor_speed, dt);
             let before = f.velocity;
             match f.phase {
                 Phase::Inbound => {
@@ -1620,16 +1624,19 @@ impl Flights {
             let body = self.body(f);
             if let Some(m) = f.model.and_then(|m| self.models.get(&m)?.as_ref()) {
                 let mut nodes = m.rest.clone();
+                // As the world's helicopters: one angle for every rotor,
+                // the blur or the bare blades by rotor speed (the 360's
+                // `Rotor` track, 0x8239FC68).
+                let (blur, blades) = m2_engine::vehicle::rotor_shows(f.rotor_speed);
                 for r in &m.rotors {
-                    let main = r.axis[1] > 0.5;
-                    let angle = f.rotor * if main { MAIN_ROTOR } else { TAIL_ROTOR };
                     let hub = Vec3::from(r.centre);
                     let spin = Mat4::from_translation(hub)
-                        * Mat4::from_axis_angle(Vec3::from(r.axis), angle)
+                        * Mat4::from_axis_angle(Vec3::from(r.axis), f.rotor)
                         * Mat4::from_translation(-hub);
                     for &n in &r.nodes {
+                        let shown = if r.blur.contains(&n) { blur } else { blades };
                         if let Some(node) = nodes.get_mut(usize::from(n)) {
-                            *node = spin * *node;
+                            *node = if shown { spin * *node } else { Mat4::ZERO };
                         }
                     }
                 }
