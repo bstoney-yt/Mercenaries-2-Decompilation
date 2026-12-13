@@ -1544,6 +1544,12 @@ and the `STILL` standing test, all on `main`.
 - Heli exit height ray; 300 m far-teleport arrival screen.
 - #760 floor 1; #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
   fade and first-frame wait; #816 30% bound.
+- Tone map: the local luminance `Lw` the compression divides by (the
+  360 samples it from a texture's alpha not yet identified; we take the
+  blurred image's luminance) and the bloom (the 360 adds it after the
+  contrast by a term not fully traced; we blend toward the blurred image
+  before). Metering, adaptation and the rest of the tone map are the
+  360's (decoded from a capture of its shaders, 2026-12-12).
 - Launcher stats file and faction names; achievement descriptions; the
   release and update scheme.
 - Autoplay (test bot only): an outpost's delivery smoke goes to open

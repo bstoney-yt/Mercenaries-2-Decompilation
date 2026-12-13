@@ -476,15 +476,22 @@ fn packed(l: f32) -> f32 {
 // The frame's luminance (see `log_average`), from four filtered taps.
 @fragment
 fn fs_log_luminance(v: Screen) -> @location(0) vec4<f32> {
+    if game_average() {
+        // The 360 samples one pixel per texel (a point sample, no
+        // filtering) and keeps its Rec. 601 luminance of display values
+        // as ln(l + 0.001) and l^2.5. The hold at 50 is ours: past about
+        // 84, l^2.5 overflows our half-float target.
+        let size = vec2<f32>(textureDimensions(source));
+        let px = vec2<i32>(clamp(v.uv * size, vec2<f32>(0.0), size - 1.0));
+        let l = dot(to_game(textureLoad(source, px, 0).rgb), vec3<f32>(0.299, 0.587, 0.114));
+        let both = vec2<f32>(log(l + 0.001), pow(clamp(l, 0.0, 50.0), 2.5));
+        return vec4<f32>(both, 0.0, 1.0);
+    }
     var sum = 0.0;
-    var both = vec2<f32>(0.0);
     for (var y = -1.0; y <= 1.0; y = y + 2.0) {
         for (var x = -1.0; x <= 1.0; x = x + 2.0) {
             let c = textureSampleLevel(source, linear, v.uv + vec2<f32>(x, y) * post.step.xy, 0.0).rgb;
-            if game_average() {
-                let l = dot(to_game(c), vec3<f32>(0.299, 0.587, 0.114));
-                both = both + vec2<f32>(log(l + 0.001), pow(clamp(l, 0.0, 50.0), 2.5));
-            } else if log_average() {
+            if log_average() {
                 sum = sum + log(max(luminance(to_game(c)), 1e-4));
             } else if post.params.w == 0.0 {
                 sum = sum + packed(luminance(pow(to_game(c), vec3<f32>(0.4))));
@@ -492,9 +499,6 @@ fn fs_log_luminance(v: Screen) -> @location(0) vec4<f32> {
                 sum = sum + luminance(pow(to_game(c), vec3<f32>(0.4)));
             }
         }
-    }
-    if game_average() {
-        return vec4<f32>(both * 0.25, 0.0, 1.0);
     }
     return vec4<f32>(sum * 0.25, 0.0, 0.0, 1.0);
 }
@@ -529,7 +533,9 @@ fn fs_adapt(v: Screen) -> @location(0) vec4<f32> {
         }
         var l = clamp(select(mean, exp(now), log_average()), low, high);
         if game_average() {
-            // Mostly the geometric mean, a tenth the 2.5-power mean.
+            // From the 360's shaders: L = Lgeo + 0.1 (Lpow - Lgeo), held
+            // within 0.01..0.8, key from 2.5 to 0.85 over ln(L / 0.01) /
+            // ln 80, adapted toward key x L (see `follow`).
             l = clamp(mix(exp(both.x), pow(max(both.y, 0.0), 0.4), 0.1), low, high);
         }
         let k = mix(post.adapt.y, post.adapt.w, log(l / low) / log(high / low));
@@ -621,12 +627,21 @@ fn fs_composite(v: Screen) -> @location(0) vec4<f32> {
         // Bloom: the frame taken part of the way to the blurred image
         // times 1.2; the compression divides by the blurred image's
         // luminance, not the pixel's own (a local tone map).
+        // Invented, both: the 360's tone map (decoded from a capture of
+        // its shaders) divides by a second luminance `Lw` sampled from a
+        // texture's alpha whose source is not identified, and adds its
+        // bloom after the contrast by a term not fully traced. Ours takes
+        // the blurred image's luminance as `Lw` and blends before.
         var lb = -1.0;
         if post.blur.x > 0.5 {
             let b = textureSampleLevel(extra, linear, v.uv, 0.0);
             c = mix(c, b.rgb * 1.2, post.blur.y);
             lb = b.a * post.adapt.x / (a + 0.001);
         }
+        // From the 360's shaders: Ls = 0.4 L709 / (adapted + 0.001), Y =
+        // 0.8 Ls / (0.7 + min(Lw, Lw^0.7, 10)), the colour's chromaticity
+        // kept at Y (scaling RGB keeps xy), then sat((c - 0.145) 1.95 +
+        // 0.145) (the record's target, contrast limit and multiplier).
         let y = luminance(c);
         let ls = y * post.adapt.x / (a + 0.001);
         if lb < 0.0 {
@@ -691,7 +706,9 @@ struct Uniforms {
 /// ([`MERGE`]) and the anti-aliasing ([`ANTIALIAS`]), which run first.
 const PASSES: usize = GAME_BLUR + 4 + 3 * LEVELS;
 /// Side of each luminance image, from the frame's down to one texel.
-const LUMINANCE: [u32; 5] = [256, 64, 16, 4, 1];
+// The 360's metering chain (its luminance shaders): the frame point
+// sampled to 64 x 64, then 16-texel means down to 16, 4 and 1.
+const LUMINANCE: [u32; 4] = [64, 16, 4, 1];
 /// Pass indices.
 const BRIGHT: usize = 0;
 const COMPOSITE: usize = 3;
@@ -2035,5 +2052,67 @@ mod tests {
         }
         // The compression reads the blurred luminance.
         assert!(shader.contains("min(min(lb, pow(lb, 0.7)), 10.0)"));
+    }
+
+    /// The 360's adaptation, as `fs_adapt` works it out with the default
+    /// record (from a capture of its shaders): the frame's (Lgeo, Lpow)
+    /// to the luminance adapted toward.
+    fn adapt_target(lgeo: f32, lpow: f32) -> f32 {
+        let (low, high) = (0.01f32, 0.8f32);
+        let l = (lgeo + 0.1 * (lpow - lgeo)).clamp(low, high);
+        let t = (l / low).ln() / (high / low).ln();
+        l * (2.5 + t * (0.85 - 2.5))
+    }
+
+    /// The 360's tone map of a pixel whose own and local luminance are
+    /// both `y`, under `adapted`, with the default record's numbers.
+    fn toned(y: f32, adapted: f32) -> f32 {
+        let ls = 0.4 * y / (adapted + 0.001);
+        let lout = 0.8 * ls / (0.7 + ls.min(ls.powf(0.7)).min(10.0));
+        ((lout - 0.145) * 1.95 + 0.145).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn exposure_follows_the_360s_metering() {
+        // The capture's real 64 x 64 data: mean ln(L + 0.001) -1.9307,
+        // mean L^2.5 0.028877. Real hardware adapts toward 0.2273, an
+        // exposure of 0.4 / (0.2273 + 0.001) = 1.752.
+        let (lgeo, lpow) = ((-1.9307f32).exp(), 0.028877f32.powf(0.4));
+        assert!((lgeo - 0.1450).abs() < 1e-4 && (lpow - 0.2422).abs() < 1e-4);
+        let target = adapt_target(lgeo, lpow);
+        assert!((target - 0.2273).abs() < 2e-4, "{target}");
+        assert!((0.4 / (target + 0.001) - 1.752).abs() < 2e-3);
+        // Xenia's 1 x 1 is (1, 0): pinned near the 0.68 ceiling.
+        assert!((adapt_target(1.0, 0.0) - 0.68).abs() < 1e-6);
+        // Each frame keeps 0.98^(dt x 30.37): 0.979756 at a thirtieth.
+        assert!((1.0 - super::follow(0.98, 30.3704, 1.0 / 30.0) - 0.979756).abs() < 1e-5);
+        // The shader works it the same way.
+        let shader = super::SHADER;
+        assert!(shader.contains("mix(exp(both.x), pow(max(both.y, 0.0), 0.4), 0.1)"));
+        assert!(shader.contains("log(l / low) / log(high / low)"));
+        assert!(shader.contains("log(l + 0.001), pow(clamp(l, 0.0, 50.0), 2.5)"));
+        assert!(shader.contains("vec3<f32>(0.299, 0.587, 0.114)"));
+        assert_eq!(super::LUMINANCE, [64, 16, 4, 1]);
+    }
+
+    #[test]
+    fn the_tone_map_lands_where_the_360s_does() {
+        // The capture's worked outputs at the real adapted luminance
+        // (exposure 1.752): local luminance 0.145, 0.25 and 0.5 to 0.278,
+        // 0.463 and 0.729.
+        let a = 0.2273;
+        for (y, want) in [(0.145, 0.278), (0.25, 0.463), (0.5, 0.729)] {
+            let got = toned(y, a);
+            assert!((got - want).abs() < 2e-3, "{y}: {got}");
+        }
+        // And at Xenia's pinned 0.664: 0.035, 0.138 and 0.331.
+        for (y, want) in [(0.145, 0.035), (0.25, 0.138), (0.5, 0.331)] {
+            let got = toned(y, 0.6640625);
+            assert!((got - want).abs() < 2e-3, "{y}: {got}");
+        }
+        let shader = super::SHADER;
+        assert!(shader.contains("let ls = y * post.adapt.x / (a + 0.001);"));
+        assert!(shader.contains("0.8 * ls / (0.7 + min(min(lb, pow(lb, 0.7)), 10.0))"));
+        assert!(shader.contains("mix(vec3<f32>(post.limits.z), d, post.limits.w)"));
     }
 }
