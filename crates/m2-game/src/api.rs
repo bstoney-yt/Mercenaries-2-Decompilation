@@ -1446,6 +1446,10 @@ pub struct ScriptWorld {
     /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
     /// label index while it stays ([`crate::events::World::labels_generation`]).
     labels_generation: u64,
+    /// Bumped as an object dies, comes back, comes or goes
+    /// ([`life_changed`](Self::life_changed)): what [`World::death_epoch`]
+    /// answers, so the death events know when to look again.
+    life_changes: u64,
     /// The objects by name ([`ScriptWorld::by_name`]), read at a labels
     /// generation and object count.
     names: std::cell::RefCell<Option<NameIndex>>,
@@ -1971,6 +1975,11 @@ impl ScriptWorld {
         Some(answer)
     }
 
+    /// Says an object died or came back to life (its `alive` changed).
+    pub fn life_changed(&mut self) {
+        self.life_changes += 1;
+    }
+
     pub fn labels_changed(&mut self) {
         self.labels_generation =
             LABELS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1981,6 +1990,7 @@ impl ScriptWorld {
         let key = name_key(&object.name);
         let kept = self.names_in_step();
         self.labels_changed();
+        self.life_changed();
         if object.vehicle.is_some() {
             self.riders.push(guid);
         }
@@ -1993,6 +2003,7 @@ impl ScriptWorld {
     pub fn take_object(&mut self, guid: u32) -> Option<Object> {
         let kept = self.names_in_step();
         self.labels_changed();
+        self.life_changed();
         let gone = self.objects.remove(&guid);
         if let Some(o) = &gone {
             let key = name_key(&o.name);
@@ -2647,11 +2658,17 @@ impl World for ScriptWorld {
         Some(self.labels_generation ^ ((self.objects.len() as u64) << 40) ^ at.rotate_left(20))
     }
     fn death_epoch(&self) -> Option<u64> {
-        // How many objects there are, how many lie dead, and how many
-        // left play alive: a death, a removal or a newcomer moves it.
-        let dead = self.objects.values().filter(|o| !o.alive).count() as u64;
+        // A death, a revival, a removal or a newcomer moves it: counted as
+        // they happen ([`ScriptWorld::life_changed`]). Counting the dead
+        // went over every object each update (85,500 with ChiCon002's
+        // layers in: 0.45 ms a tick). The count and those that left play
+        // alive also move it, for a map changed straight.
         let n = self.objects.len() as u64;
-        Some((n << 42) ^ (dead << 21) ^ self.removed_alive.len() as u64)
+        Some(
+            self.life_changes.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (n << 40)
+                ^ self.removed_alive.len() as u64,
+        )
     }
     fn physics_event(&self, object: u32, name: &str) -> Option<bool> {
         match name {
@@ -3248,6 +3265,7 @@ fn install_ported(
         let health = (o.max_health * fraction).min(o.max_health).max(0.0);
         o.health = health;
         o.alive = true;
+        w.life_changed();
         // From the 360 code (0x8222C9B8, which the native calls): every
         // node's health back to its most.
         if let Some(t) = w.node_tables.get_mut(&guid) {
@@ -4513,6 +4531,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 o.alive = false;
                 o.health = 0.0;
             }
+            w.life_changed();
             if died {
                 w.script_killed.push(guid);
             }
@@ -8848,6 +8867,29 @@ mod tests {
     }
 
     #[test]
+    fn the_death_epoch_moves_as_objects_die_revive_come_and_go_only() {
+        use crate::events::World as _;
+        let (host, world) = setup();
+        let epoch = || world.borrow().death_epoch();
+        let still = epoch();
+        world.borrow_mut().objects.get_mut(&50).unwrap().position = [5.0; 3];
+        assert_eq!(epoch(), still, "a move is no death");
+        host.lua().load("Object.Kill(50)").exec().unwrap();
+        let killed = epoch();
+        assert_ne!(killed, still);
+        host.lua().load("Object.Revive(50)").exec().unwrap();
+        assert_ne!(epoch(), killed, "back to life");
+        let revived = epoch();
+        world
+            .borrow_mut()
+            .insert(77, Object::new("Crate", [0.0; 3]));
+        assert_ne!(epoch(), revived, "a newcomer");
+        let came = epoch();
+        world.borrow_mut().remove_object(77);
+        assert_ne!(epoch(), came, "gone");
+    }
+
+    #[test]
     fn a_seat_event_names_its_vehicle_by_label_class_or_name() {
         let (host, world) = setup();
         let events = crate::events::Events::default();
@@ -9973,6 +10015,7 @@ mod tests {
                 w.insert(g, Object::new(n, [0.0; 3]));
             }
             w.objects.get_mut(&0x1000_1d9e).unwrap().alive = false;
+            w.life_changed();
             w.squad_units = HashMap::from([
                 (0x1000_1d77, squad),
                 (0x1000_1d9b, squad),
