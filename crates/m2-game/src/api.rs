@@ -120,6 +120,10 @@ struct HibList {
     known: HashSet<u32>,
     /// Come since the last update, to be looked at.
     came: Vec<u32>,
+    /// Since last counted ([`ScriptWorld::hib_census`]): objects looked
+    /// at, and full rebuilds.
+    looks: u64,
+    rebuilds: u32,
 }
 
 /// One listed object ([`HibList`]).
@@ -158,6 +162,7 @@ impl HibList {
 
     /// Looks at `guid` as it is now.
     fn look(&mut self, guid: u32, o: &mut Object) {
+        self.looks += 1;
         let world = self.world();
         o.position.tie(world, guid);
         o.awake.tie(world, guid);
@@ -214,6 +219,7 @@ impl HibList {
             }
         }
         if self.known.len() != objects.len() {
+            self.rebuilds += 1;
             self.known.retain(|g| objects.contains_key(g));
             let gone: Vec<u32> = self
                 .slot
@@ -2062,6 +2068,23 @@ pub struct ScriptWorld {
 }
 
 impl ScriptWorld {
+    /// The hibernation list's size for a census line: objects listed,
+    /// movers, riders, and since last asked the objects looked at again
+    /// and the full rebuilds.
+    pub fn hib_census(&mut self) -> [u64; 5] {
+        let h = &mut self.hib;
+        let out = [
+            h.entries.len() as u64,
+            h.movers.len() as u64,
+            h.riders.len() as u64,
+            h.looks,
+            u64::from(h.rebuilds),
+        ];
+        h.looks = 0;
+        h.rebuilds = 0;
+        out
+    }
+
     /// Merges a call's spawner settings into object `guid`'s record, for
     /// one group or all ([`crate::spawner_tweak`]), and tells the game
     /// the record as it now stands. A record left with nothing set is
@@ -2723,8 +2746,12 @@ impl ScriptWorld {
             },
             |r| objects.get(&r).map(|o| *o.awake),
         );
+        // Written only when it changes: a write marks the object to be
+        // looked at again ([`Watched`]).
         for (c, awake) in follow {
-            if let Some(o) = self.objects.get_mut(&c) {
+            if let Some(o) = self.objects.get_mut(&c)
+                && *o.awake != awake
+            {
                 *o.awake = awake;
             }
         }

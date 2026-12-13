@@ -1571,10 +1571,20 @@ impl Props {
             if self.island_thrown.contains_key(&old) {
                 self.island_thrown.remove(&old);
                 self.disposed_island.push((old & !ISLAND) as usize);
+                self.disposed.push(old);
+            } else if self.as_body.contains(&old) {
+                // A placed prop made a body as it woke goes back to standing
+                // where its bodies took it, fixed, and asks no more
+                // (inferred: 0x822480A8 removes an object only when no
+                // record of it is kept at 0x83657FA8, which placed layer
+                // objects are taken to have; not read).
+                self.drop_bodies(physics, old);
+                self.refused.insert(old);
+                self.unwalled.insert(old);
             } else {
                 self.hide(physics, [old]);
+                self.disposed.push(old);
             }
-            self.disposed.push(old);
         }
         admit
     }
@@ -1978,6 +1988,17 @@ impl Props {
     /// ([`Physics::add_prop_body`]). One that breaks apart keeps its fixed
     /// intact body until it breaks (its pieces' bodies are made for the
     /// parts its broken state shows: 0x82182CE8 -> 0x82152780).
+    ///
+    /// Only once the disposer has taken it in ([`admit_loose`](Self::admit_loose)).
+    /// From the 360 code: the prop's component is asked whether it can
+    /// wake (0x824056B0, slot +0x10 of its manager's table at 0x820EB5C4,
+    /// which `Hib_CanWake` 0x8225A368 calls), and asks 0x8220A9A8, which
+    /// makes the physics object only when 0x822099B8 finds it a pool place
+    /// (0x82246A08 -> 0x82247230, which takes the lightest entry's place
+    /// in a full pool and disposes of it, 0x822480A8). One refused is
+    /// marked so (state 2, 0x8220A928) and stands fixed for good: neither
+    /// waking again nor a knock asks again (0x8220A9A8 answers a marked
+    /// one at once). So at most the pools' places hold such bodies.
     fn make_body(&mut self, physics: &mut Physics, entity: u32) {
         let (Some(p), Some(loose)) = (self.shown.get(&entity), self.loose(entity)) else {
             return;
@@ -2716,6 +2737,26 @@ impl Props {
             let Some(p) = self.shown.get(&e) else {
                 continue;
             };
+            let whole = self
+                .loose(e)
+                .is_some_and(|l| !l.breaks && !l.pieces.is_empty());
+            let wants_body = !self.bodies_off
+                && whole
+                && !self.sturdy.contains(&e)
+                && stands(e)
+                && !p.wrecked
+                && !self.knocked.contains_key(&e)
+                && !self.swings.contains_key(&e)
+                && !self.cargo.contains_key(&e)
+                && !self.held.contains(&e)
+                && !self.refused.contains(&e);
+            if wants_body && self.admit_loose(physics, e) {
+                self.make_body(physics, e);
+                continue;
+            }
+            let Some(p) = self.shown.get(&e) else {
+                continue;
+            };
             let model = (self.models.get(&p.model)).and_then(Option::as_ref);
             // Some parts broken: the rest's collision.
             let partial = (model.and_then(|m| m.gpu.parts.as_ref()))
@@ -2727,23 +2768,6 @@ impl Props {
                 Some(s) => s.as_ref(),
                 None => shape,
             };
-            let whole = self
-                .loose(e)
-                .is_some_and(|l| !l.breaks && !l.pieces.is_empty());
-            if !self.bodies_off
-                && whole
-                && !self.sturdy.contains(&e)
-                && stands(e)
-                && !p.wrecked
-                && !self.knocked.contains_key(&e)
-                && !self.swings.contains_key(&e)
-                && !self.cargo.contains_key(&e)
-                && !self.held.contains(&e)
-                && !self.refused.contains(&e)
-            {
-                self.make_body(physics, e);
-                continue;
-            }
             if let Some(shape) = shape
                 && self.walled(e, p)
                 && !physics.has_static(StaticKey::Entity(e))
@@ -4752,6 +4776,28 @@ mod tests {
     // each build (0x82152780): a batch over the budget is split across
     // updates, the rest kept in order for the next; one under it builds in
     // one update; at least one builds each update.
+    // A placed prop gets its body only once a pool takes it in (360:
+    // 0x824056B0 -> 0x8220A9A8 -> 0x822099B8). The first pool takes 16
+    // between two updates; the 17th is refused, marked so, and does not
+    // ask again after the next update (0x8220A9A8 answers state 2 at
+    // once).
+    #[test]
+    fn a_placed_prop_refused_a_pool_place_stays_fixed_for_good() {
+        let mut physics = crate::npc::tests::ground();
+        let mut props = Props::default();
+        let taken: Vec<bool> = (1..=17)
+            .map(|e| props.admit_loose(&mut physics, e))
+            .collect();
+        assert!(taken[..16].iter().all(|&t| t), "sixteen taken in");
+        assert!(!taken[16], "the seventeenth refused this update");
+        assert!(props.refused.contains(&17));
+        assert_eq!(props.disposer.len(), 16);
+        props.disposer.update(1.0, |_| Some(0.0));
+        assert!(!props.admit_loose(&mut physics, 17), "refused for good");
+        assert!(props.admit_loose(&mut physics, 18), "a new one is taken");
+        assert!(props.admit_loose(&mut physics, 1), "one held stays held");
+    }
+
     #[test]
     fn the_rebuild_builds_in_order_within_its_budget() {
         let mut q = BuildQueue::default();
