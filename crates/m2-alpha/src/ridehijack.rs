@@ -95,7 +95,7 @@ impl RideHijack {
             if let Some(her) = w.objects.get_mut(&PLAYER)
                 && her.vehicle == Some(g)
             {
-                her.vehicle = None;
+                *her.vehicle = None;
             }
             let mut riders: Vec<u32> = w
                 .objects
@@ -291,7 +291,7 @@ mod tests {
             let mut o = Object::default();
             o.name = name.into();
             o.alive = true;
-            o.vehicle = vehicle;
+            *o.vehicle = vehicle;
             o
         };
         w.objects.insert(MI35, object("Mi35 (Solano Hijack)", None));

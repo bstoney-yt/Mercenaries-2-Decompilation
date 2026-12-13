@@ -68,3 +68,4 @@ pub mod tick_phases;
 pub mod vehicle_seats;
 pub mod vehicle_state;
 pub mod vo;
+pub mod watched;

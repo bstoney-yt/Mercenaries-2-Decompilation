@@ -325,7 +325,7 @@ fn spawn_targetted(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<Mu
     // stands, else straight on 200 m (invented).
     let aim = target
         .and_then(|t| w.objects.get(&t))
-        .map(|o| o.position)
+        .map(|o| *o.position)
         .or_else(|| {
             unit(dir).map(|u| {
                 [
@@ -536,7 +536,7 @@ fn equip_designator(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<M
     };
     let kind = kind.to_string_lossy();
     let template = w.template(&kind);
-    let at = w.objects.get(&who).map_or([0.0; 3], |o| o.position);
+    let at = w.objects.get(&who).map_or([0.0; 3], |o| *o.position);
     let weapon = w.spawn_guid();
     w.insert(weapon, Object::new(&kind, at));
     w.inventory.carried.insert(
