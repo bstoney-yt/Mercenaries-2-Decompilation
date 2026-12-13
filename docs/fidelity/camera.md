@@ -62,7 +62,11 @@ established, so the port leaves them out.
   (0.5, 0) (0.5, 0) (2.2, 0). Used when +0x414 = 3, or when a flag of
   table 0x83657C10's record is set.
 - **C**: place (4, 4) (1, 8) (-2, 4); look (0, 0) (1, 0) (2, 0). Used
-  when she is in table 0x836540FC with its [1] = 0.
+  when she has a `RiderLink` record (0x836540FC, `riders.md`) whose state
+  (+4) is 0, idle: she sits in a seat at rest. It is the last choice,
+  after A, B and the swim test, and only while the controller found in
+  0x836571D4 reports kind 1 and +0x7CD is clear. Which seats leave her
+  on this camera, rather than a vehicle or turret one, is not traced.
 
 ## The stick
 

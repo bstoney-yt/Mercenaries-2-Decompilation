@@ -757,12 +757,21 @@ pub const ROTOR_SPIN_DIR: f32 = 1.0;
 /// 0x821A2150 winds up and down). So every helicopter's rotors turn as
 /// fast as its rotor spins, flown, parked or wrecked: a landed one's run
 /// down with its rotor.
-///
-/// Not ported: the same track shows the blur disc while the speed is over
-/// 0.3 (0x820BAF0C) and the bare blades while it is under 0.9
-/// (0x820D3254); the alpha draws both always.
 pub fn rotor_angle(angle: f32, spin: f32, dt: f32) -> f32 {
     (angle + ROTOR_SPIN_DIR * spin * dt * ROTOR_TURN).rem_euclid(std::f32::consts::TAU)
+}
+
+/// The rotor speed (of full) over which the blur disc shows (from the 360
+/// code: the `Rotor` track, 0x8239FC68, against the float at 0x820BAF0C).
+pub const ROTOR_BLUR_FROM: f32 = 0.3;
+/// The rotor speed under which the bare blades show (the same track,
+/// against the float at 0x820D3254).
+pub const ROTOR_BLADES_UNTIL: f32 = 0.9;
+
+/// Whether a rotor at `speed` (of full) shows its blur disc and its bare
+/// blades: the blur over 0.3, the blades under 0.9, both between.
+pub fn rotor_shows(speed: f32) -> (bool, bool) {
+    (speed > ROTOR_BLUR_FROM, speed < ROTOR_BLADES_UNTIL)
 }
 
 /// A rotor as drawn: the nodes that spin with it (its blades and their
@@ -771,6 +780,8 @@ pub fn rotor_angle(angle: f32, spin: f32, dt: f32) -> f32 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RotorSpec {
     pub nodes: Vec<bool>,
+    /// Those of `nodes` that are the blur disc ([`rotor_shows`]).
+    pub blur: Vec<bool>,
     pub centre: Vec3,
     pub axis: Vec3,
 }
@@ -1172,6 +1183,7 @@ impl VehicleSpec {
                     .into_iter()
                     .map(|r| RotorSpec {
                         nodes: (0..n as u16).map(|i| r.nodes.contains(&i)).collect(),
+                        blur: (0..n as u16).map(|i| r.blur.contains(&i)).collect(),
                         centre: Vec3::from(r.centre),
                         axis: Vec3::from(r.axis),
                     })
@@ -1572,6 +1584,19 @@ impl VehicleSpec {
         }
     }
 
+    /// Hides in `nodes` the rotor parts not shown at rotor speed `speed`
+    /// ([`rotor_shows`]): a hidden node's transform is collapsed to a point.
+    pub fn show_rotors(&self, nodes: &mut [Mat4], speed: f32) {
+        let (blur, blades) = rotor_shows(speed);
+        for r in &self.rotors {
+            for ((m, &on), &is_blur) in nodes.iter_mut().zip(&r.nodes).zip(&r.blur) {
+                if on && !(if is_blur { blur } else { blades }) {
+                    *m = Mat4::ZERO;
+                }
+            }
+        }
+    }
+
     /// Swings doors in `nodes` (as [`posed_nodes`] gives them): each
     /// `(node name hash, axis, angle)` turns its node `angle` radians about
     /// `axis` in the node's own frame ([`crate::vehicle_door::swung`]), and
@@ -1897,6 +1922,15 @@ fn fit_plane(points: &[(Vec3, f32)]) -> Option<(f32, f32, f32)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rotors_show_blades_slow_and_blur_fast() {
+        assert_eq!(rotor_shows(0.0), (false, true));
+        assert_eq!(rotor_shows(0.3), (false, true));
+        assert_eq!(rotor_shows(0.5), (true, true));
+        assert_eq!(rotor_shows(0.9), (true, false));
+        assert_eq!(rotor_shows(1.0), (true, false));
+    }
+
     #[test]
     fn rotors_turn_with_the_rotor_speed() {
         // Full speed: 30 rad/s, so a sixtieth turns half a radian.
