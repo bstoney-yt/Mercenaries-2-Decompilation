@@ -116,7 +116,7 @@ pub(crate) fn install(
             return values([Value::Nil]);
         };
         if let Some(o) = w.objects.get(&guid) {
-            let kept = (o.position, o.yaw);
+            let kept = (*o.position, o.yaw);
             w.persisted.insert(guid, kept);
         }
         values([Value::Boolean(true)])

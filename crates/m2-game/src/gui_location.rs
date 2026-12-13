@@ -240,10 +240,10 @@ mod tests {
             w.player = Some(1);
             w.objects.insert(1, Object::default());
             let mut soldier = Object::default().with_labels(["Soldier"]);
-            soldier.position = [0.0, 0.0, -10.0];
+            *soldier.position = [0.0, 0.0, -10.0];
             w.objects.insert(2, soldier);
             let mut other = Object::default();
-            other.position = [50.0, 0.0, -10.0];
+            *other.position = [50.0, 0.0, -10.0];
             w.objects.insert(3, other);
         }
         let n: (Option<f64>, Option<f64>, usize, usize, bool) = host

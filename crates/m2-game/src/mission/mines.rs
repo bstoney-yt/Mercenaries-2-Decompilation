@@ -45,7 +45,7 @@ impl Mission {
             .filter(|e| e.script == Some(MINE))
             .filter_map(|e| {
                 let o = w.objects.get(&e.guid).filter(|o| o.alive)?;
-                Some((e.guid, o.position))
+                Some((e.guid, *o.position))
             })
             .collect()
     }

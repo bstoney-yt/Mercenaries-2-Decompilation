@@ -2281,7 +2281,7 @@ impl MissionLink {
                     .borrow()
                     .objects
                     .get(g)
-                    .and_then(|o| o.vehicle)
+                    .and_then(|o| *o.vehicle)
                     .is_some_and(|v| game.scene.props.get(v).is_some());
                 let seated_in_play = game.scene.riders.iter().any(|r| r.guid == Some(*g));
                 talk_ready(rides_prop, seated_in_play)
@@ -4774,7 +4774,7 @@ impl MissionLink {
                         // The player's own lines (and the radio) are flat.
                         let at = speaker.filter(|&g| g != PLAYER).and_then(|g| {
                             let w = mission.world().borrow();
-                            w.objects.get(&g).map(|o| Vec3::from_array(o.position))
+                            w.objects.get(&g).map(|o| Vec3::from_array(*o.position))
                         });
                         self.lines.push((*id, cue.clone(), at));
                     }
@@ -4801,7 +4801,7 @@ impl MissionLink {
                         let stop = matches!(c, Command::StopSound { .. });
                         let at = {
                             let w = mission.world().borrow();
-                            w.objects.get(g).map(|o| Vec3::from_array(o.position))
+                            w.objects.get(g).map(|o| Vec3::from_array(*o.position))
                         };
                         let at = at.unwrap_or_else(|| game.focus());
                         eprintln!(
@@ -5007,7 +5007,12 @@ impl MissionLink {
                     } => {
                         let place = target
                             .and_then(|t| {
-                                mission.world().borrow().objects.get(&t).map(|o| o.position)
+                                mission
+                                    .world()
+                                    .borrow()
+                                    .objects
+                                    .get(&t)
+                                    .map(|o| *o.position)
                             })
                             .or(*at)
                             .map(Vec3::from);
@@ -5341,7 +5346,7 @@ impl MissionLink {
             return None;
         };
         let w = mission.world().borrow();
-        w.objects.get(&guid).map(|o| Vec3::from_array(o.position))
+        w.objects.get(&guid).map(|o| Vec3::from_array(*o.position))
     }
 
     pub fn take_sounds(&mut self) -> Vec<(String, bool)> {
@@ -5839,7 +5844,7 @@ impl MissionLink {
                 // An entity the layers name but don't place as an object
                 // (`PlayerLocation_PMC` in `vz_base`): at its entity's place.
                 let (name, at, alive) = match w.objects.get(&g) {
-                    Some(o) => (o.name.clone(), o.position, o.alive),
+                    Some(o) => (o.name.clone(), *o.position, o.alive),
                     None => (format!("{g:#x}"), *w.entities.get(&g)?, true),
                 };
                 Some(Mark {
@@ -8989,7 +8994,7 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
             target: Some(t),
             ..
         } if goal == "Pickup" => {
-            let at = mission.world().borrow().objects.get(t).map(|o| o.position);
+            let at = mission.world().borrow().objects.get(t).map(|o| *o.position);
             match at {
                 Some(p) => {
                     eprintln!("mission: {guid:#x} flies to pick up {t:#x}");
@@ -9037,7 +9042,11 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                 .map_or(&[][..], |c| c.vehicles.as_slice());
             let flight = {
                 let w = mission.world().borrow();
-                let copter = w.objects.get(guid).and_then(|o| o.vehicle).unwrap_or(*guid);
+                let copter = w
+                    .objects
+                    .get(guid)
+                    .and_then(|o| *o.vehicle)
+                    .unwrap_or(*guid);
                 w.objects.get(&copter).map(|o| {
                     let template = templates.get(&o.name);
                     let model = template.and_then(|t| t.model);
@@ -9986,7 +9995,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 vehicle
                     .and_then(|v| w.objects.get(&v))
                     .or_else(|| w.objects.get(guid))
-                    .map(|o| o.position)
+                    .map(|o| *o.position)
             };
             let to_vec = |ps: Vec<[f32; 3]>| ps.into_iter().map(Vec3::from).collect::<Vec<_>>();
             let lap = to_vec(order.lap(&points));
@@ -10413,7 +10422,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             .borrow()
             .objects
             .get(vehicle)
-            .map(|o| o.position),
+            .map(|o| *o.position),
         _ => None,
     };
     let Some(to) = to else { return false };
@@ -12648,16 +12657,16 @@ mod tests {
         // Empty, it is hers to take.
         assert!(!ai_flown(&w, 10, &heli));
         let mut pilot = Object::new("Pilot", [0.0; 3]);
-        pilot.vehicle = Some(10);
+        *pilot.vehicle = Some(10);
         w.insert(11, pilot);
         assert!(ai_flown(&w, 10, &heli));
         // A crewed ground vehicle is still parked; one she flies is hers.
         let mut driver = Object::new("Pilot", [0.0; 3]);
-        driver.vehicle = Some(20);
+        *driver.vehicle = Some(20);
         w.insert(21, driver);
         assert!(!ai_flown(&w, 20, &tank));
         w.objects.remove(&11);
-        w.objects.get_mut(&1).unwrap().vehicle = Some(10);
+        *w.objects.get_mut(&1).unwrap().vehicle = Some(10);
         assert!(!ai_flown(&w, 10, &heli));
     }
 
