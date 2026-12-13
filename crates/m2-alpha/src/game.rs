@@ -5785,7 +5785,8 @@ fn hit_world(
         &combat.struck,
         &combat.went_off,
     ));
-    for (_, at) in broken {
+    for (guid, at) in broken {
+        eprintln!("crate: {guid:#x} breaks open at {at:.1}");
         combat.show(
             Effect::Smoke {
                 at: at + Vec3::Y * 0.6,
@@ -5900,9 +5901,10 @@ impl Game {
                     .attach_body(&mut world.physics, heli, id, c.hook)
                 {
                     eprintln!(
-                        "winch: the delivery's crate {:#x} hangs on its cable at {:.1}",
+                        "winch: the delivery's crate {:#x} hangs on its cable at {:.1}, {:.0} kg",
                         c.guid,
-                        c.place.w_axis.truncate()
+                        c.place.w_axis.truncate(),
+                        c.piece.mass
                     );
                     self.scene.flights.crate_cabled(c.guid, id);
                 } else {
