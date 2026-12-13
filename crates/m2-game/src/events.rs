@@ -1081,8 +1081,18 @@ impl Events {
             let mut fired = Vec::new();
             let mut keep = Vec::with_capacity(s.pending.len());
             let before: Vec<u32> = s.pending.iter().map(|p| p.id).collect();
+            let counted = std::time::Instant::now();
             let deaths = world.death_epoch();
+            crate::tick_phases::add("events: death count", counted.elapsed());
+            // Each kind's checks, timed apart ([`crate::tick_phases`]).
+            let mut lap: (std::time::Instant, Option<&'static str>) =
+                (std::time::Instant::now(), None);
             for mut p in std::mem::take(&mut s.pending) {
+                let now_at = std::time::Instant::now();
+                if let Some(k) = lap.1 {
+                    crate::tick_phases::add(k, now_at - lap.0);
+                }
+                lap = (now_at, KINDS.iter().find(|k| k.0 == p.kind).map(|k| k.0));
                 // Read at `Create`: checked as the general path below
                 // checks a condition (`Check::Holds` with nothing to
                 // pass), without reading the scripts' table.
@@ -1326,6 +1336,9 @@ impl Events {
                     }
                     None => keep.push(p),
                 }
+            }
+            if let Some(k) = lap.1 {
+                crate::tick_phases::add(k, lap.0.elapsed());
             }
             s.pending = keep;
             // Those that fired keep their values until they have run
@@ -1728,10 +1741,15 @@ fn labelled(world: &dyn World, label: &str) -> Vec<u32> {
                 let kept = KEPT.take().filter(|k| Some(k.0) == generation);
                 *index = match kept {
                     Some((_, kept)) => Some(kept),
-                    None => LabelIndex::of(world).map(|mut i| {
-                        i.generation = generation;
-                        i
-                    }),
+                    None => {
+                        let read = std::time::Instant::now();
+                        let index = LabelIndex::of(world).map(|mut i| {
+                            i.generation = generation;
+                            i
+                        });
+                        crate::tick_phases::add("events: label index read", read.elapsed());
+                        index
+                    }
                 };
             }
             match index {

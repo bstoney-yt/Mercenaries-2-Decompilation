@@ -2343,7 +2343,7 @@ impl Mission {
     /// read from the 360 code.
     pub fn flyby_gone(&mut self, guid: u32) {
         let mut w = self.world.borrow_mut();
-        w.objects.remove(&guid);
+        w.take_object(guid);
         if let Some(script) = w.scripted.remove(&guid) {
             w.script_removals.push((guid, script));
         }
@@ -3474,11 +3474,18 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             w.gates.remove(&e.guid);
             w.alarms.remove(e.guid);
             w.crew_riders.retain(|_, v| *v != e.guid);
-            w.objects.remove(&e.guid);
+            w.take_object(e.guid);
             w.regions.remove(&e.guid);
             // Its crew goes with it.
-            w.objects
-                .retain(|&g, o| g < api::FIRST_SPAWNED || o.vehicle != Some(e.guid));
+            let crew: Vec<u32> = w
+                .objects
+                .iter()
+                .filter(|&(&g, o)| g >= api::FIRST_SPAWNED && o.vehicle == Some(e.guid))
+                .map(|(&g, _)| g)
+                .collect();
+            for g in crew {
+                w.take_object(g);
+            }
         }
     }
 }

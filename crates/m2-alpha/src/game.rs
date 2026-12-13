@@ -2664,7 +2664,9 @@ impl Game {
                 dt,
             );
             split("vehicles: paths and roads");
-            run_over_pickups(world, &mut self.scene.flights, &self.scene.vehicles);
+            crate::spans::time("knocks: pickups run over", || {
+                run_over_pickups(world, &mut self.scene.flights, &self.scene.vehicles);
+            });
             // Where she is, for the goods' hibernation (`knock_loose`).
             let hero = self
                 .scene
@@ -2680,6 +2682,7 @@ impl Game {
                 self.scene.install.as_ref(),
                 hero,
             );
+            let bumped = std::time::Instant::now();
             let bumps = world.physics.take_person_bumps();
             if !bumps.is_empty() {
                 let her = self.scene.player.as_ref().map(|p| p.character.position);
@@ -2695,6 +2698,7 @@ impl Game {
                     bumps,
                 );
             }
+            crate::spans::add("knocks: people bumped", bumped.elapsed());
             // Log only: for a while after goods are loaded, each frame,
             // whether their vehicle and they sleep (what wakes a load).
             split("vehicles: pickups, knocks, bumps");
@@ -6544,12 +6548,16 @@ fn knock_loose(
 ) -> Vec<(m2_engine::VehicleId, String, f32)> {
     let mut knocked = Vec::new();
     let mut met = Vec::new();
+    // Its parts' times ([`crate::spans`]).
+    let zero = std::time::Duration::ZERO;
+    let (mut on_beds, mut hits, mut runs) = (zero, zero, zero);
     for (index, (v, bed)) in vehicles
         .iter()
         .zip(beds.iter().chain(std::iter::repeat(&None)))
         .enumerate()
     {
         let Some(id) = v.id else { continue };
+        let lap = std::time::Instant::now();
         // The scripts' vehicles with a load bed take up what stands on it
         // as soon as they are placed, standing or not: the scripts count
         // the goods on the bed from then on (PirCon002 counted none, and
@@ -6637,6 +6645,11 @@ fn knock_loose(
                 }
             }
         }
+        let lap = {
+            let now = std::time::Instant::now();
+            on_beds += now - lap;
+            now
+        };
         let before = world.physics.vehicle_velocity_before(id);
         // Props that are bodies of their own it met in the step: the
         // crash rules on the real contact (its closing speed and both
@@ -6672,6 +6685,11 @@ fn knock_loose(
                 }
             }
         }
+        let lap = {
+            let now = std::time::Instant::now();
+            hits += now - lap;
+            now
+        };
         let mut speed = before.length();
         if world.physics.vehicle_pulling(id) {
             speed = speed.max(PUSH_SPEED);
@@ -6712,7 +6730,12 @@ fn knock_loose(
             world.physics.set_vehicle_spin(id, spin * keep);
             knocked.push((id, v.spec.label.clone(), before.y));
         }
+        runs += lap.elapsed();
     }
+    crate::spans::add("knocks: beds", on_beds);
+    crate::spans::add("knocks: bodies met", hits);
+    crate::spans::add("knocks: run into", runs);
+    let met_at = std::time::Instant::now();
     let pairs: Vec<(usize, m2_engine::DebrisId)> = met.iter().map(|m| (m.0, m.1)).collect();
     let fresh = props.met_bodies(&pairs);
     if let Some(install) = install {
@@ -6722,6 +6745,7 @@ fn knock_loose(
             }
         }
     }
+    crate::spans::add("knocks: crashes on bodies", met_at.elapsed());
     knocked
 }
 

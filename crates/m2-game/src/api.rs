@@ -1958,9 +1958,12 @@ impl ScriptWorld {
         guid: u32,
         edit: impl FnOnce(&mut Vec<String>, &mut Vec<u32>) -> R,
     ) -> Option<R> {
+        let kept = self.names_in_step();
         let o = self.objects.get_mut(&guid)?;
         let answer = edit(&mut o.labels, &mut o.label_hashes);
         self.labels_changed();
+        // Names stay as they were.
+        self.names_stepped(kept, |_| {});
         Some(answer)
     }
 
@@ -1971,11 +1974,58 @@ impl ScriptWorld {
 
     /// Adds (or replaces) an object scripts can name.
     pub fn insert(&mut self, guid: u32, object: Object) {
+        let key = name_key(&object.name);
+        let kept = self.names_in_step();
         self.labels_changed();
         if object.vehicle.is_some() {
             self.riders.push(guid);
         }
         self.objects.insert(guid, object);
+        self.names_stepped(kept, |by| by.entry(key).or_default().push(guid));
+    }
+
+    /// Takes `guid` out of the map, keeping the name index in step; no
+    /// more ([`remove_object`](Self::remove_object) tells the scripts).
+    pub fn take_object(&mut self, guid: u32) -> Option<Object> {
+        let kept = self.names_in_step();
+        self.labels_changed();
+        let gone = self.objects.remove(&guid);
+        if let Some(o) = &gone {
+            let key = name_key(&o.name);
+            self.names_stepped(kept, |by| {
+                if let Some(at) = by.get_mut(&key) {
+                    at.retain(|&g| g != guid);
+                }
+            });
+        }
+        gone
+    }
+
+    /// Whether the name index ([`by_name`](Self::by_name)) is read at
+    /// the map as it stands, before a change through this world's own
+    /// methods.
+    fn names_in_step(&self) -> bool {
+        let stamp = (self.labels_generation, self.objects.len());
+        self.names
+            .borrow()
+            .as_ref()
+            .is_some_and(|n| n.stamp == stamp)
+    }
+
+    /// After such a change: an index that was in step takes it in
+    /// (`change`) and stays in step, so that objects coming and going
+    /// don't have every name read again (perf: 85,000 objects with
+    /// ChiCon002's layers in, read again as each came or went, 3 ms a
+    /// tick as traffic and people came and went).
+    fn names_stepped(&self, kept: bool, change: impl FnOnce(&mut HashMap<u64, Vec<u32>>)) {
+        if !kept {
+            return;
+        }
+        let stamp = (self.labels_generation, self.objects.len());
+        if let Some(n) = self.names.borrow_mut().as_mut() {
+            change(&mut n.by);
+            n.stamp = stamp;
+        }
     }
 
     /// Puts `guid` aboard `vehicle` (`seated_instantly` as `instant`), if
@@ -2201,8 +2251,7 @@ impl ScriptWorld {
     fn arm(&mut self, who: u32, templates: &[u32]) {
         for w in self.inventory.weapons.remove(&who).unwrap_or_default() {
             self.inventory.carried.remove(&w);
-            self.objects.remove(&w);
-            self.labels_changed();
+            self.take_object(w);
         }
         let at = self.objects.get(&who).map_or([0.0; 3], |o| o.position);
         let (mut list, mut names) = (Vec::new(), Vec::new());
@@ -2289,8 +2338,7 @@ impl ScriptWorld {
     /// Takes object `guid` out of the world, as `Object.Remove` does: its
     /// object script hears it went, and the game is told.
     pub fn remove_object(&mut self, guid: u32) {
-        self.labels_changed();
-        if self.objects.remove(&guid).is_some_and(|o| o.alive) {
+        if self.take_object(guid).is_some_and(|o| o.alive) {
             self.removed_alive.insert(guid);
         }
         if let Some(script) = self.scripted.remove(&guid) {
@@ -7370,6 +7418,20 @@ mod tests {
         // Come in straight, with the count moving.
         w.objects.insert(11, Object::new("Gate", [0.0; 3]));
         assert_eq!(w.by_name("Gate"), Some(11));
+        // Through the world's own ways: taken in without a fresh read.
+        w.insert(12, Object::new("Mill", [0.0; 3]));
+        assert!(w.names_in_step());
+        assert_eq!(w.by_name("mill"), Some(12));
+        w.remove_object(11);
+        assert!(w.names_in_step());
+        assert_eq!(w.by_name("Gate"), None);
+        w.edit_labels(12, |labels, _| labels.push("windmill".into()));
+        assert!(w.names_in_step());
+        assert_eq!(w.by_name("Mill"), Some(12));
+        // Replaced under the same guid, by another name.
+        w.insert(12, Object::new("Barn", [0.0; 3]));
+        assert_eq!(w.by_name("Mill"), None);
+        assert_eq!(w.by_name("barn"), Some(12));
     }
 
     fn setup() -> (ScriptHost, Shared) {
