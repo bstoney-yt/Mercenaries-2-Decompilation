@@ -5901,9 +5901,10 @@ impl Game {
                     .attach_body(&mut world.physics, heli, id, c.hook)
                 {
                     eprintln!(
-                        "winch: the delivery's crate {:#x} hangs on its cable at {:.1}",
+                        "winch: the delivery's crate {:#x} hangs on its cable at {:.1}, {:.0} kg",
                         c.guid,
-                        c.place.w_axis.truncate()
+                        c.place.w_axis.truncate(),
+                        c.piece.mass
                     );
                     self.scene.flights.crate_cabled(c.guid, id);
                 } else {

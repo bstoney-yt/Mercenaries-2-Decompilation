@@ -1317,6 +1317,27 @@ impl Flights {
             _ => {
                 let (stick, gone) =
                     pilot.deliver(f.to, f.drop, f.careless, half_wide, size, &mut sight, dt);
+                // Every 5 s on its way: where it is against its point, for
+                // reading a delivery that doesn't arrive.
+                if f.phase == Phase::Inbound
+                    && (f.clock / 5.0).floor() != ((f.clock - dt) / 5.0).floor()
+                {
+                    let load = pilot.load;
+                    eprintln!(
+                        "delivery: {} at {:.1} {:.1} s in, v {:.1}, {:.1} m across from {:.1}; load {:?} ({:.1} across), clearance {:.1}, careless {}, stick {:?}",
+                        f.pilot,
+                        f.at,
+                        f.clock,
+                        velocity,
+                        (f.to - f.at).with_y(0.0).length(),
+                        f.to,
+                        load.map(|l| l.at),
+                        load.map_or(f32::NAN, |l| (f.to - l.at).with_y(0.0).length()),
+                        pilot.clearance,
+                        f.careless,
+                        stick
+                    );
+                }
                 let late = f.clock > INBOUND_LONGEST && f.phase == Phase::Inbound;
                 if (gone || late) && !f.released {
                     if late {
