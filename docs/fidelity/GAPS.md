@@ -1466,6 +1466,10 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-13**: the scripted flights' fixed rotor rate,
+with blur and blades both drawn (they now turn and show as the world's
+helicopters do, 0x8239FC68).
+
 **Found replaced on 2026-12-13** (removed from this list): spawned
 people's ground snap (#735, they drop from where they are placed); the
 collapse knockdown's box test (its lines now meet the building's
@@ -1510,10 +1514,14 @@ and the `STILL` standing test, all on `main`.
   they are held about is inferred not to be (0x824C9198, 0x824296C0).
 - Scope aim offsets: the writer of her `RTHuman` +0x28/+0x2C, which the
   scope camera adds to its view (0x82442D00), is not found; 0 is passed.
+  The gun's update (0x8227F958) reads them as sine-table phases; none of
+  the 84 functions that find the record (store 0x83657304) writes them.
 - Camera clearance: which vehicles' riders are followed (0x824BDD50's
   +0x208 count and +0x30 test) is inferred from who is drawn in a seat.
 - Auto-look and aim assist: the camera's one-frame flag +0x98C (message
-  0x7DC67A95 from the on-foot input on a bit not identified) is never
+  0x7DC67A95 from the on-foot input on input action 20, bit 0x00100000:
+  `PadInput_Update` 0x8225D188 sets `1 << action`; its button is not
+  identified) is never
   set, so the yaw pull is never zeroed by it and the flagged stick
   strength (0.8) is never used.
 - Three parked on-foot rig sets (camera.md, "Parked") are left out: what
@@ -1521,7 +1529,6 @@ and the `STILL` standing test, all on `main`.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
-- Scripted flights' rotors (`flights.rs`) turn at a fixed rate with blur and blades both drawn; the helicopters in the world follow the 360's rotor speed and show the blur over 0.3 and the blades under 0.9 (0x8239FC68).
 - Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - #680 crate lift onto a truck bed.
