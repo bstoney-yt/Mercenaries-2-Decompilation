@@ -7781,11 +7781,16 @@ mod tests {
             }
         }
         // Riders take their vehicle's state (the woken ones all fit in
-        // the budget here).
+        // the budget here): the chain's root, at most 8 links up and not
+        // back round to the rider (a vehicle the changes below set riding
+        // itself, or two riding each other, would loop for ever).
         for r in &riders {
             let mut root = *objects[r].vehicle;
-            while let Some(v) = root.and_then(|v| *objects.get(&v)?.vehicle) {
-                root = Some(v);
+            for _ in 0..8 {
+                match root.and_then(|v| *objects.get(&v)?.vehicle) {
+                    Some(v) if v != *r => root = Some(v),
+                    _ => break,
+                }
             }
             if let Some(awake) = root.and_then(|v| objects.get(&v)).map(|o| *o.awake) {
                 *objects.get_mut(r).unwrap().awake = awake;
@@ -7877,8 +7882,10 @@ mod tests {
             w.insert(g, o);
         }
         for step in 0..12u32 {
-            // Changes between updates.
-            let guids: Vec<u32> = w.objects.keys().copied().collect();
+            // Changes between updates, picked from the guids in order (the
+            // map's own order differs from run to run).
+            let mut guids: Vec<u32> = w.objects.keys().copied().collect();
+            guids.sort_unstable();
             for _ in 0..150 {
                 let g = guids[next() as usize % guids.len()];
                 let r = next();
