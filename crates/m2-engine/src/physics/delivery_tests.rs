@@ -276,3 +276,70 @@ fn a_delivery_from_the_ground_lifts_its_vehicle() {
     let d = fly(Cargo::Vehicle, false, 69.0, 0.5);
     careful_kept(&d);
 }
+
+// A hung vehicle is passed whole by its helicopter's own sweep: its
+// chassis and its turret and gun bodies (0x82195E58 puts the whole cargo
+// in the cargo's group; a turret is a body of its own here).
+#[test]
+fn a_hung_vehicle_with_a_turret_is_passed_whole() {
+    let mut p = Physics::new();
+    let spec = alouette();
+    let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, 60.0, 0.0), Quat::IDENTITY);
+    let cable = p
+        .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
+        .unwrap();
+    p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
+    let hook = p.cable_hook(cable).unwrap();
+    let tank = super::tests::gun_tank();
+    let top = tank.hull.1.y;
+    let v = p.add_vehicle_turned(&tank, hook - Vec3::Y * (top + 0.4), Quat::IDENTITY);
+    assert!(p.cable_attach(cable, v, Vec3::Y * top));
+    p.step(DT);
+    let chassis = |id: VehicleId| p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+    let hung = p.hung_from(chassis(heli));
+    let own = p.vehicle_bodies(v);
+    assert!(own.len() > 1, "the test tank has no turret body: {own:?}");
+    assert!(
+        own.iter().all(|b| hung.contains(b)),
+        "{own:?} not all in {hung:?}"
+    );
+    // Straight down through it from the helicopter, its sweep meets nothing.
+    let at = p.vehicle_transform(heli).unwrap().w_axis.truncate();
+    assert_eq!(
+        p.cast_box_pilot(
+            at,
+            Quat::IDENTITY,
+            Vec3::splat(0.5),
+            Vec3::NEG_Y,
+            30.0,
+            Some(heli)
+        ),
+        None
+    );
+}
+
+// What the sweep's box starts inside (a building's part, a tree) does not
+// stop it; what lies ahead still does.
+#[test]
+fn a_pilots_sweep_passes_what_it_starts_inside() {
+    let mut p = Physics::new();
+    let block = CollisionShape::cuboid(Vec3::splat(5.0));
+    p.add_static(StaticKey::Member(1, 2), &block, Vec3::ZERO, Quat::IDENTITY);
+    p.add_static(
+        StaticKey::Object(3),
+        &block,
+        Vec3::new(0.0, 0.0, 30.0),
+        Quat::IDENTITY,
+    );
+    p.step(DT);
+    let half = Vec3::splat(1.0);
+    let hit = p.cast_box_pilot_met(Vec3::ZERO, Quat::IDENTITY, half, Vec3::Z, 50.0, None);
+    let (t, what) = hit.expect("the block ahead");
+    assert!((t - 24.0).abs() < 0.1, "{t} {what}");
+    assert_eq!(what, "Object(3)");
+    // Nothing ahead but what it is in: clear.
+    assert_eq!(
+        p.cast_box_pilot(Vec3::ZERO, Quat::IDENTITY, half, Vec3::NEG_Z, 20.0, None),
+        None
+    );
+}

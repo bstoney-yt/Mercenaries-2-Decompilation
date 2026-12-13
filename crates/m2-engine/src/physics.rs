@@ -10021,7 +10021,25 @@ impl Physics {
             stop_at_penetration: false,
             ..Default::default()
         };
-        self.skipping_past(skip, true, &[], |filter| {
+        // What the box starts inside does not stop it: the 360's cast
+        // (0x822D3CB0 through 0x82166660 and 0x82166E90) hands Havok's
+        // linear cast no start-point collector, and reads only its cast
+        // collector's hit (+0x20), where overlaps at the start do not go
+        // (inferred from the call; the cast itself is VMX code Ghidra
+        // cannot follow). Before, a pilot down among a building's parts
+        // or trees read every sweep as blocked at 0 m and never got out
+        // (VzaCon001's vehicle drop, 2026-12-13). The ground is kept
+        // (invented): a helicopter sitting on it, or with its load lying
+        // on it, starts every sweep touching it and must still see the
+        // rise it would fly into.
+        let start: Vec<r::ColliderHandle> = self.skipping_past(skip, true, &[], |filter| {
+            self.world
+                .intersect_shape(pose(origin, turn), &cube, filter)
+                .map(|(h, _)| h)
+                .filter(|h| !matches!(self.keys.get(h), Some(StaticKey::Cell(_))))
+                .collect()
+        });
+        self.skipping_past(skip, true, &start, |filter| {
             self.world.cast_shape(
                 &pose(origin, turn),
                 vector(direction.normalize_or_zero()),
@@ -11615,7 +11633,7 @@ mod tests {
 
     /// A car with a turret and a gun on bodies of their own: chassis
     /// 30 t, turret 3 t, gun 80 kg.
-    fn gun_tank() -> VehicleSpec {
+    pub(super) fn gun_tank() -> VehicleSpec {
         let cube = |lo: Vec3, hi: Vec3| {
             let mut v = Vec::new();
             for x in [lo.x, hi.x] {

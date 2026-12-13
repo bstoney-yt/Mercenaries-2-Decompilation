@@ -121,7 +121,21 @@ impl Physics {
         for c in self.cables.iter().flatten().filter(|c| c.heli == heli) {
             out.extend(c.links.iter().copied());
             if let Some(j) = c.cargo.and_then(|[a, _]| self.world.impulse_joints.get(a)) {
-                out.push(j.body1());
+                let cargo = j.body1();
+                out.push(cargo);
+                // A vehicle hangs whole: its turret and gun bodies too (the
+                // 360 puts all of the cargo in the cargo's group,
+                // 0x82195E58).
+                if let Some(v) = self
+                    .vehicles
+                    .iter()
+                    .flatten()
+                    .find(|v| v.controller.chassis == cargo)
+                    && let Some(h) = &v.hinge
+                {
+                    out.push(h.body);
+                    out.extend(h.gun.as_ref().map(|g| g.body));
+                }
             }
         }
         out
