@@ -9187,7 +9187,7 @@ mod tests {
         );
         assert_eq!(seen(&host), ["in"]);
         // Out again, and the list made afresh by the next hibernation pass.
-        world.borrow_mut().objects.get_mut(&250).unwrap().vehicle = None;
+        *world.borrow_mut().objects.get_mut(&250).unwrap().vehicle = None;
         world.borrow_mut().update_hibernation();
         events.update_shared(0.1, &world);
         assert_eq!(seen(&host), ["in", "out"]);
