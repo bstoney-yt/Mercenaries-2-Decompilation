@@ -5785,7 +5785,8 @@ fn hit_world(
         &combat.struck,
         &combat.went_off,
     ));
-    for (_, at) in broken {
+    for (guid, at) in broken {
+        eprintln!("crate: {guid:#x} breaks open at {at:.1}");
         combat.show(
             Effect::Smoke {
                 at: at + Vec3::Y * 0.6,

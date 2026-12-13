@@ -108,6 +108,10 @@ const CRATE_KG: f32 = 200.0;
 /// own sleep).
 const CRATE_STILL: (f32, f32) = (0.2, 0.3);
 const CRATE_SETTLE: f32 = 0.5;
+/// How far from a crate's body a blow or round that met a body counts as
+/// on the crate, metres, when its model's box isn't known (invented: a
+/// supply crate's diagonal is about this).
+const CRATE_BODY_REACH: f32 = 1.5;
 /// The most pickups in her reach at once (`PlayerSlot_GatherPickups`
 /// 0x82440CB8: slot +0x45C, 16 entries).
 pub const MOST_IN_REACH: usize = 16;
@@ -622,9 +626,18 @@ impl Flights {
         self.crates.retain(|c| c.guid != guid);
     }
 
-    /// Blows and rounds (`struck`) and blasts reach the crates down: one
-    /// taken to no health or caught in a blast breaks open and no longer
-    /// stands in the way. Returns those broken now (guid, where).
+    /// Blows and rounds (`struck`) and blasts reach the crates down, and
+    /// those that are bodies of their own still (let go off a cable, not
+    /// yet settled: one floating in the shallows never does): one taken
+    /// to no health or caught in a blast breaks open and no longer stands
+    /// in the way. Returns those broken now (guid, where).
+    ///
+    /// From the 360 code: the bash's blow lands on what its box finds
+    /// (0x8222A828) and deals the target's `MeleeBash` cell to its health
+    /// (0x8222B2E8 -> 0x823987D0), whatever the object is doing; nothing
+    /// there waits for it to come to rest. A blow or round that meets a
+    /// crate's body has no world key, so it counts by where it struck:
+    /// within the crate's box round where the body is.
     pub fn strike(
         &mut self,
         physics: &mut Physics,
@@ -632,15 +645,28 @@ impl Flights {
         blasts: &[Vec3],
     ) -> Vec<(u32, Vec3)> {
         let mut now = Vec::new();
+        let models = &self.models;
         for c in self
             .crates
             .iter_mut()
-            .filter(|c| c.falling.is_none() && !c.broken)
+            .filter(|c| (c.falling.is_none() || c.body.is_some()) && !c.broken)
         {
             let key = StaticKey::Entity(c.guid);
+            let reach =
+                models
+                    .get(&c.model)
+                    .and_then(Option::as_ref)
+                    .map_or(CRATE_BODY_REACH, |m| {
+                        // The body's place is its model's origin, which may be
+                        // at a corner: the whole diagonal reaches every face.
+                        let (lo, hi) = m.gpu.bounds;
+                        (hi - lo).length()
+                    });
+            let on_body =
+                |s: &Strike| c.body.is_some() && s.key.is_none() && s.at.distance(c.at) <= reach;
             c.hp -= struck
                 .iter()
-                .filter(|s| s.key == Some(key))
+                .filter(|s| s.key == Some(key) || on_body(s))
                 .map(|s| s.damage)
                 .sum::<f32>();
             if blasts.iter().any(|b| b.distance(c.at) < CRATE_BLAST) {
@@ -649,6 +675,10 @@ impl Flights {
             if c.hp <= 0.0 {
                 c.broken = true;
                 physics.remove_static(key);
+                if let Some(id) = c.body.take() {
+                    physics.remove_debris(id);
+                    c.falling = None;
+                }
                 now.push((c.guid, c.at));
                 self.broken.push((c.guid, c.at));
                 // Side by side across it, the first on her left as she
@@ -2129,6 +2159,44 @@ mod tests {
         assert_eq!(broke.iter().map(|b| b.0).collect::<Vec<_>>(), [4]);
         assert_eq!(flights.take_broken().len(), 2);
         assert!(flights.take_broken().is_empty());
+    }
+
+    // A crate let go off a cable is a body until it settles; one that never
+    // does (floating in the shallows, VzaCon001's weapon drop) still breaks
+    // open to her blow, as the 360's bash deals its cell to whatever its
+    // box finds (0x8222A828 -> 0x8222B2E8). A blow beside it misses.
+    #[test]
+    fn a_crate_still_a_body_breaks_open_to_a_blow_on_it() {
+        let mut physics = Physics::new();
+        let piece = m2_engine::physics::LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 80.0);
+        let id = physics.add_cargo(&piece, Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0)));
+        let mut flights = Flights::default();
+        flights.crates.push(Crate {
+            guid: 7,
+            model: 99,
+            at: Vec3::new(0.0, 5.0, 0.0),
+            yaw: 0.0,
+            turn: Quat::IDENTITY,
+            falling: Some(0.0),
+            body: Some(id),
+            still: 0.0,
+            cabled: true,
+            hp: CRATE_HP,
+            broken: false,
+            leaves: Vec::new(),
+        });
+        let blow = |at: Vec3| Strike {
+            at,
+            damage: CRATE_HP,
+            key: None,
+            round: 0.0,
+            kind: 0,
+        };
+        let missed = flights.strike(&mut physics, &[blow(Vec3::new(4.0, 5.0, 0.0))], &[]);
+        assert!(missed.is_empty(), "a blow 4 m off");
+        let broke = flights.strike(&mut physics, &[blow(Vec3::new(0.5, 5.0, 0.0))], &[]);
+        assert_eq!(broke.iter().map(|b| b.0).collect::<Vec<_>>(), [7]);
+        assert!(physics.debris_place(id).is_none(), "its body goes");
     }
 
     #[test]
