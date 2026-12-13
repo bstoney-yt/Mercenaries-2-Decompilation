@@ -1466,6 +1466,11 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Found replaced on 2026-12-13** (removed from this list): spawned
+people's ground snap (#735, they drop from where they are placed); the
+collapse knockdown's box test (its lines now meet the building's
+collision shape, 0x8216E330).
+
 **Found replaced on 2026-12-12** (removed from this list): the sea
 waves (`m2_engine::sea`, 20 waves); the laser lock (1.0 s, 0x823911F0);
 soldiers' close bursts and pause jitter (the fire cycle, 0x822F0098); the
@@ -1486,15 +1491,9 @@ and the `STILL` standing test, all on `main`.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35). The 360's spawners keep no head count (0x82240918, 0x82240FC8, 0x822413A0, 0x822418A8; `Spawner_SpawnOne` 0x82243CA0 fails only on an empty list, a blocked spawn box or `Template_Spawn` finding no room): the 48 stands in for that pool, whose size is not found.
-- HVT carry pose over her right shoulder (`mission.rs`), and `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38).
+- HVT carry pose over her right shoulder (`mission.rs`), and `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38). The 360 (`Carry_Start` 0x8225C248 → `HumanPair_Attach` 0x8225BCC8) links the carried person to her skeleton root (0xCBC1EB51) with no offset, in link store 0x83656008, so the paired carry clips place the body; the port plays no carried clip, which that needs.
 
 **Ragdolls and falls**
-- Spawned people snap to the ground instead of falling from where they
-  are created (#727, #729); #735 ports the 360's drop.
-- Collapse knockdown: tested against the building's model box, not its
-  shape (#731). The lines now start at the feet, the person's object
-  position (vfunc +0x3C, 0x82181BB0), and the query takes the capsule's
-  box.
 - Civilian casualty meter: the attacker passed to `ResolveCivCasualty` is
   her or nil (the 360 passes whoever hurt them; the script only asks
   whether it is a player). +0xFF4 (the vehicle ridden), the two nil

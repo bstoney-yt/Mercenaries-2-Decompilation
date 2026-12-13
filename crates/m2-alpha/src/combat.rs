@@ -774,12 +774,14 @@ const BASH_BREAK: f32 = 100.0;
 fn takes_bash(pressed: bool, can_bash: bool, blow_pending: bool) -> bool {
     pressed && can_bash && !blow_pending
 }
-/// A collapsing building: its world box (least, most) and its model's
-/// box (model to world, least and most in the model).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A collapsing building: its world box (least, most), its model's box
+/// (model to world, least and most in the model) and its model's
+/// collision shape (model space), when it has one.
+#[derive(Clone, Debug)]
 pub struct CollapseBox {
     pub world: (Vec3, Vec3),
     pub model: (Mat4, Vec3, Vec3),
+    pub shape: Option<m2_engine::CollisionShape>,
 }
 
 /// The eight ways a collapse looks along from each body it found, level:
@@ -892,8 +894,8 @@ fn gun_line(v: &ParkedVehicle, body: Mat4, node: Option<usize>) -> (Vec3, Vec3) 
 /// (0x82153F58, a box query, so the capsule's box, not a point), those
 /// from whose position a line [`COLLAPSE_REACH`] long along one of
 /// [`COLLAPSE_WAYS`] meets the collapsing object (0x8216E330, which tests
-/// the line in the object's own frame against its shape; here against
-/// its model's box).
+/// the line in the object's own frame against its shape: here its
+/// model's collision shape; a model without one, its model's box).
 ///
 /// The line starts at the body's position, its vfunc +0x3C: for a person
 /// (vtable 0x820C7E48, 0x82181BB0) the origin of their object's world
@@ -916,7 +918,10 @@ pub fn collapse_catches_at(c: &CollapseBox, feet: Vec3, (radius, height): (f32, 
     let from = to_model.transform_point3(p);
     COLLAPSE_WAYS.iter().any(|&way| {
         let d = to_model.transform_vector3(way * COLLAPSE_REACH);
-        segment_meets_box(from, d, blo, bhi)
+        match &c.shape {
+            Some(shape) => shape.segment_meets(from, d),
+            None => segment_meets_box(from, d, blo, bhi),
+        }
     })
 }
 
@@ -4441,8 +4446,7 @@ impl Combat {
     /// (0xDC0A895F) cell for it times [`COLLAPSE_DAMAGE`] (not limp bodies
     /// or kind 0xE); a person (kind 1) is also knocked down, for
     /// [`m2_engine::durability::KNOCKDOWN_SECONDS`] through 0x82423848.
-    /// Who it meets: [`collapse_catches_at`] (the shape taken as the
-    /// model's box).
+    /// Who it meets: [`collapse_catches_at`].
     fn collapse_step(&mut self, f: &mut Field<'_>) {
         let key = Some(m2_assets::name_hash("ExplosionLarge"));
         for c in std::mem::take(&mut self.collapses) {
@@ -11207,6 +11211,7 @@ mod tests {
         let c = CollapseBox {
             world: (lo, hi),
             model: (Mat4::IDENTITY, lo, hi),
+            shape: None,
         };
         // Standing on its ground, the program's default capsule.
         let cap = (0.4, 1.8);
@@ -11224,9 +11229,41 @@ mod tests {
         let wall = CollapseBox {
             world: (Vec3::ZERO, Vec3::new(10.0, 1.0, 10.0)),
             model: (Mat4::IDENTITY, Vec3::ZERO, Vec3::new(10.0, 1.0, 10.0)),
+            shape: None,
         };
         assert!(collapse_catches_at(&wall, Vec3::new(-2.0, 0.0, 5.0), cap));
         assert!(!collapse_catches_at(&wall, Vec3::new(-2.0, 1.2, 5.0), cap));
+    }
+
+    /// The lines meet the building's shape, not its box (0x8216E330): a
+    /// building that is one wall along the far side of its box catches
+    /// those beside the wall, not those its box alone would reach.
+    #[test]
+    fn a_collapse_meets_the_buildings_shape_not_its_box() {
+        use super::{CollapseBox, collapse_catches_at};
+        let (lo, hi) = (Vec3::ZERO, Vec3::new(10.0, 8.0, 10.0));
+        let wall = m2_engine::CollisionShape::mesh(
+            &[
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(10.0, 8.0, 0.0),
+                Vec3::new(10.0, 8.0, 10.0),
+                Vec3::new(10.0, 0.0, 10.0),
+            ],
+            &[[0, 1, 2], [0, 2, 3]],
+        );
+        let mut c = CollapseBox {
+            world: (lo, hi),
+            model: (Mat4::IDENTITY, lo, hi),
+            shape: None,
+        };
+        let cap = (0.4, 1.8);
+        let near_side = Vec3::new(-9.5, 1.0, 5.0);
+        let far_side = Vec3::new(14.0, 1.0, 5.0);
+        assert!(collapse_catches_at(&c, near_side, cap));
+        c.shape = wall;
+        assert!(c.shape.is_some());
+        assert!(!collapse_catches_at(&c, near_side, cap));
+        assert!(collapse_catches_at(&c, far_side, cap));
     }
 
     /// Knocked down for 5 s, she stands once that is past and her body
