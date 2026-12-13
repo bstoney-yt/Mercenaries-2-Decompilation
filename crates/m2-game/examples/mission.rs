@@ -309,6 +309,20 @@ fn run(o: &Options) -> Result<()> {
         }
         let t0 = std::time::Instant::now();
         mission.tick(o.step);
+        // With `M2_CREWS`: the alpha's look each tick at the layers' crews
+        // still aboard (`scripts: crews aboard`).
+        if std::env::var_os("M2_CREWS").is_some() {
+            let at = std::time::Instant::now();
+            // `M2_CREWS=none`: as the alpha asks, for its props alone (none
+            // here).
+            let crews = if std::env::var("M2_CREWS").is_ok_and(|v| v == "none") {
+                mission.crews_aboard_of(|_| false)
+            } else {
+                mission.crews_aboard()
+            };
+            m2_game::tick_phases::add("crews aboard", at.elapsed());
+            std::hint::black_box(crews);
+        }
         census.0 += t0.elapsed().as_secs_f64();
         census.1 += 1;
         if mission.now() >= census.2 {

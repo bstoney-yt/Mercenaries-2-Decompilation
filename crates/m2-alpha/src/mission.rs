@@ -4051,11 +4051,7 @@ impl MissionLink {
             }
         }
         let props = &game.scene.props;
-        game.scene.prop_crews = mission
-            .crews_aboard()
-            .into_iter()
-            .filter(|(g, _)| props.get(*g).is_some())
-            .collect();
+        game.scene.prop_crews = mission.crews_aboard_of(|g| props.get(g).is_some());
         lap.mark("scripts: crews aboard");
         // Out of their seats (a starter at her briefing spot), they stand
         // where the scripts have them; back in, they sit again.
