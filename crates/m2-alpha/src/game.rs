@@ -2320,6 +2320,14 @@ impl Game {
         }
         split("game: player and physics");
         self.log_first_steps(dt);
+        // Loose pieces gone out of the world went with it: the props all of
+        // whose pieces went are taken away too.
+        if let Some(world) = self.scene.world.as_mut() {
+            let gone = world.physics.take_out_of_world();
+            if !gone.is_empty() {
+                self.scene.props.out_of_world(&mut world.physics, &gone);
+            }
+        }
         self.look_up_beds();
         // The helicopters with a `Winch` get theirs, hung from their
         // `WinchBone` hardpoint; then each winch's update for the frame's

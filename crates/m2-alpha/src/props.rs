@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use m2_assets::model::ModelInfo;
+use m2_engine::disposer::{Admit, Pool, pool_for};
 use m2_engine::durability::BlastPush;
 use m2_engine::gate::Gate;
 use m2_engine::model::MODEL_TEXTURE_WIDTH;
@@ -352,9 +353,26 @@ pub struct Props {
     /// Wrecked since [`take_fallen`](Self::take_fallen): what falls with
     /// them is brought down too (`DestructionLink`).
     fallen: Vec<u32>,
-    /// What blasts threw, kept in check: past the 360's 40 the lightest
-    /// is taken away ([`m2_engine::disposer`]).
-    disposer: m2_engine::disposer::Disposer,
+    /// What blasts threw and placed objects that came loose, kept in
+    /// check: past each of the 360's five pools' cap the lightest is
+    /// taken away ([`m2_engine::disposer`]).
+    disposer: m2_engine::disposer::Pools,
+    /// Placed objects no pool took in as they were to come loose: they
+    /// stay as they stand, for good (0x8220A928).
+    refused: HashSet<u32>,
+    /// The templates labelled `tree`, and those with the label that
+    /// sends an object to the fourth pool
+    /// ([`m2_engine::disposer::pool_for`]), by id.
+    pub trees: HashSet<u32>,
+    pub fourth_pool: HashSet<u32>,
+    /// Each template's `HibernationControl` `Distance`, the templates
+    /// whose objects hibernation deletes (and whether placed ones are
+    /// kept: [`m2_engine::population::hibernation_deletes`]), by id; and
+    /// the ids by name hash, for the templates broken-off pieces and
+    /// parts sent off go as.
+    pub hibernation: HashMap<u32, f32>,
+    pub hibernation_deletes: HashMap<u32, bool>,
+    pub template_ids: HashMap<u32, u32>,
     /// Seconds played ([`advance`](Self::advance)), and the eye's last
     /// place ([`update`](Self::update)): what the disposer weighs by.
     clock: f32,
@@ -1016,7 +1034,9 @@ impl Props {
             true => self.any_loose_mass(physics, entity),
             false => self.loose_mass(physics, entity),
         };
-        mass.is_some() && self.fling(physics, entity, velocity, spin)
+        mass.is_some()
+            && self.admit_loose(physics, entity)
+            && self.fling(physics, entity, velocity, spin)
     }
 
     /// Tests: `entity` shown at `at`, its model loaded (an empty one).
@@ -1500,7 +1520,34 @@ impl Props {
     pub fn blast_thrown(&mut self, physics: &mut Physics, entity: u32) {
         self.thrown += 1;
         let seen = self.seen(physics, entity).unwrap_or(0.0);
-        self.dispose_for(physics, entity, seen);
+        self.dispose_for(physics, Pool::Light, entity, seen);
+    }
+
+    /// Placed `entity` is to come loose: it asks the disposer for a place
+    /// (from the 360 code: 0x8220A9A8 -> 0x822099B8, the pool by
+    /// [`pool_for`] from its labels and its loose mass in tonnes, which
+    /// reading is inferred). False if refused: it is marked so and stays
+    /// as it stands.
+    fn admit_loose(&mut self, physics: &mut Physics, entity: u32) -> bool {
+        if self.disposer.holds(entity) {
+            return true;
+        }
+        if self.refused.contains(&entity) {
+            return false;
+        }
+        let template = self.shown.get(&entity).map_or(0, |p| p.template);
+        let tonnes = self.loose(entity).map_or(1.0, |l| l.mass / 1000.0);
+        let pool = pool_for(
+            self.fourth_pool.contains(&template),
+            self.trees.contains(&template),
+            tonnes,
+        );
+        let seen = self.seen(physics, entity).unwrap_or(0.0);
+        if self.dispose_for(physics, pool, entity, seen) == Admit::Refused {
+            self.refused.insert(entity);
+            return false;
+        }
+        true
     }
 
     /// A blast threw the island's placed object `i` (a body of its own):
@@ -1511,13 +1558,12 @@ impl Props {
         let key = i as u32 | ISLAND;
         self.island_thrown.insert(key, (first, half));
         let seen = self.seen(physics, key).unwrap_or(0.0);
-        self.dispose_for(physics, key, seen);
+        self.dispose_for(physics, Pool::Light, key, seen);
     }
 
-    fn dispose_for(&mut self, physics: &mut Physics, key: u32, seen: f32) {
-        if let m2_engine::disposer::Admit::Disposing(old) =
-            self.disposer.admit(key, self.clock, seen)
-        {
+    fn dispose_for(&mut self, physics: &mut Physics, pool: Pool, key: u32, seen: f32) -> Admit {
+        let admit = self.disposer.admit(pool, key, self.clock, seen);
+        if let Admit::Disposing(old) = admit {
             eprintln!(
                 "props: the disposer takes {old:#x} away for {key:#x} ({} held)",
                 self.disposer.len()
@@ -1530,6 +1576,7 @@ impl Props {
             }
             self.disposed.push(old);
         }
+        admit
     }
 
     /// The island's placed objects the disposer took away since last
@@ -1568,9 +1615,143 @@ impl Props {
         std::mem::take(&mut self.disposed)
     }
 
+    /// Deletes what has hibernated whose template says so
+    /// ([`m2_engine::population::deleted_on_hibernation`], 0x823FF5C0),
+    /// the player at `focus`.
+    fn delete_hibernated(&mut self, physics: &mut Physics, focus: Vec3) {
+        // Broken-off pieces and parts sent off the player has left behind
+        // hibernate, and are deleted if their template says so
+        // ([`hibernation_deletes`](m2_engine::population::hibernation_deletes);
+        // they are spawned objects). Their slots stay, so the rest keep
+        // their places; a gone piece is drawn as nothing.
+        let mut gone = 0;
+        let debris = m2_assets::model::DEBRIS_TEMPLATE;
+        let mut doomed = Vec::new();
+        for (e, pieces) in &self.broken {
+            let made = (self.shown.get(e))
+                .and_then(|p| self.create_keys.get(&p.template))
+                .and_then(|o| o.iter().find(|x| x.0 == debris))
+                .map_or(debris, |x| x.1);
+            if let Some(distance) = self.deleting_distance(made, true) {
+                doomed.extend(pieces.iter().map(|&d| (d, distance)));
+            }
+        }
+        for (d, made) in self
+            .sent
+            .values()
+            .flatten()
+            .map(|s| (s.2, self.sent_as.get(&s.2)))
+        {
+            if let Some(distance) = made.and_then(|&m| self.deleting_distance(m, true)) {
+                doomed.push((d, distance));
+            }
+        }
+        for (d, distance) in doomed {
+            if physics
+                .debris_place(d)
+                .is_some_and(|m| piece_hibernates(m.w_axis.truncate(), focus, distance))
+            {
+                physics.remove_debris(d);
+                gone += 1;
+            }
+        }
+        if gone > 0 {
+            eprintln!("props: {gone} broken-off pieces and parts hibernated and were deleted");
+        }
+        // Placed props whose template has hibernation delete them, and not
+        // keep placed ones, go as they hibernate.
+        let placed: Vec<u32> = (self.shown.iter())
+            .filter_map(|(&e, p)| {
+                let id = p.template;
+                let keep = self.hibernation_deletes.get(&id).copied();
+                if !m2_engine::population::deleted_on_hibernation(keep, false) {
+                    return None;
+                }
+                let distance = self.hibernation.get(&id).copied();
+                let distance = distance.unwrap_or(m2_engine::population::HIBERNATION_DEFAULT);
+                let at = (self.knocked.get(&e))
+                    .and_then(|v| physics.debris_place(*v.first()?))
+                    .map_or(p.position, |m| m.w_axis.truncate());
+                piece_hibernates(at, focus, distance).then_some(e)
+            })
+            .collect();
+        if !placed.is_empty() {
+            eprintln!(
+                "props: {} placed props hibernated and were deleted (their templates' Flags)",
+                placed.len()
+            );
+            self.hide(physics, placed);
+        }
+    }
+
+    /// The `Distance` a spawned object of template `name` (a name hash)
+    /// hibernates by, if hibernation deletes it
+    /// ([`m2_engine::population::deleted_on_hibernation`]). One whose
+    /// template is not in the database is taken to be deleted at 100 m,
+    /// as an object without a record (invented).
+    fn deleting_distance(&self, name: u32, spawned: bool) -> Option<f32> {
+        use m2_engine::population::{HIBERNATION_DEFAULT, deleted_on_hibernation};
+        let Some(id) = self.template_ids.get(&name) else {
+            return Some(HIBERNATION_DEFAULT);
+        };
+        let keep = self.hibernation_deletes.get(id).copied();
+        deleted_on_hibernation(keep, spawned).then(|| {
+            self.hibernation
+                .get(id)
+                .copied()
+                .unwrap_or(HIBERNATION_DEFAULT)
+        })
+    }
+
+    /// Loose pieces `gone` were taken away out of the world
+    /// ([`Physics::take_out_of_world`]): a prop loose whole or thrown off
+    /// all of whose pieces went is taken away with them, as the 360
+    /// removes each object out of the world (0x822569C0). A breakup's
+    /// pieces that went are drawn as nothing.
+    pub fn out_of_world(&mut self, physics: &mut Physics, gone: &[DebrisId]) {
+        let gone: HashSet<DebrisId> = gone.iter().copied().collect();
+        let all_gone = |v: &Vec<DebrisId>| {
+            v.iter().any(|d| gone.contains(d))
+                && v.iter().all(|&d| physics.debris_place(d).is_none())
+        };
+        let whole: Vec<u32> = (self.knocked.iter())
+            .filter(|(_, v)| all_gone(v))
+            .map(|(&e, _)| e)
+            .collect();
+        let thrown: Vec<u32> = (self.island_thrown.iter())
+            .filter(|(_, (d, _))| gone.contains(d))
+            .map(|(&k, _)| k)
+            .collect();
+        for k in thrown {
+            self.island_thrown.remove(&k);
+            self.disposed_island.push((k & !ISLAND) as usize);
+        }
+        if !whole.is_empty() {
+            eprintln!(
+                "props: {} fell out of the world and are taken away",
+                whole.len()
+            );
+            self.hide(physics, whole);
+        }
+    }
+
     /// How many the disposer holds.
     pub fn disposer_held(&self) -> usize {
         self.disposer.len()
+    }
+
+    /// How many each of the disposer's five pools holds, and how many
+    /// placed objects it refused.
+    pub fn disposer_pools(&self) -> ([usize; 5], usize) {
+        let pools = [
+            Pool::Light,
+            Pool::Heavy,
+            Pool::Third,
+            Pool::Labelled,
+            Pool::Trees,
+        ]
+        .map(|p| self.disposer.len_of(p));
+        (pools, self.refused.len())
     }
 
     /// How many props blasts have thrown ([`blast_thrown`](Self::blast_thrown)).
@@ -1659,6 +1840,17 @@ impl Props {
         // show, its bodies go and the wreck comes where it now stands;
         // without, it stays as its bodies (nothing more to break).
         if self.as_body.contains(&entity) && !self.unbody(physics, entity) {
+            return false;
+        }
+        // One a vehicle knocks loose that has no wreck to show asks the
+        // disposer for a place first; refused, it stands
+        // ([`admit_loose`](Self::admit_loose)). What a blast throws goes
+        // to the first pool after ([`blast_thrown`](Self::blast_thrown)).
+        if matches!(hit, Hit::Crash(..))
+            && !self.knocked.contains_key(&entity)
+            && !self.has_wreck(entity)
+            && !self.admit_loose(physics, entity)
+        {
             return false;
         }
         // Its box in the world, for a blast's push on it whole.
@@ -1817,16 +2009,19 @@ impl Props {
     /// where they had taken it (its first body's place, as it started
     /// against the prop's), true; else false and it stays as it is.
     fn unbody(&mut self, physics: &mut Physics, entity: u32) -> bool {
-        let has_wreck = self
-            .shown
-            .get(&entity)
-            .and_then(|p| self.models.get(&p.model)?.as_ref())
-            .is_some_and(|m| m.gpu.has_wreck());
-        if !has_wreck {
+        if !self.has_wreck(entity) {
             return false;
         }
         self.drop_bodies(physics, entity);
         true
+    }
+
+    /// Whether `entity`'s model has a wreck to show.
+    fn has_wreck(&self, entity: u32) -> bool {
+        self.shown
+            .get(&entity)
+            .and_then(|p| self.models.get(&p.model)?.as_ref())
+            .is_some_and(|m| m.gpu.has_wreck())
     }
 
     /// `entity`, a body of its own from the start, gives up its bodies:
@@ -2456,25 +2651,27 @@ impl Props {
             );
         }
         self.disposer.update(self.clock, |e| seen.get(&e).copied());
-        // Broken-off pieces the player has left behind hibernate and are
-        // deleted ([`piece_hibernates`]). Their slots stay, so the rest
-        // keep their places in the breakup's order; a gone piece is drawn
-        // as nothing.
-        let mut gone = 0;
-        for pieces in self.broken.values() {
-            for &d in pieces {
-                if physics
-                    .debris_place(d)
-                    .is_some_and(|m| piece_hibernates(m.w_axis.truncate(), focus))
-                {
-                    physics.remove_debris(d);
-                    gone += 1;
-                }
+        // A placed object put up as sleeping bodies of its own comes loose
+        // when something first wakes it: it asks the disposer for a place
+        // then; refused, it gives its bodies up and stands where they took
+        // it, for good ([`admit_loose`](Self::admit_loose)).
+        let woke: Vec<u32> = self
+            .as_body
+            .iter()
+            .copied()
+            .filter(|e| !self.disposer.holds(*e) && !self.refused.contains(e))
+            .filter(|e| {
+                let first = self.knocked.get(e).and_then(|v| v.first());
+                first.and_then(|&d| physics.debris_asleep(d)) == Some(false)
+            })
+            .collect();
+        for e in woke {
+            if !self.admit_loose(physics, e) {
+                eprintln!("props: {e:#x} comes loose, but the disposer refuses it: it stands");
+                self.drop_bodies(physics, e);
             }
         }
-        if gone > 0 {
-            eprintln!("props: {gone} broken-off pieces hibernated and were deleted");
-        }
+        self.delete_hibernated(physics, focus);
         // Gates swung open: their collision with their leaves open; one
         // whose model came in without a hinge stops swinging.
         let mut unhinged = Vec::new();
@@ -2535,6 +2732,7 @@ impl Props {
                 && !self.swings.contains_key(&e)
                 && !self.cargo.contains_key(&e)
                 && !self.held.contains(&e)
+                && !self.refused.contains(&e)
             {
                 self.make_body(physics, e);
                 continue;
@@ -3692,24 +3890,17 @@ fn through_on_island(p: &Prop, shape: &CollisionShape) -> bool {
 /// wreck alone. A gate has no such animation: its wreck simply shows, and
 /// the Xbox 360 video keeps its arch standing after the bomb. How far the
 /// walls lean on the way down, as a share of the way under, is inferred.
-/// The `HibernationControl` `Distance` a broken-off piece hibernates by,
-/// metres. The debris templates (those with `_DebrisPhysics`, 96) give
-/// 50 to 400 m, 47 of them 75 (from samples); which template a model's
-/// piece is made from is not traced, so the commonest is taken
-/// (invented).
-const PIECE_HIBERNATION: f32 = 75.0;
-
-/// Whether a broken-off piece at `at` has hibernated, the player at
-/// `focus`: past 1.2 x its `Distance` plus 7 m, flat, as an awake object
-/// goes to sleep ([`m2_engine::population::hibernation_awake`]). From
-/// the 360 code: a piece is an object made when its prop breaks (its
-/// `InitialVelocity` its parent's, 0x8220A9A8), not placed in the level,
-/// and an object not placed that hibernates is deleted (unless its
-/// template's `NoDelOnHibernateIfPreplaced` keeps a placed one,
-/// `HibernationControl` 0x823F17D8).
-fn piece_hibernates(at: Vec3, focus: Vec3) -> bool {
+/// Whether an object at `at` whose template's `HibernationControl`
+/// `Distance` is `distance` has hibernated, the player at `focus`: past
+/// 1.2 x its `Distance` plus 7 m, flat, as an awake object goes to sleep
+/// ([`m2_engine::population::hibernation_awake`]). From the 360 code: a
+/// broken-off piece is an object of its model's `DebrisTemplate` made as
+/// its prop breaks (0x82230030), not placed in the level, and a spawned
+/// object whose template has `Flags` is deleted as it hibernates
+/// (0x823FF5C0); every debris template has it (from samples).
+fn piece_hibernates(at: Vec3, focus: Vec3, distance: f32) -> bool {
     let flat = (at - focus).with_y(0.0).length();
-    !m2_engine::population::hibernation_awake(true, flat, PIECE_HIBERNATION)
+    !m2_engine::population::hibernation_awake(true, flat, distance)
 }
 
 const SINK_ACCEL: f32 = 2.5;
@@ -4023,9 +4214,21 @@ mod tests {
     fn a_broken_off_piece_hibernates_past_its_distance_and_a_margin() {
         let focus = Vec3::new(10.0, 0.0, 0.0);
         // 1.2 x 75 + 7 = 97 m, flat: height doesn't count.
-        assert!(!super::piece_hibernates(Vec3::new(10.0, 50.0, 96.9), focus));
-        assert!(super::piece_hibernates(Vec3::new(10.0, 0.0, 97.1), focus));
-        assert!(super::piece_hibernates(Vec3::new(-90.0, 0.0, 0.0), focus));
+        assert!(!super::piece_hibernates(
+            Vec3::new(10.0, 50.0, 96.9),
+            focus,
+            75.0
+        ));
+        assert!(super::piece_hibernates(
+            Vec3::new(10.0, 0.0, 97.1),
+            focus,
+            75.0
+        ));
+        assert!(super::piece_hibernates(
+            Vec3::new(-90.0, 0.0, 0.0),
+            focus,
+            75.0
+        ));
     }
 
     /// A palm with wind parts shows its still set until a helicopter's
@@ -4389,6 +4592,115 @@ mod tests {
     }
     use super::*;
     use m2_engine::{CollisionShape, LoosePiece};
+
+    /// A placed object coming loose asks the disposer for a place by the
+    /// 360's choice (0x822099B8): trees the fifth pool, those labelled
+    /// 0x4AD655B0 the fourth, the rest (with no model to weigh, 1 t) the
+    /// first. One refused stays refused; past a pool's cap the lightest
+    /// is taken away, so no more than 172 are ever loose.
+    #[test]
+    fn placed_objects_come_loose_into_the_360s_pools_and_no_more() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        props.trees.insert(0x7ee);
+        props.fourth_pool.insert(0xf0e1);
+        let show = |props: &mut Props, e: u32, template: u32| {
+            props.show_for_test(e, Vec3::new(e as f32, 0.0, 0.0));
+            props.shown.get_mut(&e).unwrap().template = template;
+        };
+        show(&mut props, 1, 0x7ee);
+        show(&mut props, 2, 0xf0e1);
+        show(&mut props, 3, 0);
+        for e in 1..=3 {
+            assert!(props.admit_loose(&mut physics, e));
+        }
+        assert_eq!(props.disposer_pools(), ([1, 0, 0, 1, 1], 0));
+        // The first pool takes 16 between two updates: the 17th is
+        // refused, and stays refused after.
+        for e in 10..25 {
+            show(&mut props, e, 0);
+            assert!(props.admit_loose(&mut physics, e));
+        }
+        show(&mut props, 99, 0);
+        assert!(!props.admit_loose(&mut physics, 99));
+        props.disposer.update(1.0, |_| Some(0.5));
+        assert!(!props.admit_loose(&mut physics, 99), "refused for good");
+        assert_eq!(props.disposer_pools().1, 1);
+        // Hundreds of trees and others coming loose over many updates.
+        for round in 0..30u32 {
+            for k in 0..20 {
+                let e = 1000 + round * 100 + k;
+                show(&mut props, e, if k % 2 == 0 { 0x7ee } else { 0 });
+                props.admit_loose(&mut physics, e);
+            }
+            props.disposer.update(round as f32 + 2.0, |_| Some(0.5));
+            assert!(props.disposer_held() <= m2_engine::disposer::MOST_HELD);
+        }
+        let (pools, _) = props.disposer_pools();
+        assert_eq!(pools[4], 20, "the trees' pool holds its 20");
+        assert_eq!(pools[0], 40, "the first pool its 40");
+        // Those taken away are gone from the world.
+        assert!(!props.shown.contains_key(&1), "the first tree went");
+        assert!(props.take_disposed().len() > 300);
+    }
+
+    /// What hibernation deletes (0x823FF5C0): a part sent off (spawned)
+    /// whose template has `Flags`, at that template's `Distance`, not one
+    /// whose template lacks it; a placed prop whose template has `Flags`
+    /// without `NoDelOnHibernateIfPreplaced`, not one with it.
+    #[test]
+    fn hibernation_deletes_flagged_parts_and_unkept_placed_props() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let (detach, kept_part, pole, rifle) = (0xde7a_c400, 0xbeef_0000, 0x1, 0x2);
+        props.template_ids = HashMap::from([(detach, 10), (kept_part, 11)]);
+        props.hibernation = HashMap::from([(10, 50.0), (pole, 100.0), (rifle, 125.0)]);
+        props.hibernation_deletes = HashMap::from([(10, false), (pole, false), (rifle, true)]);
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 5.0);
+        let far = Mat4::from_translation(Vec3::new(90.0, 0.0, 0.0));
+        let a = physics.add_debris(&piece, far, Vec3::ZERO, Vec3::ZERO);
+        let b = physics.add_debris(&piece, far, Vec3::ZERO, Vec3::ZERO);
+        props.show_for_test(5, Vec3::ZERO);
+        props.sent.insert(5, vec![(1, 0, a), (2, 1, b)]);
+        props.sent_as.insert(a, detach);
+        props.sent_as.insert(b, kept_part);
+        // Two placed props 200 m off, past 1.2 x 125 + 7.
+        let away = Vec3::new(200.0, 0.0, 0.0);
+        for (e, t) in [(6, pole), (7, rifle)] {
+            props.show_for_test(e, away);
+            props.shown.get_mut(&e).unwrap().template = t;
+        }
+        props.shown.get_mut(&5).unwrap().position = Vec3::ZERO;
+        props.delete_hibernated(&mut physics, Vec3::ZERO);
+        // 90 m is past 1.2 x 50 + 7 for `detach`; the other has no `Flags`.
+        assert!(physics.debris_place(a).is_none());
+        assert!(physics.debris_place(b).is_some());
+        assert!(!props.shown.contains_key(&6), "the pole went");
+        assert!(props.shown.contains_key(&7), "the placed rifle is kept");
+    }
+
+    /// A prop knocked loose whose pieces all fell out of the world is
+    /// taken away with them (0x822569C0); one with a piece left stays.
+    #[test]
+    fn a_prop_whose_pieces_fell_out_of_the_world_goes() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 50.0);
+        let at = |y: f32| Mat4::from_translation(Vec3::new(0.0, y, 0.0));
+        let gone = physics.add_debris(&piece, at(-3000.0), Vec3::ZERO, Vec3::ZERO);
+        let also = physics.add_debris(&piece, at(-3000.0), Vec3::ZERO, Vec3::ZERO);
+        let kept = physics.add_debris(&piece, at(10.0), Vec3::ZERO, Vec3::ZERO);
+        props.show_for_test(1, Vec3::ZERO);
+        props.show_for_test(2, Vec3::ZERO);
+        props.knocked.insert(1, vec![gone]);
+        props.knocked.insert(2, vec![also, kept]);
+        physics.step(1.0 / 60.0);
+        let out = physics.take_out_of_world();
+        assert_eq!(out.len(), 2);
+        props.out_of_world(&mut physics, &out);
+        assert!(!props.shown.contains_key(&1), "all its pieces went");
+        assert!(props.shown.contains_key(&2), "one piece is left");
+    }
 
     /// Goods standing on a scripts' vehicle's bed have no collision of
     /// their own until loaded (Xenia p769a: the El Grande slept with its
