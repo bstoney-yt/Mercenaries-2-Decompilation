@@ -65,6 +65,10 @@ pub struct HeliPilot {
     pub steer_climb: f32,
     pub steering: f32,
     pub blocked: f32,
+    /// Its last sweep round things ([`fly_round_to`](Self::fly_round_to)):
+    /// the box's middle, turn and half size, the way, how far, and the
+    /// share of it made (1 clear). For log lines.
+    pub swept: Option<(Vec3, Quat, Vec3, Vec3, f32, f32)>,
     /// It has been off the ground half a second or more (the mind's
     /// +0x70D bit 0x80, from its physics' ground time, 0x822BCDC8).
     pub airborne: bool,
@@ -126,6 +130,20 @@ pub struct Slung {
     /// the object's +0x4C).
     pub velocity: Vec3,
 }
+
+/// Where a careless drop reckons `load` lands for a point at `target`'s
+/// height (0x822AFA18): carried on at its velocity across for its fall
+/// time, `sqrt(2 x its height over the point / 9)`.
+pub fn careless_landing(load: Slung, target: Vec3) -> Vec3 {
+    let height = load.at.y - target.y;
+    let fall = (height * 2.0 / CARELESS_FALL).max(0.0).sqrt();
+    load.at + load.velocity.with_y(0.0) * fall
+}
+
+/// The furthest across from its point a careless drop's helicopter lets
+/// go, and the furthest its reckoned landing may be (0x822AFA18: 900 and
+/// 225 squared), m.
+pub const CARELESS_REACH: (f32, f32) = (30.0, 15.0);
 
 /// A careless drop's aim, metres: this share of the way left across, at
 /// most this far ahead; within the near distance it hovers over the
@@ -314,6 +332,7 @@ impl HeliPilot {
             steer_climb: 0.0,
             steering: 0.0,
             blocked: 0.0,
+            swept: None,
             airborne: false,
             load: None,
             attack_part: 0,
@@ -635,15 +654,14 @@ impl HeliPilot {
         };
         let v = load.velocity.with_y(0.0);
         let height = load.at.y - target.y;
-        let fall = (height * 2.0 / CARELESS_FALL).max(0.0).sqrt();
-        let lands = load.at + v * fall;
+        let lands = careless_landing(load, target);
         let still =
             v.length_squared() < 1.0 && (load.at - target).with_y(0.0).length_squared() < 25.0;
         let passing = to.dot(v) > 0.0
             && (target - lands).with_y(0.0).dot(v) < 0.0
             && height < 20.0
-            && to.length_squared() < 900.0
-            && (target - lands).with_y(0.0).length_squared() < 225.0;
+            && to.length() < CARELESS_REACH.0
+            && (target - lands).with_y(0.0).length() < CARELESS_REACH.1;
         (stick, still || passing)
     }
 
@@ -987,6 +1005,14 @@ impl HeliPilot {
             if made < 1.0 {
                 self.blocked = 1.0;
             }
+            self.swept = Some((
+                origin,
+                self.turn,
+                Vec3::new(wide, tall, wide) * 0.5,
+                way,
+                sweep,
+                made,
+            ));
             made
         } else {
             1.0

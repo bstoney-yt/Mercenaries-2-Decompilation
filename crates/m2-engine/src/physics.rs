@@ -9969,6 +9969,52 @@ impl Physics {
         max: f32,
         skip: Option<VehicleId>,
     ) -> Option<f32> {
+        self.pilot_sweep(origin, turn, half, direction, max, skip)
+            .map(|(t, _)| t)
+    }
+
+    /// [`cast_box_pilot`](Self::cast_box_pilot) with what it met, for
+    /// reading a pilot that will not go on (a log line): a static's key,
+    /// a vehicle's id, or the kind of body.
+    pub fn cast_box_pilot_met(
+        &self,
+        origin: Vec3,
+        turn: Quat,
+        half: Vec3,
+        direction: Vec3,
+        max: f32,
+        skip: Option<VehicleId>,
+    ) -> Option<(f32, String)> {
+        let (t, h) = self.pilot_sweep(origin, turn, half, direction, max, skip)?;
+        let what = if let Some(k) = self.keys.get(&h) {
+            format!("{k:?}")
+        } else {
+            let body = self.world.colliders.get(h).and_then(|c| c.parent());
+            match body {
+                Some(b) => match self
+                    .vehicles
+                    .iter()
+                    .position(|v| v.as_ref().is_some_and(|v| v.controller.chassis == b))
+                {
+                    Some(i) => format!("vehicle {i}"),
+                    None if self.debris.iter().flatten().any(|&d| d == b) => "debris".into(),
+                    None => "a body".into(),
+                },
+                None => "a collider".into(),
+            }
+        };
+        Some((t, what))
+    }
+
+    fn pilot_sweep(
+        &self,
+        origin: Vec3,
+        turn: Quat,
+        half: Vec3,
+        direction: Vec3,
+        max: f32,
+        skip: Option<VehicleId>,
+    ) -> Option<(f32, r::ColliderHandle)> {
         let cube = r::Cuboid::new(vector(half.max(Vec3::splat(1e-3))));
         let options = rapier3d::parry::query::ShapeCastOptions {
             max_time_of_impact: max,
@@ -9984,7 +10030,7 @@ impl Physics {
                 filter,
             )
         })
-        .map(|(_, hit)| hit.time_of_impact)
+        .map(|(h, hit)| (hit.time_of_impact, h))
     }
 
     /// What a path search's sweep met ([`crate::path_search`]): a box of
@@ -10936,6 +10982,9 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
     }
     v
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 #[cfg(test)]
 mod tests {
