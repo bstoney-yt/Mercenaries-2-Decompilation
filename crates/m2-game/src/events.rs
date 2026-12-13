@@ -1660,12 +1660,8 @@ impl LabelIndex {
     }
 
     /// The objects `expr` names, as [`World::labelled`]: those matching
-    /// any of its alternatives ([`class_alternatives`]), by guid.
-    fn labelled(&mut self, expr: &str) -> Vec<u32> {
-        self.found(expr).to_vec()
-    }
-
-    /// What `expr` names, kept for the next ask ([`labelled`](Self::labelled)).
+    /// any of its alternatives ([`class_alternatives`]), by guid; kept for
+    /// the next ask.
     fn found(&mut self, expr: &str) -> &[u32] {
         if self.found.contains_key(expr) {
             return &self.found[expr];
@@ -3606,12 +3602,12 @@ mod tests {
             "(VZ && Tank) || (!Prisoner)",
             "Nothing",
         ] {
-            assert_eq!(index.labelled(expr), scan(expr), "{expr}");
+            assert_eq!(index.found(expr), scan(expr), "{expr}");
             // And again, from what it found.
-            assert_eq!(index.labelled(expr), scan(expr), "{expr}");
+            assert_eq!(index.found(expr), scan(expr), "{expr}");
         }
-        assert_eq!(index.labelled("Prisoner"), [2, 5]);
-        assert_eq!(index.labelled("!VZ"), [2, 7]);
+        assert_eq!(index.found("Prisoner"), [2, 5]);
+        assert_eq!(index.found("!VZ"), [2, 7]);
     }
 
     #[test]
@@ -3636,7 +3632,7 @@ mod tests {
             "VZ || Prisoner",
             "Gone",
         ] {
-            assert_eq!(index.labelled(expr), w.labelled(expr), "{expr}");
+            assert_eq!(index.found(expr), w.labelled(expr), "{expr}");
         }
     }
 
