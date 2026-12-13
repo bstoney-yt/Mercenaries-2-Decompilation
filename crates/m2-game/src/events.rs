@@ -1662,8 +1662,13 @@ impl LabelIndex {
     /// The objects `expr` names, as [`World::labelled`]: those matching
     /// any of its alternatives ([`class_alternatives`]), by guid.
     fn labelled(&mut self, expr: &str) -> Vec<u32> {
-        if let Some(found) = self.found.get(expr) {
-            return found.clone();
+        self.found(expr).to_vec()
+    }
+
+    /// What `expr` names, kept for the next ask ([`labelled`](Self::labelled)).
+    fn found(&mut self, expr: &str) -> &[u32] {
+        if self.found.contains_key(expr) {
+            return &self.found[expr];
         }
         let mut out = Vec::new();
         for terms in class_alternatives(expr) {
@@ -1695,8 +1700,7 @@ impl LabelIndex {
         }
         out.sort_unstable();
         out.dedup();
-        self.found.insert(expr.to_owned(), out.clone());
-        out
+        self.found.entry(expr.to_owned()).or_insert(out)
     }
 }
 
@@ -1734,6 +1738,16 @@ impl Drop for LabelMemo {
 /// The objects with `label` ([`World::labelled`]), from the index while
 /// a [`LabelMemo`] lives and the world lists its labels.
 fn labelled(world: &dyn World, label: &str) -> Vec<u32> {
+    with_labelled(world, label, <[u32]>::to_vec)
+}
+
+/// Whether any object has `label` ([`labelled`]), without listing them.
+fn any_labelled(world: &dyn World, label: &str) -> bool {
+    with_labelled(world, label, |found| !found.is_empty())
+}
+
+/// `answer` asked of the objects with `label` ([`labelled`]).
+fn with_labelled<R>(world: &dyn World, label: &str, answer: impl FnOnce(&[u32]) -> R) -> R {
     LABELLED.with_borrow_mut(|memo| match memo {
         Some(index) => {
             if index.is_none() {
@@ -1753,11 +1767,11 @@ fn labelled(world: &dyn World, label: &str) -> Vec<u32> {
                 };
             }
             match index {
-                Some(index) => index.labelled(label),
-                None => world.labelled(label),
+                Some(index) => answer(index.found(label)),
+                None => answer(&world.labelled(label)),
             }
         }
-        None => world.labelled(label),
+        None => answer(&world.labelled(label)),
     })
 }
 
@@ -1998,16 +2012,24 @@ fn check(
         // pending, so the two never fire for the same move. Passes the
         // rider and vehicle.
         "ObjectInSeat" => {
-            let wanted = |v: u32| match h.params.raw_get::<Value>(2) {
+            // The vehicle wanted. A label (or class) is asked of the seat's
+            // vehicle alone, as the objects it names would answer: it was
+            // answered by listing every vehicle of the label and searching
+            // the list, for each seated rider (ChiCon002's seat events grew
+            // from 1 to 5 ms a tick as its vehicles piled up). A name is
+            // what the label names when no object has the label
+            // ([`objects`]).
+            let vehicle = h.params.raw_get::<Value>(2);
+            let wanted = |v: u32| match &vehicle {
                 Ok(Value::String(s)) => {
-                    let named = objects(&h.params, 2, world);
-                    if named.is_empty() {
-                        class_matches(&s.to_string_lossy(), &world.labels(v))
-                    } else {
-                        named.contains(&v)
+                    let s = s.to_string_lossy();
+                    if s.eq_ignore_ascii_case("hero") {
+                        return world.player() == Some(v);
                     }
+                    class_matches(&s, &world.labels(v))
+                        || (!any_labelled(world, &s) && world.named(&s) == Some(v))
                 }
-                Ok(other) => as_id(&other).is_none_or(|want| want == 0 || want == v),
+                Ok(other) => as_id(other).is_none_or(|want| want == 0 || want == v),
                 Err(_) => true,
             };
             Check::Seats(

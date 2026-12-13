@@ -8817,6 +8817,47 @@ mod tests {
     }
 
     #[test]
+    fn a_seat_event_names_its_vehicle_by_label_class_or_name() {
+        let (host, world) = setup();
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(70, Object::new("Car A", [0.0; 3]).with_labels(["Car"]));
+            w.insert(
+                71,
+                Object::new("Tank B", [0.0; 3]).with_labels(["Tank", "APC"]),
+            );
+            w.insert(72, Object::new("Lone Truck", [0.0; 3]));
+        }
+        host.lua()
+            .load(
+                r#"
+                seen = {}
+                local function note(what) return function() seen[#seen + 1] = what end end
+                Event.CreatePersistent(Event.ObjectInSeat, { 1, "Car", "D", "E" }, note("car"))
+                Event.CreatePersistent(Event.ObjectInSeat, { 1, "Tank && !APC", "D", "E" }, note("tank"))
+                Event.CreatePersistent(Event.ObjectInSeat, { 1, "APC", "D", "E" }, note("apc"))
+                Event.CreatePersistent(Event.ObjectInSeat, { 1, "Lone Truck", "D", "E" }, note("truck"))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let seen = |host: &crate::script::ScriptHost| -> Vec<String> {
+            let t = host.lua().globals().get::<Table>("seen").unwrap();
+            t.sequence_values::<String>().map(Result::unwrap).collect()
+        };
+        for (vehicle, want) in [(70, "car"), (71, "apc"), (72, "truck")] {
+            host.lua().load("seen = {}").exec().unwrap();
+            world.borrow_mut().put_aboard(1, vehicle, false);
+            events.update_shared(0.1, &world);
+            assert_eq!(seen(&host), [want], "in {vehicle}");
+            world.borrow_mut().objects.get_mut(&1).unwrap().vehicle = None;
+            events.update_shared(0.1, &world);
+        }
+    }
+
+    #[test]
     fn the_wildcard_characters_stand_for_her_in_events_only() {
         // From the 360 code: GetAnyCharacter and GetAllCharacters answer
         // light userdata 0xf0000000 and 0xf0000001. Event subjects take

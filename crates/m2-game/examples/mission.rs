@@ -293,7 +293,14 @@ fn run(o: &Options) -> Result<()> {
                 let mut obj = m2_game::api::Object::new("ChurnCar", [churn.1 as f32, 0.0, 0.0]);
                 obj = obj.with_labels(["vehicle", "car"]);
                 w.insert(g, obj);
-                churn.2.push(g);
+                // With `M2_SEAT`: she drives the first of them, as
+                // autoplay has her drive.
+                if std::env::var_os("M2_SEAT").is_some() && churn.1 == 1 {
+                    w.seat(m2_game::mission::PLAYER, g, false, false);
+                }
+                if churn.1 > 1 || std::env::var_os("M2_SEAT").is_none() {
+                    churn.2.push(g);
+                }
                 if !churn.1.is_multiple_of(6) && churn.2.len() > 1 {
                     let gone = churn.2.remove(0);
                     w.remove_object(gone);
@@ -322,6 +329,13 @@ fn run(o: &Options) -> Result<()> {
                 kinds.values().sum::<usize>(),
                 phases.join(", ")
             );
+            if let Ok(kind) = std::env::var("M2_DESCRIBE") {
+                for d in mission.pending_events_described() {
+                    if d.starts_with(&kind) {
+                        eprintln!("  pending: {d}");
+                    }
+                }
+            }
             census.0 = 0.0;
             census.1 = 0;
         }
