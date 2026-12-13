@@ -4712,6 +4712,12 @@ impl MissionLink {
                     "events census: {} pending, {objects} script objects: {kinds:?}",
                     kinds.values().sum::<usize>()
                 );
+                let [listed, movers, riders, looks, rebuilds] =
+                    mission.world().borrow_mut().hib_census();
+                eprintln!(
+                    "hibernation census: {listed} listed, {movers} movers, {riders} riders; \
+                     this minute {looks} looked at again, {rebuilds} full rebuilds"
+                );
             }
             // The scripts' own interface runs too: its animations finish
             // and their callbacks run (`MrxGuiCinematic.ShowMovie` plays

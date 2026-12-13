@@ -343,6 +343,12 @@ fn run(o: &Options) -> Result<()> {
                 kinds.values().sum::<usize>(),
                 phases.join(", ")
             );
+            let [listed, movers, riders, looks, rebuilds] =
+                mission.world().borrow_mut().hib_census();
+            eprintln!(
+                "hibernation census: {listed} listed, {movers} movers, {riders} riders; \
+                 {looks} looked at again, {rebuilds} full rebuilds"
+            );
             if let Ok(kind) = std::env::var("M2_DESCRIBE") {
                 for d in mission.pending_events_described() {
                     if d.starts_with(&kind) {
