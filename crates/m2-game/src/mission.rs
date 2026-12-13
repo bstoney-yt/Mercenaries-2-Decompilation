@@ -2474,18 +2474,24 @@ impl Mission {
     /// its health): until then a death watch on it (`ObjectDeath`) finds
     /// it dead at once, and its next death is no death to the scripts.
     pub fn revive(&mut self, guid: u32, health: f32) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
+        let mut w = self.world.borrow_mut();
+        if let Some(o) = w.objects.get_mut(&guid) {
             o.alive = true;
             o.health = health;
+            w.life_changed();
         }
     }
 
     pub fn kill(&mut self, guid: u32) {
         let mut died = false;
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
-            died = o.alive;
-            o.alive = false;
-            o.health = 0.0;
+        {
+            let mut w = self.world.borrow_mut();
+            if let Some(o) = w.objects.get_mut(&guid) {
+                died = o.alive;
+                o.alive = false;
+                o.health = 0.0;
+                w.life_changed();
+            }
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
@@ -2631,13 +2637,17 @@ impl Mission {
     /// to the scripts, which pay a hero-only bounty for it.
     pub fn kill_by(&mut self, guid: u32, killer: u32) {
         let mut died = false;
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
-            died = o.alive;
-            if o.alive {
-                o.killer = Some(killer);
+        {
+            let mut w = self.world.borrow_mut();
+            if let Some(o) = w.objects.get_mut(&guid) {
+                died = o.alive;
+                if o.alive {
+                    o.killer = Some(killer);
+                }
+                o.alive = false;
+                o.health = 0.0;
+                w.life_changed();
             }
-            o.alive = false;
-            o.health = 0.0;
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));

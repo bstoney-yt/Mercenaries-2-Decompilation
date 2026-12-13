@@ -159,6 +159,7 @@ impl ScriptWorld {
         }
         o.alive = false;
         o.health = 0.0;
+        self.life_changed();
         let gone = self
             .node_tables
             .get_mut(&guid)
