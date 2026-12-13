@@ -4,13 +4,14 @@
 //! the step grows with the vehicle count.
 //!
 //! ```text
-//! cargo run --release -p m2-engine --example vehbench -- "<install dir>" ["<template>"] [counts...] [--held] [--driving]
+//! cargo run --release -p m2-engine --example vehbench -- "<install dir>" ["<template>"] [counts...] [--held] [--driving] [--wrecked]
 //! ```
 //!
 //! For each count: the mean step over 10 s after 3 s of settling, the
 //! slowest step, and the physics census at the end. `--held` holds every
 //! vehicle (as one far from her is held); `--driving` has every one drive
-//! in a slow circle instead of parked. Prints numbers and the template's
+//! in a slow circle instead of parked; `--wrecked` makes every one a
+//! wreck once placed. Prints numbers and the template's
 //! name only.
 
 use std::path::Path;
@@ -29,11 +30,14 @@ const SPACING: f32 = 14.0;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(root) = args.first() else {
-        eprintln!("usage: vehbench <install dir> [template] [counts...] [--held] [--driving]");
+        eprintln!(
+            "usage: vehbench <install dir> [template] [counts...] [--held] [--driving] [--wrecked]"
+        );
         std::process::exit(2);
     };
     let held = args.iter().any(|a| a == "--held");
     let driving = args.iter().any(|a| a == "--driving");
+    let wrecked = args.iter().any(|a| a == "--wrecked");
     let rest: Vec<&String> = args[1..].iter().filter(|a| !a.starts_with("--")).collect();
     let template = rest
         .first()
@@ -81,10 +85,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_car_wheels(wheels.get(&id).map_or(&[][..], Vec::as_slice))
         .tuned(tuning.get(&id).copied());
 
-    println!("{template}: held {held}, driving {driving}");
+    println!("{template}: held {held}, driving {driving}, wrecked {wrecked}");
     println!("count\tmean ms\tslowest ms\tper vehicle us\tcensus");
     for n in counts {
-        let (mean, slowest, census) = run(&spec, n, held, driving);
+        let (mean, slowest, census) = run(&spec, n, held, driving, wrecked);
         println!(
             "{n}\t{mean:.3}\t{slowest:.3}\t{:.1}\t{census}",
             mean * 1000.0 / n as f64
@@ -93,7 +97,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run(spec: &VehicleSpec, n: usize, held: bool, driving: bool) -> (f64, f64, String) {
+fn run(
+    spec: &VehicleSpec,
+    n: usize,
+    held: bool,
+    driving: bool,
+    wrecked: bool,
+) -> (f64, f64, String) {
     let mut p = Physics::new();
     let half = 3000.0;
     let v = [
@@ -117,6 +127,11 @@ fn run(spec: &VehicleSpec, n: usize, held: bool, driving: bool) -> (f64, f64, St
             p.add_vehicle_turned(spec, rest.position + Vec3::Y * 0.2, rest.rotation)
         })
         .collect();
+    if wrecked {
+        for &id in &ids {
+            p.wreck_vehicle(id);
+        }
+    }
     if held {
         for &id in &ids {
             p.hold_vehicle(id, true);
