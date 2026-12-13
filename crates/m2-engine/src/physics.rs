@@ -1539,6 +1539,13 @@ impl CollisionShape {
         Some(from - toi)
     }
 
+    /// Whether the segment from `from` along `d` (its whole length, its
+    /// own space) meets the shape.
+    pub fn segment_meets(&self, from: Vec3, d: Vec3) -> bool {
+        let ray = r::Ray::new(vector(from), vector(d));
+        self.shape.intersects_local_ray(&ray, 1.0)
+    }
+
     /// The box the shape fills, in its own space.
     pub fn bounds(&self) -> (Vec3, Vec3) {
         let b = self.shape.compute_local_aabb();

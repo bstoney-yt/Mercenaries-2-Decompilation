@@ -1452,6 +1452,7 @@ impl Destruction {
                                 combat.collapse_catches(crate::combat::CollapseBox {
                                     world: b,
                                     model: m,
+                                    shape: props.collision_of(key),
                                 });
                             }
                         }
