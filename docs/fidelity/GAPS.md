@@ -1485,7 +1485,7 @@ healing (#1064), the vehicle disguise (#1063), the eight sea waves (#1062)
 and the `STILL` standing test, all on `main`.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
-- Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35).
+- Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35). The 360's spawners keep no head count (0x82240918, 0x82240FC8, 0x822413A0, 0x822418A8; `Spawner_SpawnOne` 0x82243CA0 fails only on an empty list, a blocked spawn box or `Template_Spawn` finding no room): the 48 stands in for that pool, whose size is not found.
 - HVT carry pose over her right shoulder (`mission.rs`), and `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38).
 
 **Ragdolls and falls**
