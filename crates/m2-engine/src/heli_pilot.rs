@@ -69,6 +69,8 @@ pub struct HeliPilot {
     /// the box's middle, turn and half size, the way, how far, and the
     /// share of it made (1 clear). For log lines.
     pub swept: Option<(Vec3, Quat, Vec3, Vec3, f32, f32)>,
+    /// Its sticks' scale for its load ([`carry_scale`]; 1 with none).
+    pub carry: f32,
     /// It has been off the ground half a second or more (the mind's
     /// +0x70D bit 0x80, from its physics' ground time, 0x822BCDC8).
     pub airborne: bool,
@@ -129,6 +131,20 @@ pub struct Slung {
     /// How fast it goes, m/s (its object's velocity, 0x822AFA18 through
     /// the object's +0x4C).
     pub velocity: Vec3,
+    /// Its mass, kg (its physics' mass, the object's vtable +0x60 in
+    /// 0x822BCDC8), for [`carry_scale`].
+    pub mass: f32,
+}
+
+/// What a pilot's every stick but its turn is scaled by while it carries
+/// a load of `mass` kg (the mind's +0xC4): 0.8 less 0.2 x the load's
+/// tonnes, at most one tonne counted. From the 360 code: 0x822BCDC8 sets
+/// it (1 with no load) and 0x822D3288, 0x822D3438, 0x822D34D8,
+/// 0x822D3798 and 0x822D4848 multiply their lift, ahead and across by it
+/// when the mind carries (+0xD0 flag 0x40); 0x822D39F0 divides the
+/// distance it starts slowing in by it.
+pub fn carry_scale(mass: f32) -> f32 {
+    0.8 - 0.2 * (mass * 0.001).min(1.0)
 }
 
 /// Where a careless drop reckons `load` lands for a point at `target`'s
@@ -333,6 +349,7 @@ impl HeliPilot {
             steering: 0.0,
             blocked: 0.0,
             swept: None,
+            carry: 1.0,
             airborne: false,
             load: None,
             attack_part: 0,
@@ -450,6 +467,7 @@ impl HeliPilot {
         self.heading = heading;
         // With a load its height is the load's underside's (+0x10).
         self.height = at.y - self.load.map_or(0.0, |l| l.below);
+        self.carry = self.load.map_or(1.0, |l| carry_scale(l.mass));
         self.along = Vec3::new(
             velocity.dot(turn * Vec3::X),
             velocity.dot(turn * Vec3::Y),
@@ -473,7 +491,7 @@ impl HeliPilot {
         }
         let e = want - self.height;
         let rose = (want - self.last_height) - e;
-        self.stick.lift = unit(-rose * 25.0 + e * 0.5);
+        self.stick.lift = unit(-rose * 25.0 + e * 0.5) * self.carry;
     }
 
     /// Turns towards `heading` (0x822D3370): 10 x the turn still to go
@@ -487,14 +505,14 @@ impl HeliPilot {
     /// Works towards `speed` ahead, m/s (0x822D3438): 2 x the speed still
     /// to go.
     pub fn hold_ahead(&mut self, speed: f32) {
-        self.stick.ahead = unit((speed - self.along.z) * 2.0);
+        self.stick.ahead = unit((speed - self.along.z) * 2.0) * self.carry;
     }
 
     /// Works towards `speed` along its own +x (its left), m/s
     /// (0x822D34D8): a slide right of -5 x the speed still to go (its smoothing, flag 0x02 of +0xD0, left off as
     /// a fresh pilot has it).
     pub fn hold_across(&mut self, speed: f32) {
-        self.stick.right = unit((speed - self.along.x) * -5.0);
+        self.stick.right = unit((speed - self.along.x) * -5.0) * self.carry;
     }
 
     /// Hovers at `height` (0x822D35A0), over the ground if `over_ground`,
@@ -538,7 +556,8 @@ impl HeliPilot {
         if gap < 0.5 {
             return self.hover(target.y, false);
         }
-        let reach = self.fastest.0;
+        // With a load it starts slowing further out (0x822D39F0).
+        let reach = self.fastest.0 / self.carry;
         let haste = if gap >= reach {
             haste
         } else {
@@ -557,7 +576,7 @@ impl HeliPilot {
         let (ahead, across, up) = self.velocity_along(haste, d);
         self.hold_ahead(ahead);
         self.hold_across(across);
-        self.stick.lift = unit((up - self.along.y) * 2.0);
+        self.stick.lift = unit((up - self.along.y) * 2.0) * self.carry;
         self.stick
     }
 
@@ -908,7 +927,7 @@ impl HeliPilot {
             -(s + 0.1).min(0.5)
         } else {
             -1.0
-        };
+        } * self.carry;
         self.stick
     }
 
@@ -1077,6 +1096,40 @@ mod tests {
 
     fn pilot() -> HeliPilot {
         HeliPilot::new(PilotTuning::DEFAULT, &FlightTuning::DEFAULT)
+    }
+
+    // 0x822BCDC8: 0.8 less 0.2 x the load's tonnes, one at most; the
+    // sticks it sends but its turn are scaled by it while it carries, and
+    // it starts slowing further out (0x822D39F0).
+    #[test]
+    fn a_loaded_pilot_scales_its_sticks_by_its_load() {
+        assert!((carry_scale(0.0) - 0.8).abs() < 1e-6);
+        assert!((carry_scale(150.0) - 0.77).abs() < 1e-6);
+        assert!((carry_scale(1000.0) - 0.6).abs() < 1e-6);
+        assert!((carry_scale(5000.0) - 0.6).abs() < 1e-6);
+        let stick = |mass: Option<f32>| {
+            let mut p = pilot();
+            p.load = mass.map(|mass| Slung {
+                at: Vec3::new(0.0, 40.0, 0.0),
+                below: 5.0,
+                under: true,
+                velocity: Vec3::ZERO,
+                mass,
+            });
+            p.sense(
+                Vec3::new(0.0, 45.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                Some(0.0),
+                1.0 / 30.0,
+            );
+            p.fly_to(Vec3::new(0.0, 80.0, 500.0), 1.0, false)
+        };
+        let (free, loaded) = (stick(None), stick(Some(1000.0)));
+        assert_eq!(free.lift, 1.0);
+        assert_eq!(free.ahead, 1.0);
+        assert!((loaded.lift - 0.6).abs() < 1e-6, "{loaded:?}");
+        assert!((loaded.ahead - 0.6).abs() < 1e-6, "{loaded:?}");
     }
 
     // 0x822AEDB8: move until it has a target and a point, circle the
@@ -1348,6 +1401,7 @@ mod tests {
             below: 5.0,
             under: true,
             velocity: Vec3::ZERO,
+            mass: 150.0,
         });
         p.sense(
             Vec3::new(0.0, 5.3, 0.0),
@@ -1393,6 +1447,7 @@ mod tests {
             below: 5.0,
             under: true,
             velocity: Vec3::ZERO,
+            mass: 150.0,
         });
         p.sense(
             Vec3::new(0.0, 20.0, 0.0),
@@ -1423,6 +1478,7 @@ mod tests {
                 below,
                 under: true,
                 velocity: v,
+                mass: 150.0,
             });
             p.sense(
                 Vec3::new(x, y, 0.0),

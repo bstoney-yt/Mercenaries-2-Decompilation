@@ -200,6 +200,10 @@ fn fly(spec: &VehicleSpec, load: Load, careless: bool, lower: f32) {
             below: at.y - (load_at.y - under),
             under: (load_at - at).with_y(0.0).length() < 2.0,
             velocity: v,
+            mass: match load {
+                Load::Vehicle(c) => c.mass,
+                _ => 150.0,
+            },
         });
         pilot.airborne = p.helicopter_airborne(vid).unwrap_or(true);
         pilot.sense(at, turn, v, ground, DT);

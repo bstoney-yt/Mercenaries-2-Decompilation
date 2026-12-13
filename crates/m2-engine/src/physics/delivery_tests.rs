@@ -151,20 +151,20 @@ fn fly(cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
         Crate(DebrisId),
         Vehicle(VehicleId),
     }
-    let (hung, under) = match cargo {
+    let (hung, under, mass) = match cargo {
         Cargo::Crate => {
             let piece = LoosePiece::block(None, Vec3::ZERO, crate_half, 150.0);
             let at = hook - Vec3::Y * (crate_half.y + 0.4);
             let d = p.add_prop_body(&piece, Mat4::from_translation(at), false);
             assert!(p.cable_attach_debris(cable, d, Vec3::Y * crate_half.y));
-            (Hung::Crate(d), crate_half.y)
+            (Hung::Crate(d), crate_half.y, 150.0)
         }
         Cargo::Vehicle => {
             let car = m151();
             let at = hook - Vec3::Y * (car.hull.1.y + 0.4);
             let v = p.add_vehicle_turned(&car, at, Quat::IDENTITY);
             assert!(p.cable_attach(cable, v, Vec3::Y * car.hull.1.y));
-            (Hung::Vehicle(v), 0.0)
+            (Hung::Vehicle(v), 0.0, car.mass)
         }
     };
     // Let it settle, the load lying on the ground when it starts there.
@@ -190,6 +190,7 @@ fn fly(cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
             below: at.y - (load_at.y - under),
             under: (load_at - at).with_y(0.0).length() < 2.0,
             velocity: v,
+            mass,
         };
         pilot.load = Some(load);
         pilot.airborne = p.helicopter_airborne(heli).unwrap_or(true);

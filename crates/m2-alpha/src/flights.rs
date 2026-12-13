@@ -1224,6 +1224,7 @@ impl Flights {
                 below: f.at.y - under,
                 under: true,
                 velocity: Vec3::ZERO,
+                mass: self.load_mass(l, vehicles),
             }
         });
         let id = match f.body {
@@ -1817,6 +1818,18 @@ impl Flights {
     }
 
     /// A load's box (model space), if its model has loaded.
+    /// Load `l`'s mass, kg: a vehicle's, or a crate's template weight
+    /// (none known: 0, its pilot's sticks scaled as for the lightest).
+    fn load_mass(&self, l: &Load, vehicles: &[ParkedVehicle]) -> f32 {
+        match l.model {
+            Some(_) => l.weight.map_or(0.0, |(kg, _)| kg),
+            None => vehicles
+                .iter()
+                .find(|v| v.guid == Some(l.guid))
+                .map_or(0.0, |v| v.spec.mass),
+        }
+    }
+
     fn load_box(&self, l: &Load, vehicles: &[ParkedVehicle]) -> Option<(Vec3, Vec3)> {
         match l.model {
             Some(m) => self.models.get(&m)?.as_ref().map(|m| m.gpu.bounds),
