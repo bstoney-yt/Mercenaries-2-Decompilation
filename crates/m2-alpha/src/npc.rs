@@ -3745,7 +3745,9 @@ impl Npc {
             self.ground = Vec2::ZERO;
             self.pace_now = on_foot::Pace::Still;
         } else {
-            physics.move_character(&mut self.character, wanted, None, dt);
+            fight_time::time(fight_time::WALK_CHARACTER, || {
+                physics.move_character(&mut self.character, wanted, None, dt);
+            });
         }
         let now = self.character.position;
         // Off an edge and down again: the fall hurts as hers does. Held
@@ -3773,8 +3775,11 @@ impl Npc {
         };
         // In it already, they walk out, not further in (stood up from a
         // swim, they went back out of their depth and swam again).
-        let deeper = deep(before) && now.y < before.y - 0.01;
-        if deep(now) && (!deep(before) || deeper) {
+        let back = fight_time::time(fight_time::WALK_WATER, || {
+            let deeper = deep(before) && now.y < before.y - 0.01;
+            deep(now) && (!deep(before) || deeper)
+        });
+        if back {
             self.character.position = before;
             self.character.velocity = Vec3::ZERO;
         }
@@ -6190,7 +6195,7 @@ pub mod fight_time {
     use std::time::{Duration, Instant};
 
     /// The parts timed.
-    pub const PARTS: [&str; 10] = [
+    pub const PARTS: [&str; 12] = [
         "fight (whole)",
         "steer",
         "move",
@@ -6201,6 +6206,8 @@ pub mod fight_time {
         "walk (whole)",
         "walk move",
         "walk stall",
+        "walk: character move",
+        "walk: water check",
     ];
     pub const FIGHT: usize = 0;
     pub const STEER: usize = 1;
@@ -6212,6 +6219,8 @@ pub mod fight_time {
     pub const WALK: usize = 7;
     pub const WALK_MOVE: usize = 8;
     pub const WALK_STALL: usize = 9;
+    pub const WALK_CHARACTER: usize = 10;
+    pub const WALK_WATER: usize = 11;
 
     /// Why a person walked this tick rather than fight: kinds counted.
     pub const REASONS: [&str; 9] = [
@@ -6227,8 +6236,8 @@ pub mod fight_time {
     ];
 
     thread_local! {
-        static SPENT: RefCell<([Duration; 10], [u64; 10])> =
-            const { RefCell::new(([Duration::ZERO; 10], [0; 10])) };
+        static SPENT: RefCell<([Duration; 12], [u64; 12])> =
+            const { RefCell::new(([Duration::ZERO; 12], [0; 12])) };
         /// Walk ticks by [`REASONS`], and those of soldiers.
         static WALKED: RefCell<([u64; 9], u64)> = const { RefCell::new(([0; 9], 0)) };
         /// Fight ticks, and those in which he pushed to move.
@@ -6291,6 +6300,10 @@ pub mod fight_time {
             })
             .collect();
         parts.push(format!("{moving} of {ticks} fight ticks moving"));
+        let (rest, full) = m2_engine::physics::take_character_moves();
+        parts.push(format!(
+            "character moves: {rest} kept at rest, {full} moved"
+        ));
         let (why, soldiers) = WALKED.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let why: Vec<String> = REASONS
             .iter()

@@ -10668,8 +10668,10 @@ impl Physics {
         {
             character.velocity = Vec3::ZERO;
             character.wall = None;
+            CHARACTER_MOVES.with(|c| c.set((c.get().0 + 1, c.get().1)));
             return;
         }
+        CHARACTER_MOVES.with(|c| c.set((c.get().0, c.get().1 + 1)));
         let desired = Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt);
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
         let mut hits: Vec<(r::ColliderHandle, Vec3, Vec3)> = Vec::new();
@@ -10775,6 +10777,18 @@ impl Physics {
             .cast_ray_and_get_normal(&ray, character.height * 1.5, true)?;
         (hit.normal.y >= WALL_NORMAL_Y).then_some(hit.time_of_impact)
     }
+}
+
+thread_local! {
+    /// Characters' moves since last taken: kept at rest without a move,
+    /// and moved ([`Physics::move_character`]). Measuring only.
+    static CHARACTER_MOVES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// [`Physics::move_character`]'s calls since last asked: those kept at
+/// rest without a move, and those moved. Measuring only.
+pub fn take_character_moves() -> (u64, u64) {
+    CHARACTER_MOVES.with(|c| c.replace((0, 0)))
 }
 
 /// Slower than this, m/s, a character standing still is at rest
