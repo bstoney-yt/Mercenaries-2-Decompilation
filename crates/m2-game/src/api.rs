@@ -1449,6 +1449,10 @@ pub struct ScriptWorld {
     /// The objects by name ([`ScriptWorld::by_name`]), read at a labels
     /// generation and object count.
     names: std::cell::RefCell<Option<NameIndex>>,
+    /// The labels generation and object count at which every object's
+    /// template `Distance` was last looked up ([`update_hibernation`]
+    /// (Self::update_hibernation)): only a newcomer lacks one.
+    distances_read: Option<(u64, usize)>,
     /// Each object's mass as its physics reports it, kg
     /// (`Object.GetMass`), as the game last said: its vehicles'.
     pub masses: HashMap<u32, f32>,
@@ -2413,8 +2417,16 @@ impl ScriptWorld {
         };
         let (at, riding) = (Vec3::from(her.position), her.vehicle);
         // Each object's template `Distance`, looked up once: the template
-        // it was placed as, else the one it is named after.
-        if !self.template_hibernation.is_empty() || !self.placed_hibernation.is_empty() {
+        // it was placed as, else the one it is named after. Only objects
+        // that came since the last look-up lack one: with none come
+        // (whatever comes moves the labels generation or the count), the
+        // pass over every object is skipped (85,500 on ChiCon002: 0.5 ms
+        // a tick).
+        let stamp = (self.labels_generation, self.objects.len());
+        if (!self.template_hibernation.is_empty() || !self.placed_hibernation.is_empty())
+            && self.distances_read != Some(stamp)
+        {
+            self.distances_read = Some(stamp);
             for (g, o) in &mut self.objects {
                 if o.template_distance.is_none() {
                     let name = self.placed_as.get(g).unwrap_or(&o.name);
@@ -7646,6 +7658,25 @@ mod tests {
         w.unready.clear();
         w.update_hibernation();
         assert!(w.is_awake(50));
+    }
+
+    // The pass over every object for its template `Distance` runs only
+    // once something has come since the last: a newcomer still gets its
+    // own, whether it came through `insert` or straight into the map.
+    #[test]
+    fn a_newcomer_gets_its_template_distance_after_a_quiet_update() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        w.template_hibernation.insert("tower".into(), 250);
+        w.template_hibernation.insert("mill".into(), 40);
+        w.update_hibernation();
+        w.update_hibernation();
+        w.insert(80, Object::new("Tower", [0.0; 3]));
+        w.update_hibernation();
+        assert_eq!(w.objects[&80].hibernation_distance(), 250.0);
+        w.objects.insert(81, Object::new("Mill", [0.0; 3]));
+        w.update_hibernation();
+        assert_eq!(w.objects[&81].hibernation_distance(), 40.0);
     }
 
     // The 360 looks the record up per object: a placed object's own
