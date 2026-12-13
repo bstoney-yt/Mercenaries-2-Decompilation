@@ -1522,7 +1522,7 @@ and the `STILL` standing test, all on `main`.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
-- Rotor blur disc and bare blades both always drawn: the 360's `Rotor` track shows the blur over 0.3 of rotor speed and the blades under 0.9 (0x8239FC68); which of `vehicle::MAIN_ROTOR`'s two nodes is the blur is unverified.
+- Scripted flights' rotors (`flights.rs`) turn at a fixed rate with blur and blades both drawn; the helicopters in the world follow the 360's rotor speed and show the blur over 0.3 and the blades under 0.9 (0x8239FC68).
 - Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - #680 crate lift onto a truck bed.

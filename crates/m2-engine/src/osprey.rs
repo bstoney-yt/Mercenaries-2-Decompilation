@@ -194,6 +194,7 @@ pub fn flight() -> (CpuModel, Vec<Mat4>, Vec<m2_assets::vehicle::Rotor>) {
             nodes: (0..NODES as u16)
                 .filter(|&i| r.nodes[usize::from(i)])
                 .collect(),
+            blur: Vec::new(),
             centre: r.centre.to_array(),
             axis: r.axis.to_array(),
         })
@@ -229,6 +230,7 @@ fn rotor_specs(rest: &[Mat4]) -> Vec<RotorSpec> {
         .into_iter()
         .map(|(node, axis)| RotorSpec {
             nodes: (0..NODES as u16).map(|i| i == node).collect(),
+            blur: vec![false; NODES],
             centre: rest[usize::from(node)].w_axis.truncate(),
             axis,
         })

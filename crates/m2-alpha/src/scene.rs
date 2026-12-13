@@ -4496,6 +4496,9 @@ impl Scene {
                     m2_engine::fake_wheel::pose(&v.spec, fake, &mut nodes);
                 }
                 v.spec.spin_rotors(&mut nodes, v.rolled);
+                if let Some(speed) = world.physics.rotor_speed(id) {
+                    v.spec.show_rotors(&mut nodes, speed);
+                }
                 if !v.spec.tilts.is_empty() {
                     let speed = world.physics.vehicle_rolling(id);
                     v.spec
