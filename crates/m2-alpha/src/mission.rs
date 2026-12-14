@@ -4294,6 +4294,13 @@ impl MissionLink {
                 mission.place(g, at.to_array(), yaw);
                 mission.set_bounds(g, lo.to_array(), hi.to_array());
             }
+            // What was knocked loose whole is where it went, for the
+            // scripts that watch it (`Goal`'s ball entering `LR_Goal`).
+            if let Some(world) = game.scene.world.as_ref() {
+                for (g, at, yaw) in game.scene.props.loose_places(&world.physics) {
+                    mission.place(g, at.to_array(), yaw);
+                }
+            }
             // The part states the props destroyed went to, for their
             // scripts' `OnStateChange` (a tree burnt down burns its
             // leaves), each with its machine: its part's node's name
