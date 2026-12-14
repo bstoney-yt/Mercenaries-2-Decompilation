@@ -501,6 +501,10 @@ struct Store {
     serial: u16,
     /// Events made so far, for their order.
     made: u64,
+    /// The objects an `ObjectDeath` check has found dead, at an update
+    /// before this one: dead before an event made since, which they never
+    /// fire.
+    seen_dead: BTreeSet<u32>,
     pending: Vec<Pending>,
     /// The pending events' values, by id ([`Live`]): a table of the
     /// scripts' state, made as the library is installed.
@@ -1091,6 +1095,8 @@ impl Events {
             let counted = std::time::Instant::now();
             let deaths = world.death_epoch();
             crate::tick_phases::add("events: death count", counted.elapsed());
+            let seen_dead = std::mem::take(&mut s.seen_dead);
+            let mut found_dead: Vec<u32> = Vec::new();
             // Each kind's checks, timed apart ([`crate::tick_phases`]).
             let mut lap: (std::time::Instant, Option<&'static str>) =
                 (std::time::Instant::now(), None);
@@ -1207,20 +1213,34 @@ impl Events {
                     // Fires for each object as the condition starts to
                     // hold for it; once only, unless persistent.
                     Check::Each(members) => {
-                        // A death over a label (alone or a filter's) counts
-                        // those dying from when it was made: who of the
-                        // label lay dead at its first check doesn't fire it
-                        // (playtest 5: the villa's wave objective, 10 of
-                        // label `VZ`, was met at once by the VZ she had
-                        // killed before). Objects named one by one still
-                        // fire, dead already or not.
+                        // A death counts from when the event was made: who
+                        // lay dead before then doesn't fire it. From the 360
+                        // code: `ObjectDeath` is tested only as a death
+                        // message comes (`EvDeath_Test` 0x823516B8), so one
+                        // dead before it was made never fires it. Here: the
+                        // dead at its first check of a label (playtest 5:
+                        // the villa's wave objective, 10 of label `VZ`, was
+                        // met at once by the VZ she had killed before), and
+                        // those named one by one that an earlier update
+                        // already found dead (ChiCon051: an outpost's
+                        // rusher dead of a fall was taken off by his death
+                        // event the moment he was sent again, every second,
+                        // so no live one ever was; the 360's waits out its
+                        // 20 s and blacklists him). Inferred: one named who
+                        // died after the last update, the event made
+                        // between, still fires (the port can't tell when).
                         if !p.checked && p.kind == "ObjectDeath" {
                             let labelled = by_label(&h.params, world);
                             p.held_by = members
                                 .iter()
-                                .filter(|m| m.1 && labelled.contains(&m.0))
+                                .filter(|m| {
+                                    m.1 && (labelled.contains(&m.0) || seen_dead.contains(&m.0))
+                                })
                                 .map(|m| m.0)
                                 .collect();
+                        }
+                        if p.kind == "ObjectDeath" {
+                            found_dead.extend(members.iter().filter(|m| m.1).map(|m| m.0));
                         }
                         p.checked = true;
                         let mut rising = Vec::new();
@@ -1348,6 +1368,8 @@ impl Events {
                 crate::tick_phases::add(k, lap.0.elapsed());
             }
             s.pending = keep;
+            s.seen_dead = seen_dead;
+            s.seen_dead.extend(found_dead);
             // Those that fired keep their values until they have run
             // ([`fire`]).
             let gone: Vec<u32> = if s.pending.len() == before.len() {
@@ -1376,6 +1398,45 @@ impl Events {
     }
 }
 
+thread_local! {
+    /// The event whose callback is running, named with its parameters,
+    /// for the log (who cancelled a contract from a callback).
+    static FIRING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The event whose callback is running now, as the log names it:
+/// `Event.<kind> #<id> on {key=value, ...}`.
+pub fn firing() -> Option<String> {
+    FIRING.with(|c| c.borrow().clone())
+}
+
+/// An event's parameters as the log shows them: its numbers in hex, as
+/// guids are written elsewhere, the first eight pairs.
+fn params_text(params: &Table) -> String {
+    let show = |v: &Value| match v {
+        Value::Integer(n) => format!("{n:#x}"),
+        Value::Number(n) if n.fract() == 0.0 && n.abs() < 4.3e9 => format!("{:#x}", *n as i64),
+        Value::Number(n) => format!("{n}"),
+        Value::String(s) => format!("{:?}", s.to_string_lossy()),
+        Value::Boolean(b) => b.to_string(),
+        Value::Table(_) => "{..}".into(),
+        Value::Nil => "nil".into(),
+        _ => "?".into(),
+    };
+    let pairs: Vec<String> = params
+        .clone()
+        .pairs::<Value, Value>()
+        .filter_map(Result::ok)
+        .take(8)
+        .map(|(k, v)| match k {
+            Value::Integer(i) => format!("{i}={}", show(&v)),
+            Value::String(k) => format!("{}={}", k.to_string_lossy(), show(&v)),
+            k => format!("{}={}", show(&k), show(&v)),
+        })
+        .collect();
+    format!("{{{}}}", pairs.join(", "))
+}
+
 /// An event that fired: its id, kind, and the values to pass after its
 /// data. Its callback and data are read from the scripts' table as it
 /// runs, not held meanwhile.
@@ -1399,12 +1460,16 @@ fn fire(store: &RefCell<Store>, fired: Vec<Fired>) -> Vec<EventError> {
         let Some(Live {
             callback: Value::Function(f),
             data,
-            ..
+            params,
         }) = live
         else {
             continue;
         };
-        if let Err(error) = call(&f, data.as_ref(), extra) {
+        let what = format!("Event.{kind} #{id} on {}", params_text(&params));
+        let before = FIRING.with(|c| c.replace(Some(what)));
+        let result = call(&f, data.as_ref(), extra);
+        FIRING.with(|c| c.replace(before));
+        if let Err(error) = result {
             errors.push(EventError { kind, error });
         }
     }
@@ -2685,6 +2750,36 @@ mod tests {
         assert!(events.is_empty());
     }
 
+    // A contract cancelled from a watcher's callback logs the watcher
+    // (OilCon020's goods check showed as one bare frame).
+    #[test]
+    fn a_callback_knows_which_event_it_runs_for() {
+        let (host, events) = setup();
+        let seen = Rc::new(RefCell::new(None));
+        let s = seen.clone();
+        host.lua()
+            .globals()
+            .set(
+                "who",
+                host.lua()
+                    .create_function(move |_, ()| {
+                        *s.borrow_mut() = firing();
+                        Ok(())
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        host.lua()
+            .load("Event.Create(Event.TimerRelative, { 2 }, function() who() end)")
+            .exec()
+            .unwrap();
+        events.update(3.0, &TestWorld::default());
+        let seen = seen.borrow().clone().unwrap();
+        assert!(seen.starts_with("Event.TimerRelative #"), "{seen}");
+        assert!(seen.ends_with("on {1=0x2}"), "{seen}");
+        assert_eq!(firing(), None);
+    }
+
     #[test]
     fn gui_updates_pass_the_time_since_the_last() {
         // The support manager's `SupportTimer` adds them up for a
@@ -3040,6 +3135,38 @@ mod tests {
         let mut got = log(&host);
         got.sort();
         assert_eq!(got, ["dead 1 8 nil nil", "dead 3 7 nil 1"]);
+    }
+
+    #[test]
+    fn a_death_seen_before_the_event_was_made_never_fires_it() {
+        // ChiCon051: an outpost's rusher dies of a fall and his death
+        // event takes him off; sent again, his new event must not fire at
+        // once (from the 360 code: tested only on a death message), so the
+        // outpost waits out its 20 s and blacklists him.
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                r#"Event.Create(Event.ObjectDeath, { 4 },
+                    function(g) table.insert(log, "first " .. tostring(gid(g))) end)"#,
+            )
+            .exec()
+            .unwrap();
+        let world = TestWorld {
+            dead: vec![4],
+            ..TestWorld::default()
+        };
+        events.update(0.1, &world);
+        assert_eq!(log(&host), ["first 4"]);
+        host.lua()
+            .load(
+                r#"Event.Create(Event.ObjectDeath, { 4 },
+                    function(g) table.insert(log, "again " .. tostring(gid(g))) end)"#,
+            )
+            .exec()
+            .unwrap();
+        events.update(0.1, &world);
+        events.update(0.1, &world);
+        assert_eq!(log(&host), ["first 4"]);
     }
 
     #[test]

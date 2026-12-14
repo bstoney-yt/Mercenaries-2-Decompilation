@@ -4,19 +4,22 @@
 //!
 //! ```text
 //! cargo run -p m2-game --example outpost -- <vz.wad> <contract> <capture point>
-//!     [--soldier <template>] [--count n] [--seconds n] [--walk s]
+//!     [--soldier <template>] [--count n] [--seconds n] [--walk s] [--off m]
 //! ```
 //!
 //! The story is skipped to `<contract>` (`OilCon050`) as `m2-alpha
 //! --skip-to` does. Once its capture point (`OilJob001_CapturePt1`) is in
 //! the world she is put on it, and `--count` soldiers of `--soldier`
-//! (default `OC Soldier`, 4) are made 20 m from it, as a landed delivery's
+//! (default `OC Soldier`, 4) are made `--off` m (default 20) from it, as a landed delivery's
 //! riders stand once out. The game's side of the scripts' orders is played
 //! as the alpha plays it: a soldier the outpost sends to its point
 //! (`Ai.Goal MoveTo`, `Outpost.IssueCommand`) is there `--walk` seconds
 //! later (default 4) and its goal is done (`Mission::arrived`, the alpha's
 //! route end). An outpost's health is how many rushers it takes
 //! (`HealthChange` -1 each): AllCon052's takes 6, so `--count 8` there.
+//! With `--falls n` the first `n` soldiers sent die on the way (as one of
+//! ChiCon051's second delivery fell from the roof it landed on): the
+//! outpost must then send the others.
 //!
 //! One line per order and goal done, then `RESULT PASS` once the outpost
 //! is captured (`Outpost.Captured` deletes it, and the objective's
@@ -49,8 +52,9 @@ fn run(args: &[String]) -> Result<bool> {
     let [wad, contract, point, rest @ ..] = args else {
         return Err("usage: outpost <vz.wad> <contract> <capture point> [options]".into());
     };
-    let (mut soldier, mut count, mut seconds, mut walk) =
-        ("OC Soldier".to_owned(), 4usize, 300.0f64, 4.0f64);
+    let (mut soldier, mut count, mut seconds, mut walk, mut off) =
+        ("OC Soldier".to_owned(), 4usize, 300.0f64, 4.0f64, 20.0f64);
+    let mut falls = 0usize;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{a} needs a value"));
@@ -59,6 +63,8 @@ fn run(args: &[String]) -> Result<bool> {
             "--count" => count = value()?.parse()?,
             "--seconds" => seconds = value()?.parse()?,
             "--walk" => walk = value()?.parse()?,
+            "--off" => off = value()?.parse()?,
+            "--falls" => falls = value()?.parse()?,
             _ => return Err(format!("unknown option {a}").into()),
         }
     }
@@ -100,8 +106,8 @@ fn run(args: &[String]) -> Result<bool> {
                     "local out = {{}}
                     for k = 1, {count} do
                         local a = 6.2832 * k / {count}
-                        out[k] = Pg.Spawn({soldier:?}, {x} + 20 * math.cos(a), {y},
-                            {z} + 20 * math.sin(a), 0)
+                        out[k] = Pg.Spawn({soldier:?}, {x} + {off} * math.cos(a), {y},
+                            {z} + {off} * math.sin(a), 0)
                     end
                     return out",
                     x = at[0],
@@ -113,7 +119,7 @@ fn run(args: &[String]) -> Result<bool> {
                 .filter_map(m2_game::events::as_guid)
                 .collect();
             println!(
-                "t={now:.1} {point} at {at:.1?}: she stands on it; {} {soldier} made 20 m off",
+                "t={now:.1} {point} at {at:.1?}: she stands on it; {} {soldier} made {off} m off",
                 made.len()
             );
             if made.is_empty() {
@@ -136,6 +142,21 @@ fn run(args: &[String]) -> Result<bool> {
                         .get(&to)
                         .map(|o| *o.position);
                     println!("t={now:.1} {guid:#x} sent to {to:#x} ({goal})");
+                    if mission
+                        .world()
+                        .borrow()
+                        .objects
+                        .get(&guid)
+                        .is_some_and(|o| !o.alive)
+                    {
+                        continue;
+                    }
+                    if falls > 0 {
+                        falls -= 1;
+                        mission.kill(guid);
+                        println!("t={now:.1} {guid:#x} dies of a fall on the way");
+                        continue;
+                    }
                     if let Some(to_at) = to_at {
                         walking.retain(|w| w.0 != guid);
                         walking.push((guid, now + walk, to_at));

@@ -87,8 +87,8 @@
 //! and a vehicle's round its hull, turret and gun. A loose piece's is its
 //! own (whether the 360's pieces are bodies of the broken entity or
 //! entities of their own isn't traced). Stand-ins: the search runs to its end at once
-//! (the 360's manager spreads searches over frames, 8 steps a frame
-//! within 1.5 ms); the way followed is the straight lines between its
+//! (the 360's manager spreads searches over frames, each search 8 steps
+//! a millisecond of its 1.5 ms left, shared, and 2 more); the way followed is the straight lines between its
 //! nodes (the 360 follows Hermite curves through them, 0x8216D818, with
 //! 0.7 of the lookahead); the 360's ground-snap's water check
 //! (0x821D28D8) is not made.

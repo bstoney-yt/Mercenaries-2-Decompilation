@@ -121,9 +121,8 @@ pub const IDLE_NUDGE: f32 = 0.5;
 pub struct Slung {
     /// Where the load is.
     pub at: Vec3,
-    /// How far its underside hangs under the helicopter's origin, m (the
-    /// 360: its hook's offset plus 0.75 of the load's largest side,
-    /// 0x822BCDC8).
+    /// How far its underside hangs under the helicopter's origin as the
+    /// pilot reckons it, m ([`slung_below`]).
     pub below: f32,
     /// It hangs under the helicopter: within 2 m of it across, and the
     /// hook within 4 m of where it should be (0x822BCDC8's flag 0x04).
@@ -134,6 +133,23 @@ pub struct Slung {
     /// Its mass, kg (its physics' mass, the object's vtable +0x60 in
     /// 0x822BCDC8), for [`carry_scale`].
     pub mass: f32,
+}
+
+/// Of a slung load's largest side, the share the pilot reckons it hangs
+/// under its cable's end (0x822BCDC8 with 0x820CAF1C: 0.75).
+pub const LOAD_SPAN: f32 = 0.75;
+
+/// How far under the helicopter's origin its pilot reckons a slung load's
+/// underside hangs, m: its winch's whole `Length` (the winch's +0x15C,
+/// 0x821952E8 sets it from the template; not the cable paid out) plus
+/// [`LOAD_SPAN`] of the largest side of the load's bounds (`size`, the
+/// load's parts' bounds, 0x82182FF8). From the 360 code: 0x822BCDC8 sets
+/// the mind's +0x10, the height its delivery brings over the drop point
+/// (0x822D39F0) and its clearance is taken from, to the helicopter's
+/// height less this. A reckoning, not where the load is: a load hooked at
+/// its top comes over the point that much higher.
+pub fn slung_below(winch_length: f32, size: Vec3) -> f32 {
+    winch_length + LOAD_SPAN * size.max_element()
 }
 
 /// What a pilot's every stick but its turn is scaled by while it carries
@@ -724,7 +740,7 @@ impl HeliPilot {
                 box_,
                 self.tuning.min_altitude,
                 self.tuning.landing_slope,
-                self.tuning.outer_height.max(1.5),
+                self.tuning.landing_outer(|_| None),
             ));
         }
         let Some(s) = search.as_mut() else {
@@ -1091,6 +1107,14 @@ impl HeliPilot {
 
 #[cfg(test)]
 mod tests {
+    // 0x822BCDC8: a 5 m winch and a car 4.4 m long, 1.6 m high: its
+    // underside reckoned 5 + 0.75 x 4.4 = 8.3 m under the helicopter.
+    #[test]
+    fn a_slung_load_is_reckoned_by_its_winch_and_largest_side() {
+        let below = slung_below(5.0, Vec3::new(1.9, 1.6, 4.4));
+        assert!((below - 8.3).abs() < 1e-5, "{below}");
+    }
+
     use super::*;
 
     // Idle (0x822AF0E0): nothing but a lift of -1, or 5.0 when the rotor

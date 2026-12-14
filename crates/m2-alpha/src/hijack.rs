@@ -793,6 +793,7 @@ impl Hijacks {
                 Err(TryRecvError::Disconnected) => self.state = State::Failed,
             }
         }
+        game.hijack_near = None;
         if !matches!(self.state, State::Ready(_)) {
             drain(input);
             return;
@@ -810,6 +811,7 @@ impl Hijacks {
         } else {
             drain(input);
             self.near = self.find(game);
+            game.hijack_near = self.near.as_ref().map(|c| c.vehicle);
             // In reach, the crewman's model is asked for: it takes some
             // seconds to come in, and he is drawn once it has.
             if let Some(c) = &self.near {
@@ -3259,6 +3261,9 @@ fn find_seat(
     let v = scene.vehicles.get(i)?;
     let (model, marker) = (v.spec.model, v.spec.seat);
     let label = v.spec.label.to_ascii_lowercase();
+    // From the 360 code: an enclosed seat (`IsRiderInvisible`, an APC's)
+    // hides its rider ([`m2_engine::seats::VehicleSeats::hides_rider`]).
+    let invisible = (v.spec.seating.as_deref()).is_some_and(|s| s.hides_rider(wanted));
     let db = &scene.world.as_ref()?.index.template_db;
     // Its own template when its label names one (`M151 Softtop (GR)`),
     // else one with seats before one without (`M151 (Base)` has none).
@@ -3397,10 +3402,10 @@ fn find_seat(
             || "none".to_owned(),
             |(of, p)| format!("{p:08x?} (of {of})")
         ),
-        if hatch {
-            "a DriverHatch: inside, she is not drawn while seated"
-        } else {
-            "no DriverHatch: she is drawn there"
+        match (invisible, hatch) {
+            (true, _) => "IsRiderInvisible: the rider is not drawn while seated",
+            (false, true) => "a DriverHatch: inside, she is not drawn while seated",
+            (false, false) => "no DriverHatch: she is drawn there",
         }
     );
     let aims = seat_aims(clips, link.map(|l| l.0), set);
@@ -3410,7 +3415,7 @@ fn find_seat(
     Some(Seat {
         clip,
         at,
-        shown: !hatch,
+        shown: !(hatch || invisible),
         set,
         steer,
         sweep,
