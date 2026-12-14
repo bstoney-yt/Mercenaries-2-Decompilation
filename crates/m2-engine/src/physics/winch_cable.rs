@@ -34,8 +34,19 @@ use super::*;
 
 /// Half a link (+0x150).
 pub const HALF_LINK: f32 = 0.08;
-/// A link's mass (0x820F98C8).
-pub const LINK_MASS: f32 = 102_400.0;
+/// A link's mass, kg.
+///
+/// From the 360 code: paying out (0x821962B8) builds each link's mass
+/// properties from 102,400 (0x820F98C8) by the inertia computer
+/// (0x8268C748), sets that inertia on its motion (+0x1C, 0x82629DC0),
+/// then sets its mass to 320 (0x82B7D818, the motion's +0x0C setter
+/// through 0x82629D80); the hook link's body info takes 320 too. The
+/// 102,400 makes a link hard to turn, not heavy. The port weighed each
+/// link 102,400 kg: seven links out dragged any helicopter down (a
+/// delivery sank to the ground where it started, VzaCon001).
+pub const LINK_MASS: f32 = 320.0;
+/// The mass a link's inertia is worked out for, kg (0x820F98C8).
+pub const LINK_INERTIA_MASS: f32 = 102_400.0;
 /// A link's radius unless the hardpoint says otherwise.
 pub const LINK_RADIUS: f32 = 0.3;
 /// Links out before cargo may be taken (0x82195E58).
@@ -94,6 +105,42 @@ impl Physics {
         self.cables.get(id.0)?.as_ref()
     }
 
+    /// What hangs from helicopter body `heli` on its cables: each link
+    /// and the cargo on the hook. Its own pilot's queries pass through
+    /// them, as through the helicopter itself.
+    ///
+    /// From the 360 code: hooking cargo (0x82195C30 -> 0x82195E58) puts
+    /// the cable's link in the cargo's collision system group (layer
+    /// 0x1b), so cable and cargo never meet. Inferred: the pilot's sweep
+    /// and clearance checks don't meet them either. A delivery from the
+    /// port that did (since crates became bodies on the cable) found its
+    /// own crate ahead of and under it at every step and never set off for
+    /// its point (VzaCon001).
+    pub(super) fn hung_from(&self, heli: r::RigidBodyHandle) -> Vec<r::RigidBodyHandle> {
+        let mut out = Vec::new();
+        for c in self.cables.iter().flatten().filter(|c| c.heli == heli) {
+            out.extend(c.links.iter().copied());
+            if let Some(j) = c.cargo.and_then(|[a, _]| self.world.impulse_joints.get(a)) {
+                let cargo = j.body1();
+                out.push(cargo);
+                // A vehicle hangs whole: its turret and gun bodies too (the
+                // 360 puts all of the cargo in the cargo's group,
+                // 0x82195E58).
+                if let Some(v) = self
+                    .vehicles
+                    .iter()
+                    .flatten()
+                    .find(|v| v.controller.chassis == cargo)
+                    && let Some(h) = &v.hinge
+                {
+                    out.push(h.body);
+                    out.extend(h.gun.as_ref().map(|g| g.body));
+                }
+            }
+        }
+        out
+    }
+
     /// Pays out `n` links at the winch (0x821962B8).
     pub fn cable_pay_out(&mut self, id: CableId, n: usize) {
         for _ in 0..n {
@@ -107,14 +154,22 @@ impl Physics {
             let at = vec3(b.position().translation) + turn * c.winch;
             let (radius, mass, heli, winch) = (c.radius, c.mass, c.heli, c.winch);
             let (below, old_top) = (c.links.last().copied(), c.top);
+            // Its mass, and the inertia of a ball of the mass its inertia
+            // is worked out for (0x821962B8: 102,400 to 320).
+            let turning = 0.4 * mass * (LINK_INERTIA_MASS / LINK_MASS) * radius * radius;
             let body = self.world.insert_body(
-                r::RigidBodyBuilder::dynamic().translation(vector(at - Vec3::Y * HALF_LINK)),
+                r::RigidBodyBuilder::dynamic()
+                    .translation(vector(at - Vec3::Y * HALF_LINK))
+                    .additional_mass_properties(r::MassProperties::new(
+                        vector(Vec3::ZERO),
+                        mass,
+                        vector(Vec3::splat(turning)),
+                    )),
             );
-            let volume = 4.0 / 3.0 * std::f32::consts::PI * radius.powi(3);
             insert_collider(
                 &mut self.world,
                 r::ColliderBuilder::ball(radius)
-                    .density(mass / volume)
+                    .density(0.0)
                     .collision_groups(r::InteractionGroups::new(
                         RUBBLE,
                         r::Group::ALL
@@ -178,6 +233,20 @@ impl Physics {
         self.cable(id).map_or(0, |c| c.links.len())
     }
 
+    /// The colliders of the links of every cable hung from one of
+    /// `helis` (bodies; [`HavokFriction`]'s one-way ground).
+    pub(super) fn cable_link_colliders(
+        &self,
+        helis: &[r::RigidBodyHandle],
+    ) -> Vec<r::ColliderHandle> {
+        (self.cables.iter().flatten())
+            .filter(|c| helis.contains(&c.heli))
+            .flat_map(|c| &c.links)
+            .filter_map(|&h| self.world.bodies.get(h))
+            .flat_map(|b| b.colliders().iter().copied())
+            .collect()
+    }
+
     /// Where the hook is: link 0 (0x82196238).
     pub fn cable_hook(&self, id: CableId) -> Option<Vec3> {
         let b = self.world.bodies.get(*self.cable(id)?.links.first()?)?;
@@ -217,6 +286,21 @@ impl Physics {
         else {
             return false;
         };
+        self.cable_attach_body(id, body, at)
+    }
+
+    /// As [`cable_attach`](Self::cable_attach), a loose body (a delivery's
+    /// crate, [`add_prop_body`](Self::add_prop_body)) hooked at `at` in its
+    /// own space. 0x82195C30 takes anything with a physics body (its
+    /// vtable +0xC0 and +0xF4), not only vehicles.
+    pub fn cable_attach_debris(&mut self, id: CableId, cargo: DebrisId, at: Vec3) -> bool {
+        let Some(body) = self.debris.get(cargo.0).copied().flatten() else {
+            return false;
+        };
+        self.cable_attach_body(id, body, at)
+    }
+
+    fn cable_attach_body(&mut self, id: CableId, body: r::RigidBodyHandle, at: Vec3) -> bool {
         self.cable_detach(id);
         let Some(&hook) = self
             .cable(id)
@@ -373,6 +457,43 @@ mod tests {
         assert_eq!(p.cargo_hang_point(VehicleId(5), Vec3::ZERO), None);
     }
 
+    // Seven links out weigh 7 x 320 kg, not 7 x 102,400 (0x821962B8).
+    #[test]
+    fn a_cable_weighs_its_links_320_kg_each() {
+        let (mut p, heli) = heli_over_ground();
+        let c = p
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, LINK_MASS)
+            .unwrap();
+        p.cable_pay_out(c, MIN_LINKS_TO_HOOK);
+        p.step(1.0 / 60.0);
+        let links = &p.cable(c).unwrap().links;
+        assert_eq!(links.len(), MIN_LINKS_TO_HOOK);
+        let kg: f32 = links
+            .iter()
+            .map(|&b| p.world.bodies.get(b).unwrap().mass())
+            .sum();
+        assert!((kg - 7.0 * 320.0).abs() < 1.0, "{kg}");
+    }
+
+    // The pilot's sweep meets the ground (the path mask, 0x822D3CB0);
+    // the old sweep, kept for others, passes it.
+    #[test]
+    fn a_pilots_sweep_meets_the_ground() {
+        let (mut p, heli) = heli_over_ground();
+        p.step(1.0 / 60.0);
+        let down = Vec3::new(0.0, -1.0, 1.0).normalize();
+        let from = Vec3::new(0.0, 10.0, 50.0);
+        let half = Vec3::splat(1.0);
+        assert!(
+            p.cast_box_pilot(from, Quat::IDENTITY, half, down, 40.0, Some(heli))
+                .is_some()
+        );
+        assert_eq!(
+            p.cast_box(from, Quat::IDENTITY, half, down, 40.0, Some(heli)),
+            None
+        );
+    }
+
     #[test]
     fn cargo_is_taken_with_seven_links_out() {
         let (mut p, heli) = heli_over_ground();
@@ -395,6 +516,76 @@ mod tests {
         // Reeled in all the way, the cargo goes with the hook link.
         p.cable_reel_in(c, 7);
         assert!(!p.cable_has_cargo(c));
+    }
+
+    // The helicopter's own queries pass what hangs from it: a sweep ahead
+    // from its box and a disc down from under it meet neither the crate on
+    // its cable nor the cable, as they would meet a crate standing there.
+    #[test]
+    fn its_own_queries_pass_the_crate_hanging_from_it() {
+        let (mut p, heli) = heli_over_ground();
+        let piece = LoosePiece::block(None, Vec3::new(0.0, 0.5, 0.0), Vec3::splat(0.5), 150.0);
+        let place = Mat4::from_translation(Vec3::new(0.0, 18.0, 0.0));
+        let crate_ = p.add_prop_body(&piece, place, false);
+        let c = p
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .unwrap();
+        p.cable_pay_out(c, 10);
+        assert!(p.cable_attach_debris(c, crate_, Vec3::new(0.0, 1.0, 0.0)));
+        // One step to settle the query pipeline; the helicopter (a car
+        // here, with no rotor) is not left to fall.
+        p.step(1.0 / 60.0);
+        let top = p.vehicle_transform(heli).unwrap().w_axis.truncate();
+        let at = p.debris_place(crate_).unwrap().w_axis.truncate();
+        assert!(top.y - at.y > 5.0, "hangs under it: {top} {at}");
+        // A tall box as the pilot sweeps it, from its middle, toward a
+        // point ahead and down past its load.
+        let way = (Vec3::new(30.0, at.y - top.y, 0.0)).normalize();
+        let half = Vec3::new(2.0, (top.y - at.y) * 0.5 + 1.0, 2.0);
+        let middle = (top + at) * 0.5;
+        let swept = p.cast_box(middle, Quat::IDENTITY, half, way, 20.0, Some(heli));
+        assert_eq!(swept, None, "the sweep met what hangs from it");
+        // Its clearance down: past the crate to the ground.
+        assert!(
+            !p.disc_meets_below(top - Vec3::Y * 1.5, top.y - at.y + 1.0, 0.5, Some(heli)),
+            "the disc met its crate"
+        );
+        // The ground under it is the ground, not its crate.
+        let ground = p.ground_under(heli, top).unwrap();
+        assert!(ground.abs() < 0.1, "{ground}");
+        // Anyone else's queries still meet the crate.
+        assert!(p.disc_meets_below(top - Vec3::Y * 1.5, top.y - at.y + 1.0, 0.5, None));
+    }
+
+    // A crate is a loose body on the cable (0x82195C30 hooks any body):
+    // it hangs under the hook, and let go it falls to the ground.
+    #[test]
+    fn a_loose_body_hangs_on_the_cable_and_falls_when_let_go() {
+        let (mut p, heli) = heli_over_ground();
+        let piece = LoosePiece::block(None, Vec3::new(0.0, 0.5, 0.0), Vec3::splat(0.5), 100.0);
+        let place = Mat4::from_translation(Vec3::new(0.0, 18.0, 0.0));
+        let crate_ = p.add_prop_body(&piece, place, false);
+        let c = p
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .unwrap();
+        p.cable_pay_out(c, 10);
+        assert!(p.cable_attach_debris(c, crate_, Vec3::new(0.0, 1.0, 0.0)));
+        assert!(!p.cable_attach_debris(c, DebrisId(99), Vec3::ZERO));
+        for _ in 0..120 {
+            p.step(1.0 / 60.0);
+        }
+        let hook = p.cable_hook(c).unwrap();
+        let at = p.debris_place(crate_).unwrap().w_axis.truncate();
+        assert!(
+            at.distance(hook) < 2.0 && at.y > 5.0,
+            "hung by the hook: {at} {hook}"
+        );
+        p.cable_detach(c);
+        for _ in 0..600 {
+            p.step(1.0 / 60.0);
+        }
+        let at = p.debris_place(crate_).unwrap().w_axis.truncate();
+        assert!(at.y < 1.0, "on the ground: {at}");
     }
 
     #[test]

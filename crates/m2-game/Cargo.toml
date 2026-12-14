@@ -16,5 +16,8 @@ miniz_oxide.workspace = true
 mlua.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+m2-render.workspace = true
+
 [lints]
 workspace = true
