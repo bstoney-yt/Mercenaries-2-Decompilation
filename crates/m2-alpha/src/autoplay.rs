@@ -8725,6 +8725,7 @@ mod tests {
             point: Vec3::new(-812.0, -20.4, -2749.0),
             id: 0,
             ground: false,
+            ledge: false,
             pose: (Vec3::new(-814.7, -21.4, -2750.9), Quat::IDENTITY),
             min: -half,
             max: half,
