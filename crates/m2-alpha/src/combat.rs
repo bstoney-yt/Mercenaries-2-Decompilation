@@ -6096,8 +6096,9 @@ impl Combat {
                 continue;
             };
             let (lo, hi) = v.spec.hull;
+            let feet = at.inverse().transform_point3(f.player.character.position);
             let local = at.inverse().transform_point3(her);
-            if !crate::npc::in_ram(local, (lo, hi)) {
+            if !crate::npc::in_ram(feet, crate::npc::capsule(&f.player.motion), (lo, hi)) {
                 continue;
             }
             let inside = local.cmpge(lo).all() && local.cmple(hi).all();
