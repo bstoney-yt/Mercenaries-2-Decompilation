@@ -232,6 +232,26 @@ const HURRY_FOR: f32 = 65.0;
 /// Racing, she drives straight at the checkpoint while she has gained on
 /// it within this long, seconds; else round what is in the way.
 const RACE_STRAIGHT_FOR: f32 = 2.0;
+/// Flying a helicopter (bot tuning, not the game's): how high she keeps
+/// over the ground under her, metres; how high over a place she comes
+/// down to within [`FLY_DESCEND`] of it (flat metres); her top speed
+/// over the ground (m/s) and how quickly she wants to close a gap (per
+/// second); the speed error a full stick answers (m/s); the height band
+/// she holds without climbing or sinking (metres); and the most she
+/// climbs to over the ground below her (the climb guard: round 38's
+/// AllCon002 Coanda climbed to 62 km with the jump key held as a brake).
+const FLY_CLEAR: f32 = 20.0;
+const FLY_OVER: f32 = 5.0;
+const FLY_DESCEND: f32 = 60.0;
+const FLY_SPEED: f32 = 30.0;
+const FLY_GAIN: f32 = 0.5;
+const FLY_STICK: f32 = 5.0;
+const FLY_BAND: f32 = 2.0;
+const FLY_CEILING: f32 = 150.0;
+/// Seated in a helicopter this long with no race to fly, she gets out
+/// (seconds): the scripts post a race's objective a tick or so after
+/// seating her (AllCon008 on the 12-14 nightly).
+const FLY_SEATED_FOR: f32 = 3.0;
 /// Aimed this long (seconds) with something in the way, she goes where she
 /// can see her target from: on rings this far out (metres), no higher or
 /// lower than she stands by more than this if she can (metres).
@@ -1238,6 +1258,11 @@ pub struct Autoplay {
     /// going for.
     boarding: Option<(usize, f32)>,
     left_rides: Vec<usize>,
+    /// The helicopter she sits in and since when ([`FLY_SEATED_FOR`]).
+    heli_seated: Option<(usize, f32)>,
+    /// The vehicle at whose door she pressed the use key, and how many of
+    /// those presses the game picked no way into it for.
+    door_refused: (usize, u32),
     /// Times she got out, seated away from the wheel ([`WRONG_SEATS`]),
     /// and the ride she got out of to go round to its wheel.
     wrong_seats: u32,
@@ -1738,8 +1763,28 @@ impl Autoplay {
         // In a helicopter she can't fly (round 38's AllCon002: boarding at
         // the HQ she got the Coanda by the tank, which climbed to 62 km):
         // out, and not that one again.
-        if let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving)
-            && game.scene.vehicles[i].spec.is_helicopter()
+        // A race she flies, though ([`Self::fly`]: AllCon008's Coanda,
+        // run on foot past its 20 s legs on the 12-14 nightly).
+        let heli = game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .filter(|&i| game.scene.vehicles[i].spec.is_helicopter());
+        let since = match (heli, self.heli_seated) {
+            (Some(i), Some((j, t))) if i == j => t,
+            (Some(i), _) => {
+                self.heli_seated = Some((i, self.clock));
+                self.clock
+            }
+            (None, _) => {
+                self.heli_seated = None;
+                self.clock
+            }
+        };
+        if let Some(i) = heli
+            && !self.racing()
+            && self.clock - since > FLY_SEATED_FOR
             && !self.leave
         {
             eprintln!(
@@ -2303,7 +2348,8 @@ impl Autoplay {
         // Her weapons put away by the scripts and a strike to call (the
         // airstrike challenge, PmcCon018: weapons off, two practice laser
         // strikes, points for the vehicles and barrels it spawns): the
-        // thickest knot of what they wait to die, within her bounds.
+        // thickest knot of what they wait to die, in calling reach of her
+        // bounds.
         // So too while her goal is held outside her bounds (the 11-27
         // checks: its marker 106 m out, she stood at the edge 540 s with
         // a practice laser in the menu and never called it).
@@ -2313,7 +2359,8 @@ impl Autoplay {
         // on PmcJob001's targets for 600 s instead of taking it again).
         if self.on_offer.is_empty()
             && self.strike_scored(game)
-            && let Some((target, at, n)) = strike_knot(&self.death_watched, &self.keep)
+            && let Some((target, at, n)) =
+                strike_knot(&self.death_watched, &self.keep, game.focus())
         {
             return Some((
                 Goal::Blast { target, at },
@@ -2602,6 +2649,17 @@ impl Autoplay {
                 .flights
                 .crates_standing()
                 .filter(|g| !self.left_shut.contains(g))
+                // Only a supply drop, something inside to take, and never
+                // a load the scripts wait to have delivered (OilCon002 on
+                // the 12-14 nightly: the UH1 set the Listening Post down
+                // 4.4 m from its point, and 2 s later she broke it open).
+                .filter(|&g| game.scene.flights.crate_leaves_any(g))
+                .filter(|&g| {
+                    !self
+                        .deliveries
+                        .iter()
+                        .any(|d| d.targets.iter().any(|t| t.0 == g))
+                })
                 .filter_map(|g| {
                     let (at, _) = game.scene.flights.crate_standing(g)?;
                     let d = at.distance(here);
@@ -2677,6 +2735,14 @@ impl Autoplay {
                         && !sunk
                         && !self.left_lying.contains(&p.key())
                         && wanted(templates, &game.combat, p)
+                        // Nor what lies under the ground (PmcCon004 on
+                        // 66b0def7: a pickup 29 m down, and her hop to it
+                        // put her under the world).
+                        && !game
+                            .scene
+                            .world
+                            .as_ref()
+                            .is_some_and(|w| buried(&w.physics, p.at))
                 })
                 .map(|p| (p.key(), p.at.distance(here)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -3575,6 +3641,69 @@ impl Autoplay {
         }
     }
 
+    /// Flying helicopter `i` to `at`, as a player does with the game's
+    /// helicopter controls (`Game`'s pad mapping, 0x824307C0): the stick,
+    /// seen from the camera, moves it ahead and across; the jump key lifts
+    /// it and the reload key lets it down. She keeps [`FLY_CLEAR`] over
+    /// the ground, comes down to [`FLY_OVER`] over the place near it, and
+    /// never climbs past [`FLY_CEILING`] over the ground. Within `arrive`
+    /// (flat) she holds where she is.
+    fn fly(&mut self, game: &Game, i: usize, at: Vec3, arrive: f32) -> Intent {
+        let (Some(id), Some(world), Some(p)) = (
+            game.scene.vehicles[i].id,
+            game.scene.world.as_ref(),
+            game.scene.player.as_ref(),
+        ) else {
+            return Intent::default();
+        };
+        let physics = &world.physics;
+        let Some(m) = physics.vehicle_transform(id) else {
+            return Intent::default();
+        };
+        let pos = m.w_axis.truncate();
+        let vel = physics.vehicle_velocity(id);
+        let over = physics
+            .cast_ray_past(pos, Vec3::NEG_Y, FLY_CEILING * 2.0, id)
+            .map_or(FLY_CEILING * 2.0, |(t, _)| t);
+        let gap = (at - pos).with_y(0.0);
+        let dist = gap.length();
+        let want_y = if dist < FLY_DESCEND {
+            at.y + FLY_OVER
+        } else {
+            (pos.y - over + FLY_CLEAR).max(at.y + FLY_OVER)
+        };
+        let climb = if over > FLY_CEILING || pos.y > want_y + FLY_BAND {
+            -1
+        } else if pos.y < want_y - FLY_BAND {
+            1
+        } else {
+            0
+        };
+        let want_v = if dist < arrive {
+            Vec3::ZERO
+        } else {
+            gap.normalize_or_zero() * (dist * FLY_GAIN).min(FLY_SPEED)
+        };
+        let push = ((want_v - vel.with_y(0.0)) / FLY_STICK).clamp_length_max(1.0);
+        let ahead = Vec3::new(p.yaw.sin(), 0.0, p.yaw.cos());
+        let right = Vec3::new(-p.yaw.cos(), 0.0, p.yaw.sin());
+        if self.clock - self.rock_logged > LOG_ROCK {
+            self.rock_logged = self.clock;
+            eprintln!(
+                "autoplay {:.1} s: flying the {} to {at:.0}: {dist:.0} m off, {over:.0} m over the ground, at {:.1} m/s",
+                self.clock,
+                game.scene.vehicles[i].spec.label,
+                vel.length()
+            );
+        }
+        Intent {
+            movement: Vec2::new(push.dot(right), push.dot(ahead)),
+            hold_jump: climb > 0,
+            reload_held: climb < 0,
+            ..Intent::default()
+        }
+    }
+
     /// Driving vehicle `i` to within `arrive` of `at`.
     fn drive(&mut self, game: &mut Game, i: usize, at: Vec3, arrive: f32, dt: f32) -> Intent {
         let Some((m, speed)) = vehicle_state(game, i) else {
@@ -3583,12 +3712,27 @@ impl Autoplay {
         if self.leave {
             return self.press(speed);
         }
+        if game.scene.vehicles[i].spec.is_helicopter() {
+            return self.fly(game, i, at, arrive);
+        }
         // To drive, but seated elsewhere with nobody at the wheel (the
         // sweep's GurCon003: a Piranha passenger, the race lost standing
         // still): out, to try its way in at the wheel again.
+        // Not while the game is putting her up onto its deck from a
+        // boarding entrance's seat (`Game::onto_deck`, 0x822A0C30), from
+        // where she walks to the wheel: getting out then took the seat's
+        // exit into the water by the bow instead (the GurCon003
+        // diagnostic on c04cf8f9, three times in 45 s).
+        // The deck she is put onto is still not the wheel: the race's
+        // ride is hers to get back to (#1398's check: stood up on the
+        // Piranha's deck, she ran the race on foot instead).
+        if game.onto_deck.is_some_and(|(j, _)| j == i) && wrong_seat(game, i) {
+            self.reboard = Some(i);
+        }
         if self.wrong_seats < WRONG_SEATS
             && speed.abs() < 1.0
             && wrong_seat(game, i)
+            && game.onto_deck.is_none_or(|(j, _)| j != i)
             && self.may_get_out(game, i)
         {
             self.wrong_seats += 1;
@@ -3889,7 +4033,10 @@ impl Autoplay {
                     ground_drop(&w.physics, m, 10.0),
                 )
             });
-        if throttle > 0.0 && crest_ahead(drop, speed) {
+        // Not on water, where there is no crest to come off (PirCon001 on
+        // the 12-14 nightly: the Jetski held at 12 m/s, with the seabed
+        // ahead read as a drop).
+        if throttle > 0.0 && !game.scene.vehicles[i].spec.is_boat() && crest_ahead(drop, speed) {
             throttle = 0.0;
         }
         // High-centred (no wheel down and no way on): what holds it is kept
@@ -5436,7 +5583,21 @@ impl Autoplay {
             && !v.crew.is_empty()
             && (m.w_axis.truncate() - here).length() < HIJACK_NEAR
         {
-            return self.press(0.0);
+            // The key starts it only in reach of a hijack entrance (the
+            // game's own rule, `game.hijack_near`): out of it, she steps in
+            // to the hull (ChiCon001 round 1 on 66b0def7: 80 s pressing
+            // beside the ZTZ98, no hijack begun).
+            if game.hijack_near == Some(i) {
+                return self.press(0.0);
+            }
+            if self.clock - self.near_logged > 10.0 {
+                self.near_logged = self.clock;
+                eprintln!(
+                    "autoplay {:.1} s: the {}'s hijack not in reach from {here:.1}: stepping in to its hull",
+                    self.clock, v.spec.label
+                );
+            }
+            return self.walk(game, m.w_axis.truncate(), 0.0, dt);
         }
         // Another entrance nearer her than the door's is the one the use
         // key takes (the nearest, [`m2_engine::seats::pick`]): OilCon021's
@@ -5463,10 +5624,112 @@ impl Autoplay {
             if to.with_y(0.0).length() > 0.2
                 && facing.dot(to.with_y(0.0).normalize_or_zero()) < FACE_DOOR
             {
+                if self.clock - self.near_logged > 10.0 {
+                    self.near_logged = self.clock;
+                    eprintln!(
+                        "autoplay {:.1} s: at the {}'s door, turning to face it (facing {:.2} of {FACE_DOOR})",
+                        self.clock,
+                        spec.label,
+                        facing.dot(to.with_y(0.0).normalize_or_zero())
+                    );
+                }
                 return Intent {
                     look,
                     ..Intent::default()
                 };
+            }
+            // Her way in among what the key would take from here, by the
+            // game's own search (0x82440F30, [`m2_engine::seats::in_search`]:
+            // ahead of the camera, within its `UseDistance` and pad), else
+            // she looks at it first and steps nearer. On a boat's deck,
+            // standing right over its wheel entrance 1.8 m below her, it
+            // wasn't ahead of a level camera, and the key took the outboard
+            // boarding entrance instead (#1398's GurCon003 checks, back
+            // into the passenger seat each time).
+            let way = spec
+                .entrances
+                .iter()
+                .find(|(_, at)| m.transform_point3(*at).distance(door) < 0.01)
+                .map(|(e, _)| e.params);
+            // Not from the water, though: there her way aboard is a
+            // boarding entrance, which stands her on the deck (#1398's
+            // 04d06e3c check: swimming 1.81 m from the wheel's entrance,
+            // out of its 1.10 m reach, she never pressed in 600 s).
+            if let Some(params) = way.filter(|_| !p.swimming()) {
+                let pad = m2_engine::seats::search_pad(&params, p.swimming(), spec.is_boat());
+                let searched = |at: Vec3, e: &m2_engine::seats::EntranceParams| {
+                    let pad = m2_engine::seats::search_pad(e, p.swimming(), spec.is_boat());
+                    m2_engine::seats::in_search(
+                        here,
+                        p.eye(),
+                        p.camera_forward(),
+                        at,
+                        e.use_distance,
+                        pad,
+                    )
+                };
+                // And no other of its entrances the search takes nearer
+                // her (the pick is the nearest: d96b9c85's outboard
+                // boarding entrance 1.27 m off, the wheel's 1.73 m).
+                let beaten = spec.entrances.iter().any(|(e, at)| {
+                    let at = m.transform_point3(*at);
+                    at.distance(door) > 0.01
+                        && searched(at, &e.params)
+                        && here.distance(at) < here.distance(door)
+                });
+                if beaten || !searched(door, &params) {
+                    if self.clock - self.near_logged > 10.0 {
+                        self.near_logged = self.clock;
+                        eprintln!(
+                            "autoplay {:.1} s: the {}'s way in is not yet the key's to take ({:.2} m off, reach {:.2}): looking at it, stepping nearer",
+                            self.clock,
+                            spec.label,
+                            here.distance(door),
+                            params.use_distance + pad
+                        );
+                    }
+                    let look = aim(p, door, dt).0;
+                    if beaten || here.distance(door) >= params.use_distance + pad {
+                        let step = self.walk(game, door, 0.1, dt);
+                        return Intent { look, ..step };
+                    }
+                    return Intent {
+                        look,
+                        ..Intent::default()
+                    };
+                }
+            }
+            // What her last press here got: the game's own pick
+            // (`game.use_picked`). Pressing at the door with no way in
+            // picked (OilCon001 and ChiCon001 on 66b0def7: 90 s at the
+            // door of an EXT, a PLZ45 and an LAVIII), she leaves the ride
+            // after [`STALL_REPEATS`] such presses, saying what it was.
+            if self.door_refused.0 != i {
+                self.door_refused = (i, 0);
+            }
+            if let Some(picked) = game.use_picked.take()
+                && picked != Some(i)
+            {
+                self.door_refused.1 += 1;
+                if self.door_refused.1 >= STALL_REPEATS {
+                    let v = &game.scene.vehicles[i];
+                    eprintln!(
+                        "autoplay {:.1} s: pressed at the {}'s door {} times and the game picked {} to get into (crew {}, hijack only {}, scripts' own {}): left",
+                        self.clock,
+                        v.spec.label,
+                        self.door_refused.1,
+                        picked.map_or("nothing".to_owned(), |j| format!("vehicle {j}")),
+                        v.crew.len(),
+                        game.hijack_only.contains(&v.spec.model),
+                        v.guid.is_some_and(|g| game.unusable.contains(&g)),
+                    );
+                    self.door_refused = (usize::MAX, 0);
+                    if !self.left_rides.contains(&i) {
+                        self.left_rides.push(i);
+                    }
+                    self.goal = None;
+                    return Intent::default();
+                }
             }
             return Intent {
                 look,
@@ -6006,6 +6269,41 @@ impl Autoplay {
         }
         if let Some(y) = ground(&world.physics, to) {
             to.y = y;
+        }
+        // On foot, not into something solid: her body where she lands
+        // clear of everything ([`crate::game::EXIT_CAPSULE`], the 360's
+        // own capsule for a person put down), else nearer, else no hop
+        // (#1394's VzaCon001 check: hopped to [-1429.5, -21.9, 2776.8],
+        // wedged in the rocks there, and never moved again in 1350 s).
+        if p.driving.is_none() {
+            let (r, low, high) = crate::game::EXIT_CAPSULE;
+            let clear = |physics: &Physics, t: Vec3| {
+                !physics.capsule_blocked_past(t, t, r, (low, high), None)
+            };
+            if !clear(&world.physics, to) {
+                let dir = (to - from).with_y(0.0).normalize_or_zero();
+                let reach = (to - from).with_y(0.0).length();
+                let nearer = (1..=8)
+                    .map(|k| reach - 3.0 * k as f32)
+                    .filter(|&l| l > 2.0)
+                    .filter_map(|l| {
+                        let t = from + dir * l;
+                        ground(&world.physics, t).map(|y| t.with_y(y))
+                    })
+                    .find(|&t| clear(&world.physics, t));
+                match nearer {
+                    Some(t) => to = t,
+                    None => {
+                        eprintln!(
+                            "autoplay {:.1} s: no headway for {stuck:.0} s at {from:.1} ({}): no clear ground to hop to toward {to:.1}; the next road point instead",
+                            self.clock, self.what
+                        );
+                        self.road_skip = true;
+                        self.fresh_headway();
+                        return;
+                    }
+                }
+            }
         }
         let yaw = flat.x.atan2(flat.z);
         // A boat she drives, and its body.
@@ -6629,6 +6927,19 @@ fn visible_part(game: &Game, g: u32, at: Vec3, eye: Vec3) -> Option<Vec3> {
 
 /// Points of target `g` (a vehicle or a prop, standing at `at`) a shot may
 /// be aimed at: `at`, then its box's middle, sides and top.
+/// Whether `at` lies under the ground: nothing below it, and the ground
+/// over it more than [`UNDER`] up (the test she is put back up by when
+/// she has fallen through).
+fn buried(physics: &Physics, at: Vec3) -> bool {
+    if physics.cast_ray(at + Vec3::Y, Vec3::NEG_Y, 300.0).is_some() {
+        return false;
+    }
+    let top = Vec3::new(at.x, at.y + 300.0, at.z);
+    physics
+        .cast_ray(top, Vec3::NEG_Y, 600.0)
+        .is_some_and(|(t, _)| at.y < top.y - t - UNDER)
+}
+
 /// The middle of vehicle `i`'s nearest living rider whose seat keeps
 /// their body in the world (`bIsRiderVulnerable`), where her rounds
 /// strike them ([`m2_engine::weapons::seated_capsule`]).
@@ -7056,8 +7367,11 @@ fn aim(p: &Player, target: Vec3, dt: f32) -> (Vec2, f32) {
 fn ground_drop(physics: &m2_engine::physics::Physics, m: Mat4, ahead: f32) -> f32 {
     let ground = |p: Vec3| {
         let top = p + Vec3::Y * 30.0;
+        // The fixed ground only: not her own vehicle under the ray
+        // (the porting thread's reading of PirCon001: the ray here met her
+        // Jetski, the one ahead the seabed).
         physics
-            .cast_ray(top, Vec3::NEG_Y, 80.0)
+            .cast_ray_fixed(top, Vec3::NEG_Y, 80.0)
             .map(|(d, _)| top.y - d)
     };
     let here = m.transform_point3(Vec3::ZERO);
@@ -7244,10 +7558,26 @@ fn lob_reach(gl: &crate::combat::Rifle) -> Option<f32> {
 const KNOT_REACH: f32 = 15.0;
 
 /// Of `watched` (what the scripts wait to die, and where), the one with
-/// the most others within [`KNOT_REACH`] and inside `keep` (all, if none
-/// is kept): it, where, and how many it takes in. `None` for none.
-fn strike_knot(watched: &[(u32, Vec3)], keep: &[Keep]) -> Option<(u32, Vec3, usize)> {
-    let inside = |at: Vec3| keep.is_empty() || keep.iter().any(|k| k.holds(at));
+/// the most others within [`KNOT_REACH`] that she can call a strike on
+/// from within `keep` (all, if none is kept): inside it, or within
+/// [`CALL_FROM`]'s farthest of where she can stand nearest it inside
+/// ([`keep_goal`] from `here`). It, where, and how many it takes in;
+/// `None` for none.
+///
+/// PmcCon018's targets all stand 64 to 151 m outside its 27 x 17 m
+/// region on the PMC HQ roof, which the script keeps her in while she
+/// destroys them (the porting thread's reading of script 2a2114bc, line
+/// 809); kept to targets inside it, she had none to strike and walked to
+/// its marker instead.
+fn strike_knot(watched: &[(u32, Vec3)], keep: &[Keep], here: Vec3) -> Option<(u32, Vec3, usize)> {
+    let inside = |at: Vec3| {
+        keep.is_empty()
+            || keep.iter().any(|k| k.holds(at))
+            || keep_goal(keep, here, at)
+                .with_y(0.0)
+                .distance(at.with_y(0.0))
+                <= CALL_FROM.1
+    };
     let ours: Vec<&(u32, Vec3)> = watched.iter().filter(|(_, at)| inside(*at)).collect();
     ours.iter()
         .map(|(g, at)| {
@@ -8344,6 +8674,19 @@ mod tests {
     // A loose body standing over her floor is in her way; one no higher
     // than her floor is ground under her, and one wider than a batch of
     // buildings is not kept out of.
+    // PmcCon004 on 66b0def7: a pickup lying 29 m under the ground was her
+    // goal, and her hop to it put her under the world. One on the ground or
+    // just under its face is still to be taken.
+    #[test]
+    fn a_pickup_under_the_ground_is_buried() {
+        let physics = crate::npc::tests::ground();
+        assert!(buried(&physics, Vec3::new(0.0, -29.0, 0.0)));
+        assert!(!buried(&physics, Vec3::new(0.0, 0.2, 0.0)));
+        assert!(!buried(&physics, Vec3::new(0.0, -1.0, 0.0)));
+        // Off the ground's edge: nothing over it either.
+        assert!(!buried(&physics, Vec3::new(500.0, -29.0, 0.0)));
+    }
+
     // OilCon005 on 66b0def7: the boulder seen again a tick on, its box a
     // fraction of a metre off, is already kept out of; another isn't.
     #[test]
@@ -8460,6 +8803,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -8753,7 +9097,7 @@ mod tests {
             (7, at(498.0, 3.0)),
             (8, at(502.0, -4.0)),
         ];
-        assert_eq!(strike_knot(&watched, &[]).map(|k| k.2), Some(4));
+        assert_eq!(strike_knot(&watched, &[], Vec3::ZERO).map(|k| k.2), Some(4));
         // Bounds round the first two knots only: the three by 100 m.
         let keep = Keep {
             guid: 9,
@@ -8765,10 +9109,25 @@ mod tests {
             centre: [0.0, 0.0],
             yaw: 0.0,
         };
-        let (_, spot, n) = strike_knot(&watched, &[keep]).unwrap();
+        let (_, spot, n) = strike_knot(&watched, std::slice::from_ref(&keep), Vec3::ZERO).unwrap();
         assert_eq!(n, 3);
         assert!(spot.x > 90.0 && spot.x < 110.0);
-        assert_eq!(strike_knot(&[], &[]), None);
+        assert_eq!(strike_knot(&[], &[], Vec3::ZERO), None);
+        // PmcCon018: a small roof she is kept on, every target outside it.
+        // Those in calling reach of its edge are struck from there; those
+        // farther are not.
+        let roof = Keep {
+            region: m2_assets::region::Region {
+                corners: vec![[-14.0, -9.0], [14.0, -9.0], [14.0, 9.0], [-14.0, 9.0]],
+                ..keep.region.clone()
+            },
+            ..keep
+        };
+        let out = [(1, at(0.0, 80.0)), (2, at(4.0, 84.0)), (3, at(0.0, 400.0))];
+        let (g, _, n) = strike_knot(&out, std::slice::from_ref(&roof), Vec3::ZERO).unwrap();
+        assert!(g == 1 || g == 2);
+        assert_eq!(n, 2);
+        assert_eq!(strike_knot(&out[2..], &[roof], Vec3::ZERO), None);
     }
 
     /// PmcCon034's 11-27 check: 3 m from her spot, the statue in her

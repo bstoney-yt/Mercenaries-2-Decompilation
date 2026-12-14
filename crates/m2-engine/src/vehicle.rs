@@ -486,6 +486,9 @@ pub struct VehicleSpec {
     /// the 534 vehicle templates with a hull set have a flags 0x28 shape
     /// in it (layer 11), a HMMWV's or a motorbike's.
     pub path_unseen: std::sync::Arc<[usize]>,
+    /// For a boat: which of its [`shapes`](Self::shapes) a person stands
+    /// on and walks into, and how ([`Walk`]). Empty for any other vehicle.
+    pub walk: std::sync::Arc<Walk>,
     /// What the game makes of its intact chassis body's record
     /// ([`VehicleSpec::with_chassis`]): its friction and damping (the 360
     /// body builder's, [`crate::physics::BodyMaterial::of`]). `None`
@@ -512,6 +515,27 @@ pub struct VehicleSpec {
     /// Its wrecked chassis body ([`WRECKED_CHASSIS`]), which the 360 builds
     /// once the wreck's parts show instead of the intact ones.
     pub wreck: Option<WreckBody>,
+}
+
+/// How a person's proxy meets a boat's chassis shapes. From the 360 code:
+/// a `_BoatPhysics` body is built with layer preset 4 (0x82188000,
+/// [`crate::collision_layers::BOAT`]), which puts a shape by its flags
+/// (0x8216C308) on layer 28 or 29 where a car's go on 8 or 9; a person's
+/// proxy (layer 21) meets 29 but not 28 ([`crate::collision_layers::meet`]).
+/// The Piranha's chassis has a convex shape on layer 28 (its outer hull,
+/// rounded over its stern well) and a mesh on layer 29 (the deck inside
+/// it, flat at 1.06 m over the boarding seats), so she stands in the well,
+/// not on the rounded top. The hull still floats and collides by both.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Walk {
+    /// Which of the shapes a person goes through as the vehicle has them
+    /// (their index): those a person's proxy doesn't meet, and the meshes,
+    /// which she meets as their triangles ([`decks`](Self::decks)) rather
+    /// than as the hull round their points.
+    pub through: Vec<usize>,
+    /// The mesh shapes a person meets, model space: their points (convex
+    /// radius included) and triangles.
+    pub decks: Vec<(Vec<Vec3>, Vec<[u32; 3]>)>,
 }
 
 /// The body of a vehicle's wreck: the `PHY2` body on its wrecked chassis
@@ -609,6 +633,24 @@ fn chassis_shapes(
                 (shapes, hull, material)
             },
         )
+}
+
+/// How a person meets `model`'s chassis body's shapes built as a boat's
+/// ([`Walk`]), in [`chassis_shapes`]' order.
+fn chassis_walk(model: &Model<'_>, base: &[u8]) -> Walk {
+    let Some(p) = Ucfx::parse(base)
+        .ok()
+        .and_then(|u| u.top_level(*b"PHY2").map(<[u8]>::to_vec))
+        .and_then(|d| m2_assets::physics::Physics::parse(&d).ok())
+    else {
+        return Walk::default();
+    };
+    p.parts
+        .iter()
+        .find(|q| q.node_hash == CHASSIS && q.body.is_some())
+        .and_then(|q| q.body)
+        .map(|body| crate::physics::boat_walk(model, &p, body))
+        .unwrap_or_default()
 }
 
 /// `model`'s wrecked chassis body ([`WreckBody`]), if it has one with
@@ -1174,6 +1216,7 @@ impl VehicleSpec {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -1477,6 +1520,16 @@ impl VehicleSpec {
             return self;
         };
         self.tuning = t;
+        // Its landing search's outer height tolerance, from its rotors'
+        // hardpoints where its template gives none
+        // ([`crate::tuning::PilotTuning::landing_outer`]).
+        if let Some(p) = self.tuning.pilot.as_mut() {
+            let (names, rest) = (&self.node_names, &self.rest);
+            p.outer_height = p.landing_outer(|h| {
+                let i = names.iter().position(|&n| n == h)?;
+                rest.get(i).map(|m| m.w_axis.y)
+            });
+        }
         if let Some(m) = t.mass {
             self.mass = m;
         }
@@ -1530,6 +1583,11 @@ impl VehicleSpec {
             .map(|(i, _)| i)
             .collect();
         self.shapes = shapes.into_iter().map(|(v, _)| v).collect();
+        self.walk = std::sync::Arc::new(if self.is_boat() {
+            chassis_walk(model, base)
+        } else {
+            Walk::default()
+        });
         self
     }
 
@@ -2214,6 +2272,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,

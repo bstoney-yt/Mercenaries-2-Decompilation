@@ -6545,7 +6545,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         pg.set(name, notifier(lua, world, format!("Pg.{name}"))?)?;
     }
     add(&pg, "ContractCancelled", |w, lua, _| {
-        w.cancelled_from.push(call_stack(lua));
+        // The stack, and the event whose callback called it, if any: a
+        // watcher's callback shows as one bare frame otherwise.
+        let mut from = call_stack(lua);
+        if let Some(event) = crate::events::firing() {
+            from.push_str(&format!("\nwatcher {event}"));
+        }
+        w.cancelled_from.push(from);
         w.commands
             .push(Command::Notify("Pg.ContractCancelled".into()));
         values([])

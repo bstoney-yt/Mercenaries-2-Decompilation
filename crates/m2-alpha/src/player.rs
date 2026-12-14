@@ -112,6 +112,23 @@ pub const SWIM_START: f32 = 0.9;
 /// same, and every soldier template read gives 2 to jog).
 pub const SWIM_SPEEDS: [f32; 4] = [1.0, 2.0, 3.0, 5.0];
 
+/// How far over the ground the alpha's character controller holds a
+/// person, m (`physics.rs`'s controller offset).
+pub const CONTROLLER_GAP: f32 = 0.02;
+
+/// How far a person's model is lowered in stance `stance`, m: the 360's
+/// drop ([`m2_engine::blend::stance_drop`]) less what its proxy holds them
+/// up by over the alpha's controller ([`m2_engine::blend::PROXY_KEEP`],
+/// [`CONTROLLER_GAP`]), so their feet sit as deep as on the 360.
+pub fn model_drop(stance: &str) -> f32 {
+    let drop = m2_engine::blend::stance_drop(stance);
+    if drop > 0.0 {
+        (drop - (m2_engine::blend::PROXY_KEEP - CONTROLLER_GAP)).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Her `CarryWalkSpeed` and `CarryJogSpeed` when her template gives
 /// none: `_HumanPhysics`'s registered defaults (0x823EAE98: 1.5 and 2.9).
 pub const CARRY_PACES: [f32; 2] = [1.5, 2.9];
@@ -631,6 +648,10 @@ pub struct Player {
     /// Standing aimed: a shuffle round under way, and the camera's yaw
     /// last step (how fast the aim turns).
     shuffle: Option<on_foot::Shuffle>,
+    /// Her lean into a turn on the run, and her facing last step
+    /// ([`m2_engine::blend::RunLean`]).
+    lean: m2_engine::blend::RunLean,
+    lean_facing: f32,
     last_yaw: f32,
     /// Her body's heading left where her aim was when she stopped aiming
     /// standing, which her feet come round to ([`feet_follow`]).
@@ -977,6 +998,8 @@ impl Player {
             was_aiming: false,
             aim_legs: AimLegs::Still,
             shuffle: None,
+            lean: Default::default(),
+            lean_facing: yaw,
             last_yaw: yaw,
             body: None,
             leap: Leap::No,
@@ -1523,6 +1546,32 @@ impl Player {
         self.ground_known = true;
     }
 
+    /// Out of a vehicle she rode: whatever she was doing on foot before
+    /// she got in is over. A swim she climbed in from (a boat boarded out
+    /// of the water, GurCon003's Piranha) ends, her standing capsule back:
+    /// on foot again she swims only if the water where she is now is out
+    /// of her depth ([`update_swim`](Self::update_swim)). Inferred: the
+    /// 360's seated rider has no on-foot state to carry (its swim lives in
+    /// the on-foot controller, 0x82171330), not traced through the exit.
+    pub fn out_of_the_vehicle(&mut self) {
+        if let Some(s) = self.swim.take() {
+            self.character.height = s.stand;
+        }
+    }
+
+    /// Stood up out of a boarding seat onto the deck at `at` (world
+    /// space), facing `facing`, as the 360 does once a boarding entrance
+    /// has seated her (0x822A0C30 -> 0x822A1280 with its second argument
+    /// 0: not put at the seat's exit entrance, 0x823F8370 -> 0x823F8178).
+    pub fn stand_up_aboard(&mut self, at: Vec3, facing: f32) {
+        self.out_of_the_vehicle();
+        self.step_out_at(at);
+        self.facing = facing;
+        self.tossed = false;
+        self.driving = None;
+        self.chase_target = None;
+    }
+
     /// Out of a vehicle into the air (a ditch or toss, 0x822A1B70): at
     /// `at` (0.5 m over her exit's place, [`m2_engine::seats::DITCH_RISE`])
     /// going at `velocity` ([`m2_engine::seats::ditch_velocity`]), off the
@@ -1817,11 +1866,13 @@ impl Player {
             // what is under the spot she was put at, else on the top of
             // whatever is there.
             let p = self.character.position;
+            // What she stands on: a boat's deck, not its outer hull over
+            // it ([`Physics::cast_ray_footing`]).
             let near = |at: Vec3| {
                 let from = at + Vec3::Y * LAND_ABOVE;
                 physics
-                    .cast_ray(from, -Vec3::Y, LAND_REACH)
-                    .map(|(d, _)| from.y - d)
+                    .cast_ray_footing(from, -Vec3::Y, LAND_REACH)
+                    .map(|d| from.y - d)
             };
             // Nothing under the spot yet while the layers' models still
             // come: wait for them, a while (the PMC's interior, its floor
@@ -1837,8 +1888,8 @@ impl Player {
             };
             let top = || {
                 physics
-                    .cast_ray(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
-                    .map(|(d, _)| 3000.0 - d)
+                    .cast_ray_footing(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
+                    .map(|d| 3000.0 - d)
             };
             if self.settled >= SETTLED
                 && let Some(y) = self
@@ -2153,6 +2204,13 @@ impl Player {
         }
 
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();
+        // Turning on the run she leans into the turn, as the 360's
+        // locomotion node ([`m2_engine::blend::RunLean`]).
+        let turned = (self.facing - self.lean_facing + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        self.lean_facing = self.facing;
+        self.lean.step(dt, moved, turned, aimed);
         let look = self.aim_forward();
         if let Some(t) = &mut self.throwing {
             *t += dt;
@@ -3411,8 +3469,22 @@ impl Player {
         // the swim strokes are authored with the pelvis at the origin
         // (the still stroke's feet 1.34 m under it), so the waterline is
         // at her hips.
-        Mat4::from_translation(self.character.position)
+        // Her lean on the run rolls the model about its z axis, at her
+        // feet (the 360's post node on the root bone), on foot only.
+        let lean = if self.swimming() || self.down {
+            0.0
+        } else {
+            self.lean.angle()
+        };
+        // Her stance's drop ([`model_drop`]), on foot.
+        let drop = if self.swimming() || self.down {
+            0.0
+        } else {
+            model_drop(&self.human.stance)
+        };
+        Mat4::from_translation(self.character.position - Vec3::Y * drop)
             * Mat4::from_rotation_y(self.facing - model_yaw)
+            * Mat4::from_rotation_z(lean)
     }
 }
 
@@ -3662,6 +3734,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -4095,6 +4168,45 @@ mod tests {
             p.update(&physics, Intent::default(), dt);
         }
         assert!(!p.swimming());
+    }
+
+    #[test]
+    fn stood_up_on_a_boats_deck_out_of_the_water_she_stands_and_does_not_swim() {
+        // The sea floor at y 10, the sea at 12: out of her depth. A deck
+        // (a boat's hull top, the Piranha's 1.55 m up its model, about
+        // 1.4 m over the water) at 13.4.
+        let mut physics = ground();
+        physics.set_water(12.0);
+        let deck = CollisionShape::cuboid(Vec3::new(1.4, 0.5, 3.0));
+        physics.add_static(
+            StaticKey::Cell(7),
+            &deck,
+            Vec3::new(0.0, 12.9, 6.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut p = Player::new(0.0, 0.0, std::f32::consts::FRAC_PI_2, None);
+        p.swim_speeds = [1.0, 2.0, 3.0, 5.0];
+        let dt = 1.0 / 60.0;
+        for _ in 0..usize::from(SETTLED) {
+            p.update(&physics, Intent::default(), dt);
+        }
+        for _ in 0..120 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert!(p.swimming(), "swims before she boards");
+        // She climbs in by a boarding entrance, and is stood up at the
+        // seat, 0.65 m down in the hull (the Piranha's hardpoint is at
+        // 0.90, its hull top over it at 1.55).
+        p.driving = Some(0);
+        p.stand_up_aboard(Vec3::new(0.0, 12.75, 6.0), 0.0);
+        for k in 0..300 {
+            p.update(&physics, Intent::default(), dt);
+            assert!(!p.swimming(), "swims {k} steps after standing up");
+        }
+        let at = p.character.position;
+        assert!((at.y - 13.4).abs() < 0.1, "on the deck: {at}");
+        assert!(p.driving.is_none());
     }
 
     #[test]

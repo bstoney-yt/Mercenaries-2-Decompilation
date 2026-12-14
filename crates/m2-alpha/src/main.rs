@@ -60,6 +60,7 @@ mod breakables;
 mod cache;
 mod camera;
 mod camera_check;
+mod carry_check;
 mod cheats;
 mod combat;
 mod config;
@@ -639,6 +640,10 @@ struct Options {
     knock_target: bool,
     /// `--bash-target <s>d`: kill them instead, to try the photo verify.
     kill_target: bool,
+    /// `--carry-check <s>`: from that long into play, knock down, subdue
+    /// and carry the nearest person, and check how they are carried
+    /// ([`carry_check`]).
+    carry_check: Option<f32>,
     /// `--call-extraction <s>`: that long after the contract, call in the
     /// extraction helicopter and go to it once it is down.
     call_extraction: Option<f32>,
@@ -1131,6 +1136,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--medevac" => o.medevac = Some(value()?.parse()?),
             "--visit-faction" => o.visit_faction = Some(value()?),
             "--call-extraction" => o.call_extraction = Some(value()?.parse()?),
+            "--carry-check" => o.carry_check = Some(value()?.parse()?),
             "--bash-target" => {
                 let v = value()?;
                 o.knock_target = v.ends_with('k');
@@ -2387,6 +2393,10 @@ const AUTOPLAY_RETRIES: u32 = 8;
 /// How soon after her Retry the failed contract must be on again to count
 /// as the retry's doing (the nightly's `retry-failed` rule), seconds.
 const RETRY_BACK_SECONDS: f32 = 30.0;
+/// Play after a retried contract is back on that shows the retry held:
+/// the bug it checks came back 0.1 s after the Retry (OilCon020), so a
+/// check passes on this much with no second cancel. Autoplayer tuning.
+const RETRY_HOLD_SECONDS: f32 = 120.0;
 
 /// Whether autoplay takes Retry on a failed contract's fanfare: when a
 /// retry save is kept for it, the fanfare lets a Retry retry (`allowed`,
@@ -6233,6 +6243,7 @@ fn mission_for_screenshot(
     let mut offered_actions: Vec<u32> = Vec::new();
     let mut delivery_key: Vec<(u32, usize, usize)> = Vec::new();
     let mut contract_done: Option<u32> = None;
+    let mut carry_check = options.carry_check.map(carry_check::CarryCheck::new);
     let mut shop_pressed = 0u8;
     // The latest contract done: the tick and how many were then (for
     // `--late-shots`).
@@ -6373,6 +6384,9 @@ fn mission_for_screenshot(
             .with_context(|| format!("--record: {}", record_dir.display()))?;
     }
     let mut support_denials = 0u32;
+    // A retried contract back on, and the step it came back at, until
+    // [`RETRY_HOLD_SECONDS`] pass or it ends.
+    let mut back_since: Option<(String, u32)> = None;
     let mut move_prep = MoveCheck::default();
     let mut own_start: Option<[f32; 3]> = None;
     for i in 0..(seconds / tick).round() as u32 {
@@ -6395,6 +6409,7 @@ fn mission_for_screenshot(
                                 eprintln!(
                                     "autoplay: {name} is back on {after:.1} s after Retry {retries}"
                                 );
+                                back_since = Some((name.clone(), i));
                             } else {
                                 eprintln!(
                                     "autoplay: {name} came back only {after:.1} s after Retry {retries}: taken again from the offer"
@@ -6403,7 +6418,18 @@ fn mission_for_screenshot(
                         }
                         failed_contract = None;
                     }
+                    if contract.as_ref().map(|c| &c.0) != back_since.as_ref().map(|b| &b.0) {
+                        back_since = None;
+                    }
                     on_contract = contract;
+                }
+                if let Some((name, at)) = &back_since
+                    && (i - at) as f32 * tick >= RETRY_HOLD_SECONDS
+                {
+                    eprintln!(
+                        "autoplay: {name} held {RETRY_HOLD_SECONDS:.0} s after Retry {retries} with no cancel"
+                    );
+                    back_since = None;
                 }
                 a.sights = spans::time("autoplay read: sight_targets", || link.sight_targets(game));
                 if i % (1.0 / tick).round().max(1.0) as u32 == 0 {
@@ -6751,6 +6777,12 @@ fn mission_for_screenshot(
                     }
                     intent.trigger.melee = true;
                 }
+            }
+        }
+        if let Some(cc) = carry_check.as_mut() {
+            cc.step(game, i as f32 * tick);
+            if cc.holding() {
+                intent = Intent::default();
             }
         }
         // `--call-extraction <s>`: that long after the contract, the
@@ -7204,6 +7236,19 @@ fn mission_for_screenshot(
                             (d < HIJACK_REACH).then(|| (v.spec.label.clone(), d))
                         })
                         .next()
+                        // Or any crewed vehicle whose hijack is in her reach
+                        // by the game's own rule ([`Game::hijack_near`]): a
+                        // tank with no action marker (ChiCon001's ZTZ98,
+                        // "Kill gunner to hijack tank"; #1387's check: her
+                        // presses there never reached the hijack).
+                        .or_else(|| {
+                            let v = g.scene.vehicles.get(g.hijack_near?)?;
+                            let at = world.physics.vehicle_transform(v.id?)?;
+                            let d = at
+                                .transform_point3(m2_math::glam::Vec3::ZERO)
+                                .distance(here);
+                            Some((v.spec.label.clone(), d))
+                        })
                 };
                 if !h.loading()
                     && on_foot

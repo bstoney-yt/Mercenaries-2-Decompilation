@@ -1457,6 +1457,59 @@ pub(crate) fn body_shapes_seen(
     (shapes, hull)
 }
 
+/// How a person meets body `body`'s shapes as a boat's
+/// ([`crate::vehicle::Walk`]), for the shapes [`body_shapes_seen`] gives,
+/// in its order: on a boat's layers ([`collision_layers::BOAT`], 0x82188000)
+/// those a person's proxy doesn't meet she goes through, and a mesh she
+/// meets as its triangles.
+pub(crate) fn boat_walk(model: &Model<'_>, p: &Phy2, body: usize) -> crate::vehicle::Walk {
+    let hidden = model
+        .states
+        .as_ref()
+        .map(|s| s.hidden(&model.nodes, false))
+        .unwrap_or_default();
+    let mine: Vec<usize> = (0..p.shapes.len())
+        .filter(|&k| p.body_of(k) == Some(body) && standing(p, k, &hidden))
+        .collect();
+    let hull = mine.iter().any(|&k| p.shapes[k].is_vehicle_hull());
+    let mut walk = crate::vehicle::Walk::default();
+    let mut i = 0;
+    for k in mine
+        .into_iter()
+        .filter(|&k| p.shapes[k].is_vehicle_hull() == hull)
+    {
+        let s = &p.shapes[k];
+        let (v, t) = s.geometry.triangles(s.radius);
+        // As `body_shapes_seen` drops them.
+        if v.len() < 4 {
+            continue;
+        }
+        let meets = collision_layers::meet(
+            collision_layers::PERSON_LAYER,
+            layer_of(&collision_layers::BOAT, s.flags(), s.kind()),
+        );
+        let mesh = matches!(s.geometry, m2_assets::physics::Geometry::Mesh { .. });
+        if !meets || mesh {
+            walk.through.push(i);
+        }
+        if meets && mesh {
+            let to_model = p
+                .shape_node(k)
+                .and_then(|n| u16::try_from(n).ok())
+                .and_then(|n| model.node_to_model(n))
+                .unwrap_or(Mat4::IDENTITY)
+                * p.shape_place(k).map_or(Mat4::IDENTITY, place);
+            let points = v
+                .iter()
+                .map(|&x| to_model.transform_point3(Vec3::from(x)))
+                .collect();
+            walk.decks.push((points, t));
+        }
+        i += 1;
+    }
+    walk
+}
+
 /// A box round `PHY2` shape `k` (its convex radius included, as its
 /// triangles have it), placed by `to` from its body node's space.
 fn shape_box(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> {
@@ -3198,6 +3251,16 @@ pub const CAR_MASS_CHANGE: f32 = 2.0;
 /// sensors that only a path search's queries and AI sight lines see.
 const LEAVES: r::Group = r::Group::GROUP_9;
 
+/// The collision group of a boat's hull shapes a person goes through
+/// ([`crate::vehicle::Walk::through`]): as [`VEHICLE`]'s for all else,
+/// but not met by a person's steps ([`walkers`]).
+const BOAT_HULL: r::Group = r::Group::GROUP_10;
+
+/// The collision group of a boat's decks as a person meets them
+/// ([`crate::vehicle::Walk::decks`]): her steps meet them and nothing
+/// else does (they ride the hull, which collides for them).
+const DECK: r::Group = r::Group::GROUP_11;
+
 /// A tracked vehicle's push at `s` of its top speed, of its most: its
 /// curve's points (of its top speed, of its most) in a line between, as
 /// the 360 code finds the stretch `s` is on (0x821A55F0: the first whose
@@ -4410,7 +4473,24 @@ fn solid<'a>() -> r::QueryFilter<'a> {
             .difference(RAGDOLL)
             .difference(RUBBLE)
             .difference(BED)
-            .difference(LEAVES),
+            .difference(LEAVES)
+            .difference(DECK),
+        r::InteractionTestMode::And,
+    ))
+}
+
+/// What a person is stood on when put down ([`Physics::cast_ray_footing`]):
+/// what [`solid`] sees, with a boat's decks for its hull ([`DECK`],
+/// [`BOAT_HULL`]), as her steps meet them ([`walkers`]).
+fn footing<'a>() -> r::QueryFilter<'a> {
+    r::QueryFilter::default().groups(r::InteractionGroups::new(
+        r::Group::ALL,
+        r::Group::ALL
+            .difference(RAGDOLL)
+            .difference(RUBBLE)
+            .difference(BED)
+            .difference(LEAVES)
+            .difference(BOAT_HULL),
         r::InteractionTestMode::And,
     ))
 }
@@ -4425,7 +4505,8 @@ fn paths<'a>() -> r::QueryFilter<'a> {
         r::Group::ALL
             .difference(RAGDOLL)
             .difference(RUBBLE)
-            .difference(BED),
+            .difference(BED)
+            .difference(DECK),
         r::InteractionTestMode::And,
     ))
 }
@@ -4445,8 +4526,17 @@ fn leaves_only<'a>() -> r::QueryFilter<'a> {
 /// 21, meet leaves, layer 19, and layer 19 meet 21, so a hedge or a bush
 /// stands in her way as a wall does.
 fn walkers<'a>() -> r::QueryFilter<'a> {
-    // The same groups as a path search's: leaves on top of what is solid.
-    paths()
+    // The same groups as a path search's: leaves on top of what is solid;
+    // a boat's decks for its hull ([`BOAT_HULL`], [`DECK`]).
+    r::QueryFilter::default().groups(r::InteractionGroups::new(
+        r::Group::ALL,
+        r::Group::ALL
+            .difference(RAGDOLL)
+            .difference(RUBBLE)
+            .difference(BED)
+            .difference(BOAT_HULL),
+        r::InteractionTestMode::And,
+    ))
 }
 
 /// Queries that see what a wheel stands on: everything but ragdolls,
@@ -4461,7 +4551,8 @@ fn ground<'a>() -> r::QueryFilter<'a> {
             .difference(CARGO)
             .difference(BED)
             .difference(GHOST)
-            .difference(LEAVES),
+            .difference(LEAVES)
+            .difference(DECK),
         r::InteractionTestMode::And,
     ))
 }
@@ -5966,6 +6057,7 @@ impl Physics {
                     .difference(RUBBLE)
                     .difference(DEBRIS)
                     .difference(VEHICLE)
+                    .difference(BOAT_HULL)
                     .difference(RAGDOLL),
                 r::InteractionTestMode::And,
             ),
@@ -6051,7 +6143,10 @@ impl Physics {
             Vec3::ZERO,
             r::InteractionGroups::new(
                 CARGO,
-                r::Group::ALL.difference(VEHICLE).difference(RUBBLE),
+                r::Group::ALL
+                    .difference(VEHICLE)
+                    .difference(BOAT_HULL)
+                    .difference(RUBBLE),
                 r::InteractionTestMode::And,
             ),
         );
@@ -6892,13 +6987,21 @@ impl Physics {
         // invented box.
         // Each with whether a path search sees it
         // ([`VehicleSpec::path_unseen`]).
-        let shapes: Vec<(r::SharedShape, bool)> = spec
+        // And for a boat, whether a person goes through it
+        // ([`VehicleSpec::walk`]).
+        let shapes: Vec<(r::SharedShape, bool, bool)> = spec
             .shapes
             .iter()
             .enumerate()
             .filter_map(|(k, v)| {
                 let points: Vec<_> = v.iter().map(|&p| vector(p)).collect();
-                r::SharedShape::convex_hull(&points).map(|s| (s, !spec.path_unseen.contains(&k)))
+                r::SharedShape::convex_hull(&points).map(|s| {
+                    (
+                        s,
+                        !spec.path_unseen.contains(&k),
+                        spec.walk.through.contains(&k),
+                    )
+                })
             })
             .collect();
         if shapes.is_empty() {
@@ -6910,11 +7013,19 @@ impl Physics {
                 .collision_groups(hull);
             insert_collider(&mut self.world, collider, Some(body));
         }
-        for (i, (shape, seen)) in shapes.into_iter().enumerate() {
+        for (i, (shape, seen, through)) in shapes.into_iter().enumerate() {
+            // A boat's shape a person goes through (its outer hull, and
+            // its decks' meshes, met below as triangles): as the hull's
+            // for all else.
+            let groups = if through {
+                r::InteractionGroups::new(BOAT_HULL, r::Group::ALL, r::InteractionTestMode::And)
+            } else {
+                hull
+            };
             let collider = r::ColliderBuilder::new(shape)
                 .friction(hull_friction)
                 .friction_combine_rule(combine)
-                .collision_groups(hull);
+                .collision_groups(groups);
             // The body's mass and inertia are its chassis record's, on
             // the first (in model space: the box's sat at `centre`); the
             // rest add nothing.
@@ -6928,6 +7039,23 @@ impl Physics {
             if !seen {
                 self.path_solid.insert(h, PathSolid::Nothing);
             }
+        }
+        // A boat's decks as a person meets them: triangles riding the
+        // hull, with no mass, that nothing but her steps meets.
+        for (points, triangles) in &spec.walk.decks {
+            let vertices: Vec<_> = points.iter().map(|&p| vector(p)).collect();
+            let Ok(shape) = r::SharedShape::trimesh(vertices, triangles.clone()) else {
+                continue;
+            };
+            let collider = r::ColliderBuilder::new(shape)
+                .density(0.0)
+                .collision_groups(r::InteractionGroups::new(
+                    DECK,
+                    DECK,
+                    r::InteractionTestMode::And,
+                ))
+                .solver_groups(r::InteractionGroups::none());
+            insert_collider(&mut self.world, collider, Some(body));
         }
         // The turret: a body of its own on a hinge about the up through
         // its mount when its parts have a mass ([`VehicleSpec::turret_mass`];
@@ -10708,6 +10836,16 @@ impl Physics {
         Some((hit.time_of_impact, vec3(hit.normal), key))
     }
 
+    /// [`cast_ray`](Self::cast_ray) for what a person put down stands on
+    /// ([`footing`]): a boat's deck, not the outer hull over it.
+    pub fn cast_ray_footing(&self, origin: Vec3, direction: Vec3, max: f32) -> Option<f32> {
+        let ray = r::Ray::new(vector(origin), vector(direction.normalize_or_zero()));
+        self.world
+            .query_pipeline_with_filter(footing())
+            .cast_ray(&ray, max, true)
+            .map(|(_, t)| t)
+    }
+
     /// [`cast_ray_keyed`](Self::cast_ray_keyed) as an AI's line of fire
     /// sees ([`SIGHT_MASK`](collision_layers::SIGHT_MASK): 0x822C95D8's
     /// rays carry 0x223F6FDA): leaves block it too
@@ -11848,6 +11986,7 @@ mod tests {
         };
         VehicleSpec {
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: vec![cube(Vec3::new(-1.0, 1.6, -1.0), Vec3::new(1.0, 2.4, 1.0))].into(),
             turret_mass: Some(crate::vehicle::Chassis {
                 mass: 3000.0,
@@ -12099,6 +12238,7 @@ mod tests {
         };
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: vec![cube(Vec3::new(-1.0, 1.6, -1.0), Vec3::new(1.0, 2.4, 1.0))].into(),
             turret_mass: Some(crate::vehicle::Chassis {
                 mass: 3000.0,
@@ -12193,6 +12333,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: vec![block].into(),
             turret_mass: Some(crate::vehicle::Chassis {
                 mass: 3000.0,
@@ -12302,6 +12443,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: vec![block].into(),
             turret_mass: Some(crate::vehicle::Chassis {
                 mass: 3000.0,
@@ -12373,6 +12515,7 @@ mod tests {
         let spec = VehicleSpec {
             shapes: vec![block(0.0), block(6.0)].into(),
             path_unseen: vec![1].into(),
+            walk: Default::default(),
             ..car()
         };
         let mut p = Physics::new();
@@ -12414,6 +12557,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: vec![block].into(),
             pivot: Some(Vec3::new(0.0, 3.0, 0.0)),
             ..car()
@@ -12457,6 +12601,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: vec![block].into(),
             pivot: Some(Vec3::new(0.0, 3.0, 0.0)),
             ..car()
@@ -13845,6 +13990,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -13928,6 +14074,72 @@ mod tests {
             },
             ..car()
         }
+    }
+
+    /// The Piranha's chassis in short (from samples, model 79905d82): an
+    /// outer hull on a boat's layer 28, whose top over the boarding seats
+    /// is 1.55 m up, and a deck mesh on layer 29, flat at 1.06 m over the
+    /// stern well; the seats' hardpoint is 0.90 m up.
+    fn piranha_like(walk: bool) -> VehicleSpec {
+        let (lo, hi) = (Vec3::new(-1.2, -0.6, -5.0), Vec3::new(1.2, 1.55, 5.0));
+        let outer: Vec<Vec3> = (0..8)
+            .map(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { lo.x } else { hi.x },
+                    if i & 2 == 0 { lo.y } else { hi.y },
+                    if i & 4 == 0 { lo.z } else { hi.z },
+                )
+            })
+            .collect();
+        let deck = vec![
+            Vec3::new(-1.1, 1.06, -5.0),
+            Vec3::new(1.1, 1.06, -5.0),
+            Vec3::new(1.1, 1.06, -1.0),
+            Vec3::new(-1.1, 1.06, -1.0),
+        ];
+        VehicleSpec {
+            shapes: vec![outer, deck.clone()].into(),
+            walk: std::sync::Arc::new(if walk {
+                crate::vehicle::Walk {
+                    through: vec![0, 1],
+                    decks: vec![(deck, vec![[0, 2, 1], [0, 3, 2]])],
+                }
+            } else {
+                crate::vehicle::Walk::default()
+            }),
+            ..boat()
+        }
+    }
+
+    #[test]
+    fn stood_up_at_a_boats_seat_she_stands_on_its_deck_not_on_its_outer_hull() {
+        let seat = Vec3::new(-0.92, 0.90, -3.45);
+        // Put down there as the game lands a person: on what is under a
+        // spot 2 m over it, then 5 s standing.
+        let stand = |boat_walk: bool| {
+            let mut p = Physics::new();
+            p.add_vehicle(&piranha_like(boat_walk), Vec3::ZERO, 0.0);
+            p.step(DT);
+            let from = seat + Vec3::Y * 2.0;
+            let floor = from.y - p.cast_ray_footing(from, Vec3::NEG_Y, 60.0).unwrap();
+            let mut c = Character::new(seat.with_y(floor + 0.05));
+            walk(&p, &mut c, Vec3::ZERO, 5.0);
+            c
+        };
+        // As the 360 builds a boat (layer preset 4): she stands on the
+        // deck in the well, and stays there.
+        let c = stand(true);
+        assert!(c.grounded, "{c:?}");
+        assert!((c.position.y - 1.06).abs() < 0.08, "{c:?}");
+        assert!(
+            (c.position.with_y(0.0) - seat.with_y(0.0)).length() < 0.05,
+            "{c:?}"
+        );
+        // As a car's are (every shape met as its points' hull): the outer
+        // hull's top shuts the well, and she is stood on it, 0.65 m over
+        // the seat.
+        let c = stand(false);
+        assert!((c.position.y - 1.55).abs() < 0.08, "{c:?}");
     }
 
     #[test]

@@ -116,6 +116,13 @@ pub fn sky_open(world: &mut dyn PilotWorld, at: Vec3) -> bool {
 /// comes to rest, metres. From the logs: ChiCon053 (nightly 2026-12-12),
 /// thrown from [-3251.5, 13.8, 396.3], lay at [-3252.8, 13.8, 404.4].
 pub const SMOKE_LANDS: f32 = 8.0;
+/// How far from where it was meant to land a thrown designator may come
+/// to rest, metres: every spot that far round the landing must be under
+/// open sky too. From the logs: ChiCon051 (#1365's check at 55550897),
+/// 16 throws planned to land at [-1920.5, 15.4, 926.5] lay up to 3.6 m
+/// off it, under the edge of an outpost object 5 m up, and every test
+/// failed at once. Autoplayer tuning, not game behaviour.
+pub const SMOKE_SCATTER: f32 = 4.0;
 /// A driver within this of its stand (metres, flat) throws from there.
 /// Autoplayer tuning, not game behaviour.
 pub const SMOKE_STAND: f32 = 2.5;
@@ -205,6 +212,13 @@ pub fn throw_spot(
         }
         let ground = ground_at(world, lands);
         if (ground - lands.y).abs() > GROUND_TOLERANCE {
+            continue;
+        }
+        let scattered = (0..STAND_WAYS).any(|k| {
+            let at = lands.with_y(ground) + way(k) * SMOKE_SCATTER;
+            !sky_open(world, at)
+        });
+        if scattered {
             continue;
         }
         if test_finds(world, lands.with_y(ground), zone).is_some() {
@@ -532,9 +546,32 @@ mod tests {
         assert!(test_finds(&mut Shack, lands, &zone).is_some());
         assert!((lands - stand).length() > SMOKE_LANDS - 1e-3);
         // Already out, with room ahead: from where she is.
-        let her = Vec3::new(0.0, 0.0, -14.0);
+        let her = Vec3::new(0.0, 0.0, -18.0);
         let (stand, lands) = throw_spot(&mut Shack, &zone, point, her).unwrap();
         assert_eq!(stand, her);
+        assert!(test_finds(&mut Shack, lands, &zone).is_some());
+    }
+
+    // ChiCon051 (#1365's check at 55550897): thrown from where she stood,
+    // her smoke was to land just clear of an outpost object's edge, rolled
+    // under it (up to 3.6 m off) and failed its test, 16 calls running.
+    #[test]
+    fn a_throw_meant_to_land_by_a_roof_edge_is_taken_further_out() {
+        let zone = DropZone {
+            outer_radius: 4.0,
+            height_max: 3.0,
+            ..DELIVERY_ZONE
+        };
+        // From z = -14 towards the point it lands at z = -6, 1 m off the
+        // roof's edge: thrown another way.
+        let her = Vec3::new(0.0, 0.0, -14.0);
+        let (_, lands) = throw_spot(&mut Shack, &zone, Vec3::ZERO, her).unwrap();
+        assert!(lands.distance(Vec3::new(0.0, 0.0, -6.0)) > 1.0, "{lands}");
+        for k in 0..STAND_WAYS {
+            let a = std::f32::consts::TAU * k as f32 / STAND_WAYS as f32;
+            let at = lands + Vec3::new(a.sin(), 0.0, a.cos()) * SMOKE_SCATTER;
+            assert!(sky_open(&mut Shack, at), "{at}");
+        }
         assert!(test_finds(&mut Shack, lands, &zone).is_some());
     }
 

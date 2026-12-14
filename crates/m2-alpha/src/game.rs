@@ -306,6 +306,14 @@ pub struct Game {
     /// Models taken only by their action hijack while crewed (an entrance
     /// in the data, [`crate::hijack`]): the use key doesn't get her in.
     pub hijack_only: HashSet<u32>,
+    /// The vehicle whose hijack the use key would start now (her in
+    /// reach of one of its hijack entrances, [`crate::hijack`]), set each
+    /// frame the hijack system looks.
+    pub hijack_near: Option<usize>,
+    /// What her last press of the use key on foot picked to get into:
+    /// the vehicle, or `Some(None)` for none (refused, blocked, locked or
+    /// out of reach). Taken by the autoplayer.
+    pub use_picked: Option<Option<usize>>,
     /// Vehicles (by guid) the scripts keep for themselves
     /// (`Vehicle.Usable(vehicle, false)`): the use key doesn't get her in.
     pub unusable: HashSet<u32>,
@@ -345,6 +353,10 @@ pub struct Game {
     /// which she is put out of onto the deck once in
     /// ([`crate::ride::boards_onto_deck`]).
     pub onto_deck: Option<(usize, Option<u32>)>,
+    /// Stood up aboard by a boarding entrance: the vehicle and how long
+    /// since, watched for [`DECK_WATCH`] seconds to say in the log whether
+    /// she stayed on its deck ([`deck_verdict`]; log only, the game check's).
+    pub deck_watch: Option<(usize, f32)>,
     /// The field of view (degrees, bottom to top) and the screen's width
     /// over its height the last frame was drawn with: what the scripts'
     /// camera sees (`Event.ObjectIsVisible`).
@@ -708,6 +720,8 @@ impl Game {
             aim_off: false,
             countdown_tick: false,
             hijack_only: HashSet::new(),
+            hijack_near: None,
+            use_picked: None,
             unusable: HashSet::new(),
             last_vehicle: None,
             ladders: Default::default(),
@@ -720,6 +734,7 @@ impl Game {
             exit_confirm: Default::default(),
             seat_locks: [true; 3],
             onto_deck: None,
+            deck_watch: None,
             support_hp: 0.0,
             lens: (60.0, 16.0 / 9.0),
             context: None,
@@ -1533,7 +1548,12 @@ impl Game {
                         // the exit entrance (0x823F8370 -> 0x823F8178), so
                         // she stands up where the seat is (the Piranha's
                         // boarding seats are on its deck, 0.9 m up; their
-                        // exits are by the water).
+                        // exits are by the water), not at the exit
+                        // entrance ([`Player::stand_up_aboard`]). She is
+                        // put down on the deck under that spot, which is
+                        // its `PHY2` deck mesh (1.06 m up), not the outer
+                        // hull over it (1.55 m, rounded), which a person
+                        // goes through on a boat ([`m2_engine::vehicle::Walk`]).
                         let place = seat_place(physics, v, seat);
                         eprintln!(
                             "boarding: aboard the {} by a boarding entrance: up out of the seat at {place:.2?}",
@@ -1541,12 +1561,38 @@ impl Game {
                         );
                         match place {
                             Some((at, facing)) => {
-                                get_out_at(physics, v, seat, player, at, facing);
+                                player.stand_up_aboard(at, facing);
+                                self.deck_watch = Some((i, 0.0));
                             }
                             None => get_out(physics, v, seat, player),
                         }
                         self.ride = None;
                     }
+                }
+                // Up out of the seat, whether she stays on the deck: said
+                // once, for the game check.
+                if let Some((i, t)) = self.deck_watch.as_mut()
+                    && let Some(v) = scene.vehicles.get(*i)
+                {
+                    *t += dt;
+                    let on =
+                        v.id.and_then(|id| physics.vehicle_transform(id))
+                            .map(|m| m.inverse().transform_point3(player.character.position).y);
+                    if let Some(verdict) = deck_verdict(
+                        *t,
+                        player.swimming(),
+                        player.character.grounded,
+                        on,
+                        player.driving.is_some(),
+                    ) {
+                        eprintln!(
+                            "boarding: {:.1} s after standing up aboard the {}: {verdict} (her feet {:.2?} m up on it)",
+                            *t, v.spec.label, on
+                        );
+                        self.deck_watch = None;
+                    }
+                } else {
+                    self.deck_watch = None;
                 }
                 // Out of the vehicle the use key seated her in, or in
                 // another one, her seat is forgotten.
@@ -1709,6 +1755,7 @@ impl Game {
                         }
                         !blocked
                     });
+                    self.use_picked = Some(picked.map(|(i, _)| i));
                     // Of a gun lying there (or else an emplaced gun) and a
                     // vehicle's entrance, the one she faces
                     // ([`crate::action_prompt::faced`], 0x82432CF0).
@@ -3387,9 +3434,13 @@ impl Game {
             crate::spans::time("on foot: vehicles hit her", || {
                 self.combat.vehicles_hit_her(&mut field, dt);
             });
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
             // The cover service: one spot for each soldier who asked
             // ([`m2_engine::ai_cover`]).
             crate::spans::time("on foot: cover", || {
@@ -3994,9 +4045,13 @@ impl Game {
                     self.combat.final_strike(&mut field, at, push);
                 }
             }
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
         }
     }
 
@@ -4063,9 +4118,13 @@ impl Game {
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
             }
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
         }
     }
 
@@ -5874,6 +5933,14 @@ impl Game {
             self.winches.detach(&mut world.physics, body);
             eprintln!("winch: the delivery's {body:?} lets its cargo go");
         }
+        let lengths: std::collections::HashMap<_, _> = self
+            .scene
+            .flights
+            .winch_bodies()
+            .into_iter()
+            .filter_map(|(id, _, _)| Some((id, self.winches.length(id)?)))
+            .collect();
+        self.scene.flights.winch_lengths = lengths;
         let bodies: Vec<m2_engine::VehicleId> = self
             .scene
             .flights
@@ -8702,7 +8769,7 @@ pub(crate) fn death_exit(
 /// The character capsule the 360's death exit casts where a rider sits
 /// (0x8229AC90): radius 0.4 m (0x82B7C0F0), from 0.6 m (0x82B7C0E8) to
 /// 1.8 m (0x82B7C0EC) up from her feet.
-const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
+pub(crate) const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
 
 /// Whether a rider's capsule at vehicle `id`'s seat ([`EXIT_CAPSULE`],
 /// her feet at the seat, the vehicle standing at `at`) meets anything,
@@ -8817,6 +8884,43 @@ fn entrance_blocked(
 
 /// Where seat `seat` (`SeatLink` name) of `v` is, world space, and the
 /// way the vehicle faces (yaw): its `SeatLink` hardpoint node.
+/// How long after standing up aboard she is watched ([`deck_verdict`]).
+pub const DECK_WATCH: f32 = 5.0;
+
+/// Whether she stayed on the deck she was stood up on, `t` seconds after
+/// (log only): off it the moment she swims; on it at [`DECK_WATCH`]
+/// seconds, or when she takes a seat again after a second or more, if she
+/// stands on it then (her feet more than half a metre up on the boat:
+/// the Piranha's deck is 1.06 m, its waterline about 0); else still
+/// watched (`None`). A seat taken within the first second says nothing.
+pub fn deck_verdict(
+    t: f32,
+    swimming: bool,
+    grounded: bool,
+    feet_up_on_it: Option<f32>,
+    seated: bool,
+) -> Option<&'static str> {
+    if swimming {
+        return Some("off its deck: she swims");
+    }
+    let on_deck = feet_up_on_it.is_some_and(|y| y > 0.5);
+    if seated {
+        return Some(if t >= 1.0 {
+            "still on its deck, seated again"
+        } else {
+            "seated again at once"
+        });
+    }
+    if t < DECK_WATCH {
+        return None;
+    }
+    Some(if grounded && on_deck {
+        "still on its deck"
+    } else {
+        "off its deck"
+    })
+}
+
 fn seat_place(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Option<(Vec3, f32)> {
     let s = v.spec.seating.as_deref()?;
     let hardpoint = s.seats[s.seat(seat?)?].hardpoint?;
@@ -8920,6 +9024,7 @@ pub(crate) fn get_out(
             local.to_array()
         );
     }
+    player.out_of_the_vehicle();
     player.driving = None;
     player.chase_target = None;
 }
@@ -9107,6 +9212,39 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_deck_watch_says_whether_she_stayed_on_the_deck() {
+        use super::{DECK_WATCH, deck_verdict};
+        // Standing on the Piranha's deck (1.06 m): watched, then on it.
+        assert_eq!(deck_verdict(1.0, false, true, Some(1.06), false), None);
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, true, Some(1.06), false),
+            Some("still on its deck")
+        );
+        // In the water: off it at once.
+        assert_eq!(
+            deck_verdict(0.5, true, false, Some(-0.4), false),
+            Some("off its deck: she swims")
+        );
+        // Fallen to the waterline or still falling at the end: off it.
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, true, Some(0.1), false),
+            Some("off its deck")
+        );
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, false, Some(1.06), false),
+            Some("off its deck")
+        );
+        // Walked to the wheel and sat: on it.
+        assert_eq!(
+            deck_verdict(2.0, false, true, Some(0.9), true),
+            Some("still on its deck, seated again")
+        );
+        assert_eq!(
+            deck_verdict(0.2, false, true, Some(0.9), true),
+            Some("seated again at once")
+        );
+    }
 
     /// #809's 11-27 PmcCon031: the flung R90 lay on the water and sank
     /// under her. A vehicle counting towards its sinking, or sunk, is in
