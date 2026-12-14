@@ -5436,7 +5436,21 @@ impl Autoplay {
             && !v.crew.is_empty()
             && (m.w_axis.truncate() - here).length() < HIJACK_NEAR
         {
-            return self.press(0.0);
+            // The key starts it only in reach of a hijack entrance (the
+            // game's own rule, `game.hijack_near`): out of it, she steps in
+            // to the hull (ChiCon001 round 1 on 66b0def7: 80 s pressing
+            // beside the ZTZ98, no hijack begun).
+            if game.hijack_near == Some(i) {
+                return self.press(0.0);
+            }
+            if self.clock - self.near_logged > 10.0 {
+                self.near_logged = self.clock;
+                eprintln!(
+                    "autoplay {:.1} s: the {}'s hijack not in reach from {here:.1}: stepping in to its hull",
+                    self.clock, v.spec.label
+                );
+            }
+            return self.walk(game, m.w_axis.truncate(), 0.0, dt);
         }
         // Another entrance nearer her than the door's is the one the use
         // key takes (the nearest, [`m2_engine::seats::pick`]): OilCon021's

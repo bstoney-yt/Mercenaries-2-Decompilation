@@ -306,6 +306,10 @@ pub struct Game {
     /// Models taken only by their action hijack while crewed (an entrance
     /// in the data, [`crate::hijack`]): the use key doesn't get her in.
     pub hijack_only: HashSet<u32>,
+    /// The vehicle whose hijack the use key would start now (her in
+    /// reach of one of its hijack entrances, [`crate::hijack`]), set each
+    /// frame the hijack system looks.
+    pub hijack_near: Option<usize>,
     /// Vehicles (by guid) the scripts keep for themselves
     /// (`Vehicle.Usable(vehicle, false)`): the use key doesn't get her in.
     pub unusable: HashSet<u32>,
@@ -708,6 +712,7 @@ impl Game {
             aim_off: false,
             countdown_tick: false,
             hijack_only: HashSet::new(),
+            hijack_near: None,
             unusable: HashSet::new(),
             last_vehicle: None,
             ladders: Default::default(),
