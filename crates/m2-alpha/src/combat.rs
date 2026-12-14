@@ -2405,6 +2405,45 @@ pub struct RiderSpot {
     /// as their phantom's frame (inferred).
     pub frame: Mat4,
     pub hp: f32,
+    /// Their seat is `bIsRiderVulnerable`: their body stays in the world,
+    /// and a round meets it there as it meets a person on foot
+    /// ([`exposed_rider_hit`]).
+    pub exposed: bool,
+}
+
+/// The nearest exposed rider's body (a `bIsRiderVulnerable` seat's) a
+/// round flying `dir` from `from` meets within `reach`: its index in
+/// `spots` and the distance.
+///
+/// From the 360 code: on sitting, a rider's bodies are taken out of the
+/// physics world (0x822A0958 deactivates them, 0x821819E8 removes each)
+/// unless the seat is `bIsRiderVulnerable` (its `SeatParameters` bit 23);
+/// left in, the rider's phantom is struck by a round's cast as any
+/// person's is, whatever the vehicle's armour, where a round that strikes
+/// the hull goes on into it only by `Hit_Apply`'s rule (0x8228BFA8:
+/// [`m2_engine::weapons::goes_into_vehicle`], a `Bullet` into a `Car`
+/// only). So a tank's exposed gunner (the ZTZ98's and M1A2's
+/// `0xb7b967d0` seat, `bIsRiderVulnerable`) is shot off his gun by a
+/// rifle, which the hijack waits on ("Kill gunner to hijack tank").
+/// The rider's body is the seated phantom's capsule
+/// ([`m2_engine::weapons::SEATED_CAPSULE`], from a Xenia runtime read) in
+/// their seat clip's frame (inferred as the phantom's).
+fn exposed_rider_hit(
+    spots: &[RiderSpot],
+    from: Vec3,
+    dir: Vec3,
+    reach: f32,
+) -> Option<(usize, f32)> {
+    spots
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.exposed && r.hp > 0.0)
+        .filter_map(|(k, r)| {
+            let (a, seg, radius) = m2_engine::weapons::seated_capsule(r.frame);
+            let s = ray_capsule(from, dir, a, seg, radius)?;
+            (s <= reach).then_some((k, s))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// What `GuiReticleUpdate` multiplies the spread by (360 0x820F8C40).
@@ -6040,16 +6079,25 @@ impl Combat {
         let Some((k, _)) = struck else {
             return;
         };
+        self.hurt_rider(k, damage, round, "goes on into vehicle");
+    }
+
+    /// Rider `rider_spots[k]` struck by her round of `DamageKey` `round`:
+    /// `damage` times the damage table's `Human` cell for it (inferred:
+    /// their row is `Human`); brought to 0, killed, and their seat
+    /// empties.
+    fn hurt_rider(&mut self, k: usize, damage: f32, round: u32, how: &str) {
         let cell = self
             .damage_table
             .as_ref()
             .and_then(|tb| tb.scale(m2_assets::name_hash("Human"), round))
             .unwrap_or(1.0);
         let r = &mut self.rider_spots[k];
+        let i = r.vehicle;
         r.hp -= damage * cell;
         self.hits += 1;
         eprintln!(
-            "combat: her round goes on into vehicle {i} and hits its {:08x} rider ({:.1} left)",
+            "combat: her round {how} {i} and hits its {:08x} rider ({:.1} left)",
             r.seat,
             r.hp.max(0.0)
         );
@@ -9224,6 +9272,14 @@ impl Combat {
         let mut puffs = Vec::new();
         let mut streaks = Vec::new();
         let mut bullets = Vec::new();
+        // Her rounds that met an exposed rider first ([`exposed_rider_hit`]).
+        let mut rider_hits = Vec::new();
+        let exposed: Vec<RiderSpot> = self
+            .rider_spots
+            .iter()
+            .filter(|r| r.exposed && r.hp > 0.0)
+            .cloned()
+            .collect();
         // Rockets with a blast that struck something: their own `Damage`
         // goes to what they struck ([`Combat::rocket_strikes`]).
         let mut rocket_hits = Vec::new();
@@ -9424,7 +9480,15 @@ impl Combat {
                 *velocity = bent;
                 let dir = step.normalize_or_zero();
                 let len = step.length().min(round_reach(*at, dir)).max(0.0);
-                if let Some((d, who)) = cast_shot(f.physics, f.people, *at, dir, len, None, None) {
+                let cast = cast_shot(f.physics, f.people, *at, dir, len, None, None);
+                if let Some((rider, s)) =
+                    exposed_rider_hit(&exposed, *at, dir, cast.map_or(len, |(d, _)| d))
+                {
+                    let spot = &exposed[rider];
+                    rider_hits.push((spot.vehicle, spot.seat, *flown + s, *shot));
+                    return false;
+                }
+                if let Some((d, who)) = cast {
                     bullets.push((*at, dir, d, *flown + d, who, *shot));
                     return false;
                 }
@@ -9619,6 +9683,27 @@ impl Combat {
         }
         for hit in rocket_hits {
             self.rocket_strikes(f, hit);
+        }
+        for (vehicle, seat, flown, shot) in rider_hits {
+            let damage = shot.ammo.map_or(shot.damage, |a| a.damage_at(flown));
+            let hero = shot.ammo.map_or(1.0, |a| a.hero);
+            let round = shot
+                .ammo
+                .and_then(|a| a.key)
+                .unwrap_or_else(|| m2_assets::name_hash("Bullet"));
+            if let Some(k) = self
+                .rider_spots
+                .iter()
+                .position(|r| r.vehicle == vehicle && r.seat == seat && r.hp > 0.0)
+            {
+                self.firing = shot.firing;
+                self.hurt_rider(
+                    k,
+                    damage * hero,
+                    round,
+                    "strikes the exposed rider of vehicle",
+                );
+            }
         }
         for (from, dir, t, flown, who, shot) in bullets {
             self.bullet_hit(f, (from, dir, t), flown, who, shot);
@@ -14624,6 +14709,7 @@ mod tests {
             seat,
             frame: Mat4::from_translation(Vec3::new(8.0 - t - 1.0, 0.0, 0.0)),
             hp: 100.0,
+            exposed: false,
         });
         let mut field = Field {
             physics: &mut physics,
@@ -14646,6 +14732,101 @@ mod tests {
         combat.rider_spots[0].hp = 100.0;
         combat.round_into_riders(&mut field, (from, dir, t), 60.0, None);
         assert_eq!(combat.rider_spots[0].hp, 100.0);
+    }
+
+    // A `bIsRiderVulnerable` seat keeps its rider's body in the world (360
+    // 0x822A0958 removes the others' bodies): her round's way meets that
+    // rider's seated capsule like anyone's, nearest first, within its reach;
+    // a sheltered or dead rider isn't met.
+    #[test]
+    fn her_round_meets_an_exposed_rider_only() {
+        let spot = |seat: u32, x: f32, exposed: bool, hp: f32| RiderSpot {
+            vehicle: 0,
+            seat,
+            frame: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            hp,
+            exposed,
+        };
+        // The capsule runs about 1.07..1.55 m up the seat: aim at 1.3 m.
+        let from = Vec3::new(-10.0, 1.3, -0.2428);
+        let dir = Vec3::X;
+        let spots = [spot(1, 0.0, true, 100.0), spot(2, 3.0, true, 100.0)];
+        let (k, s) = exposed_rider_hit(&spots, from, dir, 50.0).expect("met");
+        assert_eq!(k, 0);
+        // Met where her way comes nearest the capsule's spine (as
+        // `ray_capsule` takes every capsule cast here).
+        assert!((s - 10.0159).abs() < 0.05, "{s}");
+        // Not within its reach (it struck something nearer).
+        assert!(exposed_rider_hit(&spots, from, dir, 5.0).is_none());
+        // Sheltered riders: their bodies left the world.
+        let sheltered = [spot(1, 0.0, false, 100.0)];
+        assert!(exposed_rider_hit(&sheltered, from, dir, 50.0).is_none());
+        // A dead rider is passed by; the one behind is met.
+        let spots = [spot(1, 0.0, true, 0.0), spot(2, 3.0, true, 100.0)];
+        assert_eq!(
+            exposed_rider_hit(&spots, from, dir, 50.0).map(|h| h.0),
+            Some(1)
+        );
+        // Above the capsule she misses.
+        let over = Vec3::new(-10.0, 2.5, -0.2428);
+        assert!(exposed_rider_hit(&spots, over, dir, 50.0).is_none());
+    }
+
+    // ChiCon001's ZTZ98 (`Armor`): a rifle `Bullet` never goes into it
+    // (0x8228BFA8), but its gunner's seat 0xb7b967d0 is rider-vulnerable,
+    // so her flying rounds strike him and kill him, which empties the seat.
+    #[test]
+    fn her_rounds_kill_a_tanks_exposed_gunner() {
+        let mut physics = crate::npc::tests::ground();
+        let dt = 1.0 / 60.0;
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut combat = Combat::default();
+        let seat = 0xb7b9_67d0;
+        combat.rider_spots.push(RiderSpot {
+            vehicle: 0,
+            seat,
+            frame: Mat4::from_translation(Vec3::new(0.0, 2.0, 30.0)),
+            hp: 10.0,
+            exposed: true,
+        });
+        let target = Vec3::new(0.0159, 2.0 + 1.3, 30.0 - 0.2428);
+        let from = Vec3::new(0.0, 3.3, 0.0);
+        let mut steps = 0;
+        for _ in 0..2 {
+            combat.projectiles.push(Projectile::Bullet {
+                at: from,
+                velocity: (target - from).normalize() * 340.0,
+                flown: 0.0,
+                shot: Shot {
+                    ammo: None,
+                    damage: 6.0,
+                    firing: 1,
+                    round: Round::Bullet,
+                },
+            });
+            while combat
+                .projectiles
+                .iter()
+                .any(|p| matches!(p, Projectile::Bullet { .. }))
+            {
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.fly(&mut field, dt);
+                steps += 1;
+                assert!(steps < 120, "it never struck");
+            }
+        }
+        assert_eq!(combat.rider_kills, vec![(0, seat)]);
+        assert!(combat.rider_spots[0].hp <= 0.0);
     }
 
     // Her round flies (the 360 has no hitscan): the carbine's at 340 m/s

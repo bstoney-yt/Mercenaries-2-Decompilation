@@ -135,20 +135,53 @@ fn beacon_mark(marks: &[Mark], from: Vec3) -> Option<&Mark> {
 }
 
 /// Whether target `g` is a prop that rounds break (its template's damage
-/// row takes a `Bullet`, with health to wear: the ranges' targets): shot
-/// with her rifle rather than rockets or C4 (PmcCon033 round 11: C4 on
-/// each pistol-range target, 116 s against its 90 s to beat).
+/// row takes her round's kind, with health to wear: the ranges' targets):
+/// shot with her rifle rather than rockets or C4 (PmcCon033 round 11: C4
+/// on each pistol-range target, 116 s against its 90 s to beat).
+///
+/// Her round is her rifle's own, as the game wears props by it
+/// ([`crate::destruct`]: the round's damage times its `DamageKey`'s
+/// column of the target's row): the Anti-Material Rifle's key is not a
+/// `Bullet` (from samples: `0cce918f`, 90 damage), and PmcCon034's bonus
+/// statue (`_pmcoutpost_statueSolanobust_lowHP`, health 5) takes 0.1 of
+/// it, 9 a round, where it takes 0.025 of a `Bullet`: judged by the
+/// `Bullet` column it was passed over as unworn, and its time cut
+/// (`_MinusTime`) was never had (sniper3, 11-27). It is shot when its row
+/// takes at least [`ROUNDS_TAKEN`] of her round, or a clip of hers breaks
+/// it.
 fn takes_rounds(game: &Game, g: u32) -> bool {
     let (Some((p, _)), Some(w)) = (game.scene.props.get(g), game.scene.world.as_ref()) else {
         return false;
     };
     let db = &w.index.template_db;
-    !game.scene.props.sturdy.contains(&g)
-        && db
-            .durability
-            .get(&p.template)
-            .is_some_and(|d| !d.invincible && d.health > 0.0)
-        && crate::breakables::Makeup::of(db, p.template).bullet >= ROUNDS_TAKEN
+    let Some(d) = db
+        .durability
+        .get(&p.template)
+        .filter(|d| !d.invincible && d.health > 0.0)
+    else {
+        return false;
+    };
+    if game.scene.props.sturdy.contains(&g) {
+        return false;
+    }
+    let rifle = &game.combat.rifle;
+    let kind = crate::combat::round_kind(rifle.ammo.and_then(|a| a.key));
+    let scale = db
+        .modifiers
+        .get(&p.template)
+        .zip(db.damage.as_ref())
+        .and_then(|(&row, t)| t.scale(row, kind))
+        .unwrap_or(0.0);
+    let damage = rifle.ammo.map_or(rifle.damage, |a| a.damage);
+    worn_by_rounds(scale, damage, d.health, rifle.clip)
+}
+
+/// Whether a target whose row takes `scale` of a round doing `damage`,
+/// with `health`, is worn by rounds: it takes at least [`ROUNDS_TAKEN`] of
+/// each, or `clip` of them break it (the clip's length invented as the
+/// bound: what she fires before she reloads).
+fn worn_by_rounds(scale: f32, damage: f32, health: f32, clip: u32) -> bool {
+    scale >= ROUNDS_TAKEN || (scale > 0.0 && damage * scale * clip.max(1) as f32 >= health)
 }
 
 /// A target takes at least this much of a `Bullet`'s damage for her to
@@ -1011,6 +1044,15 @@ fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3) -> u
 /// target (metres) has no clear shot at it (invented: more than a
 /// statue's depth).
 const SHOT_SHORT: f32 = 3.0;
+/// Seconds aimed at a target with no round of hers fired before it is
+/// passed over (invented).
+const UNFIRED_GIVE_UP: f32 = 5.0;
+
+/// Whether she has aimed at a target since `since` (now `now`) with no
+/// round fired: her rounds counted `at` then and `fired` now.
+fn gave_up_unfired(since: f32, now: f32, at: u32, fired: u32) -> bool {
+    fired == at && now - since >= UNFIRED_GIVE_UP
+}
 /// Within the scripts' bounds, what she can't shoot from where she is is
 /// passed over for this long (seconds; invented: short of PmcCon034's
 /// 90 s for all its targets).
@@ -1135,6 +1177,9 @@ pub struct Autoplay {
     /// The target she last shot at with her rifle, and for how long
     /// within reach (seconds).
     rifle_on: Option<(u32, f32)>,
+    /// The target she aims her rifle at, since when, and her rounds fired
+    /// then ([`UNFIRED_GIVE_UP`]).
+    unfired: Option<(u32, f32, u32)>,
     /// The templates of targets that stood through her rifle that long.
     rifle_failed: std::collections::HashSet<u32>,
     /// The templates of what she has broken with her rifle, and that of
@@ -2250,7 +2295,12 @@ impl Autoplay {
         // So too while her goal is held outside her bounds (the 11-27
         // checks: its marker 106 m out, she stood at the edge 540 s with
         // a practice laser in the menu and never called it).
-        if self.strike_scored(game)
+        // Not off a contract with one on offer, though: the contract
+        // comes first, as below (the sniper3 check of PmcCon034, 11-27:
+        // her weapons put away by its cancel, she called satellite strikes
+        // on PmcJob001's targets for 600 s instead of taking it again).
+        if self.on_offer.is_empty()
+            && self.strike_scored(game)
             && let Some((target, at, n)) = strike_knot(&self.death_watched, &self.keep)
         {
             return Some((
@@ -4219,6 +4269,28 @@ impl Autoplay {
         } else {
             self.short_hits = 0;
         }
+        // Aimed at it this long and no round of hers fired at all: passed
+        // over (#856's check: 20 s on PmcCon034's bonus statue, her rifle
+        // rounds 5000 to 5000).
+        let fired = game.combat.fired.total();
+        match self.unfired {
+            Some((t, since, at)) if t == target => {
+                if gave_up_unfired(since, self.clock, at, fired) {
+                    eprintln!(
+                        "autoplay {:.1} s: no round of hers fired at {target:#x} in {UNFIRED_GIVE_UP} s: passing over it",
+                        self.clock
+                    );
+                    self.unfired = None;
+                    self.passed.push((target, self.clock + KEEP_PASS));
+                    self.rifle_on = None;
+                    return Intent::default();
+                }
+                if fired != at {
+                    self.unfired = Some((target, self.clock, fired));
+                }
+            }
+            _ => self.unfired = Some((target, self.clock, fired)),
+        }
         // Only her time with a clear shot counts toward giving it up.
         let short = self.blocked_logged;
         match &mut self.rifle_on {
@@ -5307,6 +5379,40 @@ impl Autoplay {
         // the key anywhere close by starts it, door or not (round 4 stood
         // 3 m off its door for minutes, the way to it blocked). Before the
         // door's side below (round r5c circled the tank's hatch 420 s).
+        let v = &game.scene.vehicles[i];
+        // Its gunner standing out of the hatch (a `bIsRiderVulnerable`
+        // seat, ChiCon001's ZTZ98: "Kill gunner to hijack tank") she shoots
+        // first, as a player does, from where she stands if near.
+        if game.hijack_only.contains(&v.spec.model)
+            && Self::rifle_ready(game)
+            && let Some(at) = exposed_rider(game, i)
+            && at.distance(here) < SHOOT_RANGE
+        {
+            let (look, error) = aim(p, at, dt);
+            self.steady = if error < ON_TARGET {
+                self.steady + dt
+            } else {
+                0.0
+            };
+            if self.clock - self.near_logged > 5.0 {
+                self.near_logged = self.clock;
+                eprintln!(
+                    "autoplay {:.1} s: shooting the {}'s exposed rider first",
+                    self.clock, v.spec.label
+                );
+            }
+            return Intent {
+                look,
+                walk: true,
+                trigger: Trigger {
+                    aim: true,
+                    fire: self.steady > STEADY,
+                    select: (game.combat.weapon != Weapon::Rifle).then_some(Weapon::Rifle),
+                    ..Trigger::default()
+                },
+                ..Intent::default()
+            };
+        }
         let v = &game.scene.vehicles[i];
         if game.hijack_only.contains(&v.spec.model)
             && !v.crew.is_empty()
@@ -6501,6 +6607,21 @@ fn visible_part(game: &Game, g: u32, at: Vec3, eye: Vec3) -> Option<Vec3> {
 
 /// Points of target `g` (a vehicle or a prop, standing at `at`) a shot may
 /// be aimed at: `at`, then its box's middle, sides and top.
+/// The middle of vehicle `i`'s nearest living rider whose seat keeps
+/// their body in the world (`bIsRiderVulnerable`), where her rounds
+/// strike them ([`m2_engine::weapons::seated_capsule`]).
+fn exposed_rider(game: &Game, i: usize) -> Option<Vec3> {
+    game.combat
+        .rider_spots
+        .iter()
+        .filter(|r| r.vehicle == i && r.exposed && r.hp > 0.0)
+        .map(|r| {
+            let (a, seg, _) = m2_engine::weapons::seated_capsule(r.frame);
+            a + seg * 0.5
+        })
+        .next()
+}
+
 fn target_points(game: &Game, g: u32, at: Vec3) -> Vec<Vec3> {
     let placed = game
         .scene
@@ -6988,10 +7109,20 @@ pub fn starter_for(on_offer: &[String], talks: &[ActionAt], here: Vec3) -> Optio
 /// which contract until she is inside, so the nearest door is tried.
 /// Of places to go, a contract's only, where there are any.
 fn contract_first(places: Vec<&Mark>) -> Vec<&Mark> {
-    if places.iter().any(|m| for_a_contract(m)) {
-        places.into_iter().filter(|m| for_a_contract(m)).collect()
+    if !places.iter().any(|m| for_a_contract(m)) {
+        return places;
+    }
+    let mine: Vec<&Mark> = places.into_iter().filter(|m| for_a_contract(m)).collect();
+    // Of the contract's, its own objectives before its optional ones: an
+    // optional objective's targets are marked in the secondary colour
+    // (from the scripts: `MrxTaskObjective`'s `_GetTargetBlipColor` gives
+    // `GetSecondaryObjectiveRgb` for `bOptional`), as PmcCon034's bonus
+    // statue is (#856's 11-27 check: she went for it first, 72 m off where
+    // the gallery's were 98 m, and its 19 targets took 550 s for 2).
+    if mine.iter().any(|m| !m.secondary) {
+        mine.into_iter().filter(|m| !m.secondary).collect()
     } else {
-        places
+        mine
     }
 }
 
@@ -8544,6 +8675,21 @@ mod tests {
         assert!(at_perch(true, true, spot, spot + Vec3::X * 0.5));
     }
 
+    /// From samples: the Anti-Material Rifle's round (90 damage, 5 a clip)
+    /// against PmcCon034's bonus statue (health 5, 0.1 of that round's key)
+    /// is one round; a gallery target (1.0) is worn by any; a column that
+    /// takes a little and stands a clip (0.025 of 90 against 400) isn't.
+    #[test]
+    fn rounds_wear_what_a_clip_of_hers_breaks() {
+        assert!(worn_by_rounds(0.1, 90.0, 5.0, 5));
+        assert!(worn_by_rounds(1.0, 90.0, 10.0, 5));
+        assert!(!worn_by_rounds(0.025, 90.0, 400.0, 5));
+        assert!(!worn_by_rounds(0.0, 90.0, 5.0, 5));
+        // A round that takes a little, but a clip of it breaks the target:
+        // 0.025 of 25, 30 a clip, 18.75 against 5: worn.
+        assert!(worn_by_rounds(0.025, 25.0, 5.0, 30));
+    }
+
     /// PmcCon034: her rounds into the roof by her count as short; one on
     /// the statue, or far from her, doesn't.
     #[test]
@@ -8707,6 +8853,43 @@ mod tests {
         );
         theirs.count = 0;
         assert_eq!(strike_line(&[Entry::Stocked(&theirs)]), None);
+    }
+
+    /// #856's 11-27 check of PmcCon034: its bonus statue (marked in the
+    /// secondary colour, 72 m off) waits for the gallery's targets (98 m
+    /// off); with only it left, it is taken.
+    #[test]
+    fn a_contracts_own_targets_come_before_its_optional_ones() {
+        let mark = |target: u32, at: Vec3, secondary: bool| Mark {
+            target,
+            kind: "destroy".to_owned(),
+            name: format!("mark {target:#x}"),
+            at,
+            alive: true,
+            mission: Some(crate::mission::MarkFor::Id("PmcCon034".to_owned())),
+            secondary,
+        };
+        let bonus = mark(0x4000_0233, Vec3::new(2663.6, -10.7, -938.5), true);
+        let gallery = mark(0xf30ba, Vec3::new(2687.0, -12.9, -1039.8), false);
+        let got: Vec<u32> = contract_first(vec![&bonus, &gallery])
+            .iter()
+            .map(|m| m.target)
+            .collect();
+        assert_eq!(got, [0xf30ba]);
+        let got: Vec<u32> = contract_first(vec![&bonus])
+            .iter()
+            .map(|m| m.target)
+            .collect();
+        assert_eq!(got, [0x4000_0233]);
+    }
+
+    /// The same check: 20 s aimed at the bonus statue, rounds 5000 to
+    /// 5000. Passed over after 5 s without a round; not while she fires.
+    #[test]
+    fn a_target_aimed_at_with_no_round_fired_is_given_up() {
+        assert!(!gave_up_unfired(12.4, 15.0, 0, 0));
+        assert!(gave_up_unfired(12.4, 17.4, 0, 0));
+        assert!(!gave_up_unfired(12.4, 32.4, 0, 3));
     }
 
     #[test]
