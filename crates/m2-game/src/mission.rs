@@ -2526,7 +2526,7 @@ impl Mission {
             if let Some(o) = w.objects.get_mut(&PLAYER)
                 && o.vehicle == Some(vehicle)
             {
-                o.vehicle = None;
+                *o.vehicle = None;
                 o.not_driving = false;
                 o.seated_instantly = false;
                 w.wreck_damage.push((PLAYER, vehicle, api::WRECK_DAMAGE));
