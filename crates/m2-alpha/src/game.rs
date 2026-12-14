@@ -1054,14 +1054,18 @@ impl Game {
             intent.look_back = driving && input.held(Action::Binoculars);
             intent.view_switch = driving && input.take_pressed(Action::ViewSwitch);
             let toggle = toggle && !driving;
+            // With a scoped gun in hand the binoculars' key (the pad's right
+            // stick press) raises and lowers the scope instead (0x824333E0
+            // → 0x8243AC38 with the gun's scope record).
+            let scoped = self.combat.scope().is_some();
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
             let switch = input.take_pressed(Action::SwitchWeapon);
-            if self.binoculars(toggle, zoom, switch, &mut intent, dt) {
+            if self.binoculars(toggle && !scoped, zoom, switch, &mut intent, dt) {
                 self.step(intent, dt);
                 return;
             }
-            self.aim_lens(&mut intent, zoom, dt);
+            self.aim_lens(&mut intent, toggle && scoped, zoom, dt);
             let driving = self
                 .scene
                 .player
@@ -1100,20 +1104,30 @@ impl Game {
     /// the wheel a zoom-in or zoom-out press, each round she fires kicking
     /// it ([`m2_engine::binocular_camera::BinocularCamera::kick`]), with the
     /// game's scope screen up (the binocular screen with `bSniper`).
-    /// Raising it on aim is the port's (the 360 raises it on R3, the
-    /// binoculars' button, with a scoped gun in hand).
-    pub fn aim_lens(&mut self, intent: &mut Intent, zoom: i32, dt: f32) {
+    /// `press` (the binoculars' key with a scoped gun in hand) raises and
+    /// lowers it, as the 360's right stick press does ([`scope_next`]).
+    pub fn aim_lens(&mut self, intent: &mut Intent, press: bool, zoom: i32, dt: f32) {
         let feel = self.combat.camera_feel();
         let scope = self.combat.scope();
+        let reloading = self.combat.reloading();
+        let busy = self.support.busy() || self.support.pda;
         let fired = self.combat.fired.total();
         let shots = fired.saturating_sub(std::mem::replace(&mut self.scope_fired, fired));
         let Some(player) = self.scene.player.as_mut() else {
             return;
         };
         let aiming = player.aiming && player.driving.is_none();
-        player.scope = match (scope.filter(|_| aiming), player.scope) {
-            (Some(params), Some(b)) if b.camera.params == params => Some(b),
-            (Some(params), _) => {
+        let free = player.driving.is_none() && !player.down && player.landed && !busy;
+        let up = player.scope.map(|b| b.camera.params);
+        player.scope = match scope_next(scope, up, press, free, reloading) {
+            ScopeNext::Keep => player.scope,
+            ScopeNext::Down => {
+                if up.is_some() {
+                    eprintln!("scope: down");
+                }
+                None
+            }
+            ScopeNext::Up(params) => {
                 eprintln!(
                     "scope: up at {}x ({}x..{}x, x{} a step, continuous {})",
                     params.start, params.min, params.max, params.rate, params.continuous
@@ -1124,7 +1138,6 @@ impl Game {
                     player.aim_forward().y.clamp(-1.0, 1.0).asin(),
                 ))
             }
-            (None, _) => None,
         };
         if let Some(b) = &mut player.scope {
             for _ in 0..shots {
@@ -4907,6 +4920,12 @@ impl Game {
     }
 
     /// Where the world streams around.
+    /// Whether vehicle `i` stands in the water: a quarter or more of its
+    /// box under it, counting towards its sinking, or sunk ([`Game::sink`]).
+    pub fn vehicle_in_water(&self, i: usize) -> bool {
+        self.in_water.contains_key(&i) || self.sunk.contains(&i)
+    }
+
     /// Steps the foliage-push sources ([`m2_engine::foliage_push`]): her
     /// and the people on foot (`PersonPush`, 5 m), each helicopter by its
     /// rotor over its ground point (`HeliPush`, 40 m), then each prop with
@@ -8423,21 +8442,47 @@ fn door_out(at: Mat4, spec: &VehicleSpec) -> Vec3 {
 /// over water
 /// deeper than she can stand in ([`WADE`]); the autoplay waits for it
 /// (the player may get out anywhere, and swims).
-/// How far down from `v` the first thing under it lies, metres; `None`
-/// past [`HEIGHT_REACH`] or with `v` not in the world. Stands in for the
-/// two heights the 360's helicopter physics keeps (`+0x158`, `+0x160`),
-/// which were not traced (inferred).
+/// How high `v` is, as the 360's helicopter physics keeps it and the
+/// bail-out prompt reads it (0x8242FA70: the lesser of its +0x158 and
+/// +0x160): its height over the ground or the water under it, whichever
+/// is higher (+0x158, 0x82194CC0), or the way down to the first thing
+/// under it within [`HEIGHT_RAY`] if less (+0x160, 0x8218C7A0; nothing
+/// in reach counts as no limit). `None` with `v` not in the world.
+/// Inferred: the ground under it is the first fixed thing (the 360 asks
+/// the terrain).
 fn height_above(physics: &Physics, v: &ParkedVehicle) -> Option<f32> {
     let id = v.id?;
     let at = physics.vehicle_transform(id)?.w_axis.truncate();
-    physics
-        .cast_ray_past(at, Vec3::NEG_Y, HEIGHT_REACH, id)
-        .map(|(d, _)| d)
+    Some(heli_height(
+        physics
+            .cast_ray_fixed(at, Vec3::NEG_Y, GROUND_PROBE)
+            .map(|(d, _)| at.y - d),
+        physics.water(),
+        at.y,
+        physics
+            .cast_ray_past(at, Vec3::NEG_Y, HEIGHT_RAY, id)
+            .map(|(d, _)| d),
+    ))
 }
 
-/// How far down [`height_above`] looks, metres (Invented: well past the
-/// 5 m the bail-out prompt asks at).
-const HEIGHT_REACH: f32 = 50.0;
+/// The helicopter's height from what lies under it at `y`: the `ground`
+/// and `water` heights there (if any) and the `ray`'s way down (if it met
+/// something): the lesser of `y` over the higher of the two surfaces and
+/// the ray's.
+fn heli_height(ground: Option<f32>, water: Option<f32>, y: f32, ray: Option<f32>) -> f32 {
+    let surface = match (ground, water) {
+        (Some(g), Some(w)) => g.max(w),
+        (g, w) => g.or(w).unwrap_or(-GROUND_PROBE),
+    };
+    (y - surface).min(ray.unwrap_or(f32::MAX))
+}
+
+/// How far down the helicopter's ray looks, metres (0x8218C7A0:
+/// 0x820BB204).
+const HEIGHT_RAY: f32 = 20.0;
+/// How far down the ground is looked for; nothing found, it is taken
+/// this far down (the 360's ground probe, 0x82194CC0: 0x820F8D18).
+const GROUND_PROBE: f32 = 4096.0;
 
 /// Where vehicle `v`'s entrance `entrance` is, world space (its middle
 /// without one); `None` with `v` not in the world.
@@ -8562,9 +8607,9 @@ fn clear_point(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<Vec3> {
 
 /// Her way out of `v` (standing at `at`) from `her_seat` (else the
 /// driver's): the exit point by its entrance, if it lies outside the hull,
-/// and whether the way there is blocked. The 360 sweeps her capsule (0.4
-/// m, 0.6 to 1.8 m up) from her seat to the hardpoint (0x8229AC90); here
-/// one ray at 1.2 m.
+/// and whether the way there is blocked: her capsule (0.4 m round, 0.6 to
+/// 1.8 m up) swept from her seat to it meets something other than the
+/// vehicle (0x8229AC90).
 fn exit_way(
     physics: &Physics,
     v: &ParkedVehicle,
@@ -8581,9 +8626,9 @@ fn exit_way(
     let local = local.filter(|p| !(lo.x..=hi.x).contains(&p.x) || !(lo.z..=hi.z).contains(&p.z));
     let place = local.map(|p| at.transform_point3(p));
     let blocked = place.zip(v.id).is_some_and(|(to, id)| {
-        let from = at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO)) + Vec3::Y * 1.2;
-        let way = to + Vec3::Y * 1.2 - from;
-        physics.cast_ray_past(from, way, way.length(), id).is_some()
+        let from = at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO));
+        let (r, low, high) = EXIT_CAPSULE;
+        physics.capsule_blocked_past(from, to, r, (low, high), Some(id))
     });
     (place, blocked)
 }
@@ -8623,7 +8668,7 @@ pub(crate) fn death_exit(
     // counted (its query passes no body to skip), so a seat inside a cab
     // always is; then she goes out by her exit path (0x822A13D0), else
     // stays where she is. The way to her door as before besides.
-    let blocked = seat_in_hull(&v.spec) || exit_way(physics, v, None, at).1;
+    let blocked = seat_in_hull(physics, Some(id), at, &v.spec) || exit_way(physics, v, None, at).1;
     let place = if blocked {
         door_out(at, &v.spec)
     } else {
@@ -8652,13 +8697,22 @@ pub(crate) fn death_exit(
 /// 1.8 m (0x82B7C0EC) up from her feet.
 const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
 
-/// Whether a rider's capsule at the vehicle's seat ([`EXIT_CAPSULE`],
-/// model space, her feet at the seat) meets its hull box: as the 360's
-/// cast meets the cab she sits in. Inferred: the hull box stands for the
-/// vehicle's collision shapes.
-pub(crate) fn seat_in_hull(spec: &VehicleSpec) -> bool {
+/// Whether a rider's capsule at vehicle `id`'s seat ([`EXIT_CAPSULE`],
+/// her feet at the seat, the vehicle standing at `at`) meets anything,
+/// its own collision shapes included, as the 360's cast meets the cab
+/// she sits in. Without a body, its hull box (model space) is asked.
+pub(crate) fn seat_in_hull(
+    physics: &Physics,
+    id: Option<m2_engine::VehicleId>,
+    at: Mat4,
+    spec: &VehicleSpec,
+) -> bool {
     let (r, low, high) = EXIT_CAPSULE;
     let seat = spec.seat.unwrap_or(Vec3::ZERO);
+    if id.is_some_and(|id| physics.vehicle_transform(id).is_some()) {
+        let feet = at.transform_point3(seat);
+        return physics.capsule_blocked_past(feet, feet, r, (low, high), None);
+    }
     let (lo, hi) = spec.hull;
     // The capsule's axis, from (low + r) to (high - r) up, sampled.
     (0..=8).any(|k| {
@@ -9010,8 +9064,59 @@ fn release_turrets(
     }
 }
 
+/// What her gun's scope does this frame ([`Game::aim_lens`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScopeNext {
+    Keep,
+    Up(m2_engine::binocular_camera::ZoomParams),
+    Down,
+}
+
+/// Her scope's next state, from the 360 code: a press of the right stick
+/// (pad action 22, the on-foot input 0x824333E0) raises the scope with
+/// the primary gun's scope record (0x8243AC38, the binocular mode layer
+/// 0x820ECBA8 flagged as a sniper's); in that layer the same press lowers
+/// it (0x82442D00), and so does her reload starting (`Weapon_StartReload`
+/// 0x822857B0 posts message 0xE8B72721, which `Binoculars_Update`
+/// 0x824432E0 takes as the end). `scope`: the gun in hand's scope record;
+/// `up`: the one up now. `free`: on foot, standing, landed and not in a
+/// support call or the PDA, as for the binoculars (inferred: the 360's
+/// gate reads other flags, 0x824333E0's +0x4E9, +0x18C and store
+/// 0x83656558's +4, not mapped to the port's). A gun changed lowers it.
+pub fn scope_next(
+    scope: Option<m2_engine::binocular_camera::ZoomParams>,
+    up: Option<m2_engine::binocular_camera::ZoomParams>,
+    press: bool,
+    free: bool,
+    reloading: bool,
+) -> ScopeNext {
+    match (scope, up) {
+        (Some(s), Some(u)) if s == u && !press && free && !reloading => ScopeNext::Keep,
+        (Some(s), None) if press && free && !reloading => ScopeNext::Up(s),
+        (_, None) => ScopeNext::Keep,
+        _ => ScopeNext::Down,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// #809's 11-27 PmcCon031: the flung R90 lay on the water and sank
+    /// under her. A vehicle counting towards its sinking, or sunk, is in
+    /// the water; one on land isn't.
+    #[test]
+    fn a_vehicle_in_the_water_says_so() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        assert!(!game.vehicle_in_water(3));
+        game.in_water.insert(3, 1.0);
+        assert!(game.vehicle_in_water(3));
+        game.in_water.remove(&3);
+        game.sunk.insert(3);
+        assert!(game.vehicle_in_water(3));
+        assert!(!game.vehicle_in_water(4));
+    }
 
     #[test]
     fn vehicles_are_not_parked_against_a_rock() {
@@ -9059,6 +9164,59 @@ mod tests {
             Vec3::new(-1.0, 0.0, 0.0),
             turned
         ));
+    }
+
+    // 0x824333E0, 0x82442D00, 0x824432E0: the right stick's press raises
+    // her scope and lowers it; a reload starting, or the gun changed,
+    // lowers it; aiming alone does not raise it.
+    #[test]
+    fn the_scope_comes_up_and_down_on_its_press() {
+        use m2_engine::binocular_camera::ZoomParams;
+        let a = ZoomParams {
+            start: 4.0,
+            min: 2.0,
+            max: 8.0,
+            rate: 2.0,
+            continuous: false,
+        };
+        let b = ZoomParams { start: 2.0, ..a };
+        assert_eq!(
+            scope_next(Some(a), None, false, true, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(
+            scope_next(Some(a), None, true, true, false),
+            ScopeNext::Up(a)
+        );
+        assert_eq!(
+            scope_next(Some(a), None, true, false, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(scope_next(None, None, true, true, false), ScopeNext::Keep);
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, true, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), true, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, true, true),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(b), Some(a), false, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(None, Some(a), false, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, false, false),
+            ScopeNext::Down
+        );
     }
 
     // A retry load takes the wrecks' chunks with the rest of the
@@ -9398,6 +9556,19 @@ mod tests {
         ));
     }
 
+    // The bail-out prompt's height (0x8242FA70): the lesser of the height
+    // over the ground or water and the 20 m ray's.
+    #[test]
+    fn a_helicopter_s_height_is_the_lesser_of_its_two() {
+        use super::heli_height;
+        // 30 m over the ground, over a roof 12 m down.
+        assert_eq!(heli_height(Some(0.0), None, 30.0, Some(12.0)), 12.0);
+        // Over the sea, deeper than the ground.
+        assert_eq!(heli_height(Some(-10.0), Some(0.0), 8.0, None), 8.0);
+        // Nothing under it within 20 m: its height over the ground.
+        assert_eq!(heli_height(Some(5.0), None, 45.0, None), 40.0);
+    }
+
     // A rider sat inside a cab is blocked as the 360's capsule cast finds
     // her (0x8229AC90 meets the cab) and goes out at her door, outside the
     // vehicle's box; one sat over an open bed's edge is not.
@@ -9409,7 +9580,8 @@ mod tests {
         spec.bounds = spec.hull;
         spec.seat = Some(Vec3::new(0.4, 0.3, 0.5));
         spec.door = Some(Vec3::new(1.0, 0.0, 0.3));
-        assert!(super::seat_in_hull(&spec));
+        let none = m2_engine::Physics::new();
+        assert!(super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
         let out = super::door_out(Mat4::IDENTITY, &spec);
         let (lo, hi) = spec.bounds;
         let inside = (lo.x..=hi.x).contains(&out.x) && (lo.z..=hi.z).contains(&out.z);
@@ -9417,7 +9589,7 @@ mod tests {
         assert!(out.x > hi.x + 0.5, "{out}");
         // A seat well clear of the box (a bike's, out over its side).
         spec.seat = Some(Vec3::new(2.0, 2.5, 0.0));
-        assert!(!super::seat_in_hull(&spec));
+        assert!(!super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
     }
 
     #[test]
