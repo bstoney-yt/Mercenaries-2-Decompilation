@@ -117,9 +117,10 @@ pub fn sky_open(world: &mut dyn PilotWorld, at: Vec3) -> bool {
 /// thrown from [-3251.5, 13.8, 396.3], lay at [-3252.8, 13.8, 404.4].
 pub const SMOKE_LANDS: f32 = 8.0;
 /// A driver within this of its stand (metres, flat) throws from there.
+/// Autoplayer tuning, not game behaviour.
 pub const SMOKE_STAND: f32 = 2.5;
 /// The rings round a place a driver looks for a stand on (metres out),
-/// and the ways round each. Invented.
+/// and the ways round each. Autoplayer tuning, not game behaviour.
 const STAND_RINGS: [f32; 7] = [3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0];
 const STAND_WAYS: usize = 12;
 
@@ -168,8 +169,8 @@ pub fn test_finds(world: &mut dyn PilotWorld, at: Vec3, zone: &DropZone) -> Opti
 /// her of the stands round the point ([`STAND_RINGS`]), thrown outwards.
 /// `None` where there is none.
 ///
-/// Invented: a player steps out from under a roof and away from the
-/// buildings to throw; the 360's test fails a smoke that rests under a
+/// Autoplayer tuning (the test driver, not the game): a player steps out
+/// from under a roof and away from the buildings to throw; the 360's test fails a smoke that rests under a
 /// roof, and one whose spot has no room (ChiCon053's capture point is in
 /// a shack amid the outpost's buildings).
 pub fn throw_spot(
