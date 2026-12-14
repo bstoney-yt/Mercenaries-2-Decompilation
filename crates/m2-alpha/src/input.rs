@@ -30,7 +30,7 @@
 //! zooms ([`Action::ZoomIn`], [`Action::ZoomOut`]) and Tab steps the zoom
 //! up and round, in place of switching weapons; the view switch is bound
 //! but does nothing yet (the alpha has one camera); the alpha's own keys (the
-//! seats Y, C4 X, the shop H, music M, the mouse's release F2, the
+//! counters Y in a vehicle, C4 X, the shop H, music M, the mouse's release F2, the
 //! developer's F3 to F9, among them the cheat menu's F7) sit on keys the
 //! table leaves free. The hijack's face buttons stay on I K J L beside the
 //! look (the PC game's are not known).
@@ -76,8 +76,10 @@ pub enum Action {
     Explosive,
     /// Set off the C4 she has placed.
     Detonate,
-    /// Move to the next seat of the vehicle she rides (the driver's, the
-    /// gunner's).
+    /// In a vehicle: show all the HUD's counters (the 360 pad's d-pad up
+    /// and down there, `ShowAllCounters`). It moves her to no other seat:
+    /// the 360 has no key for that (its vehicle input 0x8242E7A0 sends
+    /// only an exit on Y).
     Seat,
     /// A melee bash with what she holds (also the middle mouse button,
     /// once the mouse is captured): opens a supply crate.
@@ -437,6 +439,12 @@ pub struct Input {
     pad_look: (f64, f64),
     /// The pad's on-foot camera turn, radians (yaw right, pitch up).
     pad_turn: (f64, f64),
+    /// The right stick's length on foot, as the camera reads it (its dead
+    /// zone cut, [`m2_engine::pad_camera::stick`]); 0 elsewhere.
+    pub look_stick: f32,
+    /// In a tank: its camera's eased look inputs and the pitch stick
+    /// ([`crate::player::ChaseDrive::stick`]).
+    tank_stick: Option<[f32; 3]>,
 }
 
 impl Input {
@@ -528,6 +536,17 @@ impl Input {
         self.pad_turn.1 += pitch;
     }
 
+    /// The pad drives a tank camera: its eased yaw and pitch inputs and
+    /// the pitch stick.
+    pub fn set_tank_stick(&mut self, stick: [f32; 3]) {
+        self.tank_stick = Some(stick);
+    }
+
+    /// The tank camera's stick as last set since the last call.
+    pub fn take_tank_stick(&mut self) -> Option<[f32; 3]> {
+        self.tank_stick.take()
+    }
+
     /// The pad's turn since the last call ([`pad_turn`](Self::pad_turn)).
     pub fn take_pad_turn(&mut self) -> (f64, f64) {
         std::mem::take(&mut self.pad_turn)
@@ -577,6 +596,7 @@ impl Input {
         self.stick = [0.0; 2];
         self.pad_look = (0.0, 0.0);
         self.pad_turn = (0.0, 0.0);
+        self.look_stick = 0.0;
     }
 
     pub fn held(&self, action: Action) -> bool {

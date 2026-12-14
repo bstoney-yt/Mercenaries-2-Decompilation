@@ -336,6 +336,12 @@ pub struct WorldSettings {
     pub upload_budget: usize,
     /// Requests the loader works on at once; fewer keeps priorities fresh.
     pub in_flight: usize,
+    /// Decoded bytes the loader works on at once, at most (the 360's byte
+    /// budget, `+0x4C350`; this value is invented,
+    /// [`crate::read_order::Caps`]).
+    pub read_bytes: u64,
+    /// The order reads start in ([`ReadOrderKind`]).
+    pub read_order: ReadOrderKind,
     /// Sea surface height. The game's water vertex shaders place the sea
     /// at -36 m (a constant in every one of them), where the layers' water
     /// mines and boats float too.
@@ -348,6 +354,70 @@ pub struct WorldSettings {
     /// further than [`PROP_SIZES`] times its size.
     pub prop_distance: f32,
 }
+
+/// The order streaming reads start in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOrderKind {
+    /// The blocks' authored priority first (the 360's), then nearest
+    /// first (the port's; invented). The default: the 360's own tie,
+    /// forward through the archive, made her surroundings the last of
+    /// ~400 reads with the port's wanted set (`streamorder`; which code
+    /// asks for what, and how far out, is not traced).
+    Priority,
+    /// The 360's whole rule ([`crate::read_order`]): priority, then
+    /// forward through the archive (`M2_STREAM_ORDER=archive`).
+    Archive,
+    /// The port's before: nearest first only (`M2_STREAM_ORDER=nearest`).
+    Nearest,
+}
+
+impl ReadOrderKind {
+    /// From `M2_STREAM_ORDER` (`archive`, `nearest`); else
+    /// [`Self::Priority`].
+    pub fn from_env() -> Self {
+        match std::env::var("M2_STREAM_ORDER").map(|v| v.to_ascii_lowercase()) {
+            Ok(v) if v == "nearest" => Self::Nearest,
+            Ok(v) if v == "archive" => Self::Archive,
+            _ => Self::Priority,
+        }
+    }
+}
+
+/// What [`World::update`] asks the loader for at `eye` with nothing yet
+/// loaded: the full-detail cells within the detail radius, their scatter
+/// within its distance, and the models of the placed objects within
+/// their reach, each with its distance (the scatter's 50 m later, as
+/// there). For measuring the read order offline.
+pub fn first_requests(
+    index: &WorldIndex,
+    settings: &WorldSettings,
+    eye: Vec3,
+) -> Vec<(f32, Request)> {
+    let mut out: Vec<(f32, Request)> = index
+        .cells_near(eye.x, eye.z, settings.detail_radius)
+        .into_iter()
+        .map(|(h, c)| (world::square_distance(c, eye.x, eye.z), Request::Cell(h)))
+        .collect();
+    out.extend(
+        index
+            .cells_near(eye.x, eye.z, settings.scatter_distance)
+            .into_iter()
+            .map(|(h, c)| {
+                (
+                    world::square_distance(c, eye.x, eye.z) + 50.0,
+                    Request::Scatter(h),
+                )
+            }),
+    );
+    out.extend(index.objects.iter().filter_map(|o| {
+        let d = o.position.distance(eye);
+        (d <= settings.reach_limit(o)).then_some((d, Request::Model(o.model)))
+    }));
+    out
+}
+
+/// Seconds between the streaming reads' log lines.
+const READ_LOG_EVERY: f32 = 5.0;
 
 /// A prop placed by name is drawn within this many times its size, so a
 /// 2 m rock stops at 160 m and a 10 m fence at 800 m.
@@ -391,6 +461,8 @@ impl Default for WorldSettings {
             object_distance: 2000.0,
             upload_budget: 24 << 20,
             in_flight: 6,
+            read_bytes: crate::read_order::Caps::default().bytes,
+            read_order: ReadOrderKind::from_env(),
             sea_level: -36.0,
             scatter_distance: 150.0,
             prop_distance: 800.0,
@@ -405,6 +477,9 @@ struct TerrainGpu {
     /// First index, index count, material, and whether it blends.
     ranges: Vec<(u32, u32, MaterialId, bool)>,
     origin: Vec3,
+    /// The materials it holds, one hold each, given back when it goes
+    /// ([`World::free_terrain`]).
+    held: Vec<MaterialId>,
 }
 
 #[derive(Debug)]
@@ -620,6 +695,21 @@ pub struct World {
     loader: Loader,
     pending: Vec<Loaded>,
     in_flight: HashSet<Request>,
+    /// Each archive asset's read key ([`crate::read_order::keys`]).
+    read_keys: HashMap<(u32, u32), crate::read_order::ReadKey>,
+    read_order: crate::read_order::ReadOrder,
+    /// The decoded bytes of each read in flight.
+    flight_bytes: HashMap<Request, u64>,
+    /// Reads started since the last log line, by priority 0-3 and other;
+    /// and when that line was.
+    reads_started: [usize; 5],
+    /// Each model's quality band (1 to 4), the finest any of its objects
+    /// in range is in ([`crate::read_order::band`]): the level the 360
+    /// would hold it at. The port's loaders read only the base entries,
+    /// so it is counted, not read.
+    model_band: FastMap<u32, u8>,
+    reads_total: usize,
+    reads_logged: std::time::Instant,
     tiles: HashMap<u32, Slot<TerrainGpu>>,
     cells: HashMap<u32, Slot<TerrainGpu>>,
     models: FastMap<u32, Slot<GpuModel>>,
@@ -740,6 +830,7 @@ impl World {
     ) -> Result<Self, AssetError> {
         let mut source = install.open_world()?;
         let index = Arc::new(WorldIndex::build(&mut source)?);
+        let read_keys = crate::read_order::keys(source.archive().index());
         // The sea's shore foam, the one texture the game's water shader
         // takes.
         let foam = m2_assets::name_hash("global_seafoam01");
@@ -813,6 +904,13 @@ impl World {
             loader,
             pending: Vec::new(),
             in_flight: HashSet::new(),
+            read_keys,
+            read_order: crate::read_order::ReadOrder::default(),
+            flight_bytes: HashMap::new(),
+            reads_started: [0; 5],
+            model_band: FastMap::default(),
+            reads_total: 0,
+            reads_logged: std::time::Instant::now(),
             tiles: HashMap::new(),
             cells: HashMap::new(),
             models: FastMap::default(),
@@ -876,6 +974,14 @@ impl World {
         self.stats
     }
 
+    /// The island's placed objects' models on the GPU.
+    pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
+        self.models.values().filter_map(|s| match s {
+            Slot::Ready(m) => Some(m),
+            Slot::Loading | Slot::Failed => None,
+        })
+    }
+
     /// The mass to shift (kg) to knock placed object `i` loose; `None`
     /// unless its model comes loose ([`Loose`]) and it stands (with
     /// standing collision or not: a crate whose every shape is on its
@@ -916,11 +1022,25 @@ impl World {
     }
 
     /// Gives placed object bodies `pieces` their template's gravity scale
-    /// ([`crate::physics::Physics::set_debris_gravity`]).
+    /// ([`crate::physics::Physics::set_debris_gravity`]) and, for a fake
+    /// physics prop, its give ([`crate::physics::Physics::set_debris_fake`]).
     fn scale_gravity(&mut self, pieces: &[crate::physics::DebrisId], template: u32) {
         if let Some(&g) = self.index.template_db.gravity_scales.get(&template) {
             for &d in pieces {
                 self.physics.set_debris_gravity(d, g);
+            }
+        }
+        // A fake physics prop gives way to real bodies
+        // ([`crate::physics::Physics::set_debris_fake`]).
+        if self
+            .index
+            .template_db
+            .fake_masses
+            .get(&template)
+            .is_some_and(|f| f.fake)
+        {
+            for &d in pieces {
+                self.physics.set_debris_fake(d);
             }
         }
     }
@@ -1092,6 +1212,11 @@ impl World {
     }
 
     /// Placed object `i`'s model, once loaded.
+    /// The placed object entity `e` places, by index.
+    pub fn object_of_entity(&self, e: u32) -> Option<usize> {
+        self.by_entity.get(&e).copied()
+    }
+
     pub fn object_model(&self, i: usize) -> Option<&GpuModel> {
         match self.models.get(&self.index.objects.get(i)?.model) {
             Some(Slot::Ready(m)) => Some(m),
@@ -1210,8 +1335,7 @@ impl World {
         for h in far {
             self.physics.remove_static(StaticKey::Cell(h));
             if let Some(Slot::Ready(t)) = self.cells.remove(&h) {
-                backend.destroy_vertex_buffer(t.vertex_buffer)?;
-                backend.destroy_index_buffer(t.index_buffer)?;
+                self.free_terrain(backend, materials, t)?;
             }
         }
         let mut requests: Vec<(f32, Request)> = wanted
@@ -1236,7 +1360,7 @@ impl World {
             .collect();
         for h in far {
             if let Some(Slot::Ready(clumps)) = self.scatter.remove(&h) {
-                destroy_clumps(backend, clumps)?;
+                self.free_clumps(backend, materials, clumps)?;
             }
         }
         requests.extend(
@@ -1252,6 +1376,7 @@ impl World {
         // Models of placed objects in range; those loaded kept while one
         // of their objects is a little further.
         let now = std::time::Instant::now();
+        let mut bands: FastMap<u32, u8> = FastMap::default();
         let reach = self.settings.object_distance + MODEL_KEEP_MARGIN;
         let (b0, b1) = (
             bucket(eye.x - reach, eye.z - reach),
@@ -1263,6 +1388,25 @@ impl World {
                     let o = &self.index.objects[i];
                     let d = o.position.distance(eye);
                     let limit = self.settings.reach_limit(o);
+                    // Its band, from its model's radius once loaded (the
+                    // 360 reads it from the model's record; Q distances
+                    // at their defaults, the templates' not being read
+                    // here).
+                    if d <= limit {
+                        let radius = match self.models.get(&o.model) {
+                            Some(Slot::Ready(m)) => (m.bounds.1 - m.bounds.0).length() * 0.5,
+                            _ => 0.0,
+                        };
+                        let previous = self.model_band.get(&o.model).copied().unwrap_or(0);
+                        let b = crate::read_order::band(
+                            d,
+                            radius,
+                            crate::read_order::Q_DISTANCES,
+                            previous,
+                        );
+                        let e = bands.entry(o.model).or_insert(1);
+                        *e = (*e).max(b);
+                    }
                     if self.models.contains_key(&o.model) {
                         if d <= limit + MODEL_KEEP_MARGIN {
                             self.model_seen.insert(o.model, now);
@@ -1275,12 +1419,41 @@ impl World {
                 }
             }
         }
+        self.model_band = bands;
         self.free_unseen_models(backend, materials, now)?;
         requests.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, r) in requests {
-            if self.in_flight.len() >= self.settings.in_flight {
-                break;
+        let mut seen = HashSet::new();
+        requests.retain(|(_, r)| !self.in_flight.contains(r) && seen.insert(*r));
+        self.flight_bytes.retain(|r, _| self.in_flight.contains(r));
+        let caps = crate::read_order::Caps {
+            reads: self.settings.in_flight,
+            bytes: self.settings.read_bytes,
+        };
+        let started: Vec<(crate::read_order::ReadKey, Request)> = match self.settings.read_order {
+            ReadOrderKind::Nearest => requests
+                .into_iter()
+                .take(caps.reads.saturating_sub(self.in_flight.len()))
+                .map(|(_, r)| (self.read_key(r), r))
+                .collect(),
+            kind => {
+                let tie = if kind == ReadOrderKind::Archive {
+                    crate::read_order::Tie::Archive
+                } else {
+                    crate::read_order::Tie::Listed
+                };
+                let mut pending: Vec<_> = requests
+                    .into_iter()
+                    .map(|(_, r)| (self.read_key(r), r))
+                    .collect();
+                let bytes = self.flight_bytes.values().sum();
+                self.read_order
+                    .start(&mut pending, self.in_flight.len(), bytes, caps, tie)
             }
+        };
+        for (key, r) in started {
+            self.flight_bytes.insert(r, key.bytes);
+            self.reads_started[usize::from(key.priority.min(4))] += 1;
+            self.reads_total += 1;
             if self.in_flight.insert(r) {
                 match r {
                     Request::Cell(h) => drop(self.cells.insert(h, Slot::Loading)),
@@ -1295,6 +1468,27 @@ impl World {
                 self.loader.request(r);
             }
         }
+        if self.reads_started.iter().any(|&n| n > 0)
+            && self.reads_logged.elapsed().as_secs_f32() >= READ_LOG_EVERY
+        {
+            self.reads_logged = std::time::Instant::now();
+            let [p0, p1, p2, p3, other] = std::mem::take(&mut self.reads_started);
+            let mut levels = [0usize; 4];
+            for &b in self.model_band.values() {
+                levels[usize::from(crate::read_order::band_level(b))] += 1;
+            }
+            eprintln!(
+                "stream: reads started {} ({:?} order): P0 {p0}, P1 {p1}, P2 {p2}, P3 {p3}, other {other}; {} in flight, {:.1} MB; model bands Q0 {}, Q1 {}, Q2 {}, Q3 {}",
+                self.reads_total,
+                self.settings.read_order,
+                self.in_flight.len(),
+                self.flight_bytes.values().sum::<u64>() as f64 / f64::from(1 << 20),
+                levels[0],
+                levels[1],
+                levels[2],
+                levels[3],
+            );
+        }
         self.stats.pending = self.in_flight.len()
             + self.pending.len()
             + self
@@ -1303,6 +1497,63 @@ impl World {
                 .filter(|t| matches!(t, Slot::Loading))
                 .count();
         Ok(())
+    }
+
+    /// Frees a cell's or tile's ground: its buffers, and its holds on its
+    /// materials, so materials and textures nothing else holds go too (the
+    /// loader sends those textures again when next asked).
+    fn free_terrain(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        t: TerrainGpu,
+    ) -> Result<(), BackendError> {
+        backend.destroy_vertex_buffer(t.vertex_buffer)?;
+        backend.destroy_index_buffer(t.index_buffer)?;
+        self.give_back(backend, materials, t.held)
+    }
+
+    /// Frees a cell's scatter: its buffers, and its holds on its materials.
+    fn free_clumps(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        clumps: Vec<ClumpGpu>,
+    ) -> Result<(), BackendError> {
+        let held = clumps.iter().map(|c| c.material).collect();
+        destroy_clumps(backend, clumps)?;
+        self.give_back(backend, materials, held)
+    }
+
+    /// Gives back one hold on each of `held` ([`MaterialCache::release`]).
+    fn give_back(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        held: Vec<MaterialId>,
+    ) -> Result<(), BackendError> {
+        let mut freed = Vec::new();
+        for id in held {
+            freed.extend(materials.release(backend, id)?);
+        }
+        if !freed.is_empty() {
+            self.loader.forget_textures(&freed);
+        }
+        Ok(())
+    }
+
+    /// Request `r`'s read key: its asset's block in the archive tables
+    /// ([`crate::read_order::keys`]); a scatter read is its cell's.
+    fn read_key(&self, r: Request) -> crate::read_order::ReadKey {
+        let key = match r {
+            Request::Cell(h) | Request::Scatter(h) => (h, m2_assets::terrain::TERRAIN_TYPE),
+            Request::Tile(h) => (h, m2_assets::terrain::LOW_RES_TYPE),
+            Request::Model(h) => (h, MODEL_TYPE),
+        };
+        self.read_keys
+            .get(&key)
+            .copied()
+            .unwrap_or(crate::read_order::ReadKey::UNKNOWN)
     }
 
     /// Frees the loaded models no placed object has kept for longer than
@@ -1424,6 +1675,7 @@ impl World {
                     | Request::Model(h)
                     | Request::Scatter(h)) = request;
                     // A cell dropped while loading is not wanted any more.
+                    let mut unwanted = None;
                     match (table.get(&h), slot) {
                         (Some(Slot::Loading), slot) => {
                             if let (Request::Cell(_), Slot::Ready(_), Some((shape, origin))) =
@@ -1438,11 +1690,11 @@ impl World {
                             }
                             table.insert(h, slot);
                         }
-                        (_, Slot::Ready(t)) => {
-                            backend.destroy_vertex_buffer(t.vertex_buffer)?;
-                            backend.destroy_index_buffer(t.index_buffer)?;
-                        }
+                        (_, Slot::Ready(t)) => unwanted = Some(t),
                         _ => {}
+                    }
+                    if let Some(t) = unwanted {
+                        self.free_terrain(backend, materials, t)?;
                     }
                 }
                 Loaded::Model(hash, model) => {
@@ -1647,7 +1899,7 @@ impl World {
                     // Dropped while loading: not wanted any more.
                     match (self.scatter.get(&cell), slot) {
                         (Some(Slot::Loading), slot) => drop(self.scatter.insert(cell, slot)),
-                        (_, Slot::Ready(clumps)) => destroy_clumps(backend, clumps)?,
+                        (_, Slot::Ready(clumps)) => self.free_clumps(backend, materials, clumps)?,
                         _ => {}
                     }
                 }
@@ -1696,15 +1948,16 @@ impl World {
                 } => {
                     let key = ground_key(*colour_map, *detail_map, layers);
                     match self.terrain_materials.get(&key) {
-                        Some(&m) => m,
-                        None => {
-                            let m = materials.define(
+                        Some(&m) if materials.hold(m) => m,
+                        _ => {
+                            self.terrain_materials.remove(&key);
+                            let textures: Vec<u32> =
+                                surface.textures().iter().map(|&(t, _, _)| t).collect();
+                            let m = materials.define_held(
                                 backend,
                                 &ground_material(materials, *colour_map, *detail_map, layers),
+                                &textures,
                             )?;
-                            for (t, _, _) in surface.textures() {
-                                materials.pin(t);
-                            }
                             // Kept only once every texture is known.
                             let known = surface
                                 .textures()
@@ -1736,6 +1989,7 @@ impl World {
                 .map(|&(first, count, s)| (first, count, ids[s], materials.is_translucent(ids[s])))
                 .collect(),
             origin: mesh.origin,
+            held: ids,
         })
     }
 
@@ -2483,9 +2737,11 @@ fn human_ragdoll<R: std::io::Read + std::io::Seek>(
     {
         Ok(r) => {
             eprintln!(
-                "ragdoll {RAGDOLL:08x}: {} bones, {:.1} kg, {} joints",
+                "ragdoll {RAGDOLL:08x}: {} bones, {:.1} kg ({:.1} kg built, the spine link's {} kg), {} joints",
                 r.bones.len(),
                 r.mass(),
+                r.built_mass(),
+                m2_assets::ragdoll::SPINE_LINK_MASS,
                 r.joints.len()
             );
             Some(r)

@@ -154,12 +154,13 @@ const CHECK_SHOWS: f32 = 0.2;
 /// strike this long after (the template's TimerResponse).
 const FALL_TIME: f32 = 7.2;
 const FINAL_AFTER: f32 = 2.0;
-/// The template's camera shake (amplitude 10 for 1.7 s), as a turn of
-/// the camera this big (radians) close by, nothing from this far
-/// (metres).
+/// The bomb's explosion template's `CameraShake` (`fx_Explosion_HugeOil`:
+/// `Type` 0, `Amplitude` 10, `Duration` 1.7; from samples): a timed shake
+/// of its own duration on the camera's second bank
+/// ([`m2_engine::camera_shake`]).
 pub const SHAKE_TIME: f32 = 1.7;
-const SHAKE_TURN: f32 = 0.025;
-const SHAKE_REACH: f32 = 250.0;
+pub const SHAKE_AMPLITUDE: f32 = 10.0;
+pub const SHAKE_TYPE: u32 = 0;
 /// With a target only a strike brings down marked and nothing to call
 /// one with, one is given her free after this long (seconds), lest she be
 /// stuck: the scripts give it themselves well before.
@@ -276,10 +277,21 @@ impl Aim {
     }
 }
 
-/// Fire is held on the spot this long to lase it (seconds; invented: the
-/// laser's script takes the point the engine hands it, `LaserFinished`,
-/// and says nothing of how long).
-pub const LASE_TIME: f32 = 1.5;
+/// The laser locks after it has been on this long (seconds).
+///
+/// From the 360 code (round 64, `docs/fidelity/support-strikes.md`;
+/// `LaserDesignator_Update` 0x823911F0 under `Gun_Update` 0x8227F958):
+/// the laser is on while fire is held with a valid aim; turning on sets
+/// the timer to 0 and it adds the frame time while on. On the frame it
+/// first reaches 1.0 (0x820BAEE8) the designator's callback (the one
+/// `Airstrike.EquipDesignator` stored: the laser item's `LaserFinished`)
+/// runs once with the target object. Moving the beam does not reset the
+/// timer; only turning the laser off and on does. Each frame on, the
+/// target object goes to the beam's end (`Gun_UpdateTargetMarker`
+/// 0x82391090), before the lock and after it; turned off after the lock,
+/// the designator is taken from her (`Designator_Remove`) and the target
+/// let go.
+pub const LASE_TIME: f32 = 1.0;
 
 /// A support item she holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,8 +434,10 @@ pub struct Support {
     finals: Vec<(Vec2, f32)>,
     /// Fire was held last tick: a press is fire going down.
     fire_was: bool,
-    /// The camera's shake: how far it turns (radians) and seconds left.
-    pub shake: (f32, f32),
+    /// The camera's shake ([`m2_engine::camera_shake`]), and the bombs
+    /// that landed since it last stepped (where, to start their shakes).
+    pub shake: m2_engine::camera_shake::CameraShake,
+    pub shake_at: Vec<Vec3>,
     /// What came down in the last step.
     pub landed: Vec<Impact>,
     /// The events for the scripts from the last step
@@ -452,8 +466,15 @@ pub struct Support {
     /// scripts to call in.
     pub call_in: Option<String>,
     /// Where an aimed designator came down: its template and the spot
-    /// (on the ground she stands on, for the satellite's).
+    /// (on the ground she stands on, for the satellite's). For the laser,
+    /// the lock: the spot is the beam's end as it locks.
     pub designated: Option<(&'static str, Vec3)>,
+    /// The laser is on this tick, its beam ending here: the target object
+    /// goes there ([`LASE_TIME`]).
+    pub beam: Option<Vec3>,
+    /// The laser was turned off after its lock this tick: the target is
+    /// let go.
+    pub laser_released: bool,
     /// The satellite view and its wheel under way are for a designator the
     /// scripts handed her: its confirmed spot goes back to them
     /// ([`designated`](Self::designated)), and their item's own script
@@ -690,10 +711,11 @@ impl Support {
 
     /// One tick of `dt` seconds with her at `her`.
     pub fn step(&mut self, call: Call, her: Vec3, dt: f32) {
+        self.beam = None;
+        self.laser_released = false;
         self.landed.clear();
         self.posts.clear();
         self.cues.clear();
-        self.shake.1 = (self.shake.1 - dt).max(0.0);
         let fired = call.fire && !self.fire_was;
         self.fire_was = call.fire;
         let press = fired || call.use_pressed;
@@ -781,16 +803,27 @@ impl Support {
                 open,
                 held,
             } => match (call.fire, call.aim_at) {
-                (true, Some(p)) if held + dt >= LASE_TIME => {
-                    self.designated = Some((Aim::Laser.designator(), p));
+                // On: the target object on the beam's end, the timer
+                // running; the lock on the frame it first reaches its
+                // time, after which the laser may stay on.
+                (true, Some(p)) => {
+                    self.beam = Some(p);
+                    if held < LASE_TIME && held + dt >= LASE_TIME {
+                        self.designated = Some((Aim::Laser.designator(), p));
+                    }
+                    Phase::Designating {
+                        aim: Aim::Laser,
+                        at: Vec2::new(p.x, p.z),
+                        open: open + dt,
+                        held: held + dt,
+                    }
+                }
+                // Off after the lock: the designator is put away.
+                _ if held >= LASE_TIME => {
+                    self.laser_released = true;
                     Phase::Idle
                 }
-                (true, Some(p)) => Phase::Designating {
-                    aim: Aim::Laser,
-                    at: Vec2::new(p.x, p.z),
-                    open: open + dt,
-                    held: held + dt,
-                },
+                // Off before it: the next press starts from 0.
                 _ => Phase::Designating {
                     aim: Aim::Laser,
                     at,
@@ -946,28 +979,39 @@ impl Support {
         for &impact in &landed {
             if let Impact::Bomb(at) = impact {
                 self.finals.push((at, FINAL_AFTER));
-                let d = at.distance(here);
-                let turn = SHAKE_TURN * (1.0 - d / SHAKE_REACH).clamp(0.0, 1.0);
-                if turn > 0.0 {
-                    self.shake = (
-                        turn.max(self.shake.0 * self.shake.1 / SHAKE_TIME),
-                        SHAKE_TIME,
-                    );
-                }
+                self.shake_at.push(Vec3::new(at.x, her.y, at.y));
             }
         }
         self.landed = landed;
     }
 
-    /// The camera's turn from the shake now: (about x, about y), radians.
-    pub fn shake_turn(&self) -> Option<(f32, f32)> {
-        let (turn, left) = self.shake;
-        if left <= 0.0 || turn <= 0.0 {
-            return None;
+    /// The camera's shake one frame on, the camera at `eye` looking along
+    /// `forward`: each bomb landed since starts its template's shake
+    /// (0x823FA8A0, 0x824BE280), then the shake steps (0x824B8FA8). Its
+    /// turn and shift now, at `scale` (the held item's
+    /// `CameraShakeScale`; 1 when not read).
+    pub fn shake_step(
+        &mut self,
+        dt: f32,
+        eye: Vec3,
+        forward: Vec3,
+        scale: f32,
+    ) -> m2_engine::camera_shake::ShakeView {
+        let side = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        for at in std::mem::take(&mut self.shake_at) {
+            self.shake.event(
+                SHAKE_TYPE,
+                SHAKE_AMPLITUDE,
+                SHAKE_TIME,
+                at.to_array(),
+                None,
+                eye.to_array(),
+                side.to_array(),
+                forward.to_array(),
+            );
         }
-        let k = turn * left / SHAKE_TIME;
-        let t = (SHAKE_TIME - left) * 40.0;
-        Some(((t * 1.7).sin() * k, (t * 2.3 + 1.0).cos() * k))
+        self.shake.step(dt, eye.to_array());
+        self.shake.view(scale)
     }
 
     /// What the HUD shows, with her standing at height `ground`.
@@ -1599,7 +1643,56 @@ mod tests {
             "{ticks}"
         );
         assert_eq!(s.designated, Some(("Laser Designator", spot)));
+        assert_eq!(s.beam, Some(spot));
+        // After the lock the laser stays on, its beam moving on (the
+        // target object goes with it); the lock is not made again.
+        s.designated = None;
+        let moved = spot + Vec3::new(5.0, 0.0, -3.0);
+        for _ in 0..30 {
+            step(
+                &mut s,
+                Call {
+                    aim_at: Some(moved),
+                    ..lase
+                },
+                her,
+                &mut posts,
+            );
+        }
+        assert_eq!(s.beam, Some(moved));
+        assert_eq!(s.designated, None);
+        assert!(s.lasing());
+        // Let go after it: the target is let go and the designator put
+        // away.
+        step(&mut s, Call::default(), her, &mut posts);
+        assert!(s.laser_released && s.beam.is_none());
         assert_eq!(s.phase, Phase::Idle);
+    }
+
+    // 0x823911F0: moving the beam doesn't reset the timer; the lock comes
+    // on the 60th tick at 60 Hz.
+    #[test]
+    fn the_laser_locks_after_one_second_on_however_the_beam_moves() {
+        let her = Vec3::ZERO;
+        let mut s = Support::default();
+        assert!(s.equip("Laser Designator"));
+        let mut ticks = 0;
+        while s.designated.is_none() && ticks < 200 {
+            let x = ticks as f32 * 0.7;
+            let lase = Call {
+                fire: true,
+                aim_at: Some(Vec3::new(x, 0.0, 30.0 - x)),
+                ..Call::default()
+            };
+            s.step(lase, her, 1.0 / 60.0);
+            ticks += 1;
+        }
+        assert!((59..=61).contains(&ticks), "{ticks}");
+        let x = (ticks - 1) as f32 * 0.7;
+        assert_eq!(
+            s.designated,
+            Some(("Laser Designator", Vec3::new(x, 0.0, 30.0 - x)))
+        );
     }
 
     #[test]

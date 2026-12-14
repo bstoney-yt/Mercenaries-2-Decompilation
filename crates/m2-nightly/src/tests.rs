@@ -272,6 +272,27 @@ fn sustained_slow_ticks_are_a_cliff_but_a_spike_is_not() {
 }
 
 #[test]
+fn the_whole_tick_is_judged_though_the_game_alone_is_logged() {
+    // The pace line also gives the game alone and the autoplay apart;
+    // the cliff still judges the whole tick, the autoplay's time in it.
+    let slow = |log: &str, at: &str| {
+        log.replacen(
+            &format!("{at} s of play: 1.60 s of play a second, 10.5 ms a tick, 30 people, 6 vehicles;"),
+            &format!(
+                "{at} s of play: 0.30 s of play a second, 55.0 ms a tick, 30 people, 6 vehicles, game alone 28.0 ms a tick, autoplay 27.0 ms a tick;"
+            ),
+            1,
+        )
+    };
+    let three = ["120", "180", "240"]
+        .iter()
+        .fold(passing_log(), |l, at| slow(&l, at));
+    let a = analyse(&three, &clean(), &th());
+    assert_eq!(kinds(&a.failures), vec![Kind::FpsCliff]);
+    assert_eq!(a.worst_tick_ms, Some(55.0));
+}
+
+#[test]
 fn windowed_fps_lines_count_too() {
     let mut log = passing_log();
     for _ in 0..3 {
@@ -389,6 +410,7 @@ fn stale_locks_are_dead_pids_or_old() {
         pid: 9,
         started_unix: 1000,
         purpose: "x".into(),
+        slot: None,
     };
     let alive = vec![("m2-nightly.exe".to_string(), 9)];
     assert!(!is_stale(&o, &alive, 2000, 3600));
@@ -854,4 +876,430 @@ fn a_retry_that_reloads_behind_the_loading_screen_is_not_failed() {
         "{:?}",
         a.failures
     );
+}
+
+// ---- Contact sheets ----------------------------------------------------------
+
+#[test]
+fn a_contract_records_a_frame_each_second_of_its_play() {
+    let a = alpha_args(
+        "PirCon001",
+        std::path::Path::new("i"),
+        std::path::Path::new("o.ppm"),
+        1500,
+    );
+    assert!(a.windows(2).any(|w| w == ["--record", "0,1500,1"]));
+}
+
+#[test]
+fn frames_shrink_to_tiles_and_a_minute_makes_a_stamped_sheet() {
+    use crate::sheets::{COLUMNS, Picture, ROWS, SHRINK, clock, make};
+    let mut ppm = b"P6\n8 4\n255\n".to_vec();
+    ppm.extend(std::iter::repeat_n([200u8, 100, 0], 32).flatten());
+    let p = Picture::from_ppm(&ppm).unwrap();
+    assert_eq!((p.width, p.height), (8, 4));
+    let t = p.shrink(SHRINK);
+    assert_eq!(
+        (t.width, t.height, &t.rgb[..3]),
+        (2, 1, &[200u8, 100, 0][..])
+    );
+    assert_eq!(clock(0), "0:00");
+    assert_eq!(clock(125), "2:05");
+    // 61 frames of 640x360: two sheets, the second holding the last.
+    let dir = std::env::temp_dir().join(format!("m2-sheets-{}", std::process::id()));
+    let rec = dir.join("X-rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let mut frame = b"P6\n640 360\n255\n".to_vec();
+    frame.extend(std::iter::repeat_n(90u8, 640 * 360 * 3));
+    for k in 0..61 {
+        std::fs::write(rec.join(format!("{k:06}.ppm")), &frame).unwrap();
+    }
+    assert_eq!(make(&rec, &dir, "X").unwrap(), 2);
+    let decoder = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(dir.join("X-sheet-000.png")).unwrap(),
+    ));
+    let info = decoder.read_info().unwrap().info().clone();
+    assert_eq!(
+        (info.width as usize, info.height as usize),
+        (
+            COLUMNS * 160 + (COLUMNS + 1) * 2,
+            ROWS * 90 + (ROWS + 1) * 2
+        )
+    );
+    assert!(dir.join("X-sheet-001.png").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stamp_writes_white_digits_on_black() {
+    use crate::sheets::Picture;
+    let mut p = Picture::new(40, 20);
+    p.rgb.fill(128);
+    p.stamp("1", 0, 0, 1);
+    // The box is black; the 1's middle column, top row, is white.
+    assert_eq!(&p.rgb[..3], &[0, 0, 0]);
+    let at = |x: usize, y: usize| &p.rgb[(y * 40 + x) * 3..(y * 40 + x) * 3 + 3];
+    assert_eq!(at(2, 1), &[255, 255, 255]);
+    assert_eq!(at(39, 19), &[128, 128, 128]);
+}
+
+// ---- PR game checks -------------------------------------------------------------
+
+mod pr_check {
+    use crate::check::{
+        COMMENT_MARKER, Outcome, Seen, Verdict, judge, local_minute, parse_specs, parse_window,
+        redact, report, split_args, touches_quiet,
+    };
+
+    const BODY: &str = "Some prose.\r\n\r\n```\r\nnot a check\r\n```\r\n\r\n\
+```game-check\r\n\
+name: credits\r\n\
+args: --mission --credits-check --size 640x360 --screenshot \"<out>\\credits shot.ppm\"\r\n\
+pass: credits-check: PASS\r\n\
+fail: credits-check: FAIL\r\n\
+minutes: 25\r\n\
+```\r\n\
+~~~game-check\n\
+args: --alpha\n\
+pass: one\n\
+pass: two\n\
+exit: any\n\
+stop: pass\n\
+~~~\n";
+
+    #[test]
+    fn blocks_parse_from_a_pr_body() {
+        let s = parse_specs(BODY).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].name, "credits");
+        assert_eq!(
+            s[0].args,
+            [
+                "--mission",
+                "--credits-check",
+                "--size",
+                "640x360",
+                "--screenshot",
+                "<out>\\credits shot.ppm"
+            ]
+        );
+        assert_eq!(s[0].pass, ["credits-check: PASS"]);
+        assert_eq!(s[0].fail, ["credits-check: FAIL"]);
+        assert_eq!(s[0].minutes, 25.0);
+        assert!(s[0].exit_zero && !s[0].stop_on_pass);
+        assert_eq!(s[1].name, "check-2");
+        assert_eq!(s[1].pass, ["one", "two"]);
+        assert!(!s[1].exit_zero && s[1].stop_on_pass);
+        assert_eq!(
+            parse_specs("no blocks here\n```rust\nfn x() {}\n```"),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn bad_blocks_say_why() {
+        let bad = |b: &str| parse_specs(&format!("```game-check\n{b}\n```")).unwrap_err();
+        assert!(bad("args: --alpha").contains("no `pass:`"));
+        assert!(bad("pass: x").contains("no `args:`"));
+        assert!(bad("args: --install C:\\x\npass: x").contains("--install"));
+        assert!(bad("args: --alpha\npass: x\nminutes: 500").contains("minutes"));
+        assert!(bad("args: --alpha\npass: x\ncolour: red").contains("unknown key"));
+        assert!(bad("args: --alpha\npass: x\nname: a b").contains("name"));
+        let two = "```game-check\nname: a\nargs: x\npass: y\n```\n```game-check\nname: a\nargs: x\npass: y\n```";
+        assert!(parse_specs(two).unwrap_err().contains("two checks"));
+    }
+
+    #[test]
+    fn args_split_on_spaces_and_quotes_group() {
+        assert_eq!(
+            split_args(r#"a  "b c" d"e f"g """#),
+            ["a", "b c", "de fg", ""]
+        );
+    }
+
+    #[test]
+    fn a_check_passes_only_on_every_pass_line_no_fail_line_and_a_clean_exit() {
+        let spec = parse_specs("```game-check\nargs: x\npass: A\npass: B\n```").unwrap()[0].clone();
+        let seen = |p: [bool; 2], code: Option<i32>| Seen {
+            pass_seen: p.to_vec(),
+            exit_code: code,
+            ..Seen::default()
+        };
+        assert_eq!(judge(&spec, &seen([true, true], Some(0))).0, Verdict::Pass);
+        let (v, why) = judge(&spec, &seen([true, false], Some(0)));
+        assert_eq!(v, Verdict::Fail);
+        assert_eq!(why, ["never saw `B`"]);
+        let (_, why) = judge(&spec, &seen([true, true], Some(101)));
+        assert_eq!(why, ["exit code 101 (0x00000065)"]);
+        let mut s = seen([true, true], Some(0));
+        s.fail_lines.push("thread 'main' panicked at x".into());
+        assert_eq!(judge(&spec, &s).0, Verdict::Fail);
+        let mut s = seen([true, true], None);
+        s.timed_out = true;
+        assert_eq!(judge(&spec, &s).1, ["stopped at its 30 min limit"]);
+        // Stopped by `stop: pass`: no exit code is needed.
+        let mut s = seen([true, true], None);
+        s.stopped_on_pass = true;
+        assert_eq!(judge(&spec, &s).0, Verdict::Pass);
+    }
+
+    #[test]
+    fn posted_lines_hide_local_paths() {
+        let known = vec![
+            (
+                r"C:\Games\Mercenaries 2 World in Flames".to_string(),
+                "<install dir>",
+            ),
+            (r"C:\Claude\scratch\chk\gc-1".to_string(), "<out>"),
+        ];
+        assert_eq!(
+            redact(
+                r"loaded c:\games\mercenaries 2 World in Flames\data\vz.wad into C:\Claude\scratch\chk\gc-1\a.ppm",
+                &known
+            ),
+            r"loaded <install dir>\data\vz.wad into <out>\a.ppm"
+        );
+        assert_eq!(
+            redact(r"panicked at C:\Users\someone\.cargo\x.rs and `code`", &[]),
+            r"panicked at C:\Users\<user>\.cargo\x.rs and 'code'"
+        );
+        assert_eq!(redact(&"x".repeat(300), &[]).chars().count(), 201);
+    }
+
+    #[test]
+    fn runs_keep_clear_of_the_night_window() {
+        let (from, to) = parse_window("01:00-07:00").unwrap();
+        assert_eq!((from, to), (60, 420));
+        // 00:20 + 30 min ends 00:50: clear. 00:40 + 30 min reaches 01:10.
+        assert!(!touches_quiet(20, 30.0, from, to));
+        assert!(touches_quiet(40, 30.0, from, to));
+        assert!(touches_quiet(3 * 60, 5.0, from, to));
+        assert!(!touches_quiet(7 * 60, 120.0, from, to));
+        // 23:50 + 90 min wraps past midnight into 01:20.
+        assert!(touches_quiet(23 * 60 + 50, 90.0, from, to));
+        // A window across midnight.
+        let (f, t) = parse_window("22:00-02:00").unwrap();
+        assert!(touches_quiet(23 * 60, 1.0, f, t));
+        assert!(touches_quiet(60, 1.0, f, t));
+        assert!(!touches_quiet(12 * 60, 60.0, f, t));
+        assert!(parse_window("25:00-01:00").is_none());
+        // 2026-12-01 14:00 UTC is 06:00 at UTC-8.
+        assert_eq!(local_minute(1_796_133_600, -480), 6 * 60);
+    }
+
+    #[test]
+    fn the_report_holds_verdicts_and_matched_lines_only() {
+        let o = |name: &str, v: Verdict| Outcome {
+            name: name.into(),
+            verdict: v,
+            reasons: if v == Verdict::Fail {
+                vec!["never saw `B`".into()]
+            } else {
+                vec![]
+            },
+            lines: vec!["credits-check: PASS after 431 s".into()],
+            minutes: 7.25,
+        };
+        let r = report("0123456789ab", &[o("a", Verdict::Pass)], None, "<logs>");
+        assert!(r.starts_with(COMMENT_MARKER));
+        assert!(r.contains("✅ PASS at `01234567`"));
+        assert!(r.contains("- **a**: PASS (7.2 min)"));
+        assert!(r.contains("  - `credits-check: PASS after 431 s`"));
+        let r = report(
+            "0123",
+            &[o("a", Verdict::Pass), o("b", Verdict::Fail)],
+            None,
+            "x",
+        );
+        assert!(r.contains("❌ FAIL") && r.contains("- **b**: FAIL (7.2 min): never saw `B`"));
+        let r = report("0123", &[], Some("not run: busy"), "x");
+        assert!(r.contains("NOT RUN") && r.contains("not run: busy"));
+    }
+}
+
+// ---- GPU slots -----------------------------------------------------------------
+
+mod slots {
+    use crate::check::allowed_slots;
+    use crate::gpu::*;
+    use std::path::Path;
+
+    const VM: Slots = Slots {
+        count: 2,
+        legacy: 1,
+    };
+
+    fn game(pid: u32, cmdline: &str) -> GameProc {
+        GameProc {
+            name: "m2-alpha.exe".into(),
+            pid,
+            cmdline: cmdline.into(),
+        }
+    }
+
+    #[test]
+    fn the_legacy_slot_keeps_gpu_lock() {
+        let l = Path::new(r"C:\x\gpu.lock");
+        assert_eq!(VM.lock_path(l, 1), l);
+        assert_eq!(VM.lock_path(l, 0), Path::new(r"C:\x\gpu0.lock"));
+        assert_eq!(Slots::ONE.lock_path(l, 0), l);
+    }
+
+    #[test]
+    fn one_gpu_passes_no_gpu_argument() {
+        assert!(Slots::ONE.alpha_args(0).is_empty());
+        assert_eq!(VM.alpha_args(0), vec!["--gpu", "0"]);
+        assert_eq!(Slots::ONE.order(true), vec![0]);
+        assert_eq!(VM.order(true), vec![1, 0]);
+        assert_eq!(VM.order(false), vec![0, 1]);
+    }
+
+    #[test]
+    fn checks_keep_off_the_nightlys_gpu_in_the_window() {
+        assert_eq!(allowed_slots(&VM, false), vec![0, 1]);
+        assert_eq!(allowed_slots(&VM, true), vec![0]);
+        assert!(allowed_slots(&Slots::ONE, true).is_empty());
+    }
+
+    #[test]
+    fn nvidia_smi_lists_parse() {
+        let g = parse_gpus("0, 00000000:06:00.0, No\n1, 00000000:08:00.0, Yes\n");
+        assert_eq!(g.len(), 2);
+        assert!(g[1].display && !g[0].display);
+        assert_eq!(Slots::from_gpus(&g), VM);
+        assert_eq!(Slots::from_gpus(&g[..1]), Slots::ONE);
+        let apps = parse_apps(
+            "00000000:08:00.0, 7620, C:\\Windows\\explorer.exe\n00000000:06:00.0, 11188\nbad line\n",
+            &g,
+        );
+        assert_eq!(apps, vec![(7620, 1), (11188, 0)]);
+    }
+
+    #[test]
+    fn a_game_counts_against_its_gpu() {
+        let apps = vec![(30, 0)];
+        // --gpu names the slot.
+        assert_eq!(
+            slot_of(
+                &game(10, r#""m2-alpha.exe" --gpu 0 --install "C:\g""#),
+                &apps,
+                &VM
+            ),
+            0
+        );
+        assert_eq!(slot_of(&game(11, "m2-alpha.exe --gpu=1"), &apps, &VM), 1);
+        // A name, or none: nvidia-smi's GPU, else the default pick's.
+        assert_eq!(
+            slot_of(&game(30, "m2-alpha.exe --gpu A2000"), &apps, &VM),
+            0
+        );
+        assert_eq!(slot_of(&game(31, "m2-alpha.exe --mission"), &apps, &VM), 1);
+        assert_eq!(
+            slot_of(&game(31, "m2-alpha.exe --gpu 0"), &apps, &Slots::ONE),
+            0
+        );
+        let procs = vec![game(10, "x --gpu 0"), game(31, "x")];
+        assert_eq!(busy_on(&procs, &apps, &VM, 0).len(), 1);
+        assert_eq!(busy_on(&procs, &apps, &VM, 1)[0].pid, 31);
+    }
+
+    #[test]
+    fn process_lines_parse() {
+        let p = parse_proc_lines(
+            "12\tm2-alpha.exe\t\"C:\\a b\\m2-alpha.exe\" --gpu 1\n13\tSystem\t\nx\ty\n",
+        );
+        assert_eq!(p.len(), 2);
+        assert_eq!(arg_slot(&p[0].cmdline), Some(1));
+        assert_eq!(p[1].cmdline, "");
+    }
+
+    #[test]
+    fn two_holders_get_the_two_gpus() {
+        let dir = std::env::temp_dir().join(format!("m2-nightly-slots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("gpu.lock");
+        let order = VM.order(false);
+        let (a, la) = take_slot(&legacy, &VM, &order, "a", 3600, &[])
+            .unwrap()
+            .unwrap();
+        let (b, lb) = take_slot(&legacy, &VM, &order, "b", 3600, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!((a, b), (0, 1));
+        assert!(legacy.exists() && dir.join("gpu0.lock").exists());
+        // A caller that only knows gpu.lock is refused while slot 1 is held.
+        assert!(try_lock(&legacy, "old", 3600).unwrap().is_err());
+        let why = take_slot(&legacy, &VM, &order, "c", 3600, &[])
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            why.contains("GPU 0: lock held (a)") && why.contains("GPU 1"),
+            "{why}"
+        );
+        let text = std::fs::read_to_string(dir.join("gpu0.lock")).unwrap();
+        assert!(text.contains("\"slot\":0"), "{text}");
+        drop(la);
+        drop(lb);
+        assert!(!legacy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_lock_file_without_a_slot_still_reads() {
+        let o: Owner =
+            serde_json::from_str(r#"{"pid":7384,"started_unix":1796872293,"purpose":"pr-check"}"#)
+                .unwrap();
+        assert_eq!(o.slot, None);
+    }
+}
+
+#[test]
+fn deliveries_let_go_out_of_the_360s_rule_are_hard_failures() {
+    use crate::detect::delivery_missed;
+    let careless = |heli: f64, lands: f64| {
+        format!(
+            "delivery: 7 lets go 10.4 m across from its point (careless: helicopter {heli:.1} m across, limit 30; landing reckoned {lands:.1} m across, limit 15)"
+        )
+    };
+    // Kept to the rule: none.
+    assert_eq!(delivery_missed(&careless(12.0, 9.0)), None);
+    assert_eq!(
+        delivery_missed("delivery: 7 lets go 1.3 m across from its point (careful, limit 2)"),
+        None
+    );
+    assert_eq!(
+        delivery_missed(
+            "delivery: 7 lets go of 9 (a vehicle) at [1.0, 2.0, 3.0], 0.5 m over the drop point [1.0, 2.0, 3.0]"
+        ),
+        None
+    );
+    // Out of it, or late.
+    assert!(delivery_missed(&careless(31.0, 9.0)).is_some());
+    assert!(delivery_missed(&careless(12.0, 16.0)).is_some());
+    assert!(
+        delivery_missed("delivery: 7 lets go 58.9 m across from its point (careful, limit 2)")
+            .unwrap()
+            .contains("58.9 m across, limit 2")
+    );
+    assert!(delivery_missed("delivery: 7 lets go late, its pilot not over the point").is_some());
+
+    // In a run that completes, a late let-go still fails it, on its own.
+    let log = passing_log().replace(
+        "autoplay: contract 1",
+        "delivery: 7 lets go late, its pilot not over the point\ndelivery: 7 lets go 58.9 m across from its point (careful, limit 2)\nautoplay: contract 1",
+    );
+    let a = analyse(&log, &clean(), &th());
+    assert_eq!(kinds(&a.failures), vec![Kind::DeliveryMissed]);
+    assert_eq!(issue_kinds(&a.failures), vec![Kind::DeliveryMissed]);
+    assert!(
+        a.failures[0].detail.starts_with("2 delivery let-go(s)"),
+        "{}",
+        a.failures[0].detail
+    );
+    // One within the rule passes.
+    let log = passing_log().replace(
+        "autoplay: contract 1",
+        &format!("{}\nautoplay: contract 1", careless(12.0, 9.0)),
+    );
+    assert_eq!(analyse(&log, &clean(), &th()).failures, vec![]);
 }
