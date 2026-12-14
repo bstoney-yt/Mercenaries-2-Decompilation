@@ -17,6 +17,9 @@
 //! later (default 4) and its goal is done (`Mission::arrived`, the alpha's
 //! route end). An outpost's health is how many rushers it takes
 //! (`HealthChange` -1 each): AllCon052's takes 6, so `--count 8` there.
+//! With `--falls n` the first `n` soldiers sent die on the way (as one of
+//! ChiCon051's second delivery fell from the roof it landed on): the
+//! outpost must then send the others.
 //!
 //! One line per order and goal done, then `RESULT PASS` once the outpost
 //! is captured (`Outpost.Captured` deletes it, and the objective's
@@ -51,6 +54,7 @@ fn run(args: &[String]) -> Result<bool> {
     };
     let (mut soldier, mut count, mut seconds, mut walk, mut off) =
         ("OC Soldier".to_owned(), 4usize, 300.0f64, 4.0f64, 20.0f64);
+    let mut falls = 0usize;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{a} needs a value"));
@@ -60,6 +64,7 @@ fn run(args: &[String]) -> Result<bool> {
             "--seconds" => seconds = value()?.parse()?,
             "--walk" => walk = value()?.parse()?,
             "--off" => off = value()?.parse()?,
+            "--falls" => falls = value()?.parse()?,
             _ => return Err(format!("unknown option {a}").into()),
         }
     }
@@ -137,6 +142,21 @@ fn run(args: &[String]) -> Result<bool> {
                         .get(&to)
                         .map(|o| *o.position);
                     println!("t={now:.1} {guid:#x} sent to {to:#x} ({goal})");
+                    if mission
+                        .world()
+                        .borrow()
+                        .objects
+                        .get(&guid)
+                        .is_some_and(|o| !o.alive)
+                    {
+                        continue;
+                    }
+                    if falls > 0 {
+                        falls -= 1;
+                        mission.kill(guid);
+                        println!("t={now:.1} {guid:#x} dies of a fall on the way");
+                        continue;
+                    }
                     if let Some(to_at) = to_at {
                         walking.retain(|w| w.0 != guid);
                         walking.push((guid, now + walk, to_at));
