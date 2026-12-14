@@ -209,6 +209,22 @@ pub fn follow_parents(
 mod tests {
     use super::*;
 
+    // A vehicle riding itself, or two riding each other, ends: each child
+    // takes the state at most 8 links up, never round to itself.
+    #[test]
+    fn a_chain_of_parents_that_loops_still_ends() {
+        let parent = |c: u32| match c {
+            1 => Some(50),
+            50 => Some(50),
+            2 => Some(3),
+            3 => Some(2),
+            _ => None,
+        };
+        let awake = |r: u32| Some(r == 50 || r == 3);
+        let got = follow_parents(&[1, 50, 2, 3], parent, awake);
+        assert_eq!(got, vec![(1, true), (50, true), (2, true), (3, false)]);
+    }
+
     #[test]
     fn a_viewer_wakes_inside_the_radius_and_all_must_be_7_m_past_it() {
         let o = Vec3::ZERO;

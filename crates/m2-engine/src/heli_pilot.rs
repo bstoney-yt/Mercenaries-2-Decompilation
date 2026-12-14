@@ -65,6 +65,12 @@ pub struct HeliPilot {
     pub steer_climb: f32,
     pub steering: f32,
     pub blocked: f32,
+    /// Its last sweep round things ([`fly_round_to`](Self::fly_round_to)):
+    /// the box's middle, turn and half size, the way, how far, and the
+    /// share of it made (1 clear). For log lines.
+    pub swept: Option<(Vec3, Quat, Vec3, Vec3, f32, f32)>,
+    /// Its sticks' scale for its load ([`carry_scale`]; 1 with none).
+    pub carry: f32,
     /// It has been off the ground half a second or more (the mind's
     /// +0x70D bit 0x80, from its physics' ground time, 0x822BCDC8).
     pub airborne: bool,
@@ -78,8 +84,36 @@ pub struct HeliPilot {
     pub orbit: f32,
     pub cross_in: f32,
     pub run_fire: f32,
+    /// Its idle (the task `HeliIdle`, [`HeliPilot::idle`]): which part of
+    /// it (+0x0: moving, circling, hovering), the point it faces as it
+    /// hovers (+0x20), how long it hovers yet (+0x90) and how long to its
+    /// next nudge (+0x94), s.
+    pub idle_part: IdlePart,
+    pub idle_point: Vec3,
+    pub hover_left: f32,
+    pub nudge_in: f32,
     thought: bool,
 }
+
+/// The parts of an idle AI helicopter's cycle (`TaskHeliIdle_Update`
+/// 0x822AEDB8, record +0x0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdlePart {
+    /// 0: to its goal's point (`HeliIdle_MoveStep` 0x822AE970).
+    #[default]
+    Move,
+    /// 1: onto a circle round its target (`HeliIdle_CircleStep`
+    /// 0x822AEB28).
+    Circle,
+    /// 2: hovering, nudged (`HeliIdle_HoverStep` 0x822AEC78).
+    Hover,
+}
+
+/// How near its circle's radius it must come to stop circling, m
+/// (0x822AEB28: 6.0).
+pub const IDLE_ON_CIRCLE: f32 = 6.0;
+/// How often a hovering idle helicopter is nudged, s (0x822AEC78: 0.5).
+pub const IDLE_NUDGE: f32 = 0.5;
 
 /// A load slung under a helicopter, as its pilot's state keeps it
 /// (+0xB0 its place, +0xBC the load, flag 0x04 of +0xD0).
@@ -94,7 +128,47 @@ pub struct Slung {
     /// It hangs under the helicopter: within 2 m of it across, and the
     /// hook within 4 m of where it should be (0x822BCDC8's flag 0x04).
     pub under: bool,
+    /// How fast it goes, m/s (its object's velocity, 0x822AFA18 through
+    /// the object's +0x4C).
+    pub velocity: Vec3,
+    /// Its mass, kg (its physics' mass, the object's vtable +0x60 in
+    /// 0x822BCDC8), for [`carry_scale`].
+    pub mass: f32,
 }
+
+/// What a pilot's every stick but its turn is scaled by while it carries
+/// a load of `mass` kg (the mind's +0xC4): 0.8 less 0.2 x the load's
+/// tonnes, at most one tonne counted. From the 360 code: 0x822BCDC8 sets
+/// it (1 with no load) and 0x822D3288, 0x822D3438, 0x822D34D8,
+/// 0x822D3798 and 0x822D4848 multiply their lift, ahead and across by it
+/// when the mind carries (+0xD0 flag 0x40); 0x822D39F0 divides the
+/// distance it starts slowing in by it.
+pub fn carry_scale(mass: f32) -> f32 {
+    0.8 - 0.2 * (mass * 0.001).min(1.0)
+}
+
+/// Where a careless drop reckons `load` lands for a point at `target`'s
+/// height (0x822AFA18): carried on at its velocity across for its fall
+/// time, `sqrt(2 x its height over the point / 9)`.
+pub fn careless_landing(load: Slung, target: Vec3) -> Vec3 {
+    let height = load.at.y - target.y;
+    let fall = (height * 2.0 / CARELESS_FALL).max(0.0).sqrt();
+    load.at + load.velocity.with_y(0.0) * fall
+}
+
+/// The furthest across from its point a careless drop's helicopter lets
+/// go, and the furthest its reckoned landing may be (0x822AFA18: 900 and
+/// 225 squared), m.
+pub const CARELESS_REACH: (f32, f32) = (30.0, 15.0);
+
+/// A careless drop's aim, metres: this share of the way left across, at
+/// most this far ahead; within the near distance it hovers over the
+/// point (0x822AFA18: 0x820CAF1C, 0x820B7FB8, 0x820BAEEC).
+const CARELESS_SHARE: f32 = 0.75;
+const CARELESS_AHEAD: f32 = 50.0;
+const CARELESS_NEAR: f32 = 10.0;
+/// The fall the careless drop reckons with: 9 m/s² (0x820F99C4 is 2/9).
+const CARELESS_FALL: f32 = 9.0;
 
 /// `x` held to -1..1, as each controller holds its message.
 fn unit(x: f32) -> f32 {
@@ -177,6 +251,11 @@ pub trait PilotWorld {
     /// `half` turned `turn` goes from `origin` before it meets something
     /// (1 if nothing).
     fn sweep(&mut self, origin: Vec3, turn: Quat, half: Vec3, way: Vec3, max: f32) -> f32;
+    /// Whether that box, at `origin`, starts in the ground.
+    fn in_ground(&mut self, origin: Vec3, turn: Quat, half: Vec3) -> bool {
+        let _ = (origin, turn, half);
+        false
+    }
     /// Whether the landing clearance disc of `radius` (0.1 m tall)
     /// swept from `top` down `down` metres meets anything
     /// ([`crate::heli_land`]'s clearance checks).
@@ -228,8 +307,13 @@ impl PilotWorld for Sight<'_> {
 
     fn sweep(&mut self, origin: Vec3, turn: Quat, half: Vec3, way: Vec3, max: f32) -> f32 {
         self.physics
-            .cast_box(origin, turn, half, way, max, Some(self.own))
+            .cast_box_pilot(origin, turn, half, way, max, Some(self.own))
             .map_or(1.0, |t| (t / max).clamp(0.0, 1.0))
+    }
+
+    fn in_ground(&mut self, origin: Vec3, turn: Quat, half: Vec3) -> bool {
+        self.physics
+            .pilot_box_in_ground(origin, turn, half, Some(self.own))
     }
 
     fn column(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
@@ -274,13 +358,98 @@ impl HeliPilot {
             steer_climb: 0.0,
             steering: 0.0,
             blocked: 0.0,
+            swept: None,
+            carry: 1.0,
             airborne: false,
             load: None,
             attack_part: 0,
             orbit: 0.0,
             cross_in: 0.0,
             run_fire: 0.0,
+            idle_part: IdlePart::Move,
+            idle_point: Vec3::ZERO,
+            hover_left: 0.0,
+            nudge_in: 0.0,
             thought: false,
+        }
+    }
+
+    /// A think of the task `HeliIdle` (`TaskHeliIdle_Update` 0x822AEDB8),
+    /// for a pilot (the 360 ends it at once for anyone else). `goal` is
+    /// its goal's point (the mind's +0x2DC); `target` its target's place
+    /// (+0x3B8's object, +0x7F4) and `point` the point it watches (+0x80C's
+    /// object), if it has them; `rand` gives numbers in 0..1 (0x8215E260).
+    ///
+    /// - Moving, it flies to `goal`; once it has a target and a point it
+    ///   keeps the point and circles.
+    /// - Circling, it flies to where it is on the circle of its
+    ///   `SearchRadius` round the target, `SearchHeight` over it, facing
+    ///   the target; within [`IDLE_ON_CIRCLE`] of the radius it hovers for
+    ///   its `SearchTime` (the `AiHelicopter` record's +0x68, +0x6C, +0x70,
+    ///   0x822BCC08).
+    /// - Hovering, it faces the point and holds no speed ahead; every
+    ///   [`IDLE_NUDGE`] s its lift is set to a random -0.5..0.5 and its
+    ///   slide to -1..1 (the stick messages 0xE6FA6B1B and 0x11C78A3C);
+    ///   its time up, it moves again.
+    ///
+    /// Inferred: moving, at its full haste and facing its way (0x822AE970
+    /// picks among the 360's fly and hover helpers by its box and flags,
+    /// not followed); circling, by [`fly_to`](Self::fly_to) without going
+    /// round what is in its way (0x822D43A8's sweep). Its timers run down
+    /// here, as the 360's think runs +0x84..+0x9C down (0x822BCDC8).
+    pub fn idle(
+        &mut self,
+        goal: Vec3,
+        target: Option<Vec3>,
+        point: Option<Vec3>,
+        rand: &mut dyn FnMut() -> f32,
+        dt: f32,
+    ) -> PilotStick {
+        for t in [&mut self.hover_left, &mut self.nudge_in] {
+            if *t > 0.0 {
+                *t -= dt;
+            }
+        }
+        match self.idle_part {
+            IdlePart::Move => {
+                let stick = self.fly_to(goal, 1.0, true);
+                if let (Some(_), Some(p)) = (target, point) {
+                    self.idle_point = p;
+                    self.idle_part = IdlePart::Circle;
+                }
+                stick
+            }
+            IdlePart::Circle => {
+                let Some(t) = target else {
+                    self.idle_part = IdlePart::Move;
+                    return self.stick;
+                };
+                let centre = t + Vec3::Y * self.tuning.search_height;
+                let out = Vec3::new(self.at.x - centre.x, 0.0, self.at.z - centre.z);
+                let gap = out.length();
+                let radius = self.tuning.search_radius;
+                let on = centre + out.normalize_or(Vec3::Z) * radius;
+                self.fly_to(on, 1.0, false);
+                self.hold_heading(heading_of(-out));
+                if (gap - radius).abs() < IDLE_ON_CIRCLE {
+                    self.idle_part = IdlePart::Hover;
+                    self.hover_left = self.tuning.search_time;
+                }
+                self.stick
+            }
+            IdlePart::Hover => {
+                self.hold_heading(heading_of(self.idle_point - self.at));
+                self.hold_ahead(0.0);
+                if self.nudge_in <= 0.0 {
+                    self.stick.lift = rand() - 0.5;
+                    self.stick.right = (rand() - 0.5) * 2.0;
+                    self.nudge_in = IDLE_NUDGE;
+                }
+                if self.hover_left <= 0.0 {
+                    self.idle_part = IdlePart::Move;
+                }
+                self.stick
+            }
         }
     }
 
@@ -308,6 +477,7 @@ impl HeliPilot {
         self.heading = heading;
         // With a load its height is the load's underside's (+0x10).
         self.height = at.y - self.load.map_or(0.0, |l| l.below);
+        self.carry = self.load.map_or(1.0, |l| carry_scale(l.mass));
         self.along = Vec3::new(
             velocity.dot(turn * Vec3::X),
             velocity.dot(turn * Vec3::Y),
@@ -331,7 +501,7 @@ impl HeliPilot {
         }
         let e = want - self.height;
         let rose = (want - self.last_height) - e;
-        self.stick.lift = unit(-rose * 25.0 + e * 0.5);
+        self.stick.lift = unit(-rose * 25.0 + e * 0.5) * self.carry;
     }
 
     /// Turns towards `heading` (0x822D3370): 10 x the turn still to go
@@ -345,14 +515,14 @@ impl HeliPilot {
     /// Works towards `speed` ahead, m/s (0x822D3438): 2 x the speed still
     /// to go.
     pub fn hold_ahead(&mut self, speed: f32) {
-        self.stick.ahead = unit((speed - self.along.z) * 2.0);
+        self.stick.ahead = unit((speed - self.along.z) * 2.0) * self.carry;
     }
 
     /// Works towards `speed` along its own +x (its left), m/s
     /// (0x822D34D8): a slide right of -5 x the speed still to go (its smoothing, flag 0x02 of +0xD0, left off as
     /// a fresh pilot has it).
     pub fn hold_across(&mut self, speed: f32) {
-        self.stick.right = unit((speed - self.along.x) * -5.0);
+        self.stick.right = unit((speed - self.along.x) * -5.0) * self.carry;
     }
 
     /// Hovers at `height` (0x822D35A0), over the ground if `over_ground`,
@@ -375,17 +545,29 @@ impl HeliPilot {
     /// slowing over its last `MaxFwdSpeed` metres, turning to face the
     /// way if `facing`; within half a metre it hovers at its height.
     pub fn fly_to(&mut self, target: Vec3, haste: f32, facing: bool) -> PilotStick {
-        let d = Vec3::new(
-            target.x - self.at.x,
-            target.y - self.height,
-            target.z - self.at.z,
-        );
+        self.fly_to_from(target, haste, facing, self.at)
+    }
+
+    /// As [`fly_to`](Self::fly_to), with the level offset measured from
+    /// `from` instead of its own middle: 0x822D39F0's last flag, set by
+    /// the delivery so its load, not the helicopter, comes over the point
+    /// (the offset taken from the slung load's x and z, +0xB0 and +0xB8 of
+    /// the mind's record; its height is still its own).
+    pub fn fly_to_from(
+        &mut self,
+        target: Vec3,
+        haste: f32,
+        facing: bool,
+        from: Vec3,
+    ) -> PilotStick {
+        let d = Vec3::new(target.x - from.x, target.y - self.height, target.z - from.z);
         self.face = heading_of(d);
         let gap = d.length();
         if gap < 0.5 {
             return self.hover(target.y, false);
         }
-        let reach = self.fastest.0;
+        // With a load it starts slowing further out (0x822D39F0).
+        let reach = self.fastest.0 / self.carry;
         let haste = if gap >= reach {
             haste
         } else {
@@ -404,7 +586,7 @@ impl HeliPilot {
         let (ahead, across, up) = self.velocity_along(haste, d);
         self.hold_ahead(ahead);
         self.hold_across(across);
-        self.stick.lift = unit((up - self.along.y) * 2.0);
+        self.stick.lift = unit((up - self.along.y) * 2.0) * self.carry;
         self.stick
     }
 
@@ -429,14 +611,21 @@ impl HeliPilot {
     /// value, 0.5 when none, 0x822DC468), it lets go (`true`; the message
     /// 0xB422F25E) and hovers its `MinAltitude` up; else it comes down
     /// onto the point. With nothing slung it flies on 1000 m ahead the
-    /// way it heads (0x822AF900). The task never ends of itself. Which
-    /// of the facing and floor flags the 360 hands 0x822D43A8 and
-    /// 0x822D39F0 here is not traced (taken as below).
+    /// way it heads (0x822AF900). The task never ends of itself. The flags
+    /// it hands on (0x822AFE9C, 0x822AFF58): flying round to the point,
+    /// facing its way and not held over the ground (r6 1, r7 0); coming
+    /// in, not facing and measured from its load (r6 0, r7 1,
+    /// [`fly_to_from`](Self::fly_to_from)).
+    ///
+    /// `careless` (the order's flag, `Ai.Deliver`'s sixth value, the
+    /// scripts' `bCareless`; 0x822DC468 sets the goal's +0x3C by it) drops
+    /// it on the move instead ([`deliver_careless`](Self::deliver_careless)).
     #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &mut self,
         target: Vec3,
         drop: f32,
+        careless: bool,
         half_wide: f32,
         size: (f32, f32),
         world: &mut dyn PilotWorld,
@@ -448,6 +637,9 @@ impl HeliPilot {
             let stick = self.fly_round_to(away, 1.0, true, true, size, world, dt);
             return (stick, false);
         };
+        if careless {
+            return self.deliver_careless(target, load, size, world, dt);
+        }
         let across = (target - load.at).with_y(0.0).length();
         if across > half_wide {
             self.face = self.heading;
@@ -458,7 +650,48 @@ impl HeliPilot {
             let stick = self.hover(self.tuning.min_altitude, true);
             return (stick, true);
         }
-        (self.fly_to(target, 1.0, false), false)
+        (self.fly_to_from(target, 1.0, false, load.at), false)
+    }
+
+    /// A careless delivery (0x822AFA18 with the goal's +0x3C set): it
+    /// flies at a point [`CARELESS_SHARE`] of the way left across ahead
+    /// of it, at most [`CARELESS_AHEAD`] m, at the point's height, or
+    /// within [`CARELESS_NEAR`] m hovers over the point; and it reckons
+    /// where its load would land, carried on at its velocity across for
+    /// its fall time, `sqrt(2 x its height over the point / 9)`. It lets
+    /// go (`true`) when it is near still (speed across under 1 m/s) with
+    /// its load within 5 m across of the point, or when it heads at the
+    /// point, its load under 20 m over it, the helicopter within 30 m
+    /// across and the landing within 15 m and already past the point
+    /// along its way.
+    fn deliver_careless(
+        &mut self,
+        target: Vec3,
+        load: Slung,
+        size: (f32, f32),
+        world: &mut dyn PilotWorld,
+        dt: f32,
+    ) -> (PilotStick, bool) {
+        let to = (target - self.at).with_y(0.0);
+        let left = to.length();
+        let stick = if left <= CARELESS_NEAR {
+            self.fly_to(target, 1.0, false)
+        } else {
+            let ahead = (left * CARELESS_SHARE).min(CARELESS_AHEAD);
+            let aim = self.at + to / left * ahead;
+            self.fly_round_to(aim.with_y(target.y), 1.0, true, false, size, world, dt)
+        };
+        let v = load.velocity.with_y(0.0);
+        let height = load.at.y - target.y;
+        let lands = careless_landing(load, target);
+        let still =
+            v.length_squared() < 1.0 && (load.at - target).with_y(0.0).length_squared() < 25.0;
+        let passing = to.dot(v) > 0.0
+            && (target - lands).with_y(0.0).dot(v) < 0.0
+            && height < 20.0
+            && to.length() < CARELESS_REACH.0
+            && (target - lands).with_y(0.0).length() < CARELESS_REACH.1;
+        (stick, still || passing)
     }
 
     /// Lands near `target` (the task `HeliLand`, 0x822AF3D8): asks for a
@@ -704,10 +937,28 @@ impl HeliPilot {
             -(s + 0.1).min(0.5)
         } else {
             -1.0
-        };
+        } * self.carry;
         self.stick
     }
 
+    /// Rests, as a goal's `Idle` with nowhere to search
+    /// (`TaskHeliIdle_Think` 0x822AF0E0; [`idle`](Self::idle) is the
+    /// search round a point): ahead, sideways and yaw
+    /// 0, and a lift of -1, so on the ground its rotor spins down; a lift
+    /// of [`KEEP_ROTOR_LIFT`](crate::physics::KEEP_ROTOR_LIFT) instead when
+    /// its goal or hold entry keeps the rotor turning
+    /// (`MaintainRotorSpeed`).
+    pub fn rest(&mut self, keep_rotor: bool) -> PilotStick {
+        self.stick = PilotStick {
+            lift: if keep_rotor {
+                crate::physics::KEEP_ROTOR_LIFT
+            } else {
+                -1.0
+            },
+            ..PilotStick::default()
+        };
+        self.stick
+    }
     /// Flies to `target` going round what is in its way (0x822D43A8),
     /// at `haste`, facing its way if `facing`; held its `MinAltitude`
     /// over the ground there if `above` (0x822D3B60: a ray from 2 m over
@@ -783,6 +1034,14 @@ impl HeliPilot {
             if made < 1.0 {
                 self.blocked = 1.0;
             }
+            self.swept = Some((
+                origin,
+                self.turn,
+                Vec3::new(wide, tall, wide) * 0.5,
+                way,
+                sweep,
+                made,
+            ));
             made
         } else {
             1.0
@@ -793,7 +1052,18 @@ impl HeliPilot {
             let reach = (made * sweep.max(0.0) * 2.0).max(20.0);
             self.steer_heading -= fan_turn(self.at, way, reach, world) * std::f32::consts::PI * dt;
         }
-        self.fly_to(point, haste, facing)
+        self.fly_to(point, haste, facing);
+        // Its box starting in the ground (the helicopter or its load down
+        // on it): a full climb till it is clear (invented; what the 360's
+        // cast does with a start in the ground is VMX code Ghidra cannot
+        // follow, GAPS). Before, the sweep read the ground at 0 m, called
+        // it blocked for good and its steer climb wound round and round,
+        // the lift going up and down with it (VzaCon001's drops on #1363,
+        // 2026-12-13).
+        if world.in_ground(origin, self.turn, Vec3::new(wide, tall, wide) * 0.5) {
+            self.stick.lift = self.carry;
+        }
+        self.stick
     }
 
     /// The velocity along its own z, x and y it flies `d` at `haste`
@@ -823,8 +1093,131 @@ impl HeliPilot {
 mod tests {
     use super::*;
 
+    // Idle (0x822AF0E0): nothing but a lift of -1, or 5.0 when the rotor
+    // is kept turning.
+    #[test]
+    fn an_idle_pilot_lets_the_rotor_down_unless_kept() {
+        let mut p = pilot();
+        p.stick = PilotStick {
+            lift: 0.3,
+            yaw: 0.2,
+            ahead: 0.5,
+            right: -0.1,
+        };
+        assert_eq!(
+            p.rest(false),
+            PilotStick {
+                lift: -1.0,
+                ..PilotStick::default()
+            }
+        );
+        assert_eq!(p.rest(true).lift, crate::physics::KEEP_ROTOR_LIFT);
+        assert_eq!(p.rest(true).ahead, 0.0);
+    }
+
     fn pilot() -> HeliPilot {
         HeliPilot::new(PilotTuning::DEFAULT, &FlightTuning::DEFAULT)
+    }
+
+    // 0x822BCDC8: 0.8 less 0.2 x the load's tonnes, one at most; the
+    // sticks it sends but its turn are scaled by it while it carries, and
+    // it starts slowing further out (0x822D39F0).
+    #[test]
+    fn a_loaded_pilot_scales_its_sticks_by_its_load() {
+        assert!((carry_scale(0.0) - 0.8).abs() < 1e-6);
+        assert!((carry_scale(150.0) - 0.77).abs() < 1e-6);
+        assert!((carry_scale(1000.0) - 0.6).abs() < 1e-6);
+        assert!((carry_scale(5000.0) - 0.6).abs() < 1e-6);
+        let stick = |mass: Option<f32>| {
+            let mut p = pilot();
+            p.load = mass.map(|mass| Slung {
+                at: Vec3::new(0.0, 40.0, 0.0),
+                below: 5.0,
+                under: true,
+                velocity: Vec3::ZERO,
+                mass,
+            });
+            p.sense(
+                Vec3::new(0.0, 45.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                Some(0.0),
+                1.0 / 30.0,
+            );
+            p.fly_to(Vec3::new(0.0, 80.0, 500.0), 1.0, false)
+        };
+        let (free, loaded) = (stick(None), stick(Some(1000.0)));
+        assert_eq!(free.lift, 1.0);
+        assert_eq!(free.ahead, 1.0);
+        assert!((loaded.lift - 0.6).abs() < 1e-6, "{loaded:?}");
+        assert!((loaded.ahead - 0.6).abs() < 1e-6, "{loaded:?}");
+    }
+
+    // 0x822AEDB8: move until it has a target and a point, circle the
+    // target at `SearchRadius` (30) and `SearchHeight` (20) facing it,
+    // within 6 m hover `SearchTime` (5 s) nudged every 0.5 s, then move.
+    #[test]
+    fn an_idle_helicopter_moves_circles_hovers_and_moves_again() {
+        let mut p = pilot();
+        let dt = 1.0 / 30.0;
+        let mut r = 0.9f32;
+        let mut rand = move || {
+            r = 1.0 - r;
+            r
+        };
+        let target = Vec3::new(0.0, 0.0, 0.0);
+        let watch = Vec3::new(10.0, 0.0, 0.0);
+        p.sense(
+            Vec3::new(0.0, 40.0, 100.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            dt,
+        );
+        p.idle(Vec3::new(0.0, 40.0, 50.0), None, None, &mut rand, dt);
+        assert_eq!(p.idle_part, IdlePart::Move);
+        p.idle(
+            Vec3::new(0.0, 40.0, 50.0),
+            Some(target),
+            Some(watch),
+            &mut rand,
+            dt,
+        );
+        assert_eq!((p.idle_part, p.idle_point), (IdlePart::Circle, watch));
+        // 100 m out: it heads in to the circle, turned to face the target
+        // (at -z from it: a turn of half a circle).
+        p.idle(Vec3::ZERO, Some(target), Some(watch), &mut rand, dt);
+        assert_eq!(p.idle_part, IdlePart::Circle);
+        assert!(p.stick.ahead < 0.0 || p.stick.yaw != 0.0, "{:?}", p.stick);
+        // 33 m out: on its circle (within 6 m of 30), it hovers 5 s.
+        p.sense(
+            Vec3::new(0.0, 20.0, 33.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            dt,
+        );
+        p.idle(Vec3::ZERO, Some(target), Some(watch), &mut rand, dt);
+        assert_eq!(p.idle_part, IdlePart::Hover);
+        assert_eq!(p.hover_left, 5.0);
+        p.idle(Vec3::ZERO, Some(target), Some(watch), &mut rand, dt);
+        assert!((p.stick.lift + 0.4).abs() < 1e-5, "{}", p.stick.lift);
+        assert!((p.stick.right - 0.8).abs() < 1e-5, "{}", p.stick.right);
+        let mut nudges = 1;
+        let mut ticks = 1;
+        while p.idle_part == IdlePart::Hover {
+            let before = (p.stick.lift, p.stick.right, p.nudge_in);
+            p.idle(Vec3::ZERO, Some(target), Some(watch), &mut rand, dt);
+            if p.nudge_in > before.2 {
+                nudges += 1;
+            }
+            ticks += 1;
+            assert!(ticks < 1000);
+        }
+        // 5 s at a nudge each 0.5 s, and the hover over at 5 s.
+        assert!((150..=152).contains(&ticks), "{ticks}");
+        assert!((10..=11).contains(&nudges), "{nudges}");
+        assert_eq!(p.idle_part, IdlePart::Move);
     }
 
     // Its lift is 0.5 x the height to go less 25 x the rise since its
@@ -969,6 +1362,63 @@ mod tests {
         assert_eq!(p.steering, 2.0);
     }
 
+    /// Its box starts in the ground everywhere.
+    struct Buried;
+
+    impl PilotWorld for Buried {
+        fn ground(&mut self, _: Vec3, _: Vec3) -> Option<Vec3> {
+            None
+        }
+        fn sweep(&mut self, _: Vec3, _: Quat, _: Vec3, _: Vec3, _: f32) -> f32 {
+            1.0
+        }
+        fn in_ground(&mut self, _: Vec3, _: Quat, _: Vec3) -> bool {
+            true
+        }
+    }
+
+    // Its sweep box starting in the ground (down on it with its load), it
+    // climbs at full lift, its sticks scaled by its load (invented, #1363).
+    #[test]
+    fn a_pilot_whose_box_starts_in_the_ground_climbs_at_full_lift() {
+        let mut p = pilot();
+        p.load = Some(Slung {
+            at: Vec3::new(0.0, 0.5, 0.0),
+            below: 1.0,
+            under: true,
+            velocity: Vec3::ZERO,
+            mass: 1000.0,
+        });
+        p.sense(
+            Vec3::new(0.0, 1.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            1.0 / 60.0,
+        );
+        // Its point is level with it, ahead: on its own it would not climb.
+        let stick = p.fly_round_to(
+            Vec3::new(0.0, 0.0, 200.0),
+            1.0,
+            true,
+            false,
+            (3.0, 12.0),
+            &mut Buried,
+            1.0 / 60.0,
+        );
+        assert!((stick.lift - 0.6).abs() < 1e-6, "{stick:?}");
+        let level = p.fly_round_to(
+            Vec3::new(0.0, 0.0, 200.0),
+            1.0,
+            true,
+            false,
+            (3.0, 12.0),
+            &mut Open,
+            1.0 / 60.0,
+        );
+        assert!(level.lift < 0.6, "{level:?}");
+    }
+
     // It takes off with the climb held until 10 m up and off the ground,
     // then lets go of it (0x822AF2F8).
     #[test]
@@ -1028,6 +1478,8 @@ mod tests {
             at: Vec3::new(0.0, 0.3, 0.0),
             below: 5.0,
             under: true,
+            velocity: Vec3::ZERO,
+            mass: 150.0,
         });
         p.sense(
             Vec3::new(0.0, 5.3, 0.0),
@@ -1036,7 +1488,7 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (_, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (_, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
         assert!(gone);
         // Too high yet: it comes down onto the point.
         p.sense(
@@ -1046,7 +1498,7 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (stick, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (stick, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
         assert!(!gone && stick.lift < 0.0, "{stick:?}");
         // Unladen: on ahead, the way it heads.
         p.load = None;
@@ -1057,8 +1509,81 @@ mod tests {
             Some(0.0),
             1.0 / 60.0,
         );
-        let (stick, gone) = p.deliver(target, 0.5, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        let (stick, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
         assert!(!gone && stick.ahead > 0.9, "{stick:?}");
+    }
+
+    // Coming in to drop (0x822AFF58), it lines its load up over the point,
+    // not itself: with its load hung 3 m to its side over the point, it
+    // holds there instead of sliding across.
+    #[test]
+    fn a_delivery_brings_its_load_over_the_point() {
+        let mut p = pilot();
+        let target = Vec3::new(3.0, 0.0, 0.0);
+        p.load = Some(Slung {
+            at: Vec3::new(3.0, 15.0, 0.0),
+            below: 5.0,
+            under: true,
+            velocity: Vec3::ZERO,
+            mass: 150.0,
+        });
+        p.sense(
+            Vec3::new(0.0, 20.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            1.0 / 60.0,
+        );
+        let (stick, gone) = p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0);
+        assert!(!gone);
+        assert!(
+            stick.right.abs() < 1e-3 && stick.ahead.abs() < 1e-3,
+            "{stick:?}"
+        );
+        assert!(stick.lift < 0.0, "it comes down: {stick:?}");
+    }
+
+    // A careless delivery (0x822AFA18, the order's flag) lets go on the
+    // move: once the reckoned landing, carried on at its velocity for the
+    // fall, is past the point within 15 m, under 20 m up and within 30 m;
+    // or near still within 5 m.
+    #[test]
+    fn a_careless_delivery_lets_go_on_the_move() {
+        let target = Vec3::ZERO;
+        let at = |p: &mut HeliPilot, x: f32, y: f32, v: Vec3, below: f32| {
+            p.load = Some(Slung {
+                at: Vec3::new(x, y - below, 0.0),
+                below,
+                under: true,
+                velocity: v,
+                mass: 150.0,
+            });
+            p.sense(
+                Vec3::new(x, y, 0.0),
+                Quat::IDENTITY,
+                v,
+                Some(0.0),
+                1.0 / 60.0,
+            );
+            p.deliver(target, 0.5, true, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0)
+        };
+        let mut p = pilot();
+        let v = Vec3::new(10.0, 0.0, 0.0);
+        // 25 m short at 10 m/s, its load 14 m up: the fall (1.76 s) carries
+        // it 17.6 m, landing 7.4 m short: not yet.
+        assert!(!at(&mut p, -25.0, 19.0, v, 5.0).1);
+        // 15 m short: it lands 2.6 m past: let go.
+        assert!(at(&mut p, -15.0, 19.0, v, 5.0).1);
+        // Too high (25 m): held.
+        assert!(!at(&mut p, -15.0, 30.0, v, 5.0).1);
+        // Going away from it: held.
+        assert!(!at(&mut p, 15.0, 19.0, v, 5.0).1);
+        // Near still within 5 m: let go.
+        assert!(at(&mut p, 3.0, 19.0, Vec3::new(0.5, 0.0, 0.0), 5.0).1);
+        // Far off, it makes for a point 50 m on (0.75 of 200 is more),
+        // at full tilt ahead.
+        let (stick, gone) = at(&mut p, -200.0, 40.0, Vec3::ZERO, 5.0);
+        assert!(!gone && stick.ahead > 0.0, "{stick:?}");
     }
 
     // Attacking, it circles a point `AttackRadius` out and `AttackHeight`

@@ -205,6 +205,15 @@ Traced:
   it arrives.
 - `RunInDir` runs **10 m** straight along its direction and ends after
   **2 s**.
+- How the parts are chosen (2026-12-09, traced): `Flee` uses the weighted
+  selector (0x822FCE78). `RunInPanic` wants 3 once its block has passed
+  and never ends itself; `Cower` wants 1 once its block has passed;
+  `RunInDir` wants 1 while set. A plain panic frees `RunInPanic`, so it
+  runs at once. After a vehicle's near miss (`PanicFrom`) both are
+  blocked, so they run aside for 2 s, stand, then at 8 s run (3 in 4) or
+  cower (1 in 4). The `Flee` step keeps `Cower` blocked while the
+  person's controller record (+0x1C, +0x24) is 0x4294EBA2 (not
+  ported). Ported in `m2-alpha` `ped_panic.rs`.
 - `AIPed_PickPanicSet` (0x82300768) picks one of two animation sets (the
   first unless the person's record, table 0x8365385C, is of kind
   0x6D8A40BB or 0x1AAF8C7D).
@@ -260,7 +269,9 @@ crowds). Traced:
    bands 7 / 20 / 40 m and +1 in view.
 2. Sidewalk walking, `StopAndChat` (2 m, facing, 10 s, 0.75 to 1.2 m
    apart, the 0 to 20 s and 10 s cooldowns), `StopAndIdle` (20 s), the
-   remarks at 2, 10 and 20 m.
+   remarks at 2, 10 and 20 m. (Port 2026-12-09: `StopAndChat` in
+   `m2-engine` `ped_chat.rs`, run by `npc.rs` `People::chat` for strolling
+   civilians; the `Idle` remarks are logged, not voiced.)
 3. Panic causes: impacts and shots within 20 m (forced, with the 10 s
    block); damage over 5 within clamp(0.1 × damage, 3, 15) m; object
    events within the object's size; cars at 10 m/s or more within 2 m of
@@ -270,7 +281,9 @@ crowds). Traced:
 5. `Cower` 10 s with the 8 s blocks; `RunInPanic` 50 m then 30 m;
    `RunInDir` sideways to the threat, 10 m, 2 s.
 6. `FakeDead`: meter max(40, health), casualty to the scripts with the
-   player as attacker, 0 to 5 s down, panic after.
+   player as attacker, 0 to 5 s down, panic after. (Port 2026-12-09:
+   the 10 m panic spread on entry and the panic on getting up are in
+   `npc.rs`; the meter is still the AI controller's 100, 0x822D9990.)
 7. Crowd panic cue at 0.2 / 0.4 with a 2 s gap.
 8. No vault: keep jumping for low walls.
 

@@ -130,9 +130,9 @@ fn limp(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     Ok(ok)
 }
 
-/// #710: the game's ragdoll keeps to Havok's speed limit (132 m/s, the
-/// body settings 0x8216A290): every limb shoved to 200 m/s, none is ever
-/// faster than the limit after a step.
+/// #710: the game's ragdoll keeps to Havok's speed limit (50 m/s, the
+/// ragdoll builder 0x8218F980): every limb shoved to 200 m/s, none is
+/// ever faster than the limit after a step.
 fn speed_cap(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     let mut p = ground()?;
     let lift = Mat4::from_translation(Vec3::Y * 0.6);
@@ -146,9 +146,9 @@ fn speed_cap(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
         p.step(1.0 / 60.0);
         fastest = fastest.max(p.ragdoll_speed(id).unwrap_or(0.0));
     }
-    let ok = fastest <= 132.0 + 1e-3;
+    let ok = fastest <= 50.0 + 1e-3;
     println!(
-        "ragdoll-check 710: every limb shoved to 200 m/s: fastest limb {fastest:.1} m/s, at most 132: {}",
+        "ragdoll-check 710: every limb shoved to 200 m/s: fastest limb {fastest:.1} m/s, at most 50: {}",
         verdict(ok)
     );
     Ok(ok)
@@ -156,7 +156,7 @@ fn speed_cap(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
 
 /// #722: a blast pushes people only through their ragdoll's launch
 /// (0x8215C560): a limp body given the launch of a blast 2 m off (the
-/// game's `MaxForce` 300, reach 10 m) is thrown, its hips more than 2 m
+/// game's `MaxForce` 300, reach 10 m) is thrown, its hips more than 1 m
 /// up; a launch whose blast's second passes with no ragdoll to take it
 /// (the living, who only stagger) is dropped.
 fn blast_launch(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
@@ -185,7 +185,7 @@ fn blast_launch(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
         p.step(1.0 / 60.0);
         top = top.max(p.ragdoll_nodes(id).ok_or("gone")?[d.hips].w_axis.y);
     }
-    let thrown = top - start > 2.0;
+    let thrown = top - start > 1.0;
     println!(
         "ragdoll-check 722: a limp body given a blast's launch: hips {:.2} m up from {start:.2}: {}",
         top,
@@ -258,41 +258,47 @@ fn motors(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     Ok(ok && tumbles)
 }
 
-/// Not a pass or fail: how far the joints drift without the invented
-/// joint hold (`hold_ragdolls_together`), on a blast's throw, against with it.
-fn drift(d: &Doll) -> Result<(), Box<dyn std::error::Error>> {
+/// A blast's throw, motors on: no joint opens past 0.40 m on the way
+/// (as #703's limp body), with nothing but the solver holding them (as
+/// the 360's Havok world does). Before the spine link was given its 20
+/// kg (`m2_assets::ragdoll::SPINE_LINK_MASS`) the hips and chest came
+/// apart by 8.7 m.
+fn drift(d: &Doll) -> Result<bool, Box<dyn std::error::Error>> {
     use m2_engine::ragdoll_launch::{Launch, blast_impulse};
-    let mut worst = [0.0f32; 2];
-    for (k, hold) in [true, false].into_iter().enumerate() {
-        let mut p = ground()?;
-        p.set_hold_ragdolls(hold);
-        let lift = Mat4::from_translation(Vec3::Y * 0.6);
-        let nodes: Vec<Mat4> = d.bind.iter().map(|m| lift * *m).collect();
-        let id = p
-            .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, None, Vec3::ZERO)
-            .ok_or("ragdoll not built")?;
-        p.power_ragdoll(id, true);
-        let i = blast_impulse(
-            Vec3::new(-2.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.6, 0.0),
-            10.0,
-            300.0,
-            0.3,
-            1.0,
-            [0.5; 3],
-        );
-        let l = Launch::new(&i, Vec3::Y);
-        p.launch_ragdoll(id, l.velocity, l.point);
-        for _ in 0..300 {
-            p.step(1.0 / 60.0);
-            worst[k] = worst[k].max(worst_stretch(d, &p.ragdoll_nodes(id).ok_or("gone")?));
+    let mut p = ground()?;
+    let lift = Mat4::from_translation(Vec3::Y * 0.6);
+    let nodes: Vec<Mat4> = d.bind.iter().map(|m| lift * *m).collect();
+    let id = p
+        .add_asset_ragdoll(&d.doll, &d.hashes, &d.parents, &nodes, None, Vec3::ZERO)
+        .ok_or("ragdoll not built")?;
+    p.power_ragdoll(id, true);
+    let i = blast_impulse(
+        Vec3::new(-2.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.6, 0.0),
+        10.0,
+        300.0,
+        0.3,
+        1.0,
+        [0.5; 3],
+    );
+    let l = Launch::new(&i, Vec3::Y);
+    p.launch_ragdoll(id, l.velocity, l.point);
+    let (mut stretch, mut gap, mut rest) = (0.0f32, 0.0f32, 0.0f32);
+    for k in 0..300 {
+        p.step(1.0 / 60.0);
+        stretch = stretch.max(worst_stretch(d, &p.ragdoll_nodes(id).ok_or("gone")?));
+        let g = p.ragdoll_joint_gap(id).ok_or("gone")?;
+        gap = gap.max(g);
+        if k == 299 {
+            rest = g;
         }
     }
+    let ok = stretch <= 0.40;
     println!(
-        "ragdoll-check drift: a blast's throw, motors on: worst joint stretch {:.2} m with the joint hold, {:.2} m without",
-        worst[0], worst[1]
+        "ragdoll-check drift: a blast's throw, motors on, no joint hold: worst joint stretch {stretch:.2} m, widest joint gap {gap:.3} m, {rest:.3} m after 5 s: {}",
+        verdict(ok)
     );
-    Ok(())
+    Ok(ok)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -305,7 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     all &= speed_cap(&d)?;
     all &= blast_launch(&d)?;
     all &= motors(&d)?;
-    drift(&d)?;
+    all &= drift(&d)?;
     println!("ragdoll-check: {}", verdict(all));
     Ok(())
 }

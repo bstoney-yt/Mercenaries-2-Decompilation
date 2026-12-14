@@ -73,10 +73,12 @@ impl Mode {
 }
 
 /// The vehicles wanted out: the zone's (or [`DEFAULT_WANTED`]), twice that
-/// in the dense mode while she is in a vehicle (0x82266090).
-pub fn wanted(zone_vehicles: Option<u32>, mode: Mode, in_vehicle: bool) -> usize {
+/// in the dense mode while she is in a vehicle, but not while a pursuit is
+/// on (0x82266090: the doubling is skipped when the pursuit flag
+/// 0x82F0BF08 is set).
+pub fn wanted(zone_vehicles: Option<u32>, mode: Mode, in_vehicle: bool, pursuit: bool) -> usize {
     let n = zone_vehicles.unwrap_or(DEFAULT_WANTED) as usize;
-    if mode == Mode::Dense && in_vehicle {
+    if mode == Mode::Dense && in_vehicle && !pursuit {
         n * 2
     } else {
         n
@@ -412,8 +414,11 @@ mod tests {
         assert_eq!(Mode::of(6, 3, 0.0, false), Mode::Sparse);
         assert_eq!(Mode::of(12, 8, 12.0, false), Mode::Sparse);
         assert_eq!(Mode::of(12, 8, 0.0, true), Mode::Sparse);
-        assert_eq!(wanted(Some(6), Mode::Dense, true), 12);
-        assert_eq!(wanted(None, Mode::Sparse, true), 2);
+        assert_eq!(wanted(Some(6), Mode::Dense, true, false), 12);
+        assert_eq!(wanted(None, Mode::Sparse, true, false), 2);
+        // A pursuit on: no doubling (0x82266090).
+        assert_eq!(wanted(Some(6), Mode::Dense, true, true), 6);
+        assert_eq!(wanted(Some(6), Mode::Dense, false, true), 6);
     }
 
     // 0x82263318: a road car stays to 200 m, goes past 250, and between

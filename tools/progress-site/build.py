@@ -166,6 +166,7 @@ def read_coverage() -> dict:
                         "system": strip_md(r[0]),
                         "status": status,
                         "parked": "parked" in rating,
+                        "queue_cell": strip_md(r[3]) if len(r) > 3 and head[3:4] == ["port queue"] else "",
                     }
                 )
         elif head and head[0].startswith("week starting"):
@@ -208,14 +209,23 @@ def newest_figures(cov: dict, text: str) -> None:
     cov["cited_source"] = source
 
 
-def read_port_queue(merged: set[int]) -> dict:
-    """The ranked port queue (docs/fidelity/GAPS.md): how many items are
-    done. An item counts as done when its "Today" cell says Done, or when
-    every pull request named in its "Open PR" cell has merged on main, so
-    the figure rises as porting PRs merge, before anyone edits the row."""
+def refs_in(cell: str) -> tuple[list[int], list[str]]:
+    prs = [int(n) for n in re.findall(r"#(\d+)", cell)]
+    branches = re.findall(r"\bclaude/[A-Za-z0-9._-]+[A-Za-z0-9]", cell)
+    return prs, branches
+
+
+def read_port_queue(merged: set[int], branches: set[str]) -> dict:
+    """The ranked port queue (docs/fidelity/GAPS.md): which items are done.
+    An item counts as done when its "Today" cell starts with Done or
+    Ported, or when every pull request (`#123`) and branch (`claude/x`)
+    named in its "Open PR" cell has merged on main, so the figure rises as
+    porting PRs merge, before anyone edits the row. A rank listed on
+    several rows is done when any of them is."""
     text = (ROOT / "docs/fidelity/GAPS.md").read_text(encoding="utf-8")
     body = section(text, "Ranked port queue")
-    items = []
+    done: dict[int, bool] = {}
+    by_prs: dict[int, bool] = {}
     for table in md_tables(body):
         head = [strip_md(c).lower() for c in table[0]]
         if head[:2] != ["rank", "what"] or "today" not in head:
@@ -225,22 +235,51 @@ def read_port_queue(merged: set[int]) -> dict:
         for r in table[1:]:
             if len(r) <= i_today or not re.fullmatch(r"\d+", strip_md(r[0])):
                 continue
+            rank = int(strip_md(r[0]))
             today = strip_md(r[i_today]).lower()
-            prs = [int(n) for n in re.findall(r"#(\d+)", r[i_pr])] if i_pr is not None else []
-            by_doc = today.startswith("done")
+            by_doc = bool(re.match(r"(done|ported)\b", today))
             # A cell that qualifies its PRs ("#997 (blasts only)") covers
             # only part of the item: only the row's own Done counts then.
-            whole = i_pr is not None and "(" not in r[i_pr]
-            by_prs = whole and bool(prs) and all(n in merged for n in prs)
-            items.append({"rank": int(strip_md(r[0])), "done": by_doc or by_prs, "by_prs": by_prs and not by_doc})
+            cell = r[i_pr] if i_pr is not None else ""
+            prs, brs = refs_in(cell)
+            whole = i_pr is not None and "(" not in cell
+            via_prs = whole and bool(prs or brs) and all(n in merged for n in prs) and all(b in branches for b in brs)
+            done[rank] = done.get(rank, False) or by_doc or via_prs
+            by_prs[rank] = by_prs.get(rank, False) or (via_prs and not by_doc)
     m = re.search(r"\*\*Merged since [^*]+\*\*:(.*?)(?:\n\n|$)", body, re.S)
     merged_extra = len(re.findall(r"#\d+", m.group(1))) if m else 0
     return {
-        "total": len(items),
-        "done": sum(1 for i in items if i["done"]),
-        "done_by_prs": sum(1 for i in items if i["by_prs"]),
+        "total": len(done),
+        "done": sum(1 for v in done.values() if v),
+        "done_by_prs": sum(1 for k, v in done.items() if v and by_prs[k]),
         "merged_extra": merged_extra,
+        "ranks": {k: v for k, v in sorted(done.items())},
     }
+
+
+def apply_queue_to_systems(cov: dict, pq: dict, merged: set[int], branches: set[str]) -> None:
+    """Recount the systems' ratings from what has merged. Each system's
+    "Port queue" cell in docs/coverage.md lists the queue ranks and pull
+    requests that stand between it and ported. When all of them are done
+    or merged, a partial or missing system counts as ported; when some
+    are, a missing one counts as partial. A hand rating is never lowered,
+    and a system with an empty cell keeps its hand rating."""
+    for s in cov["systems"]:
+        cell = s.pop("queue_cell", "")
+        ranks = [int(n) for n in re.findall(r"(?<![#\d])(\d+)(?![\d])", re.sub(r"#\d+|claude/\S+", "", cell))]
+        prs, brs = refs_in(cell)
+        unknown = [k for k in ranks if k not in pq["ranks"]]
+        if unknown:
+            raise SystemExit(f"docs/coverage.md, Gameplay systems: {s['system']!r} names port-queue rank(s) {unknown} that GAPS.md does not have")
+        steps = [pq["ranks"][k] for k in ranks] + [n in merged for n in prs] + [b in branches for b in brs]
+        s["hand_status"] = s["status"]
+        s["queue"] = {"done": sum(steps), "total": len(steps)}
+        if not steps or s["parked"]:
+            continue
+        if all(steps) and s["status"] in ("partial", "missing"):
+            s["status"] = "ported"
+        elif any(steps) and s["status"] == "missing":
+            s["status"] = "partial"
 
 
 def read_gaps() -> dict:
@@ -396,11 +435,14 @@ def read_github(repo_url: str) -> dict:
 def read_history() -> dict:
     # Merged PRs: merge commits on main's first-parent line.
     merges = []
+    merged_branches: set[str] = set()
     for line in git("log", "--first-parent", "--merges", "--format=%ad\t%s", "--date=short").splitlines():
         d, _, subj = line.partition("\t")
-        m = re.match(r"Merge pull request #(\d+)", subj)
+        m = re.match(r"Merge pull request #(\d+)(?: from [^/\s]+/(\S+))?", subj)
         if m:
             merges.append((dt.date.fromisoformat(d), int(m.group(1))))
+            if m.group(2):
+                merged_branches.add(m.group(2))
 
     # Commits: count, and the share made with an AI agent (author or a
     # Co-Authored-By trailer naming Claude). No names leave this function.
@@ -484,6 +526,7 @@ def read_history() -> dict:
         "first_commit": first.isoformat(),
         "merged_prs": len(merges),
         "merged_numbers": sorted({n for _, n in merges}),
+        "merged_branches": sorted(merged_branches),
         "commits": len(commits),
         "ai_share": (sum(1 for _, a in commits if a) / len(commits)) if commits else 0.0,
         "weeks": series,
@@ -986,6 +1029,14 @@ def follow_card(d: dict) -> str:
 """
 
 
+def queue_note(s: dict) -> str:
+    q = s.get("queue") or {}
+    if not q.get("total"):
+        return ""
+    moved = " · recounted from merges" if s["status"] != s.get("hand_status", s["status"]) else ""
+    return f'<span class="sys-q">{q["done"]} of {q["total"]} port-queue steps done{moved}</span>'
+
+
 def build_systems(d: dict) -> str:
     cov, gaps = d["coverage"], d["gaps"]
     order = {"ported": 0, "partial": 1, "missing": 2}
@@ -993,7 +1044,7 @@ def build_systems(d: dict) -> str:
     tiles = "".join(
         f"""<div class="sys sys-{esc(s['status'])}{' parked' if s['parked'] else ''}">
   <span class="sys-badge">{esc(STATUS_LABEL.get(s['status'], s['status']))}{' · parked' if s['parked'] else ''}</span>
-  <span class="sys-name">{esc(s['system'])}</span>
+  <span class="sys-name">{esc(s['system'])}</span>{queue_note(s)}
 </div>"""
         for s in systems
     )
@@ -1011,7 +1062,8 @@ def build_systems(d: dict) -> str:
   <h1>Which parts of the game run on the original's rules.</h1>
   <p class="lede"><strong>Ported</strong>: the 360's algorithm is in Rust. <strong>Partial</strong>: it runs, with parts
   invented or still open. <strong>Missing</strong>: no 360-based code yet. Ratings are the project's own judgement,
-  kept in <code>docs/coverage.md</code>.</p>
+  kept in <code>docs/coverage.md</code>, and recounted on every merge: a system moves up on its own once the
+  port-queue items and pull requests listed for it have all merged.</p>
 </section>
 <section class="systems">{tiles}</section>
 
@@ -1307,12 +1359,13 @@ def main() -> int:
         "gaps": read_gaps(),
         "contracts": read_contracts(),
         "autoplay": read_autoplay(),
-        "port_queue": read_port_queue(set(hist["merged_numbers"])),
+        "port_queue": read_port_queue(set(hist["merged_numbers"]), set(hist["merged_branches"])),
         "history": hist,
         "milestones": read_milestones(),
         "links": read_links(),
         "github": read_github(args.repo_url),
     }
+    apply_queue_to_systems(coverage, data["port_queue"], set(hist["merged_numbers"]), set(hist["merged_branches"]))
 
     if not coverage["measured"].get("functions"):
         print("docs/coverage.md: measured table not found", file=sys.stderr)

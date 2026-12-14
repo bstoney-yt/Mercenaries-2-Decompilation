@@ -50,12 +50,18 @@
 //!
 //! Aiming a gun with a scope (`WeaponScope`: the sniper rifles', the
 //! anti-material rifle's) shows the same screen with `bSniper` set, its
-//! "Sniper Scope" tree, at the scope's magnification (its
-//! `MinZoomLevel` to `MaxZoomLevel`; [`magnified`]), and she can fire
-//! through it (gap-list sweep; the screen's sniper tree not compared with
-//! footage: none found).
+//! "Sniper Scope" tree, and looks through the same camera with the
+//! scope's zoom in place of the binoculars' ([`Binoculars::with`]; the
+//! 360's `Binoculars` state with the scope's record, 0x824366CC): from
+//! its `StartingZoom`, held to `MinZoomLevel`..`MaxZoomLevel`, stepped by
+//! `ZoomMultiplier` in a quarter second a press unless `bContinuous`.
+//! She can fire through it, each round kicking the view
+//! ([`m2_engine::binocular_camera::BinocularCamera::kick`]). Binoculars
+//! and scope set the depth of field round what their view ray last hit
+//! (0x824BF700). The screen's sniper tree is not compared with footage
+//! (none found).
 
-use m2_engine::binocular_camera::{BINOCULARS, BinocularCamera};
+use m2_engine::binocular_camera::{BINOCULARS, BinocularCamera, ZoomParams};
 
 /// A mouse turn a second read as the stick pushed all the way, radians
 /// (invented: the 360 reads the stick).
@@ -72,8 +78,14 @@ pub struct Binoculars {
 impl Binoculars {
     /// Put up while she looks along `heading` and `pitch` (radians).
     pub fn up(heading: f32, pitch: f32) -> Self {
+        Self::with(BINOCULARS, heading, pitch)
+    }
+
+    /// Up with `zoom` in place of the binoculars' (a gun's scope,
+    /// 0x824366CC).
+    pub fn with(zoom: ZoomParams, heading: f32, pitch: f32) -> Self {
         Self {
-            camera: BinocularCamera::start(BINOCULARS, heading, pitch),
+            camera: BinocularCamera::start(zoom, heading, pitch),
         }
     }
 
@@ -92,6 +104,11 @@ impl Binoculars {
             (-look[0] / full).clamp(-1.0, 1.0),
             (look[1] / full).clamp(-1.0, 1.0),
         ];
+        // A stepped zoom (a scope's, unless it says continuous) takes a
+        // notch as the pad's zoom-in or zoom-out press (0x824BF888).
+        if !self.camera.params.continuous {
+            self.camera.zoom_step(notches.signum() as f32);
+        }
         let wheel = notches as f32 * NOTCH / dt.max(1e-6);
         self.camera.zoom_axis = axis.clamp(-1.0, 1.0) + wheel;
         self.camera.step(dt);
@@ -186,13 +203,6 @@ pub fn check() -> bool {
         if ok { "PASS" } else { "FAIL" }
     );
     ok
-}
-
-/// The lens, radians, for the game's field of view `fov` (radians)
-/// magnified `zoom` times: the 360's binocular and scope camera divides
-/// the angle itself (0x824BF700).
-pub fn magnified(fov: f32, zoom: f32) -> f32 {
-    fov / zoom.max(1e-4)
 }
 
 /// What the binocular screen is told each frame.
@@ -356,10 +366,5 @@ mod tests {
         let before = b.camera.yaw;
         b.step([-1.0, 0.0], 0.0, 0, dt);
         assert!(((before - b.camera.yaw) / dt - 1.0 / 7.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn the_lens_divides_the_angle_by_the_zoom() {
-        assert!((magnified(0.95975, 4.0) - 0.2399375).abs() < 1e-6);
     }
 }
