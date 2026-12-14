@@ -3718,7 +3718,6 @@ pub const LAPTOP: u32 = 0x4068_2f05;
 /// [`crate::node_damage`]).
 pub const ISLAND_FORTRESS: u32 = 0x37b3_668c;
 
-
 /// `dropoff`'s module hash: the script of the `DropPoint (..)` templates
 /// (13 placed). Its name is from the hash. Awake, it waits 30 to 60 s
 /// (`math.randf`) and has its faction's helicopter bring one of its
