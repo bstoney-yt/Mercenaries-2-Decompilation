@@ -7259,12 +7259,25 @@ fn role_for(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Whether someone whose middle (0.9 m above their feet) is at `local`, in
-/// a vehicle's space, is in the way of its hull `(lo, hi)`: the hull
-/// padded by a person's half-width and half-height (invented).
-pub fn in_ram(local: Vec3, (lo, hi): (Vec3, Vec3)) -> bool {
-    let pad = Vec3::new(0.35, 0.9, 0.35);
-    local.cmpge(lo - pad).all() && local.cmple(hi + pad).all()
+/// Whether someone whose feet are at `local`, in a vehicle's space, with
+/// their proxy capsule `(radius, height)` (their template's
+/// `_HumanPhysics`), is in the way of its hull `(lo, hi)`: the capsule's
+/// box meets the hull's. Inferred: the 360 finds the contact between the
+/// proxy and the hull's shapes; here both are taken as their boxes.
+pub fn in_ram(local: Vec3, (radius, height): (f32, f32), (lo, hi): (Vec3, Vec3)) -> bool {
+    let (blo, bhi) = (
+        local - Vec3::new(radius, 0.0, radius),
+        local + Vec3::new(radius, height, radius),
+    );
+    bhi.cmpge(lo).all() && blo.cmple(hi).all()
+}
+
+/// A proxy capsule's radius and whole height, from its motion record.
+pub fn capsule(m: &m2_engine::on_foot::HumanMotion) -> (f32, f32) {
+    (
+        m.capsule_radius,
+        m.capsule_height.max(2.0 * m.capsule_radius),
+    )
 }
 
 impl People {
@@ -9767,8 +9780,8 @@ impl People {
                 .filter(|(_, n)| n.alive && n.landed)
             {
                 let p = n.character.position;
-                let local = to_car.transform_point3(p + Vec3::Y * 0.9);
-                if in_ram(local, (lo, hi)) {
+                let local = to_car.transform_point3(p);
+                if in_ram(local, capsule(&n.motion), (lo, hi)) {
                     if n.rammed > 0.0 {
                         continue;
                     }
@@ -11807,11 +11820,15 @@ pub(crate) mod tests {
     #[test]
     fn a_hull_padded_by_a_person_rams_them() {
         let hull = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 1.5, 2.0));
-        // Beside the bumper, within a person's half-width.
-        assert!(in_ram(Vec3::new(1.3, 0.9, 0.0), hull));
-        assert!(!in_ram(Vec3::new(1.4, 0.9, 0.0), hull));
-        // Standing well above the roof.
-        assert!(!in_ram(Vec3::new(0.0, 2.5, 0.0), hull));
+        // The program's default proxy: 0.4 m round, 1.8 m tall.
+        let cap = (0.4, 1.8);
+        // Beside the bumper, within the capsule's radius.
+        assert!(in_ram(Vec3::new(1.35, 0.0, 0.0), cap, hull));
+        assert!(!in_ram(Vec3::new(1.45, 0.0, 0.0), cap, hull));
+        // A narrower proxy must stand closer.
+        assert!(!in_ram(Vec3::new(1.35, 0.0, 0.0), (0.3, 1.8), hull));
+        // Standing above the roof.
+        assert!(!in_ram(Vec3::new(0.0, 1.6, 0.0), cap, hull));
     }
     use m2_engine::{CollisionShape, StaticKey};
     use m2_math::glam::Quat;

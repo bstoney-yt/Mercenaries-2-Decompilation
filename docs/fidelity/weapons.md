@@ -219,10 +219,23 @@ A gun has two records:
    at the hit point, 0.05 m off the surface, for the impact effect.
 4. Headshot: x1000 (above).
 5. **Into the car:** a `Bullet` round that struck a `Car`, or a
-   `BulletLarge` round that struck a `Car` or `Armor` target, on no node
-   or on nodes 0x1BAC1BC7 or 0x3E748631, is cast again from 2 m before to
-   2 m after the hit (`Hit_IntoVehicle`, 0x8228BD70). What it meets there
-   (a rider) takes the same hit.
+   `BulletLarge` round that struck an `Armor` target, each only with the
+   hit's volume (below) none, 0x1BAC1BC7 or 0x3E748631, and a
+   `BulletLarge` round that struck a `Car` with any, is cast again from
+   2 m before to 2 m after the hit (`Hit_IntoVehicle`, 0x8228BD70). What
+   it meets there (a rider) takes the same hit. A rifle `Bullet` never
+   goes into an `Armor` target.
+   The hit record's word at +0x4C (built by 0x8228D270 from the projectile
+   step 0x82296940) is not a model node: it is the id (+0x3C of a contact
+   record) of the first volume the round's path passes through, from the
+   overlap query 0x821E4A88 inside 0x821E59A8, and 0 when there is none.
+   Which volumes carry 0x1BAC1BC7 and 0x3E748631 is not known: no model
+   node, `PHY2` part or archive asset is keyed by either hash, and the
+   constants appear nowhere else in the program.
+   Riders in a `bIsRiderVulnerable` seat (the ZTZ98's and M1A2's
+   0xB7B967D0) are struck outside this rule: their bodies stay in the
+   world when they sit (0x822A0958 removes the others' through
+   0x821819E8), so a round's cast meets them like anyone on foot.
 6. The person's hit reaction runs (0x82421728).
 7. The damage goes through the damage table: the cell for the struck key's
    row and the round's `DamageKey` column (0x823987D0), applied where the

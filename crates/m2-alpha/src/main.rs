@@ -708,6 +708,9 @@ struct Options {
     /// `--object-sound-check`: her C4 put down in the mission, its
     /// object-attached beep logged ([`mission::ObjectSoundCheck`]).
     object_sound_check: bool,
+    /// `--credits-check`: in the mission, the scripts' end credits started
+    /// and followed to the front end ([`mission::CreditsCheck`]).
+    credits_check: bool,
     /// `--impact-check`: rounds struck into the ground round her, by
     /// surface ([`impact_check`]).
     impact_check: bool,
@@ -1201,6 +1204,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--mine-check" => {
                 o.mine_check = true;
+                o.mission = true;
+            }
+            "--credits-check" => {
+                o.credits_check = true;
                 o.mission = true;
             }
             "--object-sound-check" => {
@@ -2367,10 +2374,11 @@ fn build_scene(
 const AUTOPLAY_RETRIES: u32 = 8;
 
 /// Whether autoplay takes Retry on a failed contract's fanfare: when a
-/// retry save is kept for it and she has retried fewer than
-/// [`AUTOPLAY_RETRIES`] times; otherwise Continue.
-fn retry_or_continue(kept: bool, retries: u32) -> bool {
-    kept && retries < AUTOPLAY_RETRIES
+/// retry save is kept for it, the fanfare lets a Retry retry (`allowed`,
+/// [`mission::MissionLink::fanfare_allows_retry`]: not a wager's) and she
+/// has retried fewer than [`AUTOPLAY_RETRIES`] times; otherwise Continue.
+fn retry_or_continue(kept: bool, allowed: bool, retries: u32) -> bool {
+    kept && allowed && retries < AUTOPLAY_RETRIES
 }
 
 /// Free roam: the island's vehicles, people and state layers are those
@@ -6150,6 +6158,9 @@ fn mission_for_screenshot(
     if options.sat_blip_check {
         link.sat_blip_check = Some(mission::SatBlipCheck::default());
     }
+    if options.credits_check {
+        link.credits_check = Some(mission::CreditsCheck::default());
+    }
     let started = Instant::now();
     while !link.running() && started.elapsed() < Duration::from_secs(300) {
         link.tick(game, tick);
@@ -6873,10 +6884,20 @@ fn mission_for_screenshot(
                                 accepting = Some(id);
                                 link.hud_choice(d.seq, n);
                             }
-                            None => eprintln!(
-                                "accept: the box {:?} ({}) of {:?} offers no contract on offer",
-                                d.text, d.method, d.options
-                            ),
+                            None => match mission::exit_pick(&d) {
+                                // Nothing to take here: out, by its Exit.
+                                Some(n) => {
+                                    eprintln!(
+                                        "accept: the box {:?} ({}) of {:?} offers no contract on offer: she picks {n}, its Exit",
+                                        d.text, d.method, d.options
+                                    );
+                                    link.hud_choice(d.seq, n);
+                                }
+                                None => eprintln!(
+                                    "accept: the box {:?} ({}) of {:?} offers no contract on offer",
+                                    d.text, d.method, d.options
+                                ),
+                            },
                         }
                     }
                 }
@@ -8031,7 +8052,8 @@ fn mission_for_screenshot(
             && let Some(seq) = link.waiting_fanfare()
         {
             continue_due = None;
-            if retry_or_continue(link.has_retry(), retries) {
+            let allowed = link.fanfare_allows_retry(seq);
+            if retry_or_continue(link.has_retry(), allowed, retries) {
                 retries += 1;
                 eprintln!(
                     "autoplay: she takes Retry on the failed contract's fanfare (HUD call {seq}, retry {retries})"
@@ -8039,7 +8061,12 @@ fn mission_for_screenshot(
                 link.answer_fanfare(seq, true);
             } else {
                 eprintln!(
-                    "autoplay: she takes Continue on the failed contract's fanfare (HUD call {seq})"
+                    "autoplay: she takes Continue on the failed contract's fanfare (HUD call {seq}){}",
+                    if allowed {
+                        ""
+                    } else {
+                        ": it offers no Retry (a wager)"
+                    }
                 );
                 link.answer_fanfare(seq, false);
             }
@@ -17316,10 +17343,17 @@ mod tests {
 
     #[test]
     fn autoplay_retries_a_failed_contract_only_with_a_retry_save_and_not_forever() {
-        assert!(retry_or_continue(true, 0));
-        assert!(retry_or_continue(true, AUTOPLAY_RETRIES - 1));
-        assert!(!retry_or_continue(true, AUTOPLAY_RETRIES));
-        assert!(!retry_or_continue(false, 0), "no retry save: Continue");
+        assert!(retry_or_continue(true, true, 0));
+        assert!(retry_or_continue(true, true, AUTOPLAY_RETRIES - 1));
+        assert!(!retry_or_continue(true, true, AUTOPLAY_RETRIES));
+        assert!(
+            !retry_or_continue(false, true, 0),
+            "no retry save: Continue"
+        );
+        assert!(
+            !retry_or_continue(true, false, 0),
+            "a wager's fanfare: Continue"
+        );
     }
 
     #[test]

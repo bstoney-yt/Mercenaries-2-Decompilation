@@ -1242,6 +1242,8 @@ pub struct MissionLink {
     pub part_destroy_check: Option<PartDestroyCheck>,
     /// `--sat-blip-check` ([`SatBlipCheck`]).
     pub sat_blip_check: Option<SatBlipCheck>,
+    /// `--credits-check` ([`CreditsCheck`]).
+    pub credits_check: Option<CreditsCheck>,
     /// The face rigs and sets read, and the sets the scripts mounted
     /// ([`m2_engine::lip_sync`]).
     faces: m2_engine::lip_sync::Library,
@@ -1522,6 +1524,7 @@ impl MissionLink {
             check_building_damage: None,
             part_destroy_check: None,
             sat_blip_check: None,
+            credits_check: None,
             prop_nodes: HashMap::new(),
             faces: Default::default(),
             movies: false,
@@ -2033,6 +2036,14 @@ impl MissionLink {
                 if retry { "Retry" } else { "Continue" }
             )]),
             Err(e) => self.write([format!("fanfare answer {seq}: {e}")]),
+        }
+    }
+
+    /// Whether fail fanfare `seq` lets a Retry retry ([`allows_retry`]).
+    pub fn fanfare_allows_retry(&self, seq: u64) -> bool {
+        match &self.state {
+            State::Running(m) => allows_retry(m.lua(), seq),
+            _ => true,
         }
     }
 
@@ -2669,9 +2680,12 @@ impl MissionLink {
         }
         // The face sets the scripts mounted, on the rig of each
         // character's template (`Animation.BindFaceAnimSet`, 0x82315CF8:
-        // the set goes on the rig asset, so everyone with it has it).
+        // the set goes on the rig asset, so everyone with it has it). The
+        // hero is looked up as anyone is, by her own template
+        // ([`face_template`]).
         let binds = std::mem::take(&mut mission.world().borrow_mut().sp.face_sets);
-        for b in binds {
+        for mut b in binds {
+            b.template = face_template(b.template.take(), b.character, game.scene.hero);
             let templates = game.scene.world.as_ref().map(|w| &w.index.template_db);
             let rig = b
                 .template
@@ -2707,16 +2721,16 @@ impl MissionLink {
             };
             let Some(guid) = speaker else { continue };
             let lip = if on && cinematic {
-                let template = mission
-                    .world()
-                    .borrow()
-                    .objects
-                    .get(&guid)
-                    .map(|o| o.name.clone())
-                    .or_else(|| {
-                        (guid == m2_game::mission::PLAYER)
-                            .then(|| game.scene.hero.template().to_owned())
-                    });
+                let template = face_template(
+                    mission
+                        .world()
+                        .borrow()
+                        .objects
+                        .get(&guid)
+                        .map(|o| o.name.clone()),
+                    guid,
+                    game.scene.hero,
+                );
                 let templates = game.scene.world.as_ref().map(|w| &w.index.template_db);
                 let rig = template
                     .as_deref()
@@ -3886,6 +3900,9 @@ impl MissionLink {
         if let Some(check) = &mut self.sat_blip_check {
             check.tick(game, mission, dt);
         }
+        if let Some(check) = &mut self.credits_check {
+            check.tick(mission, dt);
+        }
         // A pursuit run out: the scripts read level 0 again.
         let pursued = !game.scene.people.pursuit.is_empty();
         if game.pursued && !pursued {
@@ -4718,6 +4735,35 @@ impl MissionLink {
                     "hibernation census: {listed} listed, {movers} movers, {riders} riders; \
                      this minute {looks} looked at again, {rebuilds} full rebuilds"
                 );
+                // The scripts' outposts (`Outpost._tOutposts`): their health,
+                // who has rushed, and how many rushers are out now, for a
+                // capture that doesn't come.
+                let outposts: String = mission
+                    .lua()
+                    .load(
+                        "local s = ''
+                        for _, o in pairs(Outpost and Outpost._tOutposts or {}) do
+                            local out = 0
+                            for _ in pairs(o.tRushers or {}) do out = out + 1 end
+                            local done = 0
+                            for _ in pairs(o.tRusherSuccess or {}) do done = done + 1 end
+                            local black = 0
+                            for _ in pairs(o.tBlacklist or {}) do black = black + 1 end
+                            s = s .. string.format('%s health %s/%s, attackers %s, \
+                                defenders %s, quota %s, rushers out %d, done %d, \
+                                blacklisted %d; ',
+                                tostring(o.uGuid), tostring(o.nCurrentHealth),
+                                tostring(o.nStartingHealth), tostring(o.nAttackers),
+                                tostring(o.nDefenders), tostring(o.nRusherQuota),
+                                out, done, black)
+                        end
+                        return s",
+                    )
+                    .eval()
+                    .unwrap_or_default();
+                if !outposts.is_empty() {
+                    eprintln!("outposts census: {outposts}");
+                }
             }
             // The scripts' own interface runs too: its animations finish
             // and their callbacks run (`MrxGuiCinematic.ShowMovie` plays
@@ -6702,6 +6748,29 @@ const FANFARE_ANSWER: &str = "(function(t, bRetry)
     t.fCallback(unpack(a))
 end)";
 
+/// Whether fanfare `seq` lets a Retry retry. From the scripts: a
+/// contract's fail fanfare (`MrxTaskContract`'s `Cancel2`, its line 450)
+/// is created with `bAllowRetry` the contract's `sStarter`, and `false` for
+/// a wager (`tRewards.nWager` or `nWagerPercent`: PmcCon034's shooting
+/// gallery); the HUD hands it to the fanfare's movie
+/// (`SetFanfareParameters`), and the fanfare's callback (its line 488 on)
+/// takes the answer as `(not bRetry) and bAllowRetry`, so with it `false`
+/// a Retry is a Continue: the contract goes back on offer and the retry
+/// save is never loaded (the sniper3 check of PmcCon034, 11-27: "she takes
+/// Retry", then 606 s on no contract). Any other value lets it retry.
+fn allows_retry(lua: &mlua::Lua, seq: u64) -> bool {
+    let Ok(callbacks) = lua.globals().get::<mlua::Table>("__m2_hud_callbacks") else {
+        return true;
+    };
+    let Ok(Some(t)) = callbacks.get::<Option<mlua::Table>>(seq) else {
+        return true;
+    };
+    !matches!(
+        t.get::<mlua::Value>("bAllowRetry"),
+        Ok(mlua::Value::Boolean(false))
+    )
+}
+
 fn waiting_fanfare(lua: &mlua::Lua) -> Option<u64> {
     let g = lua.globals();
     let seq = g.get::<Option<u64>>("__m2_fanfare").ok().flatten()?;
@@ -7293,6 +7362,23 @@ fn line_flaps(cinematic: bool) -> bool {
     !cinematic
 }
 
+/// The template whose face rig a character's face sets go on and whose
+/// rig speaks their lines: their object's, else, for the hero, hers
+/// ([`Hero::template`]), whose `HumanAnimationSystem` names her rig as
+/// anyone's does.
+///
+/// **From the 360 code:** `Animation.BindFaceAnimSet` (0x82315CF8) finds
+/// the character's own `HumanAnimationSystem` record (store 0x83652B9C,
+/// keyed by the character) and mounts the set on the rig its +8 word
+/// names; nothing there treats the hero apart. **From samples:** every
+/// hero template names a rig, each hero's costumes and upgrades the same
+/// one (`mattias` and `MattiasV2` `0bba3066`, `Jen` and `JenChickensuit`
+/// `76f25a90`, `Chris` and `ChrisUpgrade1` `39f47e08`), so which outfit
+/// she wears does not change it.
+fn face_template(object: Option<String>, character: u32, hero: Hero) -> Option<String> {
+    object.or_else(|| (character == PLAYER).then(|| hero.template().to_owned()))
+}
+
 fn player_target(g: u32, her: Option<u32>) -> Option<u32> {
     match g {
         m2_game::events::ANY_CHARACTER | m2_game::events::ALL_CHARACTERS => her,
@@ -7572,6 +7658,89 @@ impl ObjectSoundCheck {
     }
 }
 
+/// `--credits-check`: the ending's credits, started as the end of the
+/// story starts them, and followed to the front end.
+///
+/// From the scripts (`WifMissionFlow`, read 2026-11-27): after the final
+/// contract's cinematic the flow calls `_ClientStartCredits`, which opens
+/// a full-screen Flash widget playing the `credits` movie with
+/// `_ClientEndCredits` as its set-up; that hooks the movie's `creditsEnd`
+/// event to `_ClientQuitToShell`, which leaves the game for the front
+/// end. This check wraps `_ClientQuitToShell` to count its call, starts
+/// the credits once the scripts have run [`CREDITS_START`] seconds, and
+/// logs each step: `credits-check: PASS` once the movie has sent
+/// `creditsEnd` and the quit runs, `FAIL` after [`CREDITS_LIMIT`].
+#[derive(Debug, Default)]
+pub struct CreditsCheck {
+    t: f32,
+    started: bool,
+    done: bool,
+}
+
+/// When the check starts the credits, seconds after the scripts start.
+pub const CREDITS_START: f32 = 5.0;
+/// How long the credits may run before the check fails, seconds.
+pub const CREDITS_LIMIT: f32 = 900.0;
+
+impl CreditsCheck {
+    fn tick(&mut self, mission: &mut m2_game::mission::Mission, dt: f32) {
+        if self.done {
+            return;
+        }
+        self.t += dt;
+        if !self.started && self.t >= CREDITS_START {
+            self.started = true;
+            let ok: bool = mission
+                .lua()
+                .load(
+                    "if type(_ClientStartCredits) ~= 'function' then return false end \
+                     local quit = _ClientQuitToShell \
+                     __m2_credits_quit = 0 \
+                     _ClientQuitToShell = function(...) \
+                         __m2_credits_quit = __m2_credits_quit + 1 \
+                         if type(quit) == 'function' then return quit(...) end \
+                     end \
+                     _ClientStartCredits() \
+                     return true",
+                )
+                .eval()
+                .unwrap_or(false);
+            if ok {
+                eprintln!(
+                    "credits-check: the scripts' credits started at {:.1} s",
+                    self.t
+                );
+            } else {
+                self.done = true;
+                eprintln!("credits-check: FAIL the scripts have no _ClientStartCredits");
+            }
+            return;
+        }
+        if !self.started {
+            return;
+        }
+        let quits: i64 = mission
+            .lua()
+            .globals()
+            .get("__m2_credits_quit")
+            .unwrap_or(0);
+        if quits > 0 {
+            self.done = true;
+            eprintln!(
+                "credits-check: PASS creditsEnd came after {:.1} s of credits; the quit to the front end ran",
+                self.t - CREDITS_START
+            );
+        } else if self.t - CREDITS_START > CREDITS_LIMIT {
+            self.done = true;
+            eprintln!("credits-check: FAIL no creditsEnd in {CREDITS_LIMIT:.0} s of credits");
+        } else if (self.t / 60.0).floor() != ((self.t - dt) / 60.0).floor() {
+            eprintln!(
+                "credits-check: {:.0} s of credits, no creditsEnd yet",
+                self.t - CREDITS_START
+            );
+        }
+    }
+}
 /// `--sat-blip-check`: the satellite bomb's square on the radar, put on
 /// and taken off by the game's own scripts. Two seconds into play a
 /// `Smart Bomb Projectile` is spawned 60 m over her and blipped as the
@@ -11007,6 +11176,22 @@ pub fn contract_pick(dialog: &OpenDialog, offered: &[String]) -> Option<(i64, St
     }
 }
 
+/// The option that leaves a briefing's menu (counting from 1): with no
+/// contract on offer in it to take ([`contract_pick`]), a player picks
+/// `[Generic.Exit]` and walks out. AllCon053 (nightly 12-12): the scripts
+/// put her in the Allied outpost's briefing, its menu only
+/// `[Briefing.Shop]` and `[Generic.Exit]`, and she stood in it 614 s.
+pub fn exit_pick(dialog: &OpenDialog) -> Option<i64> {
+    if dialog.method != "Display" || !dialog.text.contains("[Briefing.RootMenuDialog]") {
+        return None;
+    }
+    let i = dialog
+        .options
+        .iter()
+        .position(|o| o.contains("[Generic.Exit]"))?;
+    i64::try_from(i + 1).ok()
+}
+
 /// A prop's hardpoints where it stands: name hash, place.
 type Hardpoints = Vec<(u32, [f32; 3])>;
 
@@ -11263,6 +11448,28 @@ mod tests {
     }
 
     #[test]
+    fn the_hero_s_face_sets_go_on_her_own_template_s_rig() {
+        use super::{Hero, PLAYER, face_template};
+        // The hero is no script object: her face sets and lines go to
+        // her template, which names her rig.
+        assert_eq!(
+            face_template(None, PLAYER, Hero::Jennifer).as_deref(),
+            Some("Jen")
+        );
+        assert_eq!(
+            face_template(None, PLAYER, Hero::Mattias).as_deref(),
+            Some("mattias")
+        );
+        // Anyone else's is their object's; one not in play has none.
+        let fiona = Some("Fiona".to_owned());
+        assert_eq!(
+            face_template(fiona, 0x1234, Hero::Chris).as_deref(),
+            Some("Fiona")
+        );
+        assert_eq!(face_template(None, 0x1234, Hero::Chris), None);
+    }
+
+    #[test]
     fn a_label_only_destroy_hunts_the_nearest_living_carriers() {
         use m2_math::glam::Vec3;
 
@@ -11494,6 +11701,20 @@ mod tests {
         let exit_only = box_of("Display", "[Briefing.RootMenuDialog]", &["[Generic.Exit]"]);
         assert_eq!(contract_pick(&exit_only, &offered), None);
         assert_eq!(contract_pick(&menu, &[]), None);
+        // With none to take, she leaves by Exit: the menu's last option,
+        // or AllCon053's outpost menu's second; not out of another box.
+        assert_eq!(exit_pick(&exit_only), Some(1));
+        assert_eq!(exit_pick(&menu), Some(6));
+        let outpost = box_of(
+            "Display",
+            "[Briefing.RootMenuDialog]",
+            &["[Briefing.Shop]", "[Generic.Exit]"],
+        );
+        assert_eq!(contract_pick(&outpost, &offered), None);
+        assert_eq!(exit_pick(&outpost), Some(2));
+        assert_eq!(exit_pick(&terms), None);
+        let shop = box_of("Display", "[Briefing.Shop]", &["[Generic.Exit]"]);
+        assert_eq!(exit_pick(&shop), None);
     }
 
     // AllCon003: `MrxSupport.DenialMessage("medium")` for each bunker
@@ -11524,6 +11745,30 @@ mod tests {
         assert_eq!(count(&lua), 3);
         let said: Vec<String> = lua.load("return said").eval::<Vec<String>>().unwrap();
         assert_eq!(said, ["medium", "jammer", "medium"]);
+    }
+
+    #[test]
+    fn a_wagers_fail_fanfare_lets_no_retry_retry() {
+        // From the scripts: `Cancel2` creates a contract's fail fanfare
+        // with `bAllowRetry` its `sStarter` (a name), and `false` for a
+        // wager; a fanfare without the field is answered as before.
+        let lua = mlua::Lua::new();
+        lua.load(
+            r#"
+            local cb = function() end
+            __m2_hud_callbacks = {
+                [1] = { sType = 'wager', bAllowRetry = false, fCallback = cb },
+                [2] = { sType = 'contract', bAllowRetry = 'Starter_Pmc', fCallback = cb },
+                [3] = { sType = 'contract', fCallback = cb },
+            }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        assert!(!allows_retry(&lua, 1), "a wager: no Retry");
+        assert!(allows_retry(&lua, 2));
+        assert!(allows_retry(&lua, 3));
+        assert!(allows_retry(&lua, 4), "no such call");
     }
 
     // The fail fanfare's answer reaches a contract's callback as the
