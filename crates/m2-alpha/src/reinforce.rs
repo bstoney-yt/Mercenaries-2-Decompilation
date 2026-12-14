@@ -100,6 +100,58 @@ impl Standing {
             Self::Driving => "Driving",
         }
     }
+
+    /// Its index in the 360's order of the `Player Is` names
+    /// ([`m2_game::api::PURSUIT_STATES`]), which a custom pursuit's lists
+    /// are kept by.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A custom pursuit's lists as the send takes them: each shuffled once
+/// when the pursuit starts (0x82235E70, a random key each, sorted by it)
+/// and sent from round and round (0x82235E08).
+#[derive(Debug, Default)]
+pub struct CustomLists {
+    /// The custom pursuit they are of (`Pursuit::custom_serial`).
+    pub serial: u32,
+    lists: [[Vec<String>; 5]; 6],
+    next: [[usize; 5]; 6],
+}
+
+impl CustomLists {
+    /// `custom`'s lists, shuffled by `rand` (0..1).
+    pub fn new(
+        serial: u32,
+        custom: &m2_game::api::CustomPursuit,
+        mut rand: impl FnMut() -> f32,
+    ) -> Self {
+        let mut lists = custom.lists.clone();
+        for list in lists.iter_mut().flatten() {
+            let mut keyed: Vec<(f32, String)> = list.drain(..).map(|n| (rand(), n)).collect();
+            keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            *list = keyed.into_iter().map(|(_, n)| n).collect();
+        }
+        Self {
+            serial,
+            lists,
+            next: Default::default(),
+        }
+    }
+
+    /// The next template of the list for her `state` and `kind` (their
+    /// indices).
+    pub fn next(&mut self, state: usize, kind: usize) -> Option<String> {
+        let list = self.lists.get(state)?.get(kind)?;
+        if list.is_empty() {
+            return None;
+        }
+        let at = &mut self.next[state][kind];
+        let name = list[*at % list.len()].clone();
+        *at = (*at + 1) % list.len();
+        Some(name)
+    }
 }
 
 /// The table's name for a faction (by its abbreviation,
@@ -304,14 +356,31 @@ impl Reinforcements {
         }
     }
 
+    /// The helicopters out (not called off).
+    pub fn copters(&self) -> Vec<u32> {
+        self.sent
+            .iter()
+            .filter(|s| !s.called_off)
+            .map(|s| s.copter)
+            .collect()
+    }
+
+    /// Takes `copter` off the pursuit (its leash: [`units::off_leash`]).
+    pub fn drop_copter(&mut self, copter: u32) {
+        self.sent.retain(|s| s.copter != copter);
+    }
+
     /// The helicopters called off since the last look.
     pub fn take_off(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.off)
     }
 }
 
+pub use m2_engine::pursuit_units as units;
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn squads_of_two() -> HashMap<&'static str, Squad> {
@@ -421,5 +490,40 @@ mod tests {
         assert_eq!(c.helicopters("Vza", Standing::Stopped, 0), 0);
         assert_eq!(c.helicopters("Chi", Standing::OffRoad, 0), 0);
         assert_eq!(c.helicopters("Civ", Standing::OffRoad, 0), 0);
+    }
+
+    // Her states' indices are the 360's order of the `Player Is` names,
+    // which a custom pursuit's lists are kept by.
+    #[test]
+    fn her_states_index_a_custom_pursuits_lists_in_the_360s_order() {
+        for (i, s) in [
+            Standing::Heli,
+            Standing::Tank,
+            Standing::Boat,
+            Standing::OffRoad,
+            Standing::Stopped,
+            Standing::Driving,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(s.index(), i);
+            assert!(m2_game::api::PURSUIT_STATES[i].eq_ignore_ascii_case(s.name()));
+        }
+    }
+
+    // A custom pursuit's list is shuffled once, then sent from round and
+    // round (0x82235E70, 0x82235E08); an empty one sends nothing.
+    #[test]
+    fn a_custom_pursuits_list_goes_round_once_shuffled() {
+        let mut custom = m2_game::api::CustomPursuit::default();
+        custom.lists[5][1] = vec!["A".into(), "B".into(), "C".into()];
+        let keys = [0.9, 0.1, 0.5];
+        let mut k = keys.iter();
+        let mut l = CustomLists::new(1, &custom, || *k.next().unwrap());
+        let sent: Vec<String> = (0..4).filter_map(|_| l.next(5, 1)).collect();
+        assert_eq!(sent, ["B", "C", "A", "B"]);
+        assert_eq!(l.next(4, 1), None);
+        assert_eq!(l.next(9, 1), None);
     }
 }

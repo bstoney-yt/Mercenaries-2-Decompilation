@@ -6,9 +6,10 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 
+use m2_nightly::check;
 use m2_nightly::contracts;
 use m2_nightly::detect::{Exit, Killed, Thresholds, analyse, issue_kinds};
-use m2_nightly::gpu::{BUSY_PREFIXES, now_unix};
+use m2_nightly::gpu::{self, BUSY_PREFIXES, now_unix};
 use m2_nightly::issues;
 use m2_nightly::night::{Night, report, utc_stamp};
 use m2_nightly::run::{NightConfig, read_state, run_night};
@@ -33,7 +34,12 @@ m2-nightly run --exe <m2-alpha.exe> --install <dir> --out <root> [options]
     --tick-ms <ms>         pace ms a tick over this is slow (default 50)
     --fps-floor <fps>      pace fps under this is slow (default 15)
     --slow-lines <n>       slow pace lines in a row for a cliff (default 3)
-    --lock <path>          GPU lock file (default C:\\Claude\\scratch\\gpu.lock)
+    --lock <path>          GPU lock file (default C:\\Claude\\scratch\\gpu.lock); with more than one
+                           GPU it is the legacy slot's, the others' are gpu<n>.lock beside it
+    --gpus <n>             GPU slots (default %M2_GPU_SLOTS%, else nvidia-smi's GPUs, else 1)
+    --legacy-slot <n>      the GPU the game picks without --gpu (default %M2_GPU_LEGACY_SLOT%,
+                           else the one with the display)
+    --slot <n>             play on this GPU slot only (default: the legacy one if free, else any)
     --busy <a,b|none>      process-name prefixes holding the GPU (default m2-alpha,xenia)
     --free-checks <n>      free GPU checks in a row before starting (default 3)
     --gpu-poll <s>         seconds between GPU checks (default 60)
@@ -43,6 +49,18 @@ m2-nightly analyse <run.err> [--exit-code <n>] [--killed wall|hang|stuck|deadlin
     run the detectors over a log
 m2-nightly report <night.json>
     print the night's short report
+m2-nightly pr-check --body <pr-body.md> --exe <m2-alpha.exe> --out <dir> --head <sha> [options]
+    run the PR body's game-check blocks under the GPU lock; exit 0 pass, 1 fail, 3 not run
+    --install <dir>        the install (default %M2_INSTALL%, else the VM's)
+    --report <file>        write the PR comment here (default <out>\report.md)
+    --post <owner/name#n>  post or update the PR's game-check comment
+    --hide <path>          a path to hide in posted lines (repeatable)
+    --wait-minutes <m>     give up waiting for the GPU after this (default 240)
+    --quiet <HH:MM-HH:MM>  local hours no run may touch (default 01:00-07:00; none)
+    --utc-offset-minutes <m>  the clock's offset (default: the machine's)
+    --lock, --busy, --gpu-poll <s>, --gpus, --legacy-slot  as for run (gpu-poll default 30)
+    With more than one GPU it takes any free GPU slot (not the legacy one when the
+    run would reach the quiet window: the nightly holds that) and runs m2-alpha with --gpu <slot>
 m2-nightly issues --night <night.json> --repo <owner/name> [--known-bugs 698] [--dry-run] [--offline]
     open or update one issue per break, and the index comment on the known-bugs issue";
 
@@ -107,6 +125,7 @@ fn run() -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         "run" => run_cmd(a),
+        "pr-check" => pr_check_cmd(a),
         "analyse" | "analyze" => {
             let mut path = None;
             let mut exit = Exit::default();
@@ -230,6 +249,8 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
     let mut gpu_poll = 60u64;
     let mut keep = false;
     let mut prefix = Vec::new();
+    let mut slots = gpu::Slots::detect();
+    let mut slot = None;
     while let Some(x) = a.0.next() {
         match x.as_str() {
             "--exe" => exe = Some(PathBuf::from(a.value(&x)?)),
@@ -262,6 +283,9 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
             "--gpu-poll" => gpu_poll = a.num(&x)?,
             "--keep-pictures" => keep = true,
             "--exe-prefix" => prefix.push(a.value(&x)?),
+            "--gpus" => slots.count = a.num::<usize>(&x)?.max(1),
+            "--legacy-slot" => slots.legacy = a.num(&x)?,
+            "--slot" => slot = Some(a.num::<usize>(&x)?),
             _ => bail!("unknown option {x}\n{USAGE}"),
         }
     }
@@ -302,9 +326,140 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
         stuck_check_seconds: 60,
         keep_pictures: keep,
         state: Some(state),
+        slots,
+        slot,
     };
     let night = run_night(&cfg)?;
     print!("{}", report(&night, 3000));
     println!("{}", cfg.out.join("night.json").display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// The VM's install, where nothing says otherwise (as nightly.ps1).
+const DEFAULT_INSTALL: &str = r"C:\Games\Mercenaries 2 World in Flames";
+
+fn pr_check_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
+    let (mut body, mut exe, mut out, mut report_to, mut post) = (None, None, None, None, None);
+    let mut install = std::env::var_os("M2_INSTALL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL));
+    let mut head = "unknown".to_string();
+    let mut hide = Vec::new();
+    let mut wait = check::GpuWait {
+        lock: PathBuf::from(r"C:\Claude\scratch\gpu.lock"),
+        busy: BUSY_PREFIXES.iter().map(|s| s.to_string()).collect(),
+        quiet: check::parse_window("01:00-07:00"),
+        utc_offset_minutes: 0,
+        wait: std::time::Duration::from_secs(240 * 60),
+        poll: std::time::Duration::from_secs(30),
+        stale_seconds: 8 * 3600,
+        slots: gpu::Slots::detect(),
+    };
+    let mut offset = None;
+    while let Some(x) = a.0.next() {
+        match x.as_str() {
+            "--body" => body = Some(PathBuf::from(a.value(&x)?)),
+            "--exe" => exe = Some(PathBuf::from(a.value(&x)?)),
+            "--install" => install = PathBuf::from(a.value(&x)?),
+            "--out" => out = Some(PathBuf::from(a.value(&x)?)),
+            "--head" => head = a.value(&x)?,
+            "--report" => report_to = Some(PathBuf::from(a.value(&x)?)),
+            "--post" => post = Some(a.value(&x)?),
+            "--hide" => hide.push(PathBuf::from(a.value(&x)?)),
+            "--wait-minutes" => {
+                wait.wait = std::time::Duration::from_secs(a.num::<u64>(&x)? * 60);
+            }
+            "--quiet" => {
+                let v = a.value(&x)?;
+                wait.quiet = if v == "none" {
+                    None
+                } else {
+                    Some(check::parse_window(&v).with_context(|| format!("--quiet: {v}"))?)
+                };
+            }
+            "--utc-offset-minutes" => offset = Some(a.num::<i64>(&x)?),
+            "--lock" => wait.lock = PathBuf::from(a.value(&x)?),
+            "--busy" => {
+                let v = a.value(&x)?;
+                wait.busy = if v == "none" { Vec::new() } else { list(&v) };
+            }
+            "--gpu-poll" => wait.poll = std::time::Duration::from_secs(a.num(&x)?),
+            "--gpus" => wait.slots.count = a.num::<usize>(&x)?.max(1),
+            "--legacy-slot" => wait.slots.legacy = a.num(&x)?,
+            _ => bail!("unknown option {x}\n{USAGE}"),
+        }
+    }
+    let body = body.context("--body is needed")?;
+    let exe = exe.context("--exe is needed")?;
+    let out = out.context("--out is needed")?;
+    let post = match post {
+        Some(p) => {
+            let (repo, n) = p.rsplit_once('#').context("--post is owner/name#number")?;
+            Some((
+                repo.to_string(),
+                n.parse::<u64>().context("--post: PR number")?,
+            ))
+        }
+        None => None,
+    };
+    wait.utc_offset_minutes = offset.unwrap_or_else(check::utc_offset_minutes);
+    std::fs::create_dir_all(&out)?;
+    let report_to = report_to.unwrap_or_else(|| out.join("report.md"));
+    let text = std::fs::read_to_string(&body).with_context(|| body.display().to_string())?;
+    let logs = out.display().to_string();
+
+    let (outcomes, note, code) = match check::parse_specs(&text) {
+        Err(e) => (
+            Vec::new(),
+            Some(format!("The `game-check` block is not valid: {e}.")),
+            1,
+        ),
+        Ok(specs) if specs.is_empty() => (
+            Vec::new(),
+            Some("No `game-check` block in the PR body; see docs/game-check.md.".to_string()),
+            1,
+        ),
+        Ok(specs) => {
+            let minutes: f64 = specs.iter().map(|s| s.minutes).sum();
+            let purpose = format!("pr-check {}", &head[..head.len().min(8)]);
+            match check::take_gpu(&wait, &purpose, minutes) {
+                Err(why) => (Vec::new(), Some(why), 3),
+                Ok((slot, lock)) => {
+                    eprintln!(
+                        "pr-check: GPU {slot} of {} taken ({})",
+                        wait.slots.count,
+                        wait.slots.lock_path(&wait.lock, slot).display()
+                    );
+                    let env = check::Env {
+                        exe,
+                        install,
+                        out: out.clone(),
+                        hide,
+                        poll: std::time::Duration::from_secs(2),
+                        gpu_args: wait.slots.alpha_args(slot),
+                    };
+                    let mut res = Vec::new();
+                    for s in &specs {
+                        eprintln!("pr-check: {}: starting", s.name);
+                        let o = check::run_check(&env, s);
+                        eprintln!("pr-check: {}: {:?}", s.name, o.verdict);
+                        res.push(o);
+                    }
+                    drop(lock);
+                    let code = if check::all_pass(&res) { 0 } else { 1 };
+                    (res, None, code)
+                }
+            }
+        }
+    };
+    let rep = check::report(&head, &outcomes, note.as_deref(), &logs);
+    std::fs::write(&report_to, &rep)?;
+    print!("{rep}");
+    if let Some((repo, n)) = post {
+        match check::post(&repo, n, &report_to) {
+            Ok(m) => eprintln!("pr-check: {m} on #{n}"),
+            Err(e) => eprintln!("pr-check: could not post the comment: {e:#}"),
+        }
+    }
+    Ok(ExitCode::from(code))
 }
