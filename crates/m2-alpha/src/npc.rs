@@ -813,6 +813,11 @@ pub struct FightClips {
     /// ([`FightClips::SUBDUE`], [`FightClips::SUBDUE_DEFENDER`]).
     pub subdue: Option<usize>,
     pub subdue_defender: Option<usize>,
+    /// Carried over someone's shoulder: the `Carried` stance's `Pickup`,
+    /// `Idle`, `Walk` and `Jog` ([`Self::CARRIED`]). The 360 links the one
+    /// carried to the carrier's skeleton root with no offset (0x8225BCC8),
+    /// so these clips put the body on the shoulder.
+    pub carried: [Option<usize>; 4],
     /// The combat mover's side-steps, left and right
     /// ([`m2_engine::ai_mover::Side`]): the clips of `Upright`
     /// `SidestepLeft` and `SidestepRight` for them, by both tables
@@ -1304,6 +1309,7 @@ impl FightClips {
             cower: Self::COWER.map(find),
             subdue: find(Self::SUBDUE),
             subdue_defender: find(Self::SUBDUE_DEFENDER),
+            carried: Self::CARRIED.map(|a| Self::by_action(rig, "Carried", a)),
             side_steps: [("Upright", "SidestepLeft"), ("Upright", "SidestepRight")]
                 .map(|(s, a)| Self::by_action(rig, s, a)),
             stances: [("Crouched", "Idle"), ("Prone", "Idle")]
@@ -1330,7 +1336,7 @@ impl FightClips {
     /// them; their hashes are [`m2_engine::ai_mover::Side::action`]) and
     /// the idles of the stances its `crouch` and `GoProne` messages lead to
     /// (the human state table: `Crouched`, `Prone`).
-    pub const ACTION_KEYS: [(&'static str, &'static str); 18] = [
+    pub const ACTION_KEYS: [(&'static str, &'static str); 22] = [
         ("Upright", "SidestepLeft"),
         ("Upright", "SidestepRight"),
         ("Crouched", "Idle"),
@@ -1349,7 +1355,17 @@ impl FightClips {
         ("UprightCoverLeft", "Idle"),
         ("UprightCoverRight", "Idle"),
         ("CrouchCover", "Idle"),
+        ("Carried", "Pickup"),
+        ("Carried", "Idle"),
+        ("Carried", "Walk"),
+        ("Carried", "Jog"),
     ];
+
+    /// The `Carried` stance's actions, by [`Self::carried`]: the human
+    /// state table takes `Pickup` to `Idle` on `Complete`, and the
+    /// carrier's `CarryMove*` messages between `Idle`, `Walk` and `Jog`
+    /// (its `Run` plays the jog's clip, as the carrier's own does).
+    pub const CARRIED: [&'static str; 4] = ["Pickup", "Idle", "Walk", "Jog"];
 
     /// The cover actions a spot gives ([`m2_engine::ai_mover::spot_clips`]),
     /// in [`Self::ACTION_KEYS`] from its fifth: `ExitCover` by the cover
@@ -1739,6 +1755,7 @@ impl FightClips {
         .chain(self.aim_shuffles)
         .chain(self.crouch_shuffles)
         .chain(self.cower)
+        .chain(self.carried)
         .flatten()
     }
 }
@@ -2001,6 +2018,11 @@ pub struct Npc {
     put_out: bool,
     /// Down on the ground, subdued or carried ([`Down`]): none stands.
     pub down: Option<Down>,
+    /// Carried: the carrier's gait (`CarryMove*`, set by whoever carries
+    /// them), the clip playing, and what is left of the pick-up's.
+    pub carried_gait: m2_engine::blend::LocoGait,
+    carried_clip: Option<usize>,
+    carried_pickup: f32,
     brain: Brain,
     /// The aim and fall clips in this person's rig.
     clips: FightClips,
@@ -2475,6 +2497,18 @@ pub fn down_to_idle(fall: f32, down: f32, settled: f32, getup: f32) -> f32 {
     fall + lying + getup
 }
 
+/// Which of [`FightClips::carried`] the one carried plays while their
+/// carrier moves at `gait`: `Idle` standing, `Walk`, and `Jog` from the jog
+/// up (the carrier's `CarryMove*`).
+pub fn carried_slot(gait: m2_engine::blend::LocoGait) -> usize {
+    use m2_engine::blend::LocoGait;
+    match gait {
+        LocoGait::Still => 1,
+        LocoGait::Walk => 2,
+        _ => 3,
+    }
+}
+
 impl Down {
     /// The human state (`Stance.Action`) it is.
     pub fn state(self) -> &'static str {
@@ -2658,6 +2692,9 @@ impl Npc {
             put_out: false,
             death_posted: false,
             down: None,
+            carried_gait: m2_engine::blend::LocoGait::Still,
+            carried_clip: None,
+            carried_pickup: 0.0,
             brain,
             spun: 0.0,
             route_near: f32::INFINITY,
@@ -3555,7 +3592,25 @@ impl Npc {
     /// Picked up (true) or put down again, if subdued (or carried).
     pub fn carry(&mut self, on: bool) -> bool {
         match (self.down, on) {
-            (Some(Down::Subdued), true) => self.down = Some(Down::Carried),
+            (Some(Down::Subdued), true) => {
+                self.down = Some(Down::Carried);
+                // `Carried` `Pickup`, once, then the gait's loop.
+                let pickup = self.clips.carried[0];
+                eprintln!(
+                    "carry: Carried clips {}",
+                    FightClips::CARRIED
+                        .iter()
+                        .zip(self.clips.carried)
+                        .map(|(a, c)| format!("{a} {}", if c.is_some() { "found" } else { "none" }))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                self.carried_pickup = self.clip_seconds(pickup, 0.0);
+                self.carried_clip = pickup;
+                if let Some(c) = pickup {
+                    self.rig.animator.play_once(c);
+                }
+            }
             (Some(Down::Carried), false) => {
                 self.down = Some(Down::Subdued);
                 self.landed = false;
@@ -3622,6 +3677,20 @@ impl Npc {
                 Some(Down::Subdued)
             }
             Down::Subduing(t) => Some(Down::Subduing(t - dt)),
+            Down::Carried => {
+                self.carried_pickup -= dt;
+                if self.carried_pickup <= 0.0 {
+                    let k = carried_slot(self.carried_gait);
+                    let clip = clips.carried[k].or(clips.carried[1]);
+                    if clip.is_some() && clip != self.carried_clip {
+                        self.carried_clip = clip;
+                        if let Some(c) = clip {
+                            self.rig.animator.play(c);
+                        }
+                    }
+                }
+                Some(Down::Carried)
+            }
             other => Some(other),
         };
         self.rig.advance(dt);
@@ -17144,7 +17213,15 @@ pub(crate) mod tests {
         assert_eq!(n.human_state(), "Subdued.Idle");
         step(&mut n, KNOCKED_SECONDS + 1.0, &mut rng);
         assert_eq!(n.human_state(), "Subdued.Idle");
-        // Carried, and put down again.
+        // Carried, and put down again. They play `Carried` `Idle` with
+        // her standing, `Walk` walking, and `Jog` from her jog up.
+        {
+            use m2_engine::blend::LocoGait;
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Still)], "Idle");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Walk)], "Walk");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Jog)], "Jog");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Run)], "Jog");
+        }
         assert!(n.carry(true));
         assert_eq!(n.human_state(), "Carried.Idle");
         assert!(n.carry(false));
