@@ -1596,9 +1596,11 @@ and the `STILL` standing test, all on `main`.
 - #680 crate lift onto a truck bed.
 
 **Weapons and combat**
-- Melee shove: which wrapper a standing person's body list (+0x4C) holds
-  (the path to it, 0x82181858 and 0x8216DD38, is decoded; its mass, the
-  proxy's `Mass` 100, is traced). (A soldier's rocket now leaves his
+- Melee shove: what the one wrapper in a standing person's body list
+  (+0x4C) holds. The path to it, 0x82181858 and 0x8216DD38, is decoded;
+  the wrapper is made by 0x82177D20 from the object at the person's
+  +0x2B4, whose filling store is not found. Its mass, the proxy's `Mass`
+  100, is traced. (A soldier's rocket now leaves his
   launcher's fire node, 0x8227F698. The TOW crew wire now runs along the
   mount's gun node, 0x82295400. A rocket's own damage now
   goes to the one thing its line struck, world object, person or vehicle,
