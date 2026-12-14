@@ -2847,8 +2847,34 @@ impl MissionLink {
                 },
             );
             for (id, found, at) in ended {
+                // A failed test: what the first ray down over its point
+                // meets (0x822CD9F8; a test fails at once when that lies
+                // over 2 m off the point's height), to tell a smoke under
+                // cover from a spot with no room.
+                let over = if found {
+                    String::new()
+                } else {
+                    tests
+                        .iter()
+                        .find(|(t, _, _)| *t == id)
+                        .map(|(_, p, _)| {
+                            let top = Vec3::new(p[0], 1000.0, p[2]);
+                            match world.physics.cast_ray_keyed(top, Vec3::NEG_Y, 2000.0) {
+                                Some((d, _, key)) => format!(
+                                    "; its point [{:.1}, {:.1}, {:.1}], first met {:.1} up on {}",
+                                    p[0],
+                                    p[1],
+                                    p[2],
+                                    top.y - d - p[1],
+                                    crate::static_name(world, key)
+                                ),
+                                None => String::new(),
+                            }
+                        })
+                        .unwrap_or_default()
+                };
                 eprintln!(
-                    "drop zone: test {id} {} at ({:.1}, {:.1}, {:.1})",
+                    "drop zone: test {id} {} at ({:.1}, {:.1}, {:.1}){over}",
                     if found { "found" } else { "failed" },
                     at[0],
                     at[1],
