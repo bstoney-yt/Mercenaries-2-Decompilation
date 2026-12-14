@@ -3718,9 +3718,21 @@ impl Autoplay {
         // To drive, but seated elsewhere with nobody at the wheel (the
         // sweep's GurCon003: a Piranha passenger, the race lost standing
         // still): out, to try its way in at the wheel again.
+        // Not while the game is putting her up onto its deck from a
+        // boarding entrance's seat (`Game::onto_deck`, 0x822A0C30), from
+        // where she walks to the wheel: getting out then took the seat's
+        // exit into the water by the bow instead (the GurCon003
+        // diagnostic on c04cf8f9, three times in 45 s).
+        // The deck she is put onto is still not the wheel: the race's
+        // ride is hers to get back to (#1398's check: stood up on the
+        // Piranha's deck, she ran the race on foot instead).
+        if game.onto_deck.is_some_and(|(j, _)| j == i) && wrong_seat(game, i) {
+            self.reboard = Some(i);
+        }
         if self.wrong_seats < WRONG_SEATS
             && speed.abs() < 1.0
             && wrong_seat(game, i)
+            && game.onto_deck.is_none_or(|(j, _)| j != i)
             && self.may_get_out(game, i)
         {
             self.wrong_seats += 1;
@@ -5625,6 +5637,67 @@ impl Autoplay {
                     look,
                     ..Intent::default()
                 };
+            }
+            // Her way in among what the key would take from here, by the
+            // game's own search (0x82440F30, [`m2_engine::seats::in_search`]:
+            // ahead of the camera, within its `UseDistance` and pad), else
+            // she looks at it first and steps nearer. On a boat's deck,
+            // standing right over its wheel entrance 1.8 m below her, it
+            // wasn't ahead of a level camera, and the key took the outboard
+            // boarding entrance instead (#1398's GurCon003 checks, back
+            // into the passenger seat each time).
+            let way = spec
+                .entrances
+                .iter()
+                .find(|(_, at)| m.transform_point3(*at).distance(door) < 0.01)
+                .map(|(e, _)| e.params);
+            // Not from the water, though: there her way aboard is a
+            // boarding entrance, which stands her on the deck (#1398's
+            // 04d06e3c check: swimming 1.81 m from the wheel's entrance,
+            // out of its 1.10 m reach, she never pressed in 600 s).
+            if let Some(params) = way.filter(|_| !p.swimming()) {
+                let pad = m2_engine::seats::search_pad(&params, p.swimming(), spec.is_boat());
+                let searched = |at: Vec3, e: &m2_engine::seats::EntranceParams| {
+                    let pad = m2_engine::seats::search_pad(e, p.swimming(), spec.is_boat());
+                    m2_engine::seats::in_search(
+                        here,
+                        p.eye(),
+                        p.camera_forward(),
+                        at,
+                        e.use_distance,
+                        pad,
+                    )
+                };
+                // And no other of its entrances the search takes nearer
+                // her (the pick is the nearest: d96b9c85's outboard
+                // boarding entrance 1.27 m off, the wheel's 1.73 m).
+                let beaten = spec.entrances.iter().any(|(e, at)| {
+                    let at = m.transform_point3(*at);
+                    at.distance(door) > 0.01
+                        && searched(at, &e.params)
+                        && here.distance(at) < here.distance(door)
+                });
+                if beaten || !searched(door, &params) {
+                    if self.clock - self.near_logged > 10.0 {
+                        self.near_logged = self.clock;
+                        eprintln!(
+                            "autoplay {:.1} s: the {}'s way in is not yet the key's to take ({:.2} m off, reach {:.2}): looking at it, stepping nearer",
+                            self.clock,
+                            spec.label,
+                            here.distance(door),
+                            params.use_distance + pad
+                        );
+                    }
+                    let look = aim(p, door, dt).0;
+                    if beaten || here.distance(door) >= params.use_distance + pad {
+                        let step = self.walk(game, door, 0.1, dt);
+                        return Intent { look, ..step };
+                    }
+                    return Intent {
+                        look,
+                        ..Intent::default()
+                    };
+                }
             }
             // What her last press here got: the game's own pick
             // (`game.use_picked`). Pressing at the door with no way in
