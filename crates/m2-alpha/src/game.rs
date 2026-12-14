@@ -5880,6 +5880,14 @@ impl Game {
             self.winches.detach(&mut world.physics, body);
             eprintln!("winch: the delivery's {body:?} lets its cargo go");
         }
+        let lengths: std::collections::HashMap<_, _> = self
+            .scene
+            .flights
+            .winch_bodies()
+            .into_iter()
+            .filter_map(|(id, _, _)| Some((id, self.winches.length(id)?)))
+            .collect();
+        self.scene.flights.winch_lengths = lengths;
         let bodies: Vec<m2_engine::VehicleId> = self
             .scene
             .flights
