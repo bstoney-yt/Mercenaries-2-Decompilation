@@ -9357,6 +9357,7 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                                 weight: templates
                                     .id(name)
                                     .and_then(|t| crate::game::pickup_weight(templates, t)),
+                                health: templates.health(name),
                             })
                         })
                         .collect();
