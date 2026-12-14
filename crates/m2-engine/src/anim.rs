@@ -22,6 +22,7 @@ use m2_math::glam::{Mat4, Quat, Vec2, Vec3};
 
 use crate::assets::{AssetError, AssetSource};
 use crate::blend;
+pub use crate::partition::Layering;
 
 /// One node's local transform.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,7 +37,8 @@ impl Local {
         Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
     }
 
-    fn lerp(&self, other: &Self, t: f32) -> Self {
+    /// Blends toward `other` by `t` (0 keeps `self`).
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
         Self {
             translation: self.translation.lerp(other.translation, t),
             rotation: self.rotation.slerp(other.rotation, t).normalize(),
@@ -661,9 +663,6 @@ struct Playing {
     clip: usize,
     time: f32,
     once: bool,
-    /// Keeps the pelvis at this height, metres (a jump: the body rises in
-    /// the game's physics, not in the clip).
-    level: Option<f32>,
     /// A gait of the locomotion node: its length, seconds. Gaits keep in
     /// step ([`Animator::play_gait`]).
     gait: Option<f32>,
@@ -678,13 +677,14 @@ impl Playing {
 }
 
 /// A clip the upper body plays over the rest (a rifle held while the legs
-/// run): which, how far in, which nodes it moves, and whether it plays
-/// once and holds its last frame (a throw) rather than looping.
+/// run): which, how far in, each bone's share of it and of the rest
+/// ([`Layering`], the 360's partitions), and whether it plays once and
+/// holds its last frame (a throw) rather than looping.
 #[derive(Clone, Debug)]
 struct Upper {
     clip: usize,
     time: f32,
-    mask: Arc<[bool]>,
+    layers: Arc<Layering>,
     once: bool,
 }
 
@@ -705,6 +705,9 @@ pub struct Animator {
     /// How far through its stride the last gait was, 0 to 1: the next
     /// gait starts there (the node keeps it, 0x82808018).
     stride: f32,
+    /// Gait changes back to the clip it was still fading from (an A-B-A
+    /// loop), since [`take_bounces`](Animator::take_bounces) last asked.
+    bounces: u32,
 }
 
 impl Default for Animator {
@@ -718,6 +721,7 @@ impl Default for Animator {
             action: None,
             next_blend: None,
             stride: 0.0,
+            bounces: 0,
         }
     }
 }
@@ -726,14 +730,14 @@ impl Animator {
     /// Switches to clip `index`, looped (no-op if it is already playing),
     /// fading from the current one: locomotion, in the `Idle` action.
     pub fn play(&mut self, index: usize) {
-        self.start(index, false, None, blend::action::IDLE);
+        self.start(index, false, blend::action::IDLE);
     }
 
     /// Plays clip `index` once from the start and holds its last frame
     /// (a reaction, a pickup), fading from the current one as into an
     /// action with no special blend.
     pub fn play_once(&mut self, index: usize) {
-        self.start(index, true, None, blend::action::UNNAMED);
+        self.start(index, true, blend::action::UNNAMED);
     }
 
     /// Plays clip `index` for the original action `action` (its name
@@ -745,16 +749,7 @@ impl Animator {
     }
 
     pub fn play_action(&mut self, index: usize, once: bool, action: u32) {
-        self.start(index, once, None, action);
-    }
-
-    /// Plays clip `index` once for `action` like
-    /// [`play_action`](Self::play_action), with the pelvis held at `hips`
-    /// metres (standing height): a jump whose rise the physics already
-    /// gives the character, and whose crouch shouldn't sink her into the
-    /// ground.
-    pub fn play_leveled(&mut self, index: usize, hips: f32, action: u32) {
-        self.start(index, true, Some(hips), action);
+        self.start(index, once, action);
     }
 
     /// Plays clip `index`, `length` seconds long, looped as a gait of the locomotion
@@ -766,7 +761,6 @@ impl Animator {
         if let Some(c) = self.current.as_mut()
             && c.clip == index
             && !c.once
-            && c.level.is_none()
         {
             c.gait = Some(length);
             return;
@@ -777,12 +771,15 @@ impl Animator {
             self.stride = p;
         }
         if !from_gait {
-            self.start(index, false, None, blend::action::IDLE);
+            self.start(index, false, blend::action::IDLE);
             if let Some(c) = self.current.as_mut() {
                 c.gait = Some(length);
                 c.time = self.stride * length;
             }
             return;
+        }
+        if self.fade < 1.0 && self.previous.is_some_and(|p| p.clip == index) {
+            self.bounces += 1;
         }
         self.fade_time = blend::GAIT;
         // For play checks: gait changes, and the stride they carry over.
@@ -797,10 +794,16 @@ impl Animator {
             clip: index,
             time: self.stride * length,
             once: false,
-            level: None,
             gait: Some(length),
         });
         self.fade = 0.0;
+    }
+
+    /// How many times the gait went back to the clip it was still fading
+    /// from since the last call: each is an A-B-A loop, a change undone
+    /// before its blend was through. For play checks.
+    pub fn take_bounces(&mut self) -> u32 {
+        std::mem::take(&mut self.bounces)
     }
 
     /// Makes the next clip change fade over `seconds` instead of the
@@ -815,10 +818,10 @@ impl Animator {
         self.fade_time
     }
 
-    fn start(&mut self, clip: usize, once: bool, level: Option<f32>, action: u32) {
+    fn start(&mut self, clip: usize, once: bool, action: u32) {
         if self
             .current
-            .is_some_and(|c| c.clip == clip && c.once == once && c.level == level)
+            .is_some_and(|c| c.clip == clip && c.once == once)
         {
             return;
         }
@@ -846,7 +849,6 @@ impl Animator {
             clip,
             time: 0.0,
             once,
-            level,
             gait: None,
         });
         self.fade = if self.previous.is_some() && self.fade_time >= blend::INSTANT {
@@ -867,16 +869,16 @@ impl Animator {
         self.upper.as_ref().map(|u| u.clip)
     }
 
-    /// Plays clip `index` looped on the nodes `mask` marks (the upper
-    /// body, [`Skeleton::upper_body`]) over whatever plays; `None` stops.
-    pub fn set_upper(&mut self, clip: Option<(usize, Arc<[bool]>)>) {
+    /// Plays clip `index` looped over whatever plays, laid on by `layers`
+    /// (the action's and the locomotion's partitions); `None` stops.
+    pub fn set_upper(&mut self, clip: Option<(usize, Arc<Layering>)>) {
         match clip {
             Some((c, _)) if self.upper.as_ref().is_some_and(|u| u.clip == c && !u.once) => {}
-            Some((clip, mask)) => {
+            Some((clip, layers)) => {
                 self.upper = Some(Upper {
                     clip,
                     time: 0.0,
-                    mask,
+                    layers,
                     once: false,
                 })
             }
@@ -884,15 +886,15 @@ impl Animator {
         }
     }
 
-    /// Plays clip `clip` on the nodes `mask` marks over whatever plays,
-    /// `time` seconds in, holding its last frame past its end: a throw on
-    /// the run, timed by the one throwing (until the next
+    /// Plays clip `clip` laid on by `layers` over whatever plays, `time`
+    /// seconds in, holding its last frame past its end: a throw on the
+    /// run, timed by the one throwing (until the next
     /// [`set_upper`](Self::set_upper)).
-    pub fn upper_at(&mut self, clip: usize, mask: Arc<[bool]>, time: f32) {
+    pub fn upper_at(&mut self, clip: usize, layers: Arc<Layering>, time: f32) {
         self.upper = Some(Upper {
             clip,
             time,
-            mask,
+            layers,
             once: true,
         });
     }
@@ -926,10 +928,9 @@ impl Animator {
             let Some(c) = clips.get(clip) else {
                 return;
             };
-            for (i, e) in c.clip.events.iter().enumerate() {
-                if passes(e.time, c.info.duration, time, dt, looped) {
-                    out.push((clip, i));
-                }
+            let times: Vec<f32> = c.clip.events.iter().map(|e| e.time).collect();
+            for i in collect_events(&times, c.info.duration, time, dt, looped) {
+                out.push((clip, i));
             }
         };
         if let Some(c) = self.current {
@@ -938,6 +939,18 @@ impl Animator {
         if let Some(u) = self.upper.as_ref().filter(|u| u.once) {
             take(u.clip, u.time, false);
         }
+    }
+
+    /// Whether the clip playing ends within the next `dt` seconds: one
+    /// played once reaching its end (`AnimSampler_WillEnd` 0x8280F5D0).
+    /// The driver posts `Complete` then (0x82420A00); a looped clip never
+    /// completes. Ask before [`advance`](Self::advance) with the same `dt`.
+    pub fn completes_within(&self, dt: f32, clips: &[BoundClip]) -> bool {
+        self.current.is_some_and(|c| {
+            clips
+                .get(c.clip)
+                .is_some_and(|b| completes(c.once, c.time, b.info.duration, dt))
+        })
     }
 
     pub fn advance(&mut self, dt: f32) {
@@ -981,11 +994,9 @@ impl Animator {
             } else {
                 c.sample_looped(skeleton, u.time)
             };
-            for ((local, mine), on) in pose.0.iter_mut().zip(over.0).zip(u.mask.iter()) {
-                if *on {
-                    *local = mine;
-                }
-            }
+            // The 360's two-track blend: each bone by its partitions'
+            // weights, the reference pose where neither drives it.
+            pose = u.layers.blend(&pose, &over, &skeleton.rest_pose());
         }
         pose
     }
@@ -1007,12 +1018,6 @@ impl Animator {
                     c.sample_looped(skeleton, time)
                 };
                 pose.strip_root_motion(skeleton.root(), c.info.pin);
-                if let Some(hips) = p.level
-                    && let Some(pelvis) = skeleton.pelvis()
-                {
-                    let rise = skeleton.model_matrices(&pose)[pelvis].w_axis.y - hips;
-                    pose.0[skeleton.root()].translation.y -= rise;
-                }
                 pose
             })
         };
@@ -1025,6 +1030,37 @@ impl Animator {
         }
         pose
     }
+}
+
+/// Whether a clip `duration` long, `time` in, ends in the next `dt`
+/// seconds: only one played `once`, and only the step that reaches its end.
+fn completes(once: bool, time: f32, duration: f32, dt: f32) -> bool {
+    once && time < duration && time + dt >= duration
+}
+
+/// The most events a clip player posts in one step (0x8240EE60).
+pub const EVENTS_PER_STEP: usize = 16;
+
+/// The events (indices into `times`) a clip `duration` long posts in the
+/// `dt` seconds of play from `from` (`Anim_CollectEvents` 0x8240EE60):
+/// those with `from <= time < from + dt`, the window wrapped into a looped
+/// clip and running on into its next lap; a looped clip stepped a whole
+/// lap or more posts each event once. At most [`EVENTS_PER_STEP`].
+pub fn collect_events(
+    times: &[f32],
+    duration: f32,
+    from: f32,
+    dt: f32,
+    looped: bool,
+) -> Vec<usize> {
+    let all = looped && duration > 1e-3 && dt >= duration;
+    times
+        .iter()
+        .enumerate()
+        .filter(|&(_, &at)| dt > 0.0 && (all || passes(at, duration, from, dt, looped)))
+        .map(|(i, _)| i)
+        .take(EVENTS_PER_STEP)
+        .collect()
 }
 
 /// Whether an event `at` seconds into a clip `duration` long falls in the
@@ -1044,6 +1080,33 @@ fn passes(at: f32, duration: f32, from: f32, dt: f32, looped: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    // The handoff's measure: an event at 0.5 s of a 1 s looped clip fires
+    // in the step from 0.5 (not the one ending there), and again a lap on.
+    #[test]
+    fn an_event_fires_from_its_time_and_again_next_lap() {
+        let e = [0.5f32];
+        assert!(collect_events(&e, 1.0, 0.4, 0.1, true).is_empty());
+        assert_eq!(collect_events(&e, 1.0, 0.5, 0.1, true), [0]);
+        assert_eq!(collect_events(&e, 1.0, 1.5, 0.1, true), [0]);
+        // At most sixteen a step, each once for a whole lap.
+        let many: Vec<f32> = (0..20).map(|k| k as f32 * 0.04).collect();
+        assert_eq!(
+            collect_events(&many, 1.0, 0.0, 2.5, true).len(),
+            EVENTS_PER_STEP
+        );
+        // Not looped: nothing past its end.
+        assert!(collect_events(&e, 1.0, 1.2, 0.5, false).is_empty());
+    }
+
+    #[test]
+    fn a_clip_played_once_completes_at_its_end_and_a_looped_one_never() {
+        assert!(!completes(true, 0.0, 1.0, 0.5));
+        assert!(completes(true, 0.5, 1.0, 0.5));
+        assert!(!completes(true, 1.0, 1.0, 0.5), "once only");
+        assert!(!completes(false, 0.9, 1.0, 0.5), "a looped clip never");
+    }
+
     use super::*;
 
     #[test]
@@ -1166,7 +1229,7 @@ mod tests {
         anim.play_once(1);
         assert_eq!((anim.fade, anim.fade_time()), (0.0, 0.2));
         // A jump snaps: nothing left to fade from.
-        anim.play_leveled(2, 1.0, JUMP);
+        anim.play_action(2, true, JUMP);
         assert_eq!(anim.fade, 1.0);
         assert!(anim.previous.is_none());
         // So does the landing, and Idle then settles in quickly.
@@ -1265,6 +1328,7 @@ mod tests {
         let b = skeleton(biped, &low);
         assert_eq!(upper(&b), vec![5, 6, 7, 8, 9, 14, 15]);
         let mask = s.upper_body(7, 9).unwrap();
+        let mask = Arc::new(Layering::from_mask(&mask));
         let mut anim = Animator::default();
         anim.set_upper(Some((3, mask.clone())));
         anim.advance(0.5);
@@ -1306,6 +1370,25 @@ mod tests {
         let (_, t) = anim.current().unwrap();
         // The jog stopped 0.51 s in, 0.6375 of its stride.
         assert!((t - 0.6375 * 1.2).abs() < 1e-4, "{t}");
+    }
+
+    #[test]
+    fn a_gait_change_undone_mid_blend_counts_as_a_bounce() {
+        let mut anim = Animator::default();
+        anim.play_gait(0, 1.0);
+        anim.play_gait(1, 1.0);
+        assert_eq!(anim.take_bounces(), 0);
+        // Back to the walk before the fade to the jog is through.
+        anim.advance(0.05);
+        anim.play_gait(0, 1.0);
+        anim.advance(0.05);
+        anim.play_gait(1, 1.0);
+        assert_eq!(anim.take_bounces(), 2);
+        assert_eq!(anim.take_bounces(), 0);
+        // Once the blend is through, going back is a change of its own.
+        anim.advance(1.0);
+        anim.play_gait(0, 1.0);
+        assert_eq!(anim.take_bounces(), 0);
     }
 
     #[test]

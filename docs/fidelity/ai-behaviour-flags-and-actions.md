@@ -98,6 +98,25 @@ now given to these functions in the project's Ghidra database
 - Traced: **ten mind timers** (`MindTimers_Init` 0x822D7118): each
   starts at 0 with a period of **8 to 10 s** at random (the second is
   halved, 4 to 5 s); `MindTimers_Tick` 0x822D7238 counts them down.
+  They sit in the AI object at +0x1778 (periods at +0x17A0), not at the
+  mind's +0xC58: `Mind_Ctor` 0x822D82C8 passes word 0x5DE, and the
+  per-frame update 0x822D9C10 ticks +0x1778 by +0x1160.
+- Traced (2026-12-09): **what the timers gate**. `MindTimers_Emit`
+  (0x822D71A0, scale, timer index, object, kind) does nothing while its
+  timer is above 0. Otherwise it makes a point stimulus at the object
+  (`Stimulus_CreateAt` via 0x822D4E98: seen within scale x 40 m, heard
+  within 1.2 x that, kind bits `kind & 0x78 | 5`), restarts the timer
+  from its period, and rolls a new period of 8 to 10 s. So each AI
+  object sends each of these stimuli at most once per 8 to 10 s:
+  - timer 0, kind 0x18, scale 0.8: the mind's update 0x822D8890;
+  - timer 1, kind 0x58, scale 0.7: the drive step 0x822C95D8 and the
+    message handler 0x822DC468;
+  - timers 8 and 9, kinds 0x60 and 0x68, scale 0.7: the remark step
+    0x822DAA18 (8 for message 0x939E5ED5, else 9);
+  - timer 7, kind 0x48, scale 0.8: 0x822DADA0 tests and restarts it
+    itself.
+  What each kind means to the minds that sense it is not known, so the
+  port has no consumer for them.
 - The port: `m2-engine/src/ai.rs` reads ten of the switches from the
   template database; it lacks `VIP`, `NoReport`, `NoCover` and `NoHorn` and the
   unnamed bit. It has no danger sectors and does not mirror AI
@@ -138,8 +157,38 @@ now given to these functions in the project's Ghidra database
 |---|---|---|
 | Behaviour switches | 15 bits, 14 named | 10 read |
 | Remarks from stimuli | `Spot`, `Damage`, `Destroy`, `Hijack` at 25 / 50 m | not checked |
-| Danger sectors | 8, fade 0.986, flee 50 m at 0.4 | none |
-| Mind timers | 10, 8 to 10 s | not checked |
+| Danger sectors | 8, fade 0.986, `face` goal at 50 × the way, 0.4 | `m2_engine::danger`, wired into minds (2026-12-09) |
+| Mind timers | 10, 8 to 10 s; each rate-limits one of the AI object's own stimuli (`MindTimers_Emit` 0x822D71A0) | not ported: the port's senses have no consumer for these stimulus kinds |
+
+### Danger sectors, port today (2026-12-09)
+
+A re-read of 0x822D6B60 and its caller 0x822D9688 corrects the summary
+above. The order it posts is kind 4, which is **`face`** in the goal names
+(0x82B77E38). It is not a flee. Its priority is 0.4, its decay 1, and its
+point is the person's place plus 50 × the sector's way as noted (the way
+from him to what happened, not made unit). The search from his facing
+sector looks at offsets 0 to 3 either way and wraps by 7. So from sector
+0 it never reaches 7. The timer is set to 5 s after a look, and a look
+waits until it is under 0.0001. Those who note a sector:
+
+- `0x822DE380` (sighting records): 0.4.
+- `0x822DE528` (the event percepts' other kinds): 0.4.
+- `0x822E02A0` (a vehicle whose way to him is clear): 0.5.
+- `0x822DF988` (sounds while idling): the sound's strength.
+
+In the port (`m2_engine::danger`, `Npc::look_at_danger`):
+
+- Wired: every event he hears notes 0.4 toward it. At ease (not alert,
+  no target), idling, with the step under 0.5 s, he faces the nearest
+  flagged sector.
+- Inferred:
+  - mind state 0 is read as not alert and no target;
+  - the goal flag +0x34 is read as idling;
+  - the `face` goal ends once he faces its point (within 0.05 rad);
+  - only posted guards turn, since that is where the port reads a
+    facing goal.
+- Not wired: sightings, vehicles, and sharing between people (merge is
+  ported but unused).
 
 ## Port checklist
 

@@ -221,6 +221,104 @@ The factories: `GuiUpdate` 0x8234CD68, `GuiAmmoUpdate` 0x8234D718,
 `GuiPlayerReceiveDamage` 0x82350438, `GuiVehicleNameUpdate` 0x82350848,
 `GuiVehicleDisguiseUpdate` 0x82350B80, `GuiGameTimer` 0x8234CEB0.
 
+## Prompts, the weapon panel and objective pop-ups (round 66)
+
+This section answers one question: what does the engine decide, and what
+do the scripts decide? Traced unless marked.
+
+**The scripts own every timer, fade and priority.** The engine never
+times or fades a HUD item. It calls a script function or fires a `Gui*`
+event, and the HUD scripts decide what is shown, for how long and over
+what. That covers `MrxGuiHudMelee.SetContextActionMessage`,
+`MrxGuiInterface.DisplayObjectiveMessage` with its
+`tObjectiveMessageConfigs`, and the ammo and weapon handlers. The scripts
+are game data, and the port already runs them unchanged (`gui_runtime.rs`,
+`gamehud.rs`). So the timings come from the data, not from a constant in
+the program. **Inferred:** the 5 s message buffer in `gamehud.rs` is the
+script's own number, as its comment says. It is not checked against the
+program, because the program has no such number.
+
+**Use prompts (context actions).** Two engine paths feed the same script
+function, `SetContextActionMessage` of module 0xB8984DBC
+(`MrxGuiHudMelee`, looked up once by name):
+
+1. **Script-made actions** (`ContextAction_UpdatePrompts` 0x82207538,
+   each frame while byte +0x63 of the object at 0x83134130 is set):
+   - For each player slot with a character, it scans the action records
+     (store 0x83657A00). It skips a record that is turned off (+0x9C 0)
+     or meant for another player (+0x98).
+   - **Reach:** a record's reach is +0x88.
+     - When +0x88 is 0 or more, it is a sphere of that radius about the
+       object. The distance is 3D, or flat (X and Z) when 0x824675F0 says
+       so.
+     - When +0x88 is negative, the reach is the object's model bounds
+       (resource looked up through 0x836511A4) grown by |+0x88|, and the
+       point must be inside.
+   - Of the records in reach, the **nearest** wins.
+   - A record whose object shows up in the death queue (read under the
+     name `PgSysContextAction`) and no longer resolves is erased, and the
+     scan starts again.
+   - A player's prompt changes only when the winning record changes.
+     Then the script gets the record's text (+0x08, or "Unknown Context
+     Action"), or nil when nothing is in reach, plus the player's guid.
+     There is no priority, so the script uses its default.
+   - **With nothing in reach**, the slot's +0x14C picks the fallback text.
+     When it is set, the text is `[ContextAction.Grapple]`, or
+     `[neut][ContextAction.Grapple]` when the slot's byte +0x148 is 0.
+     The slot constructor sets +0x14C to 0 and +0x148 to 1. Only
+     network-session code (0x82462848, 0x82463E18, 0x824625E0) writes
+     them after that. **Inferred:** single-player always sends nil here,
+     so the port's nil is right and the "not done" note in `gamehud.rs`
+     can be closed for single player.
+2. **The player's own actions** (`0x82438D10`, as `action_prompt.rs`
+   already ports them):
+   - `ContextAction_SendPrompt` 0x82207018 sends (text, player, kind),
+     where the kind is the priority.
+   - `ContextAction_TakeBackPrompt` 0x822070E0 sends (nil, player, kind).
+   - Both call the stored script reference with three arguments.
+
+**The weapon and ammo panel.** It is driven only by `GuiAmmoUpdate` and
+`GuiWeaponEquippedUpdate` (above), which fire on change. There is no
+timer in the engine.
+
+**Objective pop-ups.**
+- `Net.SendEvent_ObjectiveMessage` (0x8232A4D0) reads (icon, kind name,
+  text, optional player guid). It sends nothing unless the session flag
+  0x82DE698C is set. With the flag set, it packs network event **0xF**
+  (the kind name as a hash) and posts it to the session (0x8244FA58).
+  The display side is a network handler in the function at 0x824A73E8,
+  which names the script call `DisplayObjectiveMessage`. That handler
+  was not read: it is network code.
+- `Net.SendEvent_ShowMessage` (0x82328CB8) works the same way.
+  - Its arguments: player, text, two numbers, `left`/`right` and
+    `top`/`bottom` (each read as 1 or 2), and three more numbers.
+  - It only sends when more than one player is in the game.
+- `Net.SetTutorialMessage` (0x8232DFC0) also needs the server flag
+  0x82DE6990.
+
+**The session flags.** 0x82DE698C and the five bytes after it are
+written in one place only: `NetSession_PublishStatus` 0x82469508.
+- It runs every frame from 0x82258F98.
+- It writes 1 to the first byte only when the online service is up
+  (flags 0x80 and 0x40) and a session object exists.
+- **Open:** whether single-player runs inside such a session.
+  `ported_net.rs` assumes not. If it does not, the 360 never shows a
+  `SendEvent_ObjectiveMessage` pop-up in single-player through this
+  path, and the scripts must show them some other way.
+  `hud.rs` turns each call into a message, so the port relies on that
+  assumption. Check it in the Xenia session (read the byte 0x82DE698C
+  in a single-player game).
+
+### Port checklist (round 66)
+
+1. Nothing to change for prompt timing. It is script data, and the port
+   runs the scripts.
+2. Close the Grapple fallback note in `gamehud.rs` for single player
+   (always nil).
+3. Settle the session flag with a Xenia read of 0x82DE698C in
+   single-player. If it is 0, `SendEvent_ObjectiveMessage` should be a
+   no-op there, and the pop-ups must come from another call.
+
 ## See also
 
 [hud-markers.md](hud-markers.md): world markers, blips, the waypoint,

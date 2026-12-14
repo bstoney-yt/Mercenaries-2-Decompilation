@@ -56,6 +56,11 @@ spawn routine 0x82405920; the address search can miss other forms.
 `population.rs`'s reading of the two counts (vehicles, people) stays
 Inferred from samples.
 
+Round 81: answered. `Population_ZoneCounts` 0x82233B88 reads the zone's
++0x24 (vehicles) and +0x28 (people) for each viewer, and
+`Population_TopUp` 0x82266090 spawns passers-by to the people count. See
+[population-density.md](population-density.md). Traced.
+
 ## The brain (`AIPed_Create` 0x823041C8)
 
 A pedestrian brain is a small state machine. Traced: its parts are
@@ -200,6 +205,15 @@ Traced:
   it arrives.
 - `RunInDir` runs **10 m** straight along its direction and ends after
   **2 s**.
+- How the parts are chosen (2026-12-09, traced): `Flee` uses the weighted
+  selector (0x822FCE78). `RunInPanic` wants 3 once its block has passed
+  and never ends itself; `Cower` wants 1 once its block has passed;
+  `RunInDir` wants 1 while set. A plain panic frees `RunInPanic`, so it
+  runs at once. After a vehicle's near miss (`PanicFrom`) both are
+  blocked, so they run aside for 2 s, stand, then at 8 s run (3 in 4) or
+  cower (1 in 4). The `Flee` step keeps `Cower` blocked while the
+  person's controller record (+0x1C, +0x24) is 0x4294EBA2 (not
+  ported). Ported in `m2-alpha` `ped_panic.rs`.
 - `AIPed_PickPanicSet` (0x82300768) picks one of two animation sets (the
   first unless the person's record, table 0x8365385C, is of kind
   0x6D8A40BB or 0x1AAF8C7D).
@@ -220,6 +234,23 @@ Traced:
 - It ends after 3 s if the person is not limp, or after the picked time.
 - On exit, the person panics.
 
+**Casualty meter** (0x822D9990, from the damage handler 0x82289650).
+Traced:
+
+- People labelled `Civ` get a 100 meter (+0x1754, 0x822D7D50).
+- Each hit takes its amount off while the person is not limp (state
+  record `full`), the meter is at least 1, and +0xFF4 is 0. +0xFF4 is
+  the vehicle the person rides, with the seat at +0xFF8 (0x822D2E80,
+  0x822EBF58), so riders are spared.
+- Under 1 it raises the knockdown request (+0x17DD bit 3) and calls
+  `ResolveCivCasualty(nil, nil, attacker)` (two nils, then the attacker
+  from 0x822F1FB0). The script reads only the attacker, and only whether
+  it is a player's character.
+- The controller's next update (0x822D9C10) knocks them down for
+  0x82423848(5, false): `5 * (1 + 0.4 * (r - 0.5))`, at least 1e-4. `r`
+  is one draw of the engine's stream 1 (0x8215E260(1), seeded
+  0x94153A94).
+
 **Watch panic** (`WatchPanic` step 0x82302948). The person turns to face
 the one panicking (at least 0.1 m away) for its 4 to 6 s. Traced.
 
@@ -238,7 +269,9 @@ crowds). Traced:
    bands 7 / 20 / 40 m and +1 in view.
 2. Sidewalk walking, `StopAndChat` (2 m, facing, 10 s, 0.75 to 1.2 m
    apart, the 0 to 20 s and 10 s cooldowns), `StopAndIdle` (20 s), the
-   remarks at 2, 10 and 20 m.
+   remarks at 2, 10 and 20 m. (Port 2026-12-09: `StopAndChat` in
+   `m2-engine` `ped_chat.rs`, run by `npc.rs` `People::chat` for strolling
+   civilians; the `Idle` remarks are logged, not voiced.)
 3. Panic causes: impacts and shots within 20 m (forced, with the 10 s
    block); damage over 5 within clamp(0.1 × damage, 3, 15) m; object
    events within the object's size; cars at 10 m/s or more within 2 m of
@@ -248,7 +281,9 @@ crowds). Traced:
 5. `Cower` 10 s with the 8 s blocks; `RunInPanic` 50 m then 30 m;
    `RunInDir` sideways to the threat, 10 m, 2 s.
 6. `FakeDead`: meter max(40, health), casualty to the scripts with the
-   player as attacker, 0 to 5 s down, panic after.
+   player as attacker, 0 to 5 s down, panic after. (Port 2026-12-09:
+   the 10 m panic spread on entry and the panic on getting up are in
+   `npc.rs`; the meter is still the AI controller's 100, 0x822D9990.)
 7. Crowd panic cue at 0.2 / 0.4 with a 2 s gap.
 8. No vault: keep jumping for low walls.
 

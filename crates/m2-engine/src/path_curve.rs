@@ -129,7 +129,7 @@ impl PathCurve {
 /// A piece's length as 0x821B3728 measures it: `steps - 1` straight steps
 /// between `steps` evenly spaced points of the blend with the unscaled
 /// directions.
-fn piece_length(p0: Vec3, p1: Vec3, m0: Vec3, m1: Vec3, steps: u32) -> f32 {
+pub(crate) fn piece_length(p0: Vec3, p1: Vec3, m0: Vec3, m1: Vec3, steps: u32) -> f32 {
     let du = 1.0 / (steps - 1) as f32;
     let mut last = hermite(0.0, p0, p1, m0, m1);
     let mut sum = 0.0;

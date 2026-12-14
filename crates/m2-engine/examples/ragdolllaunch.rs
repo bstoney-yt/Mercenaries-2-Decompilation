@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("no ground")?;
         p.add_static(StaticKey::Cell(1), &ground, Vec3::ZERO, Quat::IDENTITY);
         let id = p
-            .add_asset_ragdoll(&doll, &hashes, &parents, &nodes, Vec3::ZERO)
+            .add_asset_ragdoll(&doll, &hashes, &parents, &nodes, None, Vec3::ZERO)
             .ok_or("ragdoll not built")?;
         let feet = Vec3::new(0.0, seat, 0.0);
         let centre = Vec3::new(-away, 0.0, 0.0);

@@ -142,7 +142,7 @@ fn main() -> Result<()> {
             let labels = w
                 .objects
                 .get(guid)
-                .map(|o| o.label_hashes.clone())
+                .map(|o| o.label_hashes().to_vec())
                 .unwrap_or_default();
             FACTIONS
                 .iter()

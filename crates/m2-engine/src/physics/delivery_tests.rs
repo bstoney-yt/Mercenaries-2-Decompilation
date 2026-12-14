@@ -1,0 +1,396 @@
+//! Deliveries flown end to end: an AI pilot with a load on its winch
+//! cable over plain ground, through [`Physics`] and the pilot's own
+//! sight, as m2-alpha flies them. Regression tests for the ways a
+//! delivery has failed (VzaCon001: a helicopter dragged to the ground by
+//! its own cable, 2026-12-11; a careless drop flown into the ground).
+//!
+//! The helicopter is a hand-written stand-in for the game's `Alouette3
+//! Transport (VZ)` (its hull box, 1500 kg, its flight, AI flight and
+//! pilot records' values, numbers only), the slung vehicle one for the `M151
+//! Softtop (VZ)` (its hull box, 1000 kg). No game data is read.
+
+use super::*;
+use crate::heli_pilot::{CARELESS_REACH, HeliPilot, PilotStick, Sight, Slung, careless_landing};
+use crate::tuning::{FlightTuning, PilotTuning};
+
+const DT: f32 = 1.0 / 60.0;
+/// The longest a delivery may take here, s (m2-alpha lets go late at
+/// its `INBOUND_LONGEST`; none of these needs half of it).
+const LONGEST: f32 = 90.0;
+
+fn alouette() -> VehicleSpec {
+    let hull = (Vec3::new(-6.74, 0.0, -7.79), Vec3::new(7.69, 3.70, 7.18));
+    VehicleSpec {
+        kind: crate::vehicle::HELICOPTER.into(),
+        wheels: Vec::new(),
+        bounds: hull,
+        hull,
+        mass: 1500.0,
+        tuning: crate::VehicleTuning {
+            mass: Some(1500.0),
+            flight: Some(FlightTuning {
+                climb: 20.0,
+                forward: 30.0,
+                sideways: 30.0,
+                forward_accel: 1.2,
+                sideways_accel: 1.2,
+                yaw: 3.0,
+                yaw_accel: 4.0,
+                yaw_damp: 0.0,
+                pitch: 0.6,
+                pitch_accel: 1.5,
+                roll_forward: 0.3,
+                roll_side: 0.4,
+                roll_accel: 1.0,
+                low_speed_yaw: 4.0,
+                low_speed: 15.0,
+                high_speed_yaw_loss: 0.2,
+                bank_speed: 25.0,
+                roll_bank: 0.2,
+                bank_yaw: 4.0,
+                no_input_inertia: 0.6,
+            }),
+            flight_ai: Some(FlightTuning {
+                climb: 25.0,
+                forward: 30.0,
+                sideways: 10.0,
+                forward_accel: 0.5,
+                sideways_accel: 1.0,
+                yaw: 2.0,
+                yaw_accel: 20.0,
+                yaw_damp: 15.0,
+                pitch: 0.5,
+                pitch_accel: 1.5,
+                roll_forward: 0.0,
+                roll_side: 0.0,
+                roll_accel: 1.0,
+                low_speed_yaw: 1.5,
+                low_speed: 0.0,
+                high_speed_yaw_loss: 0.0,
+                bank_speed: 0.0,
+                roll_bank: 0.0,
+                bank_yaw: 0.0,
+                no_input_inertia: 0.0,
+            }),
+            pilot: Some(PilotTuning {
+                min_altitude: 10.0,
+                attack_radius: 100.0,
+                attack_height: 20.0,
+                search_radius: 100.0,
+                search_height: 20.0,
+                search_time: 5.0,
+                landing_slope: 4.0,
+                outer_height: -1.0,
+                flyover_rate: 20.0,
+            }),
+            ..Default::default()
+        },
+        ..super::tests::car()
+    }
+}
+
+fn m151() -> VehicleSpec {
+    let hull = (Vec3::new(-0.88, 0.0, -1.81), Vec3::new(0.88, 2.10, 1.97));
+    VehicleSpec {
+        bounds: hull,
+        hull,
+        mass: 1000.0,
+        ..super::tests::car()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cargo {
+    /// A 150 kg crate as a body of its own on the cable.
+    Crate,
+    /// A vehicle on the cable.
+    Vehicle,
+}
+
+#[derive(Debug)]
+struct Drop {
+    /// When it let go, s, and its load's place then.
+    let_go: Option<(f32, Vec3)>,
+    /// The reckoned landing of a careless drop as it let go.
+    lands: Option<Vec3>,
+    /// The least height of its underside over the ground before it let
+    /// go, m.
+    least: f32,
+}
+
+/// Ground at 0 up to `z` 100, then `lower` m under it; the helicopter at
+/// `start` over the origin facing +z, `cargo` on 7 links of cable; the
+/// point 150 m ahead on the low ground.
+fn fly(cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
+    let mut p = Physics::new();
+    for (key, top, z0, z1) in [(1, 0.0, -500.0, 100.0), (2, -lower, 100.0, 800.0)] {
+        p.add_static(
+            StaticKey::Cell(key),
+            &CollisionShape::cuboid(Vec3::new(500.0, 5.0, (z1 - z0) * 0.5)),
+            Vec3::new(0.0, top - 5.0, (z0 + z1) * 0.5),
+            Quat::IDENTITY,
+        );
+    }
+    p.step(DT);
+    let ground_at = |z: f32| if z < 100.0 { 0.0 } else { -lower };
+    let spec = alouette();
+    let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, start, 0.0), Quat::IDENTITY);
+    p.set_ai_pilot(heli, true);
+    p.start_rotor(heli);
+    let mut pilot = HeliPilot::new(spec.tuning.pilot.unwrap(), &spec.tuning.flight_ai.unwrap());
+    let (lo, hi) = spec.hull;
+    let size = (hi.y - lo.y, (hi.x - lo.x).max(hi.z - lo.z));
+    let cable = p
+        .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
+        .unwrap();
+    p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
+    let hook = p.cable_hook(cable).unwrap();
+    let crate_half = Vec3::new(0.6, 0.5, 0.6);
+    // The load's body and how far its underside is under its origin.
+    enum Hung {
+        Crate(DebrisId),
+        Vehicle(VehicleId),
+    }
+    let (hung, under, mass) = match cargo {
+        Cargo::Crate => {
+            let piece = LoosePiece::block(None, Vec3::ZERO, crate_half, 150.0);
+            let at = hook - Vec3::Y * (crate_half.y + 0.4);
+            let d = p.add_prop_body(&piece, Mat4::from_translation(at), false);
+            assert!(p.cable_attach_debris(cable, d, Vec3::Y * crate_half.y));
+            (Hung::Crate(d), crate_half.y, 150.0)
+        }
+        Cargo::Vehicle => {
+            let car = m151();
+            let at = hook - Vec3::Y * (car.hull.1.y + 0.4);
+            let v = p.add_vehicle_turned(&car, at, Quat::IDENTITY);
+            assert!(p.cable_attach(cable, v, Vec3::Y * car.hull.1.y));
+            (Hung::Vehicle(v), 0.0, car.mass)
+        }
+    };
+    // Let it settle, the load lying on the ground when it starts there.
+    for _ in 0..30 {
+        p.step(DT);
+    }
+    let target = Vec3::new(0.0, -lower, 150.0);
+    let mut drop = Drop {
+        let_go: None,
+        lands: None,
+        least: f32::INFINITY,
+    };
+    for i in 0..(LONGEST / DT) as usize {
+        let m = p.vehicle_transform(heli).unwrap();
+        let (_, turn, at) = m.to_scale_rotation_translation();
+        let v = p.vehicle_velocity(heli);
+        let load_at = match hung {
+            Hung::Crate(d) => p.debris_place(d).unwrap().w_axis.truncate(),
+            Hung::Vehicle(c) => p.vehicle_transform(c).unwrap().w_axis.truncate(),
+        };
+        let load = Slung {
+            at: load_at,
+            below: at.y - (load_at.y - under),
+            under: (load_at - at).with_y(0.0).length() < 2.0,
+            velocity: v,
+            mass,
+        };
+        pilot.load = Some(load);
+        pilot.airborne = p.helicopter_airborne(heli).unwrap_or(true);
+        let ground = p.ground_under(heli, at);
+        pilot.sense(at, turn, v, ground, DT);
+        if i > 120 {
+            drop.least = drop.least.min(at.y + lo.y - ground_at(at.z));
+        }
+        let (stick, gone) = {
+            let mut sight = Sight {
+                physics: &p,
+                own: heli,
+                trees: None,
+            };
+            pilot.deliver(target, 0.5, careless, size.1 * 0.5, size, &mut sight, DT)
+        };
+        if gone {
+            drop.let_go = Some((i as f32 * DT, load_at));
+            drop.lands = careless.then(|| careless_landing(load, target));
+            return drop;
+        }
+        p.pilot_helicopter(heli, stick);
+        p.step(DT);
+    }
+    drop
+}
+
+/// Across from the point, m.
+fn across(at: Vec3) -> f32 {
+    (Vec3::new(0.0, 0.0, 150.0) - at).with_y(0.0).length()
+}
+
+/// The 360's careless release (0x822AFA18): the helicopter within 30 m
+/// across and its load's reckoned landing within 15 m.
+fn careless_kept(d: &Drop) {
+    let (t, at) = d.let_go.unwrap_or_else(|| panic!("never let go: {d:?}"));
+    let lands = d.lands.unwrap();
+    assert!(across(at) < CARELESS_REACH.0 + 2.0, "{t} s, {d:?}");
+    assert!(across(lands) < CARELESS_REACH.1, "{t} s, {d:?}");
+}
+
+/// A careful drop lets go within 2 m across.
+fn careful_kept(d: &Drop) {
+    let (t, at) = d.let_go.unwrap_or_else(|| panic!("never let go: {d:?}"));
+    assert!(across(at) <= 2.0, "{t} s, {d:?}");
+}
+
+#[test]
+fn a_careless_crate_drop_80_m_down_lets_go_over_the_point() {
+    let d = fly(Cargo::Crate, true, 80.0, 60.0);
+    careless_kept(&d);
+    assert!(d.least > 1.0, "{d:?}");
+}
+
+#[test]
+fn a_careless_crate_drop_10_m_down_keeps_off_the_ground() {
+    let d = fly(Cargo::Crate, true, 10.0, 60.0);
+    careless_kept(&d);
+    assert!(d.least > 1.0, "{d:?}");
+}
+
+#[test]
+fn a_careful_crate_drop_lets_go_within_2_m() {
+    let d = fly(Cargo::Crate, false, 10.0, 60.0);
+    careful_kept(&d);
+}
+
+#[test]
+fn a_careful_vehicle_drop_lets_go_within_2_m() {
+    let d = fly(Cargo::Vehicle, false, 69.0, 60.0);
+    careful_kept(&d);
+}
+
+// Started on the ground with its crate lying beside it, it lifts it and
+// delivers it (VzaCon001: the helicopter sat on the ground, lift 1.0).
+#[test]
+fn a_delivery_from_the_ground_lifts_its_crate() {
+    let d = fly(Cargo::Crate, true, 80.0, 0.5);
+    careless_kept(&d);
+}
+
+#[test]
+fn a_delivery_from_the_ground_lifts_its_vehicle() {
+    let d = fly(Cargo::Vehicle, false, 69.0, 0.5);
+    careful_kept(&d);
+}
+
+// A hung vehicle is passed whole by its helicopter's own sweep: its
+// chassis and its turret and gun bodies (0x82195E58 puts the whole cargo
+// in the cargo's group; a turret is a body of its own here).
+#[test]
+fn a_hung_vehicle_with_a_turret_is_passed_whole() {
+    let mut p = Physics::new();
+    let spec = alouette();
+    let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, 60.0, 0.0), Quat::IDENTITY);
+    let cable = p
+        .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
+        .unwrap();
+    p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
+    let hook = p.cable_hook(cable).unwrap();
+    let tank = super::tests::gun_tank();
+    let top = tank.hull.1.y;
+    let v = p.add_vehicle_turned(&tank, hook - Vec3::Y * (top + 0.4), Quat::IDENTITY);
+    assert!(p.cable_attach(cable, v, Vec3::Y * top));
+    p.step(DT);
+    let chassis = |id: VehicleId| p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+    let hung = p.hung_from(chassis(heli));
+    let own = p.vehicle_bodies(v);
+    assert!(own.len() > 1, "the test tank has no turret body: {own:?}");
+    assert!(
+        own.iter().all(|b| hung.contains(b)),
+        "{own:?} not all in {hung:?}"
+    );
+    // Straight down through it from the helicopter, its sweep meets nothing.
+    let at = p.vehicle_transform(heli).unwrap().w_axis.truncate();
+    assert_eq!(
+        p.cast_box_pilot(
+            at,
+            Quat::IDENTITY,
+            Vec3::splat(0.5),
+            Vec3::NEG_Y,
+            30.0,
+            Some(heli)
+        ),
+        None
+    );
+}
+
+// What the sweep's box starts inside (a building's part, a tree) does not
+// stop it; what lies ahead still does.
+#[test]
+fn a_pilots_sweep_passes_what_it_starts_inside() {
+    let mut p = Physics::new();
+    let block = CollisionShape::cuboid(Vec3::splat(5.0));
+    p.add_static(StaticKey::Member(1, 2), &block, Vec3::ZERO, Quat::IDENTITY);
+    p.add_static(
+        StaticKey::Object(3),
+        &block,
+        Vec3::new(0.0, 0.0, 30.0),
+        Quat::IDENTITY,
+    );
+    p.step(DT);
+    let half = Vec3::splat(1.0);
+    let hit = p.cast_box_pilot_met(Vec3::ZERO, Quat::IDENTITY, half, Vec3::Z, 50.0, None);
+    let (t, what) = hit.expect("the block ahead");
+    assert!((t - 24.0).abs() < 0.1, "{t} {what}");
+    assert_eq!(what, "Object(3)");
+    // Nothing ahead but what it is in: clear.
+    assert_eq!(
+        p.cast_box_pilot(Vec3::ZERO, Quat::IDENTITY, half, Vec3::NEG_Z, 20.0, None),
+        None
+    );
+}
+
+/// A helicopter (`ai` flying it or the player) at full lift for 4 s with
+/// its winch half a metre under its belly, its cable starting in a thin
+/// slab of ground: its height and its hook's.
+fn lift_from_under(ai: bool) -> (f32, Vec3) {
+    let mut p = Physics::new();
+    p.add_static(
+        StaticKey::Cell(1),
+        &CollisionShape::cuboid(Vec3::new(100.0, 0.1, 100.0)),
+        Vec3::new(0.0, -0.1, 0.0),
+        Quat::IDENTITY,
+    );
+    let spec = alouette();
+    let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, 0.5, 0.0), Quat::IDENTITY);
+    p.set_ai_pilot(heli, ai);
+    p.start_rotor(heli);
+    let cable = p
+        .add_cable(heli, Vec3::new(0.0, -0.55, 0.0), LINK_RADIUS, LINK_MASS)
+        .unwrap();
+    p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
+    for _ in 0..240 {
+        p.pilot_helicopter(
+            heli,
+            PilotStick {
+                lift: 1.0,
+                ..PilotStick::default()
+            },
+        );
+        p.step(DT);
+    }
+    let y = p.vehicle_transform(heli).unwrap().w_axis.y;
+    (y, p.cable_hook(cable).unwrap())
+}
+
+// An AI's link dragged under the ground rises back up through it
+// (invented, #1363: a landed delivery helicopter's hook at the ground left
+// its links held under it, its load with them).
+#[test]
+fn an_ai_helicopters_cable_link_under_the_ground_rises_through_it() {
+    let (y, hook) = lift_from_under(true);
+    assert!(y > 5.0 && hook.y > 2.0, "held at {y}, hook {hook}");
+}
+
+// The player's helicopter and cable keep the ground's ordinary contact:
+// the one-way rule is the AI's alone.
+#[test]
+fn the_players_helicopter_keeps_ordinary_ground_contact() {
+    let (y, hook) = lift_from_under(false);
+    assert!(hook.y < 0.0, "rose to {y}, hook {hook}");
+}

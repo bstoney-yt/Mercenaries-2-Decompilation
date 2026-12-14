@@ -5,13 +5,10 @@ name: Progress site
 # only: no game files, no decompiler output. GitHub-hosted runner only; this
 # never runs on the self-hosted machines.
 on:
+  # Every push to main: the figures (merged PRs, the port queue's done
+  # items, cited addresses) change with code PRs too, not only docs.
   push:
     branches: [main]
-    paths:
-      - "docs/**"
-      - "site/**"
-      - "tools/progress-site/**"
-      - ".github/workflows/pages.yml"
   schedule:
     # Daily, so the week-by-week charts roll over even on quiet days.
     - cron: "17 9 * * *"

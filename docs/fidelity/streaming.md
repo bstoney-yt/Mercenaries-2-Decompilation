@@ -289,10 +289,10 @@ After 10 quiet ticks the players are let go and the game pushes
 | What | 360 | Rust (`main`) |
 |---|---|---|
 | What is streamed | every resource, by level and priority | the island's tiles, vehicles, props and world pieces near her (`m2-alpha` `game.rs` `streaming_busy`) |
-| Read order | P value from the archive (coarse tiers first), forward through the archive on ties | the port's own order |
-| Quality tiers | four per asset (Q3 coarse to Q0 fine), referenced per level | not used |
-| Who asks for fine tiers | object models by distance (band table above), `Object.AddQualityRef`, parts following their owner; everything else Q3 | everything within 1000 to 2000 m, nearest first (an invented stopgap, #935) |
-| Limits | bytes in flight, reads in flight, free GPU heap | none |
+| Read order | P value from the archive (coarse tiers first), forward through the archive on ties | P from the archive, then nearest on ties (#935, `read_order`; the 360's archive tie behind `M2_STREAM_ORDER=archive`) |
+| Quality tiers | four per asset (Q3 coarse to Q0 fine), referenced per level | the band rule and each template's Q distances are ported (`m2-engine` `population::quality_band`, `quality_distances`, `quality_level`); loading still takes every tier |
+| Who asks for fine tiers | object models by distance (band table above), `Object.AddQualityRef`, parts following their owner; everything else Q3 | object models by band (`props.rs` `band_levels`), `Object.AddQualityRef` (2026-12-11), parts with their model; cells and tiles within the port's own radius at Q3 |
+| Limits | bytes in flight, reads in flight, free GPU heap | reads and bytes in flight (#935; invented values: 6 reads, 64 MB); no GPU-heap check |
 | Loading wait | 10 quiet ticks (above), then `WaitForStreaming` | ported in `cover.rs`, with the port's own "quiet" test |
 
 The PC port reads from a disk and has far more memory, so the read caps and
