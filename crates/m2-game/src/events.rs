@@ -1376,6 +1376,45 @@ impl Events {
     }
 }
 
+thread_local! {
+    /// The event whose callback is running, named with its parameters,
+    /// for the log (who cancelled a contract from a callback).
+    static FIRING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The event whose callback is running now, as the log names it:
+/// `Event.<kind> #<id> on {key=value, ...}`.
+pub fn firing() -> Option<String> {
+    FIRING.with(|c| c.borrow().clone())
+}
+
+/// An event's parameters as the log shows them: its numbers in hex, as
+/// guids are written elsewhere, the first eight pairs.
+fn params_text(params: &Table) -> String {
+    let show = |v: &Value| match v {
+        Value::Integer(n) => format!("{n:#x}"),
+        Value::Number(n) if n.fract() == 0.0 && n.abs() < 4.3e9 => format!("{:#x}", *n as i64),
+        Value::Number(n) => format!("{n}"),
+        Value::String(s) => format!("{:?}", s.to_string_lossy()),
+        Value::Boolean(b) => b.to_string(),
+        Value::Table(_) => "{..}".into(),
+        Value::Nil => "nil".into(),
+        _ => "?".into(),
+    };
+    let pairs: Vec<String> = params
+        .clone()
+        .pairs::<Value, Value>()
+        .filter_map(Result::ok)
+        .take(8)
+        .map(|(k, v)| match k {
+            Value::Integer(i) => format!("{i}={}", show(&v)),
+            Value::String(k) => format!("{}={}", k.to_string_lossy(), show(&v)),
+            k => format!("{}={}", show(&k), show(&v)),
+        })
+        .collect();
+    format!("{{{}}}", pairs.join(", "))
+}
+
 /// An event that fired: its id, kind, and the values to pass after its
 /// data. Its callback and data are read from the scripts' table as it
 /// runs, not held meanwhile.
@@ -1399,12 +1438,16 @@ fn fire(store: &RefCell<Store>, fired: Vec<Fired>) -> Vec<EventError> {
         let Some(Live {
             callback: Value::Function(f),
             data,
-            ..
+            params,
         }) = live
         else {
             continue;
         };
-        if let Err(error) = call(&f, data.as_ref(), extra) {
+        let what = format!("Event.{kind} #{id} on {}", params_text(&params));
+        let before = FIRING.with(|c| c.replace(Some(what)));
+        let result = call(&f, data.as_ref(), extra);
+        FIRING.with(|c| c.replace(before));
+        if let Err(error) = result {
             errors.push(EventError { kind, error });
         }
     }
@@ -2683,6 +2726,36 @@ mod tests {
         events.update(5.0, &world);
         assert_eq!(log(&host), ["timer a"]);
         assert!(events.is_empty());
+    }
+
+    // A contract cancelled from a watcher's callback logs the watcher
+    // (OilCon020's goods check showed as one bare frame).
+    #[test]
+    fn a_callback_knows_which_event_it_runs_for() {
+        let (host, events) = setup();
+        let seen = Rc::new(RefCell::new(None));
+        let s = seen.clone();
+        host.lua()
+            .globals()
+            .set(
+                "who",
+                host.lua()
+                    .create_function(move |_, ()| {
+                        *s.borrow_mut() = firing();
+                        Ok(())
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        host.lua()
+            .load("Event.Create(Event.TimerRelative, { 2 }, function() who() end)")
+            .exec()
+            .unwrap();
+        events.update(3.0, &TestWorld::default());
+        let seen = seen.borrow().clone().unwrap();
+        assert!(seen.starts_with("Event.TimerRelative #"), "{seen}");
+        assert!(seen.ends_with("on {1=0x2}"), "{seen}");
+        assert_eq!(firing(), None);
     }
 
     #[test]
