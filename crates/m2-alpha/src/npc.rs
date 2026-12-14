@@ -605,7 +605,8 @@ pub const DRAW_DISTANCE: f32 = 200.0;
 /// Seconds the dead take to topple when no fall clip fits their model.
 const TOPPLE: f32 = 0.6;
 /// Slowest a vehicle hurts people it meets, m/s.
-pub const RUN_OVER: f32 = 2.5;/// Steps in a row stalled before people count it as walking into
+pub const RUN_OVER: f32 = 2.5;
+/// Steps in a row stalled before people count it as walking into
 /// something (invented: a sixth of a second, long enough for the
 /// collision mesh catching them at an inner edge as their speed builds,
 /// and for their way to swing round a little after a turn).
