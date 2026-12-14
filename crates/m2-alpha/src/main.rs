@@ -7180,6 +7180,19 @@ fn mission_for_screenshot(
                             (d < HIJACK_REACH).then(|| (v.spec.label.clone(), d))
                         })
                         .next()
+                        // Or any crewed vehicle whose hijack is in her reach
+                        // by the game's own rule ([`Game::hijack_near`]): a
+                        // tank with no action marker (ChiCon001's ZTZ98,
+                        // "Kill gunner to hijack tank"; #1387's check: her
+                        // presses there never reached the hijack).
+                        .or_else(|| {
+                            let v = g.scene.vehicles.get(g.hijack_near?)?;
+                            let at = world.physics.vehicle_transform(v.id?)?;
+                            let d = at
+                                .transform_point3(m2_math::glam::Vec3::ZERO)
+                                .distance(here);
+                            Some((v.spec.label.clone(), d))
+                        })
                 };
                 if !h.loading()
                     && on_foot
