@@ -6442,6 +6442,7 @@ fn mission_for_screenshot(
                     delivery_key = key;
                 }
                 a.deliveries = deliveries;
+                a.race_next = link.race_next();
                 // A support call the scripts turned down since the last
                 // tick: the autoplay keeps off that call for its target.
                 let denials =
