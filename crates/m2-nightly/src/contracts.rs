@@ -96,6 +96,10 @@ pub fn alpha_args(id: &str, install: &Path, picture: &Path, mission_seconds: u32
         "640x360".into(),
         "--screenshot".into(),
         picture.display().to_string(),
+        // A frame of play each second, for the contact sheets the triage
+        // scans for what the logs can't show ([`crate::sheets`]).
+        "--record".into(),
+        format!("0,{mission_seconds},{}", crate::sheets::FPS),
     ];
     if id != FIRST {
         a.push("--skip-to".into());

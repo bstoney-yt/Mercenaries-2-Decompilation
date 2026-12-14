@@ -91,7 +91,8 @@ are in [hud.md](hud.md) and [hud-markers.md](hud-markers.md); this page is the d
 
 | What | 360 | Rust |
 |---|---|---|
-| Menu and HUD drawing | Flash player, 15 blend modes, stencil masks | own renderer |
+| Menu and HUD drawing | Flash player, 15 blend modes, stencil masks | own renderer; multiply (mode 3) draws `under x ((c - 1) a + 1)`, the 360's rule (`m2-alpha` `multiply.rs`); no movie uses another mode but normal (census, GAPS U1) |
+| Missing UI texture | a placeholder pattern with text written into DXT1 blocks (0x82203D80, colours from a table of eight) | left undrawn (not ported: a development aid) |
 | UI buffer cache | 2 MB of vertex buffers, eviction after 5 frames | not modelled |
 | Kill volume | kills the object and its riders | check |
 | Event queue readers | 32 (deaths) or 8 per queue, one bit each | Rust channels |

@@ -177,7 +177,7 @@ calls it with which weights.
 | Choosing | first, weighted, all, in turn | fixed in code |
 | Interest | class weights to 1.5, scorer, hostility 1.1 to 0.1 | none of this kind |
 | Stimuli | 975 at most, 4,096 event ids | no limit |
-| Seen from | stance height (1.6 m standing) | not checked |
+| Seen from | stance height (1.6 m standing) | 1.6 m for people and her, every stance (`npc.rs` `SEEN_FROM`, 2026-12-09); vehicles at their point |
 
 ## Port checklist
 

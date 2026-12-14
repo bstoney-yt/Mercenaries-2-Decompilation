@@ -13,6 +13,9 @@
 //! cargo run --release -p m2-engine --example drivetest -- "<install dir>"
 //! ```
 //!
+//! Each is built as the game builds it: its springs at its template's
+//! `_CarWheel` nodes (0x8219B5A0), where it has any.
+//!
 //! Templates sharing a model and the same physics record drive alike, so
 //! each such pair is driven once and printed with its template count.
 //! Prints numbers and template names only.
@@ -57,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|d| DamageTable::parse(&d));
     let tuning = m2_engine::tuning::read(&db, damage.as_ref());
     let models = db.hashes("ModelName");
+    let wheels = m2_engine::tuning::car_wheels(&db);
 
     // (model, physics record) -> (kind, templates)
     let mut groups: BTreeMap<Driven, (&str, Vec<u32>)> = BTreeMap::new();
@@ -111,7 +115,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_spec += ids.len();
             continue;
         };
-        let spec = spec.tuned(tuning.get(&id).copied());
+        // Its springs at its `_CarWheel` nodes, as the game builds it.
+        let spec = spec
+            .with_car_wheels(wheels.get(&id).map_or(&[][..], Vec::as_slice))
+            .tuned(tuning.get(&id).copied());
         let want = spec.tuning.max_speed;
         let run = drive(&spec);
         driven += ids.len();

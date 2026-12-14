@@ -196,7 +196,7 @@ port already matches this (`m2-game` `api.rs`).
 | Contract flow | scripts | the game's scripts, run as they are |
 | `Pg.Contract*` | session name only | notices only (correct for single player) |
 | Mission-state poll | 1 s lock check, 3 s re-read, 64 slots | missing |
-| Mission-gated chatter | A/B/C gates, weights, 0.5 % zero-weight pool | missing; barks are not gated |
+| Mission-gated chatter | A/B/C gates, weights, 0.5 % zero-weight pool | tables read (`m2_assets::chatter`), lines chosen by event and keys with weights and the zero-weight pool (`m2_engine::chatter_lines`); gated lines are passed over (no mission states yet) |
 | Mission skip | name at 0x83133F98 | ported |
 
 ## Port checklist
@@ -240,6 +240,9 @@ port already matches this (`m2-game` `api.rs`).
 
 - The name behind state hash 0x7B855F9D.
 - What the session's +0x1C0 counts.
-- The chatter table's asset type, its six keys and its second value.
+- The chatter table's second value. (Its asset type is 0xFA0B8DBC, a
+  template's `ChatterSet` names it, and its six keys are the event, three
+  object tests, the stance to the target and the speaker's tag: see
+  `m2_engine::chatter_lines`.)
 - Which chatter callers use which play branch, and what decides when
   people chatter.
