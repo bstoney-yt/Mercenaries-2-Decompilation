@@ -1529,6 +1529,32 @@ impl Player {
         self.ground_known = true;
     }
 
+    /// Out of a vehicle she rode: whatever she was doing on foot before
+    /// she got in is over. A swim she climbed in from (a boat boarded out
+    /// of the water, GurCon003's Piranha) ends, her standing capsule back:
+    /// on foot again she swims only if the water where she is now is out
+    /// of her depth ([`update_swim`](Self::update_swim)). Inferred: the
+    /// 360's seated rider has no on-foot state to carry (its swim lives in
+    /// the on-foot controller, 0x82171330), not traced through the exit.
+    pub fn out_of_the_vehicle(&mut self) {
+        if let Some(s) = self.swim.take() {
+            self.character.height = s.stand;
+        }
+    }
+
+    /// Stood up out of a boarding seat onto the deck at `at` (world
+    /// space), facing `facing`, as the 360 does once a boarding entrance
+    /// has seated her (0x822A0C30 -> 0x822A1280 with its second argument
+    /// 0: not put at the seat's exit entrance, 0x823F8370 -> 0x823F8178).
+    pub fn stand_up_aboard(&mut self, at: Vec3, facing: f32) {
+        self.out_of_the_vehicle();
+        self.step_out_at(at);
+        self.facing = facing;
+        self.tossed = false;
+        self.driving = None;
+        self.chase_target = None;
+    }
+
     /// Out of a vehicle into the air (a ditch or toss, 0x822A1B70): at
     /// `at` (0.5 m over her exit's place, [`m2_engine::seats::DITCH_RISE`])
     /// going at `velocity` ([`m2_engine::seats::ditch_velocity`]), off the
@@ -4116,6 +4142,45 @@ mod tests {
             p.update(&physics, Intent::default(), dt);
         }
         assert!(!p.swimming());
+    }
+
+    #[test]
+    fn stood_up_on_a_boats_deck_out_of_the_water_she_stands_and_does_not_swim() {
+        // The sea floor at y 10, the sea at 12: out of her depth. A deck
+        // (a boat's hull top, the Piranha's 1.55 m up its model, about
+        // 1.4 m over the water) at 13.4.
+        let mut physics = ground();
+        physics.set_water(12.0);
+        let deck = CollisionShape::cuboid(Vec3::new(1.4, 0.5, 3.0));
+        physics.add_static(
+            StaticKey::Cell(7),
+            &deck,
+            Vec3::new(0.0, 12.9, 6.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut p = Player::new(0.0, 0.0, std::f32::consts::FRAC_PI_2, None);
+        p.swim_speeds = [1.0, 2.0, 3.0, 5.0];
+        let dt = 1.0 / 60.0;
+        for _ in 0..usize::from(SETTLED) {
+            p.update(&physics, Intent::default(), dt);
+        }
+        for _ in 0..120 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert!(p.swimming(), "swims before she boards");
+        // She climbs in by a boarding entrance, and is stood up at the
+        // seat, 0.65 m down in the hull (the Piranha's hardpoint is at
+        // 0.90, its hull top over it at 1.55).
+        p.driving = Some(0);
+        p.stand_up_aboard(Vec3::new(0.0, 12.75, 6.0), 0.0);
+        for k in 0..300 {
+            p.update(&physics, Intent::default(), dt);
+            assert!(!p.swimming(), "swims {k} steps after standing up");
+        }
+        let at = p.character.position;
+        assert!((at.y - 13.4).abs() < 0.1, "on the deck: {at}");
+        assert!(p.driving.is_none());
     }
 
     #[test]
