@@ -81,6 +81,37 @@ pub fn thrown_gravity(scale: f32) -> f32 {
     WORLD_GRAVITY + 9.8 * (scale - 1.0)
 }
 
+/// How near two bodies come before their contact points are made, m: the
+/// world's collision tolerance. A contact made this far out holds the
+/// bodies off before they meet, so a fast body is stopped at the surface
+/// rather than found 0.1-0.2 m inside it and pushed back out (Rapier's
+/// own 0.02 m let the El Grande at 10 m/s, under OilCon020's stilt house,
+/// sink into the house and its goods and be thrown back out).
+///
+/// From the 360 code: the world's set-up (0x82164A58) fills its
+/// `hkpWorldCinfo` from the defaults (0x82630380), which store 0.1
+/// (0x8200A984) at +0x50 beside the other stock defaults (200 m/s
+/// expected top speed at +0x5C, 1/30 s at +0x64, 0.02 m deactivation
+/// distance at +0xA8), and changes only other fields before building the
+/// world (0x82624898) from it. Its solver is the 4-iteration hard set
+/// (0x82630228 with 6: tau 0.9, damping 1.1, one microstep), not matched
+/// here: Rapier's soft contacts have no such pair.
+///
+/// Inferred: that +0x50 is the collision tolerance (it holds Havok's
+/// stock 0.1 among the stock defaults, and nothing else of that value is
+/// stored), and that Rapier's prediction distance does what it does.
+pub const COLLISION_TOLERANCE: f32 = 0.1;
+
+/// Whether a contact pair's shapes meet: a point of it the solver uses at
+/// no gap. A point made within [`COLLISION_TOLERANCE`] but still apart
+/// holds the bodies off without their touching (a helicopter hovering
+/// 0.05 m over the crate on its cable is not on the ground).
+fn shapes_meet(pair: &r::ContactPair) -> bool {
+    pair.solver_manifolds()
+        .iter()
+        .any(|m| m.data.solver_contacts.iter().any(|c| c.dist <= 0.0))
+}
+
 /// The gravity the 360 car code pulls with where it works its own, m/s²
 /// (the constant at 0x82DE8C30, -10, that the gravity factor's pull at
 /// 0x8219EE4C and 14 other physics routines read).
@@ -4716,11 +4747,13 @@ impl Physics {
             offset: CharacterLength::Absolute(0.02),
             ..KinematicCharacterController::default()
         };
+        let mut world = r::PhysicsWorld {
+            gravity: r::Vector::new(0.0, -WORLD_GRAVITY, 0.0),
+            ..r::PhysicsWorld::default()
+        };
+        world.integration_parameters.normalized_prediction_distance = COLLISION_TOLERANCE;
         Self {
-            world: r::PhysicsWorld {
-                gravity: r::Vector::new(0.0, -WORLD_GRAVITY, 0.0),
-                ..r::PhysicsWorld::default()
-            },
+            world,
             statics: HashMap::new(),
             wheel_ease: None,
             keys: HashMap::new(),
@@ -5620,7 +5653,7 @@ impl Physics {
                 self.world
                     .narrow_phase
                     .contact_pairs_with(c)
-                    .any(|p| p.has_any_active_contact())
+                    .any(shapes_meet)
             });
             let c = r.controls;
             let stick = if v.wrecked || c.parked {
@@ -13421,8 +13454,8 @@ mod tests {
     // Woken (a push on the truck), the same goods are pushed apart by
     // Rapier's contact recovery from their 0.1-0.3 m overlaps. The 360
     // recovers penetration through Havok's solver (tau 0.9, damping 1.1,
-    // four substeps; tolerance 0.1, read from the world dump), which is
-    // not yet matched here; Xenia settle3 had woken crates move 0.24-0.50 m
+    // four iterations, 0x82630228), which is not yet matched here (its
+    // 0.1 tolerance is: [`COLLISION_TOLERANCE`]; 1.9 m with it); Xenia settle3 had woken crates move 0.24-0.50 m
     // and none come off.
     #[test]
     #[ignore = "open: Havok's penetration recovery for woken overlapping goods is not yet matched"]
@@ -17286,8 +17319,8 @@ mod tests {
 
     /// A 4 m wide, 2 m tall box 12 m ahead, `ghost` (only its AI box, as a
     /// jungle rock cluster's flags 0x25 shape) or solid: how far a car
-    /// driving at it for 6 s gets, and whether a path sweep through it
-    /// meets it.
+    /// driving at it for 6 s gets in line with it, and whether a path
+    /// sweep through it meets it.
     fn drive_at_box(ghost: bool) -> (f32, bool) {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
@@ -17323,6 +17356,9 @@ mod tests {
             )
             .is_some();
         let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        // The furthest it got while in line with the box: once stopped by
+        // it, the car may glance off and go round it.
+        let mut furthest = 0.0f32;
         for _ in 0..360 {
             p.drive(
                 id,
@@ -17332,8 +17368,12 @@ mod tests {
                 },
             );
             p.step(DT);
+            let at = p.vehicle_transform(id).unwrap().w_axis;
+            if at.x.abs() < 2.0 {
+                furthest = furthest.max(at.z);
+            }
         }
-        (p.vehicle_transform(id).unwrap().w_axis.z, met)
+        (furthest, met)
     }
 
     #[test]
