@@ -1,10 +1,12 @@
-//! `--carry-check <s>` (with `--mission --autoplay --after-contract`): that
-//! long after the contract, the nearest placed person is knocked down,
+//! `--carry-check <s>` (with `--mission --autoplay`): from that long into
+//! play, once she is on foot with someone standing within
+//! [`REACH`], the nearest is knocked down,
 //! subdued and picked up by her, as the HVT capture does, and after five
 //! seconds carried the check says whether they are carried as the 360
 //! carries them: at her root (`HumanPair_Attach` 0x8225BCC8, no offset)
 //! and playing one of their `Carried` loops (`carry-check:` lines, ending
-//! in `PASS` or `FAIL`). A test driver: nothing in play depends on it.
+//! in `PASS` or `FAIL`). Her autoplay is held while it runs. A test
+//! driver: nothing in play depends on it.
 
 use crate::game::Game;
 use crate::npc::Down;
@@ -17,6 +19,10 @@ const CARRIED_FOR: f32 = 5.0;
 const STEP_LIMIT: f32 = 30.0;
 /// How near her root they must be, metres.
 const AT_ROOT: f32 = 0.05;
+/// How near her the one picked must stand, metres.
+const REACH: f32 = 80.0;
+/// How long it waits for someone near her before it fails, seconds.
+const WAIT_LIMIT: f32 = 900.0;
 
 enum Phase {
     Waiting,
@@ -39,17 +45,16 @@ impl CarryCheck {
         }
     }
 
-    /// A step, `t` seconds after the contract.
-    pub fn step(&mut self, game: &mut Game, t: f32, tick: f32) {
-        // 20 s before: out of the HQ onto the villa's grounds, where the
-        // layers place people (as `--bash-target` does).
-        if (t - (self.at - 20.0)).abs() < tick / 2.0
-            && let Some(p) = game.scene.player.as_mut()
-            && p.character.position.y > 300.0
-        {
-            p.drop_at(Vec3::new(2362.0, 0.0, -1150.0));
-            eprintln!("carry-check: out of the HQ, onto the villa's grounds");
-        }
+    /// Whether it is under way (her autoplay held).
+    pub fn holding(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Knocking(..) | Phase::Subduing(..) | Phase::Carrying(..)
+        )
+    }
+
+    /// A step, `t` seconds into play.
+    pub fn step(&mut self, game: &mut Game, t: f32) {
         let npc = |game: &mut Game, g: u32| {
             game.scene
                 .people
@@ -59,7 +64,13 @@ impl CarryCheck {
         };
         match self.phase {
             Phase::Waiting if t >= self.at => {
-                let Some(her) = game.scene.player.as_ref().map(|p| p.character.position) else {
+                let Some(her) = game
+                    .scene
+                    .player
+                    .as_ref()
+                    .filter(|p| p.driving.is_none() && p.landed && !p.carrying)
+                    .map(|p| p.character.position)
+                else {
                     return;
                 };
                 let nearest = game
@@ -69,10 +80,13 @@ impl CarryCheck {
                     .iter()
                     .filter(|n| n.alive && n.landed && !n.held && n.down.is_none())
                     .filter_map(|n| Some((n.spawn?, n.character.position)))
+                    .filter(|(_, at)| at.distance(her) < REACH)
                     .min_by(|a, b| a.1.distance(her).total_cmp(&b.1.distance(her)));
                 let Some((g, there)) = nearest else {
-                    eprintln!("carry-check: FAIL: nobody near her to carry");
-                    self.phase = Phase::Done;
+                    if t - self.at > WAIT_LIMIT {
+                        eprintln!("carry-check: FAIL: nobody near her to carry");
+                        self.phase = Phase::Done;
+                    }
                     return;
                 };
                 if let Some(p) = game.scene.player.as_mut() {

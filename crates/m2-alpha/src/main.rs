@@ -640,9 +640,9 @@ struct Options {
     knock_target: bool,
     /// `--bash-target <s>d`: kill them instead, to try the photo verify.
     kill_target: bool,
-    /// `--carry-check <s>`: that long after the contract, knock down,
-    /// subdue and carry the nearest person, and check how they are
-    /// carried ([`carry_check`]).
+    /// `--carry-check <s>`: from that long into play, knock down, subdue
+    /// and carry the nearest person, and check how they are carried
+    /// ([`carry_check`]).
     carry_check: Option<f32>,
     /// `--call-extraction <s>`: that long after the contract, call in the
     /// extraction helicopter and go to it once it is down.
@@ -6760,8 +6760,11 @@ fn mission_for_screenshot(
                 }
             }
         }
-        if let (Some(cc), Some(done)) = (carry_check.as_mut(), contract_done) {
-            cc.step(game, i.saturating_sub(done) as f32 * tick, tick);
+        if let Some(cc) = carry_check.as_mut() {
+            cc.step(game, i as f32 * tick);
+            if cc.holding() {
+                intent = Intent::default();
+            }
         }
         // `--call-extraction <s>`: that long after the contract, the
         // support menu's extraction helicopter (the verify objective's
