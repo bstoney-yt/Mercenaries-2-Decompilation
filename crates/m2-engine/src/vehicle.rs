@@ -1477,6 +1477,16 @@ impl VehicleSpec {
             return self;
         };
         self.tuning = t;
+        // Its landing search's outer height tolerance, from its rotors'
+        // hardpoints where its template gives none
+        // ([`crate::tuning::PilotTuning::landing_outer`]).
+        if let Some(p) = self.tuning.pilot.as_mut() {
+            let (names, rest) = (&self.node_names, &self.rest);
+            p.outer_height = p.landing_outer(|h| {
+                let i = names.iter().position(|&n| n == h)?;
+                rest.get(i).map(|m| m.w_axis.y)
+            });
+        }
         if let Some(m) = t.mass {
             self.mass = m;
         }

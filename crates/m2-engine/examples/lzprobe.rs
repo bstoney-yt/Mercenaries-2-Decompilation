@@ -230,6 +230,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{name} ({x:.0}, {y:.1}, {z:.0}) ground {ground:.1}{}:",
             if (y - ground).abs() > 2.0 { " FAR" } else { "" }
         );
+        // `LZ_HELI=lox,loy,loz,hix,hiy,hiz,min_altitude,slope,outer` (from
+        // `helipilot` with `HP_LAND=1`): the helicopter's own search as
+        // `HeliLand` makes it ([`LandingSearch::new`]), from the point.
+        if let Some(h) = std::env::var("LZ_HELI").ok().map(|v| {
+            v.split(',')
+                .filter_map(|c| c.trim().parse::<f32>().ok())
+                .collect::<Vec<_>>()
+        }) && h.len() == 9
+        {
+            for past_trees in [false, true] {
+                let mut probe = Probe {
+                    physics: &physics,
+                    index: &index,
+                    past_trees,
+                    met_tree: 0,
+                    met_other: HashMap::new(),
+                    names: &names,
+                };
+                let mut s = LandingSearch::new(
+                    target,
+                    (Vec3::new(h[0], h[1], h[2]), Vec3::new(h[3], h[4], h[5])),
+                    h[6],
+                    h[7],
+                    h[8],
+                );
+                let mut out = Search::Looking;
+                let mut steps = 0;
+                for _ in 0..2000 {
+                    steps += 1;
+                    out = s.step(&mut probe);
+                    if out != Search::Looking {
+                        break;
+                    }
+                }
+                let mut other: Vec<_> = probe.met_other.into_iter().collect();
+                other.sort_by_key(|o| std::cmp::Reverse(o.1));
+                other.truncate(3);
+                row += &format!(
+                    " [heli {}: {} after {steps} steps, upper met trees {} other {:?}]",
+                    if past_trees {
+                        "past trees"
+                    } else {
+                        "meets trees"
+                    },
+                    match out {
+                        Search::Found(p) => format!(
+                            "found {:.1} m off at {p:.1}",
+                            (p - target).with_y(0.0).length()
+                        ),
+                        _ => "failed".into(),
+                    },
+                    probe.met_tree,
+                    other
+                );
+            }
+        }
         for (zi, (zname, zone)) in zones().iter().enumerate() {
             for (ri, past_trees) in [false, true].into_iter().enumerate() {
                 let mut probe = Probe {
