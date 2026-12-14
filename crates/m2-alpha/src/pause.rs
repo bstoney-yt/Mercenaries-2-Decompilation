@@ -165,6 +165,9 @@ pub struct Settings {
     /// shown again, nothing in the alpha's drawing follows them.
     pub detail: f64,
     pub advanced: [f64; 8],
+    /// The Key Names row's setting ([`crate::prompt_row`], ours): prompts
+    /// name the keys in place of the game's pictures.
+    pub key_prompts: bool,
 }
 
 /// The front end movie's own starting values for its Graphic Detail and
@@ -177,7 +180,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             profile: String::new(),
-            subtitles: true,
+            subtitles: m2_game::profile::default_subtitles(m2_game::profile::Language::English),
             tutorials: true,
             autosave: true,
             invert_mouse: false,
@@ -188,9 +191,9 @@ impl Default for Settings {
             vsync: true,
             brightness: 50.0,
             view_distance: 100.0,
-            sfx: 100.0,
-            music: 100.0,
-            dialog: 100.0,
+            sfx: f64::from(m2_game::profile::DEFAULT_VOLUME),
+            music: f64::from(m2_game::profile::DEFAULT_VOLUME),
+            dialog: f64::from(m2_game::profile::DEFAULT_VOLUME),
             wide: true,
             video: Video::default(),
             modes: Vec::new(),
@@ -199,6 +202,7 @@ impl Default for Settings {
             pad_table: PadTable::default(),
             detail: DETAIL,
             advanced: ADVANCED,
+            key_prompts: false,
         }
     }
 }
@@ -461,6 +465,18 @@ impl Native {
     /// `videoModeVar`, true for wide), kept with the rest on `pauseSave`.
     pub fn set_wide(&mut self, wide: bool) {
         self.wide = wide;
+    }
+
+    /// The Key Names row's setting as the menu has it now.
+    pub fn key_prompts(&self) -> bool {
+        self.settings.key_prompts
+    }
+
+    /// The Key Names row picked `on`: kept at once, as play's settings
+    /// (the movie's own Accept never hears of it).
+    pub fn set_key_prompts(&mut self, on: bool) {
+        self.settings.key_prompts = on;
+        self.news.settings = Some(self.settings.clone());
     }
 
     /// A movie (re)started: it is set up again.
@@ -1579,7 +1595,7 @@ mod tests {
         let mut n = Native::default();
         n.calls(&Settings::default());
         assert!(n.command("audioSetMusicVolume", "20"));
-        assert_eq!(n.take_news().volumes, Some([100.0, 20.0, 100.0]));
+        assert_eq!(n.take_news().volumes, Some([75.0, 20.0, 75.0]));
         assert!(n.library("LTIPauseItemChanged", "audioMusicVolumeVar=20"));
         assert!(n.library("LTIPauseItemChanged", "controlsMouseInvertVar=true"));
         // Reported as the movie had it (its `applyChanges` at set-up),
@@ -1593,7 +1609,7 @@ mod tests {
         assert_eq!(news.unused, ["advvideoMotionblurVar=false"]);
         assert!(n.command("audioSetSFXVolume", "10"));
         assert!(n.library("LTIPauseItemChanged", "pauseCancel"));
-        assert_eq!(n.take_news().volumes, Some([100.0, 20.0, 100.0]));
+        assert_eq!(n.take_news().volumes, Some([75.0, 20.0, 75.0]));
     }
 
     #[test]

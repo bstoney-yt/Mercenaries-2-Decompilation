@@ -884,6 +884,37 @@ pub struct StateActs {
     /// (0x83232DB0), whose sound handler (0x8235FCE8) reads the message
     /// at word 2 and the second operand at word 1.
     pub messages: Vec<(u32, u32)>,
+    /// The messages it sends to another part of its own model
+    /// (`SendMessage` naming a node: a canopy's trunk tells its crown,
+    /// `Slice00`, to come down), as (message, the part's node).
+    pub told: Vec<(u32, u16)>,
+    /// The parts it sends off as objects of their own (`CreateObject`:
+    /// a burning palm's leaves as its [`DEBRIS_TEMPLATE`], a gate's bars as
+    /// its `PropTemplate`), each with the state its machine starts in
+    /// there (`FireDebrisState`, embers; or `DebrisState`): (state, the
+    /// part's node, the template key, the other node it is made at).
+    ///
+    /// From the 360 code (`StateOp_CreateObject` 0x82230030, the verb
+    /// 0xC6E8AFA8 in the state machine's verb map 0x83567F88): the verb's
+    /// five operands are a flag, another bone to place it at (0: the
+    /// part's), a template key, the state and the part; the key is looked
+    /// up in the object's `OSMParameter`s (store 0x83655494) and, if it
+    /// has none of that name, taken as a template's name (the template
+    /// database has a `DebrisTemplate` and a `PropTemplate`); whatever the
+    /// key, the template is made at the bone with that state. From
+    /// samples: of the install's 13,829 `CreateObject`s, 12,042 name
+    /// `DebrisTemplate`, 1,686 `PropTemplate` (1,266 to `DetachState`),
+    /// and 101 three keys only a few objects' `OSMParameter`s name
+    /// (`TowerDestructTemplate`'s and the like). The other bone, when one
+    /// is given, is where the new object is placed and turned (its
+    /// transform; the part's node is still the one sent).
+    pub creates: Vec<(u32, u16, u32, Option<u16>)>,
+    /// The states it puts parts in later (verb `0xBD3403A0`): (state,
+    /// part's node, and the seconds between which the delay falls). From
+    /// the 360 code (0x82231C58): the delay is `a + r (b - a)`, `r` a
+    /// random fraction, for the two numbers before the state; posted to
+    /// the timed queue 0x83568398.
+    pub delayed: Vec<(u32, u16, f32, f32)>,
     /// The messages leaving it sends, as [`messages`](Self::messages):
     /// a building's leaving its `CollapseState` sends `73aa04b8`, which
     /// stops the rumble and plays its set's `0519d48b`.
@@ -908,7 +939,11 @@ const ON_ENTER: u32 = 0x9da9_7065;
 /// `InitState` and `InitDestroyedState`: the states a part's machine
 /// starts in, intact and loaded destroyed, which put it in another
 /// (`PristineState`, `DestroyedState`) with a `SetState`.
-const START_STATES: [u32; 2] = [0x0ace_072a, 0x5d30_8f4f];
+const START_STATES: [u32; 2] = [STATE_INIT, 0x5d30_8f4f];
+/// `InitState`. A part whose `InitState` sets no other state stays in it
+/// (the island fortress's whole, node `cf37044a`, which takes its
+/// `DestroyMsg` there; from samples).
+pub const STATE_INIT: u32 = 0x0ace_072a;
 /// The verb `SetState`.
 const SET_STATE: u32 = 0x9b31_491a;
 /// The verbs `StartEmitter`, `CreateObject` and `SendDamage`, and the
@@ -919,6 +954,12 @@ const SEND_DAMAGE: u32 = 0x82d1_e93c;
 const SEND_MESSAGE: u32 = 0xba20_f82c;
 const STOP_EMITTER: u32 = 0x687c_78c5;
 const DETACH_STATE: u32 = 0xa530_b827;
+/// `DebrisTemplate`: the template field a `CreateObject` names for the
+/// object a part goes off as (a palm's leaves).
+pub const DEBRIS_TEMPLATE: u32 = 0x31eb_7ea2;
+/// The verb that puts a part in a state after a random delay
+/// (`StateActs::delayed`); its name is not in the dictionary.
+pub const SET_STATE_LATER: u32 = 0xbd34_03a0;
 
 impl PartStates {
     fn parse(u: &Ucfx<'_>, stam: usize, nodes: &[Node]) -> Self {
@@ -1042,6 +1083,22 @@ impl PartStates {
                                         if operands.iter().any(|&at| w[at] == DETACH_STATE) {
                                             acts.detaches.extend(op(1).and_then(first));
                                         }
+                                        // (flag, other bone, template key, state,
+                                        // part): the part goes off as an object of
+                                        // the template the key names (the
+                                        // object's `OSMParameter` of that name,
+                                        // else the template so named:
+                                        // `DebrisTemplate`, `PropTemplate`, ...),
+                                        // its machine starting in that state. One
+                                        // going to `DetachState` is a detach
+                                        // (above).
+                                        if let (Some(key), Some(to), Some(n)) =
+                                            (op(2), op(3), op(4).and_then(first))
+                                            && to != DETACH_STATE
+                                        {
+                                            let at = op(1).filter(|&b| b != 0).and_then(first);
+                                            acts.creates.push((to, n, key, at));
+                                        }
                                     }
                                     SEND_DAMAGE => {
                                         if let (Some(amount), Some(to)) = (op(0), op(1)) {
@@ -1051,6 +1108,16 @@ impl PartStates {
                                     SEND_MESSAGE => {
                                         if let Some(message) = op(0) {
                                             acts.messages.push((message, op(1).unwrap_or(0)));
+                                            if let Some(n) = op(1).and_then(first) {
+                                                acts.told.push((message, n));
+                                            }
+                                        }
+                                    }
+                                    SET_STATE_LATER => {
+                                        if let (Some(a), Some(b), Some(to), Some(n)) =
+                                            (op(0), op(1), op(2), op(3).and_then(first))
+                                        {
+                                            acts.delayed.push((to, n, float(b), float(a)));
                                         }
                                     }
                                     _ => {}
@@ -1094,6 +1161,9 @@ impl PartStates {
                             detaches,
                             sends,
                             messages,
+                            told,
+                            delayed,
+                            creates,
                             ..
                         } = acts;
                         a.on.extend(on);
@@ -1102,6 +1172,9 @@ impl PartStates {
                         a.detaches.extend(detaches);
                         a.sends.extend(sends);
                         a.messages.extend(messages);
+                        a.told.extend(told);
+                        a.delayed.extend(delayed);
+                        a.creates.extend(creates);
                     }
                 }
                 _ => {}
@@ -2159,6 +2232,111 @@ mod tests {
             states.machines[0].acts[0].exit_messages,
             vec![(0x73aa_04b8, 0x5e3b_cf7b)]
         );
+    }
+
+    #[test]
+    fn a_state_tells_another_part_and_sets_a_state_later() {
+        // As `jungle_env_largecanopy01`'s trunk (100) in
+        // `CollapseFireState`: it tells the crown (101, `Slice00`)
+        // `1b071983`, and goes to `3cc4e770` 2.5 to 3 s later.
+        let enter = || leaf(b"CHDR", le(&[ON_ENTER, 0]));
+        let (three, two_and_a_half) = (3.0f32.to_bits(), 2.5f32.to_bits());
+        let data = ucfx(&[node(
+            b"STAM",
+            vec![
+                leaf(b"INFO", le(&[5, 15, 7])),
+                leaf(b"NODE", le(&[100, 1])),
+                leaf(b"STAT", le(&[0x0753_c8f7])),
+                enter(),
+                leaf(
+                    b"CEXE",
+                    le(&[
+                        1,
+                        three,
+                        1,
+                        two_and_a_half,
+                        1,
+                        0x3cc4_e770,
+                        1,
+                        100,
+                        2,
+                        SET_STATE_LATER,
+                        1,
+                        0x1b07_1983,
+                        1,
+                        101,
+                        2,
+                        SEND_MESSAGE,
+                        1,
+                        1,
+                        1,
+                        0,
+                        1,
+                        DEBRIS_TEMPLATE,
+                        1,
+                        0x4c88_281b,
+                        1,
+                        101,
+                        2,
+                        CREATE_OBJECT,
+                        // A gate's bars off as its `PropTemplate`, placed
+                        // at another bone; and a part detached the same way.
+                        1,
+                        1,
+                        1,
+                        101,
+                        1,
+                        0x6a5c_2678,
+                        1,
+                        0x37a6_05ff,
+                        1,
+                        100,
+                        2,
+                        CREATE_OBJECT,
+                        1,
+                        1,
+                        1,
+                        0,
+                        1,
+                        0x6a5c_2678,
+                        1,
+                        DETACH_STATE,
+                        1,
+                        101,
+                        2,
+                        CREATE_OBJECT,
+                        3,
+                    ]),
+                ),
+            ],
+        )]);
+        let u = Ucfx::parse(&data).unwrap();
+        let stam = u.children(None).next().unwrap();
+        let node = |name_hash| Node {
+            name_hash,
+            flags: 0,
+            first_child: None,
+            parent: None,
+            next_sibling: None,
+            unk_0x0c: 0,
+            local: Default::default(),
+            inverse_bind: Default::default(),
+            bounds_min: [0.0; 4],
+            bounds_max: [0.0; 4],
+        };
+        let states = PartStates::parse(&u, stam, &[node(100), node(101)]);
+        let acts = &states.machines[0].acts[0];
+        assert_eq!(acts.delayed, vec![(0x3cc4_e770, 0, 2.5, 3.0)]);
+        assert_eq!(acts.told, vec![(0x1b07_1983, 1)]);
+        // And, as a burning palm's trunk, sends the part off burning.
+        assert_eq!(
+            acts.creates,
+            vec![
+                (0x4c88_281b, 1, DEBRIS_TEMPLATE, None),
+                (0x37a6_05ff, 0, 0x6a5c_2678, Some(1))
+            ]
+        );
+        // The detach is not sent off as an object.
     }
 
     #[test]

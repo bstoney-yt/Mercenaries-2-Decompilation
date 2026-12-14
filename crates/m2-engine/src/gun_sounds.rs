@@ -36,12 +36,11 @@
 //! carbine's row whose cue is its bank's loudest three-variant record);
 //! that a gun plays `weapon_fire` when the hero fires and
 //! `weapon_fire_npc` when anyone else does is inferred from the names. The
-//! `variant_N` names are found the same way (all six rows). That each
-//! shooter keeps one variant (so soldiers sound apart, rather than each
-//! shot picking anew) is inferred from there being six variants for three
-//! cues; how the game numbers a shooter's variant is invented here (a
-//! number of theirs, modulo the variants the set has). Not checked
-//! against the game's code.
+//! `variant_N` names are found the same way (all six rows). From the 360
+//! code: an item sound's parameter is `variant_1` to `variant_6`, the
+//! shooter's variation ([`crate::sound_limits::Variations`]: kept by the
+//! last 15 shooters, picked so a sound set does not repeat its last pick
+//! at once).
 //!
 //! 7 of the 66 firing and reload cues the table names find no sound
 //! (gap-list sweep, `firecues` example): no cue table in `vz.wad`,
@@ -208,15 +207,17 @@ impl GunCues {
         .or_else(|| self.cue(set, GRAPPLE_FIRE))
     }
 
-    /// [`shot`](Self::shot), for a shooter numbered `shooter`: where the
-    /// event has `variant_N` rows, the shooter's variant (`shooter`
-    /// modulo their count; invented); else the plain shot.
-    pub fn shot_by(&self, set: u32, npc: bool, shooter: u32) -> Option<u32> {
+    /// [`shot`](Self::shot), for a shooter of variation `variation` (0
+    /// to 5, `variant_1` to `variant_6`;
+    /// [`crate::sound_limits::Variations`]): where the event has
+    /// `variant_N` rows, that variant's; else (and, inferred, for a
+    /// variant the set has no row for) the plain shot.
+    pub fn shot_by(&self, set: u32, npc: bool, variation: usize) -> Option<u32> {
         let event = name_hash(if npc { FIRE_NPC } else { FIRE });
-        match self.variants.get(&(set, event)) {
-            Some(list) => list.get(shooter as usize % list.len()).copied(),
-            None => self.shot(set, npc),
-        }
+        self.variants
+            .get(&(set, event))
+            .and_then(|list| list.get(variation).copied())
+            .or_else(|| self.shot(set, npc))
     }
 
     /// The `variant_N` cues sound set `set` has for `event`, in order:
@@ -538,7 +539,8 @@ mod tests {
         assert_eq!(cues.varied(), 1);
         let heard: Vec<_> = (0..6).map(|s| cues.shot_by(ak, true, s).unwrap()).collect();
         assert_eq!(heard, [a, b, c, a, b, c]);
-        assert_eq!(cues.shot_by(ak, true, 7), Some(b));
+        // A variation past the rows: the plain shot (the first).
+        assert_eq!(cues.shot_by(ak, true, 7), Some(a));
         // Without a shooter, the first, as before.
         assert_eq!(cues.shot(ak, true), Some(a));
         assert_eq!(cues.shot_by(ak, false, 3), Some(0x4988_08cf));

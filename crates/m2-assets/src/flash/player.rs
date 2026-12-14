@@ -23,8 +23,8 @@ use std::rc::Rc;
 
 use super::text::{EditText, Font, FontBook, layout};
 use super::{
-    Bits, ColourTransform, Corners, Image, Matrix, MorphShape, Shape, ShapeTriangle, Triangle,
-    bounds, draw_shape, tags,
+    Bits, ColourTransform, Corners, Fill, GradientImage, Image, Matrix, MorphShape, Shape,
+    ShapeTriangle, Triangle, bounds, draw_shape, tags,
 };
 use crate::gfx::{Character, Movie, tag};
 
@@ -50,6 +50,10 @@ pub struct Place {
     /// 4 screen, 5 lighten, 6 darken, 7 difference, 8 add, 9 subtract,
     /// 10 invert, 11 alpha, 12 erase, 13 overlay, 14 hard light.
     pub blend: Option<u8>,
+    /// `PlaceObject3`'s filters, by id: 0 drop shadow, 1 blur, 2 glow,
+    /// 3 bevel, 4 gradient glow, 5 convolution, 6 colour matrix, 7
+    /// gradient bevel (not drawn; listed for the census).
+    pub filters: Vec<u8>,
     /// A morph shape's point between its start (0) and end (65535).
     pub ratio: Option<u16>,
     /// Changes the character at the depth (with `character`, replaces it).
@@ -144,9 +148,11 @@ fn place23(data: &[u8], three: bool) -> Place {
     let ratio = (flags & 16 != 0).then(|| b.u16());
     let name = (flags & 32 != 0).then(|| b.cstr());
     let clip_depth = (flags & 64 != 0).then(|| b.u16());
-    if flags3 & 1 != 0 {
-        skip_filters(&mut b);
-    }
+    let filters = if flags3 & 1 != 0 {
+        read_filters(&mut b)
+    } else {
+        Vec::new()
+    };
     let blend = (flags3 & 2 != 0).then(|| b.u8());
     Place {
         depth,
@@ -156,15 +162,19 @@ fn place23(data: &[u8], three: bool) -> Place {
         name,
         clip_depth,
         blend,
+        filters,
         ratio,
         moving: flags & 1 != 0,
     }
 }
 
-/// Reads past a `PlaceObject3`'s filter list.
-fn skip_filters(b: &mut Bits) {
+/// Reads a `PlaceObject3`'s filter list: the filters' ids.
+fn read_filters(b: &mut Bits) -> Vec<u8> {
+    let mut ids = Vec::new();
     for _ in 0..b.u8() {
-        let len = match b.u8() {
+        let id = b.u8();
+        ids.push(id);
+        let len = match id {
             0 => 23,
             1 => 9,
             2 => 15,
@@ -178,12 +188,13 @@ fn skip_filters(b: &mut Bits) {
                 8 + 4 * x * y + 5
             }
             6 => 80,
-            _ => return,
+            _ => return ids,
         };
         for _ in 0..len {
             b.u8();
         }
     }
+    ids
 }
 
 /// A morph shape drawn at one ratio: the shape and its mesh.
@@ -214,9 +225,27 @@ pub struct Library {
     /// `DoInitAction` scripts: the sprite they belong to, and the bytes.
     pub init_scripts: Vec<(u16, Rc<[u8]>)>,
     pub root: Rc<Timeline>,
+    /// The exporter's textures for its gradients, by gradient number, when
+    /// its exporter info says gradients were exported (flag 0x02).
+    pub gradient_images: HashMap<u16, GradientImage>,
+    /// Gradient records its shapes have read so far.
+    pub(super) gradients_read: u16,
 }
 
 impl Library {
+    /// A shape of this movie's drawn through `matrix` and `colour`, its
+    /// bitmap fills from the images the movie names ([`super::draw_shape`]).
+    pub fn draw_shape(
+        &self,
+        shape: &Shape,
+        mesh: &[ShapeTriangle],
+        matrix: &Matrix,
+        colour: &ColourTransform,
+        out: &mut Vec<Triangle>,
+    ) {
+        draw_shape(shape, mesh, &self.images, matrix, colour, None, out);
+    }
+
     /// What `movie` defines.
     pub fn new(movie: &Movie) -> Self {
         let (w, h) = movie.frame_size.size_px();
@@ -285,6 +314,20 @@ impl Library {
         for (_, id, name) in summary.imports {
             lib.font_imports.push((id, name));
         }
+        // The exporter's gradient textures stand in for the movie's
+        // gradients when its flags say so (0x8279A640, 0x827864C8).
+        let exported = summary.exporter.as_ref().is_some_and(|x| x.1 & 2 != 0);
+        if exported {
+            for t in movie
+                .tags
+                .iter()
+                .filter(|t| t.code == tag::GFX_DEFINE_EXTERNAL_GRADIENT)
+            {
+                if let Some((id, image)) = external_gradient(movie.data(t)) {
+                    lib.gradient_images.insert(id, image);
+                }
+            }
+        }
         let tags: Vec<(u16, &[u8])> = movie.tags.iter().map(|t| (t.code, movie.data(t))).collect();
         lib.add(&tags);
         lib.root = Rc::new(Timeline::parse(&tags));
@@ -345,11 +388,37 @@ impl Library {
                 }
                 _ => continue,
             };
-            let (id, shape) = Shape::parse(data, version);
+            let (id, mut shape) = Shape::parse(data, version);
+            for f in &mut shape.fills {
+                if let Fill::Gradient(g) = f {
+                    let n = self.gradients_read.wrapping_add(g.index);
+                    g.image = self.gradient_images.get(&n).cloned();
+                }
+            }
+            self.gradients_read = self.gradients_read.wrapping_add(shape.gradients);
             let mesh = shape.mesh();
             self.shapes.insert(id, (shape, mesh));
         }
     }
+}
+
+/// A `DefineExternalGradient` tag's gradient number and texture: the
+/// number, the bitmap format, the size and the file's name (a length byte
+/// and its characters).
+fn external_gradient(data: &[u8]) -> Option<(u16, GradientImage)> {
+    let word = |i: usize| data.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let id = word(0)?;
+    let size = word(4)?;
+    let len = usize::from(*data.get(6)?);
+    let name = std::str::from_utf8(data.get(7..7 + len)?).ok()?;
+    let texture = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    Some((
+        id,
+        GradientImage {
+            texture: texture.to_owned(),
+            size,
+        },
+    ))
 }
 
 /// Where scripts see the timeline's depths: depth 1 of a timeline is
@@ -1174,5 +1243,27 @@ impl Player {
                 t.multiply = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    #[test]
+    fn place_object3_lists_its_filters_and_blend_mode() {
+        // Move at depth 5, a filter list (a blur, then a glow) and a blend
+        // mode (multiply).
+        let mut data = vec![0x01, 0x03, 5, 0, 2];
+        data.push(1);
+        data.extend([0u8; 9]);
+        data.push(2);
+        data.extend([0u8; 15]);
+        data.push(3);
+        let p = place23(&data, true);
+        assert_eq!(p.depth, 5);
+        assert_eq!(p.filters, vec![1, 2]);
+        assert_eq!(p.blend, Some(3));
+        assert!(p.moving);
     }
 }

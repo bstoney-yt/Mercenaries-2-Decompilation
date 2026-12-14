@@ -36,6 +36,29 @@ pub struct AiFlags {
     pub pacifist: bool,
 }
 
+impl AiFlags {
+    /// The switch named `name` (`"NoCapture"`, any case); `None` for a
+    /// name that isn't one of the `AiBehavior` fields.
+    pub fn get(&self, name: &str) -> Option<bool> {
+        let mut copy = *self;
+        FLAGS
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, switch)| *switch(&mut copy))
+    }
+
+    /// Sets the switch named `name` (any case); whether there is one.
+    pub fn set(&mut self, name: &str, on: bool) -> bool {
+        match FLAGS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Some((_, switch)) => {
+                *switch(self) = on;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Picks one switch of [`AiFlags`].
 type Switch = fn(&mut AiFlags) -> &mut bool;
 
@@ -205,6 +228,10 @@ pub struct AiProfile {
     pub aggressive: f32,
     pub offensive: f32,
     pub accuracy: f32,
+    /// `Ai` `Honorable`, 0..1: how much a target with its back to them is
+    /// missed ([`crate::weapons::AimWander`]); its registered default 0.8
+    /// (0x823ED6A0) where a template gives none.
+    pub honorable: f32,
     /// `Ai` speeds, fractions of a full sprint: moving about in a fight,
     /// chasing, and sprinting (VZ 0.3, 0.6, 1).
     pub combat_speed: f32,
@@ -244,6 +271,7 @@ impl Default for AiProfile {
             aggressive: 0.3,
             offensive: 0.5,
             accuracy: 0.4,
+            honorable: 0.8,
             combat_speed: 0.3,
             pursue_speed: 0.6,
             sprint_speed: 1.0,
@@ -268,6 +296,16 @@ pub(crate) fn flags(table: &Table<'_>, record: &[u8]) -> AiFlags {
         }
     }
     flags
+}
+
+/// Every template's `AiBehavior` switches, by template id: those
+/// with the component only.
+pub fn behaviour(db: &Layer<'_>) -> HashMap<u32, AiFlags> {
+    let table = Table::new(db, "AiBehavior");
+    table
+        .templates()
+        .filter_map(|id| Some((id, flags(&table, table.of_template(id).first()?))))
+        .collect()
 }
 
 /// Every template with an `Ai` component's profile, by template id.
@@ -315,6 +353,7 @@ pub fn read(db: &Layer<'_>) -> HashMap<u32, AiProfile> {
                 aggressive: get(&ai, "Aggressive", d.aggressive),
                 offensive: get(&ai, "Offensive", d.offensive),
                 accuracy: get(&ai, "Accuracy", d.accuracy),
+                honorable: get(&ai, "Honorable", d.honorable),
                 combat_speed: get(&ai, "CombatSpeed", d.combat_speed),
                 pursue_speed: get(&ai, "PursueSpeed", d.pursue_speed),
                 sprint_speed: get(&ai, "SprintSpeed", d.sprint_speed),

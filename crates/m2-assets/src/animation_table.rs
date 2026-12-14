@@ -215,6 +215,30 @@ impl AnimationTable {
         })
     }
 
+    /// A table of `columns` (name, type code as `TYPE` writes it) and
+    /// `rows` of cells, with no lists: for building one in code (tests,
+    /// tools). Rows shorter or longer than the columns are cut or padded
+    /// with [`ANY`].
+    pub fn from_rows(columns: &[(&str, u16)], rows: &[&[u32]]) -> Self {
+        let n = columns.len();
+        let cells = rows
+            .iter()
+            .flat_map(|r| (0..n).map(|i| r.get(i).copied().unwrap_or(ANY)))
+            .collect();
+        Self {
+            columns: columns
+                .iter()
+                .map(|&(name, code)| Column {
+                    name: name.to_owned(),
+                    kind: ColumnKind::from(code),
+                })
+                .collect(),
+            rows: rows.len(),
+            cells,
+            lists: Vec::new(),
+        }
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -362,6 +386,46 @@ pub fn seat_clip_row_to(
         ],
         "AnimationHandles",
     )?;
+    seat_handle_clip_row(vehicles, handle, (class, name), seat)
+}
+
+/// The stance and action table's `AnimationHandles` for an `InVehicle`
+/// (or other) `stance` and `action` in seat `seat`: the handle
+/// [`seat_clip_row`] goes on to the vehicle table with. A special
+/// handle (the seat idle's 0x847AD822 and 0xE22B6FE7, the drive-by's
+/// 0x1BEB81AA) builds a sub-graph of its own in the 360's driver
+/// (0x82420A00) instead of one clip.
+pub fn seat_handle(
+    actions: &AnimationTable,
+    stance: &str,
+    action: &str,
+    seat: Option<u32>,
+) -> Option<u32> {
+    actions.lookup(
+        &[
+            ("Stance", Some(crate::name_hash(stance))),
+            ("Action", Some(crate::name_hash(action))),
+            ("AimState", None),
+            ("Tandem", None),
+            ("Seat", seat),
+            ("Target", None),
+            ("ActionDirection", None),
+            ("DamageDirection", None),
+        ],
+        "AnimationHandles",
+    )
+}
+
+/// The vehicle table's clip for animation handle `handle` in a vehicle
+/// of animation set `(class, name)`, seat `seat`, and its row: the
+/// second half of [`seat_clip_row_to`], for a handle a sub-graph plays
+/// (the seat idle's own three, [`seat_handle`]).
+pub fn seat_handle_clip_row(
+    vehicles: &AnimationTable,
+    handle: u32,
+    (class, name): (u32, u32),
+    seat: Option<u32>,
+) -> Option<(u32, usize)> {
     let row = vehicles.lookup_row(&[
         ("Handle", Some(handle)),
         ("VehicleClass", Some(class)),
@@ -537,6 +601,144 @@ pub fn action_handle(actions: &AnimationTable, stance: &str, action: &str) -> Op
     )
 }
 
+/// What moves a character while its action plays: the stance and action
+/// table's ([`ACTIONS`]) `Driven` column (record +0x2C).
+///
+/// From the 360 code: the animation driver (`AnimDriver_Update`
+/// 0x82420A00) starts the driven mode when the row says so
+/// (`AnimDriver_IsDriven` 0x824216D8): mode 1 for `true`, 2 for `gravity`.
+/// From samples: 654 rows `true`, 33 `gravity`, the rest none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Driven {
+    /// Code moves the character.
+    #[default]
+    No,
+    /// The clip's root moves it (`true`).
+    Clip,
+    /// The clip's root moves it across, and it can still fall (`gravity`).
+    ClipFalling,
+}
+
+/// The `Driven` column's `true` (the word's hash).
+pub const DRIVEN_TRUE: u32 = 0x1e52_08dd;
+/// The `Driven` column's `gravity`.
+pub const DRIVEN_GRAVITY: u32 = 0x14bd_1bbd;
+
+/// Whether a character in `stance` doing `action` is moved by its clip,
+/// as the stance and action table's row for it says ([`Driven`]).
+pub fn action_driven(actions: &AnimationTable, stance: &str, action: &str) -> Driven {
+    action_driven_hurt(actions, stance, action, None)
+}
+
+/// As [`action_driven`], for the row of damage direction `direction`
+/// (as [`action_handle_hurt`]): `StaggerLong`'s four `gravity` rows are
+/// one for each direction.
+pub fn action_driven_hurt(
+    actions: &AnimationTable,
+    stance: &str,
+    action: &str,
+    direction: Option<u32>,
+) -> Driven {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(crate::name_hash(stance))),
+        ("Action", Some(crate::name_hash(action))),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", direction),
+    ]);
+    let cell = row.and_then(|r| actions.cell(r, actions.column("Driven")?));
+    match cell {
+        Some(DRIVEN_TRUE) => Driven::Clip,
+        Some(DRIVEN_GRAVITY) => Driven::ClipFalling,
+        _ => Driven::No,
+    }
+}
+
+/// The partitions a character in `stance` doing `action` lays its action
+/// and its locomotion on: the stance and action table's `ActionMask` and
+/// `LocomotionMask` cells (record +0x30 and +0x34) of the row
+/// [`action_handle`] reads, as name hashes; `None` without a row or
+/// either cell ([`m2_engine`'s `partition`] turns them into weights).
+///
+/// From the 360 code: a row whose `ActionMask` is not `FullBody` is
+/// played as two tracks, the action on its `ActionMask` bones and the
+/// locomotion on its `LocomotionMask` bones (`AnimDriver_Update`
+/// 0x82420A00). From samples: 55 of the 1,019 rows are `UpperBody`, 48
+/// of them over `LowerBody` (among them `Upright` and `Crouched`
+/// `MeleeBash`, `ReloadIdle`, `ReloadRun`, `ThrowGrenadeIdle` and
+/// `ThrowGrenadeRun`).
+pub fn action_masks(actions: &AnimationTable, stance: &str, action: &str) -> Option<(u32, u32)> {
+    action_masks_of(actions, crate::name_hash(stance), crate::name_hash(action))
+}
+
+/// [`action_masks`] by the stance's and action's hashes.
+pub fn action_masks_of(actions: &AnimationTable, stance: u32, action: u32) -> Option<(u32, u32)> {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(stance)),
+        ("Action", Some(action)),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", None),
+    ])?;
+    let cell = |name: &str| {
+        actions
+            .cell(row, actions.column(name)?)
+            .filter(|&v| v != ANY)
+    };
+    Some((cell("ActionMask")?, cell("LocomotionMask")?))
+}
+
+/// Whether the row for a character in `stance` doing `action` loops its
+/// clip: its `Looping` cell (+0x28) is `True` (the same word hash as
+/// [`DRIVEN_TRUE`]). From the 360 code: the driver (0x82420A00) steps the
+/// graph with the loop flag only then; `False` and the catch-all do not
+/// loop. From samples: `True` in 195 of 1,019 rows.
+pub fn action_looping(actions: &AnimationTable, stance: &str, action: &str) -> bool {
+    let row = actions.lookup_row(&[
+        ("Stance", Some(crate::name_hash(stance))),
+        ("Action", Some(crate::name_hash(action))),
+        ("AimState", None),
+        ("Tandem", None),
+        ("Seat", None),
+        ("Target", None),
+        ("ActionDirection", None),
+        ("DamageDirection", None),
+    ]);
+    row.and_then(|r| actions.cell(r, actions.column("Looping")?)) == Some(DRIVEN_TRUE)
+}
+
+/// As [`handle_clip`], but a handle no row of the on-foot table gives
+/// plays the table's stand-in clip ([`NO_ANIMATION`]) where it `fits`.
+///
+/// From the 360 code: the pick (82801508) starts from the stand-in, and
+/// the player's bind (82801650) falls back to it when the row's clip is
+/// not there. So an action with no clip of its own, such as `Upright`
+/// `KnockDown` (no stance and action row of its own: the catch-all
+/// handle 74a3b540, which no on-foot row gives), plays the stand-in. Its
+/// `Complete` then comes as the stand-in ends (82420A00).
+pub fn handle_clip_or_stand_in(
+    table: &AnimationTable,
+    handle: u32,
+    who: (u32, u32),
+    equipment: u32,
+    fits: impl Fn(u32) -> bool,
+) -> Option<CharacterClip> {
+    handle_clip(table, handle, who, equipment, &fits).or_else(|| {
+        fits(NO_ANIMATION).then_some(CharacterClip {
+            clip: NO_ANIMATION,
+            handle,
+            row: 0,
+            by: Precedence::Handle,
+        })
+    })
+}
+
 /// As [`handle_clip`] with something in use: its equipment class
 /// (`in_use`: [`GRENADE`] for a throw, whose rows name it in
 /// `InUseEquipmentClass`), as the 360's query fills that cell in
@@ -551,6 +753,37 @@ pub fn handle_clip_using(
 ) -> Option<CharacterClip> {
     handle_rows(table, handle, (in_use, ANY), who, equipment, None, fits)
 }
+
+/// As [`handle_clip_using`], with the item in use named too (`in_use`:
+/// its class and name hashes): rows such as the C4 detonator's
+/// (`InUseEquipmentName` `C4 Detonator`) name it.
+pub fn handle_clip_in_use(
+    table: &AnimationTable,
+    handle: u32,
+    who: (u32, u32),
+    equipment: u32,
+    in_use: (u32, u32),
+    fits: impl Fn(u32) -> bool,
+) -> Option<CharacterClip> {
+    handle_rows(table, handle, in_use, who, equipment, None, fits)
+}
+
+/// `GrabGrenade`: taking a thrown weapon in hand as its button goes down
+/// (`Weapon_StartFire` 0x82283070 posts it for a weapon of kind 1).
+pub const GRAB_GRENADE: u32 = 0x10fb_87af;
+/// `HoldGrenade`: holding it ready, looped, once the grab is over and the
+/// button is still down (the human state table's `GrabGrenade`
+/// `Complete`).
+pub const HOLD_GRENADE: u32 = 0x3264_23c4;
+
+/// The stance and action table's action that sets off the C4 she has
+/// placed (its rows' clips have the `C4 Detonator` in use; the name is
+/// not recovered).
+///
+/// From the 360 code: `Weapon_StartFire` 0x82283070 posts it to the
+/// person (bus 0x8323F3C8) for a weapon whose kind (+0x26, top two bits)
+/// is 2, where kind 1 posts `GrabGrenade`.
+pub const DETONATE_ACTION: u32 = 0x0798_a42d;
 
 /// As [`action_handle`] for an action the table splits by
 /// `ActionDirection` (`direction`: the hash of `Front`, `Back`, `Left`
@@ -752,6 +985,50 @@ mod tests {
         }
         nodes.push(UcfxNode::Leaf(*b"VALU", valu));
         ucfx(&nodes)
+    }
+
+    #[test]
+    fn a_rows_masks_are_its_action_and_locomotion_partitions() {
+        let cols: Vec<(&str, u16)> = [
+            "Stance",
+            "Action",
+            "AimState",
+            "Tandem",
+            "Seat",
+            "Target",
+            "ActionDirection",
+            "DamageDirection",
+            "ActionMask",
+            "LocomotionMask",
+        ]
+        .iter()
+        .map(|&c| (c, 4))
+        .collect();
+        let (upright, bash, idle) = (
+            name_hash("Upright"),
+            name_hash("MeleeBash"),
+            name_hash("Emote"),
+        );
+        let (upper, lower, full) = (0x7969_1a2f, 0xdb9c_23dc, 0x8d34_33b6);
+        let t = AnimationTable::parse(&table(
+            &cols,
+            &[
+                &[ANY; 10],
+                &[upright, bash, ANY, ANY, ANY, ANY, ANY, ANY, upper, lower],
+                &[upright, idle, ANY, ANY, ANY, ANY, ANY, ANY, full, ANY],
+            ],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            action_masks(&t, "Upright", "MeleeBash"),
+            Some((upper, lower))
+        );
+        // A whole-body row names no locomotion partition.
+        assert_eq!(action_masks(&t, "Upright", "Emote"), None);
+        // A stance and action without a row of their own fall to the
+        // catch-all, which names neither.
+        assert_eq!(action_masks(&t, "Crouched", "MeleeBash"), None);
     }
 
     fn tables() -> (AnimationTable, AnimationTable) {
@@ -1048,8 +1325,15 @@ mod tests {
         // Mattias has no row of his own here, and Chris's outscores
         // anyone's: nothing but the stand-in.
         assert_eq!(pick("mattias", pistol), Some((NO_ANIMATION, Handle)));
-        // A handle no row gives: nothing.
+        // A handle no row gives: nothing; as the 360's player binds it,
+        // the stand-in.
         assert_eq!(handle_clip(&t, 0x1234, (hero, 1), RIFLE, |_| true), None);
+        let stand_in = handle_clip_or_stand_in(&t, 0x1234, (hero, 1), RIFLE, |_| true);
+        assert_eq!(stand_in.map(|p| p.clip), Some(NO_ANIMATION));
+        // One that does keeps its own clip.
+        let own = handle_clip_or_stand_in(&t, PICKUP, (0, 0), pistol, |_| true);
+        assert_eq!(own.map(|p| p.clip), Some(0x9874_62fc));
+        assert!(handle_clip_or_stand_in(&t, 0x1234, (hero, 1), RIFLE, |_| false).is_none());
         // A template that leaves its set 0 asks for anyone's.
         let blank = handle_clip(&t, PICKUP, (0, 0), pistol, |_| true);
         assert_eq!(blank.map(|p| p.clip), Some(0x9874_62fc));
