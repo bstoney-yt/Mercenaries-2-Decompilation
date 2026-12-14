@@ -79,7 +79,7 @@ pub const KEYS: [Key; 16] = [
 /// The buttons while she drives (the on-foot ones hide): the pad's driving
 /// layout ([`crate::pad`]): gas and reverse (A, X), the handbrake (the left
 /// trigger), fire (the right), get out (Y), switch gun (RB), right an
-/// overturned vehicle (R3), the next seat (the d-pad's up), the horn (B:
+/// overturned vehicle (R3), the HUD's counters (the d-pad's up), the horn (B:
 /// the car layout's `B call allies`, the texts' `[honk]`), the PDA and
 /// pause. The stick steers.
 pub const CAR_KEYS: [Key; 11] = [
@@ -314,6 +314,7 @@ pub fn merge(s: PadState, t: PadState) -> PadState {
         buttons: s.buttons | t.buttons,
         left: bigger(s.left, t.left),
         right: bigger(s.right, t.right),
+        right_raw: bigger(s.right_raw, t.right_raw),
         left_trigger: s.left_trigger.max(t.left_trigger),
         right_trigger: s.right_trigger.max(t.right_trigger),
     }

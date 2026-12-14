@@ -48,6 +48,10 @@ pub struct VehicleTuning {
     /// Health below which it burns down by itself (`TickDamage`'s field
     /// 9a6663a4: the AMX-30's 30).
     pub burns_below: Option<f32>,
+    /// Its `PhysicsPropertyGravityScaler` `Scale`: how many times the
+    /// world's gravity pulls its bodies (2 on the tanks, the AMX30 AA's 1;
+    /// none on cars, boats or helicopters).
+    pub gravity_scale: Option<f32>,
     /// What rounds do to it, of their damage, by its `ModifierKey` in the
     /// game's damage table (an M151's `Car`: a rifle round a fortieth).
     pub rounds: Option<RoundScale>,
@@ -83,11 +87,24 @@ pub struct VehicleTuning {
     /// A wheeled vehicle's inertia and centre of mass (`_CarPhysicsV2`),
     /// as the 360 code sets every car's body (0x8219BA08, 0x8219BABC).
     pub body: Option<CarBody>,
+    /// A car's PIT manoeuvre gains (`_CarPhysicsV2`'s last four fields).
+    pub pit: Option<PitTuning>,
     /// How far behind a helicopter its pilot's camera sits, metres, and
     /// how far it looks down, radians (`CameraHelicopter`'s field
     /// `ee30a43d`, name unknown: 20 for the light helicopters, 39 for the
     /// Mi-26; and `DefaultPitch`).
     pub chase: Option<(f32, f32)>,
+    /// Its `VehicleDisguiseScale` (fields 0xDAAE14B4, 0x260FFA47,
+    /// 0xF550BFA1: radius, fill and drain), if it has one: only a vehicle
+    /// that has one disguises her (0x824463F0, 0x824461D8).
+    pub disguise: Option<crate::vehicle_disguise::DisguiseScale>,
+    /// A car's or a boat's driver camera's preset (its
+    /// `CameraCarPresetLink`'s `PresetTemplate`'s `CameraCarPreset`).
+    pub car_camera: Option<crate::pad_camera::CarPreset>,
+    /// A helicopter's pilot camera's stick look (its `CameraHelicopter`'s
+    /// `PitchSpeed`, `MinPitch`/`MaxPitch`, `PitchLimitCushion` and pitch
+    /// inertias).
+    pub heli_camera: Option<crate::pad_camera::HeliLookTuning>,
 }
 
 /// How a tracked vehicle drives, from its `_TankPhysics` (names from the
@@ -468,6 +485,12 @@ pub struct BoatFloat {
     /// How its engine's throttle eases to the throttle asked
     /// (`EngineInertia`, kept each 1/60 s; 0x82198F08).
     pub engine_inertia: f32,
+    /// How many points each float samples the water at, across and along
+    /// (`NumSamplesPerSpringX`, `NumSamplesPerSpringZ`; 0x82199548, every
+    /// shipped boat 1 x 1): from the float inward over half the beam and
+    /// half the length, the highest water found standing
+    /// (`physics::float_hull`, 0x82199D40).
+    pub samples: (u32, u32),
 }
 
 impl BoatFloat {
@@ -510,6 +533,7 @@ impl BoatFloat {
         hit_torque: 1.0,
         ang_damp: [0.0, 0.0, 0.5],
         engine_inertia: 0.975,
+        samples: (1, 1),
     };
 
     /// Its springs at `going` of its top speed (0 to 1).
@@ -668,14 +692,21 @@ pub struct EngineTuning {
     pub primary: f32,
     pub gears: [f32; 5],
     pub reverse: f32,
-    /// The rear wheels' radius, metres (`RearWheelRadius` 0.39).
+    /// The rear wheels' radius, metres (`RearWheelRadius` 0.39), and the
+    /// front's (`FrontWheelRadius`). The 360 code keeps each wheel's own
+    /// at its +0x108 (0x8219EF90) and both the engine's speed
+    /// (0x8219E678) and the drive's push (0x8219CAE8) go by it, not the
+    /// model's wheels; both default to 0.42 (0x823EB210).
     pub radius: f32,
+    pub front_radius: f32,
     /// Of its most torque, what it gives at idle and at its most rpm
     /// (`TorqueFactorAtMinRPM` 0.8 and `TorqueFactorAtMaxRPM` 1.0).
     pub torque_at: (f32, f32),
-    /// Top speed backing up, m/s (`ReverseMaxSpeed`, km/h: 55). The
-    /// 360's push fades by `MaxSpeed` alone; where this is used isn't
-    /// traced.
+    /// The record's top speed backing up, m/s (`ReverseMaxSpeed`, km/h:
+    /// 55). Read but not driven by: the 360 code copies it to the car
+    /// (+0x184, at 0x8219B5A0 and 0x8219BCA8) and nothing in its car
+    /// code reads it back; the push fades by `MaxSpeed` in reverse too
+    /// (0x8219C664).
     pub reverse_speed: f32,
     /// How far over idle the engine runs as the clutch slips at a crawl,
     /// rpm, at full throttle (`GearSlipRPM`; 0, 1,000 or 2,000).
@@ -870,6 +901,12 @@ pub struct Springs {
     pub extra: f32,
     /// Its weight on the ground, of its plain weight (`GravityFactor`).
     pub gravity_factor: f32,
+    /// Each axle's wheel radius, metres (`FrontWheelRadius`,
+    /// `RearWheelRadius`): what the 360's wheel ray is cast with
+    /// (0x8219EF90 keeps it at the wheel's +0x108, 0x8219F510 casts L + it),
+    /// not the model's wheel. 0 without one: the model's is used
+    /// (inferred).
+    pub radius: (f32, f32),
 }
 
 impl Springs {
@@ -881,6 +918,7 @@ impl Springs {
         squeeze: (0.2, 0.2),
         extra: 0.0,
         gravity_factor: 2.0,
+        radius: (0.0, 0.0),
     };
 
     /// One axle's (front, the steering one, or back) strength, damp,
@@ -900,6 +938,108 @@ impl Springs {
     /// An axle's spring's unloaded length, metres.
     pub fn length(&self, front: bool) -> f32 {
         self.axle(front).2
+    }
+
+    /// The radius an axle's wheel ray is cast with: the template's, else
+    /// `model`'s wheel.
+    pub fn wheel_radius(&self, front: bool, model: f32) -> f32 {
+        let r = if front { self.radius.0 } else { self.radius.1 };
+        if r > 0.0 { r } else { model }
+    }
+}
+
+/// How one car spins another out by striking it (the PIT manoeuvre),
+/// from its `_CarPhysicsV2` (schema 0x823EB210, record +0x17C..+0x188).
+///
+/// From the 360 code (vehicle physics rounds 68 and 69):
+/// - `CarContact_PostCarHit` (0x8219B2E8) runs as a car's body touches
+///   another car's. With va and vb the two bodies' velocities, the
+///   striker's attack and the struck car's `PitDefence` both 0 or more,
+///   it strikes when |va|² is over 30.8642 (20 km/h) and
+///   (attack × va − defence × vb) · va is over 1e-4 ([`strikes`]). It
+///   posts event 0x39D42118 with the contact point from the struck
+///   car's body.
+/// - `CarPhys_OnPhysicsEvent` (0x82189F38) on the struck car sets a flag
+///   for its front half (the point along its forward axis over 0) and
+///   restarts its 1 s timer (+0x27C from +0x278, which `CarDrive_Init`
+///   0x8219B5A0 sets to 1). `CarAction_Step` (0x8219EBF0) takes each
+///   step off it, down to 0.
+/// - While it runs, `CarDrive_Step` (0x8219BDC8) scales each axle's
+///   friction push by gain × w + (1 − w), w = 1 − (1 − t)³ with t the
+///   time left of 1 s ([`grip`]); the engine's push (0x8219C518) is
+///   multiplied by 0 while more than 1e-4 s is left ([`pushes`]).
+///
+/// Inferred: the striker's attack is its `PitAttack` (`CarDrive_Init`
+/// copies the other three; the hit test reads the attack from the
+/// contact listener's +0x18, whose source was not traced). Inferred from
+/// the names: the 360's axle 0 is the rear, so the struck end's axle
+/// takes `PitNearWheelFrictionMulit` and the other's `...Far...`.
+///
+/// [`strikes`]: PitTuning::strikes
+/// [`grip`]: PitTuning::grip
+/// [`pushes`]: PitTuning::pushes
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PitTuning {
+    /// `PitAttack` (default 1).
+    pub attack: f32,
+    /// `PitDefence` (default 1; the 360 keeps it at the drive's +0x214).
+    pub defence: f32,
+    /// The struck end's axle's friction just after a strike, of its own
+    /// (`PitNearWheelFrictionMulit`, default 0; drive +0x20C).
+    pub near: f32,
+    /// The other axle's (`PitFarWheelFrictionMulit`, default 0; +0x210).
+    pub far: f32,
+}
+
+impl PitTuning {
+    /// The 360 code's defaults (0x823EB210).
+    pub const DEFAULT: PitTuning = PitTuning {
+        attack: 1.0,
+        defence: 1.0,
+        near: 0.0,
+        far: 0.0,
+    };
+
+    /// How long a strike's grip loss lasts, seconds (0x8219B5A0).
+    pub const TIME: f32 = 1.0;
+
+    /// The least squared speed a striker moves at, (m/s)² (0x820F932C:
+    /// 20 km/h).
+    pub const SPEED2: f32 = 30.8642;
+
+    /// What a strike's closing must pass, and the time left above which
+    /// the engine's push is held (0x820B7A44).
+    pub const EPSILON: f32 = 1e-4;
+
+    /// Whether a car with this tuning moving at `va` strikes a car whose
+    /// `defence` is given (`None` for no car's drive: -1 in the 360 code)
+    /// moving at `vb`.
+    pub fn strikes(&self, va: [f32; 3], defence: Option<f32>, vb: [f32; 3]) -> bool {
+        let defence = defence.unwrap_or(-1.0);
+        if self.attack < 0.0 || defence < 0.0 {
+            return false;
+        }
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let closing = [0, 1, 2].map(|i| self.attack * va[i] - defence * vb[i]);
+        dot(va, va) > Self::SPEED2 && dot(closing, va) > Self::EPSILON
+    }
+
+    /// Each axle's grip, front then back, of its own, with `left` seconds
+    /// of a strike's timer left, struck in its front half or not.
+    pub fn grip(&self, left: f32, struck_front: bool) -> [f32; 2] {
+        let t = (left / Self::TIME).clamp(0.0, 1.0);
+        let w = 1.0 - (1.0 - t).powi(3);
+        let scale = |gain: f32| gain * w + (1.0 - w);
+        if struck_front {
+            [scale(self.near), scale(self.far)]
+        } else {
+            [scale(self.far), scale(self.near)]
+        }
+    }
+
+    /// Whether the engine pushes with `left` seconds of the timer left.
+    pub fn pushes(left: f32) -> bool {
+        left <= Self::EPSILON
     }
 }
 
@@ -921,10 +1061,10 @@ impl Springs {
 /// - Each wheel's coefficients are scaled by the share of the vehicle's
 ///   wheels on the ground; an axle's are its wheels' mean, a wheel off
 ///   the ground giving none.
-/// - Each step's coefficients are the new ones outright: the code eases
-///   them from the last step's (by 0.9, 0.5 braking) only until the first
-///   time one falls, which zeroes the easing for good (a static at
-///   0x8387C0F8).
+/// - Each step's coefficients are eased from the last step's (by 0.9,
+///   0.5 if the first wheel ever worked brakes) only until the first time
+///   one falls, which zeroes the easing for good (a static at
+///   0x8387C0F8; `physics.rs` `ease_axles`).
 ///
 /// A field the record leaves out takes the 360 code's own default
 /// (0x823EB210).
@@ -1112,11 +1252,23 @@ impl EngineTuning {
         gears: [3.0, 2.25, 1.5, 0.75, 0.4],
         reverse: 1.0,
         radius: 0.42,
+        front_radius: 0.42,
         torque_at: (1.0, 1.0),
         reverse_speed: 50.0 / 3.6,
         slip: 2000.0,
         split: 1.0,
     };
+
+    /// The template radius of a front (`true`) or rear wheel, metres,
+    /// as the engine and the drive see it (the 360 code's wheel +0x108).
+    pub fn wheel_radius(&self, front: bool) -> f32 {
+        if front {
+            self.front_radius
+        } else {
+            self.radius
+        }
+        .max(0.05)
+    }
 
     /// A gear's ratio, final drive included (0 reverse, backwards; a gear
     /// it hasn't, 0).
@@ -1262,6 +1414,142 @@ pub struct DamageTable {
     cells: Vec<f32>,
 }
 
+/// One of the game's other key-against-key tables, in the damage
+/// table's asset type ([`DAMAGE_TABLE_TYPE`]): `ParticleKey` (what
+/// effect a hit throws up, by the struck thing's `ParticleKey` row and
+/// the hit's column: `Vegetation` struck by a `Vehicle` throws
+/// `global_particle_impact_bullet_leaves`) and `SoundKey` (what is heard
+/// as two `SoundKey`s meet). Each cell is two words, the first a template
+/// or cue name hash (0 for none).
+///
+/// From the 360 code: one asset holds a table of a kind its `INFO`
+/// chunk says (0x821AF2F0: 1 the damage table, 2 the particle table,
+/// 3 the sound table, 4 to 6 others); the rows' count, the columns',
+/// their keys, then the cells two words each (0x823993F8 for the
+/// particle table; the same layout as the damage table's, at the same
+/// offsets here). A key the table lacks finds its first row or column
+/// (0x82398890). The sound table is looked up by both keys one way, then
+/// the other where that gives none (0x8235E850 -> 0x82398958).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeyTable {
+    rows: Vec<u32>,
+    columns: Vec<u32>,
+    cells: Vec<(u32, u32)>,
+}
+
+/// The particle table's asset name.
+pub const PARTICLE_TABLE: &str = "ParticleKey";
+/// The sound table's asset name.
+pub const SOUND_TABLE: &str = "SoundKey";
+
+impl KeyTable {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let word = |at: usize| -> Option<u32> {
+            let b = data.get(at..at + 4)?;
+            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let (rows, columns) = (word(0x48)? as usize, word(0x4c)? as usize);
+        if rows == 0 || columns == 0 || rows * columns > 1 << 16 {
+            return None;
+        }
+        let keys = |from: usize, n: usize| {
+            (0..n)
+                .map(|i| word(from + 4 * i))
+                .collect::<Option<Vec<_>>>()
+        };
+        let cells = 0x50 + 4 * (rows + columns);
+        Some(Self {
+            rows: keys(0x50, rows)?,
+            columns: keys(0x50 + 4 * rows, columns)?,
+            cells: (0..rows * columns)
+                .map(|i| Some((word(cells + 8 * i)?, word(cells + 8 * i + 4)?)))
+                .collect::<Option<Vec<_>>>()?,
+        })
+    }
+
+    /// Cell `row` by `column` (keys missing find the first row or column,
+    /// as the 360's lookup does), its first word; `None` for 0.
+    pub fn get(&self, row: u32, column: u32) -> Option<u32> {
+        let r = self.rows.iter().position(|&k| k == row).unwrap_or(0);
+        let c = self.columns.iter().position(|&k| k == column).unwrap_or(0);
+        self.cells
+            .get(r * self.columns.len() + c)
+            .map(|c| c.0)
+            .filter(|&v| v != 0)
+    }
+
+    /// Cell `row` by `column` where both are the table's own keys (no
+    /// first-row stand-in); `None` for 0.
+    pub fn get_exact(&self, row: u32, column: u32) -> Option<u32> {
+        let r = self.rows.iter().position(|&k| k == row)?;
+        let c = self.columns.iter().position(|&k| k == column)?;
+        self.cells
+            .get(r * self.columns.len() + c)
+            .map(|c| c.0)
+            .filter(|&v| v != 0)
+    }
+
+    /// The cell for keys `a` and `b` one way, else the other (the sound
+    /// table's lookup).
+    pub fn either(&self, a: u32, b: u32) -> Option<u32> {
+        self.get(a, b).or_else(|| self.get(b, a))
+    }
+
+    /// Whether `key` is one of its rows' or columns' keys (not looked up
+    /// as the first).
+    pub fn has(&self, key: u32) -> bool {
+        self.rows.contains(&key) || self.columns.contains(&key)
+    }
+
+    /// Both words of cell `row` by `column` (keys missing find the first
+    /// row or column).
+    fn words(&self, row: u32, column: u32) -> (u32, u32) {
+        let r = self.rows.iter().position(|&k| k == row).unwrap_or(0);
+        let c = self.columns.iter().position(|&k| k == column).unwrap_or(0);
+        self.cells
+            .get(r * self.columns.len() + c)
+            .copied()
+            .unwrap_or((0, 0))
+    }
+
+    /// The sound table's cue for two things of `SoundKey`s `a` and `b`
+    /// meeting, `damaging` when the damage table's cell for the two is
+    /// over 0. From the 360 code (0x8235E850 -> 0x82398958): the cell
+    /// for `a`, `b`, else (both its words 0) for `b`, `a`; its first word
+    /// where the second is 0 or the meeting is damaging, else its second;
+    /// `None` where that is 0.
+    pub fn contact_cue(&self, a: u32, b: u32, damaging: bool) -> Option<u32> {
+        let (mut first, mut second) = self.words(a, b);
+        if first == 0 && second == 0 {
+            (first, second) = self.words(b, a);
+        }
+        let cue = if first != 0 && (second == 0 || damaging) {
+            first
+        } else {
+            second
+        };
+        (cue != 0).then_some(cue)
+    }
+}
+
+/// How loud a contact's cue plays (of its usual) for `closing` (m/s,
+/// the contact's closing speed): `closing / (closing + 5)`. From the 360
+/// code: 0x8235E798 plays a contact at 1 - 5 / (x + 5) (0x820BAEE8 1.0,
+/// 0x820BAF84 5.0), x the collision event's closing speed (its +0x38, the
+/// contacts' summed closing speed, 0x82162BB8).
+pub fn contact_level(closing: f32) -> f32 {
+    let x = closing.max(0.0);
+    x / (x + CONTACT_SOFTNESS)
+}
+
+/// The closing speed (m/s) at which a contact plays at half: 0x820BAF84.
+pub const CONTACT_SOFTNESS: f32 = 5.0;
+
+/// How many contacts are heard a frame: the 360's sound pump keeps the
+/// three of the most mass between them (0x82361CE8, three slots, the
+/// least replaced by one of more).
+pub const CONTACTS_HEARD: usize = 3;
+
 /// The damage table's asset type.
 pub const DAMAGE_TABLE_TYPE: u32 = 0xde98_2d61;
 /// The damage table's asset name.
@@ -1300,6 +1588,28 @@ impl DamageTable {
         let r = self.rows.iter().position(|&k| k == target)?;
         let c = self.columns.iter().position(|&k| k == damage)?;
         self.cells.get(r * self.columns.len() + c).copied()
+    }
+
+    /// A table of `rows` (target keys) by `columns` (damage keys), its
+    /// `cells` row by row (for tests and tools).
+    pub fn from_cells(rows: Vec<u32>, columns: Vec<u32>, cells: Vec<f32>) -> Self {
+        Self {
+            rows,
+            columns,
+            cells,
+        }
+    }
+
+    /// As [`scale`](Self::scale), as the 360's area damage looks it up
+    /// (0x823987D0): a key the table lacks finds its first row or column
+    /// (0 for an empty table).
+    pub fn cell(&self, target: u32, damage: u32) -> f32 {
+        let r = self.rows.iter().position(|&k| k == target).unwrap_or(0);
+        let c = self.columns.iter().position(|&k| k == damage).unwrap_or(0);
+        self.cells
+            .get(r * self.columns.len() + c)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Its targets' keys (rows) and its damage kinds' keys (columns).
@@ -1348,6 +1658,9 @@ pub struct TankCamera {
     /// `MaxPitch`).
     pub pitch: f32,
     pub pitch_range: (f32, f32),
+    /// How the right stick turns it ([`crate::pad_camera::TankLook`]):
+    /// `YawSpeed`, `PitchSpeed` and the input inertias.
+    pub look: Option<crate::pad_camera::TankLookTuning>,
 }
 
 /// A main gun: the weapon its `PhysicalLink` mounts, the ammunition that
@@ -1565,6 +1878,45 @@ pub fn human_motion(db: &Layer<'_>) -> HashMap<u32, crate::on_foot::HumanMotion>
         .collect()
 }
 
+/// Every person template's whole `_HumanPhysics` record
+/// ([`crate::on_foot::HumanPhysics`], all 33 fields), by id; a field the
+/// record lacks keeps the program's default.
+pub fn human_physics(db: &Layer<'_>) -> HashMap<u32, crate::on_foot::HumanPhysics> {
+    use crate::on_foot::{HUMAN_PHYSICS, HumanPhysics};
+    let physics = Table::new(db, "_HumanPhysics");
+    physics
+        .records
+        .keys()
+        .filter_map(|&id| {
+            let record = physics.of_template(id).first()?;
+            let mut p = HumanPhysics::default();
+            for (v, (name, _)) in p.values.iter_mut().zip(HUMAN_PHYSICS) {
+                if let Some(x) = physics.float(record, name_hash(name)) {
+                    *v = x;
+                }
+            }
+            Some((id, p))
+        })
+        .collect()
+}
+
+/// Every person template's `_HumanPhysics` `TossGetupSeconds` (+0x80; 3.0
+/// on every human template, PC data), by id: how long someone thrown off
+/// a vehicle lies before getting up (0x822A1B70's toss, through
+/// [`crate::melee::knockdown_seconds`]).
+pub fn toss_getup_seconds(db: &Layer<'_>) -> HashMap<u32, f32> {
+    let physics = Table::new(db, "_HumanPhysics");
+    let field = name_hash("TossGetupSeconds");
+    physics
+        .records
+        .keys()
+        .filter_map(|&id| {
+            let record = physics.of_template(id).first()?;
+            Some((id, physics.float(record, field)?))
+        })
+        .collect()
+}
+
 /// `_HumanPhysics`'s swimming speeds, m/s: `SwimWalkSpeed`,
 /// `SwimJogSpeed`, `SwimRunSpeed` and `SwimSprintSpeed` (field names from
 /// the exe's reflection registration of `_HumanPhysics`, 0x823EAE98,
@@ -1594,6 +1946,29 @@ pub fn human_swim_speeds(db: &Layer<'_>) -> HashMap<u32, [f32; 4]> {
         .collect()
 }
 
+/// Every person template's `_HumanPhysics` `CarryWalkSpeed` and
+/// `CarryJogSpeed`, m/s, by id, where both are given and above 0 (the
+/// paces its locomotion node picks the carry gaits by,
+/// [`crate::blend::carry_gait`]).
+pub fn human_carry_paces(db: &Layer<'_>) -> HashMap<u32, [f32; 2]> {
+    let physics = Table::new(db, "_HumanPhysics");
+    let fields = [name_hash("CarryWalkSpeed"), name_hash("CarryJogSpeed")];
+    physics
+        .records
+        .keys()
+        .filter_map(|&id| {
+            let record = physics.of_template(id).first()?;
+            let mut out = [0.0; 2];
+            for (o, field) in out.iter_mut().zip(fields) {
+                *o = f32::from_bits(physics.word(record, field)?);
+            }
+            out.iter()
+                .all(|v| v.is_normal() && *v > 0.0)
+                .then_some((id, out))
+        })
+        .collect()
+}
+
 /// Every person template's `HumanAnimationSet`: its `Gender` and
 /// `CharacterName` (name hashes: Mattias's `Hero` and `mattias`), which
 /// pick the character's rows of the on-foot animation table
@@ -1605,6 +1980,82 @@ pub fn human_animation_sets(db: &Layer<'_>) -> HashMap<u32, (u32, u32)> {
         .filter_map(|t| {
             let r = sets.of_template(t).first()?;
             Some((t, (sets.word(r, gender)?, sets.word(r, name)?)))
+        })
+        .collect()
+}
+
+/// Each person template's face rig, by id: its `HumanAnimationSystem`
+/// record's `facefxactor` word, the name hash of a `facefxactor` asset
+/// ([`m2_assets::facefx::ACTOR_TYPE`]). Templates naming none (0) are left
+/// out. From the 360 code: `Animation.BindFaceAnimSet` (0x82315CF8) reads
+/// the person's record (store 0x83652B9C) +8 as that asset's name and
+/// looks it up with type 0x1CF649BB; that the record's word is this field
+/// is from samples (the field holds hashes of the rigs' asset names).
+/// Each item template's camera modifier, by id: its
+/// `HumanCameraModifier` `RotationSpeed` category and `YawSpeed`, which
+/// pick its camera row ([`crate::pad_camera::camera_row`]). From samples:
+/// every weapon's category is 3, its yaw speed 0.35 (the RPG) to 1.5 (the
+/// pistols).
+/// Each template's turret camera, by id: its first `CameraTurret`
+/// record's speeds, limits and inertias (an emplaced gun's, a gunner
+/// seat's; [`crate::pad_camera::TurretLook`]).
+pub fn turret_cameras(db: &Layer<'_>) -> HashMap<u32, crate::pad_camera::TurretLookTuning> {
+    let table = Table::new(db, "CameraTurret");
+    table
+        .templates()
+        .filter_map(|t| Some((t, turret_look(&table, table.of_template(t).first()?)?)))
+        .collect()
+}
+
+/// A `CameraTurret` record's look ([`crate::pad_camera::TurretLookTuning`]).
+fn turret_look(table: &Table<'_>, r: &[u8]) -> Option<crate::pad_camera::TurretLookTuning> {
+    let f = |n: &str| table.float(r, name_hash(n));
+    let (yaw_in, pitch_in) = (f("YawInputInertia")?, f("PitchInputInertia")?);
+    Some(crate::pad_camera::TurretLookTuning {
+        yaw_speed: f("YawSpeed")?,
+        pitch_speed: f("PitchSpeed")?,
+        yaw: (f("YawMin")?, f("YawMax")?),
+        pitch: (f("PitchMin")?, f("PitchMax")?),
+        yaw_keep: [yaw_in, yaw_in, f("YawNoInputInertia")?],
+        pitch_keep: [pitch_in, pitch_in, f("PitchNoInputInertia")?],
+    })
+}
+
+/// Each item template's `HumanCameraModifier`: its `RotationSpeed`
+/// category and `YawSpeed` ([`crate::pad_camera::camera_row`]), and the
+/// aim-assist set it picks ([`crate::aim_assist::pick`]; set 0 when the
+/// record has no `AimAssist`).
+pub fn camera_modifiers(db: &Layer<'_>) -> HashMap<u32, (u32, f32, usize)> {
+    let table = Table::new(db, "HumanCameraModifier");
+    let (category, yaw) = (name_hash("RotationSpeed"), name_hash("YawSpeed"));
+    let assist = name_hash("AimAssist");
+    let close = name_hash("HorizontalAimAssistClose");
+    let far = name_hash("HorizontalAimAssistFar");
+    table
+        .templates()
+        .filter_map(|t| {
+            let r = table.of_template(t).first()?;
+            let set = match (
+                table.word(r, assist),
+                table.float(r, close),
+                table.float(r, far),
+            ) {
+                (Some(a), Some(c), Some(f)) => crate::aim_assist::pick(a, c, f),
+                _ => 0,
+            };
+            Some((t, (table.word(r, category)?, table.float(r, yaw)?, set)))
+        })
+        .collect()
+}
+
+pub fn face_actors(db: &Layer<'_>) -> HashMap<u32, u32> {
+    let systems = Table::new(db, "HumanAnimationSystem");
+    let field = name_hash("facefxactor");
+    systems
+        .templates()
+        .filter_map(|t| {
+            let r = systems.of_template(t).first()?;
+            Some((t, systems.word(r, field).filter(|&h| h != 0)?))
         })
         .collect()
 }
@@ -1645,6 +2096,17 @@ pub struct HandGun {
     pub hint: Option<crate::weapons::FireHint>,
     /// Rounds a shot (`iBulletsPerShot`: the shotgun's 10, else 1).
     pub pellets: u32,
+    /// `MaxAimAngleAi`, radians (15 degrees when the record gives none):
+    /// how far off a soldier's facing he fires it
+    /// ([`crate::weapons::ai_hand_arc`]).
+    pub aim_ai: f32,
+    /// How fast its round flies fired by a soldier, m/s: the round's
+    /// `ControllerVelocity` `Velocity` times `HumanBoost`, no
+    /// `MaxVelocity` cap ([`crate::weapons::person_speed`]); 0 where the
+    /// round gives none.
+    pub speed: f32,
+    /// Its round's `GravityScale` (0: it flies straight).
+    pub fall: f32,
 }
 
 impl HandGun {
@@ -1661,6 +2123,9 @@ impl HandGun {
             damage_key: w.ammo.key,
             hint: w.hint,
             pellets: w.pellets,
+            aim_ai: w.aim_ai,
+            speed: crate::weapons::person_speed(w.ammo.velocity, w.ammo.human_boost),
+            fall: w.ammo.gravity,
         }
     }
 }
@@ -1671,6 +2136,7 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
     let physics = Table::new(db, "ProjectilePhysics");
     let key = Table::new(db, "DamageKey");
     let hint = Table::new(db, "WeaponHint");
+    let velocity = Table::new(db, "ControllerVelocity");
     let models = db.hashes("ModelName");
     weapon
         .templates()
@@ -1700,6 +2166,19 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
                         .word(r, name_hash("iBulletsPerShot"))
                         .map_or(1, |c| c & 0xff)
                         .max(1),
+                    aim_ai: weapon
+                        .float(r, name_hash("MaxAimAngleAi"))
+                        .unwrap_or(15.0)
+                        .to_radians(),
+                    speed: velocity.of_template(ammo).first().map_or(0.0, |&v| {
+                        crate::weapons::person_speed(
+                            velocity.float(v, name_hash("Velocity")).unwrap_or(0.0),
+                            velocity
+                                .float(v, crate::weapons::HUMAN_BOOST)
+                                .unwrap_or(1.0),
+                        )
+                    }),
+                    fall: physics.get(ammo, "GravityScale").unwrap_or(0.0),
                 },
             ))
         })
@@ -1728,6 +2207,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
     let car = Table::new(db, "_CarPhysicsV2");
     // A boat's, if it names them as the others do.
     let boat = Table::new(db, "_BoatPhysics");
+    let disguise = Table::new(db, "VehicleDisguiseScale");
     let turret = Table::new(db, "Turret");
     let camera = Table::new(db, "CameraTank");
     let links = Table::new(db, "PhysicalLink");
@@ -1735,12 +2215,15 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
     let hint = Table::new(db, "ObjectHint");
     let stimulus = Table::new(db, "Stimulus");
     let fudge = Table::new(db, "ExplosionFudge");
+    let scaler = Table::new(db, "PhysicsPropertyGravityScaler");
     let tick = Table::new(db, "TickDamage");
     let modifier = Table::new(db, "ModifierKey");
     let heli = Table::new(db, "_HelicopterPhysics");
     let heli_ai = Table::new(db, "_HelicopterPhysicsAi");
     let pilot = Table::new(db, "AiHelicopter");
     let heli_camera = Table::new(db, "CameraHelicopter");
+    let car_link = Table::new(db, "CameraCarPresetLink");
+    let car_preset = Table::new(db, "CameraCarPreset");
     let guns = Guns {
         weapon: Table::new(db, "WeaponProjectileBase"),
         effects: Table::new(db, "WeaponEffects"),
@@ -1786,6 +2269,11 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                 audibility: stimulus.get(id, "Audibility"),
                 blast_scale: fudge.number(id, BLAST_SCALE),
                 burns_below: tick.number(id, BURNS_BELOW),
+                gravity_scale: scaler
+                    .of_template(id)
+                    .first()
+                    .and_then(|r| scaler.float(r, name_hash("Scale")))
+                    .filter(|s| s.is_finite()),
                 // The whole vehicle's key: its record with no `Name` (the
                 // named ones are parts).
                 rounds: whole_key(&modifier, id).and_then(|key| damage?.rounds(key)),
@@ -1828,6 +2316,18 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                             camera.float(r, name_hash("MinPitch"))?,
                             camera.float(r, name_hash("MaxPitch"))?,
                         ),
+                        look: (|| {
+                            let f = |n: &str| camera.float(r, name_hash(n));
+                            Some(crate::pad_camera::TankLookTuning {
+                                yaw_speed: f("YawSpeed")?,
+                                pitch_speed: f("PitchSpeed")?,
+                                keep: [
+                                    f("InputInertiaDefault")?,
+                                    f("InputInertiaDifferentSign")?,
+                                    f("InputInertiaNoInput")?,
+                                ],
+                            })
+                        })(),
                     })
                 })(),
                 // Its main gun: of the weapons it mounts, the slowest to
@@ -1858,6 +2358,8 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         ],
                         reverse: f("GearRatioReverse")?,
                         radius: f("RearWheelRadius")?,
+                        front_radius: f("FrontWheelRadius")
+                            .unwrap_or(EngineTuning::DEFAULT.front_radius),
                         torque_at: (f("TorqueFactorAtMinRPM")?, f("TorqueFactorAtMaxRPM")?),
                         reverse_speed: f("ReverseMaxSpeed")? / 3.6,
                         slip: f("GearSlipRPM")
@@ -1870,6 +2372,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                     (e.torque > 0.0
                         && e.primary > 0.0
                         && e.radius > 0.05
+                        && e.front_radius > 0.05
                         && e.gears[0] > 0.0
                         && e.rpm.0 < e.rpm.1
                         && e.rpm.1 < e.rpm.2)
@@ -1922,6 +2425,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         ),
                         extra: f("ExtraInvisibleSpringLength", d.extra).max(0.0),
                         gravity_factor: f("GravityFactor", d.gravity_factor),
+                        radius: length("FrontWheelRadius", "RearWheelRadius", d.radius),
                     })
                 })(),
                 tyres: (|| {
@@ -2057,6 +2561,15 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                                     g("AngDampYaw", d.ang_damp[2]),
                                 ],
                                 engine_inertia: g("EngineInertia", d.engine_inertia),
+                                samples: {
+                                    let n = |name: &str, d: u32| {
+                                        boat.word(r, name_hash(name)).unwrap_or(d)
+                                    };
+                                    (
+                                        n("NumSamplesPerSpringX", d.samples.0),
+                                        n("NumSamplesPerSpringZ", d.samples.1),
+                                    )
+                                },
                             }
                         },
                     };
@@ -2074,6 +2587,17 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         centre_of_mass: car
                             .vector(r, name_hash("CenterOfMassOffset"))
                             .unwrap_or([0.0; 3]),
+                    })
+                })(),
+                pit: (|| {
+                    let r = *car.of_template(id).first()?;
+                    let d = PitTuning::DEFAULT;
+                    let f = |name, default| car.float(r, name_hash(name)).unwrap_or(default);
+                    Some(PitTuning {
+                        attack: f("PitAttack", d.attack),
+                        defence: f("PitDefence", d.defence),
+                        near: f("PitNearWheelFrictionMulit", d.near),
+                        far: f("PitFarWheelFrictionMulit", d.far),
                     })
                 })(),
                 bike: (|| {
@@ -2113,6 +2637,14 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                     };
                     b.balances().then_some(b)
                 })(),
+                disguise: disguise.of_template(id).first().map(|r| {
+                    let d = crate::vehicle_disguise::DisguiseScale::default();
+                    crate::vehicle_disguise::DisguiseScale {
+                        radius: disguise.float(r, 0xDAAE_14B4).unwrap_or(d.radius),
+                        fill: disguise.float(r, 0x260F_FA47).unwrap_or(d.fill),
+                        drain: disguise.float(r, 0xF550_BFA1).unwrap_or(d.drain),
+                    }
+                }),
                 chase: (|| {
                     let records = heli_camera.of_template(id);
                     let seat = name_hash("SeatName");
@@ -2124,6 +2656,55 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         heli_camera.float(r, CHASE_DISTANCE)?,
                         heli_camera.float(r, name_hash("DefaultPitch"))?,
                     ))
+                })(),
+                heli_camera: (|| {
+                    let records = heli_camera.of_template(id);
+                    let seat = name_hash("SeatName");
+                    let r = records
+                        .iter()
+                        .find(|r| heli_camera.word(r, seat) == Some(name_hash("seat_driver")))
+                        .or(records.first())?;
+                    let f = |n: &str| heli_camera.float(r, name_hash(n));
+                    let input = f("PitchInputInertia")?;
+                    Some(crate::pad_camera::HeliLookTuning {
+                        pitch_speed: f("PitchSpeed")?,
+                        pitch: (f("MinPitch")?, f("MaxPitch")?),
+                        cushion: f("PitchLimitCushion")?,
+                        keep: [input, input, f("PitchNoInputInertia")?],
+                        yaw_lag: f("YawLag")?,
+                        roll_amp: f("RollAmp")?,
+                        roll_lag: f("RollLag")?,
+                        pitch_amp: f("PitchAmp")?,
+                        pitch_lag: f("PitchLag")?,
+                    })
+                })(),
+                car_camera: (|| {
+                    // The driver's seat's link, else its first; its
+                    // preset's template's record (0x8243EAC0).
+                    let links = car_link.of_template(id);
+                    let seat = name_hash("SeatName");
+                    let link = links
+                        .iter()
+                        .find(|r| car_link.word(r, seat) == Some(name_hash("seat_driver")))
+                        .or(links.first())?;
+                    let preset = car_link.word(link, name_hash("PresetTemplate"))?;
+                    let r = car_preset.of_template(preset).first()?;
+                    let f = |n: &str| car_preset.float(r, name_hash(n));
+                    Some(crate::pad_camera::CarPreset {
+                        yaw_reset_time: f("YawResetTime")?,
+                        default_pitch: f("DefaultPitch")?,
+                        spring_strength: f("SpringStrength")?,
+                        spring_dampening: f("SpringDampening")?,
+                        first_person: (|| {
+                            let v = |n: &str| car_preset.vector(r, name_hash(n));
+                            Some(crate::pad_camera::FirstPerson {
+                                offset: v("FirstPersonOffset")?,
+                                pitch: f("FirstPersonPitch")?,
+                                reverse_offset: v("FirstPersonReverseOffset")?,
+                                reverse_pitch: f("FirstPersonReversePitch")?,
+                            })
+                        })(),
+                    })
                 })(),
             };
             (id, t)
@@ -2215,7 +2796,127 @@ pub fn cover_hints(db: &Layer<'_>) -> HashMap<u32, Vec<crate::ai_cover::Hint>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_key_table_finds_its_cell_and_either_way_round() {
+        // Two rows, two columns, two words a cell, as the asset lays it out.
+        let mut d = vec![0u8; 0x48];
+        for w in [2u32, 2, 0xa, 0xb, 0xc, 0xd, 1, 0, 2, 0, 0, 0, 4, 0] {
+            d.extend(w.to_le_bytes());
+        }
+        let t = KeyTable::parse(&d).unwrap();
+        assert_eq!(t.get(0xa, 0xc), Some(1));
+        assert_eq!(t.get(0xa, 0xd), Some(2));
+        assert_eq!(t.get(0xb, 0xc), None, "0 is none");
+        assert_eq!(t.get(0xb, 0xd), Some(4));
+        // A key it lacks finds the first row or column.
+        assert_eq!(t.get(0x99, 0xd), Some(2));
+        // Either way round: one way, else the other.
+        assert_eq!(t.either(0xb, 0xd), Some(4));
+        assert_eq!(
+            t.either(0xd, 0xb),
+            Some(1),
+            "neither key there: the first row and column"
+        );
+    }
+
     use super::*;
+
+    // The PIT manoeuvre's grip (0x8219BDC8): just after a strike the far
+    // axle's friction is its gain (0 by default), after 0.5 s
+    // (1 - 0.5)^3 = 0.125 of normal, after 1 s normal.
+    #[test]
+    fn a_struck_cars_grip_comes_back_along_a_cubic_over_a_second() {
+        let d = PitTuning::DEFAULT;
+        assert_eq!(d.grip(1.0, true), [0.0, 0.0]);
+        let half = d.grip(0.5, false);
+        assert!((half[0] - 0.125).abs() < 1e-6 && (half[1] - 0.125).abs() < 1e-6);
+        assert_eq!(d.grip(0.0, true), [1.0, 1.0]);
+        // The struck end takes the near gain, the other the far.
+        let p = PitTuning {
+            near: 0.5,
+            far: 0.2,
+            ..d
+        };
+        assert_eq!(p.grip(1.0, true), [0.5, 0.2]);
+        assert_eq!(p.grip(1.0, false), [0.2, 0.5]);
+        // The engine's push is held until 1e-4 s is left.
+        assert!(!PitTuning::pushes(0.001) && PitTuning::pushes(1e-4));
+    }
+
+    // The hit test (0x8219B2E8): over 20 km/h and closing.
+    #[test]
+    fn a_car_strikes_another_only_over_20_kmh_and_closing() {
+        let d = PitTuning::DEFAULT;
+        let still = [0.0; 3];
+        assert!(d.strikes([0.0, 0.0, 5.6], Some(1.0), still));
+        assert!(
+            !d.strikes([0.0, 0.0, 5.5], Some(1.0), still),
+            "under 20 km/h"
+        );
+        // Side by side at the same speed it isn't closing.
+        assert!(!d.strikes([0.0, 0.0, 10.0], Some(1.0), [0.0, 0.0, 10.0]));
+        assert!(d.strikes([0.0, 0.0, 10.0], Some(1.0), [0.0, 0.0, 9.0]));
+        // A target with no car's drive (-1), or a negative attack or
+        // defence, is never struck.
+        assert!(!d.strikes([0.0, 0.0, 10.0], None, still));
+        let meek = PitTuning { attack: -1.0, ..d };
+        assert!(!meek.strikes([0.0, 0.0, 10.0], Some(1.0), still));
+        // A defence of 0 counts only the striker's own speed.
+        assert!(d.strikes([0.0, 0.0, 10.0], Some(0.0), [0.0, 0.0, 20.0]));
+    }
+
+    // The area damage's lookup (0x823987D0): a key the table lacks finds
+    // the first row or column.
+    #[test]
+    fn a_missing_key_finds_the_first_row_or_column() {
+        let t = DamageTable {
+            rows: vec![1, 2],
+            columns: vec![10, 20],
+            cells: vec![0.0, 0.5, 0.7, 0.25],
+        };
+        assert_eq!(t.cell(2, 20), 0.25);
+        assert_eq!(t.cell(2, 99), 0.7);
+        assert_eq!(t.cell(99, 20), 0.5);
+        assert_eq!(t.scale(2, 99), None);
+    }
+
+    /// A sound table of rows and columns keys 1 and 2: 1 x 2 has both
+    /// words (0xa, 0xb), 2 x 1 has only a second (0, 0xc), 2 x 2 only a
+    /// first (0xd, 0), 1 x 1 none.
+    fn contact_table() -> KeyTable {
+        let mut d = vec![0u8; 0x50];
+        d[0x48..0x4c].copy_from_slice(&2u32.to_le_bytes());
+        d[0x4c..0x50].copy_from_slice(&2u32.to_le_bytes());
+        for w in [1u32, 2, 1, 2, 0, 0, 0xa, 0xb, 0, 0xc, 0xd, 0] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        KeyTable::parse(&d).expect("a table")
+    }
+
+    #[test]
+    fn a_contact_is_heard_by_the_cells_first_word_if_damaging_else_its_second() {
+        let t = contact_table();
+        assert_eq!(t.contact_cue(1, 2, true), Some(0xa));
+        assert_eq!(t.contact_cue(1, 2, false), Some(0xb));
+        // Only a second word: it, damaging or not.
+        assert_eq!(t.contact_cue(2, 1, true), Some(0xc));
+        // Only a first word: it either way.
+        assert_eq!(t.contact_cue(2, 2, false), Some(0xd));
+        // An empty cell looks the other way round: 1 x 1 is its own
+        // other way, so none.
+        assert_eq!(t.contact_cue(1, 1, true), None);
+        // A key the table lacks finds the first row (1).
+        assert_eq!(t.contact_cue(9, 2, false), Some(0xb));
+    }
+
+    #[test]
+    fn a_contact_plays_louder_the_faster_it_closes() {
+        assert_eq!(contact_level(0.0), 0.0);
+        assert_eq!(contact_level(5.0), 0.5);
+        assert!((contact_level(15.0) - 0.75).abs() < 1e-6);
+        assert_eq!(contact_level(-1.0), 0.0);
+    }
 
     // The field names hash to the keys the AMX-30's components use.
     #[test]
@@ -2352,6 +3053,7 @@ mod tests {
             gears: [4.0, 3.1, 2.4, 2.0, 1.5],
             reverse: 3.7,
             radius: 0.39,
+            front_radius: 0.39,
             torque_at: (0.8, 1.0),
             reverse_speed: 55.0 / 3.6,
             slip: 1000.0,
@@ -2603,4 +3305,41 @@ mod tests {
         );
         close(b.slowing(false, 20.0, 0.0, 0.0, 1.0, 0.0), 1.5);
     }
+}
+
+/// One of a car's `_CarWheel` records: the node its wheel is at and whether
+/// it is on the back axle. The 360 code builds a car's wheels from these
+/// alone (0x8219B5A0 walks the object's wheel store 0x83651D2C, one wheel
+/// each through 0x8219EF90): the spring top is that node's place raised by
+/// its axle's squeeze length, and the record's +0x10 picks the axle (0 the
+/// front's fields, else the back's). A trailer's front "wheels" are its
+/// landing legs, its second axle no wheel at all (Xenia wheels2: the Fuel
+/// Trailer's two legs' springs at -0.28 m long at contact, its one axle's at
+/// 0.32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarWheel {
+    /// The node's name hash (field 0xF0AD2D6E, +0x0).
+    pub node: u32,
+    /// On the back axle (field 0xFA8F0BBF, +0x10, not 0).
+    pub back: bool,
+}
+
+/// Every template's `_CarWheel` records, by template id, in record order.
+pub fn car_wheels(db: &Layer<'_>) -> HashMap<u32, Vec<CarWheel>> {
+    let t = Table::new(db, "_CarWheel");
+    t.templates()
+        .map(|id| {
+            let wheels = t
+                .of_template(id)
+                .iter()
+                .filter_map(|r| {
+                    Some(CarWheel {
+                        node: t.word(r, 0xf0ad_2d6e)?,
+                        back: t.word(r, 0xfa8f_0bbf)? != 0,
+                    })
+                })
+                .collect();
+            (id, wheels)
+        })
+        .collect()
 }
