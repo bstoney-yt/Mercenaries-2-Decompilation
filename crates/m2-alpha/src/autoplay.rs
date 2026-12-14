@@ -1352,6 +1352,9 @@ pub struct Autoplay {
     /// Spots for a clear line she gave up on; after [`LASER_TRIES`] she
     /// calls from where she is (the laser is held only while it lands).
     laser_failed: u32,
+    /// What the scripts score that her laser found no line to from within
+    /// her bounds: not struck again ([`strike_knot`] passes it over).
+    unlased: Vec<u32>,
     /// Seconds one following her has been left behind.
     left_behind: f32,
     /// When a driven vehicle's fall was last logged, seconds ([`Self::watch_fall`]).
@@ -2317,8 +2320,16 @@ impl Autoplay {
         // on PmcJob001's targets for 600 s instead of taking it again).
         if self.on_offer.is_empty()
             && self.strike_scored(game)
-            && let Some((target, at, n)) =
-                strike_knot(&self.death_watched, &self.keep, game.focus())
+            && let Some((target, at, n)) = strike_knot(
+                &self
+                    .death_watched
+                    .iter()
+                    .filter(|(g, _)| !self.unlased.contains(g))
+                    .copied()
+                    .collect::<Vec<_>>(),
+                &self.keep,
+                game.focus(),
+            )
         {
             return Some((
                 Goal::Blast { target, at },
@@ -5257,6 +5268,28 @@ impl Autoplay {
                             self.clock, self.laser_failed
                         );
                     }
+                }
+                // Nowhere to see one of the scripts' scored things from
+                // (#1400's PmcCon018 check: lased as it stood, her laser
+                // marked the roof's own edge 5 m off, the strike counted
+                // and hurt her, and the points fell short): another of
+                // them instead, the tries begun again.
+                if !lands
+                    && self.laser_failed >= LASER_TRIES
+                    && let Some(Goal::Blast { target, .. }) = self.goal
+                    && self.death_watched.iter().any(|(g, _)| *g == target)
+                {
+                    eprintln!(
+                        "autoplay {:.1} s: no line for the laser to {target:#x} from within her bounds: another of what the scripts score",
+                        self.clock
+                    );
+                    self.unlased.push(target);
+                    self.laser_failed = 0;
+                    self.laser_off = 0.0;
+                    self.laser_spot = None;
+                    self.tried.clear();
+                    self.goal = None;
+                    return intent;
                 }
                 let lands = lands || self.laser_failed >= LASER_TRIES;
                 if !lands
