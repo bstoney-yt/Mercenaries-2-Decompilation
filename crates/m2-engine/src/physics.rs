@@ -114,7 +114,8 @@ fn insert_collider(
 /// model's shapes on layers the ragdoll's layer does not meet
 /// ([`collision_layers::meets_ragdolls`]; [`CollisionShape::off_ragdoll`]).
 ///
-/// And a winch cable's link meets the ground one way only: pushed up out
+/// And, for a helicopter an AI flies (a delivery's), a winch cable's
+/// link meets the ground one way only: pushed up out
 /// of it, never down under it, so a link the hook dragged under a terrain
 /// cell (its helicopter set down with the hook at the ground) rises back
 /// through it when the cable is pulled up. Invented: the 360 puts links on
@@ -122,7 +123,7 @@ fn insert_collider(
 /// traced; a helicopter in VzaCon001 (#1363, 2026-12-13) sat with its
 /// links held under the ground and could not climb with its load.
 ///
-/// Likewise the ground never pushes a helicopter's body down: one whose
+/// Likewise the ground never pushes such a helicopter's body down: one whose
 /// box (its rotor's span) has an edge under a bank rises out of it rather
 /// than being held there (invented, the same VzaCon001 helicopter set
 /// down against a slope, an edge 0.7 m under it, could not climb at full
@@ -5273,10 +5274,15 @@ impl Physics {
         self.sweep_fast_movers(dt);
         self.part("physics: fast movers swept", mark);
         let mark = std::time::Instant::now();
-        let links = self.cable_link_colliders();
-        let rotors: Vec<r::ColliderHandle> = (self.vehicles.iter().flatten())
-            .filter(|v| v.rotor.is_some())
-            .filter_map(|v| self.world.bodies.get(v.controller.chassis))
+        // Only AI pilots' helicopters and their cables (the player's flies
+        // and lands as before; the rule is invented).
+        let ai_helis: Vec<r::RigidBodyHandle> = (self.vehicles.iter().flatten())
+            .filter(|v| v.rotor.as_ref().is_some_and(|r| r.ai))
+            .map(|v| v.controller.chassis)
+            .collect();
+        let links = self.cable_link_colliders(&ai_helis);
+        let rotors: Vec<r::ColliderHandle> = (ai_helis.iter())
+            .filter_map(|&h| self.world.bodies.get(h))
             .flat_map(|b| b.colliders().iter().copied())
             .collect();
         self.world.step_with_events(

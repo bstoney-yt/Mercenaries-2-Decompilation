@@ -233,9 +233,14 @@ impl Physics {
         self.cable(id).map_or(0, |c| c.links.len())
     }
 
-    /// Every cable link's collider ([`HavokFriction`]'s one-way ground).
-    pub(super) fn cable_link_colliders(&self) -> Vec<r::ColliderHandle> {
+    /// The colliders of the links of every cable hung from one of
+    /// `helis` (bodies; [`HavokFriction`]'s one-way ground).
+    pub(super) fn cable_link_colliders(
+        &self,
+        helis: &[r::RigidBodyHandle],
+    ) -> Vec<r::ColliderHandle> {
         (self.cables.iter().flatten())
+            .filter(|c| helis.contains(&c.heli))
             .flat_map(|c| &c.links)
             .filter_map(|&h| self.world.bodies.get(h))
             .flat_map(|b| b.colliders().iter().copied())

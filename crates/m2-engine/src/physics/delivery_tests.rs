@@ -345,11 +345,10 @@ fn a_pilots_sweep_passes_what_it_starts_inside() {
     );
 }
 
-// A link dragged under the ground rises back up through it (invented,
-// #1363: a landed helicopter's hook at the ground left its links held
-// under it, its load with them).
-#[test]
-fn a_cable_link_under_the_ground_rises_through_it() {
+/// A helicopter (`ai` flying it or the player) at full lift for 4 s with
+/// its winch half a metre under its belly, its cable starting in a thin
+/// slab of ground: its height and its hook's.
+fn lift_from_under(ai: bool) -> (f32, Vec3) {
     let mut p = Physics::new();
     p.add_static(
         StaticKey::Cell(1),
@@ -359,9 +358,8 @@ fn a_cable_link_under_the_ground_rises_through_it() {
     );
     let spec = alouette();
     let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, 0.5, 0.0), Quat::IDENTITY);
-    p.set_ai_pilot(heli, true);
+    p.set_ai_pilot(heli, ai);
     p.start_rotor(heli);
-    // Its winch half a metre under its belly: the cable starts in the slab.
     let cable = p
         .add_cable(heli, Vec3::new(0.0, -0.55, 0.0), LINK_RADIUS, LINK_MASS)
         .unwrap();
@@ -377,6 +375,22 @@ fn a_cable_link_under_the_ground_rises_through_it() {
         p.step(DT);
     }
     let y = p.vehicle_transform(heli).unwrap().w_axis.y;
-    let hook = p.cable_hook(cable).unwrap();
+    (y, p.cable_hook(cable).unwrap())
+}
+
+// An AI's link dragged under the ground rises back up through it
+// (invented, #1363: a landed delivery helicopter's hook at the ground left
+// its links held under it, its load with them).
+#[test]
+fn an_ai_helicopters_cable_link_under_the_ground_rises_through_it() {
+    let (y, hook) = lift_from_under(true);
     assert!(y > 5.0 && hook.y > 2.0, "held at {y}, hook {hook}");
+}
+
+// The player's helicopter and cable keep the ground's ordinary contact:
+// the one-way rule is the AI's alone.
+#[test]
+fn the_players_helicopter_keeps_ordinary_ground_contact() {
+    let (y, hook) = lift_from_under(false);
+    assert!(hook.y < 0.0, "rose to {y}, hook {hook}");
 }
