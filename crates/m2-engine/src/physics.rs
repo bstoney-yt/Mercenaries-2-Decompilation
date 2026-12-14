@@ -3156,6 +3156,16 @@ const RAGDOLL: r::Group = r::Group::GROUP_2;
 /// tumbling, not asleep.
 const DEBRIS: r::Group = r::Group::GROUP_3;
 
+/// The friction of every body of a fake physics prop
+/// ([`Physics::set_debris_fake`]). From the 360 code: an object flagged
+/// fake (+0x132, set by 0x821831B0) with a `_PropPhysics` record has
+/// 0x8218EFC8 call 0x82186498, which sets, on each body in its list,
+/// the record's two mass ratios as properties 0x2008 and 0x2009 and its
+/// friction to 1.0 (0x820BAEE8, through the setter 0x82629DB0), over the
+/// `PHY2` record's own (0.3 on PirCon002's jugs: Xenia cargo3 read 1.0 on
+/// every one).
+pub const FAKE_PROP_FRICTION: f32 = 1.0;
+
 /// The dominance group of a fake physics prop's bodies
 /// ([`Physics::set_debris_fake`]): under every other body's 0.
 const FAKE_DOMINANCE: i8 = -1;
@@ -5887,14 +5897,22 @@ impl Physics {
     /// Inferred: two fake props meet at full mass (both in the group), and
     /// a real body at rest is dominant too, where the 360 asks it to move.
     pub fn set_debris_fake(&mut self, id: DebrisId) {
-        if let Some(b) = self
-            .debris
-            .get(id.0)
-            .copied()
-            .flatten()
-            .and_then(|h| self.world.bodies.get_mut(h))
-        {
-            b.set_dominance_group(FAKE_DOMINANCE);
+        let Some(h) = self.debris.get(id.0).copied().flatten() else {
+            return;
+        };
+        let colliders = match self.world.bodies.get_mut(h) {
+            Some(b) => {
+                b.set_dominance_group(FAKE_DOMINANCE);
+                b.colliders().to_vec()
+            }
+            None => return,
+        };
+        // Every body of it slides at the fake prop's friction, whatever
+        // its `PHY2` record gave ([`FAKE_PROP_FRICTION`]).
+        for c in colliders {
+            if let Some(c) = self.world.colliders.get_mut(c) {
+                c.set_friction(FAKE_PROP_FRICTION);
+            }
         }
     }
 
@@ -17715,6 +17733,30 @@ mod tests {
     // fiftieth of its own mass, so it falls on through one a third of its
     // weight as fast as one that met nothing; through a real prop that
     // heavy it loses a quarter of its speed.
+    // 0x82186498: every body of a fake prop slides at 1.0, whatever its
+    // `PHY2` record said (0.3 on PirCon002's jugs, read 1.0 in Xenia); a
+    // real one keeps its record's.
+    #[test]
+    fn a_fake_props_bodies_slide_at_its_friction() {
+        let mut p = Physics::new();
+        let mut piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.15), 2.0);
+        piece.material.friction = 0.3;
+        let friction = |p: &Physics, d: DebrisId| {
+            let h = p.debris[d.0].unwrap();
+            p.world.bodies[h]
+                .colliders()
+                .iter()
+                .map(|&c| p.world.colliders[c].friction())
+                .collect::<Vec<_>>()
+        };
+        let jug = p.add_cargo(&piece, Mat4::IDENTITY);
+        let real = p.add_cargo(&piece, Mat4::from_translation(Vec3::X * 2.0));
+        assert_eq!(friction(&p, jug), vec![0.3]);
+        p.set_debris_fake(jug);
+        assert_eq!(friction(&p, jug), vec![FAKE_PROP_FRICTION]);
+        assert_eq!(friction(&p, real), vec![0.3]);
+    }
+
     #[test]
     fn a_fake_prop_gives_way_to_a_real_body() {
         let run = |fake: bool| {

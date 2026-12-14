@@ -1164,6 +1164,13 @@ impl Props {
         if let Some(&g) = self.gravity_scales.get(&template) {
             physics.set_debris_gravity(piece, g);
         }
+        // A fake physics prop riding as goods is as fake as one standing
+        // (0x8218EFC8 runs for every object flagged fake, wherever it
+        // stands): it gives way to real bodies and slides at
+        // [`m2_engine::physics::FAKE_PROP_FRICTION`].
+        if self.fake_masses.get(&template).is_some_and(|f| f.fake) {
+            physics.set_debris_fake(piece);
+        }
         let loaded = physics
             .vehicle_transform(id)
             .map(|place| place.inverse() * at);
