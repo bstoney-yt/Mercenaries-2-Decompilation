@@ -9649,6 +9649,92 @@ fn spawned_explosives_gone(game: &mut Game, mission: &mut Mission) {
     }
 }
 
+/// Takes the vehicles of a layer going out of the world (`entities`, the
+/// layer's guids) away with it: their bodies out of the physics, the
+/// scripts' guid and the layers' spot off them, and their guids forgotten
+/// by the fleet, so the layer loaded again asks for and gets fresh ones.
+/// How many went.
+///
+/// From the 360 code: `Pg.UnloadLayer` (0x82335DF8) releases the layer's
+/// resource (type 0xE6B81A54, through 0x82336170 mode 1 and 0x8230AD60
+/// to the resource manager's release 0x82846D48), and the layer
+/// resource's unload (vtable 0x820EBE98, slot 0x82422978) frees every
+/// instance record it made. Damage to an object marks its layer's
+/// resource changed (+0x18 bit 0x10, 0x823F8670, called from
+/// `Object.SetHealth` and the damage paths) so `Pg.ReloadLayer` reads it
+/// afresh (0x8230AD60 mode 2) instead of keeping it. A Retry's scripts
+/// unload the contract's layers and load them again, then watch the
+/// layer's truck afresh (`MrxTaskObjectiveEnterVehicle`'s `ObjectDeath`).
+/// Inferred: the instance records' release takes the world objects with
+/// them (the exact call that frees a vehicle's object is not traced).
+///
+/// Before this the game kept the wreck through the reload and reported
+/// it dead to the scripts every step, so the restarted contract's
+/// `ObjectDeath` watcher on it cancelled the contract again at once
+/// (nightly 2026-12-14: OilCon020, PirCon003, PirCon004 cancelled eight
+/// times in a row).
+fn drop_layer_vehicles(game: &mut Game, fleet: &mut Fleet, entities: &[u32]) -> usize {
+    let driving = game.scene.player.as_ref().and_then(|p| p.driving);
+    let gone = layer_vehicles_gone(&mut game.scene.vehicles, driving, entities);
+    if let Some(world) = game.scene.world.as_mut() {
+        for &id in &gone.bodies {
+            world.physics.remove_vehicle(id);
+        }
+    }
+    if gone.hers
+        && let Some(p) = game.scene.player.as_mut()
+    {
+        p.driving = None;
+        p.chase_target = None;
+    }
+    for g in &gone.guids {
+        fleet.requested.remove(g);
+        game.scene.script_owned.remove(g);
+        game.scene.ruins.remove(g);
+        game.scene.mission_crews.remove(g);
+        game.scene.adopt_on_load.remove(g);
+    }
+    gone.count
+}
+
+/// What [`layer_vehicles_gone`] took off the layer's vehicles.
+#[derive(Debug, Default, PartialEq)]
+struct LayerVehiclesGone {
+    /// Their bodies, to take out of the physics.
+    bodies: Vec<m2_engine::VehicleId>,
+    /// The scripts' guids and the layers' entities they were.
+    guids: Vec<u32>,
+    /// Whether she was driving one.
+    hers: bool,
+    count: usize,
+}
+
+/// Detaches the vehicles of the layer whose guids are `entities`: the
+/// scripts' (by guid) and the layers' own (by spot). Each keeps its slot
+/// (the scene's vehicles are kept by index) but loses its body, guid and
+/// spot, so nothing finds, places or reports it again.
+fn layer_vehicles_gone(
+    vehicles: &mut [crate::scene::ParkedVehicle],
+    driving: Option<usize>,
+    entities: &[u32],
+) -> LayerVehiclesGone {
+    let entities: HashSet<u32> = entities.iter().copied().collect();
+    let mut gone = LayerVehiclesGone::default();
+    for (i, v) in vehicles.iter_mut().enumerate() {
+        let of_layer = v.guid.is_some_and(|g| entities.contains(&g))
+            || v.spot.is_some_and(|(e, _, _)| entities.contains(&e));
+        if !of_layer {
+            continue;
+        }
+        gone.bodies.extend(v.id.take());
+        gone.hers |= driving == Some(i);
+        gone.guids.extend(v.guid.take());
+        gone.guids.extend(v.spot.take().map(|s| s.0));
+        gone.count += 1;
+    }
+    gone
+}
+
 fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> bool {
     // A person the scripts make (`Pg.Spawn` of a person's template) stands
     // as a layer's spawn would; one they take away goes.
@@ -10692,6 +10778,14 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 .flatten()
                 .map(|e| e.guid)
                 .collect();
+            // Its vehicles go with it, wrecks too: the layer loaded again
+            // brings them fresh ([`drop_layer_vehicles`]).
+            if *op != LayerOp::Load {
+                let gone = drop_layer_vehicles(game, fleet, &entities);
+                if gone > 0 {
+                    eprintln!("layer {name}: {gone} of its vehicles taken away with it");
+                }
+            }
             let scene = &mut game.scene;
             if let Some(set) = &mut scene.people.state_layers {
                 if *op == LayerOp::Unload {
@@ -11590,6 +11684,36 @@ fn send_pursuit_car(
 
 #[cfg(test)]
 mod tests {
+    /// A Retry unloads the contract's layer and loads it again: its
+    /// vehicles, the wreck too, lose their guid and spot so the reload
+    /// brings fresh ones; others stay as they are.
+    #[test]
+    fn a_layer_going_out_takes_its_vehicles_and_their_guids() {
+        use crate::scene::tests::parked;
+        let mut wreck = parked(None, Some(0xfa056));
+        wreck.wrecked = true;
+        let mut vehicles = vec![
+            parked(None, Some(0x1234)),
+            wreck,
+            parked(Some(0xfa47a), None),
+            parked(Some(0x999), Some(0x40000100)),
+        ];
+        let gone = super::layer_vehicles_gone(&mut vehicles, Some(1), &[0xfa056, 0xfa47a, 0x7]);
+        assert_eq!(gone.count, 2);
+        assert_eq!(gone.guids, vec![0xfa056, 0xfa47a]);
+        assert!(gone.hers);
+        assert!(gone.bodies.is_empty());
+        assert_eq!(vehicles[1].guid, None);
+        assert_eq!(vehicles[2].spot, None);
+        // Not the layer's: untouched.
+        assert_eq!(vehicles[0].guid, Some(0x1234));
+        assert_eq!(vehicles[3].guid, Some(0x40000100));
+        assert!(vehicles[3].spot.is_some());
+        // Nothing of the layer's left to take a second time.
+        let again = super::layer_vehicles_gone(&mut vehicles, None, &[0xfa056, 0xfa47a]);
+        assert_eq!(again, super::LayerVehiclesGone::default());
+    }
+
     #[test]
     fn a_radio_never_plays_its_last_song_twice() {
         let mut last = None;

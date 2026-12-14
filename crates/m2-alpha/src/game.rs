@@ -306,6 +306,10 @@ pub struct Game {
     /// Models taken only by their action hijack while crewed (an entrance
     /// in the data, [`crate::hijack`]): the use key doesn't get her in.
     pub hijack_only: HashSet<u32>,
+    /// The vehicle whose hijack the use key would start now (her in
+    /// reach of one of its hijack entrances, [`crate::hijack`]), set each
+    /// frame the hijack system looks.
+    pub hijack_near: Option<usize>,
     /// What her last press of the use key on foot picked to get into:
     /// the vehicle, or `Some(None)` for none (refused, blocked, locked or
     /// out of reach). Taken by the autoplayer.
@@ -712,6 +716,7 @@ impl Game {
             aim_off: false,
             countdown_tick: false,
             hijack_only: HashSet::new(),
+            hijack_near: None,
             use_picked: None,
             unusable: HashSet::new(),
             last_vehicle: None,
@@ -5892,6 +5897,14 @@ impl Game {
             self.winches.detach(&mut world.physics, body);
             eprintln!("winch: the delivery's {body:?} lets its cargo go");
         }
+        let lengths: std::collections::HashMap<_, _> = self
+            .scene
+            .flights
+            .winch_bodies()
+            .into_iter()
+            .filter_map(|(id, _, _)| Some((id, self.winches.length(id)?)))
+            .collect();
+        self.scene.flights.winch_lengths = lengths;
         let bodies: Vec<m2_engine::VehicleId> = self
             .scene
             .flights
@@ -8720,7 +8733,7 @@ pub(crate) fn death_exit(
 /// The character capsule the 360's death exit casts where a rider sits
 /// (0x8229AC90): radius 0.4 m (0x82B7C0F0), from 0.6 m (0x82B7C0E8) to
 /// 1.8 m (0x82B7C0EC) up from her feet.
-const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
+pub(crate) const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
 
 /// Whether a rider's capsule at vehicle `id`'s seat ([`EXIT_CAPSULE`],
 /// her feet at the seat, the vehicle standing at `at`) meets anything,
