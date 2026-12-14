@@ -888,11 +888,27 @@ pub struct StateActs {
     /// (`SendMessage` naming a node: a canopy's trunk tells its crown,
     /// `Slice00`, to come down), as (message, the part's node).
     pub told: Vec<(u32, u16)>,
-    /// The parts it sends off as objects of their own (`CreateObject`
-    /// naming [`DEBRIS_TEMPLATE`]: a burning palm's leaves), each with the
-    /// state its machine starts in there (`FireDebrisState`, embers; or
-    /// `DebrisState`): (state, the part's node).
-    pub creates: Vec<(u32, u16)>,
+    /// The parts it sends off as objects of their own (`CreateObject`:
+    /// a burning palm's leaves as its [`DEBRIS_TEMPLATE`], a gate's bars as
+    /// its `PropTemplate`), each with the state its machine starts in
+    /// there (`FireDebrisState`, embers; or `DebrisState`): (state, the
+    /// part's node, the template key, the other node it is made at).
+    ///
+    /// From the 360 code (`StateOp_CreateObject` 0x82230030, the verb
+    /// 0xC6E8AFA8 in the state machine's verb map 0x83567F88): the verb's
+    /// five operands are a flag, another bone to place it at (0: the
+    /// part's), a template key, the state and the part; the key is looked
+    /// up in the object's `OSMParameter`s (store 0x83655494) and, if it
+    /// has none of that name, taken as a template's name (the template
+    /// database has a `DebrisTemplate` and a `PropTemplate`); whatever the
+    /// key, the template is made at the bone with that state. From
+    /// samples: of the install's 13,829 `CreateObject`s, 12,042 name
+    /// `DebrisTemplate`, 1,686 `PropTemplate` (1,266 to `DetachState`),
+    /// and 101 three keys only a few objects' `OSMParameter`s name
+    /// (`TowerDestructTemplate`'s and the like). The other bone, when one
+    /// is given, is where the new object is placed and turned (its
+    /// transform; the part's node is still the one sent).
+    pub creates: Vec<(u32, u16, u32, Option<u16>)>,
     /// The states it puts parts in later (verb `0xBD3403A0`): (state,
     /// part's node, and the seconds between which the delay falls). From
     /// the 360 code (0x82231C58): the delay is `a + r (b - a)`, `r` a
@@ -1067,14 +1083,21 @@ impl PartStates {
                                         if operands.iter().any(|&at| w[at] == DETACH_STATE) {
                                             acts.detaches.extend(op(1).and_then(first));
                                         }
-                                        // (1, 0, `DebrisTemplate`, state, part): the
-                                        // part goes off as an object of the
-                                        // template's debris template, its machine
-                                        // starting in that state.
-                                        if let (Some(DEBRIS_TEMPLATE), Some(to), Some(n)) =
+                                        // (flag, other bone, template key, state,
+                                        // part): the part goes off as an object of
+                                        // the template the key names (the
+                                        // object's `OSMParameter` of that name,
+                                        // else the template so named:
+                                        // `DebrisTemplate`, `PropTemplate`, ...),
+                                        // its machine starting in that state. One
+                                        // going to `DetachState` is a detach
+                                        // (above).
+                                        if let (Some(key), Some(to), Some(n)) =
                                             (op(2), op(3), op(4).and_then(first))
+                                            && to != DETACH_STATE
                                         {
-                                            acts.creates.push((to, n));
+                                            let at = op(1).filter(|&b| b != 0).and_then(first);
+                                            acts.creates.push((to, n, key, at));
                                         }
                                     }
                                     SEND_DAMAGE => {
@@ -2256,6 +2279,32 @@ mod tests {
                         101,
                         2,
                         CREATE_OBJECT,
+                        // A gate's bars off as its `PropTemplate`, placed
+                        // at another bone; and a part detached the same way.
+                        1,
+                        1,
+                        1,
+                        101,
+                        1,
+                        0x6a5c_2678,
+                        1,
+                        0x37a6_05ff,
+                        1,
+                        100,
+                        2,
+                        CREATE_OBJECT,
+                        1,
+                        1,
+                        1,
+                        0,
+                        1,
+                        0x6a5c_2678,
+                        1,
+                        DETACH_STATE,
+                        1,
+                        101,
+                        2,
+                        CREATE_OBJECT,
                         3,
                     ]),
                 ),
@@ -2280,7 +2329,14 @@ mod tests {
         assert_eq!(acts.delayed, vec![(0x3cc4_e770, 0, 2.5, 3.0)]);
         assert_eq!(acts.told, vec![(0x1b07_1983, 1)]);
         // And, as a burning palm's trunk, sends the part off burning.
-        assert_eq!(acts.creates, vec![(0x4c88_281b, 1)]);
+        assert_eq!(
+            acts.creates,
+            vec![
+                (0x4c88_281b, 1, DEBRIS_TEMPLATE, None),
+                (0x37a6_05ff, 0, 0x6a5c_2678, Some(1))
+            ]
+        );
+        // The detach is not sent off as an object.
     }
 
     #[test]
