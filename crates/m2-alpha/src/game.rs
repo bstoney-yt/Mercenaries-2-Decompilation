@@ -3389,7 +3389,7 @@ impl Game {
             });
             world
                 .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+                .extend(scene.explosives.iter().filter(|e| e.gone && e.entity.is_none()).map(|e| e.object));
             // The cover service: one spot for each soldier who asked
             // ([`m2_engine::ai_cover`]).
             crate::spans::time("on foot: cover", || {
@@ -3996,7 +3996,7 @@ impl Game {
             }
             world
                 .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+                .extend(scene.explosives.iter().filter(|e| e.gone && e.entity.is_none()).map(|e| e.object));
         }
     }
 
@@ -4065,7 +4065,7 @@ impl Game {
             }
             world
                 .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+                .extend(scene.explosives.iter().filter(|e| e.gone && e.entity.is_none()).map(|e| e.object));
         }
     }
 

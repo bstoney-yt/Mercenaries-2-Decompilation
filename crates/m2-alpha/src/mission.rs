@@ -4366,6 +4366,7 @@ impl MissionLink {
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
             let hero = mission.world().borrow().player;
+            spawned_explosives_gone(game, mission);
             let hers = game.scene.people.her_kills();
             // Their health as it changes (a fall, a round), for the scripts
             // watching it: the paratrooper's chute comes off below 100.
@@ -9625,6 +9626,29 @@ fn homing_to_scripts(
     });
 }
 
+/// The scripts' explosives destroyed since the last look die to them
+/// (`ObjectDeath`; their blast has gone off already) and show their
+/// wreck; those the scripts took away are let go.
+fn spawned_explosives_gone(game: &mut Game, mission: &mut Mission) {
+    let mut dead = Vec::new();
+    let props = &game.scene.props;
+    game.scene.explosives.retain(|e| match e.entity {
+        Some(g) if e.gone => {
+            dead.push(g);
+            false
+        }
+        Some(g) => props.get(g).is_some(),
+        None => true,
+    });
+    for g in dead {
+        eprintln!("mission: the scripts' explosive {g:#x} is destroyed");
+        if let Some(w) = game.scene.world.as_mut() {
+            game.scene.props.wreck(&mut w.physics, g, None);
+        }
+        mission.kill(g);
+    }
+}
+
 fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> bool {
     // A person the scripts make (`Pg.Spawn` of a person's template) stands
     // as a layer's spawn would; one they take away goes.
@@ -9662,6 +9686,24 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     .show_spawned(install, &w.index.template_db, &o)
             {
                 eprintln!("mission: {what} put up as {guid:#x} at {:.1?}", position);
+                // One that blows up when destroyed (an explosive barrel,
+                // a fuel tank) is worn down by blasts, rounds and blows as
+                // the island's own are: the 360 makes a scripts' object
+                // from its template as it does a placed one, its health
+                // and what it leaves on dying with it (inferred: the
+                // spawn's path through the object factory isn't traced).
+                // PmcCon018's 41 barrels stood through every strike.
+                if let Some(e) = game.scene.world.as_ref().and_then(|w| {
+                    crate::combat::explosive(
+                        &w.index.template_db,
+                        o.template,
+                        o.position,
+                        crate::combat::SPAWNED,
+                        Some(*guid),
+                    )
+                }) {
+                    game.scene.explosives.push(e);
+                }
             }
         }
         // The armies go for it before anything else (0x822E0988).
