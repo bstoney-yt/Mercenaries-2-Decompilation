@@ -134,6 +134,7 @@ mod strikes;
 mod subtitles;
 mod support;
 mod touch;
+mod touch_break;
 mod traffic;
 mod ui;
 mod warmup;
@@ -668,6 +669,9 @@ struct Options {
     /// swim her forward walking, at her pace and sprinting, logging how
     /// fast she goes (`swim-check:` lines).
     swim_check: bool,
+    /// `--touch-check`: (turns on --drive) the break-on-touch piles'
+    /// templates and the touch rule ([`touch_break::check`]), offscreen; then exit.
+    touch_check: bool,
     /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
     /// ([`cargo_check`]): each crate's shift, phase by phase.
     cargo_check: bool,
@@ -1163,6 +1167,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.vehicle.get_or_insert_with(|| "m151".to_owned());
             }
             "--swim-check" => o.swim_check = true,
+            "--touch-check" => {
+                o.touch_check = true;
+                o.drive = true;
+            }
             "--cargo-check" => {
                 o.cargo_check = true;
                 o.mission = true;
@@ -9677,6 +9685,16 @@ fn drive_for_screenshot(
     }
     if options.swim_check {
         swim_check(game, tick);
+        return Ok(());
+    }
+    if options.touch_check {
+        match game.scene.world.as_ref() {
+            Some(w) => {
+                let db = &w.index.template_db;
+                touch_break::check(&db.touch_breakers, &db.uncrushable, &db.names);
+            }
+            None => println!("touch-check: FAIL no world"),
+        }
         return Ok(());
     }
     if options.sink_check {
