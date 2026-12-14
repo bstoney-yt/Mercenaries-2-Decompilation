@@ -5531,14 +5531,27 @@ impl Autoplay {
                 .map(|(e, _)| e.params);
             if let Some(params) = way {
                 let pad = m2_engine::seats::search_pad(&params, p.swimming(), spec.is_boat());
-                if !m2_engine::seats::in_search(
-                    here,
-                    p.eye(),
-                    p.camera_forward(),
-                    door,
-                    params.use_distance,
-                    pad,
-                ) {
+                let searched = |at: Vec3, e: &m2_engine::seats::EntranceParams| {
+                    let pad = m2_engine::seats::search_pad(e, p.swimming(), spec.is_boat());
+                    m2_engine::seats::in_search(
+                        here,
+                        p.eye(),
+                        p.camera_forward(),
+                        at,
+                        e.use_distance,
+                        pad,
+                    )
+                };
+                // And no other of its entrances the search takes nearer
+                // her (the pick is the nearest: d96b9c85's outboard
+                // boarding entrance 1.27 m off, the wheel's 1.73 m).
+                let beaten = spec.entrances.iter().any(|(e, at)| {
+                    let at = m.transform_point3(*at);
+                    at.distance(door) > 0.01
+                        && searched(at, &e.params)
+                        && here.distance(at) < here.distance(door)
+                });
+                if beaten || !searched(door, &params) {
                     if self.clock - self.near_logged > 10.0 {
                         self.near_logged = self.clock;
                         eprintln!(
@@ -5550,7 +5563,7 @@ impl Autoplay {
                         );
                     }
                     let look = aim(p, door, dt).0;
-                    if here.distance(door) >= params.use_distance + pad {
+                    if beaten || here.distance(door) >= params.use_distance + pad {
                         let step = self.walk(game, door, 0.1, dt);
                         return Intent { look, ..step };
                     }
