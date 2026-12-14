@@ -70,8 +70,8 @@ pursuit send is `crates/m2-alpha/src/reinforce.rs`.
   full amount to it and half to its eight neighbours, held to 0..255.
   Open: who uses it.
 - The port: `reinforce.rs` sends the pursuit's helicopters from the
-  same table. It has no leash, no clearing of unseen pursuers, no hunt
-  order at -100 and no fanned spawn points.
+  same table. The leash, the clearing of unseen pursuers, the hunt order
+  and the placement rules are in draft #1041.
 
 ## State machine instances (recovered code)
 
@@ -94,8 +94,8 @@ pursuit send is `crates/m2-alpha/src/reinforce.rs`.
 
 | What | 360 | Rust |
 |---|---|---|
-| Pursuer leash | 200 m, 400 m for boats and helicopters | none |
-| Unseen pursuers | cleared beyond 100 m when no player sees them | none |
+| Pursuer leash | 200 m, 400 m for boats and helicopters | in draft #1041 |
+| Unseen pursuers | cleared beyond 100 m when no player sees them | in draft #1041 |
 | Hunt order | goal 0x15 at the player, feeling -100 | scripts only |
 | Spawn points | 125 m ground, 200 m air, fanned | 350 m for air (`gunships.rs`) |
 | Death queue | 1,024 a frame | no limit |

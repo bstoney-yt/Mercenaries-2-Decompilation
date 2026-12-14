@@ -138,6 +138,29 @@ pub fn physical_links(layer: &m2_assets::layer::Layer<'_>) -> Vec<(u32, (u32, u3
         .collect()
 }
 
+/// The layer's `SquadUnitLink` records: (unit, squad).
+///
+/// From the 360 code: the component's records carry one extra word (its
+/// `info` flag bit 0), which its loader (0x823A1918) reads and enters in
+/// the squad link table 0x8365269C as the other end of a link the entity
+/// owns. A unit's link names its squad: `Ai.Squad`'s `AddUnit`
+/// (0x82313C30) drops the unit's own links and enters one owned by the
+/// unit naming the squad, and a squad's members are the links naming it
+/// (0x822405A8, `GetUnits`). From samples: 57 records in two layers, each
+/// a placed soldier naming a squad entity (`oc001.obj1.vzsquad1`).
+pub fn squad_unit_links(layer: &m2_assets::layer::Layer<'_>) -> Vec<(u32, u32)> {
+    let Some(records) = layer.component("SquadUnitLink").and_then(|c| c.records()) else {
+        return Vec::new();
+    };
+    records
+        .into_iter()
+        .filter_map(|(unit, r)| {
+            let squad = u32::from_le_bytes(r.get(0..4)?.try_into().ok()?);
+            (squad != 0).then_some((unit, squad))
+        })
+        .collect()
+}
+
 /// The child templates a template's own `PhysicalLink` records name, by
 /// the parent template's name in lower case: (link name hash, child
 /// template name). `ammo_designator_beacon` (the Beacon Designator's
@@ -303,8 +326,15 @@ mod tests {
                 entity(0x0010_ea86, "PmcCon002_OilrigB"),
             ],
         );
+        // The rig is in a squad (not authored: the test's own).
+        data.squad_links.insert(rig, 0x0010_ea85);
         let mut m = Mission::new(data, "Jennifer", [0.0; 3]).unwrap();
         assert_eq!(m.preload("pmccon002"), ["pmccon002"]);
+        assert_eq!(
+            m.world().borrow().squad_units.get(&rig),
+            Some(&0x0010_ea85),
+            "its squad link is entered as it is placed"
+        );
         m.tick(0.1);
         let found: bool = m
             .lua()

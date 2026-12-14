@@ -51,12 +51,31 @@
 //!   engine's generator, stream 1 (`0x8215E260(1)`, state `0x82B5E588`,
 //!   seeded `0x94153A94`; `m2_game::script_math::EngineRng`).
 //!
-//! **Inferred**: the body a standing person's impulse moves, and so its
-//! mass. A person's proxy (0x82176F38 constructor) reads its
-//! `_HumanPhysics` record, but the code that builds its body is VMX128
-//! and decompiles cut short, so whether that body carries the record's
-//! `Mass` (field 0, registered default 100, 0x823EAE98) was not seen.
-//! Here the change of speed is `impulse / Mass` with that 100.
+//! - **The proxy's mass** is the template's `Mass`. The person's
+//!   constructor (0x82176F38) copies `_HumanPhysics` +0 into its
+//!   character proxy's build record (stack +0x100, record +0x60, at
+//!   0x82177594). It builds the proxy from that record (0x8268EE90) and
+//!   keeps the proxy at +0x2B0. The person's mass getter (vfunc +0x60,
+//!   0x82175C60) reads it back from the proxy's +0x70. Every one of the
+//!   297 templates with the record has `Mass` 100 (the `humanphysics`
+//!   example).
+//!
+//! - **Which body the impulse reaches** (0x82181858 and 0x8216DD38, the
+//!   latter VMX128, decoded by hand). Slot 0x14 takes the record's body
+//!   index (+0x20); an index out of `[0, +0x50)` does nothing. With
+//!   +0x54 set, +0x4C is an array of body wrappers; with it clear, +0x4C
+//!   is the one wrapper. 0x8216DD38 takes that wrapper's Havok body
+//!   (+0x38). It does nothing without one, or if the body's motion type
+//!   (+0xD8) is 7. Otherwise it makes the impulse and the point into
+//!   vectors with w = 0x820BAF14 and calls 0x8262AC00(body, impulse,
+//!   point), which is Havok's point impulse.
+//!
+//! **Inferred**: which wrapper a standing person's list holds, and so
+//! that the shove moves a body of the proxy's mass. The code that fills
+//! +0x4C for the person's physics object was not found: it is neither
+//! the constructor's VMX128 tail nor a plain store at +0x4C. Type 7 is
+//! taken as Havok's fixed motion (stock enum). Here the change of speed
+//! is `impulse / Mass`, with the proxy's 100.
 
 use m2_math::glam::{Vec2, Vec3};
 
