@@ -8,6 +8,7 @@
 //! no headway for a while she hops ahead (logged too): the run goes on to
 //! the later objectives, and the hops show where the way is blocked.
 
+use m2_engine::heli_land;
 use m2_engine::physics::{StaticKey, float_depth};
 use m2_engine::road_graph::RoadGraph;
 use m2_engine::{Physics, Templates, VehicleControls, VehicleId, VehicleSpec};
@@ -725,6 +726,10 @@ enum Goal {
     Use { target: u32, at: Vec3, reach: f32 },
 }
 
+/// [`Autoplay::throw_plan`]: for (outpost, last call), the stand and
+/// where the throw lands.
+type ThrowPlan = Option<((u32, Option<f32>), Option<(Vec3, Vec3)>)>;
+
 /// A context action the scripts offer: its object, where that stands and
 /// the reach (metres) it is offered within.
 pub type ActionAt = (u32, Vec3, f32);
@@ -1182,6 +1187,10 @@ pub struct Autoplay {
     /// Where the scripts' delivery she calls in is to land (a deliverable
     /// place): she faces it to throw the designator.
     deliver_at: std::cell::Cell<Option<Vec3>>,
+    /// Where she throws a delivery's designator by an outpost, and where it
+    /// lands ([`heli_land::throw_spot`]), worked out once for each outpost
+    /// and call (the outpost and when she last called).
+    throw_plan: std::cell::Cell<ThrowPlan>,
     /// Until when she hurries: a countdown of the scripts' ticked lately.
     hurry_until: f32,
     /// When the vehicles near her boat were last logged.
@@ -2412,7 +2421,56 @@ impl Autoplay {
                 && driving.is_none()
                 && let Some(key) = held.filter(|_| again || game.support.phase != Phase::Idle)
             {
-                self.deliver_at.set(None);
+                // Out under open sky and clear of the buildings first: a
+                // smoke that comes to rest under a roof, or with no room
+                // round it, fails the drop zone test (ChiCon053's point is
+                // in a shack among the outpost's buildings; nightly
+                // 2026-12-12 threw it there 8 times, no delivery came).
+                // Worked out once a call ([`heli_land::throw_spot`]).
+                let throw = game.scene.world.as_ref().and_then(|w| {
+                    let mut ground = crate::drop_zones::Ground {
+                        physics: &w.physics,
+                        index: &w.index,
+                    };
+                    let key = (m.target, self.delivered);
+                    match self.throw_plan.get() {
+                        Some((k, plan)) if k == key => plan,
+                        _ => {
+                            let plan = heli_land::throw_spot(
+                                &mut ground,
+                                &heli_land::DELIVERY_ZONE,
+                                m.at.with_y(here.y),
+                                here,
+                            );
+                            eprintln!(
+                                "autoplay {:.1} s: by the outpost {} ({:#x}) she throws from {:.1?}",
+                                self.clock,
+                                m.name,
+                                m.target,
+                                plan
+                            );
+                            self.throw_plan.set(Some((key, plan)));
+                            plan
+                        }
+                    }
+                });
+                if game.support.phase == Phase::Idle
+                    && let Some((stand, lands)) = throw
+                    && stand.with_y(0.0).distance(here.with_y(0.0)) > heli_land::SMOKE_STAND
+                {
+                    self.deliver_at.set(Some(lands));
+                    return Some((
+                        Goal::Reach {
+                            target: m.target,
+                            at: stand,
+                        },
+                        format!(
+                            "stepping out to throw by the outpost {} ({:#x}), to {stand:.1}",
+                            m.name, m.target
+                        ),
+                    ));
+                }
+                self.deliver_at.set(throw.map(|t| t.1));
                 return Some((
                     Goal::Deliver(key.clone()),
                     format!(
