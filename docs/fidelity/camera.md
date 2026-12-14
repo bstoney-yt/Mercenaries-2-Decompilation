@@ -1,0 +1,139 @@
+# The on-foot chase camera (360)
+
+What the 360 code shows of her chase camera on foot. The ports are noted
+where they landed. Everything here is research; no code or data from the
+program is committed.
+
+## The camera and its modes
+
+- Her `Human` player state (0x82443718) makes the chase camera (class
+  0x820F0290, built by 0x824C2ED0) and the limp-body camera (0x820EC978).
+- The player's modes are `PgPlayerHumanMode`, `PgPlayerEnterSeatMode`,
+  `PgPlayerSeatedMode`, `PgPlayerModeMinigame`, `PgPlayerBinocularsMode`
+  and `PgPlayerPDAMapMode`.
+- The human mode (0x82443AC8) answers the seat-entering message (kind 2,
+  unless the vehicle's flag 0x40000000 holds it) by switching to the
+  enter-seat mode (0x82443D00). That mode builds the seat's own camera from
+  the vehicle's records (0x8243EAC0: the seat's camera, table 0x83652FE8;
+  the car or tank preset, 0x83652EF0; the turret camera, 0x83652F6C). The
+  seated mode (0x824440B0) keeps the same camera. A hijack is an entering,
+  so its camera is the seat's from the start. The hijack script
+  (`MrxActionHijack`) only sets depth of field and field of view per
+  section. Ported: #923.
+
+## The rig
+
+- The update is 0x824C5520. The camera keeps a yaw (+0x608) and a 0..1
+  pitch share (+0x60C). Its place and its focus are each a quadratic blend
+  (de Casteljau, 0x824B95D0) of three of its six rig points (+0x708..+0x74C)
+  by the share, set at her place and turned by the yaw plus a half turn.
+- The points ease to their stance's table, keeping 0.85 of the gap each
+  sixtieth (0x824C3158 → 0x824C64B0 → 0x824BB050). Ported: #920 (place),
+  #924 (easing).
+- The tables are (up, back), place three then focus three:
+  - **Standing**, 0x82DE6D7C: (3.5, 1.4) (2.1, 3.0) (0.5, 1.25);
+    (2, 0) (1.5, 0) (2, 0).
+  - **Aimed in** (the camera's +0x7CD), 0x82DE6DC4: (2.8, 1.25)
+    (1.75, 3.0) (0.7, 0.9); (1.85, -0.2) (1.75, 0) (1.8, 0). Every height
+    is lowered 0.3, or 0.5 when table 0x83657B94's record names kind
+    0xC8886020.
+
+### Parked: the other rig sets
+
+0x824C3158 picks three more sets from the character's controller record
+(table 0x83657B94: the record whose +0x170 picks the swim speeds, 4 or 5
+for swimming, in 0x82179350). Which states these sets belong to is not
+established, so the port leaves them out.
+
+- +0x414 is the character body's shape index, written by its shape swap
+  0x8217C870 (from 0x82178110: the stance +0x158 gives shape 0, 1 or 2;
+  a requested shape +0x244 when +0x240 is set; 6 is let go to 0 by
+  0x821796D8). Which shape is 3, and who requests it, is not traced (the
+  alpha's notes call it a sneak flag in `ai.rs` and crouched in
+  `binocular_camera.rs`; neither is established).
+- +0x314: no direct byte store to it in 0x82000000..0x82600000 (only
+  stack stores); it is likely filled from data. Not found.
+
+- **A**: place (3.75, 1.5625) (1.25, 6.25) (-1.5, 2.75); look
+  (-1.25, -2.1875) (3.75, -1.5625) (3.75, -1.5625). Used when the record's
+  +0x314 byte is set and the linked record at +0x2F0 has +0x170 = 0, or
+  when +0x170 = 2 for more than 5 frames with +0x2F4 and +0x314 set.
+- **B**, 0x82DE6E0C: place (1.95, 1.5) (0.8, 3.75) (0.45, 1.5); look
+  (0.5, 0) (0.5, 0) (2.2, 0). Used when +0x414 = 3, or when a flag of
+  table 0x83657C10's record is set.
+- **C**: place (4, 4) (1, 8) (-2, 4); look (0, 0) (1, 0) (2, 0). Used
+  when she has a `RiderLink` record (0x836540FC, `riders.md`) whose state
+  (+4) is 0, idle: she sits in a seat at rest. It is the last choice,
+  after A, B and the swim test, and only while the controller found in
+  0x836571D4 reports kind 1 and +0x7CD is clear. Which seats leave her
+  on this camera, rather than a vehicle or turret one, is not traced.
+
+## The stick
+
+See `crates/m2-engine/src/pad_camera.rs`: the dead zone, the curves, the
+inertia, the extra rate and the sensitivity presets (0x8285A770,
+0x824C5200, 0x824C2DD0, 0x824C2C18, 0x824C6270).
+
+## Auto-look
+
+- The target (0x824C42E0) is chosen among the other people. It must be one
+  whose point 0.875 m up is within the view (dot over 0.95), on screen
+  (0x824C4150) and with a clear line from the eye; the one nearest the
+  middle wins.
+- The lock (0x824C4B70) is taken as she aims in. Each axis's pull is held
+  to 1 less the stick's size on that axis. Past 2 m, with the pitch pull
+  over 0.5, the share is set so the view passes through the target
+  (0x824C2A38). Within 5 degrees, the yaw turns onto it by the yaw pull.
+- The yaw pull (+0x974) is 1 only when the target's body (the physics
+  proxy, its vfunc +0x4C velocity) moves across the view under 0.5 m/s
+  along the camera's side axis (0x82855ED8; squared under 0.25,
+  0x820DABDC) as she aims in, else 0; 0 without a body, and 0 the frames
+  she stays aimed in.
+- The aim assist's sticky yaw (0x824C5098, 0x824BAB40) is
+  `m2_engine::aim_assist` (#1066).
+- Ported: #926, the yaw pull's test #1310. Not ported: the camera's
+  one-frame flag +0x98C (message 0x7DC67A95, sent by the on-foot input
+  0x824333E0 when an input bit 0x00100000 is set on the pad state and its
+  +0x20; its meaning is not identified). It zeroes the yaw pull and picks
+  the aim assist's flagged stick strength (0.8). The camera's target
+  +0x984 is set by message 0x48CE9E56 (0x824C5E18); its sender is not
+  traced.
+
+## Clearance
+
+0x824BDE40 keeps the camera clear of what lies between it and her: nine
+rays from 1.5 m over her feet to the eye and to the frustum's corners 1 m
+in front of it, and from those corners to the eye (0x824BCDE8). The
+camera is pulled toward that point by the blocked length, eased by
+sixtieths (0.875 kept pulling in, 0.95 letting out), never closer than
+0.2 m. Ported on foot: `crates/m2-engine/src/camera_clear.rs`, which lists
+what is not ported (the body's own rays, the hold on an obstacle struck
+before, and the value it sets from the clear length).
+
+Every camera class shares it (the base class's virtual, in all twelve
+camera vtables 0x820EC824..0x820F03CC). For a vehicle the point it sweeps
+from is 1.5 m over the rider it follows (0x824BDD50: a vehicle with a
+drawn rider; inferred) or, without one, where the camera's line first
+enters the vehicle's box (0x824BDB00: a point 1.5 x the camera's distance
+to the centre of mass along its forward axis, walked toward the centre in
+tenths). Ported: `camera_clear::body_point`, `Player::keep_chase_clear`
+(the vehicle and its turret and gun skipped, 0x824BC938).
+
+## Binoculars and scope
+
+The binocular camera (class 0x820EC8D8) is in
+`crates/m2-engine/src/binocular_camera.rs` with its provenance: look,
+limits, zoom, lens, eye. A gun's scope is the same camera with the scope's
+`WeaponScope` record (`MinZoomLevel`, `MaxZoomLevel`, `ZoomMultiplier`,
+`StartingZoom`, `bContinuous`; reader 0x823EF900, passed at 0x824366CC).
+
+- **Depth of field** (0x824BF700): from the distance `d` to where the
+  player slot's view ray last hit (+0x114, 0x8243B250; 200 m, read the next
+  frame), sharp from `d`/2, soft from 1.5 `d` to 3.5 `d`, by
+  `0.6 + 0.4 x` the zoom's share of its range. It is the view's own focus
+  while the camera is up; a script's `SetFocusParams` still wins.
+- **A shot's kick** (0x824BE280, message 0xD2E200D7 from the gun's fire
+  0x82283A10): `(r - 0.5) x 0.3 x 0.025` rad of yaw and 0.00375 rad up,
+  added outright on the next update.
+- **Aim offsets** (0x82442D00, scope only): her `RTHuman` +0x28/+0x2C turn
+  the drawn view only, within its limits. Their writer is not found.

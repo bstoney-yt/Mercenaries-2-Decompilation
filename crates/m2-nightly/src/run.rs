@@ -56,6 +56,10 @@ pub struct NightConfig {
     pub keep_pictures: bool,
     /// The contract-to-last-played map for turn taking (`last-played.json`).
     pub state: Option<PathBuf>,
+    /// The GPU slots; `lock` is the legacy slot's lock file.
+    pub slots: gpu::Slots,
+    /// Play on this slot only (else the legacy one if free, else any).
+    pub slot: Option<usize>,
 }
 
 fn now() -> u64 {
@@ -66,13 +70,28 @@ fn left(cfg: &NightConfig) -> Option<u64> {
     cfg.deadline_unix.map(|d| d.saturating_sub(now()))
 }
 
+/// The games holding `slot` now, as `name (pid)`: with one GPU any game by
+/// name, as before slots.
+fn holders(cfg: &NightConfig, slot: usize) -> Vec<String> {
+    if cfg.slots.count <= 1 {
+        let procs = gpu::processes();
+        return gpu::busy(&procs, &cfg.busy)
+            .iter()
+            .map(|(n, p)| format!("{n} ({p})"))
+            .collect();
+    }
+    gpu::busy_slot(&cfg.busy, &cfg.slots, slot)
+        .iter()
+        .map(|p| format!("{} ({})", p.name, p.pid))
+        .collect()
+}
+
 /// Waits until no process holds the GPU slot for `free_checks` checks in a
 /// row; false if the deadline came first.
-fn wait_for_slot(cfg: &NightConfig) -> bool {
+fn wait_for_slot(cfg: &NightConfig, slot: usize) -> bool {
     let mut free = 0;
     loop {
-        let procs = gpu::processes();
-        let held = gpu::busy(&procs, &cfg.busy);
+        let held = holders(cfg, slot);
         if held.is_empty() {
             free += 1;
             if free >= cfg.free_checks.max(1) {
@@ -81,11 +100,8 @@ fn wait_for_slot(cfg: &NightConfig) -> bool {
         } else {
             if free > 0 || cfg.free_checks > 0 {
                 eprintln!(
-                    "nightly: GPU slot held by {}; waiting",
-                    held.iter()
-                        .map(|(n, p)| format!("{n} ({p})"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "nightly: GPU slot {slot} held by {}; waiting",
+                    held.join(", ")
                 );
             }
             free = 0;
@@ -216,6 +232,15 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
     summary.push('\n');
     summary.push_str(&m2_runsum::to_text(&a.summary, &format!("{id}.err")));
     std::fs::write(dir.join("summary.txt"), summary)?;
+    // The recorded frames, as contact sheets (the frames themselves go).
+    let rec = dir.join(format!("{id}-rec"));
+    if rec.is_dir() {
+        match crate::sheets::make(&rec, &dir, id) {
+            Ok(n) => eprintln!("nightly: {id}: {n} contact sheets"),
+            Err(e) => eprintln!("nightly: {id}: contact sheets: {e:#}"),
+        }
+        let _ = std::fs::remove_dir_all(&rec);
+    }
     if outcome == Outcome::Pass && !cfg.keep_pictures {
         for e in std::fs::read_dir(&dir)?.flatten() {
             if e.path().extension().is_some_and(|x| x == "ppm") {
@@ -247,6 +272,8 @@ fn write_night(cfg: &NightConfig, night: &Night) -> anyhow::Result<()> {
 /// in turn, and writes `night.json` and `report.md` as it goes, so a
 /// night cut short still leaves its results.
 pub fn run_night(cfg: &NightConfig) -> anyhow::Result<Night> {
+    let mut cfg = cfg.clone();
+    let cfg = &mut cfg;
     std::fs::create_dir_all(&cfg.out)?;
     let mut night = Night {
         run_id: cfg.run_id.clone(),
@@ -258,17 +285,34 @@ pub fn run_night(cfg: &NightConfig) -> anyhow::Result<Night> {
         results: Vec::new(),
     };
     let purpose = format!("nightly autoplay {}", cfg.run_id);
-    // Take the lock, waiting for it until the deadline.
+    // Take a slot's lock (the legacy one first: the game checks keep off
+    // it in the night window), waiting for one until the deadline.
+    let order = match cfg.slot {
+        Some(s) => vec![s],
+        None => cfg.slots.order(true),
+    };
     let _lock = loop {
-        match gpu::try_lock(&cfg.lock, &purpose, cfg.stale_seconds)? {
-            Ok(l) => break Some(l),
-            Err(owner) => {
-                eprintln!(
-                    "nightly: {} held by pid {} ({}); waiting",
-                    cfg.lock.display(),
-                    owner.pid,
-                    owner.purpose
-                );
+        let mut taken = None;
+        let mut why = Vec::new();
+        for &s in &order {
+            let path = cfg.slots.lock_path(&cfg.lock, s);
+            match gpu::try_lock_slot(&path, &purpose, cfg.stale_seconds, Some(s))? {
+                Ok(l) => {
+                    taken = Some((s, l));
+                    break;
+                }
+                Err(o) => why.push(format!(
+                    "{} held by pid {} ({})",
+                    path.display(),
+                    o.pid,
+                    o.purpose
+                )),
+            }
+        }
+        match taken {
+            Some(t) => break Some(t),
+            None => {
+                eprintln!("nightly: {}; waiting", why.join("; "));
                 if left(cfg).is_some_and(|l| l <= cfg.min_start_seconds) {
                     break None;
                 }
@@ -286,6 +330,13 @@ pub fn run_night(cfg: &NightConfig) -> anyhow::Result<Night> {
         write_night(cfg, &night)?;
         return Ok(night);
     }
+    let slot = _lock.as_ref().map_or(0, |(s, _)| *s);
+    let pin = cfg.slots.alpha_args(slot);
+    if !pin.is_empty() {
+        eprintln!("nightly: playing on GPU slot {slot} of {}", cfg.slots.count);
+    }
+    cfg.exe_prefix_args.extend(pin);
+    let cfg = &*cfg;
     let mut state = cfg.state.as_deref().map(read_state).unwrap_or_default();
     for id in &cfg.contracts {
         if left(cfg).is_some_and(|l| l <= cfg.min_start_seconds) {
@@ -294,7 +345,7 @@ pub fn run_night(cfg: &NightConfig) -> anyhow::Result<Night> {
                 .push(RunResult::skipped(id, "the window closed"));
             continue;
         }
-        if !wait_for_slot(cfg) {
+        if !wait_for_slot(cfg, slot) {
             night
                 .results
                 .push(RunResult::skipped(id, "the GPU slot stayed busy"));

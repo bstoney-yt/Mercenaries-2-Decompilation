@@ -434,8 +434,8 @@ impl LoadingScreen {
         std::mem::take(&mut self.log)
     }
 
-    /// Draws the movie over `screen`, its stage kept in shape and centred
-    /// (Scaleform's "show all"), over black bars: true if it drew.
+    /// Draws the movie over the screen, its stage stretched across it
+    /// ([`stage_matrix`]): true if it drew.
     pub fn paint(&mut self, ctx: &egui::Context, painter: &egui::Painter) -> bool {
         let Some(rt) = &self.rt else { return false };
         let screen = painter.clip_rect();
@@ -443,33 +443,12 @@ impl LoadingScreen {
         if mw <= 0.0 || mh <= 0.0 {
             return false;
         }
-        let scale = (screen.width() / mw).min(screen.height() / mh);
-        let (w, h) = (mw * scale, mh * scale);
-        let x = screen.min.x + (screen.width() - w) / 2.0;
-        let y = screen.min.y + (screen.height() - h) / 2.0;
-        let matrix = flash::Matrix {
-            a: scale,
-            b: 0.0,
-            c: 0.0,
-            d: scale,
-            tx: x,
-            ty: y,
-        };
+        let matrix = stage_matrix(
+            [screen.min.x, screen.min.y, screen.max.x, screen.max.y],
+            [mw, mh],
+        );
         let mut triangles = Vec::new();
         rt.player.draw(&matrix, &self.fonts, &mut triangles);
-        // Letterbox bars, while the movie covers its stage.
-        let covering = triangles.iter().any(|t| t.colour[3] > 0.0);
-        if covering && (w < screen.width() - 0.5 || h < screen.height() - 0.5) {
-            let stage = egui::Rect::from_min_size(pos2(x, y), egui::vec2(w, h));
-            for bar in [
-                egui::Rect::from_min_max(screen.min, pos2(screen.max.x, stage.min.y)),
-                egui::Rect::from_min_max(pos2(screen.min.x, stage.max.y), screen.max),
-                egui::Rect::from_min_max(screen.min, pos2(stage.min.x, screen.max.y)),
-                egui::Rect::from_min_max(pos2(stage.max.x, screen.min.y), screen.max),
-            ] {
-                painter.rect_filled(bar, 0.0, Color32::BLACK);
-            }
-        }
         // In order; the colour overlay multiplies what is under it (its
         // `PlaceObject3` blend 3), which gives the badge and text their
         // colour.
@@ -611,6 +590,25 @@ fn english(path: &Path) -> Result<StringTable, String> {
     Err(format!("{}: no English strings", path.display()))
 }
 
+/// The loading movie's stage stretched over `screen` (min x, min y, max
+/// x, max y), whatever its shape: the engine's loading screen is a
+/// `GuiMovie` like any Flash widget (from the 360 code: the loading
+/// states' entry, 0x82370208, builds it with the widgets' constructor
+/// 0x82382D50 and loads `loadingscreen_standalone` through 0x82383FA0),
+/// and `GuiMovie_Update` (0x823831F0) sets every such movie to Flash's
+/// "exact fit". Before, it kept its stage's shape over black bars
+/// ("show all", inferred).
+pub fn stage_matrix(screen: [f32; 4], size: [f32; 2]) -> flash::Matrix {
+    flash::Matrix {
+        a: (screen[2] - screen[0]) / size[0],
+        b: 0.0,
+        c: 0.0,
+        d: (screen[3] - screen[1]) / size[1],
+        tx: screen[0],
+        ty: screen[1],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,6 +618,24 @@ mod tests {
     /// The hints are the table's `Loading.Set1.006` and on, and the action
     /// line `SHELL.LoadingHints.ActionLoading`, by the names the 360 looks
     /// them up by.
+    /// The movie covers the whole screen at every shape (GAPS U3's five
+    /// resolutions): no bars.
+    #[test]
+    fn the_loading_movie_is_stretched_over_the_screen() {
+        for (w, h) in [
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (1920.0, 1200.0),
+            (1024.0, 768.0),
+        ] {
+            let m = stage_matrix([0.0, 0.0, w, h], [1280.0, 720.0]);
+            let [x, y] = m.apply([1280.0, 720.0]);
+            assert!((x - w).abs() < 1e-3 && (y - h).abs() < 1e-3, "{w}x{h}");
+            assert_eq!(m.apply([0.0, 0.0]), [0.0, 0.0]);
+        }
+    }
+
     #[test]
     fn the_hints_are_named_as_the_engine_names_them() {
         assert_eq!(hint_key(0), name_hash("Loading.Set1.006"));

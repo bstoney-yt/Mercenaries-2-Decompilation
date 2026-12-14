@@ -29,6 +29,7 @@
 //! cargo run -p m2-assets --example wad -- flashmasks <archive.wad>
 //! cargo run -p m2-assets --example wad -- flashtext <archive.wad>
 //! cargo run -p m2-assets --example wad -- flashgradients <archive.wad>
+//! cargo run -p m2-assets --example wad -- flashfeatures <archive.wad>
 //! ```
 //!
 //! `textures` parses every texture header, finds its streamed mips and checks
@@ -229,6 +230,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ("flashmasks", []) => flash_masks(&mut wad)?,
         ("flashtext", []) => flash_text(&mut wad)?,
         ("flashgradients", []) => flash_gradients(&mut wad)?,
+        ("flashfeatures", []) => flash_features(&mut wad)?,
         ("dds", [name, out]) => {
             let dds = texture_dds(&mut wad, name)?;
             std::fs::write(out, &dds)?;
@@ -2786,6 +2788,71 @@ fn flash_gradients<R: Read + Seek>(wad: &mut WadArchive<R>) -> AnyResult<()> {
     }
     println!(
         "{movies} movies, {with} with gradients: {shapes_total} shapes, {fills_total} gradient fills, {tags_total} gradient tags"
+    );
+    Ok(())
+}
+
+/// A census of the drawing features the archive's movies use that the
+/// Flash renderer may not draw: `PlaceObject3` blend modes and filters
+/// (each placement counted once per timeline), morph shapes and the
+/// placements that set a morph ratio, per movie and in all.
+fn flash_features<R: Read + Seek>(wad: &mut WadArchive<R>) -> AnyResult<()> {
+    use m2_assets::flash::{Library, player::Control};
+    use std::collections::BTreeMap;
+    let mut blends_all: BTreeMap<u8, usize> = BTreeMap::new();
+    let mut filters_all: BTreeMap<u8, usize> = BTreeMap::new();
+    let (mut movies, mut morphs_all, mut ratios_all) = (0, 0, 0);
+    for block in blocks_with_type(wad, MOVIE_TYPE) {
+        let decoded = wad.read_block(block)?;
+        let contents = BlockContents::parse(&decoded)?;
+        for (e, data) in contents.iter() {
+            if e.type_hash != MOVIE_TYPE {
+                continue;
+            }
+            let Ok(movie) = movie_from_asset(data) else {
+                continue;
+            };
+            movies += 1;
+            let lib = Library::new(&movie);
+            let mut blends: BTreeMap<u8, usize> = BTreeMap::new();
+            let mut filters: BTreeMap<u8, usize> = BTreeMap::new();
+            let mut ratios = 0;
+            for t in std::iter::once(&lib.root).chain(lib.sprites.values()) {
+                for c in t.frames.iter().flatten() {
+                    let Control::Place(p) = c else { continue };
+                    if let Some(b) = p.blend.filter(|&b| b > 1) {
+                        *blends.entry(b).or_default() += 1;
+                    }
+                    for &f in &p.filters {
+                        *filters.entry(f).or_default() += 1;
+                    }
+                    ratios += usize::from(p.ratio.is_some());
+                }
+            }
+            let morphs = lib.morphs.len();
+            if !blends.is_empty() || !filters.is_empty() || morphs > 0 {
+                println!(
+                    "{:08x} {:<28} blends {blends:?} filters {filters:?} morphs {morphs} ratios {ratios}",
+                    e.name_hash,
+                    movie
+                        .summary()
+                        .exporter
+                        .as_ref()
+                        .map_or("-", |x| x.4.as_str()),
+                );
+            }
+            for (k, v) in blends {
+                *blends_all.entry(k).or_default() += v;
+            }
+            for (k, v) in filters {
+                *filters_all.entry(k).or_default() += v;
+            }
+            morphs_all += morphs;
+            ratios_all += ratios;
+        }
+    }
+    println!(
+        "{movies} movies: blend modes {blends_all:?}, filters {filters_all:?}, {morphs_all} morph shapes, {ratios_all} ratio placements"
     );
     Ok(())
 }
