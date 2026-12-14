@@ -238,6 +238,12 @@ pub struct Font {
     pub ascent: f32,
     pub descent: f32,
     pub leading: f32,
+    /// Its kerning pairs: the advance between two characters is changed
+    /// by this many ems (`DefineFont3`'s `FontKerningTable`). Read, not
+    /// applied: Flash kerns a field's text only when its format asks
+    /// (`TextFormat.kerning`, off by default), and none of the game's
+    /// fields asks: the 23 that name it say `kerning="0"`.
+    pub kerning: HashMap<(char, char), f32>,
     /// Its glyphs' texture glyphs, when the movie draws them so.
     #[allow(clippy::type_complexity)]
     pub texture: Option<(String, [f32; 2], f32, Vec<Option<TextureGlyph>>)>,
@@ -308,6 +314,28 @@ impl Font {
             font.leading = f32::from(b.u16() as i16) / EM;
             for _ in 0..n {
                 font.advances.push(f32::from(b.u16() as i16) / EM);
+            }
+            for _ in 0..n {
+                b.rect();
+            }
+            let pairs = b.u16();
+            let code = |b: &mut Bits<'_>| {
+                let c = if wide_codes {
+                    u32::from(b.u16())
+                } else {
+                    u32::from(b.u8())
+                };
+                char::from_u32(c)
+            };
+            for _ in 0..pairs {
+                if b.done() {
+                    break;
+                }
+                let (l, r) = (code(&mut b), code(&mut b));
+                let by = f32::from(b.u16() as i16) / EM;
+                if let (Some(l), Some(r)) = (l, r) {
+                    font.kerning.insert((l, r), by);
+                }
             }
         }
         Some((id, font))
@@ -495,16 +523,45 @@ pub fn plain(text: &str, html: bool) -> (String, Option<[f32; 4]>) {
     (out.trim_end_matches('\n').to_owned(), colour)
 }
 
-/// `text` (plain) in lines as the field `def` shows it with `font`: its
-/// own lines, word-wrapped fields' also wrapped at spaces to the box.
-fn wrap(def: &EditText, text: &str, subs: &[Substitution], font: &Font) -> Vec<String> {
+/// The letter spacing an HTML field's text asks for, in its own pixels
+/// added after every character: the first `letterSpacing` of `text`, else
+/// of the text the field starts with (a script's plain `text` keeps the
+/// field's format), else none. Fields' `<font ... letterSpacing="2.000000"
+/// kerning="0">` say it (11 of the game's fields 2, 12 fields 0).
+pub fn letter_spacing(def: &EditText, text: &str) -> f32 {
+    if !def.html {
+        return 0.0;
+    }
+    let first = |t: &str| -> Option<f32> {
+        let lower = t.to_ascii_lowercase();
+        let at = lower.find("letterspacing=")?;
+        let v: String = lower[at + 14..]
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-'))
+            .collect();
+        v.parse().ok()
+    };
+    first(text).or_else(|| first(&def.initial)).unwrap_or(0.0)
+}
+
+/// `text` (plain) in lines as the field `def` shows it with `font` and
+/// `spacing` ([`letter_spacing`]): its own lines, word-wrapped fields'
+/// also wrapped at spaces to the box.
+fn wrap(
+    def: &EditText,
+    text: &str,
+    subs: &[Substitution],
+    font: &Font,
+    spacing: f32,
+) -> Vec<String> {
     let size = def.height;
     let width = (def.bounds[2] - def.bounds[0] - def.left_margin - def.right_margin).max(1.0);
     let measure = |s: &str| -> f32 {
         pieces(s, subs)
             .into_iter()
             .map(|p| match p {
-                Piece::Char(c) => font.advance(c) * size,
+                Piece::Char(c) => font.advance(c) * size + spacing,
                 Piece::Image(i) => subs[i].size[0],
             })
             .sum()
@@ -522,7 +579,7 @@ fn wrap(def: &EditText, text: &str, subs: &[Substitution], font: &Font) -> Vec<S
             let space = if current.is_empty() {
                 0.0
             } else {
-                font.advance(' ') * size
+                font.advance(' ') * size + spacing
             };
             if !current.is_empty() && w + space + ww > width {
                 // The space it breaks at stays on the line, so counts in
@@ -547,15 +604,16 @@ fn wrap(def: &EditText, text: &str, subs: &[Substitution], font: &Font) -> Vec<S
 /// `textWidth` and `textHeight` of `text` in the field `def` with `font`:
 /// its widest line, and its lines' height as [`layout`] spaces them.
 pub fn measure(def: &EditText, text: &str, font: &Font) -> (f32, f32) {
+    let spacing = letter_spacing(def, text);
     let (text, _) = plain(text, def.html);
     let size = def.height;
-    let lines = wrap(def, &text, &[], font);
+    let lines = wrap(def, &text, &[], font, spacing);
     let widest = lines
         .iter()
         .map(|l| {
             l.trim_end_matches(' ')
                 .chars()
-                .map(|c| font.advance(c) * size)
+                .map(|c| font.advance(c) * size + spacing)
                 .sum::<f32>()
         })
         .fold(0.0, f32::max);
@@ -586,6 +644,7 @@ pub fn layout(
     let Some((texture, tex_size, nominal, glyphs)) = &font.texture else {
         return;
     };
+    let spacing = letter_spacing(def, text);
     let (text, html_colour) = plain(text, def.html);
     let size = def.height;
     let tint = colour.apply(html_colour.unwrap_or(def.colour));
@@ -594,10 +653,10 @@ pub fn layout(
     }
     let width = (def.bounds[2] - def.bounds[0] - def.left_margin - def.right_margin).max(1.0);
     let advance = |p: Piece| match p {
-        Piece::Char(c) => font.advance(c) * size,
+        Piece::Char(c) => font.advance(c) * size + spacing,
         Piece::Image(i) => subs[i].size[0],
     };
-    let lines = wrap(def, &text, subs, font);
+    let lines = wrap(def, &text, subs, font, spacing);
     let ascent = if font.ascent > 0.0 { font.ascent } else { 0.8 } * size;
     let line_height = (font.ascent + font.descent).max(1.0) * size + def.leading;
     // Flash puts the first baseline 2 px in and down by the ascent.

@@ -11,6 +11,8 @@ It reads your own installed copy of the PC game and brings none of the game's fi
 ![Language: Rust](https://img.shields.io/badge/language-Rust-B7410E)
 ![Renderer: wgpu (D3D12 / Vulkan)](https://img.shields.io/badge/renderer-wgpu%20(D3D12%20%2F%20Vulkan)-5C2D91)
 ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
+[![Progress site](https://img.shields.io/badge/progress-site-ec8a3a)](https://bstoney-yt.github.io/Mercenaries-2-Decompilation/)
+[![YouTube: World in Rust](https://img.shields.io/badge/YouTube-%40WorldInRust-FF0000)](https://www.youtube.com/@WorldInRust)
 
 [What it is](#what-it-is) ·
 [Where it stands](#where-it-stands) ·
@@ -204,10 +206,15 @@ translation status (see [symbols/README.md](symbols/README.md)).
 
 ## Contributing
 
-**Help find the rest of the game's functions.** Most of the 360 program's gameplay is
-still unmapped. [docs/CONTRIBUTING-RE.md](docs/CONTRIBUTING-RE.md) lists each system's
-status and known entry points, and shows how to send in a finding (an address, what it
-does and your evidence) with the *Function finding* issue template. No Rust needed.
+**Help replace the remaining guesses.** Mapping the 360 program is done: every
+gameplay, engine and audio function the single-player game uses has a name (11,229 of
+12,581, 89%; the rest is co-op and online code the port skips). The work now is porting,
+and the most useful help is evidence for the values that are still invented, listed under
+"Still invented" in [docs/fidelity/GAPS.md](docs/fidelity/GAPS.md), and measurements
+from footage of the original (speeds, distances, timings) to check the port against.
+[docs/CONTRIBUTING-RE.md](docs/CONTRIBUTING-RE.md) lists each system's status and what's
+still open, and shows how to send in a finding with the *Function finding* issue
+template. No Rust needed.
 
 - [docs/conventions.md](docs/conventions.md) is binding: `#[repr(C)]` for binary
   layouts, unknown fields named by offset, raw FFI only in `m2-sys`.

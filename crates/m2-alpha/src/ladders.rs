@@ -241,8 +241,19 @@ impl Climbing {
 
     /// One tick (`stick` up +, `floor` within the climb's probe under
     /// her feet), `Some` once she is off.
-    pub fn tick(&mut self, stick: f32, let_go: bool, floor: bool, dt: f32) -> Option<Off> {
-        let off = self.climb.tick(&self.moves, stick, let_go, floor, dt);
+    /// `complete`: her stage clip's `Complete` ([`Climb::tick`]), `None`
+    /// when she has no such clip.
+    pub fn tick(
+        &mut self,
+        stick: f32,
+        let_go: bool,
+        floor: bool,
+        complete: Option<bool>,
+        dt: f32,
+    ) -> Option<Off> {
+        let off = self
+            .climb
+            .tick(&self.moves, stick, let_go, floor, complete, dt);
         let phase = std::mem::discriminant(&self.climb.phase);
         if phase != self.phase || self.climb.rung != self.rung {
             self.step += 1;

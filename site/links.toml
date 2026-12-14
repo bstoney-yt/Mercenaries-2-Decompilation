@@ -1,4 +1,4 @@
 # Public links shown on the progress site. Leave a value empty to hide it.
 # The project's own channel only: no personal accounts.
-youtube = ""
+youtube = "https://www.youtube.com/@WorldInRust"
 trailer = ""
