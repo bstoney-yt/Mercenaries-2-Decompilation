@@ -793,6 +793,7 @@ impl Hijacks {
                 Err(TryRecvError::Disconnected) => self.state = State::Failed,
             }
         }
+        game.hijack_near = None;
         if !matches!(self.state, State::Ready(_)) {
             drain(input);
             return;
@@ -810,6 +811,7 @@ impl Hijacks {
         } else {
             drain(input);
             self.near = self.find(game);
+            game.hijack_near = self.near.as_ref().map(|c| c.vehicle);
             // In reach, the crewman's model is asked for: it takes some
             // seconds to come in, and he is drawn once it has.
             if let Some(c) = &self.near {

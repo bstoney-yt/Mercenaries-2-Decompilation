@@ -407,6 +407,11 @@ pub struct Release {
 #[derive(Default)]
 pub struct Flights {
     flights: Vec<Flight>,
+    /// Each delivery helicopter's winch `Length` (its template's
+    /// `Winch`), by its body: what its pilot reckons a slung load's
+    /// underside by ([`m2_engine::heli_pilot::slung_below`]). Set by the
+    /// game each frame from its winches.
+    pub winch_lengths: HashMap<VehicleId, f32>,
     /// The world's index, for which of its objects are trees: a landing
     /// (`HeliLand`) passes through them in its spot's upper clearance
     /// check ([`m2_engine::heli_land`]). Set by the mission each frame.
@@ -1217,11 +1222,22 @@ impl Flights {
         // load hangs and how far its underside is under the helicopter.
         let slung = (!f.released).then(|| f.loads.first()).flatten().map(|l| {
             let (at, turn) = self.hanging(f, l, vehicles);
-            let low = self.load_box(l, vehicles).map_or(0.0, |(lo, _)| lo.y);
-            let under = (turn * Vec3::Y * low + at).y;
+            let bounds = self.load_box(l, vehicles);
+            // As its pilot reckons it (0x822BCDC8): its winch's length and
+            // 0.75 of the load's largest side. With no winch known, where
+            // its underside is.
+            let below = match (f.body.and_then(|b| self.winch_lengths.get(&b)), bounds) {
+                (Some(&length), Some((lo, hi))) => {
+                    m2_engine::heli_pilot::slung_below(length, hi - lo)
+                }
+                _ => {
+                    let low = bounds.map_or(0.0, |(lo, _)| lo.y);
+                    f.at.y - (turn * Vec3::Y * low + at).y
+                }
+            };
             Slung {
                 at,
-                below: f.at.y - under,
+                below,
                 under: true,
                 velocity: Vec3::ZERO,
                 mass: self.load_mass(l, vehicles),

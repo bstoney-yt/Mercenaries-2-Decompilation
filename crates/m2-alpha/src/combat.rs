@@ -3359,8 +3359,12 @@ pub struct Field<'a> {
 /// down the explosives around it in turn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Explosive {
-    /// Its index among the island's placed objects.
+    /// Its index among the island's placed objects ([`SPAWNED`] for one
+    /// the scripts made).
     pub object: usize,
+    /// The scripts' guid of one they made (`Pg.Spawn`), shown as a prop
+    /// keyed by it ([`StaticKey::Entity`]); None for the island's own.
+    pub entity: Option<u32>,
     /// Its middle.
     pub at: Vec3,
     /// About how far its sides are from its middle, metres.
@@ -3476,38 +3480,52 @@ pub fn explosives(index: &m2_engine::WorldIndex) -> Vec<Explosive> {
         .objects
         .iter()
         .enumerate()
-        .filter_map(|(object, o)| {
-            let t = o.template;
-            let durability = db
-                .durability
-                .get(&t)
-                .filter(|d| !d.invincible && d.health > 0.0)?;
-            let blast = left_blast(db, t)?;
-            let size = db
-                .names
-                .get(&t)
-                .filter(|n| n.to_ascii_lowercase().contains(FUEL_TANKS.0))
-                .map_or(EXPLOSIVE_SIZE, |_| FUEL_TANKS.1);
-            Some(Explosive {
-                object,
-                at: o.position + Vec3::Y * size.min(1.2),
-                size,
-                hp: durability.health,
-                gone: false,
-                row: db.modifiers.get(&t).copied(),
-                burn: durability.burn,
-                burning: None,
-                blast: Some(blast),
-                damaged_at: db
-                    .part_healths
-                    .get(&t)
-                    .and_then(|p| p.parts.first())
-                    .map(|p| p.damaged_at)
-                    .filter(|&h| h > 0.0),
-                damaged: false,
-            })
-        })
+        .filter_map(|(object, o)| explosive(db, o.template, o.position, object, None))
         .collect()
+}
+
+/// [`Explosive::object`] of one the scripts made.
+pub const SPAWNED: usize = usize::MAX;
+
+/// An object of template `t` standing at `position` as an explosive, if
+/// its template leaves a blast on dying and has a `Health` something can
+/// wear down: island object `object`, or the scripts' `entity`.
+pub fn explosive(
+    db: &m2_engine::Templates,
+    t: u32,
+    position: Vec3,
+    object: usize,
+    entity: Option<u32>,
+) -> Option<Explosive> {
+    let durability = db
+        .durability
+        .get(&t)
+        .filter(|d| !d.invincible && d.health > 0.0)?;
+    let blast = left_blast(db, t)?;
+    let size = db
+        .names
+        .get(&t)
+        .filter(|n| n.to_ascii_lowercase().contains(FUEL_TANKS.0))
+        .map_or(EXPLOSIVE_SIZE, |_| FUEL_TANKS.1);
+    Some(Explosive {
+        object,
+        entity,
+        at: position + Vec3::Y * size.min(1.2),
+        size,
+        hp: durability.health,
+        gone: false,
+        row: db.modifiers.get(&t).copied(),
+        burn: durability.burn,
+        burning: None,
+        blast: Some(blast),
+        damaged_at: db
+            .part_healths
+            .get(&t)
+            .and_then(|p| p.parts.first())
+            .map(|p| p.damaged_at)
+            .filter(|&h| h > 0.0),
+        damaged: false,
+    })
 }
 
 impl Combat {
@@ -8723,7 +8741,9 @@ impl Combat {
             }
             let share = rays.map_or(1.0, |mode| {
                 let half = Vec3::splat(e.size.max(0.1));
-                let own = StaticKey::Object(e.object);
+                let own = e
+                    .entity
+                    .map_or(StaticKey::Object(e.object), StaticKey::Entity);
                 let clear: Vec<bool> =
                     m2_engine::blast_cover::box_rays(mode, at, e.at - half, e.at + half)
                         .into_iter()
@@ -8781,7 +8801,7 @@ impl Combat {
     /// Enters `e`'s model's `DamageState` if it has just come to its
     /// damaged health.
     fn damage_state(&mut self, e: &mut Explosive) {
-        if e.newly_damaged() {
+        if e.newly_damaged() && e.entity.is_none() {
             self.explosive_states.push((e.object, StateFx::DAMAGE));
         }
     }
@@ -8792,9 +8812,16 @@ impl Combat {
     /// its smoke, the collapse's bits), each for as long as its template
     /// says.
     fn go_off(&mut self, e: &Explosive) {
-        eprintln!("explosive {}: destroyed, its blast goes off", e.object);
+        match e.entity {
+            Some(g) => eprintln!("explosive {g:#x} (the scripts'): destroyed, its blast goes off"),
+            None => eprintln!("explosive {}: destroyed, its blast goes off", e.object),
+        }
         self.fuses.push((e.at, 0.0, e.blast));
-        self.explosive_states.push((e.object, StateFx::COLLAPSE));
+        // The island's own model's states; a scripts' prop shows its
+        // wreck as the scripts are told ([`crate::mission`]).
+        if e.entity.is_none() {
+            self.explosive_states.push((e.object, StateFx::COLLAPSE));
+        }
     }
 
     /// Her right hand's grip in the world as she is posed now (the hand's
@@ -14111,6 +14138,7 @@ mod tests {
         // each half second, leaving `fx_Explosion_HugeOil` (400 at its
         // heart, never under 95 within 8 m).
         let tank = |object, x| Explosive {
+            entity: None,
             object,
             at: Vec3::new(x, 1.2, 40.0),
             size: 0.5,
@@ -14186,12 +14214,79 @@ mod tests {
         assert_eq!(field.explosives[2].hp, 500.0);
     }
 
+    // PmcCon018: the 41 explosive barrels the scripts spawn stood
+    // through every strike, as only the island's placed objects were
+    // explosives. One the scripts made, as `_global_explosivebarrel_Long_
+    // Hibernation` (50 health, leaving a blast; 12 m here), is built from
+    // its template as the island's are, a blast beside it destroys it,
+    // and its own blast then reaches the next, out of the first's reach.
+    #[test]
+    fn an_explosive_the_scripts_spawned_is_blasted_and_goes_off() {
+        let mut db = m2_engine::Templates::default();
+        let (barrel, large) = (0x8000_ab67, 0x8000_0001);
+        db.durability.insert(
+            barrel,
+            m2_engine::durability::Durability {
+                health: 50.0,
+                invincible: false,
+                collapse: None,
+                burn: None,
+            },
+        );
+        db.leavings.spawns.insert(barrel, vec![large]);
+        db.explosions.insert(
+            large,
+            m2_engine::durability::Explosion {
+                radius: 12.0,
+                damage: 300.0,
+                least: 50.0,
+                force: 300.0,
+                kind: 0,
+            },
+        );
+        let spawned = |g: u32, x: f32| {
+            explosive(&db, barrel, Vec3::new(x, 0.0, 40.0), SPAWNED, Some(g)).unwrap()
+        };
+        let mut explosives = [spawned(0x4000_029d, 0.0), spawned(0x4000_029e, 10.0)];
+        assert_eq!(explosives[0].hp, 50.0);
+        assert!(explosive(&db, 0x1234, Vec3::ZERO, SPAWNED, Some(1)).is_none());
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut combat = Combat::default();
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut explosives,
+        };
+        // A practice bomb's blast half a metre off the first.
+        combat.explode_keyed(
+            &mut field,
+            Vec3::new(-0.5, 1.0, 40.0),
+            Some(test_blast()),
+            test_blast().key,
+        );
+        assert!(field.explosives[0].gone);
+        assert!(!field.explosives[1].gone);
+        // Its own blast goes off at the next step and takes the second.
+        combat.step(&mut field, Trigger::default(), 1.0 / 60.0);
+        assert!(field.explosives[1].gone);
+        // No island model's states for either.
+        assert!(combat.explosive_states.is_empty());
+    }
+
     // A round wears an explosive by its row's cell for a `Bullet`; taken
     // below its burning health it catches, and burns down by itself.
     #[test]
     fn an_explosive_worn_below_its_burning_health_burns_down() {
         let mut e = Explosive {
             object: 0,
+            entity: None,
             at: Vec3::ZERO,
             size: 1.0,
             hp: 105.0,
