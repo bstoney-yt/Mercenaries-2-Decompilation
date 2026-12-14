@@ -114,7 +114,7 @@ impl ScriptWorld {
     fn is_building(&self, guid: u32) -> bool {
         self.objects
             .get(&guid)
-            .is_some_and(|o| o.label_hashes.contains(&BUILDING))
+            .is_some_and(|o| o.label_hashes().contains(&BUILDING))
             || self
                 .template_of(guid)
                 .and_then(|t| self.template_labels.get(&t))
@@ -159,6 +159,7 @@ impl ScriptWorld {
         }
         o.alive = false;
         o.health = 0.0;
+        self.life_changed();
         let gone = self
             .node_tables
             .get_mut(&guid)

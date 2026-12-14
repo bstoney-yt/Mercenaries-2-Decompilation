@@ -1545,6 +1545,10 @@ pub struct CpuModel {
     /// [`from_data`](Self::from_data) nor [`build`](Self::build) works it
     /// out (the island's thousands of models have no use for it).
     pub breakup: Option<std::sync::Arc<crate::Breakup>>,
+    /// The parts its state machines send off as objects of their own, for
+    /// those who want them ([`SentOff::of`](crate::SentOff::of)), as
+    /// [`breakup`](Self::breakup).
+    pub sent_off: Option<std::sync::Arc<crate::SentOff>>,
     /// Its parts a vehicle breaks one at a time, when its state machine
     /// has more than one ([`ModelParts`]).
     pub parts: Option<std::sync::Arc<ModelParts>>,
@@ -2053,6 +2057,7 @@ impl CpuModel {
                 .filter(|s| !s.collapsing.is_empty())
                 .map_or_else(Vec::new, |s| s.sinking(&model.nodes)),
             breakup: None,
+            sent_off: None,
             parts,
             state_fx: std::sync::Arc::new(StateFx::of(model)),
             hardpoints: std::sync::Arc::new(hardpoints(model)),
@@ -2066,6 +2071,17 @@ impl CpuModel {
             looks,
             lamp_nodes: lamp_nodes(&model.nodes),
         }
+    }
+
+    /// The parts `model` (parsed from `data`) sends off as objects of
+    /// their own, their shapes from its `PHY2`
+    /// ([`SentOff::of`](crate::SentOff::of)).
+    pub fn sent_off_of(data: &ModelData, model: &Model<'_>, lod: u32) -> Option<crate::SentOff> {
+        let phy2 = Ucfx::parse(&data.base)
+            .ok()
+            .and_then(|u| u.top_level(*b"PHY2"))
+            .and_then(|d| m2_assets::physics::Physics::parse(d).ok());
+        crate::SentOff::of(model, phy2.as_ref(), lod)
     }
 
     /// Parses `data` and builds its geometry at `lod`, with its collision.
@@ -2582,6 +2598,11 @@ impl GpuModel {
 
     /// Queues every piece at `world` but those on nodes `hidden` marks
     /// ([`ModelParts::hidden`]: some parts broken, the rest standing).
+    /// Per node, whether it is hidden intact or `wrecked`.
+    pub fn hidden_as(&self, wrecked: bool) -> &[bool] {
+        &self.hidden[usize::from(wrecked)]
+    }
+
     pub fn draw_hiding(&self, queue: &mut DrawQueue, world: Mat4, hidden: &[bool]) {
         let off = |p: &Piece| hidden.get(usize::from(p.at)).copied().unwrap_or(false);
         for piece in self.pieces.iter().filter(|p| !off(p)) {

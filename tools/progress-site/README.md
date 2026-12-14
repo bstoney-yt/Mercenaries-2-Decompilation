@@ -13,8 +13,8 @@ Python 3.11+, standard library only. Open `_site/index.html` in a browser.
 | Figure | Source |
 |---|---|
 | Functions mapped | `docs/coverage.md`: the newest of the "Measured" table, the change log's last "Covered after", and the area table's re-measure (each dated) |
-| Areas, systems ported, weekly pace | `docs/coverage.md` (systems: the "Gameplay systems" ratings) |
-| Port queue done | `docs/fidelity/GAPS.md` "Ranked port queue": rows whose "Today" says Done, or whose listed PRs have all merged on `main` (a qualified cell such as "#997 (blasts only)" doesn't count) |
+| Areas, systems ported, weekly pace | `docs/coverage.md` (systems: the "Gameplay systems" ratings, recounted from merges: a system whose "Port queue" ranks are all done and PRs all merged shows as ported; a rating is never lowered) |
+| Port queue done | `docs/fidelity/GAPS.md` "Ranked port queue": rows whose "Today" starts with Done or Ported, or whose listed PRs (`#123`) and branches (`claude/x`) have all merged on `main` (a qualified cell such as "#997 (blasts only)" doesn't count); a rank on several rows counts once |
 | Mapping over time | `site/coverage-history.csv` (one row per full re-measure); until it has two rows, distinct addresses cited in the repo per week from git |
 | Still invented, open gaps | `docs/fidelity/GAPS.md` ("Still invented" bullets, summary table) |
 | Story contracts | `docs/autoplay-results.toml` (autoplay sweep), else `docs/contracts-status.toml` |
