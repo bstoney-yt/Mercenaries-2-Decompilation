@@ -1466,6 +1466,12 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-14**: #776's batch re-sleep count (4 steps). Goods
+just loaded and the asleep vehicle under them now stay asleep as the
+360's inactive island does (activation 0, 0x82165A18; Xenia settle8),
+until something awake outside them touches them or the game wakes them,
+with no count. One woken that way wakes those it touches.
+
 **Replaced on 2026-12-14**: the helicopter's height for the bail-out
 prompt (a 50 m ray). The prompt (0x8242FA70) reads the lesser of two
 heights the helicopter keeps: its height over the ground or water under
@@ -1587,7 +1593,7 @@ and the `STILL` standing test, all on `main`.
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
 - Run-over, still unexplained: in Xenia a 35 km/h car killed a soldier poked to 5000 health in one contact, which the damage table doesn't account for. Open question: did the poke hit the health field that damage actually reads?
-- #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
+- #769 kick bands; #813 held for 5 s.
 - #680 crate lift onto a truck bed.
 
 **Weapons and combat**

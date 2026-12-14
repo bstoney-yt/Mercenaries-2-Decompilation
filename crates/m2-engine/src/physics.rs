@@ -330,15 +330,6 @@ const HINGE_LEAST: f32 = 1.0e-4;
 const HINGE_INERTIA_SHARE: f32 = 0.1;
 const HINGE_MASS_SHARE: f32 = 0.01;
 
-/// How many steps goods just loaded (and the asleep vehicle under them)
-/// are put back to sleep after, while Rapier finds their contacts: it
-/// wakes a body the step after it is added and again when each new
-/// contact begins, where the 360 adds them inactive into one island that
-/// stays asleep (activation 0, 0x82165A18; Xenia settle8). The count is
-/// invented: enough for every contact of goods added in one tick to have
-/// begun.
-const CARGO_SETTLE_STEPS: u8 = 4;
-
 /// A static collision shape, shared between every place it is used.
 #[derive(Clone)]
 pub struct CollisionShape {
@@ -4664,7 +4655,13 @@ pub struct Physics {
     /// Goods just loaded, put to sleep again after the step they were
     /// added in unless something awake outside them touches them
     /// ([`Physics::add_cargo`]).
-    cargo_sleep: Vec<(r::RigidBodyHandle, u8)>,
+    /// Goods just loaded, and the asleep vehicles under them, held asleep
+    /// as the 360 adds them: inactive, into one island that stays asleep
+    /// until something awake outside it touches it or the game wakes it
+    /// (activation 0, 0x82165A18; Xenia settle8). Rapier wakes a body the
+    /// step after it is added and again when each new contact begins;
+    /// each is put back to sleep until then.
+    cargo_sleep: Vec<r::RigidBodyHandle>,
     /// Every loaded piece of goods: one asleep is woken once an awake
     /// dynamic body's collision pairs with it (Havok wakes an inactive
     /// island an active body reaches; inferred from Havok's islands).
@@ -5024,14 +5021,29 @@ impl Physics {
         // the batch keeps one awake: the truck once it is awake, or a
         // passer-by. Rapier woke every one of them at this step (each was
         // just added), so a pair within the batch says nothing.
-        let batch = std::mem::take(&mut self.cargo_sleep);
-        let handles: Vec<r::RigidBodyHandle> = batch.iter().map(|e| e.0).collect();
-        for &(h, left) in &batch {
-            if left > 1 {
-                self.cargo_sleep.push((h, left - 1));
+        // One touched by something awake outside the batch makes its
+        // island live: it stays awake and leaves the batch, and so in turn
+        // does any it touches.
+        let mut held = std::mem::take(&mut self.cargo_sleep);
+        held.retain(|&h| self.world.bodies.get(h).is_some());
+        loop {
+            let live: Vec<r::RigidBodyHandle> = held
+                .iter()
+                .copied()
+                .filter(|&h| {
+                    self.world.bodies.get(h).is_some_and(|b| !b.is_sleeping())
+                        && self.paired_with_awake_except(h, false, &held)
+                })
+                .collect();
+            if live.is_empty() {
+                break;
             }
-            if !self.paired_with_awake_except(h, false, &handles)
-                && let Some(b) = self.world.bodies.get_mut(h)
+            held.retain(|h| !live.contains(h));
+        }
+        self.cargo_sleep = held.clone();
+        for h in held {
+            if let Some(b) = self.world.bodies.get_mut(h)
+                && !b.is_sleeping()
             {
                 // Not put back where it was loaded: moving a body wakes its
                 // island in Rapier. The one step Rapier ran it awake moves
@@ -6052,7 +6064,7 @@ impl Physics {
             // next step: asleep again after it, unless something awake
             // touches it by then (a moving truck's bed wakes it, as Havok's
             // islands would).
-            self.cargo_sleep.push((h, CARGO_SETTLE_STEPS));
+            self.cargo_sleep.push(h);
             // The asleep vehicles it may be loaded on stay so with it: their
             // bed meets it at these steps too, and a new contact wakes both
             // in Rapier.
@@ -6076,9 +6088,8 @@ impl Physics {
                 .filter(|c| self.world.bodies.get(*c).is_some_and(|b| b.is_sleeping()))
                 .collect();
             for c in beds.into_iter().chain(asleep_goods) {
-                match self.cargo_sleep.iter_mut().find(|e| e.0 == c) {
-                    Some(e) => e.1 = CARGO_SETTLE_STEPS,
-                    None => self.cargo_sleep.push((c, CARGO_SETTLE_STEPS)),
+                if !self.cargo_sleep.contains(&c) {
+                    self.cargo_sleep.push(c);
                 }
             }
             self.cargo_bodies.push(h);
@@ -6139,9 +6150,9 @@ impl Physics {
 
     /// Body `h` is woken by the game (a push, a velocity set, a move or its
     /// driver), not by Rapier finding its contacts: it is no longer put
-    /// back to sleep with the goods just loaded ([`CARGO_SETTLE_STEPS`]).
+    /// back to sleep with the goods just loaded (`cargo_sleep`).
     fn let_go(&mut self, h: r::RigidBodyHandle) {
-        self.cargo_sleep.retain(|e| e.0 != h);
+        self.cargo_sleep.retain(|&e| e != h);
     }
 
     /// [`let_go`](Self::let_go) for vehicle `id`'s chassis.
@@ -6194,15 +6205,16 @@ impl Physics {
             // adding it here wakes nothing: Rapier wakes a body at the step
             // after a collider is added to it, and an asleep truck goes back
             // to sleep after those steps with what is loaded on it
-            // ([`CARGO_SETTLE_STEPS`]), unless the game wakes it first.
-            if v.rest.is_some_and(|r| r.asleep)
+            // (`cargo_sleep`), unless the game wakes it first.
+            if (v.rest.is_some_and(|r| r.asleep)
                 || self
                     .world
                     .bodies
                     .get(chassis)
-                    .is_some_and(|b| b.is_sleeping())
+                    .is_some_and(|b| b.is_sleeping()))
+                && !self.cargo_sleep.contains(&chassis)
             {
-                self.cargo_sleep.push((chassis, CARGO_SETTLE_STEPS));
+                self.cargo_sleep.push(chassis);
             }
         }
         true
@@ -13368,6 +13380,42 @@ mod tests {
     fn overlapping_goods_on_a_parked_truck_stay_asleep_and_put() {
         let most = overlapping_load(false);
         assert!(most < 5e-3, "moved {most} m");
+    }
+
+    // Goods loaded on a parked truck stay asleep with it for as long as
+    // nothing wakes them, as the 360's inactive island does (no count of
+    // steps); the truck woken by the game, they wake with it.
+    #[test]
+    fn loaded_goods_sleep_until_something_wakes_their_truck() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        for _ in 0..120 {
+            p.step(DT);
+        }
+        p.sleep_vehicle(id);
+        let tray = [
+            Vec3::new(-1.0, 1.0, -2.2),
+            Vec3::new(1.0, 1.0, -2.2),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+        ];
+        let bed = CollisionShape::mesh(&tray, &[[0, 2, 1], [0, 3, 2]]).unwrap();
+        assert!(p.add_bed(id, &bed));
+        let place = p.vehicle_transform(id).unwrap();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.5, 0.15, 0.2), 30.0);
+        let good = p.add_cargo(
+            &piece,
+            place * Mat4::from_translation(Vec3::new(0.0, 1.17, -1.0)),
+        );
+        for _ in 0..600 {
+            p.step(DT);
+        }
+        assert_eq!(p.debris_asleep(good), Some(true));
+        let at = p.vehicle_transform(id).unwrap().w_axis.truncate();
+        p.push_vehicle(id, Vec3::new(0.0, 2000.0, 0.0), at);
+        p.step(DT);
+        p.step(DT);
+        assert_eq!(p.debris_asleep(good), Some(false));
     }
 
     // Woken (a push on the truck), the same goods are pushed apart by
