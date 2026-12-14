@@ -1,7 +1,8 @@
 //! Her vehicle disguise: driving a faction's vehicle, she passes for one
-//! of theirs, as long as she doesn't give herself away.
+//! of theirs once its gauge has filled, as the 360 runs it
+//! ([`m2_engine::vehicle_disguise`]).
 //!
-//! What the game's data decides:
+//! From the game's data and scripts:
 //! - Disguises work only while the scripts switch them on
 //!   (`Player.SetVehicleDisguise`, `MrxMissionFlow.SetVehicleDisguiseEnabled`).
 //! - She is disguised as the faction of the vehicle she rides
@@ -9,87 +10,112 @@
 //!   then the faction of `Vehicle.GetFromRider(her)`), told to the HUD's
 //!   gauge as a level from 0 to 100 and whether it holds
 //!   (`MrxGuiHudVehicleDisguise.SetDisguiseLevel` clamps to 0..100).
-//! - What gives it away (Fiona's line `Fiona-In-Mission-Contract-Vz01-217`):
-//!   honking the horn, staying near people too long, getting out of the
-//!   car, running someone over.
 //!
-//! Invented: how much each costs and how it comes back ([`HONK_COST`],
-//! [`LINGER`], [`RECOVER`], [`NEAR`]); that hurting one of theirs any
-//! other way gives it away too; that once given away it stays so until
-//! she gets out.
+//! From the 360 code (`VehDisguise_Drop` 0x824457F8: the gauge to 0, no
+//! filling, a 2 s hold; the minds look again if she was disguised):
+//! - Getting in starts the gauge at 0, free to fill (0x82446568); it
+//!   fills over the vehicle's `VehicleDisguiseScale` fill time (10 s)
+//!   with nobody watching, and drains over its drain time (40 s) while
+//!   anyone is ([`Tick::watchers`]: soldiers whose fresh, seen record of
+//!   her is within its radius, 30 m; 0x822DF988).
+//! - It drops getting out, or in a vehicle with no `VehicleDisguiseScale`
+//!   (0x824463F0); with a rider aboard who is not a player (0x82446330);
+//!   at one press of the horn (player update 0x8242E7A0, the press at
+//!   0x8242F010); when the vehicle deals a hit of 1.0 or more, for every
+//!   rider: a character's damage handler (0x824203F0) hands 0x82445938
+//!   the damage message, whose source (+0x18) is looked up as a vehicle
+//!   (kinds 2, 3, 4, 8 and 10) and whose riders all drop theirs, so a
+//!   run-over of 1.0 or more ([`crate::npc::VEHICLE_HIT_GIVES_AWAY`]); and
+//!   when a
+//!   shot is fired from the vehicle, for its driver (0x822FA410). A
+//!   player's gunshot heard by a soldier drops it for the players riding
+//!   with the shooter (0x822DF5C0): in her vehicle that is a shot from it.
+//! - There is no disguise on foot (`Object.IsDisguised` 0x823309B0 reads
+//!   only the vehicle's flag).
+//!
+//! Inferred: that the people the port puts aboard her vehicle
+//! ([`crate::npc::People::aboard`]) are the riders 0x82446330 finds; that
+//! a soldier's sense of her is the record the 360's minds offer.
+//! Unchanged from before (the port's): the HUD and the scripts hear of it
+//! only in a faction's vehicle with disguises on.
 
-/// What a honk costs her disguise, of 100 (invented).
-pub const HONK_COST: f32 = 30.0;
-/// What each second near the faction's people costs, and what each
-/// second away from them gives back (invented).
-pub const LINGER: f32 = 12.0;
-pub const RECOVER: f32 = 5.0;
-/// How near counts as near, metres (invented).
-pub const NEAR: f32 = 12.0;
+use m2_engine::vehicle_disguise::{DisguiseEvent, DisguiseScale, VehicleDisguise};
 
 /// Her disguise as it stands.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Disguise {
-    /// The faction she passes for (by the faction manager's
-    /// abbreviation, `All`), and how much of the disguise is left.
+    /// The faction she would pass for (by the faction manager's
+    /// abbreviation, `All`).
     pub faction: Option<&'static str>,
-    pub level: f32,
-    /// Given away: she shows as herself until she gets out.
-    pub blown: bool,
+    /// The 360's disguise block.
+    pub block: VehicleDisguise,
     /// The vehicle the disguise is of (scene index).
     vehicle: Option<usize>,
 }
 
 /// What the disguise hears of a tick.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tick {
     /// Whether the scripts have disguises on.
     pub enabled: bool,
-    /// The vehicle she rides (scene index), and its faction's
-    /// abbreviation (`None` for a civilian's or her own).
+    /// The vehicle she drives (scene index), its faction's abbreviation
+    /// (`None` for a civilian's or her own) and its
+    /// `VehicleDisguiseScale` (`None`: it disguises nobody).
     pub vehicle: Option<usize>,
     pub faction: Option<&'static str>,
+    pub scale: Option<DisguiseScale>,
     /// Horn presses this tick.
     pub honks: u32,
-    /// The faction's people within [`NEAR`] of her.
-    pub near: usize,
-    /// She hurt someone of a faction this tick (run over, or otherwise).
-    pub hurt_someone: bool,
+    /// Someone not a player rides with her.
+    pub ai_rider: bool,
+    /// Her vehicle hit someone for 1.0 or more this tick
+    /// ([`crate::npc::VEHICLE_HIT_GIVES_AWAY`]).
+    pub hit: bool,
+    /// A shot was fired from her vehicle this tick.
+    pub fired: bool,
+    /// Those who see her this tick: each one's guid and how far off,
+    /// metres.
+    pub watchers: Vec<(u32, f32)>,
 }
 
 impl Disguise {
-    /// Runs the disguise for `dt` seconds of `t`; what the HUD and the
-    /// scripts are told: how much is left and whether it holds, `None`
-    /// out of a disguise.
-    pub fn update(&mut self, t: Tick, dt: f32) -> Option<(f32, bool)> {
+    /// Runs the disguise for `dt` seconds of `t`: what the HUD and the
+    /// scripts are told (how much is left and whether it holds, `None`
+    /// out of a disguise), and the block's events for the scripts.
+    pub fn update(&mut self, t: Tick, dt: f32) -> (Option<(f32, bool)>, Vec<DisguiseEvent>) {
         let (Some(vehicle), Some(faction), true) = (t.vehicle, t.faction, t.enabled) else {
             *self = Self::default();
-            return None;
+            return (None, Vec::new());
         };
+        let mut out = Vec::new();
         if self.vehicle != Some(vehicle) || self.faction != Some(faction) {
-            *self = Self {
-                faction: Some(faction),
-                level: 100.0,
-                blown: false,
-                vehicle: Some(vehicle),
-            };
+            self.faction = Some(faction);
+            self.vehicle = Some(vehicle);
+            out.extend(self.block.enter(t.scale, false));
         }
-        if !self.blown {
-            self.level -= HONK_COST * t.honks as f32;
-            self.level += if t.near > 0 { -LINGER } else { RECOVER } * dt;
-            self.level = self.level.min(100.0);
-            if t.hurt_someone || self.level <= 0.0 {
-                self.level = 0.0;
-                self.blown = true;
-                eprintln!("disguise: given away ({faction})");
+        for &(who, distance) in &t.watchers {
+            if distance <= self.block.scale.radius {
+                out.extend(self.block.sighted(who, distance));
             }
         }
-        Some((self.level, !self.blown))
+        let blown = t.honks > 0 || t.hit || t.fired;
+        if blown {
+            out.extend(self.block.drop_now());
+        }
+        let disguise_vehicle = t.scale.is_some() && !t.ai_rider;
+        out.extend(self.block.tick(dt, disguise_vehicle));
+        if blown {
+            eprintln!(
+                "disguise: given away ({faction}: horn {}, hit {}, shot {})",
+                t.honks, t.hit, t.fired
+            );
+        }
+        (Some((self.block.level, self.block.disguised)), out)
     }
 
     /// The faction she passes for now, if the disguise holds.
     pub fn holds(&self) -> Option<&'static str> {
-        self.faction.filter(|_| !self.blown)
+        self.faction.filter(|_| self.block.disguised)
     }
 }
 
@@ -102,67 +128,94 @@ mod tests {
             enabled: true,
             vehicle: Some(3),
             faction,
+            scale: Some(DisguiseScale::default()),
             ..Tick::default()
         }
     }
 
+    fn run(d: &mut Disguise, t: &Tick, seconds: f32) -> Option<(f32, bool)> {
+        let mut last = None;
+        for _ in 0..(seconds * 60.0).round() as usize {
+            last = d.update(t.clone(), 1.0 / 60.0).0;
+        }
+        last
+    }
+
     #[test]
-    fn a_factions_vehicle_disguises_her_till_she_gets_out() {
+    fn unwatched_the_gauge_fills_in_ten_seconds() {
         let mut d = Disguise::default();
-        assert_eq!(d.update(tick(Some("All")), 0.1), Some((100.0, true)));
+        let t = tick(Some("All"));
+        let (level, held) = run(&mut d, &t, 9.9).unwrap();
+        assert!(!held && level > 98.0 && level < 100.0, "{level}");
+        assert_eq!(d.holds(), None);
+        assert_eq!(run(&mut d, &t, 0.2), Some((100.0, true)));
         assert_eq!(d.holds(), Some("All"));
         // Out of it (or in a civilian's, or with disguises off): none.
-        assert_eq!(d.update(Tick::default(), 0.1), None);
+        assert_eq!(d.update(Tick::default(), 0.1).0, None);
         assert_eq!(d.holds(), None);
-        assert_eq!(d.update(tick(None), 0.1), None);
-        let off = Tick {
-            enabled: false,
-            ..tick(Some("All"))
-        };
-        assert_eq!(d.update(off, 0.1), None);
+        assert_eq!(d.update(tick(None), 0.1).0, None);
     }
 
     #[test]
-    fn honks_lingering_and_hurting_people_give_it_away() {
+    fn one_horn_press_hit_or_shot_drops_it_the_same_frame() {
+        for blow in [
+            Tick {
+                honks: 1,
+                ..tick(Some("Chi"))
+            },
+            Tick {
+                hit: true,
+                ..tick(Some("Chi"))
+            },
+            Tick {
+                fired: true,
+                ..tick(Some("Chi"))
+            },
+            Tick {
+                ai_rider: true,
+                ..tick(Some("Chi"))
+            },
+        ] {
+            let mut d = Disguise::default();
+            run(&mut d, &tick(Some("Chi")), 10.5);
+            assert_eq!(d.holds(), Some("Chi"));
+            let (state, events) = d.update(blow.clone(), 1.0 / 60.0);
+            assert_eq!(state, Some((0.0, false)), "{blow:?}");
+            assert!(events.contains(&DisguiseEvent::Changed(false)));
+            // A 2 s hold, then it fills again from 0 over 10 s.
+            run(&mut d, &tick(Some("Chi")), 1.9);
+            assert_eq!(d.block.level, 0.0);
+            run(&mut d, &tick(Some("Chi")), 10.2);
+            assert!(d.block.level > 90.0, "{}", d.block.level);
+        }
+    }
+
+    #[test]
+    fn someone_watching_within_the_radius_drains_it_over_forty_seconds() {
         let mut d = Disguise::default();
-        d.update(tick(Some("Chi")), 0.0);
-        let honk = Tick {
-            honks: 1,
-            ..tick(Some("Chi"))
-        };
-        assert_eq!(d.update(honk, 0.0), Some((100.0 - HONK_COST, true)));
-        // Near their people it runs down, and away from them comes back.
+        run(&mut d, &tick(Some("Gur")), 10.5);
         let near = Tick {
-            near: 2,
-            ..tick(Some("Chi"))
-        };
-        let (level, _) = d.update(near, 1.0).unwrap();
-        assert!((level - (100.0 - HONK_COST - LINGER)).abs() < 1e-3);
-        let (back, _) = d.update(tick(Some("Chi")), 1.0).unwrap();
-        assert!((back - level - RECOVER).abs() < 1e-3);
-        // Running someone over gives it away, for good in this vehicle.
-        let hurt = Tick {
-            hurt_someone: true,
-            ..tick(Some("Chi"))
-        };
-        assert_eq!(d.update(hurt, 0.0), Some((0.0, false)));
-        assert_eq!(d.update(tick(Some("Chi")), 10.0), Some((0.0, false)));
-        assert_eq!(d.holds(), None);
-        // Another vehicle: a fresh disguise.
-        let other = Tick {
-            vehicle: Some(4),
-            ..tick(Some("Chi"))
-        };
-        assert_eq!(d.update(other, 0.0), Some((100.0, true)));
-    }
-
-    #[test]
-    fn honking_it_to_nothing_gives_it_away() {
-        let mut d = Disguise::default();
-        let honk = Tick {
-            honks: 4,
+            watchers: vec![(7, 20.0)],
             ..tick(Some("Gur"))
         };
-        assert_eq!(d.update(honk, 0.0), Some((0.0, false)));
+        let (level, held) = run(&mut d, &near, 20.0).unwrap();
+        assert!(held && (level - 50.0).abs() < 1.0, "{level}");
+        // One past its radius doesn't count.
+        let far = Tick {
+            watchers: vec![(8, 31.0)],
+            ..tick(Some("Gur"))
+        };
+        let mut e = Disguise::default();
+        assert_eq!(run(&mut e, &far, 10.5), Some((100.0, true)));
+    }
+
+    #[test]
+    fn a_vehicle_with_no_disguise_scale_disguises_nobody() {
+        let mut d = Disguise::default();
+        let t = Tick {
+            scale: None,
+            ..tick(Some("Vza"))
+        };
+        assert_eq!(run(&mut d, &t, 15.0), Some((0.0, false)));
     }
 }

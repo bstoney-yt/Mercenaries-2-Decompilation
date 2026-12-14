@@ -364,6 +364,9 @@ pub type Shows = Vec<(u32, Vec3)>;
 /// The damage done to the island's placed objects, and those coming down.
 #[derive(Debug, Default)]
 pub struct Destruction {
+    /// Meetings of vehicles and prop bodies the crash rules took
+    /// ([`crash_body`](Self::crash_body)): how many, and how many broke.
+    pub bodies_met: (u32, u32),
     /// Damage taken so far, by placed object.
     taken: HashMap<usize, f32>,
     /// Destroyed, put up as props, waiting for their models to load to
@@ -433,6 +436,26 @@ impl Destruction {
     /// The damage placed object `i` has taken.
     pub fn damage(&self, i: usize) -> f32 {
         self.taken.get(&i).copied().unwrap_or(0.0)
+    }
+
+    /// A placed object's or state layer prop's health, its most and what
+    /// is left: (1, 0) once destroyed; `None` where it takes no wear here
+    /// (invincible, or a kind of its own).
+    pub fn health_of(&self, world: &World, props: &Props, key: StaticKey) -> Option<(f32, f32)> {
+        let gone = match key {
+            StaticKey::Object(i) => self.destroyed.contains(&i) || world.destroyed.contains(&i),
+            StaticKey::Entity(e) => props.get(e).is_some_and(|(p, _)| p.wrecked),
+            _ => false,
+        };
+        if gone {
+            return Some((1.0, 0.0));
+        }
+        let (_, durability) = self.wearable(world, props, key)?;
+        let taken = match key {
+            StaticKey::Object(i) => self.damage(i),
+            _ => self.worn.get(&key).copied().unwrap_or(0.0),
+        };
+        Some((durability.health, (durability.health - taken).max(0.0)))
     }
 
     /// Burns the state layers' props alight on by `dt` seconds: each
@@ -760,6 +783,83 @@ impl Destruction {
             0.0,
         );
         self.wear_by(world, props, Some(install), key, hit, cause)
+    }
+
+    /// `vehicle` met prop `e`, a body of its own of `prop_mass` kg, closing
+    /// at `closing` m/s along the contact: the crash rules on that real
+    /// contact. Its size is [`m2_engine::durability::crash_size`] of both
+    /// masses (0x82163758, 0x82162BB8); a hundredth of it, nothing under
+    /// [`m2_engine::durability::CRASH_FLOOR`] (0x8228B5F0), wears the prop
+    /// by its row of the damage table for a vehicle's ram (0x82287CF8,
+    /// [`RAM_KIND`]). True if it broke.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crash_body(
+        &mut self,
+        world: &mut World,
+        props: &mut Props,
+        install: &Install,
+        vehicle: &Crasher,
+        key: StaticKey,
+        closing: f32,
+        prop_mass: f32,
+    ) -> bool {
+        let size = m2_engine::durability::crash_size(vehicle.mass, prop_mass, closing);
+        let base = m2_engine::durability::crash_base(size);
+        self.bodies_met.0 += 1;
+        if base <= 0.0 {
+            return false;
+        }
+        let cause = Cause::Crash {
+            velocity: vehicle.velocity,
+            mass: vehicle.mass,
+            sound: vehicle.sound,
+        };
+        let hit = (base, m2_assets::name_hash(RAM_KIND), 0.0);
+        let broke = self.wear_by(world, props, Some(install), key, hit, cause);
+        eprintln!(
+            "destruct: a {:.0} kg vehicle met prop {key:?} ({prop_mass:.0} kg) closing at \
+             {closing:.1} m/s: size {size:.1}, {base:.2} before its cell{}",
+            vehicle.mass,
+            if broke { ", it breaks" } else { "" }
+        );
+        self.bodies_met.1 += u32::from(broke);
+        broke
+    }
+
+    /// A person walking at `velocity` (their `mass` kg) bumped into prop
+    /// `key`, a body of its own, with an impact of `size`
+    /// ([`m2_engine::physics::PersonBump`], 0x82178AD8): the crash rules
+    /// on it, as the 360 posts it to the same collision queue as a
+    /// vehicle's (0x821639B8, queue 0x8320C6F0). A hundredth of it, nothing
+    /// under [`m2_engine::durability::CRASH_FLOOR`] (0x8228B5F0), wears the
+    /// prop by its row of the damage table for the person's `DamageKey`
+    /// (`kind`, 0x82287CF8). True if it broke.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crash_person(
+        &mut self,
+        world: &mut World,
+        props: &mut Props,
+        install: &Install,
+        key: StaticKey,
+        size: f32,
+        kind: u32,
+        (velocity, mass): (Vec3, f32),
+    ) -> bool {
+        let base = m2_engine::durability::crash_base(size);
+        if base <= 0.0 || kind == 0 {
+            return false;
+        }
+        let cause = Cause::Crash {
+            velocity,
+            mass,
+            sound: 0,
+        };
+        let broke = self.wear_by(world, props, Some(install), key, (base, kind, 0.0), cause);
+        eprintln!(
+            "destruct: a person bumped prop {key:?}: size {size:.1}, {base:.2} before its cell{}",
+            if broke { ", it breaks" } else { "" }
+        );
+        broke
     }
 
     /// Wears down what `blast` reaches ([`wear`](Self::wear)), the
@@ -1229,9 +1329,18 @@ impl Destruction {
                 at,
                 hold: None,
                 turn: None,
+                owner: None,
+                surface: None,
             });
         }
         for shows in self.alight.drain(..) {
+            combat.state_shows(shows);
+        }
+        // The parts' states changed a step ago, applied: what of each
+        // shows, its collision, and the effects of those a message
+        // entered ([`Props::apply_states`]).
+        let shows = props.apply_states(&mut world.physics);
+        if !shows.is_empty() {
             combat.state_shows(shows);
         }
         // Their part machines' changes (from [`Props::destroy_parts`] on):
@@ -1337,6 +1446,15 @@ impl Destruction {
                             );
                             combat.collapse(at, template, &sent);
                             props.heard_collapse(key);
+                            // Who the coming-down catches (0x823977C8).
+                            if let (Some(b), Some(m)) = (props.world_box(key), props.model_box(key))
+                            {
+                                combat.collapse_catches(crate::combat::CollapseBox {
+                                    world: b,
+                                    model: m,
+                                    shape: props.collision_of(key),
+                                });
+                            }
                         }
                         // What its model's `CollapseState` starts (a gate's
                         // smoke, the collapse's bits).

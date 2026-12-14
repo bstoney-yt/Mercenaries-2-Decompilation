@@ -249,6 +249,10 @@ pub struct Lighting {
     /// a display value, at mid luminance) to white, as the game's post
     /// pass does.
     pub monochrome: Option<Vec4>,
+    /// The game's 256-texel monochrome ramp (RGBA bytes, display values)
+    /// the frame takes its colour from by luminance, at `monochrome`'s
+    /// alpha; `None`: black through `monochrome`'s colour to white.
+    pub monochrome_ramp: Option<[[u8; 4]; 256]>,
     /// Scale on the alpha of searchlight beams ([`MaterialDesc::beam`]):
     /// 0 puts them out, 1 shows them as drawn.
     pub beam_gain: f32,
@@ -467,6 +471,7 @@ impl Default for Lighting {
             adaptation: None,
             tone_map: None,
             monochrome: None,
+            monochrome_ramp: None,
             beam_gain: 1.0,
             motion_blur: 0.0,
             grain: 0.0,
@@ -664,6 +669,27 @@ pub trait RenderBackend {
 
     /// Closes the frame and presents it.
     fn end_frame(&mut self) -> Result<(), BackendError>;
+
+    /// Builds `spec`'s pipeline now, ahead of the draws that need it,
+    /// rather than at the first of them: true when it was built, false
+    /// when it was already (or this backend builds none).
+    ///
+    /// Port-side and invented (see [`crate::pipeline_spec`]): it changes
+    /// when a pipeline is built, never what it draws.
+    fn prepare_pipeline(&mut self, spec: &crate::PipelineSpec) -> Result<bool, BackendError> {
+        let _ = spec;
+        Ok(false)
+    }
+
+    /// [`prepare_pipeline`](Self::prepare_pipeline) for each of `specs`:
+    /// how many were built.
+    fn prepare_pipelines(&mut self, specs: &[crate::PipelineSpec]) -> Result<usize, BackendError> {
+        let mut built = 0;
+        for spec in specs {
+            built += usize::from(self.prepare_pipeline(spec)?);
+        }
+        Ok(built)
+    }
 }
 
 #[cfg(test)]

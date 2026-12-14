@@ -42,6 +42,14 @@
 //!                      m2-alpha's `--skip-to` does
 //! ```
 //!
+//! Every 60 s of play it prints a census line to stderr: the mean tick
+//! time, the objects and pending events, and the tick's phases
+//! (`m2_game::tick_phases`, each event kind's checks apart). With
+//! `M2_CHURN=<s>` set, objects come and go as traffic and people do in
+//! the game: one every `s` seconds, and one goes as often except each
+//! sixth (ChiCon002 with `M2_CHURN=0.5`: the events' checks grew from 1.7
+//! to 5.1 ms a tick before the name index kept in step).
+//!
 //! With `M2_GUI_TICK` set, the scripts' widgets are advanced each tick
 //! too (`gui_runtime::tick`), as m2-alpha's HUD does: their fades and
 //! animations then run (the hero script's red survival fade).
@@ -257,6 +265,8 @@ fn run(o: &Options) -> Result<()> {
     let mut teleports = o.teleports.clone();
     teleports.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut teleports = teleports.into_iter().peekable();
+    let mut census = (0.0f64, 0u32, 60.0f64);
+    let mut churn = (0.0f64, 0u32, Vec::<u32>::new());
     while mission.now() < o.seconds {
         let now = mission.now() + o.step;
         while let Some(&(_, at)) = teleports.peek().filter(|t| t.0 <= now) {
@@ -268,7 +278,87 @@ fn run(o: &Options) -> Result<()> {
         if let Some(h) = &mut hijack {
             h.pad(&mut mission, now);
         }
+        if let Some(every) = std::env::var("M2_CHURN")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            // Objects come and go as traffic and people do in the game:
+            // one comes every `every` s, and one of those goes as often
+            // except each sixth, so the count grows by 1 each 6 x `every`.
+            if mission.now() >= churn.0 {
+                churn.0 += every;
+                let mut w = mission.world().borrow_mut();
+                let g = 0x7100_0000 + churn.1;
+                churn.1 += 1;
+                let mut obj = m2_game::api::Object::new("ChurnCar", [churn.1 as f32, 0.0, 0.0]);
+                obj = obj.with_labels(["vehicle", "car"]);
+                w.insert(g, obj);
+                // With `M2_SEAT`: she drives the first of them, as
+                // autoplay has her drive.
+                if std::env::var_os("M2_SEAT").is_some() && churn.1 == 1 {
+                    w.seat(m2_game::mission::PLAYER, g, false, false);
+                }
+                if churn.1 > 1 || std::env::var_os("M2_SEAT").is_none() {
+                    churn.2.push(g);
+                }
+                if !churn.1.is_multiple_of(6) && churn.2.len() > 1 {
+                    let gone = churn.2.remove(0);
+                    w.remove_object(gone);
+                }
+            }
+        }
+        let t0 = std::time::Instant::now();
         mission.tick(o.step);
+        // With `M2_CREWS`: the alpha's look each tick at the layers' crews
+        // still aboard (`scripts: crews aboard`).
+        if std::env::var_os("M2_CREWS").is_some() {
+            let at = std::time::Instant::now();
+            // `M2_CREWS=none`: as the alpha asks, for its props alone (none
+            // here).
+            let crews = if std::env::var("M2_CREWS").is_ok_and(|v| v == "none") {
+                mission.crews_aboard_of(|_| false)
+            } else {
+                mission.crews_aboard()
+            };
+            m2_game::tick_phases::add("crews aboard", at.elapsed());
+            std::hint::black_box(crews);
+        }
+        census.0 += t0.elapsed().as_secs_f64();
+        census.1 += 1;
+        if mission.now() >= census.2 {
+            census.2 += 60.0;
+            let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+            for k in mission.pending_events() {
+                *kinds.entry(k).or_default() += 1;
+            }
+            let phases: Vec<String> = m2_game::tick_phases::take()
+                .into_iter()
+                .map(|(n, d)| format!("{n} {:.2}", d.as_secs_f64() * 1000.0 / census.1 as f64))
+                .collect();
+            eprintln!(
+                "census t={:.0}: tick {:.2} ms; {} objects; {} pending; {}",
+                mission.now(),
+                census.0 * 1000.0 / census.1 as f64,
+                mission.world().borrow().objects.len(),
+                kinds.values().sum::<usize>(),
+                phases.join(", ")
+            );
+            let [listed, movers, riders, looks, rebuilds] =
+                mission.world().borrow_mut().hib_census();
+            eprintln!(
+                "hibernation census: {listed} listed, {movers} movers, {riders} riders; \
+                 {looks} looked at again, {rebuilds} full rebuilds"
+            );
+            if let Ok(kind) = std::env::var("M2_DESCRIBE") {
+                for d in mission.pending_events_described() {
+                    if d.starts_with(&kind) {
+                        eprintln!("  pending: {d}");
+                    }
+                }
+            }
+            census.0 = 0.0;
+            census.1 = 0;
+        }
         if std::env::var_os("M2_GUI_TICK").is_some() {
             m2_game::gui_runtime::tick(mission.lua(), o.step);
         }
