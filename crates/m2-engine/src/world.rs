@@ -277,6 +277,58 @@ fn falls(entity: u32, other: u32, way: u32) -> Vec<(u32, u32)> {
     }
 }
 
+/// [`Templates::names`]' ids by lower-case name ([`Templates::ids`]),
+/// each list lowest first; with the count of names it was built from.
+#[derive(Default)]
+pub struct NameIndex(std::sync::RwLock<Option<NamesByKey>>);
+
+/// The count of names an index was built from, and their ids by
+/// lower-case name ([`NameIndex`]).
+type NamesByKey = (usize, HashMap<String, Vec<u32>>);
+
+impl NameIndex {
+    /// The ids named `key` (lower case) in `names`, lowest first; built
+    /// afresh if `names` has a different count than it was built from.
+    fn get(&self, names: &HashMap<u32, String>, key: &str) -> Vec<u32> {
+        let read = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((count, index)) = read.as_ref()
+            && *count == names.len()
+        {
+            return index.get(key).cloned().unwrap_or_default();
+        }
+        drop(read);
+        let mut index: HashMap<String, Vec<u32>> = HashMap::new();
+        for (&id, n) in names {
+            index.entry(n.to_ascii_lowercase()).or_default().push(id);
+        }
+        for ids in index.values_mut() {
+            ids.sort_unstable();
+        }
+        let out = index.get(key).cloned().unwrap_or_default();
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((names.len(), index));
+        out
+    }
+}
+
+/// A copy starts without an index (it builds its own at first use).
+impl Clone for NameIndex {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for NameIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NameIndex")
+    }
+}
+
 /// The template database: what it says of each template by name (lower
 /// case), and the names by template id.
 #[derive(Clone, Debug, Default)]
@@ -289,6 +341,10 @@ pub struct Templates {
     /// set): the id an entity's [`parent`](m2_assets::layer::Placement::parent)
     /// gives.
     pub names: HashMap<u32, String>,
+    /// [`names`](Self::names) by lower-case name, for
+    /// [`ids`](Self::ids): built at its first use, and again whenever
+    /// `names` has grown or shrunk since.
+    pub name_index: NameIndex,
     /// How the templates that say so handle and fight, by id.
     pub tuning: HashMap<u32, VehicleTuning>,
     /// The light templates (an explosion's flash, a fire's glow),
@@ -589,16 +645,23 @@ impl Templates {
 
     /// The ids of every template an entity or template name names,
     /// lowest first.
+    ///
+    /// Looked up in [`name_index`](Self::name_index) (port engineering:
+    /// a scan of the 6,130 names took 8.5 us, and the game asks it for
+    /// every vehicle every tick). Each id it gives is checked against
+    /// `names`, so one renamed since gives none.
     pub fn ids(&self, name: &str) -> Vec<u32> {
         let stem = member_stem(name);
-        let mut ids: Vec<u32> = self
-            .names
-            .iter()
-            .filter(|(_, n)| n.eq_ignore_ascii_case(stem))
-            .map(|(&id, _)| id)
-            .collect();
-        ids.sort_unstable();
-        ids
+        let key = stem.to_ascii_lowercase();
+        let found = self.name_index.get(&self.names, &key);
+        found
+            .into_iter()
+            .filter(|id| {
+                self.names
+                    .get(id)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(stem))
+            })
+            .collect()
     }
 
     /// Who rides in vehicle template `name` (`M151 (MG) (GR)
@@ -1441,6 +1504,7 @@ impl Templates {
                 .into_iter()
                 .map(|(id, name)| (id, name.to_owned()))
                 .collect(),
+            name_index: NameIndex::default(),
             tuning: crate::tuning::read(&db, damage.as_ref()),
             lights: crate::lights::read(&db),
             links: crate::lights::links(&db),
@@ -3914,6 +3978,25 @@ pub fn low_res_tile<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
+    // `ids` by its index gives what the scan of `names` gave: every id of
+    // that name in any case, lowest first, through a member's own id
+    // suffix; it sees names added since, and none renamed away.
+    #[test]
+    fn template_ids_by_name_index_match_the_names() {
+        let mut db = super::Templates::default();
+        db.names.insert(0x8000_0009, "UH1 Transport".to_owned());
+        db.names.insert(0x8000_0003, "uh1 transport".to_owned());
+        db.names.insert(0x8000_0005, "Ka29b".to_owned());
+        assert_eq!(db.ids("UH1 TRANSPORT"), vec![0x8000_0003, 0x8000_0009]);
+        assert_eq!(db.id("_Ka29b 0x001384eb"), Some(0x8000_0005));
+        assert!(db.ids("Mi26").is_empty());
+        db.names.insert(0x8000_0001, "Mi26".to_owned());
+        assert_eq!(db.id("mi26"), Some(0x8000_0001), "a name added since");
+        db.names.insert(0x8000_0005, "Ka29b (old)".to_owned());
+        assert!(db.ids("Ka29b").is_empty(), "renamed away");
+        assert_eq!(db.clone().id("uh1 Transport"), Some(0x8000_0003));
+    }
+
     // An entity named by its model (q769's `_oc_veh_semi_fueltrailer
     // 0x00094b0f`), an instance of a vehicle template, resolves to that
     // template, so the props pass it by; one named by a template resolves to
