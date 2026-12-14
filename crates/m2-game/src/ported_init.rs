@@ -366,7 +366,7 @@ mod tests {
         let lua = host.lua();
         // No callback yet: the mask is still kept.
         let goto = |x: f32| {
-            world
+            *world
                 .borrow_mut()
                 .objects
                 .get_mut(&crate::mission::PLAYER)
@@ -410,7 +410,7 @@ mod tests {
         {
             let mut w = world.borrow_mut();
             w.insert(50, Object::new("Car", [0.0; 3]));
-            w.objects.get_mut(&crate::mission::PLAYER).unwrap().vehicle = Some(50);
+            *w.objects.get_mut(&crate::mission::PLAYER).unwrap().vehicle = Some(50);
         }
         let t = update_trespass(&world);
         assert!(t.len() == 1 && t[0].told && !t[0].entered && t[0].faction == cn);
