@@ -1808,6 +1808,8 @@ pub struct Npc {
     /// record may be handled again (seconds left, by record number).
     pub goals: m2_engine::ai_goals::Goals,
     handled: HashMap<u32, f32>,
+    /// The sound they last picked as the loudest, and its hold.
+    loudest: m2_engine::stimulus::Loudest,
     /// Which ways things happened around him ([`m2_engine::danger`]).
     pub danger: m2_engine::danger::DangerSectors,
     /// Time the AI's budget skipped him for, carried to his next update
@@ -2090,6 +2092,10 @@ pub struct Npc {
     /// since their last stagger began ([`m2_engine::stagger`]).
     stagger: Option<usize>,
     since_stagger: Option<f32>,
+    /// A driven action playing (the table's `Driven` rows): where they
+    /// stood as it began (the 360's +0x1E4) and its clip, whose root moves
+    /// them from there ([`driven_walk`], [`Self::driven_now`]).
+    driven: Option<(Vec3, usize)>,
     /// The thing they are using or going to use, and where they are at
     /// with it ([`crate::social`]).
     using: Option<(UseJob, UsePhase)>,
@@ -2312,6 +2318,17 @@ pub const VEHICLE_HIT_GIVES_AWAY: f32 = 1.0;
 
 /// A rig with no skeleton and no clips: a stand-in for checks that run
 /// people without their models (`--disguise-check`).
+/// The walk a driven action asks of the body this step: toward `start`,
+/// where they stood as it began, moved by `motion`, its clip's root
+/// motion so far turned into the world
+/// ([`m2_engine::anim::BoundClip::root_motion`]), at most 30 m/s
+/// (`HumanPhys_DrivenVelocity` 0x82179F40,
+/// [`m2_engine::on_foot::driven_velocity`]). Level: the capsule falls as
+/// usual, which the `gravity` rows ask for.
+fn driven_walk(start: Vec3, motion: Vec3, position: Vec3, dt: f32) -> Vec3 {
+    m2_engine::on_foot::driven_velocity(start, motion, position, dt, false, 0.0, 0.0).with_y(0.0)
+}
+
 pub fn empty_rig() -> Rig {
     Rig {
         skeleton: std::sync::Arc::new(m2_engine::Skeleton::from_nodes(&[])),
@@ -2535,6 +2552,7 @@ impl Npc {
             scared: None,
             stagger: None,
             since_stagger: None,
+            driven: None,
             using: None,
             use_meter: Default::default(),
             shouted: false,
@@ -2567,6 +2585,7 @@ impl Npc {
             },
             goals: m2_engine::ai_goals::Goals::default(),
             handled: HashMap::new(),
+            loudest: m2_engine::stimulus::Loudest::default(),
             danger: Default::default(),
             mind_clock: 0.0,
             diving: false,
@@ -3187,6 +3206,10 @@ impl Npc {
         );
         self.stagger = Some(clip);
         self.since_stagger = Some(0.0);
+        // The short and long staggers' rows are driven (`gravity`), the
+        // one in place's is not (from samples, the state table).
+        self.driven = (pick.stagger != m2_engine::stagger::Stagger::InPlace)
+            .then_some((self.character.position, clip));
     }
 
     /// The thing they use or are on their way to, and its seat.
@@ -3395,8 +3418,10 @@ impl Npc {
     }
 
     /// One step of a stagger: true while its clip plays, when they do
-    /// nothing else (a whole-body action).
-    fn update_stagger(&mut self, dt: f32) -> bool {
+    /// nothing else (a whole-body action). A driven one moves them by its
+    /// clip's root ([`driven_walk`]), through their capsule, so walls
+    /// still stop them, and they fall as they go (the rows' `gravity`).
+    fn update_stagger(&mut self, physics: &Physics, dt: f32) -> bool {
         if let Some(s) = &mut self.since_stagger {
             *s += dt;
         }
@@ -3411,10 +3436,34 @@ impl Npc {
             .is_none_or(|(c, at)| c != clip || at + 1e-3 >= self.rig.clips[c].info.duration)
         {
             self.stagger = None;
+            self.driven = None;
             return false;
         }
-        self.character.velocity = Vec3::ZERO;
+        match self.driven_now(dt) {
+            Some(walk) => physics.move_character(&mut self.character, walk, None, dt),
+            None => self.character.velocity = Vec3::ZERO,
+        }
         true
+    }
+
+    /// The walk the driven action playing asks of them this step
+    /// ([`driven_walk`]), its clip's root motion turned as their model is;
+    /// `None` once its clip no longer plays (then it is over).
+    fn driven_now(&mut self, dt: f32) -> Option<Vec3> {
+        let (start, clip) = self.driven?;
+        let Some((c, at)) = self.rig.animator.current().filter(|&(c, _)| c == clip) else {
+            self.driven = None;
+            return None;
+        };
+        let motion = self.rig.clips[c].root_motion(&self.rig.skeleton, at);
+        let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
+        let turn = Quat::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
+        Some(driven_walk(
+            start,
+            turn * motion,
+            self.character.position,
+            dt,
+        ))
     }
 
     /// A round from `by`, of another army, takes `damage`, as
@@ -3736,7 +3785,15 @@ impl Npc {
             0
         };
         self.pushed = ground.length();
-        let wanted = Vec3::new(ground.x, 0.0, ground.y);
+        // A driven action (going down to lie) moves them by its clip, not
+        // by their walk.
+        let wanted = match self.driven_now(dt) {
+            Some(walk) => {
+                self.ground = Vec2::ZERO;
+                walk
+            }
+            None => Vec3::new(ground.x, 0.0, ground.y),
+        };
         let before = self.character.position;
         if let Some((_, t)) = &mut self.placed {
             *t += dt;
@@ -4020,12 +4077,19 @@ impl Npc {
             *t -= dt;
         }
         self.handled.retain(|_, t| *t > 0.0);
-        // Heard events.
+        // Heard events: each handled once in its time; the loudest of
+        // them, by how well each is heard cut by its distance, picked
+        // and held 5 s (`Mind_PickLoudestSound` 0x822DAB78,
+        // [`m2_engine::stimulus::Loudest`]), is scanned toward.
+        // Inferred: the strength is the sense record's hearing (the 360's
+        // percept +0xB4 is not traced); no kind counts double (the 360's
+        // kinds 0x10 and 0x18 are not tied to these events).
+        let mut sounds = Vec::new();
         for e in events {
             let key = event_key(e.id);
-            if self.senses.get(key).is_none() || self.handled.contains_key(&key) {
+            let Some(rec) = self.senses.get(key) else {
                 continue;
-            }
+            };
             let heard = match e.kind {
                 EventKind::Impact => Heard::Impact,
                 EventKind::Shot => Heard::Shot,
@@ -4033,12 +4097,18 @@ impl Npc {
                 EventKind::ObjectEvent => Heard::ObjectEvent,
                 EventKind::VehicleEntry => continue,
             };
+            sounds.push((key, rec.hearing, rec.distance, e.at));
             self.handled.insert(key, ag::rehandle(heard));
             // The percept handler notes the way to it (0x822DE528: 0.4).
             self.danger.note(e.at - at, m2_engine::danger::NOTE);
-            if self.slot.who.is_none() {
-                self.goals.scan(e.at, e.at.distance(at));
-            }
+        }
+        let picked = self
+            .loudest
+            .pick(sounds.iter().map(|&(k, s, d, _)| (k, s, d)), dt);
+        if self.slot.who.is_none()
+            && let Some(&(_, _, _, p)) = picked.and_then(|k| sounds.iter().find(|s| s.0 == k))
+        {
+            self.goals.scan(p, p.distance(at));
         }
         // His target.
         if let Some(w) = self.slot.who {
@@ -4789,6 +4859,11 @@ impl Npc {
                     self.rig.animator.seek(0.0);
                     self.striking = self.rig.clips[clip].info.duration;
                     self.rig.aim = None;
+                    // Going down is driven (`Upright` `ProneTransition`,
+                    // `gravity`); getting up is not (the `Prone`
+                    // `UprightTransition` row leaves it unset). From
+                    // samples, the state table.
+                    self.driven = lying.then_some((self.character.position, clip));
                 }
             }
             self.rig.prone = lying;
@@ -5632,7 +5707,7 @@ impl Npc {
         if swims {
             return;
         }
-        if self.update_stagger(dt) {
+        if self.update_stagger(physics, dt) {
             return;
         }
         if self.update_use(dt) {
@@ -15313,6 +15388,31 @@ pub(crate) mod tests {
         assert_eq!(n.face, before);
     }
 
+    /// A driven stagger's step takes them where its clip's root has gone
+    /// since it began, wherever they are now, no faster than 30 m/s; the
+    /// up of the root is left to their fall.
+    #[test]
+    fn a_driven_stagger_moves_them_by_its_clip_s_root() {
+        let dt = 1.0 / 30.0;
+        let start = Vec3::new(5.0, 0.0, 5.0);
+        // 0.3 m back so far, 0.1 m of it still to go.
+        let walk = driven_walk(
+            start,
+            Vec3::new(0.0, 0.2, -0.3),
+            Vec3::new(5.0, 0.0, 4.8),
+            dt,
+        );
+        assert!(
+            (walk - Vec3::new(0.0, 0.0, -0.1 / (dt + 1e-4))).length() < 1e-3,
+            "{walk}"
+        );
+        // One step of it there exactly.
+        let moved = Vec3::new(5.0, 0.0, 4.8) + walk * dt;
+        assert!((moved.z - 4.7).abs() < 1e-3, "{moved}");
+        let far = driven_walk(start, Vec3::new(10.0, 0.0, 0.0), start, dt);
+        assert!((far.length() - m2_engine::on_foot::DRIVEN_MOST).abs() < 1e-3);
+    }
+
     /// Each of the three staggers has its four directions, once each.
     #[test]
     fn the_stagger_clips_are_the_tables_twelve_rows() {
@@ -15345,7 +15445,7 @@ pub(crate) mod tests {
         assert!(n.alive);
         assert!(n.stagger.is_none() && n.since_stagger.is_none());
         assert!(n.last_hit.is_none());
-        assert!(!n.update_stagger(0.1));
+        assert!(!n.update_stagger(&ground(), 0.1));
         // A blast's, too: hurt as by anything, and no stagger without
         // the clip.
         assert!(!n.hurt_by_blast(

@@ -126,12 +126,24 @@ before, and the value it sets from the clear length).
 
 Every camera class shares it (the base class's virtual, in all twelve
 camera vtables 0x820EC824..0x820F03CC). For a vehicle the point it sweeps
-from is 1.5 m over the rider it follows (0x824BDD50: a vehicle with a
-drawn rider; inferred) or, without one, where the camera's line first
+from is 1.5 m over the rider it follows or, when it follows the vehicle,
+where the camera's line first
 enters the vehicle's box (0x824BDB00: a point 1.5 x the camera's distance
 to the centre of mass along its forward axis, walked toward the centre in
 tenths). Ported: `camera_clear::body_point`, `Player::keep_chase_clear`
 (the vehicle and its turret and gun skipped, 0x824BC938).
+
+Which is followed (0x824BDD50): a vehicle body (kind 2) whose drive
+(+0x158) is null or counts fewer than three wheels (+0x208) follows its
+first human rider whose +0x30 is true; any other follows itself. Only the
+car class writes +0x158 (0x821897F8: a 0x284-byte car action, vtable
+0x820C9438, built when the car is awake), and its set-up 0x8219B5A0 sets
++0x208 to the number of `_CarWheel` nodes (store 0x83651D2C). On the human
+body (vtable 0x820C7E48) +0x30 is 0x8217DC30, its byte +0x40, set through
++0x2C (0x8217DC38) by 0x82185408 on events 3, 0xB and 7 when one of the
+object's rider links (0x836540FC) is to a player's character
+(0x824675F0, the player pool 0x83657FA8). So a car's body is followed and
+in a tank, boat or helicopter she is. Ported: `camera_clear::follows_rider`.
 
 ## Binoculars and scope
 
