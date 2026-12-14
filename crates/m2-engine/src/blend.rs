@@ -87,8 +87,11 @@
 //!
 //! Carrying someone, the node picks from its second set ([`carry_gait`]).
 //!
-//! **Not ported**: the backward mode's gaits and the node's lean. (The
-//! standing mode's turns are `on_foot::Shuffle`'s.)
+//! The standing mode's turns round on the spot are in
+//! [`crate::on_foot::Shuffle`] (aimed and, for people who are not
+//! players, not aimed). **Not ported**: the backward mode's gaits, the
+//! node's lean, and a player's unaimed feet following the body at
+//! `MaxRotationSpeed`.
 
 /// The blend into most actions, seconds.
 pub const DEFAULT: f32 = 0.2;

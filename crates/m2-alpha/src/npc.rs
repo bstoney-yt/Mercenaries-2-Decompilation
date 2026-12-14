@@ -448,11 +448,19 @@ const EASE_NEAR: f32 = 2.0;
 const SLOWEST: f32 = 0.1;
 /// A person's search height on foot, metres (0x822C1520: 0x820BB6AC).
 const SEARCH_HEIGHT: f32 = 1.5;
-/// The search manager's budget (0x822E7CE0, as the path search's notes
-/// have it): the searches under way are stepped at most `PATH_STEPS`
-/// nodes a frame between them, within `PATH_TIME`.
-const PATH_STEPS: u32 = 8;
+/// The search manager's budget (0x822E7CE0): `PATH_STEPS` steps for
+/// each millisecond of `PATH_TIME` left (0x820CA19C, 0x820BB6AC).
+const PATH_STEPS: f32 = 8.0;
 const PATH_TIME: std::time::Duration = std::time::Duration::from_micros(1500);
+
+/// How many steps the search manager gives the next search (0x822E7CE0):
+/// the milliseconds of its budget left (none, if spent) times
+/// [`PATH_STEPS`], shared by the `left` searches still to go this frame,
+/// rounded down, and 2 more.
+fn search_steps(elapsed: std::time::Duration, left: usize) -> u32 {
+    let ms = PATH_TIME.saturating_sub(elapsed).as_micros() as f32 / 1000.0;
+    (ms * PATH_STEPS / left.max(1) as f32).floor() as u32 + 2
+}
 /// How near the combat mover's destination counts as there, metres: the
 /// attack step's 0.1 squared (0x822B3130 -> 0x822CB340, 0x820BB468).
 const MOVER_THERE: f32 = 0.316;
@@ -3826,6 +3834,7 @@ impl Npc {
     fn step_feet(
         &mut self,
         standing: bool,
+        aimed: bool,
         toward: f32,
         shuffles: [Option<(usize, f32)>; 2],
         dt: f32,
@@ -3851,8 +3860,16 @@ impl Npc {
         let feet = *self.feet.get_or_insert(self.facing);
         let off = wrap(feet - self.facing);
         if self.shuffle.is_none() {
-            self.shuffle = m2_engine::on_foot::Shuffle::begin(off, wrap(toward - self.facing))
-                .filter(|s| shuffles[usize::from(!s.left)].is_some());
+            // Not aimed (her unseen or behind him), the 360's other test:
+            // round once his feet are 5 degrees off his body, until they
+            // come past it ([`m2_engine::on_foot::Shuffle::begin_unaimed`];
+            // soldiers are not players, +0x15F1).
+            self.shuffle = if aimed {
+                m2_engine::on_foot::Shuffle::begin(off, wrap(toward - self.facing))
+            } else {
+                m2_engine::on_foot::Shuffle::begin_unaimed(off)
+            }
+            .filter(|s| shuffles[usize::from(!s.left)].is_some());
         }
         let s = self.shuffle.as_mut()?;
         let fresh = s.time == 0.0;
@@ -3862,9 +3879,10 @@ impl Npc {
                 self.feet = Some(wrap(feet + by));
                 if fresh {
                     eprintln!(
-                        "anim: soldier shuffle {} (clip {c}), feet {:.0} deg off",
+                        "anim: soldier shuffle {} (clip {c}), feet {:.0} deg off{}",
                         if s.left { "left" } else { "right" },
-                        off.to_degrees()
+                        off.to_degrees(),
+                        if s.hold { "" } else { ", not aimed" }
                     );
                 }
                 Some((c, fresh, play))
@@ -5043,7 +5061,10 @@ impl Npc {
             [None; 2]
         };
         let shuffling = self.step_feet(
-            seen && self.striking <= 0.0 && gait == Gait::Idle,
+            self.striking <= 0.0 && gait == Gait::Idle,
+            // Aimed while she is seen (the AI's aim state held at her,
+            // as above); unseen, the turn round not aimed.
+            seen,
             face,
             shuffles,
             dt,
@@ -5122,7 +5143,9 @@ impl Npc {
                 (None, None) => self.rig.hold_rifle(gait, &clips, carry),
             }
         }
-        if (ahead || shuffling.is_some()) && self.striking <= 0.0 && !self.rig.prone {
+        // A turn round not aimed is the clip alone, no aim over it.
+        let aimed_shuffle = shuffling.is_some() && self.shuffle.is_some_and(|s| s.hold);
+        if (ahead || aimed_shuffle) && self.striking <= 0.0 && !self.rig.prone {
             self.rig.aim_along(self.feet(), Some(threat - self.chest()));
         }
         // For play checks: a gait undone before its blend was through
@@ -5547,7 +5570,7 @@ impl Npc {
                 }
                 if above >= SPAWN_DROP_LOG {
                     eprintln!(
-                        "spawn-drop: {:08x} placed {above:.2} m above the ground",
+                        "spawn-drop: {:08x} placed {above:.2} m above the ground at {p:.1}",
                         self.spawn.unwrap_or(0)
                     );
                 }
@@ -7292,12 +7315,13 @@ impl People {
     }
 
     /// The search manager's tick (0x822E7CE0): the searches asked for
-    /// begin, then those under way are stepped in turn, at most
-    /// [`PATH_STEPS`] nodes between them within [`PATH_TIME`], the next
-    /// tick going on from where this one stopped. A search that ends
-    /// gives its person his way (or none: he goes straight at the goal).
-    /// Inferred: that the budget is the manager's for all its searches,
-    /// not each search's; that its turn goes round the people in order.
+    /// begin, then each one under way is given [`search_steps`] steps,
+    /// a step at a time, and the tick stops once [`PATH_TIME`] is spent
+    /// (checked after each step); the next tick goes on from where this
+    /// one stopped. A search that ends gives its person his way (or none:
+    /// he goes straight at the goal). Inferred: the order. The 360 sorts
+    /// its searches by a value of each (not traced); here the turn goes
+    /// round the people.
     fn serve_paths(&mut self, physics: &Physics, hints: crate::pursuers::Hints<'_>) {
         let t0 = std::time::Instant::now();
         for npc in &mut self.npcs {
@@ -7319,11 +7343,16 @@ impl People {
             self.path_stats.begun += 1;
         }
         let n = self.npcs.len();
-        let mut budget = PATH_STEPS;
+        let mut left = self
+            .npcs
+            .iter()
+            .filter(|n| n.route.pending.is_some())
+            .count();
         let mut stepped = 0;
+        let mut spent = false;
         for k in 0..n {
             let i = (self.path_next + k) % n;
-            if budget == 0 || t0.elapsed() > PATH_TIME {
+            if spent {
                 self.path_next = i;
                 break;
             }
@@ -7332,9 +7361,20 @@ impl People {
                 continue;
             };
             let mut world = OnFoot { physics, hints };
-            let (over, used) = p.step(&mut world, budget);
-            budget -= used;
-            stepped += used;
+            let mut over = None;
+            for _ in 0..search_steps(t0.elapsed(), left) {
+                let (done, used) = p.step(&mut world, 1);
+                stepped += used;
+                spent = t0.elapsed() > PATH_TIME;
+                if done.is_some() {
+                    over = done;
+                    break;
+                }
+                if spent {
+                    break;
+                }
+            }
+            left -= 1;
             if let Some(way) = over {
                 if way.is_some() {
                     self.path_stats.found += 1;
@@ -10670,6 +10710,23 @@ impl People {
             if self.mission_soldiers.contains(&id) || self.used_up.contains(&id) {
                 continue;
             }
+            // One whose owner's hardpoint the game can't tell yet (its
+            // model not loaded) waits for it: from the 360 code, a
+            // spawner's place is its owner's hardpoint, set as it starts
+            // (`Spawner_SpawnPlace` 0x82243740 from `SpawnerA_Start`
+            // 0x82244B18; inferred: there its owner, model and all, is in
+            // the world whenever its spawner starts). Sent from its owner's own place
+            // instead, a guard tower's crew came at the tower's foot,
+            // 4.6-4.9 m over the ground, and died of the fall (GurCon052,
+            // nightly 2026-12-11).
+            if self.spawn_place(s).is_none()
+                && rules.attached
+                && rules.looks.hardpoint != 0
+                && !s.list.is_empty()
+                && !self.moved.contains_key(&id)
+            {
+                continue;
+            }
             // Not yet live: it starts within reach, while its list of the
             // pool has room ([`SPAWNER_CAPS`]; `SpawnerA/B/C/D_Start`).
             if let std::collections::hash_map::Entry::Vacant(e) = self.live_kind.entry(id) {
@@ -12326,6 +12383,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn standing_unaimed_he_turns_round_on_his_feet_past_five_degrees() {
+        let brain = Brain::Post { facing: 0.0 };
+        let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        let dt = 1.0 / 60.0;
+        let shuffles = [Some((4, 1.0)), Some((5, 0.73))];
+        assert_eq!(npc.step_feet(true, false, 0.0, shuffles, dt), None);
+        // His body turns 4 degrees: the feet stay.
+        npc.facing = 4f32.to_radians();
+        assert_eq!(npc.step_feet(true, false, npc.facing, shuffles, dt), None);
+        assert_eq!(npc.feet(), 0.0);
+        // 40 degrees to his left: he turns round to the left, not aimed,
+        // and stops once his feet come past his body.
+        // (Turned already: the body still now, so the clip's own rate.)
+        let body = 40f32.to_radians();
+        npc.facing = body;
+        npc.last_heads = (body, body);
+        let (c, fresh, _) = npc.step_feet(true, false, body, shuffles, dt).unwrap();
+        assert_eq!((c, fresh), (4, true));
+        assert!(!npc.shuffle.unwrap().hold);
+        let mut ticks = 1;
+        while npc.step_feet(true, false, body, shuffles, dt).is_some() {
+            ticks += 1;
+        }
+        // 110 degrees a second over 40 degrees: about 22 ticks, not the
+        // clip's 60.
+        assert!((20..=24).contains(&ticks), "{ticks}");
+        let past = (npc.feet() - body).to_degrees();
+        assert!((0.0..2.0).contains(&past), "{past}");
+    }
+
+    #[test]
     fn standing_aimed_his_feet_stay_then_shuffle_round() {
         let brain = Brain::Post { facing: 0.0 };
         let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
@@ -12334,21 +12422,21 @@ pub(crate) mod tests {
         let shuffles = [Some((4, 1.0)), Some((5, 0.73))];
         // Standing still aimed, the feet start with the body; his body
         // turns 30 degrees left onto her: the feet stay.
-        assert_eq!(npc.step_feet(true, 0.0, shuffles, dt), None);
+        assert_eq!(npc.step_feet(true, true, 0.0, shuffles, dt), None);
         let body = 30f32.to_radians();
         npc.facing = body;
-        assert_eq!(npc.step_feet(true, body, shuffles, dt), None);
+        assert_eq!(npc.step_feet(true, true, body, shuffles, dt), None);
         assert_eq!(npc.feet(), 0.0);
         // She steps 70 degrees past his body to the left: he shuffles left
         // at once.
         let toward = 100f32.to_radians();
-        let (c, fresh, play) = npc.step_feet(true, toward, shuffles, dt).unwrap();
+        let (c, fresh, play) = npc.step_feet(true, true, toward, shuffles, dt).unwrap();
         assert_eq!((c, fresh), (4, true));
         assert!((play - 1.0).abs() < 1e-4);
         // His body turns onto her as quickly.
         npc.facing = toward;
         let mut ticks = 1;
-        while npc.step_feet(true, toward, shuffles, dt).is_some() {
+        while npc.step_feet(true, true, toward, shuffles, dt).is_some() {
             ticks += 1;
         }
         // The clip's second, turning the feet its 110 degrees.
@@ -12359,9 +12447,9 @@ pub(crate) mod tests {
             npc.feet().to_degrees()
         );
         // 10 degrees past his body now: they stay.
-        assert_eq!(npc.step_feet(true, toward, shuffles, dt), None);
+        assert_eq!(npc.step_feet(true, true, toward, shuffles, dt), None);
         // Moving off, the feet go with the body again.
-        assert_eq!(npc.step_feet(false, toward, shuffles, dt), None);
+        assert_eq!(npc.step_feet(false, true, toward, shuffles, dt), None);
         assert_eq!(npc.feet(), npc.facing);
     }
 
@@ -12724,6 +12812,74 @@ pub(crate) mod tests {
         }
         assert!(people.npcs.iter().any(|n| n.spawn == Some(10)));
         assert!(people.npcs.iter().all(|n| n.spawn != Some(11)));
+    }
+
+    // A tower's crew waits for the tower's model: with its hardpoint not
+    // known yet, no one comes (not at the tower's foot); once it is, they
+    // come on its top and stand there unhurt.
+    #[test]
+    fn an_attached_spawner_waits_for_its_owner_s_hardpoint() {
+        let mut physics = ground();
+        let deck = Vec3::new(40.0, 15.0, 0.0);
+        physics.add_static(
+            StaticKey::Cell(7),
+            &CollisionShape::mesh(
+                &[
+                    deck + Vec3::new(-3.0, 0.0, -3.0),
+                    deck + Vec3::new(3.0, 0.0, -3.0),
+                    deck + Vec3::new(3.0, 0.0, 3.0),
+                    deck + Vec3::new(-3.0, 0.0, 3.0),
+                ],
+                &[[0, 1, 2], [0, 2, 3]],
+            )
+            .unwrap(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let spawner = SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(10.0),
+            rules: Some(m2_engine::spawner_look::Rules {
+                looks: m2_engine::population::Looks {
+                    state: 1,
+                    hardpoint: 0xebbf_5043,
+                    ..Default::default()
+                },
+                kind: 2,
+                cycle: 10.0,
+                radius: 0.0,
+                leash: None,
+                list: 0,
+                attached: true,
+            }),
+            ..spawn(9, "PopulationSpawner", 40.0)
+        };
+        let spawns = [spawner];
+        let dt = 1.0 / 60.0;
+        for _ in 0..120 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert!(people.npcs.iter().all(|n| n.spawn != Some(9)));
+        people
+            .hardpoints
+            .insert((9, 0xebbf_5043), Some((deck, Quat::IDENTITY)));
+        for _ in 0..120 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        let crew = people
+            .npcs
+            .iter()
+            .find(|n| n.spawn == Some(9))
+            .expect("sent once its hardpoint is known");
+        assert!(crew.alive);
+        assert!(
+            (crew.character.position.y - deck.y).abs() < 1.5,
+            "{}",
+            crew.character.position
+        );
     }
 
     // The pool: at most 64 path-group spawners live at once; and a
@@ -15615,11 +15771,25 @@ pub(crate) mod tests {
         assert!(p.x < 1.0 && p.z.abs() > 4.5, "{p}");
     }
 
-    /// The search manager steps at most 8 nodes a tick between all the
-    /// searches under way, going on next tick from where it stopped, and
-    /// each search ends with its person's way.
+    /// The search manager gives each search 8 steps a millisecond of
+    /// its 1.5 ms left, shared by the searches still to go, and 2 more.
     #[test]
-    fn path_searches_share_eight_nodes_a_tick() {
+    fn a_search_gets_its_share_of_the_time_left_and_two() {
+        use std::time::Duration;
+        // Fresh: 12 steps of 1.5 ms between two, and 2.
+        assert_eq!(search_steps(Duration::ZERO, 2), 8);
+        assert_eq!(search_steps(Duration::ZERO, 1), 14);
+        // Half a millisecond gone, one left: 8 and 2.
+        assert_eq!(search_steps(Duration::from_micros(500), 1), 10);
+        // Spent: 2 each.
+        assert_eq!(search_steps(Duration::from_millis(3), 4), 2);
+    }
+
+    /// Searches under way are stepped over ticks within that budget, going
+    /// on next tick from where it stopped, and each search ends with its
+    /// person's way.
+    #[test]
+    fn path_searches_share_the_manager_s_budget() {
         let mut physics = ground();
         let shape = CollisionShape::cuboid(Vec3::new(5.0, 2.5, 0.25));
         physics.add_static(
@@ -15645,7 +15815,8 @@ pub(crate) mod tests {
         {
             people.serve_paths(&physics, &|_| Vec::new());
             ticks += 1;
-            assert!(people.path_stats.most_steps <= PATH_STEPS);
+            // At most 14 for the first, and 2 more for the second.
+            assert!(people.path_stats.most_steps <= 16);
             assert!(ticks < 200, "the searches end");
         }
         assert!(ticks > 1, "spread over ticks");

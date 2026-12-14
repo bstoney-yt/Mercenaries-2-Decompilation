@@ -9827,6 +9827,45 @@ impl Physics {
             .map(|(_, hit)| (hit.time_of_impact, vec3(hit.normal)))
     }
 
+    /// Whether a person's capsule swept from feet at `from` to feet at
+    /// `to` meets anything solid but vehicle `skip`'s own bodies (if
+    /// any; `from` = `to` asks what it meets where it stands). The
+    /// capsule is `radius` round and spans `lo` to `hi` over the feet
+    /// (0x8229AC90 sweeps 0.4 m round, 0.6 to 1.8 m up, through
+    /// 0x82166A38). Touching where it starts counts.
+    pub fn capsule_blocked_past(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+        (lo, hi): (f32, f32),
+        skip: Option<VehicleId>,
+    ) -> bool {
+        let half = ((hi - lo) * 0.5 - radius).max(0.0);
+        let up = Vec3::Y * ((lo + hi) * 0.5);
+        let d = to - from;
+        let len = d.length();
+        let shape = r::Capsule::new_y(half, radius);
+        let options = rapier3d::parry::query::ShapeCastOptions {
+            max_time_of_impact: len.max(1e-3),
+            stop_at_penetration: true,
+            ..Default::default()
+        };
+        let own = skip.map(|v| self.vehicle_bodies(v)).unwrap_or_default();
+        let not_own =
+            |_: r::ColliderHandle, c: &r::Collider| c.parent().is_none_or(|b| !own.contains(&b));
+        let way = if len > 1e-4 { d / len } else { Vec3::Y };
+        self.world
+            .cast_shape(
+                &pose(from + up, Quat::IDENTITY),
+                vector(way),
+                &shape,
+                options,
+                solid().predicate(&not_own),
+            )
+            .is_some()
+    }
+
     /// [`cast_ray`](Self::cast_ray) that meets only what stands fixed:
     /// the terrain, buildings and placed objects, not a vehicle, a person,
     /// debris or a crate. To read the ground under something that stands
@@ -11873,6 +11912,31 @@ mod tests {
         assert_eq!(p.cast_sphere(from, ahead, 12.0, 0.2, Some(id)), None);
         let d = p.cast_sphere(from, ahead, 12.0, 0.2, None).unwrap();
         assert!(d > 4.0 && d < 5.2, "{d}");
+    }
+
+    /// A rider's way out (0x8229AC90) passes through her own vehicle and
+    /// is blocked by another parked beside it, even where a ray along
+    /// the capsule's middle would pass over that one's roof.
+    #[test]
+    fn a_way_out_is_her_capsule_past_her_own_vehicle() {
+        let mut p = Physics::new();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.5, 0.0), 0.0);
+        p.step(1.0 / 60.0);
+        let at = p.vehicle_transform(id).unwrap();
+        let seat = at.transform_point3(Vec3::ZERO);
+        let side = at.transform_vector3(Vec3::X);
+        let out = seat + side * 3.0;
+        let span = (0.6, 1.8);
+        assert!(!p.capsule_blocked_past(seat, out, 0.4, span, Some(id)));
+        // Where she sits, her own car counted, she meets it.
+        assert!(p.capsule_blocked_past(seat, seat, 0.4, span, None));
+        // Another car 3 m off to that side: the way is blocked.
+        let other = p.add_vehicle(&car(), seat + side * 3.0 + Vec3::Y * 0.5, 0.0);
+        p.step(1.0 / 60.0);
+        assert!(p.vehicle_transform(other).is_some());
+        assert!(p.capsule_blocked_past(seat, out, 0.4, span, Some(id)));
+        // The other way is clear.
+        assert!(!p.capsule_blocked_past(seat, seat - side * 3.0, 0.4, span, Some(id)));
     }
 
     /// A shot from a tank's own gun passes through all of it: its hull,

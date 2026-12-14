@@ -4003,6 +4003,11 @@ impl Combat {
     }
 
     /// The scope of the weapon up in her hands, if it has one: its zoom.
+    /// Whether her clip is being changed (a reload under way).
+    pub fn reloading(&self) -> bool {
+        self.changing.is_some()
+    }
+
     pub fn scope(&self) -> Option<m2_engine::binocular_camera::ZoomParams> {
         if self.scope_off {
             return None;

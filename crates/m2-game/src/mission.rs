@@ -3641,7 +3641,7 @@ fn seat_crew(
 ///
 /// `mine` and `proximitymine` are the placed mines' and her planted
 /// mine's ([`Mission::placed_mines`]).
-pub const OBJECT_SCRIPTS: [(&str, u32); 31] = [
+pub const OBJECT_SCRIPTS: [(&str, u32); 33] = [
     ("FactionZone", 0x6726_7cc1),
     ("friendlygate", FRIENDLY_GATE),
     ("Munitions", MUNITIONS),
@@ -3673,6 +3673,8 @@ pub const OBJECT_SCRIPTS: [(&str, u32); 31] = [
     ("tree_bb6fc961", TREE_SCRIPTS[4]),
     ("Laptop", LAPTOP),
     ("islandfortress", ISLAND_FORTRESS),
+    ("dropoff", DROPOFF),
+    ("Goal", GOAL),
 ];
 
 /// The trees' object scripts, unnamed in the archives (so named here
@@ -3716,6 +3718,21 @@ pub const LAPTOP: u32 = 0x4068_2f05;
 /// `ObjectState.SendDamage` of 1 and a timer for the slices next to it,
 /// [`crate::node_damage`]).
 pub const ISLAND_FORTRESS: u32 = 0x37b3_668c;
+
+/// `dropoff`'s module hash: the script of the `DropPoint (..)` templates
+/// (13 placed). Its name is from the hash. Awake, it waits 30 to 60 s
+/// (`math.randf`) and has its faction's helicopter bring one of its
+/// faction's cargoes there (`MrxCopterDrop.Create`): containers or a
+/// vehicle (`M151 .50Cal (VZ)`, `M151 (MG) (GR)`, `NGLV (MG)`, `EXT`,
+/// `HMMWV (Armored) (50Cal)`, `T300 (M60)`), once each time it wakes.
+pub const DROPOFF: u32 = 0x8fc9_ade1;
+/// `Goal`'s module hash (`name_hash("Goal")`): the soccer ball whose goal
+/// pays cash. From samples (its script, block `resident`): once awake it
+/// waits for itself to enter the boundary `LR_Goal`; then, with the
+/// `_global_soccergoal 0x000b0982` object about, Fiona's `va3fio12`, $100 000
+/// (`MrxPmc.AddCashQty`) and the boundary removed. One placed in the
+/// layers.
+pub const GOAL: u32 = 0xad61_48d4;
 
 /// `pursuitcopter`'s module hash.
 pub const PURSUIT_COPTER: u32 = 0x3e29_6216;
@@ -3918,6 +3935,17 @@ pub(crate) fn is_exclusion(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // `dropoff` is run under the name its hash is of.
+    #[test]
+    fn the_drop_points_are_run_by_their_name() {
+        assert_eq!(m2_assets::name_hash("dropoff"), super::DROPOFF);
+        assert!(
+            super::OBJECT_SCRIPTS
+                .iter()
+                .any(|&(n, h)| n == "dropoff" && h == super::DROPOFF)
+        );
+    }
+
     // `autogunship` is run, under the name its hash is of: the scripts'
     // globals are the module's name.
     #[test]
