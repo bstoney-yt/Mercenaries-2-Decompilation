@@ -172,6 +172,7 @@ pub fn vehicle(entry: &CatalogueEntry) -> (VehicleSpec, CpuModel) {
         damage: None,
         chassis: None,
         shapes: Default::default(),
+        spring_wheels: None,
         material: None,
         path_unseen: Default::default(),
         turret_shapes: Default::default(),
@@ -193,6 +194,7 @@ pub fn flight() -> (CpuModel, Vec<Mat4>, Vec<m2_assets::vehicle::Rotor>) {
             nodes: (0..NODES as u16)
                 .filter(|&i| r.nodes[usize::from(i)])
                 .collect(),
+            blur: Vec::new(),
             centre: r.centre.to_array(),
             axis: r.axis.to_array(),
         })
@@ -228,6 +230,7 @@ fn rotor_specs(rest: &[Mat4]) -> Vec<RotorSpec> {
         .into_iter()
         .map(|(node, axis)| RotorSpec {
             nodes: (0..NODES as u16).map(|i| i == node).collect(),
+            blur: vec![false; NODES],
             centre: rest[usize::from(node)].w_axis.truncate(),
             axis,
         })
@@ -700,8 +703,10 @@ pub fn model() -> CpuModel {
         tiny_members: Vec::new(),
         sinks: Vec::new(),
         breakup: None,
+        sent_off: None,
         parts: None,
         state_fx: Default::default(),
+        hardpoints: Default::default(),
         part_states: None,
         state_messages: Default::default(),
         looks: None,

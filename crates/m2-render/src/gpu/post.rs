@@ -44,15 +44,33 @@
 //! values; its composite 526 then clips what passes the display range,
 //! which turns the overlapping glows of a big blast white). From the
 //! shaders. Its blur levels are held to the largest value its codec
-//! stores, as the game's are.//!
-//! Not done: the composite's motion blur (four taps along each pixel's
-//! movement since the last frame, from the depth map and
-//! `MotionBlurConstantX`/`Y`/`W`, scaled by `MotionBlurVelocityScale`) and
-//! its depth of field (`blurMap2` mixed in by depth under `dofParams`).
-//! The program sets those constants; no atmosphere field names them (none
-//! of `AtmosphereBase`'s 185 fields hashes to a motion, focus or depth of
-//! field name, gap-list renderer round), so their strength is not in the
-//! data.
+//! stores, as the game's are.
+//!
+//! Motion blur, as the composite does it (`motion_blurred`): four taps
+//! along each pixel's movement since the last frame, from its depth and
+//! the two frames' view and projection ([`motion_blur_constants`], from
+//! the 360 code), scaled by `MotionBlurVelocityScale`
+//! ([`Lighting::motion_blur`]). Not done: the composite's depth map's
+//! second channel, which also scales the movement (taken as 1), and the
+//! rain shader's use of the same constants. No atmosphere field names
+//! the blur (none of `AtmosphereBase`'s 185 fields hashes to a motion
+//! name, gap-list renderer round): the program keeps it at 0.25 and
+//! raises it in the hero's survival mode.
+//!
+//! Anti-aliasing, as the 360's does it (`fs_antialias`): it draws with no
+//! multisampling (its targets are made with `MultiSampleType` 0,
+//! 0x82565FE0) and smooths edges in a pass of its own over the frame and
+//! its depth before the rest (`PgAntiAliasingFP`, run at 0x82567BE8 for
+//! every view that draws the world). Each pixel compares the linear depth
+//! (0 at the near plane, 1 at the far) of its opposite neighbours in four
+//! directions, as a share of its own; where they differ by
+//! `depthAntiAliasParams.x` (0.035) or more the pixel lies on an edge
+//! across that direction, and it is taken `depthAntiAliasParams.y` (0.8)
+//! of the way to the mean of its two neighbours along the edge, averaged
+//! over the edges it lies on. From the 360 code (the constants, 0.035 at
+//! 0x82DE8C34 and 0.8 at 0x820B8034, and the pass's place) and its shader
+//! (`shaders.bin` on the disc, as Xenia disassembles it): all of that.
+//! Inferred: that it reads the frame with the glows merged in.
 
 use std::cell::Cell;
 use std::time::Instant;
@@ -108,6 +126,15 @@ struct Post {
     rain_color: vec4<f32>,
     rain_view: vec4<f32>,
     rain_mode: vec4<f32>,
+    // The motion blur (see `motion_blurred`): the game's
+    // MotionBlurConstantX, Y and W, and MotionBlurVelocityScale
+    mb_x: vec4<f32>,
+    mb_y: vec4<f32>,
+    mb_w: vec4<f32>,
+    mb_scale: vec4<f32>,
+    // The anti-aliasing (see `fs_antialias`): x the edge's depth step, y
+    // how far to smooth, z the near and w the far plane (0: off)
+    aa: vec4<f32>,
 };
 
 fn game_tone_map() -> bool {
@@ -158,6 +185,8 @@ fn to_game(c: vec3<f32>) -> vec3<f32> {
 // The screen overlay's texture (`global_rain`) and a repeating sampler.
 @group(1) @binding(1) var rain_map: texture_2d<f32>;
 @group(1) @binding(2) var repeating: sampler;
+// The monochrome ramp (256 texels by luminance, see `mono_ramp_texels`).
+@group(1) @binding(3) var mono_ramp: texture_2d<f32>;
 
 // The game's screen overlay over display values `d` (its shaders
 // PgRainVP/PgRainFP, the PC's 421/420): the quad's corner v in 0..1 (y
@@ -340,6 +369,62 @@ fn fs_merge(v: Screen) -> @location(0) vec4<f32> {
     return vec4<f32>(pow(display, vec3<f32>(2.2)), c.a);
 }
 
+// The frame's linear depth at pixel `p` (clamped to the frame), 0 at the
+// near plane and 1 at the far, as the game's `projectParams` give it.
+fn aa_depth(p: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(depth_map));
+    let d = textureLoad(depth_map, clamp(p, vec2<i32>(0), size - 1), 0);
+    let z = min(post.dof.y / (d + post.dof.x), post.aa.w);
+    return (z - post.aa.z) / (post.aa.w - post.aa.z);
+}
+
+fn aa_colour(p: vec2<i32>) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(source));
+    return textureLoad(source, clamp(p, vec2<i32>(0), size - 1), 0).rgb;
+}
+
+// The 360's anti-aliasing (its PgAntiAliasingFP): where the depths of a
+// pixel's opposite neighbours differ by a share of its own, it is
+// smoothed towards the two neighbours along that edge.
+@fragment
+fn fs_antialias(v: Screen) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(v.position.xy);
+    let c = aa_colour(p);
+    let a = textureLoad(source, p, 0).a;
+    if post.aa.w <= 0.0 {
+        return vec4<f32>(c, a);
+    }
+    // Each direction's two neighbours across it, then the two along it.
+    var across = array<vec4<i32>, 4>(
+        vec4<i32>(0, -1, 0, 1),
+        vec4<i32>(-1, -1, 1, 1),
+        vec4<i32>(-1, 0, 1, 0),
+        vec4<i32>(-1, 1, 1, -1),
+    );
+    var along = array<vec4<i32>, 4>(
+        vec4<i32>(-1, 0, 1, 0),
+        vec4<i32>(-1, 1, 1, -1),
+        vec4<i32>(0, -1, 0, 1),
+        vec4<i32>(-1, -1, 1, 1),
+    );
+    let centre = aa_depth(p);
+    var sum = vec3<f32>(0.0);
+    var edges = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        let x = across[k];
+        let step = (aa_depth(p + x.xy) - aa_depth(p + x.zw)) / centre;
+        if abs(step) >= post.aa.x {
+            let y = along[k];
+            sum = sum + (aa_colour(p + y.xy) + aa_colour(p + y.zw)) * 0.5;
+            edges = edges + 1.0;
+        }
+    }
+    if edges <= 0.0 {
+        return vec4<f32>(c, a);
+    }
+    return vec4<f32>(c + (sum / edges - c) * post.aa.y, a);
+}
+
 // Each level down: the average of 2 x 2 blocks of the one above.
 @fragment
 fn fs_game_down(v: Screen) -> @location(0) vec4<f32> {
@@ -391,15 +476,22 @@ fn packed(l: f32) -> f32 {
 // The frame's luminance (see `log_average`), from four filtered taps.
 @fragment
 fn fs_log_luminance(v: Screen) -> @location(0) vec4<f32> {
+    if game_average() {
+        // The 360 samples one pixel per texel (a point sample, no
+        // filtering) and keeps its Rec. 601 luminance of display values
+        // as ln(l + 0.001) and l^2.5. The hold at 50 is ours: past about
+        // 84, l^2.5 overflows our half-float target.
+        let size = vec2<f32>(textureDimensions(source));
+        let px = vec2<i32>(clamp(v.uv * size, vec2<f32>(0.0), size - 1.0));
+        let l = dot(to_game(textureLoad(source, px, 0).rgb), vec3<f32>(0.299, 0.587, 0.114));
+        let both = vec2<f32>(log(l + 0.001), pow(clamp(l, 0.0, 50.0), 2.5));
+        return vec4<f32>(both, 0.0, 1.0);
+    }
     var sum = 0.0;
-    var both = vec2<f32>(0.0);
     for (var y = -1.0; y <= 1.0; y = y + 2.0) {
         for (var x = -1.0; x <= 1.0; x = x + 2.0) {
             let c = textureSampleLevel(source, linear, v.uv + vec2<f32>(x, y) * post.step.xy, 0.0).rgb;
-            if game_average() {
-                let l = dot(to_game(c), vec3<f32>(0.299, 0.587, 0.114));
-                both = both + vec2<f32>(log(l + 0.001), pow(clamp(l, 0.0, 50.0), 2.5));
-            } else if log_average() {
+            if log_average() {
                 sum = sum + log(max(luminance(to_game(c)), 1e-4));
             } else if post.params.w == 0.0 {
                 sum = sum + packed(luminance(pow(to_game(c), vec3<f32>(0.4))));
@@ -407,9 +499,6 @@ fn fs_log_luminance(v: Screen) -> @location(0) vec4<f32> {
                 sum = sum + luminance(pow(to_game(c), vec3<f32>(0.4)));
             }
         }
-    }
-    if game_average() {
-        return vec4<f32>(both * 0.25, 0.0, 1.0);
     }
     return vec4<f32>(sum * 0.25, 0.0, 0.0, 1.0);
 }
@@ -444,7 +533,9 @@ fn fs_adapt(v: Screen) -> @location(0) vec4<f32> {
         }
         var l = clamp(select(mean, exp(now), log_average()), low, high);
         if game_average() {
-            // Mostly the geometric mean, a tenth the 2.5-power mean.
+            // From the 360's shaders: L = Lgeo + 0.1 (Lpow - Lgeo), held
+            // within 0.01..0.8, key from 2.5 to 0.85 over ln(L / 0.01) /
+            // ln 80, adapted toward key x L (see `follow`).
             l = clamp(mix(exp(both.x), pow(max(both.y, 0.0), 0.4), 0.1), low, high);
         }
         let k = mix(post.adapt.y, post.adapt.w, log(l / low) / log(high / low));
@@ -478,6 +569,31 @@ fn display_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
+// The game's motion blur (its composite, the install's shader 526, with
+// the constants the 360 code makes, 0x821BA898 and 0x821BD348): the
+// pixel's movement since the last frame from its depth and the two
+// frames' view and projection, times the velocity scale, and four taps
+// of the frame a quarter of that apart, from half of it back, started
+// on by a dither of the pixel's position; their display values averaged.
+fn motion_blurred(v: Screen) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(depth_map));
+    let px = vec2<i32>(clamp(v.uv * size, vec2<f32>(0.0), size - 1.0));
+    let p = vec4<f32>(v.uv, textureLoad(depth_map, px, 0), 1.0);
+    let w = dot(post.mb_w.xyz, p.xyz);
+    // The game scales it by its depth map's second channel as well,
+    // which is not known; taken as 1.
+    let d = (vec2<f32>(dot(post.mb_x, p), dot(post.mb_y, p)) - v.uv * w) * post.mb_scale.x;
+    let at = floor(v.position.xy);
+    let dither = fract(at.y * at.y * 0.381966025 + at.x * 0.618034005);
+    var t = v.uv + d * (dither * 0.25 - 0.5);
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        sum = sum + to_game(textureSampleLevel(source, linear, t, 0.0).rgb * exposure());
+        t = t + d * 0.25;
+    }
+    return sum * 0.25;
+}
+
 @fragment
 fn fs_composite(v: Screen) -> @location(0) vec4<f32> {
     var c = textureSampleLevel(source, linear, v.uv, 0.0).rgb * exposure();
@@ -495,6 +611,9 @@ fn fs_composite(v: Screen) -> @location(0) vec4<f32> {
         // frame takes as linear light, so they are decoded at the end).
         let a = textureLoad(adapted, vec2<i32>(0, 0), 0).r;
         c = to_game(c);
+        if post.mb_scale.x != 0.0 && post.blur.x > 0.5 {
+            c = motion_blurred(v);
+        }
         // The sun flare, added to the frame's display values before the
         // tone map (inferred: where the game draws it is not established).
         if post.flare.w > 0.5 {
@@ -508,12 +627,21 @@ fn fs_composite(v: Screen) -> @location(0) vec4<f32> {
         // Bloom: the frame taken part of the way to the blurred image
         // times 1.2; the compression divides by the blurred image's
         // luminance, not the pixel's own (a local tone map).
+        // Invented, both: the 360's tone map (decoded from a capture of
+        // its shaders) divides by a second luminance `Lw` sampled from a
+        // texture's alpha whose source is not identified, and adds its
+        // bloom after the contrast by a term not fully traced. Ours takes
+        // the blurred image's luminance as `Lw` and blends before.
         var lb = -1.0;
         if post.blur.x > 0.5 {
             let b = textureSampleLevel(extra, linear, v.uv, 0.0);
             c = mix(c, b.rgb * 1.2, post.blur.y);
             lb = b.a * post.adapt.x / (a + 0.001);
         }
+        // From the 360's shaders: Ls = 0.4 L709 / (adapted + 0.001), Y =
+        // 0.8 Ls / (0.7 + min(Lw, Lw^0.7, 10)), the colour's chromaticity
+        // kept at Y (scaling RGB keeps xy), then sat((c - 0.145) 1.95 +
+        // 0.145) (the record's target, contrast limit and multiplier).
         let y = luminance(c);
         let ls = y * post.adapt.x / (a + 0.001);
         if lb < 0.0 {
@@ -522,13 +650,10 @@ fn fs_composite(v: Screen) -> @location(0) vec4<f32> {
         let lout = 0.8 * ls / (0.7 + min(min(lb, pow(lb, 0.7)), 10.0));
         var d = c * (lout / max(y, 1e-5)) * post.grade.rgb;
         d = clamp(mix(vec3<f32>(post.limits.z), d, post.limits.w), vec3<f32>(0.0), vec3<f32>(1.0));
-        // The monochrome ramp: black, its middle and white by luminance.
-        let m = dot(d, vec3<f32>(0.299, 0.587, 0.114));
-        let ramp = select(
-            mix(post.mono.rgb, vec3<f32>(1.0), (m - 0.5) * 2.0),
-            mix(vec3<f32>(0.0), post.mono.rgb, m * 2.0),
-            m < 0.5,
-        );
+        // The monochrome ramp's colour at the pixel's luminance (texel
+        // centres at m x 255).
+        let m = clamp(dot(d, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+        let ramp = textureSampleLevel(mono_ramp, linear, vec2<f32>((m * 255.0 + 0.5) / 256.0, 0.5), 0.0).rgb;
         d = mix(d, ramp, post.mono.a);
         d = clamp(d + grain(v.position), vec3<f32>(0.0), vec3<f32>(1.0));
         // The game draws its overlay after the composite (0x82396828).
@@ -568,15 +693,22 @@ struct Uniforms {
     rain_color: [f32; 4],
     rain_view: [f32; 4],
     rain_mode: [f32; 4],
+    mb_x: [f32; 4],
+    mb_y: [f32; 4],
+    mb_w: [f32; 4],
+    mb_scale: [f32; 4],
+    aa: [f32; 4],
 }
 
 /// The passes, by index: bright, blur across, blur down, composite, then
 /// log luminance and its reductions down to one texel, adaptation, the
 /// game's blur (see [`GAME_BLUR`]) and the merge of the glow layer
-/// ([`MERGE`]), which runs first.
-const PASSES: usize = GAME_BLUR + 3 + 3 * LEVELS;
+/// ([`MERGE`]) and the anti-aliasing ([`ANTIALIAS`]), which run first.
+const PASSES: usize = GAME_BLUR + 4 + 3 * LEVELS;
 /// Side of each luminance image, from the frame's down to one texel.
-const LUMINANCE: [u32; 5] = [256, 64, 16, 4, 1];
+// The 360's metering chain (its luminance shaders): the frame point
+// sampled to 64 x 64, then 16-texel means down to 16, 4 and 1.
+const LUMINANCE: [u32; 4] = [64, 16, 4, 1];
 /// Pass indices.
 const BRIGHT: usize = 0;
 const COMPOSITE: usize = 3;
@@ -587,7 +719,10 @@ const ADAPT: usize = LOG_LUMINANCE + LUMINANCE.len();
 const GAME_BLUR: usize = ADAPT + 1;
 const COMBINE: usize = GAME_BLUR + 1 + 3 * LEVELS;
 /// The glow layer merged into the world (see `fs_merge`), first of all.
-const MERGE: usize = PASSES - 1;
+const MERGE: usize = PASSES - 2;
+/// The 360's anti-aliasing over the merged frame (see `fs_antialias`),
+/// next: every later pass reads its result.
+const ANTIALIAS: usize = PASSES - 1;
 /// The game's blur levels (its combine shader, 017, reads four).
 const LEVELS: usize = 4;
 /// What each of the game's blur levels divides the frame's sides by
@@ -612,6 +747,13 @@ const fn level_pass(level: usize, index: usize) -> usize {
     GAME_BLUR + 1 + 3 * level + index
 }
 
+/// The 360's anti-aliasing: the share of a pixel's own linear depth by
+/// which its opposite neighbours' must differ for an edge (0x82DE8C34),
+/// and how far an edge's pixel is taken to its neighbours along it
+/// (0x820B8034): its `depthAntiAliasParams`.
+pub const ANTIALIAS_STEP: f32 = 0.035;
+pub const ANTIALIAS_AMOUNT: f32 = 0.8;
+
 /// Targets and pipelines of the post pass.
 #[derive(Debug)]
 pub struct Post {
@@ -628,6 +770,11 @@ pub struct Post {
     game_blur: wgpu::RenderPipeline,
     game_combine: wgpu::RenderPipeline,
     merge: wgpu::RenderPipeline,
+    antialias: wgpu::RenderPipeline,
+    /// Whether the anti-aliasing runs (it does in the game), and the
+    /// frame's near and far planes for it.
+    antialias_on: Cell<bool>,
+    near_far: Cell<[f32; 2]>,
     /// The sun flare's texture group (black until one is set), which
     /// texture it holds, the flare's four turnings and its clock.
     flare_layout: wgpu::BindGroupLayout,
@@ -637,6 +784,10 @@ pub struct Post {
     /// overlay's), which overlay texture it holds, the repeating sampler,
     /// and the overlay's rainCenter and rainFov for this frame.
     flare_views: std::cell::RefCell<[wgpu::TextureView; 2]>,
+    /// The monochrome ramp's texture and the texels last written to it.
+    mono_ramp: wgpu::Texture,
+    mono_ramp_view: wgpu::TextureView,
+    mono_ramp_last: std::cell::RefCell<Option<[[u8; 4]; 256]>>,
     rain_key: Cell<Option<crate::TextureHandle>>,
     repeating: wgpu::Sampler,
     rain_view: Cell<[f32; 4]>,
@@ -661,6 +812,10 @@ pub struct Post {
     frame: Cell<u32>,
     /// The frame's projection: its z scale and offset ([`Post::set_projection`]).
     projection: Cell<[f32; 2]>,
+    /// The motion blur's MotionBlurConstantX, Y and W for this frame, and
+    /// the last frame's view and projection ([`Post::set_view_projection`]).
+    motion: Cell<[[f32; 4]; 3]>,
+    last_view_projection: Cell<Option<Mat4>>,
 }
 
 /// The post pass's images sized by the frame, and its bind groups.
@@ -676,6 +831,8 @@ struct Images {
     /// and the world with them merged in, which every later pass reads.
     glow_layer: wgpu::TextureView,
     merged: wgpu::TextureView,
+    /// The world and glows before the anti-aliasing draws `merged`.
+    unsmoothed: wgpu::TextureView,
     /// Each pass's bind group, for each way round of `adapted`.
     groups: [[wgpu::BindGroup; PASSES]; 2],
 }
@@ -787,6 +944,7 @@ impl Post {
             entries: &[
                 texture(0),
                 texture(1),
+                texture(3),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -826,7 +984,28 @@ impl Post {
             })
             .create_view(&Default::default());
         let flare_views = [black.clone(), black];
-        let flare_group = flare_group(device, &flare_layout, &flare_views, &repeating);
+        let mono_ramp = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("monochrome ramp"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mono_ramp_view = mono_ramp.create_view(&Default::default());
+        let flare_group = flare_group(
+            device,
+            &flare_layout,
+            &flare_views,
+            &mono_ramp_view,
+            &repeating,
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -893,11 +1072,17 @@ impl Post {
             game_blur: pipeline("fs_game_blur", HDR_FORMAT),
             game_combine: pipeline("fs_game_combine", HDR_FORMAT),
             merge: pipeline("fs_merge", HDR_FORMAT),
+            antialias: pipeline("fs_antialias", HDR_FORMAT),
+            antialias_on: Cell::new(true),
+            near_far: Cell::new([0.0; 2]),
             layout,
             flare_layout,
             flare_group: std::cell::RefCell::new(flare_group),
             flare_key: Cell::new(None),
             flare_views: std::cell::RefCell::new(flare_views),
+            mono_ramp,
+            mono_ramp_view,
+            mono_ramp_last: std::cell::RefCell::new(None),
             rain_key: Cell::new(None),
             repeating,
             rain_view: Cell::new([0.0; 4]),
@@ -915,6 +1100,8 @@ impl Post {
             last: Cell::new(None),
             frame: Cell::new(0),
             projection: Cell::new([0.0, 1.0]),
+            motion: Cell::new([[0.0; 4]; 3]),
+            last_view_projection: Cell::new(None),
         }
     }
 
@@ -954,6 +1141,7 @@ impl Post {
         let combined = target(device, "blur", cw, ch);
         let glow_layer = target(device, "glow layer", width, height);
         let merged = target(device, "world and glows", width, height);
+        let unsmoothed = target(device, "world and glows, unsmoothed", width, height);
         let group = |i: usize, views: [&wgpu::TextureView; 5]| {
             // `BlurH0` (the game's first blur level, its image kept in [0])
             // for the composite's sun flare; elsewhere an image no post pass draws into.
@@ -1004,6 +1192,7 @@ impl Post {
             let spare = &combined;
             std::array::from_fn(|i| match i {
                 MERGE => group(i, [&hdr, &glow_layer, now, spare, spare]),
+                ANTIALIAS => group(i, [&unsmoothed, &glow[0], now, spare, spare]),
                 BRIGHT => group(i, [&merged, &glow[1], now, spare, spare]),
                 1 => group(i, [&glow[0], &hdr, now, spare, spare]),
                 2 => group(i, [&glow[1], &hdr, now, spare, spare]),
@@ -1051,6 +1240,7 @@ impl Post {
                 combined,
                 glow_layer,
                 merged,
+                unsmoothed,
                 groups,
             },
         )
@@ -1091,6 +1281,34 @@ impl Post {
         self.projection.set([p.z_axis.z, p.w_axis.z]);
     }
 
+    /// The frame's near and far planes, which the anti-aliasing measures
+    /// depth between (as the game's `projectParams`).
+    pub fn set_near_far(&self, near: f32, far: f32) {
+        self.near_far.set([near, far]);
+    }
+
+    /// Runs the 360's anti-aliasing or not (it always runs in the game).
+    pub fn set_antialias(&self, on: bool) {
+        self.antialias_on.set(on);
+    }
+
+    /// Whether the anti-aliasing runs.
+    pub fn antialias(&self) -> bool {
+        self.antialias_on.get()
+    }
+
+    /// The frame's view and projection (`projection * view`): with the
+    /// last frame's it makes the motion blur's constants
+    /// ([`motion_blur_constants`]). The first frame has none to move
+    /// from, so nothing blurs.
+    pub fn set_view_projection(&self, view_projection: Mat4) {
+        let last = self.last_view_projection.replace(Some(view_projection));
+        self.motion.set(motion_blur_constants(
+            last.unwrap_or(view_projection),
+            view_projection,
+        ));
+    }
+
     /// Runs the passes for a frame lit by `lighting`, into `target`.
     /// Gives the sun flare its texture (`radial_flare`), `key` naming it
     /// so it is bound once.
@@ -1127,6 +1345,7 @@ impl Post {
             device,
             &self.flare_layout,
             &self.flare_views.borrow(),
+            &self.mono_ramp_view,
             &self.repeating,
         );
     }
@@ -1304,6 +1523,18 @@ impl Post {
                 rain_vel: overlay.map_or([0.0; 4], |o| o.velocity),
                 rain_color: overlay.map_or([0.0; 4], |o| o.colour),
                 rain_view: self.rain_view.get(),
+                mb_x: self.motion.get()[0],
+                mb_y: self.motion.get()[1],
+                mb_w: self.motion.get()[2],
+                mb_scale: [lighting.motion_blur, 0.0, 0.0, 0.0],
+                aa: {
+                    let [near, far] = self.near_far.get();
+                    if self.antialias_on.get() && far > near {
+                        [ANTIALIAS_STEP, ANTIALIAS_AMOUNT, near, far]
+                    } else {
+                        [0.0; 4]
+                    }
+                },
                 rain_mode: [
                     match overlay.map(|o| o.blend) {
                         None => 0.0,
@@ -1333,6 +1564,29 @@ impl Post {
             };
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&u));
         }
+        let texels = mono_ramp_texels(lighting);
+        if self.mono_ramp_last.borrow().as_ref() != Some(&texels) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.mono_ramp,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                texels.as_flattened(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256 * 4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 256,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            *self.mono_ramp_last.borrow_mut() = Some(texels);
+        }
         let parity = self.parity.get();
         let groups = &self.sized.groups[parity];
         let flare = self.flare_group.borrow();
@@ -1359,7 +1613,8 @@ impl Post {
             pass.set_bind_group(1, &*flare, &[]);
             pass.draw(0..3, 0..1);
         };
-        pass(&self.merge, &groups[MERGE], &self.sized.merged);
+        pass(&self.merge, &groups[MERGE], &self.sized.unsmoothed);
+        pass(&self.antialias, &groups[ANTIALIAS], &self.sized.merged);
         if game || lighting.adaptation.is_some() {
             pass(
                 &self.log_luminance,
@@ -1417,10 +1672,33 @@ fn least_sharp(amount: f32) -> f32 {
     (1.0 - 2.0 * amount).max(0.0)
 }
 
+/// The monochrome ramp's texels for a frame: the game's ramp when the
+/// lighting has one, else black through the monochrome colour (at
+/// texel 127.5) to white, as the pass drew it before it had the game's.
+fn mono_ramp_texels(lighting: &Lighting) -> [[u8; 4]; 256] {
+    if let Some(r) = lighting.monochrome_ramp {
+        return r;
+    }
+    let mid = lighting
+        .monochrome
+        .map_or(Vec3::splat(0.5), |m| m.truncate());
+    std::array::from_fn(|i| {
+        let m = i as f32 / 255.0;
+        let c = if m < 0.5 {
+            mid * (m * 2.0)
+        } else {
+            mid.lerp(Vec3::ONE, (m - 0.5) * 2.0)
+        };
+        let b = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [b(c.x), b(c.y), b(c.z), 255]
+    })
+}
+
 fn flare_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     views: &[wgpu::TextureView; 2],
+    ramp: &wgpu::TextureView,
     repeating: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1439,8 +1717,49 @@ fn flare_group(
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(repeating),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(ramp),
+            },
         ],
     })
+}
+
+/// The motion blur's MotionBlurConstantX, Y and W for a frame drawn with
+/// `current` (projection times view) after one drawn with `last`.
+///
+/// From the 360 code (0x821BA898, called by the post pass 0x821BD348;
+/// the view's +0xBA0 holds the last frame's +0xB60, copied by the camera
+/// update 0x82569110): the matrix taking a pixel's texture coordinates
+/// and depth to the last frame's, as clip space between the two (from
+/// texture coordinates: x 2u - 1, y 1 - 2v), less the identity; with
+/// `a` that, X is its first row with `a[3][3]` taken off its first
+/// element, Y its second with it taken off its second, and W the first
+/// three of its last row. The composite moves a pixel at (u, v, depth)
+/// by (X.p - u W.p, Y.p - v W.p), p = (u, v, depth, 1) (W.p of the
+/// first three): its last position less its own, before dividing by w.
+pub fn motion_blur_constants(last: Mat4, current: Mat4) -> [[f32; 4]; 3] {
+    use m2_math::glam::Vec4;
+    let from_uv = Mat4::from_cols(
+        Vec4::new(2.0, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, -2.0, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, 1.0, 0.0),
+        Vec4::new(-1.0, 1.0, 0.0, 1.0),
+    );
+    let to_uv = Mat4::from_cols(
+        Vec4::new(0.5, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, -0.5, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, 1.0, 0.0),
+        Vec4::new(0.5, 0.5, 0.0, 1.0),
+    );
+    let m = to_uv * last * current.inverse() * from_uv - Mat4::IDENTITY;
+    let a = |r: usize, c: usize| m.col(c)[r];
+    let w = a(3, 3);
+    [
+        [a(0, 0) - w, a(0, 1), a(0, 2), a(0, 3)],
+        [a(1, 0), a(1, 1) - w, a(1, 2), a(1, 3)],
+        [a(3, 0), a(3, 1), a(3, 2), 0.0],
+    ]
 }
 
 /// The screen overlay's `rainCenter` (x, y) and `rainFov` (z, w) for a
@@ -1525,6 +1844,59 @@ fn follow(retention: f32, speed: f32, dt: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use m2_math::glam::{Mat4, Vec3, Vec4};
+
+    /// A pixel's move as the composite works it out from the constants:
+    /// (X.p - u W.p, Y.p - v W.p), and divided by the last frame's w
+    /// (1 + W.p + X's w term, as the matrix less the identity has it).
+    fn moved(k: &[[f32; 4]; 3], u: f32, v: f32, depth: f32) -> (f32, f32) {
+        let p = Vec4::new(u, v, depth, 1.0);
+        let w = Vec3::from_slice(&k[2][..3]).dot(p.truncate());
+        (
+            Vec4::from(k[0]).dot(p) - u * w,
+            Vec4::from(k[1]).dot(p) - v * w,
+        )
+    }
+
+    fn uv_of(view_projection: Mat4, world: Vec3) -> (f32, f32, f32) {
+        let c = view_projection * world.extend(1.0);
+        let n = c.truncate() / c.w;
+        ((n.x + 1.0) * 0.5, (1.0 - n.y) * 0.5, n.z)
+    }
+
+    #[test]
+    fn motion_blur_of_a_still_camera_is_nothing() {
+        let vp = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.3, 2000.0)
+            * Mat4::look_at_rh(Vec3::new(3.0, 2.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let k = super::motion_blur_constants(vp, vp);
+        for row in k {
+            for x in row {
+                assert!(x.abs() < 1e-5, "{k:?}");
+            }
+        }
+    }
+
+    /// A pan: each pixel is moved to where the point under it was on
+    /// the last frame's screen (to within the composite's missing divide
+    /// by w, which is 1 for a camera that only turns or slides).
+    #[test]
+    fn motion_blur_moves_each_pixel_to_its_last_place() {
+        let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.3, 2000.0);
+        let last = proj * Mat4::look_at_rh(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+        let now =
+            proj * Mat4::look_at_rh(Vec3::ZERO, Vec3::new(0.05, 0.0, -1.0).normalize(), Vec3::Y);
+        let k = super::motion_blur_constants(last, now);
+        for world in [Vec3::new(0.0, 0.0, -10.0), Vec3::new(2.0, 1.0, -30.0)] {
+            let (u, v, depth) = uv_of(now, world);
+            let (u0, v0, _) = uv_of(last, world);
+            let (du, dv) = moved(&k, u, v, depth);
+            assert!((du - (u0 - u)).abs() < 2e-3, "{du} vs {}", u0 - u);
+            assert!((dv - (v0 - v)).abs() < 2e-3, "{dv} vs {}", v0 - v);
+            // Turned right: things now stand left of where they were.
+            assert!(du > 0.01, "{du}");
+        }
+    }
+
     #[test]
     fn the_flare_turns_by_the_codes_noise() {
         // 1 - (k (k^2 15731 + 789221) - 0x2df722f3 & 0x7fffffff) / 2^30
@@ -1617,13 +1989,27 @@ mod tests {
         seen.push(COMBINE);
         let expected: Vec<usize> = (GAME_BLUR..=COMBINE).collect();
         assert_eq!(seen, expected);
-        assert_eq!(MERGE, PASSES - 1);
+        assert_eq!(ANTIALIAS, PASSES - 1);
+        assert_eq!(MERGE + 1, ANTIALIAS);
         assert_eq!(COMBINE + 1, MERGE);
         const { assert!(ADAPT < GAME_BLUR) };
         // Each level halves the one before.
         for pair in LEVEL_DIVISORS.windows(2) {
             assert_eq!(pair[1], pair[0] * 2);
         }
+    }
+
+    #[test]
+    fn the_antialiasing_takes_the_games_constants() {
+        // shaders.bin PgAntiAliasingFP literals: a depth step of 0.035 of
+        // the centre's depth across a pair marks an edge, and the edge
+        // pixel moves 0.8 of the way to the average along it.
+        assert_eq!(super::ANTIALIAS_STEP, 0.035);
+        assert_eq!(super::ANTIALIAS_AMOUNT, 0.8);
+        let s = super::SHADER;
+        assert!(s.contains("fn fs_antialias"));
+        assert!(s.contains("post.aa.x"));
+        assert!(s.contains("post.aa.y"));
     }
 
     #[test]
@@ -1666,5 +2052,67 @@ mod tests {
         }
         // The compression reads the blurred luminance.
         assert!(shader.contains("min(min(lb, pow(lb, 0.7)), 10.0)"));
+    }
+
+    /// The 360's adaptation, as `fs_adapt` works it out with the default
+    /// record (from a capture of its shaders): the frame's (Lgeo, Lpow)
+    /// to the luminance adapted toward.
+    fn adapt_target(lgeo: f32, lpow: f32) -> f32 {
+        let (low, high) = (0.01f32, 0.8f32);
+        let l = (lgeo + 0.1 * (lpow - lgeo)).clamp(low, high);
+        let t = (l / low).ln() / (high / low).ln();
+        l * (2.5 + t * (0.85 - 2.5))
+    }
+
+    /// The 360's tone map of a pixel whose own and local luminance are
+    /// both `y`, under `adapted`, with the default record's numbers.
+    fn toned(y: f32, adapted: f32) -> f32 {
+        let ls = 0.4 * y / (adapted + 0.001);
+        let lout = 0.8 * ls / (0.7 + ls.min(ls.powf(0.7)).min(10.0));
+        ((lout - 0.145) * 1.95 + 0.145).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn exposure_follows_the_360s_metering() {
+        // The capture's real 64 x 64 data: mean ln(L + 0.001) -1.9307,
+        // mean L^2.5 0.028877. Real hardware adapts toward 0.2273, an
+        // exposure of 0.4 / (0.2273 + 0.001) = 1.752.
+        let (lgeo, lpow) = ((-1.9307f32).exp(), 0.028877f32.powf(0.4));
+        assert!((lgeo - 0.1450).abs() < 1e-4 && (lpow - 0.2422).abs() < 1e-4);
+        let target = adapt_target(lgeo, lpow);
+        assert!((target - 0.2273).abs() < 2e-4, "{target}");
+        assert!((0.4 / (target + 0.001) - 1.752).abs() < 2e-3);
+        // Xenia's 1 x 1 is (1, 0): pinned near the 0.68 ceiling.
+        assert!((adapt_target(1.0, 0.0) - 0.68).abs() < 1e-6);
+        // Each frame keeps 0.98^(dt x 30.37): 0.979756 at a thirtieth.
+        assert!((1.0 - super::follow(0.98, 30.3704, 1.0 / 30.0) - 0.979756).abs() < 1e-5);
+        // The shader works it the same way.
+        let shader = super::SHADER;
+        assert!(shader.contains("mix(exp(both.x), pow(max(both.y, 0.0), 0.4), 0.1)"));
+        assert!(shader.contains("log(l / low) / log(high / low)"));
+        assert!(shader.contains("log(l + 0.001), pow(clamp(l, 0.0, 50.0), 2.5)"));
+        assert!(shader.contains("vec3<f32>(0.299, 0.587, 0.114)"));
+        assert_eq!(super::LUMINANCE, [64, 16, 4, 1]);
+    }
+
+    #[test]
+    fn the_tone_map_lands_where_the_360s_does() {
+        // The capture's worked outputs at the real adapted luminance
+        // (exposure 1.752): local luminance 0.145, 0.25 and 0.5 to 0.278,
+        // 0.463 and 0.729.
+        let a = 0.2273;
+        for (y, want) in [(0.145, 0.278), (0.25, 0.463), (0.5, 0.729)] {
+            let got = toned(y, a);
+            assert!((got - want).abs() < 2e-3, "{y}: {got}");
+        }
+        // And at Xenia's pinned 0.664: 0.035, 0.138 and 0.331.
+        for (y, want) in [(0.145, 0.035), (0.25, 0.138), (0.5, 0.331)] {
+            let got = toned(y, 0.6640625);
+            assert!((got - want).abs() < 2e-3, "{y}: {got}");
+        }
+        let shader = super::SHADER;
+        assert!(shader.contains("let ls = y * post.adapt.x / (a + 0.001);"));
+        assert!(shader.contains("0.8 * ls / (0.7 + min(min(lb, pow(lb, 0.7)), 10.0))"));
+        assert!(shader.contains("mix(vec3<f32>(post.limits.z), d, post.limits.w)"));
     }
 }

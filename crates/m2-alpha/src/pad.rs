@@ -41,15 +41,14 @@
 //! key.
 //!
 //! R3 puts the binoculars up on foot (the layout's zoom: [`Action::Binoculars`]).
-//! In a vehicle it does nothing here: the layout's camera reset has no
-//! counterpart yet, and none of the layouts rights an overturned vehicle
+//! In a vehicle it is the layout's camera reset (the same action; the
+//! game turns it into the reset, [`crate::player::ChaseDrive::reset`]).
+//! None of the layouts rights an overturned vehicle
 //! (playtest 2026-11-14: R3 flipped the car over, the alpha's own
 //! [`Action::Reset`], which stays on the keys).
 //! Invented where the alpha has a thing the layout doesn't: LT raises the
 //! weapon as well on foot ([`Action::Aim`], as crouch does on the keys);
-//! the d-pad's right sets off C4 on foot ([`Action::Detonate`]); the
-//! d-pad's up and down move to the next seat in a vehicle
-//! ([`Action::Seat`], as the helicopter's `Seat Menu`); L3 latches sprint
+//! the d-pad's right sets off C4 on foot ([`Action::Detonate`]); L3 latches sprint
 //! until the stick comes back to rest; the left stick under half way
 //! walks ([`Action::Walk`]); the right stick turns at up to [`LOOK_RATE`]
 //! mouse counts a second, squared for fine aim.
@@ -216,8 +215,10 @@ pub const DRIVING: &[(Button, Action)] = &[
     (Button::LeftTrigger, Action::MoveUp),
     (Button::RightTrigger, Action::Fire),
     (Button::RightBumper, Action::SwitchWeapon),
+    (Button::DpadRight, Action::ViewSwitch),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -233,6 +234,7 @@ pub const TANK: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -251,6 +253,7 @@ pub const HELICOPTER: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
 ];
@@ -345,6 +348,69 @@ pub const PDA_BUTTON_KEYS: [(Button, i32); 12] = [
 /// further up): past [`PUSH`], as the hijacks' pushes.
 pub const PDA_STICK_KEYS: [[i32; 4]; 2] = [[65, 68, 87, 83], [76, 222, 80, 186]];
 
+/// A key held this long (seconds) starts repeating
+/// (`GuiMovie_UpdateKeyRepeat` 0x82384A60, 0x820DABDC).
+pub const REPEAT_AFTER: f32 = 0.25;
+
+/// The keys that repeat while held, as two axes each: the arrows (the
+/// d-pad's: left 37, right 39; up 38, down 40) and the left stick's
+/// letters (`A` 65, `D` 68; `W` 87, `S` 83). The right stick's letters
+/// and the buttons don't repeat.
+const REPEATING: [[i32; 2]; 4] = [[37, 39], [38, 40], [65, 68], [87, 83]];
+
+/// The GUI layer's key repeat, from the 360 code. Its button handler
+/// (0x82384E48) keeps one direction per axis: a press sets it (-1 or 1)
+/// and zeroes the axis' clock; a release clears it only if it is that
+/// direction's. Each frame after the queued presses (0x823847E0) the
+/// repeat (0x82384A60) adds the frame's time to each held axis' clock
+/// until it passes [`REPEAT_AFTER`]; from then on, every frame, it sends
+/// that key up and down again (the movie's `Key` listener hears another
+/// press each frame).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeyRepeat {
+    /// Per [`REPEATING`] axis: the direction held (-1, 0 or 1) and how
+    /// long, seconds.
+    axes: [(i8, f32); 4],
+}
+
+impl KeyRepeat {
+    /// Takes this frame's key presses and releases (`keys`, Flash key
+    /// codes, down or up) and the frame's `dt`; answers the repeats to
+    /// send after them.
+    pub fn step(&mut self, keys: &[(i32, bool)], dt: f32) -> Vec<(i32, bool)> {
+        for &(code, down) in keys {
+            for (axis, codes) in REPEATING.iter().enumerate() {
+                let Some(way) = codes.iter().position(|&c| c == code) else {
+                    continue;
+                };
+                let dir = if way == 0 { -1 } else { 1 };
+                let (held, clock) = &mut self.axes[axis];
+                if down {
+                    *held = dir;
+                    *clock = 0.0;
+                } else if *held == dir {
+                    *held = 0;
+                    *clock = 0.0;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (axis, (held, clock)) in self.axes.iter_mut().enumerate() {
+            if *held == 0 {
+                continue;
+            }
+            if *clock <= REPEAT_AFTER {
+                *clock += dt;
+            } else {
+                let code = REPEATING[axis][usize::from(*held > 0)];
+                out.push((code, false));
+                out.push((code, true));
+            }
+        }
+        out
+    }
+}
+
 /// A key the front end and the menus take from the pad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey {
@@ -371,6 +437,46 @@ pub struct Pad {
     /// swapped.
     pub look: Option<f64>,
     pub invert: bool,
+    /// The camera sensitivity, 0..1 (the pause menu's 0 to 100 over 100;
+    /// unset, 0.5, the 360's start value), and the on-foot camera's turn
+    /// from the stick ([`m2_engine::pad_camera`]).
+    pub sensitivity: Option<f32>,
+    pub camera: m2_engine::pad_camera::LookCamera,
+    /// A car's or a boat's chase camera's look ([`Mode::Car`]).
+    pub car_camera: m2_engine::pad_camera::CarLook,
+    /// A tank's: its seat's look tuning (set while she drives one with a
+    /// `CameraTank`) and its state ([`Mode::Tank`]).
+    pub tank_tuning: Option<m2_engine::pad_camera::TankLookTuning>,
+    pub tank_camera: m2_engine::pad_camera::TankLook,
+    /// The tank's drive axis now (its throttle; pushed, the camera lines
+    /// up and its eased inputs go to 0, 0x824C8AD0), and its pitch at or
+    /// past a limit last update (the eased pitch input to 0, 0x824C86E0).
+    pub tank_drive: f32,
+    pub tank_pitch_held: bool,
+    /// An emplaced gun's: its turret camera's tuning while she mans one
+    /// with a `CameraTurret`, and its state.
+    pub turret_tuning: Option<m2_engine::pad_camera::TurretLookTuning>,
+    pub turret_camera: m2_engine::pad_camera::TurretLook,
+    /// The yaw and pitch (up positive) her turret camera's limits are
+    /// about while she mans a gun or rides a seat with one
+    /// ([`m2_engine::pad_camera::turret_base`]), and her view's yaw now.
+    pub turret_base: Option<(f32, f32)>,
+    pub yaw: f32,
+    /// A helicopter's: its pilot camera's tuning while she flies one with
+    /// a `CameraHelicopter`, and its state.
+    pub heli_tuning: Option<m2_engine::pad_camera::HeliLookTuning>,
+    pub heli_camera: m2_engine::pad_camera::HeliLook,
+    /// She is aiming in: the camera's aimed presets.
+    pub aiming: bool,
+    /// The aim assist has someone in view to pull toward (0x824C42E0's
+    /// candidates, [`crate::player::Player::look_targets`]): the base
+    /// ramp's target ([`m2_engine::pad_camera::LookCamera::step`]).
+    /// Inferred: that 0x824C5200's flag for the ramp is this.
+    pub assist_target: bool,
+    /// The held item's camera row ([`m2_engine::pad_camera::camera_row`]),
+    /// and her pitch now, radians (the camera's 0..1 is found from it).
+    pub camera_row: usize,
+    pub pitch: f32,
     /// The controller the window's events report (Android's).
     pub events: Events,
     /// The on-screen pad (a phone without a controller), read with the
@@ -379,8 +485,9 @@ pub struct Pad {
     /// The pause menu's Vibration (`gameRumbleVar`): off, [`Pad::rumble`]
     /// shakes nothing.
     pub rumble_on: bool,
-    /// Seconds of shaking left ([`Pad::rumble`]).
-    shaking: f64,
+    /// The shakes going: seconds since each began and its length
+    /// ([`Pad::rumble`]).
+    shakes: Vec<(f64, f64)>,
     /// The left stick's pushes up and down step a menu as the d-pad
     /// does ([`Pad::stick_steps`]): set while a dialog box is up.
     pub stick_menu: bool,
@@ -389,6 +496,9 @@ pub struct Pad {
     /// not as menu keys.
     pub pda: bool,
     pub pda_keys: Vec<(i32, bool)>,
+    /// The held arrows' and left stick letters' repeat for the PDA's
+    /// movies ([`KeyRepeat`]).
+    pub repeat: KeyRepeat,
     /// The motors are running.
     motors: bool,
     /// The joystick table, once it differs from the pad's own layout.
@@ -399,33 +509,38 @@ pub struct Pad {
     captured: Option<Button>,
 }
 
-/// How hard the motors run while the scripts shake the pad, left (heavy)
-/// and right (light), 0 to 1 (invented: `Pg.Rumble` names only who and
-/// for how long).
-pub const RUMBLE: [f32; 2] = [0.6, 0.6];
-
 impl Pad {
-    /// The scripts shake the player's pad for `seconds` (`Pg.Rumble`, the
-    /// hijack scripts' failed press: 0.3 s and 1 s); a longer shake
-    /// already going keeps going.
+    /// Shakes the player's pad for `seconds` (the rumble queue:
+    /// `Pg.Rumble`, the hijack scripts' failed press; a fall's impact).
     pub fn rumble(&mut self, seconds: f64) {
         if self.rumble_on && seconds > 0.0 {
-            self.shaking = self.shaking.max(seconds);
+            self.shakes.push((0.0, seconds));
         }
     }
 
-    /// The motors' speeds for the next `dt` seconds, and the shake's
-    /// count down: [`RUMBLE`] while shaking, else stopped.
+    /// The motors' speeds, left and right, for the next `dt` seconds.
+    ///
+    /// From the 360 code (the pad's rumble update 0x8226EB18, each shake
+    /// made by 0x8226F070): every shake runs while its time is no more
+    /// than its length, each motor by a curve of `t`, its time over its
+    /// length, held to 0..1, the strongest of the shakes going taken:
+    /// the left `t - t^2` (0 at either end, 0.25 halfway), the right
+    /// `1 - t + t^2` (1 at either end, 0.75 halfway).
     fn shake(&mut self, dt: f64) -> [f32; 2] {
         if !self.rumble_on {
-            self.shaking = 0.0;
+            self.shakes.clear();
         }
-        if self.shaking > 0.0 {
-            self.shaking = (self.shaking - dt).max(0.0);
-            RUMBLE
-        } else {
-            [0.0; 2]
+        let mut out = [0.0f32; 2];
+        for (at, length) in &self.shakes {
+            let t = (*at / *length) as f32;
+            out[0] = out[0].max((t - t * t).clamp(0.0, 1.0));
+            out[1] = out[1].max((1.0 - t + t * t).clamp(0.0, 1.0));
         }
+        for s in &mut self.shakes {
+            s.0 += dt;
+        }
+        self.shakes.retain(|s| s.0 <= s.1);
+        out
     }
     /// Reads the pad and feeds `input` (a no-op without one). `mode`
     /// picks the layout; `dt` is the seconds since the last read. Answers
@@ -457,7 +572,7 @@ impl Pad {
             let took = m2_sys::xinput::vibrate(left, right);
             self.motors = on && took;
         }
-        let keys = self.keys(&s);
+        let keys = self.keys(&s, dt as f32);
         self.feed(input, s, mode, dt);
         // The touch controls' sprint is switched on, not held: she sprints
         // on foot whenever she moves while it is.
@@ -471,16 +586,21 @@ impl Pad {
     /// The menu keys reading `s` presses, the stick's steps too while a
     /// dialog box is up; while the PDA is open, none: its keys are
     /// gathered in `pda_keys` instead.
-    fn keys(&mut self, s: &PadState) -> Vec<MenuKey> {
+    fn keys(&mut self, s: &PadState, dt: f32) -> Vec<MenuKey> {
         if self.capture {
             if self.captured.is_none() {
                 self.captured = Self::pressed(&self.last, s);
             }
             return Vec::new();
         }
+        if !self.pda {
+            self.repeat = KeyRepeat::default();
+        }
         if self.pda {
             let pda = Self::pda_keys(&self.last, s);
+            let again = self.repeat.step(&pda, dt);
             self.pda_keys.extend(pda);
+            self.pda_keys.extend(again);
             return Vec::new();
         }
         let mut keys = Self::menu_keys(&self.last, s);
@@ -582,13 +702,117 @@ impl Pad {
         ] {
             input.set_stick_push(action, push > PUSH);
         }
-        // Look: squared, so small pushes aim finely.
-        let [rx, ry] = s.right;
-        let ry = if self.invert { -ry } else { ry };
-        let curve = |v: f32| f64::from(v * v.abs());
-        let rate = LOOK_RATE * self.look.unwrap_or(1.0);
-        input.pad_look(curve(rx) * rate * dt, -curve(ry) * rate * dt);
+        // The stick's length the aim assist reads on foot (0x824C5098).
+        input.look_stick = if mode == Mode::OnFoot && self.turret_tuning.is_none() {
+            let [x, y] = s.right_raw;
+            let [x, y] = m2_engine::pad_camera::stick(x, y);
+            x.hypot(y)
+        } else {
+            0.0
+        };
+        // Look. On foot as the 360's camera turns ([`look_on_foot`]);
+        // elsewhere squared, so small pushes aim finely.
+        if let Some(t) = self.turret_tuning {
+            // Manning a gun, or driving from a seat that aims one (the
+            // M113 AA's), as the 360's turret camera turns
+            // ([`m2_engine::pad_camera::TurretLook`]); at a limit, pushing
+            // on drops its eased value first.
+            use m2_engine::pad_camera as cam;
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = cam::stick(x, y);
+            if let Some(base) = self.turret_base {
+                let yaw_at = cam::turret_at(self.yaw, base.0, t.yaw);
+                let pitch_at = cam::turret_at(self.pitch, base.1, t.pitch_up());
+                self.turret_camera.hold(stick, yaw_at, pitch_at);
+            }
+            let (yaw, pitch) = self.turret_camera.step(stick, &t, dt as f32);
+            input.pad_turn(f64::from(yaw), f64::from(pitch));
+        } else if mode == Mode::OnFoot {
+            let (yaw, pitch) = self.look_on_foot(&s, dt as f32);
+            input.pad_turn(yaw, pitch);
+        } else if let (Mode::Helicopter, Some(t)) = (mode, self.heli_tuning) {
+            // As the 360's helicopter camera: pitch only, slowed into its
+            // limits ([`m2_engine::pad_camera::HeliLook`]).
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = m2_engine::pad_camera::stick(x, y);
+            let pitch = self.heli_camera.step(stick, self.pitch, &t, dt as f32);
+            self.pitch += pitch;
+            input.pad_turn(0.0, f64::from(pitch));
+        } else if let (Mode::Tank, Some(t)) = (mode, self.tank_tuning) {
+            // As the 360's tank camera turns: its seat's speeds and
+            // inertia, linear ([`m2_engine::pad_camera::TankLook`]).
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = m2_engine::pad_camera::stick(x, y);
+            // Driving, or R3's camera reset (posted as it is let go,
+            // 0x8242E7A0; here as it is pressed), lines it up.
+            let reset = Button::RightStick.held(&s) && !Button::RightStick.held(&self.last);
+            if reset || self.tank_drive * self.tank_drive >= m2_engine::pad_camera::TANK_DRIVE_HELD
+            {
+                self.tank_camera.line_up();
+            }
+            if std::mem::take(&mut self.tank_pitch_held) {
+                self.tank_camera.pitch.value = 0.0;
+            }
+            let (yaw, pitch) = self.tank_camera.step(stick, &t, dt as f32);
+            input.pad_turn(f64::from(yaw), f64::from(pitch));
+            input.set_tank_stick([
+                self.tank_camera.yaw.value,
+                self.tank_camera.pitch.value,
+                stick[1],
+            ]);
+        } else if mode == Mode::Car {
+            // As the 360's car camera turns: the camera's own dead zone,
+            // eased, linear ([`m2_engine::pad_camera::CarLook`]).
+            let [x, y] = s.right_raw;
+            let y = if self.invert { -y } else { y };
+            let stick = m2_engine::pad_camera::stick(x, y);
+            let (yaw, pitch) = self.car_camera.step(stick, dt as f32);
+            input.pad_turn(f64::from(yaw), f64::from(pitch));
+        } else {
+            let [rx, ry] = s.right;
+            let ry = if self.invert { -ry } else { ry };
+            let curve = |v: f32| f64::from(v * v.abs());
+            let rate = LOOK_RATE * self.look.unwrap_or(1.0);
+            input.pad_look(curve(rx) * rate * dt, -curve(ry) * rate * dt);
+        }
         self.last = s;
+    }
+
+    /// The on-foot camera's turn for a step of `dt` seconds with the pad
+    /// at `s`: yaw radians (towards the stick's right) and pitch radians
+    /// (up), as the 360's camera turns ([`m2_engine::pad_camera`]): its
+    /// own dead zone from the raw stick, its curves, inertia and rates,
+    /// at the camera sensitivity times the held item's row (row 0:
+    /// most items; the rows by item are not ported).
+    fn look_on_foot(&mut self, s: &PadState, dt: f32) -> (f64, f64) {
+        use m2_engine::pad_camera as cam;
+        let [x, y] = s.right_raw;
+        let y = if self.invert { -y } else { y };
+        let sens = self.sensitivity.unwrap_or(0.5);
+        let (yaw, step) = self.camera.step(
+            cam::stick(x, y),
+            sens,
+            self.camera_row,
+            self.aiming,
+            self.assist_target,
+            dt,
+        );
+        // The camera's 0..1 moved, through its offsets' angles.
+        if step == 0.0 {
+            return (f64::from(yaw), 0.0);
+        }
+        let offsets = if self.aiming {
+            &cam::AIMING
+        } else {
+            &cam::STANDING
+        };
+        let t = (cam::t_at(self.pitch, offsets) + step).clamp(0.0, 1.0);
+        let pitch = cam::pitch_at(t, offsets) - self.pitch;
+        self.pitch += pitch;
+        (f64::from(yaw), f64::from(pitch))
     }
 
     /// Up and down as the left stick is pushed past half way that way
@@ -760,6 +984,10 @@ impl Events {
             buttons,
             left: stick(axis::X, axis::Y, LEFT_DEAD_ZONE),
             right: stick(axis::Z, axis::RZ, RIGHT_DEAD_ZONE),
+            right_raw: [
+                f32::from(raw(a(axis::Z))) / 32767.0,
+                f32::from(raw(-a(axis::RZ))) / 32767.0,
+            ],
             left_trigger: trigger(
                 a(axis::LTRIGGER).max(a(axis::BRAKE)),
                 self.digital_triggers[0],
@@ -800,13 +1028,19 @@ mod tests {
         p.rumble(1.0);
         assert_eq!(p.shake(0.1), [0.0; 2]);
         p.rumble_on = true;
-        p.rumble(0.3);
+        // A deadly fall's second: the left motor rises to a quarter
+        // halfway and falls off, the right runs full at the ends and
+        // three quarters halfway; then it is over.
         p.rumble(1.0);
-        p.rumble(0.3);
-        for _ in 0..4 {
-            assert_eq!(p.shake(0.25), RUMBLE);
-        }
-        assert_eq!(p.shake(0.25), [0.0; 2]);
+        assert_eq!(p.shake(0.5), [0.0, 1.0]);
+        assert_eq!(p.shake(0.5), [0.25, 0.75]);
+        assert_eq!(p.shake(0.5), [0.0, 1.0]);
+        assert_eq!(p.shake(0.5), [0.0; 2]);
+        // Two at once: the strongest of each.
+        p.rumble(1.0);
+        p.rumble(0.15);
+        assert_eq!(p.shake(0.5), [0.0, 1.0]);
+        assert_eq!(p.shake(0.1), [0.25, 0.75]);
         p.rumble(1.0);
         p.rumble_on = false;
         assert_eq!(p.shake(0.1), [0.0; 2]);
@@ -816,6 +1050,25 @@ mod tests {
         PadState {
             buttons,
             ..PadState::default()
+        }
+    }
+
+    #[test]
+    fn in_a_vehicle_y_only_gets_out_and_the_d_pad_shows_the_counters() {
+        // The 360's vehicle input (0x8242E7A0): Y (the action button)
+        // sends an exit only; the d-pad's up and down send
+        // `ShowAllCounters`. No button moves her to another seat.
+        for layout in [DRIVING, TANK, HELICOPTER] {
+            let on = |b: Button| -> Vec<Action> {
+                layout
+                    .iter()
+                    .filter(|&&(x, _)| x == b)
+                    .map(|&(_, a)| a)
+                    .collect()
+            };
+            assert_eq!(on(Button::Y), [Action::Use]);
+            assert_eq!(on(Button::DpadUp), [Action::Seat]);
+            assert_eq!(on(Button::DpadDown), [Action::Seat]);
         }
     }
 
@@ -1006,20 +1259,52 @@ mod tests {
             input.take_pressed(Action::MoveForward),
             "the hijack's press"
         );
-        let (dx, dy) = input.take_pad_look();
-        assert!((dx - 0.25 * LOOK_RATE * 0.5).abs() < 1e-9 && dy == 0.0);
-        // The pause menu's options: twice as fast, up and down swapped.
-        pad.look = Some(2.0);
-        pad.invert = true;
-        let up = PadState {
-            right: [0.0, 0.5],
+        // On foot the right stick is the 360's camera's: the raw stick,
+        // inside its dead zone nothing, past it a turn right.
+        assert_eq!(input.take_pad_look(), (0.0, 0.0));
+        assert_eq!(input.take_pad_turn(), (0.0, 0.0));
+        let right = PadState {
+            right_raw: [1.0, 0.0],
             ..PadState::default()
         };
-        pad.feed(&mut input, up, Mode::OnFoot, 0.5);
-        let (_, dy) = input.take_pad_look();
-        assert!((dy - 0.25 * LOOK_RATE).abs() < 1e-9, "{dy}");
-        pad.look = None;
+        pad.feed(&mut input, right, Mode::OnFoot, 1.0 / 60.0);
+        let (yaw, pitch) = input.take_pad_turn();
+        assert!(yaw > 0.0 && pitch == 0.0, "{yaw} {pitch}");
+        // Inverted, the stick's up turns the view down.
+        pad.invert = true;
+        let up = PadState {
+            right_raw: [0.0, 1.0],
+            ..PadState::default()
+        };
+        pad.camera = Default::default();
+        pad.feed(&mut input, up, Mode::OnFoot, 1.0 / 60.0);
+        let (_, pitch) = input.take_pad_turn();
+        assert!(pitch < 0.0, "{pitch}");
         pad.invert = false;
+        // At a car's wheel the stick is the 360's car camera's: eased,
+        // linear, past its dead zone, a turn right.
+        let right = PadState {
+            right_raw: [1.0, 0.0],
+            ..PadState::default()
+        };
+        pad.feed(&mut input, right, Mode::Car, 1.0 / 60.0);
+        let (yaw, pitch) = input.take_pad_turn();
+        assert!(yaw > 0.0 && pitch == 0.0, "{yaw} {pitch}");
+        assert_eq!(input.take_pad_look(), (0.0, 0.0));
+        // In a tank (and a helicopter) the stick turns as before:
+        // squared, times the pause menu's look speed.
+        let s = PadState {
+            right: [0.5, 0.0],
+            ..PadState::default()
+        };
+        pad.feed(&mut input, s, Mode::Tank, 0.5);
+        let (dx, dy) = input.take_pad_look();
+        assert!((dx - 0.25 * LOOK_RATE * 0.5).abs() < 1e-9 && dy == 0.0);
+        pad.look = Some(2.0);
+        pad.feed(&mut input, s, Mode::Tank, 0.5);
+        let (dx, _) = input.take_pad_look();
+        assert!((dx - 0.25 * LOOK_RATE).abs() < 1e-9, "{dx}");
+        pad.look = None;
         // Half way or less walks.
         let s = PadState {
             left: [0.3, 0.0],
@@ -1165,14 +1450,65 @@ mod tests {
         );
     }
 
+    /// A held arrow repeats every frame once held past 0.25 s, as an up
+    /// and a down; a release, or the other way pressed, starts again
+    /// (0x82384E48, 0x82384A60).
+    #[test]
+    fn a_held_arrow_repeats_every_frame_after_a_quarter_second() {
+        let mut r = KeyRepeat::default();
+        let dt = 0.1;
+        assert!(r.step(&[(39, true)], dt).is_empty());
+        assert!(r.step(&[], dt).is_empty());
+        assert!(r.step(&[], dt).is_empty(), "0.3 s on its clock now");
+        assert_eq!(r.step(&[], dt), [(39, false), (39, true)]);
+        assert_eq!(r.step(&[], dt), [(39, false), (39, true)], "every frame");
+        // The other way: its own clock from 0.
+        assert!(r.step(&[(37, true)], dt).is_empty());
+        // Letting go of the first way leaves the second held.
+        assert!(r.step(&[(39, false)], dt).is_empty());
+        r.step(&[], dt);
+        assert_eq!(r.step(&[], dt), [(37, false), (37, true)]);
+        assert!(r.step(&[(37, false)], dt).is_empty());
+        assert!(r.step(&[], 1.0).is_empty(), "let go");
+    }
+
+    /// The left stick's letters repeat on their own axes beside the
+    /// arrows; the right stick's letters and the buttons don't.
+    #[test]
+    fn the_left_sticks_letters_repeat_and_the_buttons_dont() {
+        let mut r = KeyRepeat::default();
+        r.step(&[(83, true), (38, true), (13, true), (80, true)], 0.3);
+        assert_eq!(
+            r.step(&[], 0.1),
+            [(38, false), (38, true), (83, false), (83, true)]
+        );
+    }
+
+    /// With the PDA open, the pad's held d-pad repeats into its keys.
+    #[test]
+    fn with_the_pda_open_a_held_dpad_repeats() {
+        let mut pad = Pad {
+            pda: true,
+            ..Pad::default()
+        };
+        let down = press(xb::DPAD_DOWN);
+        for _ in 0..3 {
+            pad.keys(&down, 0.1);
+            pad.last = down;
+        }
+        assert_eq!(pad.pda_keys, [(40, true)]);
+        pad.keys(&down, 0.1);
+        assert_eq!(pad.pda_keys, [(40, true), (40, false), (40, true)]);
+    }
+
     /// With the PDA open, the pad's A and d-pad go to it as keys only,
     /// not as menu keys too (one Enter, not two).
     #[test]
     fn with_the_pda_open_the_buttons_are_its_keys() {
         let mut pad = Pad::default();
-        assert_eq!(pad.keys(&press(xb::A)), [MenuKey::Enter]);
+        assert_eq!(pad.keys(&press(xb::A), 0.0), [MenuKey::Enter]);
         pad.pda = true;
-        assert!(pad.keys(&press(xb::A)).is_empty());
+        assert!(pad.keys(&press(xb::A), 0.0).is_empty());
         assert_eq!(pad.pda_keys, [(13, true)]);
     }
 

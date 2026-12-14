@@ -8,6 +8,7 @@
 //! no headway for a while she hops ahead (logged too): the run goes on to
 //! the later objectives, and the hops show where the way is blocked.
 
+use m2_engine::heli_land;
 use m2_engine::physics::{StaticKey, float_depth};
 use m2_engine::road_graph::RoadGraph;
 use m2_engine::{Physics, Templates, VehicleControls, VehicleId, VehicleSpec};
@@ -134,20 +135,53 @@ fn beacon_mark(marks: &[Mark], from: Vec3) -> Option<&Mark> {
 }
 
 /// Whether target `g` is a prop that rounds break (its template's damage
-/// row takes a `Bullet`, with health to wear: the ranges' targets): shot
-/// with her rifle rather than rockets or C4 (PmcCon033 round 11: C4 on
-/// each pistol-range target, 116 s against its 90 s to beat).
+/// row takes her round's kind, with health to wear: the ranges' targets):
+/// shot with her rifle rather than rockets or C4 (PmcCon033 round 11: C4
+/// on each pistol-range target, 116 s against its 90 s to beat).
+///
+/// Her round is her rifle's own, as the game wears props by it
+/// ([`crate::destruct`]: the round's damage times its `DamageKey`'s
+/// column of the target's row): the Anti-Material Rifle's key is not a
+/// `Bullet` (from samples: `0cce918f`, 90 damage), and PmcCon034's bonus
+/// statue (`_pmcoutpost_statueSolanobust_lowHP`, health 5) takes 0.1 of
+/// it, 9 a round, where it takes 0.025 of a `Bullet`: judged by the
+/// `Bullet` column it was passed over as unworn, and its time cut
+/// (`_MinusTime`) was never had (sniper3, 11-27). It is shot when its row
+/// takes at least [`ROUNDS_TAKEN`] of her round, or a clip of hers breaks
+/// it.
 fn takes_rounds(game: &Game, g: u32) -> bool {
     let (Some((p, _)), Some(w)) = (game.scene.props.get(g), game.scene.world.as_ref()) else {
         return false;
     };
     let db = &w.index.template_db;
-    !game.scene.props.sturdy.contains(&g)
-        && db
-            .durability
-            .get(&p.template)
-            .is_some_and(|d| !d.invincible && d.health > 0.0)
-        && crate::breakables::Makeup::of(db, p.template).bullet >= ROUNDS_TAKEN
+    let Some(d) = db
+        .durability
+        .get(&p.template)
+        .filter(|d| !d.invincible && d.health > 0.0)
+    else {
+        return false;
+    };
+    if game.scene.props.sturdy.contains(&g) {
+        return false;
+    }
+    let rifle = &game.combat.rifle;
+    let kind = crate::combat::round_kind(rifle.ammo.and_then(|a| a.key));
+    let scale = db
+        .modifiers
+        .get(&p.template)
+        .zip(db.damage.as_ref())
+        .and_then(|(&row, t)| t.scale(row, kind))
+        .unwrap_or(0.0);
+    let damage = rifle.ammo.map_or(rifle.damage, |a| a.damage);
+    worn_by_rounds(scale, damage, d.health, rifle.clip)
+}
+
+/// Whether a target whose row takes `scale` of a round doing `damage`,
+/// with `health`, is worn by rounds: it takes at least [`ROUNDS_TAKEN`] of
+/// each, or `clip` of them break it (the clip's length invented as the
+/// bound: what she fires before she reloads).
+fn worn_by_rounds(scale: f32, damage: f32, health: f32, clip: u32) -> bool {
+    scale >= ROUNDS_TAKEN || (scale > 0.0 && damage * scale * clip.max(1) as f32 >= health)
 }
 
 /// A target takes at least this much of a `Bullet`'s damage for her to
@@ -257,6 +291,9 @@ const LANDING_DRY: f32 = 0.3;
 /// How far (metres) short of a way out, towards her, the water must be
 /// shallow enough to stand in. Invented.
 const LANDING_WADE: f32 = 2.0;
+/// How deep the water there may be, metres (invented: about where she
+/// wades rather than swims, as the swim rule gives no depth of its own).
+const LANDING_WADE_DEEP: f32 = 0.68;
 /// Ways out she doesn't get out at before she is hopped out. Invented.
 const STRANDED_HOP: u32 = 2;
 /// A thing to blow up lower than this (metres) over the waterline is on
@@ -294,6 +331,18 @@ const SLOW_NEAR: f32 = 30.0;
 const SLOW: f32 = 7.0;
 const STALL: f32 = 2.5;
 const REVERSE: f32 = 1.5;
+/// A stall within this of the last one, metres, is the same spot again:
+/// she backs out the other way, and further, each time (invented: as a
+/// player stuck at a corner tries the other side).
+const STALL_SAME: f32 = 8.0;
+/// Seconds more she backs out for each stall in a row at one spot, and
+/// the most stalls counted.
+const REVERSE_MORE: f32 = 1.0;
+const STALL_REPEATS: u32 = 3;
+/// A loose body (a prop, a piece of a building) she stalls against is
+/// kept out of when it rises this far above the floor of her vehicle,
+/// metres; lower, it is ground under her (invented).
+const LOOSE_RISE: f32 = 1.0;
 /// No headway (a metre closer) for this long, seconds: she jumps and
 /// sidesteps; for this long, she hops this far ahead (metres).
 const STUCK: f32 = 3.0;
@@ -722,6 +771,10 @@ enum Goal {
     Use { target: u32, at: Vec3, reach: f32 },
 }
 
+/// [`Autoplay::throw_plan`]: for (outpost, last call), the stand and
+/// where the throw lands.
+type ThrowPlan = Option<((u32, Option<f32>), Option<(Vec3, Vec3)>)>;
+
 /// A context action the scripts offer: its object, where that stands and
 /// the reach (metres) it is offered within.
 pub type ActionAt = (u32, Vec3, f32);
@@ -861,6 +914,8 @@ struct Way {
 /// does): its outline, placed at `centre` (x, z) turned by `yaw`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keep {
+    /// The region's object.
+    pub guid: u32,
     pub region: m2_assets::region::Region,
     pub centre: [f32; 2],
     pub yaw: f32,
@@ -873,10 +928,119 @@ impl Keep {
     }
 }
 
+/// `goal` kept inside the regions in `keep` (the scripts cancel the
+/// contract when she leaves one; invented: how she keeps to them).
+/// Outside them all (she has left, and the scripts wait for her back), the
+/// nearest one's centre; inside one, a goal outside it is brought back
+/// along the way to [`KEEP_MARGIN`] inside its edge.
+pub fn keep_goal(keep: &[Keep], here: Vec3, goal: Vec3) -> Vec3 {
+    // Every region she stands in must hold the goal too: of nested ones
+    // (PmcCon032: the contract's wide region and the 2.65 m gallery border
+    // inside it), leaving the inner one is leaving one she is kept in (the
+    // 11-27 check of #815: she walked out of the border towards a statue
+    // 44 m off, her fire locked again, 13 times).
+    let standing: Vec<&Keep> = keep.iter().filter(|k| k.holds(here)).collect();
+    if keep.is_empty() || (!standing.is_empty() && standing.iter().all(|k| k.holds(goal))) {
+        return goal;
+    }
+    let Some(k) = standing.into_iter().find(|k| !k.holds(goal)) else {
+        // Outside: back to the nearest region's middle.
+        let near = keep.iter().min_by(|a, b| {
+            let d = |k: &Keep| Vec3::new(k.centre[0], here.y, k.centre[1]).distance(here);
+            d(a).total_cmp(&d(b))
+        });
+        return near.map_or(goal, |k| Vec3::new(k.centre[0], here.y, k.centre[1]));
+    };
+    // The last point inside along the way, stepped in metres.
+    let way = (goal - here).with_y(0.0);
+    let len = way.length();
+    let dir = way / len.max(1e-3);
+    let mut inside = 0.0;
+    let mut t = 0.0;
+    while t <= len {
+        if !k.holds(here + dir * t) {
+            break;
+        }
+        inside = t;
+        t += 1.0;
+    }
+    let back = (inside - KEEP_MARGIN).max(0.0);
+    let out = here + dir * back;
+    Vec3::new(out.x, goal.y, out.z)
+}
+
+/// Whether `at` lies inside the regions in `keep` (anywhere, with none kept).
+fn within(keep: &[Keep], at: Vec3) -> bool {
+    keep.is_empty() || keep.iter().any(|k| k.holds(at))
+}
+
+/// Where she steps to: outside every region in `keep`, the nearest one's
+/// middle (at her height); with her fire locked by the scripts
+/// (`locked`), the nearest kept region she is outside of, though others
+/// hold her (PmcCon032, the 11-27 check of #815: kept within 3-4 regions
+/// at once, the contract's wide ones holding her, her fire locked and the
+/// gallery border 4 m off; she never stepped in). `None` when nothing is to
+/// be stepped into.
+pub fn step_in_point(keep: &[Keep], here: Vec3, locked: bool) -> Option<Vec3> {
+    if keep.is_empty() {
+        return None;
+    }
+    let inside_all_needed = !locked;
+    if inside_all_needed && keep.iter().any(|k| k.holds(here)) {
+        return None;
+    }
+    let k = keep.iter().filter(|k| !k.holds(here)).min_by(|a, b| {
+        let d = |k: &Keep| Vec3::new(k.centre[0], here.y, k.centre[1]).distance(here);
+        d(a).total_cmp(&d(b))
+    })?;
+    Some(Vec3::new(k.centre[0], here.y, k.centre[1]))
+}
+
+/// How near a kept region's middle she walks when stepping into it
+/// (metres; invented: well inside PmcCon032's 2.65 m border).
+const STEP_IN_ARRIVE: f32 = 0.5;
+
+/// How far inside a kept region's edge she stops short of a goal beyond it
+/// (metres; invented).
+const KEEP_MARGIN: f32 = 4.0;
+
+/// Whether she counts as at her perch `spot` from `here`: within
+/// [`PERCH_ARRIVE`] of it, or seeing the target already on the way, but
+/// not with her sight of it distrusted (her rounds struck short of it).
+fn at_perch(seen: bool, distrusted: bool, spot: Vec3, here: Vec3) -> bool {
+    (seen && !distrusted) || spot.with_y(0.0).distance(here.with_y(0.0)) < PERCH_ARRIVE
+}
+
+/// Rounds struck short of a target in a row before her eye's line to it is
+/// no longer trusted (invented).
+const SHORT_GIVE_UP: u32 = 5;
+
+/// How many of `struck` (this step's rounds and blows on the world) landed
+/// short of `target` on her side of it, as seen from `eye`: nearer her
+/// than half the way, and more than [`SHOT_SHORT`] from it. Invented: a
+/// strike that near her and that far from it is one of hers that met
+/// something in between.
+fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3) -> u32 {
+    let way = eye.distance(target);
+    struck
+        .iter()
+        .filter(|s| s.at.distance(eye) < way * 0.5 && s.at.distance(target) > SHOT_SHORT)
+        .count() as u32
+}
+
 /// A round of hers that would strike something this much short of the
 /// target (metres) has no clear shot at it (invented: more than a
 /// statue's depth).
 const SHOT_SHORT: f32 = 3.0;
+/// Seconds aimed at a target with no round of hers fired before it is
+/// passed over (invented).
+const UNFIRED_GIVE_UP: f32 = 5.0;
+
+/// Whether she has aimed at a target since `since` (now `now`) with no
+/// round fired: her rounds counted `at` then and `fired` now.
+fn gave_up_unfired(since: f32, now: f32, at: u32, fired: u32) -> bool {
+    fired == at && now - since >= UNFIRED_GIVE_UP
+}
 /// Within the scripts' bounds, what she can't shoot from where she is is
 /// passed over for this long (seconds; invented: short of PmcCon034's
 /// 90 s for all its targets).
@@ -896,6 +1060,11 @@ pub struct Autoplay {
     /// The regions she must stay within (set each tick:
     /// [`crate::mission::MissionLink::kept_within`]).
     pub keep: Vec<Keep>,
+    /// Every region she has been kept within this contract (by guid): an
+    /// "enter" watch on one of these is a boundary to go back into.
+    pub boundaries: std::collections::HashSet<u32>,
+    /// The objects the scripts wait to die, and where (what they score).
+    pub death_watched: Vec<(u32, Vec3)>,
     /// What the scripts wait for her to see (`Event.ObjectIsVisible`:
     /// PmcCon001's hall column, which brings the tank through the wall):
     /// where each is, set each tick ([`crate::mission::MissionLink::
@@ -932,6 +1101,16 @@ pub struct Autoplay {
     /// The current contract's active deliveries (set each tick:
     /// [`crate::mission::MissionLink::deliveries`]).
     pub deliveries: Vec<Delivery>,
+    /// The scripts turned down her last support call (`MrxSupport.
+    /// DenialMessage`, script line 733, as `TestAALevel` of the designator's
+    /// `sAATestLevel` finds anti-air up: "medium" for AllCon003's Chinese
+    /// AA, which puts nothing in the message box); set by the game loop,
+    /// taken each tick.
+    pub support_denied: bool,
+    /// What she is not to call support on again: what a call was turned
+    /// down for (AllCon003's Chinese AA, "medium": 21 bunker busters
+    /// turned down in 2400 s on her first try at it).
+    no_strike: Vec<u32>,
     /// The delivery she last got out at, and when: getting back into a
     /// vehicle while it still stands is a failed delivery, logged.
     pub delivery_exit: Option<(u32, f32)>,
@@ -982,6 +1161,9 @@ pub struct Autoplay {
     /// The target she last shot at with her rifle, and for how long
     /// within reach (seconds).
     rifle_on: Option<(u32, f32)>,
+    /// The target she aims her rifle at, since when, and her rounds fired
+    /// then ([`UNFIRED_GIVE_UP`]).
+    unfired: Option<(u32, f32, u32)>,
     /// The templates of targets that stood through her rifle that long.
     rifle_failed: std::collections::HashSet<u32>,
     /// The templates of what she has broken with her rifle, and that of
@@ -990,6 +1172,11 @@ pub struct Autoplay {
     rifle_kind: Option<u32>,
     /// The target whose shot she judges by her eye's line, not her aim's.
     trust_sight: Option<u32>,
+    /// A target whose shots from her eye's line struck short anyway: her
+    /// sight is not taken over her aim for it again ([`short_strikes`]).
+    distrust: Option<u32>,
+    /// Her rounds that struck short of the trusted target so far.
+    short_hits: u32,
     /// Whether her rifle, last aimed, had no clear shot (and nowhere on
     /// her level to see the target from).
     blocked_logged: bool,
@@ -997,6 +1184,14 @@ pub struct Autoplay {
     /// her own level, [`perch`]), and since when; the spots no better.
     perch: Option<(Vec3, f32)>,
     perch_tried: Vec<Vec3>,
+    /// The last goal she was kept inside a boundary to (logged once).
+    clamp_said: Option<Vec3>,
+    /// Since when her goal has lain outside the regions she is kept in
+    /// (she is held at their edge): other actions may take over meanwhile
+    /// (PmcCon018: its marker 106 m out, she stood at the edge 540 s).
+    pub(crate) held_since: Option<f32>,
+    /// When she last said she was stepping into a kept region.
+    step_in_said: Option<f32>,
     /// Where she is swimming to climb out of the water (see [`landing`]).
     landing: Option<Vec3>,
     /// Searches in a row for a spot to fire from that found none, and the
@@ -1030,6 +1225,9 @@ pub struct Autoplay {
     reversing: Option<(f32, f32)>,
     /// Seconds a vehicle has been stuck.
     stalled: f32,
+    /// Where her vehicle last stalled, and how many stalls in a row came
+    /// there ([`STALL_SAME`]).
+    stall_spot: Option<(Vec3, u32)>,
     /// The vehicle she drove last, and all she has driven (indices into
     /// the scene's).
     ride: Option<usize>,
@@ -1049,6 +1247,10 @@ pub struct Autoplay {
     /// Where the scripts' delivery she calls in is to land (a deliverable
     /// place): she faces it to throw the designator.
     deliver_at: std::cell::Cell<Option<Vec3>>,
+    /// Where she throws a delivery's designator by an outpost, and where it
+    /// lands ([`heli_land::throw_spot`]), worked out once for each outpost
+    /// and call (the outpost and when she last called).
+    throw_plan: std::cell::Cell<ThrowPlan>,
     /// Until when she hurries: a countdown of the scripts' ticked lately.
     hurry_until: f32,
     /// When the vehicles near her boat were last logged.
@@ -1402,6 +1604,7 @@ impl Autoplay {
             self.sidestep = None;
             self.reversing = None;
             self.stalled = 0.0;
+            self.stall_spot = None;
             self.way = None;
             self.gunning = 0.0;
             self.drive_hops = 0;
@@ -1610,9 +1813,28 @@ impl Autoplay {
                 self.clock, p.template
             );
         }
+        // A call the scripts turned down: not again on what it was for.
+        if std::mem::take(&mut self.support_denied)
+            && let Some(Goal::Blast { target, .. }) = &self.goal
+            && !self.no_strike.contains(target)
+        {
+            eprintln!(
+                "autoplay {:.1} s: support turned down for {target:#x} (anti-air up): her own weapons from now on",
+                self.clock
+            );
+            self.no_strike.push(*target);
+        }
         let striking = !rifle
-            && matches!(&self.goal, Some(Goal::Blast { target, at }) if (sturdy(target) && !cannon) || (spent && !gun(at) && !cannon))
-            || matches!(self.goal, Some(Goal::Deliver(_)));
+            && matches!(&self.goal, Some(Goal::Blast { target, at })
+                if may_strike(&self.no_strike, *target)
+                    && ((sturdy(target) && !cannon) || (spent && !gun(at) && !cannon)))
+            || matches!(self.goal, Some(Goal::Deliver(_)))
+            // Her weapons put away by the scripts, or her goal held outside
+            // her bounds, a strike on offer: what they score is struck
+            // (PmcCon018).
+            || (matches!(&self.goal, Some(Goal::Blast { target, .. })
+                    if self.death_watched.iter().any(|(g, _)| g == target))
+                && self.strike_scored(game));
         // A call she is no longer after is put away: the designator goes
         // with a weapon taken up (twice from the satellite's view).
         if !striking && (game.support.busy() || game.support.holding()) {
@@ -1728,6 +1950,37 @@ impl Autoplay {
                 use_pressed: true,
                 ..Intent::default()
             };
+        }
+        // At the wheel outside every region she is kept in (the scripts'
+        // out-of-bounds timer running): straight back in, before anything
+        // else.
+        if let Some(p) = game.scene.player.as_ref()
+            && p.driving.is_some()
+            && !self.keep.is_empty()
+            && !within(&self.keep, p.character.position)
+        {
+            let home = keep_goal(&self.keep, p.character.position, p.character.position);
+            return self.travel(game, home, ARRIVE, dt);
+        }
+        // Outside a region the scripts keep her in, or wait for her to come
+        // back into: into it before anything else, on foot (PmcCon032: an
+        // "exit" from its gallery border 0x12D359 locks her fire, and only
+        // stepping back in frees it; the bot stood 4.1 m off, by the
+        // objective, and every trigger pull for 600 s was eaten).
+        if let Some(p) = game.scene.player.as_ref()
+            && p.driving.is_none()
+            && game.combat.manned.is_none()
+            && let Some(inside) =
+                step_in_point(&self.keep, p.character.position, game.combat.fire_lock)
+        {
+            if self.step_in_said.is_none_or(|t| self.clock - t > 10.0) {
+                self.step_in_said = Some(self.clock);
+                eprintln!(
+                    "autoplay {:.1} s: outside a region the scripts keep her in: stepping in at {inside:.1}",
+                    self.clock
+                );
+            }
+            return self.walk(game, inside, STEP_IN_ARRIVE, dt);
         }
         match self.goal.clone() {
             None => self.idle(game, dt),
@@ -2019,6 +2272,29 @@ impl Autoplay {
                 ),
             ));
         }
+        // Her weapons put away by the scripts and a strike to call (the
+        // airstrike challenge, PmcCon018: weapons off, two practice laser
+        // strikes, points for the vehicles and barrels it spawns): the
+        // thickest knot of what they wait to die, within her bounds.
+        // So too while her goal is held outside her bounds (the 11-27
+        // checks: its marker 106 m out, she stood at the edge 540 s with
+        // a practice laser in the menu and never called it).
+        // Not off a contract with one on offer, though: the contract
+        // comes first, as below (the sniper3 check of PmcCon034, 11-27:
+        // her weapons put away by its cancel, she called satellite strikes
+        // on PmcJob001's targets for 600 s instead of taking it again).
+        if self.on_offer.is_empty()
+            && self.strike_scored(game)
+            && let Some((target, at, n)) = strike_knot(&self.death_watched, &self.keep)
+        {
+            return Some((
+                Goal::Blast { target, at },
+                format!(
+                    "striking {target:#x} and {} more the scripts score, by it",
+                    n - 1
+                ),
+            ));
+        }
         // Off a contract with one on offer, a job's or collection's marks
         // wait: the contract comes first (story run B3: she called
         // satellite bombs on PmcJob001's treasures from the PMC HQ).
@@ -2207,11 +2483,70 @@ impl Autoplay {
             let again = self
                 .delivered
                 .is_none_or(|t| self.clock - t > DELIVERY_AGAIN);
+            // Kept at while its smoke is in her hand or on its way to it,
+            // as the munitions pickup's (nightly 12-12: AllCon050 called
+            // SoldierDelivery_AL in 8 times by its outpost and threw the
+            // smoke once, the goal back to taking the outpost the moment
+            // the menu shut and the smoke put away for her rifle).
+            let throwing = game.combat.to_throw
+                || self
+                    .delivered
+                    .is_some_and(|t| self.clock - t < DESIGNATOR_WAIT);
             if d < OUTPOST_NEAR
                 && driving.is_none()
-                && let Some(key) = held.filter(|_| again || game.support.phase != Phase::Idle)
+                && let Some(key) =
+                    held.filter(|_| again || throwing || game.support.phase != Phase::Idle)
             {
-                self.deliver_at.set(None);
+                // Out under open sky and clear of the buildings first: a
+                // smoke that comes to rest under a roof, or with no room
+                // round it, fails the drop zone test (ChiCon053's point is
+                // in a shack among the outpost's buildings; nightly
+                // 2026-12-12 threw it there 8 times, no delivery came).
+                // Worked out once a call ([`heli_land::throw_spot`]).
+                let throw = game.scene.world.as_ref().and_then(|w| {
+                    let mut ground = crate::drop_zones::Ground {
+                        physics: &w.physics,
+                        index: &w.index,
+                    };
+                    let key = (m.target, self.delivered);
+                    match self.throw_plan.get() {
+                        Some((k, plan)) if k == key => plan,
+                        _ => {
+                            let plan = heli_land::throw_spot(
+                                &mut ground,
+                                &heli_land::DELIVERY_ZONE,
+                                m.at.with_y(here.y),
+                                here,
+                            );
+                            eprintln!(
+                                "autoplay {:.1} s: by the outpost {} ({:#x}) she throws from {:.1?}",
+                                self.clock,
+                                m.name,
+                                m.target,
+                                plan
+                            );
+                            self.throw_plan.set(Some((key, plan)));
+                            plan
+                        }
+                    }
+                });
+                if game.support.phase == Phase::Idle
+                    && let Some((stand, lands)) = throw
+                    && stand.with_y(0.0).distance(here.with_y(0.0)) > heli_land::SMOKE_STAND
+                {
+                    self.deliver_at.set(Some(lands));
+                    return Some((
+                        Goal::Reach {
+                            target: m.target,
+                            at: stand,
+                        },
+                        format!(
+                            "stepping out to throw by the outpost {} ({:#x}), to {stand:.1}",
+                            m.name, m.target
+                        ),
+                    ));
+                }
+                self.deliver_at.set(throw.map(|t| t.1));
                 return Some((
                     Goal::Deliver(key.clone()),
                     format!(
@@ -2794,8 +3129,12 @@ impl Autoplay {
                             && !game.scene.props.carrying(i)
                     })
                     .filter_map(|(i, _)| {
-                        let d = vehicle_at(game, i)?.w_axis.truncate().distance(m.at);
-                        (d < TAKE_NEAR).then_some((i, d))
+                        let at = vehicle_at(game, i)?.w_axis.truncate();
+                        let d = at.distance(m.at);
+                        // Not one standing outside her bounds: going for it
+                        // takes her out (PmcCon018, the 11-27 check of #811:
+                        // out by 36.9 s walking to an M151, cancelled 10 s on).
+                        (d < TAKE_NEAR && within(&self.keep, at)).then_some((i, d))
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                     .map(|(i, _)| i)
@@ -3089,8 +3428,30 @@ impl Autoplay {
         }
     }
 
-    /// Gets to `at`, on foot or in the vehicle she is in.
+    /// Gets to `at`, on foot or in the vehicle she is in; within the
+    /// regions the scripts keep her in ([`keep_goal`]).
     fn travel(&mut self, game: &mut Game, at: Vec3, arrive: f32, dt: f32) -> Intent {
+        let at = match game.scene.player.as_ref() {
+            Some(p) => {
+                let goal = keep_goal(&self.keep, p.character.position, at);
+                let held = goal.distance(at) > 0.5;
+                match (held, self.held_since) {
+                    (true, None) => self.held_since = Some(self.clock),
+                    (false, Some(_)) => self.held_since = None,
+                    _ => {}
+                }
+                if held && self.clamp_said.is_none_or(|s| s.distance(goal) > 5.0) {
+                    eprintln!(
+                        "autoplay {:.1} s: keeping inside the scripts' boundary: going to {goal:.1} \
+                         rather than {at:.1}",
+                        self.clock
+                    );
+                    self.clamp_said = Some(goal);
+                }
+                goal
+            }
+            None => at,
+        };
         match game.scene.player.as_ref().and_then(|p| p.driving) {
             Some(i) => self.drive(game, i, at, arrive, dt),
             None => self.walk(game, at, arrive, dt),
@@ -3103,6 +3464,7 @@ impl Autoplay {
         let Some(here) = game.scene.player.as_ref().map(|p| p.character.position) else {
             return Intent::default();
         };
+        let at = keep_goal(&self.keep, here, at);
         let d = (at - here).with_y(0.0).length();
         let mut target = self.waypoint(game, None, here, at, RUN);
         if self.headway(game, at, self.left_to_go(here, at)) {
@@ -3326,6 +3688,13 @@ impl Autoplay {
         }
         if self.stalled > STALL {
             self.stalled = 0.0;
+            let here = m.w_axis.truncate();
+            self.stall_spot = Some(match self.stall_spot {
+                Some((spot, n)) if spot.distance(here) < STALL_SAME => {
+                    (spot, (n + 1).min(STALL_REPEATS))
+                }
+                _ => (here, 0),
+            });
             // Each stall logged, with what holds it (round 7 counts the
             // tank's over its jungle drive).
             if let (Some(w), Some(v)) = (game.scene.world.as_ref(), game.scene.vehicles.get(i))
@@ -3359,12 +3728,22 @@ impl Autoplay {
                 // rounds 61-62: the way out of the parrots' base ran over
                 // a bank its truck caught on, again each time planned).
                 let kept = self.avoid.len();
-                for (key, _, (lo, hi)) in w.physics.vehicle_touching(id) {
+                // A loose body too, not only the static world's: ChiCon008
+                // (nightly 12-12) stalled its tank six times in 16 s on
+                // bodies of no static key standing 4 m over its floor,
+                // nothing kept out of but the ground, its way planned
+                // through them again each time.
+                let floor = here.y;
+                for (key, _, (lo3, hi3)) in w.physics.vehicle_touching(id) {
                     let (lo, hi) = (
-                        Vec2::new(lo.x, lo.z) - Vec2::splat(AVOID_ROOM),
-                        Vec2::new(hi.x, hi.z) + Vec2::splat(AVOID_ROOM),
+                        Vec2::new(lo3.x, lo3.z) - Vec2::splat(AVOID_ROOM),
+                        Vec2::new(hi3.x, hi3.z) + Vec2::splat(AVOID_ROOM),
                     );
-                    if matches!(key, Some(k) if !matches!(k, StaticKey::Cell(_)))
+                    let keep = match key {
+                        Some(k) => !matches!(k, StaticKey::Cell(_)),
+                        None => loose_in_way(lo3, hi3, floor),
+                    };
+                    if keep
                         && (hi - lo).max_element() < AVOID_LARGEST
                         && !self.avoid.contains(&(lo, hi))
                     {
@@ -3442,7 +3821,15 @@ impl Autoplay {
                 self.leave = true;
                 return self.press(speed);
             }
-            self.reversing = Some((-angle.signum(), REVERSE));
+            let repeats = self.stall_spot.map_or(0, |(_, n)| n);
+            if repeats > 0 {
+                eprintln!(
+                    "autoplay {:.1} s: stalled at the same spot {} times running: backing out the other way",
+                    self.clock,
+                    repeats + 1
+                );
+            }
+            self.reversing = Some(back_out(angle, repeats));
             // And the way is planned again from where she backs out to:
             // the old one led her onto what holds her (PirCon001's jetski
             // cut a rock's corner each time round).
@@ -3711,7 +4098,15 @@ impl Autoplay {
                     .world
                     .as_ref()
                     .filter(|_| self.perch_tried.len() < PERCH_TRIES)
-                    .and_then(|w| perch(&w.physics, at, here, &self.perch_tried, &self.keep));
+                    .and_then(|w| {
+                        perch(
+                            &w.physics,
+                            &target_points(game, target, at),
+                            here,
+                            &self.perch_tried,
+                            &self.keep,
+                        )
+                    });
                 eprintln!(
                     "autoplay {:.1} s: no clear shot at {target:#x} from {here:.1}: {}",
                     self.clock,
@@ -3748,7 +4143,12 @@ impl Autoplay {
                     .cast_ray(eye, dir, (len - SHOT_SHORT).max(0.0))
                     .is_none()
             });
-            let there = seen || spot.with_y(0.0).distance(here.with_y(0.0)) < PERCH_ARRIVE;
+            // Not where her sight is no longer trusted: from there her eye
+            // sees it but her rounds strike short (PmcCon034, the 11-27
+            // check of #812: "going to [2619.2, 21.7, -982.9]" 181 times,
+            // each at once counted as there because she saw the statue,
+            // and she never took the 3 m).
+            let there = at_perch(seen, self.distrust == Some(target), spot, here);
             if !there && self.clock - since < SPOT_GIVE_UP {
                 // Not `arrived` where she stood (walk would keep her there).
                 self.arrived = None;
@@ -3764,6 +4164,7 @@ impl Autoplay {
             // round 34: 122 spots on the MG platform in 150 s, each in
             // sight at once; the columns fall to her rounds from there).
             if seen
+                && self.distrust != Some(target)
                 && self
                     .perch_tried
                     .last()
@@ -3773,6 +4174,50 @@ impl Autoplay {
             }
             self.perch = None;
             self.steady = 0.0;
+        }
+        // Her sight taken over her aim, but her rounds strike short all the
+        // same (PmcCon034, the 11-26 nightly: 362 rounds into the roof she
+        // stood on, batch 0xd3c77, the statue 98 m off and 35 m below):
+        // that sight is not trusted again for this target, and she looks
+        // for another spot.
+        if self.trust_sight == Some(target) {
+            self.short_hits += short_strikes(&game.combat.struck, p.eye(), at);
+            if self.short_hits >= SHORT_GIVE_UP {
+                eprintln!(
+                    "autoplay {:.1} s: {} of her rounds struck short of {target:#x} from \
+                     [{:.1}, {:.1}, {:.1}]: her sight no longer trusted there",
+                    self.clock, self.short_hits, here.x, here.y, here.z
+                );
+                self.trust_sight = None;
+                self.distrust = Some(target);
+                self.perch_tried.push(here);
+                self.short_hits = 0;
+                self.steady = 0.0;
+            }
+        } else {
+            self.short_hits = 0;
+        }
+        // Aimed at it this long and no round of hers fired at all: passed
+        // over (#856's check: 20 s on PmcCon034's bonus statue, her rifle
+        // rounds 5000 to 5000).
+        let fired = game.combat.fired.total();
+        match self.unfired {
+            Some((t, since, at)) if t == target => {
+                if gave_up_unfired(since, self.clock, at, fired) {
+                    eprintln!(
+                        "autoplay {:.1} s: no round of hers fired at {target:#x} in {UNFIRED_GIVE_UP} s: passing over it",
+                        self.clock
+                    );
+                    self.unfired = None;
+                    self.passed.push((target, self.clock + KEEP_PASS));
+                    self.rifle_on = None;
+                    return Intent::default();
+                }
+                if fired != at {
+                    self.unfired = Some((target, self.clock, fired));
+                }
+            }
+            _ => self.unfired = Some((target, self.clock, fired)),
         }
         // Only her time with a clear shot counts toward giving it up.
         let short = self.blocked_logged;
@@ -3857,9 +4302,28 @@ impl Autoplay {
                     .cast_ray_keyed(from, dir, MUZZLE_CLEAR)
                     .map(|(t, _, key)| (key, from, dir, t))
             });
+            // And how the gun stands: the turret's yaw and pitch now and
+            // those the shot's way asks for (degrees), its hardpoint at rest
+            // and as turned, and its pivot, to tell a turret still turning
+            // (or posed wrong) from cover in the way.
+            let stance = game.combat.manned.as_ref().map(|m| {
+                let want = crate::combat::turret_angles(launch_dir(m, at), m.facing);
+                (
+                    m.turret
+                        .as_ref()
+                        .map(|t| (t.aim.0.to_degrees(), t.aim.1.to_degrees())),
+                    (want.0.to_degrees(), want.1.to_degrees()),
+                    m.barrel.map(|b| b.0),
+                    m.turret
+                        .as_ref()
+                        .and_then(crate::combat::MannedTurret::hardpoint),
+                    m.pivot,
+                )
+            });
             eprintln!(
                 "autoplay {:.1} s: something by the gun is in the way of {target:#x} ({what:?}): \
-                 another for {KEEP_PASS:.0} s",
+                 another for {KEEP_PASS:.0} s; gun (turret aim, wanted, hardpoint at rest, \
+                 turned, pivot) {stance:?}",
                 self.clock
             );
             self.passed.push((target, self.clock + KEEP_PASS));
@@ -3909,7 +4373,14 @@ impl Autoplay {
         let swimming_now = p.swimming();
         let d = at.distance(here);
         let lobbing = game.combat.second == Some(Weapon::GrenadeLauncher);
-        let (near, far) = if lobbing { LOB_RANGE } else { BLAST_RANGE };
+        let (near, far) = if lobbing {
+            (
+                LOB_RANGE.0,
+                lob_reach(&game.combat.gl).unwrap_or(LOB_RANGE.1),
+            )
+        } else {
+            BLAST_RANGE
+        };
         if self.blast_spot.is_some_and(|(t, _)| t != target) {
             self.blast_spot = None;
             self.tried.clear();
@@ -3929,61 +4400,9 @@ impl Autoplay {
             return self.plant(game, at, dt);
         }
         // In the water she can't fire: out where she can climb, first.
-        if swimming_now {
-            let out = game
-                .scene
-                .world
-                .as_ref()
-                .and_then(|w| landing(&w.physics, here, at, &self.tried));
-            // One she swims at and can't climb out at: another.
-            if let Some(l) = self.landing
-                && self.since_moved() > SPOT_GIVE_UP
-            {
-                eprintln!(
-                    "autoplay {:.1} s: no way out at {l:.1} in {SPOT_GIVE_UP} s: another",
-                    self.clock
-                );
-                self.tried.push(l);
-                self.landing = None;
-                self.fresh_headway();
-                self.stranded += 1;
-                // Swimming she gets out at none of them (round 33's
-                // AllCon002: 11 banks in 2000 s): hopped out, as a hop
-                // anywhere she makes no headway, and logged with them.
-                if self.stranded >= STRANDED_HOP
-                    && let Some(p) = game.scene.player.as_mut()
-                {
-                    eprintln!(
-                        "autoplay {:.1} s: no headway for {:.0} s at {here:.1} ({}): hopped to {l:.1}",
-                        self.clock,
-                        SPOT_GIVE_UP * self.stranded as f32,
-                        self.what
-                    );
-                    p.character.position = l + Vec3::Y * 0.1;
-                    p.character.velocity = Vec3::ZERO;
-                    self.hops.push((here, l));
-                    self.stranded = 0;
-                    return Intent::default();
-                }
-            }
-            if let Some(out) = out {
-                if self.landing.is_none_or(|l| l.distance(out) > 4.0) {
-                    eprintln!(
-                        "autoplay {:.1} s: in the water at {here:.1}: out at {out:.1}",
-                        self.clock
-                    );
-                }
-                self.landing = Some(out);
-                self.blast_spot = None;
-                self.blocked = 0.0;
-                return self.walk(game, out, 1.0, dt);
-            }
-        } else if here.y > WATERLINE + LANDING_DRY {
-            // Only once out on dry ground: in the shallows she is in and out
-            // of swimming (round 34's AllCon002: 12 ways out, never hopped).
-            self.stranded = 0;
+        if let Some(intent) = self.out_of_water(game, here, at, swimming_now, dt) {
+            return intent;
         }
-        self.landing = None;
         let Some(p) = game.scene.player.as_ref() else {
             return Intent::default();
         };
@@ -4396,15 +4815,106 @@ impl Autoplay {
         }
     }
 
+    /// Swimming, she can neither fire nor call in support (OilCon002
+    /// round 3; AllCon003 on #631's check: 950 s treading water 58 m from
+    /// its third AA gun, calling its bunker buster again and again): the
+    /// way out where she can climb, as an intent, while she swims ([`landing`],
+    /// hopped out after [`STRANDED_HOP`] banks she can't climb). `None` once
+    /// she is out.
+    fn out_of_water(
+        &mut self,
+        game: &mut Game,
+        here: Vec3,
+        at: Vec3,
+        swimming: bool,
+        dt: f32,
+    ) -> Option<Intent> {
+        if swimming {
+            // One she swims at and can't climb out at: another.
+            if let Some(l) = self.landing
+                && self.since_moved() > SPOT_GIVE_UP
+            {
+                eprintln!(
+                    "autoplay {:.1} s: no way out at {l:.1} in {SPOT_GIVE_UP} s: another",
+                    self.clock
+                );
+                self.tried.push(l);
+                self.landing = None;
+                self.fresh_headway();
+                self.stranded += 1;
+                // Swimming she gets out at none of them (round 33's
+                // AllCon002: 11 banks in 2000 s): hopped out, as a hop
+                // anywhere she makes no headway, and logged with them.
+                if self.stranded >= STRANDED_HOP
+                    && let Some(p) = game.scene.player.as_mut()
+                {
+                    eprintln!(
+                        "autoplay {:.1} s: no headway for {:.0} s at {here:.1} ({}): hopped to {l:.1}",
+                        self.clock,
+                        SPOT_GIVE_UP * self.stranded as f32,
+                        self.what
+                    );
+                    p.character.position = l + Vec3::Y * 0.1;
+                    p.character.velocity = Vec3::ZERO;
+                    self.hops.push((here, l));
+                    self.stranded = 0;
+                    return Some(Intent::default());
+                }
+            }
+            // The way out she chose is kept until she gives it up, as a
+            // swimmer makes for one bank: chosen afresh each tick, it
+            // flipped between banks 130 m apart twice a second (nightly
+            // 12-12: AllCon003 swam 600 s at 47, 337, out at four banks
+            // in turn).
+            let out = self.landing.or_else(|| {
+                game.scene
+                    .world
+                    .as_ref()
+                    .and_then(|w| landing(&w.physics, here, at, &self.tried))
+            });
+            if let Some(out) = out {
+                if self.landing.is_none_or(|l| l.distance(out) > 4.0) {
+                    eprintln!(
+                        "autoplay {:.1} s: in the water at {here:.1}: out at {out:.1}",
+                        self.clock
+                    );
+                }
+                self.landing = Some(out);
+                self.blast_spot = None;
+                self.blocked = 0.0;
+                return Some(self.walk(game, out, 1.0, dt));
+            }
+        } else if here.y > WATERLINE + LANDING_DRY {
+            // Only once out on dry ground: in the shallows she is in and out
+            // of swimming (round 34's AllCon002: 12 ways out, never hopped),
+            // and keeps to the way out she chose.
+            self.stranded = 0;
+            self.landing = None;
+        }
+        None
+    }
+
     fn strike(&mut self, game: &mut Game, at: Vec3, dt: f32) -> Intent {
         let flat = |a: Vec3| a.with_y(0.0).distance(at.with_y(0.0));
         if let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) {
+            debug_assert_eq!(strike_step(true, false), StrikeStep::Drive);
             let speed = vehicle_state(game, i).map_or(0.0, |s| s.1);
             let d = vehicle_at(game, i).map_or(0.0, |m| flat(m.w_axis.truncate()));
             if d < CALL_FROM.1 {
                 return self.press(speed);
             }
             return self.drive(game, i, at, CALL_FROM.1 - 15.0, dt);
+        }
+        let Some(p) = game.scene.player.as_ref() else {
+            return Intent::default();
+        };
+        let here = p.character.position;
+        // Out of the water first: swimming, the support menu is no use.
+        let swimming = p.swimming();
+        if strike_step(false, swimming) == StrikeStep::OutOfWater
+            && let Some(intent) = self.out_of_water(game, here, at, swimming, dt)
+        {
+            return intent;
         }
         let Some(p) = game.scene.player.as_ref() else {
             return Intent::default();
@@ -4437,13 +4947,19 @@ impl Autoplay {
         let calling = self
             .stock_called
             .is_some_and(|t| self.clock - t < STOCK_CALL_WAIT);
-        let waiting = support.phase == Phase::Idle
-            && (support.inbound().is_some()
-                || calling
-                || strike_line(&support.entries()).is_none());
+        let inbound = support.inbound().is_some();
+        let has_line = strike_line(&support.entries()).is_some();
+        let waiting = support.phase == Phase::Idle && (inbound || calling || !has_line);
         if waiting || support.phase == Phase::Idle {
             if d < CALL_FROM.0 {
                 return self.walk(game, away, 2.0, dt);
+            }
+            // With no strike in her menu yet (the scripts' free bomb comes
+            // [`crate::support::FALLBACK_AFTER`] on), she goes into calling
+            // range meanwhile rather than wait where she is: #916's
+            // ChiCon001 check stood 92 s at her start, 914 m off.
+            if strike_wait(d, inbound, calling, has_line) == StrikeWait::Approach {
+                return self.walk(game, at, CALL_FROM.1 - 15.0, dt);
             }
             if waiting {
                 // Watching where it is to come down.
@@ -4740,6 +5256,19 @@ impl Autoplay {
         let Some(p) = game.scene.player.as_ref() else {
             return Intent::default();
         };
+        if p.driving.is_none()
+            && let Some(at) = vehicle_at(game, i).map(|m| m.w_axis.truncate())
+            && !within(&self.keep, at)
+            && !self.left_rides.contains(&i)
+        {
+            eprintln!(
+                "autoplay {:.1} s: the {} stands outside the scripts' boundary: left",
+                self.clock, game.scene.vehicles[i].spec.label
+            );
+            self.left_rides.push(i);
+            self.goal = None;
+            return Intent::default();
+        }
         if let Some(other) = p.driving {
             let speed = vehicle_state(game, other).map_or(0.0, |s| s.1);
             return self.press(speed);
@@ -4778,6 +5307,40 @@ impl Autoplay {
         // the key anywhere close by starts it, door or not (round 4 stood
         // 3 m off its door for minutes, the way to it blocked). Before the
         // door's side below (round r5c circled the tank's hatch 420 s).
+        let v = &game.scene.vehicles[i];
+        // Its gunner standing out of the hatch (a `bIsRiderVulnerable`
+        // seat, ChiCon001's ZTZ98: "Kill gunner to hijack tank") she shoots
+        // first, as a player does, from where she stands if near.
+        if game.hijack_only.contains(&v.spec.model)
+            && Self::rifle_ready(game)
+            && let Some(at) = exposed_rider(game, i)
+            && at.distance(here) < SHOOT_RANGE
+        {
+            let (look, error) = aim(p, at, dt);
+            self.steady = if error < ON_TARGET {
+                self.steady + dt
+            } else {
+                0.0
+            };
+            if self.clock - self.near_logged > 5.0 {
+                self.near_logged = self.clock;
+                eprintln!(
+                    "autoplay {:.1} s: shooting the {}'s exposed rider first",
+                    self.clock, v.spec.label
+                );
+            }
+            return Intent {
+                look,
+                walk: true,
+                trigger: Trigger {
+                    aim: true,
+                    fire: self.steady > STEADY,
+                    select: (game.combat.weapon != Weapon::Rifle).then_some(Weapon::Rifle),
+                    ..Trigger::default()
+                },
+                ..Intent::default()
+            };
+        }
         let v = &game.scene.vehicles[i];
         if game.hijack_only.contains(&v.spec.model)
             && !v.crew.is_empty()
@@ -5354,7 +5917,7 @@ impl Autoplay {
                     Some(spot) => {
                         world.physics.remove_vehicle(id);
                         v.id = None;
-                        if !place(&mut world.physics, v, spot, yaw) {
+                        if !place(&mut world.physics, v, spot, yaw, crate::game::Put::Rest) {
                             eprintln!(
                                 "autoplay: no water to put the {} on at {spot:.1}",
                                 v.spec.label
@@ -5394,7 +5957,7 @@ impl Autoplay {
                 if let Some(id) = v.id.take() {
                     world.physics.remove_vehicle(id);
                 }
-                if !place(&mut world.physics, v, to, yaw) {
+                if !place(&mut world.physics, v, to, yaw, crate::game::Put::Rest) {
                     eprintln!(
                         "autoplay: no ground to put the {} on at {to:.1}",
                         v.spec.label
@@ -5563,7 +6126,7 @@ impl Autoplay {
         eprintln!(
             "autoplay tally {:.1} s: {}; {}; {}",
             self.clock,
-            game.combat.tally.line(game.combat.fired.rifle),
+            game.combat.tally.line(game.combat.fired.total()),
             game.scene.people.idle.line(),
             game.combat.shots_line()
         );
@@ -5672,11 +6235,12 @@ fn vantage(
 /// the one nearest the target.
 fn perch(
     physics: &Physics,
-    target: Vec3,
+    targets: &[Vec3],
     from: Vec3,
     tried: &[Vec3],
     keep: &[Keep],
 ) -> Option<Vec3> {
+    let target = *targets.first()?;
     // Her level's ground at (x, z), if there is some.
     let ground = |x: f32, z: f32| {
         let top = Vec3::new(x, from.y + PERCH_LEVEL + 0.5, z);
@@ -5710,9 +6274,15 @@ fn perch(
             {
                 continue;
             }
+            // Any part of it in sight from there (PmcCon034, the 11-27
+            // check of #812: from the HQ roof no spot saw the 19th
+            // statue's foot, the one point tried, for 590 s).
             let eye = spot + Vec3::Y * 1.6;
-            let (dir, len) = ((target - eye).normalize_or_zero(), target.distance(eye));
-            if physics.cast_ray(eye, dir, (len - 1.5).max(0.0)).is_some() {
+            let seen = targets.iter().any(|&t| {
+                let (dir, len) = ((t - eye).normalize_or_zero(), t.distance(eye));
+                physics.cast_ray(eye, dir, (len - 1.5).max(0.0)).is_none()
+            });
+            if !seen {
                 continue;
             }
             let cost = spot.distance(target);
@@ -5725,6 +6295,54 @@ fn perch(
         }
     }
     None
+}
+
+/// Whether she may call support on `target`: not on one a call was
+/// turned down for (the scripts' anti-air test, [`Autoplay::support_denied`]).
+fn may_strike(denied: &[u32], target: u32) -> bool {
+    !denied.contains(&target)
+}
+
+/// What she does first towards calling in a strike: driving, gets there
+/// in her vehicle; swimming, gets out of the water (she can't call support
+/// from it: AllCon003 on #631's check trod water 950 s by its third AA
+/// gun, the support menu up and down); else the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrikeStep {
+    Drive,
+    OutOfWater,
+    Call,
+}
+
+/// What she does, on foot and out of the water, while no strike is to be
+/// called yet: going into calling range, or watching where it is to come
+/// down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrikeWait {
+    Approach,
+    Watch,
+}
+
+/// [`StrikeWait`] at `d` metres (flat) from the target: with a strike on
+/// its way (`inbound`) or just called (`calling`) she watches; with none
+/// in her menu (`has_line` false) and beyond [`CALL_FROM`]'s far end she
+/// approaches, as she would with one.
+fn strike_wait(d: f32, inbound: bool, calling: bool, has_line: bool) -> StrikeWait {
+    if !inbound && !calling && !has_line && d > CALL_FROM.1 {
+        StrikeWait::Approach
+    } else {
+        StrikeWait::Watch
+    }
+}
+
+fn strike_step(driving: bool, swimming: bool) -> StrikeStep {
+    if driving {
+        StrikeStep::Drive
+    } else if swimming {
+        StrikeStep::OutOfWater
+    } else {
+        StrikeStep::Call
+    }
 }
 
 /// Where she can climb out of the water nearest `at`: ground on
@@ -5760,7 +6378,7 @@ fn landing(physics: &Physics, at: Vec3, toward: Vec3, tried: &[Vec3]) -> Option<
                 // (round 32's AllCon002: 2900 tries at banks 1 m up).
                 let back = spot + (at - spot).with_y(0.0).normalize_or_zero() * LANDING_WADE;
                 let (by, _) = ground(back.x, back.z, water)?;
-                (water - by < crate::player::SWIM_STOP * 0.8).then_some(spot)
+                (water - by < LANDING_WADE_DEEP).then_some(spot)
             })
             .min_by(|a, b| a.distance(toward).total_cmp(&b.distance(toward)))
     })
@@ -5892,6 +6510,30 @@ fn crossing(game: &Game, i: usize, m: Mat4) -> Option<usize> {
 /// of the L300 she was to destroy from all her roof). `None` for none.
 fn visible_part(game: &Game, g: u32, at: Vec3, eye: Vec3) -> Option<Vec3> {
     let w = game.scene.world.as_ref()?;
+    target_points(game, g, at).into_iter().find(|&p| {
+        let (dir, len) = ((p - eye).normalize_or_zero(), p.distance(eye));
+        w.physics.cast_ray(eye, dir, (len - 1.5).max(0.0)).is_none()
+    })
+}
+
+/// Points of target `g` (a vehicle or a prop, standing at `at`) a shot may
+/// be aimed at: `at`, then its box's middle, sides and top.
+/// The middle of vehicle `i`'s nearest living rider whose seat keeps
+/// their body in the world (`bIsRiderVulnerable`), where her rounds
+/// strike them ([`m2_engine::weapons::seated_capsule`]).
+fn exposed_rider(game: &Game, i: usize) -> Option<Vec3> {
+    game.combat
+        .rider_spots
+        .iter()
+        .filter(|r| r.vehicle == i && r.exposed && r.hp > 0.0)
+        .map(|r| {
+            let (a, seg, _) = m2_engine::weapons::seated_capsule(r.frame);
+            a + seg * 0.5
+        })
+        .next()
+}
+
+fn target_points(game: &Game, g: u32, at: Vec3) -> Vec<Vec3> {
     let placed = game
         .scene
         .vehicles
@@ -5906,10 +6548,7 @@ fn visible_part(game: &Game, g: u32, at: Vec3, eye: Vec3) -> Option<Vec3> {
             points.push(m.transform_point3(c + d * h));
         }
     }
-    points.into_iter().find(|&p| {
-        let (dir, len) = ((p - eye).normalize_or_zero(), p.distance(eye));
-        w.physics.cast_ray(eye, dir, (len - 1.5).max(0.0)).is_none()
-    })
+    points
 }
 
 fn vehicle_at(game: &Game, i: usize) -> Option<Mat4> {
@@ -6136,6 +6775,25 @@ pub(crate) fn blocked_ahead(
 
 /// How to steer a vehicle (-1 left to 1 right) to keep on its way round
 /// what stands ahead ([`clear_way`]).
+/// How she backs out of a stall: steering and seconds. The first time
+/// away from where she was heading; stalled at the same spot again, the
+/// other way each time and further ([`STALL_SAME`]).
+fn back_out(angle: f32, repeats: u32) -> (f32, f32) {
+    let away = -angle.signum();
+    let steer = if repeats % 2 == 1 { -away } else { away };
+    (
+        steer,
+        REVERSE + REVERSE_MORE * repeats.min(STALL_REPEATS) as f32,
+    )
+}
+
+/// Whether a loose body she stalled against, filling `lo` to `hi`, is in
+/// her way rather than ground under her vehicle, whose floor is at
+/// height `floor`.
+fn loose_in_way(lo: Vec3, hi: Vec3, floor: f32) -> bool {
+    hi.y > floor + LOOSE_RISE && (hi - lo).with_y(0.0).max_element() < AVOID_LARGEST
+}
+
 pub(crate) fn steer_round(physics: &Physics, id: VehicleId, hull: (Vec3, Vec3)) -> f32 {
     physics.vehicle_transform(id).map_or(0.0, |m| {
         let way = clear_way(physics, id, m, hull, 0.0, physics.vehicle_speed(id));
@@ -6165,26 +6823,19 @@ fn gun_point(game: &Game, m: &crate::combat::Manned, target: u32, at: Vec3) -> O
 }
 
 /// The way the emplaced gun `m`'s round leaves its muzzle for `at`: a
-/// lobbed one on the lower of its arcs (as `Combat::manned_fire` fires it;
-/// 45 degrees up when out of its reach), else straight at it.
+/// lobbed one on the lower of its arcs as the ordnance step flies it (as
+/// `Combat::manned_fire` fires it; 45 degrees up when out of its reach),
+/// else straight at it.
 fn launch_dir(m: &crate::combat::Manned, at: Vec3) -> Vec3 {
     let d = at - m.pivot;
     if m.weapon.flight() != m2_engine::weapons::Flight::Lobbed {
         return d.normalize_or_zero();
     }
-    let (g, v2) = (
-        m2_engine::physics::GRAVITY,
-        m.weapon.ammo.velocity.max(1.0).powi(2),
-    );
-    let flat = d.with_y(0.0);
-    let x = flat.length().max(0.1);
-    let room = v2 * v2 - g * (g * x * x + 2.0 * d.y * v2);
-    let up = if room < 0.0 {
-        std::f32::consts::FRAC_PI_4
-    } else {
-        ((v2 - room.sqrt()) / (g * x)).atan()
-    };
-    (flat / x * up.cos() + Vec3::Y * up.sin()).normalize_or_zero()
+    let speed = m.weapon.ammo.velocity.max(1.0);
+    crate::combat::lob_round(m.pivot, at, speed, m.weapon.ammo.gravity).map_or_else(
+        || (d.with_y(0.0).normalize_or(Vec3::Z) + Vec3::Y).normalize(),
+        |v| v / speed,
+    )
 }
 
 /// An angle wrapped to -π..π.
@@ -6326,10 +6977,20 @@ pub fn starter_for(on_offer: &[String], talks: &[ActionAt], here: Vec3) -> Optio
 /// which contract until she is inside, so the nearest door is tried.
 /// Of places to go, a contract's only, where there are any.
 fn contract_first(places: Vec<&Mark>) -> Vec<&Mark> {
-    if places.iter().any(|m| for_a_contract(m)) {
-        places.into_iter().filter(|m| for_a_contract(m)).collect()
+    if !places.iter().any(|m| for_a_contract(m)) {
+        return places;
+    }
+    let mine: Vec<&Mark> = places.into_iter().filter(|m| for_a_contract(m)).collect();
+    // Of the contract's, its own objectives before its optional ones: an
+    // optional objective's targets are marked in the secondary colour
+    // (from the scripts: `MrxTaskObjective`'s `_GetTargetBlipColor` gives
+    // `GetSecondaryObjectiveRgb` for `bOptional`), as PmcCon034's bonus
+    // statue is (#856's 11-27 check: she went for it first, 72 m off where
+    // the gallery's were 98 m, and its 19 targets took 550 s for 2).
+    if mine.iter().any(|m| !m.secondary) {
+        mine.into_iter().filter(|m| !m.secondary).collect()
     } else {
-        places
+        mine
     }
 }
 
@@ -6339,9 +7000,69 @@ fn strike_line(entries: &[Entry<'_>]) -> Option<usize> {
     entries.iter().position(|e| match e {
         Entry::Own(_) => true,
         // The scripts' own satellite guided bomb (the first contract's
-        // `VzaCon01_SatBomb`, #637): called in as theirs.
-        Entry::Stocked(s) => s.count > 0 && crate::support::Kind::from_freebie(&s.key).is_some(),
+        // `VzaCon01_SatBomb`, #637), and their laser-guided strikes
+        // (PmcCon018's "Practice Laser" freebies): called in as theirs.
+        Entry::Stocked(s) => {
+            s.count > 0
+                && (crate::support::Kind::from_freebie(&s.key).is_some()
+                    || s.key.to_ascii_lowercase().contains("laser"))
+        }
     })
+}
+
+/// Seconds her goal is held outside her bounds before the scripts' scored
+/// objects are struck instead (invented).
+const HELD_FOR: f32 = 5.0;
+
+impl Autoplay {
+    /// Whether what the scripts score is to be struck now: a strike in
+    /// the menu, on foot or driving (not swimming), with her weapons put
+    /// away by the scripts or her goal held outside her bounds for
+    /// [`HELD_FOR`].
+    fn strike_scored(&self, game: &Game) -> bool {
+        let Some(p) = game.scene.player.as_ref() else {
+            return false;
+        };
+        let held = self.held_since.is_some_and(|t| self.clock - t > HELD_FOR);
+        !p.swimming()
+            && (p.weapons_away() || held)
+            && strike_line(&game.support.entries()).is_some()
+    }
+}
+
+/// How far the grenade launcher `gl` reaches on level ground: its round's
+/// speed squared over gravity (its farthest arc, 45 degrees up, as the
+/// port fires a round that can't reach its goal: `combat::farthest`), plus
+/// its burst's radius. From samples: `GL Projectile` 20 m/s and its
+/// `Explosion (Grenade)`; `None` without its round.
+fn lob_reach(gl: &crate::combat::Rifle) -> Option<f32> {
+    let speed = gl.speed(0.0);
+    if speed <= 0.0 {
+        return None;
+    }
+    let radius = gl.blast().map_or(0.0, |b| b.radius);
+    Some(speed * speed / m2_engine::physics::GRAVITY + radius)
+}
+
+/// A strike's reach for counting what it takes with it (metres; invented:
+/// about a laser strike's blast).
+const KNOT_REACH: f32 = 15.0;
+
+/// Of `watched` (what the scripts wait to die, and where), the one with
+/// the most others within [`KNOT_REACH`] and inside `keep` (all, if none
+/// is kept): it, where, and how many it takes in. `None` for none.
+fn strike_knot(watched: &[(u32, Vec3)], keep: &[Keep]) -> Option<(u32, Vec3, usize)> {
+    let inside = |at: Vec3| keep.is_empty() || keep.iter().any(|k| k.holds(at));
+    let ours: Vec<&(u32, Vec3)> = watched.iter().filter(|(_, at)| inside(*at)).collect();
+    ours.iter()
+        .map(|(g, at)| {
+            let n = ours
+                .iter()
+                .filter(|(_, b)| b.distance(*at) <= KNOT_REACH)
+                .count();
+            (*g, *at, n)
+        })
+        .max_by(|a, b| a.2.cmp(&b.2).then(b.0.cmp(&a.0)))
 }
 
 /// Seconds she leaves the menu shut after calling one of the scripts'
@@ -6616,6 +7337,7 @@ mod tests {
             links: Vec::new(),
             turret: None,
             flags: Default::default(),
+            camera: None,
         };
         let entrance = |name: u32| Entrance {
             name,
@@ -7196,11 +7918,12 @@ mod tests {
             p.cast_ray(eye, dir, eye.distance(target) - 1.5).is_some(),
             "the roof hides it from its middle"
         );
-        let spot = perch(&p, target, from, &[], &[]).expect("somewhere on the roof");
+        let spot = perch(&p, &[target], from, &[], &[]).expect("somewhere on the roof");
         assert!(spot.z > 4.0 && spot.z < 10.0, "not by the edge: {spot}");
         assert!((spot.y - 20.0).abs() < 0.1, "not on the roof: {spot}");
         // Bounds that end short of where it can be seen from: nowhere.
         let keep = Keep {
+            guid: 1,
             region: m2_assets::region::Region {
                 flags: 0,
                 unk_0x04: 0,
@@ -7210,7 +7933,26 @@ mod tests {
             yaw: 0.0,
         };
         assert!(keep.holds(from) && !keep.holds(spot));
-        assert_eq!(perch(&p, target, from, &[], &[keep]), None);
+        assert_eq!(perch(&p, &[target], from, &[], &[keep]), None);
+        // Its foot hidden by a wall by it, its top above the wall in sight:
+        // a spot is found from its top (PmcCon034's 19th statue).
+        let wall = quad(
+            Vec3::new(-5.0, 0.0, 58.0),
+            Vec3::new(5.0, 0.0, 58.0),
+            Vec3::new(5.0, 3.0, 58.0),
+            Vec3::new(-5.0, 3.0, 58.0),
+        );
+        p.add_static(StaticKey::Cell(3), &wall, Vec3::ZERO, Quat::IDENTITY);
+        p.step(1.0 / 60.0);
+        let foot = Vec3::new(0.0, 0.5, 60.0);
+        let top = Vec3::new(0.0, 4.0, 60.0);
+        assert_eq!(
+            perch(&p, &[foot], from, &[], &[]),
+            None,
+            "its foot is hidden from everywhere"
+        );
+        let spot = perch(&p, &[foot, top], from, &[], &[]).expect("its top is seen");
+        assert!((spot.y - 20.0).abs() < 0.1, "{spot}");
     }
 
     // Ground under the sea (round 6's riverbed): no spot to fire from.
@@ -7236,6 +7978,41 @@ mod tests {
             vantage(&p, target, target, &[], &BLAST_RINGS, BLAST_BODY),
             None
         );
+    }
+
+    // AllCon003: the Chinese AA turns down her bunker buster ("medium"),
+    // 21 times in 2400 s; once turned down, not called on it again.
+    #[test]
+    fn a_strike_turned_down_is_not_called_again() {
+        assert!(may_strike(&[], 0xf9a92));
+        assert!(!may_strike(&[0xf9a92], 0xf9a92));
+        assert!(may_strike(&[0xf9a92], 0xf9aa3));
+    }
+
+    // AllCon003 on #631's check: in the water by its third AA gun she
+    // called the bunker buster from it again and again for 950 s.
+    #[test]
+    fn with_no_strike_yet_she_goes_into_calling_range() {
+        // #916's ChiCon001 check: 914 m off, nothing in her menu for 92 s.
+        assert_eq!(
+            strike_wait(914.0, false, false, false),
+            StrikeWait::Approach
+        );
+        // In range already, she waits for the bomb there.
+        assert_eq!(
+            strike_wait(CALL_FROM.1 - 1.0, false, false, false),
+            StrikeWait::Watch
+        );
+        // One on its way or just called: she watches it come down.
+        assert_eq!(strike_wait(914.0, true, false, false), StrikeWait::Watch);
+        assert_eq!(strike_wait(914.0, false, true, true), StrikeWait::Watch);
+    }
+
+    #[test]
+    fn a_strike_is_called_from_dry_ground() {
+        assert_eq!(strike_step(false, true), StrikeStep::OutOfWater);
+        assert_eq!(strike_step(false, false), StrikeStep::Call);
+        assert_eq!(strike_step(true, false), StrikeStep::Drive);
     }
 
     // In a river with a bank 18 m high close by and a beach further off
@@ -7353,6 +8130,47 @@ mod tests {
         );
     }
 
+    // Stalled at one spot again and again, she backs out the other way
+    // each time, and further, up to a limit.
+    #[test]
+    fn stalls_at_one_spot_back_out_both_ways() {
+        let (s0, t0) = back_out(0.4, 0);
+        let (s1, t1) = back_out(0.4, 1);
+        let (s2, t2) = back_out(0.4, 2);
+        assert_eq!(s0, -1.0);
+        assert_eq!(s1, 1.0);
+        assert_eq!(s2, -1.0);
+        assert!(t0 < t1 && t1 < t2);
+        assert_eq!(back_out(0.4, 9).1, back_out(0.4, STALL_REPEATS).1);
+        // Heading the other way, the first back-out turns the other way.
+        assert_eq!(back_out(-0.4, 0).0, 1.0);
+    }
+
+    // A loose body standing over her floor is in her way; one no higher
+    // than her floor is ground under her, and one wider than a batch of
+    // buildings is not kept out of.
+    #[test]
+    fn loose_bodies_in_the_way() {
+        let floor = -15.1;
+        // ChiCon008's tank, nightly 12-12: the body 4 m over its floor,
+        // and the one under it.
+        assert!(loose_in_way(
+            Vec3::new(-2050.3, -14.0, 40.7),
+            Vec3::new(-2045.0, -10.1, 44.4),
+            floor
+        ));
+        assert!(!loose_in_way(
+            Vec3::new(-2052.1, -15.3, 43.2),
+            Vec3::new(-2048.6, -14.1, 45.7),
+            floor
+        ));
+        assert!(!loose_in_way(
+            Vec3::new(-2100.0, -16.0, 0.0),
+            Vec3::new(-2000.0, 0.0, 100.0),
+            floor
+        ));
+    }
+
     // A wall across the way with a gap to its left: the driver steers
     // for the gap, and straight on once the way is clear.
     #[test]
@@ -7426,6 +8244,7 @@ mod tests {
             damage: None,
             chassis: None,
             shapes: Default::default(),
+            spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
             turret_shapes: Default::default(),
@@ -7506,6 +8325,8 @@ mod tests {
             min_damage: 10.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         crate::combat::Manned {
             entity: 1,
@@ -7545,6 +8366,7 @@ mod tests {
                     homing: None,
                     model: None,
                     sticky: false,
+                    noise: None,
                 },
                 lock_on: None,
                 seeker: None,
@@ -7564,6 +8386,224 @@ mod tests {
             seat_link: None,
             turret: None,
         }
+    }
+
+    fn square(half: f32) -> Keep {
+        Keep {
+            guid: 7,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-half, -half], [half, -half], [half, half], [-half, half]],
+            },
+            centre: [100.0, 200.0],
+            yaw: 0.0,
+        }
+    }
+
+    /// PmcCon032: outside its gallery border (a pentagon about 2.65 m round
+    /// its middle) she steps to its middle; inside it, or with nothing
+    /// kept, nowhere.
+    #[test]
+    fn she_steps_into_a_border_she_is_outside() {
+        let border = Keep {
+            guid: 0x12d359,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![
+                    [0.0, 2.65],
+                    [2.5, 0.8],
+                    [1.6, -2.1],
+                    [-1.6, -2.1],
+                    [-2.5, 0.8],
+                ],
+            },
+            centre: [2753.4, -753.1],
+            yaw: 0.0,
+        };
+        let out = Vec3::new(2757.2, -14.0, -751.5);
+        assert_eq!(
+            step_in_point(std::slice::from_ref(&border), out, false),
+            Some(Vec3::new(2753.4, -14.0, -753.1))
+        );
+        let inside = Vec3::new(2753.6, -14.0, -753.0);
+        assert!(border.holds(inside));
+        assert_eq!(
+            step_in_point(std::slice::from_ref(&border), inside, false),
+            None
+        );
+        assert_eq!(step_in_point(&[], out, false), None);
+        // The 11-27 log's shape: the contract's wide region holds her too.
+        let wide = Keep {
+            guid: 0x12d300,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![
+                    [-200.0, -200.0],
+                    [200.0, -200.0],
+                    [200.0, 200.0],
+                    [-200.0, 200.0],
+                ],
+            },
+            centre: [2750.0, -750.0],
+            yaw: 0.0,
+        };
+        let both = [wide, border];
+        assert!(both[0].holds(out) && !both[1].holds(out));
+        // Fire free: held by the wide one, nothing to step into.
+        assert_eq!(step_in_point(&both, out, false), None);
+        // Standing in both, a goal 44 m off (PmcCon032's third statue) is
+        // kept inside the border, not walked to.
+        let statue = Vec3::new(2709.4, -11.7, -759.2);
+        let kept = keep_goal(&both, inside, statue);
+        assert!(both[1].holds(kept), "{kept}");
+        // Fire locked: into the border she is outside of.
+        assert_eq!(
+            step_in_point(&both, out, true),
+            Some(Vec3::new(2753.4, -14.0, -753.1))
+        );
+        // Inside both, locked or not: nowhere.
+        assert_eq!(step_in_point(&both, inside, true), None);
+    }
+
+    /// PmcCon018: kept within its boundary, a goal beyond it is brought
+    /// back inside; outside it (its out-of-bounds timer running), back to
+    /// its middle; with nothing kept, as asked.
+    #[test]
+    fn goals_keep_inside_the_scripts_boundary() {
+        let k = [square(50.0)];
+        let here = Vec3::new(100.0, 3.0, 200.0);
+        // Inside to inside: as asked.
+        let g = Vec3::new(130.0, 1.0, 220.0);
+        assert_eq!(keep_goal(&k, here, g), g);
+        // Inside to 106 m out: stopped short of the edge, on the way.
+        let far = Vec3::new(206.0, 1.0, 200.0);
+        let got = keep_goal(&k, here, far);
+        assert!(k[0].holds(got), "{got}");
+        assert!(
+            got.x > 140.0 && got.x < 150.0 && (got.z - 200.0).abs() < 1e-3,
+            "{got}"
+        );
+        // Outside (she left): back to its middle.
+        let out = Vec3::new(170.0, 2.0, 200.0);
+        assert_eq!(keep_goal(&k, out, far), Vec3::new(100.0, 2.0, 200.0));
+        // Nothing kept: as asked.
+        assert_eq!(keep_goal(&[], here, far), far);
+        // A vehicle by its edge is within; one past it is not.
+        assert!(within(&k, Vec3::new(145.0, 0.0, 200.0)));
+        assert!(!within(&k, Vec3::new(160.0, 0.0, 200.0)));
+        assert!(within(&[], Vec3::new(160.0, 0.0, 200.0)));
+    }
+
+    /// PmcCon018: the strike goes where most of what the scripts score
+    /// stands together, inside her bounds.
+    #[test]
+    fn the_strike_goes_to_the_thickest_knot_inside() {
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let watched = [
+            (1, at(0.0, 0.0)),
+            (2, at(100.0, 0.0)),
+            (3, at(105.0, 5.0)),
+            (4, at(95.0, -6.0)),
+            (5, at(500.0, 0.0)),
+            (6, at(505.0, 0.0)),
+            (7, at(498.0, 3.0)),
+            (8, at(502.0, -4.0)),
+        ];
+        assert_eq!(strike_knot(&watched, &[]).map(|k| k.2), Some(4));
+        // Bounds round the first two knots only: the three by 100 m.
+        let keep = Keep {
+            guid: 9,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-20.0, -20.0], [150.0, -20.0], [150.0, 20.0], [-20.0, 20.0]],
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let (_, spot, n) = strike_knot(&watched, &[keep]).unwrap();
+        assert_eq!(n, 3);
+        assert!(spot.x > 90.0 && spot.x < 110.0);
+        assert_eq!(strike_knot(&[], &[]), None);
+    }
+
+    /// PmcCon034's 11-27 check: 3 m from her spot, the statue in her
+    /// eye's sight but her sight distrusted, she isn't there yet; within
+    /// a metre, or trusted, she is.
+    #[test]
+    fn a_distrusted_sight_does_not_count_as_at_the_perch() {
+        let here = Vec3::new(2616.6, 22.1, -981.4);
+        let spot = Vec3::new(2619.2, 21.7, -982.9);
+        assert!(!at_perch(true, true, spot, here));
+        assert!(at_perch(true, false, spot, here));
+        assert!(!at_perch(false, false, spot, here));
+        assert!(at_perch(true, true, spot, spot + Vec3::X * 0.5));
+    }
+
+    /// From samples: the Anti-Material Rifle's round (90 damage, 5 a clip)
+    /// against PmcCon034's bonus statue (health 5, 0.1 of that round's key)
+    /// is one round; a gallery target (1.0) is worn by any; a column that
+    /// takes a little and stands a clip (0.025 of 90 against 400) isn't.
+    #[test]
+    fn rounds_wear_what_a_clip_of_hers_breaks() {
+        assert!(worn_by_rounds(0.1, 90.0, 5.0, 5));
+        assert!(worn_by_rounds(1.0, 90.0, 10.0, 5));
+        assert!(!worn_by_rounds(0.025, 90.0, 400.0, 5));
+        assert!(!worn_by_rounds(0.0, 90.0, 5.0, 5));
+        // A round that takes a little, but a clip of it breaks the target:
+        // 0.025 of 25, 30 a clip, 18.75 against 5: worn.
+        assert!(worn_by_rounds(0.025, 25.0, 5.0, 30));
+    }
+
+    /// PmcCon034: her rounds into the roof by her count as short; one on
+    /// the statue, or far from her, doesn't.
+    #[test]
+    fn rounds_on_her_own_roof_strike_short() {
+        let strike = |at: Vec3| crate::combat::Strike {
+            at,
+            damage: 10.0,
+            key: None,
+            round: 10.0,
+            kind: 0,
+        };
+        let eye = Vec3::new(2616.6, 23.8, -981.4);
+        let statue = Vec3::new(2687.0, -12.9, -1039.8);
+        let roof = Vec3::new(2621.0, 21.5, -985.0);
+        let near_it = statue + Vec3::new(1.0, 0.5, 0.0);
+        let far_off = Vec3::new(2900.0, 0.0, -700.0);
+        let got = short_strikes(
+            &[strike(roof), strike(near_it), strike(far_off)],
+            eye,
+            statue,
+        );
+        assert_eq!(got, 1);
+        assert_eq!(short_strikes(&[], eye, statue), 0);
+    }
+
+    /// The 11-26 nightly's guns: a shot starts at the weapon's hardpoint
+    /// node, no offset added (the 360's 0x8227F698); without a hardpoint,
+    /// the pivot fallback.
+    #[test]
+    fn rounds_start_at_the_weapons_hardpoint() {
+        use crate::combat::MANNED_MUZZLE;
+        let aim = Vec3::new(-0.8, 0.0, -0.6);
+        let mut g = gun(100.0, 9.8);
+        g.pivot = Vec3::new(0.0, 1.1, 0.0);
+        // No hardpoint known: from the pivot, as before.
+        assert!(g.muzzle(aim).distance(g.pivot + aim * MANNED_MUZZLE) < 1e-4);
+        // PmcCon033's M101A1: its hardpoint is its muzzle node, no weapon
+        // model: the round starts there, whatever the aim.
+        let mount = Vec3::new(0.0, 1.28, 4.14);
+        g.barrel = Some((mount, Vec3::ZERO));
+        assert!(g.muzzle(aim).distance(mount) < 1e-4);
+        assert!(g.muzzle(Vec3::Z).distance(mount) < 1e-4);
+        // A weapon with a muzzle node: the node, turned with the aim.
+        let node = Vec3::new(0.0, 0.22, 1.35);
+        g.barrel = Some((mount, node));
+        assert!(g.muzzle(Vec3::Z).distance(mount + node) < 1e-4);
     }
 
     #[test]
@@ -7648,6 +8688,43 @@ mod tests {
         );
         theirs.count = 0;
         assert_eq!(strike_line(&[Entry::Stocked(&theirs)]), None);
+    }
+
+    /// #856's 11-27 check of PmcCon034: its bonus statue (marked in the
+    /// secondary colour, 72 m off) waits for the gallery's targets (98 m
+    /// off); with only it left, it is taken.
+    #[test]
+    fn a_contracts_own_targets_come_before_its_optional_ones() {
+        let mark = |target: u32, at: Vec3, secondary: bool| Mark {
+            target,
+            kind: "destroy".to_owned(),
+            name: format!("mark {target:#x}"),
+            at,
+            alive: true,
+            mission: Some(crate::mission::MarkFor::Id("PmcCon034".to_owned())),
+            secondary,
+        };
+        let bonus = mark(0x4000_0233, Vec3::new(2663.6, -10.7, -938.5), true);
+        let gallery = mark(0xf30ba, Vec3::new(2687.0, -12.9, -1039.8), false);
+        let got: Vec<u32> = contract_first(vec![&bonus, &gallery])
+            .iter()
+            .map(|m| m.target)
+            .collect();
+        assert_eq!(got, [0xf30ba]);
+        let got: Vec<u32> = contract_first(vec![&bonus])
+            .iter()
+            .map(|m| m.target)
+            .collect();
+        assert_eq!(got, [0x4000_0233]);
+    }
+
+    /// The same check: 20 s aimed at the bonus statue, rounds 5000 to
+    /// 5000. Passed over after 5 s without a round; not while she fires.
+    #[test]
+    fn a_target_aimed_at_with_no_round_fired_is_given_up() {
+        assert!(!gave_up_unfired(12.4, 15.0, 0, 0));
+        assert!(gave_up_unfired(12.4, 17.4, 0, 0));
+        assert!(!gave_up_unfired(12.4, 32.4, 0, 3));
     }
 
     #[test]
