@@ -4264,8 +4264,8 @@ fn screenshot(
                 trigger,
                 ..intent
             };
-            // Her gun's lens and scope as she aims (as play does).
-            game.aim_lens(&mut intent, 0, tick);
+            // Her gun's lens as she aims (as play does; no scope press).
+            game.aim_lens(&mut intent, false, 0, tick);
             game.step(intent, tick);
             // `--swim-ashore`: her heading each frame of that first turn,
             // to time it (`swim-turn:` lines), until within a degree.
