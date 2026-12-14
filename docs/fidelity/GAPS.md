@@ -1541,6 +1541,7 @@ and the `STILL` standing test, all on `main`.
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
 - #673 hull box for being thrown clear; mine crash gate. (Run-over damage and the hull test by the person's capsule: the 360's proxy contact, `run_over.rs`, for people too; the reaction is the 360's Knockdown or stagger, 0x824203F0; the push out of the hull's way is inferred.)
+- Run-over, still unexplained: in Xenia a 35 km/h car killed a soldier poked to 5000 health in one contact, which the damage table doesn't account for. Open question: did the poke hit the health field that damage actually reads?
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - #680 crate lift onto a truck bed.
 
