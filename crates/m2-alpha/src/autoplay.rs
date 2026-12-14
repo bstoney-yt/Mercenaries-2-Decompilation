@@ -5308,6 +5308,40 @@ impl Autoplay {
         // 3 m off its door for minutes, the way to it blocked). Before the
         // door's side below (round r5c circled the tank's hatch 420 s).
         let v = &game.scene.vehicles[i];
+        // Its gunner standing out of the hatch (a `bIsRiderVulnerable`
+        // seat, ChiCon001's ZTZ98: "Kill gunner to hijack tank") she shoots
+        // first, as a player does, from where she stands if near.
+        if game.hijack_only.contains(&v.spec.model)
+            && Self::rifle_ready(game)
+            && let Some(at) = exposed_rider(game, i)
+            && at.distance(here) < SHOOT_RANGE
+        {
+            let (look, error) = aim(p, at, dt);
+            self.steady = if error < ON_TARGET {
+                self.steady + dt
+            } else {
+                0.0
+            };
+            if self.clock - self.near_logged > 5.0 {
+                self.near_logged = self.clock;
+                eprintln!(
+                    "autoplay {:.1} s: shooting the {}'s exposed rider first",
+                    self.clock, v.spec.label
+                );
+            }
+            return Intent {
+                look,
+                walk: true,
+                trigger: Trigger {
+                    aim: true,
+                    fire: self.steady > STEADY,
+                    select: (game.combat.weapon != Weapon::Rifle).then_some(Weapon::Rifle),
+                    ..Trigger::default()
+                },
+                ..Intent::default()
+            };
+        }
+        let v = &game.scene.vehicles[i];
         if game.hijack_only.contains(&v.spec.model)
             && !v.crew.is_empty()
             && (m.w_axis.truncate() - here).length() < HIJACK_NEAR
@@ -6484,6 +6518,21 @@ fn visible_part(game: &Game, g: u32, at: Vec3, eye: Vec3) -> Option<Vec3> {
 
 /// Points of target `g` (a vehicle or a prop, standing at `at`) a shot may
 /// be aimed at: `at`, then its box's middle, sides and top.
+/// The middle of vehicle `i`'s nearest living rider whose seat keeps
+/// their body in the world (`bIsRiderVulnerable`), where her rounds
+/// strike them ([`m2_engine::weapons::seated_capsule`]).
+fn exposed_rider(game: &Game, i: usize) -> Option<Vec3> {
+    game.combat
+        .rider_spots
+        .iter()
+        .filter(|r| r.vehicle == i && r.exposed && r.hp > 0.0)
+        .map(|r| {
+            let (a, seg, _) = m2_engine::weapons::seated_capsule(r.frame);
+            a + seg * 0.5
+        })
+        .next()
+}
+
 fn target_points(game: &Game, g: u32, at: Vec3) -> Vec<Vec3> {
     let placed = game
         .scene
