@@ -16,6 +16,7 @@ use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::api::Shared;
 use crate::events::{as_guid, guid_value};
+use crate::gui_runtime::{bracket_len, fill, split_top};
 use crate::script::safe_function;
 
 /// An objective on the map (the PDA) or radar.
@@ -175,9 +176,18 @@ pub struct Marker {
     /// values; [`MARKER_NEAR`] and [`MARKER_FAR`] when it gives none.
     pub near: f32,
     pub far: f32,
-    /// The call's two sizes (its third and eleventh arguments: 32 and 32
-    /// in the first contract's); which is for what isn't known yet.
-    pub sizes: [f32; 2],
+    /// Its size on the screen (the call's third argument; 32 in the first
+    /// contract's): the 360 keeps half of it, the icon's half-width
+    /// (`Gui._MarkerAdd`, 0x8231AEE8).
+    pub size: f32,
+    /// Its edge distance, metres (the call's eleventh argument; -1 when
+    /// left out): within it over the ground, the blip is held on the
+    /// screen's edge (from the 360 code, 0x8231AEE8 and the blip drawer
+    /// 0x82375DB0). At 0 or below it never is.
+    pub edge: f32,
+    /// Its group (the call's twelfth argument when it is a string): the
+    /// HUD draws only the nearest few of each group (0x82377B08).
+    pub group: Option<String>,
     /// The call's last argument ("2D only"): its fade measures the
     /// distance over the ground, leaving height out (from the 360 code).
     pub flat: bool,
@@ -290,7 +300,14 @@ const FIRST_MARKER: u32 = 0x5000_0000;
 /// (`[VzaCon001.Objectives.003] (0/4)` as `Secure the beach (0/4)`), and
 /// ids the table lacks made [`readable`].
 pub fn render(text: &str, table: &StringTable) -> String {
-    render_with(text, |id| table.lookup(id).map(str::to_owned))
+    render_with(text, |id| {
+        // `[0x8c4d842e]`: a text by its key hash.
+        id.strip_prefix("0x")
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .and_then(|k| table.get(k))
+            .or_else(|| table.lookup(id))
+            .map(str::to_owned)
+    })
 }
 
 /// A text id made readable without the string table: icon tags dropped,
@@ -309,6 +326,11 @@ fn render_with(text: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
         .join("\n")
 }
 
+/// One line. A token is `[Id]` or `[Id:a:b]`: the text with that id, its
+/// `%d`, `%s`... filled from the arguments in order, each argument a text
+/// of its own that may hold tokens
+/// (`[Tutorial.OutpostCapture.Key1:[Generic.Factions.Oil.Short]]`), as the
+/// GUI's text markup reads them ([`crate::gui_runtime`]).
 fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
     let mut out = Vec::new();
     let mut rest = text;
@@ -317,13 +339,17 @@ fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
         if !before.is_empty() {
             out.push(before.to_owned());
         }
-        let Some(close) = rest[open..].find(']') else {
+        let Some(len) = bracket_len(&rest[open..]) else {
+            rest = &rest[open..];
             break;
         };
-        let id = &rest[open + 1..open + close];
-        rest = &rest[open + close + 1..];
+        let inner = &rest[open + 1..open + len - 1];
+        rest = &rest[open + len..];
+        let parts = split_top(inner);
+        let (id, args) = (parts[0], &parts[1..]);
+        let args: Vec<String> = args.iter().map(|a| render_line(a, lookup)).collect();
         if let Some(found) = lookup(id) {
-            let found = found.trim();
+            let found = fill(found.trim(), &args);
             if !found.is_empty() {
                 out.push(found.replace("[n]", "\n"));
             }
@@ -332,7 +358,7 @@ fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
         let parts: Vec<&str> = id.split('.').collect();
         match parts.as_slice() {
             // An icon tag: `[objdeliver]`.
-            [_] => {}
+            [_] if args.is_empty() => {}
             [mission, "Objectives", n] => {
                 let n = n.trim_start_matches('0');
                 out.push(format!(
@@ -343,6 +369,7 @@ fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
             [.., last] => out.push(last.replace('_', " ")),
             [] => {}
         }
+        out.extend(args.into_iter().filter(|a| !a.is_empty()));
     }
     let rest = rest.trim();
     if !rest.is_empty() {
@@ -525,6 +552,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     }
 
     let gui = lib("Gui")?;
+    // (owner, guid): where the object shows, 640x480 ([`crate::gui_location`]).
+    crate::gui_location::install(lua, &gui, world)?;
     // (size, view): the size as a byte, 32 if not given (8231C350).
     add(&gui, "SetPickupMarkerSize", |hud, _, a| {
         let size = number(a.first()).map_or(32, |n| n as i64 as u8);
@@ -755,7 +784,12 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 height: f(7, 0.0),
                 near: f(8, f64::from(MARKER_NEAR)),
                 far: f(9, f64::from(MARKER_FAR)),
-                sizes: [f(2, 0.0), f(10, 0.0)],
+                size: f(2, 0.0),
+                edge: f(10, -1.0),
+                group: match a.get(11) {
+                    Some(Value::String(s)) => Some(s.to_string_lossy()),
+                    _ => None,
+                },
                 flat: matches!(a.get(12), Some(Value::Boolean(true))),
                 // A list of missions (a race's gates pass one) gives its
                 // first.
@@ -971,6 +1005,62 @@ mod tests {
             ),
             "Objective completed: VzaCon001 objective 2"
         );
+    }
+
+    // A token's arguments are texts of their own, filled into its `%s`
+    // and `%d` in order (the outpost capture's tutorial lines nest the
+    // faction's name; PmcCon013's objective passes a number). Before,
+    // the first `]` closed the token: "Short ]", "short:5".
+    #[test]
+    fn nested_tokens_and_arguments_are_filled() {
+        let mut table = StringTable::default();
+        for (id, text) in [
+            ("Tutorial.OutpostCapture.Key1", "Side: %s[n]second line"),
+            (
+                "Tutorial.OutpostCapture.Key3",
+                "Call [green] %s[white][n]for %s men",
+            ),
+            ("Generic.Factions.Oil.Short", "Oilco"),
+            ("Generic.Factions.Oil.Adjectival", "Oily"),
+            ("support.soldierdelivery.oc.name", "Team A"),
+            ("pmccon013.objective.short", "Lift it %d m"),
+        ] {
+            table
+                .strings
+                .insert(m2_assets::name_hash(id), text.to_owned());
+        }
+        table.strings.insert(0x8c4d_842e, "Jeep".to_owned());
+        assert_eq!(
+            render(
+                "[Tutorial.OutpostCapture.Key1:[Generic.Factions.Oil.Short]]",
+                &table
+            ),
+            "Side: Oilco\nsecond line"
+        );
+        assert_eq!(
+            render(
+                "[Tutorial.OutpostCapture.Key3:[support.soldierdelivery.oc.name]:[Generic.Factions.Oil.Adjectival]]",
+                &table
+            ),
+            "Call [green] Team A[white]\nfor Oily men"
+        );
+        assert_eq!(
+            render("[pmccon013.objective.short:5]", &table),
+            "Lift it 5 m"
+        );
+        // An argument by its key hash.
+        assert_eq!(
+            render("[Tutorial.OutpostCapture.Key1:[0x8c4d842e]]", &table),
+            "Side: Jeep\nsecond line"
+        );
+        // Without the table: the ids made readable, arguments after.
+        assert_eq!(
+            readable("[Tutorial.OutpostCapture.Key1:[Generic.Factions.Oil.Short]] (1/2)"),
+            "Key1 Short (1/2)"
+        );
+        assert_eq!(readable("[pmccon013.objective.short:5]"), "short 5");
+        // A token that never closes stays as written.
+        assert_eq!(readable("Go [Test.Open:[x]"), "Go [Test.Open:[x]");
     }
 
     #[test]
@@ -1211,7 +1301,7 @@ mod tests {
             // The call's own fade is kept, not the defaults.
             assert_eq!((m.target, m.height), (Some(734_801), 2.0));
             assert_eq!((m.near, m.far), (5.0, 175.0));
-            assert_eq!((m.sizes, m.flat), ([32.0, 32.0], false));
+            assert_eq!((m.size, m.edge, m.flat), (32.0, 32.0, false));
         }
         host.lua()
             .load(

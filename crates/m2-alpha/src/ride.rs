@@ -17,10 +17,17 @@
 //! - From the data: a seat's role is its `SeatParameters`' (driver,
 //!   gunner, else passenger); a gunner fires the vehicle's weapons of her
 //!   seat (`VehicleArmament`'s seat), a passenger rides.
+//! - From the 360 code: no key moves her to another seat. In a vehicle
+//!   its input (0x8242E7A0) sends only an exit on Y (the action button,
+//!   held off by the player's exit lock +0x44E and a refusal timer,
+//!   0x8242FA70); the d-pad's up and down show the HUD's counters, Back
+//!   the PDA. Seat moves (request 8 on the vehicle queue 0x831C2498, run
+//!   by 0x822A6FF0) come only from the AI (0x822D2E80, 0x82470CB8) and
+//!   the scripts' `Vehicle.TransferToSeat` (hero.lua's slide-over). She
+//!   reaches a gunner's seat by its own entrance, by a script, or not
+//!   at all.
 //! - Invented: in a gunner's or passenger's seat the vehicle stops (the
-//!   alpha's riders don't drive it on); the seat key (Y) moves her over a
-//!   `SeatToSeat` link to a free seat (0x822A6FF0's rule; no player button
-//!   for it was found in the 360 code). A rider of a seat she takes or
+//!   alpha's riders don't drive it on). A rider of a seat she takes or
 //!   slides into is put out at once (the 360 waits for them to get out).
 
 use m2_engine::seats::{self, DriverRider, Role, SlideOver, VehicleSeats};
@@ -86,6 +93,19 @@ pub fn car_or_truck(labels: &[u32]) -> bool {
         .any(|l| labels.contains(&m2_assets::name_hash(l)))
 }
 
+/// The seat entrance `entrance` of `ride` would give a prisoner she
+/// carries, if one is free: from the 360 code, `Player_PickUseAction`
+/// (0x82432F68) offers `StowHvt` only where `Entrance_FreeSeat`
+/// (0x822A6A90) finds one, and a held seat is never taken from its rider
+/// for it. Its seat's name; `None` without one free (or without seat
+/// data). Not ported: a slotless seat counts only when flagged 0x200000.
+pub fn stow_seat(ride: Ride<'_>, entrance: Option<u32>) -> Option<u32> {
+    let s = ride.seating?;
+    let taken = |i: usize| ride.rider(s.seats[i].name).is_some();
+    let i = seats::seat_for_entrance(&s.seats, entrance?, taken)?;
+    Some(s.seats[i].name)
+}
+
 /// Where she sits getting into `ride` by `entrance` (`None`: a vehicle
 /// without entrance data), as the module's rules have it; `None` if the
 /// entrance gives her no seat. `car_or_truck` as [`car_or_truck`]; `people`
@@ -125,6 +145,7 @@ pub fn board(
         stayed: None,
     };
     if b.role == Role::Driver {
+        hostile_riders_get_out(ride, s, people, &mut b);
         return Some(b);
     }
     let driver = s
@@ -147,7 +168,33 @@ pub fn board(
         }
         SlideOver::Stay(why) => b.stayed = Some(why),
     }
+    hostile_riders_get_out(ride, s, people, &mut b);
     Some(b)
+}
+
+/// From the 360 code (`Mind_RefreshVehicleState` 0x822D8F10, each
+/// think): a passenger or a gunner (mind states 6 and 7) with a hostile
+/// boarder (0x822C2560) takes goal `exit` (0x1D) at priority 9.0 and holds
+/// the boarder's percept for 3 s. Here the riders of the other passengers'
+/// and gunners' seats of a faction that fights her are put out as she sits
+/// down (the crew keeps no minds; inferred: the 9.0 `exit` beats whatever
+/// else a rider holds, so they get out at once).
+fn hostile_riders_get_out(ride: Ride<'_>, s: &VehicleSeats, people: &People, b: &mut Boarding) {
+    for seat in &s.seats {
+        if Some(seat.name) == b.seat || b.out.contains(&Some(seat.name)) {
+            continue;
+        }
+        if seat.role() == Role::Driver {
+            continue;
+        }
+        let hostile = ride
+            .rider(seat.name)
+            .and_then(faction_of)
+            .is_some_and(|f| people.fights_for(f));
+        if hostile {
+            b.out.push(Some(seat.name));
+        }
+    }
 }
 
 /// Whether getting into `ride` by `entrance` only puts her aboard: the
@@ -196,16 +243,30 @@ pub fn armed_index(ride: Ride<'_>, seat: Option<u32>, armed: &[u32]) -> usize {
     }
 }
 
-/// The seat she moves to from seat `from` (`None`: the driver's) at the
-/// seat key: over its first `SeatToSeat` link to a free seat (0x822A6FF0).
-pub fn transfer(ride: Ride<'_>, from: Option<u32>) -> Option<u32> {
+/// The turret camera of the seat she rides (`None`: the driver's), if its
+/// vehicle has one for it ([`m2_engine::seats::SeatCamera`]).
+pub fn seat_camera(ride: Ride<'_>, seat: Option<u32>) -> Option<m2_engine::seats::SeatCamera> {
     let s = ride.seating?;
-    let from = match from {
+    let i = match seat {
         Some(n) => s.seat(n)?,
         None => s.driver()?,
     };
-    let to = seats::transfer_to(&s.seats, from, |i| ride.rider(s.seats[i].name).is_some())?;
-    Some(s.seats[to].name)
+    s.seats[i].camera
+}
+
+/// The yaw and pitch (up positive) seat camera `camera`'s limits are
+/// about, on a vehicle of `spec` at world transform `at`: its turret
+/// node's rest frame on the vehicle
+/// ([`m2_engine::vehicle::VehicleSpec::camera_base`],
+/// [`m2_engine::pad_camera::turret_base`]), or the vehicle's own frame
+/// when the record or node is missing.
+pub fn seat_camera_base(
+    spec: &m2_engine::vehicle::VehicleSpec,
+    camera: &m2_engine::seats::SeatCamera,
+    at: m2_math::glam::Mat4,
+) -> (f32, f32) {
+    let node = camera.turret.and_then(|t| spec.camera_base(t));
+    m2_engine::pad_camera::turret_base(node.map_or(at, |n| at * n))
 }
 
 #[cfg(test)]
@@ -232,6 +293,7 @@ mod tests {
             links: links.iter().map(|l| name_hash(l)).collect(),
             turret: None,
             flags: Default::default(),
+            camera: None,
         }
     }
 
@@ -345,6 +407,65 @@ mod tests {
         assert_eq!(b.slid_from, None);
     }
 
+    // 0x822D8F10: a passenger or gunner with a hostile boarder takes the
+    // `exit` goal at 9.0. She takes the wheel from a VZ driver: the VZ
+    // gunner and passenger get out too; a friend at the gun stays.
+    #[test]
+    fn foes_aboard_get_out_when_she_boards() {
+        let foes = crew(&[
+            ("seat_driver", "VZ Soldier"),
+            ("seat_gunner_rearcenter", "VZ Soldier"),
+            ("seat_front_right", "VZ Soldier"),
+        ]);
+        let b = enter(&m151(), &foes, "entrance_driver").unwrap();
+        let mut out = b.out.clone();
+        out.sort_unstable();
+        let mut all = vec![
+            Some(name_hash("seat_driver")),
+            Some(name_hash("seat_gunner_rearcenter")),
+            Some(name_hash("seat_front_right")),
+        ];
+        all.sort_unstable();
+        assert_eq!(out, all);
+        let mixed = crew(&[
+            ("seat_driver", "VZ Soldier"),
+            ("seat_gunner_rearcenter", "Guerilla Soldier"),
+        ]);
+        let b = enter(&m151(), &mixed, "entrance_driver").unwrap();
+        assert_eq!(b.out, [Some(name_hash("seat_driver"))]);
+    }
+
+    // A prisoner is stowed only in a seat no one holds (`Entrance_FreeSeat`
+    // 0x822A6A90): never a hijack, and not without seat data.
+    #[test]
+    fn a_prisoner_is_stowed_only_in_a_free_seat() {
+        let stow = |riders: &[(String, String)], e: &str| {
+            let s = m151();
+            stow_seat(
+                Ride {
+                    seating: Some(&s),
+                    crew: riders,
+                },
+                Some(name_hash(e)),
+            )
+        };
+        assert_eq!(
+            stow(&[], "entrance_gunner"),
+            Some(name_hash("seat_gunner_rearcenter"))
+        );
+        let gunner = crew(&[("seat_gunner_rearcenter", "VZ Soldier")]);
+        assert_eq!(stow(&gunner, "entrance_gunner"), None);
+        // Her way in would put the foe out; a prisoner's isn't.
+        let foe = crew(&[("seat_driver", "VZ Soldier")]);
+        assert!(enter(&m151(), &foe, "entrance_driver").is_some());
+        assert_eq!(stow(&foe, "entrance_driver"), None);
+        let bare = Ride {
+            seating: None,
+            crew: &[],
+        };
+        assert_eq!(stow_seat(bare, None), None);
+    }
+
     #[test]
     fn a_crewed_gunners_seat_is_no_way_in() {
         let gunner = crew(&[("seat_gunner_rearcenter", "VZ Soldier")]);
@@ -368,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn a_passenger_has_no_gun_and_the_seat_key_moves_her_over() {
+    fn a_passenger_has_no_gun() {
         let s = VehicleSeats {
             seats: vec![
                 seat("seat_driver", "entrance_driver", true, false, &[]),
@@ -378,7 +499,7 @@ mod tests {
             turrets: Vec::new(),
             doors: Vec::new(),
         };
-        let mut ride = Ride {
+        let ride = Ride {
             seating: Some(&s),
             crew: &[],
         };
@@ -387,10 +508,35 @@ mod tests {
         assert_eq!(ride.role(rear), Role::Passenger);
         assert_eq!(armed_index(ride, rear, &armed), crate::combat::NO_GUN);
         assert_eq!(armed_index(ride, None, &armed), 0);
-        assert_eq!(transfer(ride, rear), Some(name_hash("seat_driver")));
-        let driven = crew(&[("seat_driver", "VZ Soldier")]);
-        ride.crew = &driven;
-        assert_eq!(transfer(ride, rear), None);
+    }
+
+    #[test]
+    fn her_seat_s_turret_camera_is_its_own_record() {
+        let cam = m2_engine::seats::SeatCamera {
+            yaw_speed: 2.0,
+            pitch_speed: 1.8,
+            yaw: (-1.25, 1.25),
+            pitch: (-0.19, 0.85),
+            yaw_keep: [0.95, 0.91],
+            pitch_keep: [0.97, 0.9],
+            turret: None,
+        };
+        let mut gunner = seat("seat_gunner", "entrance_rear", false, true, &[]);
+        gunner.camera = Some(cam);
+        let s = VehicleSeats {
+            seats: vec![
+                seat("seat_driver", "entrance_driver", true, false, &[]),
+                gunner,
+            ],
+            ..Default::default()
+        };
+        let ride = Ride {
+            seating: Some(&s),
+            crew: &[],
+        };
+        assert_eq!(seat_camera(ride, Some(name_hash("seat_gunner"))), Some(cam));
+        // The driver's seat (`None`) has none here.
+        assert_eq!(seat_camera(ride, None), None);
     }
 
     #[test]

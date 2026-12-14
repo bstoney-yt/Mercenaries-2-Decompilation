@@ -33,13 +33,19 @@ use crate::physics::{CollisionShape, PathSolid};
 use crate::technique::Technique;
 
 /// An uploaded texture and what its pixels say about it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Uploaded {
     pub handle: TextureHandle,
     /// Its alpha cuts shapes out.
     pub alpha: bool,
     /// As a normal map, x is in alpha rather than red.
     pub alpha_x: bool,
+    /// Its mip LOD bias (see [`DecodedTexture::lod_bias`]).
+    pub lod_bias: f32,
+    /// Its header's flags (see [`DecodedTexture::flags`]).
+    pub flags: u16,
+    /// It holds data rather than colour ([`DecodedTexture::linear`]).
+    pub linear: bool,
 }
 
 /// What a model material is cached by.
@@ -87,6 +93,19 @@ pub struct MaterialCache {
     all_double_sided: bool,
     /// Largest texture width to read for models; bigger mips are skipped.
     pub max_texture_width: u32,
+    /// The quality level each texture read at one was read at
+    /// ([`add_texture_at`](Self::add_texture_at)); the rest were read
+    /// whole.
+    texture_levels: HashMap<u32, u8>,
+    /// Textures something reads whole ([`add_texture`](Self::add_texture),
+    /// [`load_textures`](Self::load_textures)): kept whole while held.
+    whole: HashSet<u32>,
+    /// Per texture, how many models hold it at each quality level
+    /// ([`hold_levels`](Self::hold_levels)).
+    level_refs: HashMap<u32, [u32; 4]>,
+    /// Textures whose held levels changed, to read again at the finest
+    /// ([`relevel_textures`](Self::relevel_textures)).
+    relevel: HashSet<u32>,
 }
 
 impl Default for MaterialCache {
@@ -103,6 +122,10 @@ impl Default for MaterialCache {
             texture_holds: HashMap::new(),
             all_double_sided: false,
             max_texture_width: MODEL_TEXTURE_WIDTH,
+            texture_levels: HashMap::new(),
+            whole: HashSet::new(),
+            level_refs: HashMap::new(),
+            relevel: HashSet::new(),
         }
     }
 }
@@ -122,6 +145,12 @@ impl MaterialCache {
         self.uploaded(hash).map(|t| (t.handle, t.alpha))
     }
 
+    /// The textures model material `id` holds (none for a material not
+    /// made by [`material`](Self::material)).
+    pub fn material_textures_held(&self, id: MaterialId) -> &[u32] {
+        self.held.get(&id).map_or(&[], |h| &h.textures)
+    }
+
     /// The uploaded texture `hash`.
     pub fn uploaded(&self, hash: u32) -> Option<Uploaded> {
         self.textures.get(&hash).copied().flatten()
@@ -138,6 +167,35 @@ impl MaterialCache {
         if self.has_texture(hash) {
             return Ok(());
         }
+        self.insert_texture(backend, hash, texture)?;
+        self.whole.insert(hash);
+        Ok(())
+    }
+
+    /// As [`add_texture`](Self::add_texture), for `texture` read at quality
+    /// `level` ([`AssetSource::texture_at`]): it is read again at another
+    /// level as the models holding it ask ([`hold_levels`](Self::hold_levels)).
+    pub fn add_texture_at(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        hash: u32,
+        texture: Option<&DecodedTexture>,
+        level: u8,
+    ) -> Result<(), BackendError> {
+        if self.has_texture(hash) {
+            return Ok(());
+        }
+        self.insert_texture(backend, hash, texture)?;
+        self.texture_levels.insert(hash, level);
+        Ok(())
+    }
+
+    fn insert_texture(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        hash: u32,
+        texture: Option<&DecodedTexture>,
+    ) -> Result<(), BackendError> {
         let uploaded = match texture {
             Some(t) if !t.mips.is_empty() => {
                 let (handle, alpha) = upload_texture(backend, t)?;
@@ -145,6 +203,9 @@ impl MaterialCache {
                     handle,
                     alpha,
                     alpha_x: alpha_holds_x(t),
+                    lod_bias: t.lod_bias,
+                    flags: t.flags,
+                    linear: t.linear,
                 })
             }
             _ => None,
@@ -163,6 +224,13 @@ impl MaterialCache {
         requests: impl IntoIterator<Item = (u32, bool)>,
     ) -> Result<(), BackendError> {
         for (hash, linear) in requests {
+            // Read at a level and wanted whole now: whole at once, so the
+            // caller gets the whole one's handle.
+            if self.texture_levels.get(&hash).is_some_and(|&l| l > 0) {
+                self.whole.insert(hash);
+                self.read_again(backend, source, hash, 0)?;
+            }
+            self.whole.insert(hash);
             if !self.has_texture(hash) {
                 let t = source
                     .texture(hash, self.max_texture_width)
@@ -191,6 +259,163 @@ impl MaterialCache {
             }
         }
         self.load_textures(backend, source, cpu.texture_requests())
+    }
+
+    /// As [`load_model_textures`](Self::load_model_textures), for a model
+    /// read at quality `level`: textures not yet in are read at that level
+    /// (those it decoded ahead are taken to be). A model's textures load
+    /// at its level on the 360: its parts' texture requests (type
+    /// 0xF011157A, made by 0x8256DD60) follow the model's level
+    /// (`ResParts_SetLevel` 0x8256E970, from the model type's vtable +0x40,
+    /// 0x821C1D90). Hold the level once the model is up
+    /// ([`GpuModel::hold_texture_level`]).
+    pub fn load_model_textures_at<R: Read + Seek>(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        source: &mut AssetSource<R>,
+        cpu: &CpuModel,
+        level: u8,
+    ) -> Result<(), BackendError> {
+        for (hash, t) in &cpu.textures {
+            self.add_texture_at(backend, *hash, t.as_ref(), level)?;
+        }
+        for (hash, linear) in cpu.texture_requests() {
+            if !self.has_texture(hash) {
+                let t = source
+                    .texture_at(hash, self.max_texture_width, level)
+                    .ok()
+                    .map(|mut t| {
+                        t.linear = linear;
+                        t
+                    });
+                self.add_texture_at(backend, hash, t.as_ref(), level)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One more model holds `textures` at quality `level`. A texture is
+    /// kept at the finest level any holder asks for, as the 360's resource
+    /// manager keeps a resource at its finest referenced level (its level
+    /// references, `Res_AddLevelRef` 0x82847D98); a change is read in by
+    /// [`relevel_textures`](Self::relevel_textures).
+    pub fn hold_levels(&mut self, textures: &[u32], level: u8) {
+        let l = usize::from(level.min(3));
+        for &t in textures {
+            self.level_refs.entry(t).or_default()[l] += 1;
+            self.relevel.insert(t);
+        }
+    }
+
+    /// Gives back a hold of [`hold_levels`](Self::hold_levels).
+    pub fn drop_levels(&mut self, textures: &[u32], level: u8) {
+        let l = usize::from(level.min(3));
+        for &t in textures {
+            if let Some(r) = self.level_refs.get_mut(&t) {
+                r[l] = r[l].saturating_sub(1);
+                if r.iter().all(|&n| n == 0) {
+                    self.level_refs.remove(&t);
+                }
+                self.relevel.insert(t);
+            }
+        }
+    }
+
+    /// The level texture `hash` is to be held at: whole when something
+    /// reads it whole, else the finest its holders ask for; `None` when
+    /// nothing holds it at a level.
+    pub fn wanted_level(&self, hash: u32) -> Option<u8> {
+        if self.whole.contains(&hash) {
+            return Some(0);
+        }
+        let r = self.level_refs.get(&hash)?;
+        (0..4u8).find(|&l| r[usize::from(l)] > 0)
+    }
+
+    /// The level texture `hash` was read at (0 for one read whole).
+    pub fn texture_level(&self, hash: u32) -> Option<u8> {
+        self.has_texture(hash)
+            .then(|| self.texture_levels.get(&hash).copied().unwrap_or(0))
+    }
+
+    /// Reads again, at the level their holders now ask for, the textures
+    /// whose holds changed, while `budget` lasts (at least one): uploaded
+    /// anew, put in place in every material drawing with them, and the old
+    /// upload freed. Returns how many were read again.
+    pub fn relevel_textures<R: Read + Seek>(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        source: &mut AssetSource<R>,
+        budget: std::time::Duration,
+    ) -> Result<usize, BackendError> {
+        let started = std::time::Instant::now();
+        let mut done = 0;
+        let pending: Vec<u32> = self.relevel.iter().copied().collect();
+        for hash in pending {
+            if done > 0 && started.elapsed() > budget {
+                break;
+            }
+            self.relevel.remove(&hash);
+            let (Some(want), Some(now)) = (self.wanted_level(hash), self.texture_level(hash))
+            else {
+                continue;
+            };
+            if want != now && self.read_again(backend, source, hash, want)? {
+                done += 1;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Reads texture `hash` again at `level` and puts it in place of the
+    /// one uploaded. False, and nothing done, when it isn't uploaded or
+    /// can't be read.
+    fn read_again<R: Read + Seek>(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        source: &mut AssetSource<R>,
+        hash: u32,
+        level: u8,
+    ) -> Result<bool, BackendError> {
+        let Some(old) = self.uploaded(hash) else {
+            return Ok(false);
+        };
+        let Ok(mut t) = source.texture_at(hash, self.max_texture_width, level) else {
+            return Ok(false);
+        };
+        if t.mips.is_empty() {
+            return Ok(false);
+        }
+        t.linear = old.linear;
+        let (handle, _) = upload_texture(backend, &t)?;
+        self.replace_texture(backend, old.handle, handle)?;
+        backend.destroy_texture(old.handle)?;
+        // Its cut-out and swizzle stay as first read, so its materials
+        // draw the same way.
+        self.textures.insert(hash, Some(Uploaded { handle, ..old }));
+        self.texture_levels.insert(hash, level);
+        Ok(true)
+    }
+
+    /// Puts texture `new` in place of `old` in every material defined.
+    fn replace_texture(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        old: TextureHandle,
+        new: TextureHandle,
+    ) -> Result<(), BackendError> {
+        for (id, desc) in &mut self.defined {
+            if swap_handle(desc, old, new) {
+                backend.set_material(
+                    *id,
+                    &MaterialDesc {
+                        double_sided: self.all_double_sided || desc.double_sided,
+                        ..*desc
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// The material for a model material record, shaded as its technique
@@ -316,7 +541,7 @@ impl MaterialCache {
         } else if has(flags::BLENDED) {
             BlendMode::Translucent
         } else if alpha || has(flags::CUT_OUT) {
-            BlendMode::Masked { cutoff: 0.5 }
+            BlendMode::Masked { cutoff: ALPHA_REF }
         } else {
             BlendMode::Opaque
         };
@@ -376,6 +601,12 @@ impl MaterialCache {
             // the eye; ours did, under `M2_BEAM=old`.
             soft_edge: beam && old_beam,
             beam,
+            lod_bias: texture_hash
+                .and_then(|t| self.uploaded(t))
+                .map_or(0.0, |t| t.lod_bias),
+            texture_flags: texture_hash
+                .and_then(|t| self.uploaded(t))
+                .map_or(0, |t| t.flags),
             ..MaterialDesc::default()
         };
         let tinted = debug_tint(material, desc.texture.is_some());
@@ -483,6 +714,48 @@ impl MaterialCache {
         Ok(id)
     }
 
+    /// Defines `desc` as a material held once, as [`material`](Self::material)
+    /// holds one, also holding `textures`: [`release`](Self::release) frees
+    /// it, and each texture no material holds any more, once the last hold
+    /// ([`hold`](Self::hold)) is given back. For materials made outside a
+    /// model (the ground).
+    pub fn define_held(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        desc: &MaterialDesc,
+        textures: &[u32],
+    ) -> Result<MaterialId, BackendError> {
+        let id = self.define(backend, desc)?;
+        let mut held = Vec::with_capacity(textures.len());
+        for &t in textures {
+            if !held.contains(&t) {
+                held.push(t);
+                *self.texture_holds.entry(t).or_default() += 1;
+            }
+        }
+        self.held.insert(
+            id,
+            Held {
+                count: 1,
+                key: None,
+                textures: held,
+            },
+        );
+        Ok(id)
+    }
+
+    /// One more hold on held material `id` (see [`release`](Self::release)).
+    /// Returns whether it is held (and so still defined).
+    pub fn hold(&mut self, id: MaterialId) -> bool {
+        match self.held.get_mut(&id) {
+            Some(h) => {
+                h.count += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Holds texture `hash` for good: one drawn by something other than a
     /// model material (the ground, the sea's foam), never freed by
     /// [`release`](Self::release).
@@ -527,6 +800,10 @@ impl MaterialCache {
             *n -= 1;
             if *n == 0 {
                 self.texture_holds.remove(&t);
+                self.texture_levels.remove(&t);
+                self.whole.remove(&t);
+                self.level_refs.remove(&t);
+                self.relevel.remove(&t);
                 if let Some(Some(u)) = self.textures.remove(&t) {
                     backend.destroy_texture(u.handle)?;
                 }
@@ -570,11 +847,50 @@ impl MaterialCache {
     }
 }
 
+/// Puts texture `new` in place of `old` wherever `desc` draws with it;
+/// whether it did.
+fn swap_handle(desc: &mut MaterialDesc, old: TextureHandle, new: TextureHandle) -> bool {
+    let mut changed = false;
+    let mut put = |h: &mut TextureHandle| {
+        if *h == old {
+            *h = new;
+            changed = true;
+        }
+    };
+    if let Some(h) = desc.texture.as_mut() {
+        put(h);
+    }
+    if let Some(h) = desc.specular.as_mut().and_then(|s| s.map.as_mut()) {
+        put(h);
+    }
+    if let Some(h) = desc.emissive.as_mut().and_then(|e| e.map.as_mut()) {
+        put(h);
+    }
+    if let Some(n) = desc.normal_map.as_mut() {
+        put(&mut n.texture);
+    }
+    if let Some(d) = desc.detail.as_mut() {
+        put(&mut d.texture);
+    }
+    for l in desc.layers.iter_mut().flatten() {
+        put(&mut l.texture);
+    }
+    changed
+}
+
 /// Widest model texture read by default; bigger mips are skipped.
 pub const MODEL_TEXTURE_WIDTH: u32 = 2048;
 
 /// Material flags bits, read from which materials carry them (a survey of
 /// every model material); not confirmed in the game's code.
+/// The alpha test's reference for cut-out surfaces (leaves, fences): a
+/// pixel is drawn only where its alpha is above 77/255. From the 360 code:
+/// both of the draw-state setups (0x8256D998 and 0x8256DB78) set the alpha
+/// function to 4 (GREATER, `RB_COLORCONTROL` bits 0-2, 0x825963A8) and the
+/// reference to 0x4D (`RB_ALPHA_REF`, scaled by 1/255 at 0x82596348), and
+/// that reference setter has no other callers. No alpha-to-coverage.
+pub const ALPHA_REF: f32 = 77.0 / 255.0;
+
 pub mod flags {
     /// Alpha blended over what is behind: glass, blob shadows, water,
     /// boards (vehicle glass is 0x0091 where the body is 0x0080).
@@ -926,6 +1242,187 @@ impl MorphedFace {
     }
 }
 
+/// A model's hardpoints, as the 360 finds one by name: from the 360
+/// code, `Hardpoint_FindInModel`'s model lookup (0x82426B00 through
+/// 0x82429658) hashes the name into the model's own node table and takes
+/// that node's transform, so a hardpoint is a node of the model. Each
+/// node's name hash and model-space transform, in node order.
+pub fn hardpoints(model: &Model<'_>) -> Vec<(u32, Mat4)> {
+    (0..model.nodes.len())
+        .filter_map(|n| {
+            let n = u16::try_from(n).ok()?;
+            Some((
+                model.nodes[usize::from(n)].name_hash,
+                model.node_to_model(n)?,
+            ))
+        })
+        .collect()
+}
+
+/// The model-space transform of the hardpoint named `name` (a name
+/// hash) among `hardpoints`: the first node of that name.
+pub fn hardpoint(hardpoints: &[(u32, Mat4)], name: u32) -> Option<Mat4> {
+    hardpoints.iter().find(|(h, _)| *h == name).map(|&(_, m)| m)
+}
+
+/// The segments a mesh effect covers on `model`, as the 360's
+/// `MeshEmit_Walk` (0x821EA888) and `MeshEmit_Place` (0x821EB2A8) pick
+/// them. From the 360 code:
+/// - a segment counts when its node is shown, or `use_invisible`
+///   (template `UseInvisibleNodes`, slot +0x7A5 bit 0x80) is set
+///   (`hidden` per node, slot table +0x218);
+/// - with a `hardpoint` (name hash, 0 for none), only segments whose node
+///   is that node or under it;
+/// - of those, only the level of detail that is the coarsest of their
+///   finest ones (each segment's lowest set LOD bit, the highest of those).
+fn mesh_segments<'m>(
+    model: &'m Model<'_>,
+    hardpoint: u32,
+    use_invisible: bool,
+    hidden: Option<&[bool]>,
+) -> Vec<&'m m2_assets::model::Segment> {
+    let under = |node: u16| {
+        let mut at = Some(node);
+        while let Some(n) = at {
+            let Some(rec) = model.nodes.get(usize::from(n)) else {
+                return false;
+            };
+            if rec.name_hash == hardpoint {
+                return true;
+            }
+            at = rec.parent;
+        }
+        false
+    };
+    let counts = |s: &m2_assets::model::Segment| {
+        (use_invisible
+            || !hidden.is_some_and(|h| h.get(usize::from(s.node)).copied().unwrap_or(false)))
+            && (hardpoint == 0 || under(s.node))
+    };
+    let Some(lod) = model
+        .segments
+        .iter()
+        .filter(|s| counts(s) && s.lod_mask != 0)
+        .map(|s| s.lod_mask.trailing_zeros())
+        .max()
+    else {
+        return Vec::new();
+    };
+    model
+        .segments
+        .iter()
+        .filter(|s| counts(s) && s.in_lod(lod))
+        .collect()
+}
+
+/// A primitive group's vertex positions as the stream holds them.
+fn group_positions(group: &m2_assets::model::PrimitiveGroup<'_>) -> Vec<Vec3> {
+    group
+        .decl
+        .find(DeclUsage::Position, 0)
+        .and_then(|e| group.vertices.read(e))
+        .unwrap_or_default()
+        .iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .collect()
+}
+
+/// The triangles a `Mesh` effect (kind 1) gives off over on `model`
+/// ([`mesh_segments`]): each draw range's strip read as triangles
+/// `i, i + 1, i + 2` for `i` over its primitive count, skipping any with a
+/// 0xFFFF index. Each comes with its corners in model space (its node's
+/// transform applied), in the strip's winding order (from the 360 code,
+/// 0x821EB2A8: the first corner, then the other two swapped on every
+/// other triangle from the range's start or the last skipped one), and
+/// its area as the count takes it: half |(c - b) x (a - b)| of the
+/// untransformed vertices (0x821EA888's VMX128 pass).
+///
+/// Inferred: the 360's range list (+0xD8, 16-byte records: start +4,
+/// primitive count +8) is the PC `PRMT` draw ranges, whose layout it
+/// matches.
+pub fn mesh_triangles(
+    model: &Model<'_>,
+    hardpoint: u32,
+    use_invisible: bool,
+    hidden: Option<&[bool]>,
+) -> Vec<([Vec3; 3], f32)> {
+    let mut out = Vec::new();
+    for s in mesh_segments(model, hardpoint, use_invisible, hidden) {
+        let (Some(geometry), Some(node)) = (model.geometry(s.slot), model.node_to_model(s.node))
+        else {
+            continue;
+        };
+        for group in &geometry.groups {
+            let at = group_positions(group);
+            for r in &group.material_ranges {
+                let start = r.start_index as usize;
+                let mut restart = start;
+                for i in start..start + usize::from(r.primitive_count) {
+                    let Some(t) = group.indices.get(i..i + 3) else {
+                        break;
+                    };
+                    if t.contains(&0xffff) {
+                        restart = i + 1;
+                        continue;
+                    }
+                    let (Some(&a), Some(&b), Some(&c)) = (
+                        at.get(usize::from(t[0])),
+                        at.get(usize::from(t[1])),
+                        at.get(usize::from(t[2])),
+                    ) else {
+                        continue;
+                    };
+                    let area = 0.5 * (c - b).cross(a - b).length();
+                    let (b, c) = if (i - restart).is_multiple_of(2) {
+                        (b, c)
+                    } else {
+                        (c, b)
+                    };
+                    out.push(([a, b, c].map(|p| node.transform_point3(p)), area));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The box a `BBox4Sides` or `BBox5Sides` effect (kinds 4, 5) gives off
+/// around on `model` ([`mesh_segments`]): from the 360 code (0x821EA888's
+/// box pass), the union of each segment's geometry box turned into model
+/// space by its node (0x821E99F8). Inferred: the geometry's box (its
+/// vtable +0x18, +0x1C) is its vertices' bounds.
+pub fn mesh_box(
+    model: &Model<'_>,
+    hardpoint: u32,
+    use_invisible: bool,
+    hidden: Option<&[bool]>,
+) -> Option<(Vec3, Vec3)> {
+    let mut out: Option<(Vec3, Vec3)> = None;
+    for s in mesh_segments(model, hardpoint, use_invisible, hidden) {
+        let (Some(geometry), Some(node)) = (model.geometry(s.slot), model.node_to_model(s.node))
+        else {
+            continue;
+        };
+        let points: Vec<Vec3> = geometry.groups.iter().flat_map(group_positions).collect();
+        let Some(first) = points.first() else {
+            continue;
+        };
+        let (lo, hi) = points
+            .iter()
+            .fold((*first, *first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        for k in 0..8 {
+            let corner = Vec3::new(
+                if k & 1 == 0 { lo.x } else { hi.x },
+                if k & 2 == 0 { lo.y } else { hi.y },
+                if k & 4 == 0 { lo.z } else { hi.z },
+            );
+            let p = node.transform_point3(corner);
+            out = Some(out.map_or((p, p), |(a, b)| (a.min(p), b.max(p))));
+        }
+    }
+    out
+}
+
 /// How far a weight must move before a face is blended again.
 const MORPH_STEP: f32 = 1.0 / 256.0;
 
@@ -1048,12 +1545,19 @@ pub struct CpuModel {
     /// [`from_data`](Self::from_data) nor [`build`](Self::build) works it
     /// out (the island's thousands of models have no use for it).
     pub breakup: Option<std::sync::Arc<crate::Breakup>>,
+    /// The parts its state machines send off as objects of their own, for
+    /// those who want them ([`SentOff::of`](crate::SentOff::of)), as
+    /// [`breakup`](Self::breakup).
+    pub sent_off: Option<std::sync::Arc<crate::SentOff>>,
     /// Its parts a vehicle breaks one at a time, when its state machine
     /// has more than one ([`ModelParts`]).
     pub parts: Option<std::sync::Arc<ModelParts>>,
     /// The effects its part states start (`StartEmitter`), by state
     /// ([`StateFx`]).
     pub state_fx: std::sync::Arc<Vec<StateFx>>,
+    /// Its hardpoints: each node's name hash and model-space transform,
+    /// in node order ([`hardpoints`]).
+    pub hardpoints: std::sync::Arc<Vec<(u32, Mat4)>>,
     /// Its part state machines and its nodes' name hashes, for running
     /// them once its object is destroyed ([`crate::part_runner`]).
     pub part_states: Option<std::sync::Arc<(m2_assets::model::PartStates, Vec<u32>)>>,
@@ -1185,6 +1689,55 @@ impl ModelParts {
         self.states.part_of(node as u16)
     }
 
+    /// Where message `msg` sends part `k` from its intact state (or its
+    /// `InitState`, for a part that never leaves it), by its handlers there (the verb [`ON_MESSAGE`]): the part's node name hash
+    /// (the machine an object script's `OnStateChange` is told of) and the
+    /// state's name hash. `None` when the intact state has no handler for
+    /// it, or one that drops it.
+    ///
+    /// [`ON_MESSAGE`]: m2_assets::model::ON_MESSAGE
+    pub fn on_message(&self, k: usize, msg: u32) -> Option<(u32, u32)> {
+        let m = self.states.machines.get(k)?;
+        // A part whose `InitState` puts it nowhere stays there.
+        let s = m2_assets::model::PartStates::intact_state(m).or_else(|| {
+            m.states
+                .iter()
+                .position(|x| x.0 == m2_assets::model::STATE_INIT)
+        })?;
+        let to = m
+            .acts
+            .get(s)?
+            .on
+            .iter()
+            .find(|(x, _)| *x == msg)
+            .map(|&(_, to)| to)
+            .filter(|&to| to != 0 && to != m.states[s].0)?;
+        let node = self.nodes.get(usize::from(m.node?))?.name_hash;
+        Some((node, to))
+    }
+
+    /// The name hashes of the nodes part `k` shows only while it stands,
+    /// and of every node under them: what its breaking hides.
+    pub fn hidden_by(&self, k: usize) -> Vec<u32> {
+        let Some(shows) = self.shows.get(k) else {
+            return Vec::new();
+        };
+        (0..self.nodes.len())
+            .filter(|&i| {
+                let mut at = Some(i as u16);
+                for _ in 0..=self.nodes.len() {
+                    match at {
+                        Some(n) if shows.contains(&n) => return true,
+                        Some(n) => at = self.nodes[usize::from(n)].parent,
+                        None => return false,
+                    }
+                }
+                false
+            })
+            .map(|i| self.nodes[i].name_hash)
+            .collect()
+    }
+
     /// The box of what part `k` shows intact (model space), if anything.
     pub fn part_box(&self, k: usize) -> Option<(Vec3, Vec3)> {
         self.boxes.get(k).copied().flatten()
@@ -1215,6 +1768,95 @@ impl ModelParts {
             .hidden_parts(&self.nodes, |k| wrecked.get(k).copied().unwrap_or(false))
     }
 
+    /// Per node, whether it is hidden with each part in the state `state`
+    /// names for it (a state's name hash, by part; `None`, or a state the
+    /// part has not, leaves it intact): what the states entered show and
+    /// hide. The 360 rebuilds an object's shown nodes from its parts'
+    /// states a step after a state changes (0x8222D2F0 -> 0x821C7648).
+    pub fn hidden_in_states(&self, state: impl Fn(usize) -> Option<u32>) -> Vec<bool> {
+        self.states.hidden_in(&self.nodes, |k, m| {
+            state(k)
+                .and_then(|s| m.states.iter().position(|x| x.0 == s))
+                .or_else(|| m2_assets::model::PartStates::intact_state(m))
+        })
+    }
+
+    /// The parts' states applied (0x8222D2F0 -> 0x821C7648): with part
+    /// `k` in state `state(k)`, what of the model shows, which parts are
+    /// down, and against `before` (what was hidden; `None`: the model
+    /// intact) the nodes newly shown and newly hidden, by name hash.
+    pub fn apply_states(
+        &self,
+        state: impl Fn(usize) -> Option<u32>,
+        before: Option<&[bool]>,
+    ) -> StatesApplied {
+        let hidden = self.hidden_in_states(state);
+        let wrecked = self.down_in(&hidden);
+        let intact;
+        let before = match before {
+            Some(b) => b,
+            None => {
+                intact = self.hidden(&[]);
+                &intact
+            }
+        };
+        let was = |i: usize| before.get(i).copied().unwrap_or(false);
+        let names = |f: &dyn Fn(usize) -> bool| -> Vec<u32> {
+            (0..hidden.len())
+                .filter(|&i| f(i))
+                .filter_map(|i| self.node_name(i))
+                .collect()
+        };
+        let shown = names(&|i| was(i) && !hidden[i]);
+        let gone = names(&|i| !was(i) && hidden[i]);
+        StatesApplied {
+            hidden,
+            wrecked,
+            shown,
+            gone,
+        }
+    }
+
+    /// Which parts are down with the nodes `hidden` marks hidden: those
+    /// that show something of their own intact, none of it shown now.
+    pub fn down_in(&self, hidden: &[bool]) -> Vec<bool> {
+        self.shows
+            .iter()
+            .map(|s| {
+                !s.is_empty()
+                    && s.iter()
+                        .all(|&n| hidden.get(usize::from(n)).copied().unwrap_or(false))
+            })
+            .collect()
+    }
+
+    /// The name hash of node `n`.
+    pub fn node_name(&self, n: usize) -> Option<u32> {
+        self.nodes.get(n).map(|x| x.name_hash)
+    }
+
+    /// What entering state `state` of the part whose machine is named
+    /// `machine` (its node's name hash) shows and hides, in order: (node
+    /// name hash, shown). Empty for no such part or state.
+    pub fn entered(&self, machine: u32, state: u32) -> Vec<(u32, bool)> {
+        let Some(m) = self.states.machines.iter().find(|m| {
+            m.node
+                .and_then(|n| self.node_name(usize::from(n)))
+                .is_some_and(|h| h == machine)
+        }) else {
+            return Vec::new();
+        };
+        m.states
+            .iter()
+            .find(|x| x.0 == state)
+            .map(|x| {
+                x.1.iter()
+                    .filter_map(|&(n, shown)| Some((self.node_name(usize::from(n))?, shown)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Its collision with the parts `wrecked` marks taken away: `None` if
     /// nothing is left, or if its collision has no shapes of its own (one
     /// cut from its drawn triangles stays whole until all of it breaks).
@@ -1242,6 +1884,18 @@ impl ModelParts {
         }
         Some(shape)
     }
+}
+
+/// What applying a model's parts' states did ([`ModelParts::apply_states`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatesApplied {
+    /// Per node, hidden now.
+    pub hidden: Vec<bool>,
+    /// Per part, down now.
+    pub wrecked: Vec<bool>,
+    /// Nodes newly shown and newly hidden, by name hash.
+    pub shown: Vec<u32>,
+    pub gone: Vec<u32>,
 }
 
 /// The collision of one building of a merged batch (a `TINY` model).
@@ -1403,8 +2057,10 @@ impl CpuModel {
                 .filter(|s| !s.collapsing.is_empty())
                 .map_or_else(Vec::new, |s| s.sinking(&model.nodes)),
             breakup: None,
+            sent_off: None,
             parts,
             state_fx: std::sync::Arc::new(StateFx::of(model)),
+            hardpoints: std::sync::Arc::new(hardpoints(model)),
             part_states: model.states.as_ref().map(|st| {
                 std::sync::Arc::new((
                     st.clone(),
@@ -1415,6 +2071,17 @@ impl CpuModel {
             looks,
             lamp_nodes: lamp_nodes(&model.nodes),
         }
+    }
+
+    /// The parts `model` (parsed from `data`) sends off as objects of
+    /// their own, their shapes from its `PHY2`
+    /// ([`SentOff::of`](crate::SentOff::of)).
+    pub fn sent_off_of(data: &ModelData, model: &Model<'_>, lod: u32) -> Option<crate::SentOff> {
+        let phy2 = Ucfx::parse(&data.base)
+            .ok()
+            .and_then(|u| u.top_level(*b"PHY2"))
+            .and_then(|d| m2_assets::physics::Physics::parse(d).ok());
+        crate::SentOff::of(model, phy2.as_ref(), lod)
     }
 
     /// Parses `data` and builds its geometry at `lod`, with its collision.
@@ -1451,11 +2118,36 @@ impl CpuModel {
     /// [`textures`](Self::textures), so a loading thread does the work
     /// rather than the frame that uploads the model.
     pub fn decode_textures<R: Read + Seek>(&mut self, source: &mut AssetSource<R>, max_width: u32) {
+        self.decode_textures_from(source, max_width, None);
+    }
+
+    /// As [`decode_textures`](Self::decode_textures), each texture read at
+    /// quality `level` ([`AssetSource::texture_at`]), for
+    /// [`MaterialCache::load_model_textures_at`].
+    pub fn decode_textures_at<R: Read + Seek>(
+        &mut self,
+        source: &mut AssetSource<R>,
+        max_width: u32,
+        level: u8,
+    ) {
+        self.decode_textures_from(source, max_width, Some(level));
+    }
+
+    fn decode_textures_from<R: Read + Seek>(
+        &mut self,
+        source: &mut AssetSource<R>,
+        max_width: u32,
+        level: Option<u8>,
+    ) {
         self.textures = self
             .texture_requests()
             .into_iter()
             .map(|(hash, linear)| {
-                let t = source.texture(hash, max_width).ok().map(|mut t| {
+                let read = match level {
+                    Some(level) => source.texture_at(hash, max_width, level),
+                    None => source.texture(hash, max_width),
+                };
+                let t = read.ok().map(|mut t| {
                     t.linear = linear;
                     // Filtered here, on the loading thread, not at upload.
                     complete_mips(&mut t);
@@ -1569,6 +2261,7 @@ pub struct GpuModel {
     /// Per node, hidden whatever the state ([`hide`](Self::hide)).
     forced: Vec<bool>,
     /// The effects its part states start ([`CpuModel::state_fx`]).
+    pub hardpoints: std::sync::Arc<Vec<(u32, Mat4)>>,
     pub state_fx: std::sync::Arc<Vec<StateFx>>,
     /// Its part state machines and its nodes' name hashes, for running
     /// them once its object is destroyed ([`crate::part_runner`]).
@@ -1601,6 +2294,12 @@ pub struct GpuModel {
     /// Its beam materials shine whatever the hour
     /// ([`DrawCall::beams_lit`]): a marker model's.
     pub beams_lit: bool,
+    /// Its buffers and material holds are given back while its object
+    /// sleeps ([`unload`](Self::unload)); everything else is kept.
+    unloaded: bool,
+    /// The quality level it holds its textures at, and those textures
+    /// ([`hold_texture_level`](Self::hold_texture_level)).
+    texture_level: Option<(u8, Vec<u32>)>,
 }
 
 /// Which of a vehicle's lamps are lit ([`GpuModel::lamps`]).
@@ -1836,6 +2535,7 @@ impl GpuModel {
             track_travel: 0.0,
             parts: cpu.parts.clone(),
             state_fx: cpu.state_fx.clone(),
+            hardpoints: cpu.hardpoints.clone(),
             part_states: cpu.part_states.clone(),
             state_messages: cpu.state_messages.clone(),
             parts_hidden: None,
@@ -1843,6 +2543,8 @@ impl GpuModel {
             looks: cpu.looks.clone(),
             lamps: Lamps::default(),
             lamp_nodes: cpu.lamp_nodes.clone(),
+            unloaded: false,
+            texture_level: None,
         })
     }
 
@@ -1896,6 +2598,11 @@ impl GpuModel {
 
     /// Queues every piece at `world` but those on nodes `hidden` marks
     /// ([`ModelParts::hidden`]: some parts broken, the rest standing).
+    /// Per node, whether it is hidden intact or `wrecked`.
+    pub fn hidden_as(&self, wrecked: bool) -> &[bool] {
+        &self.hidden[usize::from(wrecked)]
+    }
+
     pub fn draw_hiding(&self, queue: &mut DrawQueue, world: Mat4, hidden: &[bool]) {
         let off = |p: &Piece| hidden.get(usize::from(p.at)).copied().unwrap_or(false);
         for piece in self.pieces.iter().filter(|p| !off(p)) {
@@ -2166,6 +2873,16 @@ impl GpuModel {
         Some(mask)
     }
 
+    /// Per node, whether it is hidden as the model stands now: its parts'
+    /// states when they have changed anything, else intact or wrecked.
+    pub fn hidden_now(&self) -> Vec<bool> {
+        self.parts_hidden
+            .as_deref()
+            .filter(|_| !self.wrecked)
+            .unwrap_or(&self.hidden[usize::from(self.wrecked)])
+            .to_vec()
+    }
+
     /// As [`shown`](Self::shown), in look `look` (per node, hidden) when
     /// given and not wrecked.
     fn shown_as<'s>(
@@ -2304,12 +3021,138 @@ impl GpuModel {
         materials: &mut MaterialCache,
     ) -> Result<Vec<u32>, BackendError> {
         let ids = self.material_ids.clone();
+        if let Some((level, textures)) = &self.texture_level {
+            materials.drop_levels(textures, *level);
+        }
         self.destroy(backend)?;
         let mut freed = Vec::new();
         for id in ids {
             freed.extend(materials.release(backend, id)?);
         }
         Ok(freed)
+    }
+
+    /// Gives back its buffers and its holds on its materials, as
+    /// [`release`](Self::release) does, but keeps the model: its bounds,
+    /// nodes, parts and state (wrecked, parts hidden, lamps, tracks) stay,
+    /// and it draws nothing until [`reload`](Self::reload). The 360 lets go
+    /// of a sleeping object's model request the same way
+    /// (`ObjModel_ReleaseTree` 0x8226D968, from the frame update 0x8221E340
+    /// when its quality band drops to 0), and a model resource no request
+    /// holds is freed with its parts' textures (`ResMgr_Release`
+    /// 0x82846D48). Returns the textures freed; does nothing when already
+    /// unloaded.
+    pub fn unload(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+    ) -> Result<Vec<u32>, BackendError> {
+        if self.unloaded {
+            return Ok(Vec::new());
+        }
+        self.unloaded = true;
+        if let Some((level, textures)) = self.texture_level.take() {
+            materials.drop_levels(&textures, level);
+        }
+        for p in std::mem::take(&mut self.pieces) {
+            backend.destroy_vertex_buffer(p.vertex_buffer)?;
+            backend.destroy_index_buffer(p.index_buffer)?;
+        }
+        let mut freed = Vec::new();
+        for id in std::mem::take(&mut self.material_ids) {
+            freed.extend(materials.release(backend, id)?);
+        }
+        self.surfaces.borrow_mut().clear();
+        Ok(freed)
+    }
+
+    /// Uploads `cpu` (the same model, decoded again, its textures already
+    /// in `materials`) into an [`unload`](Self::unload)ed model, keeping
+    /// its state. False, and nothing done, when it isn't unloaded or `cpu`
+    /// is another model.
+    pub fn reload(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        cpu: &CpuModel,
+    ) -> Result<bool, BackendError> {
+        if !self.unloaded || cpu.hash != self.hash {
+            return Ok(false);
+        }
+        let fresh = Self::upload(backend, materials, cpu)?;
+        self.pieces = fresh.pieces;
+        self.material_ids = fresh.material_ids;
+        self.material_names = fresh.material_names;
+        self.material_constants = fresh.material_constants;
+        self.unloaded = false;
+        Ok(true)
+    }
+
+    /// Replaces its geometry with `cpu`, the same model read at another
+    /// quality level (its textures already in `materials`), keeping its
+    /// state. The new geometry takes its holds on its materials before the
+    /// old one lets go of its own, so a texture both use is never freed
+    /// between: as the 360's resource manager adds the new level's
+    /// reference before it drops the old one (`ResReq_SetLevel`
+    /// 0x82847968). False, and nothing done, when it is unloaded or `cpu`
+    /// is another model.
+    pub fn swap(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        cpu: &CpuModel,
+    ) -> Result<bool, BackendError> {
+        if self.unloaded || cpu.hash != self.hash {
+            return Ok(false);
+        }
+        let fresh = Self::upload(backend, materials, cpu)?;
+        let old_pieces = std::mem::replace(&mut self.pieces, fresh.pieces);
+        let old_ids = std::mem::replace(&mut self.material_ids, fresh.material_ids);
+        self.material_names = fresh.material_names;
+        self.material_constants = fresh.material_constants;
+        for p in old_pieces {
+            backend.destroy_vertex_buffer(p.vertex_buffer)?;
+            backend.destroy_index_buffer(p.index_buffer)?;
+        }
+        for id in old_ids {
+            materials.release(backend, id)?;
+        }
+        self.surfaces.borrow_mut().clear();
+        Ok(true)
+    }
+
+    /// Holds the textures its materials draw with at quality `level` (the
+    /// level it was read at, [`MaterialCache::load_model_textures_at`]),
+    /// then gives back the hold it had, so a texture it keeps is never let
+    /// down to a coarser level between: as `ResReq_SetLevel` 0x82847968
+    /// adds the new level's reference before dropping the old. Call after
+    /// each upload, [`swap`](Self::swap) or [`reload`](Self::reload); the
+    /// textures are read again by [`MaterialCache::relevel_textures`].
+    pub fn hold_texture_level(&mut self, materials: &mut MaterialCache, level: u8) {
+        let mut textures: Vec<u32> = (self.material_ids.iter())
+            .flat_map(|&id| materials.material_textures_held(id).iter().copied())
+            .collect();
+        textures.sort_unstable();
+        textures.dedup();
+        materials.hold_levels(&textures, level);
+        if let Some((old, before)) = self.texture_level.replace((level, textures)) {
+            materials.drop_levels(&before, old);
+        }
+    }
+
+    /// The level it holds its textures at, if any.
+    pub fn texture_level(&self) -> Option<u8> {
+        self.texture_level.as_ref().map(|t| t.0)
+    }
+
+    /// Whether its buffers are given back ([`unload`](Self::unload)).
+    pub fn is_unloaded(&self) -> bool {
+        self.unloaded
+    }
+
+    /// The materials it draws with, one per material of its source.
+    pub fn material_ids(&self) -> &[MaterialId] {
+        &self.material_ids
     }
 
     pub fn draw_count(&self) -> usize {
@@ -2321,6 +3164,239 @@ impl GpuModel {
 mod tests {
     use super::*;
     use m2_render::NullBackend;
+
+    /// A sleeping vehicle's model gives back every buffer and material
+    /// hold, keeps its state, draws nothing, and comes back whole.
+    #[test]
+    fn an_unloaded_model_frees_its_buffers_and_reloads_with_its_state() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        let pieces = m.pieces.len();
+        assert!(pieces > 0);
+        let draws = m.draw_count();
+        assert_eq!(backend.live_buffers().vertex, pieces);
+        m.wrecked = true;
+        m.parts_hidden = Some(vec![true]);
+        m.unload(&mut backend, &mut cache).unwrap();
+        assert!(m.is_unloaded());
+        assert_eq!(backend.live_buffers().vertex, 0);
+        assert_eq!(backend.live_buffers().index, 0);
+        assert_eq!(m.draw_count(), 0);
+        assert!(m.material_ids().is_empty());
+        // Twice is once.
+        assert!(m.unload(&mut backend, &mut cache).unwrap().is_empty());
+        let mut queue = DrawQueue::new();
+        m.draw(&mut queue, Mat4::IDENTITY);
+        assert_eq!(queue.len(), 0);
+        // Another model's data is refused.
+        let mut other = cpu.clone();
+        other.hash ^= 1;
+        assert!(!m.reload(&mut backend, &mut cache, &other).unwrap());
+        assert!(m.reload(&mut backend, &mut cache, &cpu).unwrap());
+        assert!(!m.is_unloaded());
+        assert_eq!(backend.live_buffers().vertex, pieces);
+        assert_eq!(m.draw_count(), draws);
+        assert_eq!(m.material_ids().len(), cpu.materials.len());
+        assert!(m.wrecked);
+        assert_eq!(m.parts_hidden, Some(vec![true]));
+        // Loaded already: a second reload does nothing.
+        assert!(!m.reload(&mut backend, &mut cache, &cpu).unwrap());
+        assert_eq!(backend.live_buffers().vertex, pieces);
+    }
+
+    /// A model read again at another level swaps in place: same buffer
+    /// count, its state kept, the old buffers freed, its materials held
+    /// once; refused while unloaded or for another model.
+    #[test]
+    fn a_loaded_model_swaps_its_geometry_keeping_its_state() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let cpu = crate::osprey::model();
+        let mut m = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
+        let pieces = m.pieces.len();
+        m.wrecked = true;
+        let mut other = cpu.clone();
+        other.hash ^= 1;
+        assert!(!m.swap(&mut backend, &mut cache, &other).unwrap());
+        assert!(m.swap(&mut backend, &mut cache, &cpu).unwrap());
+        assert_eq!(backend.live_buffers().vertex, pieces);
+        assert_eq!(backend.live_buffers().index, pieces);
+        assert_eq!(m.material_ids().len(), cpu.materials.len());
+        assert!(m.wrecked);
+        // Unloading after a swap gives every buffer back.
+        m.unload(&mut backend, &mut cache).unwrap();
+        assert_eq!(backend.live_buffers().vertex, 0);
+        assert!(!m.swap(&mut backend, &mut cache, &cpu).unwrap());
+    }
+
+    /// A texture is held at the finest level its models ask for; a new
+    /// hold comes before the old one goes, so it never drops coarser
+    /// between; one something reads whole stays whole; a texture read
+    /// again is put in place in every material drawing with it.
+    #[test]
+    fn a_texture_is_held_at_its_models_finest_level() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let t = DecodedTexture {
+            width: 4,
+            height: 4,
+            mips: vec![vec![0; 64]],
+            alpha: false,
+            linear: false,
+            lod_bias: 0.0,
+            flags: 0,
+        };
+        cache.add_texture_at(&mut backend, 7, Some(&t), 3).unwrap();
+        assert_eq!(cache.texture_level(7), Some(3));
+        assert_eq!(cache.wanted_level(7), None);
+        // A far model at 3, a nearer one at 1: wanted 1.
+        cache.hold_levels(&[7], 3);
+        cache.hold_levels(&[7], 1);
+        assert_eq!(cache.wanted_level(7), Some(1));
+        // The near one swaps to 2: held at 2 before 1 goes.
+        cache.hold_levels(&[7], 2);
+        assert_eq!(cache.wanted_level(7), Some(1));
+        cache.drop_levels(&[7], 1);
+        assert_eq!(cache.wanted_level(7), Some(2));
+        cache.drop_levels(&[7], 2);
+        cache.drop_levels(&[7], 3);
+        assert_eq!(cache.wanted_level(7), None);
+        // Read whole by something else: whole.
+        cache.add_texture(&mut backend, 8, Some(&t)).unwrap();
+        cache.hold_levels(&[8], 3);
+        assert_eq!(cache.wanted_level(8), Some(0));
+        assert_eq!(cache.texture_level(8), Some(0));
+
+        // Put in place in its materials.
+        let old = cache.uploaded(7).unwrap().handle;
+        let id = cache
+            .define(
+                &mut backend,
+                &MaterialDesc {
+                    texture: Some(old),
+                    normal_map: Some(m2_render::NormalMap {
+                        texture: old,
+                        alpha_x: false,
+                    }),
+                    ..MaterialDesc::default()
+                },
+            )
+            .unwrap();
+        let (new, _) = upload_texture(&mut backend, &t).unwrap();
+        cache.replace_texture(&mut backend, old, new).unwrap();
+        let desc = cache.defined.iter().find(|d| d.0 == id).unwrap().1;
+        assert_eq!(desc.texture, Some(new));
+        assert_eq!(desc.normal_map.map(|n| n.texture), Some(new));
+    }
+
+    // A part's DestroyMsg handler in its intact state sends it on: the
+    // fortress's part told its object script's OnStateChange.
+    #[test]
+    fn a_part_message_names_its_node_and_new_state() {
+        use m2_assets::model::{DESTROY_MSG, PartMachine, PartStates, StateActs};
+        let machine = PartMachine {
+            node: Some(1),
+            states: vec![(0x0ace_072a, vec![]), (0x6946_83eb, vec![(2, true)])],
+            // As the island fortress's whole: no start out of InitState.
+            starts: [None, Some(0x7687_df41)],
+            acts: vec![
+                StateActs {
+                    on: vec![(DESTROY_MSG, 0x6946_83eb), (0xc650_7ee1, 0)],
+                    ..Default::default()
+                },
+                StateActs::default(),
+            ],
+        };
+        let nodes = vec![
+            m2_assets::model::Node::default(),
+            m2_assets::model::Node {
+                name_hash: 0xcf37_044a,
+                ..Default::default()
+            },
+        ];
+        let parts = ModelParts {
+            states: PartStates {
+                machines: vec![machine],
+                ..Default::default()
+            },
+            nodes,
+            shows: vec![vec![]],
+            boxes: vec![None],
+            meshes: Vec::new(),
+        };
+        assert_eq!(
+            parts.on_message(0, DESTROY_MSG),
+            Some((0xcf37_044a, 0x6946_83eb))
+        );
+        // A handler that drops it, none, or no such part.
+        assert_eq!(parts.on_message(0, 0xc650_7ee1), None);
+        assert_eq!(parts.on_message(0, 0x1234), None);
+        assert_eq!(parts.on_message(1, DESTROY_MSG), None);
+        // What part 0 hides: node 1 and a locator under it.
+        let mut parts = parts;
+        parts.shows = vec![vec![1]];
+        parts.nodes.push(m2_assets::model::Node {
+            name_hash: 0x26c4_7dc0,
+            parent: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(parts.hidden_by(0), [0xcf37_044a, 0x26c4_7dc0]);
+        assert!(parts.hidden_by(1).is_empty());
+    }
+
+    // Two slices of a building, each its own part: the states they are
+    // in say what shows (0x821C7648 rebuilds the shown nodes from them),
+    // and a slice whose own nodes are all hidden is down.
+    #[test]
+    fn what_shows_follows_the_states_the_parts_are_in() {
+        use m2_assets::model::{PartMachine, PartStates, STATE_INTACT, STATE_WRECKED};
+        // Nodes: 0 root, 1 and 2 the slices intact, 3 and 4 their rubble.
+        let slice = |node: u16, rubble: u16| PartMachine {
+            node: Some(node),
+            states: vec![
+                (STATE_INTACT, vec![(node, true), (rubble, false)]),
+                (STATE_WRECKED, vec![(node, false), (rubble, true)]),
+            ],
+            starts: [None, None],
+            acts: Vec::new(),
+        };
+        let nodes = (0..5u32)
+            .map(|i| m2_assets::model::Node {
+                name_hash: 0x100 + i,
+                parent: (i > 0).then_some(0),
+                ..Default::default()
+            })
+            .collect();
+        let parts = ModelParts {
+            states: PartStates {
+                switchable: vec![1, 2, 3, 4],
+                machines: vec![slice(1, 3), slice(2, 4)],
+                ..Default::default()
+            },
+            nodes,
+            shows: vec![vec![1], vec![2]],
+            boxes: vec![None, None],
+            meshes: Vec::new(),
+        };
+        // Never sent anywhere: both intact.
+        let intact = parts.hidden_in_states(|_| None);
+        assert_eq!(intact, [false, false, false, true, true]);
+        assert_eq!(parts.down_in(&intact), [false, false]);
+        // The first destroyed: its slice hidden, its rubble shown.
+        let one = parts.hidden_in_states(|k| (k == 0).then_some(STATE_WRECKED));
+        assert_eq!(one, [false, true, false, false, true]);
+        assert_eq!(parts.down_in(&one), [true, false]);
+        // A state the part hasn't leaves it intact.
+        assert_eq!(parts.hidden_in_states(|_| Some(0xdead)), intact);
+        // What entering the wreck shows and hides, by name.
+        assert_eq!(
+            parts.entered(0x101, STATE_WRECKED),
+            [(0x101, false), (0x103, true)]
+        );
+        assert!(parts.entered(0x109, STATE_WRECKED).is_empty());
+    }
 
     #[test]
     fn a_phone_drops_top_mips_only_while_the_texture_stays_over_256() {
@@ -2504,6 +3580,8 @@ mod tests {
             mips: vec![vec![255; 64]],
             alpha: true,
             linear: false,
+            lod_bias: 0.0,
+            flags: 0,
         };
         let (handle, alpha) = upload_texture(&mut backend, &t).unwrap();
         assert!(alpha);
@@ -2524,6 +3602,8 @@ mod tests {
             mips: vec![vec![1, 2, 3, 255]],
             alpha: false,
             linear: false,
+            lod_bias: 0.0,
+            flags: 0,
         };
         cache.add_texture(&mut backend, 10, Some(&t)).unwrap();
         cache.add_texture(&mut backend, 11, Some(&t)).unwrap();
@@ -2552,6 +3632,43 @@ mod tests {
         assert!(cache.has_texture(10));
     }
 
+    /// A material defined with its textures held (the ground) is freed,
+    /// with each texture nothing else holds, once its last hold is given
+    /// back; a pinned texture stays.
+    #[test]
+    fn held_definitions_free_their_textures() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let t = DecodedTexture {
+            width: 1,
+            height: 1,
+            mips: vec![vec![1, 2, 3, 255]],
+            alpha: false,
+            linear: false,
+            lod_bias: 0.0,
+            flags: 0,
+        };
+        for h in [20, 21, 22] {
+            cache.add_texture(&mut backend, h, Some(&t)).unwrap();
+        }
+        cache.pin(22);
+        let desc = MaterialDesc::default();
+        let g = cache
+            .define_held(&mut backend, &desc, &[20, 21, 21, 22])
+            .unwrap();
+        // A second cell takes the same ground.
+        assert!(cache.hold(g));
+        assert!(cache.release(&mut backend, g).unwrap().is_empty());
+        assert_eq!(backend.live_buffers().texture, 3);
+        let mut freed = cache.release(&mut backend, g).unwrap();
+        freed.sort_unstable();
+        assert_eq!(freed, vec![20, 21]);
+        assert_eq!(backend.live_buffers().texture, 1);
+        assert!(cache.has_texture(22));
+        // Gone, it is held no more.
+        assert!(!cache.hold(g));
+    }
+
     #[test]
     fn materials_follow_their_textures() {
         let mut backend = NullBackend::new();
@@ -2562,9 +3679,13 @@ mod tests {
             mips: vec![vec![1, 2, 3, 255]],
             alpha: false,
             linear: false,
+            lod_bias: 0.0,
+            flags: 0,
         };
         let cutout = DecodedTexture {
             alpha: true,
+            lod_bias: -1.0,
+            flags: 0x47,
             ..opaque.clone()
         };
         cache.add_texture(&mut backend, 10, Some(&opaque)).unwrap();
@@ -2578,7 +3699,12 @@ mod tests {
         assert_eq!(cache.material(&mut backend, &material(1, 10)).unwrap(), m);
 
         let m = cache.material(&mut backend, &material(2, 11)).unwrap();
-        assert_eq!(backend.material(m).blend, BlendMode::Masked { cutoff: 0.5 });
+        assert_eq!(
+            backend.material(m).blend,
+            BlendMode::Masked {
+                cutoff: 77.0 / 255.0
+            }
+        );
         assert!(!cache.is_translucent(m));
         // Glass: the blend bit set, its opacity in the colour's alpha.
         let mut glass = Material {
@@ -2688,6 +3814,8 @@ mod complete_mips_tests {
             mips,
             alpha: false,
             linear: false,
+            lod_bias: 0.0,
+            flags: 0,
         }
     }
 
@@ -2709,5 +3837,18 @@ mod complete_mips_tests {
         let mut empty = texture(16, 16, 0);
         complete_mips(&mut empty);
         assert!(empty.mips.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hardpoint_tests {
+    use super::*;
+
+    #[test]
+    fn a_hardpoint_is_the_first_node_of_its_name() {
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
+        let nodes = [(1, at(1.0)), (0x15c0_2da4, at(2.0)), (0x15c0_2da4, at(3.0))];
+        assert_eq!(hardpoint(&nodes, 0x15c0_2da4), Some(at(2.0)));
+        assert_eq!(hardpoint(&nodes, 9), None);
     }
 }

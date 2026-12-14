@@ -408,6 +408,11 @@ pub struct Screen {
     /// The keys bound to control words the fonts have no picture for
     /// (`l-stick up`: `T`), by word in lower case ([`Screen::set_key_names`]).
     key_names: BTreeMap<String, String>,
+    /// The player chose key names over the game's pictures (the pause
+    /// menu's Key Names row, ours): a control word with a key bound shows
+    /// that key in brackets even where the fonts have a picture for it.
+    /// Off, as the game draws them ([`Screen::set_key_prompts`]).
+    key_prompts: bool,
     /// An Xbox pad plays: control words show its pictures
     /// ([`pad_picture`]), and `Gui.IsXboxController` and
     /// `Gui.ControllerInUse` answer true.
@@ -426,15 +431,15 @@ pub struct Screen {
 }
 
 /// What `SetFlashPauseMenu` keeps (360 `0x82322D50`): the Flash widget,
-/// its flag and name (31 characters at most), a number, and a share kept
-/// as a whole percent (0 to 100, rounded, from a number 0 to 1).
+/// and the progress the pause screen gives it as it opens (whether a
+/// mission is on, the last contract, the scripts' time elapsed and their
+/// percent completed: [`crate::save_record::PAUSE_STAMP`]), which the 360
+/// keeps where `Sys.RequestAutosave` keeps its own, for the next save's
+/// record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlashPauseMenu {
     pub widget: u32,
-    pub on: bool,
-    pub name: String,
-    pub value: f32,
-    pub percent: u8,
+    pub stamp: crate::save_record::AutosaveInfo,
 }
 
 impl Screen {
@@ -458,6 +463,13 @@ impl Screen {
             .into_iter()
             .map(|(word, key)| (word.to_ascii_lowercase(), key))
             .collect();
+    }
+
+    /// Whether control words show the keys bound to them in place of the
+    /// game's pictures (an addition of ours; off draws them as the game
+    /// does). A pad's pictures are kept while a pad plays.
+    pub fn set_key_prompts(&mut self, on: bool) {
+        self.key_prompts = on;
     }
 
     /// Sets where the player aims: -1..=1 from the left edge to the right
@@ -865,6 +877,12 @@ impl Screen {
                     colour,
                     ..TextSpan::default()
                 });
+            } else if let Some(key) = self
+                .key_names
+                .get(&id.to_ascii_lowercase())
+                .filter(|_| self.key_prompts && parts.len() == 1)
+            {
+                push(out, &format!("[{key}]"));
             } else if let Some(glyph) = button_glyph(id).filter(|_| parts.len() == 1) {
                 push(out, glyph.encode_utf8(&mut [0; 4]));
             } else if let Some(key) = self
@@ -1225,7 +1243,7 @@ fn wrap_spans(
 
 /// The length of the bracketed token `s` starts with, nested brackets
 /// included; `None` if it never closes.
-fn bracket_len(s: &str) -> Option<usize> {
+pub(crate) fn bracket_len(s: &str) -> Option<usize> {
     let mut depth = 0;
     for (i, c) in s.char_indices() {
         match c {
@@ -1243,7 +1261,7 @@ fn bracket_len(s: &str) -> Option<usize> {
 }
 
 /// Splits a token's inside at the colons outside nested brackets.
-fn split_top(s: &str) -> Vec<&str> {
+pub(crate) fn split_top(s: &str) -> Vec<&str> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0, 0);
     for (i, c) in s.char_indices() {
         match c {
@@ -1262,7 +1280,7 @@ fn split_top(s: &str) -> Vec<&str> {
 
 /// Fills `%d`, `%s`, `%S`, `%i`, `%f` (any case) from `args` in order;
 /// `%%` is a percent sign.
-fn fill(template: &str, args: &[String]) -> String {
+pub(crate) fn fill(template: &str, args: &[String]) -> String {
     let mut out = String::new();
     let mut args = args.iter();
     let mut chars = template.chars().peekable();
@@ -1958,9 +1976,86 @@ pub fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<usi
     else {
         return Ok(0);
     };
+    let shown = show_args(&args);
     let mut call = vec![Value::String(lua.create_string(event)?)];
     call.extend(args);
-    fire.call::<usize>(MultiValue::from_vec(call))
+    let heard = fire.call::<usize>(MultiValue::from_vec(call))?;
+    note_fired(event, shown, heard);
+    Ok(heard)
+}
+
+/// How often an engine event went to the scripts, how many handlers heard
+/// it in all, and what it passed the first and the last time: the HUD's
+/// measurement log ([`fired_summary`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FiredTally {
+    pub count: u64,
+    pub heard: u64,
+    pub first: String,
+    pub last: String,
+}
+
+thread_local! {
+    static FIRED: RefCell<BTreeMap<String, FiredTally>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Counts one firing of `event` ([`FiredTally`]); `shown` is its
+/// arguments as [`show_args`] words them.
+pub fn note_fired(event: &str, shown: String, heard: usize) {
+    FIRED.with(|f| {
+        let mut f = f.borrow_mut();
+        let t = f.entry(event.to_owned()).or_default();
+        if t.count == 0 {
+            t.first.clone_from(&shown);
+        }
+        t.count += 1;
+        t.heard += heard as u64;
+        t.last = shown;
+    });
+}
+
+/// The events fired on this thread so far, by name.
+pub fn fired_tallies() -> BTreeMap<String, FiredTally> {
+    FIRED.with(|f| f.borrow().clone())
+}
+
+/// One line per event fired so far: `name count/heard first=(..) last=(..)`.
+pub fn fired_summary() -> Vec<String> {
+    fired_tallies()
+        .into_iter()
+        .map(|(name, t)| {
+            format!(
+                "{name} {}/{} first=({}) last=({})",
+                t.count, t.heard, t.first, t.last
+            )
+        })
+        .collect()
+}
+
+/// An event's arguments in a line: tables one level deep, by sorted key.
+pub fn show_args(args: &MultiValue) -> String {
+    args.iter()
+        .map(|v| match v {
+            Value::Table(t) => {
+                let mut pairs: Vec<String> = t
+                    .clone()
+                    .pairs::<Value, Value>()
+                    .filter_map(Result::ok)
+                    .map(|(k, v)| {
+                        let k = match &k {
+                            Value::String(s) => s.to_string_lossy(),
+                            other => show_arg(other),
+                        };
+                        format!("{k}={}", show_arg(&v))
+                    })
+                    .collect();
+                pairs.sort();
+                format!("{{{}}}", pairs.join(" "))
+            }
+            other => show_arg(other),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What `SendFlashInput` asks done with a key. From the 360 code
@@ -2448,8 +2543,9 @@ natives! {
         }
         Ok(MultiValue::new())
     },
-    // (flash widget, flag, name, number[, share]) (0x82322D50): the
-    // pause menu's movie and what it was set with.
+    // (flash widget, mission on, last contract, seconds played, share)
+    // (0x82322D50): the pause menu's movie and the progress to stamp the
+    // next save with.
     "SetFlashPauseMenu" => |s, _, a| {
         let id = a.id(0);
         let (true, Some(Value::Boolean(on)), Some(name), Some(value)) = (
@@ -2460,13 +2556,14 @@ natives! {
         ) else {
             return Ok(MultiValue::new());
         };
-        let share = a.f(4).unwrap_or(0.0).clamp(0.0, 1.0);
         s.pause_menu = Some(FlashPauseMenu {
             widget: id,
-            on: *on,
-            name: name.chars().take(31).collect(),
-            value,
-            percent: ((share * 100.0 + 0.5) as u8).min(100),
+            stamp: crate::save_record::AutosaveInfo::from_args(
+                Some(*on),
+                Some(name.as_str()),
+                Some(value),
+                a.f(4),
+            ),
         });
         Ok(MultiValue::new())
     },
@@ -2831,6 +2928,30 @@ mod tests {
 
     fn plain(spans: &[TextSpan]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    /// The measurement log keeps each event's count, handlers heard, and
+    /// its first and last arguments.
+    #[test]
+    fn fired_events_are_tallied_with_their_first_and_last_arguments() {
+        let lua = Lua::new();
+        let t = lua.create_table().unwrap();
+        t.raw_set("b", 2).unwrap();
+        t.raw_set("a", true).unwrap();
+        let args = (1.5, Value::Table(t)).into_lua_multi(&lua).unwrap();
+        note_fired("TestEventA", show_args(&args), 2);
+        let args = (Value::Nil,).into_lua_multi(&lua).unwrap();
+        note_fired("TestEventA", show_args(&args), 3);
+        let tally = fired_tallies()["TestEventA"].clone();
+        assert_eq!(
+            tally,
+            FiredTally {
+                count: 2,
+                heard: 5,
+                first: "1.50, {a=true b=2}".into(),
+                last: "nil".into(),
+            }
+        );
     }
 
     #[test]
@@ -3667,6 +3788,21 @@ mod tests {
     }
 
     #[test]
+    fn key_names_chosen_over_the_pictures_name_every_bound_key() {
+        let mut s = Screen::default();
+        s.set_key_names([("pfire".to_owned(), "Left Mouse".to_owned())]);
+        // As the game draws it: its picture.
+        assert_eq!(s.display_text("[pfire] Fire"), "\u{e005} Fire");
+        s.set_key_prompts(true);
+        assert_eq!(s.display_text("[pfire] Fire"), "[Left Mouse] Fire");
+        // A word with no key bound keeps its picture.
+        assert_eq!(s.display_text("[jump]"), "\u{e000}");
+        // A pad playing keeps the pad's pictures.
+        s.set_pad(true);
+        assert_ne!(s.display_text("[pfire]"), "[Left Mouse]");
+    }
+
+    #[test]
     fn a_played_movie_ends_at_the_next_tick() {
         let (host, _screen) = host();
         run(
@@ -3872,10 +4008,10 @@ mod tests {
             assert_eq!(s.pda_widget.map(|p| p.1), Some(flash));
             let p = s.pause_menu.clone().unwrap();
             assert_eq!(
-                (p.widget, p.on, p.name.as_str()),
+                (p.widget, p.stamp.mission_on, p.stamp.contract.as_str()),
                 (flash, true, "pause_menu")
             );
-            assert_eq!((p.value, p.percent), (2.0, 76));
+            assert_eq!((p.stamp.played, p.stamp.percent), (2.0, 76));
             s.set_movie_frame(film, Some(42));
         }
         let (frame, closed): (i64, bool) = host
