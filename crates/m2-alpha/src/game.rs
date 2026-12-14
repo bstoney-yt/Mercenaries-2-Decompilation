@@ -1544,9 +1544,11 @@ impl Game {
                         // she stands up where the seat is (the Piranha's
                         // boarding seats are on its deck, 0.9 m up; their
                         // exits are by the water), not at the exit
-                        // entrance ([`Player::stand_up_aboard`]). Its
-                        // `PHY2` hull's top over the seats is at 1.55: her
-                        // body comes up onto it.
+                        // entrance ([`Player::stand_up_aboard`]). She is
+                        // put down on the deck under that spot, which is
+                        // its `PHY2` deck mesh (1.06 m up), not the outer
+                        // hull over it (1.55 m, rounded), which a person
+                        // goes through on a boat ([`m2_engine::vehicle::Walk`]).
                         let place = seat_place(physics, v, seat);
                         eprintln!(
                             "boarding: aboard the {} by a boarding entrance: up out of the seat at {place:.2?}",
