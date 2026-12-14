@@ -2847,8 +2847,34 @@ impl MissionLink {
                 },
             );
             for (id, found, at) in ended {
+                // A failed test: what the first ray down over its point
+                // meets (0x822CD9F8; a test fails at once when that lies
+                // over 2 m off the point's height), to tell a smoke under
+                // cover from a spot with no room.
+                let over = if found {
+                    String::new()
+                } else {
+                    tests
+                        .iter()
+                        .find(|(t, _, _)| *t == id)
+                        .map(|(_, p, _)| {
+                            let top = Vec3::new(p[0], 1000.0, p[2]);
+                            match world.physics.cast_ray_keyed(top, Vec3::NEG_Y, 2000.0) {
+                                Some((d, _, key)) => format!(
+                                    "; its point [{:.1}, {:.1}, {:.1}], first met {:.1} up on {}",
+                                    p[0],
+                                    p[1],
+                                    p[2],
+                                    top.y - d - p[1],
+                                    crate::static_name(world, key)
+                                ),
+                                None => String::new(),
+                            }
+                        })
+                        .unwrap_or_default()
+                };
                 eprintln!(
-                    "drop zone: test {id} {} at ({:.1}, {:.1}, {:.1})",
+                    "drop zone: test {id} {} at ({:.1}, {:.1}, {:.1}){over}",
                     if found { "found" } else { "failed" },
                     at[0],
                     at[1],
@@ -4294,6 +4320,13 @@ impl MissionLink {
                 mission.place(g, at.to_array(), yaw);
                 mission.set_bounds(g, lo.to_array(), hi.to_array());
             }
+            // What was knocked loose whole is where it went, for the
+            // scripts that watch it (`Goal`'s ball entering `LR_Goal`).
+            if let Some(world) = game.scene.world.as_ref() {
+                for (g, at, yaw) in game.scene.props.loose_places(&world.physics) {
+                    mission.place(g, at.to_array(), yaw);
+                }
+            }
             // The part states the props destroyed went to, for their
             // scripts' `OnStateChange` (a tree burnt down burns its
             // leaves), each with its machine: its part's node's name
@@ -4333,6 +4366,7 @@ impl MissionLink {
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
             let hero = mission.world().borrow().player;
+            spawned_explosives_gone(game, mission);
             let hers = game.scene.people.her_kills();
             // Their health as it changes (a fall, a round), for the scripts
             // watching it: the paratrooper's chute comes off below 100.
@@ -6038,6 +6072,23 @@ impl MissionLink {
         m2_game::events::as_guid(&g)
     }
 
+    /// Where the checkpoint after the one up in the current contract's
+    /// race stands ([`CONTRACT_RACE_NEXT`]), if the race has one.
+    pub fn race_next(&self) -> Option<Vec3> {
+        let State::Running(mission) = &self.state else {
+            return None;
+        };
+        let g = mission
+            .lua()
+            .load(CONTRACT_RACE_NEXT)
+            .set_name("=contract race next")
+            .eval::<mlua::Value>()
+            .ok()?;
+        let g = m2_game::events::as_guid(&g)?;
+        let w = mission.world().borrow();
+        w.objects.get(&g).map(|o| Vec3::from(o.position))
+    }
+
     /// The current contract's active deliveries, each with whether what
     /// it waits for is at its destination now ([`CONTRACT_DELIVERIES`]):
     /// by its region where it has one (the scripts' own test,
@@ -7330,6 +7381,63 @@ local function walk(t, depth)
                     return d
                 end
             end
+        end
+        local g = walk(c, depth + 1)
+        if g then return g end
+    end
+    return nil
+end
+return walk(m, 0)
+"#;
+
+/// The checkpoint after the one up in the current contract's running
+/// race: the course (`_tCourseLocs`, names or guids, a place listed more
+/// than once where the course comes back by it, as MecCon001's warm-up
+/// does: from the scripts) is searched for the gate up, as
+/// [`CONTRACT_RACE`] finds it, nearest the race's `iCurLoc` (one ahead of
+/// the gate up), and the entry after it returned. Nil at the finish.
+const CONTRACT_RACE_NEXT: &str = r#"
+local ps = rawget(_G, "MrxPlayState")
+if type(ps) ~= "table" or not ps.GetCurrentMission then return nil end
+local m = ps.GetCurrentMission()
+if type(m) ~= "table" then return nil end
+local function guid(v)
+    if type(v) == "table" then v = rawget(v, "vDestLoc") or v[1] end
+    if type(v) == "string" then return Pg.GetGuidByName(v) end
+    return v
+end
+local function walk(t, depth)
+    if depth > 6 or type(t) ~= "table" then return nil end
+    local ok, kids = pcall(function() return t:GetChildren() end)
+    if not ok or type(kids) ~= "table" then return nil end
+    for _, c in pairs(kids) do
+        local okActive, active = pcall(function() return c:IsActive() end)
+        local locs = rawget(c, "_tCourseLocs")
+        if okActive and active and type(locs) == "table" then
+            local up
+            local okGates, gates = pcall(function() return c:GetChildren() end)
+            for _, gate in pairs(okGates and gates or {}) do
+                local okUp, isUp = pcall(function() return gate:IsActive() end)
+                local gc = type(gate.GetConfig) == "function" and gate:GetConfig() or {}
+                if okUp and isUp and type(gc) == "table" and gc.vDestLoc then
+                    up = guid(gc.vDestLoc)
+                    break
+                end
+            end
+            if up == nil then return nil end
+            local cur = tonumber(rawget(c, "iCurLoc")) or 1
+            local best, bestOff
+            for i = 1, #locs do
+                local okG, g = pcall(guid, locs[i])
+                if okG and g == up then
+                    local off = math.abs(i - (cur - 1))
+                    if bestOff == nil or off < bestOff then best, bestOff = i, off end
+                end
+            end
+            if best == nil or best >= #locs then return nil end
+            local okN, n = pcall(guid, locs[best + 1])
+            if okN then return n end
+            return nil
         end
         local g = walk(c, depth + 1)
         if g then return g end
@@ -9518,6 +9626,115 @@ fn homing_to_scripts(
     });
 }
 
+/// The scripts' explosives destroyed since the last look die to them
+/// (`ObjectDeath`; their blast has gone off already) and show their
+/// wreck; those the scripts took away are let go.
+fn spawned_explosives_gone(game: &mut Game, mission: &mut Mission) {
+    let mut dead = Vec::new();
+    let props = &game.scene.props;
+    game.scene.explosives.retain(|e| match e.entity {
+        Some(g) if e.gone => {
+            dead.push(g);
+            false
+        }
+        Some(g) => props.get(g).is_some(),
+        None => true,
+    });
+    for g in dead {
+        eprintln!("mission: the scripts' explosive {g:#x} is destroyed");
+        if let Some(w) = game.scene.world.as_mut() {
+            game.scene.props.wreck(&mut w.physics, g, None);
+        }
+        mission.kill(g);
+    }
+}
+
+/// Takes the vehicles of a layer going out of the world (`entities`, the
+/// layer's guids) away with it: their bodies out of the physics, the
+/// scripts' guid and the layers' spot off them, and their guids forgotten
+/// by the fleet, so the layer loaded again asks for and gets fresh ones.
+/// How many went.
+///
+/// From the 360 code: `Pg.UnloadLayer` (0x82335DF8) releases the layer's
+/// resource (type 0xE6B81A54, through 0x82336170 mode 1 and 0x8230AD60
+/// to the resource manager's release 0x82846D48), and the layer
+/// resource's unload (vtable 0x820EBE98, slot 0x82422978) frees every
+/// instance record it made. Damage to an object marks its layer's
+/// resource changed (+0x18 bit 0x10, 0x823F8670, called from
+/// `Object.SetHealth` and the damage paths) so `Pg.ReloadLayer` reads it
+/// afresh (0x8230AD60 mode 2) instead of keeping it. A Retry's scripts
+/// unload the contract's layers and load them again, then watch the
+/// layer's truck afresh (`MrxTaskObjectiveEnterVehicle`'s `ObjectDeath`).
+/// Inferred: the instance records' release takes the world objects with
+/// them (the exact call that frees a vehicle's object is not traced).
+///
+/// Before this the game kept the wreck through the reload and reported
+/// it dead to the scripts every step, so the restarted contract's
+/// `ObjectDeath` watcher on it cancelled the contract again at once
+/// (nightly 2026-12-14: OilCon020, PirCon003, PirCon004 cancelled eight
+/// times in a row).
+fn drop_layer_vehicles(game: &mut Game, fleet: &mut Fleet, entities: &[u32]) -> usize {
+    let driving = game.scene.player.as_ref().and_then(|p| p.driving);
+    let gone = layer_vehicles_gone(&mut game.scene.vehicles, driving, entities);
+    if let Some(world) = game.scene.world.as_mut() {
+        for &id in &gone.bodies {
+            world.physics.remove_vehicle(id);
+        }
+    }
+    if gone.hers
+        && let Some(p) = game.scene.player.as_mut()
+    {
+        p.driving = None;
+        p.chase_target = None;
+    }
+    for g in &gone.guids {
+        fleet.requested.remove(g);
+        game.scene.script_owned.remove(g);
+        game.scene.ruins.remove(g);
+        game.scene.mission_crews.remove(g);
+        game.scene.adopt_on_load.remove(g);
+    }
+    gone.count
+}
+
+/// What [`layer_vehicles_gone`] took off the layer's vehicles.
+#[derive(Debug, Default, PartialEq)]
+struct LayerVehiclesGone {
+    /// Their bodies, to take out of the physics.
+    bodies: Vec<m2_engine::VehicleId>,
+    /// The scripts' guids and the layers' entities they were.
+    guids: Vec<u32>,
+    /// Whether she was driving one.
+    hers: bool,
+    count: usize,
+}
+
+/// Detaches the vehicles of the layer whose guids are `entities`: the
+/// scripts' (by guid) and the layers' own (by spot). Each keeps its slot
+/// (the scene's vehicles are kept by index) but loses its body, guid and
+/// spot, so nothing finds, places or reports it again.
+fn layer_vehicles_gone(
+    vehicles: &mut [crate::scene::ParkedVehicle],
+    driving: Option<usize>,
+    entities: &[u32],
+) -> LayerVehiclesGone {
+    let entities: HashSet<u32> = entities.iter().copied().collect();
+    let mut gone = LayerVehiclesGone::default();
+    for (i, v) in vehicles.iter_mut().enumerate() {
+        let of_layer = v.guid.is_some_and(|g| entities.contains(&g))
+            || v.spot.is_some_and(|(e, _, _)| entities.contains(&e));
+        if !of_layer {
+            continue;
+        }
+        gone.bodies.extend(v.id.take());
+        gone.hers |= driving == Some(i);
+        gone.guids.extend(v.guid.take());
+        gone.guids.extend(v.spot.take().map(|s| s.0));
+        gone.count += 1;
+    }
+    gone
+}
+
 fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> bool {
     // A person the scripts make (`Pg.Spawn` of a person's template) stands
     // as a layer's spawn would; one they take away goes.
@@ -9555,6 +9772,24 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     .show_spawned(install, &w.index.template_db, &o)
             {
                 eprintln!("mission: {what} put up as {guid:#x} at {:.1?}", position);
+                // One that blows up when destroyed (an explosive barrel,
+                // a fuel tank) is worn down by blasts, rounds and blows as
+                // the island's own are: the 360 makes a scripts' object
+                // from its template as it does a placed one, its health
+                // and what it leaves on dying with it (inferred: the
+                // spawn's path through the object factory isn't traced).
+                // PmcCon018's 41 barrels stood through every strike.
+                if let Some(e) = game.scene.world.as_ref().and_then(|w| {
+                    crate::combat::explosive(
+                        &w.index.template_db,
+                        o.template,
+                        o.position,
+                        crate::combat::SPAWNED,
+                        Some(*guid),
+                    )
+                }) {
+                    game.scene.explosives.push(e);
+                }
             }
         }
         // The armies go for it before anything else (0x822E0988).
@@ -10309,11 +10544,25 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if fleet.reenter == Some(*guid) {
                 fleet.boarding = 1;
             }
-            // A rider of a vehicle that died ([`Mission::kill`]): no
-            // longer to be set out of it.
+            // A rider killed aboard (out of play; their vehicle died,
+            // [`Mission::kill`]) is pulled out at their seat's exit first,
+            // as the 360's rider death handler does (0x822A1280, place 1):
+            // their body lies there.
+            let out = *guid != PLAYER
+                && fleet.passengers.contains_key(guid)
+                && {
+                    let place = (
+                        &game.scene.flights,
+                        &game.scene.vehicles[..],
+                        game.scene.world.as_ref(),
+                    );
+                    set_out_at_exit(place, &mut game.scene.people, mission, fleet, *guid)
+                }
+                && game.scene.people.killed_at_exit(*guid);
             fleet.passengers.remove(guid);
             let scene = &mut game.scene;
-            if let Some(world) = &mut scene.world
+            if !out
+                && let Some(world) = &mut scene.world
                 && (is_spawn(world, *guid)
                     || scripted_person(mission, &world.index.template_db, *guid).is_some())
             {
@@ -10529,6 +10778,14 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 .flatten()
                 .map(|e| e.guid)
                 .collect();
+            // Its vehicles go with it, wrecks too: the layer loaded again
+            // brings them fresh ([`drop_layer_vehicles`]).
+            if *op != LayerOp::Load {
+                let gone = drop_layer_vehicles(game, fleet, &entities);
+                if gone > 0 {
+                    eprintln!("layer {name}: {gone} of its vehicles taken away with it");
+                }
+            }
             let scene = &mut game.scene;
             if let Some(set) = &mut scene.people.state_layers {
                 if *op == LayerOp::Unload {
@@ -11427,6 +11684,36 @@ fn send_pursuit_car(
 
 #[cfg(test)]
 mod tests {
+    /// A Retry unloads the contract's layer and loads it again: its
+    /// vehicles, the wreck too, lose their guid and spot so the reload
+    /// brings fresh ones; others stay as they are.
+    #[test]
+    fn a_layer_going_out_takes_its_vehicles_and_their_guids() {
+        use crate::scene::tests::parked;
+        let mut wreck = parked(None, Some(0xfa056));
+        wreck.wrecked = true;
+        let mut vehicles = vec![
+            parked(None, Some(0x1234)),
+            wreck,
+            parked(Some(0xfa47a), None),
+            parked(Some(0x999), Some(0x40000100)),
+        ];
+        let gone = super::layer_vehicles_gone(&mut vehicles, Some(1), &[0xfa056, 0xfa47a, 0x7]);
+        assert_eq!(gone.count, 2);
+        assert_eq!(gone.guids, vec![0xfa056, 0xfa47a]);
+        assert!(gone.hers);
+        assert!(gone.bodies.is_empty());
+        assert_eq!(vehicles[1].guid, None);
+        assert_eq!(vehicles[2].spot, None);
+        // Not the layer's: untouched.
+        assert_eq!(vehicles[0].guid, Some(0x1234));
+        assert_eq!(vehicles[3].guid, Some(0x40000100));
+        assert!(vehicles[3].spot.is_some());
+        // Nothing of the layer's left to take a second time.
+        let again = super::layer_vehicles_gone(&mut vehicles, None, &[0xfa056, 0xfa47a]);
+        assert_eq!(again, super::LayerVehiclesGone::default());
+    }
+
     #[test]
     fn a_radio_never_plays_its_last_song_twice() {
         let mut last = None;
@@ -11769,6 +12056,45 @@ mod tests {
         assert!(allows_retry(&lua, 2));
         assert!(allows_retry(&lua, 3));
         assert!(allows_retry(&lua, 4), "no such call");
+    }
+
+    // The race's next checkpoint: the course entry after the gate up,
+    // the repeat nearest `iCurLoc` where the course comes back by a place
+    // (MecCon001's warm-up: 001 002 003 004 001 005), nil at the finish.
+    #[test]
+    fn the_race_reads_its_next_checkpoint() {
+        let lua = mlua::Lua::new();
+        lua.load(
+            r#"
+            local ids = { a = 1, b = 2, c = 3, d = 4, e = 5 }
+            Pg = { GetGuidByName = function(n) return ids[n] end }
+            local function node(t, kids)
+                t.GetChildren = function() return kids end
+                t.IsActive = function() return t.active end
+                return t
+            end
+            gate = node({ active = true, GetConfig = function() return { vDestLoc = up } end }, {})
+            race = node({ active = true, _tCourseLocs = { "a", "b", "c", "d", "a", "e" } }, { gate })
+            local mission = node({ active = true }, { race })
+            MrxPlayState = { GetCurrentMission = function() return mission end }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let next = |up: &str, cur: u32| -> Option<u32> {
+            lua.load(format!("up = '{up}'; race.iCurLoc = {cur}"))
+                .exec()
+                .unwrap();
+            lua.load(CONTRACT_RACE_NEXT).eval::<Option<u32>>().unwrap()
+        };
+        assert_eq!(next("a", 2), Some(2));
+        assert_eq!(next("b", 3), Some(3));
+        // The second time by "a": on to the finish, not to "b" again.
+        assert_eq!(next("a", 6), Some(5));
+        assert_eq!(next("e", 7), None);
+        // No race running: nothing.
+        lua.load("race.active = false").exec().unwrap();
+        assert_eq!(next("a", 2), None);
     }
 
     // The fail fanfare's answer reaches a contract's callback as the
