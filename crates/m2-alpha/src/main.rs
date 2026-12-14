@@ -134,6 +134,7 @@ mod strikes;
 mod subtitles;
 mod support;
 mod touch;
+mod touch_break;
 mod traffic;
 mod ui;
 mod warmup;
@@ -668,6 +669,9 @@ struct Options {
     /// swim her forward walking, at her pace and sprinting, logging how
     /// fast she goes (`swim-check:` lines).
     swim_check: bool,
+    /// `--touch-check`: (turns on --drive) the break-on-touch piles'
+    /// templates and the touch rule ([`touch_break::check`]), offscreen; then exit.
+    touch_check: bool,
     /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
     /// ([`cargo_check`]): each crate's shift, phase by phase.
     cargo_check: bool,
@@ -1163,6 +1167,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.vehicle.get_or_insert_with(|| "m151".to_owned());
             }
             "--swim-check" => o.swim_check = true,
+            "--touch-check" => {
+                o.touch_check = true;
+                o.drive = true;
+            }
             "--cargo-check" => {
                 o.cargo_check = true;
                 o.mission = true;
@@ -4256,8 +4264,8 @@ fn screenshot(
                 trigger,
                 ..intent
             };
-            // Her gun's lens and scope as she aims (as play does).
-            game.aim_lens(&mut intent, 0, tick);
+            // Her gun's lens as she aims (as play does; no scope press).
+            game.aim_lens(&mut intent, false, 0, tick);
             game.step(intent, tick);
             // `--swim-ashore`: her heading each frame of that first turn,
             // to time it (`swim-turn:` lines), until within a degree.
@@ -6442,6 +6450,7 @@ fn mission_for_screenshot(
                     delivery_key = key;
                 }
                 a.deliveries = deliveries;
+                a.race_next = link.race_next();
                 // A support call the scripts turned down since the last
                 // tick: the autoplay keeps off that call for its target.
                 let denials =
@@ -7388,7 +7397,15 @@ fn mission_for_screenshot(
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let _ = hud.build(input, &info, settings);
+            // At the HUD movies' own rate, not each tick (its clock is the
+            // play time given, so nothing runs slow): a build each tick
+            // after the first contract was the largest cost of a long
+            // story run (qstory: "loop: dialog and done" 13-14 ms of a
+            // 40 ms tick). Each tick still while keys are pressed.
+            let keyed = i % every <= 1 || dialog_up > 0.0 || store_up > 0.0 || boxed_now;
+            if late_hud_due(i, keyed) {
+                let _ = hud.build(input, &info, settings);
+            }
             // `--late-shots`: the scene and the HUD at those seconds after
             // each contract was done (its fanfare, the screens after).
             if let Some((done, n)) = last_done {
@@ -7711,12 +7728,17 @@ fn mission_for_screenshot(
                 / ticks_a_minute as f32;
             let tick_ms = wall * 1000.0 / ticks_a_minute as f32;
             eprintln!(
-                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles, game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
+                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles ({} placed), game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
                 i as f32 * tick,
                 60.0 / wall.max(1e-3),
                 tick_ms,
                 game.scene.people.npcs.len(),
                 game.scene.vehicles.len(),
+                game.scene
+                    .vehicles
+                    .iter()
+                    .filter(|v| v.id.is_some())
+                    .count(),
                 (tick_ms - autoplay_ms).max(0.0),
                 autoplay_ms,
                 spans::describe(&spent, ticks_a_minute as f32, 40)
@@ -8805,6 +8827,19 @@ fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
 
 /// How long the message box shows a message (its call's `nDuration`,
 /// seconds; 5 when not given, as the objectives' messages ask).
+/// Ticks between builds of the game's HUD after a contract: 30 builds a
+/// second against the game's 60 ticks (invented; the HUD steps by the
+/// play time it is given, [`gamehud::GameHud::frame_time`], so a gap of
+/// two ticks only coarsens it).
+const LATE_HUD_EVERY: u32 = 2;
+
+/// Whether the HUD after a contract is built on tick `i`: at its movies'
+/// rate, and each tick a key goes to it (`keyed`: Enter's down and up,
+/// a dialog's or the store's keys), so no press is missed.
+fn late_hud_due(i: u32, keyed: bool) -> bool {
+    keyed || i.is_multiple_of(LATE_HUD_EVERY)
+}
+
 fn message_seconds(data: &gamehud::Plain) -> f32 {
     use gamehud::Plain;
     let Plain::Table(t) = data else {
@@ -9650,6 +9685,16 @@ fn drive_for_screenshot(
     }
     if options.swim_check {
         swim_check(game, tick);
+        return Ok(());
+    }
+    if options.touch_check {
+        match game.scene.world.as_ref() {
+            Some(w) => {
+                let db = &w.index.template_db;
+                touch_break::check(&db.touch_breakers, &db.uncrushable, &db.names);
+            }
+            None => println!("touch-check: FAIL no world"),
+        }
         return Ok(());
     }
     if options.sink_check {
@@ -17053,6 +17098,16 @@ mod tests {
     }
 
     use super::*;
+
+    // The HUD after a contract: every other tick, and each tick a key
+    // goes to it (qstory spent 13-14 ms a tick building it every tick).
+    #[test]
+    fn the_late_hud_is_built_at_half_the_tick_rate_unless_keyed() {
+        let built = (0..60).filter(|&i| late_hud_due(i, false)).count();
+        assert_eq!(built, 30);
+        assert!(!late_hud_due(1, false));
+        assert!(late_hud_due(1, true));
+    }
 
     /// `--save-check-no-world`'s verdict: the saved place first, then
     /// any start.

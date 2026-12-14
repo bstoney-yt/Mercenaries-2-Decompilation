@@ -48,9 +48,11 @@ Route files are one step per line (`#` comments):
     killnear <r> <x,y,z;...>       set health 0 near the points (runtime data)
     fight3 <s> <cx> <cz> <r> [weak]  fight characters near a point at their live positions
     poslog start <name> <r> | stop   her + characters near her at ~25 Hz
+    shootlog <r> <s> <health> <log>  set the nearest character's health, shoot him, log it
     shootat <x> <z> <s> [weaken=<h>]  shoot the object there (optionally weakened first)
     camlog start <name> [<hex offs>] | stop  active camera, vtable and fields at ~50 Hz
     ram <s> <r>                    drive her car at the nearest living character
+    pin <s> <r> <log> [<health>] [max=<m/s>]  as ram, then keep driving into them <s> s, logging their health
     poke <hex addr> <byte>         set a guest data byte (runtime flag only)
     trackhero                      follow the player's character by the 360 code's tables (xmem.Hero)
     trackfoot <x> <y> <z>|here     as track, for the hero on foot (here: where track was)
@@ -1447,6 +1449,61 @@ def run(args) -> int:
                     th_p = threading.Thread(target=ploop, daemon=True)
                     th_p.start()
                     pl_state.update(stop=ev, thread=th_p)
+            elif op == "shootlog":
+                # shootlog <r> <secs> <health> <log>: the nearest living character within <r> m (health pool key
+                # 0x4000xxxx at 100, not hers) gets max and current health <health> (runtime data), then is shot (RT)
+                # with the camera on him for <secs> s; his health logged on each change (does damage read that field).
+                import math
+                import xmem
+
+                rr, secs, hv, logp = float(w[1]), float(w[2]), float(w[3]), w[4]
+                g = xmem.Guest(p.pid)
+                hh = xmem.Hero(g)
+                cam = xmem.Camera(g)
+                hero = hh.character()
+                here = hh.update()
+                best = None
+                for k_, a_ in xmem.map_entries(g, 0x83656558).items():
+                    if k_ >> 28 != 4 or hero - 1 <= k_ <= hero + 8:
+                        continue
+                    mx_, cur_ = struct.unpack(">2f", g.read(a_, 8))
+                    sa = hh.state_addr(k_)
+                    if mx_ != 100.0 or cur_ <= 0 or not sa:
+                        continue
+                    d_ = math.dist(struct.unpack(">3f", g.read(sa, 12)), here)
+                    if d_ <= rr and (best is None or d_ < best[0]):
+                        best = (d_, k_, a_, sa)
+                if best is None:
+                    say("shootlog: nobody in reach")
+                else:
+                    _, tk, ta, tsa = best
+                    g.write(ta, struct.pack(">2f", hv, hv))
+                    say(f"shootlog: {tk:#x} at {best[0]:.0f} m, health set {struct.unpack('>2f', g.read(ta, 8))}")
+                    t0_, last_, fired_ = time.time(), None, 0.0
+                    with open(logp, "w") as lf:
+                        while time.time() < t0_ + secs:
+                            cur_ = struct.unpack(">f", g.read(ta + 4, 4))[0]
+                            tp = struct.unpack(">3f", g.read(tsa, 12))
+                            if cur_ != last_:
+                                lf.write(f"{time.time() - t0_:8.3f} health {cur_:10.3f} d {math.dist(tp, hh.update() or tp):6.2f} fired {fired_:.1f} s\n")
+                                lf.flush()
+                                last_ = cur_
+                            if cur_ <= 0:
+                                say(f"shootlog: {tk:#x} dead at +{time.time() - t0_:.1f} s")
+                                break
+                            yv, pv, cp = cam.yaw(), cam.pitch(), cam.pos()
+                            if yv is None or cp is None:
+                                time.sleep(0.05)
+                                continue
+                            err = (math.degrees(math.atan2(tp[0] - cp[0], tp[2] - cp[2])) - yv + 180) % 360 - 180
+                            perr = math.degrees(math.atan2(tp[1] + 0.9 - cp[1], max(0.5, math.hypot(tp[0] - cp[0], tp[2] - cp[2])))) - pv
+                            fire = 255 if abs(err) < 4 and abs(perr) < 4 else 0
+                            if fire:
+                                fired_ += 0.04
+                            apply(0, 0, fire, 0.0, 0.0, -cam_stick(err), cam_stick(perr))
+                            time.sleep(0.04)
+                    apply()
+                    say(f"shootlog: done, health {struct.unpack('>2f', g.read(ta, 8))}, fired {fired_:.1f} s")
             elif op == "shootat":
                 # shootat <x> <z> <secs> [weaken=<health>]: the object whose state record
                 # is nearest (x, z) (within 3 m, not hers) is set to <health> (runtime
@@ -1616,6 +1673,71 @@ def run(args) -> int:
                             say(f"ram: {math.dist(tp, hp_):.0f} m, stick {lx:+.2f}")
                         time.sleep(0.04)
                     apply()
+            elif op == "pin":
+                # pin <secs> <r> <log>: as `ram`, but after the first health drop keep driving (A) into
+                # the same character for <secs> s, logging its health, the distance and her speed every
+                # poll (~50 Hz) to <log> (no backing off once in contact): repeated contact damage or not.
+                import math
+                import xmem
+
+                vmax = next((float(x[4:]) for x in w if x.startswith("max=")), None)
+                w = [x for x in w if not x.startswith("max=")]
+                secs, rr, logp = float(w[1]), float(w[2]), w[3]
+                g = xmem.Guest(p.pid)
+                hh = xmem.Hero(g)
+                hero = hh.character()
+                here = hh.update()
+                best = None
+                for k_, a_ in xmem.map_entries(g, 0x83656558).items():
+                    if k_ >> 28 != 4 or hero - 1 <= k_ <= hero + 8:
+                        continue
+                    mx_, cur_ = struct.unpack(">2f", g.read(a_, 8))
+                    sa = hh.state_addr(k_)
+                    if mx_ != 100.0 or cur_ <= 0 or not sa:
+                        continue
+                    d_ = math.dist(struct.unpack(">3f", g.read(sa, 12)), here)
+                    if 3 < d_ <= rr and (best is None or d_ < best[0]):
+                        best = (d_, k_, a_, sa, cur_)
+                if best is None:
+                    say("pin: nobody in reach")
+                else:
+                    _, tk, ta, tsa, h0 = best
+                    if len(w) > 4:  # pin ... <health>: raise the target's max and current health first (runtime data)
+                        h0 = float(w[4])
+                        g.write(ta, struct.pack(">2f", h0, h0))
+                    say(f"pin: {tk:#x} at {best[0]:.0f} m, health {h0:.0f}")
+                    t_start = time.time()
+                    end, hit_t, trail, last_h = t_start + 90.0, None, [], h0
+                    with open(logp, "w") as lf:
+                        while time.time() < end:
+                            hp_ = hh.update()
+                            tp = struct.unpack(">3f", g.read(tsa, 12))
+                            cur_ = struct.unpack(">f", g.read(ta + 4, 4))[0]
+                            now = time.time()
+                            trail = [(t_, q_) for t_, q_ in trail if now - t_ < 0.5] + [(now, hp_)]
+                            spd = (math.dist(trail[0][1], trail[-1][1]) / (trail[-1][0] - trail[0][0])
+                                   if len(trail) >= 2 and trail[-1][0] > trail[0][0] else 0.0)
+                            if hit_t is None and cur_ < h0 - 0.5:
+                                hit_t = now
+                                end = now + secs
+                                say(f"pin: first hit {tk:#x}: health {h0:.0f} -> {cur_:.1f}, holding {secs:.0f} s")
+                            if True:  # every poll, before the first hit too (t counted from the hit once there is one)
+                                lf.write(f"{now - (hit_t or t_start):8.3f}{'' if hit_t else ' pre'} health {cur_:9.3f} d {math.dist(tp, hp_):6.2f} speed {spd:6.2f}"
+                                         f"{' DROP' if cur_ < last_h - 1e-3 else ''}\n")
+                            last_h = cur_
+                            want = math.degrees(math.atan2(tp[0] - hp_[0], tp[2] - hp_[2]))
+                            if len(trail) >= 2 and math.dist(trail[0][1], trail[-1][1]) > 0.5:
+                                (_, a0), (_, a1) = trail[0], trail[-1]
+                                head = math.degrees(math.atan2(a1[0] - a0[0], a1[2] - a0[2]))
+                            else:
+                                head = hh.facing() or want
+                            err = (want - head + 180) % 360 - 180
+                            lx = max(-1.0, min(1.0, -err / 30.0))
+                            # max=<m/s>: throttle only below that speed (a slow, held contact)
+                            apply(BTN["a"] if vmax is None or spd < vmax else 0, 0, 0, lx, 0.0, 0.0, 0.0)
+                            time.sleep(0.02)
+                    apply()
+                    say(f"pin: done, first hit {'yes' if hit_t else 'no'}")
             elif op == "rememberveh":
                 # rememberveh: note the handle of the vehicle she sits in (the health-pool record within 1 m of her,
                 # not hers), for `shootat veh`.
