@@ -20,7 +20,16 @@
 //! refused, as the game's would be; the alpha's helicopters do not fly
 //! with a crew yet. Invented: the aim test (the
 //! helicopter within [`AIM_DEGREES`] of where the camera looks), the
-//! straight pull, and where the hook starts.
+//! straight pull.
+//!
+//! From the 360 code (`Grapple_ReadMessages` 0x82171CE0, fire): the hook
+//! is fired only at a target with hardpoint `hp_grapple` (0x892CF579), and
+//! only when a ray from 1.8 m over her feet to that hardpoint hits the
+//! target first and a second ray from that hit on toward the hardpoint
+//! hits it again ([`hooks_at`]); the line attaches at the first hit. Here
+//! the hook flies to that hit, held in the helicopter's frame; a
+//! helicopter whose model has no `hp_grapple` node is aimed at by its
+//! door (inferred fallback: which models carry the node is unchecked).
 
 use m2_engine::grapple::Grapple;
 use m2_math::glam::Vec3;
@@ -31,9 +40,37 @@ use crate::game::Game;
 /// degrees (invented).
 pub const AIM_DEGREES: f32 = 12.0;
 
-/// The hook leaves her this high above her feet, metres (invented: her
-/// chest).
+/// Where she is held on the line, this high above her feet, metres
+/// (invented: her chest).
 const CHEST: f32 = 1.3;
+
+/// The grapple's sight line starts this high above her feet, metres
+/// (0x82171CE0).
+pub const SIGHT_FROM: f32 = 1.8;
+
+/// The hardpoint a target is hooked by: `hp_grapple` (0x892CF579).
+pub const GRAPPLE_HARDPOINT: u32 = 0x892C_F579;
+
+/// Where a hook fired from `from` at a target's grapple hardpoint `point`
+/// catches (0x82171CE0), if it does: `cast(origin, to)` casts a ray from
+/// `origin` toward `to` (no farther) and gives the distance to the first
+/// body hit and whether it is the target's. The first hit must be the
+/// target's, and a ray from there on toward `point` must hit it again.
+pub fn hooks_at(
+    from: Vec3,
+    point: Vec3,
+    cast: impl Fn(Vec3, Vec3) -> Option<(f32, bool)>,
+) -> Option<Vec3> {
+    let (d, target) = cast(from, point)?;
+    if !target {
+        return None;
+    }
+    let hit = from + (point - from).normalize_or_zero() * d;
+    match cast(hit, point) {
+        Some((_, true)) => Some(hit),
+        _ => None,
+    }
+}
 
 /// Where the line is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -45,10 +82,12 @@ pub enum Line {
     /// how long it has flown.
     Flying {
         vehicle: usize,
+        hook: Vec3,
         flown: f32,
         time: f32,
     },
-    /// Hooked to vehicle `vehicle`: she is pulled in.
+    /// Hooked to vehicle `vehicle` (at `hook`, in its frame): she is
+    /// pulled in.
     Reeling {
         vehicle: usize,
         time: f32,
@@ -77,8 +116,14 @@ pub struct Grappler {
     /// The scripts (or `--grapple`) let her grapple.
     pub enabled: bool,
     pub line: Line,
-    /// The helicopter in her sights that the use key would hook, if any.
-    pub target: Option<usize>,
+    /// The helicopter in her sights that the use key would hook, if any,
+    /// and where on it the hook catches (in its frame).
+    pub target: Option<(usize, Vec3)>,
+    /// Her pose's two numbers on the line, as they follow its way
+    /// ([`m2_engine::grapple_aim::Smooth`]).
+    pub smooth: m2_engine::grapple_aim::Smooth,
+    /// How far the pose's difference clip has played, seconds.
+    pub wobble: f32,
 }
 
 /// Whether `to` is within `degrees` across of the way `look` points, from
@@ -124,23 +169,39 @@ impl Grappler {
         let Some(her) = game.scene.player.as_ref().filter(|p| p.driving.is_none()) else {
             return;
         };
-        let from = her.character.position + Vec3::Y * CHEST;
+        let from = her.character.position + Vec3::Y * SIGHT_FROM;
+        let Some(physics) = game.scene.world.as_ref().map(|w| &w.physics) else {
+            return;
+        };
         self.target = (0..game.scene.vehicles.len())
-            .filter_map(|i| Some((i, entrance(game, i)?)))
+            .filter_map(|i| Some((i, grapple_point(game, i)?)))
             .filter(|&(_, at)| {
                 let d = at.distance(from);
                 d > self.params.min && d <= self.params.max && in_sight(from, look, at, AIM_DEGREES)
             })
+            .filter_map(|(i, at)| {
+                let id = game.scene.vehicles[i].id?;
+                let cast = |o: Vec3, to: Vec3| {
+                    let d = to - o;
+                    physics
+                        .cast_ray_vehicle(o, d, d.length() + 0.5, None)
+                        .map(|(t, hit)| (t, hit == Some(id)))
+                };
+                let hit = hooks_at(from, at, cast)?;
+                let frame = physics.vehicle_transform(id)?;
+                Some((i, hit, frame.inverse().transform_point3(hit)))
+            })
             .min_by(|a, b| a.1.distance(from).total_cmp(&b.1.distance(from)))
-            .map(|(i, _)| i);
+            .map(|(i, _, local)| (i, local));
     }
 
     /// Fires the hook at the helicopter in her sights; true if it flies.
     pub fn fire(&mut self) -> bool {
         match self.target.take() {
-            Some(vehicle) if !self.grappling() => {
+            Some((vehicle, hook)) if !self.grappling() => {
                 self.line = Line::Flying {
                     vehicle,
+                    hook,
                     flown: 0.0,
                     time: 0.0,
                 };
@@ -152,14 +213,68 @@ impl Grappler {
 
     /// Moves the hook on, or pulls her in, by `dt` seconds.
     pub fn tick(&mut self, game: &mut Game, dt: f32) -> Option<Outcome> {
+        let outcome = self.tick_line(game, dt);
+        self.pose(game, dt);
+        outcome
+    }
+
+    /// Her pose on the line (`AnimNodeA_Update` 0x82800308): while she is
+    /// pulled in, the line's way from her chest, turned as she faces, to
+    /// the hook picks and mixes the grapple clips; off it, none.
+    ///
+    /// From the 360 code: the angles, their targets, the following at 12
+    /// a second, the weights and the difference clip's 0.75; she is in
+    /// the air on the line, physics state 2 or 3 (`Function_8217C4A8`
+    /// sets them for a proxy off the ground), so set B plays.
+    /// Inferred: the line's two ends. The 360 measures between two of her
+    /// own physics bodies (the grapple record's links at +0x8C and
+    /// +0x84/+0x88, whose bones `Grapple_Start` picks in vector code that
+    /// does not decompile); the rope pulls the second toward the hook,
+    /// so here the way runs from her chest to the hook.
+    fn pose(&mut self, game: &mut Game, dt: f32) {
+        use m2_engine::grapple_aim::Smooth;
+        let hook = match self.line {
+            Line::Reeling { vehicle, .. } => entrance(game, vehicle),
+            _ => None,
+        };
+        let Some(p) = game.scene.player.as_mut() else {
+            return;
+        };
+        let clips = p.moves.grapple[1];
+        let Some((_, rig)) = p.model.as_mut() else {
+            return;
+        };
+        let (Some(hook), Some([a, b, c, d])) = (hook, clips) else {
+            rig.grapple_blend = None;
+            self.smooth = Smooth::default();
+            self.wobble = 0.0;
+            return;
+        };
+        let from = (
+            p.character.position + Vec3::Y * CHEST,
+            m2_math::glam::Quat::from_rotation_y(p.facing),
+        );
+        self.wobble += dt;
+        rig.grapple_blend = Some(line_blend(
+            [a, b, c, d],
+            &mut self.smooth,
+            self.wobble,
+            (from, hook),
+            dt,
+        ));
+    }
+
+    fn tick_line(&mut self, game: &mut Game, dt: f32) -> Option<Outcome> {
         match self.line {
             Line::Idle => None,
             Line::Flying {
                 vehicle,
+                hook,
                 flown,
                 time,
             } => {
-                let (Some(at), Some(her)) = (entrance(game, vehicle), her_chest(game)) else {
+                let (Some(at), Some(her)) = (hook_place(game, vehicle, hook), her_chest(game))
+                else {
                     self.line = Line::Idle;
                     return Some(Outcome::Missed);
                 };
@@ -184,6 +299,7 @@ impl Grappler {
                 }
                 self.line = Line::Flying {
                     vehicle,
+                    hook,
                     flown,
                     time,
                 };
@@ -224,12 +340,71 @@ impl Grappler {
     }
 }
 
+/// The grapple pose for one step on the line: set B's `clips` (three
+/// held, one difference) mixed by the way from `line.0` (her chest and
+/// turn) to `line.1` (the hook), the numbers following by `smooth`, the
+/// difference clip `wobble` seconds in.
+pub fn line_blend(
+    clips: [usize; 4],
+    smooth: &mut m2_engine::grapple_aim::Smooth,
+    wobble: f32,
+    line: ((Vec3, m2_math::glam::Quat), Vec3),
+    dt: f32,
+) -> crate::scene::SeatBlend {
+    use m2_engine::grapple_aim::{DIFFERENCE_WEIGHT, clip_set, line_angles, targets, weights};
+    let mode = clip_set(2).mode;
+    let (held, mix) = smooth.step(targets(line_angles(line.0, line.1), mode), dt);
+    crate::scene::SeatBlend {
+        aims: [clips[0], clips[1], clips[2]],
+        weights: weights(mix),
+        at: held,
+        step: None,
+        layers: [Some((clips[3], wobble, DIFFERENCE_WEIGHT)), None],
+    }
+}
+
 /// Her chest, where the line leaves her.
 fn her_chest(game: &Game) -> Option<Vec3> {
     game.scene
         .player
         .as_ref()
         .map(|p| p.character.position + Vec3::Y * CHEST)
+}
+
+/// Where helicopter `i`'s grapple hardpoint (`hp_grapple`) is, world
+/// space; its door ([`entrance`]) if its model has none.
+fn grapple_point(game: &Game, i: usize) -> Option<Vec3> {
+    let door = entrance(game, i)?;
+    let v = &game.scene.vehicles[i];
+    let Some(node) = v
+        .spec
+        .node_names
+        .iter()
+        .position(|&n| n == GRAPPLE_HARDPOINT)
+    else {
+        return Some(door);
+    };
+    let local = v
+        .spec
+        .node_place(node, v.turret, &v.aims)?
+        .w_axis
+        .truncate();
+    let at = game
+        .scene
+        .world
+        .as_ref()?
+        .physics
+        .vehicle_transform(v.id?)?;
+    Some(at.transform_point3(local))
+}
+
+/// Where the hook caught on helicopter `i` (`hook`, in its frame) is now,
+/// world space; `None` once it is wrecked or gone.
+fn hook_place(game: &Game, i: usize, hook: Vec3) -> Option<Vec3> {
+    entrance(game, i)?;
+    let id = game.scene.vehicles[i].id?;
+    let at = game.scene.world.as_ref()?.physics.vehicle_transform(id)?;
+    Some(at.transform_point3(hook))
 }
 
 /// Where helicopter `i` is got into, world space: its door's side (the
@@ -272,6 +447,57 @@ mod tests {
         let want = (to.length() - p.min) / p.reel;
         assert!((t - want).abs() < 0.06, "{t} s, want {want}");
         assert!((her.distance(to) - p.min).abs() < 1e-3);
+    }
+
+    // 0x82171CE0: the first hit must be the target's, and the ray from it
+    // on to the hardpoint must hit the target again.
+    #[test]
+    fn the_hook_catches_only_with_a_clear_line_to_the_target() {
+        let from = Vec3::ZERO;
+        let point = Vec3::new(0.0, 0.0, 30.0);
+        // The hull 28 m off, the hardpoint 2 m inside it.
+        let clear = |o: Vec3, _: Vec3| Some((28.0 - o.z, true));
+        assert_eq!(
+            hooks_at(from, point, clear),
+            Some(Vec3::new(0.0, 0.0, 28.0))
+        );
+        // A wall at 10 m.
+        let wall = |o: Vec3, _: Vec3| Some((10.0 - o.z, false));
+        assert_eq!(hooks_at(from, point, wall), None);
+        // Nothing hit at all (the hardpoint out in the open).
+        assert_eq!(hooks_at(from, point, |_, _| None), None);
+        // The target first, then something else in the way inside it.
+        let then_else = |o: Vec3, _: Vec3| Some((28.0 - o.z, o.z < 1.0));
+        assert_eq!(hooks_at(from, point, then_else), None);
+        assert_eq!(super::GRAPPLE_HARDPOINT, m2_assets::name_hash("hp_grapple"));
+    }
+
+    #[test]
+    fn on_the_line_a_hook_overhead_holds_the_middle_clip() {
+        use m2_math::glam::Quat;
+        let mut smooth = m2_engine::grapple_aim::Smooth::default();
+        let chest = Vec3::new(0.0, 1.3, 0.0);
+        let b = line_blend(
+            [1, 2, 3, 4],
+            &mut smooth,
+            0.5,
+            ((chest, Quat::IDENTITY), chest + Vec3::Y * 20.0),
+            1.0 / 30.0,
+        );
+        // Straight up: square to both axes, so set B (mode 3) holds the
+        // clips three quarters in and plays the middle one alone.
+        assert_eq!(b.weights, [0.0, 1.0, 0.0]);
+        assert!((b.at - 0.75).abs() < 1e-5);
+        assert_eq!(b.layers[0], Some((4, 0.5, 0.75)));
+        // Off to her side the mix moves, after the first step by 12 a second.
+        let b = line_blend(
+            [1, 2, 3, 4],
+            &mut smooth,
+            0.5,
+            ((chest, Quat::IDENTITY), chest + Vec3::X * 20.0),
+            1.0 / 30.0,
+        );
+        assert!(b.weights[2] > 0.0 && b.weights[1] < 1.0);
     }
 
     #[test]

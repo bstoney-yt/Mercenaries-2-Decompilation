@@ -140,6 +140,7 @@ mod tests {
             let o = w.objects.get_mut(&1).unwrap();
             o.health = 0.0;
             o.alive = false;
+            w.life_changed();
         }
         assert_eq!(got(&host, call), [Value::Boolean(true)]);
         world.borrow_mut().outside = false;

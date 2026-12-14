@@ -44,6 +44,12 @@ pub enum Kind {
     /// The frame time stayed over its ceiling (or the frame rate under its
     /// floor) for a sustained stretch.
     FpsCliff,
+    /// A helicopter delivery let its load go late (not over its point) or
+    /// further from its point than the 360's release rule allows
+    /// (0x822AFA18: a careful drop within 2 m across; a careless one with
+    /// the helicopter within 30 m and the landing reckoned within 15 m).
+    /// m2-alpha's `delivery: ... lets go ...` lines. Always its own issue.
+    DeliveryMissed,
     /// The run went past its wall-clock limit and was stopped.
     Timeout,
     /// The run ended without the contract completed (and nothing above
@@ -52,7 +58,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Panic,
         Kind::Crash,
         Kind::Error,
@@ -62,6 +68,7 @@ impl Kind {
         Kind::ContractCancelled,
         Kind::Stuck,
         Kind::FpsCliff,
+        Kind::DeliveryMissed,
         Kind::Timeout,
         Kind::NotCompleted,
     ];
@@ -78,6 +85,7 @@ impl Kind {
             Kind::ContractCancelled => "contract-cancelled",
             Kind::Stuck => "stuck",
             Kind::FpsCliff => "fps-cliff",
+            Kind::DeliveryMissed => "delivery-missed",
             Kind::Timeout => "timeout",
             Kind::NotCompleted => "not-completed",
         }
@@ -196,6 +204,36 @@ fn autoplay_line(line: &str) -> Option<(f64, &str)> {
     let (num, after) = rest.split_once(' ')?;
     let t = num.parse::<f64>().ok()?;
     Some((t, after.strip_prefix("s: ")?))
+}
+
+/// A delivery's let-go line (`delivery: <pilot> lets go ...`) against
+/// the 360's release rule: `None` when it kept to it, else what it broke.
+/// The limits are the ones the line itself prints (m2-alpha's
+/// `CARELESS_REACH`, the careful 2 m).
+pub fn delivery_missed(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("delivery: ")?;
+    let (pilot, rest) = rest.split_once(" lets go ")?;
+    if rest.starts_with("late") {
+        return Some(format!(
+            "helicopter {pilot} let go late, not over its point"
+        ));
+    }
+    let number = |s: &str| s.split_whitespace().next()?.parse::<f64>().ok();
+    let across = number(rest.split(" m across from its point").next()?)?;
+    let over = |what: &str, d: f64, limit: f64| {
+        (d > limit).then(|| {
+            format!("helicopter {pilot} let go with {what} {d:.1} m across, limit {limit:.0}")
+        })
+    };
+    if rest.contains("(careful, limit 2)") {
+        return over("its load", across, 2.0);
+    }
+    let careless = between(rest, "(careless: helicopter ", ")")?;
+    let heli = number(careless)?;
+    let reach = number(between(careless, "limit ", ";")?)?;
+    let lands = number(between(careless, "landing reckoned ", " m")?)?;
+    let landing = number(careless.rsplit("limit ").next()?)?;
+    over("the helicopter", heli, reach).or_else(|| over("its reckoned landing", lands, landing))
 }
 
 /// `x, y, z]` at the start of `s`.
@@ -328,6 +366,8 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
     let mut retries: Vec<f64> = Vec::new();
     let mut continues = 0usize;
     let mut last_racing: Option<f64> = None;
+    // Deliveries let go out of the 360's rule (time, what).
+    let mut missed: Vec<(f64, String)> = Vec::new();
     for line in log.lines() {
         let line = line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix("autoplay: contract cancelled (") {
@@ -339,6 +379,10 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
         }
         if line.starts_with("autoplay: she takes Retry") {
             retries.push(clock);
+            continue;
+        }
+        if let Some(what) = delivery_missed(line) {
+            missed.push((clock, what));
             continue;
         }
         if line.starts_with("autoplay: she takes Continue") {
@@ -452,6 +496,17 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
             detail: format!(
                 "logged height {y:.0} m at {t:.0} s of play, under the floor {:.0} m",
                 th.floor_y
+            ),
+        });
+    }
+
+    if let Some((t, what)) = missed.first() {
+        failures.push(Failure {
+            kind: Kind::DeliveryMissed,
+            at: Some(*t),
+            detail: format!(
+                "{} delivery let-go(s) out of the 360's rule, first at {t:.0} s of play: {what}",
+                missed.len()
             ),
         });
     }
