@@ -7425,15 +7425,23 @@ fn strike_knot(watched: &[(u32, Vec3)], keep: &[Keep], here: Vec3) -> Option<(u3
                 <= CALL_FROM.1
     };
     let ours: Vec<&(u32, Vec3)> = watched.iter().filter(|(_, at)| inside(*at)).collect();
+    // What the scripts spawned themselves ([`m2_game::api::FIRST_SPAWNED`]
+    // on) counts first: the contract's own targets, among the island's
+    // placed things every script waits on (#1400's PmcCon018 checks: of
+    // 1,562 watched, the knots she chose were the island's, and her
+    // second strike took 2 of the contract's barrels).
+    let spawned = |g: u32| g >= m2_game::api::FIRST_SPAWNED;
     ours.iter()
         .map(|(g, at)| {
-            let n = ours
+            let near: Vec<_> = ours
                 .iter()
                 .filter(|(_, b)| b.distance(*at) <= KNOT_REACH)
-                .count();
-            (*g, *at, n)
+                .collect();
+            let theirs = near.iter().filter(|(h, _)| spawned(*h)).count();
+            (*g, *at, near.len(), theirs)
         })
-        .max_by(|a, b| a.2.cmp(&b.2).then(b.0.cmp(&a.0)))
+        .max_by(|a, b| a.3.cmp(&b.3).then(a.2.cmp(&b.2)).then(b.0.cmp(&a.0)))
+        .map(|(g, at, n, _)| (g, at, n))
 }
 
 /// Seconds she leaves the menu shut after calling one of the scripts'
@@ -8973,6 +8981,17 @@ mod tests {
         assert!(g == 1 || g == 2);
         assert_eq!(n, 2);
         assert_eq!(strike_knot(&out[2..], &[roof], Vec3::ZERO), None);
+        // Of two knots, the one of what the scripts spawned, though
+        // smaller.
+        let s = m2_game::api::FIRST_SPAWNED;
+        let mixed = [
+            (1, at(0.0, 0.0)),
+            (2, at(1.0, 0.0)),
+            (3, at(2.0, 0.0)),
+            (s, at(300.0, 0.0)),
+            (s + 1, at(301.0, 0.0)),
+        ];
+        assert_eq!(strike_knot(&mixed, &[], Vec3::ZERO).map(|k| k.2), Some(2));
     }
 
     /// PmcCon034's 11-27 check: 3 m from her spot, the statue in her
