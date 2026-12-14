@@ -6873,10 +6873,20 @@ fn mission_for_screenshot(
                                 accepting = Some(id);
                                 link.hud_choice(d.seq, n);
                             }
-                            None => eprintln!(
-                                "accept: the box {:?} ({}) of {:?} offers no contract on offer",
-                                d.text, d.method, d.options
-                            ),
+                            None => match mission::exit_pick(&d) {
+                                // Nothing to take here: out, by its Exit.
+                                Some(n) => {
+                                    eprintln!(
+                                        "accept: the box {:?} ({}) of {:?} offers no contract on offer: she picks {n}, its Exit",
+                                        d.text, d.method, d.options
+                                    );
+                                    link.hud_choice(d.seq, n);
+                                }
+                                None => eprintln!(
+                                    "accept: the box {:?} ({}) of {:?} offers no contract on offer",
+                                    d.text, d.method, d.options
+                                ),
+                            },
                         }
                     }
                 }
