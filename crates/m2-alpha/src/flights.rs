@@ -1224,6 +1224,7 @@ impl Flights {
                 below: f.at.y - under,
                 under: true,
                 velocity: Vec3::ZERO,
+                mass: self.load_mass(l, vehicles),
             }
         });
         let id = match f.body {
@@ -1317,12 +1318,31 @@ impl Flights {
             _ => {
                 let (stick, gone) =
                     pilot.deliver(f.to, f.drop, f.careless, half_wide, size, &mut sight, dt);
-                // Every 5 s on its way: where it is against its point, for
+                // Every 5 s on its way, every second within 80 m: where it
+                // is against its point and what its sweep meets, for
                 // reading a delivery that doesn't arrive.
+                let every = if (f.to - f.at).with_y(0.0).length() < 80.0 {
+                    1.0
+                } else {
+                    5.0
+                };
                 if f.phase == Phase::Inbound
-                    && (f.clock / 5.0).floor() != ((f.clock - dt) / 5.0).floor()
+                    && (f.clock / every).floor() != ((f.clock - dt) / every).floor()
                 {
                     let load = pilot.load;
+                    let met = pilot.swept.map(|(o, turn, half, way, max, made)| {
+                        let what = physics
+                            .cast_box_pilot_met(o, turn, half, way, max, Some(id))
+                            .map_or("nothing".to_owned(), |(t, w)| format!("{w} at {t:.1} m"));
+                        format!("swept {max:.1} m, made {made:.2}: {what}")
+                    });
+                    eprintln!(
+                        "delivery: {} sweep {}, blocked {:.2}, steer climb {:.2}",
+                        f.pilot,
+                        met.as_deref().unwrap_or("none"),
+                        pilot.blocked,
+                        pilot.steer_climb
+                    );
                     eprintln!(
                         "delivery: {} at {:.1} {:.1} s in, v {:.1}, {:.1} m across from {:.1}; load {:?} ({:.1} across), clearance {:.1}, careless {}, stick {:?}",
                         f.pilot,
@@ -1344,6 +1364,30 @@ impl Flights {
                         eprintln!(
                             "delivery: {} lets go late, its pilot not over the point",
                             f.pilot
+                        );
+                    }
+                    // How far across from its point the load goes, by the
+                    // 360's limits for its kind of drop (0x822AFA18): read
+                    // by the nightly's delivery detector.
+                    let across = pilot
+                        .load
+                        .map_or(f32::NAN, |l| (f.to - l.at).with_y(0.0).length());
+                    if f.careless {
+                        let (reach, landing) = m2_engine::heli_pilot::CARELESS_REACH;
+                        let lands = pilot.load.map_or(f32::NAN, |l| {
+                            (f.to - m2_engine::heli_pilot::careless_landing(l, f.to))
+                                .with_y(0.0)
+                                .length()
+                        });
+                        eprintln!(
+                            "delivery: {} lets go {across:.1} m across from its point (careless: helicopter {:.1} m across, limit {reach:.0}; landing reckoned {lands:.1} m across, limit {landing:.0})",
+                            f.pilot,
+                            (f.to - f.at).with_y(0.0).length(),
+                        );
+                    } else {
+                        eprintln!(
+                            "delivery: {} lets go {across:.1} m across from its point (careful, limit 2)",
+                            f.pilot,
                         );
                     }
                     f.released = true;
@@ -1774,6 +1818,18 @@ impl Flights {
     }
 
     /// A load's box (model space), if its model has loaded.
+    /// Load `l`'s mass, kg: a vehicle's, or a crate's template weight
+    /// (none known: 0, its pilot's sticks scaled as for the lightest).
+    fn load_mass(&self, l: &Load, vehicles: &[ParkedVehicle]) -> f32 {
+        match l.model {
+            Some(_) => l.weight.map_or(0.0, |(kg, _)| kg),
+            None => vehicles
+                .iter()
+                .find(|v| v.guid == Some(l.guid))
+                .map_or(0.0, |v| v.spec.mass),
+        }
+    }
+
     fn load_box(&self, l: &Load, vehicles: &[ParkedVehicle]) -> Option<(Vec3, Vec3)> {
         match l.model {
             Some(m) => self.models.get(&m)?.as_ref().map(|m| m.gpu.bounds),

@@ -66,6 +66,7 @@ tooling heuristic, changeable by option):
 | `stuck` | no objective or mission-state change for 600 s of play; checked live each minute, and the run stopped |
 | `fell-through` | autoplay's own `fell through` line, her position not a number, or a logged height under -150 m |
 | `fps-cliff` | 3 `pace:` lines in a row over 50 ms a tick (offscreen; healthy is about 10) or under 15 fps (windowed) |
+| `delivery-missed` | a helicopter delivery `lets go late`, or lets go out of the 360's release rule its `lets go` line prints (careful: load within 2 m across; careless: helicopter within 30 m, reckoned landing within 15 m) |
 | `timeout` | past the 2700 s wall limit: the process is stopped |
 | `not-completed` | ended without the contract completed, nothing above explaining it |
 
@@ -73,7 +74,8 @@ One cause stands for the others it explains: a `panic`, `hang`,
 `contract-cancelled`, `retry-failed` or `stuck` run files no
 `not-completed` issue as well, and a stuck stretch that began after the
 contract was cancelled files under the cancel, not as `stuck`. An
-`fps-cliff` always files its own. A cancel in a run that still completes
+`fps-cliff` or `delivery-missed` always files its own, even in a run
+that completes. A cancel in a run that still completes
 (a Retry that worked) is not a failure.
 
 **GPU yield.** The runner holds `C:\Claude\scratch\gpu.lock` (JSON: pid,

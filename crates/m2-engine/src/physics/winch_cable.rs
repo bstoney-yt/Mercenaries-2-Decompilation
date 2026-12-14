@@ -34,8 +34,19 @@ use super::*;
 
 /// Half a link (+0x150).
 pub const HALF_LINK: f32 = 0.08;
-/// A link's mass (0x820F98C8).
-pub const LINK_MASS: f32 = 102_400.0;
+/// A link's mass, kg.
+///
+/// From the 360 code: paying out (0x821962B8) builds each link's mass
+/// properties from 102,400 (0x820F98C8) by the inertia computer
+/// (0x8268C748), sets that inertia on its motion (+0x1C, 0x82629DC0),
+/// then sets its mass to 320 (0x82B7D818, the motion's +0x0C setter
+/// through 0x82629D80); the hook link's body info takes 320 too. The
+/// 102,400 makes a link hard to turn, not heavy. The port weighed each
+/// link 102,400 kg: seven links out dragged any helicopter down (a
+/// delivery sank to the ground where it started, VzaCon001).
+pub const LINK_MASS: f32 = 320.0;
+/// The mass a link's inertia is worked out for, kg (0x820F98C8).
+pub const LINK_INERTIA_MASS: f32 = 102_400.0;
 /// A link's radius unless the hardpoint says otherwise.
 pub const LINK_RADIUS: f32 = 0.3;
 /// Links out before cargo may be taken (0x82195E58).
@@ -110,7 +121,21 @@ impl Physics {
         for c in self.cables.iter().flatten().filter(|c| c.heli == heli) {
             out.extend(c.links.iter().copied());
             if let Some(j) = c.cargo.and_then(|[a, _]| self.world.impulse_joints.get(a)) {
-                out.push(j.body1());
+                let cargo = j.body1();
+                out.push(cargo);
+                // A vehicle hangs whole: its turret and gun bodies too (the
+                // 360 puts all of the cargo in the cargo's group,
+                // 0x82195E58).
+                if let Some(v) = self
+                    .vehicles
+                    .iter()
+                    .flatten()
+                    .find(|v| v.controller.chassis == cargo)
+                    && let Some(h) = &v.hinge
+                {
+                    out.push(h.body);
+                    out.extend(h.gun.as_ref().map(|g| g.body));
+                }
             }
         }
         out
@@ -129,14 +154,22 @@ impl Physics {
             let at = vec3(b.position().translation) + turn * c.winch;
             let (radius, mass, heli, winch) = (c.radius, c.mass, c.heli, c.winch);
             let (below, old_top) = (c.links.last().copied(), c.top);
+            // Its mass, and the inertia of a ball of the mass its inertia
+            // is worked out for (0x821962B8: 102,400 to 320).
+            let turning = 0.4 * mass * (LINK_INERTIA_MASS / LINK_MASS) * radius * radius;
             let body = self.world.insert_body(
-                r::RigidBodyBuilder::dynamic().translation(vector(at - Vec3::Y * HALF_LINK)),
+                r::RigidBodyBuilder::dynamic()
+                    .translation(vector(at - Vec3::Y * HALF_LINK))
+                    .additional_mass_properties(r::MassProperties::new(
+                        vector(Vec3::ZERO),
+                        mass,
+                        vector(Vec3::splat(turning)),
+                    )),
             );
-            let volume = 4.0 / 3.0 * std::f32::consts::PI * radius.powi(3);
             insert_collider(
                 &mut self.world,
                 r::ColliderBuilder::ball(radius)
-                    .density(mass / volume)
+                    .density(0.0)
                     .collision_groups(r::InteractionGroups::new(
                         RUBBLE,
                         r::Group::ALL
@@ -198,6 +231,20 @@ impl Physics {
     /// Links out.
     pub fn cable_links(&self, id: CableId) -> usize {
         self.cable(id).map_or(0, |c| c.links.len())
+    }
+
+    /// The colliders of the links of every cable hung from one of
+    /// `helis` (bodies; [`HavokFriction`]'s one-way ground).
+    pub(super) fn cable_link_colliders(
+        &self,
+        helis: &[r::RigidBodyHandle],
+    ) -> Vec<r::ColliderHandle> {
+        (self.cables.iter().flatten())
+            .filter(|c| helis.contains(&c.heli))
+            .flat_map(|c| &c.links)
+            .filter_map(|&h| self.world.bodies.get(h))
+            .flat_map(|b| b.colliders().iter().copied())
+            .collect()
     }
 
     /// Where the hook is: link 0 (0x82196238).
@@ -408,6 +455,43 @@ mod tests {
             "{under} {lo}"
         );
         assert_eq!(p.cargo_hang_point(VehicleId(5), Vec3::ZERO), None);
+    }
+
+    // Seven links out weigh 7 x 320 kg, not 7 x 102,400 (0x821962B8).
+    #[test]
+    fn a_cable_weighs_its_links_320_kg_each() {
+        let (mut p, heli) = heli_over_ground();
+        let c = p
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, LINK_MASS)
+            .unwrap();
+        p.cable_pay_out(c, MIN_LINKS_TO_HOOK);
+        p.step(1.0 / 60.0);
+        let links = &p.cable(c).unwrap().links;
+        assert_eq!(links.len(), MIN_LINKS_TO_HOOK);
+        let kg: f32 = links
+            .iter()
+            .map(|&b| p.world.bodies.get(b).unwrap().mass())
+            .sum();
+        assert!((kg - 7.0 * 320.0).abs() < 1.0, "{kg}");
+    }
+
+    // The pilot's sweep meets the ground (the path mask, 0x822D3CB0);
+    // the old sweep, kept for others, passes it.
+    #[test]
+    fn a_pilots_sweep_meets_the_ground() {
+        let (mut p, heli) = heli_over_ground();
+        p.step(1.0 / 60.0);
+        let down = Vec3::new(0.0, -1.0, 1.0).normalize();
+        let from = Vec3::new(0.0, 10.0, 50.0);
+        let half = Vec3::splat(1.0);
+        assert!(
+            p.cast_box_pilot(from, Quat::IDENTITY, half, down, 40.0, Some(heli))
+                .is_some()
+        );
+        assert_eq!(
+            p.cast_box(from, Quat::IDENTITY, half, down, 40.0, Some(heli)),
+            None
+        );
     }
 
     #[test]

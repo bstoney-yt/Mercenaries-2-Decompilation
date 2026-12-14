@@ -1252,3 +1252,54 @@ mod slots {
         assert_eq!(o.slot, None);
     }
 }
+
+#[test]
+fn deliveries_let_go_out_of_the_360s_rule_are_hard_failures() {
+    use crate::detect::delivery_missed;
+    let careless = |heli: f64, lands: f64| {
+        format!(
+            "delivery: 7 lets go 10.4 m across from its point (careless: helicopter {heli:.1} m across, limit 30; landing reckoned {lands:.1} m across, limit 15)"
+        )
+    };
+    // Kept to the rule: none.
+    assert_eq!(delivery_missed(&careless(12.0, 9.0)), None);
+    assert_eq!(
+        delivery_missed("delivery: 7 lets go 1.3 m across from its point (careful, limit 2)"),
+        None
+    );
+    assert_eq!(
+        delivery_missed(
+            "delivery: 7 lets go of 9 (a vehicle) at [1.0, 2.0, 3.0], 0.5 m over the drop point [1.0, 2.0, 3.0]"
+        ),
+        None
+    );
+    // Out of it, or late.
+    assert!(delivery_missed(&careless(31.0, 9.0)).is_some());
+    assert!(delivery_missed(&careless(12.0, 16.0)).is_some());
+    assert!(
+        delivery_missed("delivery: 7 lets go 58.9 m across from its point (careful, limit 2)")
+            .unwrap()
+            .contains("58.9 m across, limit 2")
+    );
+    assert!(delivery_missed("delivery: 7 lets go late, its pilot not over the point").is_some());
+
+    // In a run that completes, a late let-go still fails it, on its own.
+    let log = passing_log().replace(
+        "autoplay: contract 1",
+        "delivery: 7 lets go late, its pilot not over the point\ndelivery: 7 lets go 58.9 m across from its point (careful, limit 2)\nautoplay: contract 1",
+    );
+    let a = analyse(&log, &clean(), &th());
+    assert_eq!(kinds(&a.failures), vec![Kind::DeliveryMissed]);
+    assert_eq!(issue_kinds(&a.failures), vec![Kind::DeliveryMissed]);
+    assert!(
+        a.failures[0].detail.starts_with("2 delivery let-go(s)"),
+        "{}",
+        a.failures[0].detail
+    );
+    // One within the rule passes.
+    let log = passing_log().replace(
+        "autoplay: contract 1",
+        &format!("{}\nautoplay: contract 1", careless(12.0, 9.0)),
+    );
+    assert_eq!(analyse(&log, &clean(), &th()).failures, vec![]);
+}
