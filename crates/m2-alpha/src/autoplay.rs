@@ -2677,6 +2677,14 @@ impl Autoplay {
                         && !sunk
                         && !self.left_lying.contains(&p.key())
                         && wanted(templates, &game.combat, p)
+                        // Nor what lies under the ground (PmcCon004 on
+                        // 66b0def7: a pickup 29 m down, and her hop to it
+                        // put her under the world).
+                        && !game
+                            .scene
+                            .world
+                            .as_ref()
+                            .is_some_and(|w| buried(&w.physics, p.at))
                 })
                 .map(|p| (p.key(), p.at.distance(here)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -6629,6 +6637,19 @@ fn visible_part(game: &Game, g: u32, at: Vec3, eye: Vec3) -> Option<Vec3> {
 
 /// Points of target `g` (a vehicle or a prop, standing at `at`) a shot may
 /// be aimed at: `at`, then its box's middle, sides and top.
+/// Whether `at` lies under the ground: nothing below it, and the ground
+/// over it more than [`UNDER`] up (the test she is put back up by when
+/// she has fallen through).
+fn buried(physics: &Physics, at: Vec3) -> bool {
+    if physics.cast_ray(at + Vec3::Y, Vec3::NEG_Y, 300.0).is_some() {
+        return false;
+    }
+    let top = Vec3::new(at.x, at.y + 300.0, at.z);
+    physics
+        .cast_ray(top, Vec3::NEG_Y, 600.0)
+        .is_some_and(|(t, _)| at.y < top.y - t - UNDER)
+}
+
 /// The middle of vehicle `i`'s nearest living rider whose seat keeps
 /// their body in the world (`bIsRiderVulnerable`), where her rounds
 /// strike them ([`m2_engine::weapons::seated_capsule`]).
@@ -8332,6 +8353,19 @@ mod tests {
     // A loose body standing over her floor is in her way; one no higher
     // than her floor is ground under her, and one wider than a batch of
     // buildings is not kept out of.
+    // PmcCon004 on 66b0def7: a pickup lying 29 m under the ground was her
+    // goal, and her hop to it put her under the world. One on the ground or
+    // just under its face is still to be taken.
+    #[test]
+    fn a_pickup_under_the_ground_is_buried() {
+        let physics = crate::npc::tests::ground();
+        assert!(buried(&physics, Vec3::new(0.0, -29.0, 0.0)));
+        assert!(!buried(&physics, Vec3::new(0.0, 0.2, 0.0)));
+        assert!(!buried(&physics, Vec3::new(0.0, -1.0, 0.0)));
+        // Off the ground's edge: nothing over it either.
+        assert!(!buried(&physics, Vec3::new(500.0, -29.0, 0.0)));
+    }
+
     #[test]
     fn loose_bodies_in_the_way() {
         let floor = -15.1;
