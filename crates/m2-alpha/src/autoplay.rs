@@ -3779,7 +3779,7 @@ impl Autoplay {
                     };
                     if keep
                         && (hi - lo).max_element() < AVOID_LARGEST
-                        && !self.avoid.contains(&(lo, hi))
+                        && !avoided(&self.avoid, lo, hi)
                     {
                         eprintln!(
                             "autoplay {:.1} s: keeping out of {} ({lo:.0} to {hi:.0}) from now on",
@@ -3915,7 +3915,7 @@ impl Autoplay {
                     );
                     if matches!(key, Some(k) if !matches!(k, StaticKey::Cell(_)))
                         && (hi - lo).max_element() < AVOID_LARGEST
-                        && !self.avoid.contains(&(lo, hi))
+                        && !avoided(&self.avoid, lo, hi)
                     {
                         eprintln!(
                             "autoplay {:.1} s: keeping out of {} ({lo:.0} to {hi:.0}) from now on",
@@ -5605,7 +5605,7 @@ impl Autoplay {
         // stalled wedged on them, 2 of 4 wheels down, and lost the race).
         if let Some(o) = rock
             && let Some((lo, hi)) = keep_off_box(&o, Vec2::new(at.x, at.z))
-            && !self.avoid.contains(&(lo, hi))
+            && !avoided(&self.avoid, lo, hi)
         {
             eprintln!(
                 "autoplay {:.1} s: keeping out of what stands ahead ({lo:.0} to {hi:.0}) from now on",
@@ -6885,6 +6885,18 @@ fn solid_ahead(
 
 /// The ground box ([`AVOID_ROOM`] round it) of what a sweep met, to be
 /// kept out of: not one wider than [`AVOID_LARGEST`] (a building's
+/// Whether the box `lo`..`hi` is already kept out of: its middle lies in
+/// one of `avoid`'s. The same thing seen again a tick on comes out a
+/// fraction of a metre different (OilCon005 on 66b0def7: one box at
+/// [1809, 410]..[1822, 423] added 1,034 times over the race, each time
+/// her way thrown away and planned again, until the race was lost).
+fn avoided(avoid: &[(Vec2, Vec2)], lo: Vec2, hi: Vec2) -> bool {
+    let mid = (lo + hi) * 0.5;
+    avoid
+        .iter()
+        .any(|&(a, b)| mid.cmpge(a).all() && mid.cmple(b).all())
+}
+
 /// batch), nor one standing where she is going (`goal`).
 fn keep_off_box(o: &m2_engine::path_search::Obstacle, goal: Vec2) -> Option<(Vec2, Vec2)> {
     let (at, turn) = o.pose;
@@ -8332,6 +8344,24 @@ mod tests {
     // A loose body standing over her floor is in her way; one no higher
     // than her floor is ground under her, and one wider than a batch of
     // buildings is not kept out of.
+    // OilCon005 on 66b0def7: the boulder seen again a tick on, its box a
+    // fraction of a metre off, is already kept out of; another isn't.
+    #[test]
+    fn an_obstacle_seen_again_is_avoided_once() {
+        let avoid = [(Vec2::new(1809.0, 410.0), Vec2::new(1822.0, 423.0))];
+        assert!(avoided(
+            &avoid,
+            Vec2::new(1808.4, 410.2),
+            Vec2::new(1822.1, 423.3)
+        ));
+        assert!(!avoided(
+            &avoid,
+            Vec2::new(1840.0, 410.0),
+            Vec2::new(1850.0, 420.0)
+        ));
+        assert!(!avoided(&[], Vec2::ZERO, Vec2::ONE));
+    }
+
     #[test]
     fn loose_bodies_in_the_way() {
         let floor = -15.1;
