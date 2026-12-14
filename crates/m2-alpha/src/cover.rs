@@ -21,20 +21,25 @@
 //!   `0x8220D848`; a save's load, `0x82464830`, calls it too) pushes the
 //!   start state, whose enter (`0x82211AC0`) puts up the
 //!   `loadingscreen_standalone` movie (`0x82370208`) and whose update
-//!   (`0x82211C48`) pushes Loading (`0x96FB0F27`). Loading's enter
+//!   (`0x82211C48`) pushes Loading (`0x96FB0F27`; enter `0x8220E828`,
+//!   exit `0x8220E950`, update `0x8220EAA0`). The quiet-tick wait the
+//!   cover follows is the state `0x6D19FA15` (name not yet matched; the
+//!   state list at `0x82216750` gives it these handlers). Its enter
 //!   (`0x8220FB70`) raises the GUI's loading flag (`0x82370180(gui, 1, 2)`)
 //!   and holds every live player (`0x8243A7E0(player, 1)`: a hold object
-//!   at player `+0x190`). Loading's update (`0x8220FEC8`) counts ticks in a
+//!   at player `+0x190`). Its update (`0x8220FEC8`) counts ticks in a
 //!   row with nothing changed (no player's streaming focus moved, no
-//!   unread events for Loading on the event bus `0x835A7A10`, the
+//!   unread events for it on the event bus `0x835A7A10`, the
 //!   hibernation change count `0x82DC2EF4` 0, and the resource manager's
 //!   pending and in-flight read counts, `+0x814` and `+0x824`, both 0; see
 //!   `docs/fidelity/streaming.md`); any other tick sets the count back to 0. Once it reaches 10
 //!   ([`QUIET_TICKS`]) it lets the players go (`0x8243A7E0(player, 0)`)
-//!   and pushes WaitForStreaming (`0x7E289119`), whose update
-//!   (`0x8220F8B8`) counts its ticks and its time and pushes InGame
-//!   (`0x57B5E35A`) once the count passes 10 ([`STREAM_TICKS`]) or the
-//!   time passes `*0x82B7CBA4` = 30.0 s ([`STREAM_CAP`]). So the players
+//!   and asks for WaitForStreaming (`0x7E289119`; enter `0x8220EE80`,
+//!   exit `0x8220EFD8`, update `0x8220F0D0`), which asks for InGame
+//!   (`0x57B5E35A`) after 10 quiet frames ([`STREAM_TICKS`]) or once
+//!   its time passes `*0x82B7CBA4` = 30.0 s ([`STREAM_CAP`]). The same
+//!   10-tick / 30 s rule is in the update (`0x8220F8B8`) of state
+//!   `0x53056C27` (name not yet matched). So the players
 //!   are let go, and fall and settle, for those last ticks while the
 //!   screen is still up.
 //! - From samples: the loading movie, its wipe back (`fadeOut`) when it
@@ -44,7 +49,7 @@
 //!   loading near her ([`crate::game::Game::streaming_busy`]), the
 //!   scripts running and her standing; a move of hers by the scripts
 //!   ([`crate::game::Game::placements`]) is a change (the 360's moved
-//!   streaming focus), and starts Loading's count again.
+//!   streaming focus), and starts the wait's count again.
 //! - Invented: waiting for the listed pipelines to be built
 //!   ([`crate::warmup::pending`]) before the cover drops; waiting up to
 //!   [`PLACE_WAIT`] for the scripts to put her at her start (then she is
@@ -56,11 +61,13 @@
 //!   black into the intro movie; the [`CAP`] past which the cover gives
 //!   up waiting for her or the pipelines.
 
-/// Loading's ticks in a row with nothing changed before it lets the
-/// players go (from the 360 code: `0x8220FEC8`, `9 < count`).
+/// State `0x6D19FA15`'s ticks in a row with nothing changed before it
+/// lets the players go (from the 360 code: `0x8220FEC8`, `9 < count`).
 pub const QUIET_TICKS: u32 = 10;
 /// WaitForStreaming's ticks: InGame comes on the tick its count passes
-/// this (from the 360 code: `0x8220F8B8`, `10 < count`).
+/// this (from the 360 code: `10 < count` in state `0x53056C27`'s update
+/// `0x8220F8B8`; WaitForStreaming's update `0x8220F0D0` also waits 10
+/// frames, see `docs/fidelity/game-flow.md`).
 pub const STREAM_TICKS: u32 = 10;
 /// WaitForStreaming's time limit, seconds (from the 360 code:
 /// `*0x82B7CBA4` = 30.0).

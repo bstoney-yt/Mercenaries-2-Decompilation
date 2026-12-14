@@ -17,6 +17,11 @@
 .EXAMPLE
   .\register-runner-task.ps1               # register and start now
   .\register-runner-task.ps1 -Unregister   # stop the runner and remove the task
+
+.EXAMPLE
+  # The second instance (game checks only), already configured in C:\actions-runner-2:
+  .\register-runner-task.ps1 -TaskName 'M2 Actions runner 2' -RunnerHome C:\actions-runner-2 `
+      -Service actions.runner.bstoney-yt-Mercenaries-2-Decompilation.mercs2-dev-2
 #>
 [CmdletBinding()]
 param(
@@ -46,8 +51,11 @@ $svc = Get-Service $Service -ErrorAction SilentlyContinue
 if ($svc -and $svc.Status -eq 'Running') {
     throw "the runner service $Service is running; stop it first (admin): Stop-Service $Service; Set-Service $Service -StartupType Manual"
 }
-if (Get-Process Runner.Listener -ErrorAction SilentlyContinue) {
-    throw 'a runner (Runner.Listener) is already running; nothing changed'
+function Get-Listener {
+    Get-Process Runner.Listener -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$RunnerHome\bin\*" }
+}
+if (Get-Listener) {
+    throw "this runner ($RunnerHome Runner.Listener) is already running; nothing changed"
 }
 New-Item -ItemType Directory -Force (Join-Path $RunnerHome '_diag') | Out-Null
 
@@ -62,11 +70,11 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) 
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
     -Principal $principal -Force `
-    -Description 'Mercenaries 2 Rust port: the mercs2-dev GitHub Actions runner in the desktop session (tools/game-check).' |
+    -Description "Mercenaries 2 Rust port: the GitHub Actions runner in $RunnerHome, in the desktop session (tools/game-check)." |
     Out-Null
 Start-ScheduledTask -TaskName $TaskName
 Start-Sleep -Seconds 15
-if (Get-Process Runner.Listener -ErrorAction SilentlyContinue) {
+if (Get-Listener) {
     Write-Output "registered and started '$TaskName'; log: $log"
 } else {
     Write-Output "registered '$TaskName', but no Runner.Listener is up yet; see $log"

@@ -206,10 +206,15 @@ translation status (see [symbols/README.md](symbols/README.md)).
 
 ## Contributing
 
-**Help find the rest of the game's functions.** Most of the 360 program's gameplay is
-still unmapped. [docs/CONTRIBUTING-RE.md](docs/CONTRIBUTING-RE.md) lists each system's
-status and known entry points, and shows how to send in a finding (an address, what it
-does and your evidence) with the *Function finding* issue template. No Rust needed.
+**Help replace the remaining guesses.** Mapping the 360 program is done: every
+gameplay, engine and audio function the single-player game uses has a name (11,229 of
+12,581, 89%; the rest is co-op and online code the port skips). The work now is porting,
+and the most useful help is evidence for the values that are still invented, listed under
+"Still invented" in [docs/fidelity/GAPS.md](docs/fidelity/GAPS.md), and measurements
+from footage of the original (speeds, distances, timings) to check the port against.
+[docs/CONTRIBUTING-RE.md](docs/CONTRIBUTING-RE.md) lists each system's status and what's
+still open, and shows how to send in a finding with the *Function finding* issue
+template. No Rust needed.
 
 - [docs/conventions.md](docs/conventions.md) is binding: `#[repr(C)]` for binary
   layouts, unknown fields named by offset, raw FFI only in `m2-sys`.

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use m2_assets::model::MODEL_TYPE;
 use m2_assets::texture::{BODY, INFO, PixelFormat};
+use m2_assets::wad::NO_BLOCK;
 use m2_assets::{
     BlockContents, Model, ModelError, Texture, TextureError, Ucfx, WadArchive, WadError,
 };
@@ -164,6 +165,17 @@ fn block_tier(path: &str) -> Option<usize> {
     Some(path[at + 2..].chars().next()?.to_digit(10)? as usize)
 }
 
+/// An asset's blocks at quality `level` (0 finest to 3 coarsest), from its
+/// ASET record's level-0 to level-2 blocks (`alt`, [`NO_BLOCK`] for none)
+/// and its level-3 `block`: that level's and every coarser one's.
+fn level_blocks(alt: [u16; 3], block: u16, level: u8) -> impl Iterator<Item = u16> {
+    alt.into_iter()
+        .enumerate()
+        .filter(move |&(l, b)| l >= usize::from(level) && b != NO_BLOCK)
+        .map(|(_, b)| b)
+        .chain(std::iter::once(block))
+}
+
 /// Reads assets from one archive, caching decoded blocks.
 #[derive(Debug)]
 pub struct AssetSource<R> {
@@ -278,10 +290,46 @@ impl<R: Read + Seek> AssetSource<R> {
         Ok(out)
     }
 
+    /// The blocks the 360 holds for asset `hash` asked for at quality
+    /// `level` (0 finest to 3 coarsest): its block of that level and of every
+    /// coarser one it has. From the 360 code: an ASET record's four block
+    /// indices are its blocks for levels 0 to 3 (`Archive_MakeReadReq`
+    /// 0x828486B0), and a model's parts follow its level
+    /// (`ResParts_SetLevel` 0x8256E970); a request at a level keeps the
+    /// coarser ones (the manager's level references, `Res_AddLevelRef`
+    /// 0x82847D98).
+    fn blocks_at(&self, hash: u32, level: u8) -> Vec<usize> {
+        let mut blocks: Vec<usize> = self
+            .wad
+            .index()
+            .assets_by_hash(hash)
+            .flat_map(|a| level_blocks(a.alt_blocks, a.block, level))
+            .map(usize::from)
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks
+    }
+
     /// Model `hash` with all its streamed geometry.
     pub fn model(&mut self, hash: u32) -> Result<ModelData, AssetError> {
+        let blocks = self.blocks_of(hash);
+        self.model_from(hash, blocks)
+    }
+
+    /// Model `hash` as the 360 has it at quality `level` (0 finest to 3
+    /// coarsest): the streamed geometry in its blocks of that level and the
+    /// coarser ones ([`population::quality_level`](crate::population::quality_level)
+    /// gives the level an object's distance asks for). Level 0 is the
+    /// whole model, as [`model`](Self::model).
+    pub fn model_at(&mut self, hash: u32, level: u8) -> Result<ModelData, AssetError> {
+        let blocks = self.blocks_at(hash, level);
+        self.model_from(hash, blocks)
+    }
+
+    fn model_from(&mut self, hash: u32, blocks: Vec<usize>) -> Result<ModelData, AssetError> {
         let (mut base, mut chunks) = (None, Vec::new());
-        for b in self.blocks_of(hash) {
+        for b in blocks {
             let decoded = self.block(b)?;
             for (e, data) in BlockContents::parse(&decoded)?.iter() {
                 if e.type_hash == MODEL_TYPE && e.name_hash == hash {
@@ -309,9 +357,37 @@ impl<R: Read + Seek> AssetSource<R> {
     /// than `max_width` and going down to 1x1. Uses the streamed tiers when
     /// they are present and the resident mips otherwise.
     pub fn texture(&mut self, hash: u32, max_width: u32) -> Result<DecodedTexture, AssetError> {
+        let blocks = self.blocks_of(hash);
+        self.texture_from(hash, max_width, blocks, None)
+    }
+
+    /// Texture `hash` as the 360 holds it at quality `level` (0 finest to 3
+    /// coarsest), decoded as [`texture`](Self::texture) does: the streamed
+    /// tiers in its blocks of that level and the coarser ones, and its
+    /// resident mips. From the 360 code, as for [`model_at`](Self::model_at):
+    /// a texture's ASET record's four blocks are its levels'
+    /// (`Archive_MakeReadReq` 0x828486B0), and a request at a level holds
+    /// the coarser ones. Level 3 is the resident mips alone.
+    pub fn texture_at(
+        &mut self,
+        hash: u32,
+        max_width: u32,
+        level: u8,
+    ) -> Result<DecodedTexture, AssetError> {
+        let blocks = self.blocks_at(hash, level);
+        self.texture_from(hash, max_width, blocks, Some(level))
+    }
+
+    fn texture_from(
+        &mut self,
+        hash: u32,
+        max_width: u32,
+        blocks: Vec<usize>,
+        level: Option<u8>,
+    ) -> Result<DecodedTexture, AssetError> {
         let mut base = None;
         let mut tiers: [Option<Vec<u8>>; 3] = Default::default();
-        for b in self.blocks_of(hash) {
+        for b in blocks {
             let tier = block_tier(&self.wad.index().blocks()[b].path);
             let decoded = self.block(b)?;
             for (e, data) in BlockContents::parse(&decoded)?.iter() {
@@ -339,14 +415,19 @@ impl<R: Read + Seek> AssetSource<R> {
             format,
             PixelFormat::Dxt3 | PixelFormat::Dxt5 | PixelFormat::A8R8G8B8
         );
-        let chain = tex.assemble([
+        let chunks = [
             tiers[0].as_deref(),
             tiers[1].as_deref(),
             tiers[2].as_deref(),
-        ]);
-        let all = match &chain {
-            Ok(c) => tex.chain_mips(c).map_err(err)?,
-            Err(_) => tex.resident_mips(),
+        ];
+        // The whole chain, read whole; at a level, the tiers from it on.
+        let chain = level.is_none().then(|| tex.assemble(chunks).ok()).flatten();
+        let all = match (level, &chain) {
+            (Some(level), _) => tex
+                .level_mips(usize::from(level), chunks)
+                .unwrap_or_else(|_| tex.resident_mips()),
+            (None, Some(c)) => tex.chain_mips(c).map_err(err)?,
+            (None, None) => tex.resident_mips(),
         };
         let mut mips = Vec::new();
         let mut size: Option<(u32, u32)> = None;
@@ -417,6 +498,19 @@ mod tests {
     }
 
     use super::*;
+
+    /// A level reads its own block and the coarser ones, skipping levels
+    /// the asset has no block at; level 3 is the one block every asset has.
+    #[test]
+    fn a_level_reads_its_block_and_the_coarser_ones() {
+        let at = |alt, l| level_blocks(alt, 9, l).collect::<Vec<_>>();
+        assert_eq!(at([1, 2, 3], 0), [1, 2, 3, 9]);
+        assert_eq!(at([1, 2, 3], 1), [2, 3, 9]);
+        assert_eq!(at([1, 2, 3], 2), [3, 9]);
+        assert_eq!(at([1, 2, 3], 3), [9]);
+        assert_eq!(at([NO_BLOCK, 2, NO_BLOCK], 0), [2, 9]);
+        assert_eq!(at([NO_BLOCK; 3], 0), [9]);
+    }
 
     #[test]
     fn tiers_from_block_paths() {
