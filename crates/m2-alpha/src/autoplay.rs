@@ -5492,6 +5492,50 @@ impl Autoplay {
                     ..Intent::default()
                 };
             }
+            // Her way in among what the key would take from here, by the
+            // game's own search (0x82440F30, [`m2_engine::seats::in_search`]:
+            // ahead of the camera, within its `UseDistance` and pad), else
+            // she looks at it first and steps nearer. On a boat's deck,
+            // standing right over its wheel entrance 1.8 m below her, it
+            // wasn't ahead of a level camera, and the key took the outboard
+            // boarding entrance instead (#1398's GurCon003 checks, back
+            // into the passenger seat each time).
+            let way = spec
+                .entrances
+                .iter()
+                .find(|(_, at)| m.transform_point3(*at).distance(door) < 0.01)
+                .map(|(e, _)| e.params);
+            if let Some(params) = way {
+                let pad = m2_engine::seats::search_pad(&params, p.swimming(), spec.is_boat());
+                if !m2_engine::seats::in_search(
+                    here,
+                    p.eye(),
+                    p.camera_forward(),
+                    door,
+                    params.use_distance,
+                    pad,
+                ) {
+                    if self.clock - self.near_logged > 10.0 {
+                        self.near_logged = self.clock;
+                        eprintln!(
+                            "autoplay {:.1} s: the {}'s way in is not yet the key's to take ({:.2} m off, reach {:.2}): looking at it, stepping nearer",
+                            self.clock,
+                            spec.label,
+                            here.distance(door),
+                            params.use_distance + pad
+                        );
+                    }
+                    let look = aim(p, door, dt).0;
+                    if here.distance(door) >= params.use_distance + pad {
+                        let step = self.walk(game, door, 0.1, dt);
+                        return Intent { look, ..step };
+                    }
+                    return Intent {
+                        look,
+                        ..Intent::default()
+                    };
+                }
+            }
             // What her last press here got: the game's own pick
             // (`game.use_picked`). Pressing at the door with no way in
             // picked (OilCon001 and ChiCon001 on 66b0def7: 90 s at the
