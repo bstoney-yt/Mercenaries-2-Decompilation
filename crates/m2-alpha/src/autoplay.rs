@@ -232,6 +232,26 @@ const HURRY_FOR: f32 = 65.0;
 /// Racing, she drives straight at the checkpoint while she has gained on
 /// it within this long, seconds; else round what is in the way.
 const RACE_STRAIGHT_FOR: f32 = 2.0;
+/// Flying a helicopter (bot tuning, not the game's): how high she keeps
+/// over the ground under her, metres; how high over a place she comes
+/// down to within [`FLY_DESCEND`] of it (flat metres); her top speed
+/// over the ground (m/s) and how quickly she wants to close a gap (per
+/// second); the speed error a full stick answers (m/s); the height band
+/// she holds without climbing or sinking (metres); and the most she
+/// climbs to over the ground below her (the climb guard: round 38's
+/// AllCon002 Coanda climbed to 62 km with the jump key held as a brake).
+const FLY_CLEAR: f32 = 20.0;
+const FLY_OVER: f32 = 5.0;
+const FLY_DESCEND: f32 = 60.0;
+const FLY_SPEED: f32 = 30.0;
+const FLY_GAIN: f32 = 0.5;
+const FLY_STICK: f32 = 5.0;
+const FLY_BAND: f32 = 2.0;
+const FLY_CEILING: f32 = 150.0;
+/// Seated in a helicopter this long with no race to fly, she gets out
+/// (seconds): the scripts post a race's objective a tick or so after
+/// seating her (AllCon008 on the 12-14 nightly).
+const FLY_SEATED_FOR: f32 = 3.0;
 /// Aimed this long (seconds) with something in the way, she goes where she
 /// can see her target from: on rings this far out (metres), no higher or
 /// lower than she stands by more than this if she can (metres).
@@ -1238,6 +1258,8 @@ pub struct Autoplay {
     /// going for.
     boarding: Option<(usize, f32)>,
     left_rides: Vec<usize>,
+    /// The helicopter she sits in and since when ([`FLY_SEATED_FOR`]).
+    heli_seated: Option<(usize, f32)>,
     /// The vehicle at whose door she pressed the use key, and how many of
     /// those presses the game picked no way into it for.
     door_refused: (usize, u32),
@@ -1741,8 +1763,28 @@ impl Autoplay {
         // In a helicopter she can't fly (round 38's AllCon002: boarding at
         // the HQ she got the Coanda by the tank, which climbed to 62 km):
         // out, and not that one again.
-        if let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving)
-            && game.scene.vehicles[i].spec.is_helicopter()
+        // A race she flies, though ([`Self::fly`]: AllCon008's Coanda,
+        // run on foot past its 20 s legs on the 12-14 nightly).
+        let heli = game
+            .scene
+            .player
+            .as_ref()
+            .and_then(|p| p.driving)
+            .filter(|&i| game.scene.vehicles[i].spec.is_helicopter());
+        let since = match (heli, self.heli_seated) {
+            (Some(i), Some((j, t))) if i == j => t,
+            (Some(i), _) => {
+                self.heli_seated = Some((i, self.clock));
+                self.clock
+            }
+            (None, _) => {
+                self.heli_seated = None;
+                self.clock
+            }
+        };
+        if let Some(i) = heli
+            && !self.racing()
+            && self.clock - since > FLY_SEATED_FOR
             && !self.leave
         {
             eprintln!(
@@ -3599,6 +3641,69 @@ impl Autoplay {
         }
     }
 
+    /// Flying helicopter `i` to `at`, as a player does with the game's
+    /// helicopter controls (`Game`'s pad mapping, 0x824307C0): the stick,
+    /// seen from the camera, moves it ahead and across; the jump key lifts
+    /// it and the reload key lets it down. She keeps [`FLY_CLEAR`] over
+    /// the ground, comes down to [`FLY_OVER`] over the place near it, and
+    /// never climbs past [`FLY_CEILING`] over the ground. Within `arrive`
+    /// (flat) she holds where she is.
+    fn fly(&mut self, game: &Game, i: usize, at: Vec3, arrive: f32) -> Intent {
+        let (Some(id), Some(world), Some(p)) = (
+            game.scene.vehicles[i].id,
+            game.scene.world.as_ref(),
+            game.scene.player.as_ref(),
+        ) else {
+            return Intent::default();
+        };
+        let physics = &world.physics;
+        let Some(m) = physics.vehicle_transform(id) else {
+            return Intent::default();
+        };
+        let pos = m.w_axis.truncate();
+        let vel = physics.vehicle_velocity(id);
+        let over = physics
+            .cast_ray_past(pos, Vec3::NEG_Y, FLY_CEILING * 2.0, id)
+            .map_or(FLY_CEILING * 2.0, |(t, _)| t);
+        let gap = (at - pos).with_y(0.0);
+        let dist = gap.length();
+        let want_y = if dist < FLY_DESCEND {
+            at.y + FLY_OVER
+        } else {
+            (pos.y - over + FLY_CLEAR).max(at.y + FLY_OVER)
+        };
+        let climb = if over > FLY_CEILING || pos.y > want_y + FLY_BAND {
+            -1
+        } else if pos.y < want_y - FLY_BAND {
+            1
+        } else {
+            0
+        };
+        let want_v = if dist < arrive {
+            Vec3::ZERO
+        } else {
+            gap.normalize_or_zero() * (dist * FLY_GAIN).min(FLY_SPEED)
+        };
+        let push = ((want_v - vel.with_y(0.0)) / FLY_STICK).clamp_length_max(1.0);
+        let ahead = Vec3::new(p.yaw.sin(), 0.0, p.yaw.cos());
+        let right = Vec3::new(-p.yaw.cos(), 0.0, p.yaw.sin());
+        if self.clock - self.rock_logged > LOG_ROCK {
+            self.rock_logged = self.clock;
+            eprintln!(
+                "autoplay {:.1} s: flying the {} to {at:.0}: {dist:.0} m off, {over:.0} m over the ground, at {:.1} m/s",
+                self.clock,
+                game.scene.vehicles[i].spec.label,
+                vel.length()
+            );
+        }
+        Intent {
+            movement: Vec2::new(push.dot(right), push.dot(ahead)),
+            hold_jump: climb > 0,
+            reload_held: climb < 0,
+            ..Intent::default()
+        }
+    }
+
     /// Driving vehicle `i` to within `arrive` of `at`.
     fn drive(&mut self, game: &mut Game, i: usize, at: Vec3, arrive: f32, dt: f32) -> Intent {
         let Some((m, speed)) = vehicle_state(game, i) else {
@@ -3606,6 +3711,9 @@ impl Autoplay {
         };
         if self.leave {
             return self.press(speed);
+        }
+        if game.scene.vehicles[i].spec.is_helicopter() {
+            return self.fly(game, i, at, arrive);
         }
         // To drive, but seated elsewhere with nobody at the wheel (the
         // sweep's GurCon003: a Piranha passenger, the race lost standing
