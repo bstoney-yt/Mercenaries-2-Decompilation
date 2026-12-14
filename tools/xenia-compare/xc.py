@@ -51,7 +51,7 @@ Route files are one step per line (`#` comments):
     shootat <x> <z> <s> [weaken=<h>]  shoot the object there (optionally weakened first)
     camlog start <name> [<hex offs>] | stop  active camera, vtable and fields at ~50 Hz
     ram <s> <r>                    drive her car at the nearest living character
-    pin <s> <r> <log> [<health>]   as ram, then keep driving into them <s> s, logging their health
+    pin <s> <r> <log> [<health>] [max=<m/s>]  as ram, then keep driving into them <s> s, logging their health
     poke <hex addr> <byte>         set a guest data byte (runtime flag only)
     trackhero                      follow the player's character by the 360 code's tables (xmem.Hero)
     trackfoot <x> <y> <z>|here     as track, for the hero on foot (here: where track was)
@@ -1624,6 +1624,8 @@ def run(args) -> int:
                 import math
                 import xmem
 
+                vmax = next((float(x[4:]) for x in w if x.startswith("max=")), None)
+                w = [x for x in w if not x.startswith("max=")]
                 secs, rr, logp = float(w[1]), float(w[2]), w[3]
                 g = xmem.Guest(p.pid)
                 hh = xmem.Hero(g)
@@ -1663,8 +1665,8 @@ def run(args) -> int:
                                 hit_t = now
                                 end = now + secs
                                 say(f"pin: first hit {tk:#x}: health {h0:.0f} -> {cur_:.1f}, holding {secs:.0f} s")
-                            if hit_t is not None:
-                                lf.write(f"{now - hit_t:8.3f} health {cur_:9.3f} d {math.dist(tp, hp_):6.2f} speed {spd:6.2f}"
+                            if True:  # every poll, before the first hit too (t counted from the hit once there is one)
+                                lf.write(f"{now - (hit_t or t_start):8.3f}{'' if hit_t else ' pre'} health {cur_:9.3f} d {math.dist(tp, hp_):6.2f} speed {spd:6.2f}"
                                          f"{' DROP' if cur_ < last_h - 1e-3 else ''}\n")
                             last_h = cur_
                             want = math.degrees(math.atan2(tp[0] - hp_[0], tp[2] - hp_[2]))
@@ -1675,7 +1677,8 @@ def run(args) -> int:
                                 head = hh.facing() or want
                             err = (want - head + 180) % 360 - 180
                             lx = max(-1.0, min(1.0, -err / 30.0))
-                            apply(BTN["a"], 0, 0, lx, 0.0, 0.0, 0.0)
+                            # max=<m/s>: throttle only below that speed (a slow, held contact)
+                            apply(BTN["a"] if vmax is None or spd < vmax else 0, 0, 0, lx, 0.0, 0.0, 0.0)
                             time.sleep(0.02)
                     apply()
                     say(f"pin: done, first hit {'yes' if hit_t else 'no'}")
