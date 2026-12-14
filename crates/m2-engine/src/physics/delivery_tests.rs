@@ -82,6 +82,7 @@ fn alouette() -> VehicleSpec {
                 landing_slope: 4.0,
                 outer_height: -1.0,
                 flyover_rate: 20.0,
+                rotors: [0; 4],
             }),
             ..Default::default()
         },

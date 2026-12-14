@@ -6650,8 +6650,13 @@ pub struct People {
     /// Their `Follow` roles ([`m2_game::follow_role`]), by spawn entity.
     roles: HashMap<u32, FollowRole>,
     /// Followers riding her vehicle (`Vehicle.Enter` by `MrxFollow`): out
-    /// of play until they get out ([`People::board`]).
+    /// of play until they get out ([`People::board`]); and those the
+    /// scripts made in a helicopter's seats ([`People::seat_made`]).
     aboard: HashSet<u32>,
+    /// Of [`aboard`](Self::aboard), those made in a script helicopter's
+    /// seats (a soldier delivery's crew and soldiers): they ride it, not
+    /// her vehicle, and get out at its exit ([`People::set_out`]).
+    seat_made: HashSet<u32>,
     /// Her camera: where it is and its heading, set each frame by the
     /// game; each person is in her view when they lie within 90 degrees
     /// of the heading, seen from above (0x822EC720). `None`: everyone is.
@@ -10235,9 +10240,16 @@ impl People {
         self.gunners.len()
     }
 
-    /// Those riding a vehicle out of play ([`People::board`]).
+    /// Those riding her vehicle out of play ([`People::board`]): not a
+    /// script helicopter's own riders ([`People::seat_made`]). Before, a
+    /// soldier delivery's pilots and soldiers counted, and were set out at
+    /// her side the moment they were made, the helicopter left crewless
+    /// on its pad (ChiCon051, nightly 2026-12-12).
     pub fn aboard(&self) -> Vec<u32> {
-        self.aboard.iter().copied().collect()
+        (self.aboard.iter())
+            .filter(|g| !self.seat_made.contains(g))
+            .copied()
+            .collect()
     }
 
     /// Where those following her are.
@@ -10288,6 +10300,7 @@ impl People {
             }
             was
         } else if self.aboard.remove(&entity) {
+            self.seat_made.remove(&entity);
             self.gunners.remove(&entity);
             self.moved.insert(entity, at);
             true
@@ -10331,6 +10344,7 @@ impl People {
             && self.scripted.iter().any(|s| s.entity == entity);
         if made {
             self.aboard.insert(entity);
+            self.seat_made.insert(entity);
         }
         made
     }
@@ -10344,6 +10358,7 @@ impl People {
         if !self.aboard.remove(&entity) {
             return false;
         }
+        self.seat_made.remove(&entity);
         self.gunners.remove(&entity);
         self.moved.insert(entity, at);
         if falls {
@@ -10575,6 +10590,7 @@ impl People {
         self.killed.insert(entity);
         // Aboard a vehicle that died: they go down with it.
         self.aboard.remove(&entity);
+        self.seat_made.remove(&entity);
         self.gunners.remove(&entity);
         if gone {
             let (npcs, active) = (&mut self.npcs, &mut self.active);
@@ -16366,6 +16382,9 @@ pub(crate) mod tests {
         people.scripted_spawn(made(6), None);
         assert!(people.seat_made(5) && people.seat_made(6));
         assert_eq!(people.aboard.len(), 2);
+        // They ride their helicopter, not her vehicle: not among those
+        // riding with her, so not set out at her side (ChiCon051).
+        assert!(people.aboard().is_empty());
         // Not one the scripts made: not seated so.
         assert!(!people.seat_made(7));
         // One already in play is not either (boarded as a follower is).
