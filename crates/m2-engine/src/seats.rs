@@ -337,10 +337,10 @@ pub struct SeatCamera {
     pub turret: Option<u32>,
 }
 
-/// A seat's `SeatParameters` bits the scripts read and the alpha does
-/// not act on: `bIsCargoSeat`, `bIsHijackBlocker`, `bIsRiderInvisible`,
-/// `bIsRiderVulnerable`, `bIsRiderBashable`, `bIsStowable`,
-/// `bIsPlayerVulnerable`.
+/// A seat's `SeatParameters` bits the scripts read (`bIsRiderInvisible`
+/// also hides the rider, [`VehicleSeats::hides_rider`]): `bIsCargoSeat`,
+/// `bIsHijackBlocker`, `bIsRiderInvisible`, `bIsRiderVulnerable`,
+/// `bIsRiderBashable`, `bIsStowable`, `bIsPlayerVulnerable`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeatFlags {
     pub cargo: bool,
@@ -468,6 +468,17 @@ impl VehicleSeats {
     /// The driver's seat (0x8229C800: the first marked so).
     pub fn driver(&self) -> Option<usize> {
         self.seats.iter().position(|s| s.driver)
+    }
+
+    /// Whether the rider of seat `seat` (its `SeatLink` name; `None`, the
+    /// driver's) is hidden while seated. From the 360 code: settling in a
+    /// seat (0x822A0C30) sets the rider's render record's hide bit (+0x10
+    /// bit 0) when the seat's flag word has 0x01000000, the bit
+    /// `Vehicle.GetSeatParams` (0x82346AF8) reports as `IsRiderInvisible`.
+    pub fn hides_rider(&self, seat: Option<u32>) -> bool {
+        seat.map_or_else(|| self.driver(), |s| self.seat(s))
+            .and_then(|k| self.seats.get(k))
+            .is_some_and(|s| s.flags.rider_invisible)
     }
 
     /// The entrance seat `seat` is got out through: its first `CanExit`
@@ -1587,6 +1598,24 @@ mod tests {
         let mut refused = cand(1, 0.2, 1.0);
         refused.offered = false;
         assert_eq!(pick(&[tipped, refused, cand(2, 1.9, 1.0)], None), Some(2));
+    }
+
+    /// An enclosed seat (`IsRiderInvisible`) hides its rider; others
+    /// don't, and a seat the vehicle lacks hides no one.
+    #[test]
+    fn an_enclosed_seat_hides_its_rider() {
+        let mut driver = seat("seat_driver", true, &[]);
+        driver.flags.rider_invisible = true;
+        let v = VehicleSeats {
+            seats: vec![driver, seat("seat_gunner", false, &[])],
+            entrances: Vec::new(),
+            turrets: Vec::new(),
+            doors: Vec::new(),
+        };
+        assert!(v.hides_rider(None));
+        assert!(v.hides_rider(Some(name_hash("seat_driver"))));
+        assert!(!v.hides_rider(Some(name_hash("seat_gunner"))));
+        assert!(!v.hides_rider(Some(name_hash("seat_rear"))));
     }
 
     fn seat(name: &str, driver: bool, rows: &[(&str, bool, bool)]) -> Seat {

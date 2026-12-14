@@ -158,5 +158,10 @@ limits, zoom, lens, eye. A gun's scope is the same camera with the scope's
 - **Raising the scope**: the right stick's press (pad action 22, bit
   0x00400000 of the pressed mask) in the on-foot input (0x824333E0) calls
   0x8243AC38 with the primary gun's scope record (store 0x83652890), or
-  with the binoculars' defaults when it has none. Not ported: the port
-  raises the scope as she aims.
+  with the binoculars' defaults when it has none. The layer it adds
+  (vtable 0x820ECBA8, flagged a sniper's) sets her record's +0x3C bit 2
+  (scoped, 0x824429F8); the gun's update turns its aim by the offsets
+  only while that bit is clear. The same press in the layer's input
+  (0x82442D00) ends it, and so does her reload starting (message
+  0xE8B72721 from `Weapon_StartReload` 0x822857B0, read in
+  `Binoculars_Update` 0x824432E0). Ported: `game::scope_next`.

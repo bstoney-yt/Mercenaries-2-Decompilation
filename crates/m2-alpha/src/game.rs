@@ -1054,14 +1054,18 @@ impl Game {
             intent.look_back = driving && input.held(Action::Binoculars);
             intent.view_switch = driving && input.take_pressed(Action::ViewSwitch);
             let toggle = toggle && !driving;
+            // With a scoped gun in hand the binoculars' key (the pad's right
+            // stick press) raises and lowers the scope instead (0x824333E0
+            // → 0x8243AC38 with the gun's scope record).
+            let scoped = self.combat.scope().is_some();
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
             let switch = input.take_pressed(Action::SwitchWeapon);
-            if self.binoculars(toggle, zoom, switch, &mut intent, dt) {
+            if self.binoculars(toggle && !scoped, zoom, switch, &mut intent, dt) {
                 self.step(intent, dt);
                 return;
             }
-            self.aim_lens(&mut intent, zoom, dt);
+            self.aim_lens(&mut intent, toggle && scoped, zoom, dt);
             let driving = self
                 .scene
                 .player
@@ -1100,20 +1104,30 @@ impl Game {
     /// the wheel a zoom-in or zoom-out press, each round she fires kicking
     /// it ([`m2_engine::binocular_camera::BinocularCamera::kick`]), with the
     /// game's scope screen up (the binocular screen with `bSniper`).
-    /// Raising it on aim is the port's (the 360 raises it on R3, the
-    /// binoculars' button, with a scoped gun in hand).
-    pub fn aim_lens(&mut self, intent: &mut Intent, zoom: i32, dt: f32) {
+    /// `press` (the binoculars' key with a scoped gun in hand) raises and
+    /// lowers it, as the 360's right stick press does ([`scope_next`]).
+    pub fn aim_lens(&mut self, intent: &mut Intent, press: bool, zoom: i32, dt: f32) {
         let feel = self.combat.camera_feel();
         let scope = self.combat.scope();
+        let reloading = self.combat.reloading();
+        let busy = self.support.busy() || self.support.pda;
         let fired = self.combat.fired.total();
         let shots = fired.saturating_sub(std::mem::replace(&mut self.scope_fired, fired));
         let Some(player) = self.scene.player.as_mut() else {
             return;
         };
         let aiming = player.aiming && player.driving.is_none();
-        player.scope = match (scope.filter(|_| aiming), player.scope) {
-            (Some(params), Some(b)) if b.camera.params == params => Some(b),
-            (Some(params), _) => {
+        let free = player.driving.is_none() && !player.down && player.landed && !busy;
+        let up = player.scope.map(|b| b.camera.params);
+        player.scope = match scope_next(scope, up, press, free, reloading) {
+            ScopeNext::Keep => player.scope,
+            ScopeNext::Down => {
+                if up.is_some() {
+                    eprintln!("scope: down");
+                }
+                None
+            }
+            ScopeNext::Up(params) => {
                 eprintln!(
                     "scope: up at {}x ({}x..{}x, x{} a step, continuous {})",
                     params.start, params.min, params.max, params.rate, params.continuous
@@ -1124,7 +1138,6 @@ impl Game {
                     player.aim_forward().y.clamp(-1.0, 1.0).asin(),
                 ))
             }
-            (None, _) => None,
         };
         if let Some(b) = &mut player.scope {
             for _ in 0..shots {
@@ -4907,6 +4920,12 @@ impl Game {
     }
 
     /// Where the world streams around.
+    /// Whether vehicle `i` stands in the water: a quarter or more of its
+    /// box under it, counting towards its sinking, or sunk ([`Game::sink`]).
+    pub fn vehicle_in_water(&self, i: usize) -> bool {
+        self.in_water.contains_key(&i) || self.sunk.contains(&i)
+    }
+
     /// Steps the foliage-push sources ([`m2_engine::foliage_push`]): her
     /// and the people on foot (`PersonPush`, 5 m), each helicopter by its
     /// rotor over its ground point (`HeliPush`, 40 m), then each prop with
@@ -9010,8 +9029,59 @@ fn release_turrets(
     }
 }
 
+/// What her gun's scope does this frame ([`Game::aim_lens`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScopeNext {
+    Keep,
+    Up(m2_engine::binocular_camera::ZoomParams),
+    Down,
+}
+
+/// Her scope's next state, from the 360 code: a press of the right stick
+/// (pad action 22, the on-foot input 0x824333E0) raises the scope with
+/// the primary gun's scope record (0x8243AC38, the binocular mode layer
+/// 0x820ECBA8 flagged as a sniper's); in that layer the same press lowers
+/// it (0x82442D00), and so does her reload starting (`Weapon_StartReload`
+/// 0x822857B0 posts message 0xE8B72721, which `Binoculars_Update`
+/// 0x824432E0 takes as the end). `scope`: the gun in hand's scope record;
+/// `up`: the one up now. `free`: on foot, standing, landed and not in a
+/// support call or the PDA, as for the binoculars (inferred: the 360's
+/// gate reads other flags, 0x824333E0's +0x4E9, +0x18C and store
+/// 0x83656558's +4, not mapped to the port's). A gun changed lowers it.
+pub fn scope_next(
+    scope: Option<m2_engine::binocular_camera::ZoomParams>,
+    up: Option<m2_engine::binocular_camera::ZoomParams>,
+    press: bool,
+    free: bool,
+    reloading: bool,
+) -> ScopeNext {
+    match (scope, up) {
+        (Some(s), Some(u)) if s == u && !press && free && !reloading => ScopeNext::Keep,
+        (Some(s), None) if press && free && !reloading => ScopeNext::Up(s),
+        (_, None) => ScopeNext::Keep,
+        _ => ScopeNext::Down,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// #809's 11-27 PmcCon031: the flung R90 lay on the water and sank
+    /// under her. A vehicle counting towards its sinking, or sunk, is in
+    /// the water; one on land isn't.
+    #[test]
+    fn a_vehicle_in_the_water_says_so() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        assert!(!game.vehicle_in_water(3));
+        game.in_water.insert(3, 1.0);
+        assert!(game.vehicle_in_water(3));
+        game.in_water.remove(&3);
+        game.sunk.insert(3);
+        assert!(game.vehicle_in_water(3));
+        assert!(!game.vehicle_in_water(4));
+    }
 
     #[test]
     fn vehicles_are_not_parked_against_a_rock() {
@@ -9059,6 +9129,59 @@ mod tests {
             Vec3::new(-1.0, 0.0, 0.0),
             turned
         ));
+    }
+
+    // 0x824333E0, 0x82442D00, 0x824432E0: the right stick's press raises
+    // her scope and lowers it; a reload starting, or the gun changed,
+    // lowers it; aiming alone does not raise it.
+    #[test]
+    fn the_scope_comes_up_and_down_on_its_press() {
+        use m2_engine::binocular_camera::ZoomParams;
+        let a = ZoomParams {
+            start: 4.0,
+            min: 2.0,
+            max: 8.0,
+            rate: 2.0,
+            continuous: false,
+        };
+        let b = ZoomParams { start: 2.0, ..a };
+        assert_eq!(
+            scope_next(Some(a), None, false, true, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(
+            scope_next(Some(a), None, true, true, false),
+            ScopeNext::Up(a)
+        );
+        assert_eq!(
+            scope_next(Some(a), None, true, false, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(scope_next(None, None, true, true, false), ScopeNext::Keep);
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, true, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), true, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, true, true),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(b), Some(a), false, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(None, Some(a), false, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, false, false),
+            ScopeNext::Down
+        );
     }
 
     // A retry load takes the wrecks' chunks with the rest of the
