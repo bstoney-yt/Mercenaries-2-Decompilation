@@ -1543,16 +1543,17 @@ impl Game {
                         // the exit entrance (0x823F8370 -> 0x823F8178), so
                         // she stands up where the seat is (the Piranha's
                         // boarding seats are on its deck, 0.9 m up; their
-                        // exits are by the water).
+                        // exits are by the water), not at the exit
+                        // entrance ([`Player::stand_up_aboard`]). Its
+                        // `PHY2` hull's top over the seats is at 1.55: her
+                        // body comes up onto it.
                         let place = seat_place(physics, v, seat);
                         eprintln!(
                             "boarding: aboard the {} by a boarding entrance: up out of the seat at {place:.2?}",
                             v.spec.label
                         );
                         match place {
-                            Some((at, facing)) => {
-                                get_out_at(physics, v, seat, player, at, facing);
-                            }
+                            Some((at, facing)) => player.stand_up_aboard(at, facing),
                             None => get_out(physics, v, seat, player),
                         }
                         self.ride = None;
@@ -8939,6 +8940,7 @@ pub(crate) fn get_out(
             local.to_array()
         );
     }
+    player.out_of_the_vehicle();
     player.driving = None;
     player.chase_target = None;
 }
