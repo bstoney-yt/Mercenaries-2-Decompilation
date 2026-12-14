@@ -298,6 +298,18 @@ const SLOW_NEAR: f32 = 30.0;
 const SLOW: f32 = 7.0;
 const STALL: f32 = 2.5;
 const REVERSE: f32 = 1.5;
+/// A stall within this of the last one, metres, is the same spot again:
+/// she backs out the other way, and further, each time (invented: as a
+/// player stuck at a corner tries the other side).
+const STALL_SAME: f32 = 8.0;
+/// Seconds more she backs out for each stall in a row at one spot, and
+/// the most stalls counted.
+const REVERSE_MORE: f32 = 1.0;
+const STALL_REPEATS: u32 = 3;
+/// A loose body (a prop, a piece of a building) she stalls against is
+/// kept out of when it rises this far above the floor of her vehicle,
+/// metres; lower, it is ground under her (invented).
+const LOOSE_RISE: f32 = 1.0;
 /// No headway (a metre closer) for this long, seconds: she jumps and
 /// sidesteps; for this long, she hops this far ahead (metres).
 const STUCK: f32 = 3.0;
@@ -1168,6 +1180,9 @@ pub struct Autoplay {
     reversing: Option<(f32, f32)>,
     /// Seconds a vehicle has been stuck.
     stalled: f32,
+    /// Where her vehicle last stalled, and how many stalls in a row came
+    /// there ([`STALL_SAME`]).
+    stall_spot: Option<(Vec3, u32)>,
     /// The vehicle she drove last, and all she has driven (indices into
     /// the scene's).
     ride: Option<usize>,
@@ -1544,6 +1559,7 @@ impl Autoplay {
             self.sidestep = None;
             self.reversing = None;
             self.stalled = 0.0;
+            self.stall_spot = None;
             self.way = None;
             self.gunning = 0.0;
             self.drive_hops = 0;
@@ -2417,9 +2433,19 @@ impl Autoplay {
             let again = self
                 .delivered
                 .is_none_or(|t| self.clock - t > DELIVERY_AGAIN);
+            // Kept at while its smoke is in her hand or on its way to it,
+            // as the munitions pickup's (nightly 12-12: AllCon050 called
+            // SoldierDelivery_AL in 8 times by its outpost and threw the
+            // smoke once, the goal back to taking the outpost the moment
+            // the menu shut and the smoke put away for her rifle).
+            let throwing = game.combat.to_throw
+                || self
+                    .delivered
+                    .is_some_and(|t| self.clock - t < DESIGNATOR_WAIT);
             if d < OUTPOST_NEAR
                 && driving.is_none()
-                && let Some(key) = held.filter(|_| again || game.support.phase != Phase::Idle)
+                && let Some(key) =
+                    held.filter(|_| again || throwing || game.support.phase != Phase::Idle)
             {
                 // Out under open sky and clear of the buildings first: a
                 // smoke that comes to rest under a roof, or with no room
@@ -3612,6 +3638,13 @@ impl Autoplay {
         }
         if self.stalled > STALL {
             self.stalled = 0.0;
+            let here = m.w_axis.truncate();
+            self.stall_spot = Some(match self.stall_spot {
+                Some((spot, n)) if spot.distance(here) < STALL_SAME => {
+                    (spot, (n + 1).min(STALL_REPEATS))
+                }
+                _ => (here, 0),
+            });
             // Each stall logged, with what holds it (round 7 counts the
             // tank's over its jungle drive).
             if let (Some(w), Some(v)) = (game.scene.world.as_ref(), game.scene.vehicles.get(i))
@@ -3645,12 +3678,22 @@ impl Autoplay {
                 // rounds 61-62: the way out of the parrots' base ran over
                 // a bank its truck caught on, again each time planned).
                 let kept = self.avoid.len();
-                for (key, _, (lo, hi)) in w.physics.vehicle_touching(id) {
+                // A loose body too, not only the static world's: ChiCon008
+                // (nightly 12-12) stalled its tank six times in 16 s on
+                // bodies of no static key standing 4 m over its floor,
+                // nothing kept out of but the ground, its way planned
+                // through them again each time.
+                let floor = here.y;
+                for (key, _, (lo3, hi3)) in w.physics.vehicle_touching(id) {
                     let (lo, hi) = (
-                        Vec2::new(lo.x, lo.z) - Vec2::splat(AVOID_ROOM),
-                        Vec2::new(hi.x, hi.z) + Vec2::splat(AVOID_ROOM),
+                        Vec2::new(lo3.x, lo3.z) - Vec2::splat(AVOID_ROOM),
+                        Vec2::new(hi3.x, hi3.z) + Vec2::splat(AVOID_ROOM),
                     );
-                    if matches!(key, Some(k) if !matches!(k, StaticKey::Cell(_)))
+                    let keep = match key {
+                        Some(k) => !matches!(k, StaticKey::Cell(_)),
+                        None => loose_in_way(lo3, hi3, floor),
+                    };
+                    if keep
                         && (hi - lo).max_element() < AVOID_LARGEST
                         && !self.avoid.contains(&(lo, hi))
                     {
@@ -3728,7 +3771,15 @@ impl Autoplay {
                 self.leave = true;
                 return self.press(speed);
             }
-            self.reversing = Some((-angle.signum(), REVERSE));
+            let repeats = self.stall_spot.map_or(0, |(_, n)| n);
+            if repeats > 0 {
+                eprintln!(
+                    "autoplay {:.1} s: stalled at the same spot {} times running: backing out the other way",
+                    self.clock,
+                    repeats + 1
+                );
+            }
+            self.reversing = Some(back_out(angle, repeats));
             // And the way is planned again from where she backs out to:
             // the old one led her onto what holds her (PirCon001's jetski
             // cut a rock's corner each time round).
@@ -4707,11 +4758,6 @@ impl Autoplay {
         dt: f32,
     ) -> Option<Intent> {
         if swimming {
-            let out = game
-                .scene
-                .world
-                .as_ref()
-                .and_then(|w| landing(&w.physics, here, at, &self.tried));
             // One she swims at and can't climb out at: another.
             if let Some(l) = self.landing
                 && self.since_moved() > SPOT_GIVE_UP
@@ -4743,6 +4789,17 @@ impl Autoplay {
                     return Some(Intent::default());
                 }
             }
+            // The way out she chose is kept until she gives it up, as a
+            // swimmer makes for one bank: chosen afresh each tick, it
+            // flipped between banks 130 m apart twice a second (nightly
+            // 12-12: AllCon003 swam 600 s at 47, 337, out at four banks
+            // in turn).
+            let out = self.landing.or_else(|| {
+                game.scene
+                    .world
+                    .as_ref()
+                    .and_then(|w| landing(&w.physics, here, at, &self.tried))
+            });
             if let Some(out) = out {
                 if self.landing.is_none_or(|l| l.distance(out) > 4.0) {
                     eprintln!(
@@ -4757,10 +4814,11 @@ impl Autoplay {
             }
         } else if here.y > WATERLINE + LANDING_DRY {
             // Only once out on dry ground: in the shallows she is in and out
-            // of swimming (round 34's AllCon002: 12 ways out, never hopped).
+            // of swimming (round 34's AllCon002: 12 ways out, never hopped),
+            // and keeps to the way out she chose.
             self.stranded = 0;
+            self.landing = None;
         }
-        self.landing = None;
         None
     }
 
@@ -6596,6 +6654,25 @@ pub(crate) fn blocked_ahead(
 
 /// How to steer a vehicle (-1 left to 1 right) to keep on its way round
 /// what stands ahead ([`clear_way`]).
+/// How she backs out of a stall: steering and seconds. The first time
+/// away from where she was heading; stalled at the same spot again, the
+/// other way each time and further ([`STALL_SAME`]).
+fn back_out(angle: f32, repeats: u32) -> (f32, f32) {
+    let away = -angle.signum();
+    let steer = if repeats % 2 == 1 { -away } else { away };
+    (
+        steer,
+        REVERSE + REVERSE_MORE * repeats.min(STALL_REPEATS) as f32,
+    )
+}
+
+/// Whether a loose body she stalled against, filling `lo` to `hi`, is in
+/// her way rather than ground under her vehicle, whose floor is at
+/// height `floor`.
+fn loose_in_way(lo: Vec3, hi: Vec3, floor: f32) -> bool {
+    hi.y > floor + LOOSE_RISE && (hi - lo).with_y(0.0).max_element() < AVOID_LARGEST
+}
+
 pub(crate) fn steer_round(physics: &Physics, id: VehicleId, hull: (Vec3, Vec3)) -> f32 {
     physics.vehicle_transform(id).map_or(0.0, |m| {
         let way = clear_way(physics, id, m, hull, 0.0, physics.vehicle_speed(id));
@@ -7920,6 +7997,47 @@ mod tests {
             (BLAST_RANGE.0..BLAST_RANGE.1).contains(&d),
             "{spot} is {d:.1} m off"
         );
+    }
+
+    // Stalled at one spot again and again, she backs out the other way
+    // each time, and further, up to a limit.
+    #[test]
+    fn stalls_at_one_spot_back_out_both_ways() {
+        let (s0, t0) = back_out(0.4, 0);
+        let (s1, t1) = back_out(0.4, 1);
+        let (s2, t2) = back_out(0.4, 2);
+        assert_eq!(s0, -1.0);
+        assert_eq!(s1, 1.0);
+        assert_eq!(s2, -1.0);
+        assert!(t0 < t1 && t1 < t2);
+        assert_eq!(back_out(0.4, 9).1, back_out(0.4, STALL_REPEATS).1);
+        // Heading the other way, the first back-out turns the other way.
+        assert_eq!(back_out(-0.4, 0).0, 1.0);
+    }
+
+    // A loose body standing over her floor is in her way; one no higher
+    // than her floor is ground under her, and one wider than a batch of
+    // buildings is not kept out of.
+    #[test]
+    fn loose_bodies_in_the_way() {
+        let floor = -15.1;
+        // ChiCon008's tank, nightly 12-12: the body 4 m over its floor,
+        // and the one under it.
+        assert!(loose_in_way(
+            Vec3::new(-2050.3, -14.0, 40.7),
+            Vec3::new(-2045.0, -10.1, 44.4),
+            floor
+        ));
+        assert!(!loose_in_way(
+            Vec3::new(-2052.1, -15.3, 43.2),
+            Vec3::new(-2048.6, -14.1, 45.7),
+            floor
+        ));
+        assert!(!loose_in_way(
+            Vec3::new(-2100.0, -16.0, 0.0),
+            Vec3::new(-2000.0, 0.0, 100.0),
+            floor
+        ));
     }
 
     // A wall across the way with a gap to its left: the driver steers

@@ -11007,6 +11007,22 @@ pub fn contract_pick(dialog: &OpenDialog, offered: &[String]) -> Option<(i64, St
     }
 }
 
+/// The option that leaves a briefing's menu (counting from 1): with no
+/// contract on offer in it to take ([`contract_pick`]), a player picks
+/// `[Generic.Exit]` and walks out. AllCon053 (nightly 12-12): the scripts
+/// put her in the Allied outpost's briefing, its menu only
+/// `[Briefing.Shop]` and `[Generic.Exit]`, and she stood in it 614 s.
+pub fn exit_pick(dialog: &OpenDialog) -> Option<i64> {
+    if dialog.method != "Display" || !dialog.text.contains("[Briefing.RootMenuDialog]") {
+        return None;
+    }
+    let i = dialog
+        .options
+        .iter()
+        .position(|o| o.contains("[Generic.Exit]"))?;
+    i64::try_from(i + 1).ok()
+}
+
 /// A prop's hardpoints where it stands: name hash, place.
 type Hardpoints = Vec<(u32, [f32; 3])>;
 
@@ -11494,6 +11510,20 @@ mod tests {
         let exit_only = box_of("Display", "[Briefing.RootMenuDialog]", &["[Generic.Exit]"]);
         assert_eq!(contract_pick(&exit_only, &offered), None);
         assert_eq!(contract_pick(&menu, &[]), None);
+        // With none to take, she leaves by Exit: the menu's last option,
+        // or AllCon053's outpost menu's second; not out of another box.
+        assert_eq!(exit_pick(&exit_only), Some(1));
+        assert_eq!(exit_pick(&menu), Some(6));
+        let outpost = box_of(
+            "Display",
+            "[Briefing.RootMenuDialog]",
+            &["[Briefing.Shop]", "[Generic.Exit]"],
+        );
+        assert_eq!(contract_pick(&outpost, &offered), None);
+        assert_eq!(exit_pick(&outpost), Some(2));
+        assert_eq!(exit_pick(&terms), None);
+        let shop = box_of("Display", "[Briefing.Shop]", &["[Generic.Exit]"]);
+        assert_eq!(exit_pick(&shop), None);
     }
 
     // AllCon003: `MrxSupport.DenialMessage("medium")` for each bunker
