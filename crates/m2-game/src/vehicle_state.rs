@@ -489,11 +489,9 @@ mod tests {
         let world: Shared = Default::default();
         {
             let mut w = world.borrow_mut();
-            let o = crate::api::Object {
-                health: 10.0,
-                max_health: 100.0,
-                ..Default::default()
-            };
+            let mut o = crate::api::Object::default();
+            o.health = 10.0;
+            o.max_health = 100.0;
             w.insert(7, o);
         }
         install(&host, &world).unwrap();

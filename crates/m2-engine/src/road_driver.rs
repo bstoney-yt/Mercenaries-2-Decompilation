@@ -32,6 +32,71 @@
 //! while it is set it brakes, its wheel jiggled at random. What asks it to
 //! stop so isn't traced.
 
+/// Lane choice (`RoadDriver_ChooseLane` 0x822AA748): a lane with no car
+/// ahead scores this (0x820BB1F8)...
+pub const LANE_CLEAR: f32 = 30.0;
+/// ...else the gap to the car ahead plus this share of its speed
+/// (0x820B8054)...
+pub const LANE_SPEED_SHARE: f32 = 0.2;
+/// ...and the lane it wants gets this more (0x820CA19C).
+pub const LANE_WANTED: f32 = 8.0;
+/// No lane choice within this of its road's end ahead, metres
+/// (0x820B7B44, through [`near_end`]).
+pub const LANE_END: f32 = 15.0;
+/// The most lanes scored.
+pub const LANES: usize = 4;
+/// A neighbour lane is open when no car of it is within
+/// [`LANE_MERGE_NEAR`] of the point [`LANE_MERGE_BACK`] back along the road
+/// (0x822BA250, 0x822B8430).
+pub const LANE_MERGE_BACK: f32 = 8.0;
+pub const LANE_MERGE_NEAR: f32 = 15.0;
+
+/// A lane choice (0x822AA748): the lane it is in, the lane it wants, its
+/// lane-change flag (mind +0x70F bit 0x20), which other lanes are open,
+/// the car ahead in each lane (the gap and its speed), how far along its
+/// road it is (0 to 1) and whether it is within [`LANE_END`] of the end.
+/// The lane to change to and the flag after, when it changes.
+///
+/// Lanes are scored in order 0 to 3 (the current, the wanted and the open
+/// ones), the first best kept. The best being the wanted lane changes to
+/// it only while the flag is set (and clears it); another best but the
+/// current lane changes to it and sets the flag.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_lane(
+    current: usize,
+    wanted: usize,
+    changing: bool,
+    open: [bool; LANES],
+    ahead: impl Fn(usize) -> Option<(f32, f32)>,
+    progress: f32,
+    near_its_end: bool,
+) -> Option<(usize, bool)> {
+    if !(1.0e-4..=0.9999).contains(&progress) || near_its_end {
+        return None;
+    }
+    let mut best = None;
+    let mut top = -1.0;
+    for (i, &open) in open.iter().enumerate() {
+        if i != current && i != wanted && !open {
+            continue;
+        }
+        let bonus = if i == wanted { LANE_WANTED } else { 0.0 };
+        let score = match ahead(i) {
+            None => bonus + LANE_CLEAR,
+            Some((gap, speed)) => speed * LANE_SPEED_SHARE + (gap + bonus),
+        };
+        if score > top {
+            top = score;
+            best = Some(i);
+        }
+    }
+    match best? {
+        b if b == wanted => changing.then_some((wanted, false)),
+        b if b != current => Some((b, true)),
+        _ => None,
+    }
+}
+
 /// Under this it brakes and holds, m/s (0x822AAD80's 0.5).
 pub const HOLD: f32 = 0.5;
 /// A car ahead nearer than this stops it, metres (0x822B90A0's 8).
@@ -147,6 +212,34 @@ mod tests {
         assert!(!near_end(80.0, 100.0, 100.0));
         assert!(near_end(5.0, 300.0, DEAD_END));
         assert!(!near_end(15.0, 300.0, DEAD_END));
+    }
+
+    // 0x822AA748: two lanes, wanting the inner (0), in it behind a car
+    // 10 m ahead at 5 m/s (10 + 1 + 8 = 19) with the outer clear (30): it
+    // moves out and sets its flag; clear ahead again (38 against 30) it
+    // moves back and clears it. Near its road's ends it keeps its lane.
+    #[test]
+    fn it_changes_lane_round_a_slow_car_and_back() {
+        let open = [false, true, false, false];
+        let slow = |i: usize| (i == 0).then_some((10.0, 5.0));
+        assert_eq!(
+            choose_lane(0, 0, false, open, slow, 0.5, false),
+            Some((1, true))
+        );
+        let clear = |_: usize| None;
+        let back = [true, false, false, false];
+        assert_eq!(
+            choose_lane(1, 0, true, back, clear, 0.5, false),
+            Some((0, false))
+        );
+        // In the wanted lane, the flag clear: nothing to do.
+        assert_eq!(choose_lane(0, 0, false, open, clear, 0.5, false), None);
+        // Its road's ends.
+        assert_eq!(choose_lane(0, 0, false, open, slow, 0.0, false), None);
+        assert_eq!(choose_lane(0, 0, false, open, slow, 0.99995, false), None);
+        assert_eq!(choose_lane(0, 0, false, open, slow, 0.5, true), None);
+        // The outer lane closed: it stays behind.
+        assert_eq!(choose_lane(0, 0, false, [false; 4], slow, 0.5, false), None);
     }
 
     #[test]
