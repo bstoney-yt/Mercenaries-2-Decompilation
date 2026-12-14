@@ -43,6 +43,37 @@ pub const JENNIFER: HumanMotion = HumanMotion {
     mass: 100.0,
     strength: m2_engine::physics::CHARACTER_STRENGTH,
 };
+/// How far the body's heading `body` is from the feet's `feet`, the
+/// short way round (radians, -pi..pi).
+fn feet_off(feet: f32, body: f32) -> f32 {
+    let d = (body - feet).rem_euclid(std::f32::consts::TAU);
+    if d > std::f32::consts::PI {
+        d - std::f32::consts::TAU
+    } else {
+        d
+    }
+}
+
+/// A player's feet standing unaimed: from `feet` toward the body's
+/// heading `body` by at most `rate` × `dt` (radians), the short way round,
+/// landing on it.
+///
+/// From the 360 code: the standing locomotion (`LocoNode_StepStanding`
+/// 0x82809D60, state 0, aim flag +0x15EC clear) for a player (+0x15F1,
+/// set at init 0x82804AE8 from the players' table 0x83657FA8) moves the
+/// feet's heading (+0x1584) toward the body's at +0x15A4, the template's
+/// `_HumanPhysics` +0x54 (`MaxRotationSpeed`) in radians (init), with no
+/// turn clip; other people turn round on their feet
+/// ([`on_foot::Shuffle::begin_unaimed`]).
+fn feet_follow(feet: f32, body: f32, rate: f32, dt: f32) -> f32 {
+    let d = feet_off(feet, body);
+    let step = rate * dt;
+    if d.abs() <= step {
+        body
+    } else {
+        feet + step.copysign(d)
+    }
+}
 /// An action clip that doesn't loop hands back to her gait when it ends,
 /// as a landing does: from the 360 code, the human animation driver posts
 /// `Complete` (0xB6741F78) when the graph reports a non-looping action
@@ -601,6 +632,9 @@ pub struct Player {
     /// last step (how fast the aim turns).
     shuffle: Option<on_foot::Shuffle>,
     last_yaw: f32,
+    /// Her body's heading left where her aim was when she stopped aiming
+    /// standing, which her feet come round to ([`feet_follow`]).
+    body: Option<f32>,
     /// Playing the slide to a stop's clip ([`crate::held::Moves::run_stop`]).
     stopping: Option<usize>,
     /// In a jump, until she has landed.
@@ -944,6 +978,7 @@ impl Player {
             aim_legs: AimLegs::Still,
             shuffle: None,
             last_yaw: yaw,
+            body: None,
             leap: Leap::No,
             jump_queued: false,
             human: m2_engine::human_state::HumanState::default(),
@@ -2041,6 +2076,7 @@ impl Player {
             self.facing += d.clamp(-step, step);
             self.turn = Turn::default();
             self.shuffle = None;
+            self.body = None;
             None
         } else if self.aiming
             && self.throwing.is_none()
@@ -2049,7 +2085,8 @@ impl Player {
         {
             // Standing aimed, her feet stay put while her upper body takes
             // the aim, until it is past 60 degrees from them: then she
-            // shuffles round ([`on_foot::Shuffle`]).
+            // shuffles round ([`on_foot::Shuffle`]). Her body is the aim's.
+            self.body = Some(self.yaw);
             if self.shuffle.is_none() {
                 self.shuffle = on_foot::Shuffle::start(self.facing, self.yaw)
                     .filter(|s| shuffles[usize::from(!s.left)].is_some());
@@ -2078,10 +2115,24 @@ impl Player {
             None
         } else if aimed {
             self.shuffle = None;
+            self.body = Some(self.yaw);
             Some(self.yaw)
         } else {
             self.shuffle = None;
-            (direction.length_squared() > 0.01).then(|| direction.x.atan2(direction.z))
+            let going = (direction.length_squared() > 0.01).then(|| direction.x.atan2(direction.z));
+            if going.is_some() || !self.character.grounded {
+                self.body = None;
+            } else if let Some(body) = self.body {
+                // Standing unaimed, her feet come round to her body's heading
+                // at her `MaxRotationSpeed`, with no turn clip: she is a
+                // player (the 360's +0x15F1).
+                self.facing =
+                    feet_follow(self.facing, body, self.motion.max_rotation.to_radians(), dt);
+                if self.facing == body {
+                    self.body = None;
+                }
+            }
+            going
         };
         if let Some(target) = heading {
             let accel = if aimed {
@@ -2447,8 +2498,10 @@ impl Player {
                         aiming: false,
                         held: false,
                         has_settled: settled.is_some(),
-                        // Not aiming, her aim rests ahead of her (inferred).
-                        aim_yaw: 0.0,
+                        // The 360's +0x1580, her feet's heading off her
+                        // body's: while they come round to it after aiming
+                        // ([`feet_follow`]) she is out of the second idle.
+                        aim_yaw: self.body.map_or(0.0, |b| feet_off(self.facing, b)),
                         fidget_done: fidget.is_none() || self.fidgeted >= fidget_length,
                     };
                     if let Some(to) = self.stand.step(dt, person, roll) {
@@ -3200,14 +3253,17 @@ impl Player {
     /// rays pass through, its box `bounds` in its own frame) in toward the
     /// point it sweeps from, as the 360's camera clearance does for every
     /// camera ([`m2_engine::camera_clear`], 0x824BDE40): from 1.5 m over
-    /// her when she is drawn in her seat, else from where the camera's
-    /// line meets the vehicle's box (0x824BDB00), nine rays, leaves
-    /// included, eased by sixtieths.
+    /// her when the clearance follows her (`follow_her`, a vehicle with no
+    /// car drive or fewer than three wheels,
+    /// [`m2_engine::camera_clear::follows_rider`]) and she is drawn in her
+    /// seat, else from where the camera's line meets the vehicle's box
+    /// (0x824BDB00), nine rays, leaves included, eased by sixtieths.
     pub fn keep_chase_clear(
         &mut self,
         physics: &Physics,
         vehicle: VehicleId,
         bounds: (Vec3, Vec3),
+        follow_her: bool,
         dt: f32,
     ) {
         use m2_engine::camera_clear::{Axes, body_point, ease, enters_box, sweep};
@@ -3219,7 +3275,7 @@ impl Player {
         }
         let forward = self.camera_forward();
         let eye = at - forward * distance;
-        let point = if self.seated {
+        let point = if follow_her && self.seated {
             self.clearance_point()
         } else {
             let Some(m) = physics.vehicle_transform(vehicle) else {
@@ -3381,6 +3437,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn standing_unaimed_her_feet_come_round_at_her_max_rotation() {
+        let r = f32::to_radians;
+        // 700 degrees a second (hers): 90 degrees takes 8 frames at 60 Hz.
+        let rate = r(700.0);
+        let (mut feet, body, mut frames) = (0.0, r(90.0), 0);
+        while feet != body {
+            feet = feet_follow(feet, body, rate, 1.0 / 60.0);
+            frames += 1;
+        }
+        assert_eq!(frames, 8);
+        // More than 2 degrees apart takes her out of her second idle (the
+        // 360's state 3 exit, 0x82003CF4).
+        let mut stand = m2_engine::stand_idle::StandIdle::new(0.5);
+        stand.state = m2_engine::stand_idle::Standing::Settled;
+        stand.settle_in = 0.0;
+        let person = |off: f32| m2_engine::stand_idle::Person {
+            has_settled: true,
+            aim_yaw: off,
+            ..Default::default()
+        };
+        assert_eq!(stand.step(0.01, person(feet_off(0.0, r(1.0))), 0.5), None);
+        assert_eq!(
+            stand.step(0.01, person(feet_off(0.0, r(30.0))), 0.5),
+            Some(m2_engine::stand_idle::Standing::Idle)
+        );
+        // The short way round: from 170 to -170 degrees goes up through 180.
+        let f = feet_follow(r(170.0), r(-170.0), r(60.0), 0.1);
+        assert!((f - r(176.0)).abs() < 1e-4, "{}", f.to_degrees());
+    }
 
     // 0x824C3158: aiming in, the camera's offsets ease to the aiming rig,
     // keeping 0.85 of the gap each sixtieth, not at once.

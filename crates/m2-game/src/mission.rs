@@ -217,6 +217,28 @@ return 0
 /// `Loading.wad`).
 const FADE_WIPE: f64 = 2.0;
 
+/// `Pg.SaveGame("retry")` keeps the scripts' save data before it returns:
+/// from the 360 code, `lua_Pg_SaveGame` (0x823387C8) hands the slot to
+/// 0x8230C200, which for "retry" (0x820D3A34) records the players'
+/// places and writes the save there and then (0x8230C4A8), into a buffer
+/// of the game's own. Kept at the end of the scripts' tick instead (the
+/// port's earlier way), a contract that cancels in the same tick (or
+/// moves on) is saved as it stands then: a cancel a moment after
+/// `MrxTaskContract`'s `_Checkpoint` saved MecCon001 cancelled, and its
+/// Retry brought back only its briefing. The native is wrapped: after it
+/// returns, `__m2_keep_retry` writes the save at once.
+const RETRY_AT_CALL: &str = r#"
+local pg = rawget(_G, "Pg")
+if type(pg) ~= "table" or type(pg.SaveGame) ~= "function" then return false end
+local native = pg.SaveGame
+pg.SaveGame = function(slot, ...)
+    local r = native(slot, ...)
+    if slot == "retry" then __m2_keep_retry() end
+    return r
+end
+return true
+"#;
+
 /// Skip mode (which [`Mission::start`] turns on so the intro movies end
 /// at once) also has `MrxUtil.TeleportHeroesToLocations` skip the
 /// teleport and only call back: with the movies held for the game, the
@@ -1019,8 +1041,38 @@ impl Mission {
             script_join: false,
             joined: false,
         };
+        mission.keep_retry_at_call();
         mission.settle("set-up");
         Ok(mission)
+    }
+
+    /// Has `Pg.SaveGame("retry")` keep the retry save during the call, as
+    /// the 360's does ([`RETRY_AT_CALL`]).
+    fn keep_retry_at_call(&mut self) {
+        let world = self.world.clone();
+        let lua = self.host.lua();
+        let installed = lua
+            .create_function(move |lua, ()| {
+                let text = crate::savedata::generate(lua, BOOTSTRAP)?;
+                let n = text.len();
+                let mut w = world.borrow_mut();
+                w.retry_save = Some(text);
+                w.retry_kept = true;
+                Ok(n)
+            })
+            .and_then(|keep| lua.globals().set("__m2_keep_retry", keep))
+            .and_then(|()| {
+                lua.load(RETRY_AT_CALL)
+                    .set_name("=retry at call")
+                    .eval::<bool>()
+            });
+        match installed {
+            Ok(true) => {}
+            Ok(false) => self.log.push("retry at call: no Pg.SaveGame".into()),
+            Err(e) => self
+                .log
+                .push(format!("retry at call: {}", first_lines(&e.to_string()))),
+        }
     }
 
     /// Whether region `guid` belongs to the static world
@@ -2505,15 +2557,43 @@ impl Mission {
     /// out of their seat (0x822A1280: at the seat's exit, then set down or
     /// falling) and, unless it is the character the player controls, sent
     /// to the kill queue (0x831AD128, the queue `Object.Kill`'s state
-    /// machine op takes: 0x82231AD0), with no killer. The player is dealt
-    /// a damage event instead (0x82155680 on 0x8318C480; not ported here).
-    /// A dead rider (the object itself seated) is pulled out too. The game
-    /// is told of each death ([`Command::Kill`]).
+    /// machine op takes: 0x82231AD0), with no killer. The player is pulled
+    /// out too, but not killed: the handler posts her a damage message of
+    /// [`api::WRECK_DAMAGE`] from the vehicle, with no damage key and up
+    /// (0x820D9F18 on 0x8318C480), which is not dealt: she is still the
+    /// rider when it is read (0x822889F8 passes over riders in seats that
+    /// don't take hits), and Xenia's six wrecks lost her no health. It is
+    /// kept as [`api::ScriptWorld::wreck_damage`]. A rider in the middle
+    /// of a hijack of the vehicle (link state 1) has the hijack aborted
+    /// (`Rider_AbortHijack` 0x822A3758, which `Vehicle.HijackAbort` also
+    /// calls: the hijacker is unlinked, rider event 1). A dead rider (the
+    /// object itself seated) is pulled out too. The game is told of each
+    /// death ([`Command::Kill`]).
     fn riders_go_down(&mut self, vehicle: u32) {
         let riders: Vec<u32> = {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&vehicle) {
                 *o.vehicle = None;
+            }
+            if let Some(o) = w.objects.get_mut(&PLAYER)
+                && o.vehicle == Some(vehicle)
+            {
+                *o.vehicle = None;
+                o.not_driving = false;
+                o.seated_instantly = false;
+                w.wreck_damage.push((PLAYER, vehicle, api::WRECK_DAMAGE));
+            }
+            if let Some((hero, _, _)) = w.hijack.current.filter(|&(_, _, v)| v == vehicle) {
+                // Inferred: with its vehicle dead nothing finishes the
+                // abort's script side, so it is done at once (the game's
+                // hijack ends on `AbortDone`).
+                w.hijack.current = None;
+                for c in [
+                    crate::hijack::HijackCommand::Aborted { hero },
+                    crate::hijack::HijackCommand::AbortDone { hero },
+                ] {
+                    w.commands.push(crate::api::Command::Hijack(c));
+                }
             }
             let mut riders: Vec<u32> = w
                 .objects
@@ -3294,14 +3374,26 @@ end
                 commands.extend(self.report(&format!("{when}, {ran} modules loaded")));
             }
             let mut delivered = 0;
-            // The retry save the scripts take as a contract starts is kept
-            // now, as the 360's `Pg.SaveGame("retry")` keeps it before it
-            // returns ([`keep_retry`](Self::keep_retry)).
+            // The retry save the scripts take as a contract starts was kept
+            // during their call ([`RETRY_AT_CALL`]), as the 360's
+            // `Pg.SaveGame("retry")` keeps it before it returns; if not
+            // (the wrapper missing), now ([`keep_retry`](Self::keep_retry)).
+            let kept_at_call = std::mem::take(&mut self.world.borrow_mut().retry_kept);
             if commands
                 .iter()
                 .any(|c| matches!(c, Command::Save { slot } if slot == api::RETRY))
             {
-                match self.keep_retry() {
+                let kept = if kept_at_call {
+                    Ok(self
+                        .world
+                        .borrow()
+                        .retry_save
+                        .as_ref()
+                        .map_or(0, String::len))
+                } else {
+                    self.keep_retry()
+                };
+                match kept {
                     Ok(n) => self
                         .log
                         .push(format!("  save: the retry save kept, {n} bytes")),
@@ -3641,7 +3733,7 @@ fn seat_crew(
 ///
 /// `mine` and `proximitymine` are the placed mines' and her planted
 /// mine's ([`Mission::placed_mines`]).
-pub const OBJECT_SCRIPTS: [(&str, u32); 32] = [
+pub const OBJECT_SCRIPTS: [(&str, u32); 33] = [
     ("FactionZone", 0x6726_7cc1),
     ("friendlygate", FRIENDLY_GATE),
     ("Munitions", MUNITIONS),
@@ -3674,6 +3766,7 @@ pub const OBJECT_SCRIPTS: [(&str, u32); 32] = [
     ("Laptop", LAPTOP),
     ("islandfortress", ISLAND_FORTRESS),
     ("dropoff", DROPOFF),
+    ("Goal", GOAL),
 ];
 
 /// The trees' object scripts, unnamed in the archives (so named here
@@ -3725,6 +3818,13 @@ pub const ISLAND_FORTRESS: u32 = 0x37b3_668c;
 /// vehicle (`M151 .50Cal (VZ)`, `M151 (MG) (GR)`, `NGLV (MG)`, `EXT`,
 /// `HMMWV (Armored) (50Cal)`, `T300 (M60)`), once each time it wakes.
 pub const DROPOFF: u32 = 0x8fc9_ade1;
+/// `Goal`'s module hash (`name_hash("Goal")`): the soccer ball whose goal
+/// pays cash. From samples (its script, block `resident`): once awake it
+/// waits for itself to enter the boundary `LR_Goal`; then, with the
+/// `_global_soccergoal 0x000b0982` object about, Fiona's `va3fio12`, $100 000
+/// (`MrxPmc.AddCashQty`) and the boundary removed. One placed in the
+/// layers.
+pub const GOAL: u32 = 0xad61_48d4;
 
 /// `pursuitcopter`'s module hash.
 pub const PURSUIT_COPTER: u32 = 0x3e29_6216;
@@ -3927,6 +4027,34 @@ pub(crate) fn is_exclusion(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// From the 360 code: `Pg.SaveGame("retry")` writes the save during
+    /// the call. The wrapped native keeps it before it returns, for the
+    /// retry slot only, so what the scripts do next in the same tick (a
+    /// cancel) is not in it.
+    #[test]
+    fn the_retry_save_is_kept_during_the_call() {
+        let lua = mlua::Lua::new();
+        lua.load(
+            r#"
+            got = {}
+            Pg = { SaveGame = function(slot) got[#got + 1] = "native " .. slot return true end }
+            state = "active"
+            function __m2_keep_retry() got[#got + 1] = "kept " .. state end
+            "#,
+        )
+        .exec()
+        .unwrap();
+        assert!(lua.load(RETRY_AT_CALL).eval::<bool>().unwrap());
+        lua.load(r#"assert(Pg.SaveGame("retry")) state = "cancelled" Pg.SaveGame("autosave")"#)
+            .exec()
+            .unwrap();
+        let got: Vec<String> = lua.load("return got").eval().unwrap();
+        assert_eq!(got, ["native retry", "kept active", "native autosave"]);
+        // Without Pg.SaveGame, nothing is wrapped.
+        let bare = mlua::Lua::new();
+        assert!(!bare.load(RETRY_AT_CALL).eval::<bool>().unwrap());
+    }
+
     // `dropoff` is run under the name its hash is of.
     #[test]
     fn the_drop_points_are_run_by_their_name() {
@@ -4936,6 +5064,40 @@ mod tests {
             })
             .collect();
         assert_eq!(kills, [pilot, soldier]);
+        // She is pulled out, alive, and the 100 posted to her is kept,
+        // not dealt.
+        if let Some(her) = w.objects.get(&PLAYER) {
+            assert_eq!(her.vehicle, None, "she is pulled out of it");
+            assert_eq!(w.wreck_damage, [(PLAYER, heli, crate::api::WRECK_DAMAGE)]);
+        }
+    }
+
+    // `Rider_AbortHijack` (0x822A3758) from the rider death handler: a
+    // hijack of the vehicle that died is given up.
+    #[test]
+    fn a_hijack_of_a_vehicle_that_dies_is_aborted() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let (tank, other) = {
+            let mut w = m.world.borrow_mut();
+            let tank = w.spawn("M1A2".into(), [0.0; 3], 0.0);
+            let other = w.spawn("M1A2".into(), [0.0; 3], 0.0);
+            let crew = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            w.hijack.current = Some((PLAYER, crew, tank));
+            w.take_commands();
+            (tank, other)
+        };
+        // Another vehicle's death leaves it be.
+        m.kill(other);
+        assert!(m.world.borrow().hijack.current.is_some());
+        m.kill(tank);
+        let w = m.world.borrow();
+        assert_eq!(w.hijack.current, None);
+        assert!(w.commands.contains(&crate::api::Command::Hijack(
+            crate::hijack::HijackCommand::Aborted { hero: PLAYER }
+        )));
+        assert!(w.commands.contains(&crate::api::Command::Hijack(
+            crate::hijack::HijackCommand::AbortDone { hero: PLAYER }
+        )));
     }
     #[test]
     fn a_death_and_a_state_change_reach_the_objects_script_once() {

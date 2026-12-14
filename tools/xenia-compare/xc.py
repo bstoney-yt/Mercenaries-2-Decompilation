@@ -266,7 +266,9 @@ def run(args) -> int:
     exe = Path(args.xenia)
     pad = Pad()
     xl = out / "xenia.log"
-    cmd = [str(exe), "--gpu=d3d12", "--fullscreen=false", "--hid=xinput", f"--log_file={xl}"] + args.extra + [args.game]
+    # The A2000 (gpu.lock's GPU) by name: Xenia's default adapter is DXGI index 0, the P2000 since 2026-12-13.
+    adapter = [] if any(x.startswith("--d3d12_adapter") for x in args.extra) else [f"--d3d12_adapter={__import__('xenia_adapter').index()}"]
+    cmd = [str(exe), "--gpu=d3d12", "--fullscreen=false", "--hid=xinput", f"--log_file={xl}"] + args.extra + adapter + [args.game]
     env = dict(os.environ)
     if args.audio:
         env["SDL_AUDIODRIVER"] = "disk"
