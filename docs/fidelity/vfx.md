@@ -2,7 +2,8 @@
 
 This page maps how the 360 engine starts, keeps and ends its particle
 effects, how it places decals, and how it shakes the camera. It also
-says which screen effects are not the engine's.
+says which screen effects are not the engine's. Emitters, attachment and
+an effect's life are in [particles.md](particles.md).
 
 Addresses are in the Xbox 360 program (base 0x82000000). Everything is
 described in our own words; no decompiler output is reproduced. Evidence
@@ -81,8 +82,8 @@ The same function starts the water splash effect (kind 0x5DA4C94E,
 - `Effect_SpawnByKindIfFree` (0x82209E48) starts one of three kinds
   (0x9FF3CC1A, 0xB3F07C5A, 0xCCF36BD2) only while a slot is free.
 
-No per-frame particle count limit was found. Inferred: the 768 slots are
-the only cap.
+Particles have their own caps: at most 2,000 a frame from one emitter
+and 15,000 live in all (see [particles.md](particles.md)).
 
 `Effect_SpawnAmbientSides` (0x821DA8A8) is the `Graphics.Effect.AmbientSides`
 native's helper. It starts an effect at a world corner from a table
