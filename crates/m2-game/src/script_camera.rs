@@ -278,7 +278,7 @@ impl ScriptWorld {
         let place = |g: u32| {
             self.objects.get(&g).map(|o| {
                 let person = o.player_controlled
-                    || o.labels.iter().any(|l| {
+                    || o.labels().iter().any(|l| {
                         ["human", "soldier", "civilian"]
                             .iter()
                             .any(|k| l.eq_ignore_ascii_case(k))

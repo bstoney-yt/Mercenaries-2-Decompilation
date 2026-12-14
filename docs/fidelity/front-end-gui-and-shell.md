@@ -51,9 +51,13 @@ game's states in [game-flow.md](game-flow.md).
   `setTerritory`) and whether the confirm button is swapped
   (`confirmButtonReversed`, when the setting at 0x82B7C5F8 is 8; Open:
   which setting).
-  The sticks drive menus as **arrow keys**: once a stick has been held
-  for **0.25 s** the movie gets key codes 0x25-0x28 (left, up, right,
-  down) (`GuiMovie_UpdateKeyRepeat` 0x82384A60).
+  Held directions **repeat** (`GuiMovie_UpdateKeyRepeat` 0x82384A60,
+  re-read 2026-12-12): the button handler (0x82384E48) keeps one
+  direction per axis for the arrows (0x25-0x28) and for the letters
+  `A` `D` `W` `S`, a press setting it and zeroing its clock, a release
+  clearing it only if it is that direction's. Once an axis has been held
+  past **0.25 s** (0x820DABDC) the movie gets that key up and down again
+  every frame. The right stick's letters and the buttons don't repeat.
 - Traced: **fonts** (`GuiFonts_Load` 0x82374168): one of two font
   libraries, `fonts_enext` or `fonts_ru`, chosen by a setting (Open:
   which value picks which), with `Franklin Gothic Medium` as the
@@ -77,10 +81,18 @@ game's states in [game-flow.md](game-flow.md).
   header, and keeps up to **512 blips** (`Minimap_AddBlip` 0x82370BD0).
 - Traced: **the GPS line** (`GpsTrail_AddPoint` 0x82388798,
   `Gps_SendLines` 0x82388870). The route is kept as up to **256 points**
-  (x, z). A point is added only when it is within **30 m** of the last
-  one; when the list is full the oldest eight are dropped. The movie gets
-  `ClearGPS`, then one `AddGPSLine` per segment, with the map offset
-  (x + 35, z + 40) applied. Open: why 35 and 40.
+  (x, z), laid from the destination end, so the newest is her end. A
+  point **less than 30 m** from the last one added is **skipped** (its
+  squared distance against 900, 0x820F8C14; corrected 2026-12-12, this
+  page said "added only when within 30 m", the inverse). When the list is
+  full it shifts by eight, which drops the eight points at the
+  destination end (**inferred**; a Xenia run is to check it). The points
+  are road polyline points only; neither her place nor the destination
+  is added, so the line stops on the road nearest the destination. The map movie gets `removeGPS`, then one
+  `GPSsystem(start, x1, z1, x2, z2)` per pair of neighbouring points, the
+  newest pair first and marked as the start, with (x + 35, z + 40)
+  applied. The points are the road route's ([road-routes.md](road-routes.md)).
+  Open: why 35 and 40.
 - Traced: **partner tags** (`Hud_AddPartnerTag` 0x823772A0). A partner's
   tag is placed **2 m above** their position, and when they are more than
   **50 m away** (on the ground plane) it shows the distance in whole
@@ -111,8 +123,9 @@ game's states in [game-flow.md](game-flow.md).
   upward (|y|), and rotates it. `Object_BoxCentreWorld` 0x82396988 gives
   the world centre of an object's physics box.
 - The port: its HUD and menus have no Flash player. It has the alarm
-  flow and the GPS destination events, but no GPS line of 30 m points,
-  no partner distance tag, and no stick-as-arrow-keys repeat.
+  flow and the GPS destination events, the GPS road route and its line
+  on the map (`gps_route.rs`, 2026-12-12) and the held-direction repeat
+  (`pad.rs` `KeyRepeat`); no partner distance tag.
 
 ## The rest (recovered code)
 
@@ -143,9 +156,9 @@ game's states in [game-flow.md](game-flow.md).
 | What | 360 | Rust |
 |---|---|---|
 | Alarm message | 0 on, 1 off, 2 flip, then `OnUse` | same (`alarm.rs`) |
-| GPS line | 256 points, added within 30 m | not drawn |
+| GPS line | 256 points, one under 30 m from the last skipped, road points only, joined by `IntersectionToIntersection` links | ported (`m2-engine` `gps_route.rs`, `gamehud.rs` `gps_line`) |
 | Partner tag | 2 m up, distance shown past 50 m | none |
-| Menu stick repeat | arrow keys after 0.25 s | not checked |
+| Menu key repeat | held arrows and left stick letters repeat every frame after 0.25 s | ported for the PDA's movies (`pad.rs` `KeyRepeat`) |
 | Airstrike plane placement | clamped to world box less 1.5 × radius | not checked |
 
 ## Port checklist

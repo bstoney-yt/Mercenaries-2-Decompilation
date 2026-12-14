@@ -45,7 +45,7 @@ impl Mission {
             .filter(|e| e.script == Some(MINE))
             .filter_map(|e| {
                 let o = w.objects.get(&e.guid).filter(|o| o.alive)?;
-                Some((e.guid, o.position))
+                Some((e.guid, *o.position))
             })
             .collect()
     }
@@ -131,11 +131,7 @@ mod tests {
         m.tick(0.1);
         m.world()
             .borrow_mut()
-            .objects
-            .get_mut(&PLAYER)
-            .unwrap()
-            .labels
-            .push("human".into());
+            .edit_labels(PLAYER, |labels, _| labels.push("human".into()));
         assert_eq!(m.placed_mines().len(), 2);
         m.put_player([10.5, 0.0, 10.0]);
         m.take_commands();
