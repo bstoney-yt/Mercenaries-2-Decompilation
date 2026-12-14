@@ -1616,6 +1616,7 @@ and the `STILL` standing test, all on `main`.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
+- Run-over, still unexplained: in Xenia a 35 km/h car killed a soldier poked to 5000 health in one contact, which the damage table doesn't account for. Open question: did the poke hit the health field that damage actually reads?
 - #769 kick bands; #813 held for 5 s.
 - #680 crate lift onto a truck bed.
 

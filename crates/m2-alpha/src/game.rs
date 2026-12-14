@@ -306,6 +306,10 @@ pub struct Game {
     /// Models taken only by their action hijack while crewed (an entrance
     /// in the data, [`crate::hijack`]): the use key doesn't get her in.
     pub hijack_only: HashSet<u32>,
+    /// What her last press of the use key on foot picked to get into:
+    /// the vehicle, or `Some(None)` for none (refused, blocked, locked or
+    /// out of reach). Taken by the autoplayer.
+    pub use_picked: Option<Option<usize>>,
     /// Vehicles (by guid) the scripts keep for themselves
     /// (`Vehicle.Usable(vehicle, false)`): the use key doesn't get her in.
     pub unusable: HashSet<u32>,
@@ -708,6 +712,7 @@ impl Game {
             aim_off: false,
             countdown_tick: false,
             hijack_only: HashSet::new(),
+            use_picked: None,
             unusable: HashSet::new(),
             last_vehicle: None,
             ladders: Default::default(),
@@ -1709,6 +1714,7 @@ impl Game {
                         }
                         !blocked
                     });
+                    self.use_picked = Some(picked.map(|(i, _)| i));
                     // Of a gun lying there (or else an emplaced gun) and a
                     // vehicle's entrance, the one she faces
                     // ([`crate::action_prompt::faced`], 0x82432CF0).

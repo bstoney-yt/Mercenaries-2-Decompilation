@@ -614,10 +614,6 @@ pub const DRAW_DISTANCE: f32 = 200.0;
 const TOPPLE: f32 = 0.6;
 /// Slowest a vehicle hurts people it meets, m/s.
 pub const RUN_OVER: f32 = 2.5;
-/// Seconds after a vehicle hurts someone it doesn't kill before one can
-/// hurt them again, and how hard it shoves them aside (m/s). Invented.
-pub const RAM_GAP: f32 = 1.0;
-const SHOVE: f32 = 4.0;
 /// Steps in a row stalled before people count it as walking into
 /// something (invented: a sixth of a second, long enough for the
 /// collision mesh catching them at an inner edge as their speed builds,
@@ -1900,8 +1896,6 @@ pub struct Npc {
     /// what the 360 keeps in bits 0x3800 of the character record's +0x3C
     /// (0x8217A56C), which the stagger picker reads as on the move.
     pace_now: m2_engine::on_foot::Pace,
-    /// Seconds before a vehicle can hurt them again ([`RAM_GAP`]).
-    pub rammed: f32,
     /// Out of view: frames since their last step, and the time they
     /// have to make up ([`OffScreen`]).
     off_screen: OffScreen,
@@ -2620,7 +2614,6 @@ impl Npc {
             lead_on_her: true,
             bloom: Default::default(),
             pace_now: m2_engine::on_foot::Pace::Still,
-            rammed: 0.0,
             off_screen: OffScreen::default(),
             cooldown: 0.0,
             ai: AiProfile::default(),
@@ -7381,6 +7374,10 @@ pub fn capsule(m: &m2_engine::on_foot::HumanMotion) -> (f32, f32) {
     )
 }
 
+/// A person's proxy mass, kg: `_HumanPhysics` `Mass`'s registered default
+/// (0x823EAE98); the person templates' own are not read for people.
+pub const PERSON_MASS: f32 = 100.0;
+
 impl People {
     /// A way for `npc` to the goal he asked for (0x822C1520: at his own
     /// width, 1.5 m high on foot), through the path search vehicles use
@@ -9675,7 +9672,6 @@ impl People {
                 .motion
                 .capsule_height
                 .max(2.0 * npc.motion.capsule_radius);
-            npc.rammed = (npc.rammed - dt).max(0.0);
             let facing = npc.facing;
             let seen = self
                 .view
@@ -9846,14 +9842,14 @@ impl People {
 
     /// Vehicles going through people: `cars` are (model to world,
     /// velocity, model-space hull box, mass in kg) of each one moving.
-    /// Anyone a car's box meets takes its ram by the damage table `table`
-    /// ([`m2_engine::durability::run_over`]: a `Human` three times a
-    /// `Car`'s, a `HumanArmor` once, the bosses and targets once) and is
-    /// knocked flying if it kills, shoved aside if not, and knocked down
-    /// when it took [`m2_engine::durability::KNOCKDOWN_DAMAGE`] or more
-    /// (and not hurt by a vehicle again for [`RAM_GAP`]); without the
-    /// table, as before, it
-    /// kills. Those who don't fight in its path (as wide as it is, and a
+    /// Anyone a car's hull touches (their capsule, [`in_ram`]) takes the
+    /// 360's proxy-contact damage ([`m2_engine::run_over`]: from 6 m/s of
+    /// closing, a hundredth of the contact's size times their row's cell
+    /// in the damage table `table` for the vehicle's kind) every contact
+    /// update, and is knocked flying if it kills; alive, pushed out of its
+    /// way and, as the 360 reacts (0x824203F0), knocked down when it took
+    /// [`m2_engine::durability::KNOCKDOWN_DAMAGE`] or more, else staggered;
+    /// without the table, as before, it kills. Those who don't fight in its path (as wide as it is, and a
     /// little more) dive out of the way, but story characters. The number
     /// of soldiers killed.
     /// The vehicles moving this frame, as [`Self::traffic`] takes them,
@@ -9877,6 +9873,7 @@ impl People {
         table: Option<&m2_engine::tuning::DamageTable>,
     ) -> usize {
         let human = m2_assets::name_hash("Human");
+        let any = m2_assets::name_hash("Any");
         let kind = m2_assets::name_hash(m2_engine::durability::RAM_KIND);
         let mut killed = 0;
         let her_car = self.her_car;
@@ -9900,20 +9897,72 @@ impl People {
                 let p = n.character.position;
                 let local = to_car.transform_point3(p);
                 if in_ram(local, capsule(&n.motion), (lo, hi)) {
-                    if n.rammed > 0.0 {
+                    // The 360's proxy contact (`m2_engine::run_over`): each
+                    // update the hull touches them makes an event, and
+                    // the crash step hurts them by its size times their
+                    // row's cell for the vehicle's kind, only from 6 m/s
+                    // of closing. Inferred: the contact point is the
+                    // hull's box nearest their middle and the normal
+                    // points from it to them, level; the vehicle's spin
+                    // is left out.
+                    let middle = p + Vec3::Y * (capsule(&n.motion).1 * 0.5);
+                    let point = at.transform_point3(to_car.transform_point3(middle).clamp(lo, hi));
+                    let normal = (middle - point).with_y(0.0);
+                    let normal = if normal.length_squared() > 1e-6 {
+                        normal.normalize()
+                    } else {
+                        (middle - centre).with_y(0.0).normalize_or(heading)
+                    };
+                    let touch = m2_engine::run_over::Touch {
+                        person_mass: PERSON_MASS,
+                        person_velocity: n.character.velocity,
+                        body_mass: mass,
+                        body_velocity: velocity,
+                        normal,
+                    };
+                    let damage = match (touch.event(), table) {
+                        (Some(event), Some(t)) => {
+                            let row = n.ai.modifier.unwrap_or(human);
+                            let cell = t
+                                .scale(row, kind)
+                                .or_else(|| t.scale(human, kind))
+                                .or_else(|| t.scale(row, any))
+                                .unwrap_or(1.0);
+                            m2_engine::run_over::person_damage(&event, speed, cell)
+                        }
+                        // Without the table, as before: it kills.
+                        (Some(event), None)
+                            if event.closing >= m2_engine::run_over::PERSON_CLOSING =>
+                        {
+                            1000.0
+                        }
+                        _ => 0.0,
+                    };
+                    if damage <= 0.0 {
                         continue;
                     }
                     let push = velocity * 1.1 + Vec3::Y * (2.0 + speed * 0.15);
-                    let damage = table.map_or(1000.0, |t| {
-                        let row = n.ai.modifier.unwrap_or(human);
-                        m2_engine::durability::run_over(t, row, kind, mass, speed)
-                    });
+                    // The proxy is pushed out of the hull's way: its speed
+                    // along the normal made at least the vehicle's
+                    // (inferred: the character proxy's interaction with a
+                    // body moving into it).
+                    let along = normal.dot(n.character.velocity);
+                    let closing = normal.dot(velocity);
+                    if closing > along {
+                        n.character.velocity += normal * (closing - along);
+                    }
+                    // Upright, this is a new hit: its deed, remark and
+                    // reaction come once. Down already, the contact only
+                    // hurts (inferred: the 360 posts a contact event each
+                    // update; how often it counts a deed is not traced).
+                    let upright = n.down.is_none();
                     if damage >= VEHICLE_HIT_GIVES_AWAY && !self.vehicle_hits.contains(&car) {
                         self.vehicle_hits.push(car);
                     }
                     // Her car's hit is a contact deed against their
                     // faction (event 0; a person's contact counts whole).
-                    if her_car == Some(car)
+                    if upright
+                        && her_car == Some(car)
                         && let Some(f) = n.faction
                     {
                         deeds.push(Infraction::person(
@@ -9935,25 +9984,35 @@ impl People {
                     }
                     if dead {
                         killed += usize::from(n.soldier);
-                    } else {
+                    } else if upright {
                         struck.push((k, car));
-                        // Knocked aside, off the way it drives.
-                        let rel = (p - centre).with_y(0.0);
-                        let side = (rel - heading * rel.dot(heading))
-                            .normalize_or(Vec3::new(heading.z, 0.0, -heading.x));
-                        let shove = heading * speed * 0.5 + side * SHOVE;
-                        n.character.velocity = shove;
-                        n.rammed = RAM_GAP;
+                        // The 360's reaction to a vehicle's hit
+                        // (0x824203F0): from [`m2_engine::durability::KNOCKDOWN_DAMAGE`] up a
+                        // `Knockdown` for 0x82423848(5) (0x82422480),
+                        // else the stagger the picker gives (0x824220B0).
+                        // Already down, a new one changes nothing.
+                        let knocked = damage >= m2_engine::durability::KNOCKDOWN_DAMAGE;
+                        eprintln!(
+                            "run over: a vehicle runs into {:08x} at {closing:.1} m/s for {damage:.1}: {}",
+                            n.spawn.unwrap_or(0),
+                            if knocked { "Knockdown" } else { "stagger" }
+                        );
                         n.panic(centre);
-                        // Hit hard enough by a vehicle, the 360 knocks
-                        // them down ([`durability::KNOCKDOWN_DAMAGE`]).
-                        if damage >= m2_engine::durability::KNOCKDOWN_DAMAGE {
+                        if knocked {
                             let seconds = m2_engine::melee::knockdown_seconds(
                                 m2_engine::durability::KNOCKDOWN_SECONDS,
                                 false,
                                 self.rng.next(),
                             );
-                            n.knock_down_for(seconds, shove);
+                            let fling = n.character.velocity;
+                            n.knock_down_for(seconds, fling);
+                        } else {
+                            n.stagger_from(&m2_engine::stagger::Event {
+                                direction: velocity.with_y(0.0),
+                                direct: true,
+                                melee: false,
+                                key: Some(kind),
+                            });
                         }
                     }
                     continue;
@@ -15696,6 +15755,17 @@ pub(crate) mod tests {
         assert!(ahead.face.plays(m2_engine::face_expression::SCARED));
         assert_eq!(ahead.scared, Some(4.5), "for the reaction's length");
         assert!(!behind.face.plays(m2_engine::face_expression::SCARED));
+        // Under 6 m/s of closing the 360's crash step lets a person be:
+        // a car at 4 m/s touches them and does no harm.
+        let mut people = People::default();
+        let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 1.5), 0.0, stroll(), None);
+        n.landed = true;
+        people.npcs.push(n);
+        people.traffic(
+            &[(Mat4::IDENTITY, Vec3::new(0.0, 0.0, 4.0), bounds, 1000.0)],
+            None,
+        );
+        assert!(people.npcs[0].alive && people.npcs[0].hp > 0.0);
         // Parked, nobody minds.
         let mut people = People::default();
         let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 1.5), 0.0, stroll(), None);
@@ -15705,11 +15775,11 @@ pub(crate) mod tests {
         assert!(people.npcs[0].alive);
     }
 
-    // With the damage table, a car hurts as its ram, times what people
-    // take of it, times their row's `Car` cell: a tonne at 3 m/s does 45
-    // to a `Human` (3x), who is shoved aside and not hurt again at once;
-    // two tonnes at 8 m/s do 240 and kill; a `HumanArmor` (1x) takes 80
-    // of that and lives.
+    // With the damage table, a car hurts by the 360's proxy contact
+    // ([`m2_engine::run_over`]) times their row's `Car` cell: nothing
+    // under 6 m/s of closing; at 8 m/s two tonnes knock a `Human` (3x)
+    // and a `HumanArmor` (1x) down, and a contact while down hurts but
+    // knocks no more; at 15 m/s a soldier dies and a heavy lives.
     #[test]
     fn a_car_hurts_people_by_the_damage_table() {
         let (human, armor, car_key) = (
@@ -15739,23 +15809,59 @@ pub(crate) mod tests {
             n.ai.modifier = modifier;
             n
         };
+        // What the 360's proxy contact does at a car's speed `v` (2,000 kg)
+        // to a person standing where they stand: the normal from the
+        // hull's middle to theirs, level.
+        let expect = |v: f32, cell: f32| {
+            let normal = Vec3::new(0.3, 0.0, 1.5).normalize();
+            let event = m2_engine::run_over::Touch {
+                person_mass: PERSON_MASS,
+                person_velocity: Vec3::ZERO,
+                body_mass: 2000.0,
+                body_velocity: Vec3::new(0.0, 0.0, v),
+                normal,
+            }
+            .event()
+            .unwrap();
+            m2_engine::run_over::person_damage(&event, v, cell)
+        };
+        // Under 6 m/s of closing a car touches them and does nothing.
         let mut people = People::default();
         people.npcs.push(person(None));
-        let slow = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 3.0), bounds, 1000.0);
+        let slow = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 5.0), bounds, 2000.0);
         assert_eq!(people.traffic(&[slow], Some(&table)), 0);
         let n = &people.npcs[0];
-        assert!(n.alive && n.hp == 55.0 && n.rammed == RAM_GAP);
+        assert!(n.alive && n.hp == 100.0 && n.down.is_none());
+        // At 8 m/s: a `Human` takes three times the hundredth of the
+        // size, a `HumanArmor` once, and both are knocked down.
+        let at_8 = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 8.0), bounds, 2000.0);
+        let mut people = People::default();
+        people.npcs.push(person(Some(human)));
+        people.npcs.push(person(Some(armor)));
+        assert_eq!(people.traffic(&[at_8], Some(&table)), 0);
+        let (hurt, heavy) = (expect(8.0, 3.0), expect(8.0, 1.0));
+        assert!((40.0..43.0).contains(&hurt), "{hurt}");
+        assert!((people.npcs[0].hp - (100.0 - hurt)).abs() < 1e-3);
+        assert!((people.npcs[1].hp - (100.0 - heavy)).abs() < 1e-3);
         assert!(
-            n.fling.is_some_and(|f| f.x > 0.0),
-            "their limp body is shoved off its line"
+            people
+                .npcs
+                .iter()
+                .all(|n| matches!(n.down, Some(Down::Falling(_))))
         );
-        // 45 of damage is over the 360's 2.0: knocked down, for 4 to 6 s.
-        assert!(matches!(n.down, Some(Down::Falling(_))));
-        assert!(n.knocked_for.is_some_and(|s| (4.0..=6.0).contains(&s)));
-        people.traffic(&[slow], Some(&table));
-        assert_eq!(people.npcs[0].hp, 55.0, "not again at once");
-        // Faster and heavier: a soldier dies, a heavy lives.
-        let fast = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 8.0), bounds, 2000.0);
+        // Pushed out of its way: at least the car's speed along the normal.
+        let normal = Vec3::new(0.3, 0.0, 1.5).normalize();
+        let fling = people.npcs[0].fling.expect("limp body pushed");
+        assert!(fling.dot(normal) >= 8.0 * normal.z - 1e-3, "{fling}");
+        // Down already, the next contact hurts again but knocks no more.
+        let knocked = people.npcs[1].knocked_for;
+        let before = people.npcs[1].hp;
+        people.traffic(&[at_8], Some(&table));
+        assert!(people.npcs[1].hp < before);
+        assert_eq!(people.npcs[1].knocked_for, knocked);
+        assert!(fling.x > 0.0, "their limp body is shoved off its line");
+        // At 15 m/s: a soldier dies, a heavy lives.
+        let fast = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 15.0), bounds, 2000.0);
         let mut people = People::default();
         people.npcs.push(person(Some(human)));
         people.npcs.push(person(Some(armor)));
@@ -15764,7 +15870,7 @@ pub(crate) mod tests {
         }
         assert_eq!(people.traffic(&[fast], Some(&table)), 1);
         assert!(!people.npcs[0].alive);
-        assert!(people.npcs[1].alive && people.npcs[1].hp == 20.0);
+        assert!((people.npcs[1].hp - (100.0 - expect(15.0, 1.0))).abs() < 1e-3);
     }
 
     // Running from a car into a wall, they run along it, not stand
