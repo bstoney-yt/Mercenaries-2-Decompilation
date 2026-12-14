@@ -51,12 +51,31 @@
 //!   engine's generator, stream 1 (`0x8215E260(1)`, state `0x82B5E588`,
 //!   seeded `0x94153A94`; `m2_game::script_math::EngineRng`).
 //!
-//! **Inferred**: the body a standing person's impulse moves, and so its
-//! mass. A person's proxy (0x82176F38 constructor) reads its
-//! `_HumanPhysics` record, but the code that builds its body is VMX128
-//! and decompiles cut short, so whether that body carries the record's
-//! `Mass` (field 0, registered default 100, 0x823EAE98) was not seen.
-//! Here the change of speed is `impulse / Mass` with that 100.
+//! - **The proxy's mass** is the template's `Mass`. The person's
+//!   constructor (0x82176F38) copies `_HumanPhysics` +0 into its
+//!   character proxy's build record (stack +0x100, record +0x60, at
+//!   0x82177594). It builds the proxy from that record (0x8268EE90) and
+//!   keeps the proxy at +0x2B0. The person's mass getter (vfunc +0x60,
+//!   0x82175C60) reads it back from the proxy's +0x70. Every one of the
+//!   297 templates with the record has `Mass` 100 (the `humanphysics`
+//!   example).
+//!
+//! - **Which body the impulse reaches** (0x82181858 and 0x8216DD38, the
+//!   latter VMX128, decoded by hand). Slot 0x14 takes the record's body
+//!   index (+0x20); an index out of `[0, +0x50)` does nothing. With
+//!   +0x54 set, +0x4C is an array of body wrappers; with it clear, +0x4C
+//!   is the one wrapper. 0x8216DD38 takes that wrapper's Havok body
+//!   (+0x38). It does nothing without one, or if the body's motion type
+//!   (+0xD8) is 7. Otherwise it makes the impulse and the point into
+//!   vectors with w = 0x820BAF14 and calls 0x8262AC00(body, impulse,
+//!   point), which is Havok's point impulse.
+//!
+//! **Inferred**: which wrapper a standing person's list holds, and so
+//! that the shove moves a body of the proxy's mass. The code that fills
+//! +0x4C for the person's physics object was not found: it is neither
+//! the constructor's VMX128 tail nor a plain store at +0x4C. Type 7 is
+//! taken as Havok's fixed motion (stock enum). Here the change of speed
+//! is `impulse / Mass`, with the proxy's 100.
 
 use m2_math::glam::{Vec2, Vec3};
 
@@ -157,11 +176,37 @@ pub fn shove(low: bool, from: Vec3, to: Vec3, mass: f32) -> Vec3 {
     (to - from).normalize_or_zero() * force / mass.max(1.0)
 }
 
-/// How long a bash fells someone, seconds (0x82423848): the record's
-/// `seconds` (half a second instead for a player's character), at least
-/// 1e-4, times `1 + 0.4 (r - 0.5)` for `r` a random number in [0, 1].
+/// How long a knockdown fells someone, seconds (0x82423848): `seconds`
+/// (half a second instead for a player's character), at least 1e-4,
+/// times `1 + 0.4 (r - 0.5)` for `r` a random number in [0, 1].
+///
+/// From the 360 code: the flag is whether 0x82467B70 finds the person a
+/// record in table 0x83657FA8 (keyed through 0x82175398, the entity's
+/// index in the table's +0x50 hash, to a key in its +0x44 array). That
+/// table's readers are player-holder code: `Pg.SpawnFromCamera`,
+/// `Pg.FindPointFromCamera`, `Airstrike.EquipDesignator`, the TOW wire's
+/// camera (0x82295400), the stagger picker's player test (0x824220B0).
+/// `Object.IsDisguised` and `Player.GetVehicleDisguiseState` read it too,
+/// but test a flag inside the record (+0x428 bit 0x40, with the global
+/// at 0x8313452B): a disguise is a state of a player's record, so having
+/// a record is not being disguised. Inferred: a record exists for, and
+/// only for, a player's character (who creates the records was not
+/// traced).
+/// A player's character's time down before the spread (0x820D9EDC, read
+/// by 0x82423848).
+pub const PLAYER_KNOCKDOWN_SECONDS: f32 = 0.5;
+
+/// `TossGetupSeconds`' registered default (0x823EAE98), and its value on
+/// every human template.
+pub const TOSS_GETUP_SECONDS: f32 = 3.0;
+
 pub fn knockdown_seconds(seconds: f32, player: bool, r: f32) -> f32 {
-    let base = if player { 0.5 } else { seconds }.max(1e-4);
+    let base = if player {
+        PLAYER_KNOCKDOWN_SECONDS
+    } else {
+        seconds
+    }
+    .max(1e-4);
     (((r - 0.5) * 0.4 + 1.0) * base).max(1e-4)
 }
 

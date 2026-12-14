@@ -23,15 +23,19 @@
 //!   (`CollapseFireState`, its burnt material's cue) 3 to 12 s later, and
 //!   is destroyed 3 to 4.1 s after that.
 //!
-//! - `CreateObject` naming `DebrisTemplate` sends a part off as an object
-//!   of its own (the template's debris template), its machine starting in
-//!   the state named: a burning palm's leaves in `FireDebrisState`, their
+//! - `CreateObject` (0x82230030) sends a part off as an object of its
+//!   own, made of the template its key names (the object's
+//!   `OSMParameter` of that name, else the template so named), its
+//!   machine starting in the state named; a key that names neither makes
+//!   nothing, and the part stays ([`Runner::with_keys`]). For example: a burning palm's leaves in `FireDebrisState`, their
 //!   embers (`0xE4AF6CDC`) and burning leaf (`0x602D65D7`); a palm shot
 //!   down's in `DebrisState`. Their changes are the new objects'
 //!   ([`Change::sent_off`]).
 //!
 //! **Inferred:** a machine starts in its `InitState`'s state (the part
-//! whole), told of no change; the random fraction is this module's own
+//! whole), told of no change, or in `InitState` itself when that sets no
+//! other state (from samples: the island fortress's `cf37044a`, which
+//! takes `DestroyMsg` there); the random fraction is this module's own
 //! (a fixed sequence per object, [`Runner::new`]'s `seed`), as the engine's
 //! generator (0x8215E260) isn't followed.
 
@@ -67,6 +71,45 @@ pub struct Runner {
     now: f32,
     seed: u32,
     changes: Vec<Change>,
+    /// The parts sent off since last asked: (the part's node, the other
+    /// node it is made at).
+    sent: Vec<(u16, Option<u16>, u32)>,
+    /// The template keys a `CreateObject` can make something of
+    /// ([`Runner::with_keys`]); `None`: every key.
+    keys: Option<Keys>,
+}
+
+/// Which template keys resolve ([`Runner::with_keys`]).
+#[derive(Clone)]
+struct Keys(std::sync::Arc<dyn Fn(u32) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keys")
+    }
+}
+
+/// Each template's `OSMParameter`s, by id, as (name, value): the
+/// `CreateObject` keys its objects resolve of their own (beside the
+/// templates' own names), each to the template its value names.
+pub fn create_keys(db: &m2_assets::Layer<'_>) -> std::collections::HashMap<u32, Vec<(u32, u32)>> {
+    let osm = crate::tuning::Table::new(db, "OSMParameter");
+    let name = m2_assets::name_hash("Name");
+    osm.templates()
+        .map(|id| {
+            let keys = osm
+                .of_template(id)
+                .iter()
+                .filter_map(|r| {
+                    Some((
+                        osm.word(r, name)?,
+                        osm.word(r, crate::durability::OSM_VALUE).unwrap_or(0),
+                    ))
+                })
+                .collect();
+            (id, keys)
+        })
+        .collect()
 }
 
 /// How deep a chain of states set by states may go (a guard against a
@@ -85,7 +128,15 @@ impl Runner {
                 name: m.node.map_or(0, &node_name),
                 states: m.states.iter().map(|s| s.0).collect(),
                 acts: m.acts.clone(),
-                current: m.starts[0],
+                // A part whose `InitState` sets no other state stays in
+                // it (the island fortress's whole, `cf37044a`, whose
+                // `DestroyMsg` handler is there).
+                current: m.starts[0].or_else(|| {
+                    m.states
+                        .iter()
+                        .any(|s| s.0 == m2_assets::model::STATE_INIT)
+                        .then_some(m2_assets::model::STATE_INIT)
+                }),
                 sent_off: false,
             })
             .collect();
@@ -95,7 +146,20 @@ impl Runner {
             now: 0.0,
             seed: seed | 1,
             changes: Vec::new(),
+            sent: Vec::new(),
+            keys: None,
         }
+    }
+
+    /// Only the `CreateObject`s whose template key `makes` says resolves
+    /// send their part off: on the 360 the key is looked up in the
+    /// object's `OSMParameter`s, then as a template's own name, and a key
+    /// that is neither spawns nothing (0x82230030 returns when the spawn
+    /// gives no object). [`create_keys`] gives what an object's template
+    /// resolves.
+    pub fn with_keys(mut self, makes: impl Fn(u32) -> bool + Send + Sync + 'static) -> Self {
+        self.keys = Some(Keys(std::sync::Arc::new(makes)));
+        self
     }
 
     /// A random fraction, 0 to 1 (xorshift).
@@ -114,6 +178,18 @@ impl Runner {
         for m in 0..self.machines.len() {
             self.deliver_to(m, message, 0);
         }
+    }
+
+    /// The part whose machine is named `name` (its node's name hash)
+    /// takes `message` (a node's `DestroyMsg`, as `ObjectState.SendDamage`
+    /// destroys that node: 0x82289020), from the state it is in now.
+    /// False if no machine has that name.
+    pub fn deliver_named(&mut self, name: u32, message: u32) -> bool {
+        let Some(m) = self.machines.iter().position(|m| m.name == name) else {
+            return false;
+        };
+        self.deliver_to(m, message, 0);
+        true
     }
 
     fn deliver_to(&mut self, m: usize, message: u32, depth: usize) {
@@ -162,7 +238,11 @@ impl Runner {
                 self.deliver_to(other, message, depth + 1);
             }
         }
-        for &(to, node) in &acts.creates {
+        for &(to, node, key, at) in &acts.creates {
+            if self.keys.as_ref().is_some_and(|k| !(k.0)(key)) {
+                continue;
+            }
+            self.sent.push((node, at, key));
             if let Some(other) = self.by_node(node) {
                 self.machines[other].sent_off = true;
                 self.enter(other, to, depth + 1);
@@ -189,9 +269,27 @@ impl Runner {
         }
     }
 
+    /// The parts sent off as objects of their own since the last call
+    /// (`CreateObject`): (the part's node, the other node it is made at,
+    /// the template key).
+    pub fn take_sent(&mut self) -> Vec<(u16, Option<u16>, u32)> {
+        std::mem::take(&mut self.sent)
+    }
+
     /// The changes since the last call, in order.
     pub fn take_changes(&mut self) -> Vec<Change> {
         std::mem::take(&mut self.changes)
+    }
+
+    /// The state the part whose machine is named `name` is in.
+    pub fn state_of(&self, name: u32) -> Option<u32> {
+        self.machines.iter().find(|m| m.name == name)?.current
+    }
+
+    /// The state each part is in, in the order of its object's machines
+    /// ([`PartStates::machines`]): `None` for one never put in any.
+    pub fn states(&self) -> Vec<Option<u32>> {
+        self.machines.iter().map(|m| m.current).collect()
     }
 
     /// Whether nothing more is due.
@@ -323,6 +421,13 @@ mod tests {
             assert!((3.0..=12.1).contains(&down), "{down}");
             assert!((2.9..=4.2).contains(&(out - down)), "{out} {down}");
             assert!(r.settled());
+            // Each part's state, in its machines' order, as the last
+            // change left it.
+            let states = r.states();
+            assert_eq!(states.len(), canopy().machines.len());
+            assert!(r.state_of(TRUNK).is_some());
+            assert!(states.contains(&r.state_of(TRUNK)));
+            assert!(states.contains(&r.state_of(SLICE00)));
         }
     }
 
@@ -344,7 +449,7 @@ mod tests {
                 (
                     COLLAPSE_FIRE,
                     StateActs {
-                        creates: vec![(FIRE_DEBRIS, 14)],
+                        creates: vec![(FIRE_DEBRIS, 14, m2_assets::model::DEBRIS_TEMPLATE, None)],
                         ..Default::default()
                     },
                 ),
@@ -380,10 +485,104 @@ mod tests {
         );
     }
 
+    // A `CreateObject` whose key the object can't resolve makes nothing:
+    // the part stays where it is (0x82230030 gets no object).
+    #[test]
+    fn a_key_nothing_resolves_sends_no_part_off() {
+        const FIRE_DEBRIS: u32 = 0x4c88_281b;
+        let trunk = machine(
+            1,
+            vec![
+                (
+                    PRISTINE,
+                    StateActs {
+                        on: vec![(0x3d0d_4c99, COLLAPSE_FIRE)],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    COLLAPSE_FIRE,
+                    StateActs {
+                        creates: vec![(FIRE_DEBRIS, 14, 0x4e68_d76d, None)],
+                        ..Default::default()
+                    },
+                ),
+            ],
+        );
+        let leaf = machine(
+            14,
+            vec![
+                (PRISTINE, StateActs::default()),
+                (FIRE_DEBRIS, StateActs::default()),
+            ],
+        );
+        let states = PartStates {
+            machines: vec![trunk, leaf],
+            ..Default::default()
+        };
+        let mut r = Runner::new(&states, u32::from, 3).with_keys(|k| k == 7);
+        r.deliver(0x3d0d_4c99);
+        assert_eq!(r.take_changes().len(), 1);
+        assert!(r.take_sent().is_empty());
+        let mut r = Runner::new(&states, u32::from, 3).with_keys(|k| k == 0x4e68_d76d);
+        r.deliver(0x3d0d_4c99);
+        assert_eq!(r.take_changes().len(), 2);
+        assert_eq!(r.take_sent(), [(14, None, 0x4e68_d76d)]);
+    }
+
+    // One part told a message by name (a building's node destroyed by the
+    // scripts): only that part moves, from the state it is in, and a
+    // second `DestroyMsg` finds it moved on (no change); a name no machine
+    // has is refused.
+    #[test]
+    fn a_part_told_by_name_moves_alone_and_keeps_its_state() {
+        let mut r = Runner::new(&canopy(), name, 1);
+        assert!(r.deliver_named(TRUNK, DESTROY_MSG));
+        let changes = r.take_changes();
+        assert_eq!(changes[0].machine, TRUNK);
+        assert_eq!(changes[0].state, COLLAPSE_FIRE);
+        assert_eq!(r.state_of(TRUNK), Some(COLLAPSE_FIRE));
+        // The crown was told by the trunk's state, not by the message.
+        assert_eq!(r.state_of(SLICE00), Some(WAITING));
+        assert!(r.deliver_named(TRUNK, DESTROY_MSG));
+        assert!(r.take_changes().is_empty());
+        assert!(!r.deliver_named(0x1234_5678, DESTROY_MSG));
+    }
+
     #[test]
     fn a_message_a_state_drops_or_does_not_know_changes_nothing() {
         let mut r = Runner::new(&canopy(), name, 1);
         r.deliver(0x1234_5678);
         assert!(r.take_changes().is_empty());
+    }
+
+    // The island fortress's whole: its InitState sets no state, so it
+    // stays there and takes DestroyMsg there.
+    #[test]
+    fn a_part_that_stays_in_its_init_state_takes_messages_there() {
+        use m2_assets::model::{STATE_INIT, StateActs};
+        const COLLAPSE: u32 = 0x6946_83eb;
+        let states = PartStates {
+            machines: vec![PartMachine {
+                node: Some(0),
+                states: vec![(STATE_INIT, vec![]), (COLLAPSE, vec![])],
+                starts: [None, None],
+                acts: vec![
+                    StateActs {
+                        on: vec![(DESTROY_MSG, COLLAPSE)],
+                        ..Default::default()
+                    },
+                    StateActs::default(),
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut r = Runner::new(&states, |_| 0xcf37_044a, 1);
+        assert_eq!(r.states(), [Some(STATE_INIT)]);
+        assert!(r.deliver_named(0xcf37_044a, DESTROY_MSG));
+        assert_eq!(
+            r.take_changes().iter().map(|c| c.state).collect::<Vec<_>>(),
+            [COLLAPSE]
+        );
     }
 }
