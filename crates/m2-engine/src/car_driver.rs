@@ -34,9 +34,9 @@
 //! value as it was.
 //!
 //! Unknown: the mind's +0x320 (0x822AC008 caps the car at 5 m/s while it
-//! is under 0.5; who writes it is not found): taken as at least 0.5. Its
-//! +0x344 (a reach from the car's width, 1.5 x 3..6.5 of it) is not used
-//! here. The car's gear (+0x98 of its input) is its gearbox's: the
+//! is under 0.5; who writes it is not found): taken as at least 0.5. The
+//! reach it writes to the mind's +0x344 for the path follower is
+//! [`crate::path_follower::car_reach`]. The car's gear (+0x98 of its input) is its gearbox's: the
 //! alpha's, which goes into reverse once all but still with the brake held
 //! (as 0x8219C490 has it; see [`crate::physics::Physics::drive`]).
 

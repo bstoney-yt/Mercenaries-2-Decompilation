@@ -408,6 +408,11 @@ pub struct Screen {
     /// The keys bound to control words the fonts have no picture for
     /// (`l-stick up`: `T`), by word in lower case ([`Screen::set_key_names`]).
     key_names: BTreeMap<String, String>,
+    /// The player chose key names over the game's pictures (the pause
+    /// menu's Key Names row, ours): a control word with a key bound shows
+    /// that key in brackets even where the fonts have a picture for it.
+    /// Off, as the game draws them ([`Screen::set_key_prompts`]).
+    key_prompts: bool,
     /// An Xbox pad plays: control words show its pictures
     /// ([`pad_picture`]), and `Gui.IsXboxController` and
     /// `Gui.ControllerInUse` answer true.
@@ -458,6 +463,13 @@ impl Screen {
             .into_iter()
             .map(|(word, key)| (word.to_ascii_lowercase(), key))
             .collect();
+    }
+
+    /// Whether control words show the keys bound to them in place of the
+    /// game's pictures (an addition of ours; off draws them as the game
+    /// does). A pad's pictures are kept while a pad plays.
+    pub fn set_key_prompts(&mut self, on: bool) {
+        self.key_prompts = on;
     }
 
     /// Sets where the player aims: -1..=1 from the left edge to the right
@@ -865,6 +877,12 @@ impl Screen {
                     colour,
                     ..TextSpan::default()
                 });
+            } else if let Some(key) = self
+                .key_names
+                .get(&id.to_ascii_lowercase())
+                .filter(|_| self.key_prompts && parts.len() == 1)
+            {
+                push(out, &format!("[{key}]"));
             } else if let Some(glyph) = button_glyph(id).filter(|_| parts.len() == 1) {
                 push(out, glyph.encode_utf8(&mut [0; 4]));
             } else if let Some(key) = self
@@ -1225,7 +1243,7 @@ fn wrap_spans(
 
 /// The length of the bracketed token `s` starts with, nested brackets
 /// included; `None` if it never closes.
-fn bracket_len(s: &str) -> Option<usize> {
+pub(crate) fn bracket_len(s: &str) -> Option<usize> {
     let mut depth = 0;
     for (i, c) in s.char_indices() {
         match c {
@@ -1243,7 +1261,7 @@ fn bracket_len(s: &str) -> Option<usize> {
 }
 
 /// Splits a token's inside at the colons outside nested brackets.
-fn split_top(s: &str) -> Vec<&str> {
+pub(crate) fn split_top(s: &str) -> Vec<&str> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0, 0);
     for (i, c) in s.char_indices() {
         match c {
@@ -1262,7 +1280,7 @@ fn split_top(s: &str) -> Vec<&str> {
 
 /// Fills `%d`, `%s`, `%S`, `%i`, `%f` (any case) from `args` in order;
 /// `%%` is a percent sign.
-fn fill(template: &str, args: &[String]) -> String {
+pub(crate) fn fill(template: &str, args: &[String]) -> String {
     let mut out = String::new();
     let mut args = args.iter();
     let mut chars = template.chars().peekable();
@@ -1958,9 +1976,86 @@ pub fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<usi
     else {
         return Ok(0);
     };
+    let shown = show_args(&args);
     let mut call = vec![Value::String(lua.create_string(event)?)];
     call.extend(args);
-    fire.call::<usize>(MultiValue::from_vec(call))
+    let heard = fire.call::<usize>(MultiValue::from_vec(call))?;
+    note_fired(event, shown, heard);
+    Ok(heard)
+}
+
+/// How often an engine event went to the scripts, how many handlers heard
+/// it in all, and what it passed the first and the last time: the HUD's
+/// measurement log ([`fired_summary`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FiredTally {
+    pub count: u64,
+    pub heard: u64,
+    pub first: String,
+    pub last: String,
+}
+
+thread_local! {
+    static FIRED: RefCell<BTreeMap<String, FiredTally>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Counts one firing of `event` ([`FiredTally`]); `shown` is its
+/// arguments as [`show_args`] words them.
+pub fn note_fired(event: &str, shown: String, heard: usize) {
+    FIRED.with(|f| {
+        let mut f = f.borrow_mut();
+        let t = f.entry(event.to_owned()).or_default();
+        if t.count == 0 {
+            t.first.clone_from(&shown);
+        }
+        t.count += 1;
+        t.heard += heard as u64;
+        t.last = shown;
+    });
+}
+
+/// The events fired on this thread so far, by name.
+pub fn fired_tallies() -> BTreeMap<String, FiredTally> {
+    FIRED.with(|f| f.borrow().clone())
+}
+
+/// One line per event fired so far: `name count/heard first=(..) last=(..)`.
+pub fn fired_summary() -> Vec<String> {
+    fired_tallies()
+        .into_iter()
+        .map(|(name, t)| {
+            format!(
+                "{name} {}/{} first=({}) last=({})",
+                t.count, t.heard, t.first, t.last
+            )
+        })
+        .collect()
+}
+
+/// An event's arguments in a line: tables one level deep, by sorted key.
+pub fn show_args(args: &MultiValue) -> String {
+    args.iter()
+        .map(|v| match v {
+            Value::Table(t) => {
+                let mut pairs: Vec<String> = t
+                    .clone()
+                    .pairs::<Value, Value>()
+                    .filter_map(Result::ok)
+                    .map(|(k, v)| {
+                        let k = match &k {
+                            Value::String(s) => s.to_string_lossy(),
+                            other => show_arg(other),
+                        };
+                        format!("{k}={}", show_arg(&v))
+                    })
+                    .collect();
+                pairs.sort();
+                format!("{{{}}}", pairs.join(" "))
+            }
+            other => show_arg(other),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What `SendFlashInput` asks done with a key. From the 360 code
@@ -2835,6 +2930,30 @@ mod tests {
         spans.iter().map(|s| s.text.as_str()).collect()
     }
 
+    /// The measurement log keeps each event's count, handlers heard, and
+    /// its first and last arguments.
+    #[test]
+    fn fired_events_are_tallied_with_their_first_and_last_arguments() {
+        let lua = Lua::new();
+        let t = lua.create_table().unwrap();
+        t.raw_set("b", 2).unwrap();
+        t.raw_set("a", true).unwrap();
+        let args = (1.5, Value::Table(t)).into_lua_multi(&lua).unwrap();
+        note_fired("TestEventA", show_args(&args), 2);
+        let args = (Value::Nil,).into_lua_multi(&lua).unwrap();
+        note_fired("TestEventA", show_args(&args), 3);
+        let tally = fired_tallies()["TestEventA"].clone();
+        assert_eq!(
+            tally,
+            FiredTally {
+                count: 2,
+                heard: 5,
+                first: "1.50, {a=true b=2}".into(),
+                last: "nil".into(),
+            }
+        );
+    }
+
     #[test]
     fn wrapping_breaks_at_the_spaces_that_would_overflow() {
         let span = |t: &str, c: Option<[f32; 3]>| TextSpan {
@@ -3666,6 +3785,21 @@ mod tests {
         assert_eq!(s.display_text("[lean] Lean"), "[T] Lean");
         // A word the fonts have a picture for keeps it; others as written.
         assert_eq!(s.display_text("[pfire] [peek]"), "\u{e005} [peek]");
+    }
+
+    #[test]
+    fn key_names_chosen_over_the_pictures_name_every_bound_key() {
+        let mut s = Screen::default();
+        s.set_key_names([("pfire".to_owned(), "Left Mouse".to_owned())]);
+        // As the game draws it: its picture.
+        assert_eq!(s.display_text("[pfire] Fire"), "\u{e005} Fire");
+        s.set_key_prompts(true);
+        assert_eq!(s.display_text("[pfire] Fire"), "[Left Mouse] Fire");
+        // A word with no key bound keeps its picture.
+        assert_eq!(s.display_text("[jump]"), "\u{e000}");
+        // A pad playing keeps the pad's pictures.
+        s.set_pad(true);
+        assert_ne!(s.display_text("[pfire]"), "[Left Mouse]");
     }
 
     #[test]
