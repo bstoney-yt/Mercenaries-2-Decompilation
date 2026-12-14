@@ -1542,8 +1542,13 @@ and the `STILL` standing test, all on `main`.
   they are held about is inferred not to be (0x824C9198, 0x824296C0).
 - Scope aim offsets: the writer of her `RTHuman` +0x28/+0x2C, which the
   scope camera adds to its view (0x82442D00), is not found; 0 is passed.
-  The gun's update (0x8227F958) reads them as sine-table phases; none of
-  the 84 functions that find the record (store 0x83657304) writes them.
+  The gun's update (0x8227F958) reads them as sine-table phases, turning
+  her aim by them while her record's +0x3C bit 2 (scoped) is clear. None
+  of the 70 functions that refer to the store (0x83657304) stores to them
+  or forms a pointer to them. In Xenia (2026-12-14, VzaCon001, 9 minutes
+  polled at 10 Hz while she aimed and fired in bursts, her flag 0x80
+  going on and off with them) both stayed 0; the store held only her
+  record. Not yet seen: the scoped case (no scoped gun in that run).
 - Camera clearance: which vehicles' riders are followed (0x824BDD50's
   +0x208 count and +0x30 test) is inferred from who is drawn in a seat.
 - Three parked on-foot rig sets (camera.md, "Parked") are left out: what
