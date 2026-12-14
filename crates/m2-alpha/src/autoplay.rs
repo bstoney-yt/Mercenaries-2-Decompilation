@@ -2607,6 +2607,17 @@ impl Autoplay {
                 .flights
                 .crates_standing()
                 .filter(|g| !self.left_shut.contains(g))
+                // Only a supply drop, something inside to take, and never
+                // a load the scripts wait to have delivered (OilCon002 on
+                // the 12-14 nightly: the UH1 set the Listening Post down
+                // 4.4 m from its point, and 2 s later she broke it open).
+                .filter(|&g| game.scene.flights.crate_leaves_any(g))
+                .filter(|&g| {
+                    !self
+                        .deliveries
+                        .iter()
+                        .any(|d| d.targets.iter().any(|t| t.0 == g))
+                })
                 .filter_map(|g| {
                     let (at, _) = game.scene.flights.crate_standing(g)?;
                     let d = at.distance(here);
@@ -8678,6 +8689,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,

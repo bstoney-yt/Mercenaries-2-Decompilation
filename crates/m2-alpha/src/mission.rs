@@ -3168,10 +3168,15 @@ impl MissionLink {
             }
         }
         lap.mark("scripts: context taken");
-        // Whom she carries rides her shoulder (invented: over her right
-        // shoulder, facing behind her).
+        // Whom she carries is linked to her skeleton root with no offset
+        // (`Carry_Start` 0x8225C248 -> `HumanPair_Attach` 0x8225BCC8, key
+        // 0xCBC1EB51): placed where she is, facing as she does, their
+        // `Carried` clips putting them on her shoulder, by her carry gait
+        // (her `CarryMove*`). Inferred: her root is where she stands.
         if let Some(p) = game.scene.player.as_ref() {
             let (at, facing) = (p.character.position, p.facing);
+            let moved = Vec3::new(p.character.velocity.x, 0.0, p.character.velocity.z).length();
+            let gait = m2_engine::blend::carry_gait(p.carry_paces, moved);
             for n in game
                 .scene
                 .people
@@ -3179,9 +3184,9 @@ impl MissionLink {
                 .iter_mut()
                 .filter(|n| n.down == Some(crate::npc::Down::Carried))
             {
-                let right = Vec3::new(facing.cos(), 0.0, -facing.sin());
-                n.character.position = at + right * 0.25 + Vec3::Y * 1.3;
-                n.facing = facing + std::f32::consts::PI;
+                n.character.position = at;
+                n.facing = facing;
+                n.carried_gait = gait;
             }
         }
         // Stowing the prisoner she carries (the verify objective's HVT): the
@@ -9352,6 +9357,7 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                                 weight: templates
                                     .id(name)
                                     .and_then(|t| crate::game::pickup_weight(templates, t)),
+                                health: templates.health(name),
                             })
                         })
                         .collect();

@@ -112,6 +112,23 @@ pub const SWIM_START: f32 = 0.9;
 /// same, and every soldier template read gives 2 to jog).
 pub const SWIM_SPEEDS: [f32; 4] = [1.0, 2.0, 3.0, 5.0];
 
+/// How far over the ground the alpha's character controller holds a
+/// person, m (`physics.rs`'s controller offset).
+pub const CONTROLLER_GAP: f32 = 0.02;
+
+/// How far a person's model is lowered in stance `stance`, m: the 360's
+/// drop ([`m2_engine::blend::stance_drop`]) less what its proxy holds them
+/// up by over the alpha's controller ([`m2_engine::blend::PROXY_KEEP`],
+/// [`CONTROLLER_GAP`]), so their feet sit as deep as on the 360.
+pub fn model_drop(stance: &str) -> f32 {
+    let drop = m2_engine::blend::stance_drop(stance);
+    if drop > 0.0 {
+        (drop - (m2_engine::blend::PROXY_KEEP - CONTROLLER_GAP)).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Her `CarryWalkSpeed` and `CarryJogSpeed` when her template gives
 /// none: `_HumanPhysics`'s registered defaults (0x823EAE98: 1.5 and 2.9).
 pub const CARRY_PACES: [f32; 2] = [1.5, 2.9];
@@ -1849,11 +1866,13 @@ impl Player {
             // what is under the spot she was put at, else on the top of
             // whatever is there.
             let p = self.character.position;
+            // What she stands on: a boat's deck, not its outer hull over
+            // it ([`Physics::cast_ray_footing`]).
             let near = |at: Vec3| {
                 let from = at + Vec3::Y * LAND_ABOVE;
                 physics
-                    .cast_ray(from, -Vec3::Y, LAND_REACH)
-                    .map(|(d, _)| from.y - d)
+                    .cast_ray_footing(from, -Vec3::Y, LAND_REACH)
+                    .map(|d| from.y - d)
             };
             // Nothing under the spot yet while the layers' models still
             // come: wait for them, a while (the PMC's interior, its floor
@@ -1869,8 +1888,8 @@ impl Player {
             };
             let top = || {
                 physics
-                    .cast_ray(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
-                    .map(|(d, _)| 3000.0 - d)
+                    .cast_ray_footing(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
+                    .map(|d| 3000.0 - d)
             };
             if self.settled >= SETTLED
                 && let Some(y) = self
@@ -3457,7 +3476,13 @@ impl Player {
         } else {
             self.lean.angle()
         };
-        Mat4::from_translation(self.character.position)
+        // Her stance's drop ([`model_drop`]), on foot.
+        let drop = if self.swimming() || self.down {
+            0.0
+        } else {
+            model_drop(&self.human.stance)
+        };
+        Mat4::from_translation(self.character.position - Vec3::Y * drop)
             * Mat4::from_rotation_y(self.facing - model_yaw)
             * Mat4::from_rotation_z(lean)
     }
@@ -3709,6 +3734,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,

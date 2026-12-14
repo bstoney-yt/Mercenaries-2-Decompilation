@@ -813,6 +813,11 @@ pub struct FightClips {
     /// ([`FightClips::SUBDUE`], [`FightClips::SUBDUE_DEFENDER`]).
     pub subdue: Option<usize>,
     pub subdue_defender: Option<usize>,
+    /// Carried over someone's shoulder: the `Carried` stance's `Pickup`,
+    /// `Idle`, `Walk` and `Jog` ([`Self::CARRIED`]). The 360 links the one
+    /// carried to the carrier's skeleton root with no offset (0x8225BCC8),
+    /// so these clips put the body on the shoulder.
+    pub carried: [Option<usize>; 4],
     /// The combat mover's side-steps, left and right
     /// ([`m2_engine::ai_mover::Side`]): the clips of `Upright`
     /// `SidestepLeft` and `SidestepRight` for them, by both tables
@@ -1304,6 +1309,7 @@ impl FightClips {
             cower: Self::COWER.map(find),
             subdue: find(Self::SUBDUE),
             subdue_defender: find(Self::SUBDUE_DEFENDER),
+            carried: Self::CARRIED.map(|a| Self::by_action(rig, "Carried", a)),
             side_steps: [("Upright", "SidestepLeft"), ("Upright", "SidestepRight")]
                 .map(|(s, a)| Self::by_action(rig, s, a)),
             stances: [("Crouched", "Idle"), ("Prone", "Idle")]
@@ -1330,7 +1336,7 @@ impl FightClips {
     /// them; their hashes are [`m2_engine::ai_mover::Side::action`]) and
     /// the idles of the stances its `crouch` and `GoProne` messages lead to
     /// (the human state table: `Crouched`, `Prone`).
-    pub const ACTION_KEYS: [(&'static str, &'static str); 18] = [
+    pub const ACTION_KEYS: [(&'static str, &'static str); 22] = [
         ("Upright", "SidestepLeft"),
         ("Upright", "SidestepRight"),
         ("Crouched", "Idle"),
@@ -1349,7 +1355,17 @@ impl FightClips {
         ("UprightCoverLeft", "Idle"),
         ("UprightCoverRight", "Idle"),
         ("CrouchCover", "Idle"),
+        ("Carried", "Pickup"),
+        ("Carried", "Idle"),
+        ("Carried", "Walk"),
+        ("Carried", "Jog"),
     ];
+
+    /// The `Carried` stance's actions, by [`Self::carried`]: the human
+    /// state table takes `Pickup` to `Idle` on `Complete`, and the
+    /// carrier's `CarryMove*` messages between `Idle`, `Walk` and `Jog`
+    /// (its `Run` plays the jog's clip, as the carrier's own does).
+    pub const CARRIED: [&'static str; 4] = ["Pickup", "Idle", "Walk", "Jog"];
 
     /// The cover actions a spot gives ([`m2_engine::ai_mover::spot_clips`]),
     /// in [`Self::ACTION_KEYS`] from its fifth: `ExitCover` by the cover
@@ -1739,6 +1755,7 @@ impl FightClips {
         .chain(self.aim_shuffles)
         .chain(self.crouch_shuffles)
         .chain(self.cower)
+        .chain(self.carried)
         .flatten()
     }
 }
@@ -2001,6 +2018,11 @@ pub struct Npc {
     put_out: bool,
     /// Down on the ground, subdued or carried ([`Down`]): none stands.
     pub down: Option<Down>,
+    /// Carried: the carrier's gait (`CarryMove*`, set by whoever carries
+    /// them), the clip playing, and what is left of the pick-up's.
+    pub carried_gait: m2_engine::blend::LocoGait,
+    carried_clip: Option<usize>,
+    carried_pickup: f32,
     brain: Brain,
     /// The aim and fall clips in this person's rig.
     clips: FightClips,
@@ -2196,6 +2218,10 @@ pub struct Npc {
     /// body. The shuffle round under way, and the body's and the wanted
     /// heading's last tick, for their rates.
     feet: Option<f32>,
+    /// His lean into a turn on the run, and the way his feet pointed last
+    /// tick ([`m2_engine::blend::RunLean`]).
+    lean: m2_engine::blend::RunLean,
+    lean_feet: Option<f32>,
     shuffle: Option<m2_engine::on_foot::Shuffle>,
     last_heads: (f32, f32),
     /// Calm and standing: the standing mode's second idle and fidget
@@ -2475,6 +2501,18 @@ pub fn down_to_idle(fall: f32, down: f32, settled: f32, getup: f32) -> f32 {
     fall + lying + getup
 }
 
+/// Which of [`FightClips::carried`] the one carried plays while their
+/// carrier moves at `gait`: `Idle` standing, `Walk`, and `Jog` from the jog
+/// up (the carrier's `CarryMove*`).
+pub fn carried_slot(gait: m2_engine::blend::LocoGait) -> usize {
+    use m2_engine::blend::LocoGait;
+    match gait {
+        LocoGait::Still => 1,
+        LocoGait::Walk => 2,
+        _ => 3,
+    }
+}
+
 impl Down {
     /// The human state (`Stance.Action`) it is.
     pub fn state(self) -> &'static str {
@@ -2658,6 +2696,9 @@ impl Npc {
             put_out: false,
             death_posted: false,
             down: None,
+            carried_gait: m2_engine::blend::LocoGait::Still,
+            carried_clip: None,
+            carried_pickup: 0.0,
             brain,
             spun: 0.0,
             route_near: f32::INFINITY,
@@ -2699,6 +2740,8 @@ impl Npc {
             way: Vec2::Y,
             turning: m2_engine::on_foot::Turn::default(),
             feet: None,
+            lean: Default::default(),
+            lean_feet: None,
             shuffle: None,
             last_heads: (0.0, 0.0),
             stand: m2_engine::stand_idle::StandIdle::new(0.5),
@@ -3555,7 +3598,25 @@ impl Npc {
     /// Picked up (true) or put down again, if subdued (or carried).
     pub fn carry(&mut self, on: bool) -> bool {
         match (self.down, on) {
-            (Some(Down::Subdued), true) => self.down = Some(Down::Carried),
+            (Some(Down::Subdued), true) => {
+                self.down = Some(Down::Carried);
+                // `Carried` `Pickup`, once, then the gait's loop.
+                let pickup = self.clips.carried[0];
+                eprintln!(
+                    "carry: Carried clips {}",
+                    FightClips::CARRIED
+                        .iter()
+                        .zip(self.clips.carried)
+                        .map(|(a, c)| format!("{a} {}", if c.is_some() { "found" } else { "none" }))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                self.carried_pickup = self.clip_seconds(pickup, 0.0);
+                self.carried_clip = pickup;
+                if let Some(c) = pickup {
+                    self.rig.animator.play_once(c);
+                }
+            }
             (Some(Down::Carried), false) => {
                 self.down = Some(Down::Subdued);
                 self.landed = false;
@@ -3563,6 +3624,15 @@ impl Npc {
             _ => return false,
         }
         true
+    }
+
+    /// Whether one of their `Carried` loops (`Idle`, `Walk`, `Jog`) is
+    /// playing (for `--carry-check`).
+    pub fn plays_carried_loop(&self) -> bool {
+        self.rig
+            .animator
+            .current()
+            .is_some_and(|(c, _)| self.clips.carried[1..].contains(&Some(c)))
     }
 
     /// Clip `clip`'s length in their rig, else `or`.
@@ -3622,6 +3692,20 @@ impl Npc {
                 Some(Down::Subdued)
             }
             Down::Subduing(t) => Some(Down::Subduing(t - dt)),
+            Down::Carried => {
+                self.carried_pickup -= dt;
+                if self.carried_pickup <= 0.0 {
+                    let k = carried_slot(self.carried_gait);
+                    let clip = clips.carried[k].or(clips.carried[1]);
+                    if clip.is_some() && clip != self.carried_clip {
+                        self.carried_clip = clip;
+                        if let Some(c) = clip {
+                            self.rig.animator.play(c);
+                        }
+                    }
+                }
+                Some(Down::Carried)
+            }
             other => Some(other),
         };
         self.rig.advance(dt);
@@ -3871,6 +3955,27 @@ impl Npc {
         // 0.35 m.
         let high = if self.rig.prone { 0.35 } else { CHEST };
         self.character.position + Vec3::Y * high
+    }
+
+    /// Steps his lean into a turn on the run, as the 360's locomotion node
+    /// leans everyone's ([`m2_engine::blend::RunLean`]): his heading the
+    /// way his feet point, aimed (the node's strafing) when his rig aims.
+    /// Dead, down or swimming he does not lean, and it starts afresh.
+    fn step_lean(&mut self, dt: f32) {
+        if !self.alive || self.down.is_some() || self.swim.is_some() {
+            self.lean = Default::default();
+            self.lean_feet = None;
+            return;
+        }
+        let feet = self.feet();
+        let turned = self.lean_feet.map_or(0.0, |was| {
+            (feet - was + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI
+        });
+        self.lean_feet = Some(feet);
+        let v = self.character.velocity;
+        let speed = Vec2::new(v.x, v.z).length();
+        self.lean.step(dt, speed, turned, self.rig.aim.is_some());
     }
 
     /// The way his feet point: his model turns to it.
@@ -5556,10 +5661,21 @@ impl Npc {
     /// their feet instead.
     pub fn model_matrix(&self) -> Mat4 {
         let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
+        // Leaning into a turn on the run, the model rolls about its z axis
+        // at the feet (the 360's post node on the root bone).
         // Drawn at their position, swimming too, as hers
         // ([`crate::player::Player::model_matrix`], from the 360 code).
-        let turned = Mat4::from_translation(self.character.position)
-            * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
+        // Upright on the ground (dead too, falling by his clip), his
+        // stance's drop ([`crate::player::model_drop`]); lying, down,
+        // swimming or in the air, none.
+        let drop = if self.down.is_none() && self.swim.is_none() && self.landed {
+            crate::player::model_drop("Upright")
+        } else {
+            0.0
+        };
+        let turned = Mat4::from_translation(self.character.position - Vec3::Y * drop)
+            * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y))
+            * Mat4::from_rotation_z(self.lean.angle());
         if self.alive || self.clips.die.is_some() {
             return turned;
         }
@@ -9810,6 +9926,9 @@ impl People {
                 npc.grenade_pause = pause;
             }
         }
+        for npc in &mut self.npcs {
+            npc.step_lean(dt);
+        }
         fight_time::time(fight_time::PATHS, || self.serve_paths(physics, hints));
         // Smarter: those near a soldier who spots her are told where she is.
         if let Some(t) = threat {
@@ -11961,6 +12080,30 @@ pub(crate) mod tests {
         assert!(people.npcs.iter().all(|n| n.alarm.is_none()));
     }
 
+    /// Running round a bend a soldier leans into it, as she does; dead he
+    /// does not.
+    #[test]
+    fn a_soldier_running_round_a_bend_leans() {
+        let mut npc = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            None,
+        );
+        let dt = 1.0 / 60.0;
+        npc.character.velocity = Vec3::new(0.0, 0.0, 5.0);
+        for _ in 0..90 {
+            npc.facing += dt;
+            npc.step_lean(dt);
+        }
+        assert!((npc.lean.angle() + m2_engine::blend::RunLean::ANGLE).abs() < 1e-6);
+        npc.alive = false;
+        npc.step_lean(dt);
+        assert_eq!(npc.lean.angle(), 0.0);
+    }
+
     /// The crouched shuffles are their own clips, kept for rebinding.
     #[test]
     fn the_crouched_shuffles_are_their_own() {
@@ -12122,6 +12265,7 @@ pub(crate) mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -17144,7 +17288,15 @@ pub(crate) mod tests {
         assert_eq!(n.human_state(), "Subdued.Idle");
         step(&mut n, KNOCKED_SECONDS + 1.0, &mut rng);
         assert_eq!(n.human_state(), "Subdued.Idle");
-        // Carried, and put down again.
+        // Carried, and put down again. They play `Carried` `Idle` with
+        // her standing, `Walk` walking, and `Jog` from her jog up.
+        {
+            use m2_engine::blend::LocoGait;
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Still)], "Idle");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Walk)], "Walk");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Jog)], "Jog");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Run)], "Jog");
+        }
         assert!(n.carry(true));
         assert_eq!(n.human_state(), "Carried.Idle");
         assert!(n.carry(false));
