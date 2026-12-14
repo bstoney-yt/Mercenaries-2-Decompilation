@@ -6051,6 +6051,41 @@ impl Autoplay {
         if let Some(y) = ground(&world.physics, to) {
             to.y = y;
         }
+        // On foot, not into something solid: her body where she lands
+        // clear of everything ([`crate::game::EXIT_CAPSULE`], the 360's
+        // own capsule for a person put down), else nearer, else no hop
+        // (#1394's VzaCon001 check: hopped to [-1429.5, -21.9, 2776.8],
+        // wedged in the rocks there, and never moved again in 1350 s).
+        if p.driving.is_none() {
+            let (r, low, high) = crate::game::EXIT_CAPSULE;
+            let clear = |physics: &Physics, t: Vec3| {
+                !physics.capsule_blocked_past(t, t, r, (low, high), None)
+            };
+            if !clear(&world.physics, to) {
+                let dir = (to - from).with_y(0.0).normalize_or_zero();
+                let reach = (to - from).with_y(0.0).length();
+                let nearer = (1..=8)
+                    .map(|k| reach - 3.0 * k as f32)
+                    .filter(|&l| l > 2.0)
+                    .filter_map(|l| {
+                        let t = from + dir * l;
+                        ground(&world.physics, t).map(|y| t.with_y(y))
+                    })
+                    .find(|&t| clear(&world.physics, t));
+                match nearer {
+                    Some(t) => to = t,
+                    None => {
+                        eprintln!(
+                            "autoplay {:.1} s: no headway for {stuck:.0} s at {from:.1} ({}): no clear ground to hop to toward {to:.1}; the next road point instead",
+                            self.clock, self.what
+                        );
+                        self.road_skip = true;
+                        self.fresh_headway();
+                        return;
+                    }
+                }
+            }
+        }
         let yaw = flat.x.atan2(flat.z);
         // A boat she drives, and its body.
         let boat = p
