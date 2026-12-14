@@ -2306,7 +2306,8 @@ impl Autoplay {
         // Her weapons put away by the scripts and a strike to call (the
         // airstrike challenge, PmcCon018: weapons off, two practice laser
         // strikes, points for the vehicles and barrels it spawns): the
-        // thickest knot of what they wait to die, within her bounds.
+        // thickest knot of what they wait to die, in calling reach of her
+        // bounds.
         // So too while her goal is held outside her bounds (the 11-27
         // checks: its marker 106 m out, she stood at the edge 540 s with
         // a practice laser in the menu and never called it).
@@ -2316,7 +2317,8 @@ impl Autoplay {
         // on PmcJob001's targets for 600 s instead of taking it again).
         if self.on_offer.is_empty()
             && self.strike_scored(game)
-            && let Some((target, at, n)) = strike_knot(&self.death_watched, &self.keep)
+            && let Some((target, at, n)) =
+                strike_knot(&self.death_watched, &self.keep, game.focus())
         {
             return Some((
                 Goal::Blast { target, at },
@@ -7337,10 +7339,26 @@ fn lob_reach(gl: &crate::combat::Rifle) -> Option<f32> {
 const KNOT_REACH: f32 = 15.0;
 
 /// Of `watched` (what the scripts wait to die, and where), the one with
-/// the most others within [`KNOT_REACH`] and inside `keep` (all, if none
-/// is kept): it, where, and how many it takes in. `None` for none.
-fn strike_knot(watched: &[(u32, Vec3)], keep: &[Keep]) -> Option<(u32, Vec3, usize)> {
-    let inside = |at: Vec3| keep.is_empty() || keep.iter().any(|k| k.holds(at));
+/// the most others within [`KNOT_REACH`] that she can call a strike on
+/// from within `keep` (all, if none is kept): inside it, or within
+/// [`CALL_FROM`]'s farthest of where she can stand nearest it inside
+/// ([`keep_goal`] from `here`). It, where, and how many it takes in;
+/// `None` for none.
+///
+/// PmcCon018's targets all stand 64 to 151 m outside its 27 x 17 m
+/// region on the PMC HQ roof, which the script keeps her in while she
+/// destroys them (the porting thread's reading of script 2a2114bc, line
+/// 809); kept to targets inside it, she had none to strike and walked to
+/// its marker instead.
+fn strike_knot(watched: &[(u32, Vec3)], keep: &[Keep], here: Vec3) -> Option<(u32, Vec3, usize)> {
+    let inside = |at: Vec3| {
+        keep.is_empty()
+            || keep.iter().any(|k| k.holds(at))
+            || keep_goal(keep, here, at)
+                .with_y(0.0)
+                .distance(at.with_y(0.0))
+                <= CALL_FROM.1
+    };
     let ours: Vec<&(u32, Vec3)> = watched.iter().filter(|(_, at)| inside(*at)).collect();
     ours.iter()
         .map(|(g, at)| {
@@ -8846,7 +8864,7 @@ mod tests {
             (7, at(498.0, 3.0)),
             (8, at(502.0, -4.0)),
         ];
-        assert_eq!(strike_knot(&watched, &[]).map(|k| k.2), Some(4));
+        assert_eq!(strike_knot(&watched, &[], Vec3::ZERO).map(|k| k.2), Some(4));
         // Bounds round the first two knots only: the three by 100 m.
         let keep = Keep {
             guid: 9,
@@ -8858,10 +8876,25 @@ mod tests {
             centre: [0.0, 0.0],
             yaw: 0.0,
         };
-        let (_, spot, n) = strike_knot(&watched, &[keep]).unwrap();
+        let (_, spot, n) = strike_knot(&watched, std::slice::from_ref(&keep), Vec3::ZERO).unwrap();
         assert_eq!(n, 3);
         assert!(spot.x > 90.0 && spot.x < 110.0);
-        assert_eq!(strike_knot(&[], &[]), None);
+        assert_eq!(strike_knot(&[], &[], Vec3::ZERO), None);
+        // PmcCon018: a small roof she is kept on, every target outside it.
+        // Those in calling reach of its edge are struck from there; those
+        // farther are not.
+        let roof = Keep {
+            region: m2_assets::region::Region {
+                corners: vec![[-14.0, -9.0], [14.0, -9.0], [14.0, 9.0], [-14.0, 9.0]],
+                ..keep.region.clone()
+            },
+            ..keep
+        };
+        let out = [(1, at(0.0, 80.0)), (2, at(4.0, 84.0)), (3, at(0.0, 400.0))];
+        let (g, _, n) = strike_knot(&out, std::slice::from_ref(&roof), Vec3::ZERO).unwrap();
+        assert!(g == 1 || g == 2);
+        assert_eq!(n, 2);
+        assert_eq!(strike_knot(&out[2..], &[roof], Vec3::ZERO), None);
     }
 
     /// PmcCon034's 11-27 check: 3 m from her spot, the statue in her
