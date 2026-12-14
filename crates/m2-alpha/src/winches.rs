@@ -134,6 +134,11 @@ impl Winches {
         self.seen.insert(id)
     }
 
+    /// `id`'s winch's `Length` (its template's), m.
+    pub fn length(&self, id: VehicleId) -> Option<f32> {
+        self.by_vehicle.get(&id).map(|w| w.params.length)
+    }
+
     /// `id`'s winch's state.
     pub fn state(&self, id: VehicleId) -> Option<WinchState> {
         self.by_vehicle.get(&id).map(|w| w.winch.state)

@@ -306,6 +306,10 @@ pub struct Game {
     /// Models taken only by their action hijack while crewed (an entrance
     /// in the data, [`crate::hijack`]): the use key doesn't get her in.
     pub hijack_only: HashSet<u32>,
+    /// The vehicle whose hijack the use key would start now (her in
+    /// reach of one of its hijack entrances, [`crate::hijack`]), set each
+    /// frame the hijack system looks.
+    pub hijack_near: Option<usize>,
     /// What her last press of the use key on foot picked to get into:
     /// the vehicle, or `Some(None)` for none (refused, blocked, locked or
     /// out of reach). Taken by the autoplayer.
@@ -712,6 +716,7 @@ impl Game {
             aim_off: false,
             countdown_tick: false,
             hijack_only: HashSet::new(),
+            hijack_near: None,
             use_picked: None,
             unusable: HashSet::new(),
             last_vehicle: None,
@@ -1538,16 +1543,17 @@ impl Game {
                         // the exit entrance (0x823F8370 -> 0x823F8178), so
                         // she stands up where the seat is (the Piranha's
                         // boarding seats are on its deck, 0.9 m up; their
-                        // exits are by the water).
+                        // exits are by the water), not at the exit
+                        // entrance ([`Player::stand_up_aboard`]). Its
+                        // `PHY2` hull's top over the seats is at 1.55: her
+                        // body comes up onto it.
                         let place = seat_place(physics, v, seat);
                         eprintln!(
                             "boarding: aboard the {} by a boarding entrance: up out of the seat at {place:.2?}",
                             v.spec.label
                         );
                         match place {
-                            Some((at, facing)) => {
-                                get_out_at(physics, v, seat, player, at, facing);
-                            }
+                            Some((at, facing)) => player.stand_up_aboard(at, facing),
                             None => get_out(physics, v, seat, player),
                         }
                         self.ride = None;
@@ -3393,9 +3399,13 @@ impl Game {
             crate::spans::time("on foot: vehicles hit her", || {
                 self.combat.vehicles_hit_her(&mut field, dt);
             });
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
             // The cover service: one spot for each soldier who asked
             // ([`m2_engine::ai_cover`]).
             crate::spans::time("on foot: cover", || {
@@ -4000,9 +4010,13 @@ impl Game {
                     self.combat.final_strike(&mut field, at, push);
                 }
             }
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
         }
     }
 
@@ -4069,9 +4083,13 @@ impl Game {
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
             }
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
         }
     }
 
@@ -5880,6 +5898,14 @@ impl Game {
             self.winches.detach(&mut world.physics, body);
             eprintln!("winch: the delivery's {body:?} lets its cargo go");
         }
+        let lengths: std::collections::HashMap<_, _> = self
+            .scene
+            .flights
+            .winch_bodies()
+            .into_iter()
+            .filter_map(|(id, _, _)| Some((id, self.winches.length(id)?)))
+            .collect();
+        self.scene.flights.winch_lengths = lengths;
         let bodies: Vec<m2_engine::VehicleId> = self
             .scene
             .flights
@@ -8708,7 +8734,7 @@ pub(crate) fn death_exit(
 /// The character capsule the 360's death exit casts where a rider sits
 /// (0x8229AC90): radius 0.4 m (0x82B7C0F0), from 0.6 m (0x82B7C0E8) to
 /// 1.8 m (0x82B7C0EC) up from her feet.
-const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
+pub(crate) const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
 
 /// Whether a rider's capsule at vehicle `id`'s seat ([`EXIT_CAPSULE`],
 /// her feet at the seat, the vehicle standing at `at`) meets anything,
@@ -8926,6 +8952,7 @@ pub(crate) fn get_out(
             local.to_array()
         );
     }
+    player.out_of_the_vehicle();
     player.driving = None;
     player.chase_target = None;
 }
