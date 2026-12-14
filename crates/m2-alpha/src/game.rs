@@ -8708,7 +8708,7 @@ pub(crate) fn death_exit(
 /// The character capsule the 360's death exit casts where a rider sits
 /// (0x8229AC90): radius 0.4 m (0x82B7C0F0), from 0.6 m (0x82B7C0E8) to
 /// 1.8 m (0x82B7C0EC) up from her feet.
-const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
+pub(crate) const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
 
 /// Whether a rider's capsule at vehicle `id`'s seat ([`EXIT_CAPSULE`],
 /// her feet at the seat, the vehicle standing at `at`) meets anything,
