@@ -1238,6 +1238,9 @@ pub struct Autoplay {
     /// going for.
     boarding: Option<(usize, f32)>,
     left_rides: Vec<usize>,
+    /// The vehicle at whose door she pressed the use key, and how many of
+    /// those presses the game picked no way into it for.
+    door_refused: (usize, u32),
     /// Times she got out, seated away from the wheel ([`WRONG_SEATS`]),
     /// and the ride she got out of to go round to its wheel.
     wrong_seats: u32,
@@ -5463,10 +5466,51 @@ impl Autoplay {
             if to.with_y(0.0).length() > 0.2
                 && facing.dot(to.with_y(0.0).normalize_or_zero()) < FACE_DOOR
             {
+                if self.clock - self.near_logged > 10.0 {
+                    self.near_logged = self.clock;
+                    eprintln!(
+                        "autoplay {:.1} s: at the {}'s door, turning to face it (facing {:.2} of {FACE_DOOR})",
+                        self.clock,
+                        spec.label,
+                        facing.dot(to.with_y(0.0).normalize_or_zero())
+                    );
+                }
                 return Intent {
                     look,
                     ..Intent::default()
                 };
+            }
+            // What her last press here got: the game's own pick
+            // (`game.use_picked`). Pressing at the door with no way in
+            // picked (OilCon001 and ChiCon001 on 66b0def7: 90 s at the
+            // door of an EXT, a PLZ45 and an LAVIII), she leaves the ride
+            // after [`STALL_REPEATS`] such presses, saying what it was.
+            if self.door_refused.0 != i {
+                self.door_refused = (i, 0);
+            }
+            if let Some(picked) = game.use_picked.take()
+                && picked != Some(i)
+            {
+                self.door_refused.1 += 1;
+                if self.door_refused.1 >= STALL_REPEATS {
+                    let v = &game.scene.vehicles[i];
+                    eprintln!(
+                        "autoplay {:.1} s: pressed at the {}'s door {} times and the game picked {} to get into (crew {}, hijack only {}, scripts' own {}): left",
+                        self.clock,
+                        v.spec.label,
+                        self.door_refused.1,
+                        picked.map_or("nothing".to_owned(), |j| format!("vehicle {j}")),
+                        v.crew.len(),
+                        game.hijack_only.contains(&v.spec.model),
+                        v.guid.is_some_and(|g| game.unusable.contains(&g)),
+                    );
+                    self.door_refused = (usize::MAX, 0);
+                    if !self.left_rides.contains(&i) {
+                        self.left_rides.push(i);
+                    }
+                    self.goal = None;
+                    return Intent::default();
+                }
             }
             return Intent {
                 look,
