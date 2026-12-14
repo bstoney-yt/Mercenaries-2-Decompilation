@@ -3841,6 +3841,7 @@ impl Npc {
     fn step_feet(
         &mut self,
         standing: bool,
+        aimed: bool,
         toward: f32,
         shuffles: [Option<(usize, f32)>; 2],
         dt: f32,
@@ -3866,8 +3867,16 @@ impl Npc {
         let feet = *self.feet.get_or_insert(self.facing);
         let off = wrap(feet - self.facing);
         if self.shuffle.is_none() {
-            self.shuffle = m2_engine::on_foot::Shuffle::begin(off, wrap(toward - self.facing))
-                .filter(|s| shuffles[usize::from(!s.left)].is_some());
+            // Not aimed (her unseen or behind him), the 360's other test:
+            // round once his feet are 5 degrees off his body, until they
+            // come past it ([`m2_engine::on_foot::Shuffle::begin_unaimed`];
+            // soldiers are not players, +0x15F1).
+            self.shuffle = if aimed {
+                m2_engine::on_foot::Shuffle::begin(off, wrap(toward - self.facing))
+            } else {
+                m2_engine::on_foot::Shuffle::begin_unaimed(off)
+            }
+            .filter(|s| shuffles[usize::from(!s.left)].is_some());
         }
         let s = self.shuffle.as_mut()?;
         let fresh = s.time == 0.0;
@@ -3877,9 +3886,10 @@ impl Npc {
                 self.feet = Some(wrap(feet + by));
                 if fresh {
                     eprintln!(
-                        "anim: soldier shuffle {} (clip {c}), feet {:.0} deg off",
+                        "anim: soldier shuffle {} (clip {c}), feet {:.0} deg off{}",
                         if s.left { "left" } else { "right" },
-                        off.to_degrees()
+                        off.to_degrees(),
+                        if s.hold { "" } else { ", not aimed" }
                     );
                 }
                 Some((c, fresh, play))
@@ -5058,7 +5068,10 @@ impl Npc {
             [None; 2]
         };
         let shuffling = self.step_feet(
-            seen && self.striking <= 0.0 && gait == Gait::Idle,
+            self.striking <= 0.0 && gait == Gait::Idle,
+            // Aimed while she is seen (the AI's aim state held at her,
+            // as above); unseen, the turn round not aimed.
+            seen,
             face,
             shuffles,
             dt,
@@ -5137,7 +5150,9 @@ impl Npc {
                 (None, None) => self.rig.hold_rifle(gait, &clips, carry),
             }
         }
-        if (ahead || shuffling.is_some()) && self.striking <= 0.0 && !self.rig.prone {
+        // A turn round not aimed is the clip alone, no aim over it.
+        let aimed_shuffle = shuffling.is_some() && self.shuffle.is_some_and(|s| s.hold);
+        if (ahead || aimed_shuffle) && self.striking <= 0.0 && !self.rig.prone {
             self.rig.aim_along(self.feet(), Some(threat - self.chest()));
         }
         // For play checks: a gait undone before its blend was through
@@ -5562,7 +5577,7 @@ impl Npc {
                 }
                 if above >= SPAWN_DROP_LOG {
                     eprintln!(
-                        "spawn-drop: {:08x} placed {above:.2} m above the ground",
+                        "spawn-drop: {:08x} placed {above:.2} m above the ground at {p:.1}",
                         self.spawn.unwrap_or(0)
                     );
                 }
@@ -10636,6 +10651,23 @@ impl People {
             if self.mission_soldiers.contains(&id) || self.used_up.contains(&id) {
                 continue;
             }
+            // One whose owner's hardpoint the game can't tell yet (its
+            // model not loaded) waits for it: from the 360 code, a
+            // spawner's place is its owner's hardpoint, set as it starts
+            // (`Spawner_SpawnPlace` 0x82243740 from `SpawnerA_Start`
+            // 0x82244B18; inferred: there its owner, model and all, is in
+            // the world whenever its spawner starts). Sent from its owner's own place
+            // instead, a guard tower's crew came at the tower's foot,
+            // 4.6-4.9 m over the ground, and died of the fall (GurCon052,
+            // nightly 2026-12-11).
+            if self.spawn_place(s).is_none()
+                && rules.attached
+                && rules.looks.hardpoint != 0
+                && !s.list.is_empty()
+                && !self.moved.contains_key(&id)
+            {
+                continue;
+            }
             // Not yet live: it starts within reach, while its list of the
             // pool has room ([`SPAWNER_CAPS`]; `SpawnerA/B/C/D_Start`).
             if let std::collections::hash_map::Entry::Vacant(e) = self.live_kind.entry(id) {
@@ -12292,6 +12324,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn standing_unaimed_he_turns_round_on_his_feet_past_five_degrees() {
+        let brain = Brain::Post { facing: 0.0 };
+        let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
+        let dt = 1.0 / 60.0;
+        let shuffles = [Some((4, 1.0)), Some((5, 0.73))];
+        assert_eq!(npc.step_feet(true, false, 0.0, shuffles, dt), None);
+        // His body turns 4 degrees: the feet stay.
+        npc.facing = 4f32.to_radians();
+        assert_eq!(npc.step_feet(true, false, npc.facing, shuffles, dt), None);
+        assert_eq!(npc.feet(), 0.0);
+        // 40 degrees to his left: he turns round to the left, not aimed,
+        // and stops once his feet come past his body.
+        // (Turned already: the body still now, so the clip's own rate.)
+        let body = 40f32.to_radians();
+        npc.facing = body;
+        npc.last_heads = (body, body);
+        let (c, fresh, _) = npc.step_feet(true, false, body, shuffles, dt).unwrap();
+        assert_eq!((c, fresh), (4, true));
+        assert!(!npc.shuffle.unwrap().hold);
+        let mut ticks = 1;
+        while npc.step_feet(true, false, body, shuffles, dt).is_some() {
+            ticks += 1;
+        }
+        // 110 degrees a second over 40 degrees: about 22 ticks, not the
+        // clip's 60.
+        assert!((20..=24).contains(&ticks), "{ticks}");
+        let past = (npc.feet() - body).to_degrees();
+        assert!((0.0..2.0).contains(&past), "{past}");
+    }
+
+    #[test]
     fn standing_aimed_his_feet_stay_then_shuffle_round() {
         let brain = Brain::Post { facing: 0.0 };
         let mut npc = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, brain, Some(1));
@@ -12300,21 +12363,21 @@ pub(crate) mod tests {
         let shuffles = [Some((4, 1.0)), Some((5, 0.73))];
         // Standing still aimed, the feet start with the body; his body
         // turns 30 degrees left onto her: the feet stay.
-        assert_eq!(npc.step_feet(true, 0.0, shuffles, dt), None);
+        assert_eq!(npc.step_feet(true, true, 0.0, shuffles, dt), None);
         let body = 30f32.to_radians();
         npc.facing = body;
-        assert_eq!(npc.step_feet(true, body, shuffles, dt), None);
+        assert_eq!(npc.step_feet(true, true, body, shuffles, dt), None);
         assert_eq!(npc.feet(), 0.0);
         // She steps 70 degrees past his body to the left: he shuffles left
         // at once.
         let toward = 100f32.to_radians();
-        let (c, fresh, play) = npc.step_feet(true, toward, shuffles, dt).unwrap();
+        let (c, fresh, play) = npc.step_feet(true, true, toward, shuffles, dt).unwrap();
         assert_eq!((c, fresh), (4, true));
         assert!((play - 1.0).abs() < 1e-4);
         // His body turns onto her as quickly.
         npc.facing = toward;
         let mut ticks = 1;
-        while npc.step_feet(true, toward, shuffles, dt).is_some() {
+        while npc.step_feet(true, true, toward, shuffles, dt).is_some() {
             ticks += 1;
         }
         // The clip's second, turning the feet its 110 degrees.
@@ -12325,9 +12388,9 @@ pub(crate) mod tests {
             npc.feet().to_degrees()
         );
         // 10 degrees past his body now: they stay.
-        assert_eq!(npc.step_feet(true, toward, shuffles, dt), None);
+        assert_eq!(npc.step_feet(true, true, toward, shuffles, dt), None);
         // Moving off, the feet go with the body again.
-        assert_eq!(npc.step_feet(false, toward, shuffles, dt), None);
+        assert_eq!(npc.step_feet(false, true, toward, shuffles, dt), None);
         assert_eq!(npc.feet(), npc.facing);
     }
 
@@ -12690,6 +12753,74 @@ pub(crate) mod tests {
         }
         assert!(people.npcs.iter().any(|n| n.spawn == Some(10)));
         assert!(people.npcs.iter().all(|n| n.spawn != Some(11)));
+    }
+
+    // A tower's crew waits for the tower's model: with its hardpoint not
+    // known yet, no one comes (not at the tower's foot); once it is, they
+    // come on its top and stand there unhurt.
+    #[test]
+    fn an_attached_spawner_waits_for_its_owner_s_hardpoint() {
+        let mut physics = ground();
+        let deck = Vec3::new(40.0, 15.0, 0.0);
+        physics.add_static(
+            StaticKey::Cell(7),
+            &CollisionShape::mesh(
+                &[
+                    deck + Vec3::new(-3.0, 0.0, -3.0),
+                    deck + Vec3::new(3.0, 0.0, -3.0),
+                    deck + Vec3::new(3.0, 0.0, 3.0),
+                    deck + Vec3::new(-3.0, 0.0, 3.0),
+                ],
+                &[[0, 1, 2], [0, 2, 3]],
+            )
+            .unwrap(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let spawner = SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(10.0),
+            rules: Some(m2_engine::spawner_look::Rules {
+                looks: m2_engine::population::Looks {
+                    state: 1,
+                    hardpoint: 0xebbf_5043,
+                    ..Default::default()
+                },
+                kind: 2,
+                cycle: 10.0,
+                radius: 0.0,
+                leash: None,
+                list: 0,
+                attached: true,
+            }),
+            ..spawn(9, "PopulationSpawner", 40.0)
+        };
+        let spawns = [spawner];
+        let dt = 1.0 / 60.0;
+        for _ in 0..120 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert!(people.npcs.iter().all(|n| n.spawn != Some(9)));
+        people
+            .hardpoints
+            .insert((9, 0xebbf_5043), Some((deck, Quat::IDENTITY)));
+        for _ in 0..120 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        let crew = people
+            .npcs
+            .iter()
+            .find(|n| n.spawn == Some(9))
+            .expect("sent once its hardpoint is known");
+        assert!(crew.alive);
+        assert!(
+            (crew.character.position.y - deck.y).abs() < 1.5,
+            "{}",
+            crew.character.position
+        );
     }
 
     // The pool: at most 64 path-group spawners live at once; and a

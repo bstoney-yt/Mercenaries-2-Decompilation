@@ -1492,6 +1492,16 @@ crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
 body that takes it, at any speed. A `Flattened` mine goes down under any
 vehicle that meets it, which the port already does.
 
+**Replaced on 2026-12-14 (camera, scope)**: the scope raised as she
+aims. It now comes up and goes down on the binoculars' key with a scoped
+gun in hand, as the 360's right stick press does (pad action 22; the
+on-foot input 0x824333E0 calls 0x8243AC38 with the primary gun's scope
+record; the layer's own input 0x82442D00 ends it on the same press), and
+a reload starting lowers it (`Weapon_StartReload` 0x822857B0 posts
+0xE8B72721, which `Binoculars_Update` 0x824432E0 takes as the end)
+(`game::scope_next`). Still inferred: when she may raise it (the 360's
+gate reads flags not mapped to the port's; the binoculars' rule is used).
+
 **Replaced on 2026-12-14 (camera)**: the auto-look's and aim assist's
 never-set flag. The camera's one-frame flag +0x98C is fire held: the
 on-foot input (0x824333E0) sends message 0x7DC67A95 every frame pad
@@ -1555,19 +1565,17 @@ and the `STILL` standing test, all on `main`.
   counts as a full stick push (#721, #724); a wheel notch is 0.25 s of
   continuous zoom, or one zoom-in/out press on a stepped scope (#724).
   The PC has no stick; these stand in for it.
-- The scope comes up as she aims. The 360 raises it on a press of pad
-  action 22, the right stick's press (0x8285A0E8 fills byte 22 from
-  XInput's `RTHUMB` bit; the scripts' `[zoom]`), in the on-foot input
-  (0x824333E0, bit 0x00400000 of the pressed mask +0x1C) through
-  0x8243AC38 with the primary gun's scope record (store 0x83652890), or
-  the binoculars without one. The port keeps raising it on aim until
-  that press and the binocular mode's own way down are ported.
 - Turret camera limits: whether the turret's own aim is in the node pose
   they are held about is inferred not to be (0x824C9198, 0x824296C0).
 - Scope aim offsets: the writer of her `RTHuman` +0x28/+0x2C, which the
   scope camera adds to its view (0x82442D00), is not found; 0 is passed.
-  The gun's update (0x8227F958) reads them as sine-table phases; none of
-  the 84 functions that find the record (store 0x83657304) writes them.
+  The gun's update (0x8227F958) reads them as sine-table phases, turning
+  her aim by them while her record's +0x3C bit 2 (scoped) is clear. None
+  of the 70 functions that refer to the store (0x83657304) stores to them
+  or forms a pointer to them. In Xenia (2026-12-14, VzaCon001, 9 minutes
+  polled at 10 Hz while she aimed and fired in bursts, her flag 0x80
+  going on and off with them) both stayed 0; the store held only her
+  record. Not yet seen: the scoped case (no scoped gun in that run).
 - Camera clearance: which vehicles' riders are followed (0x824BDD50's
   +0x208 count and +0x30 test) is inferred from who is drawn in a seat.
 - Three parked on-foot rig sets (camera.md, "Parked") are left out: what
