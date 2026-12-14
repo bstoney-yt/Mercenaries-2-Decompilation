@@ -3620,6 +3620,15 @@ impl Npc {
         true
     }
 
+    /// Whether one of their `Carried` loops (`Idle`, `Walk`, `Jog`) is
+    /// playing (for `--carry-check`).
+    pub fn plays_carried_loop(&self) -> bool {
+        self.rig
+            .animator
+            .current()
+            .is_some_and(|(c, _)| self.clips.carried[1..].contains(&Some(c)))
+    }
+
     /// Clip `clip`'s length in their rig, else `or`.
     fn clip_seconds(&self, clip: Option<usize>, or: f32) -> f32 {
         clip.and_then(|c| self.rig.clips.get(c))

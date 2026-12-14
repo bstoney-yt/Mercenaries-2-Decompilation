@@ -60,6 +60,7 @@ mod breakables;
 mod cache;
 mod camera;
 mod camera_check;
+mod carry_check;
 mod cheats;
 mod combat;
 mod config;
@@ -639,6 +640,10 @@ struct Options {
     knock_target: bool,
     /// `--bash-target <s>d`: kill them instead, to try the photo verify.
     kill_target: bool,
+    /// `--carry-check <s>`: that long after the contract, knock down,
+    /// subdue and carry the nearest person, and check how they are
+    /// carried ([`carry_check`]).
+    carry_check: Option<f32>,
     /// `--call-extraction <s>`: that long after the contract, call in the
     /// extraction helicopter and go to it once it is down.
     call_extraction: Option<f32>,
@@ -1131,6 +1136,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--medevac" => o.medevac = Some(value()?.parse()?),
             "--visit-faction" => o.visit_faction = Some(value()?),
             "--call-extraction" => o.call_extraction = Some(value()?.parse()?),
+            "--carry-check" => o.carry_check = Some(value()?.parse()?),
             "--bash-target" => {
                 let v = value()?;
                 o.knock_target = v.ends_with('k');
@@ -6233,6 +6239,7 @@ fn mission_for_screenshot(
     let mut offered_actions: Vec<u32> = Vec::new();
     let mut delivery_key: Vec<(u32, usize, usize)> = Vec::new();
     let mut contract_done: Option<u32> = None;
+    let mut carry_check = options.carry_check.map(carry_check::CarryCheck::new);
     let mut shop_pressed = 0u8;
     // The latest contract done: the tick and how many were then (for
     // `--late-shots`).
@@ -6752,6 +6759,9 @@ fn mission_for_screenshot(
                     intent.trigger.melee = true;
                 }
             }
+        }
+        if let (Some(cc), Some(done)) = (carry_check.as_mut(), contract_done) {
+            cc.step(game, i.saturating_sub(done) as f32 * tick, tick);
         }
         // `--call-extraction <s>`: that long after the contract, the
         // support menu's extraction helicopter (the verify objective's
