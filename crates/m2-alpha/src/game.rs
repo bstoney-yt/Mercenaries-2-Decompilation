@@ -8562,9 +8562,9 @@ fn clear_point(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<Vec3> {
 
 /// Her way out of `v` (standing at `at`) from `her_seat` (else the
 /// driver's): the exit point by its entrance, if it lies outside the hull,
-/// and whether the way there is blocked. The 360 sweeps her capsule (0.4
-/// m, 0.6 to 1.8 m up) from her seat to the hardpoint (0x8229AC90); here
-/// one ray at 1.2 m.
+/// and whether the way there is blocked: her capsule (0.4 m round, 0.6 to
+/// 1.8 m up) swept from her seat to it meets something other than the
+/// vehicle (0x8229AC90).
 fn exit_way(
     physics: &Physics,
     v: &ParkedVehicle,
@@ -8581,9 +8581,9 @@ fn exit_way(
     let local = local.filter(|p| !(lo.x..=hi.x).contains(&p.x) || !(lo.z..=hi.z).contains(&p.z));
     let place = local.map(|p| at.transform_point3(p));
     let blocked = place.zip(v.id).is_some_and(|(to, id)| {
-        let from = at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO)) + Vec3::Y * 1.2;
-        let way = to + Vec3::Y * 1.2 - from;
-        physics.cast_ray_past(from, way, way.length(), id).is_some()
+        let from = at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO));
+        let (r, low, high) = EXIT_CAPSULE;
+        physics.capsule_blocked_past(from, to, r, (low, high), Some(id))
     });
     (place, blocked)
 }
@@ -8623,7 +8623,7 @@ pub(crate) fn death_exit(
     // counted (its query passes no body to skip), so a seat inside a cab
     // always is; then she goes out by her exit path (0x822A13D0), else
     // stays where she is. The way to her door as before besides.
-    let blocked = seat_in_hull(&v.spec) || exit_way(physics, v, None, at).1;
+    let blocked = seat_in_hull(physics, Some(id), at, &v.spec) || exit_way(physics, v, None, at).1;
     let place = if blocked {
         door_out(at, &v.spec)
     } else {
@@ -8652,13 +8652,22 @@ pub(crate) fn death_exit(
 /// 1.8 m (0x82B7C0EC) up from her feet.
 const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
 
-/// Whether a rider's capsule at the vehicle's seat ([`EXIT_CAPSULE`],
-/// model space, her feet at the seat) meets its hull box: as the 360's
-/// cast meets the cab she sits in. Inferred: the hull box stands for the
-/// vehicle's collision shapes.
-pub(crate) fn seat_in_hull(spec: &VehicleSpec) -> bool {
+/// Whether a rider's capsule at vehicle `id`'s seat ([`EXIT_CAPSULE`],
+/// her feet at the seat, the vehicle standing at `at`) meets anything,
+/// its own collision shapes included, as the 360's cast meets the cab
+/// she sits in. Without a body, its hull box (model space) is asked.
+pub(crate) fn seat_in_hull(
+    physics: &Physics,
+    id: Option<m2_engine::VehicleId>,
+    at: Mat4,
+    spec: &VehicleSpec,
+) -> bool {
     let (r, low, high) = EXIT_CAPSULE;
     let seat = spec.seat.unwrap_or(Vec3::ZERO);
+    if id.is_some_and(|id| physics.vehicle_transform(id).is_some()) {
+        let feet = at.transform_point3(seat);
+        return physics.capsule_blocked_past(feet, feet, r, (low, high), None);
+    }
     let (lo, hi) = spec.hull;
     // The capsule's axis, from (low + r) to (high - r) up, sampled.
     (0..=8).any(|k| {
@@ -9409,7 +9418,8 @@ mod tests {
         spec.bounds = spec.hull;
         spec.seat = Some(Vec3::new(0.4, 0.3, 0.5));
         spec.door = Some(Vec3::new(1.0, 0.0, 0.3));
-        assert!(super::seat_in_hull(&spec));
+        let none = m2_engine::Physics::new();
+        assert!(super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
         let out = super::door_out(Mat4::IDENTITY, &spec);
         let (lo, hi) = spec.bounds;
         let inside = (lo.x..=hi.x).contains(&out.x) && (lo.z..=hi.z).contains(&out.z);
@@ -9417,7 +9427,7 @@ mod tests {
         assert!(out.x > hi.x + 0.5, "{out}");
         // A seat well clear of the box (a bike's, out over its side).
         spec.seat = Some(Vec3::new(2.0, 2.5, 0.0));
-        assert!(!super::seat_in_hull(&spec));
+        assert!(!super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
     }
 
     #[test]

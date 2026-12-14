@@ -1466,6 +1466,18 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-14**: a rider's way out of a vehicle (0x8229AC90)
+sweeps her capsule, 0.4 m round and 0.6 to 1.8 m up (0x82B7C0E8 to
+0x82B7C0F0), from her seat through 0x82166A38. It passes through her own
+vehicle and meets everything else. Before, one ray at 1.2 m was used.
+The death exit's test at the seat now asks the vehicle's own collision
+shapes, not its hull box (#673).
+
+**Found replaced on 2026-12-14** (removed from this list): the mine
+crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
+body that takes it, at any speed. A `Flattened` mine goes down under any
+vehicle that meets it, which the port already does.
+
 **Replaced on 2026-12-14**: the run-over test's invented person padding
 (0.35 m by 0.9 m); a person is now in a vehicle's way when the box of
 their own proxy capsule (their template's `_HumanPhysics` radius and
@@ -1539,7 +1551,6 @@ and the `STILL` standing test, all on `main`.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
-- #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - #680 crate lift onto a truck bed.
 
