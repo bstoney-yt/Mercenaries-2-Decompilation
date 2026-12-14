@@ -8741,7 +8741,9 @@ impl Combat {
             }
             let share = rays.map_or(1.0, |mode| {
                 let half = Vec3::splat(e.size.max(0.1));
-                let own = e.entity.map_or(StaticKey::Object(e.object), StaticKey::Entity);
+                let own = e
+                    .entity
+                    .map_or(StaticKey::Object(e.object), StaticKey::Entity);
                 let clear: Vec<bool> =
                     m2_engine::blast_cover::box_rays(mode, at, e.at - half, e.at + half)
                         .into_iter()
@@ -14212,9 +14214,6 @@ mod tests {
         assert_eq!(field.explosives[2].hp, 500.0);
     }
 
-    // A round wears an explosive by its row's cell for a `Bullet`; taken
-    // below its burning health it catches, and burns down by itself.
-    #[test]
     // PmcCon018: the 41 explosive barrels the scripts spawn stood
     // through every strike, as only the island's placed objects were
     // explosives. One the scripts made, as `_global_explosivebarrel_Long_
@@ -14281,6 +14280,8 @@ mod tests {
         assert!(combat.explosive_states.is_empty());
     }
 
+    // A round wears an explosive by its row's cell for a `Bullet`; taken
+    // below its burning health it catches, and burns down by itself.
     #[test]
     fn an_explosive_worn_below_its_burning_health_burns_down() {
         let mut e = Explosive {

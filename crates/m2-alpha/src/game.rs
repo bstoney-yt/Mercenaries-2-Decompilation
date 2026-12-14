@@ -3387,9 +3387,13 @@ impl Game {
             crate::spans::time("on foot: vehicles hit her", || {
                 self.combat.vehicles_hit_her(&mut field, dt);
             });
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone && e.entity.is_none()).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
             // The cover service: one spot for each soldier who asked
             // ([`m2_engine::ai_cover`]).
             crate::spans::time("on foot: cover", || {
@@ -3994,9 +3998,13 @@ impl Game {
                     self.combat.final_strike(&mut field, at, push);
                 }
             }
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone && e.entity.is_none()).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
         }
     }
 
@@ -4063,9 +4071,13 @@ impl Game {
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
             }
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone && e.entity.is_none()).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
         }
     }
 
