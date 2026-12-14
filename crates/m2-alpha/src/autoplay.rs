@@ -3594,6 +3594,12 @@ impl Autoplay {
         // where she walks to the wheel: getting out then took the seat's
         // exit into the water by the bow instead (the GurCon003
         // diagnostic on c04cf8f9, three times in 45 s).
+        // The deck she is put onto is still not the wheel: the race's
+        // ride is hers to get back to (#1398's check: stood up on the
+        // Piranha's deck, she ran the race on foot instead).
+        if game.onto_deck.is_some_and(|(j, _)| j == i) && wrong_seat(game, i) {
+            self.reboard = Some(i);
+        }
         if self.wrong_seats < WRONG_SEATS
             && speed.abs() < 1.0
             && wrong_seat(game, i)
