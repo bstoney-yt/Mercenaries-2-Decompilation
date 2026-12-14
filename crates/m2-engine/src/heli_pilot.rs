@@ -724,7 +724,7 @@ impl HeliPilot {
                 box_,
                 self.tuning.min_altitude,
                 self.tuning.landing_slope,
-                self.tuning.outer_height.max(1.5),
+                self.tuning.landing_outer(|_| None),
             ));
         }
         let Some(s) = search.as_mut() else {

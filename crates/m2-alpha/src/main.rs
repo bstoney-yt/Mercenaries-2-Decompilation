@@ -1248,6 +1248,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--save-to" => o.save_to = Some(value()?.into()),
             "--load-at" => o.load_at = Some(value()?.parse().context("--load-at expects seconds")?),
+            // The same, its Lua given inline: a game check's driver (the
+            // check runs in its own folder, away from the checkout).
+            "--mission-run" => o.mission_drivers.push(("--mission-run".into(), value()?)),
             "--mission-driver" => {
                 let path = value()?;
                 let code =
@@ -2380,6 +2383,10 @@ fn build_scene(
 /// the race scripts give more time from the 4th and 7th attempt, so this
 /// reaches the longest).
 const AUTOPLAY_RETRIES: u32 = 8;
+
+/// How soon after her Retry the failed contract must be on again to count
+/// as the retry's doing (the nightly's `retry-failed` rule), seconds.
+const RETRY_BACK_SECONDS: f32 = 30.0;
 
 /// Whether autoplay takes Retry on a failed contract's fanfare: when a
 /// retry save is kept for it, the fanfare lets a Retry retry (`allowed`,
@@ -6342,6 +6349,9 @@ fn mission_for_screenshot(
     // The contract she last failed, until she is on one again: its giver's
     // HQ door is the way in she takes to take it again.
     let mut failed_contract: Option<String> = None;
+    // The tick she last took Retry at: the contract back within
+    // [`RETRY_BACK_SECONDS`] is the retry's doing, not a new accept.
+    let mut retried_at: Option<u32> = None;
     // Message box calls with a callback, while the game's HUD isn't
     // running: when each is due back, by call number; the last seen.
     let (mut boxed, mut boxed_seen): (Vec<(f32, u64)>, u64) = (Vec::new(), 0);
@@ -6376,7 +6386,21 @@ fn mission_for_screenshot(
                         i as f32 * tick,
                         contract
                     );
-                    if contract.is_some() {
+                    if let Some((name, _)) = &contract {
+                        if let Some(at) = retried_at.take()
+                            && failed_contract.as_deref() == Some(name.as_str())
+                        {
+                            let after = (i - at) as f32 * tick;
+                            if after <= RETRY_BACK_SECONDS {
+                                eprintln!(
+                                    "autoplay: {name} is back on {after:.1} s after Retry {retries}"
+                                );
+                            } else {
+                                eprintln!(
+                                    "autoplay: {name} came back only {after:.1} s after Retry {retries}: taken again from the offer"
+                                );
+                            }
+                        }
                         failed_contract = None;
                     }
                     on_contract = contract;
@@ -8094,6 +8118,7 @@ fn mission_for_screenshot(
                     "autoplay: she takes Retry on the failed contract's fanfare (HUD call {seq}, retry {retries})"
                 );
                 link.answer_fanfare(seq, true);
+                retried_at = Some(i);
             } else {
                 eprintln!(
                     "autoplay: she takes Continue on the failed contract's fanfare (HUD call {seq}){}",
@@ -14890,7 +14915,7 @@ struct App {
     grapple: bool,
     /// Run the mission scripts.
     mission: bool,
-    /// Lua to run before they start (`--mission-driver`).
+    /// Lua to run before they start (`--mission-driver`, `--mission-run`).
     mission_drivers: Vec<(String, String)>,
     /// Online co-op to host or join (`--host`, `--join`).
     coop: Option<coop::Setup>,

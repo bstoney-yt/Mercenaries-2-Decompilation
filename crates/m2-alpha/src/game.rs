@@ -310,6 +310,10 @@ pub struct Game {
     /// reach of one of its hijack entrances, [`crate::hijack`]), set each
     /// frame the hijack system looks.
     pub hijack_near: Option<usize>,
+    /// What her last press of the use key on foot picked to get into:
+    /// the vehicle, or `Some(None)` for none (refused, blocked, locked or
+    /// out of reach). Taken by the autoplayer.
+    pub use_picked: Option<Option<usize>>,
     /// Vehicles (by guid) the scripts keep for themselves
     /// (`Vehicle.Usable(vehicle, false)`): the use key doesn't get her in.
     pub unusable: HashSet<u32>,
@@ -713,6 +717,7 @@ impl Game {
             countdown_tick: false,
             hijack_only: HashSet::new(),
             hijack_near: None,
+            use_picked: None,
             unusable: HashSet::new(),
             last_vehicle: None,
             ladders: Default::default(),
@@ -1714,6 +1719,7 @@ impl Game {
                         }
                         !blocked
                     });
+                    self.use_picked = Some(picked.map(|(i, _)| i));
                     // Of a gun lying there (or else an emplaced gun) and a
                     // vehicle's entrance, the one she faces
                     // ([`crate::action_prompt::faced`], 0x82432CF0).
@@ -2109,7 +2115,14 @@ impl Game {
                             player.yaw =
                                 m2_engine::pad_camera::turret_clamp(player.yaw, base_yaw, t.yaw).0;
                         }
-                        player.keep_chase_clear(physics, id, v.spec.bounds, dt);
+                        // A car's drive counts its wheels; tanks, boats
+                        // and helicopters have none (0x824BDD50).
+                        let car = !v.spec.tracked
+                            && v.spec.kind != m2_engine::vehicle::BOAT
+                            && v.spec.kind != m2_engine::vehicle::HELICOPTER;
+                        let wheels = car.then_some(v.spec.wheels.len());
+                        let follow_her = m2_engine::camera_clear::follows_rider(wheels);
+                        player.keep_chase_clear(physics, id, v.spec.bounds, follow_her, dt);
                     }
                     None => {
                         self.halts.clear();

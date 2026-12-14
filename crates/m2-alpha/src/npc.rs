@@ -614,10 +614,6 @@ pub const DRAW_DISTANCE: f32 = 200.0;
 const TOPPLE: f32 = 0.6;
 /// Slowest a vehicle hurts people it meets, m/s.
 pub const RUN_OVER: f32 = 2.5;
-/// Seconds after a vehicle hurts someone it doesn't kill before one can
-/// hurt them again, and how hard it shoves them aside (m/s). Invented.
-pub const RAM_GAP: f32 = 1.0;
-const SHOVE: f32 = 4.0;
 /// Steps in a row stalled before people count it as walking into
 /// something (invented: a sixth of a second, long enough for the
 /// collision mesh catching them at an inner edge as their speed builds,
@@ -1808,6 +1804,8 @@ pub struct Npc {
     /// record may be handled again (seconds left, by record number).
     pub goals: m2_engine::ai_goals::Goals,
     handled: HashMap<u32, f32>,
+    /// The sound they last picked as the loudest, and its hold.
+    loudest: m2_engine::stimulus::Loudest,
     /// Which ways things happened around him ([`m2_engine::danger`]).
     pub danger: m2_engine::danger::DangerSectors,
     /// Time the AI's budget skipped him for, carried to his next update
@@ -1898,8 +1896,6 @@ pub struct Npc {
     /// what the 360 keeps in bits 0x3800 of the character record's +0x3C
     /// (0x8217A56C), which the stagger picker reads as on the move.
     pace_now: m2_engine::on_foot::Pace,
-    /// Seconds before a vehicle can hurt them again ([`RAM_GAP`]).
-    pub rammed: f32,
     /// Out of view: frames since their last step, and the time they
     /// have to make up ([`OffScreen`]).
     off_screen: OffScreen,
@@ -2090,6 +2086,10 @@ pub struct Npc {
     /// since their last stagger began ([`m2_engine::stagger`]).
     stagger: Option<usize>,
     since_stagger: Option<f32>,
+    /// A driven action playing (the table's `Driven` rows): where they
+    /// stood as it began (the 360's +0x1E4) and its clip, whose root moves
+    /// them from there ([`driven_walk`], [`Self::driven_now`]).
+    driven: Option<(Vec3, usize)>,
     /// The thing they are using or going to use, and where they are at
     /// with it ([`crate::social`]).
     using: Option<(UseJob, UsePhase)>,
@@ -2312,6 +2312,17 @@ pub const VEHICLE_HIT_GIVES_AWAY: f32 = 1.0;
 
 /// A rig with no skeleton and no clips: a stand-in for checks that run
 /// people without their models (`--disguise-check`).
+/// The walk a driven action asks of the body this step: toward `start`,
+/// where they stood as it began, moved by `motion`, its clip's root
+/// motion so far turned into the world
+/// ([`m2_engine::anim::BoundClip::root_motion`]), at most 30 m/s
+/// (`HumanPhys_DrivenVelocity` 0x82179F40,
+/// [`m2_engine::on_foot::driven_velocity`]). Level: the capsule falls as
+/// usual, which the `gravity` rows ask for.
+fn driven_walk(start: Vec3, motion: Vec3, position: Vec3, dt: f32) -> Vec3 {
+    m2_engine::on_foot::driven_velocity(start, motion, position, dt, false, 0.0, 0.0).with_y(0.0)
+}
+
 pub fn empty_rig() -> Rig {
     Rig {
         skeleton: std::sync::Arc::new(m2_engine::Skeleton::from_nodes(&[])),
@@ -2535,6 +2546,7 @@ impl Npc {
             scared: None,
             stagger: None,
             since_stagger: None,
+            driven: None,
             using: None,
             use_meter: Default::default(),
             shouted: false,
@@ -2567,6 +2579,7 @@ impl Npc {
             },
             goals: m2_engine::ai_goals::Goals::default(),
             handled: HashMap::new(),
+            loudest: m2_engine::stimulus::Loudest::default(),
             danger: Default::default(),
             mind_clock: 0.0,
             diving: false,
@@ -2601,7 +2614,6 @@ impl Npc {
             lead_on_her: true,
             bloom: Default::default(),
             pace_now: m2_engine::on_foot::Pace::Still,
-            rammed: 0.0,
             off_screen: OffScreen::default(),
             cooldown: 0.0,
             ai: AiProfile::default(),
@@ -3187,6 +3199,10 @@ impl Npc {
         );
         self.stagger = Some(clip);
         self.since_stagger = Some(0.0);
+        // The short and long staggers' rows are driven (`gravity`), the
+        // one in place's is not (from samples, the state table).
+        self.driven = (pick.stagger != m2_engine::stagger::Stagger::InPlace)
+            .then_some((self.character.position, clip));
     }
 
     /// The thing they use or are on their way to, and its seat.
@@ -3395,8 +3411,10 @@ impl Npc {
     }
 
     /// One step of a stagger: true while its clip plays, when they do
-    /// nothing else (a whole-body action).
-    fn update_stagger(&mut self, dt: f32) -> bool {
+    /// nothing else (a whole-body action). A driven one moves them by its
+    /// clip's root ([`driven_walk`]), through their capsule, so walls
+    /// still stop them, and they fall as they go (the rows' `gravity`).
+    fn update_stagger(&mut self, physics: &Physics, dt: f32) -> bool {
         if let Some(s) = &mut self.since_stagger {
             *s += dt;
         }
@@ -3411,10 +3429,34 @@ impl Npc {
             .is_none_or(|(c, at)| c != clip || at + 1e-3 >= self.rig.clips[c].info.duration)
         {
             self.stagger = None;
+            self.driven = None;
             return false;
         }
-        self.character.velocity = Vec3::ZERO;
+        match self.driven_now(dt) {
+            Some(walk) => physics.move_character(&mut self.character, walk, None, dt),
+            None => self.character.velocity = Vec3::ZERO,
+        }
         true
+    }
+
+    /// The walk the driven action playing asks of them this step
+    /// ([`driven_walk`]), its clip's root motion turned as their model is;
+    /// `None` once its clip no longer plays (then it is over).
+    fn driven_now(&mut self, dt: f32) -> Option<Vec3> {
+        let (start, clip) = self.driven?;
+        let Some((c, at)) = self.rig.animator.current().filter(|&(c, _)| c == clip) else {
+            self.driven = None;
+            return None;
+        };
+        let motion = self.rig.clips[c].root_motion(&self.rig.skeleton, at);
+        let forward = self.rig.locomotion.as_ref().map_or(Vec2::Y, |l| l.forward);
+        let turn = Quat::from_rotation_y(self.feet() - forward.x.atan2(forward.y));
+        Some(driven_walk(
+            start,
+            turn * motion,
+            self.character.position,
+            dt,
+        ))
     }
 
     /// A round from `by`, of another army, takes `damage`, as
@@ -3736,7 +3778,15 @@ impl Npc {
             0
         };
         self.pushed = ground.length();
-        let wanted = Vec3::new(ground.x, 0.0, ground.y);
+        // A driven action (going down to lie) moves them by its clip, not
+        // by their walk.
+        let wanted = match self.driven_now(dt) {
+            Some(walk) => {
+                self.ground = Vec2::ZERO;
+                walk
+            }
+            None => Vec3::new(ground.x, 0.0, ground.y),
+        };
         let before = self.character.position;
         if let Some((_, t)) = &mut self.placed {
             *t += dt;
@@ -4020,12 +4070,19 @@ impl Npc {
             *t -= dt;
         }
         self.handled.retain(|_, t| *t > 0.0);
-        // Heard events.
+        // Heard events: each handled once in its time; the loudest of
+        // them, by how well each is heard cut by its distance, picked
+        // and held 5 s (`Mind_PickLoudestSound` 0x822DAB78,
+        // [`m2_engine::stimulus::Loudest`]), is scanned toward.
+        // Inferred: the strength is the sense record's hearing (the 360's
+        // percept +0xB4 is not traced); no kind counts double (the 360's
+        // kinds 0x10 and 0x18 are not tied to these events).
+        let mut sounds = Vec::new();
         for e in events {
             let key = event_key(e.id);
-            if self.senses.get(key).is_none() || self.handled.contains_key(&key) {
+            let Some(rec) = self.senses.get(key) else {
                 continue;
-            }
+            };
             let heard = match e.kind {
                 EventKind::Impact => Heard::Impact,
                 EventKind::Shot => Heard::Shot,
@@ -4033,12 +4090,18 @@ impl Npc {
                 EventKind::ObjectEvent => Heard::ObjectEvent,
                 EventKind::VehicleEntry => continue,
             };
+            sounds.push((key, rec.hearing, rec.distance, e.at));
             self.handled.insert(key, ag::rehandle(heard));
             // The percept handler notes the way to it (0x822DE528: 0.4).
             self.danger.note(e.at - at, m2_engine::danger::NOTE);
-            if self.slot.who.is_none() {
-                self.goals.scan(e.at, e.at.distance(at));
-            }
+        }
+        let picked = self
+            .loudest
+            .pick(sounds.iter().map(|&(k, s, d, _)| (k, s, d)), dt);
+        if self.slot.who.is_none()
+            && let Some(&(_, _, _, p)) = picked.and_then(|k| sounds.iter().find(|s| s.0 == k))
+        {
+            self.goals.scan(p, p.distance(at));
         }
         // His target.
         if let Some(w) = self.slot.who {
@@ -4789,6 +4852,11 @@ impl Npc {
                     self.rig.animator.seek(0.0);
                     self.striking = self.rig.clips[clip].info.duration;
                     self.rig.aim = None;
+                    // Going down is driven (`Upright` `ProneTransition`,
+                    // `gravity`); getting up is not (the `Prone`
+                    // `UprightTransition` row leaves it unset). From
+                    // samples, the state table.
+                    self.driven = lying.then_some((self.character.position, clip));
                 }
             }
             self.rig.prone = lying;
@@ -5632,7 +5700,7 @@ impl Npc {
         if swims {
             return;
         }
-        if self.update_stagger(dt) {
+        if self.update_stagger(physics, dt) {
             return;
         }
         if self.update_use(dt) {
@@ -6575,12 +6643,20 @@ pub struct People {
     /// Their `Follow` roles ([`m2_game::follow_role`]), by spawn entity.
     roles: HashMap<u32, FollowRole>,
     /// Followers riding her vehicle (`Vehicle.Enter` by `MrxFollow`): out
-    /// of play until they get out ([`People::board`]).
+    /// of play until they get out ([`People::board`]); and those the
+    /// scripts made in a helicopter's seats ([`People::seat_made`]).
     aboard: HashSet<u32>,
+    /// Of [`aboard`](Self::aboard), those made in a script helicopter's
+    /// seats (a soldier delivery's crew and soldiers): they ride it, not
+    /// her vehicle, and get out at its exit ([`People::set_out`]).
+    seat_made: HashSet<u32>,
     /// Her camera: where it is and its heading, set each frame by the
     /// game; each person is in her view when they lie within 90 degrees
     /// of the heading, seen from above (0x822EC720). `None`: everyone is.
     pub camera: Option<(Vec3, Vec3)>,
+    /// Riders killed aboard, set out at their seat's exit: they come into
+    /// play there dead ([`People::killed_at_exit`]).
+    dead_in: HashSet<u32>,
     /// Those aboard who came at her horn, to man her vehicle's guns
     /// ([`People::man_guns`]).
     gunners: HashSet<u32>,
@@ -7297,6 +7373,10 @@ pub fn capsule(m: &m2_engine::on_foot::HumanMotion) -> (f32, f32) {
         m.capsule_height.max(2.0 * m.capsule_radius),
     )
 }
+
+/// A person's proxy mass, kg: `_HumanPhysics` `Mass`'s registered default
+/// (0x823EAE98); the person templates' own are not read for people.
+pub const PERSON_MASS: f32 = 100.0;
 
 impl People {
     /// A way for `npc` to the goal he asked for (0x822C1520: at his own
@@ -9592,7 +9672,6 @@ impl People {
                 .motion
                 .capsule_height
                 .max(2.0 * npc.motion.capsule_radius);
-            npc.rammed = (npc.rammed - dt).max(0.0);
             let facing = npc.facing;
             let seen = self
                 .view
@@ -9763,14 +9842,14 @@ impl People {
 
     /// Vehicles going through people: `cars` are (model to world,
     /// velocity, model-space hull box, mass in kg) of each one moving.
-    /// Anyone a car's box meets takes its ram by the damage table `table`
-    /// ([`m2_engine::durability::run_over`]: a `Human` three times a
-    /// `Car`'s, a `HumanArmor` once, the bosses and targets once) and is
-    /// knocked flying if it kills, shoved aside if not, and knocked down
-    /// when it took [`m2_engine::durability::KNOCKDOWN_DAMAGE`] or more
-    /// (and not hurt by a vehicle again for [`RAM_GAP`]); without the
-    /// table, as before, it
-    /// kills. Those who don't fight in its path (as wide as it is, and a
+    /// Anyone a car's hull touches (their capsule, [`in_ram`]) takes the
+    /// 360's proxy-contact damage ([`m2_engine::run_over`]: from 6 m/s of
+    /// closing, a hundredth of the contact's size times their row's cell
+    /// in the damage table `table` for the vehicle's kind) every contact
+    /// update, and is knocked flying if it kills; alive, pushed out of its
+    /// way and, as the 360 reacts (0x824203F0), knocked down when it took
+    /// [`m2_engine::durability::KNOCKDOWN_DAMAGE`] or more, else staggered;
+    /// without the table, as before, it kills. Those who don't fight in its path (as wide as it is, and a
     /// little more) dive out of the way, but story characters. The number
     /// of soldiers killed.
     /// The vehicles moving this frame, as [`Self::traffic`] takes them,
@@ -9794,6 +9873,7 @@ impl People {
         table: Option<&m2_engine::tuning::DamageTable>,
     ) -> usize {
         let human = m2_assets::name_hash("Human");
+        let any = m2_assets::name_hash("Any");
         let kind = m2_assets::name_hash(m2_engine::durability::RAM_KIND);
         let mut killed = 0;
         let her_car = self.her_car;
@@ -9817,20 +9897,72 @@ impl People {
                 let p = n.character.position;
                 let local = to_car.transform_point3(p);
                 if in_ram(local, capsule(&n.motion), (lo, hi)) {
-                    if n.rammed > 0.0 {
+                    // The 360's proxy contact (`m2_engine::run_over`): each
+                    // update the hull touches them makes an event, and
+                    // the crash step hurts them by its size times their
+                    // row's cell for the vehicle's kind, only from 6 m/s
+                    // of closing. Inferred: the contact point is the
+                    // hull's box nearest their middle and the normal
+                    // points from it to them, level; the vehicle's spin
+                    // is left out.
+                    let middle = p + Vec3::Y * (capsule(&n.motion).1 * 0.5);
+                    let point = at.transform_point3(to_car.transform_point3(middle).clamp(lo, hi));
+                    let normal = (middle - point).with_y(0.0);
+                    let normal = if normal.length_squared() > 1e-6 {
+                        normal.normalize()
+                    } else {
+                        (middle - centre).with_y(0.0).normalize_or(heading)
+                    };
+                    let touch = m2_engine::run_over::Touch {
+                        person_mass: PERSON_MASS,
+                        person_velocity: n.character.velocity,
+                        body_mass: mass,
+                        body_velocity: velocity,
+                        normal,
+                    };
+                    let damage = match (touch.event(), table) {
+                        (Some(event), Some(t)) => {
+                            let row = n.ai.modifier.unwrap_or(human);
+                            let cell = t
+                                .scale(row, kind)
+                                .or_else(|| t.scale(human, kind))
+                                .or_else(|| t.scale(row, any))
+                                .unwrap_or(1.0);
+                            m2_engine::run_over::person_damage(&event, speed, cell)
+                        }
+                        // Without the table, as before: it kills.
+                        (Some(event), None)
+                            if event.closing >= m2_engine::run_over::PERSON_CLOSING =>
+                        {
+                            1000.0
+                        }
+                        _ => 0.0,
+                    };
+                    if damage <= 0.0 {
                         continue;
                     }
                     let push = velocity * 1.1 + Vec3::Y * (2.0 + speed * 0.15);
-                    let damage = table.map_or(1000.0, |t| {
-                        let row = n.ai.modifier.unwrap_or(human);
-                        m2_engine::durability::run_over(t, row, kind, mass, speed)
-                    });
+                    // The proxy is pushed out of the hull's way: its speed
+                    // along the normal made at least the vehicle's
+                    // (inferred: the character proxy's interaction with a
+                    // body moving into it).
+                    let along = normal.dot(n.character.velocity);
+                    let closing = normal.dot(velocity);
+                    if closing > along {
+                        n.character.velocity += normal * (closing - along);
+                    }
+                    // Upright, this is a new hit: its deed, remark and
+                    // reaction come once. Down already, the contact only
+                    // hurts (inferred: the 360 posts a contact event each
+                    // update; how often it counts a deed is not traced).
+                    let upright = n.down.is_none();
                     if damage >= VEHICLE_HIT_GIVES_AWAY && !self.vehicle_hits.contains(&car) {
                         self.vehicle_hits.push(car);
                     }
                     // Her car's hit is a contact deed against their
                     // faction (event 0; a person's contact counts whole).
-                    if her_car == Some(car)
+                    if upright
+                        && her_car == Some(car)
                         && let Some(f) = n.faction
                     {
                         deeds.push(Infraction::person(
@@ -9852,25 +9984,35 @@ impl People {
                     }
                     if dead {
                         killed += usize::from(n.soldier);
-                    } else {
+                    } else if upright {
                         struck.push((k, car));
-                        // Knocked aside, off the way it drives.
-                        let rel = (p - centre).with_y(0.0);
-                        let side = (rel - heading * rel.dot(heading))
-                            .normalize_or(Vec3::new(heading.z, 0.0, -heading.x));
-                        let shove = heading * speed * 0.5 + side * SHOVE;
-                        n.character.velocity = shove;
-                        n.rammed = RAM_GAP;
+                        // The 360's reaction to a vehicle's hit
+                        // (0x824203F0): from [`m2_engine::durability::KNOCKDOWN_DAMAGE`] up a
+                        // `Knockdown` for 0x82423848(5) (0x82422480),
+                        // else the stagger the picker gives (0x824220B0).
+                        // Already down, a new one changes nothing.
+                        let knocked = damage >= m2_engine::durability::KNOCKDOWN_DAMAGE;
+                        eprintln!(
+                            "run over: a vehicle runs into {:08x} at {closing:.1} m/s for {damage:.1}: {}",
+                            n.spawn.unwrap_or(0),
+                            if knocked { "Knockdown" } else { "stagger" }
+                        );
                         n.panic(centre);
-                        // Hit hard enough by a vehicle, the 360 knocks
-                        // them down ([`durability::KNOCKDOWN_DAMAGE`]).
-                        if damage >= m2_engine::durability::KNOCKDOWN_DAMAGE {
+                        if knocked {
                             let seconds = m2_engine::melee::knockdown_seconds(
                                 m2_engine::durability::KNOCKDOWN_SECONDS,
                                 false,
                                 self.rng.next(),
                             );
-                            n.knock_down_for(seconds, shove);
+                            let fling = n.character.velocity;
+                            n.knock_down_for(seconds, fling);
+                        } else {
+                            n.stagger_from(&m2_engine::stagger::Event {
+                                direction: velocity.with_y(0.0),
+                                direct: true,
+                                melee: false,
+                                key: Some(kind),
+                            });
                         }
                     }
                     continue;
@@ -10157,9 +10299,16 @@ impl People {
         self.gunners.len()
     }
 
-    /// Those riding a vehicle out of play ([`People::board`]).
+    /// Those riding her vehicle out of play ([`People::board`]): not a
+    /// script helicopter's own riders ([`People::seat_made`]). Before, a
+    /// soldier delivery's pilots and soldiers counted, and were set out at
+    /// her side the moment they were made, the helicopter left crewless
+    /// on its pad (ChiCon051, nightly 2026-12-12).
     pub fn aboard(&self) -> Vec<u32> {
-        self.aboard.iter().copied().collect()
+        (self.aboard.iter())
+            .filter(|g| !self.seat_made.contains(g))
+            .copied()
+            .collect()
     }
 
     /// Where those following her are.
@@ -10210,6 +10359,7 @@ impl People {
             }
             was
         } else if self.aboard.remove(&entity) {
+            self.seat_made.remove(&entity);
             self.gunners.remove(&entity);
             self.moved.insert(entity, at);
             true
@@ -10253,6 +10403,7 @@ impl People {
             && self.scripted.iter().any(|s| s.entity == entity);
         if made {
             self.aboard.insert(entity);
+            self.seat_made.insert(entity);
         }
         made
     }
@@ -10266,6 +10417,7 @@ impl People {
         if !self.aboard.remove(&entity) {
             return false;
         }
+        self.seat_made.remove(&entity);
         self.gunners.remove(&entity);
         self.moved.insert(entity, at);
         if falls {
@@ -10477,6 +10629,19 @@ impl People {
         }
     }
 
+    /// A rider aboard, set out at their seat's exit ([`People::set_out`])
+    /// as they were killed in it, comes into play there dead: their body.
+    /// From the 360 code: the rider death handler (0x822A5D98) pulls a
+    /// seated rider out at the exit (0x822A1280, place 1) before the
+    /// kill. Whether they were set out.
+    pub fn killed_at_exit(&mut self, entity: u32) -> bool {
+        let out = self.moved.contains_key(&entity) && !self.aboard.contains(&entity);
+        if out {
+            self.dead_in.insert(entity);
+        }
+        out
+    }
+
     /// The scripts killed the soldier of spawn `entity` (or took it away,
     /// `gone`): dead where they stand, or not there at all. Either way they
     /// don't come back.
@@ -10484,6 +10649,7 @@ impl People {
         self.killed.insert(entity);
         // Aboard a vehicle that died: they go down with it.
         self.aboard.remove(&entity);
+        self.seat_made.remove(&entity);
         self.gunners.remove(&entity);
         if gone {
             let (npcs, active) = (&mut self.npcs, &mut self.active);
@@ -11352,6 +11518,11 @@ impl People {
                     .map_or(m2_engine::physics::GRAVITY, |m| m.gravity);
                 npc.dropped = true;
                 npc.character.gravity = m2_engine::on_foot::scaled_gravity(gravity, scale);
+            }
+            // Killed in their seat: their body lies at the exit.
+            if self.dead_in.remove(&s.entity) {
+                npc.hurt(f32::INFINITY, Vec3::ZERO);
+                eprintln!("people: {:08x} comes in dead at {at:.1}", s.entity);
             }
             self.tell(s, &npc);
             self.npcs.push(npc);
@@ -15292,6 +15463,31 @@ pub(crate) mod tests {
         assert_eq!(n.face, before);
     }
 
+    /// A driven stagger's step takes them where its clip's root has gone
+    /// since it began, wherever they are now, no faster than 30 m/s; the
+    /// up of the root is left to their fall.
+    #[test]
+    fn a_driven_stagger_moves_them_by_its_clip_s_root() {
+        let dt = 1.0 / 30.0;
+        let start = Vec3::new(5.0, 0.0, 5.0);
+        // 0.3 m back so far, 0.1 m of it still to go.
+        let walk = driven_walk(
+            start,
+            Vec3::new(0.0, 0.2, -0.3),
+            Vec3::new(5.0, 0.0, 4.8),
+            dt,
+        );
+        assert!(
+            (walk - Vec3::new(0.0, 0.0, -0.1 / (dt + 1e-4))).length() < 1e-3,
+            "{walk}"
+        );
+        // One step of it there exactly.
+        let moved = Vec3::new(5.0, 0.0, 4.8) + walk * dt;
+        assert!((moved.z - 4.7).abs() < 1e-3, "{moved}");
+        let far = driven_walk(start, Vec3::new(10.0, 0.0, 0.0), start, dt);
+        assert!((far.length() - m2_engine::on_foot::DRIVEN_MOST).abs() < 1e-3);
+    }
+
     /// Each of the three staggers has its four directions, once each.
     #[test]
     fn the_stagger_clips_are_the_tables_twelve_rows() {
@@ -15324,7 +15520,7 @@ pub(crate) mod tests {
         assert!(n.alive);
         assert!(n.stagger.is_none() && n.since_stagger.is_none());
         assert!(n.last_hit.is_none());
-        assert!(!n.update_stagger(0.1));
+        assert!(!n.update_stagger(&ground(), 0.1));
         // A blast's, too: hurt as by anything, and no stagger without
         // the clip.
         assert!(!n.hurt_by_blast(
@@ -15559,6 +15755,17 @@ pub(crate) mod tests {
         assert!(ahead.face.plays(m2_engine::face_expression::SCARED));
         assert_eq!(ahead.scared, Some(4.5), "for the reaction's length");
         assert!(!behind.face.plays(m2_engine::face_expression::SCARED));
+        // Under 6 m/s of closing the 360's crash step lets a person be:
+        // a car at 4 m/s touches them and does no harm.
+        let mut people = People::default();
+        let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 1.5), 0.0, stroll(), None);
+        n.landed = true;
+        people.npcs.push(n);
+        people.traffic(
+            &[(Mat4::IDENTITY, Vec3::new(0.0, 0.0, 4.0), bounds, 1000.0)],
+            None,
+        );
+        assert!(people.npcs[0].alive && people.npcs[0].hp > 0.0);
         // Parked, nobody minds.
         let mut people = People::default();
         let mut n = Npc::new(0, &rig(), Vec3::new(0.3, 0.0, 1.5), 0.0, stroll(), None);
@@ -15568,11 +15775,11 @@ pub(crate) mod tests {
         assert!(people.npcs[0].alive);
     }
 
-    // With the damage table, a car hurts as its ram, times what people
-    // take of it, times their row's `Car` cell: a tonne at 3 m/s does 45
-    // to a `Human` (3x), who is shoved aside and not hurt again at once;
-    // two tonnes at 8 m/s do 240 and kill; a `HumanArmor` (1x) takes 80
-    // of that and lives.
+    // With the damage table, a car hurts by the 360's proxy contact
+    // ([`m2_engine::run_over`]) times their row's `Car` cell: nothing
+    // under 6 m/s of closing; at 8 m/s two tonnes knock a `Human` (3x)
+    // and a `HumanArmor` (1x) down, and a contact while down hurts but
+    // knocks no more; at 15 m/s a soldier dies and a heavy lives.
     #[test]
     fn a_car_hurts_people_by_the_damage_table() {
         let (human, armor, car_key) = (
@@ -15602,23 +15809,59 @@ pub(crate) mod tests {
             n.ai.modifier = modifier;
             n
         };
+        // What the 360's proxy contact does at a car's speed `v` (2,000 kg)
+        // to a person standing where they stand: the normal from the
+        // hull's middle to theirs, level.
+        let expect = |v: f32, cell: f32| {
+            let normal = Vec3::new(0.3, 0.0, 1.5).normalize();
+            let event = m2_engine::run_over::Touch {
+                person_mass: PERSON_MASS,
+                person_velocity: Vec3::ZERO,
+                body_mass: 2000.0,
+                body_velocity: Vec3::new(0.0, 0.0, v),
+                normal,
+            }
+            .event()
+            .unwrap();
+            m2_engine::run_over::person_damage(&event, v, cell)
+        };
+        // Under 6 m/s of closing a car touches them and does nothing.
         let mut people = People::default();
         people.npcs.push(person(None));
-        let slow = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 3.0), bounds, 1000.0);
+        let slow = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 5.0), bounds, 2000.0);
         assert_eq!(people.traffic(&[slow], Some(&table)), 0);
         let n = &people.npcs[0];
-        assert!(n.alive && n.hp == 55.0 && n.rammed == RAM_GAP);
+        assert!(n.alive && n.hp == 100.0 && n.down.is_none());
+        // At 8 m/s: a `Human` takes three times the hundredth of the
+        // size, a `HumanArmor` once, and both are knocked down.
+        let at_8 = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 8.0), bounds, 2000.0);
+        let mut people = People::default();
+        people.npcs.push(person(Some(human)));
+        people.npcs.push(person(Some(armor)));
+        assert_eq!(people.traffic(&[at_8], Some(&table)), 0);
+        let (hurt, heavy) = (expect(8.0, 3.0), expect(8.0, 1.0));
+        assert!((40.0..43.0).contains(&hurt), "{hurt}");
+        assert!((people.npcs[0].hp - (100.0 - hurt)).abs() < 1e-3);
+        assert!((people.npcs[1].hp - (100.0 - heavy)).abs() < 1e-3);
         assert!(
-            n.fling.is_some_and(|f| f.x > 0.0),
-            "their limp body is shoved off its line"
+            people
+                .npcs
+                .iter()
+                .all(|n| matches!(n.down, Some(Down::Falling(_))))
         );
-        // 45 of damage is over the 360's 2.0: knocked down, for 4 to 6 s.
-        assert!(matches!(n.down, Some(Down::Falling(_))));
-        assert!(n.knocked_for.is_some_and(|s| (4.0..=6.0).contains(&s)));
-        people.traffic(&[slow], Some(&table));
-        assert_eq!(people.npcs[0].hp, 55.0, "not again at once");
-        // Faster and heavier: a soldier dies, a heavy lives.
-        let fast = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 8.0), bounds, 2000.0);
+        // Pushed out of its way: at least the car's speed along the normal.
+        let normal = Vec3::new(0.3, 0.0, 1.5).normalize();
+        let fling = people.npcs[0].fling.expect("limp body pushed");
+        assert!(fling.dot(normal) >= 8.0 * normal.z - 1e-3, "{fling}");
+        // Down already, the next contact hurts again but knocks no more.
+        let knocked = people.npcs[1].knocked_for;
+        let before = people.npcs[1].hp;
+        people.traffic(&[at_8], Some(&table));
+        assert!(people.npcs[1].hp < before);
+        assert_eq!(people.npcs[1].knocked_for, knocked);
+        assert!(fling.x > 0.0, "their limp body is shoved off its line");
+        // At 15 m/s: a soldier dies, a heavy lives.
+        let fast = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 15.0), bounds, 2000.0);
         let mut people = People::default();
         people.npcs.push(person(Some(human)));
         people.npcs.push(person(Some(armor)));
@@ -15627,7 +15870,7 @@ pub(crate) mod tests {
         }
         assert_eq!(people.traffic(&[fast], Some(&table)), 1);
         assert!(!people.npcs[0].alive);
-        assert!(people.npcs[1].alive && people.npcs[1].hp == 20.0);
+        assert!((people.npcs[1].hp - (100.0 - expect(15.0, 1.0))).abs() < 1e-3);
     }
 
     // Running from a car into a wall, they run along it, not stand
@@ -16245,6 +16488,9 @@ pub(crate) mod tests {
         people.scripted_spawn(made(6), None);
         assert!(people.seat_made(5) && people.seat_made(6));
         assert_eq!(people.aboard.len(), 2);
+        // They ride their helicopter, not her vehicle: not among those
+        // riding with her, so not set out at her side (ChiCon051).
+        assert!(people.aboard().is_empty());
         // Not one the scripts made: not seated so.
         assert!(!people.seat_made(7));
         // One already in play is not either (boarded as a follower is).
@@ -16270,6 +16516,16 @@ pub(crate) mod tests {
         assert!(!people.aboard.contains(&9));
         assert!(people.killed.contains(&9));
         assert!(!people.set_out(9, exit, false));
+
+        // Killed aboard but set out at the exit first (0x822A1280 before
+        // the kill): they come into play there, dead.
+        people.scripted_spawn(made(11), None);
+        assert!(people.seat_made(11));
+        assert!(!people.killed_at_exit(11), "still aboard");
+        assert!(people.set_out(11, exit, false));
+        assert!(people.killed_at_exit(11));
+        assert!(people.dead_in.contains(&11));
+        assert!(!people.killed.contains(&11), "they come in, as a body");
     }
 
     // `Object.Remove` of a person the scripts made (the paratrooper

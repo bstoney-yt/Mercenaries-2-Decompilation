@@ -2847,8 +2847,34 @@ impl MissionLink {
                 },
             );
             for (id, found, at) in ended {
+                // A failed test: what the first ray down over its point
+                // meets (0x822CD9F8; a test fails at once when that lies
+                // over 2 m off the point's height), to tell a smoke under
+                // cover from a spot with no room.
+                let over = if found {
+                    String::new()
+                } else {
+                    tests
+                        .iter()
+                        .find(|(t, _, _)| *t == id)
+                        .map(|(_, p, _)| {
+                            let top = Vec3::new(p[0], 1000.0, p[2]);
+                            match world.physics.cast_ray_keyed(top, Vec3::NEG_Y, 2000.0) {
+                                Some((d, _, key)) => format!(
+                                    "; its point [{:.1}, {:.1}, {:.1}], first met {:.1} up on {}",
+                                    p[0],
+                                    p[1],
+                                    p[2],
+                                    top.y - d - p[1],
+                                    crate::static_name(world, key)
+                                ),
+                                None => String::new(),
+                            }
+                        })
+                        .unwrap_or_default()
+                };
                 eprintln!(
-                    "drop zone: test {id} {} at ({:.1}, {:.1}, {:.1})",
+                    "drop zone: test {id} {} at ({:.1}, {:.1}, {:.1}){over}",
                     if found { "found" } else { "failed" },
                     at[0],
                     at[1],
@@ -10390,11 +10416,25 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if fleet.reenter == Some(*guid) {
                 fleet.boarding = 1;
             }
-            // A rider of a vehicle that died ([`Mission::kill`]): no
-            // longer to be set out of it.
+            // A rider killed aboard (out of play; their vehicle died,
+            // [`Mission::kill`]) is pulled out at their seat's exit first,
+            // as the 360's rider death handler does (0x822A1280, place 1):
+            // their body lies there.
+            let out = *guid != PLAYER
+                && fleet.passengers.contains_key(guid)
+                && {
+                    let place = (
+                        &game.scene.flights,
+                        &game.scene.vehicles[..],
+                        game.scene.world.as_ref(),
+                    );
+                    set_out_at_exit(place, &mut game.scene.people, mission, fleet, *guid)
+                }
+                && game.scene.people.killed_at_exit(*guid);
             fleet.passengers.remove(guid);
             let scene = &mut game.scene;
-            if let Some(world) = &mut scene.world
+            if !out
+                && let Some(world) = &mut scene.world
                 && (is_spawn(world, *guid)
                     || scripted_person(mission, &world.index.template_db, *guid).is_some())
             {

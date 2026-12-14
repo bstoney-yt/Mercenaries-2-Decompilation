@@ -1238,6 +1238,9 @@ pub struct Autoplay {
     /// going for.
     boarding: Option<(usize, f32)>,
     left_rides: Vec<usize>,
+    /// The vehicle at whose door she pressed the use key, and how many of
+    /// those presses the game picked no way into it for.
+    door_refused: (usize, u32),
     /// Times she got out, seated away from the wheel ([`WRONG_SEATS`]),
     /// and the ride she got out of to go round to its wheel.
     wrong_seats: u32,
@@ -3779,7 +3782,7 @@ impl Autoplay {
                     };
                     if keep
                         && (hi - lo).max_element() < AVOID_LARGEST
-                        && !self.avoid.contains(&(lo, hi))
+                        && !avoided(&self.avoid, lo, hi)
                     {
                         eprintln!(
                             "autoplay {:.1} s: keeping out of {} ({lo:.0} to {hi:.0}) from now on",
@@ -3915,7 +3918,7 @@ impl Autoplay {
                     );
                     if matches!(key, Some(k) if !matches!(k, StaticKey::Cell(_)))
                         && (hi - lo).max_element() < AVOID_LARGEST
-                        && !self.avoid.contains(&(lo, hi))
+                        && !avoided(&self.avoid, lo, hi)
                     {
                         eprintln!(
                             "autoplay {:.1} s: keeping out of {} ({lo:.0} to {hi:.0}) from now on",
@@ -5477,10 +5480,51 @@ impl Autoplay {
             if to.with_y(0.0).length() > 0.2
                 && facing.dot(to.with_y(0.0).normalize_or_zero()) < FACE_DOOR
             {
+                if self.clock - self.near_logged > 10.0 {
+                    self.near_logged = self.clock;
+                    eprintln!(
+                        "autoplay {:.1} s: at the {}'s door, turning to face it (facing {:.2} of {FACE_DOOR})",
+                        self.clock,
+                        spec.label,
+                        facing.dot(to.with_y(0.0).normalize_or_zero())
+                    );
+                }
                 return Intent {
                     look,
                     ..Intent::default()
                 };
+            }
+            // What her last press here got: the game's own pick
+            // (`game.use_picked`). Pressing at the door with no way in
+            // picked (OilCon001 and ChiCon001 on 66b0def7: 90 s at the
+            // door of an EXT, a PLZ45 and an LAVIII), she leaves the ride
+            // after [`STALL_REPEATS`] such presses, saying what it was.
+            if self.door_refused.0 != i {
+                self.door_refused = (i, 0);
+            }
+            if let Some(picked) = game.use_picked.take()
+                && picked != Some(i)
+            {
+                self.door_refused.1 += 1;
+                if self.door_refused.1 >= STALL_REPEATS {
+                    let v = &game.scene.vehicles[i];
+                    eprintln!(
+                        "autoplay {:.1} s: pressed at the {}'s door {} times and the game picked {} to get into (crew {}, hijack only {}, scripts' own {}): left",
+                        self.clock,
+                        v.spec.label,
+                        self.door_refused.1,
+                        picked.map_or("nothing".to_owned(), |j| format!("vehicle {j}")),
+                        v.crew.len(),
+                        game.hijack_only.contains(&v.spec.model),
+                        v.guid.is_some_and(|g| game.unusable.contains(&g)),
+                    );
+                    self.door_refused = (usize::MAX, 0);
+                    if !self.left_rides.contains(&i) {
+                        self.left_rides.push(i);
+                    }
+                    self.goal = None;
+                    return Intent::default();
+                }
             }
             return Intent {
                 look,
@@ -5619,7 +5663,7 @@ impl Autoplay {
         // stalled wedged on them, 2 of 4 wheels down, and lost the race).
         if let Some(o) = rock
             && let Some((lo, hi)) = keep_off_box(&o, Vec2::new(at.x, at.z))
-            && !self.avoid.contains(&(lo, hi))
+            && !avoided(&self.avoid, lo, hi)
         {
             eprintln!(
                 "autoplay {:.1} s: keeping out of what stands ahead ({lo:.0} to {hi:.0}) from now on",
@@ -6899,6 +6943,18 @@ fn solid_ahead(
 
 /// The ground box ([`AVOID_ROOM`] round it) of what a sweep met, to be
 /// kept out of: not one wider than [`AVOID_LARGEST`] (a building's
+/// Whether the box `lo`..`hi` is already kept out of: its middle lies in
+/// one of `avoid`'s. The same thing seen again a tick on comes out a
+/// fraction of a metre different (OilCon005 on 66b0def7: one box at
+/// [1809, 410]..[1822, 423] added 1,034 times over the race, each time
+/// her way thrown away and planned again, until the race was lost).
+fn avoided(avoid: &[(Vec2, Vec2)], lo: Vec2, hi: Vec2) -> bool {
+    let mid = (lo + hi) * 0.5;
+    avoid
+        .iter()
+        .any(|&(a, b)| mid.cmpge(a).all() && mid.cmple(b).all())
+}
+
 /// batch), nor one standing where she is going (`goal`).
 fn keep_off_box(o: &m2_engine::path_search::Obstacle, goal: Vec2) -> Option<(Vec2, Vec2)> {
     let (at, turn) = o.pose;
@@ -8346,6 +8402,24 @@ mod tests {
     // A loose body standing over her floor is in her way; one no higher
     // than her floor is ground under her, and one wider than a batch of
     // buildings is not kept out of.
+    // OilCon005 on 66b0def7: the boulder seen again a tick on, its box a
+    // fraction of a metre off, is already kept out of; another isn't.
+    #[test]
+    fn an_obstacle_seen_again_is_avoided_once() {
+        let avoid = [(Vec2::new(1809.0, 410.0), Vec2::new(1822.0, 423.0))];
+        assert!(avoided(
+            &avoid,
+            Vec2::new(1808.4, 410.2),
+            Vec2::new(1822.1, 423.3)
+        ));
+        assert!(!avoided(
+            &avoid,
+            Vec2::new(1840.0, 410.0),
+            Vec2::new(1850.0, 420.0)
+        ));
+        assert!(!avoided(&[], Vec2::ZERO, Vec2::ONE));
+    }
+
     #[test]
     fn loose_bodies_in_the_way() {
         let floor = -15.1;
