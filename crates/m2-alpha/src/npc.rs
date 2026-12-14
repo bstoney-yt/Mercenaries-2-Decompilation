@@ -4930,10 +4930,10 @@ impl Npc {
                     dest = post;
                 }
             }
-            if let Some((_, left)) = &mut self.step {
-                // Stepping aside: the clip moves him, while it plays.
+            if let Some((target, left)) = &mut self.step {
                 *left -= dt;
-                if *left <= 0.0 {
+                let target = *target;
+                if *left <= 0.0 || (target - at).with_y(0.0).length() < 0.3 {
                     self.step = None;
                 } else {
                     let speed = self
