@@ -14,7 +14,7 @@
 //! full speed (+0x258), against which every pace is kept as a fraction
 //! (0x8217D608).
 
-use m2_math::glam::Vec2;
+use m2_math::glam::{Vec2, Vec3};
 
 /// A person template's `_HumanPhysics` fields that shape how they move.
 /// Defaults are the program's registered ones (0x823EAE98); Jennifer's
@@ -43,6 +43,167 @@ pub struct HumanMotion {
     pub capsule_height: f32,
     /// The falls that hurt ([`fall_impact`]).
     pub falls: FallLimits,
+    /// `Mass`, kg, and `CharacterStrength`, newtons: the character mass
+    /// and strength the person's proxy is given (0x82176F38 puts record
+    /// +0x0 and +0x18 at cinfo +0x60 and +0x5C). Every person template
+    /// gives a strength of 500 (42) or 1000 (254), none the registered
+    /// 2500 (from samples).
+    pub mass: f32,
+    pub strength: f32,
+}
+
+/// The fastest a clip moves a driven character, m/s
+/// (`HumanPhys_DrivenVelocity` 0x82179F40).
+pub const DRIVEN_MOST: f32 = 30.0;
+
+/// The velocity a driven action asks of the character proxy this step
+/// (`HumanPhys_DrivenVelocity` 0x82179F40): toward where the clip's root
+/// has taken it, `start` (its placement when the action began, +0x1E4)
+/// moved by the clip's `motion` so far (+0x204), over `dt` + 0.0001 s,
+/// cut to [`DRIVEN_MOST`]. For `falling` (the table's `gravity`) the up
+/// speed is instead `vertical` less `gravity` x `dt`, never upward. The
+/// proxy then moves the body as usual, so walls still stop it.
+pub fn driven_velocity(
+    start: Vec3,
+    motion: Vec3,
+    position: Vec3,
+    dt: f32,
+    falling: bool,
+    vertical: f32,
+    gravity: f32,
+) -> Vec3 {
+    let mut v = (start + motion - position) / (dt + 1e-4);
+    let speed = v.length();
+    if speed > DRIVEN_MOST {
+        v *= DRIVEN_MOST / speed;
+    }
+    if falling {
+        v.y = (vertical - gravity * dt).min(0.0);
+    }
+    v
+}
+
+/// The whole `_HumanPhysics` record as the program registers it
+/// (`HumanPhysics_RegisterFields` 0x823EAE98): every field's name, in
+/// record order (offset 4 x index), with its registered default. From the
+/// 360 code; what reads each is in `docs/fidelity/locomotion.md`.
+pub const HUMAN_PHYSICS: [(&str, f32); 33] = [
+    ("Mass", 100.0),
+    ("ProxyCapsuleRadius", 0.4),
+    ("ProxyCapsuleHeight", 1.8),
+    ("ProxyCapsuleCrouchHeight", 1.35),
+    ("StaticFriction", 0.0),
+    ("DynamicFriction", 1.0),
+    ("CharacterStrength", 2500.0),
+    ("JumpHeight", 1.5),
+    ("UprightWalkSpeed", 1.2),
+    ("UprightJogSpeed", 2.5),
+    ("UprightRunSpeed", 5.0),
+    ("UprightSprintSpeed", -1.0),
+    ("SwimWalkSpeed", 1.0),
+    ("SwimJogSpeed", 2.0),
+    ("SwimRunSpeed", 3.0),
+    ("SwimSprintSpeed", 5.0),
+    ("CarryWalkSpeed", 1.5),
+    ("CarryJogSpeed", 2.9),
+    ("CrouchWalkSpeed", 1.5),
+    ("MaxAirSpeed", 4.0),
+    ("MaxFallSpeed", 7.0),
+    ("MaxRotationSpeed", 180.0),
+    ("Gravity", 9.8),
+    ("ImpassableSlopeAngle", 60.0),
+    ("FallDistanceLight", 2.0),
+    ("FallDistanceHeavy", 3.0),
+    ("FallDistanceDeath", 4.0),
+    ("FallDamageLight", 10.0),
+    ("FallDamageHeavy", 50.0),
+    ("StaggerCooldown", 0.0),
+    ("StaggerResetSeconds", 1.0),
+    ("JumpGraceSeconds", 0.3),
+    ("TossGetupSeconds", 3.0),
+];
+
+/// A person template's whole `_HumanPhysics` record, every field by its
+/// name ([`HUMAN_PHYSICS`]), a field the record lacks at its default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HumanPhysics {
+    pub values: [f32; 33],
+}
+
+impl Default for HumanPhysics {
+    fn default() -> Self {
+        Self {
+            values: HUMAN_PHYSICS.map(|(_, v)| v),
+        }
+    }
+}
+
+impl HumanPhysics {
+    /// Field `name`'s value; None for a name the record doesn't have.
+    pub fn get(&self, name: &str) -> Option<f32> {
+        HUMAN_PHYSICS
+            .iter()
+            .position(|(n, _)| *n == name)
+            .map(|i| self.values[i])
+    }
+
+    /// Field `name`'s value, or its default if `name` is not one.
+    fn field(&self, name: &str) -> f32 {
+        self.get(name).unwrap_or(0.0)
+    }
+
+    /// `Mass`, kg: the proxy's.
+    pub fn mass(&self) -> f32 {
+        self.field("Mass")
+    }
+
+    /// `ProxyCapsuleCrouchHeight`, metres: the crouch capsule's top.
+    pub fn crouch_height(&self) -> f32 {
+        self.field("ProxyCapsuleCrouchHeight")
+    }
+
+    /// `StaticFriction` and `DynamicFriction`: the proxy's.
+    pub fn friction(&self) -> (f32, f32) {
+        (self.field("StaticFriction"), self.field("DynamicFriction"))
+    }
+
+    /// `CharacterStrength`: how hard the proxy pushes bodies.
+    pub fn strength(&self) -> f32 {
+        self.field("CharacterStrength")
+    }
+
+    /// `ImpassableSlopeAngle`, degrees: the proxy's slope limit.
+    pub fn slope_limit(&self) -> f32 {
+        self.field("ImpassableSlopeAngle")
+    }
+
+    /// `MaxFallSpeed`, m/s.
+    pub fn max_fall_speed(&self) -> f32 {
+        self.field("MaxFallSpeed")
+    }
+
+    /// `CarryWalkSpeed` and `CarryJogSpeed`, m/s.
+    pub fn carry_paces(&self) -> [f32; 2] {
+        [self.field("CarryWalkSpeed"), self.field("CarryJogSpeed")]
+    }
+
+    /// `StaggerCooldown`, `StaggerResetSeconds` and `JumpGraceSeconds`.
+    pub fn stagger_and_grace(&self) -> [f32; 3] {
+        [
+            self.field("StaggerCooldown"),
+            self.field("StaggerResetSeconds"),
+            self.field("JumpGraceSeconds"),
+        ]
+    }
+
+    /// The fields [`HumanMotion`] takes, as it takes them.
+    pub fn motion(&self) -> HumanMotion {
+        HumanMotion {
+            mass: self.mass(),
+            strength: self.strength(),
+            ..HumanMotion::from_fields(FIELDS.map(|n| self.field(n)))
+        }
+    }
 }
 
 /// A person template's `_HumanPhysics` fall fields: how far a fall is
@@ -174,6 +335,52 @@ pub struct FallWatch {
     left_at: f32,
 }
 
+/// How far a limp body fell: from the highest it reached in the air to
+/// where it came down.
+///
+/// From the 360 code (0x82191560, each update of a limp body from
+/// 0x82190470): touching nothing, it starts watching at its height then
+/// and raises that to the highest it reaches; touching something (its
+/// contact count this update) while its vertical speed is over
+/// [`LIMP_LANDING_SPEED`], it has landed: the highest less its height
+/// now is sent as a fall (kind 7, when over 0) and the watch ends.
+/// Touching while still going down faster, it keeps watching. So a body
+/// thrown up falls from the top of its arc, and one made in the air from
+/// where it was made.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct LimpFallWatch {
+    watching: bool,
+    highest: f32,
+}
+
+/// A limp body touching something has landed once its vertical speed is
+/// over this, m/s (0x82DE8960).
+pub const LIMP_LANDING_SPEED: f32 = -5.0;
+
+impl LimpFallWatch {
+    /// One update: `touching` something, at height `y`, going up at
+    /// `vy` m/s. Returns the distance fallen on the update it lands.
+    pub fn step(&mut self, touching: bool, y: f32, vy: f32) -> Option<f32> {
+        if !self.watching {
+            if !touching {
+                self.watching = true;
+                self.highest = y;
+            }
+            return None;
+        }
+        if touching {
+            if vy > LIMP_LANDING_SPEED {
+                self.watching = false;
+                let fell = self.highest - y;
+                return (fell > 0.0).then_some(fell);
+            }
+            return None;
+        }
+        self.highest = self.highest.max(y);
+        None
+    }
+}
+
 impl FallWatch {
     /// One step: `airborne` now, at height `y`. Returns the distance
     /// fallen on the step the person comes down.
@@ -203,6 +410,8 @@ impl Default for HumanMotion {
             capsule_radius: 0.4,
             capsule_height: 1.8,
             falls: FallLimits::default(),
+            mass: 100.0,
+            strength: crate::physics::CHARACTER_STRENGTH,
         }
     }
 }
@@ -249,6 +458,7 @@ impl HumanMotion {
                 damage_light: f[14],
                 damage_heavy: f[15],
             },
+            ..Self::default()
         }
     }
 
@@ -672,6 +882,126 @@ impl RunStop {
     }
 }
 
+/// Swimming, as the 360's human physics object swims a person: the
+/// player and the people alike, since both run it (0x82176F38).
+///
+/// From the 360 code:
+/// - The ground and in-air states (0x82171330, 0x82171270) switch to
+///   swimming when the water stands at least half the standing capsule
+///   over the feet: `feet + 0.5 x height <= water` (the half height kept
+///   at the character input's +8, 0x821778F4). See [`enters_water`].
+/// - The swimming state leaves the water once its shape is held more
+///   than the capsule's radius over the surface, on the ground: the
+///   state's +0xc is the template's `ProxyCapsuleRadius` (the
+///   constructor's `stfs f30,0xc` at 0x821777FC), tested against the
+///   position at 0x8217160C..0x82171630. See [`leaves_water`].
+/// - Each step the swimming state's velocity (0x82171634..0x821716FC)
+///   goes half way to the stick's way times the full swimming speed
+///   across, and half way to the gap to the surface, held within that
+///   speed, up and down. See [`swim_velocity`].
+/// - The full swimming speed is the larger of `SwimRunSpeed` and
+///   `SwimSprintSpeed` (the `fsel` at 0x82177830, stored at +0x25c and
+///   handed to both swimming states). See [`swim_full`].
+/// - The person turns in the water as on the ground: the step
+///   (0x8217A2D0) runs the steer and turn (0x8217BDE0, 0x8217BB60) in
+///   every state, and the turn takes [`AIR_TURN`] only in Havok's
+///   in-air state (2), the template's `MaxRotationSpeed` otherwise. See
+///   [`swim_turn_max`].
+pub mod swim {
+    use m2_math::glam::{Vec2, Vec3};
+
+    /// Whether a person whose feet are at `feet` with a standing capsule
+    /// `height` tall is out of their depth in water whose surface is at
+    /// `water`.
+    pub fn enters_water(feet: f32, height: f32, water: f32) -> bool {
+        feet + 0.5 * height <= water
+    }
+
+    /// Whether a swimming person at `at` (the swim shape's bottom) with a
+    /// capsule of `radius`, `grounded` or not, stands out of the water.
+    pub fn leaves_water(grounded: bool, at: f32, radius: f32, water: f32) -> bool {
+        grounded && at - radius > water
+    }
+
+    /// The full swimming speed, m/s, from `SwimRunSpeed` and
+    /// `SwimSprintSpeed` (the sprint is -1 when there is none).
+    pub fn swim_full(run: f32, sprint: f32) -> f32 {
+        run.max(sprint)
+    }
+
+    /// A swimming person's velocity after one step: `have` the velocity
+    /// now, `way` where the stick points (across, its length the stick's
+    /// share), `full` the full swimming speed, `at` the swim shape's
+    /// bottom and `water` the surface.
+    pub fn swim_velocity(have: Vec3, way: Vec2, full: f32, at: f32, water: f32) -> Vec3 {
+        let rise = (water - at).clamp(-full, full);
+        Vec3::new(
+            0.5 * have.x + 0.5 * way.x * full,
+            0.5 * have.y + 0.5 * rise,
+            0.5 * have.z + 0.5 * way.y * full,
+        )
+    }
+
+    /// The most a swimming person turns, rad/s: their template's
+    /// `MaxRotationSpeed` (degrees a second), as on the ground.
+    pub fn swim_turn_max(max_rotation: f32) -> f32 {
+        max_rotation.to_radians()
+    }
+}
+
+#[cfg(test)]
+mod swim_tests {
+    use super::swim::*;
+    use super::{TURN_ACCEL, Turn};
+    use m2_math::glam::{Vec2, Vec3};
+
+    #[test]
+    fn a_person_swims_with_the_water_half_their_height_over_their_feet() {
+        assert!(!enters_water(0.0, 1.8, 0.89));
+        assert!(enters_water(0.0, 1.8, 0.9));
+        assert!(enters_water(-2.0, 1.8, 0.0));
+    }
+
+    #[test]
+    fn they_stand_once_held_more_than_their_radius_over_the_water() {
+        assert!(!leaves_water(true, 0.4, 0.4, 0.0));
+        assert!(leaves_water(true, 0.41, 0.4, 0.0));
+        // Not in the air: only standing on something.
+        assert!(!leaves_water(false, 1.0, 0.4, 0.0));
+    }
+
+    #[test]
+    fn the_full_swimming_speed_is_the_faster_of_run_and_sprint() {
+        assert_eq!(swim_full(3.0, 5.0), 5.0);
+        assert_eq!(swim_full(3.0, -1.0), 3.0);
+    }
+
+    #[test]
+    fn each_step_goes_half_way_to_the_stick_and_the_surface() {
+        let v = swim_velocity(Vec3::ZERO, Vec2::new(0.0, 1.0), 5.0, -1.0, 0.0);
+        assert_eq!(v, Vec3::new(0.0, 0.5, 2.5));
+        let v = swim_velocity(v, Vec2::new(0.0, 1.0), 5.0, -1.0, 0.0);
+        assert_eq!(v, Vec3::new(0.0, 0.75, 3.75));
+        // Far under, it rises no faster than the full speed asks.
+        let v = swim_velocity(Vec3::ZERO, Vec2::ZERO, 5.0, -20.0, 0.0);
+        assert_eq!(v.y, 2.5);
+    }
+
+    #[test]
+    fn she_turns_round_in_the_water_as_fast_as_on_the_ground() {
+        // Jennifer's 700 degrees a second at 50 rad/s² build-up: half a
+        // turn takes about 0.36 s at 60 steps a second.
+        let (mut turn, mut facing, mut steps) = (Turn::default(), 0.0, 0);
+        let max = swim_turn_max(700.0);
+        while (facing - std::f32::consts::PI).abs() > 1e-4 && steps < 600 {
+            facing = turn.step(facing, std::f32::consts::PI, TURN_ACCEL, max, 1.0 / 60.0);
+            steps += 1;
+        }
+        let t = steps as f32 / 60.0;
+        assert!((0.3..0.4).contains(&t), "{t}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +1019,81 @@ mod tests {
             capsule_radius: 0.4,
             capsule_height: 1.8,
             falls: HERO_FALLS,
+            ..HumanMotion::default()
+        }
+    }
+
+    /// A driven step heads for where the clip has taken her, no faster
+    /// than 30 m/s; a `gravity` one keeps falling and never rises
+    /// (0x82179F40).
+    #[test]
+    fn a_driven_step_goes_where_the_clip_took_her() {
+        let dt = 1.0 / 30.0;
+        let v = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(0.1, 0.0, 0.0),
+            Vec3::ZERO,
+            dt,
+            false,
+            0.0,
+            9.8,
+        );
+        assert!((v.x - 0.1 / (dt + 1e-4)).abs() < 1e-3 && v.y == 0.0, "{v}");
+        let fast = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::ZERO,
+            dt,
+            false,
+            0.0,
+            9.8,
+        );
+        assert!((fast.length() - DRIVEN_MOST).abs() < 1e-3, "{fast}");
+        let up = driven_velocity(
+            Vec3::ZERO,
+            Vec3::new(0.1, 0.5, 0.0),
+            Vec3::ZERO,
+            dt,
+            true,
+            0.0,
+            9.8,
+        );
+        assert!((up.y + 9.8 * dt).abs() < 1e-4, "{up}");
+        let rising = driven_velocity(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, dt, true, 3.0, 9.8);
+        assert_eq!(rising.y, 0.0);
+    }
+
+    // 0x82176F38: the proxy takes the record's `Mass` and
+    // `CharacterStrength`; a soldier's 1000 replaces the registered 2500.
+    #[test]
+    fn a_template_s_strength_and_mass_reach_its_motion() {
+        let mut p = HumanPhysics::default();
+        assert_eq!(p.motion().strength, 2500.0);
+        assert_eq!(p.motion().mass, 100.0);
+        let i = |n: &str| HUMAN_PHYSICS.iter().position(|f| f.0 == n).unwrap();
+        p.values[i("CharacterStrength")] = 1000.0;
+        p.values[i("Mass")] = 90.0;
+        let m = p.motion();
+        assert_eq!((m.strength, m.mass), (1000.0, 90.0));
+        assert_eq!(m.jump_height, 1.5);
+    }
+
+    /// The registered record: 33 fields, the ones [`HumanMotion`] reads
+    /// among them with the same defaults.
+    #[test]
+    fn the_whole_record_has_its_33_fields_and_defaults() {
+        assert_eq!(HUMAN_PHYSICS.len(), 33);
+        let mut names: Vec<&str> = HUMAN_PHYSICS.iter().map(|f| f.0).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 33);
+        let p = HumanPhysics::default();
+        assert_eq!(p.motion(), HumanMotion::default());
+        assert_eq!(p.slope_limit(), 60.0);
+        assert_eq!(p.crouch_height(), 1.35);
+        assert_eq!(p.get("TossGetupSeconds"), Some(3.0));
+        for name in FIELDS {
+            assert!(p.get(name).is_some(), "{name}");
         }
     }
 
@@ -745,6 +1150,26 @@ mod tests {
             fall_impact(&FallLimits::default(), fell).map(|f| f.damage),
             Some(FALL_DEATH_DAMAGE)
         );
+    }
+
+    #[test]
+    fn a_limp_body_falls_from_the_top_of_its_arc_once_slow_enough() {
+        let mut w = LimpFallWatch::default();
+        // Lying: nothing.
+        assert_eq!(w.step(true, 0.2, 0.0), None);
+        // Thrown: up from 1.0 to 4.6, down again.
+        assert_eq!(w.step(false, 1.0, 9.0), None);
+        assert_eq!(w.step(false, 4.6, 0.0), None);
+        assert_eq!(w.step(false, 2.0, -8.0), None);
+        // Touching while still falling fast: not yet.
+        assert_eq!(w.step(true, 0.4, -7.0), None);
+        // Slower: landed, from the top.
+        let d = w.step(true, 0.3, -2.0).unwrap();
+        assert!((d - 4.3).abs() < 1e-5, "{d}");
+        assert_eq!(w.step(true, 0.3, 0.0), None);
+        // A hop that comes down higher: no fall.
+        assert_eq!(w.step(false, 0.3, 1.0), None);
+        assert_eq!(w.step(true, 0.5, 0.0), None);
     }
 
     #[test]

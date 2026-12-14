@@ -39,7 +39,7 @@ use crate::tuning::Table;
 /// `PhysicalLink`'s field naming the template it links (name unknown).
 const LINK: u32 = 0x5470_4554;
 /// `ControllerVelocity`'s multiple of `Velocity` when a person fires it.
-const HUMAN_BOOST: u32 = 0xf3f6_f0a9;
+pub(crate) const HUMAN_BOOST: u32 = 0xf3f6_f0a9;
 /// `ProjectilePhysics`' `DamageMinimum`, `DamageDropoffStart` and
 /// `DamageDropoffStop` (metres: the carbine round's 15 and 50 m, the
 /// shotgun's 5 and 50, the heavy machine gun's 20 and 300) and
@@ -62,6 +62,11 @@ const CLASS: u32 = 0xd641_1a49;
 /// off its nose it keeps a target in (degrees).
 const TURN_SPEED: u32 = 0xcefb_c415;
 const MAX_ANGLE: u32 = 0xa10e_79fa;
+/// `HomingProjectile`'s third field (@8, name unknown): the radius within
+/// which the missile bursts on nearing its goal (360 0x82293280 compares
+/// its square with the distance's; the Vehicle AT Missile's 0.5, the
+/// Grapple Hook's 1, the rest 0).
+const PROXIMITY: u32 = 0xda65_39b3;
 /// `HomingWeapon`'s lock cone, degrees (its name not found; the 360's
 /// weapon-equipped event sizes the lock-on frame by it, `0x8234F458`).
 const LOCK_CONE: u32 = 0x6749_c828;
@@ -121,6 +126,12 @@ pub struct Feel {
     /// Its muzzle flash's template (`MuzzleFlashTemplate`:
     /// `global_particle_muzzleflash_blue` for the carbine).
     pub flash: Option<u32>,
+    /// That template's own `Explosive`, if it has one: the 360 spawns the
+    /// flash as an object at the muzzle (Gun_ShotLoop 0x82283A10, flag
+    /// 0x40, through 0x82409B38), so it goes off as a blast, in its `Arc`
+    /// about the muzzle's facing. From samples: the tank guns', the
+    /// artillery's, the recoilless rifle's and a ship gun's.
+    pub flash_blast: Option<Blast>,
     /// The effect of a spent case thrown out (`ShellEjectTemplate`:
     /// `global_particle_shellsmall`), and the model node it flies from
     /// (`ShellEjectHardpoint`, see [`SHELL_HARDPOINT`]).
@@ -149,18 +160,57 @@ impl Feel {
         self.scatter[6]
     }
 
-    /// The cone its next round leaves in, degrees across, when its shots
-    /// so far have added `bloom` ([`Bloom::added`]): `ScatterMin` plus that,
-    /// no more than `ScatterMax`.
+    /// `CenterBias` (`WeaponScatter`'s second field): how the rounds draw
+    /// in on the aim ([`stray_360`]).
+    pub fn center_bias(&self) -> f32 {
+        self.scatter[1]
+    }
+
+    /// `ScatterAimModeMin` and `ScatterAimModeMax`: the cone's bounds
+    /// while she aims (the carbine's 1 to 1.5 beside 1 to 2).
+    pub fn aim_min(&self) -> f32 {
+        self.scatter[2]
+    }
+
+    pub fn aim_max(&self) -> f32 {
+        self.scatter[3]
+    }
+
+    /// The cone its next round leaves in, degrees, when its shots so far
+    /// have taken it `bloom` past `ScatterMin` ([`Bloom::added`]). From the
+    /// 360 code: the gun keeps the cone itself (its record's +0x48), set to
+    /// `ScatterMin` as it is built (0x823F8D90) and held in its bounds each
+    /// frame ([`Bloom::settle`]).
     pub fn cone(&self, bloom: f32) -> f32 {
-        let (lo, hi) = (self.scatter_min(), self.scatter_max());
-        (lo + bloom.max(0.0)).min(hi.max(lo))
+        self.scatter_min() + bloom
     }
 }
 
+/// The way a round of her gun goes for an aim along unit `aim` out of its
+/// cone `cone` degrees ([`Feel::cone`]) and `CenterBias` `bias`, given two
+/// uniform picks `a` and `b` in [-0.5, 0.5). From the 360 code (0x822838B0,
+/// each round): it tilts off the aim by `pow(u, bias + 1)` of the cone,
+/// the whole cone (degrees, not half of it), `u` the first pick in 0..1,
+/// and turns about the aim by the second times a full turn. A bias of 0
+/// spreads its rounds evenly over the angle out (more near the aim than
+/// over the area); the default 1 draws them in harder.
+pub fn stray_360(aim: Vec3, cone: f32, bias: f32, a: f32, b: f32) -> Vec3 {
+    let u = (a + 0.5).clamp(0.0, 1.0);
+    let tilt = u.powf(bias + 1.0) * cone.max(0.0).to_radians();
+    if tilt <= 0.0 {
+        return aim;
+    }
+    let side = aim.cross(Vec3::Y).normalize_or(Vec3::X);
+    let up = side.cross(aim).normalize_or(Vec3::Y);
+    let turn = (b + 0.5) * std::f32::consts::TAU;
+    let off = (side * turn.cos() + up * turn.sin()) * tilt.sin();
+    (aim * tilt.cos() + off).normalize_or(aim)
+}
+
 /// The way a round goes for an aim along unit `aim` out of a cone `cone`
-/// degrees across ([`Feel::cone`]), given two uniform picks `a` and `b`
-/// in [-0.5, 0.5): anywhere in the round cone, evenly over its area.
+/// degrees across, given two uniform picks `a` and `b` in [-0.5, 0.5):
+/// anywhere in the round cone, evenly over its area. For the guns not
+/// hers (soldiers', vehicles'); hers stray as the 360's do ([`stray_360`]).
 ///
 /// Provenance: that the cone is round and its rounds spread evenly over
 /// it is invented (the 360 code that strays a round was not read). Before
@@ -181,46 +231,52 @@ pub fn stray_in_cone(aim: Vec3, cone: f32, a: f32, b: f32) -> Vec3 {
     (aim + side * (r * turn.cos()) + up * (r * turn.sin())).normalize_or(aim)
 }
 
-/// What a gun's shots have added to its cone ([`Feel::cone`]): each
-/// shot `ScatterPerShot`, up to `ScatterMax`. Once the gun has gone
-/// [`Bloom::REST`] seconds without firing, the cone settles back to
-/// `ScatterMin`, in [`Bloom::SETTLE`] seconds from the most.
+/// What a gun's shots have taken its cone past `ScatterMin` ([`Feel::cone`]).
 ///
-/// Provenance: the three fields and their names are the template's (from
-/// samples); that they add up so is inferred from the names; when and how
-/// fast the cone settles is invented (the game's own rule is not decoded:
-/// the first field, once taken for a rate, is `LowSkillScatter`; none of
-/// the 31 components on the guns' templates names a settle rate among
-/// the fields named so far, gap round 13).
+/// From the 360 code: each round adds `ScatterPerShot` as it goes
+/// (0x822838B0, so a shotgun's ten add ten); every frame (0x8227F7A8) the
+/// cone falls by `ScatterPerShot` over the gun's gap between rounds
+/// (`60 / RateOfFire`, its record's +0x3C) times [`Bloom::SETTLE_HELD`]
+/// a second with the trigger held, else [`Bloom::SETTLE_FREE`], and is
+/// held between `ScatterMin` and `ScatterMax`, or `ScatterAimModeMin`
+/// and `ScatterAimModeMax` while she aims. There is no rest before it
+/// settles.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Bloom {
-    /// Degrees added to `ScatterMin`.
+    /// Degrees past `ScatterMin` (below it while aiming narrows it).
     pub added: f32,
-    /// Seconds since the last shot.
-    idle: f32,
 }
 
 impl Bloom {
-    /// Seconds without a shot before the cone settles (invented).
-    pub const REST: f32 = 0.25;
-    /// Seconds from `ScatterMax` back to `ScatterMin` (invented).
-    pub const SETTLE: f32 = 1.0;
+    /// The settle's multiplier with the trigger held and without
+    /// (0x8227F7A8: 0x820D9EDC and 0x820C77A4).
+    pub const SETTLE_HELD: f32 = 0.5;
+    pub const SETTLE_FREE: f32 = 2.0;
 
-    /// After a shot of a gun that feels as `feel`.
+    /// After a round of a gun that feels as `feel`.
     pub fn shot(&mut self, feel: &Feel) {
-        let room = (feel.scatter_max() - feel.scatter_min()).max(0.0);
-        self.added = (self.added + feel.scatter_per_shot().max(0.0)).min(room);
-        self.idle = 0.0;
+        self.added += feel.scatter_per_shot().max(0.0);
     }
 
-    /// After `dt` seconds.
-    pub fn settle(&mut self, feel: &Feel, dt: f32) {
-        self.idle += dt;
-        if self.idle < Self::REST {
-            return;
+    /// After `dt` seconds of a gun `gap` seconds between rounds, its
+    /// trigger `held` or not, her `aiming` or not.
+    pub fn settle(&mut self, feel: &Feel, dt: f32, gap: f32, held: bool, aiming: bool) {
+        let mut cone = feel.cone(self.added);
+        if gap > 1e-4 {
+            let rate = if held {
+                Self::SETTLE_HELD
+            } else {
+                Self::SETTLE_FREE
+            };
+            cone -= feel.scatter_per_shot() / gap * rate * dt;
         }
-        let room = (feel.scatter_max() - feel.scatter_min()).max(0.0);
-        self.added = (self.added - room * dt / Self::SETTLE).max(0.0);
+        let (lo, hi) = if aiming {
+            (feel.aim_min(), feel.aim_max())
+        } else {
+            (feel.scatter_min(), feel.scatter_max())
+        };
+        let cone = cone.min(hi).max(lo);
+        self.added = cone - feel.scatter_min();
     }
 }
 
@@ -286,6 +342,13 @@ pub struct Blast {
     pub max_force: f32,
     /// Its `DamageKey` (`Explosion`, `ExplosionLarge`).
     pub key: Option<u32>,
+    /// Its `Explosive` `Detail`: how many rays it casts at a person before
+    /// hurting them ([`crate::blast_cover::mode`]); 0 when not read.
+    pub detail: u32,
+    /// Its `Explosive` `Arc`, degrees: above 0, it reaches only what lies
+    /// within half that of its facing ([`crate::blast_cover::in_arc`]); 0
+    /// all round.
+    pub arc: f32,
 }
 
 impl Blast {
@@ -307,14 +370,15 @@ pub struct Ammo {
     pub human_boost: f32,
     /// `GravityScale`: 0 flies straight, 1 falls as anything does.
     pub gravity: f32,
-    /// `Damage`, and `DamageMinimum` with the ranges it falls over.
+    /// `Damage`, and `DamageMinimum`; `falloff` is `DamageDropoffStart`
+    /// (metres flown before it falls) and `DamageDropoffStop` (the most
+    /// metres it falls over).
     pub damage: f32,
     pub damage_min: f32,
     pub falloff: (f32, f32),
-    /// `DamageDropoff`: the share of `Damage` lost over the falloff range
-    /// (the carbine round's 0.1, the shotgun's 0.5, the tank shells' 1;
-    /// 0 on the sniper and anti-material rifles' rounds and every
-    /// rocket).
+    /// `DamageDropoff`: the damage lost per metre past the start (the
+    /// carbine round's 0.1, the shotgun's 0.5, the tank shells' 1; 0 on
+    /// the sniper and anti-material rifles' rounds and every rocket).
     pub dropoff: f32,
     /// `HeroMultiplier`: what the hero's rounds of it do, times `Damage`
     /// (1 where the template gives none).
@@ -327,24 +391,33 @@ pub struct Ammo {
     /// if it is an explosion (a grenade's, C4's).
     pub timer: Option<(f32, Option<u32>)>,
     pub timer_blast: Option<Blast>,
-    /// A homing round's turn rate and widest angle, degrees.
-    pub homing: Option<(f32, f32)>,
+    /// A homing round's `HomingProjectile`: turn rate (degrees a second),
+    /// widest angle (degrees) and the proximity radius it bursts within
+    /// of its goal (metres; 0 for none). Read by 0x82293660 into the
+    /// missile's record +0x20, +0x28, +0x24.
+    pub homing: Option<(f32, f32, f32)>,
     /// Its model, if it has one of its own.
     pub model: Option<u32>,
     /// It sticks where it lands (`Sticky`).
     pub sticky: bool,
+    /// Its round's `FlightNoise` ([`crate::ordnance::FlightNoise`]).
+    pub noise: Option<crate::ordnance::FlightNoise>,
+}
+
+/// How fast a round leaves a person's gun, m/s: its `Velocity` times its
+/// `HumanBoost` (at least 1), with no `MaxVelocity` cap. From the 360
+/// code: `Projectile_Launch` 0x82298208 multiplies the launch speed by
+/// `HumanBoost` when a person fires it and caps it nowhere.
+pub fn person_speed(velocity: f32, human_boost: f32) -> f32 {
+    velocity * human_boost.max(1.0)
 }
 
 impl Ammo {
-    /// Its speed fired by a person: `Velocity` times `HumanBoost`, no more
-    /// than `MaxVelocity`.
+    /// Its speed fired by a person: `Velocity` times `HumanBoost`
+    /// (0x82297CF0 reads `ControllerVelocity` +8 and +0x14). From the 360
+    /// code: `MaxVelocity` does not cap it there.
     pub fn human_speed(&self) -> f32 {
-        let v = self.velocity * self.human_boost.max(1.0);
-        if self.max_velocity > 0.0 {
-            v.min(self.max_velocity)
-        } else {
-            v
-        }
+        self.velocity * self.human_boost.max(1.0)
     }
 
     /// The explosion it becomes: where it strikes, else when its timer
@@ -353,24 +426,46 @@ impl Ammo {
         self.blast.or(self.timer_blast)
     }
 
-    /// Its damage at `distance` metres: `Damage` up to
-    /// `DamageDropoffStart`, then falling straight by its `DamageDropoff`
-    /// share of `Damage` by `DamageDropoffStop`, never below
-    /// `DamageMinimum` (nor above `Damage`). Inferred from the names and
-    /// values (gap-list sweep): the carbine round's 6 falls to 5.4 at 50 m
-    /// (it fell to its minimum 3 before), the shotgun's 15 to 7.5, a tank
-    /// shell's 100 to its minimum 50 as before, and a sniper round (0)
-    /// keeps its 60 (it fell to 15 at 100 m before).
+    /// Its damage at `distance` metres flown. From the 360 code (the hit
+    /// test, `Projectile_HitTest` 0x82296940): `Damage` up to
+    /// `DamageDropoffStart`; past it, `DamageDropoff` less for every metre,
+    /// over no more than `DamageDropoffStop` metres, and never under
+    /// `DamageMinimum`. A round whose `DamageDropoff` is 0 keeps its
+    /// `Damage`. The carbine round's 6 is 4.5 at 30 m and its minimum 3
+    /// from 45 m (it was read before as a share of `Damage` lost by 50 m,
+    /// inferred: 5.74 at 30 m).
     pub fn damage_at(&self, distance: f32) -> f32 {
-        let (near, far) = self.falloff;
-        if far <= near || distance <= near {
+        let (start, stop) = self.falloff;
+        if self.dropoff == 0.0 || distance <= start {
             return self.damage;
         }
-        let t = ((distance - near) / (far - near)).clamp(0.0, 1.0);
-        let floor = self.damage_min.min(self.damage);
-        (self.damage * (1.0 - self.dropoff.clamp(0.0, 1.0) * t)).max(floor)
+        let metres = (distance - start).min(stop);
+        (self.damage - self.dropoff * metres).max(self.damage_min)
     }
 }
+
+/// Whether a round striking at `hit` along `dir` (unit) passes the head
+/// node at `head` (`Hit_IsHeadshot` 0x8228BB90, from the 360 code): the
+/// line from the hit point to the head, `d` metres, is within the angle
+/// whose cosine is `d / sqrt(d² + 0.025)` of the round's: about
+/// [`HEADSHOT_REACH`] off its line. A player's headshot does
+/// [`HEADSHOT_SCALE`] times the damage (`Hit_Apply` 0x8228BFA8).
+pub fn headshot(hit: Vec3, dir: Vec3, head: Vec3) -> bool {
+    let to = head - hit;
+    let d = to.length();
+    if d < 1e-6 {
+        return true;
+    }
+    to.dot(dir) / d >= d / (d * d + HEADSHOT_REACH * HEADSHOT_REACH).sqrt()
+}
+
+/// How far off a round's line the head node may be for a headshot,
+/// metres: sqrt(0.025) (0x8228BB90).
+pub const HEADSHOT_REACH: f32 = 0.158_113_88;
+/// What a player's headshot multiplies the damage by (0x8228BFA8).
+pub const HEADSHOT_SCALE: f32 = 1000.0;
+/// The head node's name hash (0x8228BB90).
+pub const HEAD_NODE: u32 = 0x705c_4508;
 
 /// How a weapon's rounds travel, as its ammunition says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +489,20 @@ pub enum Flight {
 /// only hand-held weapons take 0.98 instead).
 pub fn ai_aim_cosine(aim_ai: f32) -> f32 {
     if aim_ai == 0.0 { 0.0 } else { aim_ai.cos() }
+}
+
+/// How far off his facing a soldier fires a hand-held gun, radians, for
+/// its [`WeaponSpec::aim_ai`]: from the 360 code, the weapon's build
+/// (0x823F8D90) keeps cos(`MaxAimAngleAi`), or 0.98 (0x82DE8B2C) for a
+/// hand-held weapon whose angle is 0, and the fire controller (0x822C95D8)
+/// gives verdict 6 (off its arc, no shot) when the way to the target is
+/// no closer to his facing than that cosine.
+pub fn ai_hand_arc(aim_ai: f32) -> f32 {
+    if aim_ai == 0.0 {
+        0.98f32.acos()
+    } else {
+        aim_ai
+    }
 }
 
 /// How much wider than its arc and tilt an AI's turret weapon may fire,
@@ -450,11 +559,13 @@ pub struct WeaponSpec {
     /// How it sets her camera (`HumanCameraModifier`), if its template
     /// says.
     pub camera: Option<CameraFeel>,
-    /// Its scope's magnifications, least and most (`WeaponScope`'s
-    /// `MinZoomLevel` and `MaxZoomLevel`, names found by hashing, gap-list
-    /// sweep: the sniper rifles' 4 and 8, the anti-material rifle's 5 and
-    /// 10; no other gun has a scope).
-    pub scope: Option<(f32, f32)>,
+    /// Its scope's zoom (`WeaponScope`: `MinZoomLevel`, `MaxZoomLevel`,
+    /// `ZoomMultiplier`, `StartingZoom`, `bContinuous`, the names its
+    /// reader 0x823EF900 asks for in its record's order; the sniper
+    /// rifles' 4 and 8, the anti-material rifle's 5 and 10; no other gun
+    /// has a scope). The 360 looks through it with the binocular camera
+    /// ([`crate::binocular_camera`]).
+    pub scope: Option<crate::binocular_camera::ZoomParams>,
 }
 
 /// A gun's aim assist, from its `HumanCameraModifier`: the named fields
@@ -462,17 +573,12 @@ pub struct WeaponSpec {
 /// `HorizontalAimAssistFar` and `VerticalAimAssistFar` (names from
 /// samples: found by hashing, gap rounds 1 and 13).
 ///
-/// Provenance: the values are the template's. What they mean is
-/// invented, as the 360 code is not read: the four windows are taken as
-/// degrees either side of the crosshair, sideways and up, within which a
-/// target draws her rounds onto him ([`AimAssist::window`]), close at
-/// [`AimAssist::CLOSE`] metres or nearer and far at [`AimAssist::FAR`] or
-/// beyond, between the two in proportion. That the windows are close and
-/// far is borne out by the values: the machine pistols' 2 degrees close
-/// fall to 0 and 0.2 far, the rifles' 0.5 to 1 grow to 1.5. `AimAssist`
-/// is a whole number (3 on all 24 guns that have one), taken as on when
-/// not 0; a round that strays within the window of a target is then
-/// drawn onto him (the alpha's `combat::assisted_aim`).
+/// From the 360 code: the values only pick one of the on-foot camera's
+/// three built-in sets ([`AimAssist::set`], 0x824C3E98); the vertical
+/// values change nothing. The assist itself is a pull on the camera's
+/// yaw ([`crate::aim_assist`]), never on the round. From samples: all 24
+/// guns with the fields have `AimAssist` 3; the machine pistols (2 close,
+/// 0 far) pick set 1, the rifles (0.5 to 1 close, 1.5 far) set 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AimAssist {
     pub level: u32,
@@ -481,39 +587,9 @@ pub struct AimAssist {
 }
 
 impl AimAssist {
-    /// Metres at which the close and the far windows hold (invented).
-    pub const CLOSE: f32 = 10.0;
-    pub const FAR: f32 = 100.0;
-
-    /// The window, degrees sideways and up, at `distance` metres.
-    pub fn window(&self, distance: f32) -> [f32; 2] {
-        let t = ((distance - Self::CLOSE) / (Self::FAR - Self::CLOSE)).clamp(0.0, 1.0);
-        [0, 1].map(|k| (self.close[k] + (self.far[k] - self.close[k]) * t).max(0.0))
-    }
-
-    /// The way to aim along unit `aim` given a target `off` that way:
-    /// onto him if the assist is on and he is within the window, else
-    /// `aim` as it is.
-    pub fn draw(&self, aim: Vec3, off: Vec3) -> Vec3 {
-        if self.level == 0 {
-            return aim;
-        }
-        let distance = off.length();
-        let Some(to) = off.try_normalize() else {
-            return aim;
-        };
-        if aim.dot(to) <= 0.0 {
-            return aim;
-        }
-        let side = aim.cross(Vec3::Y).normalize_or(Vec3::X);
-        let up = side.cross(aim).normalize_or(Vec3::Y);
-        let ahead = aim.dot(to);
-        let across = [side.dot(to).atan2(ahead), up.dot(to).atan2(ahead)].map(f32::to_degrees);
-        let [h, v] = self.window(distance);
-        if across[0].abs() > h || across[1].abs() > v {
-            return aim;
-        }
-        to
+    /// The camera's set it picks ([`crate::aim_assist::pick`]).
+    pub fn set(&self) -> usize {
+        crate::aim_assist::pick(self.level, self.close[0], self.far[0])
     }
 }
 
@@ -579,9 +655,11 @@ const UI_RETICLE: u32 = 0x0e36_56d4;
 /// That the lengths are seconds is inferred from the names and values
 /// (the carbine's 0.3 s burst is 3 rounds at its 562 a minute, the
 /// minigun's 2 s 30 at 900); that a negative close length means "as far
-/// off" is inferred (it is -1 or a length, never 0); the range at which
-/// a target counts as close is not in this table and is invented
-/// ([`FireHint::CLOSE`]).
+/// off" is inferred (it is -1 or a length, never 0). From the 360 code,
+/// the AI's fire control runs each length straight from the close value
+/// at `MinFireRange` to the far one at `FireRange` ([`FireHint::cycle`],
+/// 0x822F0098); [`FireHint::burst`]'s close-or-far pair is for the
+/// examples' tables only.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FireHint {
     /// Nearest and farthest a soldier fires it at, metres (`MinFireRange`
@@ -636,6 +714,9 @@ const KINDS: [u32; 2] = [0x63e6_6df5, 0xf34f_9919];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NpcLauncher {
     pub template: u32,
+    /// Its template's model (name hash): where its rounds leave from, its
+    /// fire node as he holds it.
+    pub model: Option<u32>,
     /// Its `HomingWeapon` record: a homing launcher locks before it fires.
     pub seeker: Option<Seeker>,
     pub hint: FireHint,
@@ -653,6 +734,7 @@ impl NpcLauncher {
         matches!(w.flight(), Flight::Straight | Flight::Homing).then_some(())?;
         Some(Self {
             template: w.template,
+            model: w.model,
             seeker: w.seeker,
             hint: w.hint?,
             rate_of_fire: 60.0 / w.gap().max(1e-3),
@@ -719,10 +801,6 @@ pub struct HomingTarget {
 const AGAINST: [&str; 4] = ["ArmorNone", "ArmorLight", "ArmorMedium", "ArmorHeavy"];
 
 impl FireHint {
-    /// Within this of its target, metres, a soldier fires the close
-    /// bursts (invented: no field read gives it).
-    pub const CLOSE: f32 = 15.0;
-
     /// Template `id`'s, from the `WeaponHint` table.
     pub(crate) fn read(hint: &Table<'_>, id: u32) -> Option<Self> {
         let r = *hint.of_template(id).first()?;
@@ -808,6 +886,95 @@ pub enum Trigger {
     Hold,
     /// Mode 3: let go.
     Off,
+}
+
+/// A gun's cooldown over one frame, as the 360's gun update runs it
+/// (`Gun_Update` 0x8227F958, the weapon state's +0x2C, seconds): it loses
+/// `dt`, and while the trigger is up it stops at 0, so an idle gun saves
+/// up no shots. While the trigger is held it goes below 0, and that carries
+/// into the next shots ([`gun_shots`]). From the 360 code.
+pub fn gun_cool(left: f32, dt: f32, held: bool) -> f32 {
+    let left = left - dt;
+    if held { left } else { left.max(0.0) }
+}
+
+/// The shots a held gun fires this frame, as the 360's shot loop does
+/// (`Gun_ShotLoop` 0x82283A10), with its cooldown `left` ([`gun_cool`]),
+/// `gap` seconds between shots (60 / `RateOfFire`) and `rounds` in its
+/// clip. From the 360 code:
+///
+/// - The first shot of a pull (`first`) sets the cooldown to 0.
+/// - Each shot is `max(0, -left)` late (what it returns, a round started
+///   that much further along its flight), takes a round and adds `gap`.
+/// - An automatic gun goes on in the same frame while it is ready (a round
+///   in the clip and the cooldown at or under 0, `Gun_Ready` 0x8227F908);
+///   a semi-automatic one (`FireType` 1, `auto` false) fires one.
+///
+/// A fast gun thus keeps its full rate at any frame rate. Nothing is fired
+/// unless the gun is ready.
+pub fn gun_shots(left: &mut f32, gap: f32, rounds: u32, first: bool, auto: bool) -> Vec<f32> {
+    let mut late = Vec::new();
+    if rounds == 0 || *left > 0.0 {
+        return late;
+    }
+    if first {
+        *left = 0.0;
+    }
+    let gap = gap.max(1e-3);
+    while (late.len() as u32) < rounds && *left <= 0.0 {
+        late.push((-*left).max(0.0));
+        *left += gap;
+        if !auto {
+            break;
+        }
+    }
+    late
+}
+
+/// How far past a hit on a vehicle a round is cast on to reach its riders,
+/// metres (`Hit_IntoVehicle` 0x8228BD70 casts from this far before the
+/// hit to this far after it). From the 360 code.
+pub const INTO_VEHICLE_REACH: f32 = 2.0;
+
+/// A seated rider's body as a round into the vehicle meets it: the
+/// capsule their `HumanPhys` phantom takes while seated, in the phantom's
+/// own frame (end `A`, end `B`, radius). From a Xenia runtime read (the
+/// riders research, round 4: the on-foot capsule, radius 0.4 from
+/// (0, 1.4, 0) to (0, 0.4, 0), is swapped for this one from the moment she
+/// gets in); 0x8216E330 casts the round's segment against this shape
+/// (body+0x34, +0x10). Not read: exactly when the swap happens, and the
+/// phantom's turn (taken as the vehicle's).
+pub const SEATED_CAPSULE: (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) = (
+    m2_math::glam::Vec3::new(0.0159, 1.5453, -0.2428),
+    m2_math::glam::Vec3::new(0.0159, 1.0744, -0.2428),
+    0.4,
+);
+
+/// [`SEATED_CAPSULE`] in the world for a phantom at `frame` (its origin
+/// and turn): one end, the segment to the other, the radius.
+pub fn seated_capsule(
+    frame: m2_math::glam::Mat4,
+) -> (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) {
+    let (a, b, r) = SEATED_CAPSULE;
+    let a = frame.transform_point3(a);
+    (a, frame.transform_point3(b) - a, r)
+}
+
+/// Whether a round of `DamageKey` `round` striking a vehicle whose
+/// `ModifierKey` is `row` goes on into it to hit who rides inside, as the
+/// 360's hit applies it (`Hit_Apply` 0x8228BFA8): a `Bullet` into a `Car`,
+/// a `BulletLarge` into a `Car` or an `Armor` target. From the 360 code.
+/// Not checked here: the 360 also needs the hit to be on no node or on
+/// nodes 0x1BAC1BC7 or 0x3E748631 (which parts those are is not known).
+pub fn goes_into_vehicle(round: u32, row: u32) -> bool {
+    let (car, armor) = (name_hash("Car"), name_hash("Armor"));
+    if round == name_hash("Bullet") {
+        row == car
+    } else if round == name_hash("BulletLarge") {
+        row == car || row == armor
+    } else {
+        false
+    }
 }
 
 /// An AI gunner's fire cycle (its mind's +0x84 and +0x88, as `HeliAttack`
@@ -960,59 +1127,121 @@ impl AiClip {
     }
 }
 
-/// How far a soldier's rounds stray from where he aims: widths across,
-/// radians, sideways and up, each round a uniform pick within them
-/// ([`SoldierSpread::stray`]), as her own rounds scatter over her gun's
-/// cone. Two parts add up:
+/// Where a soldier's aim wanders off his target, as the 360's AI aims a
+/// gun (0x822BFD90, every think): an offset in the plane square to his
+/// line to the target, metres sideways and up, sprung towards a point
+/// picked at random and picked again once reached.
 ///
-/// - his gun's `LowSkillScatter` (`WeaponScatter`'s first field, degrees
-///   across: the sniper rifle's 0.1, the rifles' 0.8 to 1.5, the pistols'
-///   3, the machine pistols' 4, the shotgun's 3.5), the same both ways;
-/// - a miss of his own that grows with range and with what his
-///   `AiAttributes` `Accuracy` lacks of a perfect 1, twice as wide
-///   sideways as up (rounds 1-14's whole rule, scaled by
-///   [`SoldierSpread::MISS`]).
+/// From the 360 code:
 ///
-/// Provenance: the field's name and values are the template's (from
-/// samples, gap round 13); that it is a soldier's cone is inferred from
-/// its name ("low skill") and that its values are cones of the same size
-/// as `ScatterMin`'s; that it is degrees across as `ScatterMin` is, and
-/// that the two parts add, are inferred. The miss by range and
-/// `Accuracy` is invented (no field read gives it), and its scale is
-/// fitted so that a VZ soldier ([`SoldierSpread::VZ_ACCURACY`]) with the
-/// Assault Rifle hits at 20 m as often as under the old rule.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SoldierSpread {
-    pub side: f32,
-    pub up: f32,
+/// - How badly he aims ([`AimWander::miss`]): `s = (1 - a) k + a`, `a`
+///   0.7 of what his `Accuracy` lacks of 1 and `k` his `Honorable` (the
+///   AI attributes' field after `Accuracy`, registered 0.8: 0x823ED6A0)
+///   times how much the target faces away from him, `(cos + 1) / 2` of
+///   the angle between its facing and his line to it (0x822BFAC0): a
+///   target with its back to him is missed by the honourable.
+/// - The point aimed for (0x822BFCA8): at an angle `pi/2 + 0.3 pi n1`
+///   from his side, out `(n2 w + r) / (0.8 sin + 1.6)`, `n1` and `n2`
+///   normal picks, `r = (14 k + 1) s` and `w = 2 s (1 - s)`.
+/// - Its spring (0x822BFFC0): its pull is the gap to that point times
+///   0.3 plus the gap's change since the step before times 50, over the
+///   step; its speed is held to 5 m/s; within `sqrt(0.1 w + 0.05)` of the
+///   point it picks again.
+/// - Applied to the aim point times `(d - 2) / 38` of his distance `d`
+///   to it, nothing within 2 m and all of it from 40 m.
+///
+/// Not ported: the 360 aims a soldier missing by more than half
+/// (`s > 0.5`) at an object of one kind (its table 0x83653778) lying
+/// within 10 m of his target where there is one (0x822BF8A0); which
+/// objects those are is not read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AimWander {
+    /// The offset now, metres: sideways (right of his line), up.
+    pub at: [f32; 2],
+    speed: [f32; 2],
+    goal: Option<[f32; 2]>,
+    gap: [f32; 2],
 }
 
-impl SoldierSpread {
-    /// A VZ soldier's `Accuracy` (the old rule's anchor).
-    pub const VZ_ACCURACY: f32 = 0.4;
-    /// The old rule's miss, scaled down so his gun's cone added to it
-    /// leaves the VZ soldier's Assault Rifle hitting as often at 20 m
-    /// (fitted with the `soldierspread` example).
-    pub const MISS: f32 = 0.75;
+impl AimWander {
+    /// The 360's `s` for a soldier of `accuracy` and `honorable` shooting
+    /// at a target facing `away` (the cosine of the angle between its
+    /// facing and his line to it; 0 for a target that has no facing).
+    pub fn miss(accuracy: f32, honorable: f32, away: f32) -> (f32, f32) {
+        let k = (honorable * (away + 1.0) * 0.5).max(0.0);
+        let a = (1.0 - accuracy) * 0.7;
+        ((1.0 - a) * k + a, k)
+    }
 
-    /// For a soldier of `accuracy` firing a gun of `low_skill` degrees
-    /// (`LowSkillScatter`) at `distance` metres.
-    pub fn new(distance: f32, accuracy: f32, low_skill: f32) -> Self {
-        let lack = ((1.0 - accuracy) / (1.0 - Self::VZ_ACCURACY)).clamp(0.2, 2.0);
-        let miss = Self::MISS * (0.02 + distance.max(0.0) * 0.004) * lack;
-        let cone = low_skill.max(0.0).to_radians();
-        Self {
-            side: cone + 2.0 * miss,
-            up: cone + miss,
+    /// The point it aims for, given its `s` and `k` ([`Self::miss`]) and
+    /// two normal picks.
+    pub fn goal(s: f32, k: f32, n1: f32, n2: f32) -> [f32; 2] {
+        let r = (k * 14.0 + 1.0) * s;
+        let w = 2.0 * (0.25 - (s - 0.5) * (s - 0.5));
+        let angle = std::f32::consts::FRAC_PI_2 + n1 * std::f32::consts::FRAC_PI_2 * 0.6;
+        let (sin, cos) = angle.sin_cos();
+        let out = (n2 * w + r) / (sin * 0.8 + 1.6);
+        [cos * out, sin * out]
+    }
+
+    /// One think `dt` seconds long for a soldier whose `s` and `k` are as
+    /// given; `normal` gives normal picks for a new point.
+    pub fn step(&mut self, s: f32, k: f32, dt: f32, mut normal: impl FnMut() -> f32) {
+        let goal = match self.goal {
+            Some(g) => g,
+            None => {
+                let n1 = normal();
+                let n2 = normal();
+                let g = Self::goal(s, k, n1, n2);
+                self.goal = Some(g);
+                g
+            }
+        };
+        let w = 2.0 * (0.25 - (s - 0.5) * (s - 0.5));
+        let gap = [goal[0] - self.at[0], goal[1] - self.at[1]];
+        for ((v, g), was) in self.speed.iter_mut().zip(gap).zip(self.gap) {
+            *v += (g * 0.3 + (g - was) * 50.0) * dt;
+        }
+        self.gap = gap;
+        let fast = self.speed[0] * self.speed[0] + self.speed[1] * self.speed[1];
+        if fast > 25.0 {
+            let k = 5.0 / (fast + 1e-4).sqrt();
+            self.speed = [self.speed[0] * k, self.speed[1] * k];
+        }
+        for (at, v) in self.at.iter_mut().zip(self.speed) {
+            *at += v * dt;
+        }
+        let left = [goal[0] - self.at[0], goal[1] - self.at[1]];
+        if left[0] * left[0] + left[1] * left[1] < w * 0.1 + 0.05 {
+            self.goal = None;
         }
     }
 
-    /// The way a round goes for an aim along unit `aim`, given two
-    /// uniform picks in [-0.5, 0.5).
-    pub fn stray(&self, aim: Vec3, a: f32, b: f32) -> Vec3 {
-        let side = aim.cross(Vec3::Y).normalize_or(Vec3::X);
-        let up = side.cross(aim).normalize_or(Vec3::Y);
-        (aim + side * (a * self.side) + up * (b * self.up)).normalize_or(aim)
+    /// Where he aims for a target at `target`, shooting from `from`.
+    pub fn aim(&self, from: Vec3, target: Vec3) -> Vec3 {
+        let line = target - from;
+        let d = line.length();
+        let scale = ((d - 2.0) / 38.0).clamp(0.0, 1.0);
+        if scale <= 0.0 {
+            return target;
+        }
+        let ahead = line / d;
+        let side = Vec3::new(ahead.z, 0.0, -ahead.x).normalize_or(Vec3::X);
+        let up = ahead.cross(side).normalize_or(Vec3::Y);
+        target + (side * self.at[0] + up * self.at[1]) * scale
+    }
+}
+
+/// A normal pick from uniform ones in [-0.5, 0.5) (the polar method, as
+/// the 360's 0x82856570).
+pub fn normal_pick(mut uniform: impl FnMut() -> f32) -> f32 {
+    loop {
+        let x = uniform() * 2.0;
+        let y = uniform() * 2.0;
+        let s = x * x + y * y;
+        if s > 0.0 && s < 1.0 {
+            return x * (-2.0 * s.ln() / s).sqrt();
+        }
     }
 }
 
@@ -1057,35 +1286,66 @@ pub struct Throwable {
     pub speeds: [f32; 3],
     pub pitches: [f32; 3],
     pub throw_angle: f32,
-    /// `bCook`: it can be held with its fuse burning.
+    /// `bCook` (record +0x30). From the 360 code, the one place it is
+    /// read: spawned in her hand (`Thrown_SpawnInHand` 0x8227F1C8), its
+    /// bit 0x40 puts the item on the left-hand attach point (0xFA761573)
+    /// instead of the right (0xF450ED0D). No fuse or throw code reads it
+    /// (the grab, hold and release path, `Weapon_StopFire` 0x822832F8).
+    /// Inferred: how the loader packs the word into that bit.
     pub cook: bool,
     /// What sets it off (`TriggerTemplate`: C4's detonator).
     pub detonator: Option<u32>,
+    /// The detonator's model (its template's), held up as she sets the
+    /// charges off.
+    pub detonator_model: Option<u32>,
     /// What it becomes once it has lain long enough (the proximity mine's
     /// planted mine), and how near something must come to set that off.
     pub planted: Option<(Ammo, f32)>,
+    /// `GravityScale` (+0x2C): how much harder than the world it falls
+    /// ([`crate::physics::thrown_gravity`]); [`DEFAULT_GRAVITY_SCALE`]
+    /// unless the record says.
+    pub gravity_scale: f32,
 }
 
+/// `WeaponThrown`'s `GravityScale` where a record has none (kit.md).
+pub const DEFAULT_GRAVITY_SCALE: f32 = 2.0;
+
 impl Throwable {
-    /// Its throw speed with the reticle at `pitch` degrees.
+    /// Its throw speed leaving her hand at `pitch` degrees (her aim plus
+    /// `ThrowAngle`, held to +-90: [`Throwable::launch_pitch`]). From the
+    /// 360 code (0x82432A78): at or below the middle pitch, `t` is how far
+    /// the pitch is from the lowest to the middle, else from the middle to
+    /// the highest, held to 0..1; the speed eases between that part's two
+    /// speeds by `t^2 (3 - 2t)` (it was read as straight before,
+    /// inferred). A part under 0.0001 degrees wide gives its upper speed
+    /// below the middle, its lower one above.
     pub fn speed_at(&self, pitch: f32) -> f32 {
         let [p0, p1, p2] = self.pitches;
         let [s0, s1, s2] = self.speeds;
-        if pitch <= p1 {
-            let t = if p1 > p0 {
-                (pitch - p0) / (p1 - p0)
+        let (a, b, t) = if p1 < pitch {
+            let span = p2 - p1;
+            let t = if span > 1e-4 {
+                ((pitch - p1) / span).clamp(0.0, 1.0)
             } else {
-                1.0
+                0.0
             };
-            s0 + (s1 - s0) * t.clamp(0.0, 1.0)
+            (s1, s2, t)
         } else {
-            let t = if p2 > p1 {
-                (pitch - p1) / (p2 - p1)
+            let span = p1 - p0;
+            let t = if span > 1e-4 {
+                ((pitch - p0) / span).clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            s1 + (s2 - s1) * t.clamp(0.0, 1.0)
-        }
+            (s0, s1, t)
+        };
+        a + (b - a) * t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The pitch it leaves her hand at, degrees, aimed `aim` degrees up:
+    /// `aim` plus its `ThrowAngle`, held to +-90 (0x82432A78).
+    pub fn launch_pitch(&self, aim: f32) -> f32 {
+        (aim + self.throw_angle).clamp(-90.0, 90.0)
     }
 }
 
@@ -1259,6 +1519,7 @@ impl Arms {
             .filter_map(|w| w.model)
             .chain(self.throwables.values().filter_map(|t| t.model))
             .chain(self.throwables.values().filter_map(|t| t.ammo.model))
+            .chain(self.throwables.values().filter_map(|t| t.detonator_model))
             .collect();
         m.sort_unstable();
         m.dedup();
@@ -1280,6 +1541,7 @@ struct Parts<'a> {
     stimulus: Table<'a>,
     links: Table<'a>,
     models: HashMap<u32, u32>,
+    noise: Table<'a>,
 }
 
 impl Parts<'_> {
@@ -1305,6 +1567,8 @@ impl Parts<'_> {
             min_damage: f("MinDamage").unwrap_or(0.0),
             max_force: f("MaxForce").unwrap_or(0.0),
             key: self.damage_key(id),
+            detail: Self::first(&self.explosive, id, name_hash("Detail")).unwrap_or(0),
+            arc: f("Arc").unwrap_or(0.0),
         })
     }
 
@@ -1347,6 +1611,7 @@ impl Parts<'_> {
             Some((
                 self.homing.float(r, TURN_SPEED)?,
                 self.homing.float(r, MAX_ANGLE)?,
+                self.homing.float(r, PROXIMITY).unwrap_or(0.0),
             ))
         })();
         Ammo {
@@ -1370,6 +1635,7 @@ impl Parts<'_> {
             homing,
             model: self.models.get(&id).copied().filter(|&m| m != 0),
             sticky: !self.sticky.of_template(id).is_empty(),
+            noise: crate::ordnance::FlightNoise::of(&self.noise, id),
         }
     }
 }
@@ -1387,6 +1653,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
         explosive: Table::new(db, "Explosive"),
         homing: Table::new(db, "HomingProjectile"),
         sticky: Table::new(db, "Sticky"),
+        noise: Table::new(db, "FlightNoise"),
         stimulus: Table::new(db, "Stimulus"),
         links: Table::new(db, "PhysicalLink"),
         models: db.hashes("ModelName"),
@@ -1414,9 +1681,18 @@ pub fn read(db: &Layer<'_>) -> Arms {
     let ui = Table::new(db, "WeaponUI");
     let camera = Table::new(db, "HumanCameraModifier");
     let scope = Table::new(db, "WeaponScope");
+    // A field the record lacks takes the reader's default (0x823EF900):
+    // 1, 7, 1, 2 and off.
     let scope_of = |id: u32| {
-        let f = |name: &str| Parts::float(&scope, id, name_hash(name)).filter(|v| *v > 0.0);
-        Some((f("MinZoomLevel")?, f("MaxZoomLevel")?))
+        scope.of_template(id).first()?;
+        let f = |name: &str, or: f32| Parts::float(&scope, id, name_hash(name)).unwrap_or(or);
+        Some(crate::binocular_camera::ZoomParams {
+            min: f("MinZoomLevel", 1.0),
+            max: f("MaxZoomLevel", 7.0),
+            rate: f("ZoomMultiplier", 1.0),
+            start: f("StartingZoom", 2.0),
+            continuous: Parts::first(&scope, id, name_hash("bContinuous")).is_some_and(|w| w != 0),
+        })
     };
     let assist_of = |id: u32| {
         let f = |name: &str| Parts::float(&camera, id, name_hash(name));
@@ -1490,6 +1766,9 @@ pub fn read(db: &Layer<'_>) -> Arms {
                             .filter(|&s| s != 0),
                         flash: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
                             .filter(|&f| f != 0),
+                        flash_blast: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
+                            .filter(|&f| f != 0)
+                            .and_then(|f| parts.own_blast(f)),
                         shell: Parts::first(&effects, id, SHELL).filter(|&s| s != 0),
                         shell_hardpoint: Parts::first(&effects, id, SHELL_HARDPOINT)
                             .filter(|&h| h != 0),
@@ -1552,7 +1831,15 @@ pub fn read(db: &Layer<'_>) -> Arms {
                     detonator: thrown
                         .word(r, name_hash("TriggerTemplate"))
                         .filter(|&d| d != 0),
+                    detonator_model: thrown
+                        .word(r, name_hash("TriggerTemplate"))
+                        .filter(|&d| d != 0)
+                        .and_then(model_of),
                     planted,
+                    gravity_scale: thrown
+                        .float(r, name_hash("GravityScale"))
+                        .filter(|g| g.is_finite() && *g > 0.0)
+                        .unwrap_or(DEFAULT_GRAVITY_SCALE),
                 },
             ))
         })
@@ -1702,39 +1989,32 @@ mod tests {
         assert!((ai_aim_cosine(deg15) - 0.965_926).abs() < 1e-5);
         assert_eq!(ai_aim_cosine(0.0), 0.0);
         assert!((ai_turret_margin(deg15) - 0.261_799f32.to_radians()).abs() < 1e-7);
+        // A hand-held gun: its 15 degrees, or acos 0.98 (11.5) for 0.
+        assert_eq!(ai_hand_arc(deg15), deg15);
+        assert!((ai_hand_arc(0.0).to_degrees() - 11.48).abs() < 0.01);
     }
 
     #[test]
-    fn aim_assist_draws_her_aim_onto_a_target_within_its_window() {
+    fn aim_assist_picks_the_cameras_set() {
         // The fields' names hash as the survey found them (gap round 13).
         let found = [0xbcf5_4d6b, 0x4bba_9acc, 0x8b11_d32d, 0xee17_304a];
         for name in ASSIST_CLOSE.iter().chain(&ASSIST_FAR) {
             assert!(found.contains(&name_hash(name)), "{name}");
         }
-        // The carbine's: 0.65 and 1 degrees close, 1.5 far.
-        let a = AimAssist {
+        // The carbine's 0.65 close, 1.5 far: set 0. A machine pistol's 2
+        // and 0: set 1.
+        let carbine = AimAssist {
             level: 3,
             close: [0.65, 1.0],
             far: [1.5, 1.5],
         };
-        assert_eq!(a.window(5.0), [0.65, 1.0]);
-        assert_eq!(a.window(200.0), [1.5, 1.5]);
-        let mid = a.window(55.0);
-        assert!((mid[0] - 1.075).abs() < 1e-4 && (mid[1] - 1.25).abs() < 1e-4);
-        // A soldier 1 degree beside the crosshair at 100 m: onto him.
-        let aim = Vec3::Z;
-        let him = Vec3::new(1f32.to_radians().tan(), 0.0, 1.0) * 100.0;
-        let drawn = a.draw(aim, him);
-        assert!(drawn.angle_between(him.normalize()) < 1e-4);
-        // 2 degrees off: past the window, the aim stays.
-        let wide = Vec3::new(2f32.to_radians().tan(), 0.0, 1.0) * 100.0;
-        assert_eq!(a.draw(aim, wide), aim);
-        // Close, 1 degree is past the 0.65; behind her, nothing.
-        assert_eq!(a.draw(aim, him * 0.05), aim);
-        assert_eq!(a.draw(aim, -him), aim);
-        // Off (level 0): nothing.
-        let off = AimAssist { level: 0, ..a };
-        assert_eq!(off.draw(aim, him), aim);
+        assert_eq!(carbine.set(), 0);
+        let pistol = AimAssist {
+            level: 3,
+            close: [2.0, 2.0],
+            far: [0.0, 0.2],
+        };
+        assert_eq!(pistol.set(), 1);
     }
 
     // The fire control's burst and pause run from the close values at
@@ -1858,22 +2138,30 @@ mod tests {
         };
         let mut bloom = Bloom::default();
         assert_eq!(carbine.cone(bloom.added), 1.0);
-        // Held at 562 a minute: it grows, settling not while it fires.
+        // Held at 562 a minute (0.107 s a round): each round adds 0.2, the
+        // held settle takes 0.2 / 0.107 x 0.5 a second back: 0.1 a round.
+        let gap = 60.0 / 562.0;
         for _ in 0..3 {
             bloom.shot(&carbine);
-            bloom.settle(&carbine, 60.0 / 562.0);
+            bloom.settle(&carbine, gap, gap, true, false);
         }
-        assert!((carbine.cone(bloom.added) - 1.6).abs() < 1e-5);
-        for _ in 0..10 {
+        assert!((carbine.cone(bloom.added) - 1.3).abs() < 1e-4);
+        for _ in 0..30 {
+            bloom.shot(&carbine);
+            bloom.settle(&carbine, gap, gap, true, false);
+        }
+        assert!((carbine.cone(bloom.added) - 2.0).abs() < 1e-4);
+        // Let go: it falls at 0.2 / 0.107 x 2 = 3.75 a second, at once.
+        bloom.settle(&carbine, 0.1, gap, false, false);
+        assert!((carbine.cone(bloom.added) - 1.625).abs() < 1e-3);
+        bloom.settle(&carbine, 1.0, gap, false, false);
+        assert_eq!(carbine.cone(bloom.added), 1.0);
+        // Aiming, its cone is held within the aim mode's 1 to 1.5.
+        for _ in 0..30 {
             bloom.shot(&carbine);
         }
-        assert_eq!(carbine.cone(bloom.added), 2.0);
-        // Let go: after a rest it settles, from the most in a second.
-        bloom.settle(&carbine, Bloom::REST);
-        bloom.settle(&carbine, 0.25);
+        bloom.settle(&carbine, 0.0, gap, true, true);
         assert!((carbine.cone(bloom.added) - 1.5).abs() < 1e-5);
-        bloom.settle(&carbine, Bloom::SETTLE);
-        assert_eq!(carbine.cone(bloom.added), 1.0);
         // The sniper rifle: dead on first, 1 more a shot, at most 3.
         let sniper = Feel {
             scatter: [0.1, 0.0, 0.0, 2.0, 0.0, 3.0, 1.0],
@@ -1883,6 +2171,27 @@ mod tests {
         assert_eq!(sniper.cone(bloom.added), 0.0);
         bloom.shot(&sniper);
         assert_eq!(sniper.cone(bloom.added), 1.0);
+    }
+
+    // Her rounds tilt off the aim by pow(u, CenterBias + 1) of the whole
+    // cone (0x822838B0).
+    #[test]
+    fn her_rounds_stray_as_the_360_draws_them_in() {
+        let aim = Vec3::Z;
+        let off = |bias: f32, a: f32| {
+            stray_360(aim, 2.0, bias, a, 0.1)
+                .angle_between(aim)
+                .to_degrees()
+        };
+        // The rim: the whole cone, 2 degrees, not half of it.
+        assert!((off(0.0, 0.4999) - 2.0).abs() < 1e-2);
+        // Halfway: 1 degree with no bias, 0.5 with the default 1.
+        assert!((off(0.0, 0.0) - 1.0).abs() < 1e-3);
+        assert!((off(1.0, 0.0) - 0.5).abs() < 1e-3);
+        assert_eq!(stray_360(aim, 0.0, 1.0, 0.3, 0.2), aim);
+        assert_eq!(SCATTER_FIELDS[1], name_hash("CenterBias"));
+        assert_eq!(SCATTER_FIELDS[2], name_hash("ScatterAimModeMin"));
+        assert_eq!(SCATTER_FIELDS[3], name_hash("ScatterAimModeMax"));
     }
 
     // The gun banks' names hash to the banks the templates' `SoundEffect`
@@ -1936,6 +2245,7 @@ mod tests {
             homing: None,
             model: None,
             sticky: false,
+            noise: None,
         }
     }
 
@@ -1982,6 +2292,8 @@ mod tests {
             min_damage: 0.0,
             max_force: 0.0,
             key: None,
+            detail: 0,
+            arc: 0.0,
         };
         let shell = Ammo {
             blast: Some(blast),
@@ -1997,11 +2309,12 @@ mod tests {
         assert_eq!(machine_gun(&[]), MachineGun::StandIn);
     }
 
-    // The carbine round: 6 out to 15 m, a tenth less by 50 m; 340 m/s
-    // from her hands, under its 300 m/s most. A round whose dropoff is
-    // whole falls to its minimum; one of 0 keeps its damage.
+    // The carbine round (360 code): 6 out to 15 m, 0.1 less a metre past
+    // it, 4.5 at 30 m and its minimum 3 from 45 m; 340 m/s from her
+    // hands, under its 300 m/s most. A round whose dropoff is 0 keeps its
+    // damage.
     #[test]
-    fn a_round_falls_off_with_range_and_flies_at_its_human_speed() {
+    fn a_round_falls_off_per_metre_and_flies_at_its_human_speed() {
         assert_eq!(
             [DAMAGE_DROPOFF, DAMAGE_MINIMUM, FALLOFF_NEAR, FALLOFF_FAR],
             [
@@ -2017,8 +2330,15 @@ mod tests {
             ..ammo(6.0, 3.0, (15.0, 50.0))
         };
         assert_eq!(a.damage_at(10.0), 6.0);
-        assert!((a.damage_at(32.5) - 5.7).abs() < 1e-4);
-        assert!((a.damage_at(80.0) - 5.4).abs() < 1e-4);
+        assert!((a.damage_at(30.0) - 4.5).abs() < 1e-4);
+        assert!((a.damage_at(40.0) - 3.5).abs() < 1e-4);
+        assert_eq!(a.damage_at(60.0), 3.0);
+        // The drop stops `DamageDropoffStop` metres past its start.
+        let long = Ammo {
+            dropoff: 0.1,
+            ..ammo(60.0, 0.0, (10.0, 50.0))
+        };
+        assert!((long.damage_at(100.0) - 55.0).abs() < 1e-4);
         let shell = ammo(100.0, 50.0, (25.0, 300.0));
         assert_eq!(shell.damage_at(300.0), 50.0);
         let sniper = Ammo {
@@ -2026,10 +2346,84 @@ mod tests {
             ..ammo(60.0, 15.0, (50.0, 100.0))
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
-        assert_eq!(a.human_speed(), 300.0);
+        assert_eq!(a.human_speed(), 340.0);
     }
 
-    // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45.
+    // Hit_IsHeadshot (0x8228BB90): a line passing within about 0.16 m of
+    // the head node.
+    #[test]
+    fn a_round_past_the_head_node_is_a_headshot() {
+        let head = Vec3::new(0.0, 1.7, 10.0);
+        let dir = Vec3::Z;
+        // Struck at the face, the head 0.1 m behind: on its line.
+        assert!(headshot(Vec3::new(0.0, 1.7, 9.9), dir, head));
+        // 0.15 m off the line, 1 m before the head: within reach.
+        assert!(headshot(Vec3::new(0.0, 1.55, 9.0), dir, head));
+        // 0.17 m off: not.
+        assert!(!headshot(Vec3::new(0.0, 1.53, 9.0), dir, head));
+        // Struck in the chest, half a metre under: not.
+        assert!(!headshot(Vec3::new(0.0, 1.2, 9.9), dir, head));
+        // The head behind the round's way: not.
+        assert!(!headshot(Vec3::new(0.0, 1.7, 10.5), dir, head));
+        assert_eq!((HEADSHOT_SCALE, HEAD_NODE), (1000.0, 0x705c_4508));
+    }
+
+    // The 360's cooldown carries: a 600-a-minute gun (0.1 s) held at
+    // 30 fps fires its 100 rounds in 10 s, as at 60 fps, two in some
+    // frames; the frame cap of the old wait (a shot a frame at most, the
+    // wait set to the gap) gave it 75 at 30 fps.
+    #[test]
+    fn a_held_gun_keeps_its_rate_at_any_frame_rate() {
+        let count = |fps: f32, auto: bool| {
+            let (dt, mut left, mut n, mut first) = (1.0 / fps, 0.0f32, 0usize, true);
+            for _ in 0..(10.0 * fps) as usize {
+                left = gun_cool(left, dt, true);
+                let shots = gun_shots(&mut left, 0.1, 1000, first, auto);
+                if !shots.is_empty() {
+                    first = false;
+                }
+                n += shots.len();
+            }
+            n
+        };
+        assert_eq!(count(60.0, true), 100);
+        assert_eq!(count(30.0, true), 100);
+        assert_eq!(count(24.0, true), 100);
+        // A semi-automatic gun fires one a frame at most.
+        assert_eq!(count(5.0, false), 50);
+        // Late shots start further along.
+        let mut left = -0.25;
+        let late = gun_shots(&mut left, 0.1, 10, false, true);
+        assert_eq!(late.len(), 3);
+        assert!((late[0] - 0.25).abs() < 1e-6 && (late[2] - 0.05).abs() < 1e-6);
+        // A new pull starts from 0; the trigger up stops it at 0; the clip
+        // runs out.
+        let mut left = -0.25;
+        assert_eq!(gun_shots(&mut left, 0.1, 10, true, true), vec![0.0]);
+        assert_eq!(gun_cool(-0.3, 0.1, false), 0.0);
+        let mut left = -1.0;
+        assert_eq!(gun_shots(&mut left, 0.1, 2, false, true).len(), 2);
+        let mut left = 0.05;
+        assert!(gun_shots(&mut left, 0.1, 2, false, true).is_empty());
+    }
+
+    // Rifle rounds go on into cars; heavy rounds into cars and armour;
+    // rockets and anything into a tank's `Tank` row don't.
+    #[test]
+    fn rounds_go_on_into_cars() {
+        let k = name_hash;
+        assert!(goes_into_vehicle(k("Bullet"), k("Car")));
+        assert!(!goes_into_vehicle(k("Bullet"), k("Armor")));
+        assert!(goes_into_vehicle(k("BulletLarge"), k("Car")));
+        assert!(goes_into_vehicle(k("BulletLarge"), k("Armor")));
+        assert!(!goes_into_vehicle(k("Rocket"), k("Car")));
+        assert!(!goes_into_vehicle(k("Bullet"), k("Tank")));
+        assert_eq!(INTO_VEHICLE_REACH, 2.0);
+    }
+
+    // The grenade's throw: 9 m/s at -45 degrees, 13 level, 16 at 45,
+    // eased between (360 code: smoothstep; a quarter of the way up from
+    // level it is 13.47, where the straight line read before gave 13.75).
     #[test]
     fn a_throw_is_faster_the_higher_she_aims() {
         let t = Throwable {
@@ -2043,12 +2437,19 @@ mod tests {
             throw_angle: 20.0,
             cook: true,
             detonator: None,
+            detonator_model: None,
             planted: None,
+            gravity_scale: DEFAULT_GRAVITY_SCALE,
         };
         assert_eq!(t.speed_at(-90.0), 9.0);
         assert_eq!(t.speed_at(0.0), 13.0);
+        assert!((t.speed_at(11.25) - (13.0 + 3.0 * 0.15625)).abs() < 1e-4);
         assert!((t.speed_at(22.5) - 14.5).abs() < 1e-4);
+        assert!((t.speed_at(-22.5) - 11.0).abs() < 1e-4);
         assert_eq!(t.speed_at(60.0), 16.0);
+        // Its pitch: the aim plus `ThrowAngle` (20), held to 90.
+        assert_eq!(t.launch_pitch(10.0), 30.0);
+        assert_eq!(t.launch_pitch(85.0), 90.0);
     }
 
     // `WeaponHint`'s names hash to the fields the database lists, in
@@ -2219,9 +2620,79 @@ mod tests {
         assert_eq!(g.rounds(3), 3);
     }
 
-    /// Share of rounds within 0.45 m of a mark `distance` ahead, by a
-    /// fixed xorshift, for `spread`.
-    fn hit_share(spread: SoldierSpread, distance: f32) -> f32 {
+    // 0x822BFAC0 / 0x822BFD90: how badly a soldier aims.
+    #[test]
+    fn a_soldiers_miss_grows_as_his_accuracy_lacks_and_her_back_is_turned() {
+        // Perfect, her facing him: no miss.
+        assert_eq!(AimWander::miss(1.0, 0.8, -1.0), (0.0, 0.0));
+        // A VZ soldier (0.4) with her side on: a = 0.42, k = 0.4.
+        let (s, k) = AimWander::miss(0.4, 0.8, 0.0);
+        assert!((k - 0.4).abs() < 1e-6);
+        assert!((s - (0.58 * 0.4 + 0.42)).abs() < 1e-6);
+        // Her back to him: the honourable miss by more.
+        assert!(AimWander::miss(0.4, 0.8, 1.0).0 > s);
+        assert_eq!(
+            AimWander::miss(0.4, 0.0, 1.0).0,
+            AimWander::miss(0.4, 0.0, -1.0).0
+        );
+    }
+
+    // 0x822BFCA8: the point he aims for.
+    #[test]
+    fn his_aim_point_is_picked_above_and_out_by_his_miss() {
+        let (s, k) = (0.652, 0.4);
+        // With both picks 0: straight up, out r / 2.4.
+        let g = AimWander::goal(s, k, 0.0, 0.0);
+        assert!(g[0].abs() < 1e-6);
+        assert!((g[1] - (14.0 * k + 1.0) * s / 2.4).abs() < 1e-5);
+        // A pick of 1 turns it 0.3 pi to the side, out further (the
+        // divisor falls with the sine).
+        let side = AimWander::goal(s, k, 1.0, 0.0);
+        let turn = side[0].atan2(side[1]).abs();
+        assert!((turn - 0.3 * std::f32::consts::PI).abs() < 1e-4, "{turn}");
+        assert!(side[0].hypot(side[1]) > g[1]);
+    }
+
+    // 0x822BFFC0: the spring, its 5 m/s, and the scale by range.
+    #[test]
+    fn his_aim_springs_to_the_point_then_picks_again() {
+        let mut w = AimWander::default();
+        let (s, k) = AimWander::miss(0.4, 0.8, 0.0);
+        let goal = AimWander::goal(s, k, 0.0, 0.0);
+        let mut picks = 0;
+        let dt = 1.0 / 30.0;
+        let mut fastest = 0.0f32;
+        let mut before = w.at;
+        for _ in 0..600 {
+            w.step(s, k, dt, || {
+                picks += 1;
+                0.0
+            });
+            let moved = (w.at[0] - before[0]).hypot(w.at[1] - before[1]) / dt;
+            fastest = fastest.max(moved);
+            before = w.at;
+            if picks > 2 {
+                break;
+            }
+        }
+        assert!(picks > 2, "reached its point and picked again");
+        assert!(fastest <= 5.0 + 1e-3, "{fastest}");
+        assert!(w.at[1] > 0.5 * goal[1]);
+        // Within 2 m none of it; at 21 m half; from 40 m all.
+        let w = AimWander {
+            at: [0.0, 1.0],
+            ..AimWander::default()
+        };
+        let her = Vec3::new(0.0, 1.0, 0.0);
+        assert_eq!(w.aim(Vec3::new(0.0, 1.0, -1.5), her), her);
+        let mid = w.aim(Vec3::new(0.0, 1.0, -21.0), her);
+        assert!((mid.y - 1.5).abs() < 1e-4, "{mid}");
+        let far = w.aim(Vec3::new(0.0, 1.0, -80.0), her);
+        assert!((far.y - 2.0).abs() < 1e-4, "{far}");
+    }
+
+    #[test]
+    fn normal_picks_are_normal() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut pick = || {
             seed ^= seed << 13;
@@ -2229,63 +2700,13 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
         };
-        let (n, at) = (20_000, Vec3::Z * distance);
-        let hits = (0..n)
-            .filter(|_| {
-                let dir = spread.stray(Vec3::Z, pick(), pick());
-                (dir * at.dot(dir)).distance(at) < 0.45
-            })
-            .count();
-        hits as f32 / n as f32
-    }
-
-    #[test]
-    fn soldiers_spread_by_their_guns_cone() {
-        let vz = SoldierSpread::VZ_ACCURACY;
-        // A perfect shot with the sniper rifle's 0.1 degrees still misses
-        // a little; the shotgun's 3.5 is wider than the carbine's 1.
-        let sniper = SoldierSpread::new(0.0, 1.0, 0.1);
-        assert!(sniper.up > 0.1f32.to_radians());
-        let (carbine, shotgun) = (
-            SoldierSpread::new(20.0, vz, 1.0),
-            SoldierSpread::new(20.0, vz, 3.5),
+        let n = 20_000;
+        let xs: Vec<f32> = (0..n).map(|_| normal_pick(&mut pick)).collect();
+        let mean = xs.iter().sum::<f32>() / n as f32;
+        let var = xs.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n as f32;
+        assert!(
+            mean.abs() < 0.03 && (var - 1.0).abs() < 0.05,
+            "{mean} {var}"
         );
-        assert!((shotgun.side - carbine.side - 2.5f32.to_radians()).abs() < 1e-6);
-        assert!((shotgun.up - carbine.up - 2.5f32.to_radians()).abs() < 1e-6);
-        // The miss is twice as wide sideways and grows with range.
-        let far = SoldierSpread::new(40.0, vz, 0.0);
-        assert!((far.side - 2.0 * far.up).abs() < 1e-6);
-        assert!(far.up > SoldierSpread::new(20.0, vz, 0.0).up);
-        // A negative cone counts as none.
-        assert_eq!(
-            SoldierSpread::new(20.0, vz, -1.0),
-            SoldierSpread::new(20.0, vz, 0.0)
-        );
-    }
-
-    #[test]
-    fn a_vz_soldiers_rifle_hits_at_20_m_as_before() {
-        // The old rule (0.1 rad up, 0.2 along the world's x and z, the
-        // same for every gun) hit 9.0% of his rounds at 20 m, over all
-        // headings (the soldierspread example). The fitted miss keeps his
-        // Assault Rifle (1.5 degrees) hitting as often.
-        let new = SoldierSpread::new(20.0, SoldierSpread::VZ_ACCURACY, 1.5);
-        let now = hit_share(new, 20.0);
-        assert!((now - 0.090).abs() < 0.01, "{now}");
-        // The machine pistols' 4 degrees hit less, the carbine's 1 more.
-        let vz = SoldierSpread::VZ_ACCURACY;
-        assert!(hit_share(SoldierSpread::new(10.0, vz, 4.0), 10.0) < 0.4);
-        assert!(hit_share(SoldierSpread::new(10.0, vz, 1.0), 10.0) > 0.74);
-    }
-
-    #[test]
-    fn a_stray_round_stays_within_the_widths() {
-        let s = SoldierSpread { side: 0.2, up: 0.1 };
-        let aim = Vec3::new(1.0, 0.0, 1.0).normalize();
-        let d = s.stray(aim, 0.5, -0.5);
-        let side = aim.cross(Vec3::Y).normalize();
-        assert!((d.dot(side) / d.dot(aim) - 0.1).abs() < 1e-5);
-        assert!((d.dot(Vec3::Y) / d.dot(aim) + 0.05).abs() < 1e-5);
-        assert!(s.stray(aim, 0.0, 0.0).distance(aim) < 1e-6);
     }
 }

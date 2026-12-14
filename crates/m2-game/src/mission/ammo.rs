@@ -147,7 +147,7 @@ impl Mission {
         let mut w = self.world.borrow_mut();
         for g in family(&w, guid) {
             if let Some(o) = w.objects.get_mut(&g) {
-                o.position = at;
+                *o.position = at;
             }
         }
     }

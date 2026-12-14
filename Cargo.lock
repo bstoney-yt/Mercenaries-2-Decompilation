@@ -2672,6 +2672,7 @@ dependencies = [
  "m2-engine",
  "m2-layout",
  "m2-math",
+ "m2-render",
  "miniz_oxide 0.9.1",
  "mlua",
  "thiserror 2.0.21",
@@ -2763,6 +2764,7 @@ dependencies = [
  "anyhow",
  "m2-assets",
  "m2-runsum",
+ "png",
  "serde",
  "serde_json",
 ]

@@ -40,7 +40,7 @@ and a feature counts as done when the scripts get what they ask for.
 | Hero upgrades and costumes (wardrobe at HQ) | partial | `Player.SetOutfit` and profile upgrade fields read (`game.rs`, `mission.rs`); per-upgrade stat effects not audited |
 | Walk, run, sprint, crouch, jump | partial | Speeds fitted to clips, instant starts and stops, full air control: GAPS M1, M2, A5 |
 | Animation transitions and layering | partial | Blend times from the 360 (`blend.rs`), state table read (`human_states.rs`); time scale, partition mask and gait selection still ours: GAPS A2 to A4 |
-| Swimming | partial | Runs; depths, speeds and stroke rate invented: GAPS M4 |
+| Swimming | partial | In, float and out by the 360 swim state for her and people (`player.rs`, `npc.rs`); the drawn float depth, the stroke rate when still and the swimmers' way ashore invented: GAPS M4 |
 | Ladders | done | `ladders.rs`, `m2-engine/ladder.rs` |
 | Third-person camera on foot | partial | Distances invented (GAPS M3); pad turn curve differs (#690, #692) |
 | Health, regeneration, survival mode under 10 health | done | #695 merged |
@@ -50,7 +50,8 @@ and a feature counts as done when the scripts get what they ask for.
 | Melee, including bashing | partial | Shove strength and blow size invented (#698) |
 | Grappling hook (helicopter hijack) | done | `grapple.rs` |
 | Binoculars | partial | Camera from the 360 in open #724 |
-| Parachute | unknown | No code; check whether the game has one before treating it as missing |
+| Parachute (player) | not in the original | No player parachute in the scripts or templates (2026-11-27 search of vz.wad); the `ParachuteA` template and its model are the paratroopers' chute |
+| Paratroopers' parachute | not in the original | The shipped game never drops paratroopers in normal play (no script spawns them or the paradrop plane; the placed paradrop locations name a template that does not exist), and the data has no chute model. The port runs the paradrop scripts when asked (#618) |
 
 ## Weapons and support
 
@@ -58,13 +59,13 @@ and a feature counts as done when the scripts get what they ask for.
 |---|---|---|
 | Rifles, launchers, grenades, C4, mines | done | `combat.rs`, `mines.rs` (#634) |
 | Ammunition pickups and munitions laptops | done | #660, #755 |
-| Homing missiles and locks | partial | Lock shape and proximity burst invented (#698) |
+| Homing missiles and locks | partial | The lock, its cone and score, soldiers' locks on her vehicle (an AI's named target and 60 degree cone), the missile's steering and the warnings are the 360's (`homing.rs`); the known-bugs note that soldiers never lock is out of date. The cone measures her vehicle to its box in #820. Still invented: which target point the distance is taken to, the line of sight, and the warning cues |
 | Mounted guns and vehicle gunner seats | partial | Seat cameras in open #705, #713, #718 |
 | Projectile flight (gravity, noise) | partial | Gravity merged (#714, #715); FlightNoise in open #719; guidance law: GAPS P6 |
 | Explosions: damage, push, rays | partial | Push on vehicles from the 360 (#728, #768); rays for all targets in open #758, #761 |
 | Support menu: buy in shops, call in with designators | done | `support.rs`, `--shop-check` covers the whole catalogue |
 | Air strikes, satellite bomb, bunker buster | done | `strikes.rs`, `m2-game/airstrike.rs` |
-| Helicopter deliveries (crates, vehicles) | partial | Flight path, heights and hover time invented (`flights.rs`) |
+| Helicopter deliveries (crates, vehicles) | done | The flight is the 360's AI pilot task `HeliDeliver` (`heli_pilot.rs`), bringing its load over the point; a vehicle or a crate hangs on the helicopter's own winch cable as a body of its own and is let go by it (`winches.rs`, `flights.rs`); a crate falls as a body and stands where it comes to rest. Before the helicopter's model loads, the load hangs rigidly under the hook |
 | Air defenses (SAM, AA) blocking support | done | Markers and script rules run (AllCon003, #688) |
 
 ## Vehicles
@@ -72,7 +73,7 @@ and a feature counts as done when the scripts get what they ask for.
 | Feature | Status | Evidence and what is left |
 |---|---|---|
 | Cars, trucks, jeeps: driving | partial | Tyres, springs, coast from the 360; engine, gears and parts of the response still on Rapier's controller with invented shapes: GAPS P1 |
-| Tanks | partial | Track drive and braking invented (`physics.rs`) |
+| Tanks | partial | Drive, tracks, steering and braking from the 360 (`_TankPhysics`, step 0x821A49E8, `drive_tracks`) for every shipped tank and tracked APC; the invented track model is only a fallback for a template without `_TankPhysics` (of the tank and APC models, only `AMX30_RUIN`, a wreck with no vehicle tuning at all, has none) |
 | Motorbikes | partial | Balance from the 360; fallback invented |
 | Boats | partial | Float and boat sim from the 360; wreck buoyancy invented |
 | Helicopters (player-flown) | partial | `_HelicopterPhysics` step from the 360; cameras in open #706, #711 |
@@ -80,7 +81,7 @@ and a feature counts as done when the scripts get what they ask for.
 | Vehicle disguise | partial | Rules on main; how fast it drops and recovers invented (#698) |
 | Vehicle damage, wrecks, sinking | done | #667, #673 |
 | Crash damage to parts | partial | Tier 3 item R31 |
-| Car radio music | unknown | Outpost radios play (`music_source.rs`); in-car radio not checked |
+| Radios (HQ, outposts, PMC radio) | done | Placed music sources play their script-filled playlists (`music_source.rs`; the PMC HQ radio is `MrxMusic.SetPmcRadio` filling `mu_src_radio`). No in-vehicle radio exists in the scripts |
 
 ## Factions and relations
 
@@ -99,12 +100,12 @@ and a feature counts as done when the scripts get what they ask for.
 | Feature | Status | Evidence and what is left |
 |---|---|---|
 | Cash and fuel, pickups, payouts | done | Pickups in play; kept in the save |
-| Penalty for killing civilians | unknown | Scripts' rule; not checked |
+| Penalty for killing civilians | done in code | The faction manager charges it on `Event.ObjectDeath` "civ && human" when her character is the killer (`ResolveCivCasualty`, `ChargeCivCasualty`); the port passes her as the killer (`Mission::kill_by`). Not yet seen in a recorded run |
 | Faction shops, stock growing with contracts | done | `--shop-check` |
 | PMC HQ and its moves | partial | PMC HQ proven; HQ moves only reached with `--skip-to` (BETA_ROADMAP R11) |
 | Recruits: Ewan (pilot), Eva (mechanic), Misha (jet pilot) | partial | Recruit contracts run; MecCon001 and JetCon001 fail in the nightly |
 | Ewan: fly her out, pick-ups at captured outposts | partial | Pause menu's fly-out wired; outpost pick-ups not checked |
-| Spare parts for Eva | unknown | A guide lists 100 to collect; no code reference; check the scripts |
+| Spare parts (job PmcJob001) | partial | The scripts' collection job: 100 objects labelled `SpareParts`, collected by proximity (`MrxTaskJobCollectType`, `m2_game::jobs`); not yet completed in a recorded run |
 
 ## Story and side content
 
@@ -113,7 +114,7 @@ and a feature counts as done when the scripts get what they ask for.
 | 52 story contracts | partial | Nightly 2026-11-26: 18 run, 3 pass (VzaCon001, PmcCon002, OilCon003); most failures are the test bot stuck, not yet split into bot or game faults |
 | Story played through without developer skip | missing | Never attempted (BETA_READINESS E6) |
 | Acts, map opening up, consequences | partial | Scripts run; act changes not proven in one save |
-| Ending: final contract, movie, credits | unknown | Never reached |
+| Ending: final contract, movie, credits | partial | The scripts' own flow (`WifMissionFlow`): the cinematic, then the `credits` Flash movie until it sends `creditsEnd`, then back to the front end (`Net.QuitGame`). The port runs the scripts and plays both movies, but the sequence has never been reached in a run |
 | Outposts: take them, troops flown in | partial | Scripts and test-bot support exist; not counted |
 | HVTs: verify (photo) or capture (stow and extract) | partial | Verify photo and StowHVT action exist; capture flight not checked |
 | Additional targets: buildings and billboards | partial | `m2-game/jobs.rs` handles bounty and collection jobs |

@@ -104,6 +104,9 @@ m2-alpha [options]
                          (default 3), logging each second where she is, how
                          deep the sea is over her feet and whether she swims
                          (walk lines)
+  --swim-ashore <s>      with --gait on the island: once she has swum this
+                         long, she turns each second for the nearest shore
+                         she can stand on (swim-ashore lines)
   --npc-swim <metres>    with --gait on the island: put the nearest soldier
                          this far ahead of her in the water at the start,
                          logging each second whether he swims (npc-swim
@@ -111,6 +114,10 @@ m2-alpha [options]
   --config <file>        settings file (default m2-alpha.toml)
   --size <w>x<h>         window size
   --vsync on|off
+  --gpu <n|name>         draw with this GPU: n counts the cards in PCI bus
+                         order (nvidia-smi's numbers), a name matches part
+                         of the card's name (else M2_GPU, else wgpu's
+                         pick); the card used is logged as a gpu: line
   --display windowed|borderless|exclusive
                          how the window is shown ([window] mode): a window
                          of --size; fullscreen at the monitor's own mode;
@@ -128,6 +135,9 @@ m2-alpha [options]
                          nearest parked vehicle and drive it forward first
                          (backing out first if it is boxed in, steering
                          round what it meets)
+  --drive-reverse        as --drive, but back up flat out until the speed
+                         levels off (at most 30 s) instead, logging where
+                         (drive: reverse levels off) and the fastest
   --jump                 with --screenshot on the island: jump just before
                          the picture
   --throw                with --screenshot on the island: throw a grenade
@@ -235,7 +245,7 @@ m2-alpha [options]
                          FAIL
   --pda                  with --screenshot: the picture with her PDA open
   --binoculars <zoom>    with --screenshot: the picture through her
-                         binoculars at zoom 1..7, their screen up
+                         binoculars at zoom 2..7, their screen up
   --pda-click <x,y>      a left click there (screen pixels) among the
                          --pda-keys typed into the pause menu
   --pause                with --screenshot: the picture with the game's
@@ -249,6 +259,16 @@ m2-alpha [options]
                          stands hit (unseen walls, steps in the ground)
   --wreck                with --drive: wreck the vehicle at speed at the
                          end and log how it comes to rest
+  --ragdoll-check        offscreen, no world: the ragdoll (limp body) camera
+                         driven by a scripted look; ragdoll-check: PASS or
+  --binocular-check      offscreen, no world: the binoculars' camera driven by
+                         a scripted look and zoom; binocular-check: PASS or
+                         FAIL lines and a RESULT line (exit 1 on a failure)
+  --camera-check <kind>  offscreen, no world: the pad's cameras driven by a
+                         scripted right stick against the game's records,
+                         camera-check: PASS/FAIL lines and a RESULT line
+                         (exit 1 on a failure); kinds: tank, turret, heli,
+                         heli-follow, turret-limits, gunner
   --seat-check           with --screenshot (no --drive needed): park a
                          --vehicle (default M151) with a gunner's own
                          entrance near her if none is (trying its models one
@@ -487,7 +507,7 @@ hold F (or the middle button) to sound the horn.
 Fighting (mouse captured): left button fires, Tab or the wheel switches
 weapon, R reloads, right button or G throws a grenade, V picks the next
 explosive, F or the middle button bashes (a supply crate breaks open),
-X sets off C4, Y moves to the next seat. 4 or Right (the view switch) does
+X sets off C4, Y in a vehicle shows the HUD's counters. 4 or Right (the view switch) does
 nothing yet.
 Support: 1 or Up (and 2 or Down) opens the support menu and moves its
 line, and E takes up the item's designator and looks through the
