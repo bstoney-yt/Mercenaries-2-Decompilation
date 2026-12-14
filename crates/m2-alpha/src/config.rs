@@ -38,6 +38,9 @@ pub struct EnhancedConfig {
     /// 2026-11-14), though the 360's cue is authored that quiet on
     /// throttle, so the default is [`SEMI_ENGINE_GAIN`].
     pub semi_engine_gain: f32,
+    /// Photo mode on F10 ([`crate::photo`]; not the game's: the 360 has
+    /// none). Off by default.
+    pub photo_mode: bool,
 }
 
 /// [`EnhancedConfig::semi_engine_gain`]'s default: the owner's twice as
@@ -50,6 +53,7 @@ impl Default for EnhancedConfig {
             smarter_ai: Default::default(),
             shop: ShopCheat::default(),
             semi_engine_gain: SEMI_ENGINE_GAIN,
+            photo_mode: false,
         }
     }
 }
@@ -104,6 +108,10 @@ pub struct GameOptions {
     /// keeps it (a byte of its profile, `+0x7C`): the next hint shown is
     /// this one ([`crate::loading`]).
     pub loading_hint: u8,
+    /// Prompts name the keys in place of the game's pictures (the pause
+    /// menu's Key Names row, our addition: [`crate::prompt_row`]). Off,
+    /// as the game draws them.
+    pub key_prompts: bool,
 }
 
 impl Default for GameOptions {
@@ -129,6 +137,7 @@ impl Default for GameOptions {
             video_detail: crate::pause::DETAIL,
             advanced_video: crate::pause::ADVANCED,
             loading_hint: 0,
+            key_prompts: false,
         }
     }
 }
@@ -343,6 +352,7 @@ impl Config {
             pad_table: crate::padtable::PadTable::from_names(&o.pad_buttons),
             detail: o.video_detail,
             advanced: o.advanced_video,
+            key_prompts: o.key_prompts,
             ..crate::pause::Settings::default()
         }
     }
@@ -364,6 +374,7 @@ impl Config {
         o.dialog_volume = s.dialog;
         o.video_detail = s.detail;
         o.advanced_video = s.advanced;
+        o.key_prompts = s.key_prompts;
         self.camera.invert_y = s.invert_mouse;
         self.camera.mouse_sensitivity = crate::pause::mouse_radians(s.mouse);
         self.window.vsync = s.vsync;
@@ -562,6 +573,17 @@ semi_engine_gain = 1.0
         );
         assert_eq!((again.detail, again.advanced[7]), (1.0, 0.0));
         assert!((again.mouse - s.mouse).abs() <= 1.0);
+    }
+
+    #[test]
+    fn prompts_are_the_games_pictures_until_key_names_are_picked() {
+        let mut config = Config::default();
+        assert!(!config.options.key_prompts && !config.menu_settings().key_prompts);
+        let mut s = config.menu_settings();
+        s.key_prompts = true;
+        config.keep_menu_settings(&s);
+        let back: Config = toml::from_str(&config.to_toml()).unwrap();
+        assert!(back.menu_settings().key_prompts);
     }
 
     #[test]
