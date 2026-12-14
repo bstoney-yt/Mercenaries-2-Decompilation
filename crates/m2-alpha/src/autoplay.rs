@@ -3589,9 +3589,15 @@ impl Autoplay {
         // To drive, but seated elsewhere with nobody at the wheel (the
         // sweep's GurCon003: a Piranha passenger, the race lost standing
         // still): out, to try its way in at the wheel again.
+        // Not while the game is putting her up onto its deck from a
+        // boarding entrance's seat (`Game::onto_deck`, 0x822A0C30), from
+        // where she walks to the wheel: getting out then took the seat's
+        // exit into the water by the bow instead (the GurCon003
+        // diagnostic on c04cf8f9, three times in 45 s).
         if self.wrong_seats < WRONG_SEATS
             && speed.abs() < 1.0
             && wrong_seat(game, i)
+            && game.onto_deck.is_none_or(|(j, _)| j != i)
             && self.may_get_out(game, i)
         {
             self.wrong_seats += 1;
