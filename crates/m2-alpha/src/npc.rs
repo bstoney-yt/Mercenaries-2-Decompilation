@@ -6581,6 +6581,9 @@ pub struct People {
     /// game; each person is in her view when they lie within 90 degrees
     /// of the heading, seen from above (0x822EC720). `None`: everyone is.
     pub camera: Option<(Vec3, Vec3)>,
+    /// Riders killed aboard, set out at their seat's exit: they come into
+    /// play there dead ([`People::killed_at_exit`]).
+    dead_in: HashSet<u32>,
     /// Those aboard who came at her horn, to man her vehicle's guns
     /// ([`People::man_guns`]).
     gunners: HashSet<u32>,
@@ -10477,6 +10480,19 @@ impl People {
         }
     }
 
+    /// A rider aboard, set out at their seat's exit ([`People::set_out`])
+    /// as they were killed in it, comes into play there dead: their body.
+    /// From the 360 code: the rider death handler (0x822A5D98) pulls a
+    /// seated rider out at the exit (0x822A1280, place 1) before the
+    /// kill. Whether they were set out.
+    pub fn killed_at_exit(&mut self, entity: u32) -> bool {
+        let out = self.moved.contains_key(&entity) && !self.aboard.contains(&entity);
+        if out {
+            self.dead_in.insert(entity);
+        }
+        out
+    }
+
     /// The scripts killed the soldier of spawn `entity` (or took it away,
     /// `gone`): dead where they stand, or not there at all. Either way they
     /// don't come back.
@@ -11352,6 +11368,11 @@ impl People {
                     .map_or(m2_engine::physics::GRAVITY, |m| m.gravity);
                 npc.dropped = true;
                 npc.character.gravity = m2_engine::on_foot::scaled_gravity(gravity, scale);
+            }
+            // Killed in their seat: their body lies at the exit.
+            if self.dead_in.remove(&s.entity) {
+                npc.hurt(f32::INFINITY, Vec3::ZERO);
+                eprintln!("people: {:08x} comes in dead at {at:.1}", s.entity);
             }
             self.tell(s, &npc);
             self.npcs.push(npc);
@@ -16270,6 +16291,16 @@ pub(crate) mod tests {
         assert!(!people.aboard.contains(&9));
         assert!(people.killed.contains(&9));
         assert!(!people.set_out(9, exit, false));
+
+        // Killed aboard but set out at the exit first (0x822A1280 before
+        // the kill): they come into play there, dead.
+        people.scripted_spawn(made(11), None);
+        assert!(people.seat_made(11));
+        assert!(!people.killed_at_exit(11), "still aboard");
+        assert!(people.set_out(11, exit, false));
+        assert!(people.killed_at_exit(11));
+        assert!(people.dead_in.contains(&11));
+        assert!(!people.killed.contains(&11), "they come in, as a body");
     }
 
     // `Object.Remove` of a person the scripts made (the paratrooper
