@@ -138,6 +138,67 @@ pub fn physical_links(layer: &m2_assets::layer::Layer<'_>) -> Vec<(u32, (u32, u3
         .collect()
 }
 
+/// The layer's `SquadUnitLink` records: (unit, squad).
+///
+/// From the 360 code: the component's records carry one extra word (its
+/// `info` flag bit 0), which its loader (0x823A1918) reads and enters in
+/// the squad link table 0x8365269C as the other end of a link the entity
+/// owns. A unit's link names its squad: `Ai.Squad`'s `AddUnit`
+/// (0x82313C30) drops the unit's own links and enters one owned by the
+/// unit naming the squad, and a squad's members are the links naming it
+/// (0x822405A8, `GetUnits`). From samples: 57 records in two layers, each
+/// a placed soldier naming a squad entity (`oc001.obj1.vzsquad1`).
+pub fn squad_unit_links(layer: &m2_assets::layer::Layer<'_>) -> Vec<(u32, u32)> {
+    let Some(records) = layer.component("SquadUnitLink").and_then(|c| c.records()) else {
+        return Vec::new();
+    };
+    records
+        .into_iter()
+        .filter_map(|(unit, r)| {
+            let squad = u32::from_le_bytes(r.get(0..4)?.try_into().ok()?);
+            (squad != 0).then_some((unit, squad))
+        })
+        .collect()
+}
+
+/// The child templates a template's own `PhysicalLink` records name, by
+/// the parent template's name in lower case: (link name hash, child
+/// template name). `ammo_designator_beacon` (the Beacon Designator's
+/// thrown ammo) names `ammo_designator_beacon_light`, which carries the
+/// `beacon` script.
+///
+/// From the 360 code: spawning a template (0x82409AA8) takes the next
+/// guid and instances it (0x82408C30). The instancing walks the
+/// template's records in store 0x83653EC0 and, for each whose first word
+/// is a template id (high bit set), spawns that template the same way
+/// (0x82409AA8) and links it to the new object: one entry in store
+/// 0x83656100 and one in the link table 0x83656008, keyed by the parent
+/// with the child as second key and the record's second word as the
+/// entry's. That 0x83653EC0 holds the template database's `PhysicalLink`
+/// records is from samples: they have the same layout (child +0, name
+/// +4) as the layers' (store 0x8365136C, read the same way into the
+/// same table), and the beacon's names a template there.
+pub fn template_children(
+    db: &m2_assets::layer::Layer<'_>,
+) -> std::collections::HashMap<String, Vec<(u32, String)>> {
+    let names = db.names();
+    let mut out: std::collections::HashMap<String, Vec<(u32, String)>> =
+        std::collections::HashMap::new();
+    for (parent, (key, child)) in physical_links(db) {
+        // Only a template id is spawned (the 360's sign test).
+        if child & 0x8000_0000 == 0 {
+            continue;
+        }
+        let (Some(p), Some(c)) = (names.get(&parent), names.get(&child)) else {
+            continue;
+        };
+        out.entry(p.to_ascii_lowercase())
+            .or_default()
+            .push((key, (*c).to_owned()));
+    }
+    out
+}
+
 pub(crate) fn install(
     lib: &dyn Fn(&str) -> mlua::Result<Table>,
     add: &dyn Fn(&Table, &str, Handler) -> mlua::Result<()>,
@@ -233,6 +294,7 @@ mod tests {
             name: name.into(),
             at: [0.0; 3],
             yaw: 0.0,
+            rotation: [0.0, 0.0, 0.0, 1.0],
             region: None,
             labels: Vec::new(),
             script: None,
@@ -243,6 +305,7 @@ mod tests {
             crew: Vec::new(),
             alarm: false,
             association: None,
+            skirmish: None,
         };
         let snap = |n: &str| m2_assets::name_hash(n);
         let mut data = GameData::default();
@@ -263,8 +326,15 @@ mod tests {
                 entity(0x0010_ea86, "PmcCon002_OilrigB"),
             ],
         );
+        // The rig is in a squad (not authored: the test's own).
+        data.squad_links.insert(rig, 0x0010_ea85);
         let mut m = Mission::new(data, "Jennifer", [0.0; 3]).unwrap();
         assert_eq!(m.preload("pmccon002"), ["pmccon002"]);
+        assert_eq!(
+            m.world().borrow().squad_units.get(&rig),
+            Some(&0x0010_ea85),
+            "its squad link is entered as it is placed"
+        );
         m.tick(0.1);
         let found: bool = m
             .lua()

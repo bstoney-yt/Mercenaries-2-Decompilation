@@ -82,6 +82,15 @@ pub struct Held {
     /// each way from her facing: the clip and when in it the grenade
     /// leaves her hand ([`throw_clip`]).
     pub throws: HashMap<(bool, ThrowWay), (usize, f32)>,
+    /// Setting off her placed C4 with it held: the clip of the `Upright`
+    /// detonate action ([`table::DETONATE_ACTION`]) with the `C4
+    /// Detonator` in use.
+    pub detonate: Option<usize>,
+    /// Taking a grenade in hand and holding it ready with it held: the
+    /// `GrabGrenade` and `HoldGrenade` actions' clips with a grenade in
+    /// use, `Upright` (0) and `Crouched` (1).
+    pub grab: [Option<usize>; 2],
+    pub hold: [Option<usize>; 2],
     /// Crouched and aiming ([`m2_engine::on_foot::CROUCH_HOLD`]): each
     /// gait's clip, walking forwards (false) or backwards (true), from
     /// the on-foot table's `Crouch_Aim_*` handles ([`CROUCH_HANDLES`]).
@@ -107,6 +116,10 @@ pub struct Held {
     /// [`m2_engine::stagger::Direction`]: the `Upright` `StaggerShort`,
     /// `StaggerInPlace` and `StaggerLong` rows of each `DamageDirection`.
     pub staggers: [[Option<usize>; 4]; 3],
+    /// Whether each stagger's row is `Driven` (its clip moving her): the
+    /// `StaggerLong` rows are, `gravity`
+    /// ([`m2_assets::animation_table::action_driven_hurt`]).
+    pub staggers_driven: [[table::Driven; 4]; 3],
 }
 
 /// The upright locomotion node's second idle: entry 12 of its handle
@@ -159,9 +172,32 @@ pub struct Moves {
     /// `RunStop`: the slide to a stop after a run, the whole body
     /// ([`m2_engine::on_foot::RunStop`]).
     pub run_stop: Option<usize>,
+    /// `KnockDown`: the fall into a knockdown, whose end leads to
+    /// `KnockedDown` `Idle` ([`crate::combat::KnockedHer::entering`]).
+    pub knockdown: Option<usize>,
     /// Carrying someone: standing, walking and running, the `Carrying`
     /// locomotion node's gaits ([`hero_action::CARRY_GAITS`]).
     pub carrying: [Option<usize>; 3],
+    /// The grapple's aim clips ([`m2_engine::grapple_aim`]), sets A and
+    /// B: the three held clips and the difference clip, as the table
+    /// gives them for the sets' handles.
+    pub grapple: [Option<[usize; 4]>; 2],
+    /// How her `Upright` `MeleeBash` lies over her legs: the row's
+    /// `ActionMask` over its `LocomotionMask` ([`table::action_masks`]);
+    /// `None` for a whole-body row or a rig without the partitions.
+    pub bash_layers: Option<std::sync::Arc<m2_engine::partition::Layering>>,
+    /// How the detonate action lies over her legs (its `Upright` row:
+    /// `UpperBody` over 0x7467CD6E, [`table::action_masks_of`]).
+    pub detonate_layers: Option<std::sync::Arc<m2_engine::partition::Layering>>,
+    /// How the grab and the hold lie over her legs (their `Upright` rows:
+    /// `UpperBody` over 0x7467CD6E).
+    pub grab_layers: Option<std::sync::Arc<m2_engine::partition::Layering>>,
+    /// `Carrying` `Pickup` and `Drop`: lifting someone onto her shoulder
+    /// and putting them down. Both rows are `Driven` `true`
+    /// ([`m2_assets::animation_table::action_driven`]): the clip's root
+    /// moves her ([`crate::player::Player::start_driven`]).
+    pub carry_pickup: Option<usize>,
+    pub carry_drop: Option<usize>,
     /// The human state table, if the archive has it: which stance and
     /// action each message leads to ([`m2_engine::human_state`]).
     pub states: Option<std::sync::Arc<m2_assets::human_states::HumanStates>>,
@@ -304,6 +340,9 @@ pub fn slot_clip(
     }
 }
 
+/// `C4 Detonator`: the item in use in the detonate action's clip rows.
+const C4_DETONATOR: u32 = 0xa5f4_bc6c;
+
 /// The clip `who` throws a grenade with, holding `class`: the throw's
 /// action and way ([`hero_action`]) through both tables, with a grenade
 /// in use.
@@ -344,6 +383,22 @@ pub fn resolve(
             .position(|c| c.hash == hash && !rig.foreign.contains(&hash))
     };
     let fits = |c: u32| index(c).is_some();
+    let stance_handle = |stance: &str, action: u32| {
+        actions.lookup(
+            &[
+                ("Stance", Some(m2_assets::name_hash(stance))),
+                ("Action", Some(action)),
+                ("AimState", None),
+                ("Tandem", None),
+                ("Seat", None),
+                ("Target", None),
+                ("ActionDirection", None),
+                ("DamageDirection", None),
+            ],
+            "AnimationHandles",
+        )
+    };
+    let detonate_handle = stance_handle("Upright", table::DETONATE_ACTION);
     let by_action = |action: &str, class: u32| {
         let h = table::action_handle(actions, "Upright", action)?;
         let p = table::handle_clip(t, h, who, class, fits)?;
@@ -469,9 +524,31 @@ pub fn resolve(
                 index(p.clip)
             })
         });
+        let grenade_clip = |stance: &str, action: u32| {
+            let h = stance_handle(stance, action)?;
+            let p = table::handle_clip_using(t, h, who, class, table::GRENADE, fits)?;
+            index(p.clip)
+        };
+        let (grab, hold) = (
+            ["Upright", "Crouched"].map(|st| grenade_clip(st, table::GRAB_GRENADE)),
+            ["Upright", "Crouched"].map(|st| grenade_clip(st, table::HOLD_GRENADE)),
+        );
+        let detonate = detonate_handle.and_then(|h| {
+            let p =
+                table::handle_clip_in_use(t, h, who, class, (table::GRENADE, C4_DETONATOR), fits)?;
+            index(p.clip)
+        });
+        let staggers_driven = m2_engine::stagger::Stagger::ALL.map(|s| {
+            m2_engine::stagger::Direction::ALL
+                .map(|d| table::action_driven_hurt(actions, "Upright", s.name(), Some(d.hash())))
+        });
         held.push(Held {
+            grab,
+            hold,
+            detonate,
             windup,
             staggers,
+            staggers_driven,
             settled: by_handle(SETTLED_HANDLE),
             fidget: by_handle(m2_assets::name_hash(FIDGET_HANDLE)),
             sweeps,
@@ -493,17 +570,61 @@ pub fn resolve(
             .map(|i| by_action(i.name(), table::RIFLE)),
         pickup: by_action("PickupWeapon", table::RIFLE),
         run_stop: by_action(m2_engine::on_foot::RUN_STOP_ACTION, table::RIFLE),
+        // `KnockDown` has no row of its own: it plays the stand-in
+        // (0.3 s), whose end completes it (82801650, 82420A00).
+        knockdown: table::action_handle(actions, "Upright", "KnockDown")
+            .and_then(|h| table::handle_clip_or_stand_in(t, h, who, table::RIFLE, fits))
+            .and_then(|p| index(p.clip)),
         // The carry's rows name no class and no one.
         carrying: hero_action::CARRY_GAITS.map(|h| {
             let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
             index(p.clip)
         }),
+        grapple: [0, 2].map(|state| {
+            let set = m2_engine::grapple_aim::clip_set(state);
+            let clip = |h: u32| {
+                let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
+                index(p.clip)
+            };
+            let [a, b, c] = set.blended.map(clip);
+            Some([a?, b?, c?, clip(set.difference)?])
+        }),
+        grab_layers: table::action_masks_of(
+            actions,
+            m2_assets::name_hash("Upright"),
+            table::GRAB_GRENADE,
+        )
+        .filter(|&(a, _)| a != m2_engine::partition::FULL_BODY)
+        .and_then(|(a, l)| m2_engine::partition::Layering::new(&rig.skeleton, a, l, false))
+        .map(std::sync::Arc::new),
+        detonate_layers: table::action_masks_of(
+            actions,
+            m2_assets::name_hash("Upright"),
+            table::DETONATE_ACTION,
+        )
+        .filter(|&(a, _)| a != m2_engine::partition::FULL_BODY)
+        .and_then(|(a, l)| m2_engine::partition::Layering::new(&rig.skeleton, a, l, false))
+        .map(std::sync::Arc::new),
+        bash_layers: table::action_masks(actions, "Upright", "MeleeBash")
+            .filter(|&(a, _)| a != m2_engine::partition::FULL_BODY)
+            .and_then(|(a, l)| {
+                let driven =
+                    table::action_driven(actions, "Upright", "MeleeBash") != table::Driven::No;
+                m2_engine::partition::Layering::new(&rig.skeleton, a, l, driven)
+            })
+            .map(std::sync::Arc::new),
+        carry_pickup: table::action_handle(actions, "Carrying", "Pickup")
+            .and_then(|h| table::handle_clip(t, h, who, table::RIFLE, fits))
+            .and_then(|p| index(p.clip)),
+        carry_drop: table::action_handle(actions, "Carrying", "Drop")
+            .and_then(|h| table::handle_clip(t, h, who, table::RIFLE, fits))
+            .and_then(|p| index(p.clip)),
         states: None,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Every slot the 360 code names an action for is one of the fight
@@ -520,7 +641,7 @@ mod tests {
         }
     }
 
-    fn moves() -> Moves {
+    pub(crate) fn moves() -> Moves {
         let pistol = m2_assets::name_hash("pistol");
         let rifle = Held {
             class: table::RIFLE,
@@ -544,7 +665,14 @@ mod tests {
             fall_impacts: [None, None],
             pickup: Some(9),
             run_stop: None,
+            knockdown: None,
             carrying: [Some(20), Some(21), Some(22)],
+            grapple: [None, None],
+            bash_layers: None,
+            detonate_layers: None,
+            grab_layers: None,
+            carry_pickup: None,
+            carry_drop: None,
             states: None,
         }
     }

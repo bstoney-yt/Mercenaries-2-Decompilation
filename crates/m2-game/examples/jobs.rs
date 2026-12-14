@@ -144,7 +144,7 @@ fn run() -> Result<()> {
             .map_or_else(String::new, |o| o.name.clone());
         let was = read(&m, &job);
         let (c0, _) = m.resources();
-        let at = m.world().borrow().objects.get(&g).map(|o| o.position);
+        let at = m.world().borrow().objects.get(&g).map(|o| *o.position);
         if let Some(at) = at {
             m.put_player(at);
         }

@@ -77,8 +77,11 @@ pub struct HudInfo {
     pub crosshair: Option<Vec3>,
     /// A vehicle in reach to get into.
     pub can_enter: Option<String>,
-    /// Shown while the island or its people are still loading.
-    pub loading: Option<String>,
+    /// The island, its vehicles and people, or her arrival are still
+    /// loading: the game's loading screen is wanted ([`crate::loading`]).
+    /// Nothing of ours is written over the world for it: the game shows
+    /// only its loading screen.
+    pub loading: bool,
     /// The mission's objectives and markers (`--mission`).
     pub mission: Option<MissionView>,
     /// World to clip, for placing markers.
@@ -97,6 +100,14 @@ pub struct HudInfo {
     pub pickups: Vec<PickupMarker>,
     /// The markers over the vehicles' entrances near her, on foot.
     pub entrance_markers: Vec<crate::entrance_marker::EntranceMarker>,
+    /// Where she is: the blips nearest her are drawn of each group
+    /// ([`crate::blip::within_limit`]; the 360 measures from the player's
+    /// character, 0x82377B08).
+    pub her_at: Option<Vec3>,
+    /// Her binoculars are up: the HUD's second view of its settings
+    /// (pickups' and entrances' markers to 100 m; from the 360 code, the
+    /// binocular camera is kind 4, 0x820EC8D8).
+    pub binoculars: bool,
 }
 
 /// What the pause menu asked for.
@@ -123,6 +134,11 @@ const HINT_TIME: f64 = 12.0;
 /// The HUD and menu.
 pub struct Hud {
     pub ctx: egui::Context,
+    /// The loading screens' hint counter is the profile's (the playing
+    /// app; harnesses neither read nor write it).
+    pub profile: bool,
+    /// The loading screen took the profile's hint counter up.
+    hint_taken: bool,
     renderer: Option<Renderer>,
     /// Textures handed to the renderer and not freed (for `M2_PAINT_LOG`).
     uploaded: std::collections::HashSet<egui::TextureId>,
@@ -136,6 +152,9 @@ pub struct Hud {
     pub game: Option<GameHud>,
     /// The game's loading screen, if `Loading.wad` reads.
     pub loading: Option<crate::loading::LoadingScreen>,
+    /// The new game's cover is up ([`crate::cover`]): black over the
+    /// whole frame, under the loading screen, so no world shows.
+    pub blackout: bool,
     /// Each frame waits for the game's HUD to draw it (play run offscreen,
     /// faster than the HUD's scripts would keep up with).
     pub wait: bool,
@@ -151,6 +170,9 @@ pub struct Hud {
     pub pause_captured: Vec<crate::input::Control>,
     /// The pad, for the pause menu's joystick screen.
     pub pause_pad: crate::pause::PadReport,
+    /// Shift was held at the last frame fed to the HUD's movies
+    /// ([`crate::gamehud::shift_edge`]).
+    shift: bool,
 }
 
 impl std::fmt::Debug for Hud {
@@ -189,11 +211,15 @@ impl Hud {
             frame: None,
             game: None,
             loading: None,
+            blackout: false,
             wait: false,
+            profile: false,
+            hint_taken: false,
             dev: true,
             pause_settings: crate::pause::Settings::default(),
             pause_captured: Vec::new(),
             pause_pad: crate::pause::PadReport::default(),
+            shift: false,
         }
     }
 
@@ -268,6 +294,19 @@ impl Hud {
                     _ => None,
                 })
                 .collect();
+            // Shift comes only as a modifier change, never a key event.
+            // Focus lost lets it go (egui-winit clears its modifiers then
+            // without a change event).
+            for e in &input.events {
+                let now = match e {
+                    egui::Event::ModifiersChanged(m) => m.shift,
+                    egui::Event::WindowFocused(false) => false,
+                    _ => continue,
+                };
+                state
+                    .keys
+                    .extend(crate::gamehud::shift_edge(&mut self.shift, now));
+            }
         }
         if self.wait {
             game.update_and_wait(&self.ctx, state, Duration::from_secs(10));
@@ -406,15 +445,33 @@ impl Hud {
         // scripts' fades to black.
         let mut loading = self.loading.as_mut();
         if let Some(screen) = loading.as_deref_mut() {
+            // The profile's hint counter: taken up once, and kept when a
+            // screen that moved it on goes ([`crate::loading`]).
+            if self.profile && !self.hint_taken {
+                self.hint_taken = true;
+                screen
+                    .cycle
+                    .show_next(usize::from(config.options.loading_hint));
+            }
+            let was_up = screen.showing();
             let black = info.mission.as_ref().map_or(0.0, |m| m.black);
-            screen.update(info.loading.is_some(), black, input.time.unwrap_or(0.0));
+            screen.update(info.loading, black, input.time.unwrap_or(0.0));
+            crate::warmup::screen(screen.showing());
+            let counter = screen.cycle.counter();
+            if self.profile && counter != config.options.loading_hint && !screen.showing() && was_up
+            {
+                config.options.loading_hint = counter;
+                config.save("loading screen");
+            }
             for line in screen.take_log() {
                 eprintln!("{line}");
             }
         }
-        let covered = loading
-            .as_deref()
-            .is_some_and(crate::loading::LoadingScreen::showing);
+        let blackout = self.blackout;
+        let covered = blackout
+            || loading
+                .as_deref()
+                .is_some_and(crate::loading::LoadingScreen::showing);
         let output = self.ctx.run_ui(input, |ui| {
             hud(ui, info, game, covered);
             if let (false, false, Some(touch)) = (menu, covered, &info.touch) {
@@ -425,12 +482,16 @@ impl Hud {
                 ));
                 crate::touch::paint(touch, &painter, ctx.content_rect(), ctx.pixels_per_point());
             }
+            let ctx = ui.ctx().clone();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                "loading screen".into(),
+            ));
+            if blackout {
+                // Opaque, under the loading screen in its own layer.
+                painter.rect_filled(ctx.content_rect(), 0.0, egui::Color32::BLACK);
+            }
             if let Some(screen) = loading.as_deref_mut() {
-                let ctx = ui.ctx().clone();
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
-                    "loading screen".into(),
-                ));
                 screen.paint(&ctx, &painter);
             }
             if let (true, Some(cheats)) = (menu, cheats) {
@@ -693,24 +754,17 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
                 Color32::from_black_alpha((black.min(1.0) * 255.0) as u8),
             );
     }
-    if let Some(loading) = info.loading.as_ref().filter(|_| !covered) {
-        text(
-            screen.center_top() + vec2(0.0, 24.0),
-            Align2::CENTER_TOP,
-            loading,
-            18.0,
-            white,
-        );
-    }
     let time = ctx.input(|i| i.time);
     if let Some(view) = info.support.satellite {
         // The game's own view (`MrxGuiSatelliteLayout`) once its HUD runs,
         // with the objective under it; ours until then.
         match game.filter(|_| info.playing) {
-            Some(game) => {
-                game.paint(&painter);
-                satellite_objective(&painter, screen, info, &text);
-            }
+            // The game's layout writes the target under its crosshair and
+            // that target's objective itself (`MrxGuiSatellite`: its
+            // `Target text` and `satdesc` boxes, bottom left, filled from
+            // `MrxGui.GetObjectiveDescription`), so nothing of ours goes
+            // over it.
+            Some(game) => game.paint(&painter),
             None => satellite(&painter, screen, info, view, &text),
         }
         return;
@@ -745,13 +799,18 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
                 .mission
                 .as_ref()
                 .map_or_else(Default::default, |m| m.pickup_markers);
-            pickup_markers(&painter, screen, vp, &info.pickups, style, game);
-            entrance_markers(&painter, screen, vp, &info.entrance_markers, game);
+            let view = usize::from(info.binoculars);
+            pickup_markers(&painter, screen, vp, (&info.pickups, view), style, game);
+            entrance_markers(
+                &painter,
+                screen,
+                vp,
+                (&info.entrance_markers, info.binoculars),
+                game,
+            );
         }
         if let (Some(m), Some(vp)) = (&info.mission, info.view_proj) {
-            let here = info.game.as_ref().and_then(|s| s.position).map(Vec3::from);
-            ground_discs(&painter, screen, vp, m, here);
-            world_markers(&painter, screen, vp, m, game);
+            world_markers(&painter, screen, vp, (m, info.her_at), game);
         }
         game.paint(&painter);
         if std::env::var_os("M2_PAINT_TEST").is_some() {
@@ -823,32 +882,36 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
             white,
         );
     }
-    if game.is_some() && (info.context_action.is_some() || info.action.is_some()) {
-        // The game's own prompt is up (`Context Action Text`).
-    } else if let Some(prompt) = &info.prompt {
-        use_prompt(prompt);
-    } else if let Some(name) = &info.can_enter
-        && info.driving.is_none()
-    {
-        use_prompt(&format!(
-            "get in the {}",
-            name.trim_start_matches("global_veh_")
-        ));
+    if let Some(what) = fallback_prompt(info, game.is_some()) {
+        use_prompt(&what);
     }
-    if info.down {
-        text(
-            screen.center(),
-            Align2::CENTER_CENTER,
-            "Down! Back on your feet in a moment.",
-            26.0,
-            Color32::from_rgb(240, 90, 80),
-        );
-    }
-    // The game's HUD has its own support box; the bomb's countdown and the
-    // PDA are ours with either.
+    // Down: nothing of ours. The game's player script (`PlayerDied`)
+    // writes nothing on screen for a single player; it cancels the
+    // contract and moves her to the sickbay 2 s on.
+    // The game's HUD has its own support box; the PDA is ours with
+    // either.
     if info.driving.is_none() {
         support(screen, &info.support, game.is_none(), &text);
     }
+}
+
+/// Our own line for what the use key does, while the game's HUD doesn't
+/// run (`game_hud` false). Once it runs, the engine's prompt goes to its
+/// `Context Action Text` widget ([`crate::action_prompt`]) and nothing of
+/// ours is drawn: before, our `E: get in the ...` still showed when the
+/// engine's prompt was held back (input locked, a cutscene, the support
+/// menu busy), where the game shows none.
+fn fallback_prompt(info: &HudInfo, game_hud: bool) -> Option<String> {
+    if game_hud {
+        return None;
+    }
+    if let Some(prompt) = &info.prompt {
+        return Some(prompt.clone());
+    }
+    info.can_enter
+        .as_ref()
+        .filter(|_| info.driving.is_none())
+        .map(|name| format!("get in the {}", name.trim_start_matches("global_veh_")))
 }
 
 /// Our own health bar, weapon line and crosshair, until the game's HUD
@@ -971,8 +1034,7 @@ fn stand_in<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
 
 /// The support box above the health bar (if `boxed`: the game's HUD has
 /// its own): the item ready to call (its name, how many, whether free,
-/// how it is called in) and the keys for the step the call is at; and
-/// while a bomb is on its way, how long.
+/// how it is called in) and the keys for the step the call is at.
 fn support<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
     screen: egui::Rect,
     s: &SupportHud,
@@ -980,15 +1042,9 @@ fn support<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
     text: &T,
 ) {
     let white = Color32::from_gray(235);
-    if let Some(left) = s.inbound {
-        text(
-            screen.center_top() + vec2(0.0, 130.0),
-            Align2::CENTER_TOP,
-            &format!("Bomb inbound: {:.0} s", left.ceil()),
-            20.0,
-            Color32::from_rgb(240, 120, 60),
-        );
-    }
+    // A bomb on its way: nothing of ours. The bomb's script
+    // (`mrxsatelliteguidedbomb`) plays a radio line, flies the jet over
+    // and blips the bomb on the radar; no countdown is shown.
     // The game's HUD draws its own PDA.
     if s.pda && boxed {
         pda(screen, s, text);
@@ -1443,73 +1499,101 @@ fn mission<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
     }
 }
 
-/// How far off a disc on the ground is drawn, metres (invented).
-const DISC_RANGE: f32 = 150.0;
-
-/// The scripts' discs on the ground (`Marker.AddDisc`: the wardrobe's, a
-/// delivery's drop-off): a ring of their radius in their colour, filled
-/// faintly, flat at its height. Drawn over the world as the markers are,
-/// so not hidden behind walls (inferred: the engine's own drawing of
-/// them isn't known); one partly behind the camera isn't drawn.
-fn ground_discs(
-    painter: &egui::Painter,
-    screen: egui::Rect,
-    view_proj: Mat4,
-    m: &MissionView,
-    here: Option<Vec3>,
-) {
-    const SIDES: usize = 48;
-    for &(at, radius, [r, g, b]) in &m.discs {
-        if here.is_some_and(|h| h.distance(at) > DISC_RANGE) {
-            continue;
-        }
-        let points: Option<Vec<egui::Pos2>> = (0..SIDES)
-            .map(|i| {
-                let a = i as f32 / SIDES as f32 * std::f32::consts::TAU;
-                project(
-                    view_proj,
-                    at + Vec3::new(a.cos(), 0.0, a.sin()) * radius,
-                    screen,
-                )
-            })
-            .collect();
-        let Some(points) = points else { continue };
-        painter.add(egui::Shape::convex_polygon(
-            points,
-            Color32::from_rgba_unmultiplied(r, g, b, 50),
-            Stroke::new(2.0, Color32::from_rgba_unmultiplied(r, g, b, 200)),
-        ));
-    }
-}
-
 /// The scripts' markers (`Marker.AddBlip`) over the world, under the
-/// game's HUD: each its icon (the HUD's texture) tinted its colour,
-/// centred on its point, its alpha scaled by its fade from the camera
-/// ([`MarkerView::alpha_from`]; from the 360 code: the marker renderer
-/// measures from its view's camera position, the translation of the
-/// camera-to-world matrix the view keeps). Its size is taken as the HUD's
-/// 640x480 units (inferred: the call's units aren't known), and one off
-/// the screen isn't drawn (nor pinned to its edge).
+/// game's HUD: each its icon (the HUD's texture) tinted its colour, its
+/// alpha scaled by its fade from the camera ([`MarkerView::alpha_from`];
+/// from the 360 code: the marker renderer measures from its view's camera
+/// position). Placed, held on the screen's edge within its edge distance,
+/// limited per group, and ringed while it pulses as the 360's blip drawer
+/// does ([`crate::blip`]). Its size is taken as the HUD's 640x480 units
+/// (inferred: the call's units aren't known).
 ///
 /// [`MarkerView::alpha_from`]: crate::mission::MarkerView::alpha_from
 fn world_markers(
     painter: &egui::Painter,
     screen: egui::Rect,
     view_proj: Mat4,
-    m: &MissionView,
+    (m, her): (&MissionView, Option<Vec3>),
     game: &GameHud,
 ) {
     let unit = screen.height() / m2_game::gui::VIRTUAL_SIZE.1;
     let eye = camera_position(view_proj);
-    for marker in &m.markers {
+    let near_her: Vec<(Option<&str>, f32)> = m
+        .markers
+        .iter()
+        .map(|k| {
+            let d2 = her.map_or(0.0, |h| h.distance_squared(k.at));
+            (k.group.as_deref(), d2)
+        })
+        .collect();
+    let drawn = crate::blip::within_limit(&near_her, crate::blip::DEFAULT_LIMIT);
+    // For the game check: the first time the group limit hides any.
+    static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let hidden = drawn.iter().filter(|d| !**d).count();
+    if hidden > 0 && !HIDDEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "hud: the group limit hides {hidden} of {} blips",
+            drawn.len()
+        );
+    }
+    let (grow, ring_alpha) = crate::blip::pulse(painter.ctx().input(|i| i.time));
+    for (marker, drawn) in m.markers.iter().zip(drawn) {
+        if !drawn {
+            continue;
+        }
         let fade = eye.map_or(1.0, |e| marker.alpha_from(e));
+        let clip = view_proj * marker.at.extend(1.0);
+        if clip.w <= 0.01 {
+            continue;
+        }
+        let ndc = clip.truncate() / clip.w;
+        let ground2 = eye.map_or(f32::INFINITY, |e| {
+            let d = marker.at - e;
+            d.x * d.x + d.z * d.z
+        });
+        let half = marker.size * 0.5 * unit;
+        let Some(place) = crate::blip::place(
+            ndc,
+            ground2,
+            marker.edge,
+            half,
+            (screen.width(), screen.height()),
+        ) else {
+            continue;
+        };
+        // For the game check: the first blip seen within its edge
+        // distance, where it is held.
+        static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if marker.edge > 0.0
+            && ground2 <= marker.edge * marker.edge
+            && !HELD.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!(
+                "hud: blip {} within its edge distance ({:.0} of {:.0} m): ndc y {:.2}, drawn at y {:.0} of {:.0}, arrow {}",
+                marker.icon,
+                ground2.sqrt(),
+                marker.edge,
+                ndc.y,
+                place.y,
+                screen.height(),
+                place.arrow
+            );
+        }
+        let centre = screen.left_top() + vec2(place.x, place.y);
+        if let Some([r, g, b]) = marker.pulse {
+            let a = (ring_alpha * 255.0).round() as u8;
+            let rect = Rect::from_center_size(centre, vec2(half, half) * 2.0 * grow);
+            game.paint_texture(
+                painter,
+                &marker.icon,
+                rect,
+                Color32::from_rgba_unmultiplied(r, g, b, a),
+            );
+        }
         if fade <= 0.0 {
             continue;
         }
-        let Some(p) = project(view_proj, marker.at, screen) else {
-            continue;
-        };
-        let rect = Rect::from_center_size(p, vec2(marker.size, marker.size) * unit);
+        let rect = Rect::from_center_size(centre, vec2(half, half) * 2.0);
         let [r, g, b, a] = marker.colour;
         let a = (f32::from(a) * fade).round() as u8;
         let colour = Color32::from_rgba_unmultiplied(r, g, b, a);
@@ -1527,7 +1611,7 @@ fn pickup_markers(
     painter: &egui::Painter,
     screen: egui::Rect,
     view_proj: Mat4,
-    pickups: &[PickupMarker],
+    (pickups, view): (&[PickupMarker], usize),
     style: m2_game::hud::PickupMarkers,
     game: &GameHud,
 ) {
@@ -1538,14 +1622,14 @@ fn pickup_markers(
     let unit = screen.height() / 720.0;
     let backing = m2_assets::name_hash(crate::pickup_marker::BACKGROUND);
     for p in pickups {
-        let fade = p.alpha_from(eye, style.reach[0]);
+        let fade = p.alpha_from(eye, style.reach[view]);
         if fade <= 0.0 {
             continue;
         }
         let Some(at) = project(view_proj, p.at, screen).filter(|at| screen.contains(*at)) else {
             continue;
         };
-        let (under, over) = crate::pickup_marker::squares(at, style.size[0], unit);
+        let (under, over) = crate::pickup_marker::squares(at, style.size[view], unit);
         let colour = Color32::from_white_alpha((fade * 255.0).round() as u8);
         game.paint_texture_hash(painter, backing, under, colour);
         game.paint_texture_hash(painter, p.icon, over, colour);
@@ -1560,10 +1644,10 @@ fn entrance_markers(
     painter: &egui::Painter,
     screen: egui::Rect,
     view_proj: Mat4,
-    markers: &[crate::entrance_marker::EntranceMarker],
+    (markers, binoculars): (&[crate::entrance_marker::EntranceMarker], bool),
     game: &GameHud,
 ) {
-    use crate::entrance_marker::{REACH, square, texture};
+    use crate::entrance_marker::{reach, square, texture};
     let Some(eye) = camera_position(view_proj) else {
         return;
     };
@@ -1574,7 +1658,7 @@ fn entrance_markers(
             icon: 0,
             flat: false,
         }
-        .alpha_from(eye, REACH);
+        .alpha_from(eye, reach(binoculars));
         if fade <= 0.0 {
             continue;
         }
@@ -1962,6 +2046,9 @@ mod tests {
             far: 175.0,
             flat: false,
             size: 32.0,
+            edge: -1.0,
+            group: None,
+            pulse: None,
         };
         // 5 m from her: opaque from her, but the camera is ~11.4 m off.
         let her = Vec3::new(10.0, 2.0, 20.0);
@@ -2012,6 +2099,9 @@ mod tests {
                     far: 175.0,
                     flat: false,
                     size: 32.0,
+                    edge: -1.0,
+                    group: None,
+                    pulse: None,
                 }],
                 message: Some((false, "VzaCon001 objective 1".into())),
                 game_message: None,
@@ -2035,6 +2125,83 @@ mod tests {
         // The font atlas arrives on the first frame and is kept until
         // painted.
         assert!(!delta.set.is_empty());
+    }
+
+    /// Every piece of text a frame's shapes write.
+    fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for c in shapes {
+            walk(&c.shape, &mut out);
+        }
+        out
+    }
+
+    /// Down, with a bomb on its way and the island still loading, without
+    /// the game's loading screen: none of the alpha's own lines for them
+    /// (the game shows none), while its other text still draws.
+    #[test]
+    fn no_text_of_ours_when_down_a_bomb_falls_or_the_island_loads() {
+        let info = HudInfo {
+            playing: true,
+            hp: 0.0,
+            down: true,
+            loading: true,
+            can_enter: Some("global_veh_hondacrx".into()),
+            ..HudInfo::default()
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(headless_input(800, 600, 30.0), |ui| {
+            hud(ui, &info, None, false);
+        });
+        // The font atlas, not painted here.
+        out.textures_delta.clear();
+        let all = texts(&out.shapes);
+        assert!(
+            all.iter().any(|t| t.contains("hondacrx")),
+            "the frame's text is read: {all:?}"
+        );
+        for gone in [
+            "Down!",
+            "inbound",
+            "Loading the island",
+            "Arriving",
+            "Finding",
+        ] {
+            assert!(!all.iter().any(|t| t.contains(gone)), "{gone} in {all:?}");
+        }
+    }
+
+    /// Our use-key line shows only without the game's HUD; with it the
+    /// engine's prompt is the HUD's to draw, and none shows when it is held
+    /// back (a cutscene, locked input).
+    #[test]
+    fn our_use_key_line_only_without_the_games_hud() {
+        let info = HudInfo {
+            playing: true,
+            can_enter: Some("global_veh_hondacrx".into()),
+            ..HudInfo::default()
+        };
+        assert_eq!(
+            fallback_prompt(&info, false).as_deref(),
+            Some("get in the hondacrx")
+        );
+        assert_eq!(fallback_prompt(&info, true), None);
+        let worded = HudInfo {
+            prompt: Some("Take Ammo".into()),
+            ..info
+        };
+        assert_eq!(
+            fallback_prompt(&worded, false).as_deref(),
+            Some("Take Ammo")
+        );
+        assert_eq!(fallback_prompt(&worded, true), None);
     }
 
     #[test]
