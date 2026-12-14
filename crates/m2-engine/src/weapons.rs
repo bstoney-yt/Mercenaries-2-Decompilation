@@ -964,8 +964,12 @@ pub fn seated_capsule(
 /// `ModifierKey` is `row` goes on into it to hit who rides inside, as the
 /// 360's hit applies it (`Hit_Apply` 0x8228BFA8): a `Bullet` into a `Car`,
 /// a `BulletLarge` into a `Car` or an `Armor` target. From the 360 code.
-/// Not checked here: the 360 also needs the hit to be on no node or on
-/// nodes 0x1BAC1BC7 or 0x3E748631 (which parts those are is not known).
+/// Not checked here: for a `Bullet` into a `Car` and a `BulletLarge` into
+/// an `Armor` target the 360 also needs the hit record's volume (+0x4C:
+/// the first volume the round's path passes through, from 0x821E59A8; not
+/// a model node) to be none, 0x1BAC1BC7 or 0x3E748631, and which volumes
+/// those are is not known. A rider in a `bIsRiderVulnerable` seat is
+/// struck in the world instead (`m2-alpha`'s `exposed_rider_hit`).
 pub fn goes_into_vehicle(round: u32, row: u32) -> bool {
     let (car, armor) = (name_hash("Car"), name_hash("Armor"));
     if round == name_hash("Bullet") {

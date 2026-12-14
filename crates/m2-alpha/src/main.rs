@@ -708,6 +708,9 @@ struct Options {
     /// `--object-sound-check`: her C4 put down in the mission, its
     /// object-attached beep logged ([`mission::ObjectSoundCheck`]).
     object_sound_check: bool,
+    /// `--credits-check`: in the mission, the scripts' end credits started
+    /// and followed to the front end ([`mission::CreditsCheck`]).
+    credits_check: bool,
     /// `--impact-check`: rounds struck into the ground round her, by
     /// surface ([`impact_check`]).
     impact_check: bool,
@@ -1201,6 +1204,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--mine-check" => {
                 o.mine_check = true;
+                o.mission = true;
+            }
+            "--credits-check" => {
+                o.credits_check = true;
                 o.mission = true;
             }
             "--object-sound-check" => {
@@ -2367,10 +2374,11 @@ fn build_scene(
 const AUTOPLAY_RETRIES: u32 = 8;
 
 /// Whether autoplay takes Retry on a failed contract's fanfare: when a
-/// retry save is kept for it and she has retried fewer than
-/// [`AUTOPLAY_RETRIES`] times; otherwise Continue.
-fn retry_or_continue(kept: bool, retries: u32) -> bool {
-    kept && retries < AUTOPLAY_RETRIES
+/// retry save is kept for it, the fanfare lets a Retry retry (`allowed`,
+/// [`mission::MissionLink::fanfare_allows_retry`]: not a wager's) and she
+/// has retried fewer than [`AUTOPLAY_RETRIES`] times; otherwise Continue.
+fn retry_or_continue(kept: bool, allowed: bool, retries: u32) -> bool {
+    kept && allowed && retries < AUTOPLAY_RETRIES
 }
 
 /// Free roam: the island's vehicles, people and state layers are those
@@ -6150,6 +6158,9 @@ fn mission_for_screenshot(
     if options.sat_blip_check {
         link.sat_blip_check = Some(mission::SatBlipCheck::default());
     }
+    if options.credits_check {
+        link.credits_check = Some(mission::CreditsCheck::default());
+    }
     let started = Instant::now();
     while !link.running() && started.elapsed() < Duration::from_secs(300) {
         link.tick(game, tick);
@@ -6873,10 +6884,20 @@ fn mission_for_screenshot(
                                 accepting = Some(id);
                                 link.hud_choice(d.seq, n);
                             }
-                            None => eprintln!(
-                                "accept: the box {:?} ({}) of {:?} offers no contract on offer",
-                                d.text, d.method, d.options
-                            ),
+                            None => match mission::exit_pick(&d) {
+                                // Nothing to take here: out, by its Exit.
+                                Some(n) => {
+                                    eprintln!(
+                                        "accept: the box {:?} ({}) of {:?} offers no contract on offer: she picks {n}, its Exit",
+                                        d.text, d.method, d.options
+                                    );
+                                    link.hud_choice(d.seq, n);
+                                }
+                                None => eprintln!(
+                                    "accept: the box {:?} ({}) of {:?} offers no contract on offer",
+                                    d.text, d.method, d.options
+                                ),
+                            },
                         }
                     }
                 }
@@ -7367,7 +7388,15 @@ fn mission_for_screenshot(
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let _ = hud.build(input, &info, settings);
+            // At the HUD movies' own rate, not each tick (its clock is the
+            // play time given, so nothing runs slow): a build each tick
+            // after the first contract was the largest cost of a long
+            // story run (qstory: "loop: dialog and done" 13-14 ms of a
+            // 40 ms tick). Each tick still while keys are pressed.
+            let keyed = i % every <= 1 || dialog_up > 0.0 || store_up > 0.0 || boxed_now;
+            if late_hud_due(i, keyed) {
+                let _ = hud.build(input, &info, settings);
+            }
             // `--late-shots`: the scene and the HUD at those seconds after
             // each contract was done (its fanfare, the screens after).
             if let Some((done, n)) = last_done {
@@ -7690,12 +7719,17 @@ fn mission_for_screenshot(
                 / ticks_a_minute as f32;
             let tick_ms = wall * 1000.0 / ticks_a_minute as f32;
             eprintln!(
-                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles, game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
+                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles ({} placed), game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
                 i as f32 * tick,
                 60.0 / wall.max(1e-3),
                 tick_ms,
                 game.scene.people.npcs.len(),
                 game.scene.vehicles.len(),
+                game.scene
+                    .vehicles
+                    .iter()
+                    .filter(|v| v.id.is_some())
+                    .count(),
                 (tick_ms - autoplay_ms).max(0.0),
                 autoplay_ms,
                 spans::describe(&spent, ticks_a_minute as f32, 40)
@@ -8031,7 +8065,8 @@ fn mission_for_screenshot(
             && let Some(seq) = link.waiting_fanfare()
         {
             continue_due = None;
-            if retry_or_continue(link.has_retry(), retries) {
+            let allowed = link.fanfare_allows_retry(seq);
+            if retry_or_continue(link.has_retry(), allowed, retries) {
                 retries += 1;
                 eprintln!(
                     "autoplay: she takes Retry on the failed contract's fanfare (HUD call {seq}, retry {retries})"
@@ -8039,7 +8074,12 @@ fn mission_for_screenshot(
                 link.answer_fanfare(seq, true);
             } else {
                 eprintln!(
-                    "autoplay: she takes Continue on the failed contract's fanfare (HUD call {seq})"
+                    "autoplay: she takes Continue on the failed contract's fanfare (HUD call {seq}){}",
+                    if allowed {
+                        ""
+                    } else {
+                        ": it offers no Retry (a wager)"
+                    }
                 );
                 link.answer_fanfare(seq, false);
             }
@@ -8778,6 +8818,19 @@ fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
 
 /// How long the message box shows a message (its call's `nDuration`,
 /// seconds; 5 when not given, as the objectives' messages ask).
+/// Ticks between builds of the game's HUD after a contract: 30 builds a
+/// second against the game's 60 ticks (invented; the HUD steps by the
+/// play time it is given, [`gamehud::GameHud::frame_time`], so a gap of
+/// two ticks only coarsens it).
+const LATE_HUD_EVERY: u32 = 2;
+
+/// Whether the HUD after a contract is built on tick `i`: at its movies'
+/// rate, and each tick a key goes to it (`keyed`: Enter's down and up,
+/// a dialog's or the store's keys), so no press is missed.
+fn late_hud_due(i: u32, keyed: bool) -> bool {
+    keyed || i.is_multiple_of(LATE_HUD_EVERY)
+}
+
 fn message_seconds(data: &gamehud::Plain) -> f32 {
     use gamehud::Plain;
     let Plain::Table(t) = data else {
@@ -17027,6 +17080,16 @@ mod tests {
 
     use super::*;
 
+    // The HUD after a contract: every other tick, and each tick a key
+    // goes to it (qstory spent 13-14 ms a tick building it every tick).
+    #[test]
+    fn the_late_hud_is_built_at_half_the_tick_rate_unless_keyed() {
+        let built = (0..60).filter(|&i| late_hud_due(i, false)).count();
+        assert_eq!(built, 30);
+        assert!(!late_hud_due(1, false));
+        assert!(late_hud_due(1, true));
+    }
+
     /// `--save-check-no-world`'s verdict: the saved place first, then
     /// any start.
     #[test]
@@ -17316,10 +17379,17 @@ mod tests {
 
     #[test]
     fn autoplay_retries_a_failed_contract_only_with_a_retry_save_and_not_forever() {
-        assert!(retry_or_continue(true, 0));
-        assert!(retry_or_continue(true, AUTOPLAY_RETRIES - 1));
-        assert!(!retry_or_continue(true, AUTOPLAY_RETRIES));
-        assert!(!retry_or_continue(false, 0), "no retry save: Continue");
+        assert!(retry_or_continue(true, true, 0));
+        assert!(retry_or_continue(true, true, AUTOPLAY_RETRIES - 1));
+        assert!(!retry_or_continue(true, true, AUTOPLAY_RETRIES));
+        assert!(
+            !retry_or_continue(false, true, 0),
+            "no retry save: Continue"
+        );
+        assert!(
+            !retry_or_continue(true, false, 0),
+            "a wager's fanfare: Continue"
+        );
     }
 
     #[test]

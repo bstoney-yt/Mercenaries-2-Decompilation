@@ -1478,6 +1478,16 @@ crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
 body that takes it, at any speed. A `Flattened` mine goes down under any
 vehicle that meets it, which the port already does.
 
+**Replaced on 2026-12-14 (camera)**: the auto-look's and aim assist's
+never-set flag. The camera's one-frame flag +0x98C is fire held: the
+on-foot input (0x824333E0) sends message 0x7DC67A95 every frame pad
+action 20 is held, and 0x8285A0E8 fills action 20 from XInput's right
+trigger past half its travel. It now lets the auto-look's yaw pull go
+and gives the aim assist its flagged stick strength (0.8)
+(`m2_engine::aim_assist`, `Player::auto_look`). The camera's +0x984,
+once taken for a target, is the left stick's across and goes unused
+(0x824C50BC overwrites it).
+
 **Replaced on 2026-12-14**: the run-over test's invented person padding
 (0.35 m by 0.9 m); a person is now in a vehicle's way when the box of
 their own proxy capsule (their template's `_HumanPhysics` radius and
@@ -1512,8 +1522,9 @@ healing (#1064), the vehicle disguise (#1063), the eight sea waves (#1062)
 and the `STILL` standing test, all on `main`.
 
 **Helicopter delivery on the ground (#1363, 2026-12-13)**:
-- A pilot whose sweep box starts in the ground climbs at full lift (`heli_pilot.rs` `fly_round_to`), and its sweep casts the terrain cells it starts in again from just clear of them (`physics.rs` `pilot_sweep`, at most 40 m up). What the 360's cast does with a start inside the ground (0x822D3CB0 → 0x82166660 → 0x82166E90, no start collector) is VMX code Ghidra cannot follow.
-- For AI-flown helicopters only (the player's keep ordinary contact), a winch cable's links meet the ground one way (pushed up, never down), and the ground never pushes the helicopter's body down (`physics.rs` `HavokFriction`). The 360 puts links on layer 27 (0x821962B8), whose filter row (0x22376BDB, 0x82164A58) meets layer 13; which layer the terrain cells take, and the helicopter's own collision shape, are not traced.
+- A pilot whose sweep box starts in the ground climbs at full lift (`heli_pilot.rs` `fly_round_to`), and its sweep casts the terrain cells it starts in again from just clear of them (`physics.rs` `pilot_sweep`, at most `PILOT_SWEEP_RISE` 40 m up). What the 360's cast does with a start inside the ground (0x822D3CB0 → 0x82166660 → 0x82166E90, no start collector) is VMX code Ghidra cannot follow.
+- For AI-flown helicopters only (the player's keep ordinary contact), a winch cable's links meet the ground one way (pushed up, never down: contacts whose normal's upward share is 0.0 or less are dropped), and the ground never pushes the helicopter's body down (dropped at -0.1 or less) (`physics.rs` `HavokFriction`). The 360 puts links on layer 27 (0x821962B8), whose filter row (0x22376BDB, 0x82164A58) meets layer 13; which layer the terrain cells take, and the helicopter's own collision shape, are not traced.
+- (The load stick scale, `carry_scale`, in the same PR is from the 360 code: 0x822BCDC8 +0xC4.)
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35). The 360's spawners keep no head count (0x82240918, 0x82240FC8, 0x822413A0, 0x822418A8; `Spawner_SpawnOne` 0x82243CA0 fails only on an empty list, a blocked spawn box or `Template_Spawn` finding no room): the 48 stands in for that pool, whose size is not found.
@@ -1530,8 +1541,13 @@ and the `STILL` standing test, all on `main`.
   counts as a full stick push (#721, #724); a wheel notch is 0.25 s of
   continuous zoom, or one zoom-in/out press on a stepped scope (#724).
   The PC has no stick; these stand in for it.
-- The scope comes up as she aims (the 360 raises it on R3 with a scoped
-  gun in hand).
+- The scope comes up as she aims. The 360 raises it on a press of pad
+  action 22, the right stick's press (0x8285A0E8 fills byte 22 from
+  XInput's `RTHUMB` bit; the scripts' `[zoom]`), in the on-foot input
+  (0x824333E0, bit 0x00400000 of the pressed mask +0x1C) through
+  0x8243AC38 with the primary gun's scope record (store 0x83652890), or
+  the binoculars without one. The port keeps raising it on aim until
+  that press and the binocular mode's own way down are ported.
 - Turret camera limits: whether the turret's own aim is in the node pose
   they are held about is inferred not to be (0x824C9198, 0x824296C0).
 - Scope aim offsets: the writer of her `RTHuman` +0x28/+0x2C, which the
@@ -1540,14 +1556,11 @@ and the `STILL` standing test, all on `main`.
   the 84 functions that find the record (store 0x83657304) writes them.
 - Camera clearance: which vehicles' riders are followed (0x824BDD50's
   +0x208 count and +0x30 test) is inferred from who is drawn in a seat.
-- Auto-look and aim assist: the camera's one-frame flag +0x98C (message
-  0x7DC67A95 from the on-foot input on input action 20, bit 0x00100000:
-  `PadInput_Update` 0x8225D188 sets `1 << action`; its button is not
-  identified) is never
-  set, so the yaw pull is never zeroed by it and the flagged stick
-  strength (0.8) is never used.
 - Three parked on-foot rig sets (camera.md, "Parked") are left out: what
-  picks them (the body's shape 3, the record's +0x314) is not traced.
+  picks them (the body's shape 3, the record's +0x314) is not traced. No
+  store with an immediate offset writes the shape request (+0x240,
+  +0x244) other than the body's constructor and 0x82178110's clear, so
+  the request is made through a pointer not yet found.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).

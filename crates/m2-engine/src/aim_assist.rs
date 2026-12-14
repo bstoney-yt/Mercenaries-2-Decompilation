@@ -47,11 +47,21 @@
 //!   - It is the yaw only; the correction is added to her turn
 //!     (0x824C5098's return).
 //!
-//! **Open** (not ported): the flagged case of the stick strength (0.8),
-//! the camera's one-frame flag +0x98C, set by message 0x7DC67A95 that the
-//! on-foot input 0x824333E0 sends on an input bit not identified;
-//! which object the camera's target (+0x984) is: see
-//! [`AimAssist::step`]'s caller.
+//! - **The flagged case** (0x824C5098, its stack byte from the camera's
+//!   +0x98C, 0x824C54CC): with the look stick not full over, the flagged
+//!   strength (0.8) is taken instead of the still or moving one. +0x98C is
+//!   a one-frame flag (cleared at the end of 0x824C5520) that message
+//!   0x7DC67A95 sets (0x824C5E18). The on-foot input (0x824333E0) sends it
+//!   every frame its pad's action 20 is held (bit 0x00100000 of the held
+//!   mask +0x20). `PadInput_Update` 0x8225D188 sets bit n while byte n of
+//!   the pad's 25 is over 0x80, and 0x8285A0E8 fills byte 20 from XInput's
+//!   right trigger (`(t - 30) x 255 / 225` from 31 up): the fire trigger,
+//!   held past half its travel. Here: fire held.
+//!
+//! The camera's +0x984 (message 0x48CE9E56, sent by the on-foot input
+//! with the left stick's across, axes 9 and 10) is passed to 0x824C5098
+//! in f5 and overwritten there before any use (`fmr f5,f1` at
+//! 0x824C50BC): it has no effect, so nothing is ported for it.
 
 use m2_math::glam::Vec3;
 
@@ -228,15 +238,17 @@ impl Default for AimAssist {
 }
 
 impl AimAssist {
-    /// The stick strength's target for a look stick of length `stick`
-    /// (0x824C5098).
-    pub fn strength(&self, target: bool, stick: f32, aiming: bool) -> f32 {
+    /// The stick strength's target for a look stick of length `stick`,
+    /// with fire held or not (the camera's flag +0x98C) (0x824C5098).
+    pub fn strength(&self, target: bool, stick: f32, aiming: bool, fire: bool) -> f32 {
         if !target {
             return 0.0;
         }
         let f = &self.feel;
         let mut s = if stick > 0.98 {
             f.full
+        } else if fire {
+            f.flagged
         } else if stick >= 0.05 {
             f.moving
         } else {
@@ -250,7 +262,7 @@ impl AimAssist {
 
     /// One frame of `dt` s with the held gun's `set`: the camera's yaw
     /// correction, radians, to add to her `turn` (see [`StickyYaw::step`]
-    /// for the rest).
+    /// for the rest). `fire`: fire held this frame (the flag +0x98C).
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -261,6 +273,7 @@ impl AimAssist {
         turn: f32,
         stick: f32,
         aiming: bool,
+        fire: bool,
         dt: f32,
     ) -> f32 {
         if aiming && !self.was_aiming {
@@ -281,7 +294,7 @@ impl AimAssist {
         ] {
             *v = approach(*v, w, 0.5, dt);
         }
-        let s = self.strength(target.is_some(), stick, aiming);
+        let s = self.strength(target.is_some(), stick, aiming, fire);
         let keep = if s < self.strength { 0.9 } else { 0.0 };
         self.strength = approach(self.strength, s, keep, dt);
         let range = (self.feel.close, self.feel.far);
@@ -320,6 +333,7 @@ mod tests {
                 yaw,
                 0.0,
                 stick,
+                false,
                 false,
                 DT,
             );
@@ -407,26 +421,33 @@ mod tests {
             aimed: 10.0,
             ..AimAssist::default()
         };
-        assert_eq!(a.strength(true, 0.0, false), 0.7);
-        assert_eq!(a.strength(true, 0.5, false), 0.7);
-        assert_eq!(a.strength(true, 0.99, false), 0.2);
-        assert_eq!(a.strength(false, 0.0, false), 0.0);
+        assert_eq!(a.strength(true, 0.0, false, false), 0.7);
+        assert_eq!(a.strength(true, 0.5, false, false), 0.7);
+        assert_eq!(a.strength(true, 0.99, false, false), 0.2);
+        assert_eq!(a.strength(false, 0.0, false, false), 0.0);
+        // Fire held (the flag +0x98C, the right trigger): 0.8 unless the
+        // stick is full over.
+        assert_eq!(a.strength(true, 0.0, false, true), 0.8);
+        assert_eq!(a.strength(true, 0.5, false, true), 0.8);
+        assert_eq!(a.strength(true, 0.99, false, true), 0.2);
         // In the first 3 s aimed in: 1 still, 0.7 moving, even full over.
         let fresh = AimAssist {
             aimed: 1.0,
             ..AimAssist::default()
         };
-        assert_eq!(fresh.strength(true, 0.0, true), 1.0);
-        assert_eq!(fresh.strength(true, 0.99, true), 0.7);
+        assert_eq!(fresh.strength(true, 0.0, true, false), 1.0);
+        assert_eq!(fresh.strength(true, 0.99, true, false), 0.7);
+        // The first 3 s aimed in win over fire held too.
+        assert_eq!(fresh.strength(true, 0.0, true, true), 1.0);
         // Falling, it eases (keeping 0.9 a sixtieth); rising, at once.
         let mut b = AimAssist {
             aimed: 10.0,
             ..AimAssist::default()
         };
         let at = Some((1, Vec3::Z * 10.0));
-        b.step(0, at, Vec3::ZERO, 0.0, 0.0, 0.0, false, DT);
+        b.step(0, at, Vec3::ZERO, 0.0, 0.0, 0.0, false, false, DT);
         assert!((b.strength - 0.7).abs() < 1e-6);
-        b.step(0, at, Vec3::ZERO, 0.0, 0.0, 1.0, false, DT);
+        b.step(0, at, Vec3::ZERO, 0.0, 0.0, 1.0, false, false, DT);
         assert!(
             (b.strength - (0.7 - 0.5 * 0.1)).abs() < 1e-5,
             "{}",
