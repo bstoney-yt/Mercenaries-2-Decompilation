@@ -5529,7 +5529,11 @@ impl Autoplay {
                 .iter()
                 .find(|(_, at)| m.transform_point3(*at).distance(door) < 0.01)
                 .map(|(e, _)| e.params);
-            if let Some(params) = way {
+            // Not from the water, though: there her way aboard is a
+            // boarding entrance, which stands her on the deck (#1398's
+            // 04d06e3c check: swimming 1.81 m from the wheel's entrance,
+            // out of its 1.10 m reach, she never pressed in 600 s).
+            if let Some(params) = way.filter(|_| !p.swimming()) {
                 let pad = m2_engine::seats::search_pad(&params, p.swimming(), spec.is_boat());
                 let searched = |at: Vec3, e: &m2_engine::seats::EntranceParams| {
                     let pad = m2_engine::seats::search_pad(e, p.swimming(), spec.is_boat());
