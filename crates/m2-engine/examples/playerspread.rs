@@ -146,48 +146,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Aim assist (`HumanCameraModifier`): the held cone's hit share with
-    // the crosshair on his chest, without and with the gun's assist
-    // drawing each round that strays within its window onto him (as
-    // `combat::assisted_aim` does).
-    let assisted: Vec<_> = guns.iter().filter(|w| w.assist.is_some()).collect();
-    println!(
-        "{} of the {} guns have an aim assist; crosshair on his chest, held cone:",
-        assisted.len(),
-        guns.len()
-    );
-    let mut sums = [[0.0f32; 4]; 2];
-    for w in &assisted {
-        let a = w.assist.expect("filtered");
-        let cone = w.feel.scatter_max();
-        let mut row = [[0.0f32; 4]; 2];
-        for (k, &d) in RANGES.iter().enumerate() {
-            let target = Vec3::new(0.0, 0.0, d);
-            for (j, assist) in [false, true].into_iter().enumerate() {
-                let n = (0..SHOTS)
-                    .filter(|_| {
-                        let dir = stray_in_cone(Vec3::Z, cone, rng.next(), rng.next());
-                        hits(d, if assist { a.draw(dir, target) } else { dir })
-                    })
-                    .count();
-                row[j][k] = n as f32 / SHOTS as f32;
-                sums[j][k] += row[j][k];
+    // Aim assist (`HumanCameraModifier`): it turns her camera, not the
+    // round ([`m2_engine::aim_assist`]), so it leaves these shares as they
+    // are; each gun only picks the camera's set.
+    let mut sets = [0usize; 3];
+    for w in guns.iter() {
+        if let Some(a) = w.assist {
+            sets[a.set()] += 1;
+            if each {
+                println!(
+                    "  {}	assist {} close {:?} far {:?}	set {}",
+                    w.name,
+                    a.level,
+                    a.close,
+                    a.far,
+                    a.set()
+                );
             }
         }
-        if each {
-            println!(
-                "  {}\tassist {} close {:?} far {:?}\twithout {:.2?}\twith {:.2?}",
-                w.name, a.level, a.close, a.far, row[0], row[1]
-            );
-        }
     }
-    let m = assisted.len().max(1) as f32;
-    for (k, d) in RANGES.iter().enumerate() {
-        println!(
-            "mean hit share held, assisted guns, at {d} m: without assist {:.3}, with {:.3}",
-            sums[0][k] / m,
-            sums[1][k] / m
-        );
-    }
+    println!(
+        "aim-assist sets of the {} guns: {} set 0, {} set 1, {} set 2",
+        guns.len(),
+        sets[0],
+        sets[1],
+        sets[2]
+    );
     Ok(())
 }
