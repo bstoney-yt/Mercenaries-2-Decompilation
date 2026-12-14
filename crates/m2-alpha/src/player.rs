@@ -3243,14 +3243,17 @@ impl Player {
     /// rays pass through, its box `bounds` in its own frame) in toward the
     /// point it sweeps from, as the 360's camera clearance does for every
     /// camera ([`m2_engine::camera_clear`], 0x824BDE40): from 1.5 m over
-    /// her when she is drawn in her seat, else from where the camera's
-    /// line meets the vehicle's box (0x824BDB00), nine rays, leaves
-    /// included, eased by sixtieths.
+    /// her when the clearance follows her (`follow_her`, a vehicle with no
+    /// car drive or fewer than three wheels,
+    /// [`m2_engine::camera_clear::follows_rider`]) and she is drawn in her
+    /// seat, else from where the camera's line meets the vehicle's box
+    /// (0x824BDB00), nine rays, leaves included, eased by sixtieths.
     pub fn keep_chase_clear(
         &mut self,
         physics: &Physics,
         vehicle: VehicleId,
         bounds: (Vec3, Vec3),
+        follow_her: bool,
         dt: f32,
     ) {
         use m2_engine::camera_clear::{Axes, body_point, ease, enters_box, sweep};
@@ -3262,7 +3265,7 @@ impl Player {
         }
         let forward = self.camera_forward();
         let eye = at - forward * distance;
-        let point = if self.seated {
+        let point = if follow_her && self.seated {
             self.clearance_point()
         } else {
             let Some(m) = physics.vehicle_transform(vehicle) else {

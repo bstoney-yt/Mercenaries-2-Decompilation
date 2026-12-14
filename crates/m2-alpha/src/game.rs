@@ -2104,7 +2104,14 @@ impl Game {
                             player.yaw =
                                 m2_engine::pad_camera::turret_clamp(player.yaw, base_yaw, t.yaw).0;
                         }
-                        player.keep_chase_clear(physics, id, v.spec.bounds, dt);
+                        // A car's drive counts its wheels; tanks, boats
+                        // and helicopters have none (0x824BDD50).
+                        let car = !v.spec.tracked
+                            && v.spec.kind != m2_engine::vehicle::BOAT
+                            && v.spec.kind != m2_engine::vehicle::HELICOPTER;
+                        let wheels = car.then_some(v.spec.wheels.len());
+                        let follow_her = m2_engine::camera_clear::follows_rider(wheels);
+                        player.keep_chase_clear(physics, id, v.spec.bounds, follow_her, dt);
                     }
                     None => {
                         self.halts.clear();

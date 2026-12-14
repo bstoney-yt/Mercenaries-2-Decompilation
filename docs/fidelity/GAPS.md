@@ -1492,6 +1492,18 @@ crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
 body that takes it, at any speed. A `Flattened` mine goes down under any
 vehicle that meets it, which the port already does.
 
+**Replaced on 2026-12-14 (camera, round 3)**: the turret camera's limits
+are held about the turret node's rest pose, now from the code (the node
+table 0x824296C0 reads is the shared skeleton definition's,
+`*(skeleton + 4) + 0x14`; the instance pose goes to its second block,
+0x82426EE0), not inferred. The camera clearance's rider rule is traced:
+a vehicle with no car drive (+0x158, built only by the car class,
+0x821897F8) or fewer than three wheels in it (+0x208, counted from the
+`_CarWheel` nodes, 0x8219B5A0) follows the rider whose +0x30 flag
+(0x8217DC30, set by 0x82185408 from a rider link to a player's character,
+0x824675F0) is set: her. So a car's body is followed, and in a tank, boat
+or helicopter she is; the alpha had it the other way round.
+
 **Replaced on 2026-12-14 (camera, scope)**: the scope raised as she
 aims. It now comes up and goes down on the binoculars' key with a scoped
 gun in hand, as the 360's right stick press does (pad action 22; the
@@ -1565,8 +1577,6 @@ and the `STILL` standing test, all on `main`.
   counts as a full stick push (#721, #724); a wheel notch is 0.25 s of
   continuous zoom, or one zoom-in/out press on a stepped scope (#724).
   The PC has no stick; these stand in for it.
-- Turret camera limits: whether the turret's own aim is in the node pose
-  they are held about is inferred not to be (0x824C9198, 0x824296C0).
 - Scope aim offsets: the writer of her `RTHuman` +0x28/+0x2C, which the
   scope camera adds to its view (0x82442D00), is not found; 0 is passed.
   The gun's update (0x8227F958) reads them as sine-table phases, turning
@@ -1576,8 +1586,12 @@ and the `STILL` standing test, all on `main`.
   polled at 10 Hz while she aimed and fired in bursts, her flag 0x80
   going on and off with them) both stayed 0; the store held only her
   record. Not yet seen: the scoped case (no scoped gun in that run).
-- Camera clearance: which vehicles' riders are followed (0x824BDD50's
-  +0x208 count and +0x30 test) is inferred from who is drawn in a seat.
+- Camera clearance: the 360 tells a car from a tank, boat or helicopter
+  by its physics class (only the car builds the drive whose wheels are
+  counted, 0x821897F8); the alpha tells them by its tracked flag and the
+  boat and helicopter kinds, so a wheeled APC counts as a car. When she
+  is not drawn in her seat there is no point over her, and the vehicle's
+  body is followed.
 - Three parked on-foot rig sets (camera.md, "Parked") are left out: what
   picks them (the body's shape 3, the record's +0x314) is not traced. No
   store with an immediate offset writes the shape request (+0x240,
