@@ -1628,8 +1628,10 @@ impl Player {
     ///   the orientation's X) under 0.5 m/s (squared under 0.25,
     ///   0x820DABDC); else 0. A target without a body gets 0, so do the
     ///   frames she stays aimed in. The camera's one-frame flag +0x98C
-    ///   (message 0x7DC67A95 from the on-foot input 0x824333E0 on an
-    ///   input bit not identified) also sets it to 0: not ported.
+    ///   (message 0x7DC67A95, sent by the on-foot input 0x824333E0 every
+    ///   frame the right trigger, fire, is held past half its travel: pad
+    ///   action 20, 0x8285A0E8) also sets it to 0, for the rest of the
+    ///   lock (`fire`).
     ///
     /// Inferred: the side axis as the yaw's own (the camera's roll is
     /// none on foot); any stick on an axis lets that axis go
@@ -1637,7 +1639,7 @@ impl Player {
     /// the view's middle by its angle off the view (not by its place on
     /// screen); the pitch set through the view's own angle (not the
     /// share's bisection).
-    pub fn auto_look(&mut self, look: Vec2, dt: f32) {
+    pub fn auto_look(&mut self, look: Vec2, fire: bool, dt: f32) {
         let aiming = self.aiming && self.driving.is_none();
         if aiming && !self.look_was_aiming {
             let eye = self.eye();
@@ -1670,7 +1672,7 @@ impl Player {
         let Some((at, mut yaw_k, mut pitch_k)) = self.look_lock else {
             return;
         };
-        if look.x != 0.0 {
+        if look.x != 0.0 || fire {
             yaw_k = 0.0;
         }
         if look.y != 0.0 {
@@ -1704,11 +1706,13 @@ impl Player {
     /// ([`m2_engine::aim_assist::AimAssist::step`]). Not driving, on a
     /// ladder or manning a gun (the on-foot camera's only).
     ///
-    /// Inferred: the camera's target (+0x984, read by 0x824C5200) is the
-    /// person the auto-look's scan picks (0x824C42E0, the people in
+    /// Inferred: the pull's target (the point 0x824C5200 passes in r7) is
+    /// the person the auto-look's scan picks (0x824C42E0, the people in
     /// [`Player::look_targets`]), here the one nearest the view's middle
     /// by angle, as [`Player::auto_look`] takes it; each frame afresh.
-    fn sticky_yaw(&mut self, turn: f32, stick: f32, dt: f32) -> f32 {
+    /// (The camera's +0x984, passed beside it, is the left stick's across
+    /// and goes unused: see [`m2_engine::aim_assist`].)
+    fn sticky_yaw(&mut self, turn: f32, stick: f32, fire: bool, dt: f32) -> f32 {
         if self.driving.is_some() || self.ladder.is_some() || dt <= 0.0 {
             self.aim_assist = Default::default();
             return 0.0;
@@ -1729,6 +1733,7 @@ impl Player {
             turn,
             stick,
             self.aiming,
+            fire,
             dt,
         )
     }
@@ -1759,11 +1764,12 @@ impl Player {
                 rig.step_lip(dt);
             }
         }
-        let pull = self.sticky_yaw(intent.look.x, intent.look_stick, dt);
+        let fire = intent.trigger.fire;
+        let pull = self.sticky_yaw(intent.look.x, intent.look_stick, fire, dt);
         self.yaw += intent.look.x + pull;
         self.pitch =
             (self.pitch + intent.look.y).clamp(self.pitch_limits()[0], self.pitch_limits()[1]);
-        self.auto_look(intent.look, dt);
+        self.auto_look(intent.look, fire, dt);
 
         if let Some(l) = self.ladder {
             self.hang(l, dt);
@@ -3433,20 +3439,40 @@ mod tests {
         let far_off = eye + Vec3::new(1.0, 0.0, 0.3) * 20.0;
         p.look_targets = vec![(1, far_off, Vec3::ZERO), (2, target, Vec3::ZERO)];
         p.aiming = true;
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!((p.yaw - off).abs() < 0.02, "{}", p.yaw);
         let to = target - p.eye();
         let want = to.y.atan2(Vec2::new(to.x, to.z).length());
         assert!((p.pitch - want).abs() < 0.05, "{} {want}", p.pitch);
         // The stick on yaw lets the yaw go.
         p.yaw = 0.2;
-        p.auto_look(Vec2::new(0.01, 0.0), 1.0 / 60.0);
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::new(0.01, 0.0), false, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!((p.yaw - 0.2).abs() < 1e-6);
         // Not aimed in: no lock.
         p.aiming = false;
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!(p.look_lock.is_none());
+    }
+
+    // 0x824C4B70 with the camera's flag +0x98C (fire held, the right
+    // trigger, pad action 20): the yaw's pull is let go for the rest of
+    // the lock; the pitch still comes on.
+    #[test]
+    fn firing_lets_the_auto_look_yaw_go() {
+        let off = 3f32.to_radians();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.yaw = 0.0;
+        p.pitch = 0.0;
+        let target = p.eye() + Vec3::new(off.sin(), 0.0, off.cos()) * 20.0;
+        p.look_targets = vec![(1, target, Vec3::ZERO)];
+        p.aiming = true;
+        p.auto_look(Vec2::ZERO, true, 1.0 / 60.0);
+        assert_eq!(p.yaw, 0.0);
+        assert_eq!(p.look_lock.map(|l| l.1), Some(0.0));
+        // Fire let go: the lock's yaw pull stays let go.
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
+        assert_eq!(p.yaw, 0.0);
     }
 
     // 0x824C4B70: the yaw's pull is taken only for a target not drifting
@@ -3466,7 +3492,7 @@ mod tests {
             let target = p.eye() + Vec3::new(off.sin(), 0.0, off.cos()) * 20.0;
             p.look_targets = vec![(1, target, velocity)];
             p.aiming = true;
-            p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+            p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
             assert_eq!((p.yaw - off).abs() < 0.02, turns, "{velocity}: {}", p.yaw);
             if !turns {
                 assert_eq!(p.yaw, 0.0);
@@ -3494,7 +3520,7 @@ mod tests {
                 let after = (x - eye.x).atan2(60.0 - eye.z);
                 p.look_targets = vec![(5, Vec3::new(x, eye.y, 60.0), Vec3::new(6.0, 0.0, 0.0))];
                 let yaw = p.yaw;
-                let pull = p.sticky_yaw(0.0, stick, dt);
+                let pull = p.sticky_yaw(0.0, stick, false, dt);
                 p.yaw += pull;
                 (turned, drift) = (p.yaw - yaw, after - before);
             }
@@ -3505,7 +3531,7 @@ mod tests {
         let mut p = Player::new(0.0, 0.0, 0.0, None);
         p.driving = Some(0);
         p.look_targets = vec![(5, Vec3::new(1.0, 1.5, 10.0), Vec3::ZERO)];
-        assert_eq!(p.sticky_yaw(0.0, 0.0, 1.0 / 60.0), 0.0);
+        assert_eq!(p.sticky_yaw(0.0, 0.0, false, 1.0 / 60.0), 0.0);
     }
 
     #[test]

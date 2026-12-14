@@ -91,13 +91,27 @@ inertia, the extra rate and the sensitivity presets (0x8285A770,
   she stays aimed in.
 - The aim assist's sticky yaw (0x824C5098, 0x824BAB40) is
   `m2_engine::aim_assist` (#1066).
-- Ported: #926, the yaw pull's test #1310. Not ported: the camera's
-  one-frame flag +0x98C (message 0x7DC67A95, sent by the on-foot input
-  0x824333E0 when an input bit 0x00100000 is set on the pad state and its
-  +0x20; its meaning is not identified). It zeroes the yaw pull and picks
-  the aim assist's flagged stick strength (0.8). The camera's target
-  +0x984 is set by message 0x48CE9E56 (0x824C5E18); its sender is not
-  traced.
+- Ported: #926, the yaw pull's test #1310.
+- The camera's one-frame flag +0x98C (cleared at the end of 0x824C5520)
+  is fire held. Message 0x7DC67A95 sets it (0x824C5E18); the on-foot
+  input 0x824333E0 sends it every frame bit 0x00100000 is set on the
+  pad's held mask (+0x20) and its allowed mask (+0xC). `PadInput_Update`
+  0x8225D188 sets bit n while byte n of the pad's 25 is over 0x80;
+  0x8285A0E8 fills them from XInput: 1 to 4 the d-pad, 5 to 8 Y, A, X,
+  B, 9 to 16 the two sticks' halves (9 and 10 the left across), 17 the
+  left trigger, 18 the left bumper, 19 the left stick's press, 20 the
+  right trigger, 21 the right bumper, 22 the right stick's press, 23
+  Start, 24 Back (the triggers as `(t - 30) x 255 / 225` from 31 up).
+  The flag zeroes the yaw pull for the rest of the lock (0x824C4B70) and
+  picks the aim assist's flagged stick strength (0.8) when the stick is
+  not full over (0x824C5098). Ported: `Player::auto_look`,
+  `m2_engine::aim_assist`.
+- The left trigger held (bit 0x00020000) sends 0xDF09BB24 (aimed in,
+  +0x7CD = 1), else 0x77ED14F8 (+0x7CD = 0).
+- The camera's +0x984 is the left stick's across (message 0x48CE9E56,
+  sent every frame by 0x824333E0 with axes 9 and 10). 0x824C5200 passes
+  it to 0x824C5098 in f5, which overwrites f5 before any use
+  (0x824C50BC): it has no effect.
 
 ## Clearance
 
@@ -136,4 +150,13 @@ limits, zoom, lens, eye. A gun's scope is the same camera with the scope's
   0x82283A10): `(r - 0.5) x 0.3 x 0.025` rad of yaw and 0.00375 rad up,
   added outright on the next update.
 - **Aim offsets** (0x82442D00, scope only): her `RTHuman` +0x28/+0x2C turn
-  the drawn view only, within its limits. Their writer is not found.
+  the drawn view only, within its limits. Their writer is not found: of
+  the 70 functions that refer to the store (0x83657304, records of 0x48
+  bytes, 0x823C5E58), none stores to +0x24..+0x2C of the record or forms
+  a pointer to them other than the readers (2026-12-14). The gun's
+  update (0x8227F958) turns its aim by them the same way.
+- **Raising the scope**: the right stick's press (pad action 22, bit
+  0x00400000 of the pressed mask) in the on-foot input (0x824333E0) calls
+  0x8243AC38 with the primary gun's scope record (store 0x83652890), or
+  with the binoculars' defaults when it has none. Not ported: the port
+  raises the scope as she aims.

@@ -1482,11 +1482,21 @@ impl Hijacks {
                         })
                         .unwrap_or(m2_engine::AiProfile::default().health)
                 });
+            // Their seat keeps their body in the world
+            // (`bIsRiderVulnerable`): her rounds meet them there.
+            let exposed = game
+                .scene
+                .vehicles
+                .get(r.vehicle)
+                .and_then(|v| v.spec.seating.as_ref())
+                .and_then(|seats| Some(seats.seats[seats.seat(r.seat)?].flags.rider_vulnerable))
+                .unwrap_or(false);
             spots.push(crate::combat::RiderSpot {
                 vehicle: r.vehicle,
                 seat: r.seat,
                 frame: r.frame,
                 hp,
+                exposed,
             });
         }
         game.combat.rider_spots = spots;
