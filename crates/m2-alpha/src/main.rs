@@ -134,6 +134,7 @@ mod strikes;
 mod subtitles;
 mod support;
 mod touch;
+mod touch_break;
 mod traffic;
 mod ui;
 mod warmup;
@@ -668,6 +669,9 @@ struct Options {
     /// swim her forward walking, at her pace and sprinting, logging how
     /// fast she goes (`swim-check:` lines).
     swim_check: bool,
+    /// `--touch-check`: (turns on --drive) the break-on-touch piles'
+    /// templates and the touch rule ([`touch_break::check`]), offscreen; then exit.
+    touch_check: bool,
     /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
     /// ([`cargo_check`]): each crate's shift, phase by phase.
     cargo_check: bool,
@@ -1163,6 +1167,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.vehicle.get_or_insert_with(|| "m151".to_owned());
             }
             "--swim-check" => o.swim_check = true,
+            "--touch-check" => {
+                o.touch_check = true;
+                o.drive = true;
+            }
             "--cargo-check" => {
                 o.cargo_check = true;
                 o.mission = true;
@@ -1240,6 +1248,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--save-to" => o.save_to = Some(value()?.into()),
             "--load-at" => o.load_at = Some(value()?.parse().context("--load-at expects seconds")?),
+            // The same, its Lua given inline: a game check's driver (the
+            // check runs in its own folder, away from the checkout).
+            "--mission-run" => o.mission_drivers.push(("--mission-run".into(), value()?)),
             "--mission-driver" => {
                 let path = value()?;
                 let code =
@@ -2372,6 +2383,10 @@ fn build_scene(
 /// the race scripts give more time from the 4th and 7th attempt, so this
 /// reaches the longest).
 const AUTOPLAY_RETRIES: u32 = 8;
+
+/// How soon after her Retry the failed contract must be on again to count
+/// as the retry's doing (the nightly's `retry-failed` rule), seconds.
+const RETRY_BACK_SECONDS: f32 = 30.0;
 
 /// Whether autoplay takes Retry on a failed contract's fanfare: when a
 /// retry save is kept for it, the fanfare lets a Retry retry (`allowed`,
@@ -4256,8 +4271,8 @@ fn screenshot(
                 trigger,
                 ..intent
             };
-            // Her gun's lens and scope as she aims (as play does).
-            game.aim_lens(&mut intent, 0, tick);
+            // Her gun's lens as she aims (as play does; no scope press).
+            game.aim_lens(&mut intent, false, 0, tick);
             game.step(intent, tick);
             // `--swim-ashore`: her heading each frame of that first turn,
             // to time it (`swim-turn:` lines), until within a degree.
@@ -6334,6 +6349,9 @@ fn mission_for_screenshot(
     // The contract she last failed, until she is on one again: its giver's
     // HQ door is the way in she takes to take it again.
     let mut failed_contract: Option<String> = None;
+    // The tick she last took Retry at: the contract back within
+    // [`RETRY_BACK_SECONDS`] is the retry's doing, not a new accept.
+    let mut retried_at: Option<u32> = None;
     // Message box calls with a callback, while the game's HUD isn't
     // running: when each is due back, by call number; the last seen.
     let (mut boxed, mut boxed_seen): (Vec<(f32, u64)>, u64) = (Vec::new(), 0);
@@ -6368,7 +6386,21 @@ fn mission_for_screenshot(
                         i as f32 * tick,
                         contract
                     );
-                    if contract.is_some() {
+                    if let Some((name, _)) = &contract {
+                        if let Some(at) = retried_at.take()
+                            && failed_contract.as_deref() == Some(name.as_str())
+                        {
+                            let after = (i - at) as f32 * tick;
+                            if after <= RETRY_BACK_SECONDS {
+                                eprintln!(
+                                    "autoplay: {name} is back on {after:.1} s after Retry {retries}"
+                                );
+                            } else {
+                                eprintln!(
+                                    "autoplay: {name} came back only {after:.1} s after Retry {retries}: taken again from the offer"
+                                );
+                            }
+                        }
                         failed_contract = None;
                     }
                     on_contract = contract;
@@ -6442,6 +6474,7 @@ fn mission_for_screenshot(
                     delivery_key = key;
                 }
                 a.deliveries = deliveries;
+                a.race_next = link.race_next();
                 // A support call the scripts turned down since the last
                 // tick: the autoplay keeps off that call for its target.
                 let denials =
@@ -7388,7 +7421,15 @@ fn mission_for_screenshot(
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let _ = hud.build(input, &info, settings);
+            // At the HUD movies' own rate, not each tick (its clock is the
+            // play time given, so nothing runs slow): a build each tick
+            // after the first contract was the largest cost of a long
+            // story run (qstory: "loop: dialog and done" 13-14 ms of a
+            // 40 ms tick). Each tick still while keys are pressed.
+            let keyed = i % every <= 1 || dialog_up > 0.0 || store_up > 0.0 || boxed_now;
+            if late_hud_due(i, keyed) {
+                let _ = hud.build(input, &info, settings);
+            }
             // `--late-shots`: the scene and the HUD at those seconds after
             // each contract was done (its fanfare, the screens after).
             if let Some((done, n)) = last_done {
@@ -7711,12 +7752,17 @@ fn mission_for_screenshot(
                 / ticks_a_minute as f32;
             let tick_ms = wall * 1000.0 / ticks_a_minute as f32;
             eprintln!(
-                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles, game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
+                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles ({} placed), game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
                 i as f32 * tick,
                 60.0 / wall.max(1e-3),
                 tick_ms,
                 game.scene.people.npcs.len(),
                 game.scene.vehicles.len(),
+                game.scene
+                    .vehicles
+                    .iter()
+                    .filter(|v| v.id.is_some())
+                    .count(),
                 (tick_ms - autoplay_ms).max(0.0),
                 autoplay_ms,
                 spans::describe(&spent, ticks_a_minute as f32, 40)
@@ -8059,6 +8105,7 @@ fn mission_for_screenshot(
                     "autoplay: she takes Retry on the failed contract's fanfare (HUD call {seq}, retry {retries})"
                 );
                 link.answer_fanfare(seq, true);
+                retried_at = Some(i);
             } else {
                 eprintln!(
                     "autoplay: she takes Continue on the failed contract's fanfare (HUD call {seq}){}",
@@ -8805,6 +8852,19 @@ fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
 
 /// How long the message box shows a message (its call's `nDuration`,
 /// seconds; 5 when not given, as the objectives' messages ask).
+/// Ticks between builds of the game's HUD after a contract: 30 builds a
+/// second against the game's 60 ticks (invented; the HUD steps by the
+/// play time it is given, [`gamehud::GameHud::frame_time`], so a gap of
+/// two ticks only coarsens it).
+const LATE_HUD_EVERY: u32 = 2;
+
+/// Whether the HUD after a contract is built on tick `i`: at its movies'
+/// rate, and each tick a key goes to it (`keyed`: Enter's down and up,
+/// a dialog's or the store's keys), so no press is missed.
+fn late_hud_due(i: u32, keyed: bool) -> bool {
+    keyed || i.is_multiple_of(LATE_HUD_EVERY)
+}
+
 fn message_seconds(data: &gamehud::Plain) -> f32 {
     use gamehud::Plain;
     let Plain::Table(t) = data else {
@@ -9650,6 +9710,16 @@ fn drive_for_screenshot(
     }
     if options.swim_check {
         swim_check(game, tick);
+        return Ok(());
+    }
+    if options.touch_check {
+        match game.scene.world.as_ref() {
+            Some(w) => {
+                let db = &w.index.template_db;
+                touch_break::check(&db.touch_breakers, &db.uncrushable, &db.names);
+            }
+            None => println!("touch-check: FAIL no world"),
+        }
         return Ok(());
     }
     if options.sink_check {
@@ -14832,7 +14902,7 @@ struct App {
     grapple: bool,
     /// Run the mission scripts.
     mission: bool,
-    /// Lua to run before they start (`--mission-driver`).
+    /// Lua to run before they start (`--mission-driver`, `--mission-run`).
     mission_drivers: Vec<(String, String)>,
     /// Online co-op to host or join (`--host`, `--join`).
     coop: Option<coop::Setup>,
@@ -17053,6 +17123,16 @@ mod tests {
     }
 
     use super::*;
+
+    // The HUD after a contract: every other tick, and each tick a key
+    // goes to it (qstory spent 13-14 ms a tick building it every tick).
+    #[test]
+    fn the_late_hud_is_built_at_half_the_tick_rate_unless_keyed() {
+        let built = (0..60).filter(|&i| late_hud_due(i, false)).count();
+        assert_eq!(built, 30);
+        assert!(!late_hud_due(1, false));
+        assert!(late_hud_due(1, true));
+    }
 
     /// `--save-check-no-world`'s verdict: the saved place first, then
     /// any start.

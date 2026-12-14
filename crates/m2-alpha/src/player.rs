@@ -43,6 +43,37 @@ pub const JENNIFER: HumanMotion = HumanMotion {
     mass: 100.0,
     strength: m2_engine::physics::CHARACTER_STRENGTH,
 };
+/// How far the body's heading `body` is from the feet's `feet`, the
+/// short way round (radians, -pi..pi).
+fn feet_off(feet: f32, body: f32) -> f32 {
+    let d = (body - feet).rem_euclid(std::f32::consts::TAU);
+    if d > std::f32::consts::PI {
+        d - std::f32::consts::TAU
+    } else {
+        d
+    }
+}
+
+/// A player's feet standing unaimed: from `feet` toward the body's
+/// heading `body` by at most `rate` × `dt` (radians), the short way round,
+/// landing on it.
+///
+/// From the 360 code: the standing locomotion (`LocoNode_StepStanding`
+/// 0x82809D60, state 0, aim flag +0x15EC clear) for a player (+0x15F1,
+/// set at init 0x82804AE8 from the players' table 0x83657FA8) moves the
+/// feet's heading (+0x1584) toward the body's at +0x15A4, the template's
+/// `_HumanPhysics` +0x54 (`MaxRotationSpeed`) in radians (init), with no
+/// turn clip; other people turn round on their feet
+/// ([`on_foot::Shuffle::begin_unaimed`]).
+fn feet_follow(feet: f32, body: f32, rate: f32, dt: f32) -> f32 {
+    let d = feet_off(feet, body);
+    let step = rate * dt;
+    if d.abs() <= step {
+        body
+    } else {
+        feet + step.copysign(d)
+    }
+}
 /// An action clip that doesn't loop hands back to her gait when it ends,
 /// as a landing does: from the 360 code, the human animation driver posts
 /// `Complete` (0xB6741F78) when the graph reports a non-looping action
@@ -605,6 +636,9 @@ pub struct Player {
     lean: m2_engine::blend::RunLean,
     lean_facing: f32,
     last_yaw: f32,
+    /// Her body's heading left where her aim was when she stopped aiming
+    /// standing, which her feet come round to ([`feet_follow`]).
+    body: Option<f32>,
     /// Playing the slide to a stop's clip ([`crate::held::Moves::run_stop`]).
     stopping: Option<usize>,
     /// In a jump, until she has landed.
@@ -950,6 +984,7 @@ impl Player {
             lean: Default::default(),
             lean_facing: yaw,
             last_yaw: yaw,
+            body: None,
             leap: Leap::No,
             jump_queued: false,
             human: m2_engine::human_state::HumanState::default(),
@@ -1634,8 +1669,10 @@ impl Player {
     ///   the orientation's X) under 0.5 m/s (squared under 0.25,
     ///   0x820DABDC); else 0. A target without a body gets 0, so do the
     ///   frames she stays aimed in. The camera's one-frame flag +0x98C
-    ///   (message 0x7DC67A95 from the on-foot input 0x824333E0 on an
-    ///   input bit not identified) also sets it to 0: not ported.
+    ///   (message 0x7DC67A95, sent by the on-foot input 0x824333E0 every
+    ///   frame the right trigger, fire, is held past half its travel: pad
+    ///   action 20, 0x8285A0E8) also sets it to 0, for the rest of the
+    ///   lock (`fire`).
     ///
     /// Inferred: the side axis as the yaw's own (the camera's roll is
     /// none on foot); any stick on an axis lets that axis go
@@ -1643,7 +1680,7 @@ impl Player {
     /// the view's middle by its angle off the view (not by its place on
     /// screen); the pitch set through the view's own angle (not the
     /// share's bisection).
-    pub fn auto_look(&mut self, look: Vec2, dt: f32) {
+    pub fn auto_look(&mut self, look: Vec2, fire: bool, dt: f32) {
         let aiming = self.aiming && self.driving.is_none();
         if aiming && !self.look_was_aiming {
             let eye = self.eye();
@@ -1676,7 +1713,7 @@ impl Player {
         let Some((at, mut yaw_k, mut pitch_k)) = self.look_lock else {
             return;
         };
-        if look.x != 0.0 {
+        if look.x != 0.0 || fire {
             yaw_k = 0.0;
         }
         if look.y != 0.0 {
@@ -1710,11 +1747,13 @@ impl Player {
     /// ([`m2_engine::aim_assist::AimAssist::step`]). Not driving, on a
     /// ladder or manning a gun (the on-foot camera's only).
     ///
-    /// Inferred: the camera's target (+0x984, read by 0x824C5200) is the
-    /// person the auto-look's scan picks (0x824C42E0, the people in
+    /// Inferred: the pull's target (the point 0x824C5200 passes in r7) is
+    /// the person the auto-look's scan picks (0x824C42E0, the people in
     /// [`Player::look_targets`]), here the one nearest the view's middle
     /// by angle, as [`Player::auto_look`] takes it; each frame afresh.
-    fn sticky_yaw(&mut self, turn: f32, stick: f32, dt: f32) -> f32 {
+    /// (The camera's +0x984, passed beside it, is the left stick's across
+    /// and goes unused: see [`m2_engine::aim_assist`].)
+    fn sticky_yaw(&mut self, turn: f32, stick: f32, fire: bool, dt: f32) -> f32 {
         if self.driving.is_some() || self.ladder.is_some() || dt <= 0.0 {
             self.aim_assist = Default::default();
             return 0.0;
@@ -1735,6 +1774,7 @@ impl Player {
             turn,
             stick,
             self.aiming,
+            fire,
             dt,
         )
     }
@@ -1765,11 +1805,12 @@ impl Player {
                 rig.step_lip(dt);
             }
         }
-        let pull = self.sticky_yaw(intent.look.x, intent.look_stick, dt);
+        let fire = intent.trigger.fire;
+        let pull = self.sticky_yaw(intent.look.x, intent.look_stick, fire, dt);
         self.yaw += intent.look.x + pull;
         self.pitch =
             (self.pitch + intent.look.y).clamp(self.pitch_limits()[0], self.pitch_limits()[1]);
-        self.auto_look(intent.look, dt);
+        self.auto_look(intent.look, fire, dt);
 
         if let Some(l) = self.ladder {
             self.hang(l, dt);
@@ -2041,6 +2082,7 @@ impl Player {
             self.facing += d.clamp(-step, step);
             self.turn = Turn::default();
             self.shuffle = None;
+            self.body = None;
             None
         } else if self.aiming
             && self.throwing.is_none()
@@ -2049,7 +2091,8 @@ impl Player {
         {
             // Standing aimed, her feet stay put while her upper body takes
             // the aim, until it is past 60 degrees from them: then she
-            // shuffles round ([`on_foot::Shuffle`]).
+            // shuffles round ([`on_foot::Shuffle`]). Her body is the aim's.
+            self.body = Some(self.yaw);
             if self.shuffle.is_none() {
                 self.shuffle = on_foot::Shuffle::start(self.facing, self.yaw)
                     .filter(|s| shuffles[usize::from(!s.left)].is_some());
@@ -2078,10 +2121,24 @@ impl Player {
             None
         } else if aimed {
             self.shuffle = None;
+            self.body = Some(self.yaw);
             Some(self.yaw)
         } else {
             self.shuffle = None;
-            (direction.length_squared() > 0.01).then(|| direction.x.atan2(direction.z))
+            let going = (direction.length_squared() > 0.01).then(|| direction.x.atan2(direction.z));
+            if going.is_some() || !self.character.grounded {
+                self.body = None;
+            } else if let Some(body) = self.body {
+                // Standing unaimed, her feet come round to her body's heading
+                // at her `MaxRotationSpeed`, with no turn clip: she is a
+                // player (the 360's +0x15F1).
+                self.facing =
+                    feet_follow(self.facing, body, self.motion.max_rotation.to_radians(), dt);
+                if self.facing == body {
+                    self.body = None;
+                }
+            }
+            going
         };
         if let Some(target) = heading {
             let accel = if aimed {
@@ -2454,8 +2511,10 @@ impl Player {
                         aiming: false,
                         held: false,
                         has_settled: settled.is_some(),
-                        // Not aiming, her aim rests ahead of her (inferred).
-                        aim_yaw: 0.0,
+                        // The 360's +0x1580, her feet's heading off her
+                        // body's: while they come round to it after aiming
+                        // ([`feet_follow`]) she is out of the second idle.
+                        aim_yaw: self.body.map_or(0.0, |b| feet_off(self.facing, b)),
                         fidget_done: fidget.is_none() || self.fidgeted >= fidget_length,
                     };
                     if let Some(to) = self.stand.step(dt, person, roll) {
@@ -3207,14 +3266,17 @@ impl Player {
     /// rays pass through, its box `bounds` in its own frame) in toward the
     /// point it sweeps from, as the 360's camera clearance does for every
     /// camera ([`m2_engine::camera_clear`], 0x824BDE40): from 1.5 m over
-    /// her when she is drawn in her seat, else from where the camera's
-    /// line meets the vehicle's box (0x824BDB00), nine rays, leaves
-    /// included, eased by sixtieths.
+    /// her when the clearance follows her (`follow_her`, a vehicle with no
+    /// car drive or fewer than three wheels,
+    /// [`m2_engine::camera_clear::follows_rider`]) and she is drawn in her
+    /// seat, else from where the camera's line meets the vehicle's box
+    /// (0x824BDB00), nine rays, leaves included, eased by sixtieths.
     pub fn keep_chase_clear(
         &mut self,
         physics: &Physics,
         vehicle: VehicleId,
         bounds: (Vec3, Vec3),
+        follow_her: bool,
         dt: f32,
     ) {
         use m2_engine::camera_clear::{Axes, body_point, ease, enters_box, sweep};
@@ -3226,7 +3288,7 @@ impl Player {
         }
         let forward = self.camera_forward();
         let eye = at - forward * distance;
-        let point = if self.seated {
+        let point = if follow_her && self.seated {
             self.clearance_point()
         } else {
             let Some(m) = physics.vehicle_transform(vehicle) else {
@@ -3397,6 +3459,37 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn standing_unaimed_her_feet_come_round_at_her_max_rotation() {
+        let r = f32::to_radians;
+        // 700 degrees a second (hers): 90 degrees takes 8 frames at 60 Hz.
+        let rate = r(700.0);
+        let (mut feet, body, mut frames) = (0.0, r(90.0), 0);
+        while feet != body {
+            feet = feet_follow(feet, body, rate, 1.0 / 60.0);
+            frames += 1;
+        }
+        assert_eq!(frames, 8);
+        // More than 2 degrees apart takes her out of her second idle (the
+        // 360's state 3 exit, 0x82003CF4).
+        let mut stand = m2_engine::stand_idle::StandIdle::new(0.5);
+        stand.state = m2_engine::stand_idle::Standing::Settled;
+        stand.settle_in = 0.0;
+        let person = |off: f32| m2_engine::stand_idle::Person {
+            has_settled: true,
+            aim_yaw: off,
+            ..Default::default()
+        };
+        assert_eq!(stand.step(0.01, person(feet_off(0.0, r(1.0))), 0.5), None);
+        assert_eq!(
+            stand.step(0.01, person(feet_off(0.0, r(30.0))), 0.5),
+            Some(m2_engine::stand_idle::Standing::Idle)
+        );
+        // The short way round: from 170 to -170 degrees goes up through 180.
+        let f = feet_follow(r(170.0), r(-170.0), r(60.0), 0.1);
+        assert!((f - r(176.0)).abs() < 1e-4, "{}", f.to_degrees());
+    }
+
     // 0x824C3158: aiming in, the camera's offsets ease to the aiming rig,
     // keeping 0.85 of the gap each sixtieth, not at once.
     #[test]
@@ -3454,20 +3547,40 @@ mod tests {
         let far_off = eye + Vec3::new(1.0, 0.0, 0.3) * 20.0;
         p.look_targets = vec![(1, far_off, Vec3::ZERO), (2, target, Vec3::ZERO)];
         p.aiming = true;
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!((p.yaw - off).abs() < 0.02, "{}", p.yaw);
         let to = target - p.eye();
         let want = to.y.atan2(Vec2::new(to.x, to.z).length());
         assert!((p.pitch - want).abs() < 0.05, "{} {want}", p.pitch);
         // The stick on yaw lets the yaw go.
         p.yaw = 0.2;
-        p.auto_look(Vec2::new(0.01, 0.0), 1.0 / 60.0);
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::new(0.01, 0.0), false, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!((p.yaw - 0.2).abs() < 1e-6);
         // Not aimed in: no lock.
         p.aiming = false;
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!(p.look_lock.is_none());
+    }
+
+    // 0x824C4B70 with the camera's flag +0x98C (fire held, the right
+    // trigger, pad action 20): the yaw's pull is let go for the rest of
+    // the lock; the pitch still comes on.
+    #[test]
+    fn firing_lets_the_auto_look_yaw_go() {
+        let off = 3f32.to_radians();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.yaw = 0.0;
+        p.pitch = 0.0;
+        let target = p.eye() + Vec3::new(off.sin(), 0.0, off.cos()) * 20.0;
+        p.look_targets = vec![(1, target, Vec3::ZERO)];
+        p.aiming = true;
+        p.auto_look(Vec2::ZERO, true, 1.0 / 60.0);
+        assert_eq!(p.yaw, 0.0);
+        assert_eq!(p.look_lock.map(|l| l.1), Some(0.0));
+        // Fire let go: the lock's yaw pull stays let go.
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
+        assert_eq!(p.yaw, 0.0);
     }
 
     // 0x824C4B70: the yaw's pull is taken only for a target not drifting
@@ -3487,7 +3600,7 @@ mod tests {
             let target = p.eye() + Vec3::new(off.sin(), 0.0, off.cos()) * 20.0;
             p.look_targets = vec![(1, target, velocity)];
             p.aiming = true;
-            p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+            p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
             assert_eq!((p.yaw - off).abs() < 0.02, turns, "{velocity}: {}", p.yaw);
             if !turns {
                 assert_eq!(p.yaw, 0.0);
@@ -3515,7 +3628,7 @@ mod tests {
                 let after = (x - eye.x).atan2(60.0 - eye.z);
                 p.look_targets = vec![(5, Vec3::new(x, eye.y, 60.0), Vec3::new(6.0, 0.0, 0.0))];
                 let yaw = p.yaw;
-                let pull = p.sticky_yaw(0.0, stick, dt);
+                let pull = p.sticky_yaw(0.0, stick, false, dt);
                 p.yaw += pull;
                 (turned, drift) = (p.yaw - yaw, after - before);
             }
@@ -3526,7 +3639,7 @@ mod tests {
         let mut p = Player::new(0.0, 0.0, 0.0, None);
         p.driving = Some(0);
         p.look_targets = vec![(5, Vec3::new(1.0, 1.5, 10.0), Vec3::ZERO)];
-        assert_eq!(p.sticky_yaw(0.0, 0.0, 1.0 / 60.0), 0.0);
+        assert_eq!(p.sticky_yaw(0.0, 0.0, false, 1.0 / 60.0), 0.0);
     }
 
     #[test]

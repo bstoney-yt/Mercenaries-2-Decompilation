@@ -28,6 +28,10 @@ use crate::watched::Watched;
 /// Guids handed to objects scripts spawn start here, above any layer's
 /// entity ids.
 pub const FIRST_SPAWNED: u32 = 0x4000_0000;
+
+/// The damage the rider system posts to the player as the vehicle she
+/// rides dies (the float at 0x820D9F18, from 0x822A5D98).
+pub const WRECK_DAMAGE: f32 = 100.0;
 /// What crews a vehicle spawned with its driver.
 pub const PILOT: &str = "Pilot";
 /// The Lua registry name `Disguise.Init`'s `InvestigatorCallback` is
@@ -1637,6 +1641,10 @@ pub struct ScriptWorld {
     pub fades: HashMap<u32, (f32, bool)>,
     /// The player's character.
     pub player: Option<u32>,
+    /// Damage messages posted to the player as the vehicle she rode died
+    /// (her, the vehicle, the damage), oldest first: not dealt (see
+    /// `Mission::kill`).
+    pub wreck_damage: Vec<(u32, u32, f32)>,
     pub commands: Vec<Command>,
     /// `Debug.Printf` output, oldest first.
     pub printed: Vec<String>,
@@ -1903,6 +1911,10 @@ pub struct ScriptWorld {
     /// profile (0x8239ACB0). The game fills it in
     /// ([`crate::Mission::keep_retry`]).
     pub retry_save: Option<String>,
+    /// The retry save was taken during the scripts' `Pg.SaveGame("retry")`
+    /// call itself, since the scripts last ran
+    /// ([`crate::Mission`]'s `RETRY_AT_CALL`).
+    pub retry_kept: bool,
     /// `Pg.LoadIsRetry`: whether the last `Pg.LoadGame` was of the retry
     /// slot. From the 360 code: 0x8230C880 sets the byte at +0xC3D to
     /// `slot == "retry"` on every call, and `LoadIsRetry` (0x823389F8)
@@ -5750,7 +5762,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         // The seat is named by its type's letter (`d`, `p`, `g`, `c`): the
         // first free seat of that type, else the first of it.
         let kind = seat.as_bytes().first().copied().unwrap_or(b'd');
-        w.seat(guid, vehicle, instant, seat_not_driving(&seat));
+        // Its seat move is a getting in ("e"), instant or not. From the 360
+        // code: `lua_Vehicle_Enter` (0x82347558) seats an instant rider by
+        // 0x822A03F8, whose 0x822A0958 posts the seat message of kind 3,
+        // and `ObjectInSeat`'s test (0x82351C90) answers kind 3 with its
+        // "e" bit (its parse, 0x82351A80: e 1, x 2, i 4, o 8); "i" and "o"
+        // answer kind 0xB, which this call doesn't post. MecCon001's
+        // checkpoint restore seats her in its Monster Truck at once and
+        // waits for `{hero, uCar, "d", "e"}` before its assets count as
+        // loaded: read as "i", the wait never fired and a Retry after its
+        // checkpoint left the contract unstarted (the 11-27 diagnostic run).
+        w.seat(guid, vehicle, false, seat_not_driving(&seat));
         if let Some(s) = w
             .seats
             .by_type(vehicle, kind, true)
@@ -9597,6 +9619,33 @@ mod tests {
         assert!(events.update_shared(0.1, &world).is_empty());
         let seated: String = host.lua().globals().get("seated").unwrap();
         assert_eq!(seated, "in:0x00000001/0x00000032");
+    }
+
+    /// From the 360 code: an instant `Vehicle.Enter` posts the seat message
+    /// an "e" wait answers (MecCon001's `_SetupVehicles2`: an instant
+    /// Enter, then `ObjectInSeat {hero, uCar, "d", "e"}`), not one an "i"
+    /// wait does.
+    #[test]
+    fn an_instant_enter_answers_an_e_seat_wait() {
+        let (host, world) = setup();
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        host.lua()
+            .load(
+                r#"
+                log = ""
+                assert(Vehicle.Enter(50, 1, "d", true))
+                local function note(t) return function() log = log .. t end end
+                Event.Create(Event.ObjectInSeat, {1, 50, "d", "e"}, note("e "))
+                Event.Create(Event.ObjectInSeat, {1, 50, "d", "i"}, note("i "))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        assert!(events.update_shared(0.1, &world).is_empty());
+        assert!(events.update_shared(0.1, &world).is_empty());
+        let log: String = host.lua().globals().get("log").unwrap();
+        assert_eq!(log, "e ");
     }
 
     #[test]

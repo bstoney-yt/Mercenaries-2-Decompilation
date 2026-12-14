@@ -1655,9 +1655,12 @@ impl VehicleSpec {
     /// (0x824296C0: `{position, rotation, scale}`, 0x30 bytes a node),
     /// made a matrix (0x82424E60) and put on the vehicle's world matrix.
     /// The limits (0x824C95F0) are about that frame's yaw and pitch.
-    /// Inferred: the table is the skeleton's rest pose (it is reached
-    /// through the object that holds the node names, not the posed
-    /// instance's matrices), so the turret's own turn is not in it.
+    /// The table is the skeleton's rest pose: 0x824296C0 reads it at
+    /// `*(skeleton + 4) + 0x14` (0x30 bytes a node), through the shared
+    /// skeleton definition that holds the node names, while the instance's
+    /// pose is written elsewhere (`Pose_SetBoneByName` 0x82426EE0, into the
+    /// instance's second block at 0x20 bytes a node). So the turret's own
+    /// turn is not in it.
     pub fn camera_base(&self, turret: u32) -> Option<Mat4> {
         let record = self
             .seating

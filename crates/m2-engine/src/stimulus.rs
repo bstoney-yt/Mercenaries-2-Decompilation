@@ -349,9 +349,93 @@ impl Noise {
     }
 }
 
+/// How much of a sound's strength is heard at `distance` metres
+/// (`Mind_PickLoudestSound` 0x822DAB78): all of it to 2 m, 0.75 to 5 m,
+/// 0.5 to 10 m, 0.25 beyond.
+pub fn heard_share(distance: f32) -> f32 {
+    match distance * distance {
+        d if d > 100.0 => 0.25,
+        d if d > 25.0 => 0.5,
+        d if d > 4.0 => 0.75,
+        _ => 1.0,
+    }
+}
+
+/// How long a mind keeps the sound it picked, s (0x822DAB78: 5.0).
+pub const LOUDEST_HOLD: f32 = 5.0;
+
+/// The sound a mind last picked as the loudest (the mind's +0x1660 to
+/// +0x1678).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Loudest {
+    /// The pick's timer (+0x166C): no new pick till it runs out.
+    pub hold: f32,
+    /// What it picked, and how strong it was heard (+0x1678, +0x1668).
+    pub picked: Option<(u32, f32)>,
+}
+
+impl Loudest {
+    /// Runs its timer down by `dt`; once it has run out, picks among
+    /// `sounds` (each a key, its strength and how far it is, m) the one
+    /// heard strongest ([`heard_share`]): the key picked now, if any.
+    ///
+    /// From the 360 code: a sound replaces the pick only when stronger
+    /// than it while a pick stands; a pick holds [`LOUDEST_HOLD`] s.
+    /// Inferred: the pick stands only while its time runs (the flag the
+    /// 360 tests, +0x1671, is cleared elsewhere, not traced).
+    pub fn pick(
+        &mut self,
+        sounds: impl IntoIterator<Item = (u32, f32, f32)>,
+        dt: f32,
+    ) -> Option<u32> {
+        if self.hold > 0.0 {
+            self.hold -= dt;
+            return None;
+        }
+        self.picked = None;
+        let mut now = None;
+        for (key, strength, distance) in sounds {
+            let heard = strength * heard_share(distance);
+            if heard == 0.0 {
+                continue;
+            }
+            if self.picked.is_none_or(|(_, best)| best < heard) {
+                self.picked = Some((key, heard));
+                self.hold = LOUDEST_HOLD;
+                now = Some(key);
+            }
+        }
+        now
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 0x822DAB78: strength cut to 1, 0.75, 0.5, 0.25 past 2, 5 and 10 m;
+    // the strongest picked and held 5 s.
+    #[test]
+    fn the_loudest_sound_is_picked_by_strength_cut_by_distance_and_held() {
+        assert_eq!(heard_share(1.5), 1.0);
+        assert_eq!(heard_share(4.0), 0.75);
+        assert_eq!(heard_share(8.0), 0.5);
+        assert_eq!(heard_share(30.0), 0.25);
+        let mut l = Loudest::default();
+        // A strong sound far off (1 x 0.25) loses to a weaker one near
+        // (0.6 x 0.75).
+        let got = l.pick([(1, 1.0, 30.0), (2, 0.6, 4.0), (3, 0.1, 1.0)], 0.1);
+        assert_eq!(got, Some(2));
+        assert_eq!(l.picked, Some((2, 0.6 * 0.75)));
+        // Held: nothing new for 5 s, however loud.
+        let mut ticks = 0;
+        while l.pick([(4, 1.0, 1.0)], 0.1).is_none() {
+            ticks += 1;
+            assert!(ticks < 100);
+        }
+        assert!((49..=51).contains(&ticks), "{ticks}");
+        assert_eq!(l.picked.map(|p| p.0), Some(4));
+    }
 
     #[test]
     fn events_take_the_360s_radii_and_go_with_age() {
