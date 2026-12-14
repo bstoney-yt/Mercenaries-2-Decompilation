@@ -86,9 +86,9 @@ here is decompiler output.
 | 0x82802548 | `AnimSet_RowsPtr` | animation set + 0x2C (rows) |
 | 0x82802558 | `AnimTable_FindRowCol6` | finds a row by column 6 |
 | 0x82802590 | `AnimTable_FindRowCol7` | finds a row by column 7 |
-| 0x828025F0 | `AnimNodeIK_Solve` | IK-style node: builds a transform from quaternion and position (VMX) and applies it to the pose |
-| 0x82802888 | `AnimNodeLook_Init` | look node init: finds bone hash 0xCBC1EB51 on the owner (0x82429658) and resets the transform |
-| 0x82802950 | `AnimNodeLook_Destruct` | look node destructor (vtable 0x8206F6B8) |
+| 0x828025F0 | `AnimNodeIK_Solve` | the root-offset post node's evaluate (vtable 0x8206F6B8, kind 10): turns the root bone (+0x28) by a yaw about Y (+0x2C) and a roll about Z (+0x30), lifted by +0x34 on Y, after the blend. See the note below |
+| 0x82802888 | `AnimNodeLook_Init` | root-offset node init (misnamed "look"): finds the skeleton root 0xCBC1EB51 on the owner (0x82429658), zeroes the yaw, roll and lift |
+| 0x82802950 | `AnimNodeLook_Destruct` | root-offset node destructor (vtable 0x8206F6B8) |
 | 0x828029D8 | `Xform_BuildFromParts` | builds a 3x4 transform from two vec4s and a scale |
 | 0x82802A40 | `AnimNodeLook_DeletingDtor` | deleting destructor of 0x82802950 |
 | 0x82802AA8 | `AnimGraph_RootEvaluate` | evaluates the root pose (+0x1534) and stores it |
@@ -156,6 +156,27 @@ here is decompiler output.
 | 0x8280FBA8 | `AnimClip_TimeF4C` | returns float +0x4C |
 | 0x8280FE88 | `AnimNodeD_Destruct` | destructor (vtable 0x82071638) |
 | 0x8280FF48 | `Xform_ApplyToPose` | applies a transform to a pose (0x82193548, 0x82193E78) |
+
+### The root-offset node (`AnimNodeLook_*`)
+
+No head look, despite the name: bone 0xCBC1EB51 is the skeleton's root
+(`partition.rs`). Each graph's post node turns the root after the blend.
+From the 360 code (traced 2026-12-10):
+
+- **Yaw (+0x2C):** `LocoNode_SetF2C` 0x8280C238, called once from
+  `LocoNode_Step` 0x82807EC8, with the feet's offset from the body
+  (+0x1580) plus the node's heading less the entity's
+  (0x82855A28). So the model faces its feet's heading. The port does
+  this by drawing people at their feet's heading (`Npc::feet`, the
+  player's `facing`).
+- **Roll (+0x30):** `LocoNode_SetF30` 0x8280C250, the run lean
+  (`LocoNode_UpdateLean` 0x82806D00 for the shared node, and
+  `LocoNode_TurnToward` 0x8280D318 for the civilians' loose movement
+  node). Ported in #1176/#1182.
+- **Lift (+0x34):** stored only by the inits (0x82802780, 0x82802888),
+  so it is always 0.
+
+Nothing more to port.
 
 ## Generated helpers (destructors, unwind funclets, empty slots)
 

@@ -12,12 +12,18 @@
 //! `points.csv`: one `name,x,y,z` per line (more columns are ignored; the
 //! last three numbers of a line are its point). Prints numbers and
 //! template names only.
+//!
+//! `LZ_STATES=1` puts up the state layers' objects too (an outpost's
+//! buildings). `LZ_THROW=x,y,z` (a capture point) takes each line's point
+//! as where she stands, and runs the search from where her smoke lands
+//! once she has stepped out under open sky to throw it
+//! ([`m2_engine::heli_land::throw_spot`]).
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use m2_assets::{model::Model, name_hash, ucfx::Ucfx};
-use m2_engine::heli_land::{DropZone, LandingSearch, Search};
+use m2_engine::heli_land::{self, DropZone, LandingSearch, Search};
 use m2_engine::heli_pilot::PilotWorld;
 use m2_engine::world::{TREE_LABEL, WorldIndex, square_distance, terrain_cell};
 use m2_engine::{CollisionShape, Install, Physics, StaticKey};
@@ -28,22 +34,25 @@ const REACH: f32 = 80.0;
 
 /// `MrxSupportDesignator.ValidateLandingZone`'s test, for a soldier
 /// delivery: inner radius 3, its tolerance 2, searched 20 m out; the outer
-/// sizes from its vehicle table (the default's 13, 2.5, 16, and the
-/// larger transports' 19, 2.5, 20).
-fn zones() -> [(&'static str, DropZone); 2] {
+/// radius, height max and outer tolerance (plus 8) from the script's
+/// `_heliTemplateData` by the helicopter's template: `Ka29b (Full)` (the
+/// CH delivery's) 11, 16, 2.5; the `default` 13, 16, 2.5; `MH53J (Full)`
+/// 19, 20, 2.5.
+fn zones() -> [(&'static str, DropZone); 3] {
     let z = |outer, height_max| DropZone {
         search_radius: 20.0,
         inner_radius: 3.0,
         outer_radius: outer,
         inner_height: 2.0,
-        outer_height: 2.5,
+        outer_height: 2.5 + 8.0,
         height_max,
         water: false,
         no_height_restriction: false,
     };
     [
+        ("Ka29b 11/16", z(11.0, 16.0)),
         ("default 13/16", z(13.0, 16.0)),
-        ("large 19/20", z(19.0, 20.0)),
+        ("MH53J 19/20", z(19.0, 20.0)),
     ]
 }
 
@@ -71,7 +80,7 @@ impl PilotWorld for Probe<'_> {
     }
 
     fn column(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
-        self.physics.sphere_meets_below(top, down, radius, None)
+        self.physics.disc_meets_below(top, down, radius, None)
     }
 
     fn column_past_trees(&mut self, top: Vec3, down: f32, radius: f32) -> bool {
@@ -79,7 +88,7 @@ impl PilotWorld for Probe<'_> {
         let past = self.past_trees;
         let met = self
             .physics
-            .sphere_meets_below_except(top, down, radius, None, &|k| past && index.is_tree(k));
+            .disc_meets_below_except(top, down, radius, None, &|k| past && index.is_tree(k));
         if let Some(k) = met {
             match k {
                 Some(k) if index.is_tree(k) => self.met_tree += 1,
@@ -138,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let text = std::fs::read_to_string(points)?;
     // (found by rule: meeting trees, past trees), per zone size.
-    let mut totals = [[0u32; 2]; 2];
+    let mut totals = [[0u32; 2]; 3];
     let mut count = 0;
     let mut ground_far = 0;
     for line in text.lines() {
@@ -151,7 +160,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The search's window starts 3 cells to +z of its target and a
         // test that fails at once is answered there: the target is taken
         // as that much to -z of the point logged.
-        let target = Vec3::new(x, y, z - 9.0);
+        // `LZ_THROW=x,y,z` (a capture point): each line's point is where
+        // she stands instead, and the search is run from where her smoke
+        // would land once she has stepped out under open sky to throw it
+        // ([`heli_land::throw_spot`]).
+        let throw_by: Option<Vec3> = std::env::var("LZ_THROW").ok().and_then(|v| {
+            let n: Vec<f32> = v.split(',').filter_map(|c| c.trim().parse().ok()).collect();
+            (n.len() == 3).then(|| Vec3::new(n[0], n[1], n[2]))
+        });
+        let target = if throw_by.is_some() {
+            Vec3::new(x, y, z)
+        } else {
+            Vec3::new(x, y, z - 9.0)
+        };
         let mut physics = Physics::new();
         let mut names: HashMap<StaticKey, String> = HashMap::new();
         for (&h, &c) in &index.cells {
@@ -213,6 +234,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         physics.step(1.0 / 60.0);
+        if let Some(point) = throw_by {
+            let mut probe = Probe {
+                physics: &physics,
+                index: &index,
+                past_trees: true,
+                met_tree: 0,
+                met_other: HashMap::new(),
+                names: &names,
+            };
+            let her = target;
+            let mut row = format!(
+                "{name}: from {her:.1?} (open sky {}):",
+                heli_land::sky_open(&mut probe, her)
+            );
+            for (zname, zone) in zones() {
+                // As she threw it: her smoke 8 m on towards the point.
+                let ahead =
+                    her + (point - her).with_y(0.0).normalize_or_zero() * heli_land::SMOKE_LANDS;
+                // Lying on the floor she stands on (under a roof there,
+                // the test's first ray meets the roof).
+                let ahead = ahead.with_y(her.y);
+                let before = heli_land::test_finds(&mut probe, ahead, &zone).is_some();
+                let spot = heli_land::throw_spot(&mut probe, &zone, point.with_y(her.y), her);
+                row += &match spot {
+                    Some((stand, lands)) => format!(
+                        " [{zname}: thrown towards the point {}; stands {:.1} m from her, {:.1} m from the point, lands at {lands:.1?}, test {}]",
+                        if before { "found" } else { "failed" },
+                        stand.with_y(0.0).distance(her.with_y(0.0)),
+                        stand.with_y(0.0).distance(point.with_y(0.0)),
+                        if heli_land::test_finds(&mut probe, lands, &zone).is_some() {
+                            "found"
+                        } else {
+                            "failed"
+                        }
+                    ),
+                    None => format!(
+                        " [{zname}: thrown towards the point {}; no stand]",
+                        if before { "found" } else { "failed" }
+                    ),
+                };
+            }
+            println!("{row}");
+            continue;
+        }
         // The ground there as the test reads it: the first thing down from
         // 1000 m.
         let ground = physics
@@ -274,9 +339,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!(
         "{count} points ({ground_far} logged more than 2 m off the ground there): \
-         found with default sizes {} meeting trees, {} past trees; with large sizes {} \
-         meeting trees, {} past trees",
-        totals[0][0], totals[0][1], totals[1][0], totals[1][1]
+         found (meeting trees, past trees) with Ka29b sizes {:?}, default {:?}, MH53J {:?}",
+        totals[0], totals[1], totals[2]
     );
     Ok(())
 }

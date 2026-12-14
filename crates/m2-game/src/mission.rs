@@ -39,12 +39,20 @@ mod homing;
 mod mines;
 pub use homing::{ANTI_AIR, HOMING_MISSILE, HomingKind, HomingPost};
 
+/// What a spawner's owner's script hears on each spawn
+/// ([`Mission::spawner_sent`]).
+pub const SPAWN_CALLBACK: &str = "OccupiedBuildingSpawnCallback";
+
 /// The script that starts the game (`Init`, then `LoadGame`).
 pub const BOOTSTRAP: u32 = 0xb442_0059;
 
 /// The goal a support helicopter is given to land at her mark
 /// (`MrxSupportCopterDelivery._HeliReady`).
 pub const LAND: &str = "HeliLand";
+
+/// The name of a laser's target object (the port's: the 360 spawns a
+/// homing target, `HomingTarget_Spawn`, whose template is not read).
+pub const LASER_TARGET: &str = "laser target";
 
 /// The base block's layer (`vz_base_P000_Q3.block`), always resident.
 const BASE_LAYER: &str = "vz_base";
@@ -367,6 +375,9 @@ pub struct GameData {
     /// The layers' `PhysicalLink` records by parent entity: (link name
     /// hash, child entity) ([`crate::links::physical_links`]).
     pub physical_links: HashMap<u32, Vec<(u32, u32)>>,
+    /// The layers' `SquadUnitLink` records: each unit's squad
+    /// ([`crate::links::squad_unit_links`]).
+    pub squad_links: HashMap<u32, u32>,
     /// The child templates spawned with a template, by its name in lower
     /// case: (link name hash, child template)
     /// ([`crate::links::template_children`]).
@@ -380,6 +391,13 @@ pub struct GameData {
     /// Templates' `HibernationControl` `Distance` by name in lower case
     /// ([`crate::api::template_hibernation`]).
     pub template_hibernation: HashMap<String, u16>,
+    /// Templates' `AiBehavior` switches by name in lower case
+    /// ([`crate::api::template_ai_flags`]).
+    pub template_ai_flags: HashMap<String, m2_engine::ai::AiFlags>,
+    /// Placed objects' own `HibernationControl` `Distance` (a layer's
+    /// record for the object), by guid: ahead of its template's (the 360
+    /// looks the record up per object, `Hib_RadiusFor` 0x8227A4D8).
+    pub placed_hibernation: HashMap<u32, u16>,
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
@@ -502,6 +520,7 @@ impl GameData {
                     data.template_cash = crate::cash::template_cash(&db);
                     data.template_crushers = crate::crusher::template_crushers(&db);
                     data.template_hibernation = crate::api::template_hibernation(&db);
+                    data.template_ai_flags = crate::api::template_ai_flags(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
                     template_scripts = db.hashes("ObjectScript");
@@ -550,8 +569,20 @@ impl GameData {
                         .map(|c| riders(c))
                         .unwrap_or_default();
                     let placements = layer.placements();
+                    if let Some(c) = layer.component("HibernationControl") {
+                        data.placed_hibernation.extend(
+                            m2_engine::population::hibernation(c)
+                                .into_iter()
+                                .map(|(g, d)| (g, d as u16)),
+                        );
+                    }
                     for (parent, link) in crate::links::physical_links(&layer) {
                         data.physical_links.entry(parent).or_default().push(link);
+                    }
+                    for (unit, squad) in crate::links::squad_unit_links(&layer) {
+                        // A unit's first link: the one a mind's start
+                        // takes (0x822F9F38).
+                        data.squad_links.entry(unit).or_insert(squad);
                     }
                     let mut own = labels_of(layer.component("Label"));
                     for (guid, entity) in layer.names() {
@@ -798,10 +829,13 @@ impl Mission {
             template_labels,
             template_scripts,
             physical_links,
+            squad_links,
             template_children,
             template_cash,
             template_crushers,
             template_hibernation,
+            template_ai_flags,
+            placed_hibernation,
             template_nodes,
             template_names,
             template_drivers,
@@ -833,10 +867,13 @@ impl Mission {
                 .map(|(a, b, r)| ((a.to_ascii_lowercase(), b.to_ascii_lowercase()), r))
                 .collect();
             w.physical_links = physical_links;
+            w.squad_links = squad_links;
             w.template_children = template_children;
             w.template_cash = template_cash;
             w.template_crushers = template_crushers;
             w.template_hibernation = template_hibernation;
+            w.template_ai_flags = template_ai_flags;
+            w.placed_hibernation = placed_hibernation;
             w.template_nodes = template_nodes;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
@@ -856,10 +893,9 @@ impl Mission {
             }
             w.landing_zones.insert(1, one);
             w.landing_zones.insert(2, two);
-            let mut player = Object::new(hero, at);
-            player.player_controlled = true;
             // Scripts tell the heroes apart by these labels.
-            player.labels.push(hero.to_ascii_lowercase());
+            let mut player = Object::new(hero, at).with_labels([hero.to_ascii_lowercase()]);
+            player.player_controlled = true;
             w.insert(PLAYER, player);
             w.player = Some(PLAYER);
         }
@@ -1094,8 +1130,9 @@ impl Mission {
     /// (`Pg.LoadGame("retry")`): as the 360's 0x8230C880 does, its data is
     /// compiled as `"return " .. data` and handed to the bootstrap's
     /// `LoadSingleton` in the running scripts, `Pg.LoadIsRetry` answering
-    /// true. Not done here (unknown in the 360's 0x8230C740, which runs
-    /// first): the engine's own resets before the load. Whether it ran.
+    /// true. The engine's own resets (the 360's 0x8230C740, which runs
+    /// first) go to the game ahead of it ([`Command::LoadReset`]). Whether
+    /// it ran.
     fn answer_retry_load(&mut self) -> bool {
         let text = {
             let mut w = self.world.borrow_mut();
@@ -1107,6 +1144,13 @@ impl Mission {
         let Some(text) = text else {
             return false;
         };
+        // The world's resets first, then the scripts' load: the game takes
+        // the commands in order.
+        {
+            let mut w = self.world.borrow_mut();
+            w.reset_for_load();
+            w.commands.push(Command::LoadReset);
+        }
         let lua = self.host.lua();
         let loaded = lua
             .globals()
@@ -1333,9 +1377,16 @@ impl Mission {
         self.settle("player joined");
     }
 
+    /// Whether the game is paused, for the events that pass the game's
+    /// time ([`crate::events::Events::set_game_paused`]).
+    pub fn set_game_paused(&self, paused: bool) {
+        self.events.set_game_paused(paused);
+    }
+
     /// Advances game time by `dt` seconds: fires the events that are due
     /// and carries out what their callbacks asked for.
     pub fn tick(&mut self, dt: f64) {
+        let mut lap = crate::tick_phases::Lap::start();
         self.now += dt;
         let now = self.now;
         self.join_player();
@@ -1362,6 +1413,7 @@ impl Mission {
         }
         // What the scripts killed since the last tick dies as anything
         // else does: its own script's `OnDeath` hears of it.
+        lap.mark("lua: clocks and music");
         let killed = std::mem::take(&mut self.world.borrow_mut().script_killed);
         for guid in killed {
             self.object_hook(guid, ON_DEATH, death_args(guid));
@@ -1380,10 +1432,12 @@ impl Mission {
                 }
             }
         }
+        lap.mark("lua: deaths and waits");
         let scripted;
         {
             let mut w = self.world.borrow_mut();
             w.update_hibernation();
+            lap.mark("lua: hibernation");
             w.tick_raw_clips(dt as f32);
             w.tick_fades(dt as f32);
             w.hud.step_radar(dt as f32);
@@ -1402,6 +1456,7 @@ impl Mission {
         }
         // The object scripts of what the scripts spawned and removed
         // since the last tick ([`OBJECT_SCRIPTS`]).
+        lap.mark("lua: clips, fades, waves, skirmishes");
         let (spawned, removed) = scripted;
         for (guid, script, data, load) in spawned
             .into_iter()
@@ -1412,17 +1467,22 @@ impl Mission {
                 self.log.push(format!("  {f} (spawned {guid:#x})"));
             }
         }
+        lap.mark("lua: object scripts made");
         for t in self.events.take_trace() {
             self.log.push(format!("  t={:.1} event {t}", self.now));
         }
-        for e in self.events.update_shared(dt, &self.world) {
+        let fired = self.events.update_shared(dt, &self.world);
+        lap.mark("lua: events");
+        for e in fired {
             self.log.push(format!(
                 "  t={now:.1} {} callback: {}",
                 e.kind,
                 first_lines(&e.error.to_string())
             ));
         }
-        for e in use_alarms(&self.world, self.host.lua()) {
+        let alarms = use_alarms(&self.world, self.host.lua());
+        lap.mark("lua: alarms");
+        for e in alarms {
             self.log.push(format!("  t={now:.1} alarm: {e}"));
         }
         for kind in self.events.take_unhandled() {
@@ -1431,6 +1491,7 @@ impl Mission {
             ));
         }
         self.check_boundary(now);
+        lap.mark("lua: boundary");
         for e in crate::api::answer_asset_loads(&self.world) {
             self.log.push(format!(
                 "  t={now:.1} asset load callback: {}",
@@ -1443,6 +1504,7 @@ impl Mission {
                 first_lines(&e.to_string())
             ));
         }
+        lap.mark("lua: asset loads and drop tests");
         for (cue, error) in crate::vo::show_subtitles(&self.world, self.host.lua(), now) {
             self.log.push(match error {
                 None => format!("  t={now:.1} subtitle {cue}"),
@@ -1500,7 +1562,9 @@ impl Mission {
                 first_lines(&e.to_string())
             )),
         }
+        lap.mark("lua: voice and fade");
         self.settle(&format!("t={now:.1}"));
+        lap.mark("lua: settle (threads resumed)");
     }
 
     /// How black the scripts' fade has the screen, 0 to 1.
@@ -1631,24 +1695,16 @@ impl Mission {
         self.world.borrow_mut().hijack.press(button, now);
     }
 
-    /// She did an infraction of `kind` (a [`crate::report::KINDS`] key) to
-    /// the faction labelled `faction` (`OC`, `Allied`): its next reporter
-    /// reports it.
-    pub fn record_infraction(&mut self, faction: &str, kind: &'static str) {
-        self.world.borrow_mut().reports.record(faction, kind);
-    }
-
-    /// Offers witness `reporter` of the faction labelled `faction` to the
-    /// faction manager as its reporter (with what the faction has against
-    /// her so far): true if he reports, false if it turned him down or no
-    /// manager listens.
-    pub fn begin_report(&mut self, reporter: u32, faction: &str) -> bool {
+    /// Offers witness `reporter` to the faction manager as his faction's
+    /// reporter, with his tally against her: true if he reports, false if
+    /// it turned him down or no manager listens.
+    pub fn begin_report(&mut self, reporter: u32, tally: m2_engine::infractions::Tally) -> bool {
         {
             let mut w = self.world.borrow_mut();
             if w.reports.callback.is_none() {
                 return false;
             }
-            w.reports.offer(reporter, faction);
+            w.reports.offer(reporter, tally);
         }
         if let Err(e) = crate::report::tell(&self.world, reporter, 0) {
             self.world.borrow_mut().printed.push(format!("report: {e}"));
@@ -1658,6 +1714,11 @@ impl Mission {
             .reports
             .reporting
             .contains_key(&reporter)
+    }
+
+    /// A reporter's tally as it stands now (`GetInfractions` reads it).
+    pub fn update_report_tally(&mut self, reporter: u32, tally: m2_engine::infractions::Tally) {
+        self.world.borrow_mut().reports.update(reporter, tally);
     }
 
     /// Reporter `reporter` got through and is reporting (state 1): the
@@ -1821,10 +1882,10 @@ impl Mission {
     /// Moves the player (and anything it rides in).
     pub fn put_player(&mut self, at: [f32; 3]) {
         let mut w = self.world.borrow_mut();
-        let vehicle = w.objects.get(&PLAYER).and_then(|o| o.vehicle);
+        let vehicle = w.objects.get(&PLAYER).and_then(|o| *o.vehicle);
         for g in [Some(PLAYER), vehicle].into_iter().flatten() {
             if let Some(o) = w.objects.get_mut(&g) {
-                o.position = at;
+                *o.position = at;
                 o.rotation = None;
             }
         }
@@ -1836,7 +1897,7 @@ impl Mission {
         if let Some(o) = self.world.borrow_mut().objects.get_mut(&PLAYER)
             && o.vehicle != vehicle
         {
-            o.vehicle = vehicle;
+            *o.vehicle = vehicle;
             o.seated_instantly = false;
             o.not_driving = false;
         }
@@ -1849,7 +1910,7 @@ impl Mission {
         if let Some(o) = self.world.borrow_mut().objects.get_mut(&PLAYER)
             && o.vehicle != Some(vehicle)
         {
-            o.vehicle = Some(vehicle);
+            *o.vehicle = Some(vehicle);
             o.seated_instantly = false;
             o.not_driving = true;
         }
@@ -1865,7 +1926,7 @@ impl Mission {
     /// her vehicle).
     pub fn unseat(&mut self, guid: u32) {
         if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
-            o.vehicle = None;
+            *o.vehicle = None;
             o.seated_instantly = false;
         }
     }
@@ -1877,7 +1938,7 @@ impl Mission {
         let w = self.world.borrow();
         w.labelled(label)
             .into_iter()
-            .filter_map(|g| Some((g, w.objects.get(&g)?.position)))
+            .filter_map(|g| Some((g, *w.objects.get(&g)?.position)))
             .collect()
     }
 
@@ -1916,7 +1977,7 @@ impl Mission {
     pub fn place(&mut self, guid: u32, at: [f32; 3], yaw: f32) {
         let mut w = self.world.borrow_mut();
         if let Some(o) = w.objects.get_mut(&guid) {
-            o.position = at;
+            *o.position = at;
             o.yaw = yaw;
             o.rotation = None;
         } else if let Some(e) = w.entities.get_mut(&guid) {
@@ -1948,6 +2009,38 @@ impl Mission {
                 .push(format!("  goal callback: {}", first_lines(&e.to_string())));
         }
         self.settle(&format!("t={:.1}, delivered", self.now));
+    }
+
+    /// Reports that `guid`'s AI goal ended without a place to arrive at
+    /// (a `PathMove` driven to its end, or given up on): its callbacks run
+    /// with 1 for done or 0 for failed ([`api::goal_ended`]), and what the
+    /// scripts do about it is carried out at once.
+    pub fn goal_ended(&mut self, guid: u32, done: bool) {
+        self.log.push(format!(
+            "t={:.1} {guid:#x}'s goal {}",
+            self.now,
+            if done { "done" } else { "failed" }
+        ));
+        for e in api::goal_ended(&self.world, guid, done) {
+            self.log
+                .push(format!("  goal callback: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, goal ended", self.now));
+    }
+
+    /// Reports that `guid`'s `Follow` role ended for `reason`
+    /// ([`crate::follow_role`]): its callback runs ([`api::role_ended`]),
+    /// and what the scripts do about it is carried out at once.
+    pub fn role_ended(&mut self, guid: u32, reason: &str) {
+        self.log.push(format!(
+            "t={:.1} {guid:#x}'s follow role ends: {reason}",
+            self.now
+        ));
+        for e in api::role_ended(&self.world, self.host.lua(), guid, reason) {
+            self.log
+                .push(format!("  role callback: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, role ended", self.now));
     }
 
     /// The support catalogue as the scripts hold it now, with her stock
@@ -2147,6 +2240,61 @@ impl Mission {
         guid
     }
 
+    /// `owner`'s laser is on, its beam ending at `at`: its target object
+    /// goes there, made the first time (`HomingTarget_Spawn` under
+    /// `LaserDesignator_Update` 0x823911F0; `Gun_UpdateTargetMarker`
+    /// 0x82391090 moves it each frame). Its guid.
+    pub fn laser_beam(&mut self, owner: u32, at: [f32; 3]) -> u32 {
+        let mut w = self.world.borrow_mut();
+        let guid = match w.strikes.laser_targets.get(&owner) {
+            Some(&g) => g,
+            None => {
+                let g = w.spawn_guid();
+                w.insert(g, api::Object::new(LASER_TARGET, at));
+                w.strikes.laser_targets.insert(owner, g);
+                g
+            }
+        };
+        if let Some(o) = w.objects.get_mut(&guid) {
+            *o.position = at;
+            o.rotation = None;
+        }
+        guid
+    }
+
+    /// `owner`'s laser locked: the callback its designator was handed
+    /// with (`LaserFinished`) runs once, with its data and then the
+    /// target object. Whether there was one.
+    pub fn laser_locked(&mut self, owner: u32) -> bool {
+        let (callback, target) = {
+            let mut w = self.world.borrow_mut();
+            (
+                w.strikes.lasers.remove(&owner),
+                w.strikes.laser_targets.get(&owner).copied(),
+            )
+        };
+        let (Some((f, data)), Some(target)) = (callback, target) else {
+            return false;
+        };
+        let mut args: Vec<mlua::Value> = match data {
+            Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
+            None => Vec::new(),
+        };
+        args.push(crate::events::guid_value(target));
+        if let Err(e) = f.call::<()>(mlua::MultiValue::from_vec(args)) {
+            self.log
+                .push(format!("  laser locked: {}", first_lines(&e.to_string())));
+        }
+        self.settle(&format!("t={:.1}, laser locked", self.now));
+        true
+    }
+
+    /// `owner`'s laser was turned off after its lock: the target object
+    /// is let go (its guid cleared; the object stays where it was).
+    pub fn laser_released(&mut self, owner: u32) {
+        self.world.borrow_mut().strikes.laser_targets.remove(&owner);
+    }
+
     /// The designator `guid` has lain at `at` its template's time
     /// (`TriggerOnTimer`: 4 s for the smoke grenade): the support manager
     /// marks the spot there (`OnTimer`), and the support's own script
@@ -2155,7 +2303,7 @@ impl Mission {
         let owner = {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&guid) {
-                o.position = at;
+                *o.position = at;
                 o.rotation = None;
             }
             w.strikes.designators.get(&guid).copied()
@@ -2195,7 +2343,7 @@ impl Mission {
     /// read from the 360 code.
     pub fn flyby_gone(&mut self, guid: u32) {
         let mut w = self.world.borrow_mut();
-        w.objects.remove(&guid);
+        w.take_object(guid);
         if let Some(script) = w.scripted.remove(&guid) {
             w.script_removals.push((guid, script));
         }
@@ -2224,7 +2372,7 @@ impl Mission {
         let callbacks = {
             let mut w = self.world.borrow_mut();
             if let Some(o) = w.objects.get_mut(&guid) {
-                o.position = at;
+                *o.position = at;
                 o.rotation = None;
             }
             w.strikes.take(guid, arrival)
@@ -2272,11 +2420,13 @@ impl Mission {
             let n = labels.len();
             if let Some(p) = w.objects.get_mut(&PLAYER) {
                 let old = std::mem::replace(&mut p.name, hero.to_owned());
-                p.labels.retain(|l| !l.eq_ignore_ascii_case(&old));
-                p.labels.push(hero.to_ascii_lowercase());
-                p.label_hashes = labels;
                 p.max_health = max;
                 p.health = max;
+                w.edit_labels(PLAYER, |names, hashes| {
+                    names.retain(|l| !l.eq_ignore_ascii_case(&old));
+                    names.push(hero.to_ascii_lowercase());
+                    *hashes = labels;
+                });
             }
             n
         };
@@ -2319,15 +2469,71 @@ impl Mission {
         }
     }
 
+    /// The object up again with `health`, as `Object.Revive` has it (from
+    /// the 360 code: the native, 0x8222C9B8 under it, marks it alive with
+    /// its health): until then a death watch on it (`ObjectDeath`) finds
+    /// it dead at once, and its next death is no death to the scripts.
+    pub fn revive(&mut self, guid: u32, health: f32) {
+        let mut w = self.world.borrow_mut();
+        if let Some(o) = w.objects.get_mut(&guid) {
+            o.alive = true;
+            o.health = health;
+            w.life_changed();
+        }
+    }
+
     pub fn kill(&mut self, guid: u32) {
         let mut died = false;
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
-            died = o.alive;
-            o.alive = false;
-            o.health = 0.0;
+        {
+            let mut w = self.world.borrow_mut();
+            if let Some(o) = w.objects.get_mut(&guid) {
+                died = o.alive;
+                o.alive = false;
+                o.health = 0.0;
+                w.life_changed();
+            }
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
+            self.riders_go_down(guid);
+        }
+    }
+
+    /// Vehicle `vehicle` died: those seated in it go down with it. From
+    /// the 360 code (the rider system's death handler, 0x822A5D98, on the
+    /// death queue 0x831B21C0): each rider of the dead object is pulled
+    /// out of their seat (0x822A1280: at the seat's exit, then set down or
+    /// falling) and, unless it is the character the player controls, sent
+    /// to the kill queue (0x831AD128, the queue `Object.Kill`'s state
+    /// machine op takes: 0x82231AD0), with no killer. The player is dealt
+    /// a damage event instead (0x82155680 on 0x8318C480; not ported here).
+    /// A dead rider (the object itself seated) is pulled out too. The game
+    /// is told of each death ([`Command::Kill`]).
+    fn riders_go_down(&mut self, vehicle: u32) {
+        let riders: Vec<u32> = {
+            let mut w = self.world.borrow_mut();
+            if let Some(o) = w.objects.get_mut(&vehicle) {
+                *o.vehicle = None;
+            }
+            let mut riders: Vec<u32> = w
+                .objects
+                .iter()
+                .filter(|&(&g, o)| o.vehicle == Some(vehicle) && g != PLAYER)
+                .map(|(&g, _)| g)
+                .collect();
+            riders.sort_unstable();
+            for g in &riders {
+                if let Some(o) = w.objects.get_mut(g) {
+                    *o.vehicle = None;
+                    o.not_driving = false;
+                    o.seated_instantly = false;
+                }
+                w.commands.push(crate::api::Command::Kill(*g));
+            }
+            riders
+        };
+        for g in riders {
+            self.kill(g);
         }
     }
 
@@ -2381,7 +2587,7 @@ impl Mission {
             // In play where she is (it was just destroyed before her), so
             // awake: what `Event.ObjectIsReady` waits for (inferred).
             let mut o = Object::new(&template, at);
-            o.awake = true;
+            *o.awake = true;
             w.insert(guid, o);
             w.scripted.insert(guid, script);
             (script, data)
@@ -2390,6 +2596,30 @@ impl Mission {
             self.log.push(format!("  {e} {template}"));
         }
         true
+    }
+
+    /// A spawner of object `owner`'s sent someone:
+    /// `DangerousBuilding.OccupiedBuildingSpawnCallback(owner)` is called,
+    /// whatever the owner's own script, as the spawners' updates do after
+    /// each spawn (0x82240918, 0x82240FC8, 0x822418A8: the module by its
+    /// hash [`DANGEROUS_BUILDING`], the function by name, the owner its
+    /// one argument). A script error is logged.
+    pub fn spawner_sent(&mut self, owner: u32) {
+        let lua = self.host.lua();
+        let call = lua
+            .globals()
+            .get::<Table>("DangerousBuilding")
+            .and_then(|m| m.get::<Option<Function>>(SPAWN_CALLBACK))
+            .and_then(|f| match f {
+                Some(f) => f.call::<()>(crate::events::guid_value(owner)),
+                None => Ok(()),
+            });
+        if let Err(e) = call {
+            self.log.push(format!(
+                "  DangerousBuilding.{SPAWN_CALLBACK} of {owner:#x}: {}",
+                first_lines(&e.to_string())
+            ));
+        }
     }
 
     /// One of object `guid`'s state machines (`machine`, its name's hash)
@@ -2407,16 +2637,21 @@ impl Mission {
     /// to the scripts, which pay a hero-only bounty for it.
     pub fn kill_by(&mut self, guid: u32, killer: u32) {
         let mut died = false;
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
-            died = o.alive;
-            if o.alive {
-                o.killer = Some(killer);
+        {
+            let mut w = self.world.borrow_mut();
+            if let Some(o) = w.objects.get_mut(&guid) {
+                died = o.alive;
+                if o.alive {
+                    o.killer = Some(killer);
+                }
+                o.alive = false;
+                o.health = 0.0;
+                w.life_changed();
             }
-            o.alive = false;
-            o.health = 0.0;
         }
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
+            self.riders_go_down(guid);
         }
     }
 
@@ -2728,7 +2963,7 @@ end
                 let at = w
                     .objects
                     .get(&g)
-                    .map(|o| o.position)
+                    .map(|o| *o.position)
                     .or_else(|| w.entities.get(&g).copied());
                 (g, at, a.text.clone(), a.reach)
             })
@@ -2760,6 +2995,14 @@ end
     /// an object (`HqInterior`, a building): its starter, Fiona, rides
     /// it, and `WifPmcInterior` finds her as `Vehicle.GetRiders(it)[1]`.
     pub fn crews_aboard(&self) -> Vec<CrewAboard> {
+        self.crews_aboard_of(|_| true)
+    }
+
+    /// [`Self::crews_aboard`] for the objects `keep` keeps only: the
+    /// others' riders aren't matched to seats nor their names copied (the
+    /// alpha asks each tick for the props' crews alone, a few among the
+    /// hundreds of crewed vehicles a contract's layers hold).
+    pub fn crews_aboard_of(&self, keep: impl Fn(u32) -> bool) -> Vec<CrewAboard> {
         let w = self.world.borrow();
         // Who rides what, in one pass over the objects: once the story
         // has moved on (`--skip-to`) the layers hold thousands of crews,
@@ -2774,10 +3017,11 @@ end
             .into_iter()
             .filter_map(|r| Some((r, w.objects.get(&r)?)))
         {
-            if let Some(v) = o.vehicle
+            if let Some(v) = *o.vehicle
                 && o.alive
                 && Some(r) != w.player
                 && w.crews.contains_key(&v)
+                && keep(v)
             {
                 by_vehicle.entry(v).or_default().push((r, &o.name));
             }
@@ -2819,7 +3063,7 @@ end
             .filter_map(|(&r, &from)| {
                 let o = w.objects.get(&r)?;
                 (o.alive && o.vehicle.is_none())
-                    .then(|| (r, from, o.name.clone(), o.position, o.yaw))
+                    .then(|| (r, from, o.name.clone(), *o.position, o.yaw))
             })
             .collect();
         out.sort_unstable_by_key(|e| e.0);
@@ -2925,6 +3169,11 @@ end
     /// Pending events by kind.
     pub fn pending_events(&self) -> Vec<String> {
         self.events.kinds()
+    }
+
+    /// Pending events with their parameters, for diagnostics.
+    pub fn pending_events_described(&self) -> Vec<String> {
+        self.events.describe()
     }
 
     /// The names the scripts' pending `ScriptEvent` events wait for.
@@ -3184,10 +3433,9 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
     let mut w = world.borrow_mut();
     for e in entities {
         if load {
-            let mut o = Object::new(&e.name, e.at);
+            let mut o = Object::new(&e.name, e.at).with_label_hashes(e.labels.iter().copied());
             o.yaw = e.yaw;
             o.rotation = Some(e.rotation);
-            o.label_hashes.clone_from(&e.labels);
             o.faction = e.faction;
             w.insert(e.guid, o);
             // Its data-authored links (`PhysicalLink`), made as it is
@@ -3201,6 +3449,11 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
                         child,
                     });
                 }
+            }
+            // Its squad (`SquadUnitLink`), entered in the squad link table
+            // as it loads (the component's loader 0x823A1918).
+            if let Some(&squad) = w.squad_links.get(&e.guid) {
+                w.squad_units.insert(e.guid, squad);
             }
             if e.script == Some(FRIENDLY_GATE) {
                 w.gates.insert(e.guid);
@@ -3245,11 +3498,18 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             w.gates.remove(&e.guid);
             w.alarms.remove(e.guid);
             w.crew_riders.retain(|_, v| *v != e.guid);
-            w.objects.remove(&e.guid);
+            w.take_object(e.guid);
             w.regions.remove(&e.guid);
             // Its crew goes with it.
-            w.objects
-                .retain(|&g, o| g < api::FIRST_SPAWNED || o.vehicle != Some(e.guid));
+            let crew: Vec<u32> = w
+                .objects
+                .iter()
+                .filter(|&(&g, o)| g >= api::FIRST_SPAWNED && o.vehicle == Some(e.guid))
+                .map(|(&g, _)| g)
+                .collect();
+            for g in crew {
+                w.take_object(g);
+            }
         }
     }
 }
@@ -3272,10 +3532,10 @@ fn seat_crew(
     for (_, template) in seats {
         let guid = w.spawn_guid();
         let mut o = Object::new(template, at);
-        o.vehicle = Some(vehicle);
+        *o.vehicle = Some(vehicle);
         o.seated_instantly = true;
         if let Some(l) = w.template_labels.get(&template.to_ascii_lowercase()) {
-            o.label_hashes.clone_from(l);
+            o = o.with_label_hashes(l.iter().copied());
         }
         w.insert(guid, o);
         out.push(guid);
@@ -3688,6 +3948,72 @@ mod tests {
             names.into_iter().collect::<Vec<_>>(),
             ["Init", "TimerEvent"]
         );
+    }
+
+    // The retry load hands the game its resets (0x8230C740) before the
+    // scripts' load, so they come first among the commands.
+    #[test]
+    fn a_retry_load_sends_the_world_reset_first() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        assert!(!m.answer_retry_load(), "nothing asked");
+        {
+            let mut w = m.world.borrow_mut();
+            w.retry_save = Some("{}".into());
+            w.retry_load = true;
+            w.heli_waves.start(vec![crate::heliwaves::Wave {
+                count: 1,
+                delay: 5.0,
+                distance: 200.0,
+                units: vec![(1, 1)],
+            }]);
+            assert!(w.heli_waves.running());
+        }
+        let before = m.world.borrow().commands.len();
+        assert!(m.answer_retry_load());
+        let w = m.world.borrow();
+        assert_eq!(w.commands.get(before), Some(&Command::LoadReset));
+        assert!(!w.heli_waves.running(), "the waves stop (0x8223B390)");
+        drop(w);
+        assert!(!m.answer_retry_load(), "once");
+    }
+
+    /// 0x823911F0: a laser designator's callback (`LaserFinished`,
+    /// handed to `Airstrike.EquipDesignator`) runs once at the lock, with
+    /// its data and then the target object, which follows the beam.
+    #[test]
+    fn a_laser_lock_hands_its_callback_the_target_on_the_beam() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                r#"
+                calls = 0
+                local item = { name = "laser item" }
+                local function finished(self, target)
+                    calls = calls + 1
+                    who = self.name
+                    seen = target
+                    x, y, z = Object.GetPosition(target)
+                end
+                Airstrike.EquipDesignator(Player.GetCharacter(1), "Laser Designator", finished, { item }, false)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let g = m.laser_beam(PLAYER, [10.0, 1.0, 20.0]);
+        assert_eq!(m.laser_beam(PLAYER, [12.0, 1.0, 21.0]), g, "one target");
+        assert!(m.laser_locked(PLAYER));
+        let lua = m.lua();
+        let get = |n: &str| lua.globals().get::<mlua::Value>(n).unwrap();
+        assert_eq!(lua.globals().get::<u32>("calls").unwrap(), 1);
+        assert_eq!(lua.globals().get::<String>("who").unwrap(), "laser item");
+        assert_eq!(crate::events::as_guid(&get("seen")), Some(g));
+        assert_eq!(lua.globals().get::<f32>("x").unwrap(), 12.0);
+        // Once only; the target keeps following the beam until let go.
+        assert!(!m.laser_locked(PLAYER));
+        m.laser_beam(PLAYER, [30.0, 1.0, 5.0]);
+        assert_eq!(m.world.borrow().objects[&g].position, [30.0, 1.0, 5.0]);
+        m.laser_released(PLAYER);
+        assert_ne!(m.laser_beam(PLAYER, [0.0; 3]), g);
     }
 
     /// An island tree no layer places becomes an object of its template's
@@ -4380,8 +4706,8 @@ mod tests {
         let w = m.world().borrow();
         let p = &w.objects[&PLAYER];
         assert_eq!(p.name, "Chris");
-        assert!(p.label_hashes.is_empty());
-        assert_eq!(p.labels, ["Scripted", "chris"]);
+        assert!(p.label_hashes().is_empty());
+        assert_eq!(p.labels(), ["Scripted", "chris"]);
     }
 
     #[test]
@@ -4392,7 +4718,7 @@ mod tests {
         let w = m.world().borrow();
         let p = &w.objects[&PLAYER];
         assert_eq!(
-            (p.vehicle, p.position, p.yaw),
+            (*p.vehicle, *p.position, p.yaw),
             (Some(77), [1.0, 2.0, 3.0], 0.5)
         );
     }
@@ -4490,7 +4816,7 @@ mod tests {
                 let mut w = m.world().borrow_mut();
                 w.insert(80, Object::new("copter", [0.0, 100.0, 0.0]));
                 let mut pilot = Object::new("pilot", [0.0, 100.0, 0.0]);
-                pilot.vehicle = Some(80);
+                *pilot.vehicle = Some(80);
                 w.insert(81, pilot);
                 w.insert(82, Object::new("crate", [0.0, 95.0, 0.0]));
             }
@@ -4551,6 +4877,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn riders_go_down_with_the_vehicle_they_sit_in() {
+        // From the 360 code (0x822A5D98): a vehicle's death pulls its
+        // riders out and kills them, all but the player.
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let (heli, pilot, soldier, walker) = {
+            let mut w = m.world.borrow_mut();
+            let heli = w.spawn("UH1 Transport".into(), [0.0; 3], 0.0);
+            let pilot = w.spawn("Pilot".into(), [0.0; 3], 0.0);
+            let soldier = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            let walker = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            for g in [pilot, soldier, PLAYER] {
+                if let Some(o) = w.objects.get_mut(&g) {
+                    *o.vehicle = Some(heli);
+                }
+            }
+            w.objects.get_mut(&soldier).unwrap().not_driving = true;
+            w.take_commands();
+            (heli, pilot, soldier, walker)
+        };
+        m.kill(heli);
+        let w = m.world.borrow();
+        for g in [pilot, soldier] {
+            assert!(!w.objects[&g].alive, "{g:#x} dies with it");
+            assert_eq!(w.objects[&g].vehicle, None);
+        }
+        assert!(w.objects[&walker].alive, "one not aboard lives");
+        if let Some(her) = w.objects.get(&PLAYER) {
+            assert!(her.alive, "the player is not killed by it");
+        }
+        let kills: Vec<_> = w
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::api::Command::Kill(g) => Some(*g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kills, [pilot, soldier]);
+    }
     #[test]
     fn a_death_and_a_state_change_reach_the_objects_script_once() {
         let mut crate_ = villa_tank();
@@ -4626,6 +4992,51 @@ mod tests {
         assert_eq!(g.get::<u32>("states").unwrap(), 1);
     }
 
+    // Revived (the alpha standing her up when no `Object.Revive` came),
+    // her death watches wait for her next death, and that death counts
+    // (GurCon002, nightly 2026-12-10: left dead, the delivery objective's
+    // watch on her cancelled the contract at once).
+    #[test]
+    fn a_revived_player_is_no_death_until_she_dies_again() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let g = m.lua().globals();
+        m.lua()
+            .load(
+                r#"
+                deaths, later = 0, 0
+                Event.CreatePersistent(Event.ObjectDeath, { Player.GetCharacter(1) },
+                    function() deaths = deaths + 1 end, {})
+                "#,
+            )
+            .exec()
+            .unwrap();
+        m.tick(0.25);
+        m.kill(PLAYER);
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 1);
+        m.revive(PLAYER, 100.0);
+        assert!(crate::events::World::is_alive(&*m.world.borrow(), PLAYER));
+        m.lua()
+            .load(
+                r#"
+                Event.Create(Event.ObjectDeath, { Player.GetAnyCharacter() },
+                    function() later = later + 1 end, {})
+                "#,
+            )
+            .exec()
+            .unwrap();
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("later").unwrap(), 0);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 1);
+        m.kill(PLAYER);
+        m.tick(0.25);
+        m.tick(0.25);
+        assert_eq!(g.get::<u32>("later").unwrap(), 1);
+        assert_eq!(g.get::<u32>("deaths").unwrap(), 2);
+    }
+
     // The satellite bomb's square (`MrxSupport.BlipAircraft`): put on the
     // bomb with a death event to take it off. The bomb going off kills
     // it, and the square goes (playtest of e8749a2a: it stayed for good).
@@ -4682,7 +5093,7 @@ mod tests {
         assert_eq!(blip.icon, "pickup_crate_2");
         assert_eq!(blip.colour, [255; 4]);
         assert_eq!((blip.height, blip.near, blip.far), (0.5, 16.0, 20.0));
-        assert_eq!(blip.sizes[0], 48.0);
+        assert_eq!(blip.size, 48.0);
         drop(w);
         m.lua().load("Marker.Remove(h)").exec().unwrap();
         assert!(m.world.borrow().hud.markers.is_empty());
@@ -4796,6 +5207,31 @@ mod tests {
         bb.script_data = Some(3);
         assert!(activate(&lua, &[bb], true).is_empty());
         assert_eq!(lua.globals().get::<u32>("got").unwrap(), 3);
+    }
+
+    // The 360's spawners call the module by its hash, the function by
+    // name (0x820D23F4), with the owner.
+    #[test]
+    fn a_spawn_calls_the_dangerous_building_s_callback() {
+        assert_eq!(
+            m2_assets::name_hash("DangerousBuilding"),
+            DANGEROUS_BUILDING
+        );
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.host
+            .lua()
+            .load("DangerousBuilding = { OccupiedBuildingSpawnCallback = function(g) spawned = g end }")
+            .exec()
+            .unwrap();
+        m.spawner_sent(0x1234);
+        assert!(
+            m.host
+                .lua()
+                .globals()
+                .get::<mlua::Value>("spawned")
+                .unwrap()
+                != mlua::Value::Nil
+        );
     }
 
     #[test]
@@ -5302,7 +5738,8 @@ mod tests {
                 .objects
                 .get_mut(&PLAYER)
                 .unwrap()
-                .position = p;
+                .position
+                .set(p);
             m.tick(0.1);
         };
         at(&mut m, [10.0, 0.0, 10.0]);
@@ -5344,7 +5781,7 @@ mod tests {
     fn a_witness_reports_what_his_faction_saw_and_the_manager_settles_it() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
         // No manager yet: nobody reports.
-        assert!(!m.begin_report(7, "OC"));
+        assert!(!m.begin_report(7, m2_engine::infractions::Tally::default()));
         // As `MrxFactionManager` does: turn down reporter 8; for one that
         // gets through (state 1) start a timer whose end (`__finish` here,
         // the HUD's `FactionDisplay` timer there) settles his report.
@@ -5357,6 +5794,7 @@ mod tests {
                 __finish = function()
                   local t = Report.GetInfractions(g)
                   __hurt, __killed = t.DamagePerson[2], t.DestroyPerson[2]
+                  __hurt_count = t.DamagePerson[1]
                   Report.Completed(g)
                 end
               end
@@ -5364,27 +5802,34 @@ mod tests {
             "init",
         )
         .unwrap();
-        m.record_infraction("OC", "DamagePerson");
-        m.record_infraction("OC", "DamagePerson");
-        m.record_infraction("OC", "DestroyPerson");
-        m.record_infraction("Allied", "DamagePerson");
-        assert!(!m.begin_report(8, "OC"));
+        use m2_engine::infractions::{Kind, Tally};
+        let mut seen = Tally::default();
+        seen.add(Kind::DamagePerson, 1.0);
+        seen.add(Kind::DamagePerson, 0.5);
+        seen.add(Kind::DestroyPerson, 1.0);
+        assert!(!m.begin_report(8, seen));
         assert_eq!(m.take_report_ends(), vec![(8, false)]);
-        // 8 took OC's tally with him; it starts again for 7.
-        m.record_infraction("OC", "DamagePerson");
-        assert!(m.begin_report(7, "OC"));
+        let mut seen7 = Tally::default();
+        seen7.add(Kind::DamagePerson, 1.0);
+        assert!(m.begin_report(7, seen7));
         m.report_through(7);
+        // He goes on perceiving while he reports: what he is asked is his
+        // tally as it stands.
+        seen7.add(Kind::DestroyPerson, 1.0);
+        m.update_report_tally(7, seen7);
         assert!(m.take_report_ends().is_empty());
         m.run("__finish()", "finish").unwrap();
         assert_eq!(m.take_report_ends(), vec![(7, true)]);
         // One stopped before he is done loses his report.
-        m.record_infraction("OC", "Hijack");
-        assert!(m.begin_report(9, "OC"));
+        let mut hijack = Tally::default();
+        hijack.add(Kind::Hijack, 1.0);
+        assert!(m.begin_report(9, hijack));
         m.stop_report(9);
         assert_eq!(m.take_report_ends(), vec![(9, false)]);
         let g = m.lua().globals();
-        assert_eq!(g.get::<i64>("__hurt").unwrap(), 1);
-        assert_eq!(g.get::<i64>("__killed").unwrap(), 0);
+        assert_eq!(g.get::<f64>("__hurt").unwrap(), 1.0);
+        assert_eq!(g.get::<f64>("__killed").unwrap(), 1.0);
+        assert_eq!(g.get::<i64>("__hurt_count").unwrap(), 1);
         let heard: Vec<i64> = g
             .get::<Table>("__heard")
             .unwrap()
@@ -5392,47 +5837,40 @@ mod tests {
             .map(|v| v.unwrap())
             .collect();
         assert_eq!(heard, vec![0, 0, 1, 0, 2]);
-        // Allied's tally waits for an Allied reporter.
-        assert_eq!(m.world.borrow().reports.seen["Allied"]["DamagePerson"], 1);
     }
 
     #[test]
-    fn a_factions_infraction_multiplier_scales_what_its_witnesses_report() {
+    fn a_factions_infraction_multiplier_does_not_scale_what_its_witnesses_report() {
         let data = GameData {
-            template_names: ["oc", "guerilla"].map(String::from).into(),
+            template_names: ["oc"].map(String::from).into(),
             ..GameData::default()
         };
         let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
-        // As a faction contract's start does (2f0b1589), and a mission
-        // that lets the Guerillas' witnesses see nothing (08dcd9af).
+        // As a faction contract's start does (2f0b1589): the 360 keeps it
+        // for the feeling penalty (0x8363A2D8), GetInfractions reads the
+        // tally as it is (0x823406B8).
         m.run(
             r#"Report.Init({ Callback = function() end })
-            Ai.SetInfractionMultiplier(Pg.GetGuidByName("OC"), 0.2)
-            Ai.SetInfractionMultiplier(Pg.GetGuidByName("Guerilla"), 0)"#,
+            Ai.SetInfractionMultiplier(Pg.GetGuidByName("OC"), 0.2)"#,
             "init",
         )
         .unwrap();
+        use m2_engine::infractions::{Kind, Tally};
+        let mut seen = Tally::default();
         for _ in 0..5 {
-            m.record_infraction("OC", "DamagePerson");
+            seen.add(Kind::DamagePerson, 1.0);
         }
-        m.record_infraction("Guerilla", "DestroyPerson");
-        m.record_infraction("Allied", "DamagePerson");
-        assert!(m.begin_report(7, "OC"));
-        assert!(m.begin_report(8, "Guerilla"));
-        assert!(m.begin_report(9, "Allied"));
+        assert!(m.begin_report(7, seen));
         m.run(
-            r#"__oc = Report.GetInfractions(Sys.StringToGuid('0x7')).DamagePerson[2]
-            __gur = Report.GetInfractions(Sys.StringToGuid('0x8')).DestroyPerson[2]
-            __all = Report.GetInfractions(Sys.StringToGuid('0x9')).DamagePerson[2]"#,
+            r#"local t = Report.GetInfractions(Sys.StringToGuid('0x7')).DamagePerson
+            __count, __amount = t[1], t[2]"#,
             "ask",
         )
         .unwrap();
         let g = m.lua().globals();
-        let oc: f64 = g.get("__oc").unwrap();
-        assert!((oc - 1.0).abs() < 1e-6, "5 x 0.2, got {oc}");
-        assert_eq!(g.get::<f64>("__gur").unwrap(), 0.0);
-        // Never set: as seen.
-        assert_eq!(g.get::<i64>("__all").unwrap(), 1);
+        assert_eq!(g.get::<i64>("__count").unwrap(), 5);
+        assert_eq!(g.get::<f64>("__amount").unwrap(), 5.0);
+        assert_eq!(m.world.borrow().reports.multipliers["oc"], 0.2);
     }
 
     #[test]

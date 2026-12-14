@@ -486,12 +486,12 @@ Pg.AchievementAddCount	0x82338F58	lua_Pg_AchievementAddCount	implemented	2	1	6	O
 Pg.AchievementIsGranted	0x82338E50	lua_Pg_AchievementIsGranted	stubbed	1	1	5	
 Pg.AddContextAction	0x823381E8	lua_Pg_AddContextAction	implemented	20	13	10	0x82207178
 Pg.AddSkirmishTemplate	0x8233AF50	lua_Pg_AddSkirmishTemplate	stubbed	0	0	9	SkirmishTemplate_Set 0x8223C200; SkirmishTemplate_Find 0x8223C5D8; lua_ParseSkirmishSetup 0x8233AB98
-Pg.AdjustPursuitLevel	0x82339498	lua_Pg_AdjustPursuitLevel	stubbed	0	0	7	Faction_Index 0x822360C0; Pursuit_LevelDown 0x822382A8; Pursuit_LevelUp 0x82238320; 0x82238398
-Pg.AdjustPursuitTimer	0x82339668	lua_Pg_AdjustPursuitTimer	stubbed	0	0	7	Faction_Index 0x822360C0; Pursuit_RemoveSeconds 0x82238168; Pursuit_AddSeconds 0x822381F8; 0x82238398
+Pg.AdjustPursuitLevel	0x82339498	lua_Pg_AdjustPursuitLevel	implemented	0	0	7	Faction_Index 0x822360C0; Pursuit_LevelDown 0x822382A8; Pursuit_LevelUp 0x82238320; 0x82238398
+Pg.AdjustPursuitTimer	0x82339668	lua_Pg_AdjustPursuitTimer	implemented	0	0	7	Faction_Index 0x822360C0; Pursuit_RemoveSeconds 0x82238168; Pursuit_AddSeconds 0x822381F8; 0x82238398
 Pg.AssetExists	0x82336320	lua_Pg_AssetExists	implemented	1	1	4	0x82848EB8
 Pg.ClearCustomPursuit	0x8233A990	lua_Pg_ClearCustomPursuit	implemented	1	1	0	Pursuit_ClearCustom 0x8223A838
 Pg.ClearPursuitLock	0x82339230	lua_Pg_ClearPursuitLock	implemented	1	1	2	0x82237F70
-Pg.ClearPursuitRestrictions	0x82339AE0	lua_Pg_ClearPursuitRestrictions	stubbed	0	0	2	Pursuit_ClearRestrictions 0x82239F58
+Pg.ClearPursuitRestrictions	0x82339AE0	lua_Pg_ClearPursuitRestrictions	implemented	0	0	2	Pursuit_ClearRestrictions 0x82239F58
 Pg.ContractActivated	0x82338888	lua_Pg_ContractActivated	implemented	1	1	3	NetSession_SetReady 0x8245F070
 Pg.ContractCancelled	0x82338998	lua_Pg_ContractCancelled	implemented	1	1	1	
 Pg.ContractCompleted	0x82338938	lua_Pg_ContractCompleted	implemented	1	1	1	
@@ -536,16 +536,16 @@ Pg.ReloadAsset	0x82336450	lua_Pg_ReloadAsset	stubbed	0	0	1	Pg_LayerOrAssetReques
 Pg.ReloadLayer	0x82335FC8	lua_Pg_ReloadLayer	implemented	1	1	8	Pg_LayerOrAssetRequest 0x82336170; 0x8245F590; ResMgr_Find 0x82846620
 Pg.RemoveContextAction	0x82338398	lua_Pg_RemoveContextAction	implemented	26	14	3	0x822072C8
 Pg.ResetSingletonDone	0x82335B80	lua_Pg_ResetSingletonDone	stubbed	1	1	0	
-Pg.RestrictAllPursuit	0x82339B88	lua_Pg_RestrictAllPursuit	stubbed	0	0	2	
-Pg.RestrictPursuitFaction	0x82339BF8	lua_Pg_RestrictPursuitFaction	stubbed	0	0	4	Faction_Index 0x822360C0
-Pg.RestrictPursuitType	0x82339D18	lua_Pg_RestrictPursuitType	stubbed	0	0	3	0x8223A8C0
+Pg.RestrictAllPursuit	0x82339B88	lua_Pg_RestrictAllPursuit	implemented	0	0	2	
+Pg.RestrictPursuitFaction	0x82339BF8	lua_Pg_RestrictPursuitFaction	implemented	0	0	4	Faction_Index 0x822360C0
+Pg.RestrictPursuitType	0x82339D18	lua_Pg_RestrictPursuitType	implemented	0	0	3	0x8223A8C0
 Pg.Rumble	0x82338D70	lua_Pg_Rumble	implemented	11	4	3	0x82206860
 Pg.SaveGame	0x823387C8	lua_Pg_SaveGame	implemented	3	3	2	0x8230C200
 Pg.SetBoundaryRadius	0x82338408	lua_Pg_SetBoundaryRadius	implemented	1	1	2	
 Pg.SetCustomPursuit	0x8233A858	lua_Pg_SetCustomPursuit	implemented	1	1	6	Pursuit_SetCustom 0x8223A4F8; Pursuit_ClearCustom 0x8223A838; lua_ParseCustomPursuit 0x8233A458
 Pg.SetGlobalSkirmishState	0x8233B128	lua_Pg_SetGlobalSkirmishState	stubbed	0	0	2	Skirmish_PairPoints 0x8223CBB8
-Pg.SetMaxPursuitLevel	0x82339F28	lua_Pg_SetMaxPursuitLevel	stubbed	0	0	2	
-Pg.SetMaxPursuitTime	0x82339FE0	lua_Pg_SetMaxPursuitTime	stubbed	0	0	2	
+Pg.SetMaxPursuitLevel	0x82339F28	lua_Pg_SetMaxPursuitLevel	implemented	0	0	2	
+Pg.SetMaxPursuitTime	0x82339FE0	lua_Pg_SetMaxPursuitTime	implemented	0	0	2	
 Pg.SetPursuit	0x823392B8	lua_Pg_SetPursuit	implemented	1	1	6	Faction_Index 0x822360C0; 0x82238398
 Pg.SetPursuitLevelTimes	0x8233A078	lua_Pg_SetPursuitLevelTimes	implemented	1	1	2	
 Pg.SetPursuitSeconds	0x823393B0	lua_Pg_SetPursuitSeconds	implemented	1	1	6	Faction_Index 0x822360C0; 0x82238570

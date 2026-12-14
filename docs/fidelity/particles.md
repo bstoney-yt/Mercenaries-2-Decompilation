@@ -20,16 +20,17 @@ now given to these functions in the project's Ghidra database
 |---|---|---|
 | Effect format, atlas, template link | samples | yes |
 | Keyed settings on a 60-a-second clock | 0x821DF920 | yes (`FRAME`) |
-| Per-emitter 2,000 and world 15,000 particle caps | 0x821DBE70 | yes (the module header still calls the budgets invented) |
+| Per-emitter 2,000 and world 15,000 particle caps | 0x821DBE70 | yes |
 | Cone of directions (tilt even in angle, turn even in 2π) | 0x821D7880 | yes |
+| Start point on the shape (u = rand, v = rand × (1 − u)) | 0x821D98B8 | yes (2026-12-12) |
 | A particle's life, keyed at the effect's age, never below 0 | 0x821DAE60 | yes |
 | Forces, sprite size | 0x827DD6A0, 0x821E3F38 | yes |
 | Ground about the camera (kind 7), terrain (kind 6), about the camera (kinds 2, 3) | 0x821D98B8 | yes |
 | Run time `Duration ± DurationVar` | 0x821D7B10 | partly: see the checklist |
 | Rate from the object's speed, strength, inherited velocity | 0x821DBE70, 0x821DEBE0 | yes for speed and inherited velocity (`ParticlesPerMeter`, `INHERIT_VEL`); strength is always 1 |
-| Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | partly: `attach` and `follow` (whole transform). Vehicle part effects and exhaust ride on their vehicle; hardpoints by name, bones and animation events are not wired yet |
-| Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | no |
-| Keyed emitter transform | 0x821E0A88 | no (read once) |
+| Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | partly: `attach` and `follow` (whole transform). Vehicle part effects and exhaust ride on their vehicle; hardpoints by name, bones and state verbs are not wired yet |
+| Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | partly: props' scripted emitters (`MeshSource`); not on vehicles or people, no range gate |
+| Keyed emitter transform, scale | 0x821E0A88 | yes (2026-12-12): `EmitterSpec::place_at`; 147 of 820 emitters (49 effects) are keyed, 60 have a scale other than 1 |
 
 ## What an effect is made of
 
@@ -238,23 +239,18 @@ follows what it is attached to through the general link table
   the template may first be swapped by a per-object table (0x83655494,
   not ported). `StopEmitter` (0x82334298 → 0x8222FD78) queues every
   linked child of that template for removal.
-- **Animation events** (`AnimEvent_SpawnEffect` 0x82230030) start an
-  effect at a bone of the playing animation and link it. When the bone
-  is missing and its name hash is 0x15C02DA4, nothing starts. Traced.
-  It is reached through a table, not by a direct call, and reads five
-  values from an event stack (bone, alternative bone, template, a value
-  passed on, a flag). The PC clips' own events (`evnt`) carry no effect:
-  a survey of every clip in `vz.wad` (2026-12-02) found only the
-  categories none, `camera`, `magazinea`, `sound`, `sound_surface`,
-  `sound_suface`, `sound_weapon` and `vo`. So what feeds 0x82230030 is
-  still open. The clip-event queue map (0x83209A20, seven readers,
-  `docs/fidelity/animation-events.md`, PR #1017) rules the clip events
-  out: no reader of that queue starts an effect. The uncategorised
-  events go to the person's driver (jump, doors) or
-  `WeaponUser_OnMessage` 0x82280930 (fire, reload, grenade, flare),
-  `meleebash` to 0x8222B1A0, and the rest to sound, VO, the cameras and
-  Lua `AnimationEvent`. The five-value event stack points at another
-  caller (the Lua or reflection event path is the next place to look).
+- **A model state's `CreateObject`** (0x82230030, once labelled
+  `AnimEvent_SpawnEffect`) makes an object at a bone of the model and
+  links it. When the bone is missing and its name hash is 0x15C02DA4,
+  nothing starts. Traced. It is not reached by animation events: it is
+  the handler of the state-machine verb 0xC6E8AFA8 (`CreateObject`,
+  `m2_assets::model`), entered with the other verbs (`SetState`
+  0x9B31491A, `StartEmitter` 0x3347914F, `StopEmitter` 0x687C78C5,
+  `SendDamage` 0x82D1E93C, `SendMessage` 0xBA20F82C) into the verb map
+  0x83567F88 by 0x8222E480 (traced 2026-12-10). Its five operands are
+  the ones a state's command gives it. The PC clips carry no effect
+  events (survey of every clip in `vz.wad`, 2026-12-02), so nothing
+  in a clip starts an effect.
 - **At a hit** (`Effect_SpawnAtPointNormal` 0x821DD438): a transform is
   built from the normal and the effect is made there, unattached.
   Traced.
@@ -272,6 +268,16 @@ At start (0x821D7B10) the run time is `Duration` + (0.5 − rand) × 2 ×
 - Inferred: the keep byte means particles are still alive. So an effect
   without `AutoDelete` runs until its owner removes it.
 
+The template's `RedEffectComponent` has a clock of its own
+(`EffectComponent_Tick` 0x821DA9D8, 2026-12-12). Traced: the component's
+age grows each tick; while it is no more than `Duration` (+0x10) it calls
+its callback (+0x1C) with that age. Past it, with `AutoDelete` (+0x18)
+the entity is queued for removal (kind 2, 0x822567D0), and once only an
+event 0x27DE7135 is posted. So `Duration` ends the component's calls,
+and the varied run time ends the slot. What the callback does to the
+slot's emission is not traced. The port gives off for the shorter of the
+two (`EffectRun`), which fits if the calls are what keep it emitting.
+
 A finished effect is released by the frame step ([vfx.md](vfx.md)).
 
 ## Port checklist
@@ -286,9 +292,15 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
 4. **Inherited velocity:** add effect velocity × inherited × 0.01; keep
    the effect's velocity as its change of position ÷ dt. *Done.*
 5. **Spawn point (kind 0):** a = rand, b = rand × (1 − a), not the even
-   square-root pick.
+   square-root pick. *Done* (`Particles::on_shape`, 2026-12-12; read
+   again at 0x821D98B8: corner +0x10, edges +0x1C and +0x28 of the
+   0x34-byte triangle). The pull-back by rand × a caller's vector is not
+   ported: what the vector is remains inferred.
 6. **Emitter transform:** evaluate `TRFM` place, turn and scale at the
-   effect's age.
+   effect's age. *Done* (2026-12-12; read again at 0x821E0A88: nine keyed
+   settings, turns times a degrees-to-radians constant, then scale,
+   turn, place). The Euler order stays the port's (yaw, pitch, roll,
+   `EulerRot::YXZ`): the builder 0x82854680 is not read.
 7. **Attachment:** link effects to objects, hardpoints and bones; follow
    the whole transform each frame, or the position only with flag 0x80.
    Use `ObjectState.StartEmitter` and `StopEmitter` and animation events.
@@ -356,10 +368,29 @@ A finished effect is released by the frame step ([vfx.md](vfx.md)).
    object's `ParticlesPerSqMeterScale` (taken as 1), mesh effects on
    vehicles and people, and the range gate (0x82257B70) that also
    starts them.
-9. **Rotor wash:** start the terrain effect below 15 m at size
-   (h ÷ 15 × 0.6 + 0.4) × 30.
+9. **Rotor wash:** *Done* (2026-12-12, `particles::rotor_wash`, the
+   alpha's `blow_foliage`). Traced: the frame update 0x8221E340 calls
+   0x82272598(dt), which calls every listener's vtable +0xC4 once a frame
+   when dt > 0; the helicopter's is 0x8218C508 (vtable 0x820C88A0). It has
+   no timer: below 15 m (+0x158, 0x820B7B44) with its vtable +100 value
+   above 0.1 (0x820BB468) it calls 0x821DA650 every frame, which makes a
+   new entity (0x82409B38, never reused) with placement kind 6, half-size
+   (h ÷ 15 × 0.6 + 0.4) × 30 (+0x784) and density 0.04 (+0x78C, the
+   kind-6 `ParticlesPerSqMeterScale`, not a lifetime). The template is
+   0xC78204C1 `global_particle_rotorwash`, or 0xC05BD005 `..._water` when
+   +0x15C is set: 0x8218C7A0 sets it when its ground query (0x82194CC0)
+   finds no ground. Both run 10 s with `AutoDelete`.
+   What keeps it bounded: only 64 terrain effects get a ground patch a
+   frame (0x821DD6F0), and the rest give off nothing. Measured in
+   `a_hovering_helicopters_wash_levels_off`: hovering at 5 m at 60 frames
+   a second, 660 effects run at 13 s and at most 663 to 20 s, under the
+   768-slot pool. (The 360 ran 30 frames a second, so about half that.)
+   Inferred: +0x158 is the height over the ground below and vtable +100
+   the rotor's speed (the port uses `rotor_speed`); over the sea the port
+   measures from the surface. Invented: the ground point is straight
+   below (0x8218C7A0's query is not decoded), as the foliage push has it.
 10. Correct the module header: the 2,000 and 15,000 caps are the
-    game's.
+    game's. *Done* (2026-12-12).
 
 **Measure:** a test that runs one emitter for 1 s at 60 steps a second
 and counts particles. With `ParticlesPerMeter` 0 it must give
@@ -409,7 +440,7 @@ reach.
 | 0x8222FA68 | `Effect_StartOnHardpoint` | Linked effect, mesh set-up |
 | 0x8222FD78 | `Effect_StopOnObject` | Remove an object's effects of a template |
 | 0x8222FF58 | `Link_MovePendingChildren` | Move waiting link records to a new object |
-| 0x82230030 | `AnimEvent_SpawnEffect` | Effect at a bone from an animation event |
+| 0x82230030 | `StateOp_CreateObject` | A model state's `CreateObject` verb: an object at a bone (once labelled `AnimEvent_SpawnEffect`) |
 | 0x8241E720 | `Hardpoint_WorldTransform` | Object's model, then 0x8241E7C8; 0 if none |
 | 0x8241E7C8 | `Hardpoint_Find` | Model node by name, else skeleton bone, else 0 |
 | 0x82429658 | `Model_NodeByName` | Name hash to node index (−1 when absent) |

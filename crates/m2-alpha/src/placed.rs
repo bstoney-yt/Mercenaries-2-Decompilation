@@ -215,6 +215,7 @@ pub fn turret<R: std::io::Read + std::io::Seek>(
         aimer,
         rest: skeleton.model_matrices(&skeleton.rest_pose()),
         aim: (0.0, 0.0),
+        pitch_rate: 0.0,
         hardpoint,
     })
 }

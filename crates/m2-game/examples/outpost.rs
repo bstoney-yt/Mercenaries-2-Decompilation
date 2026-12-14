@@ -88,7 +88,7 @@ fn run(args: &[String]) -> Result<bool> {
         let at = {
             let w = mission.world().borrow();
             w.by_name(point)
-                .and_then(|g| w.objects.get(&g).map(|o| o.position))
+                .and_then(|g| w.objects.get(&g).map(|o| *o.position))
         };
         if soldiers.is_empty()
             && let Some(at) = at
@@ -134,7 +134,7 @@ fn run(args: &[String]) -> Result<bool> {
                         .borrow()
                         .objects
                         .get(&to)
-                        .map(|o| o.position);
+                        .map(|o| *o.position);
                     println!("t={now:.1} {guid:#x} sent to {to:#x} ({goal})");
                     if let Some(to_at) = to_at {
                         walking.retain(|w| w.0 != guid);
@@ -151,7 +151,7 @@ fn run(args: &[String]) -> Result<bool> {
         walking = left;
         for (g, _, to) in due {
             if let Some(o) = mission.world().borrow_mut().objects.get_mut(&g) {
-                o.position = to;
+                *o.position = to;
             }
             println!("t={now:.1} {g:#x} got there: its goal is done");
             mission.arrived(g, to);

@@ -91,6 +91,11 @@ pub struct ParticleDraw {
     /// `Graphics.Effect.Terrain` calls the scripts made, not yet started
     /// ([`ParticleDraw::run_terrain`]).
     pub terrain_asks: Vec<m2_game::script_effects::TerrainEffect>,
+    /// Helicopters' rotor washes this frame (one each a frame while low,
+    /// [`m2_engine::particles::rotor_wash`]); started without a log line.
+    pub wash_asks: Vec<m2_game::script_effects::TerrainEffect>,
+    /// Washes started, for the log line every 10 s.
+    washes: (usize, f32),
 }
 
 /// A light an effect lit: where, what, how old, and for a held effect
@@ -203,6 +208,8 @@ impl ParticleDraw {
             held_asks: HashMap::new(),
             camera_fade: m2_game::script_effects::FADE_ON,
             terrain_asks: Vec::new(),
+            wash_asks: Vec::new(),
+            washes: (0, 0.0),
         })
     }
 
@@ -401,11 +408,15 @@ impl ParticleDraw {
                     );
                 }
                 let key = fx.hold.map(|k| k ^ u64::from(child));
+                let room = m2_engine::lights::pool_takes(self.flashes.len());
                 match key.and_then(|key| self.flashes.iter_mut().find(|f| f.key == Some(key))) {
                     Some(f) => {
                         f.at = at;
                         f.since_call = 0.0;
                     }
+                    // The world's light pool is full: refused, as the
+                    // 360's 257th light is ([`m2_engine::lights::LIGHT_POOL`]).
+                    None if !room => {}
                     None => self.flashes.push(Flash {
                         at,
                         spec: spec.clone(),
@@ -503,7 +514,34 @@ impl ParticleDraw {
                 ask.template, ask.at, ask.radius, ask.density
             );
         }
+        for ask in std::mem::take(&mut self.wash_asks) {
+            if let Some(id) = self.template_by_hash(ask.template, templates) {
+                self.washes.0 += self.sim.spawn_terrain(
+                    &self.lib,
+                    id,
+                    Vec3::from(ask.at),
+                    ask.radius,
+                    ask.density,
+                );
+            }
+        }
         self.sim.update_terrain(ground);
+    }
+
+    /// Logs the washes started over the last 10 s, with the effects
+    /// running now.
+    pub fn log_washes(&mut self, dt: f32) {
+        self.washes.1 += dt;
+        if self.washes.1 >= 10.0 {
+            if self.washes.0 > 0 {
+                eprintln!(
+                    "effects: {} rotor-wash effects started in 10 s; {} effects running",
+                    self.washes.0,
+                    self.sim.running()
+                );
+            }
+            self.washes = (0, 0.0);
+        }
     }
 
     /// Stops the effects of template `template` (name hash) started on
@@ -515,10 +553,25 @@ impl ParticleDraw {
         self.sim.stop_owned(owner, &|e| effects.contains(&e))
     }
 
+    /// Drops every effect and the lights they lit, as a load does
+    /// ([`Particles::clear`]): how many effects ran.
+    pub fn drop_all(&mut self) -> usize {
+        self.owned.clear();
+        self.flashes.clear();
+        self.held_asks.clear();
+        self.sim.clear()
+    }
+
     /// Moves the effects riding on objects to where `place` says their
     /// owners are now ([`Particles::follow`]).
     pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
         self.sim.follow(place);
+    }
+
+    /// The plants' push sources for the next step
+    /// ([`Particles::set_push_sources`]).
+    pub fn set_push_sources(&mut self, pool: &m2_engine::foliage_push::Pool) {
+        self.sim.set_push_sources(pool);
     }
 
     pub fn step(&mut self, dt: f32) {
@@ -677,7 +730,10 @@ const LINK_DEPTH: usize = 3;
 
 /// Template `id` and everything its links set off, each with its offset
 /// from `id` (offsets add down the chain), `id` first, each template once.
-fn link_tree(id: u32, links: &HashMap<u32, Vec<m2_engine::lights::Link>>) -> Vec<(u32, Vec3)> {
+pub(crate) fn link_tree(
+    id: u32,
+    links: &HashMap<u32, Vec<m2_engine::lights::Link>>,
+) -> Vec<(u32, Vec3)> {
     let mut out = vec![(id, Vec3::ZERO)];
     let mut level = vec![(id, Vec3::ZERO)];
     for _ in 0..LINK_DEPTH {
