@@ -10790,6 +10790,14 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 if gone > 0 {
                     eprintln!("layer {name}: {gone} of its vehicles taken away with it");
                 }
+                // So do its people, the dead too ([`People::layer_gone`]).
+                if let Some(world) = game.scene.world.as_mut() {
+                    let set: HashSet<u32> = entities.iter().copied().collect();
+                    let gone = game.scene.people.layer_gone(&mut world.physics, &set);
+                    if gone > 0 {
+                        eprintln!("layer {name}: {gone} of its people taken away with it");
+                    }
+                }
             }
             let scene = &mut game.scene;
             if let Some(set) = &mut scene.people.state_layers {

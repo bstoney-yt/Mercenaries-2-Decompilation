@@ -10791,6 +10791,48 @@ impl People {
     }
 
     /// The soldiers (by spawn entity) she killed herself.
+    /// A layer went out of the world (unloaded, or unloaded to be read
+    /// afresh, as a Retry does): the people of its spawns (`entities`)
+    /// go with it, the dead and those following her too, and every record
+    /// of them as killed, moved, following or aboard is forgotten, so the
+    /// layer loaded again brings them fresh. How many went from play.
+    ///
+    /// As its vehicles go ([`crate::mission`]'s `drop_layer_vehicles`):
+    /// from the 360 code, a layer's release (0x82422978) frees every
+    /// instance record it made, and a layer with a damaged object is read
+    /// afresh when reloaded (0x8230AD60 mode 2, the bit 0x823F8670 sets).
+    /// Kept as killed, a person was told to the scripts as dead again
+    /// each tick ([`all_killed`](Self::all_killed)), and the contract
+    /// restarted by a Retry, its watcher on him new, was cancelled at once
+    /// (the 12-14 nightly's OilCon003: `OilCon003_deliv` 0xc7374, killed
+    /// following her, cancelled it again after each of its Retries).
+    pub fn layer_gone(&mut self, physics: &mut Physics, entities: &HashSet<u32>) -> usize {
+        let before = self.npcs.len();
+        self.npcs.retain(|n| match n.spawn {
+            Some(e) if entities.contains(&e) => {
+                if let Some(doll) = n.ragdoll {
+                    physics.remove_ragdoll(doll);
+                }
+                false
+            }
+            _ => true,
+        });
+        for e in entities {
+            self.active.remove(e);
+            self.killed.remove(e);
+            self.moved.remove(e);
+            self.routes.remove(e);
+            self.drops.remove(e);
+            self.following.remove(e);
+            self.roles.remove(e);
+            self.aboard.remove(e);
+            self.seat_made.remove(e);
+            self.dead_in.remove(e);
+            self.gunners.remove(e);
+        }
+        before - self.npcs.len()
+    }
+
     pub fn her_kills(&self) -> HashSet<u32> {
         self.npcs
             .iter()
@@ -11972,6 +12014,51 @@ pub(crate) mod tests {
         // Only the seen one is left to take: it stays.
         assert_eq!(corpses_to_trim(&s, 0), vec![2, 0]);
         assert!(corpses_to_trim(&s, 3).is_empty());
+    }
+
+    /// A layer going out (a Retry's reload) takes its people, dead or
+    /// following her, and forgets them as killed: the scripts aren't told
+    /// of the dead again, and the layer back brings them fresh.
+    #[test]
+    fn a_layer_going_out_takes_its_people_and_forgets_their_deaths() {
+        let post = || Brain::Post { facing: 0.0 };
+        let person = |e: u32, alive: bool| {
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(e as f32, 0.0, 0.0),
+                0.0,
+                post(),
+                Some(e),
+            );
+            n.alive = alive;
+            n
+        };
+        let mut physics = Physics::new();
+        let mut people = People {
+            // 1: dead, following her (OilCon003's 0xc7374); 2: alive, of
+            // the layer; 3: of another layer, dead.
+            npcs: vec![person(1, false), person(2, true), person(3, false)],
+            ..Default::default()
+        };
+        people.follow(1, None, None);
+        people.killed.insert(1);
+        people.active.extend([1, 2, 3]);
+        assert!(people.all_killed().contains(&1));
+        let gone = people.layer_gone(&mut physics, &HashSet::from([1, 2]));
+        assert_eq!(gone, 2);
+        assert_eq!(
+            people
+                .npcs
+                .iter()
+                .filter_map(|n| n.spawn)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(people.all_killed(), vec![3], "no longer told dead");
+        assert!(!people.following.contains_key(&1));
+        assert!(!people.active.contains(&1) && !people.active.contains(&2));
+        assert!(people.active.contains(&3));
     }
 
     /// The dead bodies' list: trimmed to the limit, a full list emptied,
