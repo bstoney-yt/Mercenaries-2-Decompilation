@@ -994,6 +994,14 @@ impl Flights {
         Some((c.at + c.turn * ((lo + hi) * 0.5), half.x.max(half.z)))
     }
 
+    /// Whether crate `guid` leaves anything when broken open (its
+    /// template's `SpawnOnDeath` pickups: a supply drop's).
+    pub fn crate_leaves_any(&self, guid: u32) -> bool {
+        self.crates
+            .iter()
+            .any(|c| c.guid == guid && !c.leaves.is_empty())
+    }
+
     /// The crates down and whole: each one's guid.
     pub fn crates_standing(&self) -> impl Iterator<Item = u32> + '_ {
         self.crates
