@@ -448,11 +448,19 @@ const EASE_NEAR: f32 = 2.0;
 const SLOWEST: f32 = 0.1;
 /// A person's search height on foot, metres (0x822C1520: 0x820BB6AC).
 const SEARCH_HEIGHT: f32 = 1.5;
-/// The search manager's budget (0x822E7CE0, as the path search's notes
-/// have it): the searches under way are stepped at most `PATH_STEPS`
-/// nodes a frame between them, within `PATH_TIME`.
-const PATH_STEPS: u32 = 8;
+/// The search manager's budget (0x822E7CE0): `PATH_STEPS` steps for
+/// each millisecond of `PATH_TIME` left (0x820CA19C, 0x820BB6AC).
+const PATH_STEPS: f32 = 8.0;
 const PATH_TIME: std::time::Duration = std::time::Duration::from_micros(1500);
+
+/// How many steps the search manager gives the next search (0x822E7CE0):
+/// the milliseconds of its budget left (none, if spent) times
+/// [`PATH_STEPS`], shared by the `left` searches still to go this frame,
+/// rounded down, and 2 more.
+fn search_steps(elapsed: std::time::Duration, left: usize) -> u32 {
+    let ms = PATH_TIME.saturating_sub(elapsed).as_micros() as f32 / 1000.0;
+    (ms * PATH_STEPS / left.max(1) as f32).floor() as u32 + 2
+}
 /// How near the combat mover's destination counts as there, metres: the
 /// attack step's 0.1 squared (0x822B3130 -> 0x822CB340, 0x820BB468).
 const MOVER_THERE: f32 = 0.316;
@@ -7295,12 +7303,13 @@ impl People {
     }
 
     /// The search manager's tick (0x822E7CE0): the searches asked for
-    /// begin, then those under way are stepped in turn, at most
-    /// [`PATH_STEPS`] nodes between them within [`PATH_TIME`], the next
-    /// tick going on from where this one stopped. A search that ends
-    /// gives its person his way (or none: he goes straight at the goal).
-    /// Inferred: that the budget is the manager's for all its searches,
-    /// not each search's; that its turn goes round the people in order.
+    /// begin, then each one under way is given [`search_steps`] steps,
+    /// a step at a time, and the tick stops once [`PATH_TIME`] is spent
+    /// (checked after each step); the next tick goes on from where this
+    /// one stopped. A search that ends gives its person his way (or none:
+    /// he goes straight at the goal). Inferred: the order. The 360 sorts
+    /// its searches by a value of each (not traced); here the turn goes
+    /// round the people.
     fn serve_paths(&mut self, physics: &Physics, hints: crate::pursuers::Hints<'_>) {
         let t0 = std::time::Instant::now();
         for npc in &mut self.npcs {
@@ -7322,11 +7331,16 @@ impl People {
             self.path_stats.begun += 1;
         }
         let n = self.npcs.len();
-        let mut budget = PATH_STEPS;
+        let mut left = self
+            .npcs
+            .iter()
+            .filter(|n| n.route.pending.is_some())
+            .count();
         let mut stepped = 0;
+        let mut spent = false;
         for k in 0..n {
             let i = (self.path_next + k) % n;
-            if budget == 0 || t0.elapsed() > PATH_TIME {
+            if spent {
                 self.path_next = i;
                 break;
             }
@@ -7335,9 +7349,20 @@ impl People {
                 continue;
             };
             let mut world = OnFoot { physics, hints };
-            let (over, used) = p.step(&mut world, budget);
-            budget -= used;
-            stepped += used;
+            let mut over = None;
+            for _ in 0..search_steps(t0.elapsed(), left) {
+                let (done, used) = p.step(&mut world, 1);
+                stepped += used;
+                spent = t0.elapsed() > PATH_TIME;
+                if done.is_some() {
+                    over = done;
+                    break;
+                }
+                if spent {
+                    break;
+                }
+            }
+            left -= 1;
             if let Some(way) = over {
                 if way.is_some() {
                     self.path_stats.found += 1;
@@ -15509,11 +15534,25 @@ pub(crate) mod tests {
         assert!(p.x < 1.0 && p.z.abs() > 4.5, "{p}");
     }
 
-    /// The search manager steps at most 8 nodes a tick between all the
-    /// searches under way, going on next tick from where it stopped, and
-    /// each search ends with its person's way.
+    /// The search manager gives each search 8 steps a millisecond of
+    /// its 1.5 ms left, shared by the searches still to go, and 2 more.
     #[test]
-    fn path_searches_share_eight_nodes_a_tick() {
+    fn a_search_gets_its_share_of_the_time_left_and_two() {
+        use std::time::Duration;
+        // Fresh: 12 steps of 1.5 ms between two, and 2.
+        assert_eq!(search_steps(Duration::ZERO, 2), 8);
+        assert_eq!(search_steps(Duration::ZERO, 1), 14);
+        // Half a millisecond gone, one left: 8 and 2.
+        assert_eq!(search_steps(Duration::from_micros(500), 1), 10);
+        // Spent: 2 each.
+        assert_eq!(search_steps(Duration::from_millis(3), 4), 2);
+    }
+
+    /// Searches under way are stepped over ticks within that budget, going
+    /// on next tick from where it stopped, and each search ends with its
+    /// person's way.
+    #[test]
+    fn path_searches_share_the_manager_s_budget() {
         let mut physics = ground();
         let shape = CollisionShape::cuboid(Vec3::new(5.0, 2.5, 0.25));
         physics.add_static(
@@ -15539,7 +15578,8 @@ pub(crate) mod tests {
         {
             people.serve_paths(&physics, &|_| Vec::new());
             ticks += 1;
-            assert!(people.path_stats.most_steps <= PATH_STEPS);
+            // At most 14 for the first, and 2 more for the second.
+            assert!(people.path_stats.most_steps <= 16);
             assert!(ticks < 200, "the searches end");
         }
         assert!(ticks > 1, "spread over ticks");

@@ -1466,6 +1466,13 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-14**: the soldiers' search cap (#754's 8 nodes a
+tick shared by all searches). The 360's manager (0x822E7CE0) gives each
+search, in turn, the milliseconds of its 1.5 ms left times 8, shared by
+the searches still to go, rounded down, and 2 more steps; it stops once
+1.5 ms is spent. Inferred: the order (the 360 sorts by a value not
+traced).
+
 **Replaced on 2026-12-14**: a rider's way out of a vehicle (0x8229AC90)
 sweeps her capsule, 0.4 m round and 0.6 to 1.8 m up (0x82B7C0E8 to
 0x82B7C0F0), from her seat through 0x82166A38. It passes through her own
@@ -1565,7 +1572,7 @@ and the `STILL` standing test, all on `main`.
   2026-12-09.)
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
-- #754 search cap; #758.
+- #758.
 
 **World, UI and tooling**
 - Heli exit height ray; 300 m far-teleport arrival screen.
