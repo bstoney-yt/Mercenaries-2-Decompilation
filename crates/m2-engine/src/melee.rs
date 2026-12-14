@@ -70,10 +70,16 @@
 //!   vectors with w = 0x820BAF14 and calls 0x8262AC00(body, impulse,
 //!   point), which is Havok's point impulse.
 //!
-//! **Inferred**: which wrapper a standing person's list holds, and so
-//! that the shove moves a body of the proxy's mass. The code that fills
-//! +0x4C for the person's physics object was not found: it is neither
-//! the constructor's VMX128 tail nor a plain store at +0x4C. Type 7 is
+//! - **The person's one wrapper** (traced 2026-12-14): with no body yet
+//!   (+0x50 is 0), adding the person to the world (0x82177D20) makes one
+//!   wrapper (0x68 bytes, 0x8216DE50), gives it the object at the
+//!   person's +0x2B4, makes the person its owner, and adds it by the
+//!   person's vfunc +0xA8; that object's +0xC is set to the person.
+//!
+//! **Inferred**: what the object at +0x2B4 is, and so that the shove
+//! moves a body of the proxy's mass. Its only plain store is the
+//! constructor's zero (0x82177090); the store that fills it was not
+//! found (likely the constructor's VMX128 tail, past +0x2B0's). Type 7 is
 //! taken as Havok's fixed motion (stock enum). Here the change of speed
 //! is `impulse / Mass`, with the proxy's 100.
 
