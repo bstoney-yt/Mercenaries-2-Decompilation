@@ -5129,7 +5129,8 @@ impl Autoplay {
                                         LASER_SHORT,
                                     )
                                 })
-                            });
+                            })
+                            .filter(|&s| within(&self.keep, s));
                         if spot != self.laser_spot {
                             self.laser_since = self.clock;
                             eprintln!(
@@ -5232,9 +5233,19 @@ impl Autoplay {
                 if self.laser_off > LASER_OFF {
                     self.laser_off = 0.0;
                     self.tried.push(here);
-                    self.laser_spot = game.scene.world.as_ref().and_then(|w| {
-                        vantage(&w.physics, at, here, &self.tried, &LASER_RINGS, LASER_SHORT)
-                    });
+                    // Only a spot inside her bounds: one outside them she
+                    // is held short of where she stands, and each new one
+                    // started her tries over (main 1deb447d's PmcCon018:
+                    // kept on the HQ roof, she held her laser off its
+                    // second target from 36 s to 900 s and never fired).
+                    self.laser_spot = game
+                        .scene
+                        .world
+                        .as_ref()
+                        .and_then(|w| {
+                            vantage(&w.physics, at, here, &self.tried, &LASER_RINGS, LASER_SHORT)
+                        })
+                        .filter(|&s| within(&self.keep, s));
                     self.laser_since = self.clock;
                     // Nowhere left to see it from (the contract sweep's
                     // AllCon001 stood 1,000 s lasing beside a plane's
