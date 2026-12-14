@@ -3641,7 +3641,7 @@ fn seat_crew(
 ///
 /// `mine` and `proximitymine` are the placed mines' and her planted
 /// mine's ([`Mission::placed_mines`]).
-pub const OBJECT_SCRIPTS: [(&str, u32); 32] = [
+pub const OBJECT_SCRIPTS: [(&str, u32); 33] = [
     ("FactionZone", 0x6726_7cc1),
     ("friendlygate", FRIENDLY_GATE),
     ("Munitions", MUNITIONS),
@@ -3674,6 +3674,7 @@ pub const OBJECT_SCRIPTS: [(&str, u32); 32] = [
     ("Laptop", LAPTOP),
     ("islandfortress", ISLAND_FORTRESS),
     ("dropoff", DROPOFF),
+    ("Goal", GOAL),
 ];
 
 /// The trees' object scripts, unnamed in the archives (so named here
@@ -3725,6 +3726,13 @@ pub const ISLAND_FORTRESS: u32 = 0x37b3_668c;
 /// vehicle (`M151 .50Cal (VZ)`, `M151 (MG) (GR)`, `NGLV (MG)`, `EXT`,
 /// `HMMWV (Armored) (50Cal)`, `T300 (M60)`), once each time it wakes.
 pub const DROPOFF: u32 = 0x8fc9_ade1;
+/// `Goal`'s module hash (`name_hash("Goal")`): the soccer ball whose goal
+/// pays cash. From samples (its script, block `resident`): once awake it
+/// waits for itself to enter the boundary `LR_Goal`; then, with the
+/// `_global_soccergoal 0x000b0982` object about, Fiona's `va3fio12`, $100 000
+/// (`MrxPmc.AddCashQty`) and the boundary removed. One placed in the
+/// layers.
+pub const GOAL: u32 = 0xad61_48d4;
 
 /// `pursuitcopter`'s module hash.
 pub const PURSUIT_COPTER: u32 = 0x3e29_6216;
