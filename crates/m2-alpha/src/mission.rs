@@ -4718,6 +4718,35 @@ impl MissionLink {
                     "hibernation census: {listed} listed, {movers} movers, {riders} riders; \
                      this minute {looks} looked at again, {rebuilds} full rebuilds"
                 );
+                // The scripts' outposts (`Outpost._tOutposts`): their health,
+                // who has rushed, and how many rushers are out now, for a
+                // capture that doesn't come.
+                let outposts: String = mission
+                    .lua()
+                    .load(
+                        "local s = ''
+                        for _, o in pairs(Outpost and Outpost._tOutposts or {}) do
+                            local out = 0
+                            for _ in pairs(o.tRushers or {}) do out = out + 1 end
+                            local done = 0
+                            for _ in pairs(o.tRusherSuccess or {}) do done = done + 1 end
+                            local black = 0
+                            for _ in pairs(o.tBlacklist or {}) do black = black + 1 end
+                            s = s .. string.format('%s health %s/%s, attackers %s, \
+                                defenders %s, quota %s, rushers out %d, done %d, \
+                                blacklisted %d; ',
+                                tostring(o.uGuid), tostring(o.nCurrentHealth),
+                                tostring(o.nStartingHealth), tostring(o.nAttackers),
+                                tostring(o.nDefenders), tostring(o.nRusherQuota),
+                                out, done, black)
+                        end
+                        return s",
+                    )
+                    .eval()
+                    .unwrap_or_default();
+                if !outposts.is_empty() {
+                    eprintln!("outposts census: {outposts}");
+                }
             }
             // The scripts' own interface runs too: its animations finish
             // and their callbacks run (`MrxGuiCinematic.ShowMovie` plays
