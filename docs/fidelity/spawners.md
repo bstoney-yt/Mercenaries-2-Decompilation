@@ -234,18 +234,89 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
 
 - Reads every record and the scripts' group settings; the start test is
   the 360's (`npc::spawner_starts`).
-- Sends one at a time per spawner, again `SecondsPerCycle` after the last
-  one fell and only when the player is more than 20 m off (invented
-  `REFILL_CLEAR`); caps of 48 soldiers and 24 walkers (invented).
-- Uses field 56 as how near the player must be for path spawners
-  (`Spawner::reach`): the 360 uses it as the leash.
+- Reads the record's look fields (`population::Looks`: 56, 68, 72, 76,
+  80, 92-98, 100, 104, 108) at the 360's offsets (2026-12-09).
+- People's spawners look as the 360's live spawners do
+  (`m2_engine::spawner_look`, `npc::People::refill`, 2026-12-09): the
+  0.1-3.1 s look wait, the occupant (gone when dead; let go past the
+  leash, field 56), radius types 0-6, the damage gate's states, the
+  start delay, the cycle, the skip roll and its limits, and the
+  deactivate roll (always for `SpawnerType` 2 and 5). The invented
+  `REFILL_CLEAR` (20 m) is gone.
+- From the data (1,065 people's spawners with a list): `SkipPercentChance`
+  0.42 with limits 4/2 and `ChanceToDeactivate` 0.2 on 229 (cycle 25 s);
+  state 3 on 210, all destroyers'; radius type 0 on 200, 1 on 844, 3 on
+  7, 5 on 14; start delays on 239; no start templates. The code skips
+  when `SkipPercentChance` is under the roll (0x82242024), so it is the
+  chance to spawn.
+- Picks by the record's mode (`spawner_look::pick`, 2026-12-09): 0/11 any alike, 1 by weight with the list sorted least first as 0x82248E60 keeps it (so the least weight gets one draw more, the greatest one fewer), 2-4 decks of each entry's weight (at least 1) per owner or per list, refilled when empty (3 uses the spawner up), 9/10 nothing. A draw is kept while its model loads.
+- Hardpoint and seat spawners (neither free-standing nor a path group,
+  2026-12-09) send from their owner's hardpoint named by field 36 (a
+  shown prop's or placed object's model node; rise-in ones moved by
+  (0.35, -0.65, 0.25) turned with it), facing as it does; one whose
+  owner's model has no such node never starts. They live by the owner's
+  health (`Destruction::health_of`): the damage gate holds state 3 (the
+  destroyers' crews) until the owner is hurt, and the spawner is freed
+  once it is destroyed. An owner whose health the port can't tell is
+  taken as whole (Inferred; the 360's fraction is then 0, which frees
+  it). From samples: 140 of the layers' guard tower spawners and 67 of
+  the destroyers' crew spawners find their hardpoint; 7 rise-in and 6
+  seat records do not.
+- Every spawn calls `DangerousBuilding.OccupiedBuildingSpawnCallback(owner)`
+  (`Mission::spawner_sent`; the module by hash 0x543977F7, the name at
+  0x820D23F4).
+- Doors (field 40): no record names one (all 0 in the database and the
+  layers), so nothing opens; only a rise-in hardpoint's own helper sets
+  0x2A792A6B, which the door step skips.
+- `SpawnerType` 3 (2026-12-09): the layers' squads (`population::Squad`:
+  an entity's `Squad` size, its own or its template's, and its
+  `SquadSource` records naming the objects that feed it; 11 `Squad` and
+  26 `SquadSource` records) are read. Such a spawner holds until one of
+  its owner's squads has room (fewest members under its size, 0x822405A8),
+  and at its next look hands the one it sent to that squad: no longer
+  the spawner's, going to the squad's place and anchored within 50 m of
+  it (0x82243320), so it sends the next. The port's old anchor at the
+  spawner's own place is gone. Inferred: the goal is a point within
+  0.5 m of the squad's place; members are those alive it handed over.
+- The pool (2026-12-09): a list spawner is live only within the
+  people's reach (450 m, started; stopped past 500 m, then started afresh
+  from its record, its used-up state forgotten, as `Spawner_StopOwner`
+  and a new start do), at most 256 at once and 100 free-standing, 200
+  rise-in, 200 seat and 64 path-group (0x82241D60 and the four starts).
+  Inferred: the people's reach stands for the owner's streaming.
+- Pick modes 5 to 8 by the owner's health x 100 (0x822499B0, 0x822493F0,
+  0x82249508; `spawner_look::by_health`), with the owner's fraction for
+  hardpoint and seat spawners and 1 for the rest.
+- The layers' own squad members (2026-12-09, `m2-game` `links::squad_unit_links`,
+  `Ai.Squad`): a `SquadUnitLink` record is owned by a placed unit and
+  its extra word (loader 0x823A1918) names the squad, entered in the
+  squad link table 0x8365269C. `AddUnit` (0x82313C30) drops the unit's
+  links, enters one naming the squad and sets its mind's +0xC34; a
+  mind's start (0x822F9F38) takes its first link the same way. A squad's
+  members are the links naming it, for the room test (0x822405A8) and
+  `lua_Ai_Squad` (0x82310428) alike, whose actions are told by their
+  names' hashes: `AddUnit`, `AddUnits`, `RemoveUnit`, `RemoveSquad`,
+  `GetUnits`, `GetActiveUnits` (those with an `Ai` component, table
+  0x836535B0; inferred: alive), `GetUnitCount`, `GetActiveUnitCount`.
+  The port's `Ai.Squad` used a name guess (`<p>.vzsquad1` = the people
+  named `<p>.vz1`), which finds 11 of the data's 57 links (7 squads; none
+  of PmcCon001's 35, not OilCon001's officer); the links find all.
+  From samples: PmcCon001's 35 are in `vz_state_pmccon001old`, which no
+  script names (the live `pmccon001` layers carry none), and the only
+  squad a script names is `oc001.obj1.vzsquad1` (OilCon001, `GetUnits`).
+  Inferred: units in guid order. Not ported: the squad's most members
+  (0x082BB08F, `Max`), its move order (0x7481E995) and 0xF9E6FB73; what
+  reads a mind's +0xC34; spawners' hand-overs entering their link in the
+  scripts' table (the alpha's `Npc::squad` counts them); the placed
+  squads have no `SquadSource`, so no spawner room changes.
+- Caps of 48 soldiers and 24 walkers stay (invented).
 - Path groups place `PathCount` people along the path (the 360's rule).
-- Not done: the random re-check wait, start delay and start template,
-  skip limits, deactivation, damage states, radius types 5 and 6, the
-  leash, pick modes other than weighted, the rise-in offset, seat
-  spawners, doors, the `OccupiedBuildingSpawnCallback` call and the
-  pool's limits.
-
+- Traffic spawners still use field 56 as a reach (`Spawner::reach`).
+- Not done: the part's own health
+  (+0x48; the owner's whole health stands for it), the rise-in helper
+  object (template 0x2A8EFC41) with its seat and 0.8 s slide, putting
+  the one sent into the owner's seat and asking them out (they stand at
+  the hardpoint), and the start template (field 68; none in the people's data).
 ## Port checklist
 
 1. `population.rs`: name fields 36, 40, 48, 56 (leash), 68, 72 (pick
@@ -267,7 +338,13 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
 7. Pick modes 0 to 6 from `UnitList`, with per-owner and per-list decks.
 8. Rise-in spawners: the (0.35, −0.65, 0.25) start offset and the 0.8 s
    slide from (0, −0.2, −0.75). Seat spawners: put the one sent into the
-   named seat, eject it when the spawner stops.
+   named seat, eject it when the spawner stops. **Ported**
+   (`spawner_look::seated`, `Npc::seat`): a seat spawner's one is held at
+   the hardpoint; a `SpawnerType` 0 rise-in's starts at the slide's
+   offset, turned with the hardpoint, and rises into place at 1.25 a
+   second. Both are asked out when their spawner stops. Inferred: the
+   helper object (template 0x2A8EFC41) isn't made, and its seat is the
+   spawn place; one knocked down or killed falls out of the seat.
 9. Call the owner's `DangerousBuilding.OccupiedBuildingSpawnCallback(owner)`
    on each spawn, and open/shut the field-40 door through `vehicle_door`.
 10. `SpawnerType` 3: join the squad with fewest members under its size,
@@ -346,8 +423,13 @@ t = 10 s (10.1 to 13.1 s), not at "10 s and the player 20 m away".
 - Pick modes 7 and 8 (0x822493F0, 0x82249508).
 - The names of message 0x065BD62D and notice 0x7962CAF5, and the decal
   0x9620FEB7.
-- What sets a hardpoint spawner's +0x54 object, and the held-pair queue
-  at 0x8357AA48 (`SpawnerA_HoldQueueStep`).
+- The held-pair queue at 0x8357AA48 (`SpawnerA_HoldQueueStep`). The
+  +0x54 object is the rise-in helper `Ride_SpawnFindSeat` 0x822439C0
+  makes (template 0x2A8EFC41 at the hardpoint plus (0, 0.1, 0.25),
+  flagged 0x40 at +0x1A); its first seat component (0x12531EB9) is the
+  spawner's seat, +0x4C, and its door is 0x2A792A6B (not opened).
+- The slide is skipped when 0x82467A38 doesn't answer 1 (`Spawner_OnSpawn`
+  sets +0x8C from it). What that call reports is not traced.
 - What the owner method +0x9C refuses on (Inferred: a wrecked vehicle).
 - The road-vehicle spawner (`SpawnerType` 6) and its road map 0x8357AA90.
 

@@ -106,11 +106,15 @@ pub const LAMP_NODES: [[u32; 2]; 3] = [
     [0xfe1f_4ea3, 0x8bc2_1f85],
 ];
 
-/// Node name hashes of a helicopter's main rotor: the blades and the blur
-/// disc (texture `global_veh_rotorblur`), both centred on the hub. Shared
-/// by the UH-1 and the Mi-26 (hub at y 3.55 and 8.16).
+/// Node name hashes of a helicopter's main rotor: the blades, then the
+/// blur disc (texture `global_veh_rotorblur`), both centred on the hub.
+/// Shared by the UH-1 and the Mi-26 (hub at y 3.55 and 8.16).
+///
+/// From samples: over `vz.wad`'s helicopter models, every node carrying
+/// the blur texture is the second of a pair (`0x4cc628fa` here, `0xc0657b1c`
+/// on the tail); the first never carries it.
 pub const MAIN_ROTOR: [u32; 2] = [0x2c9f_4cec, 0x4cc6_28fa];
-/// The tail rotor's blades and blur disc, flat in the y-z plane at the end
+/// The tail rotor's blades, then its blur disc, flat in the y-z plane at the end
 /// of the tail boom (UH-1 z -7.34, Mi-26 z -19.79).
 pub const TAIL_ROTOR: [u32; 2] = [0x05f6_5f7e, 0xc065_7b1c];
 
@@ -119,6 +123,8 @@ pub const TAIL_ROTOR: [u32; 2] = [0x05f6_5f7e, 0xc065_7b1c];
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rotor {
     pub nodes: Vec<u16>,
+    /// Those of `nodes` that are the blur disc.
+    pub blur: Vec<u16>,
     pub centre: [f32; 3],
     pub axis: [f32; 3],
 }
@@ -134,11 +140,17 @@ pub fn rotors(model: &Model) -> Vec<Rotor> {
         let Some(&first) = nodes.first() else {
             continue;
         };
+        let blur = nodes
+            .iter()
+            .copied()
+            .filter(|&i| model.nodes[usize::from(i)].name_hash == names[1])
+            .collect();
         let Some(m) = model.node_to_model(first) else {
             continue;
         };
         out.push(Rotor {
             nodes,
+            blur,
             centre: m.w_axis.truncate().to_array(),
             axis,
         });

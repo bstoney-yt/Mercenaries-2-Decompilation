@@ -54,6 +54,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             offset: Vec3::ZERO,
             pose: Quat::IDENTITY,
             axis: Vec3::Y,
+            scale3: Vec3::ONE,
+            keyed: None,
             shape: Vec::new(),
             size: attr(),
             size_var: 0.0,

@@ -94,8 +94,8 @@ now given to these functions in the project's Ghidra database
 
 | What | 360 | Rust |
 |---|---|---|
-| AI helicopter idling | move, circle within 6 m of a radius, hover with random inputs every 0.5 s | none |
-| Leaving an entrance | fall from 3 m up; snap to ground from 0.1 m | not checked |
+| AI helicopter idling | move, circle within 6 m of a radius, hover with random inputs every 0.5 s | `heli_pilot::HeliPilot::idle` (2026-12-09); a pursuit gunship that has not seen her for 30 s (her record gone, no target, so `HeliIdle` in place of `HeliAttack`) flies to where it last saw her and hovers (`gunships::lost_her`); no circle yet (it has no target then) |
+| Leaving an entrance | fall from 3 m up; snap to ground from 0.1 m | her exit (2026-12-09): `seats::leave_entrance`; people put out still stand by the door |
 
 ## Port checklist
 
@@ -116,7 +116,9 @@ path (360: circles a point, then hovers with slight drift).
 
 ## Still open
 
-- The helicopter inputs 0xE6FA6B1B and 0x11C78A3C, and event 0x9E33AD21.
-- The record fields +0x68, +0x6C, +0x70 (radius, height, hover time:
-  Inferred from use).
+- Event 0x9E33AD21. (Closed 2026-12-09: the inputs are the stick's lift
+  0xE6FA6B1B and sideways 0x11C78A3C, [flight.md](flight.md); the record
+  fields +0x68, +0x6C, +0x70 are the `AiHelicopter` record's
+  `SearchRadius`, `SearchHeight` and `SearchTime`, words 3 to 5 copied
+  by 0x822BCC08 in schema 0x823EF200's order: 30, 20, 5.)
 - Tag 0x6027D2E1.

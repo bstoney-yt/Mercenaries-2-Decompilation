@@ -77,6 +77,22 @@ pub struct Sweeps {
     pub fire: Option<[[usize; 3]; 2]>,
 }
 
+/// [`Rig::seat_blend`]: a gunner's seat idle pose ([`m2_engine::seat_aim`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatBlend {
+    /// The three aim clips (of [`Rig::clips`]) and their weights.
+    pub aims: [usize; 3],
+    pub weights: [f32; 3],
+    /// Where each aim clip is held, a fraction of its length.
+    pub at: f32,
+    /// The legs' step clip: clip, seconds in, its share of the
+    /// `LowerBody` partition's bones.
+    pub step: Option<(usize, f32, f32)>,
+    /// The additive layers (fidget, firing): clip, seconds in, weight;
+    /// each laid on as its motion from its first frame.
+    pub layers: [Option<(usize, f32, f32)>; 2],
+}
+
 /// A skinned model's skeleton, the clips that fit it, and what it plays.
 /// Clones share the skeleton and clips, each with its own animator.
 #[derive(Clone, Debug)]
@@ -143,6 +159,15 @@ pub struct Rig {
     /// and melee handlers (the 360's event queue 0x83209A20, at most
     /// [`EVENTS_QUEUED`]; its readers match by name).
     pub posted: Vec<String>,
+    /// A weapon switch's events met and not yet taken: `stowweaponright`
+    /// or `stowweaponleft` (the weapon put away, 0x8228E250), and
+    /// `equipweaponright` or `equipweaponleft` (the next one taken up,
+    /// `Inventory_ResetPrimary`).
+    pub stowed: bool,
+    pub equipped: bool,
+    /// The clip played once reached its end and not yet taken: the
+    /// driver's `Complete` (0xB6741F78, 0x82420A00).
+    pub completed: bool,
     /// A hero's: the name hashes of the clips of the hero's own group.
     pub own: Arc<HashSet<u32>>,
     /// A hero's: the name hashes of the clips only in the other heroes'
@@ -151,6 +176,11 @@ pub struct Rig {
     /// A person's: the on-foot table's clip for them of each generic
     /// clip the alpha names ([`Rig::for_character`]), by name hash.
     pub theirs: Arc<HashMap<u32, u32>>,
+    /// A person's: their standing mode's second idle and fidget (the
+    /// upright node's entries 12 and 13, [`crate::held::SETTLED_HANDLE`]
+    /// and [`crate::held::FIDGET_HANDLE`]) as the on-foot table gives
+    /// them ([`Rig::for_character`]).
+    pub standing: [Option<usize>; 2],
     /// A hero's: the clip the hero aims with ([`Rig::set_aim_clip`]),
     /// which the weapons' grip and the aim's hands are read from. `None`:
     /// the aim clip by name.
@@ -164,6 +194,16 @@ pub struct Rig {
     /// posed from it over whatever else the character would play
     /// ([`crate::raw`]).
     pub scripted: Option<(Arc<m2_engine::anim::BoundClip>, f32)>,
+    /// A gunner's seat idle ([`m2_engine::seat_aim`]): three of
+    /// [`Rig::clips`], their weights, the fraction of its length each is
+    /// held at, and a step clip on the legs (clip, seconds in, its share
+    /// of the `LowerBody` partition's bones). Posed from them over the
+    /// animator's clip.
+    pub seat_blend: Option<SeatBlend>,
+    /// Her pose on the grapple line ([`m2_engine::grapple_aim`]): three
+    /// clips held and mixed by the line's way, a difference clip laid on
+    /// ([`crate::grapple::Grappler::tick`] sets it each frame on the line).
+    pub grapple_blend: Option<SeatBlend>,
     /// The on-foot table's rate limits of each clip that has them
     /// ([`m2_assets::animation_table::clip_time_scales`]), for
     /// [`Rig::play_rate`]. Empty when the table could not be read.
@@ -335,6 +375,32 @@ struct TableClips {
     from: HashMap<&'static str, String>,
 }
 
+/// Puts aim pose `aimed` into `pose`: standing (`over` `None`), whole;
+/// over moving legs (`over` the rig's layering and waist mask), as the
+/// stance table's layered row: the 360's `UpperBody` action over the
+/// `LowerBody` locomotion, each bone by its partition weights
+/// ([`m2_engine::partition::Layering`]), a bone in neither at its
+/// reference pose. A skeleton without those bones keeps the hard split at
+/// the waist (`upper`, invented).
+fn lay_aim(
+    pose: &mut Pose,
+    aimed: Pose,
+    over: Option<(Option<&m2_engine::partition::Layering>, Option<&[bool]>)>,
+    skeleton: &Skeleton,
+) {
+    match over {
+        Some((Some(layers), _)) => *pose = layers.blend(pose, &aimed, &skeleton.rest_pose()),
+        Some((None, Some(mask))) => {
+            for ((local, mine), on) in pose.0.iter_mut().zip(aimed.0).zip(mask.iter()) {
+                if *on {
+                    *local = mine;
+                }
+            }
+        }
+        _ => *pose = aimed,
+    }
+}
+
 /// The clips the on-foot animation table (`e00b080c`) gives `hero`, a
 /// hero holding a rifle (`set`: the template's `HumanAnimationSet`
 /// gender and character name): for each slot of `clips` and each gait
@@ -344,9 +410,8 @@ struct TableClips {
 /// ([`animation_table::character_clip`]), of the clips on `rig` and not
 /// another hero's. Those replace the slots and gaits; the rest keep
 /// what they were picked by (by name, by speed, or the own group's
-/// after this). Jennifer's footage-matched picks stay: hers are taken
-/// only where the table gives her the clip she has, and logged where it
-/// doesn't. Every gait is logged here, each slot by
+/// after this). Jennifer's are the table's too, as everyone's. Every
+/// gait is logged here, each slot by
 /// [`log_hero_clips`]: "hero clips: <hero>: <slot> <hash> from row ..."
 /// or "... from fallback ...".
 ///
@@ -436,25 +501,12 @@ fn table_clips(
             }
         )
     };
-    let jennifer = hero == Hero::Jennifer;
-    let hash = |i: Option<usize>| i.map(|i| rig.clips[i].hash);
-    // Each key's slot clip as picked by name, for Jennifer's to stay.
-    let had: HashMap<u32, Option<u32>> = npc::FightClips::TABLE_KEYS
-        .iter()
-        .zip(clips.slots())
-        .map(|(&(_, key), (_, i))| (key, hash(i)))
-        .collect();
-    // Her standing take-off was a `DieAnimatedRagdoll` clip, found by
-    // eye: there the table's rise stands, footage-matched or not.
-    // Her stand-in jump was `Swim` `EnterSwim`'s clip; the table's
-    // `InAir` `Jump` is the air's loop the state table leads to.
-    let forced =
-        |key: u32| key == npc::FightClips::TAKEOFF_STILL[0] || key == npc::FightClips::JUMP;
-    let theirs = |key: u32| {
-        let p = resolve(key)?;
-        (!jennifer || forced(key) || had.get(&key).copied().flatten() == Some(p.clip))
-            .then_some(p.clip)
-    };
+    // Jennifer's too: her slot picks by name and footage were not the
+    // 360's where the table gives her a row of her own (ready, take-off,
+    // the landings, the throw, the bashes: each her row's only clip;
+    // examples/gaitcoverage.rs), and the 360's ranking (82410A18,
+    // 82411638) takes that row.
+    let theirs = |key: u32| resolve(key).map(|p| p.clip);
     let mut picked = *clips;
     let settled = picked.by_table(rig, &theirs);
     let mut from = HashMap::new();
@@ -463,11 +515,6 @@ fn table_clips(
             (Some(p), Some(i)) if settled.contains(&i) && rig.clips[i].hash == p.clip => {
                 from.insert(slot, row(&p));
             }
-            (Some(p), _) if jennifer => eprintln!(
-                "hero clips: {hero}: {slot}: the table's {} gives {:08x}: her footage-matched pick stays",
-                row(&p),
-                p.clip
-            ),
             (Some(p), _) => eprintln!(
                 "hero clips: {hero}: {slot}: the table's {} gives {:08x}, which lacks the slot's event",
                 row(&p),
@@ -486,18 +533,22 @@ fn table_clips(
         let g = format!("{gait:?}").to_lowercase();
         let was = rig.gait_clip(gait).map(|i| rig.clips[i].hash);
         match resolve(key).and_then(|p| Some((p, index(p.clip)?))) {
-            // The 360's sprint has no footage-matched pick of hers: the
-            // table's stands.
-            Some((p, i)) if !jennifer || was == Some(p.clip) || gait == Gait::FullSprint => {
+            // Hers too: her footage-matched idle, walk and run were other
+            // characters' rows' clips (Mattias's unarmed idle and rifle
+            // jog, another set's unarmed walk), where the 360's ranking
+            // (82410A18, 82411638) gives her her own rifle rows
+            // (examples/gaitcoverage.rs).
+            Some((p, i)) => {
+                if was != Some(p.clip) {
+                    eprintln!(
+                        "hero clips: {hero}: {g}: the table's {:08x} replaces {}",
+                        p.clip,
+                        shown(was)
+                    );
+                }
                 eprintln!("hero clips: {hero}: {g} {:08x} from {}", p.clip, row(&p));
                 gaits.push((gait, i));
             }
-            Some((p, _)) => eprintln!(
-                "hero clips: {hero}: {g} {} from fallback (by speed; the table's {} gives {:08x}: her footage-matched pick stays)",
-                shown(was),
-                row(&p),
-                p.clip
-            ),
             None => eprintln!(
                 "hero clips: {hero}: {g} {} from fallback (by speed; the table gives nothing for {key:08x})",
                 shown(was)
@@ -548,6 +599,13 @@ fn hero_moves(
         g
     });
     let mut moves = held::resolve(&t, &actions, who, rig, clips, &gaits, &GAIT_KEYS);
+    eprintln!(
+        "hero moves: {hero}: grapple sets {}",
+        moves
+            .grapple
+            .map(|s| s.map_or("none".to_owned(), |c| format!("{c:?}")))
+            .join(" ")
+    );
     {
         use m2_assets::human_states::{HUMAN_STATES, HUMAN_STATES_TYPE, HumanStates};
         match source
@@ -669,6 +727,19 @@ pub enum Carry {
     Aim,
 }
 
+/// A rig's standing clips ([`Rig::standing`], indices into its clips)
+/// in a rig rebound to another skeleton ([`Rig::for_skeleton`]), whose
+/// clips are the ones that bound, renumbered (`moved`: old index to new):
+/// each one kept by its new index, one that didn't bind dropped. The old
+/// rig's indices mean nothing in the new set (a 39-clip person rig was
+/// given index 831 of the people's full set and panicked).
+fn rebound_standing(
+    standing: [Option<usize>; 2],
+    moved: &std::collections::HashMap<usize, usize>,
+) -> [Option<usize>; 2] {
+    standing.map(|s| s.and_then(|i| moved.get(&i).copied()))
+}
+
 impl Rig {
     /// Reads model `hash`'s skeleton and every clip that fits it. For a
     /// `hero` other than Jennifer, the gaits come from the clips everyone shares and the
@@ -762,6 +833,9 @@ impl Rig {
                 animator: Animator::default(),
                 cues: Vec::new(),
                 posted: Vec::new(),
+                stowed: false,
+                equipped: false,
+                completed: false,
                 ..self.clone()
             });
         }
@@ -785,6 +859,8 @@ impl Rig {
             .copied()
             .chain(fight.all())
             .chain(sweeps)
+            // Their standing mode's second idle and fidget go along.
+            .chain(self.standing.into_iter().flatten())
             .collect();
         wanted.sort_unstable();
         wanted.dedup();
@@ -831,12 +907,18 @@ impl Rig {
             own: Default::default(),
             foreign: Default::default(),
             theirs: self.theirs.clone(),
+            standing: rebound_standing(self.standing, &moved),
             aim_clip: None,
             barrel: self.barrel,
             scripted: None,
+            seat_blend: None,
+            grapple_blend: None,
             gait: Gait::Idle,
             cues: Vec::new(),
             posted: Vec::new(),
+            stowed: false,
+            equipped: false,
+            completed: false,
             time_scales: self.time_scales.clone(),
         })
     }
@@ -857,6 +939,7 @@ impl Rig {
     pub fn for_character(
         &self,
         on_foot: &m2_assets::animation_table::AnimationTable,
+        actions: Option<&m2_assets::animation_table::AnimationTable>,
         who: (u32, u32),
         class: u32,
     ) -> Self {
@@ -882,6 +965,28 @@ impl Rig {
                 theirs.insert(key, p.clip);
             }
         }
+        // The actions the people play by name ([`npc::FightClips::ACTION_KEYS`]):
+        // the stance and action table's handle, the on-foot table's clip
+        // for them; kept by the action's hash.
+        // The `Crouched` locomotion's handles, kept by the handle
+        // ([`npc::FightClips::CROUCH_HANDLES`]).
+        for h in npc::FightClips::CROUCH_HANDLES {
+            if let Some(p) = m2_assets::animation_table::handle_clip(on_foot, h, who, class, |c| {
+                index(c).is_some()
+            }) {
+                theirs.insert(h, p.clip);
+            }
+        }
+        if let Some(actions) = actions {
+            use m2_assets::animation_table::{action_handle, handle_clip};
+            for (stance, action) in npc::FightClips::ACTION_KEYS {
+                if let Some(p) = action_handle(actions, stance, action)
+                    .and_then(|h| handle_clip(on_foot, h, who, class, |c| index(c).is_some()))
+                {
+                    theirs.insert(npc::FightClips::action_key(stance, action), p.clip);
+                }
+            }
+        }
         let mut rig = self.clone();
         if let Some(locomotion) = &mut rig.locomotion {
             for (gait, key) in GAIT_KEYS {
@@ -891,6 +996,17 @@ impl Rig {
             }
         }
         rig.theirs = Arc::new(theirs);
+        // Their standing mode's second idle and fidget, by handle (as
+        // hers, [`crate::held::Moves`]).
+        rig.standing = [
+            crate::held::SETTLED_HANDLE,
+            m2_assets::name_hash(crate::held::FIDGET_HANDLE),
+        ]
+        .map(|h| {
+            m2_assets::animation_table::handle_clip(on_foot, h, who, class, |c| index(c).is_some())
+                .filter(|p| p.clip != m2_assets::animation_table::NO_ANIMATION)
+                .and_then(|p| index(p.clip))
+        });
         // As hers: no hand on the barrel of a pistol.
         rig.barrel = !pistol;
         rig.sweeps = Default::default();
@@ -958,12 +1074,18 @@ impl Rig {
             gait,
             cues: Vec::new(),
             posted: Vec::new(),
+            stowed: false,
+            equipped: false,
+            completed: false,
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
+            standing: [None; 2],
             aim_clip: None,
             barrel: true,
             scripted: None,
+            seat_blend: None,
+            grapple_blend: None,
             time_scales: Default::default(),
         };
         rig.set_gait(gait);
@@ -978,9 +1100,12 @@ impl Rig {
             own: Default::default(),
             foreign: Default::default(),
             theirs: Default::default(),
+            standing: [None; 2],
             aim_clip: None,
             barrel: true,
             scripted: None,
+            seat_blend: None,
+            grapple_blend: None,
             hands: Default::default(),
             sweeps: Default::default(),
             crouched_sweeps: Default::default(),
@@ -996,6 +1121,9 @@ impl Rig {
             animator: Animator::default(),
             cues: Vec::new(),
             posted: Vec::new(),
+            stowed: false,
+            equipped: false,
+            completed: false,
             ..self.clone()
         };
         rig.set_gait(Gait::Idle);
@@ -1016,12 +1144,16 @@ impl Rig {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        self.completed |= self.animator.completes_within(dt, &self.clips);
         let met = self.cues.len();
         self.animator.events_ahead(dt, &self.clips, &mut self.cues);
         for &(c, e) in &self.cues[met..] {
             if self.posted.len() < EVENTS_QUEUED
                 && let Some(ev) = self.clips.get(c).and_then(|c| c.clip.events.get(e))
             {
+                let name = ev.name.to_ascii_lowercase();
+                self.stowed |= name.starts_with("stowweapon");
+                self.equipped |= name.starts_with("equipweapon");
                 self.posted.push(ev.name.clone());
             }
         }
@@ -1155,6 +1287,63 @@ impl Rig {
             self.aim = None;
         }
         self.animator.set_upper(upper);
+    }
+
+    /// The seat idle's blend ([`Rig::seat_blend`]): each clip held at
+    /// the same fraction of its length, the three mixed by weight, the
+    /// legs taken to the step clip, then the additive layers laid on.
+    pub fn seat_blend_pose(&self) -> Option<Pose> {
+        self.blend_pose(self.seat_blend?)
+    }
+
+    /// The pose of a [`SeatBlend`]: the weighted held clips, the legs'
+    /// step, then the additive layers.
+    pub fn blend_pose(&self, blend: SeatBlend) -> Option<Pose> {
+        let SeatBlend {
+            aims: clips,
+            weights,
+            at,
+            step,
+            layers,
+        } = blend;
+        let mut pose: Option<Pose> = None;
+        let mut total = 0.0;
+        for (&c, &w) in clips.iter().zip(&weights) {
+            if w <= 0.0 {
+                continue;
+            }
+            let clip = self.clips.get(c)?;
+            let mut p = clip.sample(&self.skeleton, at * clip.info.duration);
+            p.strip_root_motion(self.skeleton.root(), clip.info.pin);
+            total += w;
+            match &mut pose {
+                None => pose = Some(p),
+                Some(q) => q.blend(&p, w / total),
+            }
+        }
+        let mut pose = pose?;
+        if let Some((c, t, w)) = step.filter(|s| s.2 > 0.0) {
+            let clip = self.clips.get(c)?;
+            let mut legs = clip.sample(&self.skeleton, t.min(clip.info.duration));
+            legs.strip_root_motion(self.skeleton.root(), clip.info.pin);
+            let lower =
+                m2_engine::partition::weights(&self.skeleton, m2_engine::partition::LOWER_BODY)
+                    .unwrap_or_default();
+            for ((a, b), k) in pose.0.iter_mut().zip(&legs.0).zip(&lower) {
+                *a = a.lerp(b, k * w);
+            }
+        }
+        for (c, t, w) in layers.into_iter().flatten().filter(|l| l.2 > 0.0) {
+            let clip = self.clips.get(c)?;
+            let mut moved = clip.sample(&self.skeleton, t.min(clip.info.duration));
+            let mut from = clip.sample(&self.skeleton, 0.0);
+            moved.strip_root_motion(self.skeleton.root(), clip.info.pin);
+            from.strip_root_motion(self.skeleton.root(), clip.info.pin);
+            for ((a, m), r) in pose.0.iter_mut().zip(&moved.0).zip(&from.0) {
+                *a = a.layered(m, r, w);
+            }
+        }
+        Some(pose)
     }
 
     /// The pose turned to aim along [`Rig::aim`], when aiming.
@@ -1324,16 +1513,12 @@ impl Rig {
             }
             return true;
         }
-        match self.upper.as_ref().filter(|_| moving) {
-            Some(mask) => {
-                for ((local, mine), on) in pose.0.iter_mut().zip(aimed.0).zip(mask.iter()) {
-                    if *on {
-                        *local = mine;
-                    }
-                }
-            }
-            None => *pose = aimed,
-        }
+        lay_aim(
+            pose,
+            aimed,
+            moving.then_some((self.layers.as_deref(), self.upper.as_deref())),
+            &self.skeleton,
+        );
         true
     }
 
@@ -1467,7 +1652,9 @@ impl Rig {
                 pose
             }
             None => self
-                .aimed_pose()
+                .seat_blend_pose()
+                .or_else(|| self.blend_pose(self.grapple_blend?))
+                .or_else(|| self.aimed_pose())
                 .unwrap_or_else(|| self.animator.pose(&self.skeleton, &self.clips)),
         };
         let mut pose = pose;
@@ -1493,6 +1680,50 @@ pub struct Cue {
     pub category: String,
     pub at: Vec3,
     pub hers: bool,
+    /// The person's sound set (their template's `SoundEffect`), the
+    /// wildcard for none.
+    pub set: u32,
+    /// The `Sounds` table parameter the category gives it
+    /// ([`cue_param`]).
+    pub param: u32,
+}
+
+/// The `Sounds` table parameter a clip's sound event of `category` asks
+/// with: for `sound_surface`, what the ground under the person is made of
+/// (`ground`, a surface word); for `sound_weapon`, the sound set of the
+/// weapon in their hands (`weapon`); for `sound`, any.
+///
+/// From the 360 code (`SoundEvt_OnItemMessage` 0x8235DBA0): the surface
+/// one is the material of the person's body, else of the ground a probe
+/// finds (0x8235E600); the weapon one is the primary weapon's
+/// `SoundEffect` set; a missing set is the wildcard. Inferred: the
+/// port's surface word of the triangle under them stands for the
+/// material (the table's footstep parameters hash as those words:
+/// `TERRAIN_DIRT`, `ASPHALT`, ...). The material's own value (+0x50) the
+/// 360 sends with it is not read.
+pub fn cue_param(category: &str, ground: u32, weapon: Option<u32>) -> u32 {
+    use m2_assets::animation_table::ANY;
+    match category.to_ascii_lowercase().as_str() {
+        "sound_surface" => ground,
+        "sound_weapon" => weapon.filter(|&s| s != 0).unwrap_or(ANY),
+        _ => ANY,
+    }
+}
+
+#[cfg(test)]
+mod cue_tests {
+    use super::cue_param;
+    use m2_assets::animation_table::ANY;
+
+    #[test]
+    fn a_clip_sound_asks_by_its_ground_its_weapon_or_nothing() {
+        let dirt = m2_assets::name_hash("TERRAIN_DIRT");
+        assert_eq!(cue_param("sound_surface", dirt, Some(7)), dirt);
+        assert_eq!(cue_param("sound_weapon", dirt, Some(7)), 7);
+        assert_eq!(cue_param("sound_weapon", dirt, None), ANY);
+        assert_eq!(cue_param("sound", dirt, Some(7)), ANY);
+        assert_eq!(cue_param("Sound_Surface", 0, None), 0);
+    }
 }
 
 /// The most an aiming upper body twists at the waist from the legs,
@@ -1563,8 +1794,10 @@ pub struct Scene {
     /// everyone's clips give ([`Rig::shared`]). Made once: switching hero
     /// leaves the people be.
     people_rig: Option<Rig>,
-    /// The on-foot table the people's clips are picked from.
+    /// The on-foot table the people's clips are picked from, and the
+    /// stance and action table that gives their actions' handles.
     on_foot: Option<m2_assets::animation_table::AnimationTable>,
+    stance_actions: Option<m2_assets::animation_table::AnimationTable>,
     /// Online co-op: the other player's hero ([`Scene::load_puppet`]).
     pub puppet: Option<crate::puppet::Puppet>,
     /// Drivable vehicles near the spawn.
@@ -1593,6 +1826,8 @@ pub struct Scene {
     /// The game's own particle effects, once the island is loaded; the
     /// spheres stand in for fire and smoke without them.
     pub particles: Option<crate::particles::ParticleDraw>,
+    /// The decals' draw ([`crate::decal_draw`]).
+    pub decal_draw: Option<crate::decal_draw::DecalDraw>,
     /// Draw no fire or smoke at all (`--no-fx`, to measure what they cover).
     pub hide_fx: bool,
     vehicle_loads: Option<Receiver<Loaded>>,
@@ -1679,6 +1914,21 @@ pub fn scripts_find(
 /// scripts have ([`Scene::script_owned`]).
 pub fn layers_may_build(script_owned: &std::collections::HashSet<u32>, entity: u32) -> bool {
     !script_owned.contains(&entity)
+}
+
+/// A vehicle's turrets' motion between steps, kept beside it
+/// ([`crate::combat::Combat::turret_motion`], by its index) rather than in
+/// [`ParkedVehicle`], so a vehicle made anywhere needs none of it.
+#[derive(Clone, Debug, Default)]
+pub struct TurretMotion {
+    /// Each aimer's pitch rate, and its main gun's, radians a second: the
+    /// 360's pitch spring's state ([`m2_engine::vehicle::pitch_spring`]).
+    pub aim_rates: Vec<f32>,
+    pub gun_rate: f32,
+    /// Which of its turrets ([`m2_engine::VehicleSpec::aimers`]) were let
+    /// go and are turning back to centre
+    /// ([`m2_engine::vehicle::Aimer::centre`]).
+    pub centring: Vec<bool>,
 }
 
 /// A vehicle to drive: what it is, its model, and its body once placed.
@@ -1810,7 +2060,7 @@ impl LoosePart {
         if self.velocity == Vec3::ZERO {
             return;
         }
-        self.velocity.y -= 9.81 * dt;
+        self.velocity.y -= m2_engine::physics::WORLD_GRAVITY * dt;
         self.offset += self.velocity * dt;
         self.angle += self.spin * dt;
         if self.centre.y + self.offset.y <= self.ground {
@@ -1858,7 +2108,7 @@ impl Chunk {
         if self.velocity == Vec3::ZERO {
             return;
         }
-        self.velocity.y -= 9.81 * dt;
+        self.velocity.y -= m2_engine::physics::WORLD_GRAVITY * dt;
         let step = self.velocity * dt;
         if step.y < 0.0
             && let Some(d) = ground(self.at, -step.y)
@@ -2024,6 +2274,20 @@ impl ParkedVehicle {
     /// A template with no `Health` (3 of 779 with vehicle physics, all
     /// props: survey `runover`) is never wrecked: in the 360 damage is
     /// taken by the `Health` component, and it has none. Inferred.
+    /// Its health as its health record holds it, (current, most), in its
+    /// own units (`GuiHealthUpdate` in its seat). A vehicle without a
+    /// `Health` (most infinite) gives its share as (0..=100, 100).
+    pub fn health_record(&self) -> [f32; 2] {
+        let most = self.most_health();
+        if !most.is_finite() {
+            return [self.health(), 100.0];
+        }
+        if self.wrecked {
+            return [0.0, most];
+        }
+        [(most - self.damage).clamp(0.0, most), most]
+    }
+
     pub fn most_health(&self) -> f32 {
         self.spec
             .tuning
@@ -2507,6 +2771,7 @@ impl Scene {
             outfit: None,
             people_rig: None,
             on_foot: None,
+            stance_actions: None,
             puppet: None,
             vehicles: Vec::new(),
             park: true,
@@ -2519,6 +2784,7 @@ impl Scene {
             strikes: crate::strikes::Strikes::default(),
             effects,
             particles: None,
+            decal_draw: None,
             hide_fx: false,
             vehicle_loads: None,
             catalogue: None,
@@ -2686,8 +2952,28 @@ impl Scene {
         let y = world.index.rough_height(x, z) + 40.0;
         self.focus = (Vec3::new(x, y, z), Vec3::new(x, y - 20.0, z + 60.0));
         self.props.physics_props = world.index.template_db.prop_physics.clone();
+        self.props.trees = world.index.template_db.trees.clone();
+        self.props.fourth_pool = world.index.template_db.fourth_pool.clone();
+        let db = &world.index.template_db;
+        self.props.hibernation = db.hibernation.clone();
+        self.props.hibernation_deletes = db.hibernation_deletes.clone();
+        let mut ids: Vec<(&u32, &String)> = db.names.iter().collect();
+        ids.sort();
+        self.props.template_ids = HashMap::new();
+        for (&id, name) in ids.into_iter().rev() {
+            self.props
+                .template_ids
+                .insert(m2_assets::name_hash(name), id);
+        }
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
+        self.props.wind_records = world.index.template_db.wind.clone();
+        self.props.fake_masses = world.index.template_db.fake_masses.clone();
         self.props.quality = world.index.template_db.quality.clone();
+        self.props.create_keys = world.index.template_db.create_keys.clone();
+        self.props.template_hashes = world.index.template_db.name_hashes.clone();
+        self.props.debris_masses = world.index.template_db.debris_masses.clone();
+        self.props.debris_fudges = world.index.template_db.debris_fudges.clone();
+        self.props.crushers = world.index.template_db.crushers.clone();
         self.props.whole_models = std::env::var_os("M2_WHOLE_PROP_MODELS").is_some();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
         self.world = Some(world);
@@ -2703,6 +2989,22 @@ impl Scene {
             ) {
                 Ok(p) => self.particles = Some(p),
                 Err(e) => eprintln!("particles: {e:#}; fire and smoke drawn as spheres"),
+            }
+            let textures: Vec<u32> = world
+                .index
+                .template_db
+                .decal_table
+                .as_ref()
+                .map(|t| t.records.iter().map(|r| r.textures[0]).collect())
+                .unwrap_or_default();
+            match crate::decal_draw::DecalDraw::load(
+                backend,
+                &mut self.materials,
+                source,
+                &textures,
+            ) {
+                Ok(d) => self.decal_draw = Some(d),
+                Err(e) => eprintln!("decals: {e:#}; none drawn"),
             }
         }
         self.player = Some(Player::new(x, z, facing, None));
@@ -2858,6 +3160,10 @@ impl Scene {
                 .asset(table::CHARACTER_ANIMATIONS, table::ANIMATION_TABLE_TYPE)
                 .ok()
                 .and_then(|a| AnimationTable::parse(&a).ok());
+            self.stance_actions = source
+                .asset(table::ACTIONS, table::ANIMATION_TABLE_TYPE)
+                .ok()
+                .and_then(|a| AnimationTable::parse(&a).ok());
         }
         // How long people's `ThreatReaction` lasts (their scared look):
         // its clip on the people's rig, by both tables.
@@ -3000,8 +3306,12 @@ impl Scene {
             motion.jump_speed(),
             motion.max_rotation
         );
-        let swim_speeds = [swim[0], swim[1], swim[2]];
-        let swim_full = swim[2].max(swim[3]);
+        // Carrying someone, her template's carry paces.
+        let carry_paces = templates
+            .and_then(|t| t.carry_paces(hero.template()))
+            .unwrap_or(crate::player::CARRY_PACES);
+        let swim_speeds = swim;
+        let swim_full = m2_engine::on_foot::swim::swim_full(swim[2], swim[3]);
         // The weapons already loaded were held by the last body's
         // skeleton.
         if let Some((_, rig)) = &mut model {
@@ -3018,6 +3328,7 @@ impl Scene {
             player.speeds = speeds;
             player.swim_speeds = swim_speeds;
             player.swim_full = swim_full;
+            player.carry_paces = carry_paces;
         }
     }
 
@@ -3286,6 +3597,20 @@ impl Scene {
     /// anything else) uses them. Vehicles hanging under a helicopter follow
     /// the helicopter. Invented: at most [`VEHICLE_WAKES`] models read at
     /// once, nearest first (the 360 wakes under a time budget).
+    /// The script objects whose models are being read: vehicles waking
+    /// ([`Self::hibernate_vehicles`]). Their wakes wait for them
+    /// (`Hib_CanWake` 0x8225A368: a component that names a model is not
+    /// ready until the resource manager holds it), as
+    /// [`m2_game::api::ScriptWorld::unready`]. One whose model the scene
+    /// has not asked for (the scripts' own `Distance` can be longer than
+    /// the template's the scene wakes by) is not held back.
+    pub fn unready_guids(&self) -> std::collections::HashSet<u32> {
+        self.vehicle_wakes
+            .keys()
+            .filter_map(|&i| self.vehicles.get(i)?.guid)
+            .collect()
+    }
+
     fn hibernate_vehicles(
         &mut self,
         backend: &mut dyn RenderBackend,
@@ -3739,7 +4064,7 @@ impl Scene {
                     let Some(table) = &self.on_foot else {
                         return rig.for_skeleton(skeleton);
                     };
-                    let theirs = rig.for_character(table, who, held);
+                    let theirs = rig.for_character(table, self.stance_actions.as_ref(), who, held);
                     let gait = |g| {
                         theirs
                             .gait_clip(g)
@@ -3762,12 +4087,8 @@ impl Scene {
                     .filter(|_| named)
                     .and_then(|db| db.own_rifle(&p.role))
                     .map(|(name, gun)| (name.to_owned(), gun));
-                // Their template's own swimming pace ashore (its
-                // `SwimJogSpeed`, the middle of its paces, as hers is).
-                let swim = db
-                    .filter(|_| named)
-                    .and_then(|db| db.swim_speeds(&p.role))
-                    .map(|s| s[1]);
+                // Their template's own swimming paces.
+                let swim = db.filter(|_| named).and_then(|db| db.swim_speeds(&p.role));
                 match template {
                     Some(rig) => {
                         eprintln!(
@@ -3988,34 +4309,80 @@ impl Scene {
     /// The sound events the clips have met since last asked: the
     /// player's, and those of the living within `reach` of `listener`;
     /// the others' are dropped.
-    pub fn take_cues(&mut self, listener: Vec3, reach: f32) -> Vec<Cue> {
-        let mut out = Vec::new();
-        let mut take = |rig: &mut Rig, at: Vec3, hers: bool, heard: bool| {
-            for (c, e) in rig.cues.drain(..) {
-                let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
-                    continue;
-                };
-                if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
-                    out.push(Cue {
-                        name: ev.name.clone(),
-                        category: ev.category.clone(),
-                        at,
-                        hers,
-                    });
-                }
-            }
+    ///
+    /// `weapon` is the sound set of the weapon in her hands
+    /// ([`cue_param`]); `gun_set` gives a soldier's gun's, by its
+    /// template (one handed none, the stand-in rifle's: none known).
+    pub fn take_cues(
+        &mut self,
+        listener: Vec3,
+        reach: f32,
+        weapon: Option<u32>,
+        gun_set: impl Fn(u32) -> Option<u32>,
+    ) -> Vec<Cue> {
+        use m2_assets::animation_table::ANY;
+        let world = self.world.as_ref();
+        // A template's sound set, the wildcard for none.
+        let set_of = |template: &str| {
+            world
+                .and_then(|w| {
+                    let db = &w.index.template_db;
+                    db.spawn_sounds.get(&db.id(template)?)
+                })
+                .map(|s| s.set)
+                .filter(|&s| s != 0)
+                .unwrap_or(ANY)
         };
+        // What the ground under `feet` is made of (0 for none known).
+        let ground = |feet: Vec3| {
+            world
+                .and_then(|w| {
+                    w.physics
+                        .cast_ray_surface(feet + Vec3::Y * 0.5, Vec3::NEG_Y, 2.0)
+                })
+                .map_or(0, |(.., surface)| surface)
+        };
+        let mut out = Vec::new();
+        let mut take =
+            |rig: &mut Rig, feet: Vec3, hers: bool, heard: bool, set: u32, weapon: Option<u32>| {
+                let at = feet + Vec3::Y;
+                for (c, e) in rig.cues.drain(..) {
+                    let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
+                        continue;
+                    };
+                    if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
+                        let surface = ev.category.eq_ignore_ascii_case("sound_surface");
+                        out.push(Cue {
+                            name: ev.name.clone(),
+                            category: ev.category.clone(),
+                            at,
+                            hers,
+                            set,
+                            param: cue_param(
+                                &ev.category,
+                                if surface { ground(feet) } else { 0 },
+                                weapon,
+                            ),
+                        });
+                    }
+                }
+            };
+        let hero = self.hero.template();
         if let Some(p) = &mut self.player
             && let Some((_, rig)) = &mut p.model
         {
-            take(rig, p.character.position + Vec3::Y, true, true);
+            take(rig, p.character.position, true, true, set_of(hero), weapon);
         }
         for n in &mut self.people.npcs {
-            let at = n.character.position + Vec3::Y;
-            let heard = n.alive && at.distance(listener) <= reach;
-            take(&mut n.rig, at, false, heard);
-            // No handler reads theirs yet.
-            n.rig.posted.clear();
+            let feet = n.character.position;
+            let heard = n.alive && (feet + Vec3::Y).distance(listener) <= reach;
+            let set = self
+                .people
+                .kinds
+                .get(n.kind)
+                .map_or(ANY, |k| set_of(&k.role));
+            let gun = n.gun.as_ref().and_then(|g| gun_set(g.template));
+            take(&mut n.rig, feet, false, heard, set, gun);
         }
         out
     }
@@ -4061,12 +4428,13 @@ impl Scene {
             self.people.view = Some(frustum);
             world.draw(backend, queue, eye, &frustum)?;
             self.props.draw(
+                backend,
                 queue,
                 &world.physics,
                 eye,
                 &frustum,
                 world.settings.object_distance,
-            );
+            )?;
         } else {
             self.draw_ground(queue);
         }
@@ -4128,6 +4496,9 @@ impl Scene {
                     m2_engine::fake_wheel::pose(&v.spec, fake, &mut nodes);
                 }
                 v.spec.spin_rotors(&mut nodes, v.rolled);
+                if let Some(speed) = world.physics.rotor_speed(id) {
+                    v.spec.show_rotors(&mut nodes, speed);
+                }
                 if !v.spec.tilts.is_empty() {
                     let speed = world.physics.vehicle_rolling(id);
                     v.spec
@@ -4226,13 +4597,23 @@ impl Scene {
             // hand until it goes; calling a support strike, the
             // designator is. Her rifle is her own or the carbine
             // ([`crate::combat::Rifle`]).
+            // An explosive her clip put in her hand sits on its attach
+            // point ([`crate::combat::HeldItem`]) and her weapon stays in
+            // her hands: from the 360 code, the weapons a person shows
+            // follow the action's flag +0x20 (`Inventory_SyncHeldState`
+            // 0x82280EF0), which the grab, hold and throw rows leave
+            // clear. Without one, a throw shows the grenade in her right
+            // hand in her weapon's place until it goes (the port's own).
+            let held = fight.held_item();
             let weapon = match (player.throwing, fight.weapon) {
                 _ if fight.designator => self.arsenal.designator.as_ref(),
-                (Some(_), _) if fight.grenade_in_hand() => self.arsenal.grenade.as_ref(),
-                (Some(_), _) => None,
-                (None, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
-                (None, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
-                (None, Weapon::GrenadeLauncher) => self.arsenal.of_gun(&fight.launcher),
+                (Some(_), _) if held.is_none() && fight.grenade_in_hand() => {
+                    self.arsenal.grenade.as_ref()
+                }
+                (Some(_), _) if held.is_none() => None,
+                (_, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
+                (_, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
+                (_, Weapon::GrenadeLauncher) => self.arsenal.of_gun(&fight.launcher),
             };
             if !player.down
                 && !player.seated
@@ -4248,10 +4629,40 @@ impl Scene {
             {
                 w.model.draw(queue, at);
             }
+            if !player.down
+                && let Some(item) = held
+                && let Some(node) = if item.left {
+                    crate::combat::left_attach(&rig.skeleton)
+                } else {
+                    crate::combat::right_attach(&rig.skeleton)
+                }
+                && let Some(at) = nodes.get(node)
+            {
+                let model = match item.what {
+                    crate::combat::Flying::Charge(Some(m)) => self.arsenal.by_model.get(&m),
+                    _ => None,
+                }
+                .or(self.arsenal.grenade.as_ref());
+                if let Some(w) = model {
+                    w.model.draw(queue, body * *at);
+                }
+            }
+            // Setting the C4 off, the detonator is in her left hand
+            // ([`crate::combat::Combat::detonator_model`]).
+            if !player.down
+                && player.detonating.is_some()
+                && let Some(m) = fight.detonator_model()
+                && let Some(w) = self.arsenal.by_model.get(&m)
+                && let Some(node) = crate::combat::left_attach(&rig.skeleton)
+                && let Some(at) = nodes.get(node)
+            {
+                w.model.draw(queue, body * *at);
+            }
             // What she carries but doesn't hold hangs on her back (not
             // seated: it would go through the seat's back, and the one
             // she holds isn't drawn there either).
-            let holding = !fight.designator && player.throwing.is_none() && !player.down;
+            let holding =
+                !fight.designator && (player.throwing.is_none() || held.is_some()) && !player.down;
             let slung = if player.seated || player.weapons_away() {
                 [None; 2]
             } else {
@@ -4377,6 +4788,9 @@ impl Scene {
         let hide = self.hide_fx;
         if let Some(p) = self.particles.as_mut().filter(|_| !hide) {
             p.draw(backend, queue, view)?;
+        }
+        if let Some(d) = self.decal_draw.as_mut() {
+            d.draw(backend, queue, &fight.decals)?;
         }
         for m in &self.marker_models {
             let Some(Some((model, nodes))) = self.marker_meshes.get_mut(&m.model) else {
@@ -4822,7 +5236,7 @@ fn rifle_clips(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// A vehicle of `Distance` 250 (wakes within 300 m) and default
     /// quality distances, 4 m across: asleep it asks for nothing; awake far
     /// off, level 3; nearer, levels 2, 1 and 0; going away it keeps the
@@ -4845,7 +5259,25 @@ mod tests {
         assert_eq!(at(3, 304.0), (1, Some(3)));
     }
 
-    fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {
+    // A rig rebound to another skeleton keeps its standing clips by their
+    // new places in its smaller set, and drops one that didn't bind: never
+    // the old set's index (#1271's crash: clip 831 of 39).
+    #[test]
+    fn a_rebound_rig_renumbers_its_standing_clips() {
+        let moved: std::collections::HashMap<usize, usize> =
+            [(4, 0), (831, 12), (900, 38)].into_iter().collect();
+        assert_eq!(
+            super::rebound_standing([Some(831), Some(5)], &moved),
+            [Some(12), None]
+        );
+        assert_eq!(
+            super::rebound_standing([None, Some(900)], &moved),
+            [None, Some(38)]
+        );
+        assert_eq!(super::rebound_standing([None, None], &moved), [None, None]);
+    }
+
+    pub(crate) fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {
         super::ParkedVehicle {
             spec: crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()),
             model: crate::npc::tests::empty_model(),
@@ -5006,6 +5438,53 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_aim_over_moving_legs_is_laid_by_the_partitions_weights() {
+        use m2_engine::anim::Local;
+        let at = |x: f32| Local {
+            translation: Vec3::new(x, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let skeleton = Skeleton {
+            name_hashes: vec![1, 2, 3],
+            parents: vec![None, Some(0), Some(1)],
+            rest: vec![at(9.0), at(9.0), at(9.0)],
+            inverse_bind: vec![Mat4::IDENTITY; 3],
+        };
+        let legs = Pose(vec![at(0.0), at(0.0), at(0.0)]);
+        let aimed = Pose(vec![at(2.0), at(2.0), at(2.0)]);
+        // Bone 0 the legs' alone, bone 1 in both, bone 2 in neither.
+        let layers = m2_engine::partition::Layering {
+            action: vec![0.0, 1.0, 0.0].into(),
+            locomotion: vec![1.0, 1.0, 0.0].into(),
+        };
+        let mask: Vec<bool> = vec![false, true, true];
+        let mut pose = legs.clone();
+        lay_aim(
+            &mut pose,
+            aimed.clone(),
+            Some((Some(&layers), Some(&mask))),
+            &skeleton,
+        );
+        let x: Vec<f32> = pose.0.iter().map(|l| l.translation.x).collect();
+        assert_eq!(x, [0.0, 1.0, 9.0]);
+        // No partitions on the skeleton: the hard split at the waist.
+        let mut pose = legs.clone();
+        lay_aim(
+            &mut pose,
+            aimed.clone(),
+            Some((None, Some(&mask))),
+            &skeleton,
+        );
+        let x: Vec<f32> = pose.0.iter().map(|l| l.translation.x).collect();
+        assert_eq!(x, [0.0, 2.0, 2.0]);
+        // Standing: the aim whole.
+        let mut pose = legs;
+        lay_aim(&mut pose, aimed, None, &skeleton);
+        assert!(pose.0.iter().all(|l| l.translation.x == 2.0));
+    }
     use m2_render::NullBackend;
 
     #[test]

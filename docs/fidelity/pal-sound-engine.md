@@ -17,9 +17,10 @@ here is decompiler output.
 **What the port needs from here** (the port plays sound through its own
 mixer; these are the behaviors to match, not code to translate)
 
-- **Categories**: 15 category records start at volume 1.0 (0x8282FDB8); a
-  volume outside 0..1 is refused, not clamped (0x8282F578, 0x82830C40,
-  0x82831E88). Fades step per frame toward a target (0x82830408).
+- **Categories**: two lists of 16 category records each (+4 and +0x2C4,
+  44 bytes a record) start at volume 1.0, mode 2 (0x8282FDB8); a volume
+  below 0 is set as 0 and above 1 as 1: clamped, not refused (0x8282F578,
+  0x82830C40; re-read 2026-12-10). Fades step per frame toward a target (0x82830408).
 - **Voices** move through five states: 1 starting, 2 playing, 3 paused,
   4 done, 5 stopped (0x82839D50 and the voice manager around it).
 - **Cue variations**: a cue picks its wave at random (0x828429A8), in order
@@ -59,7 +60,7 @@ mixer; these are the behaviors to match, not code to translate)
 | 0x8282F4E0 | `PalEngine_CallSlot10` | calls slot 4 of the Pal engine object (music deck reset) |
 | 0x8282F520 | `PalBanks_FindA` | bank list find (0x82835BF8 at +8) |
 | 0x8282F528 | `PalBanks_FindB` | bank list find (0x82835C68 at +8) |
-| 0x8282F578 | `PalCategory_SetVolume` | sets a category's volume, refusing values outside 0..1 |
+| 0x8282F578 | `PalCategory_SetVolume` | sets a category's volume, clamped to 0..1 |
 | 0x8282F620 | `PalCueTable_Find` | cue lookup in the global table (+8) |
 | 0x8282F730 | `PalWaveBank_ParseHeader` | wave bank header parse: version byte 0x1D, entry size 100 or 0x24 |
 | 0x8282F9A8 | `Pal_SetListenerA` | commit: forwards listener data to the engine (0x828349D8) |
@@ -70,7 +71,7 @@ mixer; these are the behaviors to match, not code to translate)
 | 0x8282FAC0 | `PalEngine_UnlockA` | engine unlock helper (0x82832D00) |
 | 0x8282FCA8 | `PalFade_ReleaseRef` | drops a fade's reference; starts the fade-out when it reaches 0 |
 | 0x8282FD28 | `PalFade_UpdateA` | fade step against a bank's current level |
-| 0x8282FDB8 | `PalCategories_Init` | inits the 15 category records (volume 1.0, mode 2) |
+| 0x8282FDB8 | `PalCategories_Init` | inits two lists of 16 category records (volume 1.0, mode 2) |
 | 0x8282FE78 | `PalCategories_FindFreeA` | finds a free slot in the first category list (+4) |
 | 0x8282FEE8 | `PalCategories_FindFreeB` | finds a free slot in the second category list (+0x2C4) |
 | 0x82830408 | `PalFade_Step` | per-frame fade of one category (time, target, rate) |
@@ -85,7 +86,7 @@ mixer; these are the behaviors to match, not code to translate)
 | 0x82830A18 | `PalInstance_IsPlayingId` | instance by id still playing (0x828366D0) |
 | 0x82830A50 | `PalInstance_StopById` | stops instances with an id |
 | 0x82830AF0 | `PalInstance_FadeInById` | starts a fade-in on instances with an id |
-| 0x82830C40 | `PalCategory_SetVolumeChecked` | category volume set with fade (0..1 only) |
+| 0x82830C40 | `PalCategory_SetVolumeChecked` | category volume set with fade, clamped to 0..1 |
 | 0x82830D40 | `PalCategory_FadeA` | starts a fade on the first category list |
 | 0x82830DE0 | `PalCategory_ReleaseA` | drops category references (first list) |
 | 0x82830E70 | `PalCategory_FadeB` | starts a fade on the second category list |
