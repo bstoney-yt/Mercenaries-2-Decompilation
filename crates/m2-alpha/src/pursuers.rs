@@ -41,9 +41,16 @@
 //! puts her while she is unsensed is [`TargetRecord`]'s
 //! ([`m2_engine::target_record`]). Inferred: the gunners aim at her where she is (0x822C95D8's lead
 //! and line-of-fire checks are not ported); the 360 thinks at its own
-//! rate (not traced), the alpha every step. Invented: once the pursuit is
-//! over a car stops (0x822AA568) and is taken out of play past
-//! [`crate::gunships::VANISH`] from her, as the gunships are.
+//! rate (not traced), the alpha every step.
+//!
+//! From the 360 code: each pursuit tick, a car or tank more than 200 m
+//! from her, or a boat more than 400 m, is taken off the pursuit and
+//! removed (`Pursuer_CheckRange` 0x82236588,
+//! [`m2_engine::pursuit_units`]). The leash is run whether a pursuit is
+//! under way or not (0x822371F8 calls the check each tick its units'
+//! resources are in), so it is also what takes them out of play once the
+//! pursuit is over. Invented: once the pursuit is over a car stops
+//! (0x822AA568).
 
 use std::collections::HashSet;
 
@@ -52,6 +59,7 @@ use m2_engine::boat_attack::{self, BoatAttack};
 use m2_engine::car_attack::{self, AttackWorld, CarAttack, Rider, Sight};
 use m2_engine::car_driver::{self, CarDriver, CarInputs, CarState, Quarry};
 use m2_engine::gunner_aim::{self, Report};
+use m2_engine::path_follower::{self, Follower};
 use m2_engine::path_search::{self, PathWorld};
 use m2_engine::physics::StaticKey;
 use m2_engine::road_ring::{self, Arrival, Flood, RoadNet};
@@ -72,6 +80,18 @@ pub const FIRST_ENTITY: u32 = 0xfc00_0000;
 /// Seconds a kind waits after one is sent (0x82239AD0's 5).
 const GATE: u32 = 5;
 
+/// The reach its driver gives a vehicle's path follower this think: a
+/// tank's (0x822B5B98) or a car's (0x822AC008), from its box's width and
+/// its speed along its heading ([`m2_engine::path_follower`]).
+pub(crate) fn follow_reach(spec: &m2_engine::vehicle::VehicleSpec, car: &CarState) -> f32 {
+    let width = spec.bounds.1.x - spec.bounds.0.x;
+    if spec.tracked {
+        path_follower::tank_reach(width, car.speed())
+    } else {
+        path_follower::car_reach(width, car.speed(), path_follower::CAR_MOST)
+    }
+}
+
 /// What `CarAttack` asks of the world, from the alpha's physics.
 struct Look<'a> {
     physics: &'a Physics,
@@ -82,12 +102,19 @@ struct Look<'a> {
     /// Its tail, metres behind its origin.
     tail: f32,
     /// Its size for a path search, its way found (with the goal it was
-    /// found for), and the lookahead it follows it by.
+    /// found for), and its path follower with its reach and window
+    /// ([`m2_engine::path_follower`]) and the think's seconds.
     size: path_search::Size,
     route: &'a mut Option<(Vec3, Option<path_search::Way>)>,
-    ahead: f32,
+    follower: &'a mut Follower,
+    reach: f32,
+    window: f32,
+    dt: f32,
     /// The `AiHintNode` points of what a search meets ([`crate::path_hints`]).
     hints: Hints<'a>,
+    /// The people in the world's queries ([`Pursuers::people`]): its look
+    /// ahead meets them ([`m2_engine::gunner_aim::people_in_sweep`]).
+    people: &'a [m2_engine::gunner_aim::PersonBody],
 }
 
 /// A path search's world: the alpha's physics, passing through the car
@@ -235,7 +262,8 @@ impl AttackWorld for Look<'_> {
     }
 
     /// Its way to `goal`, searched once for each goal (0x822BF5E0 keeps a
-    /// way while its goal stays put), then followed a lookahead on; none
+    /// way while its goal stays put), then followed by its path follower
+    /// (0x822E2770, started again on a new way: 0x822E23B8); none
     /// when the search found none (0x822BF1C0 marks the way failed).
     fn toward(&mut self, from: Vec3, goal: Vec3) -> Option<Vec3> {
         if self
@@ -263,9 +291,12 @@ impl AttackWorld for Look<'_> {
                 world.body_hits
             );
             *self.route = Some((goal, way));
+            self.follower.reset();
         }
         match self.route.as_ref() {
-            Some((_, Some(w))) => Some(w.ahead_of(from, self.ahead)),
+            Some((_, Some(w))) => self
+                .follower
+                .update(w, from, self.reach, self.window, self.dt),
             _ => None,
         }
     }
@@ -293,9 +324,20 @@ impl AttackWorld for Look<'_> {
         let end = if forward { self.nose } else { -self.tail };
         let face = m.transform_point3(Vec3::Z * end) + Vec3::Y * (self.size.height * 0.5 + lift);
         let half = Vec3::new(self.size.width * 0.5, self.size.height * 0.5, 0.01);
-        self.physics
+        let clear = self
+            .physics
             .sweep_obstacle(face, face + ahead * reach, half, Some(self.car))
-            .is_none()
+            .is_none();
+        // The look's mask has the people's layer: a person there takes the
+        // room as a wall does.
+        clear
+            && !m2_engine::gunner_aim::people_in_sweep(
+                face,
+                ahead,
+                reach,
+                (half.x, half.y),
+                self.people,
+            )
     }
 
     fn line_clear(&mut self, from: Vec3, to: Vec3) -> bool {
@@ -325,6 +367,16 @@ impl Kind {
             Kind::Car => 0,
             Kind::Tank => 1,
             Kind::Boat => 2,
+        }
+    }
+
+    /// Its spawn type for the pursuit's rules
+    /// ([`m2_engine::pursuit_units`]).
+    pub fn unit(self) -> m2_engine::pursuit_units::Kind {
+        match self {
+            Kind::Car => m2_engine::pursuit_units::Kind::Car,
+            Kind::Tank => m2_engine::pursuit_units::Kind::Tank,
+            Kind::Boat => m2_engine::pursuit_units::Kind::Boat,
         }
     }
 
@@ -373,8 +425,10 @@ struct Pursuer {
     tank: TankAttack,
     /// A boat's driver: `BoatAttack`.
     boat: BoatAttack,
-    /// Its driver's way (0x822BF7A8's path), with its goal.
+    /// Its driver's way (0x822BF7A8's path), with its goal, and its path
+    /// follower.
     route: Option<(Vec3, Option<path_search::Way>)>,
+    follower: Follower,
     /// Seconds to its next look at her, whether it saw her, and seconds
     /// since it last did.
     sight_wait: f32,
@@ -399,6 +453,7 @@ struct Assault {
     attack: CarAttack,
     tank: TankAttack,
     route: Option<(Vec3, Option<path_search::Way>)>,
+    follower: Follower,
     /// Its going off has been logged.
     logged: bool,
 }
@@ -420,6 +475,8 @@ fn self_log(logged: &mut bool) -> bool {
 pub struct Assaults {
     out: std::collections::HashMap<usize, Assault>,
     rng: u32,
+    /// The people in the world's queries this frame ([`Pursuers::people`]).
+    pub people: Vec<m2_engine::gunner_aim::PersonBody>,
 }
 
 impl Assaults {
@@ -478,8 +535,12 @@ impl Assaults {
                     height: hi.y,
                 },
                 route: &mut a.route,
+                follower: &mut a.follower,
+                reach: follow_reach(&v.spec, &car),
+                window: path_follower::window((hi - lo).max_element(), car.velocity.length(), dt),
+                dt,
                 hints,
-                ahead: path_search::lookahead((hi - lo).max_element(), car.speed().abs(), dt),
+                people: &self.people,
             };
             if v.spec.kind == "tank" {
                 if self_log(&mut a.logged) {
@@ -756,6 +817,7 @@ impl Pursuers {
             tank: TankAttack::default(),
             boat: BoatAttack::default(),
             route: None,
+            follower: Follower::default(),
             sight_wait: 0.0,
             sees: false,
             unseen: 0.0,
@@ -799,6 +861,7 @@ impl Pursuers {
             tank: TankAttack::default(),
             boat: BoatAttack::default(),
             route: None,
+            follower: Follower::default(),
             sight_wait: 0.0,
             sees: false,
             unseen: 0.0,
@@ -822,8 +885,7 @@ impl Pursuers {
     /// as soon as its vehicle has loaded, moving as it comes; then its
     /// driver at her (at `her`, moving `her_velocity`, `in_vehicle` or on
     /// foot) and its gunners asking to fire ([`shots`](Self::shots)).
-    /// Returns the scene vehicles to drop (wrecked, or stopped past
-    /// `vanish` from her).
+    /// Returns the scene vehicles to drop (wrecked, or off the leash).
     #[allow(clippy::too_many_arguments)]
     pub fn drive(
         &mut self,
@@ -833,7 +895,6 @@ impl Pursuers {
         her_velocity: Vec3,
         in_vehicle: bool,
         she: Her,
-        vanish: f32,
         labels: impl Fn(&ParkedVehicle) -> Vec<u32>,
         hints: Hints<'_>,
         dt: f32,
@@ -923,7 +984,16 @@ impl Pursuers {
                 forward,
                 velocity: physics.vehicle_velocity(id),
             };
-            if p.leaving && car.at.distance(her) > vanish {
+            // The pursuit's leash (`Pursuer_CheckRange` 0x82236588, each
+            // pursuit tick): past 200 m from her (400 m for a boat) it is
+            // taken off the pursuit and removed.
+            let d = car.at.distance(her);
+            if m2_engine::pursuit_units::off_leash(p.kind.unit(), d) {
+                eprintln!(
+                    "pursuers: {} {:#x} {d:.0} m from her, off its leash: removed",
+                    p.kind.table_name(),
+                    p.entity
+                );
                 self.gone.insert(p.entity);
                 drop.push(i);
                 continue;
@@ -1070,12 +1140,16 @@ impl Pursuers {
                         height: v.spec.bounds.1.y,
                     },
                     route: &mut p.route,
-                    hints,
-                    ahead: path_search::lookahead(
+                    people: &self.people,
+                    follower: &mut p.follower,
+                    reach: follow_reach(&v.spec, &car),
+                    window: path_follower::window(
                         (v.spec.bounds.1 - v.spec.bounds.0).max_element(),
-                        car.speed().abs(),
+                        car.velocity.length(),
                         dt,
                     ),
+                    dt,
+                    hints,
                 };
                 let t = p.tank.think(&hull, &sight, &mut world, dt);
                 if p.tank.state != state {
@@ -1129,12 +1203,16 @@ impl Pursuers {
                             height: v.spec.bounds.1.y,
                         },
                         route: &mut p.route,
-                        hints,
-                        ahead: path_search::lookahead(
+                        people: &self.people,
+                        follower: &mut p.follower,
+                        reach: follow_reach(&v.spec, &car),
+                        window: path_follower::window(
                             (v.spec.bounds.1 - v.spec.bounds.0).max_element(),
-                            car.speed().abs(),
+                            car.velocity.length(),
                             dt,
                         ),
+                        dt,
+                        hints,
                     };
                     p.attack.feel(std::mem::take(&mut v.hit), dt);
                     let state = p.attack.state;

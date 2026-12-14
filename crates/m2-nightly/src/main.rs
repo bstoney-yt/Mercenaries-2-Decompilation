@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use m2_nightly::check;
 use m2_nightly::contracts;
 use m2_nightly::detect::{Exit, Killed, Thresholds, analyse, issue_kinds};
-use m2_nightly::gpu::{BUSY_PREFIXES, now_unix};
+use m2_nightly::gpu::{self, BUSY_PREFIXES, now_unix};
 use m2_nightly::issues;
 use m2_nightly::night::{Night, report, utc_stamp};
 use m2_nightly::run::{NightConfig, read_state, run_night};
@@ -34,7 +34,12 @@ m2-nightly run --exe <m2-alpha.exe> --install <dir> --out <root> [options]
     --tick-ms <ms>         pace ms a tick over this is slow (default 50)
     --fps-floor <fps>      pace fps under this is slow (default 15)
     --slow-lines <n>       slow pace lines in a row for a cliff (default 3)
-    --lock <path>          GPU lock file (default C:\\Claude\\scratch\\gpu.lock)
+    --lock <path>          GPU lock file (default C:\\Claude\\scratch\\gpu.lock); with more than one
+                           GPU it is the legacy slot's, the others' are gpu<n>.lock beside it
+    --gpus <n>             GPU slots (default %M2_GPU_SLOTS%, else nvidia-smi's GPUs, else 1)
+    --legacy-slot <n>      the GPU the game picks without --gpu (default %M2_GPU_LEGACY_SLOT%,
+                           else the one with the display)
+    --slot <n>             play on this GPU slot only (default: the legacy one if free, else any)
     --busy <a,b|none>      process-name prefixes holding the GPU (default m2-alpha,xenia)
     --free-checks <n>      free GPU checks in a row before starting (default 3)
     --gpu-poll <s>         seconds between GPU checks (default 60)
@@ -53,7 +58,9 @@ m2-nightly pr-check --body <pr-body.md> --exe <m2-alpha.exe> --out <dir> --head 
     --wait-minutes <m>     give up waiting for the GPU after this (default 240)
     --quiet <HH:MM-HH:MM>  local hours no run may touch (default 01:00-07:00; none)
     --utc-offset-minutes <m>  the clock's offset (default: the machine's)
-    --lock, --busy, --gpu-poll <s>  as for run (gpu-poll default 30)
+    --lock, --busy, --gpu-poll <s>, --gpus, --legacy-slot  as for run (gpu-poll default 30)
+    With more than one GPU it takes any free GPU slot (not the legacy one when the
+    run would reach the quiet window: the nightly holds that) and runs m2-alpha with --gpu <slot>
 m2-nightly issues --night <night.json> --repo <owner/name> [--known-bugs 698] [--dry-run] [--offline]
     open or update one issue per break, and the index comment on the known-bugs issue";
 
@@ -242,6 +249,8 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
     let mut gpu_poll = 60u64;
     let mut keep = false;
     let mut prefix = Vec::new();
+    let mut slots = gpu::Slots::detect();
+    let mut slot = None;
     while let Some(x) = a.0.next() {
         match x.as_str() {
             "--exe" => exe = Some(PathBuf::from(a.value(&x)?)),
@@ -274,6 +283,9 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
             "--gpu-poll" => gpu_poll = a.num(&x)?,
             "--keep-pictures" => keep = true,
             "--exe-prefix" => prefix.push(a.value(&x)?),
+            "--gpus" => slots.count = a.num::<usize>(&x)?.max(1),
+            "--legacy-slot" => slots.legacy = a.num(&x)?,
+            "--slot" => slot = Some(a.num::<usize>(&x)?),
             _ => bail!("unknown option {x}\n{USAGE}"),
         }
     }
@@ -314,6 +326,8 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
         stuck_check_seconds: 60,
         keep_pictures: keep,
         state: Some(state),
+        slots,
+        slot,
     };
     let night = run_night(&cfg)?;
     print!("{}", report(&night, 3000));
@@ -339,6 +353,7 @@ fn pr_check_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
         wait: std::time::Duration::from_secs(240 * 60),
         poll: std::time::Duration::from_secs(30),
         stale_seconds: 8 * 3600,
+        slots: gpu::Slots::detect(),
     };
     let mut offset = None;
     while let Some(x) = a.0.next() {
@@ -369,6 +384,8 @@ fn pr_check_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
                 wait.busy = if v == "none" { Vec::new() } else { list(&v) };
             }
             "--gpu-poll" => wait.poll = std::time::Duration::from_secs(a.num(&x)?),
+            "--gpus" => wait.slots.count = a.num::<usize>(&x)?.max(1),
+            "--legacy-slot" => wait.slots.legacy = a.num(&x)?,
             _ => bail!("unknown option {x}\n{USAGE}"),
         }
     }
@@ -407,13 +424,19 @@ fn pr_check_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
             let purpose = format!("pr-check {}", &head[..head.len().min(8)]);
             match check::take_gpu(&wait, &purpose, minutes) {
                 Err(why) => (Vec::new(), Some(why), 3),
-                Ok(lock) => {
+                Ok((slot, lock)) => {
+                    eprintln!(
+                        "pr-check: GPU {slot} of {} taken ({})",
+                        wait.slots.count,
+                        wait.slots.lock_path(&wait.lock, slot).display()
+                    );
                     let env = check::Env {
                         exe,
                         install,
                         out: out.clone(),
                         hide,
                         poll: std::time::Duration::from_secs(2),
+                        gpu_args: wait.slots.alpha_args(slot),
                     };
                     let mut res = Vec::new();
                     for s in &specs {

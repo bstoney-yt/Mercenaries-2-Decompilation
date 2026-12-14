@@ -200,9 +200,11 @@ the two items marked **Gap**.
   - the lift-and-pull step (0x821A25E0) does nothing.
 
   So a helicopter that settles more than a quarter into the sea drops
-  its rotor and cannot climb out. It falls to state 0 once the rotor
-  stops. Traced. The port has no state 3: its rotor keeps turning in
-  the water.
+  its rotor and cannot climb out. Corrected (round 81, decompile of
+  0x821A2010): the state step rewrites the state only when it is not 2
+  or 3, so state 3 is never left; and it is entered only with the rotor
+  turning and the object not reduced (+0xD4's +0x15). Ported (`Rotor`'s
+  `dunked`; the share is the alpha's box test, `Game::sink`).
 - **Tilt to move, yaw rate, ceiling, bank.** These are the VMX steps the
   port already reconstructs: the roll and pitch asked from stick and
   speed; the yaw rate blended from `LowSpeedYawRate` to `YawRate` and
@@ -256,6 +258,28 @@ the two items marked **Gap**.
 - The record's `ShallowDepth`, `ShallowLinDamp`, `fShallowAngDamp` and
   `FlipOnLandEnable` are read by the schema. Their consumers were not
   found this round (Open).
+
+## Port today (2026-12-09)
+
+`strikes.rs` flies a flyby's jet as the 360's strike planes fly:
+
+- From the 360 code: the Hermite curve through its five points two
+  segments at a time, its parameter going at speed ÷ the pair's length
+  (16 points), walked at constant speed; the next pair from where it is,
+  with the old end tangent; the mark reported once the first pair is
+  flown (the plane's callback at the pair change).
+- From the 360 code: the bank (0.3 × the heading's change a second, at
+  most π a second, held to ±63°), the nose along its way (heading and
+  climb), then straight on along its nose with the bank easing back at
+  up to 90° a second, gone once outside the map (±4096 m, the
+  hibernation grid's half-size 0x820D74FC) less 20 m.
+- Inferred: the first pair's tangents are the differences of its points
+  (state 1, 0x82393010, which reshapes the path against what is in the
+  way, is not ported); the heading's change is taken the short way round;
+  the bank's sign about the nose.
+- Not ported: state 1's path checks and lead-in, state 3, the drops of
+  states 4 and 5 (the port's strikes drop through the scripts' own
+  ordnance calls), a plane's size from its model (20 m used).
 
 ## Port checklist
 

@@ -85,13 +85,13 @@
 //! The beta has no sprint clip bound, so its [`LocoGait::Sprint`] plays the
 //! run's (not from the original).
 //!
+//! Carrying someone, the node picks from its second set ([`carry_gait`]).
+//!
 //! Turning on the run the node leans the body into the turn
 //! ([`RunLean`]).
 //!
-//! **Not ported**: the backward mode's gaits, the
-//! turn-in-place clips of the standing mode, and the carry gaits (the
-//! node's second set, picked by a flag in the human state, with its own
-//! threshold halfway between `CarryWalkSpeed` and `CarryJogSpeed`).
+//! **Not ported**: the backward mode's gaits. (The standing mode's turns
+//! are `on_foot::Shuffle`'s.)
 
 /// The blend into most actions, seconds.
 pub const DEFAULT: f32 = 0.2;
@@ -286,6 +286,24 @@ pub fn stance_drop(stance: &str) -> f32 {
     }
 }
 
+/// The gait the locomotion node plays carrying someone, moving `speed`
+/// m/s with the template's `[CarryWalkSpeed, CarryJogSpeed]`: from the
+/// 360 code, `LocoNode_PickGait` (0x82807F70) with its carry flag set
+/// jogs from halfway between the two (the threshold `LocoNode_SetPaces`
+/// 0x828070D0 keeps at +0x15B8, from the record's +0x40 and +0x44) and
+/// walks below; at most [`STILL`] it stands, as uncarrying. The carry
+/// set has no run or sprint (one clip from the jog up,
+/// `hero_action::CARRY_GAITS`).
+pub fn carry_gait(paces: [f32; 2], speed: f32) -> LocoGait {
+    if speed <= STILL {
+        LocoGait::Still
+    } else if speed < (paces[0] + paces[1]) * 0.5 {
+        LocoGait::Walk
+    } else {
+        LocoGait::Jog
+    }
+}
+
 /// Action name hashes the blend times depend on.
 pub mod action {
     /// The upright action locomotion plays in (idle, walk, run).
@@ -432,6 +450,21 @@ mod tests {
         ] {
             assert_eq!(stance_drop(s), 0.0, "{s}");
         }
+    }
+
+    #[test]
+    fn carrying_jogs_from_halfway_between_the_carry_paces() {
+        // The defaults, 1.5 and 2.9 m/s: the jog from 2.2.
+        let paces = [1.5, 2.9];
+        assert_eq!(carry_gait(paces, 0.05), LocoGait::Still);
+        assert_eq!(carry_gait(paces, 1.0), LocoGait::Walk);
+        assert_eq!(carry_gait(paces, 2.19), LocoGait::Walk);
+        assert_eq!(carry_gait(paces, 2.2), LocoGait::Jog);
+        // Never faster than the jog, however fast.
+        assert_eq!(carry_gait(paces, 9.0), LocoGait::Jog);
+        // Where the upright paces (2, 5, 7) would still walk, carrying jogs.
+        assert_eq!(gait([2.0, 5.0, 7.0, -1.0], 3.0), LocoGait::Walk);
+        assert_eq!(carry_gait(paces, 3.0), LocoGait::Jog);
     }
 
     #[test]

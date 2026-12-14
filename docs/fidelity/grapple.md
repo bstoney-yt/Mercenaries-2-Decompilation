@@ -146,8 +146,8 @@ here.
 
 | What | 360 | Rust |
 |---|---|---|
-| Firing | line of sight from 1.8 m up to hardpoint 0x892CF579 on the target | aimed within 12 degrees of the camera, from 1.3 m (`grapple.rs` `AIM_DEGREES`, `CHEST`, invented) |
-| Attach point | where the ray hits the target | the helicopter's entrance |
+| Firing | line of sight from 1.8 m up to hardpoint 0x892CF579 on the target | the same two rays (`grapple::hooks_at`, 2026-12-09), after the invented 12-degree aim cone (`AIM_DEGREES`) |
+| Attach point | where the ray hits the target | the hook flies to the hit; she is still reeled to the entrance |
 | Line | rope constraint, length distance + 5 m (at most 2,000 m) | a straight pull, no rope |
 | Letting go | on kind 1, ragdoll or destruction; three sounds stopped | at 3 m short or on `StopGrappling` |
 | Footstep effects | particle table, ground key x 0x7A313866 | none found |
@@ -181,5 +181,7 @@ effects spawned per second.
 - How fast the line reels her in, and the hand placement (VMX code at
   0x82172D10 and 0x821734D0).
 - What the 0x83651CAC component's +4 holds (Inferred: a height).
-- Which text hashes to 0x892CF579 and 0x7A313866.
+- Which text hashes to 0x7A313866. (0x892CF579 is `hp_grapple`, found
+  by hashing 2026-12-09.) Which helicopter models carry `hp_grapple` is
+  unchecked; the port aims at the door of one without it.
 - Which animation classes 0x74C39348 and 0x7B521E43 are.
