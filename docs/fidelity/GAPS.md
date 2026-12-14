@@ -1466,6 +1466,12 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-14**: the run-over test's invented person padding
+(0.35 m by 0.9 m); a person is now in a vehicle's way when the box of
+their own proxy capsule (their template's `_HumanPhysics` radius and
+height) meets its hull. Inferred: the 360 tests the proxy against the
+hull's shapes; both are taken as boxes here.
+
 **Replaced on 2026-12-13**: the scripted flights' fixed rotor rate,
 with blur and blades both drawn (they now turn and show as the world's
 helicopters do, 0x8239FC68).
@@ -1533,7 +1539,7 @@ and the `STILL` standing test, all on `main`.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
-- Run-over hull padding; #673 hull box for being thrown clear; mine crash gate.
+- #673 hull box for being thrown clear; mine crash gate.
 - #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
 - #680 crate lift onto a truck bed.
 
