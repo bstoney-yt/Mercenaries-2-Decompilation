@@ -21,10 +21,24 @@
 //! ([`crate::world::Templates::trees`]; the island's tree-table trees by
 //! their species' template).
 //!
+//! The clearance checks sweep a disc, not a ball (from the 360 code,
+//! Round 4 of the landing-filter trace). 0x822CE820 casts a cylinder
+//! 0.1 m tall with a 0.05 m skin straight down:
+//! - first of `InnerRadius`, from `OuterHeightTolerance` over the patch's
+//!   lowest cell down to `InnerHeightTolerance`;
+//! - then of `OuterRadius`, from `HeightMax` down to
+//!   `OuterHeightTolerance`.
+//!
+//! So a box, a fence or a dumpster lower than the tolerance under the
+//! disc doesn't count ([`crate::Physics::disc_meets_below`]). Both casts
+//! use the search's own layer mask (0x502DBF6E), which sees solid shapes.
+//!
 //! Provenance: from the 360 code, but where noted. Inferred: that the
-//! clearance casts meet no terrain ([`crate::Physics::sphere_meets_below`]),
-//! and that the body kind 6 the 360 checks covers every placed object
-//! (the kind's meaning is not traced).
+//! terrain is on a layer that mask sees. Open:
+//! - how the hit collector (vtable 0x820C7BF4) skips the bodies on its
+//!   ignore list (taken as: never counted);
+//! - what body kind 6 is, whose `tree`-labelled (0x71246D6D) entities the
+//!   upper check leaves out (taken as every placed object).
 
 use m2_math::glam::Vec3;
 
@@ -66,6 +80,138 @@ pub struct DropZone {
     pub water: bool,
     /// `NoHeightRestriction` (+0x2D): the point may be off the ground.
     pub no_height_restriction: bool,
+}
+
+/// How far the ground under a test's point may lie from the point's
+/// height (0x822CDB60, after 0x822CD9F8), metres.
+const GROUND_TOLERANCE: f32 = 2.0;
+
+/// The ground under `at` as a search's first check reads it (0x822CD9F8):
+/// the first thing a ray meets from 1000 m down to -1000 m (the search's
+/// layer mask, 0x502DBF6E: solid shapes, a building's roof among them),
+/// or the water over it if higher; -10000 for neither.
+pub fn ground_at(world: &mut dyn PilotWorld, at: Vec3) -> f32 {
+    let hit = world
+        .ground(
+            Vec3::new(at.x, 1000.0, at.z),
+            Vec3::new(at.x, -1000.0, at.z),
+        )
+        .map(|p| p.y);
+    match (hit, world.water(at)) {
+        (Some(h), Some(w)) => h.max(w),
+        (Some(h), None) => h,
+        (None, Some(w)) => w,
+        (None, None) => -10000.0,
+    }
+}
+
+/// Whether a drop zone test for a point lying at `at` gets past its
+/// first check ([`ground_at`] within 2 m of its height): not under a
+/// roof, nor a tree's crown, nor a bridge.
+pub fn sky_open(world: &mut dyn PilotWorld, at: Vec3) -> bool {
+    (ground_at(world, at) - at.y).abs() <= GROUND_TOLERANCE
+}
+
+/// How far ahead of the thrower a thrown designator (a delivery's smoke)
+/// comes to rest, metres. From the logs: ChiCon053 (nightly 2026-12-12),
+/// thrown from [-3251.5, 13.8, 396.3], lay at [-3252.8, 13.8, 404.4].
+pub const SMOKE_LANDS: f32 = 8.0;
+/// A driver within this of its stand (metres, flat) throws from there.
+/// Autoplayer tuning, not game behaviour.
+pub const SMOKE_STAND: f32 = 2.5;
+/// The rings round a place a driver looks for a stand on (metres out),
+/// and the ways round each. Autoplayer tuning, not game behaviour.
+const STAND_RINGS: [f32; 7] = [3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0];
+const STAND_WAYS: usize = 12;
+
+/// A soldier delivery's drop zone test as its smoke's script asks it
+/// (`MrxSupportDesignator.ValidateLandingZone`): `InnerRadius` 3,
+/// `InnerHeightTolerance` 2, `SearchRadius` 20, not on water; the
+/// helicopter's `nOuterRadius` and `nHeightMax` from the script's
+/// `_heliTemplateData`, and its `nOuterHeightTolerance` plus 8. These are
+/// the table's `default` entry's (13, 16, 2.5): the CH delivery's
+/// `Ka29b (Full)` has 11, 16, 2.5 and the GR one's `UH1 Transport (GR)
+/// (Full)` 13, 16, 2.5, so a spot this passes passes theirs. From the
+/// scripts.
+pub const DELIVERY_ZONE: DropZone = DropZone {
+    search_radius: 20.0,
+    inner_radius: 3.0,
+    outer_radius: 13.0,
+    inner_height: 2.0,
+    outer_height: 10.5,
+    height_max: 16.0,
+    water: false,
+    no_height_restriction: false,
+};
+
+/// Runs a drop zone test for a point lying at `at` to its end: the spot
+/// found, if any.
+pub fn test_finds(world: &mut dyn PilotWorld, at: Vec3, zone: &DropZone) -> Option<Vec3> {
+    let mut s = LandingSearch::drop_zone(at, zone);
+    // Each think moves the window a cell; the spiral is at most
+    // (2 * rings + 1)^2 cells, with a few to fill the window first.
+    let rings = (zone.search_radius / zone.inner_radius.max(0.1)) as usize;
+    for _ in 0..(2 * rings + 3).pow(2) + 8 {
+        match s.step(world) {
+            Search::Looking => {}
+            Search::Found(p) => return Some(p),
+            Search::Failed => return None,
+        }
+    }
+    None
+}
+
+/// Where a driver (the autoplay) stands to throw a delivery's designator
+/// by `point`, and where it is to land ([`SMOKE_LANDS`] on): a stand and
+/// the way out under open sky ([`sky_open`]), and a landing spot that
+/// `zone`'s test passes ([`test_finds`]). Where she is, `her`, if she
+/// may throw from there (towards the point first); else the nearest to
+/// her of the stands round the point ([`STAND_RINGS`]), thrown outwards.
+/// `None` where there is none.
+///
+/// Autoplayer tuning (the test driver, not the game): a player steps out
+/// from under a roof and away from the buildings to throw; the 360's test fails a smoke that rests under a
+/// roof, and one whose spot has no room (ChiCon053's capture point is in
+/// a shack amid the outpost's buildings).
+pub fn throw_spot(
+    world: &mut dyn PilotWorld,
+    zone: &DropZone,
+    point: Vec3,
+    her: Vec3,
+) -> Option<(Vec3, Vec3)> {
+    let way = |k: usize| {
+        let a = std::f32::consts::TAU * k as f32 / STAND_WAYS as f32;
+        Vec3::new(a.sin(), 0.0, a.cos())
+    };
+    let here = her.with_y(point.y);
+    let toward = (point - here).with_y(0.0).normalize_or_zero();
+    // (how far she goes, stand, way thrown), nearest first.
+    let mut tries: Vec<(f32, Vec3, Vec3)> = Vec::new();
+    if toward != Vec3::ZERO {
+        tries.push((0.0, here, toward));
+    }
+    tries.extend((0..STAND_WAYS).map(|k| (0.0, here, way(k))));
+    for r in STAND_RINGS {
+        for k in 0..STAND_WAYS {
+            let stand = point + way(k) * r;
+            tries.push((stand.distance(here), stand, way(k)));
+        }
+    }
+    tries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, stand, u) in tries {
+        let lands = stand + u * SMOKE_LANDS;
+        if !(sky_open(world, stand) && sky_open(world, stand + u * (SMOKE_LANDS * 0.5))) {
+            continue;
+        }
+        let ground = ground_at(world, lands);
+        if (ground - lands.y).abs() > GROUND_TOLERANCE {
+            continue;
+        }
+        if test_finds(world, lands.with_y(ground), zone).is_some() {
+            return Some((stand, lands.with_y(ground)));
+        }
+    }
+    None
 }
 
 /// A landing-zone request and its search, as the manager keeps it (0x50
@@ -178,19 +324,8 @@ impl LandingSearch {
         // thing down from 1000 m, or the water over it.
         if self.side == 0 && self.counter == 0 {
             let at = self.target;
-            let hit = world
-                .ground(
-                    Vec3::new(at.x, 1000.0, at.z),
-                    Vec3::new(at.x, -1000.0, at.z),
-                )
-                .map(|p| p.y);
-            let ground = match (hit, world.water(at)) {
-                (Some(h), Some(w)) => h.max(w),
-                (Some(h), None) => h,
-                (None, Some(w)) => w,
-                (None, None) => -10000.0,
-            };
-            if !self.anywhere && (at.y - ground).abs() > 2.0 {
+            let ground = ground_at(world, at);
+            if !self.anywhere && (at.y - ground).abs() > GROUND_TOLERANCE {
                 self.done = Some(Search::Failed);
                 return Search::Failed;
             }
@@ -342,6 +477,65 @@ mod tests {
             self.pole
                 .is_some_and(|p| (p - top).with_y(0.0).length() < radius + 0.5)
         }
+    }
+
+    /// Level ground at 0 under a shack's roof, 4 m up over |x|, |z| < 5.
+    struct Shack;
+
+    impl PilotWorld for Shack {
+        fn ground(&mut self, from: Vec3, to: Vec3) -> Option<Vec3> {
+            let roof = from.x.abs() < 5.0 && from.z.abs() < 5.0;
+            let h = if roof && from.y >= 4.0 { 4.0 } else { 0.0 };
+            (from.y >= h && to.y <= h).then(|| from.with_y(h))
+        }
+        fn sweep(&mut self, _: Vec3, _: Quat, _: Vec3, _: Vec3, _: f32) -> f32 {
+            1.0
+        }
+    }
+
+    // ChiCon053 (nightly 2026-12-12): her smoke lay in the shack round
+    // the capture point, the test's first ray met the roof 7 m over it,
+    // and the test failed at once, eight calls running.
+    #[test]
+    fn a_smoke_under_a_roof_fails_its_test_at_once() {
+        let zone = DropZone {
+            search_radius: 20.0,
+            inner_radius: 3.0,
+            outer_radius: 13.0,
+            inner_height: 2.0,
+            outer_height: 2.5,
+            height_max: 16.0,
+            water: false,
+            no_height_restriction: false,
+        };
+        let mut s = LandingSearch::drop_zone(Vec3::new(1.0, 0.0, 0.0), &zone);
+        assert_eq!(s.step(&mut Shack), Search::Failed);
+        // Answered where the window started: 3 cells to +z.
+        assert_eq!(s.centre(), Vec3::new(1.0, 0.0, 9.0));
+        assert!(!sky_open(&mut Shack, Vec3::new(1.0, 0.0, 0.0)));
+        assert!(sky_open(&mut Shack, Vec3::new(9.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn a_driver_in_the_shack_steps_out_to_throw() {
+        let zone = DropZone {
+            outer_radius: 4.0,
+            height_max: 3.0,
+            ..DELIVERY_ZONE
+        };
+        let point = Vec3::ZERO;
+        // In the shack: out to a stand whose throw lands where the test
+        // finds a spot.
+        let (stand, lands) =
+            throw_spot(&mut Shack, &zone, point, Vec3::new(1.0, 0.0, -2.0)).unwrap();
+        assert!(sky_open(&mut Shack, stand) && sky_open(&mut Shack, lands));
+        assert!(test_finds(&mut Shack, lands, &zone).is_some());
+        assert!((lands - stand).length() > SMOKE_LANDS - 1e-3);
+        // Already out, with room ahead: from where she is.
+        let her = Vec3::new(0.0, 0.0, -14.0);
+        let (stand, lands) = throw_spot(&mut Shack, &zone, point, her).unwrap();
+        assert_eq!(stand, her);
+        assert!(test_finds(&mut Shack, lands, &zone).is_some());
     }
 
     fn search(at: Vec3) -> LandingSearch {
