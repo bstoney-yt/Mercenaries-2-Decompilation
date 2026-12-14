@@ -5554,7 +5554,7 @@ impl Npc {
                 }
                 if above >= SPAWN_DROP_LOG {
                     eprintln!(
-                        "spawn-drop: {:08x} placed {above:.2} m above the ground",
+                        "spawn-drop: {:08x} placed {above:.2} m above the ground at {p:.1}",
                         self.spawn.unwrap_or(0)
                     );
                 }
@@ -10611,6 +10611,23 @@ impl People {
             if self.mission_soldiers.contains(&id) || self.used_up.contains(&id) {
                 continue;
             }
+            // One whose owner's hardpoint the game can't tell yet (its
+            // model not loaded) waits for it: from the 360 code, a
+            // spawner's place is its owner's hardpoint, set as it starts
+            // (`Spawner_SpawnPlace` 0x82243740 from `SpawnerA_Start`
+            // 0x82244B18; inferred: there its owner, model and all, is in
+            // the world whenever its spawner starts). Sent from its owner's own place
+            // instead, a guard tower's crew came at the tower's foot,
+            // 4.6-4.9 m over the ground, and died of the fall (GurCon052,
+            // nightly 2026-12-11).
+            if self.spawn_place(s).is_none()
+                && rules.attached
+                && rules.looks.hardpoint != 0
+                && !s.list.is_empty()
+                && !self.moved.contains_key(&id)
+            {
+                continue;
+            }
             // Not yet live: it starts within reach, while its list of the
             // pool has room ([`SPAWNER_CAPS`]; `SpawnerA/B/C/D_Start`).
             if let std::collections::hash_map::Entry::Vacant(e) = self.live_kind.entry(id) {
@@ -12665,6 +12682,74 @@ pub(crate) mod tests {
         }
         assert!(people.npcs.iter().any(|n| n.spawn == Some(10)));
         assert!(people.npcs.iter().all(|n| n.spawn != Some(11)));
+    }
+
+    // A tower's crew waits for the tower's model: with its hardpoint not
+    // known yet, no one comes (not at the tower's foot); once it is, they
+    // come on its top and stand there unhurt.
+    #[test]
+    fn an_attached_spawner_waits_for_its_owner_s_hardpoint() {
+        let mut physics = ground();
+        let deck = Vec3::new(40.0, 15.0, 0.0);
+        physics.add_static(
+            StaticKey::Cell(7),
+            &CollisionShape::mesh(
+                &[
+                    deck + Vec3::new(-3.0, 0.0, -3.0),
+                    deck + Vec3::new(3.0, 0.0, -3.0),
+                    deck + Vec3::new(3.0, 0.0, 3.0),
+                    deck + Vec3::new(-3.0, 0.0, 3.0),
+                ],
+                &[[0, 1, 2], [0, 2, 3]],
+            )
+            .unwrap(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let spawner = SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            cycle: Some(10.0),
+            rules: Some(m2_engine::spawner_look::Rules {
+                looks: m2_engine::population::Looks {
+                    state: 1,
+                    hardpoint: 0xebbf_5043,
+                    ..Default::default()
+                },
+                kind: 2,
+                cycle: 10.0,
+                radius: 0.0,
+                leash: None,
+                list: 0,
+                attached: true,
+            }),
+            ..spawn(9, "PopulationSpawner", 40.0)
+        };
+        let spawns = [spawner];
+        let dt = 1.0 / 60.0;
+        for _ in 0..120 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert!(people.npcs.iter().all(|n| n.spawn != Some(9)));
+        people
+            .hardpoints
+            .insert((9, 0xebbf_5043), Some((deck, Quat::IDENTITY)));
+        for _ in 0..120 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        let crew = people
+            .npcs
+            .iter()
+            .find(|n| n.spawn == Some(9))
+            .expect("sent once its hardpoint is known");
+        assert!(crew.alive);
+        assert!(
+            (crew.character.position.y - deck.y).abs() < 1.5,
+            "{}",
+            crew.character.position
+        );
     }
 
     // The pool: at most 64 path-group spawners live at once; and a
