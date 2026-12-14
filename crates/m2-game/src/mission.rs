@@ -3718,7 +3718,6 @@ pub const LAPTOP: u32 = 0x4068_2f05;
 /// [`crate::node_damage`]).
 pub const ISLAND_FORTRESS: u32 = 0x37b3_668c;
 
-
 /// `Goal`'s module hash (`name_hash("Goal")`): the soccer ball whose goal
 /// pays cash. From samples (its script, block `resident`): once awake it
 /// waits for itself to enter the boundary `LR_Goal`; then, with the

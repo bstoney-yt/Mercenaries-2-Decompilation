@@ -172,7 +172,7 @@ fn main() -> Result<()> {
                 .borrow()
                 .objects
                 .get(&goal)
-                .map(|o| o.position);
+                .map(|o| *o.position);
             if let Some(to) = to {
                 mission.place(ball, to, 0.0);
             }
