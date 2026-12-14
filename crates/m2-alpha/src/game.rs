@@ -8423,21 +8423,47 @@ fn door_out(at: Mat4, spec: &VehicleSpec) -> Vec3 {
 /// over water
 /// deeper than she can stand in ([`WADE`]); the autoplay waits for it
 /// (the player may get out anywhere, and swims).
-/// How far down from `v` the first thing under it lies, metres; `None`
-/// past [`HEIGHT_REACH`] or with `v` not in the world. Stands in for the
-/// two heights the 360's helicopter physics keeps (`+0x158`, `+0x160`),
-/// which were not traced (inferred).
+/// How high `v` is, as the 360's helicopter physics keeps it and the
+/// bail-out prompt reads it (0x8242FA70: the lesser of its +0x158 and
+/// +0x160): its height over the ground or the water under it, whichever
+/// is higher (+0x158, 0x82194CC0), or the way down to the first thing
+/// under it within [`HEIGHT_RAY`] if less (+0x160, 0x8218C7A0; nothing
+/// in reach counts as no limit). `None` with `v` not in the world.
+/// Inferred: the ground under it is the first fixed thing (the 360 asks
+/// the terrain).
 fn height_above(physics: &Physics, v: &ParkedVehicle) -> Option<f32> {
     let id = v.id?;
     let at = physics.vehicle_transform(id)?.w_axis.truncate();
-    physics
-        .cast_ray_past(at, Vec3::NEG_Y, HEIGHT_REACH, id)
-        .map(|(d, _)| d)
+    Some(heli_height(
+        physics
+            .cast_ray_fixed(at, Vec3::NEG_Y, GROUND_PROBE)
+            .map(|(d, _)| at.y - d),
+        physics.water(),
+        at.y,
+        physics
+            .cast_ray_past(at, Vec3::NEG_Y, HEIGHT_RAY, id)
+            .map(|(d, _)| d),
+    ))
 }
 
-/// How far down [`height_above`] looks, metres (Invented: well past the
-/// 5 m the bail-out prompt asks at).
-const HEIGHT_REACH: f32 = 50.0;
+/// The helicopter's height from what lies under it at `y`: the `ground`
+/// and `water` heights there (if any) and the `ray`'s way down (if it met
+/// something): the lesser of `y` over the higher of the two surfaces and
+/// the ray's.
+fn heli_height(ground: Option<f32>, water: Option<f32>, y: f32, ray: Option<f32>) -> f32 {
+    let surface = match (ground, water) {
+        (Some(g), Some(w)) => g.max(w),
+        (g, w) => g.or(w).unwrap_or(-GROUND_PROBE),
+    };
+    (y - surface).min(ray.unwrap_or(f32::MAX))
+}
+
+/// How far down the helicopter's ray looks, metres (0x8218C7A0:
+/// 0x820BB204).
+const HEIGHT_RAY: f32 = 20.0;
+/// How far down the ground is looked for; nothing found, it is taken
+/// this far down (the 360's ground probe, 0x82194CC0: 0x820F8D18).
+const GROUND_PROBE: f32 = 4096.0;
 
 /// Where vehicle `v`'s entrance `entrance` is, world space (its middle
 /// without one); `None` with `v` not in the world.
@@ -9405,6 +9431,19 @@ mod tests {
             0.0,
             super::Put::Given
         ));
+    }
+
+    // The bail-out prompt's height (0x8242FA70): the lesser of the height
+    // over the ground or water and the 20 m ray's.
+    #[test]
+    fn a_helicopter_s_height_is_the_lesser_of_its_two() {
+        use super::heli_height;
+        // 30 m over the ground, over a roof 12 m down.
+        assert_eq!(heli_height(Some(0.0), None, 30.0, Some(12.0)), 12.0);
+        // Over the sea, deeper than the ground.
+        assert_eq!(heli_height(Some(-10.0), Some(0.0), 8.0, None), 8.0);
+        // Nothing under it within 20 m: its height over the ground.
+        assert_eq!(heli_height(Some(5.0), None, 45.0, None), 40.0);
     }
 
     // A rider sat inside a cab is blocked as the 360's capsule cast finds

@@ -1466,6 +1466,13 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-14**: the helicopter's height for the bail-out
+prompt (a 50 m ray). The prompt (0x8242FA70) reads the lesser of two
+heights the helicopter keeps: its height over the ground or water under
+it, whichever is higher (+0x158, 0x82194CC0), and a 20 m ray down
+(+0x160, 0x8218C7A0; nothing met is no limit). Inferred: the ground is
+the first fixed thing under it (the 360 asks the terrain).
+
 **Replaced on 2026-12-14**: the soldiers' search cap (#754's 8 nodes a
 tick shared by all searches). The 360's manager (0x822E7CE0) gives each
 search, in turn, the milliseconds of its 1.5 ms left times 8, shared by
@@ -1575,7 +1582,7 @@ and the `STILL` standing test, all on `main`.
 - #758.
 
 **World, UI and tooling**
-- Heli exit height ray; 300 m far-teleport arrival screen.
+- 300 m far-teleport arrival screen.
 - #760 floor 1; #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
   fade and first-frame wait; #816 30% bound.
 - Tone map: the local luminance `Lw` the compression divides by (the
