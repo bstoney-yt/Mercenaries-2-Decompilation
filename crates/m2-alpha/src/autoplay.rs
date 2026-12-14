@@ -4021,7 +4021,10 @@ impl Autoplay {
                     ground_drop(&w.physics, m, 10.0),
                 )
             });
-        if throttle > 0.0 && crest_ahead(drop, speed) {
+        // Not on water, where there is no crest to come off (PirCon001 on
+        // the 12-14 nightly: the Jetski held at 12 m/s, with the seabed
+        // ahead read as a drop).
+        if throttle > 0.0 && !game.scene.vehicles[i].spec.is_boat() && crest_ahead(drop, speed) {
             throttle = 0.0;
         }
         // High-centred (no wheel down and no way on): what holds it is kept
@@ -7291,8 +7294,11 @@ fn aim(p: &Player, target: Vec3, dt: f32) -> (Vec2, f32) {
 fn ground_drop(physics: &m2_engine::physics::Physics, m: Mat4, ahead: f32) -> f32 {
     let ground = |p: Vec3| {
         let top = p + Vec3::Y * 30.0;
+        // The fixed ground only: not her own vehicle under the ray
+        // (the porting thread's reading of PirCon001: the ray here met her
+        // Jetski, the one ahead the seabed).
         physics
-            .cast_ray(top, Vec3::NEG_Y, 80.0)
+            .cast_ray_fixed(top, Vec3::NEG_Y, 80.0)
             .map(|(d, _)| top.y - d)
     };
     let here = m.transform_point3(Vec3::ZERO);
