@@ -2818,6 +2818,10 @@ pub struct Combat {
     /// ([`crate::gunships`]), her camera's eye and heading then (for
     /// [`Combat::pilots_fire`]'s view check), and each such gun's timers.
     pub pilot_shots: Vec<crate::gunships::Shot>,
+    /// What the scripts' orders have the crews of vehicles attack, by the
+    /// vehicle's guid, one for each of its riders with such an order
+    /// ([`crate::orders`]).
+    pub ordered: std::collections::HashMap<u32, Vec<crate::orders::Target>>,
     pub pilot_view: Option<(Vec3, Vec3)>,
     pilot_guns: std::collections::HashMap<(usize, usize), PilotGun>,
     /// Each vehicle weapon's cone past its `ScatterMin` (by vehicle, seat
@@ -3296,6 +3300,7 @@ impl Default for Combat {
             gunner_pulled: Vec::new(),
             gunner_clips: Vec::new(),
             pilot_shots: Vec::new(),
+            ordered: std::collections::HashMap::new(),
             pilot_view: None,
             pilot_guns: std::collections::HashMap::new(),
             mount_blooms: std::collections::HashMap::new(),
@@ -7454,7 +7459,7 @@ impl Combat {
                 let vehicle = if who == crate::npc::HER {
                     driving
                 } else {
-                    who >= crate::npc::VEHICLES
+                    who >= crate::npc::VEHICLES && who != crate::npc::ORDERED
                 };
                 Some((i, seat, gun.at?, vehicle))
             })
@@ -7530,6 +7535,9 @@ impl Combat {
                     let held_slot = gun.slot;
                     gun.at = None;
                     let mut best = gun.slot;
+                    if best.who == Some(crate::npc::ORDERED) {
+                        best.clear();
+                    }
                     let seen = f.people.foes_of(side, centre);
                     for (who, at, visibility) in seen.into_iter().chain(her) {
                         let d = at.distance(centre);
@@ -7571,6 +7579,24 @@ impl Combat {
                             best = held_slot;
                         }
                         _ => gun.unseen = 0.0,
+                    }
+                    // Ordered at something ([`crate::orders`]): before a foe
+                    // it sees only if the order outranks one. No look for a
+                    // clear line: what it is told to hit would stop it.
+                    let g = v.guid.or(v.spot.map(|s| s.0));
+                    let told = g.and_then(|g| self.ordered.get(&g)).and_then(|o| {
+                        let its = |t: &&crate::orders::Target| {
+                            t.seat.map_or(t.driver && seat == 0, |s| s == mount)
+                        };
+                        o.iter().find(its)
+                    });
+                    if let Some(t) = told
+                        && (gun.at.is_none() || t.outranks_a_foe())
+                        && (near..=far).contains(&t.at.distance(centre))
+                    {
+                        gun.at = Some(t.at);
+                        best.clear();
+                        best.offer(t.who, 1.0);
                     }
                     if gun.slot.who != best.who {
                         gun.watch = Default::default();

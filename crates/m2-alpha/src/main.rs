@@ -101,6 +101,7 @@ mod movie;
 mod moving;
 mod multiply;
 mod npc;
+mod orders;
 mod pad;
 mod padtable;
 mod paradrop_check;

@@ -627,6 +627,12 @@ pub enum Command {
         /// for other goals.
         path: Option<crate::path_order::PathOrder>,
     },
+    /// An AI order of [`crate::ai_order`]: `guid` is to get into a seat or
+    /// out of it, stop, face, speak, attack, take off.
+    Order {
+        guid: u32,
+        order: crate::ai_order::Order,
+    },
     ExitVehicle(u32),
     /// Whether a helicopter idling on its goal keeps its rotor turning
     /// (`MaintainRotorSpeed` on `Ai.Goal` or `Ai.Deploy`; the 360's idle
@@ -2275,6 +2281,12 @@ impl ScriptWorld {
         }
     }
 
+    /// The vehicle `guid` drives.
+    pub fn driven_by(&self, guid: u32) -> Option<u32> {
+        let v = (*self.objects.get(&guid)?.vehicle)?;
+        (self.driver_of(v) == Some(guid)).then_some(v)
+    }
+
     /// Who drives `vehicle`, as `Vehicle.GetDriver` answers: the 360's
     /// (0x823467C8, through 0x8229C958) walks the vehicle's riders and
     /// returns the one in the driver's seat, never a passenger, and nil
@@ -3316,6 +3328,8 @@ mod squad_action {
     pub const ADD_UNITS: u32 = 0x71CF_B7D3;
     pub const REMOVE_UNIT: u32 = 0xD7AD_DDEF;
     pub const REMOVE_SQUAD: u32 = 0xB975_4669;
+    pub const ADD_COMMAND: u32 = 0x7481_E995;
+    pub const CLEAR_COMMANDS: u32 = 0xF9E6_FB73;
     pub const GET_UNITS: u32 = 0x784A_FFE8;
     pub const GET_ACTIVE_UNITS: u32 = 0xCB9C_0BCE;
     pub const GET_UNIT_COUNT: u32 = 0xBD2C_9DCA;
@@ -6140,9 +6154,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     //   `GetUnitCount` / `GetActiveUnitCount`: how many.
     // OilCon001 waits on `oc001.obj1.vzsquad1`'s units to fall: its
     // links (`SquadUnitLink`) name the officer too, not only the people
-    // named `oc001.obj1.vz1`. Not ported: the squad's most members (hash
-    // 0x082BB08F, `Max`), the squad's move order (0x7481E995, with a
-    // place and `Force`) and 0xF9E6FB73, which reads the move.
+    // named `oc001.obj1.vz1`.
+    // - `AddCommand`: a goal (its table as `Ai.Goal`'s) for every member
+    //   (0x82313CF0), true; a goal that isn't built, nothing. The shipped
+    //   scripts give only `MoveWithinBoundary` so.
+    // - 0xF9E6FB73 clears every member's goals (0x82314228), as
+    //   `AddCommand` does first with `Force`; true.
+    // Not ported: the squad's most members (hash 0x082BB08F, `Max`).
     add(&ai, "Squad", |w, lua, a| {
         let Some(Value::Table(t)) = a.first() else {
             return values([]);
@@ -6216,6 +6234,35 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             REMOVE_SQUAD => {
                 w.squad_units.retain(|_, s| *s != squad);
                 values([])
+            }
+            ADD_COMMAND => {
+                use crate::ai_order::{Order, Read};
+                let goal = t.raw_get::<Option<String>>("Goal")?.unwrap_or_default();
+                let target = id(t.raw_get::<Value>("Target").ok().as_ref());
+                let read = Read::goal(&goal, t, target, None, |g| w.place_of(g));
+                let Read::Built(order @ Order::MoveWithinBoundary) = read else {
+                    return values([]);
+                };
+                let force = matches!(t.raw_get::<Value>("Force")?, Value::Boolean(true));
+                for guid in w.squad_units_of(squad, false) {
+                    if force {
+                        w.commands.push(Command::ClearGoals { guid });
+                    }
+                    w.goal_callbacks.retain(|(g, _, _)| *g != guid);
+                    if let Value::Function(f) = t.raw_get::<Value>("Callback")? {
+                        let data = t.raw_get::<Option<Table>>("CallbackData")?;
+                        w.goal_callbacks.push((guid, f, data));
+                    }
+                    w.commands.push(Command::Order { guid, order });
+                }
+                values([Value::Boolean(true)])
+            }
+            CLEAR_COMMANDS => {
+                for guid in w.squad_units_of(squad, false) {
+                    w.goal_callbacks.retain(|(g, _, _)| *g != guid);
+                    w.commands.push(Command::ClearGoals { guid });
+                }
+                values([Value::Boolean(true)])
             }
             GET_UNITS => list(w.squad_units_of(squad, false)),
             GET_ACTIVE_UNITS => list(w.squad_units_of(squad, true)),
@@ -6426,6 +6473,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 .flatten()
         });
         let haste = num(t.raw_get::<Value>("Haste").ok().as_ref());
+        // Without what it needs the goal is not built: the AI keeps those
+        // it had ([`crate::ai_order`]).
+        use crate::ai_order::Read;
+        let order = Read::goal(&goal, t, target, location, |g| w.place_of(g));
+        if order == Read::NotBuilt {
+            return values([Value::Nil]);
+        }
         // A new goal replaces the person's last (inferred): an outpost's
         // rusher calls send the same soldiers again every 20 s, and each
         // callback kept holds Lua references until the scripts' state runs
@@ -6440,13 +6494,16 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             .then(|| crate::path_order::PathOrder::read(t))
             .transpose()?;
         keep_rotor(w, t, guid)?;
-        w.commands.push(Command::Goal {
-            guid,
-            goal,
-            location,
-            target,
-            haste,
-            path,
+        w.commands.push(match order {
+            Read::Built(order) => Command::Order { guid, order },
+            _ => Command::Goal {
+                guid,
+                goal,
+                location,
+                target,
+                haste,
+                path,
+            },
         });
         // From the 360 code (0x8230ffb8): the goal's handle, a number
         // (`Ai.RemoveGoal{ AIGuid, Handle }` takes it back); nil when
@@ -10407,6 +10464,7 @@ mod tests {
             ("GetActiveUnits", GET_ACTIVE_UNITS),
             ("GetUnitCount", GET_UNIT_COUNT),
             ("GetActiveUnitCount", GET_ACTIVE_UNIT_COUNT),
+            ("AddCommand", ADD_COMMAND),
         ] {
             assert_eq!(m2_assets::name_hash(name), hash, "{name}");
         }
@@ -10464,6 +10522,73 @@ mod tests {
             .eval()
             .unwrap();
         assert!(none);
+    }
+
+    /// OilCon020's survivor sent to the jeep, and a goal without its
+    /// target, which is not built: nil, and the first one stands.
+    #[test]
+    fn an_enter_goal_is_an_order_and_one_without_a_target_is_none() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(50, Object::new("survivor", [0.0; 3]));
+            w.insert(60, Object::new("jeep", [9.0, 0.0, 0.0]));
+            w.take_commands();
+        }
+        let (some, none): (bool, bool) = host
+            .lua()
+            .load(
+                r#"local a = Ai.Goal{ AIGuid = 50, Goal = 'Enter', Target = 60,
+                    Callback = function(_, ok) heard = ok end }
+                return a ~= nil, Ai.Goal{ AIGuid = 50, Goal = 'Enter', Role = 'driver' } == nil"#,
+            )
+            .eval()
+            .unwrap();
+        assert!(some && none);
+        let order = crate::ai_order::Order::Enter {
+            target: 60,
+            role: -1,
+        };
+        let given = world.borrow_mut().take_commands();
+        assert_eq!(given, [Command::Order { guid: 50, order }]);
+        assert!(goal_ended(&world, 50, true).is_empty());
+        assert_eq!(host.lua().globals().get::<i64>("heard").unwrap(), 1);
+    }
+
+    /// OilCon001's squads are told to keep within a boundary: an order
+    /// for each member, each with the callback.
+    #[test]
+    fn a_squads_command_goes_to_each_member() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            for g in [50, 60, 70] {
+                w.insert(g, Object::new("vz", [0.0; 3]));
+            }
+            w.squad_units = HashMap::from([(50, 70), (60, 70)]);
+            w.take_commands();
+        }
+        host.lua()
+            .load(
+                r#"failed = 0
+                Ai.Squad{ SquadGuid = 70, Action = 'AddCommand', Goal = 'MoveWithinBoundary',
+                    Target = 70, Callback = function(_, ok)
+                        if ok == 0 then failed = failed + 1 end end }"#,
+            )
+            .exec()
+            .unwrap();
+        let order = crate::ai_order::Order::MoveWithinBoundary;
+        let given = world.borrow_mut().take_commands();
+        assert_eq!(
+            given,
+            [
+                Command::Order { guid: 50, order },
+                Command::Order { guid: 60, order }
+            ]
+        );
+        assert!(goal_ended(&world, 50, false).is_empty());
+        assert!(goal_ended(&world, 60, false).is_empty());
+        assert_eq!(host.lua().globals().get::<i64>("failed").unwrap(), 2);
     }
 
     #[test]

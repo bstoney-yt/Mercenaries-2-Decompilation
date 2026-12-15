@@ -1977,7 +1977,9 @@ impl Mission {
     /// Character `guid` gets out of whatever they ride (a follower out of
     /// her vehicle).
     pub fn unseat(&mut self, guid: u32) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
+        let mut w = self.world.borrow_mut();
+        w.seats.leave(guid);
+        if let Some(o) = w.objects.get_mut(&guid) {
             *o.vehicle = None;
             o.seated_instantly = false;
         }

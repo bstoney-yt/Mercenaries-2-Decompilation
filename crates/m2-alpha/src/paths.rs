@@ -73,6 +73,10 @@ struct PathMove {
     by: u32,
     timeout: f32,
     follower: Follower,
+    /// Its goals were cleared: nobody hears of its end.
+    quiet: bool,
+    /// It only brakes to a stop ([`PathMoves::brake`]).
+    brakes: bool,
 }
 
 impl PathMove {
@@ -149,8 +153,29 @@ impl PathMoves {
                 by,
                 timeout,
                 follower: Follower::default(),
+                quiet: false,
+                brakes: false,
             },
         );
+    }
+
+    /// `by`, at the wheel of `vehicle`, is to stop (an `Ai.Goal` `Stop`):
+    /// it leaves its path and brakes until it goes below
+    /// [`STOPPED_BELOW`](crate::npc::STOPPED_BELOW), and the goal is done
+    /// (`CarStop`, `TankStop`, `BoatStop` in the 360 code).
+    pub fn brake(&mut self, vehicle: u32, by: u32) {
+        let here = vec![Vec3::ZERO];
+        let lap = Vec::new();
+        self.start(vehicle, by, here, lap, PathMode::Oneway, None, 0.0);
+        if let Some(m) = self.moves.get_mut(&vehicle) {
+            m.brakes = true;
+        }
+    }
+
+    /// `vehicle` is off its path at once, nobody told: its driver has
+    /// something else to do, or is out of it.
+    pub fn quit(&mut self, vehicle: u32) {
+        self.moves.remove(&vehicle);
     }
 
     /// The scripts cleared the goals of `vehicle`'s driver (`Ai.RemoveGoal`
@@ -166,6 +191,8 @@ impl PathMoves {
         m.route.clear();
         m.lap.clear();
         m.next = 0;
+        m.quiet = true;
+        m.brakes = false;
         true
     }
 
@@ -203,6 +230,19 @@ impl PathMoves {
                 return true;
             };
             let here = at.w_axis.truncate();
+            if m.brakes {
+                let parked = VehicleControls {
+                    parked: true,
+                    ..VehicleControls::default()
+                };
+                crate::traffic::drive_ai(physics, id, parked);
+                let stopped = physics.vehicle_velocity(id).length() < crate::npc::STOPPED_BELOW;
+                if stopped {
+                    eprintln!("paths: {g:#x} has stopped, at {here:.1}");
+                    ended.push((m.by, true));
+                }
+                return !stopped;
+            }
             while m.next < m.route.len() && flat(m.route[m.next] - here).length() < ARRIVE {
                 m.next += 1;
                 eprintln!(
@@ -228,7 +268,9 @@ impl PathMoves {
                     },
                 );
                 eprintln!("paths: {g:#x} drove its path to the end, at {here:.1}");
-                ended.push((m.by, true));
+                if !m.quiet {
+                    ended.push((m.by, true));
+                }
                 return false;
             }
             let mover = if v.spec.tracked {
@@ -394,6 +436,23 @@ mod tests {
             0.0,
         );
         assert!(p.moves.contains_key(&7));
+    }
+
+    /// A `Stop` takes the place of the path, a path that of the `Stop`;
+    /// cleared, nobody is told; out of the vehicle, nothing is left.
+    #[test]
+    fn a_driver_told_to_stop_brakes_until_told_otherwise() {
+        let lap = vec![Vec3::ZERO, Vec3::X * 50.0];
+        let mut p = PathMoves::default();
+        p.start(7, 1, lap.clone(), lap.clone(), PathMode::Loop, None, 0.0);
+        p.brake(7, 1);
+        assert!(p.moves[&7].brakes && !p.moves[&7].quiet);
+        p.start(7, 1, lap.clone(), lap, PathMode::Loop, None, 0.0);
+        assert!(!p.moves[&7].brakes);
+        assert!(p.stop(7));
+        assert!(p.moves[&7].quiet);
+        p.quit(7);
+        assert!(p.moves.is_empty() && p.take_ended().is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Gameplay logic: rules the original game ran, rebuilt for m2-alpha.
 
+pub mod ai_order;
 pub mod airstrike;
 pub mod alarm;
 pub mod api;

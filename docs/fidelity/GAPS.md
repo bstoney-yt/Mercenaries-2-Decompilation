@@ -1638,6 +1638,19 @@ and the `STILL` standing test, all on `main`.
   goes to the one thing its line struck, world object, person or vehicle,
   by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does,
   2026-12-09.)
+- `Ai.Goal` orders (`orders.rs`, 2026-12-15). Not ported: the 360's queue
+  of 16 goals (a new one replaces the last here); the clips of getting into
+  and out of a seat for an order; the way an order's walk, and a driver's
+  `MoveTo`, finds round things (they go straight); `Attack` by a helicopter
+  at anything but her, and a helicopter's `PathMove`, so JetCon001's attack
+  helicopter is never sent at her; the talking clips of `Speak`. A
+  delivery's helicopter counts as taken off at once and goes up with the
+  `MoveTo` that follows. Invented: an order for someone not in play or a
+  vehicle not loaded waits for them; a crew fires at what it is ordered at,
+  1 m over its place, without looking for a clear line; a helicopter whose
+  `Attack` order is over holds where it is. Inferred: a goal's `Attack` is
+  over when its target is dead; `Exit` fails on foot, `Stop` for a
+  passenger, `Face` and `Speak` in a seat.
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #758.
