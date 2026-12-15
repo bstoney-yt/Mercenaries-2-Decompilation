@@ -210,6 +210,9 @@ pub struct Game {
     /// (`Net.SetLoadingScreen(true)`); `None` once they take it down
     /// (`MrxState._GlobalExit`, after the streaming wait).
     pub arrival: Option<f32>,
+    /// The world stands still while the scripts wait for the streaming
+    /// ([`m2_game::mission::Mission::world_stopped`]).
+    pub stopped: bool,
     /// How many times the scripts (or the start) have put her somewhere,
     /// for the new game's cover ([`crate::cover`]).
     pub placements: u32,
@@ -703,6 +706,7 @@ impl Game {
             refused: std::collections::HashSet::new(),
             placed: crate::placed::Placed::default(),
             input_locked: false,
+            stopped: false,
             dialog_up: false,
             cinematic: false,
             aim_off: false,
@@ -1359,9 +1363,11 @@ impl Game {
             crate::spans::add(name, lap.elapsed());
             lap = std::time::Instant::now();
         };
-        self.update_sky(dt);
+        // No game time while the scripts wait for the streaming.
+        let game_dt = if self.stopped { 0.0 } else { dt };
+        self.update_sky(game_dt);
         let focus = self.focus();
-        self.moving.update(&mut self.scene, focus, dt);
+        self.moving.update(&mut self.scene, focus, game_dt);
         self.startup_props();
         split("game: moving");
         self.fetch_world_vehicles(dt);
@@ -1383,6 +1389,11 @@ impl Game {
             );
         }
         self.arrive(dt);
+        // The place she was put in streams in: no game time passes
+        // (0x83133EEB), for her or anyone.
+        if self.stopped {
+            return;
+        }
         let intent = if self.input_locked || self.dialog_up || self.cinematic {
             Intent::default()
         } else {
@@ -4157,6 +4168,7 @@ impl Game {
     pub fn reset_for_load(&mut self) {
         // The scripts that put it up are gone with the load.
         self.arrival = None;
+        self.stopped = false;
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
         self.support.shake.reset();
@@ -9253,6 +9265,22 @@ mod tests {
         game.teleported();
         assert_eq!(game.arrival, None);
         assert_eq!(game.placements, before + 1);
+    }
+
+    /// 0x83133EEB: while the scripts wait for the streaming no game time
+    /// passes; the loading screen's own time does.
+    #[test]
+    fn the_loading_screens_time_runs_while_the_world_stands() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.arrival = Some(0.0);
+        game.stopped = true;
+        game.step(Intent::default(), 0.5);
+        assert_eq!(game.arrival, Some(0.5));
+        game.stopped = false;
+        game.step(Intent::default(), 0.5);
+        assert_eq!(game.arrival, Some(1.0));
     }
 
     /// #809's 11-27 PmcCon031: the flung R90 lay on the water and sank

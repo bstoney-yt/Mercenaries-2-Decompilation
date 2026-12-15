@@ -1465,13 +1465,15 @@ impl Mission {
         let mut lap = crate::tick_phases::Lap::start();
         self.now += dt;
         let now = self.now;
+        let game_dt = if self.world_stopped() { 0.0 } else { dt };
         self.join_player();
         {
             let mut w = self.world.borrow_mut();
             w.honk_heard = (w.honk_heard - dt as f32).max(0.0);
-            w.pursuit.clock.step(dt as f32);
-            // No time scale yet: game and real time run together.
-            w.clocks.step(dt as f32, dt as f32);
+            w.pursuit.clock.step(game_dt as f32);
+            // No time scale yet: game and real time run together, but for
+            // the streaming wait, when game time stands.
+            w.clocks.step(game_dt as f32, dt as f32);
             // The score moves by itself: by its states' lengths, and by
             // the action level from those the game says are hostile and
             // aware of her ([`Self::set_hostile_aware`]).
@@ -1561,7 +1563,7 @@ impl Mission {
         for t in self.events.take_trace() {
             self.log.push(format!("  t={:.1} event {t}", self.now));
         }
-        let fired = self.events.update_shared(dt, &self.world);
+        let fired = self.events.update_shared_clocks(game_dt, dt, &self.world);
         lap.mark("lua: events");
         for e in fired {
             self.log.push(format!(
@@ -3228,6 +3230,19 @@ end
         self.streaming = Some((updates, busy));
     }
 
+    /// Whether the world stands still: in the scripts' `WaitForStreaming`.
+    /// From the 360 code: its enter (0x8220EE80) sets the flag the pause
+    /// menu and the PDA set (0x83133EEB) and its exit (0x8220EFD8) clears
+    /// it; while it is set the frame clock (`Frame_UpdateClock` 0x82217EB0)
+    /// gives the game no time and only the real clock runs. `WaitForTether`
+    /// (0x8220F948) does not set it.
+    pub fn world_stopped(&self) -> bool {
+        self.world
+            .borrow()
+            .game_state
+            .eq_ignore_ascii_case("WaitForStreaming")
+    }
+
     pub fn set_grappling(&mut self, on: bool) {
         self.world.borrow_mut().grappling = on;
     }
@@ -4163,12 +4178,43 @@ mod tests {
             m.tick(1.0 / 60.0);
         }
         assert!(waits(&m), "still loading after 2 s");
+        assert!(m.world_stopped());
         m.set_streaming(17, false);
         m.tick(1.0 / 60.0);
         assert!(waits(&m), "10 updates");
         m.set_streaming(18, false);
         m.tick(1.0 / 60.0);
         assert!(!waits(&m));
+        assert!(!m.world_stopped());
+    }
+
+    // 0x83133EEB, set over the wait: game time stands, real time runs.
+    #[test]
+    fn game_time_stands_while_the_place_streams_in() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                "game, real = 0, 0 \
+                 Event.Create(Event.TimerRelative, { 0.5 }, function() game = game + 1 end) \
+                 Event.Create(Event.TimerRelative, { 0.5, true }, function() real = real + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        let fired = |m: &Mission| -> (i32, i32) {
+            let g = m.lua().globals();
+            (g.get("game").unwrap(), g.get("real").unwrap())
+        };
+        m.set_streaming(0, true);
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        for _ in 0..60 {
+            m.tick(1.0 / 60.0);
+        }
+        assert_eq!(fired(&m), (0, 1));
+        m.set_streaming(50, false);
+        for _ in 0..60 {
+            m.tick(1.0 / 60.0);
+        }
+        assert_eq!(fired(&m), (1, 1));
     }
 
     // The retry load hands the game its resets (0x8230C740) before the

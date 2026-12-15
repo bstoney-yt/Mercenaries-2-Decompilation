@@ -4752,6 +4752,7 @@ impl MissionLink {
             mission.set_streaming(game.scene.updates, game.place_loading());
             homing_to_scripts(game, mission, &mut self.homing_rounds);
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
+            game.stopped = mission.world_stopped();
             for (phase, took) in m2_game::tick_phases::take() {
                 crate::spans::add(phase, took);
             }
