@@ -370,6 +370,24 @@ timer runs. This is the PIT manoeuvre.
 The tank reads of +0x280 (0x821A4F10, 0x821A53E0) are a different
 structure: an array of 0x80-byte entries. They are not this flag.
 
+### The bumper shape (2026-12-15)
+
+Traced: a `PHY2` shape flagged 0x28 (bit 3) goes on another layer than the
+rest of its body, and which one depends on the body's preset
+(0x8216C308). On a building or a prop it is foliage (layer 19); on a
+`VEHICLE` it is **layer 11**, whose filter row is 0x0E3DBB01: it meets
+layers 0, 8, 9, 11, 12, 13, 15, 16, 18 to 21 and 25 to 27, and neither
+terrain and buildings (1 to 7) nor 14 and 17. So it is a low box that
+pushes loose props, people and other vehicles, and rides over kerbs and
+slopes as if it were not there.
+
+From samples: 38 of the 107 vehicle models the alpha reads have one (30
+ground vehicles, 8 bikes); no wreck body has one.
+
+Ported: `VehicleSpec::bumpers`, `collision_layers::BUMPER_LAYER`, and the
+contact filter in `m2_engine::physics`, which has it meet no keyed static
+but a fixed prop.
+
 ## Damage and handling
 
 No damage path changes how a car drives (Traced, call graph):
