@@ -1580,20 +1580,34 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738);
 healing (#1064), the vehicle disguise (#1063), the eight sea waves (#1062)
 and the `STILL` standing test, all on `main`.
 
+**Replaced on 2026-12-15** (round 12, removed from this list):
+The 48 soldiers at most (`MAX_SOLDIERS`) and the 450 m / 500 m at which
+people came and went. The 360 keeps no head count: `Template_Spawn`
+(0x82409B38) makes nothing only where a template asks it and the place is
+asleep (`HibGrid_InsertObject`'s answer, 0x83134220). People wake within
+1.2 x their own `HibernationControl` `Distance` and sleep 7 m past it
+(0x8285B030); from samples it is 120 m for 295 of the 297 human templates
+(144 m) and 200 m for the two paratroopers, or what the scripts set. They
+keep their place and health asleep (0x82259B78, 0x82405920), and wake as
+whom they were made. Spawners start and stop by their owner's own
+`Distance` (`Spawners_FrameStep` 0x82243BB0). Inferred: one subdued wakes
+subdued; a seated one starts afresh.
+`SUBDUE_SECONDS` 1 s: the subdue lasts her `SubdueAttacker` clip (2.34 s);
+with no clip to play it is over at once (inferred).
+Her floor of 1 health when a vehicle sinks under her with the scripts'
+clamp off: no floor, as any hit (0x822889F8). The scripts keep it on.
+The civilian casualty's attacker, nil for anyone but her: the game's own
+script does the same nothing for a soldier's guid as for nil, and charges
+only a player's character.
+
 **Helicopter delivery on the ground (#1363, 2026-12-13)**:
 - A pilot whose sweep box starts in the ground climbs at full lift (`heli_pilot.rs` `fly_round_to`), and its sweep casts the terrain cells it starts in again from just clear of them (`physics.rs` `pilot_sweep`, at most `PILOT_SWEEP_RISE` 40 m up). What the 360's cast does with a start inside the ground (0x822D3CB0 → 0x82166660 → 0x82166E90, no start collector) is VMX code Ghidra cannot follow.
 - For AI-flown helicopters only (the player's keep ordinary contact), a winch cable's links meet the ground one way (pushed up, never down: contacts whose normal's upward share is 0.0 or less are dropped), and the ground never pushes the helicopter's body down (dropped at -0.1 or less) (`physics.rs` `HavokFriction`). The 360 puts links on layer 27 (0x821962B8), whose filter row (0x22376BDB, 0x82164A58) meets layer 13; which layer the terrain cells take, and the helicopter's own collision shape, are not traced.
 - (The load stick scale, `carry_scale`, in the same PR is from the 360 code: 0x822BCDC8 +0xC4.)
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
-- Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35). The 360's spawners keep no head count (0x82240918, 0x82240FC8, 0x822413A0, 0x822418A8; `Spawner_SpawnOne` 0x82243CA0 fails only on an empty list, a blocked spawn box or `Template_Spawn` finding no room): the 48 stands in for that pool, whose size is not found.
-- `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38).
-
-**Ragdolls and falls**
-- Civilian casualty meter: the attacker passed to `ResolveCivCasualty` is
-  her or nil (the 360 passes whoever hurt them; the script only asks
-  whether it is a player). +0xFF4 (the vehicle ridden), the two nil
-  arguments and the knockdown's stream are now from the 360 code.
+- Passers-by at fixed points, coming in at the far ring's outer edge
+  (`npc.rs`, queue 35).
 
 **Cameras**
 - Mouse look on the ragdoll, binocular and scope cameras: a π rad/s turn
@@ -1644,7 +1658,7 @@ and the `STILL` standing test, all on `main`.
 
 **World, UI and tooling**
 - 300 m far-teleport arrival screen.
-- #760 floor 1; #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
+- #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
   fade and first-frame wait; #816 30% bound.
 - Tone map: the local luminance `Lw` the compression divides by (the
   360 samples it from a texture's alpha not yet identified; we take the

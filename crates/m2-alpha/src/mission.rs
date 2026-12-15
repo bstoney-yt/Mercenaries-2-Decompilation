@@ -3184,7 +3184,7 @@ impl MissionLink {
                         n.subdue(seconds);
                         eprintln!(
                             "mission: she subdues {g:#x} ({})",
-                            seconds.map_or("no clip: 1 s".to_owned(), |s| format!("{s:.2} s clip"))
+                            seconds.map_or("no clip".to_owned(), |s| format!("{s:.2} s clip"))
                         );
                     } else if text.eq_ignore_ascii_case("[ContextAction.Carry]") && n.carry(true) {
                         eprintln!("mission: she picks {g:#x} up");
@@ -3307,9 +3307,9 @@ impl MissionLink {
         // `CollateralDamage` event, the tutorial and the heroes' lines).
         // The engine pushes two nils and then the damage's attacker
         // (0x822D9990, 0x822F1FB0); the script reads only the third, and
-        // only whether it is a player's character. Inferred: the
-        // attacker is her when she hurt them, else nil (someone else's
-        // casualty charges nothing either way).
+        // only whether it is a player's character. So it is her when she
+        // hurt them, else nil: run on the game's own script, a soldier's
+        // guid and nil do the same, nothing, and hers charges her.
         {
             let civ = m2_assets::name_hash("Civ");
             let w = mission.world().borrow();
@@ -4729,6 +4729,18 @@ impl MissionLink {
             let (flown, burst) =
                 crate::spans::time("scripts: strikes", || report_strikes(game, mission));
             report_charges(game, mission);
+            // The `Distance`s the scripts gave the people they hold awake
+            // further off (those still in play).
+            game.scene.people.set_distances = {
+                let w = mission.world().borrow();
+                w.set_distances
+                    .keys()
+                    .filter_map(|g| {
+                        let set = *w.objects.get(g)?.hibernation_distance;
+                        Some((*g, f32::from(set?)))
+                    })
+                    .collect()
+            };
             self.counts.flown += flown;
             self.counts.burst += burst;
             mission.set_player_reserve("C4", game.combat.charges);

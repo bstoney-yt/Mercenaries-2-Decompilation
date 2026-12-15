@@ -10981,11 +10981,9 @@ fn query_people(
             let v = vehicles.get(r.vehicle).filter(|_| r.prop.is_none())?;
             let seats = v.spec.seating.as_ref()?;
             let seat = &seats.seats[seats.seat(r.seat)?];
-            // The seated phantom's capsule (from a Xenia runtime
-            // read), in their seat clip's frame.
             seat.flags
                 .rider_vulnerable
-                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame))
+                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame, r.body))
         }))
         .collect()
 }
