@@ -1091,14 +1091,39 @@ const SHORT_GIVE_UP: u32 = 5;
 /// short of `target` on her side of it, as seen from `eye`: nearer her
 /// than half the way, and more than [`SHOT_SHORT`] from it. Invented: a
 /// strike that near her and that far from it is one of hers that met
-/// something in between.
-fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3) -> u32 {
+/// something in between. Further on, only those within [`SHOT_LINE`] of
+/// the line to it that met a loose body or another placed object, and only
+/// for a target that is itself one (`own`, its guid): the near face of a
+/// building or a vehicle is the target too.
+fn short_strikes(
+    struck: &[crate::combat::Strike],
+    eye: Vec3,
+    target: Vec3,
+    own: Option<u32>,
+) -> u32 {
     let way = eye.distance(target);
+    let dir = (target - eye).normalize_or_zero();
     struck
         .iter()
-        .filter(|s| s.at.distance(eye) < way * 0.5 && s.at.distance(target) > SHOT_SHORT)
+        .filter(|s| {
+            let off = s.at - eye;
+            let other = own.is_some_and(|own| match s.key {
+                None => true,
+                Some(StaticKey::Entity(g)) => g != own,
+                Some(_) => false,
+            });
+            s.at.distance(target) > SHOT_SHORT
+                && (off.length() < way * 0.5
+                    || (other
+                        && (0.0..way).contains(&off.dot(dir))
+                        && off.reject_from(dir.normalize_or(Vec3::Z)).length() < SHOT_LINE))
+        })
         .count() as u32
 }
+
+/// How near the line to the target a strike past half way is taken for one
+/// of her rounds, metres (bot tuning).
+const SHOT_LINE: f32 = 1.0;
 
 /// A round of hers that would strike something this much short of the
 /// target (metres) has no clear shot at it (invented: more than a
@@ -4486,7 +4511,8 @@ impl Autoplay {
             self.short_on = Some(target);
             self.short_hits = 0;
         }
-        self.short_hits += short_strikes(&game.combat.struck, p.eye(), at);
+        let own = game.scene.props.get(target).map(|_| target);
+        self.short_hits += short_strikes(&game.combat.struck, p.eye(), at, own);
         if self.short_hits >= SHORT_GIVE_UP {
             self.short_hits = 0;
             self.trust_sight = None;
@@ -4811,7 +4837,37 @@ impl Autoplay {
                         ..Intent::default()
                     };
                 }
-                return self.fire_manned(game, target, point.unwrap_or(at), dt);
+                // Its rounds stop short of it (PmcCon031, the check of
+                // 115e8d2e: a loose piece of a broken column stood before
+                // the next one, and 288 rounds went into it, till the gun
+                // was empty): the others first, as above.
+                let point = point.unwrap_or(at);
+                if self.short_on != Some(target) {
+                    self.short_on = Some(target);
+                    self.short_hits = 0;
+                }
+                let own = game.scene.props.get(target).map(|_| target);
+                self.short_hits += short_strikes(&game.combat.struck, m.pivot, point, own);
+                if self.short_hits >= SHORT_GIVE_UP {
+                    self.short_hits = 0;
+                    let first = self.uncovered.insert(target);
+                    eprintln!(
+                        "autoplay {:.1} s: {SHORT_GIVE_UP} rounds of the emplaced gun {:#x} \
+                         struck short of {target:#x}: {}",
+                        self.clock,
+                        m.entity,
+                        if first { "the others first" } else { "off it" }
+                    );
+                    if first {
+                        self.passed.push((target, self.clock + PASS_FOR));
+                        return Intent::default();
+                    }
+                    return Intent {
+                        use_pressed: true,
+                        ..Intent::default()
+                    };
+                }
+                return self.fire_manned(game, target, point, dt);
             }
             if let Some(gun) = by.or_else(|| {
                 game.placed.emplacement_for(
@@ -9566,9 +9622,36 @@ mod tests {
             &[strike(roof), strike(near_it), strike(far_off)],
             eye,
             statue,
+            None,
         );
         assert_eq!(got, 1);
-        assert_eq!(short_strikes(&[], eye, statue), 0);
+        assert_eq!(short_strikes(&[], eye, statue, None), 0);
+    }
+
+    /// PmcCon031, the check of 115e8d2e: the gun's rounds met a loose piece
+    /// of a broken column 14 m on, 3.7 m short of the next.
+    #[test]
+    fn rounds_stopped_past_half_way_by_something_else_strike_short() {
+        let gun = Vec3::new(2811.6, -8.0, -933.3);
+        let column = Vec3::new(2827.0, -11.9, -941.0);
+        let strike = |at: Vec3, key| crate::combat::Strike {
+            at,
+            damage: 0.0,
+            key,
+            round: 0.0,
+            kind: 0,
+        };
+        let piece = Vec3::new(2823.7, -11.6, -939.3);
+        let short = |key, own| short_strikes(&[strike(piece, key)], gun, column, own);
+        assert_eq!(short(None, Some(7)), 1);
+        assert_eq!(short(Some(StaticKey::Entity(8)), Some(7)), 1);
+        // Its own near face, the ground, or a target that is no prop.
+        assert_eq!(short(Some(StaticKey::Entity(7)), Some(7)), 0);
+        assert_eq!(short(Some(StaticKey::Cell(1)), Some(7)), 0);
+        assert_eq!(short(None, None), 0);
+        // Off the line: someone else's.
+        let off = [strike(piece + Vec3::Y * 2.0, None)];
+        assert_eq!(short_strikes(&off, gun, column, Some(7)), 0);
     }
 
     /// #814's 11-27 check: the boulder she wedged on (object 42914, its
