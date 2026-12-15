@@ -1483,6 +1483,9 @@ only a move (`Object.SetPosition` 0x8232F2D8 -> 0x8232F1D8). The screen is
 the scripts' `Net.SetLoadingScreen`, up until `MrxState._GlobalExit` takes
 it down, and the streaming wait between them ends after more than 10
 updates with nothing loading, or past 30 s (0x8220F0D0, 0x82B7CBA4).
+`WaitForTether` (0x9B7AD367) also ended after 1 s; it ends past 30 s
+(0x8220FA90), or on a network flag the port doesn't have. `WaitForGame` is
+no game state: the scripts complete it themselves.
 Inferred: "nothing loading" is the port's props near her and world
 pieces, where the 360 counts its streamer's reads. Not verified: the 360's
 `Net.SetLoadingScreen` (0x8232DB28) does nothing unless two network flags
@@ -1656,7 +1659,6 @@ and the `STILL` standing test, all on `main`.
 - #758.
 
 **World, UI and tooling**
-- The scripts' loading screen is taken down after 40 s if they never do it themselves (`SCREEN_STUCK`, `game.rs`): the port's safety net, not the 360's. `WaitForTether` and `WaitForGame` still end 1 s after they are asked for (`mission.rs`).
 - #760 floor 1; #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
   fade and first-frame wait; #816 30% bound.
 - Tone map: the local luminance `Lw` the compression divides by (the

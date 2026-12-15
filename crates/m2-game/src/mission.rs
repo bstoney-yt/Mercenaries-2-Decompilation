@@ -784,7 +784,6 @@ fn place_points(points: &[[f32; 3]], placed: &Placement) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// The turn about the vertical axis of an (x, y, z, w) rotation.
 /// Whether the `WaitForStreaming` game state is over, `updates` updates
 /// and `seconds` after it was entered, with things near the player still
 /// loading or not (`busy`). From the 360 code: its update (0x8220F0D0)
@@ -795,6 +794,15 @@ fn streamed_in(updates: u32, busy: bool, seconds: f64) -> bool {
     (updates > 10 && !busy) || seconds > 30.0
 }
 
+/// Whether the `WaitForTether` game state (0x9B7AD367) is over, `seconds`
+/// after it was entered. From the 360 code: its update (0x8220FA90) asks
+/// for the game back past 30 s (`*0x82B7CBA4`), or at once when a network
+/// flag is up, which a game of one's own never has.
+fn tethered(seconds: f64) -> bool {
+    seconds > 30.0
+}
+
+/// The turn about the vertical axis of an (x, y, z, w) rotation.
 fn yaw([x, y, z, w]: [f32; 4]) -> f32 {
     (2.0 * (w * y + x * z)).atan2(1.0 - 2.0 * (x * x + y * y))
 }
@@ -1486,23 +1494,25 @@ impl Mission {
         for guid in killed {
             self.object_hook(guid, ON_DEATH, death_args(guid));
         }
-        // `WaitForStreaming` ends as the 360's does ([`streamed_in`]); the
-        // other waits (`WaitForTether`, `WaitForGame`...), not traced, a
-        // second after they were asked for (invented). The scripts hear
-        // that they did.
+        // The waits the scripts ask for, `WaitForStreaming` and
+        // `WaitForTether`, end as the 360's do ([`streamed_in`],
+        // [`tethered`]), and the scripts hear that they did. Their
+        // `STATE_WAITFORGAME` asks for no game state: `MrxState` completes
+        // it itself at once.
         {
             let mut w = self.world.borrow_mut();
-            if w.game_state.starts_with("WaitFor") {
+            let streaming = w.game_state.eq_ignore_ascii_case("WaitForStreaming");
+            if streaming || w.game_state.eq_ignore_ascii_case("WaitForTether") {
                 let first = self.streaming.map_or(0, |(u, _)| u);
                 let (since, first) = *self.waiting_since.get_or_insert((now, first));
                 let (updates, busy) = match self.streaming {
                     Some((u, busy)) => (u.wrapping_sub(first), busy),
                     None => (((now - since) * 60.0).round() as u32, false),
                 };
-                let done = if w.game_state.eq_ignore_ascii_case("WaitForStreaming") {
+                let done = if streaming {
                     streamed_in(updates, busy, now - since)
                 } else {
-                    now - since >= 1.0
+                    tethered(now - since)
                 };
                 if done {
                     self.log
@@ -4140,6 +4150,9 @@ mod tests {
         assert!(streamed_in(11, false, 0.2));
         assert!(!streamed_in(5000, true, 29.0));
         assert!(streamed_in(5000, true, 30.1));
+        // 0x8220FA90: the tether's wait, 30 s.
+        assert!(!tethered(30.0));
+        assert!(tethered(30.1));
         // In play: the game's own updates count, not the ticks.
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
         m.set_streaming(7, true);

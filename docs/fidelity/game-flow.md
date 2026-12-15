@@ -19,8 +19,9 @@ now given to these functions in the project's Ghidra database
 - Ten state names are recovered from strings: `Shell`, `Loading`,
   `InGame`, `Pause`, `PDA`, `Cinematic`, `Lobby`, `Online`, `Attract`,
   `Reset`. Four more come from hashing likely names: `UnloadShell`,
-  `Unloading`, `WaitForPlayer`, `WaitForStreaming`. Four remain hashes
-  (0x9B7AD367, 0x53056C27, 0x6D19FA15, 0x38929BF7).
+  `Unloading`, `WaitForPlayer`, `WaitForStreaming`. `WaitForTether`
+  (0x9B7AD367) is matched from `MrxState`'s request. Three remain hashes
+  (0x53056C27, 0x6D19FA15, 0x38929BF7).
 - A single-player start runs `UnloadShell` -> `Loading` ->
   `WaitForPlayer` -> `WaitForStreaming` -> `InGame` (Traced from the
   requests each update makes).
@@ -87,7 +88,7 @@ frame:
 | 0x7E289119 | `WaitForStreaming` | 0x820D1178 | 0x8220EE80 | 0x8220EFD8 | 0x8220F0D0 | Counts frames and time. After 10 frames with four resource-manager counters (+0x4C370 block) at 0, a single-player game asks for `InGame` when the table at 0x836580DC is empty. A networked game posts the script event `SafeEnter` instead. After 30 s (0x82B7CBA4) it asks for `InGame` anyway. Its Enter and Exit set four per-pad values (1000 on enter, 850 on exit) and, in a networked game, post `SafeEnter` / `SafeExit`. |
 | 0x6D19FA15 | ? | 0x820D11CC | 0x8220FB70 | 0x8220FE38 | 0x8220FEC8 | Holds the players. Counts quiet ticks (see [streaming.md](streaming.md#the-loading-wait-recovered-code)), and at 10 lets them go and asks for `WaitForStreaming`. Only the Lua native `Sys.FlushAssets` (0x82345208) asks for it, and no shipped script calls that native. |
 | 0x53056C27 | ? | 0x820D1194 | 0x8220F730 | 0x8220F808 | 0x8220F8B8 | Asks for `InGame` after 10 frames or 30 s. |
-| 0x9B7AD367 | ? | 0x820D11B0 | 0x8220F948 | 0x8220FA08 | 0x8220FA90 | After 30 s, or when a network flag is set, posts `SafeExit` and asks for `InGame`. |
+| 0x9B7AD367 | `WaitForTether` | 0x820D11B0 | 0x8220F948 | 0x8220FA08 | 0x8220FA90 | After 30 s, or when a network flag is set, posts `SafeExit` and asks for `InGame`. |
 | 0x7D0B162C | `Unloading` | 0x820D1204 | 0x822101F8 | 0x822102A0 | 0x82210480 | Shows the loading movie and unloads (Inferred from its Enter). |
 | 0xFDC8B95E | `Reset` | 0x820D11E8 | 0x822122B0 | 0x82212300 | 0x82212468 | The level load step (see [script-events.md](script-events.md)); also has a message handler 0x8226F488. |
 | 0x38929BF7 | ? | 0x820D123C | 0x82212728 | 0x822127A8 | (none) | Raises the loading flag. |
@@ -239,8 +240,8 @@ The registry vtables run from 0x820D1B98 to 0x820D20A8, 0x24 bytes each.
 
 ## Open
 
-- The names of states 0x9B7AD367, 0x53056C27, 0x6D19FA15 and
-  0x38929BF7, and who asks for the first, second and fourth (most likely
+- The names of states 0x53056C27, 0x6D19FA15 and 0x38929BF7, and who
+  asks for the first and third (most likely
   the scripts, through `Sys.RequestGameState`). 0x6D19FA15 is asked for
   only by `Sys.FlushAssets`.
 - What the table at 0x836580DC holds. `Loading` and `WaitForStreaming`

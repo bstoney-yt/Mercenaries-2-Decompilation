@@ -89,10 +89,9 @@ const TOPPLE: f32 = 0.3;
 /// (metres).
 const BOMB_DROP: f32 = 600.0;
 
-/// Seconds the scripts' loading screen may stay up without their taking
-/// it down: a safety net of the port's, so that a script that fails
-/// mid-move can't leave her behind it for good. Longer than their
-/// streaming wait's own 30 s limit (0x82B7CBA4) with its fades.
+/// Seconds the scripts' loading screen is up before the log says so, for
+/// the game checks: past their streaming wait's own 30 s limit
+/// (0x82B7CBA4) with its fades. Only a log line; the screen stays theirs.
 const SCREEN_STUCK: f32 = 40.0;
 
 /// How many passers-by may be out: the density zone's people count, and
@@ -1284,15 +1283,13 @@ impl Game {
     }
 
     /// The scripts' loading screen, `dt` seconds on: theirs to take down,
-    /// but never up past [`SCREEN_STUCK`].
+    /// and logged once past [`SCREEN_STUCK`].
     fn arrive(&mut self, dt: f32) {
         let Some(t) = &mut self.arrival else { return };
+        let before = *t;
         *t += dt;
-        if *t >= SCREEN_STUCK {
-            eprintln!(
-                "arrival: STUCK: the scripts left the loading screen up {t:.1} s; taken down"
-            );
-            self.arrival = None;
+        if before < SCREEN_STUCK && *t >= SCREEN_STUCK {
+            eprintln!("arrival: STUCK: the scripts' loading screen is still up after {t:.1} s");
         }
     }
 
@@ -10048,9 +10045,9 @@ mod tests {
         // Through the fades before the move, with nothing loading.
         game.arrive(5.0);
         assert!(game.arrival.is_some());
-        // Left up for good by a script that failed: down at last.
+        // However long: no limit of the port's own.
         game.arrive(SCREEN_STUCK);
-        assert_eq!(game.arrival, None);
+        assert!(game.arrival.is_some());
     }
 
     #[test]
