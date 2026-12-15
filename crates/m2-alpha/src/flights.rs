@@ -1995,7 +1995,7 @@ fn floor_under(physics: &Physics, was: Vec3, fall: f32) -> Option<f32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The `Supply Drop (...)` templates' `Health` (from samples).
     const SUPPLY_DROP_HP: f32 = 100.0;
 
@@ -2096,7 +2096,7 @@ mod tests {
     };
 
     /// A plain box of a vehicle, for its physics id.
-    fn box_spec() -> VehicleSpec {
+    pub(crate) fn box_spec() -> VehicleSpec {
         let hull = (Vec3::new(-1.0, 0.0, -2.2), Vec3::new(1.0, 1.5, 2.2));
         VehicleSpec {
             model: 1,
