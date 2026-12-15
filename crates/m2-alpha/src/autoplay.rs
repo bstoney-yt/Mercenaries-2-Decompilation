@@ -4224,13 +4224,17 @@ impl Autoplay {
     }
 
     /// Whether she can fire her rifle: on foot, her weapons out, no gun
-    /// manned.
+    /// manned, and rounds for it. (PmcCon032 hands her a grenade launcher
+    /// alone, the rifle's place empty: on the 12-14 and 12-15 nightlies she
+    /// aimed the empty rifle at each statue for [`UNFIRED_GIVE_UP`] s in
+    /// turn to the end, never coming to the launcher.)
     fn rifle_ready(game: &Game) -> bool {
         game.scene
             .player
             .as_ref()
             .is_some_and(|p| p.driving.is_none() && !p.weapons_away())
             && game.combat.manned.is_none()
+            && game.combat.rifle_rounds.total() > 0
     }
 
     /// Shooting what stands at `at` with her rifle, from within
@@ -4439,18 +4443,19 @@ impl Autoplay {
         // rounds 5000 to 5000).
         let fired = game.combat.fired.total();
         match self.unfired {
-            Some((t, since, at)) if t == target => {
-                if gave_up_unfired(since, self.clock, at, fired) {
+            Some((t, since, then)) if t == target => {
+                if gave_up_unfired(since, self.clock, then, fired) {
                     eprintln!(
-                        "autoplay {:.1} s: no round of hers fired at {target:#x} in {UNFIRED_GIVE_UP} s: passing over it",
-                        self.clock
+                        "autoplay {:.1} s: no round of hers fired at {target:#x} in {UNFIRED_GIVE_UP} s: passing over it \
+                         (aim {error:.4} rad off {at:.1?}, {on:.4} wanted, steady {:.2} s, blocked {})",
+                        self.clock, self.steady, self.blocked_logged
                     );
                     self.unfired = None;
                     self.passed.push((target, self.clock + KEEP_PASS));
                     self.rifle_on = None;
                     return Intent::default();
                 }
-                if fired != at {
+                if fired != then {
                     self.unfired = Some((target, self.clock, fired));
                 }
             }
