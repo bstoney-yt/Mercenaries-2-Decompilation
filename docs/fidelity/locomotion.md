@@ -161,6 +161,13 @@ jumps. The port does this in `Physics::move_character` (`held_between`,
 degree crevice: 0 m walked in 2 s at 7 m/s, jumps of 0 to 0.13 m. A crease
 rising or falling counts as ground up to the slope limit (inferred).
 
+**A lost step (port only).** On exactly level ground Rapier's controller
+could take the rounding of gravity's push for slipping down a slope and drop
+the rest of the step: 15 steps of 1,440 at 2, 5 and 7 m/s over a level mesh,
+none on a 1% or 5% slope. The locomotion node then read her as standing and
+put the idle clip in for a frame. `Physics::move_character` goes the rest of
+such a step itself.
+
 **States.** A state manager holds five states. The character context
 (`HkCharContext_Ctor` 0x8268D6C8, +0x2D8) switches them
 (`HkCharContext_SetState` 0x8268D7C0):
