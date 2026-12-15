@@ -12290,7 +12290,8 @@ fn sink_check(game: &mut Game, tick: f32, jennifer: bool) {
 /// `--roof-check`: the first car loaded that burns is laid on its roof 20
 /// m from her, nobody in it, and left. It passes when it catches fire 5 s
 /// after it comes to lie still ([`m2_engine::durability::OnRoof`]) and is
-/// then wrecked by its burning alone. One line `roof-check: PASS` or
+/// then wrecked by its burning alone (a knock as it settles doesn't count
+/// as burning). One line `roof-check: PASS` or
 /// `FAIL ...` at the end.
 fn roof_check(game: &mut Game, tick: f32) {
     use m2_math::glam::{Quat, Vec3};
@@ -12334,8 +12335,11 @@ fn roof_check(game: &mut Game, tick: f32) {
         if game.combat.lies_on_roof(id) {
             still.get_or_insert(now);
         }
-        if v.damage > 0.0 && alight.is_none() {
-            alight = Some((now, v.most_health() - v.damage));
+        // Under its burning threshold, not merely hurt: settling on to its
+        // roof knocks a point or two off it.
+        let left = v.most_health() - v.damage;
+        if left < below {
+            alight.get_or_insert((now, left));
         }
         if v.wrecked {
             gone = Some(now);
@@ -12352,7 +12356,7 @@ fn roof_check(game: &mut Game, tick: f32) {
             )
         }
         _ => eprintln!(
-            "roof-check: FAIL the {label}: still {still:?}, alight (s, health left) {alight:?}, wrecked {gone:?}"
+            "roof-check: FAIL the {label}: on its roof at {still:?} s, burning (s, health left) {alight:?}, below {below:.0}, wrecked at {gone:?} s"
         ),
     }
 }
