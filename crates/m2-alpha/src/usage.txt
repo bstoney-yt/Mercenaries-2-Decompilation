@@ -332,7 +332,8 @@ m2-alpha [options]
                          front end (log: credits-check: PASS / FAIL)
   --winch-check          debug, with --mission --autoplay --skip-to PmcCon013:
                          once she is in its helicopter, her winch's button
-                         hooks the toolbox, and it is carried to a block and
+                         hooks the container there and lifts it, then hooks
+                         the toolbox, and it is carried to a block and
                          let go there (log: winch-check: PASS / FAIL)
   --paradrop-check       debug, with --mission: the Allied paradrop plane is
                          put 100 m over her; its paratroopers fall, land and

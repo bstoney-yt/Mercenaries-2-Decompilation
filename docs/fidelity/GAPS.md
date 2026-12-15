@@ -1587,6 +1587,7 @@ and the `STILL` standing test, all on `main`.
 
 **The player's winch (2026-12-15)**:
 - A prop that breaks apart but whose intact body has mass (containers, barricades, PmcCon013's toolbox: 114 models, 5,188 placed in the state layers) stands fixed until it breaks, except near a helicopter's hook, where it becomes a sleeping body (`props.rs` `free_whole`). The 360 makes every such body a moving one from the start (0x8216A410), so cars and blasts still meet them as fixed here.
+- Invented (`physics/winch_cable.rs`): a rope from the winch to the load's attach point, as long as the links out, carries the load, and after each step next links are put back within their spacing (`space_links`). Stand-ins for Havok's chain solver (0x82637760), which Rapier lacks; neither has a strength to tune. The stretch test (0x82198308) is the 360's, unchanged.
 - A car left upside down for 5 s burns out on the 360 (event 5 of 0x8218A560, read by 0x82281FA8, timer 0x6115D976, damage from 0x822807E8). Not ported. The 360 has no button or script that rights a vehicle: the port's old key for it is out of play (dev menu only).
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:

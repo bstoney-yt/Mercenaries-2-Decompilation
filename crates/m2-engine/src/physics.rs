@@ -5441,6 +5441,7 @@ impl Physics {
             },
             &(),
         );
+        self.space_cables();
         self.part("physics: rapier step", mark);
         let mark = std::time::Instant::now();
         self.soften_in_leaves();
@@ -14085,7 +14086,7 @@ mod tests {
         }
     }
 
-    fn helicopter() -> VehicleSpec {
+    pub(super) fn helicopter() -> VehicleSpec {
         let hull = (Vec3::new(-6.0, 0.0, -7.0), Vec3::new(6.0, 3.5, 7.0));
         VehicleSpec {
             kind: crate::vehicle::HELICOPTER.into(),

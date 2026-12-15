@@ -4,7 +4,10 @@
 //! through her intent, as the keys and the pad press it; the magnet does
 //! the rest. The helicopter itself is moved along a set path, and a block
 //! of [`BLOCK`] m is put up for the toolbox to be stacked on, since the
-//! autoplay can't fly a load yet. The contract's own script then judges
+//! autoplay can't fly a load yet. Before that the container beside it
+//! (47,960 kg) is hooked the same way and lifted by the helicopter's own
+//! climb, the key held as a player holds it: it must stay over
+//! [`LIFTED`] m up for [`HELD`] s. The contract's own script then judges
 //! it (over 5 m up, still, and off the winch for 3 s). `winch-check:`
 //! lines, ending in `PASS` or `FAIL`. Her autoplay is held while it runs.
 //! A test driver: nothing in play depends on it.
@@ -15,6 +18,12 @@ use m2_math::glam::{Quat, Vec3};
 
 /// PmcCon013's toolbox, `PmcCon013_Target`.
 const TOOLBOX: u32 = 0xf9910;
+/// The container by it, `_port_containerb`, and how high and how long it
+/// must hang (metres over where it stood, seconds), within how long.
+const CONTAINER: u32 = 0xf9920;
+const LIFTED: f32 = 3.0;
+const HELD: f32 = 10.0;
+const LIFT_LIMIT: f32 = 60.0;
 /// How high the block is, and half its sides, metres.
 const BLOCK: f32 = 6.0;
 const BLOCK_HALF: f32 = 2.5;
@@ -33,6 +42,11 @@ const WAIT_LIMIT: f32 = 240.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     Waiting,
+    /// To over the container, the cable out, and up with it under her own
+    /// climb.
+    OverContainer,
+    HookingContainer,
+    LiftingContainer,
     /// To over the toolbox, up first.
     Over,
     /// The cable out: until the magnet has it.
@@ -53,6 +67,10 @@ pub struct WinchCheck {
     /// The helicopter's place and turn.
     at: Vec3,
     turn: Quat,
+    /// Where the container stood and its top over that, and since when it
+    /// hangs high enough.
+    container: (Vec3, f32),
+    high: Option<f32>,
     /// Where the toolbox stood, and its hang point over that.
     start: Vec3,
     top: f32,
@@ -67,6 +85,8 @@ impl WinchCheck {
             since: 0.0,
             at: Vec3::ZERO,
             turn: Quat::IDENTITY,
+            container: (Vec3::ZERO, 0.0),
+            high: None,
             start: Vec3::ZERO,
             top: 0.0,
             last: (0.0, 0.0),
@@ -100,6 +120,9 @@ impl WinchCheck {
             .and_then(|id| Some((id, game.winches.rig(id)?)));
         let held = game.winches.props_held();
         let box_at = game.scene.props.place_of(TOOLBOX);
+        let container = (game.scene.props.place_of(CONTAINER))
+            .zip(game.scene.props.model_box(CONTAINER))
+            .map(|(at, (_, lo, hi))| (at, hi.y - lo.y));
         let Some(world) = game.scene.world.as_mut() else {
             return intent;
         };
@@ -113,15 +136,17 @@ impl WinchCheck {
             return intent;
         };
         if self.phase == Phase::Waiting {
-            let (Some(start), Some(at), Some((_, lo, hi))) = (
+            let (Some(start), Some(at), Some((_, lo, hi)), Some(container)) = (
                 box_at,
                 physics.vehicle_transform(id),
                 game.scene.props.model_box(TOOLBOX),
+                container,
             ) else {
                 return intent;
             };
             (_, self.turn, self.at) = at.to_scale_rotation_translation();
             self.start = start;
+            self.container = container;
             self.top = hi.y - lo.y;
             physics.add_static(
                 m2_engine::StaticKey::Member(usize::MAX, 0),
@@ -130,13 +155,49 @@ impl WinchCheck {
                 Quat::IDENTITY,
             );
             eprintln!("winch-check: she is in it; the toolbox stands at {start:.2}");
-            self.go(Phase::Over, t);
+            self.go(Phase::OverContainer, t);
+        }
+        if self.phase == Phase::LiftingContainer {
+            let Some(up) = (game.scene.props.loose_places(physics).into_iter())
+                .find(|l| l.0 == CONTAINER)
+                .map(|l| l.1.y - self.container.0.y)
+            else {
+                self.fail("the container is gone");
+                return intent;
+            };
+            if !held.contains(&(CONTAINER, id)) {
+                let why = format!("the container came off the winch {up:.2} m up");
+                self.fail(&why);
+                return intent;
+            }
+            // Up with it, then the key worked to keep it there.
+            intent.hold_jump = up < LIFTED + 2.0;
+            self.high = (up > LIFTED).then(|| self.high.unwrap_or(t));
+            if self.high.is_some_and(|since| t - since >= HELD) {
+                eprintln!(
+                    "winch-check: the container (47,960 kg) hung over {LIFTED} m up for {HELD} s"
+                );
+                intent = Intent::default();
+                intent.trigger.next_explosive = true;
+                if let Some(at) = physics.vehicle_transform(id) {
+                    self.at = at.w_axis.truncate();
+                }
+                self.go(Phase::Over, t);
+            } else if t - self.since > LIFT_LIMIT {
+                let why = format!("the container is only {up:.2} m up");
+                self.fail(&why);
+            }
+            return intent;
         }
         // Where the helicopter is for its winch's bone to be at `p`.
         let under = |p: Vec3| p - self.turn * bone;
         let over_box = under(self.start + Vec3::Y * (self.top + length + 1.0));
         let block = self.start + BLOCK_FROM + Vec3::Y * BLOCK;
+        let (crate_at, crate_top) = self.container;
         let to = match self.phase {
+            Phase::OverContainer | Phase::HookingContainer => {
+                under(crate_at + Vec3::Y * (crate_top + length + 1.0))
+            }
             Phase::Over | Phase::Hooking => over_box,
             Phase::Lifting => under(block + Vec3::Y * (self.top + length + 4.0)),
             _ => under(block + Vec3::Y * (self.top + length + 0.5)),
@@ -154,7 +215,20 @@ impl WinchCheck {
         let there = self.at.distance(to) < 0.05;
         let waited = t - self.since;
         let on = held.contains(&(TOOLBOX, id));
+        // Its climb held, so its rotor is at full when it is let fly.
+        intent.hold_jump = matches!(self.phase, Phase::OverContainer | Phase::HookingContainer);
         match self.phase {
+            Phase::OverContainer if there && waited > 1.0 => {
+                intent.trigger.next_explosive = true;
+                self.go(Phase::HookingContainer, t);
+            }
+            Phase::HookingContainer if held.contains(&(CONTAINER, id)) => {
+                eprintln!("winch-check: the magnet has the container after {waited:.1} s");
+                self.go(Phase::LiftingContainer, t);
+            }
+            Phase::HookingContainer if waited > HOOK_LIMIT => {
+                self.fail("the magnet never took the container");
+            }
             Phase::Over if there && waited > 1.0 => {
                 intent.trigger.next_explosive = true;
                 self.go(Phase::Hooking, t);

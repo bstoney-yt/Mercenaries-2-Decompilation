@@ -23,7 +23,17 @@
 //!
 //! Stand-ins (the alpha runs Rapier, not Havok): Rapier's spherical joints
 //! with those anchors stand in for Havok's chain solver, and its default
-//! solver for tau 0.6 and damping 1.0. Readings not confirmed: the link
+//! solver for tau 0.6 and damping 1.0. Havok's solves the whole chain at
+//! once, so its links keep their spacing under any load; Rapier's joints
+//! are solved one after another, and a load many times a link's 320 kg
+//! pulled them apart (48 t counted as stretched at once and was let go).
+//! **Invented** for that: a rope from the winch to the cargo's attach
+//! point, as long as the links out ([`rope_length`]), which carries the
+//! load; the links then carry only themselves. And after each step the
+//! links are put back within their spacing between its two ends
+//! ([`space_links`]), or a hard pull from a slack cable still parted them
+//! by their own 10 t. Neither has a strength to set: both are the chain's
+//! own length. Readings not confirmed: the link
 //! mass's unit (taken as kg); which two axes the 0.1 limits are on (taken
 //! as the cargo's tilt off the hook link, ±0.1 rad about x and z); the
 //! links' collision (the 360 puts them on layer 27; here they land on the
@@ -56,6 +66,9 @@ pub const LINK_DAMPING: f32 = 0.99;
 pub const LINK_RADIUS: f32 = 0.3;
 /// Links out before cargo may be taken (0x82195E58).
 pub const MIN_LINKS_TO_HOOK: usize = 7;
+/// How far under the hook link's end the cargo's pivot is, metres
+/// (0x82195E58's pivot pair).
+const HOOK_GAP: f32 = 0.005;
 /// The cargo's tilt off the hook link, rad (0x820BB468).
 pub const CARGO_TILT: f32 = 0.1;
 
@@ -74,6 +87,62 @@ pub(super) struct Cable {
     /// The top link's joint to the helicopter.
     top: Option<r::ImpulseJointHandle>,
     cargo: Option<[r::ImpulseJointHandle; 2]>,
+    /// The rope that carries the cargo's weight ([`rope_length`]).
+    rope: Option<r::ImpulseJointHandle>,
+}
+
+/// How far `links` links let the cargo's attach point be from the winch,
+/// metres: the links end to end and the hook link's own pivot, 0.005 m
+/// under its end.
+fn rope_length(links: usize) -> f32 {
+    links as f32 * 2.0 * HALF_LINK + HOOK_GAP
+}
+
+/// Moves a cable's links (their middles, hook end first) so that next ones
+/// are no further apart than their spacing, the top one within half a link
+/// of the `winch` and the hook one within its pivot of the `cargo`'s attach
+/// point: from each end in turn, each link drawn to the one before it,
+/// until no gap is too long. With the ends further apart than the cable is
+/// long, every gap may be as much longer as they are: a cable really
+/// pulled apart still shows as stretched.
+fn space_links(at: &mut [Vec3], winch: Vec3, cargo: Option<Vec3>) {
+    /// Near enough, metres, and the most rounds: a bound on the work, met
+    /// only by a cable almost straight.
+    const NEAR: f32 = 1e-3;
+    const ROUNDS: usize = 64;
+    let over = cargo.map_or(1.0, |c| {
+        (c.distance(winch) / rope_length(at.len())).max(1.0)
+    });
+    let (end, gap) = (HALF_LINK * over, 2.0 * HALF_LINK * over);
+    let hook = (HALF_LINK + HOOK_GAP) * over;
+    // Draws `p` within `reach` of `to`; how far out it was.
+    let draw = |p: &mut Vec3, to: Vec3, reach: f32| {
+        let out = p.distance(to) - reach;
+        if out > 0.0 {
+            *p = to + (*p - to).clamp_length_max(reach);
+        }
+        out
+    };
+    for _ in 0..ROUNDS {
+        let mut worst = 0.0f32;
+        let (mut to, mut reach) = (winch, end);
+        for p in at.iter_mut().rev() {
+            worst = worst.max(draw(p, to, reach));
+            (to, reach) = (*p, gap);
+        }
+        // With no cargo its hook end is free: one pass does it.
+        let Some(cargo) = cargo else {
+            break;
+        };
+        (to, reach) = (cargo, hook);
+        for p in at.iter_mut() {
+            worst = worst.max(draw(p, to, reach));
+            (to, reach) = (*p, gap);
+        }
+        if worst <= NEAR {
+            break;
+        }
+    }
 }
 
 fn to_heli(winch: Vec3) -> r::SphericalJointBuilder {
@@ -102,6 +171,7 @@ impl Physics {
             links: Vec::new(),
             top: None,
             cargo: None,
+            rope: None,
         }));
         Some(CableId(self.cables.len() - 1))
     }
@@ -207,11 +277,27 @@ impl Physics {
                 c.top = Some(top);
             }
         }
+        self.set_rope(id);
+    }
+
+    /// Makes the cargo's rope as long as the links now out.
+    fn set_rope(&mut self, id: CableId) {
+        let Some((rope, links)) = self.cable(id).and_then(|c| Some((c.rope?, c.links.len())))
+        else {
+            return;
+        };
+        if let Some(j) = self.world.impulse_joints.get_mut(rope, true) {
+            j.data
+                .set_limits(r::JointAxis::LinX, [0.0, rope_length(links)]);
+        }
     }
 
     /// Reels in `n` links at the winch (0x82197360); with the last, any
     /// cargo goes.
     pub fn cable_reel_in(&mut self, id: CableId, n: usize) {
+        if n >= self.cable_links(id) {
+            self.cable_detach(id);
+        }
         for _ in 0..n {
             let Some(c) = self.cables.get_mut(id.0).and_then(Option::as_mut) else {
                 return;
@@ -221,10 +307,6 @@ impl Physics {
             };
             c.top = None;
             let (next, heli, winch) = (c.links.last().copied(), c.heli, c.winch);
-            if c.links.is_empty() {
-                // Its joints go with the hook link.
-                c.cargo = None;
-            }
             self.world.remove_body(top);
             if let Some(below) = next {
                 let j = self.world.insert_impulse_joint(below, heli, to_heli(winch));
@@ -233,6 +315,7 @@ impl Physics {
                 }
             }
         }
+        self.set_rope(id);
     }
 
     /// Links out.
@@ -309,14 +392,14 @@ impl Physics {
 
     fn cable_attach_body(&mut self, id: CableId, body: r::RigidBodyHandle, at: Vec3) -> bool {
         self.cable_detach(id);
-        let Some(&hook) = self
+        let Some((hook, heli, winch, links)) = self
             .cable(id)
             .filter(|c| c.links.len() >= MIN_LINKS_TO_HOOK)
-            .and_then(|c| c.links.first())
+            .and_then(|c| Some((*c.links.first()?, c.heli, c.winch, c.links.len())))
         else {
             return false;
         };
-        let on_link = vector(Vec3::Y * -(HALF_LINK + 0.005));
+        let on_link = vector(Vec3::Y * -(HALF_LINK + HOOK_GAP));
         let ball = r::SphericalJointBuilder::new()
             .local_anchor1(vector(at))
             .local_anchor2(on_link)
@@ -329,23 +412,60 @@ impl Physics {
             .limits(r::JointAxis::AngZ, [-CARGO_TILT, CARGO_TILT])
             .contacts_enabled(false);
         let b = self.world.insert_impulse_joint(body, hook, tilt);
+        let rope = r::RopeJointBuilder::new(rope_length(links))
+            .local_anchor1(vector(at))
+            .local_anchor2(vector(winch))
+            .contacts_enabled(false);
+        let rope = self.world.insert_impulse_joint(body, heli, rope);
         if let Some(c) = self.cables[id.0].as_mut() {
             c.cargo = Some([a, b]);
+            c.rope = Some(rope);
         }
         true
     }
 
+    /// Puts every cable's links back within their spacing after a step
+    /// ([`space_links`]; invented, as the module says). Their places only:
+    /// their velocities stay the joints', which pass the cable's weight on
+    /// to the helicopter.
+    pub(super) fn space_cables(&mut self) {
+        for c in self.cables.iter().flatten().filter(|c| !c.links.is_empty()) {
+            let w = &mut self.world;
+            let point = |h: r::RigidBodyHandle, at: Vec3| {
+                let b = w.bodies.get(h)?;
+                Some(vec3(b.position().transform_point(vector(at))))
+            };
+            let Some(winch) = point(c.heli, c.winch) else {
+                continue;
+            };
+            let cargo = (c.rope.and_then(|j| w.impulse_joints.get(j)))
+                .and_then(|j| point(j.body1(), vec3(j.data.local_anchor1())));
+            let was: Vec<Vec3> = (c.links.iter())
+                .filter_map(|&h| w.bodies.get(h))
+                .map(|b| vec3(b.position().translation))
+                .collect();
+            if was.len() != c.links.len() {
+                continue;
+            }
+            let mut at = was.clone();
+            space_links(&mut at, winch, cargo);
+            for ((&h, was), at) in c.links.iter().zip(was).zip(at) {
+                if at != was
+                    && let Some(b) = w.bodies.get_mut(h)
+                {
+                    b.set_translation(vector(at), false);
+                }
+            }
+        }
+    }
+
     /// Lets the cargo go (0x82195FF8).
     pub fn cable_detach(&mut self, id: CableId) {
-        let Some(joints) = self
-            .cables
-            .get_mut(id.0)
-            .and_then(Option::as_mut)
-            .and_then(|c| c.cargo.take())
-        else {
+        let Some(c) = self.cables.get_mut(id.0).and_then(Option::as_mut) else {
             return;
         };
-        for j in joints {
+        let rope = c.rope.take();
+        for j in c.cargo.take().into_iter().flatten().chain(rope) {
             self.world.remove_impulse_joint(j);
         }
     }
@@ -471,6 +591,69 @@ mod tests {
             0.0,
         );
         (p, heli)
+    }
+
+    /// A block of `mass` is hooked on the ground by a helicopter (the
+    /// AH-1Z's mass and lift), which pulls up at full lift until the load
+    /// is 5 m up and then hovers, 15 s in all. The longest run of
+    /// stretched steps, the links' spacing at the end (of their own, on
+    /// average), and how high the load then is.
+    fn lifted(mass: f32) -> (u32, f32, f32) {
+        let (mut p, _) = heli_over_ground();
+        let block = LoosePiece::block(
+            None,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::new(1.2, 1.5, 3.0),
+            mass,
+        );
+        let load = p.add_prop_body(&block, Mat4::from_translation(Vec3::X * 60.0), false);
+        let over = Vec3::new(60.0, 8.2, 0.0);
+        let heli = p.add_vehicle(&crate::physics::tests::helicopter(), over, 0.0);
+        let c = p
+            .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
+            .unwrap();
+        p.cable_pay_out(c, 32);
+        // Kept there while its rotor spins up and its cable unrolls.
+        p.fly(heli, 1.0);
+        for _ in 0..300 {
+            p.drive(heli, VehicleControls::default());
+            p.place_vehicle(heli, over, Quat::IDENTITY);
+            p.step(1.0 / 60.0);
+        }
+        assert!(p.cable_attach_debris(c, load, Vec3::Y * 3.0));
+        let up = |p: &Physics| p.debris_place(load).unwrap().w_axis.y;
+        let (mut run, mut longest, mut lifting) = (0, 0, true);
+        for _ in 0..900 {
+            lifting &= up(&p) < 5.0;
+            // What keeps its climb at the weight it carries.
+            p.fly(heli, if lifting { 1.0 } else { mass / 8300.0 / 25.0 });
+            p.drive(heli, VehicleControls::default());
+            p.step(1.0 / 60.0);
+            run = if p.cable_stretched(c) { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        let links = &p.cable(c).unwrap().links;
+        let at = |h| vec3(p.world.bodies.get(h).unwrap().position().translation);
+        let sum: f32 = links.windows(2).map(|w| at(w[0]).distance(at(w[1]))).sum();
+        (longest, sum / (31.0 * 2.0 * HALF_LINK), up(&p))
+    }
+
+    // PmcCon013's container (47,960 kg) and VzaCon001's AMX30 (32 t) were
+    // let go within a second: Rapier's link joints gave under them, which
+    // the stretch test (0x82198308, 0.2 s) took for a pulled cable.
+    #[test]
+    fn a_heavy_load_does_not_stretch_its_cable() {
+        for mass in [451.0, 7_000.0, 12_000.0, 24_000.0, 32_000.0, 47_960.0] {
+            let (longest, spacing, up) = lifted(mass);
+            eprintln!("{mass} kg: {longest} steps stretched, links {spacing:.3}, {up:.2} m up");
+            // 0.2 s is 12 steps.
+            assert!(longest < 12, "{mass} kg: {longest} steps stretched");
+            assert!(
+                spacing < 1.05,
+                "{mass} kg: links {spacing} of their spacing"
+            );
+            assert!(up > 3.0, "{mass} kg: {up} m up");
+        }
     }
 
     #[test]
